@@ -7,6 +7,18 @@ use iroha_sccp::v1::{
     committee::signature_from_evm192, destination_abi::TOPIC_CERTIFICATE, evm_abi::CertificateLogV1,
 };
 
+fn checkpoint_heights(
+    committee: &CommitteeStateV1,
+    pin_generation: Option<u64>,
+) -> impl Iterator<Item = u64> {
+    let high = (committee.high >= committee.start).then_some(committee.high);
+    let installation = pin_generation
+        .filter(|pin| committee.generation > *pin)
+        .and_then(|_| committee.start.checked_sub(1))
+        .filter(|height| *height > 0);
+    high.into_iter().chain(installation)
+}
+
 impl EvmDestination {
     pub(crate) fn monitor_connect(
         config: &iroha_sccp_wallet::config::SccpClientConfig,
@@ -19,11 +31,16 @@ impl EvmDestination {
     }
 
     pub(crate) fn monitor_observe(&self) -> Result<MonitorObservation> {
-        // Re-observe the selected high checkpoint and all scalars at the same block.
+        self.monitor_observe_with_pin(None)
+    }
+
+    pub(crate) fn monitor_observe_with_pin(
+        &self,
+        pin_generation: Option<u64>,
+    ) -> Result<MonitorObservation> {
+        // Read the high checkpoint, any installing handoff and all scalars at one block.
         let first = self.observe([])?;
-        let heights =
-            (first.committee.high >= first.committee.start).then_some(first.committee.high);
-        let observed = self.observe(heights)?;
+        let observed = self.observe(checkpoint_heights(&first.committee, pin_generation))?;
         ensure!(
             observed.committee == first.committee,
             "destination committee changed during checkpoint selection; retry observation"
@@ -85,5 +102,21 @@ impl EvmDestination {
             log_index: u64::MAX,
         });
         Ok(result)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_rotated_monitor_also_reads_the_handoff_before_the_first_checkpoint() {
+        let mut current = CommitteeStateV1::from_pin(3, [1; 32], 20, 100).unwrap();
+        assert_eq!(checkpoint_heights(&current, Some(3)).count(), 0);
+        assert!(checkpoint_heights(&current, Some(1)).eq([19]));
+        current.high = 24;
+        assert!(checkpoint_heights(&current, Some(1)).eq([24, 19]));
+        assert!(checkpoint_heights(&current, Some(3)).eq([24]));
+        assert!(checkpoint_heights(&current, None).eq([24]));
     }
 }

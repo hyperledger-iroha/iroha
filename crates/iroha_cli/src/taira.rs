@@ -3330,6 +3330,16 @@ fn validate_exact_inrou_canary_status(
     {
         return Err("authoritative canary version does not match the retained stage".to_owned());
     }
+    if service
+        .pointer("/inrou_readiness/ready")
+        .and_then(Value::as_bool)
+        != Some(true)
+    {
+        return Err(
+            "committed Inrou canary is missing healthy runtime reports for its exact revision"
+                .to_owned(),
+        );
+    }
     if service.get("config_entry_count").and_then(Value::as_u64) != Some(2)
         || service
             .get("public_discovery_content_cid")
@@ -7552,7 +7562,15 @@ fn validate_soracloud_service(value: &Value, index: usize) -> Result<(), String>
         "last_rollout",
     ];
     let context = format!("/v1/soracloud/status.control_plane.services[{index}]");
-    let object = exact_soracloud_status_object(value, &context, FIELDS)?;
+    let mut fields = FIELDS.to_vec();
+    if value
+        .pointer("/latest_revision/runtime/runtime")
+        .and_then(Value::as_str)
+        == Some("Inrou")
+    {
+        fields.push("inrou_readiness");
+    }
+    let object = exact_soracloud_status_object(value, &context, &fields)?;
     soracloud_status_string(object, "service_name", &context)?;
     soracloud_status_string(object, "current_version", &context)?;
     for field in [
@@ -7585,6 +7603,8 @@ fn validate_soracloud_service(value: &Value, index: usize) -> Result<(), String>
             validate_soracloud_rollout(rollout, &format!("{context}.{field}"))?;
         }
     }
+    crate::soracloud::readiness::validate_projection(value)
+        .map_err(|error| format!("{context} has invalid readiness: {error:#}"))?;
     Ok(())
 }
 fn validate_soracloud_control_plane(value: &Value) -> Result<(), String> {
@@ -7592,6 +7612,7 @@ fn validate_soracloud_control_plane(value: &Value) -> Result<(), String> {
         "schema_version",
         "service_count",
         "audit_event_count",
+        "active_inrou_hosts",
         "services",
         "recent_audit_events",
     ];
@@ -7599,6 +7620,19 @@ fn validate_soracloud_control_plane(value: &Value) -> Result<(), String> {
     let object = exact_soracloud_status_object(value, context, FIELDS)?;
     if soracloud_status_u64(object, "schema_version", context)? != 1 {
         return Err(format!("{context}.schema_version must equal 1"));
+    }
+    let hosts = json::from_value::<
+        Vec<iroha::data_model::soracloud::SoraInrouHostCapabilityRecordV1>,
+    >(soracloud_status_field(object, "active_inrou_hosts", context)?.clone())
+    .map_err(|error| format!("{context}.active_inrou_hosts is invalid: {error}"))?;
+    if hosts
+        .windows(2)
+        .any(|pair| pair[0].validator_account_id >= pair[1].validator_account_id)
+        || hosts.iter().any(|host| host.validate().is_err())
+    {
+        return Err(format!(
+            "{context}.active_inrou_hosts must contain valid records in strict validator order"
+        ));
     }
     let services = soracloud_status_field(object, "services", context)?
         .as_array()
@@ -7723,7 +7757,11 @@ fn validate_soracloud_status(status: Option<&Value>) -> Result<(), String> {
         else {
             return false;
         };
-        revision.get("replicas").and_then(Value::as_u64) == Some(4)
+        service
+            .pointer("/inrou_readiness/ready")
+            .and_then(Value::as_bool)
+            == Some(true)
+            && revision.get("replicas").and_then(Value::as_u64) == Some(4)
             && revision
                 .get("runtime")
                 .and_then(|runtime| tagged_enum_name(runtime, "runtime"))
@@ -7733,6 +7771,7 @@ fn validate_soracloud_status(status: Option<&Value>) -> Result<(), String> {
                 .and_then(|plane| tagged_enum_name(plane, "execution_plane"))
                 == Some("HttpService")
             && revision.get("route_host").and_then(Value::as_str).is_some()
+            && revision.get("route_visibility").and_then(Value::as_str) == Some("Public")
             && revision
                 .get("route_path_prefix")
                 .and_then(Value::as_str)
@@ -7740,7 +7779,7 @@ fn validate_soracloud_status(status: Option<&Value>) -> Result<(), String> {
     });
     if !has_four_replica_public_inrou_route {
         return Err(
-            "/v1/soracloud/status has no canonical four-replica public HttpService/Inrou route"
+            "/v1/soracloud/status has no canonical four-replica public HttpService/Inrou route with all healthy runtime reports"
                 .to_owned(),
         );
     }
@@ -11221,6 +11260,7 @@ mod tests {
                 "schema_version": 1,
                 "service_count": 1,
                 "audit_event_count": 1,
+                "active_inrou_hosts": [],
                 "services": [{
                     "service_name": "taira_inrou_canary",
                     "current_version": version,
@@ -11230,6 +11270,15 @@ mod tests {
                     "config_entry_count": 2,
                     "secret_entry_count": 0,
                     "service_lease": (exact_service_lease_snapshot(version)),
+                    "inrou_readiness": {
+                        "service_version": version,
+                        "container_manifest_hash": (Hash::new(b"taira-test-container-manifest")),
+                        "service_manifest_hash": (Hash::new(b"taira-test-service-manifest")),
+                        "process_generation": revision_count,
+                        "desired_replicas": 4,
+                        "healthy_replicas": 4,
+                        "ready": true
+                    },
                     "public_discovery_content_cid": (discovery.discovery_content_cid.clone()),
                     "public_discovery_url": (discovery.public_discovery_url.clone()),
                     "public_discovery_cid_host_url": (discovery.public_discovery_cid_host_url.clone()),
@@ -11714,6 +11763,29 @@ mod tests {
         );
     }
     #[test]
+    fn doctor_soracloud_requires_exact_inrou_readiness() {
+        let canonical = exact_inrou_status(&inrou_canary_artifact_version(0x34), "Deploy", 1);
+        validate_soracloud_status(Some(&canonical)).unwrap();
+        let mut internal = canonical.clone();
+        *internal
+            .pointer_mut("/control_plane/services/0/latest_revision/route_visibility")
+            .unwrap() = Value::from("Internal");
+        validate_soracloud_status(Some(&internal))
+            .expect_err("an internal route cannot satisfy the public Inrou check");
+        let mut pending = canonical.clone();
+        let report = pending
+            .pointer_mut("/control_plane/services/0/inrou_readiness")
+            .unwrap();
+        *report.pointer_mut("/healthy_replicas").unwrap() = Value::from(3_u64);
+        *report.pointer_mut("/ready").unwrap() = Value::from(false);
+        assert!(validate_soracloud_status(Some(&pending)).is_err());
+        let mut stale = canonical;
+        *stale
+            .pointer_mut("/control_plane/services/0/inrou_readiness/process_generation")
+            .unwrap() = Value::from(2_u64);
+        assert!(validate_soracloud_status(Some(&stale)).is_err());
+    }
+    #[test]
     fn doctor_soracloud_status_accepts_only_nested_service_lease_v1() {
         let canonical = exact_inrou_status(&inrou_canary_artifact_version(0x34), "Deploy", 1);
         validate_soracloud_status(Some(&canonical)).expect("exact nested V1 service lease");
@@ -11761,7 +11833,19 @@ mod tests {
             .pointer_mut("/control_plane/services/0/service_lease")
             .expect("status fixture has a service lease") = Value::Null;
         validate_soracloud_status(Some(&no_lease))
-            .expect("the nested service_lease field is explicitly nullable");
+            .expect_err("healthy Inrou replicas require an active hosted-service lease");
+        let service = no_lease.pointer_mut("/control_plane/services/0").unwrap();
+        *service.pointer_mut("/latest_revision/runtime").unwrap() =
+            json::to_value(&iroha::data_model::soracloud::SoraContainerRuntimeV1::Ivm).unwrap();
+        *service
+            .pointer_mut("/latest_revision/execution_plane")
+            .unwrap() = json::to_value(
+            &iroha::data_model::soracloud::SoraServiceExecutionPlaneV1::DeterministicService,
+        )
+        .unwrap();
+        service.as_object_mut().unwrap().remove("inrou_readiness");
+        validate_soracloud_service(service, 0)
+            .expect("the nested service_lease field is nullable for deterministic services");
 
         for field in [
             "authoritative_state",

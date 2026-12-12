@@ -2030,8 +2030,12 @@ preparation and Torii also enforce actual proof/capsule size and signed retentio
 including original sponsor identity and roster, metadata, fee intent, instruction
 framing and signatures. Register reserves the larger of its own frame and the
 conservative complete Finalize/Abort envelope derived from its original manifest,
-account and fee context. The sole canonical writer supplies size counting; the
-V1 wire-to-frame conversion is applied once. The SDK Register, Finalize and
+account and fee context. Each projection already includes the authority, witness
+and primary signature. It reserves another 16 × 17,085 bytes for future signers
+using the same ML-DSA-87 allowance as the committed privacy-action check. The
+privacy submission's fixed framing applies only to that submission. The sole
+canonical writer counts the frame with one V1 wire-to-frame conversion.
+The SDK Register, Finalize and
 Abort builders and the durable workflow signer apply the same frame rule, with
 Register's reservation, to the actual signed bytes, after the signer returns them
 and before they return or journal a signed carrier; a refusal there leaves no

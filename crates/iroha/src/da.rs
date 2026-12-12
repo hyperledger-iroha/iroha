@@ -35,6 +35,17 @@ use sorafs_manifest::pdp::PdpCommitmentV1;
 pub const DA_INGEST_RESPONSE_MAX_BYTES_V1: usize = 256 * 1024;
 /// Canonical HTTP header carrying the base64-encoded PDP commitment bytes.
 pub const PDP_COMMITMENT_HEADER: &str = "sora-pdp-commitment";
+/// Expected terminal status after producer pin authorization.
+///
+/// A paid live stream acknowledges local custody. Generic DA admission has
+/// different consensus semantics and requires its own response status.
+#[must_use]
+pub const fn publication_status(class: BlobClass) -> &'static str {
+    match class {
+        BlobClass::TaikaiSegment => "published",
+        _ => "accepted",
+    }
+}
 /// Decode the `sora-pdp-commitment` header into a typed PDP commitment.
 ///
 /// # Errors
@@ -91,6 +102,16 @@ pub fn verify_da_pin_receipt(
     request
         .verify_signatures()
         .wrap_err("invalid original DA request witnesses")?;
+    if request.blob_class == BlobClass::TaikaiSegment {
+        let manifest = request
+            .norito_manifest
+            .as_deref()
+            .ok_or_else(|| eyre!("signed Taikai request omitted its DA manifest"))?;
+        eyre::ensure!(
+            blake3::hash(manifest).as_bytes() == receipt.manifest_hash.as_bytes(),
+            "Taikai receipt does not acknowledge the signed DA manifest"
+        );
+    }
     eyre::ensure!(
         scope.matches_authorization(&request.authorization())
             && receipt.matches_request_and_pin_scope(request, scope),

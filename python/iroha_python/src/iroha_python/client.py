@@ -15,7 +15,7 @@ import secrets
 import time
 import unicodedata
 from dataclasses import asdict, dataclass, field, is_dataclass, replace
-from decimal import Decimal
+from decimal import MAX_EMAX, MAX_PREC, MIN_EMIN, Context, Decimal
 from enum import Enum
 from itertools import pairwise
 from pathlib import Path
@@ -13165,6 +13165,8 @@ class ToriiClient(
             return None
         if not isinstance(payload, Mapping):
             raise RuntimeError("ISO status endpoint returned a non-object payload")
+        if payload.get("message_id") != message_id.strip():
+            raise RuntimeError("ISO status response message_id does not match the request")
         return IsoSubmissionRecord.from_payload(payload, context="iso status response")
 
     def wait_for_iso_message_status(
@@ -13177,17 +13179,24 @@ class ToriiClient(
         timeout: Optional[float] = None,
         on_poll: Optional[Callable[[Optional[IsoSubmissionRecord], int], None]] = None,
     ) -> IsoSubmissionRecord:
-        """Poll the ISO bridge until the message reaches a terminal state."""
+        """Wait for rejection or settlement (Accepted with pacs.002 ACSC).
+
+        Set ``resolve_on_accepted=True`` to return on acceptance before settlement.
+        """
 
         normalized_id = _require_non_empty_string(message_id, "message_id")
-        if poll_interval < 0.0:
-            raise ValueError("poll_interval must be non-negative")
+        _normalize_iso_wait_kwargs(
+            {
+                "poll_interval": poll_interval,
+                "max_attempts": max_attempts,
+                "resolve_on_accepted": resolve_on_accepted,
+                "timeout": timeout,
+                "on_poll": on_poll,
+            },
+            context="wait_for_iso_message_status",
+        )
         if 0.0 < poll_interval < _MIN_ISO_POLL_INTERVAL_SECONDS:
             poll_interval = _MIN_ISO_POLL_INTERVAL_SECONDS
-        if max_attempts <= 0:
-            raise ValueError("max_attempts must be positive")
-        if on_poll is not None and not callable(on_poll):
-            raise TypeError("wait.on_poll must be callable when provided")
 
         attempts = 0
         last_status: Optional[IsoSubmissionRecord] = None
@@ -13215,6 +13224,7 @@ class ToriiClient(
     ) -> IsoSubmissionRecord:
         """Submit a pacs.008 payload and wait for a terminal status."""
 
+        wait_kwargs = _normalize_iso_wait_kwargs(wait, context="submit_iso_pacs008_and_wait.wait")
         submission = self.submit_iso_pacs008_typed(
             message,
             content_type=content_type,
@@ -13223,7 +13233,6 @@ class ToriiClient(
         )
         if submission is None:
             raise RuntimeError("ISO pacs.008 submission did not return a message_id")
-        wait_kwargs = _normalize_iso_wait_kwargs(wait, context="submit_iso_pacs008_and_wait.wait")
         return self.wait_for_iso_message_status(submission.message_id, **wait_kwargs)
 
     def submit_iso_pacs009_and_wait(
@@ -13237,6 +13246,7 @@ class ToriiClient(
     ) -> IsoSubmissionRecord:
         """Submit a pacs.009 payload and wait for a terminal status."""
 
+        wait_kwargs = _normalize_iso_wait_kwargs(wait, context="submit_iso_pacs009_and_wait.wait")
         submission = self.submit_iso_pacs009_typed(
             message,
             content_type=content_type,
@@ -13245,7 +13255,6 @@ class ToriiClient(
         )
         if submission is None:
             raise RuntimeError("ISO pacs.009 submission did not return a message_id")
-        wait_kwargs = _normalize_iso_wait_kwargs(wait, context="submit_iso_pacs009_and_wait.wait")
         return self.wait_for_iso_message_status(submission.message_id, **wait_kwargs)
 
     # ------------------------------------------------------------------
@@ -14482,22 +14491,28 @@ class ToriiClient(
     def record_sorafs_por_proof(
         self,
         *,
+        witnesses: Union[bytes, bytearray, memoryview, str],
         proof: Optional[Union[bytes, bytearray, memoryview]] = None,
         proof_b64: Optional[str] = None,
         timeout: Optional[float] = None,
     ) -> SorafsPorSubmissionResponse:
-        """Submit a `PorProofV1` record for a provider."""
+        """Submit a signed PoR proof with the matching canonical CAR witness rows."""
 
+        witness_b64 = _normalize_base64_payload(
+            None, witnesses, "record_sorafs_por_proof.witnesses"
+        )
+        if not witness_b64:
+            raise ValueError("record_sorafs_por_proof.witnesses cannot be empty")
         payload = {
+            "witnesses_b64": witness_b64,
             "proof_b64": _normalize_base64_payload(
                 proof_b64, proof, "record_sorafs_por_proof.proof"
             )
         }
-        response = self._request(
-            "POST",
+        response = self._operator_post(
             "/v1/sorafs/capacity/por-proof",
-            json_body=payload,
-            headers={"Accept": "application/json"},
+            json.dumps(payload, separators=(",", ":")).encode("utf-8"),
+            context="record_sorafs_por_proof",
             timeout=timeout,
         )
         self._expect_status(response, (200,))
@@ -14520,11 +14535,10 @@ class ToriiClient(
                 verdict_b64, verdict, "record_sorafs_por_verdict.verdict"
             )
         }
-        response = self._request(
-            "POST",
+        response = self._operator_post(
             "/v1/sorafs/capacity/por-verdict",
-            json_body=payload,
-            headers={"Accept": "application/json"},
+            json.dumps(payload, separators=(",", ":")).encode("utf-8"),
+            context="record_sorafs_por_verdict",
             timeout=timeout,
         )
         self._expect_status(response, (200,))
@@ -17521,11 +17535,14 @@ class ToriiClient(
         if scope is not None:
             scope = _require_non_empty_string(scope, "scope")
             condition = condition & (F.scope == scope)
+        # Even adding zero rounds a wide V1 quantity under Decimal's default
+        # precision. Keep arithmetic independent of the caller's context.
+        arithmetic = Context(prec=MAX_PREC, Emin=MIN_EMIN, Emax=MAX_EMAX)
         total = Decimal(0)
         for bucket in self.accounts.assets(account_id).iter(filter=condition):
             selector = bucket.asset_alias if by_alias else bucket.asset
             if selector == definition and (scope is None or bucket.scope == scope):
-                total += bucket.quantity
+                total = arithmetic.add(total, bucket.quantity)
         return total
 
     def get_asset_definition(

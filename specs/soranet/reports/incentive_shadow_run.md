@@ -8,7 +8,7 @@ summary: Methodology and tooling for 60-day relay incentive shadow runs across l
 To promote relay incentives safely, the economics and networking teams must replay long
 telemetry windows and verify that payout weights remain fair, resistant to latency regressions,
 and resilient to DoS strategies. The `iroha app sorafs incentives service shadow-run` command
-replays Norito-encoded telemetry snapshots against the treasury reward engine and
+replays canonical auditor-signed closed epochs against the treasury reward engine and
 produces fairness diagnostics without minting on-ledger payouts.
 
 This report captures the simulation workflow and the artefacts required to publish
@@ -16,29 +16,31 @@ the mandatory **60-day shadow run** before enabling automated payouts.
 
 ## Prerequisites
 
+- The approved budget digest from independently authenticated governance records.
 - A fresh incentives state initialised with the production reward configuration
-  (`iroha app sorafs incentives service init ...`).
+  (`iroha app sorafs incentives service init --approved-budget <trusted-hex> ...`).
 - A daemon config JSON mapping relay fingerprints to beneficiary accounts and bond entries
   (see `DaemonConfigFile` in `crates/iroha_cli/src/commands/sorafs.rs`).
-- A telemetry spool directory containing Norito-encoded `RelayEpochMetricsV1`
-  snapshots named `relay-<hex>-epoch-<n>.to`. These are the snapshots emitted by the
-  orchestrator metrics log (`RewardConfig::metrics_log_path`).
+- A directory of [closed relay epochs](../relay_incentive_plan.md#closed-epoch-acceptance)
+  containing canonical `FinalizedRelayEpochV1` reports named `relay-<hex>-epoch-<n>.to`.
+  Relay telemetry and the orchestrator metrics log are ineligible as payout inputs.
 - Optional output directory for writing the generated JSON report.
 
 ## Running the Shadow Simulation
 
 ```bash
 iroha app sorafs incentives service shadow-run \
+  --approved-budget "$APPROVED_BUDGET" \
   --state artifacts/incentives/shadow_state.json \
   --config configs/sorafs/shadow_daemon.json \
-  --metrics-dir telemetry/soranet/relay_metrics \
+  --metrics-dir closed \
   --report-out reports/soranet/incentive_shadow_run.json \
   --pretty
 ```
 
 The command:
 
-1. Replays every metrics snapshot in the directory (sorted by epoch and relay).
+1. Verifies each signed report in the directory in epoch and relay order.
 2. Evaluates the reward calculator using the supplied bond entries and beneficiaries.
 3. Emits a fairness report capturing payout distribution, warning/suspended epochs,
    and per-relay averages.
@@ -95,12 +97,15 @@ The command:
 }
 ```
 
-The example above uses synthetic telemetry bundled with the CLI tests; real runs
-must be carried out on the 60-day production spool to validate fairness and
+The example above uses synthetic data. Real runs require 60 days of approved
+signed epochs and independent coverage checks to validate fairness and
 latency behaviour. The report highlights warning epochs and provides a quick
 view of payout skew (via the Gini coefficient and top-share percentage).
 
-## Production 60-Day Replay (2025-10-01 -> 2025-11-29)
+## Archived 60-Day Replay (2025-10-01 -> 2025-11-29)
+
+This historical run used aggregated snapshots. It predates the signed epoch
+policy and cannot establish current payout readiness.
 
 The first production replay used commit `9f84f3c7d6ab4d42f3c917e62c13a2ec7fd1f034`
 and the live telemetry window `2025-10-01_2025-11-29`. The signed artefacts live
@@ -134,8 +139,8 @@ locks the report to the metrics spool and daemon configuration used for the run.
 
 ## Next Steps
 
-- Align the telemetry collector to emit rolling 60-day logs and archive them under
-  `telemetry/soranet/relay_metrics`.
+- Retain 60 days of signed reports, the approved verifier schedule, beneficiary
+  mapping and bond records. Check each expected relay epoch is present.
 - Archive each production replay beside this document (`fixtures/documentation/`), commit
   the JSON + detached signature, and update this report with a short fairness
   analysis before requesting automation approvals. The current artefact lives at

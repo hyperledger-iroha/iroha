@@ -23,8 +23,7 @@ use std::fs::File;
 
 use blake3::Hasher;
 use hex::encode as hex_encode;
-use iroha_crypto::HybridSuite;
-use iroha_service_model::soranet::{AnonymityPolicy, TransportPolicy};
+use iroha_service_model::soranet::{AnonymityPolicy, TransportPolicy, WriteModeHint};
 use norito::{
     decode_from_bytes,
     json::{Map, Value, from_slice, to_string_pretty},
@@ -37,7 +36,10 @@ use sorafs_car::{
         chunk_fetch_plan_from_json, chunk_fetch_specs_from_embedded_array,
         expected_payload_digest_from_json, expected_payload_len_from_json, parse_digest_hex,
     },
-    gateway::{GatewayFetchConfig, GatewayFetchContext, GatewayFetchError, GatewayProviderInput},
+    gateway::{
+        GatewayFetchConfig, GatewayFetchContext, GatewayFetchError, GatewayProviderInput,
+        decode_manifest_approval_envelope,
+    },
     multi_fetch,
     multi_fetch::{
         ChunkDelivery, ChunkObserver, ChunkResponse, FetchOutcome, FetchRequest, MultiSourceError,
@@ -59,7 +61,6 @@ use sorafs_chunker::ChunkProfile;
 use sorafs_manifest::{
     AvailabilityTier, CapabilityType, ManifestV1, ProviderAdvertV1, ProviderCapabilityRangeV1,
     TransportHintV1, TransportProtocol, decode_manifest_v1_canonical, decode_provider_advert_v1,
-    hybrid_envelope::{HYBRID_PAYLOAD_ENVELOPE_VERSION_V1, HybridPayloadEnvelopeV1},
     provider_admission::{
         AdmissionRecord, ProviderAdmissionCouncilPolicy, ProviderAdmissionEnvelopeV1,
         verify_advert_against_record,
@@ -80,7 +81,6 @@ use std::{
     num::{NonZeroU32, NonZeroUsize},
     path::{Path, PathBuf},
     process,
-    str::FromStr,
     sync::{Arc, Mutex},
     time::{SystemTime, UNIX_EPOCH},
 };
@@ -90,7 +90,6 @@ fn main() {
         process::exit(1);
     }
 }
-use base64::Engine as _;
 #[derive(Clone)]
 enum JsonSource {
     File(PathBuf),
@@ -333,13 +332,13 @@ fn run() -> Result<(), String> {
         } else if let Some(rest) = arg.strip_prefix("--gateway-manifest-id=") {
             gateway_manifest_id = Some(rest.trim().to_string());
         } else if let Some(rest) = arg.strip_prefix("--gateway-manifest-envelope=") {
-            gateway_manifest_envelope = Some(rest.trim().to_string());
+            gateway_manifest_envelope = Some(rest.to_string());
         } else if let Some(rest) = arg.strip_prefix("--gateway-client-id=") {
             gateway_client_id = Some(rest.trim().to_string());
         } else if let Some(rest) = arg.strip_prefix("--gateway-chunker-handle=") {
             gateway_chunker_handle = Some(rest.trim().to_string());
         } else if let Some(rest) = arg.strip_prefix("--gateway-manifest-cid=") {
-            gateway_manifest_cid = Some(rest.trim().to_ascii_lowercase());
+            gateway_manifest_cid = Some(rest.to_string());
         } else if let Some(rest) = arg.strip_prefix("--transport-policy=") {
             if rest.is_empty() {
                 return Err("`--transport-policy` must not be empty".into());
@@ -348,7 +347,9 @@ fn run() -> Result<(), String> {
                 "`--transport-policy` must be one of soranet-first|soranet-strict|direct-only"
                     .to_string()
             })?;
-            transport_policy = Some(parsed);
+            if transport_policy.replace(parsed).is_some() {
+                return Err("duplicate --transport-policy".into());
+            }
         } else if let Some(rest) = arg.strip_prefix("--transport-policy-override=") {
             if rest.is_empty() {
                 return Err("`--transport-policy-override` must not be empty".into());
@@ -357,7 +358,9 @@ fn run() -> Result<(), String> {
                 "`--transport-policy-override` must be one of soranet-first|soranet-strict|direct-only"
                     .to_string()
             })?;
-            transport_policy_override = Some(parsed);
+            if transport_policy_override.replace(parsed).is_some() {
+                return Err("duplicate --transport-policy-override".into());
+            }
         } else if let Some(rest) = arg.strip_prefix("--anonymity-policy=") {
             if rest.is_empty() {
                 return Err("`--anonymity-policy` must not be empty".into());
@@ -379,6 +382,15 @@ fn run() -> Result<(), String> {
         } else if arg.starts_with("--") {
             return Err(format!("unknown option: {arg}"));
         }
+    }
+    if !gateway_specs.is_empty()
+        && transport_policy
+            .unwrap_or_default()
+            .requires_established_route(transport_policy_override, WriteModeHint::ReadOnly)
+    {
+        return Err(
+            "soranet-strict requires an established SoraNet route before gateway access".into(),
+        );
     }
     if provider_specs.is_empty() && gateway_specs.is_empty() {
         return Err(
@@ -548,15 +560,12 @@ fn run() -> Result<(), String> {
     });
     let mut gateway_fetcher_opt = None;
     let mut gateway_fetch_providers = Vec::new();
+    let mut gateway_manifest_provided = false;
     if !gateway_specs.is_empty() {
         let manifest_ref = manifest.as_ref().ok_or_else(|| {
             "--gateway-provider requires --manifest or --manifest-report with manifest bytes"
                 .to_string()
         })?;
-        let manifest_digest = manifest_ref
-            .digest()
-            .map_err(|err| format!("failed to compute manifest digest: {err}"))?;
-        let computed_manifest_cid_hex = hex::encode(manifest_digest.as_bytes());
         let manifest_id_hex = gateway_manifest_id.clone().ok_or_else(|| {
             "--gateway-manifest-id is required when specifying --gateway-provider".to_string()
         })?;
@@ -566,14 +575,27 @@ fn run() -> Result<(), String> {
             .ok_or_else(|| {
                 "could not determine chunker handle; provide --gateway-chunker-handle".to_string()
             })?;
-        if let Some(cid) = gateway_manifest_cid.as_ref()
-            && (cid.len() != 64 || !cid.chars().all(|c| c.is_ascii_hexdigit()))
-        {
-            return Err("--gateway-manifest-cid must be 32-byte hex".into());
+        let expected_manifest_cid_hex = resolve_gateway_manifest_cid(
+            manifest_ref,
+            &manifest_id_hex,
+            gateway_manifest_cid.as_deref(),
+        )?;
+        let canonical_profile = format!(
+            "{}.{}@{}",
+            manifest_ref.chunking.namespace,
+            manifest_ref.chunking.name,
+            manifest_ref.chunking.semver
+        );
+        if chunker_handle != canonical_profile {
+            return Err(
+                "--gateway-chunker-handle must equal the manifest's canonical profile".into(),
+            );
         }
-        let expected_manifest_cid_hex = gateway_manifest_cid
-            .clone()
-            .unwrap_or(computed_manifest_cid_hex);
+        gateway_manifest_provided =
+            gateway_manifest_present(&gateway_manifest_envelope, true, Some(manifest_ref));
+        if gateway_manifest_envelope.is_some() && !gateway_manifest_provided {
+            return Err("--gateway-manifest-envelope must contain bounded canonical base64 of council-approval JSON bound to this manifest".into());
+        }
         scoreboard_gateway_manifest_id = Some(manifest_id_hex.clone());
         scoreboard_gateway_manifest_cid = Some(expected_manifest_cid_hex.clone());
         let config = GatewayFetchConfig {
@@ -694,10 +716,6 @@ fn run() -> Result<(), String> {
         scoreboard_aliases.push(alias);
         scoreboard_metadata.push(metadata);
     }
-    let gateway_manifest_provided = gateway_manifest_present(
-        &gateway_manifest_envelope,
-        !gateway_fetch_providers.is_empty(),
-    );
     let mut scoreboard_config = scoreboard::ScoreboardConfig::default();
     if let Some(now) = assume_now {
         scoreboard_config.now_unix_secs = now;
@@ -787,6 +805,9 @@ fn run() -> Result<(), String> {
     }
     let (provider_count_value, gateway_provider_count_value) =
         runtime_provider_counts(&runtime_registry);
+    // A mixed session can dispatch to a local single-chunk reader after any retry.
+    fetch_options.coalesce_car_ranges =
+        provider_count_value == 0 && gateway_provider_count_value > 0;
     let provider_mix_label = provider_mix_label(provider_count_value, gateway_provider_count_value);
     let scoreboard_metadata_value = build_scoreboard_metadata(ScoreboardMetadataOptions {
         scoreboard_mode,
@@ -1260,38 +1281,56 @@ fn build_scoreboard_metadata(options: ScoreboardMetadataOptions<'_>) -> Value {
     );
     Value::Object(metadata)
 }
+fn resolve_gateway_manifest_cid(
+    manifest: &ManifestV1,
+    manifest_id: &str,
+    supplied: Option<&str>,
+) -> Result<String, String> {
+    let digest = manifest.digest().map_err(|error| error.to_string())?;
+    if manifest_id != hex::encode(digest.as_bytes()) {
+        return Err(
+            "--gateway-manifest-id must equal the final manifest digest in lowercase hex".into(),
+        );
+    }
+    sorafs_manifest::validate_manifest_root_cid(
+        &manifest.root_cid,
+        manifest.dag_codec.0,
+        sorafs_manifest::BLAKE3_256_MULTIHASH_CODE,
+    )
+    .map_err(|error| format!("manifest root CID is not canonical: {error}"))?;
+    let canonical = hex::encode(&manifest.root_cid);
+    if supplied.is_some_and(|value| value != canonical) {
+        return Err("--gateway-manifest-cid must equal the manifest's canonical 36-byte CIDv1 in lowercase hex".into());
+    }
+    Ok(canonical)
+}
+
+// This records supplied, manifest-bound content evidence, not native council approval.
 fn gateway_manifest_present(
     manifest_envelope: &Option<String>,
     has_gateway_providers: bool,
+    manifest: Option<&ManifestV1>,
 ) -> bool {
     if !has_gateway_providers {
         return false;
     }
-    let Some(raw_envelope) = manifest_envelope
-        .as_deref()
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-    else {
+    let (Some(encoded), Some(manifest)) = (manifest_envelope.as_deref(), manifest) else {
         return false;
     };
-    let decoded = match base64::engine::general_purpose::STANDARD.decode(raw_envelope) {
-        Ok(bytes) if !bytes.is_empty() => bytes,
-        _ => return false,
+    let Ok(digest) = manifest.digest() else {
+        return false;
     };
-    match norito::decode_from_bytes::<HybridPayloadEnvelopeV1>(&decoded) {
-        Ok(envelope)
-            if envelope.version == HYBRID_PAYLOAD_ENVELOPE_VERSION_V1
-                && !envelope.kem.ephemeral_public.is_empty()
-                && !envelope.kem.kyber_ciphertext.is_empty()
-                && !envelope.ciphertext.is_empty() =>
-        {
-            matches!(
-                HybridSuite::from_str(&envelope.suite),
-                Ok(HybridSuite::X25519MlKem768ChaCha20Poly1305)
-            )
-        }
-        _ => false,
-    }
+    let profile = format!(
+        "{}.{}@{}",
+        manifest.chunking.namespace, manifest.chunking.name, manifest.chunking.semver
+    );
+    decode_manifest_approval_envelope(
+        encoded,
+        digest.as_bytes(),
+        &manifest.chunk_digest_sha3_256,
+        &profile,
+    )
+    .is_ok()
 }
 fn parse_provider_spec(value: &str) -> Result<ProviderSpec, String> {
     let (name, rest) = value

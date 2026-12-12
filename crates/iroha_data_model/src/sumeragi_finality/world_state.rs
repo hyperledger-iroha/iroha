@@ -800,6 +800,35 @@ impl VerifiedWorldStateSnapshotV1 {
         Ok(())
     }
 
+    /// Authenticate absence of a route revision's risk row at this complete certified cut.
+    /// An omitted status response alone cannot establish zero risk or lack of a rotation.
+    /// # Errors
+    /// Present key, incompatible table kind or key encoding failure.
+    pub fn verify_sccp_risk_absent(
+        &self,
+        network: crate::bridge::SccpNetworkV1,
+        revision: u32,
+    ) -> Result<(), FinalityError> {
+        self.verify_native_table_key_absent(
+            "world.sccp_risk",
+            &crate::sccp::risk::risk_key(network, revision),
+        )
+    }
+
+    /// Authenticate the zero (absent) pending-refund amount for a route revision.
+    /// # Errors
+    /// Present key, incompatible table kind or key encoding failure.
+    pub fn verify_sccp_pending_refunds_absent(
+        &self,
+        network: crate::bridge::SccpNetworkV1,
+        revision: u32,
+    ) -> Result<(), FinalityError> {
+        self.verify_native_table_key_absent(
+            "world.sccp_pending_refund_amount",
+            &(network, revision),
+        )
+    }
+
     /// Prove an exact nullifier key absent from the complete canonical private pool table.
     /// The caller independently selects native schema and certified cut; derived recipient
     /// indexes and failed membership queries cannot authorize this absence.

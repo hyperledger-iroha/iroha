@@ -23,7 +23,7 @@ tick→bandwidth conversion table used by SDKs, and the CLI interface that opera
 generating configs or status reports.
 
 > **Current relay status:** all relay QUIC endpoint creation is deliberately unreachable in production
-> pending complete qualification of locked quinn-proto 0.11.18. Strict mode is implemented but remains
+> pending complete qualification of locked quinn-proto 0.11.19. Strict mode is implemented but remains
 > independently gated. The patched receive queue charges payload plus fixed overhead per DATAGRAM entry,
 > including zero-length entries. Configuration and live handshake preflight independently
 > reject strict mode until scheduling, resource bounds and the complete end-to-end path are
@@ -148,9 +148,61 @@ strict scheduler is fixed at the `core` profile's 5 ms tick. Relay validation
 therefore rejects `strict=true` with `home` or `null`; those combinations must
 not be activated until a future version binds the timing profile on the wire.
 
+## Strict V1 delivery and repair
+
+One tick sends exactly one 1,024-byte QUIC DATAGRAM in each direction. The
+reserved bidirectional client-initiated record context has index `u64::MAX`.
+Each transmission, including cover and repair, consumes the next SNR1 record
+sequence and nonce in its direction. Ordinary stream records still require
+contiguous sequences. Only this dedicated DATAGRAM context uses a 64-bit
+replay bitmap. A new authenticated slot may advance the window by at most 64.
+Delayed slots within the window are accepted once. Spent and older slots
+are discarded without refreshing the eight-tick silence deadline.
+
+The sole strict V1 cell encoding is
+`type=1:u8 || class:u8 || record_len:u16be || SNR1_record || zero_fill`.
+The record authenticates the following mux plaintext, with no trailing bytes.
+The receiver checks the outer class against the authenticated class.
+
+```text
+"SNF1" || channel:u8 || class:u8 || flags:u8 || reserved=0:u8 ||
+lane_id:u64be || payload_len:u16be || delivery:u64be || ack:u64be || payload
+```
+
+- Delivery numbers start at one and increase across all payload channels in
+  the order selected by the scheduler. Cover uses zero and consumes no delivery
+  number. A receiver buffers up to 63 later transitions and releases only the
+  contiguous prefix, at most 64 transitions at once. Duplicate delivery of a
+  repaired transition cannot re-open a lane or repeat payload.
+- Each tick acknowledges the highest contiguous delivery accepted by the
+  opposite-direction mux, initially zero. This is a transport acknowledgement.
+  Application processing and settlement each require their own confirmation.
+  Stale acknowledgements cannot roll back progress. Acknowledging unsent
+  data, conflicting buffered transitions and out-of-window delivery fail closed.
+- The sender retains up to 64 unacknowledged transitions. At 48 ticks since
+  the oldest outstanding transition's last transmission, the next slot repeats
+  that transition with a fresh record sequence and current acknowledgement.
+  Pending repairs take precedence over dequeuing new data. A full window
+  emits cover between repairs. The sender closes after four repairs and one
+  further 48-tick wait without acknowledgement. A receiver with a known gap
+  closes after 304 fresh arrivals without delivery progress.
+- There are no extra transmissions, unscheduled stream retries or automatic
+  downgrades. Queue exhaustion, missed send deadlines, invalid authentication
+  and sustained silence still close the connection. A gap can delay all mux
+  channels. Transport qualification must measure this delay, timer jitter
+  and throughput under burst loss and reordering before enabling strict mode.
+
+The [relay regressions](../../tools/soranet-relay/src/runtime/tests.rs)
+exercise two delivery windows with bursts of one to six dropped payloads,
+loss of the first repair and missing cumulative acknowledgements. This
+logical-slot test measures ordering and bounded delivery. A separate Quinn
+loopback test uses a 150 ms test tick to exercise payload loss, delayed
+originals, replay and repeated acknowledgements over real DATAGRAMs. The
+production 5 ms schedule still needs independent timing qualification.
+
 ## MTU and padding guidance
 
-- A constant-rate QUIC DATAGRAM carries one exact 1,024 B strict cell (up to 970 logical payload
+- A constant-rate QUIC DATAGRAM carries one exact 1,024 B strict cell (up to 954 logical payload
   bytes after mux, record header, and authentication tag). With QUIC/UDP/IPv6 overhead the packet
   stays below the IPv6 minimum MTU,
   comfortably under the 1,280 B IPv6 minimum MTU and the 1,350 B QUIC handshake recommendation.
@@ -195,7 +247,7 @@ not be activated until a future version binds the timing profile on the wire.
   requires the shared `core` 5 ms profile before strict mode can reach dependency qualification.
 - Defaults keep the capability disabled. The current relay and Sora VPN helper reject all QUIC
   endpoint creation before binding pending qualification of locked Quinn 0.11.12 /
-  quinn-proto 0.11.18, so neither best-effort nor strict constant-rate operation is a shipping path.
+  quinn-proto 0.11.19, so neither best-effort nor strict constant-rate operation is a shipping path.
   Complete end-to-end requalification of the patched transport before activating
   either mode; `strict=true` remains an independent startup configuration error until that work is
   complete.

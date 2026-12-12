@@ -2,7 +2,7 @@
 
 use super::*;
 use crate::smartcontracts::isi::sccp::test_support::{blank_state, header, sample_route};
-use iroha_data_model::sccp::{native::SccpQuarantineV1, registry::SccpRouteActivationV1};
+use iroha_data_model::sccp::{native::SccpQuarantineV1, params::SccpParametersV1};
 use iroha_sccp::light_client::proof::SccpSourceEmitterV1;
 
 const ETH: SccpNetworkV1 = SccpNetworkV1::EthereumMainnet;
@@ -63,11 +63,194 @@ fn forged_mint_requires_exact_registered_event_and_payload_binding() {
     );
 }
 
+/// Model the finalized source prefix on a synthetic ETH deployment.
+fn pin_source(
+    stx: &mut StateTransaction<'_, '_>,
+) -> (SccpReconciliationStateV1, SccpProofWindowV1) {
+    use iroha_data_model::sccp::light_client::{
+        SccpLcHeadV1, SccpLcPointV1, SccpLightClientParamsV1, SccpLightClientV1,
+    };
+    let now = stx.block_unix_timestamp_ms();
+    let key = (ETH, 1);
+    let mut record = *records::get(&*stx.world, &key).unwrap();
+    record.opened_at_ms = 1;
+    record.closes_at_ms = now;
+    records::put(stx, key, record).unwrap();
+    let client = SccpLightClientV1 {
+        params: SccpLightClientParamsV1::defaults_for(ETH).unwrap(),
+        head: SccpLcHeadV1 {
+            latest_set_id: 1,
+            latest_finalized: SccpLcPointV1 {
+                source_height: 120,
+                block_hash: [3; 32],
+                source_time_ms: now,
+            },
+            last_progress_taira_ms: now,
+        },
+        frozen: None,
+        state_hash: [2; 32],
+    };
+    store::light_clients::insert(stx, ETH, client).unwrap();
+    assert!(end_one(stx, ETH, 1).unwrap());
+    let window = risk::get(&*stx.world, key).proof_window.unwrap();
+    assert_eq!(window.source.source_height, 120);
+    assert!(!is_reconciled(&*stx.world, ETH, 1));
+    check_cutoff(&*stx.world, key, 120, now, Some(window.source)).unwrap();
+    assert!(check_cutoff(&*stx.world, key, 121, now, Some(window.source)).is_err());
+    (record, window)
+}
+
+/// Both transitions run the production rank-three code.
+pub(in crate::smartcontracts::isi::sccp) fn close_with_source(stx: &mut StateTransaction<'_, '_>) {
+    let key = (ETH, 1);
+    let (record, window) = pin_source(stx);
+    store::liability_clock::set(stx, window.start_lc + window.window_ms);
+    records::put(stx, key, record).unwrap();
+    assert!(end_one(stx, ETH, 1).unwrap());
+    assert!(is_reconciled(&*stx.world, ETH, 1));
+    assert!(
+        check_cutoff(
+            &*stx.world,
+            key,
+            120,
+            stx.block_unix_timestamp_ms(),
+            Some(window.source)
+        )
+        .is_err()
+    );
+}
+
+#[test]
+fn catch_up_preserves_proven_heights_without_moving_the_target_ahead_of_the_client() {
+    use iroha_data_model::sccp::light_client::{
+        SccpLcHeadV1, SccpLightClientParamsV1, SccpLightClientV1,
+    };
+    let state = blank_state();
+    crate::runtime::activate_additions_for_testing(&state.world, "iroha.sccp.risk.v1").unwrap();
+    let mut block = state.block(header(500_000));
+    let mut stx = block.transaction();
+    let now = stx.block_unix_timestamp_ms();
+    let key = (ETH, 1);
+    store::parameters::set(&mut stx, Some(SccpParametersV1::taira_default()));
+    let mut route = sample_route(ETH);
+    route.revisions.get_mut(&1).unwrap().quarantine = Some(SccpQuarantineV1 {
+        certificate_id: [1; 32],
+        since_height: 1,
+    });
+    store::routes::insert(&mut stx, ETH, route).unwrap();
+    open(&mut stx, ETH, 1, 1).unwrap();
+    accept_proof(&mut stx, key, 120).unwrap();
+    let mut record = *records::get(&*stx.world, &key).unwrap();
+    record.opened_at_ms = now - SCCP_MIN_FORGERY_EVIDENCE_GRACE_MS_V1;
+    record.closes_at_ms = now;
+    records::put(&mut stx, key, record).unwrap();
+    let point = SccpLcPointV1 {
+        source_height: 100,
+        block_hash: [3; 32],
+        source_time_ms: now,
+    };
+    store::light_clients::insert(
+        &mut stx,
+        ETH,
+        SccpLightClientV1 {
+            params: SccpLightClientParamsV1::defaults_for(ETH).unwrap(),
+            head: SccpLcHeadV1 {
+                latest_set_id: 1,
+                latest_finalized: point,
+                last_progress_taira_ms: now,
+            },
+            frozen: None,
+            state_hash: [2; 32],
+        },
+    )
+    .unwrap();
+    assert!(end_one(&mut stx, ETH, 1).unwrap());
+    assert_eq!(
+        risk::get(&*stx.world, key).proof_window,
+        None,
+        "the installed client still lags an accepted proof"
+    );
+    check_cutoff(&*stx.world, key, 121, now - 1, Some(point)).unwrap();
+    check_cutoff(
+        &*stx.world,
+        key,
+        121,
+        now,
+        Some(SccpLcPointV1 {
+            source_time_ms: now - 1,
+            ..point
+        }),
+    )
+    .unwrap();
+    accept_proof(&mut stx, key, 119).unwrap();
+    accept_proof(&mut stx, key, 120).unwrap();
+    let reason = accept_proof(&mut stx, key, 121).unwrap_err();
+    assert!(reason.to_string().contains("SccpAdvanceRequired"));
+    assert_eq!(risk::get(&*stx.world, key).latest_verified_height, 120);
+    close_with_source(&mut stx);
+}
+
+#[test]
+fn freeze_and_reinitialization_restart_grace_without_extending_the_source_cut() {
+    use iroha_data_model::sccp::light_client::{SccpLcFreezeReasonV1, SccpLcParliamentFreezeV1};
+
+    let state = blank_state();
+    crate::runtime::activate_additions_for_testing(&state.world, "iroha.sccp.risk.v1").unwrap();
+    let mut block = state.block(header(500_000));
+    let mut stx = block.transaction();
+    let key = (ETH, 1);
+    store::parameters::set(&mut stx, Some(SccpParametersV1::taira_default()));
+    let mut route = sample_route(ETH);
+    route.revisions.get_mut(&1).unwrap().quarantine = Some(SccpQuarantineV1 {
+        certificate_id: [1; 32],
+        since_height: 1,
+    });
+    store::routes::insert(&mut stx, ETH, route).unwrap();
+    open(&mut stx, ETH, 1, 1).unwrap();
+    accept_proof(&mut stx, key, 120).unwrap();
+    let (record, window) = pin_source(&mut stx);
+    let mut client = store::light_clients::get(&*stx.world, &ETH)
+        .unwrap()
+        .clone();
+    client.frozen = Some(SccpLcFreezeReasonV1::Parliament(SccpLcParliamentFreezeV1 {
+        proposal_id: [5; 32],
+    }));
+    store::light_clients::insert(&mut stx, ETH, client.clone()).unwrap();
+    let deadline = window.start_lc + window.window_ms;
+    store::liability_clock::set(&mut stx, deadline);
+    records::put(&mut stx, key, record).unwrap();
+    assert!(end_one(&mut stx, ETH, 1).unwrap());
+    assert!(!is_reconciled(&*stx.world, ETH, 1));
+    assert_eq!(
+        risk::get(&*stx.world, key).proof_window.unwrap().start_lc,
+        deadline
+    );
+    client.frozen = None;
+    client.head.latest_finalized.source_height += 1;
+    store::light_clients::insert(&mut stx, ETH, client).unwrap();
+    store::set_governance_revision(&mut stx, SccpGovernanceSubjectV1::LightClient(ETH), 1);
+    let resumed = deadline + window.window_ms;
+    store::liability_clock::set(&mut stx, resumed);
+    records::put(&mut stx, key, record).unwrap();
+    assert!(end_one(&mut stx, ETH, 1).unwrap());
+    let resumed_window = risk::get(&*stx.world, key).proof_window.unwrap();
+    assert_eq!(resumed_window.source, window.source);
+    assert_eq!(resumed_window.start_lc, resumed);
+    assert!(accept_proof(&mut stx, key, 121).is_err());
+    accept_proof(&mut stx, key, 119).expect("still open at prior heights");
+    store::liability_clock::set(&mut stx, resumed + window.window_ms);
+    records::put(&mut stx, key, record).unwrap();
+    assert!(end_one(&mut stx, ETH, 1).unwrap());
+    assert!(is_reconciled(&*stx.world, ETH, 1));
+}
+
 #[test]
 fn window_opens_once_and_close_reserves_refunds_without_scanning_claims() {
     let state = blank_state();
-    let mut block = state.block(header(2));
+    crate::runtime::activate_additions_for_testing(&state.world, "iroha.sccp.risk.v1").unwrap();
+    let mut block = state.block(header(500_000));
     let mut stx = block.transaction();
+    store::parameters::set(&mut stx, Some(SccpParametersV1::taira_default()));
     let mut route = sample_route(ETH);
     let revision = route.revisions.get_mut(&1).unwrap();
     revision.activation = SccpRouteActivationV1::InboundOnly;
@@ -92,7 +275,13 @@ fn window_opens_once_and_close_reserves_refunds_without_scanning_claims() {
     record.closes_at_ms = now;
     record.forged_supply = 20;
     records::put(&mut stx, (ETH, 1), record).unwrap();
+    // A missing light client only reschedules the due item.
     assert!(end_one(&mut stx, ETH, 1).unwrap());
+    assert!(records::earliest_due(&*stx.world, now).is_none());
+    assert!(!is_reconciled(&*stx.world, ETH, 1));
+    assert!(!end_one(&mut stx, ETH, 1).unwrap());
+    adjust_face(&mut stx, (ETH, 1), 100, true).unwrap();
+    close_with_source(&mut stx);
     assert!(!end_one(&mut stx, ETH, 1).unwrap());
     let closed = records::get(&*stx.world, &(ETH, 1)).unwrap();
     assert_eq!(
@@ -139,6 +328,7 @@ fn forged_mint_actual_bsc_receipt_proof_counts_once_and_checks_payload_and_windo
     let network = SccpNetworkV1::BscMainnet;
     let now = SyntheticParliaChainV1::time_ms(5_400) + 2_000;
     let state = blank_state();
+    crate::runtime::activate_additions_for_testing(&state.world, "iroha.sccp.risk.v1").unwrap();
     let mut block = state.block(BlockHeader::new(
         std::num::NonZeroU64::new(2).unwrap(),
         None,
@@ -147,6 +337,7 @@ fn forged_mint_actual_bsc_receipt_proof_counts_once_and_checks_payload_and_windo
         0,
     ));
     let mut stx = block.transaction();
+    store::parameters::set(&mut stx, Some(SccpParametersV1::taira_default()));
     let payload = SccpTransferPayloadV1::outbound(
         network,
         7,
@@ -265,10 +456,18 @@ fn forged_mint_actual_bsc_receipt_proof_counts_once_and_checks_payload_and_windo
         100
     );
     assert!(records::proven(&*stx.world, (network, 1), &message_id));
+    assert_eq!(
+        risk::get(&*stx.world, (network, 1)).latest_verified_height,
+        5_390
+    );
     assert!(execute_prove(&(instruction.clone()), &authority(1), &mut stx).is_err());
     let mut accounting = *records::get(&*stx.world, &(network, 1)).unwrap();
     accounting.opened_at_ms = now - 1;
     accounting.closes_at_ms = now;
+    accounting.rho = Some(SccpReconciliationRatioV1 {
+        backing: 0,
+        denominator: 1,
+    });
     records::put(&mut stx, (network, 1), accounting).unwrap();
     assert!(
         execute_prove(&(instruction), &authority(1), &mut stx)

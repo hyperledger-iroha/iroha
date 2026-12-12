@@ -290,6 +290,16 @@ run_focused_gates() {
     "test ! -e crates/irohad/src/soracloud_runtime_stub.rs && ! rg -n 'soracloud_runtime_stub|stub_runtime_' crates/irohad/src crates/irohad/Cargo.toml"
   run_step "runtime manager posture" \
     "env -u LOG_FORMAT cargo test -p irohad_lib --lib manager_config_ -- --nocapture"
+  run_step "full-term cost and replica egress allocation" \
+    "env -u LOG_FORMAT cargo test --locked -p iroha_data_model --lib -- hosted_minimum_prepaid lease_slot_windows_partition"
+  run_step "service grants, quota and restoration" \
+    "env -u LOG_FORMAT cargo test --locked -p iroha_core --lib -- initial_executor_soracloud_service_grant initial_executor_soracloud_release_scope initial_executor_soracloud_lease_usage service_lease_usage_is_reporter_scoped soracloud_service_lease_replay_tests terminal_usage_ inrou_runtime_restore_requires_an_open_reporter atomic_inrou_upgrade service_upgrade_restores_admission_time model_weight_consumption_restores rollback_soracloud_model_weight_updates soracloud_uploaded_model_finalize_uses wallet_approval_rechecks_rebound inrou_heartbeat_skips inrou_routing_index"
+  run_step "ordered writes and exact revision ingress" \
+    "env -u LOG_FORMAT cargo test --locked -p iroha_torii --lib --features app_api,telemetry -- soracloud_public_ordered_mailbox soracloud_public_split_app hosted_http_inrou_readiness hosted_http_routes_and_readiness_require_open_reporters resolve_hosted_http_runtime_target_balances"
+  run_step "rolling publication and readiness" \
+    "env -u LOG_FORMAT cargo test --locked -p iroha_cli_lib --lib -- rolling_preseed generated_inrou_terms wait_ignores_previous_healthy wait_has_a_finite_deadline inrou_upgrade_budget inrou_readiness app_release_runs_build_and_then_deploys_split_app"
+  run_step "worker custody, lease disks and terminal usage" \
+    "env -u LOG_FORMAT cargo test --locked -p irohad_lib --lib -- inrou_failed_preflight inrou_lease_disk_binding hosted_http_readiness_requires_guest inrou_bridge_caps_unconfirmed inrou_bridge_splits_remaining inrou_restart_reserves_uncommitted inrou_hosts_at_different_committed_heights inrou_slot_waits_for_a_foreign inrou_placement_reconcile_accepts_inactive inrou_stale_application_preseed inrou_hydration_retry fenced_inrou_restart durable_inrou_egress"
 }
 
 run_portable_gate() {

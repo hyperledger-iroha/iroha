@@ -592,6 +592,7 @@ fn expected_operation_effect(method: &str, path: &str) -> &'static str {
                 | "/v1/sorafs/publish/prepare"
                 | "/v1/sorafs/publish/proof"
                 | "/v1/sorafs/repair/source"
+                | "/v1/sorafs/repair/plan"
         )
     {
         return "expensive";

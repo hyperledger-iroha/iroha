@@ -103,7 +103,7 @@ fn ton_testnet_burn_proof_releases_the_fixture_payload_exactly_once() {
         network,
         revision,
         SccpRouteActivationV1::Bidirectional,
-        amount,
+        10 * amount, // The immediate release allowance is a tenth of the cap.
     );
     bind_ton_minter(&mut setup, network, revision, minter, 0);
     fund(&mut setup, network, revision, amount);
@@ -145,6 +145,12 @@ fn ton_testnet_burn_proof_releases_the_fixture_payload_exactly_once() {
     };
     let mut tx = block.transaction_for_fastpq_testing(Hash::new(b"ton-testnet-burn"));
     submit.clone().execute(&holder(), &mut tx).unwrap();
+    assert_eq!(
+        crate::smartcontracts::isi::sccp::risk::get(&*tx.world, (network, revision))
+            .latest_verified_height,
+        150,
+        "masterchain registration fixes the proof height even for a shard burn"
+    );
     assert_eq!(xor_balance(&*tx.world, &recipient), amount);
     assert_eq!(liability(&tx, network, revision), 0);
     assert_eq!(xor_balance(&*tx.world, &escrow), 0);
@@ -228,6 +234,26 @@ fn ton_testnet_outbound_record_commits_the_minter_leaf_and_reads_back_as_recorde
     let mut parameters = store::parameters::get(&*stx.world).unwrap();
     parameters.outbound_ttl_ms = expected.deadline_ms.checked_sub(timestamp).unwrap();
     store::parameters::set(&mut stx, Some(parameters));
+    // This vector transfers the maximum 96-bit amount. Back the full cap even at this
+    // boundary and use a separate, fresh TON testnet client for the destination.
+    crate::smartcontracts::isi::sccp::test_support::install_exposure_with_bond(
+        &mut stx,
+        ETH,
+        expected.amount,
+        10_000,
+    );
+    let t0 = u32::try_from(timestamp / 1_000).unwrap() - 2_000;
+    light_clients::initialize(
+        &mut stx,
+        &SccpInitializeLightClientActionV1 {
+            network,
+            expected: SccpLcInitExpectationV1::Absent,
+            params: SccpLightClientParamsV1::defaults_for(network).unwrap(),
+            bootstrap: SyntheticTonChainV1::testnet([0x54; 32]).bootstrap(100, 0, t0, t0 + 65_536),
+        },
+        [1; 32],
+    )
+    .unwrap();
     bind_ton_minter(
         &mut stx,
         network,

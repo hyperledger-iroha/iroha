@@ -21,7 +21,7 @@
 //! parent-linked headers from `B` to `E`) or `HistoryContract` (EIP-2935 account and storage
 //! proof under `E`'s state root, `1 <= E - B <= 8191`). Then `B`'s header RLP (whose keccak is
 //! its hash), the receipt MPT under `B`'s receipts root, a successful receipt, and the selected
-//! `SccpTransferToTaira` log or run of `SccpVoided` logs.
+//! transfer, finalized mint, void range or adjacent checkpoint and rotation logs.
 //!
 //! **Fork bound:** every slot an update names must lie at or before the compiled
 //! `supported_until` epoch; later evidence fails closed until a release extends the profile.
@@ -93,7 +93,9 @@ use crate::{
     },
     v1::{
         constants::MAX_VOID_FROZEN_RANGE_EVM,
-        evm_abi::{AbiError, FinalizedLogV1, TransferToTairaLogV1, VoidedLogV1},
+        evm_abi::{
+            AbiError, FinalizedLogV1, TransferToTairaLogV1, VoidedLogV1, decode_rotation_logs,
+        },
         hashes::{keccak256, payload_hash, word_u64},
         network::tag,
     },
@@ -290,9 +292,12 @@ pub enum EthereumEventSelectorV1 {
     Void(EthereumLogRangeV1),
     /// One `SccpFinalized` mint log.
     Finalized(EthereumLogRefV1),
+    /// A `SccpCommitteeRotated` log immediately following the same contract's
+    /// `SccpCheckpointed` log for the installing handoff.
+    Rotation(EthereumLogRefV1),
 }
 
-/// Ethereum inbound, finalized-mint or void proof.
+/// Ethereum inbound, finalized-mint, rotation or void proof.
 #[derive(
     Clone,
     Debug,
@@ -1269,8 +1274,39 @@ pub(super) fn select_event(
     receipt: &crate::ethereum_source::EthereumReceiptOwner<'_>,
     selector: EthereumEventSelectorV1,
     locator: SccpSourceLocatorV1,
+    source_time_ms: u64,
 ) -> Result<SccpNativeEventV1, SccpLcError> {
     match selector {
+        EthereumEventSelectorV1::Rotation(reference) => {
+            // No search over a batch or internal calls. A cached handoff without its
+            // own adjacent checkpoint cannot establish progress by this proof.
+            let previous = reference
+                .log_index
+                .checked_sub(1)
+                .ok_or(EthereumLcError::Event(AbiError::PayloadMismatch))?;
+            let checkpoint = log_at(receipt, previous)?;
+            let rotation = log_at(receipt, reference.log_index)?;
+            if rotation.address != checkpoint.address {
+                return Err(EthereumLcError::Event(AbiError::PayloadMismatch).into());
+            }
+            let (installed, checkpoint_id) = decode_rotation_logs(
+                checkpoint.topics(),
+                checkpoint.data,
+                rotation.topics(),
+                rotation.data,
+            )
+            .map_err(EthereumLcError::Event)?;
+            Ok(SccpNormalizedEventV1::Rotation {
+                emitter: SccpSourceEmitterV1::Evm(rotation.address),
+                generation: installed.generation,
+                committee_root: installed.committee_root,
+                until_ms: installed.until_ms,
+                start_height: installed.start_height,
+                checkpoint_id,
+                source_time_ms,
+                locator,
+            })
+        }
         EthereumEventSelectorV1::Finalized(reference) => {
             let log = log_at(receipt, reference.log_index)?;
             let decoded =
@@ -1350,7 +1386,7 @@ fn select_voids(
     })
 }
 
-/// Verify an Ethereum inbound, finalized-mint or void proof.
+/// Verify an Ethereum inbound, finalized-mint, rotation or void proof.
 pub(super) fn verify_proof<V: SccpLcStateView + ?Sized>(
     profile: &EthereumChainProfileV1,
     view: &V,
@@ -1413,7 +1449,8 @@ where
     };
     let event_block = decode_execution_header(&proof.event_header).map_err(execution)?;
     verify_ancestry(&ctx, params, &event_block, &anchor, &proof.ancestry)?;
-    recorder.record(header_checkpoint(&event_block)?)?;
+    let event_checkpoint = header_checkpoint(&event_block)?;
+    recorder.record(event_checkpoint)?;
     let receipt = open_receipt(
         event_block.receipts_root,
         proof.transaction_index,
@@ -1425,7 +1462,12 @@ where
         block_hash: event_block.hash,
         index_in_block: proof.transaction_index,
     };
-    let event = select_event(&receipt, proof.event, locator)?;
+    let event = select_event(
+        &receipt,
+        proof.event,
+        locator,
+        event_checkpoint.source_time_ms,
+    )?;
     for checkpoint in recorder.into_records() {
         output.checkpoint(checkpoint).map_err(Into::into)?;
     }
@@ -2315,6 +2357,102 @@ mod tests {
                 now
             ),
             Err(EthereumLcError::Event(AbiError::WrongTopic).into())
+        );
+    }
+
+    #[test]
+    fn rotation_proof_binds_the_adjacent_checkpoint_in_a_batched_receipt() {
+        use crate::{
+            light_client::{
+                SccpSourceProofV1, profile::SccpChainProfilesV1, verify_proof_with_profiles,
+            },
+            test_support::ethereum::rotation_logs,
+        };
+        use iroha_data_model::sccp::deployment::SccpCommitteePinV1;
+
+        let chain = SyntheticBeaconChainV1::mainnet();
+        let now = chain.slot_unix_ms(slot(300));
+        let memory = installed(&chain, now);
+        let installed = SccpCommitteePinV1 {
+            generation: 3,
+            committee_root: [3; 32],
+            until_ms: now + 1000,
+            start_height: 101,
+        };
+        let first = SccpCommitteePinV1 {
+            generation: 2,
+            start_height: 88,
+            ..installed
+        };
+        let mut logs = rotation_logs(EMITTER, &first, [4; 32]);
+        logs.extend(rotation_logs(EMITTER, &installed, [5; 32]));
+        let (header, receipt_proof) = inbound_block(&chain, logs.clone());
+        let proof = SccpSourceProofV1::Ethereum(EthereumSourceProofV1 {
+            anchor: EthereumProofAnchorV1::FinalityUpdate(Box::new(
+                chain.finality_update_for(execution_of(&header), slot(200)),
+            )),
+            ancestry: EthereumAncestryV1::SameBlock,
+            event_header: header,
+            transaction_index: 1,
+            receipt_proof,
+            event: EthereumEventSelectorV1::Rotation(EthereumLogRefV1 { log_index: 3 }),
+        });
+        let frame = proof.to_bytes().unwrap();
+        assert_eq!(SccpSourceProofV1::from_frame(frame.as_bytes()), Ok(proof));
+        let verified = verify_proof_with_profiles(
+            SccpChainProfilesV1::genesis(),
+            &memory,
+            NETWORK,
+            &frame,
+            now,
+        )
+        .unwrap();
+        let pool = iroha_allocation::AllocationBudget::new(32 << 20);
+        {
+            let prepared = crate::light_client::prepared::PreparedLcFrameV1::proof(
+                frame.as_bytes(),
+                4 << 20,
+                &pool,
+            )
+            .unwrap();
+            let native = prepared
+                .verify_proof(SccpChainProfilesV1::genesis(), &memory, NETWORK, now)
+                .unwrap();
+            assert_eq!(native.finality_height, 1_000);
+            assert_eq!(native.event.into_detached(), verified.event);
+        }
+        assert_eq!(pool.reserved_bytes(), 0);
+        assert_eq!(verified.event.emitter(), &SccpSourceEmitterV1::Evm(EMITTER));
+        assert_eq!(verified.event.locator().index_in_block, 1);
+        assert!(matches!(verified.event, SccpNormalizedEventV1::Rotation {
+            generation: 3, committee_root, until_ms, start_height: 101, checkpoint_id, source_time_ms, ..
+        } if committee_root == installed.committee_root && until_ms == installed.until_ms
+            && checkpoint_id == [5; 32] && source_time_ms == chain.slot_unix_ms(slot(150))));
+
+        let select = |logs: Vec<EthereumLogV1>, log_index| {
+            let wire = crate::ethereum_source::encode_receipt(&successful_receipt(logs), &[0; 256]);
+            let memory = LcMemory::detached();
+            let receipt =
+                crate::ethereum_source::decode_receipt_native(&wire, memory.native()).unwrap();
+            select_event(
+                &receipt,
+                EthereumEventSelectorV1::Rotation(EthereumLogRefV1 { log_index }),
+                LOCATOR,
+                now,
+            )
+        };
+        assert!(select(logs.clone(), 0).is_err());
+        assert!(select(logs.clone(), 2).is_err());
+        let mut foreign = logs.clone();
+        foreign[2].address = [9; 20];
+        assert!(select(foreign, 3).is_err());
+        let mut extra_call = logs.clone();
+        extra_call.insert(3, voided_log(EMITTER, [0; 32], 7));
+        assert!(select(extra_call, 4).is_err());
+        logs.remove(2);
+        assert!(
+            select(logs, 2).is_err(),
+            "no checkpoint for the second rotation"
         );
     }
 

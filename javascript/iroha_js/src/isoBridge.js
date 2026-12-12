@@ -795,14 +795,17 @@ function renderNexusSettlement(value) {
 }
 
 function encodeAmount(amount, label) {
-  return renderCurrencyAmountElement("IntrBkSttlmAmt", amount, label);
+  return renderCurrencyAmountElement("IntrBkSttlmAmt", amount, label, { requirePositive: true });
 }
 
-function renderCurrencyAmountElement(elementName, amount, label) {
+function renderCurrencyAmountElement(elementName, amount, label, { requirePositive = false } = {}) {
   const data = requireObject(amount, label);
   const currency = requireCurrency(data.currency, `${label}.currency`);
   const rawValue = data.value ?? data.amount;
   const value = formatAmount(rawValue, `${label}.value`, currencyMinorUnits(currency), currency);
+  if (requirePositive && !/[1-9]/.test(value)) {
+    fail(ValidationErrorCode.VALUE_OUT_OF_RANGE, `${label}.value must be positive`, `${label}.value`);
+  }
   return `<${elementName} Ccy="${currency}">${value}</${elementName}>`;
 }
 
@@ -818,6 +821,7 @@ function currencyMinorUnits(currency) {
   return CURRENCY_MINOR_UNITS[currency] ?? 2;
 }
 
+// Validate the decimal text before padding. Rounding with toFixed can change a payment amount.
 function formatAmount(value, label, minorUnits, currency) {
   if (typeof value === "number") {
     if (!Number.isFinite(value) || value < 0) {
@@ -830,7 +834,13 @@ function formatAmount(value, label, minorUnits, currency) {
         label,
       );
     }
-    return value.toFixed(minorUnits);
+    if (value > Number.MAX_SAFE_INTEGER) {
+      fail(
+        ValidationErrorCode.VALUE_OUT_OF_RANGE,
+        `${label} must use a decimal string above Number.MAX_SAFE_INTEGER`,
+        label,
+      );
+    }
   }
   const text = requireId(String(value), label);
   if (!AMOUNT_REGEX.test(text)) {

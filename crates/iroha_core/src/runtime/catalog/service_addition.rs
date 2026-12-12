@@ -3,8 +3,8 @@ use super::*;
 
 #[derive(Clone, Debug)]
 pub(super) struct Composition {
-    services: DefinitionId,
-    replacements: BTreeMap<DefinitionId, DefinitionId>,
+    pub(super) services: DefinitionId,
+    pub(super) replacements: BTreeMap<DefinitionId, DefinitionId>,
     active: Vec<DefinitionId>,
     addition: AdditionDefinitions,
 }

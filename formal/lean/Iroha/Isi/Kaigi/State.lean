@@ -120,7 +120,7 @@ def replaceDeps (deps : AccountId → List Dep) (d : Dep) (old new : List Accoun
 /-- `storage_reservation_v1::enforce`. -/
 def reservationOk (ctx : Ctx) (f : State) (r : Record) : Bool :=
   decide (ctx.pure_.size r +
-    (if r.isPrivate && !r.ended then (r.roster.length + 1) * reservedBytes else 0) ≤
+    (if !r.ended then (r.roster.length + 1) * reservedBytes else 0) ≤
       min maxRecordJson f.metadataLimit)
 
 def storeGuards (ctx : Ctx) (f : State) (old : List AccountId) (r : Record) : Guards :=

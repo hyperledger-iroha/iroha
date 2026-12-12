@@ -32,6 +32,26 @@ with implementation refinement proofs, the sections below identify the source or
 compiler translation, observable behavior and trusted interfaces. Cryptographic
 and compiler correctness remain assumptions.
 
+## SoraFS reliability selection
+
+The catalog characterizations describe the original instruction selection.
+The additional [pin and capacity model](Iroha/Isi/SorafsPin/Reliability.lean)
+covers atomic selection, byte reservations, fee rounding, placement independence,
+count release without orphaning successors, and independent telemetry.
+The [market model](Iroha/Isi/SorafsMarket/Reliability.lean) checks preservation
+of completed assignments, immutable recovery evidence, and the buyer and
+provider authorizations required for a single settlement. These are scoped
+proofs about accepted transitions. They assume correct runtime selection,
+authenticated input, consistent indexes and the stated cross-table checks.
+Rust refinement, archive replay, custody implementation and liveness remain
+outside these proofs.
+
+```sh
+cd formal/lean
+lake build Iroha.Isi.SorafsPin.Reliability Iroha.Isi.SorafsMarket.Reliability
+lake env leanchecker Iroha.Isi.SorafsPin.Reliability Iroha.Isi.SorafsMarket.Reliability
+```
+
 ## SORA Parliament and governed runtime upgrades
 
 For an anonymous SORA Parliament proposal to change the universal root, the deciding juries and the

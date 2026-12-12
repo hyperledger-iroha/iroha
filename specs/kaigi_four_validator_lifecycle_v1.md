@@ -1,8 +1,12 @@
 # Final Kaigi four-validator lifecycle gate
 
-The opt-in `network_functional` gate exercises the production final Kaigi authorization and
-usage circuits against four real permissioned validators. It runs as a local diagnostic
-against a debug daemon; this document does not assert deployment qualification.
+The opt-in `network_functional` gate exercises the production Kaigi authorization and
+usage circuits against four real permissioned validators. A run against a local debug
+daemon provides diagnostic evidence only. The current local diagnostic passed
+both room policies, concurrent joins, group media delivery, host eviction and
+two cold restarts using an isolated Kaigi source snapshot. The gate checks
+the reported expiry deadline but does not advance through it. Operator lease
+expiry and relay traffic remain outside this run.
 
 `iroha_core::privacy_release_evidence::kaigi` owns pure fixture construction under the
 nonshipping `privacy-release-evidence` feature. It uses the migrated native PIPA-R
@@ -24,32 +28,61 @@ must remain enforced: a stale daemon failure cannot be repaired by altering gene
 The single ignored network leaf is
 `kaigi_privacy_network::four_validator_kaigi_private_lifecycle_replay_and_restart`.
 
-- Seed the universal host/participant identities through ordinary genesis, and fund the
-  independently signing participant with an Applied transfer of the default fee asset.
+- Seed the universal host and two participant identities through ordinary genesis.
+  Fund each independent signer with an Applied transfer of the default fee asset.
   Signed genesis installs both governed keys, because the default executor refuses
   post-genesis key registration even with `CanManageVerifyingKeys`.
+- In a public room with a private roster, prove two joins from one snapshot,
+  then apply them on either side of a usage update. Prepare the first departure
+  before the second join and the other departure before the first leave.
+- In a second, authenticated private room, reject a non-host invitation. Grant
+  both invitations with one host transaction. Check that neither grant adds a
+  member or discloses the host through the invitee's standing. Reject a private
+  join that supplies the global root in place of the subject's digest and
+  require both invitations to survive.
+- Generate both participant proofs from the same invited record. Quote and
+  sign both transactions before submitting either. Submit concurrently through
+  two different validators without re-proving or retrying. Require both exact
+  transactions to succeed on all four peers. Accept either commit order and
+  check the complete record against that order, including the matching
+  nullifier order and consumption of both grants. The transactions may land
+  in different blocks.
+- Build an SDK group from the agreed record and the committed header clock.
+  Deliver one host-signed encrypted frame to both participants. Reject replay.
+  This exercises the SDK in the harness process. The validators never receive
+  the content keys or transport media frames.
+- Evict one authenticated participant with an artifact-free host signature.
+  Require both receivers and the sender to invalidate the old group keys
+  and refuse a new handshake with the evicted account.
+  Only that participant's sequence advances. The other commitment and all
+  nullifiers survive. After restart, reject a valid sequence-two join until
+  the host issues a fresh invitation. Reject the original proof on its spent
+  nullifier, then accept the same sequence-two proof with the surviving grant.
 - Sign Create, Join, Usage, Leave, Rejoin and End as their actual host or participant.
   Every positive submission must converge as the exact successful external transaction
   on all four peers, with identical complete call records and expected private counters,
   commitments, roots, nullifiers, original identity and sequence.
 - Reject forbidden envelope metadata, an actual native proof-byte mutation, host
   impersonation, altered usage billing, repeated Join/Usage, the old Join after departure
-  and restart, a Join proved against a superseded roster root, repeated End and recreation.
-  Require the exact typed native rejection, which the signer reads through the signed
-  transaction-details route because the public status route carries none;
-  transport, timeout and unrelated failures cannot count. After each rejection, an
+  and restart, an End proved against a superseded roster root, repeated End and recreation.
+  Require the exact native error variant and message. The signer reads the
+  rejection through the signed transaction-details route because the public
+  status route carries none. Transport, timeout and unrelated failures cannot
+  count. After each rejection, an
   independently Applied barrier must converge before comparing the unchanged record.
-- Cold-restart one validator after Leave and after End. Commit a new barrier with the
-  remaining three; restart the fourth with its persisted configuration and storage,
-  require a changed process ID, catch up that exact transaction, and compare records.
-  The original Create must remain visible after both restarts.
-- Read each signer's own standing from `/v1/kaigi/calls/{call_id}/participation` at every
-  lifecycle step and compare it with the retained record. A private host stays hidden from
-  an account with no retained participation.
-- Validate structural revision-4 status on all peers, exact four-validator/three-vote
-  summaries and a common committed subject. This is not an independent certificate
-  signature verifier; the normal daemon owns authenticated QCs and signed RS16 data
-  availability. No consensus bypass or observer padding is introduced.
+- Cold-restart one validator after voluntary departures in the public room and
+  eviction in the authenticated room. Restart it again after both rooms end.
+  Each time, commit a new barrier with the remaining three, restart the fourth
+  with its persisted configuration and storage, require a changed process ID,
+  catch up that exact transaction, and compare both complete records. The
+  original public-room Create must remain visible after both restarts.
+- Read each signer's own standing from `/v1/kaigi/calls/{call_id}/participation`
+  and check admission separately from active membership. Compare the sequence,
+  live commitment, expiry, segment count and root with the retained record.
+- Require all four status responses to pass the SDK's protocol-version check,
+  report no halt and converge to one committed height. The normal daemon owns
+  the three-vote quorum, authenticated certificates and signed RS16 data
+  availability. This gate does not independently verify certificate signatures.
 
 The shared test helper owns a 32-MiB parent thread and four 32-MiB Tokio worker stacks.
 Each validator receives one GiB of ordinary local storage. Fee checks, proof byte limits,
@@ -70,6 +103,7 @@ First run these exact non-network leaves from the captured binaries with `--exac
 - Core: `privacy_release_evidence::kaigi::tests::real_kaigi_release_builders_preserve_governed_keys_and_final_carriers`
 - Network harness: `kaigi_privacy_network::kaigi_rejection_control_requires_exact_native_reason`
 - Network harness: `kaigi_privacy_network::kaigi_proof_corruption_preserves_framing_and_public_instances`
+- Network harness: `kaigi_privacy_network::kaigi_standing_requires_exact_admission_and_usage`
 
 The real leaf needs `--ignored --exact --nocapture --test-threads=1` and explicitly
 `IROHA_TEST_REQUIRE_NETWORK=1`; a skipped network fails the gate. For a local diagnostic,

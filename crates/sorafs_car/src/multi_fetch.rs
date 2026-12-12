@@ -14,7 +14,9 @@ use std::{
     sync::Arc,
     time::Duration,
 };
+mod ranges;
 mod runtime;
+pub use ranges::CarRangeRequest;
 use runtime::{ProviderRateWindow, classify_provider_error};
 
 /// Maximum retained payload for the eager convenience API. Larger objects require a sink.
@@ -285,6 +287,9 @@ impl fmt::Display for CapabilityMismatch {
 /// Fetch-time configuration knobs for the orchestrator.
 #[derive(Clone)]
 pub struct FetchOptions {
+    /// Combine adjacent chunks for transports implementing authenticated block CAR ranges.
+    /// Generic chunk fetchers keep this disabled.
+    pub coalesce_car_ranges: bool,
     /// Maximum complete object accepted before allocating or dispatching any payload request.
     pub max_payload_bytes: u64,
     /// Maximum sum of chunks, files, and logical path components in the admitted plan.
@@ -313,6 +318,7 @@ pub struct FetchOptions {
 impl Default for FetchOptions {
     fn default() -> Self {
         Self {
+            coalesce_car_ranges: false,
             max_payload_bytes: 8 * 1024 * 1024 * 1024,
             max_metadata_entries: 262_144,
             max_buffered_bytes: 16 * 1024 * 1024,
@@ -329,6 +335,7 @@ impl Default for FetchOptions {
 impl fmt::Debug for FetchOptions {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("FetchOptions")
+            .field("coalesce_car_ranges", &self.coalesce_car_ranges)
             .field("max_payload_bytes", &self.max_payload_bytes)
             .field("max_metadata_entries", &self.max_metadata_entries)
             .field("max_buffered_bytes", &self.max_buffered_bytes)
@@ -376,6 +383,8 @@ impl FetchOptions {
 /// Request metadata passed to the caller-supplied fetcher.
 #[derive(Debug, Clone)]
 pub struct FetchRequest {
+    /// Contiguous range beginning at `spec`. A range fetcher returns all raw bytes in plan order.
+    pub car_range: Option<CarRangeRequest>,
     /// Provider to contact for this attempt.
     pub provider: Arc<FetchProvider>,
     /// Chunk specification describing offset, length, and digest expectation.
@@ -459,7 +468,7 @@ pub struct ProviderReport {
     pub provider: Arc<FetchProvider>,
     /// Number of successful chunk deliveries.
     pub successes: usize,
-    /// Number of failed chunk attempts.
+    /// Number of failed provider requests, counting a rejected range once.
     pub failures: usize,
     /// Whether the provider was disabled due to consecutive failures.
     pub disabled: bool,
@@ -866,6 +875,8 @@ impl ProviderState {
     }
 }
 struct JobOutcome<E> {
+    chunk_count: usize,
+    length: usize,
     provider_idx: usize,
     provider: Arc<FetchProvider>,
     spec: ChunkFetchSpec,
@@ -1148,6 +1159,14 @@ where
         .min(total_capacity)
         .min(256);
     let total_chunks = chunk_specs.len();
+    let coalesce = options.coalesce_car_ranges && options.score_policy.is_none();
+    // Bound the ordered window in chunks even when each in-flight slot owns a range.
+    // The independent payload byte reservation remains the tighter bound for large chunks.
+    let delivery_window = if coalesce {
+        global_limit.saturating_mul(ranges::MAX_RANGE_CHUNKS)
+    } else {
+        global_limit
+    };
     let mut pending = VecDeque::new();
     let mut undispatched = 0usize;
     let mut pending_front: Option<ChunkAttempt> = None;
@@ -1184,7 +1203,7 @@ where
             // first chunk cannot cause the rest of the object to accumulate behind the sink.
             if buffered_bytes.saturating_add(task.spec.length as usize) > options.max_buffered_bytes
                 || (consuming
-                    && task.spec.chunk_index >= next_delivery.saturating_add(global_limit))
+                    && task.spec.chunk_index >= next_delivery.saturating_add(delivery_window))
             {
                 pending_front = Some(task);
                 break;
@@ -1230,12 +1249,35 @@ where
             let spec = task.spec;
             let attempt_number = task.attempts + 1;
             let state = &mut provider_states[provider_idx];
+            // Retries stay individually schedulable, including on smaller providers. Only
+            // contiguous work never dispatched before can join an authenticated CAR request.
+            let car_range = (coalesce
+                && attempt_number == 1
+                && pending.is_empty()
+                && spec.chunk_index + 1 == undispatched)
+                .then(|| {
+                    ranges::select(
+                        plan,
+                        &chunk_specs,
+                        &spec,
+                        state,
+                        options.max_buffered_bytes - buffered_bytes,
+                    )
+                })
+                .flatten();
+            let chunk_count = car_range
+                .as_ref()
+                .map_or(1, |range| range.plan.chunks.len());
+            let length = car_range.as_ref().map_or(spec.length as usize, |range| {
+                range.plan.content_length as usize
+            });
+            undispatched += chunk_count - 1;
             state.inflight += 1;
-            state.bytes_inflight = state.bytes_inflight.saturating_add(u64::from(spec.length));
+            state.bytes_inflight += length as u64;
             state
                 .rate_window
-                .reserve(u64::from(spec.length), tokio::time::Instant::now());
-            buffered_bytes += spec.length as usize;
+                .reserve(length as u64, tokio::time::Instant::now());
+            buffered_bytes += length;
             peak_buffered_bytes = peak_buffered_bytes.max(buffered_bytes);
             let provider = state.config.clone();
             let fetcher = Arc::clone(&fetcher);
@@ -1243,12 +1285,15 @@ where
                 async move {
                     let start = tokio::time::Instant::now();
                     let result = fetcher(FetchRequest {
+                        car_range,
                         provider: Arc::clone(&provider),
                         spec: spec.clone(),
                         attempt: attempt_number,
                     })
                     .await;
                     JobOutcome {
+                        chunk_count,
+                        length,
                         provider_idx,
                         provider,
                         spec,
@@ -1299,26 +1344,51 @@ where
         let provider_id = outcome.provider.id().clone();
         let state = &mut provider_states[provider_idx];
         state.inflight -= 1;
-        state.bytes_inflight -= u64::from(outcome.spec.length);
+        state.bytes_inflight -= outcome.length as u64;
+        let specs = &chunk_specs[chunk_index..chunk_index + outcome.chunk_count];
+        let retry_tail = |pending: &mut VecDeque<ChunkAttempt>, attempts: usize| {
+            for spec in specs[1..].iter().rev() {
+                pending.push_front(ChunkAttempt {
+                    spec: spec.clone(),
+                    attempts,
+                });
+            }
+        };
+        // A stalled response may have left a later chunk waiting at the front. Ensure
+        // retries cannot hide an earlier chunk outside the ordered delivery window.
+        let order_retries = |pending: &mut VecDeque<ChunkAttempt>,
+                             front: &mut Option<ChunkAttempt>| {
+            if consuming && !pending.is_empty() {
+                if let Some(first) = front.take() {
+                    pending.push_front(first);
+                }
+                pending
+                    .make_contiguous()
+                    .sort_unstable_by_key(|task| task.spec.chunk_index);
+            }
+        };
         match outcome.result {
-            Ok(response) => match verify_chunk(&outcome.spec, &response, &options) {
-                Ok(()) => {
-                    if chunk_receipts[chunk_index].is_some() {
-                        return Err(MultiSourceError::InternalInvariant(format!(
-                            "chunk {chunk_index} completed twice"
-                        )));
+            Ok(response) => match ranges::verify(specs, response, &options) {
+                Ok(verified) => {
+                    for (spec, bytes) in specs.iter().zip(verified) {
+                        state.record_success();
+                        let chunk_index = spec.chunk_index;
+                        if chunk_receipts[chunk_index].is_some() {
+                            return Err(MultiSourceError::InternalInvariant(format!(
+                                "chunk {chunk_index} completed twice"
+                            )));
+                        }
+                        chunk_results.insert(chunk_index, bytes);
+                        chunk_receipts[chunk_index] = Some(ChunkReceipt {
+                            chunk_index,
+                            provider: provider_id.clone(),
+                            attempts: outcome.attempt,
+                            latency_ms: outcome.latency.as_secs_f64() * 1_000.0,
+                            bytes: spec.length,
+                        });
+                        chunk_last_error.remove(&chunk_index);
+                        completed += 1;
                     }
-                    state.record_success();
-                    chunk_results.insert(chunk_index, response.bytes);
-                    chunk_receipts[chunk_index] = Some(ChunkReceipt {
-                        chunk_index,
-                        provider: provider_id,
-                        attempts: outcome.attempt,
-                        latency_ms: outcome.latency.as_secs_f64() * 1_000.0,
-                        bytes: outcome.spec.length,
-                    });
-                    chunk_last_error.remove(&chunk_index);
-                    completed += 1;
                     if let Some(sink) = observer.as_mut() {
                         while let Some(bytes) = chunk_results.remove(&next_delivery) {
                             let receipt = chunk_receipts[next_delivery]
@@ -1346,11 +1416,12 @@ where
                             }
                         }
                     } else {
-                        buffered_bytes -= outcome.spec.length as usize;
+                        buffered_bytes -= outcome.length;
                     }
                 }
                 Err(reason) => {
-                    buffered_bytes -= outcome.spec.length as usize;
+                    buffered_bytes -= outcome.length;
+                    retry_tail(&mut pending, outcome.attempt);
                     let error = AttemptError {
                         provider: provider_id,
                         failure: AttemptFailure::InvalidChunk(reason),
@@ -1367,11 +1438,16 @@ where
                         &mut pending,
                         &mut pending_front,
                     )?;
+                    order_retries(&mut pending, &mut pending_front);
                 }
             },
             Err(error) => {
-                buffered_bytes -= outcome.spec.length as usize;
+                buffered_bytes -= outcome.length;
                 let (failure, retry_after) = classify_provider_error(&error);
+                retry_tail(
+                    &mut pending,
+                    outcome.attempt - usize::from(retry_after.is_some()),
+                );
                 if let Some(delay) = retry_after {
                     state.rate_window.throttle(delay);
                     // Quota denial did not attempt a payload read and does not spend the failure
@@ -1383,6 +1459,7 @@ where
                     if let Some(front) = pending_front.take() {
                         pending.push_back(front);
                     }
+                    order_retries(&mut pending, &mut pending_front);
                     continue;
                 }
                 let error = AttemptError {
@@ -1401,6 +1478,7 @@ where
                     &mut pending,
                     &mut pending_front,
                 )?;
+                order_retries(&mut pending, &mut pending_front);
             }
         }
     }

@@ -1069,6 +1069,17 @@ struct TestFetch {
 }
 impl ProviderIngestAuthenticatedSourceFetchV1 for TestFetch {
     type Fetched = Vec<u8>;
+    fn recovery_sources(
+        &self,
+        authorization: FinalizedProviderIngestAuthorizationV1,
+    ) -> ProviderIngestFutureV1<'_, Vec<[u8; 32]>> {
+        assert_eq!(authorization.provider_id(), LOCAL_PROVIDER);
+        assert_eq!(
+            authorization.order_id(),
+            ReplicationOrderV1::recovery_id(&authorization.manifest_digest(), "REP-LOST-1")
+        );
+        Box::pin(async { vec![SOURCE_PROVIDER] })
+    }
     fn fetch<'a>(
         &'a self,
         request: ProviderIngestSourceRequestV1,

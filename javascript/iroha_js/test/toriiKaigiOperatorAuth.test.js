@@ -253,6 +253,32 @@ test("browser Kaigi diagnostics require generated one-shot operator auth", async
   assert.equal(calls, 0);
 });
 
+test("Node and browser relay snapshots require an operator lease cutoff", async () => {
+  const browserContext = new BrowserOperatorSigningContext(NETWORK_ID, {
+    publicKey: PUBLIC_KEY_MULTIHASH,
+    sign: async () => Buffer.alloc(64, 0x33),
+  });
+  for (const [Client, operatorSigningContext] of [
+    [ToriiClient, signingContext()],
+    [ToriiBrowserClient, browserContext],
+  ]) {
+    for (const expiry of [undefined, -1, 0, 3_599_999]) {
+      const relay = {
+        relay_id: RELAY_ID,
+        domain: "kaigi",
+        bandwidth_class: 1,
+        hpke_fingerprint_hex: KAIGI_HPKE_FINGERPRINT_HEX,
+        lease_expires_at_ms: expiry,
+      };
+      const client = new Client(BASE_URL, {
+        operatorSigningContext,
+        fetchImpl: async () => jsonResponse(200, { total: 1, items: [relay] }),
+      });
+      await assert.rejects(client.listKaigiRelays(), /lease_expires_at_ms|fields/u);
+    }
+  }
+});
+
 test("browser Kaigi diagnostics preserve full u64 values and validate relay binding", async () => {
   const u64Max = "18446744073709551615";
   const context = new BrowserOperatorSigningContext(NETWORK_ID, {
@@ -260,8 +286,8 @@ test("browser Kaigi diagnostics preserve full u64 values and validate relay bind
     sign: async () => Buffer.alloc(64, 0x33),
   });
   const responses = [
-    `{"total":1,"items":[{"relay_id":"${RELAY_ID}","domain":"kaigi","bandwidth_class":1,"hpke_fingerprint_hex":"${KAIGI_HPKE_FINGERPRINT_HEX}","status":"healthy","reported_at_ms":${u64Max}}]}`,
-    `{"relay":{"relay_id":"${RELAY_ID}","domain":"kaigi","bandwidth_class":1,"hpke_fingerprint_hex":"${KAIGI_HPKE_FINGERPRINT_HEX}"},"hpke_public_key_b64":"${KAIGI_HPKE_KEY_B64}","metrics":{"domain":"kaigi","registrations_total":${u64Max},"manifest_updates_total":${u64Max},"failovers_total":${u64Max},"health_reports_total":${u64Max}}}`,
+    `{"total":1,"items":[{"relay_id":"${RELAY_ID}","domain":"kaigi","bandwidth_class":1,"lease_expires_at_ms":${u64Max},"hpke_fingerprint_hex":"${KAIGI_HPKE_FINGERPRINT_HEX}","status":"healthy","reported_at_ms":${u64Max}}]}`,
+    `{"relay":{"relay_id":"${RELAY_ID}","domain":"kaigi","bandwidth_class":1,"lease_expires_at_ms":${u64Max},"hpke_fingerprint_hex":"${KAIGI_HPKE_FINGERPRINT_HEX}"},"hpke_public_key_b64":"${KAIGI_HPKE_KEY_B64}","metrics":{"domain":"kaigi","registrations_total":${u64Max},"manifest_updates_total":${u64Max},"failovers_total":${u64Max},"health_reports_total":${u64Max}}}`,
     `{"healthy_total":1,"degraded_total":0,"unavailable_total":0,"reports_total":${u64Max},"registrations_total":${u64Max},"failovers_total":${u64Max},"domains":[{"domain":"kaigi","registrations_total":${u64Max},"manifest_updates_total":${u64Max},"failovers_total":${u64Max},"health_reports_total":${u64Max}}]}`,
   ];
   const client = new ToriiBrowserClient(BASE_URL, {
@@ -274,8 +300,10 @@ test("browser Kaigi diagnostics preserve full u64 values and validate relay bind
 
   const relays = await client.listKaigiRelays();
   assert.equal(relays.items[0].reported_at_ms, 18_446_744_073_709_551_615n);
+  assert.equal(relays.items[0].lease_expires_at_ms, 18_446_744_073_709_551_615n);
   const detail = await client.getKaigiRelay(RELAY_ID);
   assert.equal(detail.relay.hpke_fingerprint_hex, KAIGI_HPKE_FINGERPRINT_HEX);
+  assert.equal(detail.relay.lease_expires_at_ms, relays.items[0].lease_expires_at_ms);
   assert.equal(detail.metrics.registrations_total, 18_446_744_073_709_551_615n);
   const health = await client.getKaigiRelaysHealth();
   assert.equal(health.reports_total, 18_446_744_073_709_551_615n);

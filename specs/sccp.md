@@ -768,12 +768,12 @@ is present; no compiled chain id gates it.
 
 | Field | Default (Taira genesis value) | Rule |
 |---|---|---|
-| `enabled` | `true` | When false, only value-moving effects stop: `RecordSccpMessage` fails, and inbound settlement and outbound refunds stay `Pending`. Generations, finality headers, anchors, keepalives, forgery evidence, light-client advances, inbound and void proof recording, Parliament enactment, fast pauses and control messages keep running, so re-enabling needs no recovery and destinations keep receiving rotations and controls. Per-route stops use `Paused` (§4.14.2) |
+| `enabled` | `true` | When false, only value-moving effects stop. `RecordSccpMessage` and `FundSccpReconciliationV1` fail, and inbound settlement and outbound refunds stay `Pending`. Generations, finality headers, anchors, keepalives, forgery evidence, light-client advances, inbound and void proof recording, Parliament enactment, fast pauses and control messages keep running, so re-enabling needs no recovery and destinations keep receiving rotations and controls. Per-route stops use `Paused` (§4.14.2) |
 | `committee_validity_ms` | 1 209 600 000 (14 d) | `fast_pause_hold_ms + 2·committee_heartbeat_ms + 86 400 000 ≤ v ≤ MAX_VALIDITY_MS`, and `v + forgery_evidence_grace_ms ≤ unbonding_delay_ms` of the pinned staking policy (§4.8 L1) |
 | `committee_heartbeat_ms` | 86 400 000 (1 d) | `≥ SCCP_MIN_HEARTBEAT_MS` (1 h) |
 | `forgery_evidence_grace_ms` | 604 800 000 (7 d) | `86 400 000 ..= 2 592 000 000` |
 | `destination_progress_cap_ms` | 2 592 000 000 (30 d) | `0 ..= 2 592 000 000` (§4.8 L5) |
-| `outbound_ttl_ms` | 604 800 000 (7 d) | 1 d..=90 d; `deadline_ms = creation_time_ms(record block) + outbound_ttl_ms` |
+| `outbound_ttl_ms` | 604 800 000 (7 d) | At least 1 d. TTL + heartbeat + 1 d must fit committee validity (at most 12 d with the default timing). `deadline_ms = creation_time_ms(record block) + outbound_ttl_ms` |
 | `min_outbound_amount` | 10^9 (1 XOR) | Floor per outbound message; bounds permanent dust records. `1 ≤ min_outbound_amount ≤ 10^15` (1 000 000 XOR) |
 | `inbound_self_claim_fee` | 10^7 (0.01 XOR) | Deducted from the proceeds of a fee-exempt self-claim (§4.12.4). `inbound_self_claim_fee ≤ 10^10` (10 XOR) |
 | `max_exempt_transactions_per_block` | 32 | `8..=1 024`, and at least the sum of the fixed per-class quotas of §4.19 plus 1 (those quotas sum to 6, so every allowed value leaves room for self-claims) |
@@ -1072,6 +1072,17 @@ sender. Execution runs these steps in order:
    account.
 6. `liability(r) + a ≤ max_wrapped_supply(r)`.
 7. The block has fewer than 512 leaves (transfers and controls, §3.4).
+   Before locking, check the same exposure conditions as activation and
+   switching. The selected `iroha.sccp.risk.v1` implementation covers all
+   five existing monetary bindings, the two new recovery instructions and
+   both accounting tables. The target
+   must be unfrozen and free of destination pause, forgery and quarantine.
+   Its light client must be installed, fresh and unfrozen. The active
+   verifier must support the entire interval through `t + outbound_ttl_ms +
+   forgery_evidence_grace_ms`. Checked overflow refuses. The aggregate caps
+   must pass the self-bond check in §9.11. These tests run in the executing
+   World, so a prior freeze in the same block already stops new deposits.
+   A pause lift can restore withdrawals while deposits remain unavailable.
 8. Transfer `a` XOR from the authority to the route escrow (§4.15), and set
    `liability(r) += a`.
 9. `nonce = next_outbound_nonce(r)`, then `next_outbound_nonce(r) += 1`. Nonces
@@ -1106,8 +1117,9 @@ multisig proposal or approval that one of these derives. Trigger registration
 (as an invalid parameter) and the IVM `CREATE_TRIGGER` syscall (with
 `PermissionDenied`) refuse an action that contains the record directly, in a
 batch or overlay, in a nested trigger registration or in a multisig proposal;
-execution re-checks every derived group, including live multisig approvals. The
-other SCCP instructions keep their own rules.
+execution re-checks every derived group, including live multisig approvals.
+The same signed-only rule protects `FundSccpReconciliationV1` (§4.10).
+Other SCCP instructions keep their own rules.
 
 Contract-originated SCCP sends (Kotodama) are not part of v1: Kotodama has no
 SCCP builtin. The ABI v1 syscall `0xA0` defines `1=SubmitBallot` and
@@ -1692,37 +1704,50 @@ SccpRouteRevisionV1 gains:
   settlement and outbound refunds of `r` stay `Pending`. This covers
   `InboundOnly` revisions, which `SetTairaPaused` cannot pause. Proofs, inbound
   proving, light clients, destination voids and governance continue.
-- **Release by attestation.** The Parliament action
-  `AttestSccpDeploymentProgress { network, revision, at }` (subject
-  `ForgeryHold(network)`) takes `at ∈ { Generation { generation, committee_root
-  }, Frozen }` and raises `forgery_floor(r)` to `generation`, or to `u64::MAX`
-  for `Frozen`. Preconditions: `generation ≤ current`, and `committee_root`
-  equals the record of `generation` while that record is retained. The revision
-  is released as soon as `forgery_floor(r) > sccp_forgery_max_generation`. The
-  attestation states destination facts that reviewers check with `iroha sccp
-  monitor`. The deployment's `committeeState()` names that genuine generation
-  and root, or the deployment is frozen (expired or latched) at a genuine
-  generation. If the deployment has rotated (`cur.generation >
-  initial_committee.generation`), the handoff that installed `cur`, at height
-  `cur.start − 1`, is Taira's: its checkpoint id equals `keccak256` of Taira's
-  canonical header of that height. The id is read from
-  `checkpointHeader(cur.start − 1)` on EVM. On TON it is read from
-  `get_sccp_checkpoints()` while the entry is retained, and otherwise from the
-  `sccp_checkpointed` or `sccp_certificate` external message of the installing
-  rotation (TON evicts the entry after three higher checkpoints, §5.1.3). A
-  deployment still at its pin has no installing handoff: its `cur` root,
-  generation and start equal the registered `initial_committee` (§4.14.3 P1).
-  And no forged certificate took effect on the deployment since its last clean
-  attestation, pending TON mints included. A deployment that fails one of
-  these is not attested: the revision is quarantined (below).
-  Destinations never move backwards, so the generation fact stays true.
+- **Prove a live rotation.** Anyone may submit `ProveSccpRotationV1`
+  (`iroha.sccp.prove_rotation.v1`) with the network, revision, source proof,
+  221-byte header `X`, result-body digest and, for a completed chunk, the
+  original anchor witness (§4.9). Core authenticates the global parent,
+  checks `outer_result(X, result_body)` against the original anchor at
+  `X.height`, and checks the retained successor's generation, root, start
+  height, start time and validity against this rotation. The deployment
+  must be registered, non-retired and unfrozen. A staged deployment may
+  prove progress while a hold blocks its first activation. Removing it also
+  discards this proof and leaves the destination word reserved.
+- **Installation proof.** The external proof must authenticate the
+  registered emitter's checkpoint immediately followed by its rotation
+  in one successful transaction. Ethereum and BSC select the rotation log
+  (selector 3). TON selects the rotation's external output. The checkpoint
+  must be `(X.height, keccak256(X))`. The installed pin must be exactly
+  `(X.generation + 1, X.next_committee_root, X.height + 1, until)`, where
+  `until = saturating_add(min(X.timestamp_ms, source_time_ms), X.validity_ms)`.
+  The EVM clock uses block seconds and TON uses transaction seconds, both
+  converted to milliseconds. An already expired installation, a duplicate
+  or a regression within one light-client revision is refused. The highest
+  verified pin and the authenticating light client's nonzero governance
+  revision are retained in `world.sccp_risk`. A client revision change
+  requires a fresh proof, which may authenticate the same handoff again.
+  The reviewed floor never falls. Cached handoffs without an adjacent
+  checkpoint are ineligible. A later proven installation may supersede them.
+- **Release by attestation.** Proving a rotation never releases a hold.
+  To advance the floor with `Generation`, Parliament must name a retained
+  generation and its exact native root. The proven installation must be at
+  or above that floor, still match its own retained successor and come from
+  the current unfrozen light-client revision. A newer proof arriving during
+  a vote supports only the lower bound reviewed by Parliament.
+  A `Frozen` attestation requires a finalized frozen void on this deployment
+  authenticated by the current unfrozen client revision. It raises the
+  floor to `u64::MAX`. In either case Parliament must review
+  prior certificates and effects, including pending TON mints. Neither a
+  current committee nor an expired monitor deadline establishes clean
+  history. Quarantine a captured deployment. Liability-clock clearance in
+  §4.8 remains independent.
 - **Ordering.** Attestation and evidence commute. Evidence recorded later for a
   generation `≥ forgery_floor(r)` holds `r` again, which is correct, because
   the deployment may be at that generation.
-- **Griefing.** Evidence for a generation that every deployment has passed
-  holds nothing, so an already-slashed quorum that keeps signing with keys
-  reused across heartbeat generations cannot re-arm a hold. Evidence changes no
-  governance head, so it never supersedes a pending attestation.
+- **Old evidence.** A lower generation cannot re-arm a cleared hold. A
+  still-live deployment whose progress is unproven can remain held even
+  after rotating. Evidence changes no governance head.
 - **Quarantine.** `QuarantineSccpRevision { network, revision }` (subject
   `ForgeryHold(network)`) sets `r.quarantine = { certificate_id, since_height
   }` from the enacting certificate, for a deployment that the Parliament finds
@@ -1733,7 +1758,7 @@ SccpRouteRevisionV1 gains:
   attestation, lapse, Parliament resume or reconciliation removes it, and a
   quarantined revision never records outbound again (§4.4 step 1). What ends
   is the quarantine's hold on settlement: it ends at the end of the
-  reconciliation window (R3), after which later claims settle at the
+  reconciliation window (R3), after which enrolled claims settle at the
   reconciled rate (R4) and `r` can eventually retire (R5). A proposal that
   quarantines a `Bidirectional` or `Paused` revision normally also carries
   `DeactivateOutbound`, because a `Paused` revision keeps its claims held
@@ -1748,17 +1773,20 @@ SccpRouteRevisionV1 gains:
   neither Taira controls nor fast pauses reach it (§5.1.2). Holding the
   revision on Taira is the only automatic protection of its escrow, and
   quarantine keeps that protection after the rest of the network resumes.
-  Triggering a hold costs at least `f + 1` signers their stake (§9.11), and no
-  single party can trigger it.
+  Attribution and the limits of economic deterrence are in §9.11.
 
-**Reconciliation of a quarantined revision (launch blocker).** `RegisterRoute`
-is refused until this mechanism is implemented (§10.2); releasing a captured
-revision without it would let attacker-minted burns drain its remaining
-backing. Its state is:
+**Reconciliation of a quarantined revision.** The selected risk module
+tracks each revision's pending face, last outbound deadline, authenticated
+source cutoff and release counters in `world.sccp_risk`, keyed by
+`domain_id << 32 | revision`. The key in `world.sccp_release_at` is the full
+lowercase hex message id. These are governed storage additions. Install them
+before value flows. Activation over pre-existing messages or reconciliation
+records is refused. Removing the selected implementation while a live
+revision relies on it is refused. The original accounting tables remain
 
 ```
 sccp_reconciliations: (SccpNetworkV1, u32) → SccpReconciliationStateV1 {
-    opened_at_ms: u64, closes_at_ms: u64,   // t(B); + positive window_ms, checked
+    opened_at_ms: u64, closes_at_ms: u64,   // opening time and next scheduled check
     forged_supply: u128,                    // F: checked sum of distinct proven amounts
     rho: Option<SccpReconciliationRatioV1 { backing: u128, denominator: u128 }>,
     settled_face: u128,                     // S: face amount settled under rho
@@ -1774,7 +1802,10 @@ from the exact current and undo records. Its keyed insertions and deletions are
 bound by the canonical SCCP write set and the merge execution witness. Restore
 checks each cut's proof sum,
 pending-refund sum, quarantine binding and open-window supply bound before
-publishing any field. The read API returns the scalar accounting record.
+publishing any field. For selected risk storage, restore checks both cuts of
+pending face, enrolled message ids and latest deadlines. The read API returns
+the exact optional accounting row and pending refund sum. An absent row
+remains absent so a reader can authenticate both inclusion and absence.
 
 `SccpForgedMintProofV1` carries both the source light-client proof and the canonical
 outbound payload preimage (1–4096 bytes). Verification binds the registered
@@ -1792,19 +1823,30 @@ counter. `⊖` is saturating subtraction.
 | # | Requirement |
 |---|---|
 | R1 | **Held and Reconciling.** Quarantine holds every pending and future inbound claim and outbound refund of `r` (`Pending{Held}`). Inbound proving and void proofs continue, so claims and refunds are recorded and wait. |
-| R2 | **Window.** `OpenSccpReconciliation { network, revision, window_ms }` (Parliament, subject `ForgeryHold(network)`) requires `r` quarantined and no reconciliation record for `r`, so each revision has one window. It writes the record with `opened_at_ms = t(B)` of the enacting block and `closes_at_ms = t(B) + window_ms` (checked; an overflow fails the action at enactment). While the executing block's `t < closes_at_ms`, anyone may submit `ProveSccpForgedMintV1 { network, revision, proof }`: an inbound light-client proof of a destination `SccpFinalized` event of `r` for a message id that Taira never recorded for `r` (the id binds the payload hash, §3.3, so a forged payload under a genuine nonce is such an id). Each proven id adds its amount once to `F` and emits `SccpForgedMintProven`; a proof that would make `liability(r) + F` exceed `u128::MAX` is refused, so `B + F` (R3) always fits. `liability(r)` does not change while `r` is Held or Reconciling, because nothing records to or bounces into it and its claims and refunds are held. From `closes_at_ms` the instruction is refused, so a forged mint proven late prices nothing in. |
-| R3 | **Window end: the quarantine's hold ends.** The first block-start pass with `t(B) ≥ closes_at_ms` runs the reconciliation end (G2a rank 3, due work, cost 1, §4.7.2). It does constant work: with `B = liability(r) ⊖ refunds_pending(r)`, it fixes `rho = (B, B + F)`, or `(0, 1)` when `B + F = 0`, and emits `SccpReconciliationSettled { network, revision, backing: B, forged_supply: F }`. From then on `r` is Reconciled: the quarantine leg and the forgery-hold leg of `hold(r, t)` no longer apply to it (§4.14.2), while its other legs (`Paused`, an unexpired fast pause, `¬enabled`) still do. `rho` never changes again. |
-| R4 | **Later claims.** Every inbound claim of a Reconciled `r`, whether it was held across the window end or proven later, settles through the ordinary settlement and retry path (§4.12.3, `SettleSccpV1::Inbound`), in canonical execution order, with step 1 replaced by this payout. For claim amount `a`, `payout = min(liability(r) ⊖ refunds_pending(r), ⌊(S + a)·B / (B + F)⌋ − ⌊S·B / (B + F)⌋)`, computed exactly with 256-bit intermediates. Steps 2–7 run on `payout` instead of `a` (fee, bounce and credit included); step 1 never holds the record, because the cap replaces it. When the record leaves `Pending` (released, bounced or stranded), and only then, `S += a` (stored saturating at `u128::MAX`), step 7 or the bounce sets `liability(r) −= payout`, the final status records `payout`, the rest `a − payout` is void, and `SccpReconciledClaimSettled { network, revision, message_id, amount: a, payout }` is emitted. A refusal that keeps the record `Pending` (steps 4 and 6, or `BlockLeavesFull`) changes neither `S` nor `liability(r)`, and its retry recomputes the payout from the `S` of that moment. A zero payout releases the record with nothing credited, charged or bounced. While no void of `r` is proven after the window end, the cap never binds before `S` reaches `B + F`, and claims of exactly `B + F` face value receive exactly `B` in total, whatever their order; order changes only per-claim rounding and who bears a shortfall. Claims beyond `B + F` (forged mints not proven in the window, or minted after it, since a captured deployment keeps accepting its attacker generation) receive only the liability that remains, so later claimants carry the risk of unpriced forgery. Outbound refunds of `r` settle in full under §4.16; claims never take liability that backs a pending refund, and a refund that `liability(r)` no longer covers stays `Pending{LiabilityShortfall}`. |
-| R5 | **Retirement.** A quarantined revision retires only when Reconciled, under the ordinary `RetireRevision` precondition (`liability(r) = 0` and no inbound record or refund of `r` `Pending`, §4.14.3). Until then it stays Reconciled indefinitely and keeps settling later claims under R4. Its quarantine record and its outbound refusal never end. |
-| R6 | Deterministic, with bounded work per block: the window end is constant work, and each claim or refund is one ordinary settlement. Every step is evented. |
+| R2 | **Enrollment.** The single `OpenSccpReconciliation` sets a minimum window. The first due check waits for both `opened_at_ms + window_ms` and `max(opened_at_ms, latest_deadline_ms) + 1 day`. A usable light client must have finalized at least that second timestamp and reached every previously verified event height. Once both clocks reach the target, a later proof beyond both the retained head and the highest earlier proof requires a light-client advance first. Pin that source point and allow one full `forgery_evidence_grace_ms` in liability time to present proofs through its height (the registering masterchain height on TON). An unusable client reschedules a check after one hour. A light-client governance revision change restarts grace without enlarging the prefix. `closes_at_ms` is the next check. Only the actual close ends enrollment. |
+| R3 | **Pricing.** The rank-three due item closes the population in constant work. Let `L` be remaining liability, `R` pending refund face and `P` total pending burn face. Fix `rho = (min(L ⊖ R, P), max(P, 1))`. Refunds have priority. If `L < R`, fix their separate ratio `(L, R)`. A distinct authenticated forged mint contributes once to evidence total `F`. Unburned mints do not enlarge the denominator. New claims, voids and mint evidence are refused once closed. |
+| R4 | **Settlement.** A registered claim of face `a` receives `floor(a × backing / denominator)` with exact 256-bit intermediates, independent of retries and settlement order. A missing reserve is an invariant error. Registered refunds use their priority rate, or full face if covered. A zero payout completes without credit, fee or bounce. Only terminal outcomes advance settled face. Normal enabled, pause, fee, release and bounce rules still apply. |
+| R5 | **Residuals.** Once both pending populations and their amounts are zero, move unused backing, including rounding dust, to the route's stranded reserve. Only then may the reconciled revision retire under the ordinary retirement checks. No late claimant receives this residual. |
+| R6 | **Limits.** A holder must burn and prove by the cutoff and enrollment deadline. A captured deployment may have already censored burns or issued fraudulent ones. The fixed rate protects order independence among admitted claims. It cannot establish beneficial ownership, replace missing backing or make absent holders whole. |
 
-R1–R6 are the implemented pro-rata rule. Liability backing genuine messages
-that a captured deployment never minted and that no void proof can reach may
-prevent `liability(r) = 0`, so R5 deliberately permits indefinite retention.
-The Norito records, events, scalar hold/reconciliation route and
-`iroha sccp reconcile` status/proof commands are implemented. The original
-Parliament G1/G2 prefix, shared positions and carried work budget remain the
-external inputs required to close windows; combined qualification remains open.
+**Voluntary restitution.** `FundSccpReconciliationV1`
+(`iroha.sccp.fund_reconciliation.v1`) debits only the signing authority's
+XOR under the same direct or signed-multisig rule as §4.4. The signature
+covers the network, revision, quarantine certificate id, opening timestamp,
+expected liability in Taira units and positive XOR amount. Core requires
+an open window, an enabled, settling, unpaused route and a healthy
+committed parent. Let `a` be the exact contribution in Taira units.
+Require `L + a ≤ min(max_wrapped_supply, R + P)` and a representable
+`L + a + F`. Lock `a` and raise liability by exactly `a` in one guarded
+transaction. The prior liability quote is then stale. No wrapped asset,
+outbound leaf, claim, governance power or repayment right is created.
+Contributions join the R3 allocation, including refund priority, only
+when the window closes. The contribution cannot fund a closed population,
+raise the immutable cap or redirect penalties.
+
+The hold ends only on actual closure. A stopped source, unusable verifier or
+unavailable Parliament pass can extend the hold. Relayers should submit
+burn and void proofs promptly. Combined qualification remains open.
 
 ### 4.11 Storage and pruning
 
@@ -1832,8 +1874,9 @@ or unavailable owner is never an empty pending set.
   forgery record naming `g`. Gaps are allowed; nothing assumes that a successor
   outlives its predecessor.
 - **Anchor chunk roots.** Delete at most 8 chunk roots whose last height is
-  below the smallest `start_height` of the retained generations. The open chunk
-  is never deleted.
+  strictly below the smallest retained `start_height` minus one. Preserve
+  the handoff immediately preceding that start even at a chunk boundary.
+  The open chunk is never deleted.
 
 **Measured storage profiles.** The native
 `native_maximal_churn_storage_measurement` test populates admitted generation
@@ -1959,6 +2002,11 @@ follow it:
    are forgery evidence (§4.9) and quarantine (§4.10) where a forged
    certificate exists, `ReportSccpLightClientEquivocationV1` where equivocation
    evidence exists, and otherwise a Parliament-enacted `FreezeLightClient`.
+   Before classifying the recipient, apply the gross limit in §9.11 to the
+   actual payout. A blocked payment stays `Pending{Held}`. Record the
+   unlock at first proof, clear it only on a terminal outcome and charge
+   gross usage only on successful discharge. Fee-exempt settle eligibility
+   uses the same calculation against the original pre-block World.
 2. Decode `recipient` (codec 3) as `AccountAddress` and derive the `AccountId`.
    If a completed decode finds the canonical bytes malformed, bounce (§4.12.5)
    with `UndecodableRecipient`. A local decoder resource refusal of the current
@@ -2100,6 +2148,7 @@ sccp_light_client_sets:        (SccpNetworkV1, u64 set_id) → SccpLcConsensusSe
 sccp_light_client_checkpoints: (SccpNetworkV1, u64 source_height) → SccpLcCheckpointV1 {
     block_hash, state_root: Option, receipts_or_tx_root, source_time_ms,
     recorded_at_taira_ms, origin: Advance | Proof | Backfill | Parliament }
+sccp_light_client_stride_index: (SccpNetworkV1, u64 bucket_or_local_key) → u64
 sccp_light_client_profiles:    (SccpNetworkV1, u32 version) → SccpLcProfileActivationV1 {
     profile_hash: [u8; 32], activation_height: u64, proposal_id: [u8; 32] }
                                        // append-only; absent = version 1 (§4.13.2)
@@ -2113,18 +2162,40 @@ sccp_light_client_profiles:    (SccpNetworkV1, u32 version) → SccpLcProfileAct
   / stride⌋` (stride: ETH 8 192, BSC 8 192 blocks; TON keeps none, because
   `OldMcBlocksInfo` covers old blocks), or if it was installed by the
   Parliament. Other checkpoints are pruned 30 days after recording. Permanent
-  checkpoints cost a few MB per year per chain at most.
+  checkpoints cost a few MB per year per chain at most. Pruning walks
+  at most 128 rows per set or checkpoint stream and 1,024 in total per
+  pass, resuming in descending order. The stride index reserves local
+  domain keys `(SoraTaira, 2 × domain_id + is_checkpoint)` for the cursors.
+  Large backfills can be submitted in individually verified segments.
+- **Recovery progress.** A freeze preserves the stored rows. Only a verified
+  replacement authorizes destructive cleanup. The same stride index reserves
+  `(SoraTaira, 65_536 + domain_id)` for its exclusive activation deadline in
+  Taira milliseconds. Absence means no pending recovery. Zero means cleanup
+  finished too late for activation. External keys remain stride minima.
+  Both the current and predecessor snapshot images must bind a recovery
+  marker to a Parliament-frozen replacement, its current signing set and,
+  for ETH or BSC, its pinned bootstrap checkpoint.
+- Each block gives a pending replacement at most 128 visits from the same
+  1,024-visit budget. Discard other signing sets, then old stride entries,
+  one row per visit. Next examine checkpoints in descending height order,
+  removing non-Parliament rows and rebuilding minima from permanent pins
+  under the new stride. A checkpoint cursor means both preceding phases
+  finished. Resume strictly below its height, even if that row was deleted.
+  Snapshot restore verifies the swept suffix and rebuilt minima in both
+  images. The cursor, rows and client transition commit or revert together.
+  No work occurs on an idle chain. Each later transaction-bearing block
+  continues cleanup without a new governance action.
 
 #### 4.13.2 Instructions and weak subjectivity
 
 | Instruction | Permission | Effect |
 |---|---|---|
-| `InitializeLightClient` | Parliament-enacted action only (§4.14.3) | Installs params and a bootstrap set (weak-subjectivity checkpoint). Used when a route is first registered, after a freeze, after staleness and after every Taira reset |
+| `InitializeLightClient` | Parliament-enacted action only (§4.14.3) | Installs params and a bootstrap set (weak-subjectivity checkpoint). A replacement for a frozen client stays frozen until bounded cleanup completes (§4.13.1). |
 | `AdvanceSccpLightClientV1 { network, expected_state_hash: Option<[u8;32]>, advance: SccpLcAdvanceV1 }` | anyone; ordinary fee. Eligible for exemption on success (charged on failure) as a `KeeperAdvance` from any authority, unless it is a `Backfill`; admission rejects an eligible advance that does not verify or does not move the head (§4.13.4, §4.19) | Stores the next set(s) and checkpoints. Idempotent: re-proving stored data is `Ok` with no change, so concurrent wallets do not fail |
 | `AdvanceSccpLightClientV1` with `advance = Backfill { segment }` | anyone; ordinary fee, never exempt | Proof-carrying backwards ancestry: ≤ 256 parent-linked headers ending at a stored checkpoint. Records the segment's first header as a checkpoint (`origin: Backfill`) |
 | `ReportSccpLightClientEquivocationV1 { network, a, b }` | anyone; ordinary fee | Two quorum-valid conflicting records (same period/epoch/key block/height, different content) set `frozen`. An advance that conflicts with stored data is rejected with a pointer to this instruction |
-| `InstallTrustedCheckpoint` | Parliament-enacted action only (§4.14.3) | Installs a checkpoint at any source height, exempt from the weak-subjectivity bound. It recovers burns that are too old for §4.13.5 (`origin: Parliament`). Refused for TON, whose light client reads no checkpoints (`OldMcBlocksInfo` reaches old blocks) |
-| `FreezeLightClient` | Parliament-enacted action only (§4.14.3) | Sets `frozen` without equivocation evidence, for example on a suspected source-chain or verifier compromise |
+| `InstallTrustedCheckpoint` | Parliament-enacted action only (§4.14.3) | Pins an exact, already verified historical ETH or BSC checkpoint on an unfrozen client. Cannot create a new history, replace a root or introduce a future checkpoint. TON has no such checkpoint path. |
+| `FreezeLightClient` | Parliament-enacted action only (§4.14.3) | Sets `frozen` without equivocation evidence. During recovery it cancels pending cleanup and activation. |
 | `ActivateLightClientProfile` | Parliament-enacted action only (§4.14.3) | Makes a compiled chain-profile version the network's active version from the block after enactment (below). The light client's params, sets and checkpoints are untouched |
 
 **Weak subjectivity.** An advance or a proof is accepted only if its signing
@@ -2164,18 +2235,15 @@ verifier code, so a release that changes what an already-numbered version
 accepts must append a new version instead of editing the verifier under the old
 number. Height-independent identities (the p2p handshake, genesis signing and
 snapshot identities) bind the version-1 hashes rather than the active ones, so
-peers at different heights still connect across an activation. Activation is a
-release obligation: every validator must run a release that compiles the
-version, with exactly the recorded hash, before the enactment height. A release
-that does not compile it (or compiles other content under that number) fails
-closed and never diverges: enacting the activation, and any later verification
-under it, defers the block with `VerifierArtifactsUnavailable`, so that node
-applies no further block until it is upgraded, and a snapshot whose state
-activates such a version is refused. A version that no release compiles would
-therefore stall the chain at its enactment; proposers build the action with
-`iroha sccp lc-profile --network N --version V` from a release that compiles
-`V`, and reviewers rebuild it with their own release before the vote. Torii
-reports each network's active version, hash, activation height and
+peers at different heights still connect across an activation. Before
+Parliament can request a post-genesis version, the committee-supported
+governed runtime selection must include the unrestricted verifier definition
+for the exact network, version and hash under the active services profile.
+A proposal lacking that authorization fails deterministically. It cannot
+make otherwise valid blocks wait for an unavailable implementation.
+A node missing an already selected verifier must stop and refuse the
+affected snapshot. A successor selection must preserve the active verifier.
+Torii reports each network's active version, hash, activation height and
 `supported_until` in `GET /v1/sccp/capabilities` (§6).
 
 #### 4.13.3 Per chain
@@ -2322,7 +2390,8 @@ verify the deployment before the vote (§4.14.4).
     `X`, block hash and `R` with Taira's anchors and generation records. On a
     mismatch it builds `SubmitSccpForgeryEvidenceV1` straight from the
     published certificate (recompressing EVM's 192-byte `σ`), adds an anchor
-    witness from local Kura, and submits it. It alerts at `untilMs − 3 d`.
+    witness from local Kura, and submits it. It alerts before both the last
+    safe send time and expiry (§7.4).
     Watching is node-local duty, not a consensus rule.
 
   The keeper is its own supervised task and polls each network independently,
@@ -2408,7 +2477,7 @@ verify the deployment before the vote (§4.14.4).
   the complete bootstrap; reviewers and anyone else rebuild and check it
   independently with `iroha sccp light-client bootstrap build|verify` against
   their own endpoints before the Parliament decides. `InstallTrustedCheckpoint`
-  recovers burns older than §4.13.5 allows. A Parliament round takes the
+  preserves verified historical evidence. A Parliament round takes the
   full-track latency (§4.14.5), which fits inside the ETH and BSC `ws_bound_ms`
   but not always inside a TON bootstrap's freshness, so a TON initialization is
   proposed on its own (§4.14.5). Recovery is never immediate; the keeper exists
@@ -2506,16 +2575,19 @@ phase (§4.4 step 1).
 | `Bidirectional` | yes, unless held | yes | yes, unless held | yes | yes, unless held |
 | `Paused` | no | yes | held `Pending` | yes | held `Pending` |
 | `InboundOnly` | no | yes | yes, unless held | yes | yes, unless held |
-| `Retired` | no | yes (cannot occur, see below) | no | yes (cannot occur) | no |
+| `Retired` | no | no | no | no | no |
+
+Proof admission also requires the revision's registration window to be open.
+Section 4.10 closes both burn and void enrollment after reconciliation, even
+if the revision remains `InboundOnly`.
 
 - At most one revision per route is `Bidirectional` or `Paused`.
   `SwitchRevision` atomically moves the old revision to `InboundOnly` and a
   `Staged` successor to `Bidirectional`.
 - `Retired` requires `liability(r) = 0` and no `Pending` inbound record or
-  refund for `r`. Zero liability means every recorded message was either burned
-  back and released, or voided and refunded, so the destination supply is zero
-  (§4.15) and no burn on a retired deployment can exist. Minted messages keep
-  status `Recorded` forever, because Taira never observes mints.
+  refund for `r`. An exhausted escrow does not establish zero destination
+  supply on a captured deployment. Late proofs are refused explicitly.
+  Minted messages keep status `Recorded` because Taira never observes mints.
 - A proven frozen void (§4.16) sets `destination_frozen` and moves `r` from
   `Bidirectional` or `Paused` to `InboundOnly` automatically.
 - The hold never writes `activation`. Proofs, voids, inbound proving and
@@ -2818,18 +2890,18 @@ time `T`):
     slashable while `g` is liable, and the reviewers' live check (§4.14.4)
     detects it before activation.
 - `ActivateRevision`: `r` is `Staged`, no other revision of the route is
-  `Bidirectional` or `Paused`, and the network's light client is installed and
-  not frozen, so burns on the new deployment are provable.
+  `Bidirectional` or `Paused`, and the new revision passes §4.4 step 7.
 - `SwitchRevision`: `from` is `Bidirectional` or `Paused`, `to` is `Staged`;
-  `from` becomes `InboundOnly` and `to` `Bidirectional` atomically.
+  check §4.4 step 7 before either write, counting both caps. Then `from`
+  becomes `InboundOnly` and `to` `Bidirectional` atomically.
 - `DeactivateOutbound`: `r` is `Bidirectional` or `Paused`; it becomes
   `InboundOnly`.
 - `RetireRevision`: `r` is `InboundOnly`, `liability(r) = 0`, no inbound record
   or refund of `r` is `Pending`, and a quarantined `r` is reconciled (§4.10
   R5).
 - `RemoveStaged`: `r` is `Staged`, was never activated, is not quarantined and
-  has no reconciliation record (a quarantine and its window never end, §4.10);
-  its destination word and revision number stay reserved.
+  has no reconciliation record (§4.10).
+  Its destination word and revision number stay reserved.
 - `ReleaseStranded`: `amount ≤ stranded(route)`; the recipient is creditable
   under §4.12.3 step 3 and is registered if absent, and the release movement
   accepts the credit; `stranded −= amount`.
@@ -2849,26 +2921,40 @@ time `T`):
   the proposal, it is a successful no-op: a retired revision has zero liability
   and a removed one was never activated, so neither can have anything left to
   mint.
-- `InitializeLightClient`: with `expected = Absent`, no light client is
-  installed; with `expected = Unusable`, the installed one is frozen or has
-  aged beyond its `ws_bound_ms`. The bootstrap's signing set MUST be fresh at
-  the enactment block time (§4.13.2), so a slow round cannot install a stale
-  checkpoint. A healthy light client is never replaced: to change its stored
-  parameters, the Parliament freezes it and re-initializes it. A source-chain
-  hard fork needs a release that appends a profile version and an
-  `ActivateLightClientProfile`, never a re-initialization.
-- `InstallTrustedCheckpoint`: the network is not TON (refused statically and at
-  enactment); the light client is installed; the checkpoint is written with
-  `origin: Parliament` and MUST NOT conflict with a stored checkpoint at the
-  same height (a conflict fails the action; equivocation is reported with
-  `ReportSccpLightClientEquivocationV1`).
-- `FreezeLightClient`: sets `frozen`.
+- `InitializeLightClient` requires a fresh signing set at enactment (§4.13.2).
+  A bootstrap at an existing Parliament pin must match every field of its
+  checkpoint data, including the presence of an optional root. The pin
+  retains its recording time and origin.
+  - `expected = Absent` requires an empty client, set, checkpoint and stride
+    history for that network.
+  - `expected = Unusable` permits a frozen client or one past its
+    weak-subjectivity deadline. An aged, unfrozen client keeps its sets,
+    checkpoints and stride. Changing that stride requires a freeze.
+    A healthy client cannot be replaced. A source-chain hard fork
+    requires a release adding the new profile and an enacted
+    `ActivateLightClientProfile`.
+  - For a frozen client, the new verified signing set and any bootstrap pin
+    are installed under a Parliament freeze carrying the replacement
+    proposal id. Emit `LightClientFrozen`. Proofs, advances, checkpoint
+    promotions, profile changes and further initializations are blocked
+    during cleanup (§4.13.1). A scheduled profile change must take effect
+    before staging the replacement.
+  - Activate and emit `LightClientInitialized` only if cleanup finishes
+    strictly before both the replacement's weak-subjectivity deadline
+    and its profile's support horizon. Otherwise keep the client frozen.
+    Once cleanup has finished, a fresh approval with the same stride can
+    replace the sole remaining set immediately. A changed stride requires
+    another bounded pass.
+- `InstallTrustedCheckpoint` promotes only an identical checkpoint strictly
+  below the finalized head of a non-frozen ETH or BSC client (§4.13.2).
+- `FreezeLightClient` sets `frozen` and preserves existing equivocation
+  evidence. During cleanup it removes the authorization and cursors,
+  leaving already removed rows absent and the client frozen. A subsequent
+  approved replacement starts cleanup from the beginning.
 - `ActivateLightClientProfile`: `version` exceeds the network's newest recorded
   version (1 when none is), so activations are monotone and a version is never
-  re-activated or rolled back; the enacting release compiles `version` with
-  exactly `profile_hash`, else the action fails (a different hash) or, when the
-  release does not compile `version` at all, the node defers the block instead
-  of recording what it cannot verify (§4.13.2). It writes
+  re-activated or rolled back. The runtime verifier selection must authorize
+  the proposed version and hash (§4.13.2). The action writes
   `sccp_light_client_profiles[(network, version)]` with `activation_height =
   enacting height + 1` and the proposal id. The light client need not be
   installed; frozen or aged light clients keep their state.
@@ -3094,10 +3180,14 @@ Initialization requires no registered route. A combined initialization and
 registration proposal is usable only when a prior authenticated light client
 already established deployment finality. The TON light client is proposed alone
 because a TON bootstrap stays fresh only until `utime_until + stake_held_for −
-margin`, 9.1 to 27.3 hours after capture with mainnet values (65 536 s rounds,
+margin`, about 8.1 to 26.3 hours after capture with a one-hour margin (65 536 s rounds,
 32 768 s stake hold), and actions are atomic: a stale TON bootstrap at
 enactment would otherwise take its route's registration down with it. A failed
-TON initialization is re-proposed with a fresh bootstrap. A bootstrap rule that
+TON initialization needs a fresh bootstrap. Production proposal and attempt
+creation require a qualified positive worst-case latency. The bootstrap
+must still be fresh at block time plus that latency, strictly before the
+stale boundary. The immediate test operator checks the actual execution
+time. Enactment always verifies the bootstrap again. A bootstrap rule that
 accepts a set that was fresh when proposed and then catches up is not adopted,
 because it reopens a long-range window of up to the proposal's age.
 
@@ -3544,7 +3634,8 @@ are operator-governed.
   `ensure_not_sccp_escrow_destination` in
   `crates/iroha_core/src/smartcontracts/isi/asset.rs` reject every transfer,
   burn, mint or other balance change that touches an escrow, except the SCCP
-  effects: credit by `RecordSccpMessage`, and debit by inbound release,
+  effects. Credits require `RecordSccpMessage` or `FundSccpReconciliationV1`.
+  Debits require inbound release,
   outbound refund, a Parliament-enacted `ReleaseStranded` and reconciliation
   settlement (§4.10). The guards hold for every escrow in every revision state
   and are enforced in core, not in the upgradable executor. Neither the XOR
@@ -3651,13 +3742,16 @@ Taira observing an absence.
   so a full 512-nonce frozen void still completes in one transaction.
 
   A `Frozen` void also sets `destination_frozen` and moves `r` to
-  `InboundOnly`. A void that changes nothing (every named nonce already left
-  `Recorded`, and for `Frozen` the revision is already frozen and drained)
-  fails, so a replay is never a silent success.
+  `InboundOnly`. This freeze persists across light-client changes. A replacement
+  client may verify the same frozen void once to refresh the proof required
+  for progress review. Only `Recorded` nonces can acquire a refund, so this
+  refresh cannot pay twice. A void that changes neither a nonce, the revision
+  nor proof provenance fails as a replay.
 - **Refund.** A refund proceeds when SCCP is enabled and `hold(r, t)` is false
   (§4.14.2); otherwise it waits in `Pending` for `SettleSccpV1::Refund`. A
-  quarantined revision's refunds are Taira-side records and settle in full once
-  it is reconciled, while its liability covers them (§4.10 R3–R4). It credits
+  quarantined revision reserves registered refunds first. If the total
+  exceeds backing, all such refunds use the same fixed priority rate
+  (§4.10 R3–R4). The payment credits
   the record's `sender` under the rules of §4.12.3 steps 3, 5 and 6,
   registering the account if it is absent:
   - if the sender is the escrow (a bounce) or can never be credited (a
@@ -3667,7 +3761,8 @@ Taira observing an absence.
     stays `Voided` with its refund pending for `SettleSccpV1::Refund`;
   - otherwise the sender is credited and the status becomes `Refunded`.
 
-  A refund or strand sets `liability(r) −= amount`. No refusal of one nonce
+  A refund or strand reduces liability by the actual payment and pending
+  refund face by the original amount. No refusal of one nonce
   aborts the other nonces of a void range or the frozen transition. A
   Parliament-enacted `ReleaseStranded` (§4.14.3) is the only way out of
   `stranded`.
@@ -3781,6 +3876,8 @@ changed. Deleted: `SubjectCreated`, `AttestationSigned`, `BlockAttested`,
 | `ReportSccpLightClientEquivocationV1` | any | ordinary |
 | `AcceptSccpPausePanelSeatV1`, `EndorseSccpFastPauseV1` | a drawn panel member or seat holder (§4.14.7) | ordinary |
 | `ProveSccpForgedMintV1` | any (§4.10) | ordinary |
+| `ProveSccpRotationV1` | any (§4.10) | ordinary, including the full source-proof work charge |
+| `FundSccpReconciliationV1` | the contributor (§4.4, §4.10) | ordinary, including transfer work |
 | `ProposeSccpRouteGovernance` | a citizen bonded at ≥ `gov.citizenship_bond_amount`, or a holder of `CanProposeSccpRouteGovernance`; on a test network, the genesis-fixed `sccp_test_network_operator`, whose proposal is enacted at once (§4.14.8) | ordinary |
 | `CreateParliamentGovernanceAttemptV1` and manager-only lifecycle transitions, for SCCP proposals | any; core-derived content only (§4.14.5 item 3) | ordinary |
 | Other Parliament lifecycle transitions and ballots | per the Parliament pipeline and the ballot spec | per the Parliament pipeline (anonymous ballots are signerless and fee-exempt) |
@@ -5234,7 +5331,8 @@ SccpAnchorWitnessBundleV1 { height, chunk, witness: Option<SccpAnchorWitnessV1> 
 SccpForgeryEvidenceStatusV1 { evidence_id, generation, height, rule, offenders, penalty_status, recorded_at_height }
 SccpForgeryHoldViewV1 { max_generation: Option<u64>,
                         revisions: Vec<{ network, revision, forgery_floor, held: bool, quarantine: Option<SccpQuarantineV1>,
-                                         reconciliation: Option<SccpReconciliationStateV1> /* scalar phase/accounting per §4.10; no proof-id history */ }>,
+                                         reconciliation: Option<SccpReconciliationStateV1>,
+                                         pending_refunds: Option<u128>, risk: Option<SccpRiskV1> /* exact scalar rows per §4.10 */ }>,
                         next: Option<{ network, revision }> /* exclusive cursor; at most 64 rows */ }
 SccpFastPauseViewV1 { panel: Option<SccpPausePanelV1>,
                       seats: Option<{ primary: Vec<AccountId>, backup: Vec<AccountId> }>, eligibility_available: bool,
@@ -5399,6 +5497,9 @@ deadline.
    against the pinned deployment set. `GET /v1/sccp/registry` returns the
    `Bidirectional` revision `r`; refuse if it is held (forgery hold,
    quarantine, Parliament pause or fast pause).
+   On TON, recover the registered initial committee from the authenticated
+   native decision at its pinned start, verifying the signed epoch and
+   committee commitment even after that generation has been pruned.
 2. Read the destination: EVM `eth_call` of `committeeState()`, `pauseState()`,
    `equivocated()`, `tairaNetworkId()` and `consensusInstance()`, and the
    `eth_getCode` hash; TON `liteServer.runSmcMethod get_sccp_state`. Refuse on
@@ -5415,6 +5516,9 @@ deadline.
      generation is available (`/v1/sccp/committees/rotations`), or a generation
      on that chain, or the destination's own `untilMs`, ends before the message
      could be finalized (`outbound_ttl_ms` plus the margin above);
+   - the latest safe send time, `until_ms − outbound_ttl_ms − 180 000`,
+     has passed. The monitor and keeper warn three days before this time
+     and on a missing horizon. The separate expiry warning remains.
    - the destination head's time lags the wallet's clock by more than five
      minutes. One endpoint's head is the only destination clock the wallet
      has, and a halted chain or a stale endpoint would make an expiring
@@ -5493,8 +5597,9 @@ the control step of step 5.
 
 1. **Pre-burn guard.** The revision is `Bidirectional` or `InboundOnly` and
    neither forgery-held nor quarantined (claims on a held revision wait, and a
-   quarantined revision's claims settle pro rata once reconciled, with later
-   claims bearing any unpriced forgery, §4.10 R4). The lane's light
+   quarantined revision admits earlier burns only through its authenticated
+   cutoff and proof period, §4.10). Do not initiate an ordinary wallet burn
+   to recover a quarantined balance. Submit existing proofs promptly. The lane's light
    client is not frozen, has at least 25 % of its weak-subjectivity bound left,
    and is not within 7 days of `supported_until` (`GET
    /v1/sccp/light-clients/{network}`). The recipient literal decodes (checksum
@@ -5582,10 +5687,11 @@ the control step of step 5.
 - **Committee sync.** Anyone runs `iroha sccp committee-sync --network
   <profile>`, which reads `committeeState()`, walks
   `/v1/sccp/committees/rotations`, submits one `submitCheckpoints` and applies
-  the newest pending control. It must run at least once per
-  `committee_validity_ms − committee_heartbeat_ms` (13 d with the defaults,
-  §4.2.3) per destination; every finalizing wallet also does it as a side
-  effect. Route operators run it as a funded relayer duty, and the deployment
+  the newest pending control. To keep sends available, target every
+  heartbeat. With on-time rotations, allow at most `committee_validity_ms −
+  committee_heartbeat_ms − outbound_ttl_ms − 180 000` between completed syncs
+  (5 d 23 h 57 min by default). Respect any earlier observed deadline.
+  Finalizing wallets also sync. Route operators run it as a funded relayer duty, and the deployment
   runbook names the owner. Validator nodes do not rotate destinations, because
   they hold no external-chain funds.
 - **Control relay.** After the Parliament enacts `SetDestinationPaused`, or the
@@ -5598,10 +5704,11 @@ the control step of step 5.
   fast pause it confirms lapses (§4.14.7).
 - **Watch and evidence.** `iroha sccp monitor` compares each destination's
   `committeeState()`, `checkpointHeader` and `pauseState()` against Taira,
-  alerts at `untilMs − 3 d`, and builds forgery evidence on divergence (`iroha
+  alerts three days before both `default_send_until_ms` and `untilMs`,
+  and builds forgery evidence on divergence (`iroha
   sccp evidence build|submit`, with `evidence anchor` for the witness). For
-  every held revision it prints the `AttestSccpDeploymentProgress` or
-  `QuarantineSccpRevision` proposal it needs (§4.10). The CLI makes one bounded
+  held revisions it distinguishes proven freeze from reported progress
+  and proposes release only after authenticated freeze (§4.10). The CLI makes one bounded
   read-only pass over at most 64 configured pinned deployments, using the
   independently selected original native cut and configured RPC transports.
   EVM discovery covers at most 2,048 blocks and consumes 16 certificates per
@@ -5770,10 +5877,11 @@ the control step of step 5.
   void, refund, light-client status|advance|backfill|bootstrap build|bootstrap
   verify, lc-profile, deploy, deployment verify, governance propose|show|drive,
   evidence build|submit|status|anchor, fast-pause panel|accept|endorse|status,
-  monitor, ton-retry, reconcile prove-mint|status}`.
+  monitor, ton-retry, reconcile prove-mint|prove-rotation|fund|status}`.
   - `reconcile status [--network <profile> --revision <n>] [--limit <1..64>]
     [--after-network <profile> --after-revision <n>]` reads one bounded page of effective
-    holds and scalar reconciliation window, forged supply and payout rate from
+    holds, exact risk and pending-refund rows (null for absent records),
+    reconciliation window, forged supply and payout rate from
     `/v1/sccp/forgery-hold`. The default page has at most 64 rows and reports the
     next exclusive cursor. It does not copy the permanent proof-id history.
     `reconcile prove-mint --network <profile> --revision <n> --proof <file>`
@@ -5781,6 +5889,15 @@ the control step of step 5.
     source proof and the canonical outbound payload preimage. The node verifies
     the event, deployment and message-id binding; TON's event has no amount,
     so the amount comes only from that bound payload.
+  - `reconcile prove-rotation --network <profile> --revision <n> --proof <file>
+    --handoff <file>` verifies a binary Norito source proof and a Norito JSON
+    `SccpRotationV1` against the original Taira handoff. `reconcile fund
+    --network <profile> --revision <n> --amount <XOR>` checks the voluntary
+    contribution against the open shortfall. Both require the signed genesis
+    and authenticated World snapshot arguments. Each prints an unsigned
+    instruction, or an unsigned array with `--emit-instructions`. Neither
+    signs or submits. Execution rechecks the funding limit and debits the
+    signing authority, with no entitlement to repayment.
   - `governance propose` builds, statically validates and submits
     `ProposeSccpRouteGovernance`; Parliament participation uses the `iroha gov
     parliament` commands and the Parliament wallet. There is no governance
@@ -6010,7 +6127,7 @@ effect.
   beyond `supported_until` is recovered by a release that appends an extending
   profile version and its Parliament activation (§4.13.2). A stale or frozen
   light client, or a burn older than its window, is recovered by Parliament
-  re-initialization or a trusted checkpoint, with bootstraps built and checked
+  re-initialization or verified history backfill, with bootstraps built and checked
   from public RPC by reviewers. Wallets refuse to burn when a lane is at risk
   (§7.2).
 - **Governance liveness.** Production route registration requires a seated Parliament,
@@ -6056,19 +6173,30 @@ effect.
   the already-recorded penalty awaits application. A 100 % slash leaves nothing
   for a later generation that reuses the key. `max_slash_bps ≥ 1` while SCCP exists
   (L1), and the Kagami profiles use 10 000.
-- **Damage and race window.** Damage is bounded by the sum of the caps of the
-  destinations that can be at the forged generation, or whose current
-  generation a forged handoff of it installed (§5.1.2 property 4). Taira-side
-  release of every revision that can be at that generation stops when the
-  evidence is recorded. An attacker can forge, mint, burn and claim inbound settlement
-  before that, within the time from the forged destination transaction to
-  evidence recording, measured against the source chain's finality for the
-  burn proof: seconds to minutes on TON and BSC, about 13 minutes on Ethereum.
-  The keeper watch and `monitor` shrink it, using the published certificates
-  (§5.1.3). An inbound settlement delay is open (§13).
-- **Coverage is not promised.** The Parliament SHOULD keep the sum of
-  `max_wrapped_supply` at or below `coalition_slashable_floor`. This is not
-  enforced on chain, because stake moves continuously (§13).
+- **Exposure admission.** At activation, switching, deposits and transfers
+  of coverage to another revision, add the immutable caps of all live
+  revisions across networks, including paused and draining revisions,
+  plus the staged candidate exactly once. For each still-liable committee
+  from the minimum deployment floor through the current generation,
+  require the sum of its cheapest `f + 1` individually rounded self-bond
+  penalties to cover that total. Validate each original registration, key,
+  stake account, tenure and bonded share directly. Exclude delegation and
+  pending exits. Missing custody, unpriced prior offences, wrong currency
+  or overflow stops new exposure. Stake can later change. This admission
+  test neither reserves stake for redemption nor turns penalties into
+  insurance. Only actual authorized contributions to open reconciliations
+  increase the payout pool (§4.10). No automatic insurance is assumed.
+- **Gross flow.** A supply cap limits outstanding wrapped balances. Repeated
+  deposits can replenish an escrow after releases. To bound that race,
+  count all successful nonzero inbound discharges including bounces
+  against the revision cap over the current and previous 86 400 000 ms
+  liability days combined. This conservatively covers every trailing day
+  and can delay capacity recovery for nearly two days. Before a proof's
+  original evidence grace expires, its payment must also fit within one
+  tenth of the same aggregate cap. Splitting a payment cannot reset the
+  budget. Deposits do not replenish it. Refunds have their own
+  authenticated outbound entitlement. A prolonged undetected compromise
+  can span several days and still consume fresh liquidity.
 - Recipient problems cannot lose value: an absent account is registered at
   settlement; an undecodable or uncreditable recipient bounces (§4.12.5); a
   voided bounce lands in `stranded`, which only the Parliament can release.
@@ -6114,10 +6242,10 @@ effect.
 - **Trust.** The Parliament is part of the trusted base for what it enacts. A
   captured Parliament could register a malicious deployment and let users send
   value into it (bounded by that revision's liability), re-initialize a light
-  client from a fake bootstrap or install a fake checkpoint and release that
-  route's escrow against forged burns (bounded by the route's liabilities),
-  release `stranded` value, attest false deployment progress to release a
-  forgery hold (bounded by the held revision's liability), pause or resume
+  client from a fake bootstrap and release that route's escrow against
+  forged burns (bounded by the route's liabilities), release `stranded`
+  value, falsely attest clean history after proven deployment progress
+  (bounded by the held revision's liability), pause or resume
   destinations, or change parameters within their rules. It cannot mint on a
   destination, forge a certificate, move escrow of another route, or change a
   deployment's cap, committee or consumed nonces. **Destinations need no
@@ -6595,8 +6723,9 @@ because only `iroha_crypto` produces that transcript.
   action, including `ActivateLightClientProfile`: its binary and JSON roundtrip
   and fixed layout; enactment recording a compiled version from the next block,
   and refusing a version that does not exceed the newest recorded one or a hash
-  that differs from the compiled profile; deferral (not refusal) when the
-  release does not compile the version; the digest unchanged when a release
+  that differs from the compiled profile. Test deterministic rejection when
+  the runtime has not selected the verifier, local deferral for a missing
+  already-selected verifier, and an unchanged digest when a release
   appends a version that is not activated; verification switching profiles at
   the activation height; blocks before the activation resolving the same
   profiles under the new release as under the old one; and the p2p handshake
@@ -6646,19 +6775,12 @@ because only `iroha_crypto` produces that transcript.
   fast-pause enactment in one pass (the opening has the smaller position, so
   that ballot's resume retains the pause); a pass whose budget defers items
   (order kept, leftovers due, the keepalive due again).
-- **Reconciliation (§4.10):** the phases Held, Reconciling and Reconciled; a
-  forged-mint proof in the last block before `closes_at_ms` (counted) and at it
-  (refused); `rho` with `B + F = 0`; payouts that sum to exactly `B` over `B +
-  F` of face value in two different claim orders; a claim beyond `B + F` capped
-  by the remaining liability; a pending refund that claims never consume; a
-  bounce that would target a quarantined revision strands; `RecordSccpMessage`
-  refused after reconciliation; `RetireRevision` refused before the window
-  end; a second `OpenSccpReconciliation` refused; a claim kept `Pending` by a
-  refused credit leaves `S` and `liability(r)` unchanged and its retry pays
-  from the later `S`; a zero payout releases with no credit, fee or bounce; a
-  forged-mint proof that would make `liability(r) + F` overflow `u128` is
-  refused; a claim of a Reconciled revision is no longer held by forgery
-  evidence recorded after the window end.
+- **Reconciliation (§4.10).** Exercise proof cutoff and grace under an
+  unavailable or reinitialized source, terminal late admission refusal,
+  order-independent retry and payout, priority and underfunded refunds,
+  zero payouts, residuals, proof replay, overflow, and retirement. Verify
+  that a refused release consumes no daily capacity and a successful
+  release cannot be charged twice.
 - **Core integration tests (4 peers):** the chain `RecordSccpMessage → commit →
   X → /v1/sccp/messages/{id}/proof`, verified by the wallet crate, including a
   failed record in the same block; escrow and liability invariants, including
@@ -6921,11 +7043,10 @@ version, since no backward compatibility is required).
    including the G2 ordering, remaining capacity and positions of §10.1 item 6.
    The current adapter refuses an unavailable casting-open anchor.
 3. **Reconciliation (launch blocker).** R1–R6 (§4.10) are normative: the
-   quarantine's hold on settlement ends at the window end, later claims settle
-   at the fixed rate with the payout of R4, and the quarantine record and the
-   outbound refusal never end. The layouts, routes and reconciliation commands
-   implement this rule. Liability that no genuine mint or void can reach may
-   keep the revision retained indefinitely under R5. The remaining authority
+   quarantine's hold on settlement ends when enrollment closes. Registered
+   claims settle at fixed rates under R4. Quarantine and outbound refusal
+   are permanent. Source finality, proof availability or missing governance
+   can still delay closure indefinitely. The remaining authority
    dependency is the authentic Parliament shared pass and its qualification;
    reconciliation audit and monetary deployment qualification also remain open.
 4. **The Parliament ballot (launch blocker).** `fast_pause_hold_ms` is pinned
@@ -6954,13 +7075,15 @@ version, since no backward compatibility is required).
    and finer attribution when more than `f` members are Byzantine or honest
    stray Commit votes are reused (§9.12). Evidence ingestion carries a `TODO:`
    for it.
-8. **Coverage and settlement delay.** Whether to check route caps against
-   `coalition_slashable_floor` at enactment (today Parliament guidance only,
-   §9.11), and whether an inbound settlement delay should close the burn race
-   window.
+8. **Coverage and settlement delay.** Qualify the self-bond threshold and
+   withdrawal budgets (§9.11) against realistic rotations, detection
+   latency and exit demand. A standing insurance reserve would require
+   independent governance and custody beyond the opt-in contributions in §4.10.
 9. **Destination-state proofs.** Proving a destination's `committeeState()`
    through the inbound light clients would let Taira detect captured
-   deployments on chain and automate progress attestation; not in v1.
+   deployments on chain. Event proofs (§4.10) establish a specific
+   installation or freeze. They cannot prove that all earlier effects were
+   genuine, so clean-history review is still required.
 10. **Key custody and BLS unification.** External custody of consensus vote
     keys, and unifying every BLS signature on RFC 9380 suites (§3.8).
 11. **Genesis staking records (implemented).** Initialization requires every

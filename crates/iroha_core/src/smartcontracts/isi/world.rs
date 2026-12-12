@@ -17773,6 +17773,10 @@ pub mod isi {
                     &state_transaction.world,
                     token,
                 )?;
+                crate::runtime::soracloud_service_permission::guard_role_grant(
+                    &state_transaction.world,
+                    token,
+                )?;
                 crate::runtime::content_publish_permission::guard_role_grant(
                     &state_transaction.world,
                     token,
@@ -17878,6 +17882,10 @@ pub mod isi {
                 &permission,
             )?;
             crate::runtime::state_scope_permission::guard_role_grant(
+                &state_transaction.world,
+                &permission,
+            )?;
+            crate::runtime::soracloud_service_permission::guard_role_grant(
                 &state_transaction.world,
                 &permission,
             )?;
@@ -27868,6 +27876,7 @@ seiyaku GovernanceLifecycle { permission CanEnactGovernance;
             for key in [
                 kaigi_metadata_key(&call_name).expect("call metadata key"),
                 kaigi_relay_metadata_key(&ALICE_ID).expect("relay metadata key"),
+                iroha_data_model::kaigi::kaigi_relay_lease_key(&ALICE_ID).expect("relay lease key"),
                 kaigi_relay_feedback_key(&ALICE_ID).expect("relay feedback key"),
             ] {
                 let mut metadata = Metadata::default();

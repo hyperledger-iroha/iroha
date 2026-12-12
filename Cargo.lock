@@ -10022,6 +10022,7 @@ dependencies = [
  "iroha_model_base",
  "iroha_primitives",
  "iroha_service_model",
+ "iroha_zkp_halo2",
  "norito",
  "rand 0.10.3",
  "rcgen",

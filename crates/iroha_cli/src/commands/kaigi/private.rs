@@ -1,18 +1,18 @@
 //! Private-call orchestration: secret custody, ledger context reads and local proving.
 //!
-//! The ledger owns the participation sequence, usage segment and roster root, so
-//! every action starts from one signed Torii read of the caller's standing. A
-//! wrong secret or an inadmissible action fails here, before proof work or a fee.
+//! After creation, read the caller's standing from signed Torii. Join and leave
+//! use the original participant's sequence and live state. Host end and usage
+//! bind the global roster. An incorrect opening fails before proof work or a fee.
 
 use super::ParsedKaigiPrivacyArtifacts;
 use crate::RunContext;
 use eyre::{Result, WrapErr as _, bail, ensure, eyre};
 use iroha::data_model::{
-    kaigi::{KaigiId, KaigiRecord, scalar::KaigiAuthorizationScalarV1},
+    kaigi::{KaigiId, scalar::KaigiAuthorizationScalarV1},
     prelude::AccountId,
 };
 use iroha_core_zk::kaigi_client_v1::{
-    KaigiAuthorizationActionV1, KaigiAuthorizationArtifactsV1, KaigiAuthorizationContextV1,
+    KaigiAuthorizationArtifactsV1, KaigiAuthorizationContextV1, KaigiAuthorizationStateV1,
     KaigiAuthorizationWitnessV1, KaigiUsageArtifactsV1, kaigi_authorization_commitment_v1,
     kaigi_authorization_context_v1, kaigi_usage_context_v1, kaigi_usage_host_commitment_v1,
     prove_kaigi_authorization_artifacts_v1, prove_kaigi_usage_artifacts_v1,
@@ -40,16 +40,6 @@ pub(super) enum CallAction {
     Leave,
     HostEnd,
 }
-impl CallAction {
-    const fn relation(self) -> KaigiAuthorizationActionV1 {
-        match self {
-            Self::Join => KaigiAuthorizationActionV1::Join,
-            Self::Leave => KaigiAuthorizationActionV1::Leave,
-            Self::HostEnd => KaigiAuthorizationActionV1::HostEnd,
-        }
-    }
-}
-
 /// Whether an action may mint a secret. Only starting a participation can: every
 /// later action must open the commitment that the original secret produced.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -69,6 +59,7 @@ pub(super) struct CallStanding {
     ended: bool,
     is_host: bool,
     active: bool,
+    admission_granted: bool,
     original_account: AccountId,
     host: Option<AccountId>,
     sequence: Option<u64>,
@@ -100,9 +91,14 @@ impl CallStanding {
             .ok_or_else(|| eyre!("Kaigi participation response omitted `segments_recorded`"))?;
         Ok(Self {
             private: text("privacy_mode")? == "private",
-            ended: text("status")? == "ended",
+            ended: match text("status")? {
+                "active" => false,
+                "ended" | "expired" => true,
+                status => bail!("unknown Kaigi status {status}"),
+            },
             is_host: flag("is_host")?,
             active: flag("active")?,
+            admission_granted: flag("admission_granted")?,
             original_account: parse_account(text("original_account_id")?)?,
             host: value
                 .get("host_account_id")
@@ -127,7 +123,7 @@ impl CallStanding {
             self.private,
             "Kaigi {call_id} is transparent, so it takes no proof: omit --secret-file"
         );
-        ensure!(!self.ended, "Kaigi {call_id} has already ended");
+        ensure!(!self.ended, "Kaigi {call_id} has ended or expired");
         match action {
             CallAction::Join => {
                 ensure!(
@@ -137,6 +133,10 @@ impl CallStanding {
                 ensure!(
                     !self.active,
                     "this account already holds a live participation in Kaigi {call_id}; leave before rejoining"
+                );
+                ensure!(
+                    self.admission_granted,
+                    "ask the host to run `iroha app kaigi invite` for your account before joining {call_id}"
                 );
             }
             CallAction::Leave => {
@@ -230,15 +230,13 @@ pub(super) fn authorize_create<C: RunContext>(
     );
     let client = context.client_from_config()?;
     let secret = load_secret(secret_path, SecretPolicy::CreateIfMissing)?;
-    let empty_root = KaigiRecord::compute_roster_root(&[]);
     let proof_context = kaigi_authorization_context_v1(
         *client.network_id(),
         call_id,
         host,
         host,
         0,
-        KaigiAuthorizationActionV1::HostCreate,
-        &empty_root,
+        KaigiAuthorizationStateV1::HostCreate,
     )
     .map_err(report)?;
     prove_authorization(proof_context, &secret)
@@ -268,8 +266,15 @@ pub(super) fn authorize_call_action<C: RunContext>(
         &host,
         &standing.original_account,
         standing.sequence()?,
-        action.relation(),
-        &standing.roster_root,
+        match action {
+            CallAction::Join => KaigiAuthorizationStateV1::Join,
+            CallAction::Leave => KaigiAuthorizationStateV1::Leave(
+                standing
+                    .active_commitment
+                    .ok_or_else(|| eyre!("missing live Kaigi commitment"))?,
+            ),
+            CallAction::HostEnd => KaigiAuthorizationStateV1::HostEnd(standing.roster_root),
+        },
     )
     .map_err(report)?;
     if action != CallAction::Join {
@@ -294,7 +299,7 @@ pub(super) fn authorize_usage<C: RunContext>(
         standing.private,
         "Kaigi {call_id} is transparent, so it takes no proof: omit --secret-file"
     );
-    ensure!(!standing.ended, "Kaigi {call_id} has already ended");
+    ensure!(!standing.ended, "Kaigi {call_id} has ended or expired");
     ensure!(
         standing.is_host,
         "only the host may record usage for Kaigi {call_id}"
@@ -468,7 +473,10 @@ fn create_private_dir_all(path: &Path) -> std::io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use iroha::data_model::{NetworkId, kaigi::KaigiId};
+    use iroha::data_model::{
+        NetworkId,
+        kaigi::{KaigiId, KaigiRecord},
+    };
     use iroha_crypto::{Algorithm, HashOf, KeyPair};
     use iroha_model_base::domain::DomainId;
     use tempfile::tempdir;
@@ -494,6 +502,7 @@ mod tests {
             ended: false,
             is_host: false,
             active: false,
+            admission_granted: true,
             original_account: account(2),
             host: None,
             sequence: Some(1),
@@ -513,8 +522,10 @@ mod tests {
             "call_id": "kaigi.universal:standup",
             "privacy_mode": "private",
             "status": "active",
+            "expires_at_ms": 86400001,
             "is_host": false,
             "active": true,
+            "admission_granted": false,
             "original_account_id": (subject.to_string()),
             "host_account_id": (host.to_string()),
             "sequence": 3,
@@ -530,6 +541,17 @@ mod tests {
         assert_eq!(parsed.sequence, Some(3));
         assert!(parsed.active_commitment.is_some());
         assert_eq!(parsed.segments_recorded, 4);
+        let mut expired = response;
+        expired
+            .as_object_mut()
+            .unwrap()
+            .insert("status".into(), Value::from("expired"));
+        let parsed = CallStanding::from_response(&expired, crate::resolve_account_id_with).unwrap();
+        assert!(
+            parsed
+                .ensure_admissible(&call(), CallAction::Leave)
+                .is_err()
+        );
     }
 
     #[test]
@@ -553,6 +575,13 @@ mod tests {
         let mut ended = standing();
         ended.ended = true;
         assert!(ended.ensure_admissible(&id, CallAction::Join).is_err());
+
+        let mut waiting = standing();
+        waiting.admission_granted = false;
+        let reason = waiting
+            .ensure_admissible(&id, CallAction::Join)
+            .unwrap_err();
+        assert!(reason.to_string().contains("kaigi invite"));
 
         let mut joined = standing();
         joined.active = true;
@@ -639,8 +668,7 @@ mod tests {
             &host,
             &host,
             0,
-            KaigiAuthorizationActionV1::HostEnd,
-            &KaigiRecord::compute_roster_root(&[]),
+            KaigiAuthorizationStateV1::HostEnd(KaigiRecord::compute_roster_root(&[])),
         )
         .unwrap();
         let right = parse_secret(&"11".repeat(32)).unwrap();

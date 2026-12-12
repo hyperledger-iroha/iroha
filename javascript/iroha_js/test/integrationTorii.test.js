@@ -4705,6 +4705,7 @@ function assertKaigiRelaySummary(summary, label = "kaigi relay summary") {
   assert.ok(isNonEmptyString(summary.relay_id), `${label}.relay_id must be a string`);
   assert.ok(isNonEmptyString(summary.domain), `${label}.domain must be a string`);
   assertNonNegativeInteger(summary.bandwidth_class, `${label}.bandwidth_class`);
+  assert.ok(BigInt(summary.lease_expires_at_ms) >= 3_600_000n, `${label}.lease_expires_at_ms predates the earliest lease`);
   assert.ok(
     isNonEmptyString(summary.hpke_fingerprint_hex),
     `${label}.hpke_fingerprint_hex must be a string`,

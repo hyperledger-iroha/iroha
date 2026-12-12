@@ -375,6 +375,30 @@ impl SoracloudInrouPersistedStateV1<'_> {
             }
         }
 
+        // A signed topology pins the deployment active when that topology was
+        // admitted. Later activations cannot rewrite that signed manifest.
+        // The service history fold below validates every transition in this index.
+        let service_audit_events = self.service_audit_events.view();
+        let mut activations = BTreeMap::<&Name, BTreeMap<u64, &str>>::new();
+        for (sequence, event) in service_audit_events.iter() {
+            use iroha_data_model::soracloud::SoraServiceLifecycleActionV1 as Action;
+            if matches!(
+                event.action,
+                Action::Deploy | Action::Upgrade | Action::Rollback
+            ) {
+                activations
+                    .entry(&event.service_name)
+                    .or_default()
+                    .insert(*sequence, event.to_version.as_str());
+            }
+        }
+        let active_at = |service: &Name, sequence: u64| {
+            activations
+                .get(service)?
+                .range(..sequence)
+                .next_back()
+                .map(|(_, version)| *version)
+        };
         let app_infra_audit_events = self.app_infra_audit_events.view();
         for (sequence, event) in app_infra_audit_events.iter() {
             event.validate().map_err(|error| {
@@ -483,26 +507,11 @@ impl SoracloudInrouPersistedStateV1<'_> {
                 }
             }
             for service_ref in &state.manifest.services {
-                let deployment = service_deployments
-                    .get(&service_ref.service_name)
-                    .ok_or_else(|| {
-                        invalid_soracloud_state(
-                            "soracloud_app_infra_states",
-                            format!(
-                                "app `{}` service `{}` has no authoritative deployment",
-                                state.app_name, service_ref.service_name
-                            ),
-                        )
-                    })?;
-                if deployment.current_service_version != service_ref.service_version
-                    || deployment.current_service_manifest_hash != service_ref.service_manifest_hash
-                    || deployment.current_container_manifest_hash
-                        != service_ref.container_manifest_hash
-                {
+                if service_deployments.get(&service_ref.service_name).is_none() {
                     return Err(invalid_soracloud_state(
                         "soracloud_app_infra_states",
                         format!(
-                            "app `{}` service `{}` must exactly match its active deployment revision and manifest hashes",
+                            "app `{}` service `{}` has no authoritative deployment",
                             state.app_name, service_ref.service_name
                         ),
                     ));
@@ -520,6 +529,20 @@ impl SoracloudInrouPersistedStateV1<'_> {
                         ),
                     )
                 })?;
+                if active_at(&service_ref.service_name, state.updated_sequence)
+                    != Some(service_ref.service_version.as_str())
+                    || admitted_bundle.service_manifest_hash() != service_ref.service_manifest_hash
+                    || admitted_bundle.container_manifest_hash()
+                        != service_ref.container_manifest_hash
+                {
+                    return Err(invalid_soracloud_state(
+                        "soracloud_app_infra_states",
+                        format!(
+                            "app `{}` service `{}` must match the revision and manifest hashes active at topology admission",
+                            state.app_name, service_ref.service_name
+                        ),
+                    ));
+                }
                 if admitted_bundle.service.execution_plane != service_ref.execution_plane
                     || admitted_bundle.container.runtime != service_ref.runtime
                 {
@@ -658,9 +681,24 @@ impl SoracloudInrouPersistedStateV1<'_> {
                     "materialized bundle hash must equal the exact admitted Inrou bundle",
                 ));
             }
+            if matches!(
+                state.health_status,
+                iroha_data_model::soracloud::SoraServiceHealthStatusV1::Healthy
+                    | iroha_data_model::soracloud::SoraServiceHealthStatusV1::Degraded
+            ) && !service_deployments
+                .get(&state.service_name)
+                .and_then(|deployment| deployment.service_lease.as_ref())
+                .is_some_and(|lease| {
+                    crate::soracloud_runtime::inrou_runtime_has_open_checkpoint(lease, state)
+                })
+            {
+                return Err(invalid_soracloud_state(
+                    "soracloud_inrou_replica_runtime",
+                    "serving runtime state requires its exact open lease reporter checkpoint",
+                ));
+            }
         }
 
-        let service_audit_events = self.service_audit_events.view();
         let mut previous_service_event_height = 0_u64;
         let mut previous_service_event_timestamp_ms = 0_u64;
         for (sequence, event) in service_audit_events.iter() {
@@ -1205,6 +1243,93 @@ impl SoracloudInrouPersistedStateV1<'_> {
 
         let model_registries = self.model_registries.view();
         let model_weight_versions = self.model_weight_versions.view();
+        // Reconstruct each current pointer in order. A later promotion cannot
+        // justify an earlier rollback, and registration never changes selection.
+        use iroha_data_model::soracloud::{
+            SoraModelProvenanceKindV1 as Source, SoraModelWeightActionV1 as Action,
+        };
+        let mut selections = BTreeMap::new();
+        let mut promotions = BTreeMap::new();
+        let mut latest_updates = BTreeMap::new();
+        for (sequence, event) in model_weight_audit_events.iter() {
+            let registry = (&event.service_name, event.model_name.as_str());
+            let target = event.target_version.as_str();
+            let key = (registry.0, registry.1, target);
+            let weight = model_weight_versions
+                .get(&(
+                    event.service_name.to_string(),
+                    event.model_name.clone(),
+                    event.target_version.clone(),
+                ))
+                .ok_or_else(|| {
+                    invalid_soracloud_state(
+                        "soracloud_model_weight_audit_events",
+                        "model-weight audit event has no authoritative target weight",
+                    )
+                })?;
+            let bundle = service_revisions
+                .get(&(
+                    event.service_name.to_string(),
+                    event.service_version.clone(),
+                ))
+                .ok_or_else(|| {
+                    invalid_soracloud_state(
+                        "soracloud_model_weight_audit_events",
+                        "model-weight audit event references a missing revision",
+                    )
+                })?;
+            let capabilities = &bundle.container.capabilities;
+            let allowed = match weight.source_provenance.as_ref().map(|source| source.kind) {
+                Some(Source::TrainingJob) => capabilities.allow_model_training,
+                Some(Source::UserUpload) => {
+                    capabilities.allow_model_training || capabilities.allow_model_inference
+                }
+                _ => false,
+            };
+            if !allowed
+                || active_at(&event.service_name, *sequence) != Some(event.service_version.as_str())
+                || event.parent_version != weight.parent_version
+            {
+                return Err(invalid_soracloud_state(
+                    "soracloud_model_weight_audit_events",
+                    "model-weight audit event requires its active revision, source capability and lineage parent",
+                ));
+            }
+            let previous = selections.get(&registry).copied();
+            let valid = match event.action {
+                Action::Register => {
+                    weight.registered_sequence == *sequence
+                        && event.gate_approved.is_none()
+                        && event.rollback_reason.is_none()
+                        && event.current_version.as_deref() == previous
+                }
+                Action::Promote | Action::Rollback => {
+                    weight.registered_sequence < *sequence
+                        && previous != Some(target)
+                        && event.current_version.as_deref() == Some(target)
+                        && if event.action == Action::Promote {
+                            event.gate_approved == Some(true) && event.rollback_reason.is_none()
+                        } else {
+                            event.gate_approved.is_none()
+                                && event.rollback_reason.is_some()
+                                && promotions.contains_key(&key)
+                        }
+                }
+            };
+            if !valid {
+                return Err(invalid_soracloud_state(
+                    "soracloud_model_weight_audit_events",
+                    "model-weight selection requires an approved promotion or a rollback to a previously promoted weight",
+                ));
+            }
+            if event.action == Action::Promote {
+                promotions.insert(key, *sequence);
+            }
+            if event.action != Action::Register {
+                selections.insert(registry, target);
+            }
+            latest_updates.insert(registry, *sequence);
+        }
         for (key, registry) in model_registries.iter() {
             registry.validate().map_err(|error| {
                 invalid_soracloud_state("soracloud_model_registries", error.to_string())
@@ -1249,14 +1374,9 @@ impl SoracloudInrouPersistedStateV1<'_> {
                     "model registry must exactly match its updated_sequence audit projection",
                 ));
             }
-            let latest_sequence = model_weight_audit_events
-                .iter()
-                .filter_map(|(sequence, event)| {
-                    (event.service_name == registry.service_name
-                        && event.model_name == registry.model_name)
-                        .then_some(*sequence)
-                })
-                .max();
+            let latest_sequence = latest_updates
+                .get(&(&registry.service_name, registry.model_name.as_str()))
+                .copied();
             if latest_sequence != Some(registry.updated_sequence) {
                 return Err(invalid_soracloud_state(
                     "soracloud_model_registries",
@@ -1364,6 +1484,8 @@ impl SoracloudInrouPersistedStateV1<'_> {
             if registered_event.action
                 != iroha_data_model::soracloud::SoraModelWeightActionV1::Register
                 || registered_event.service_name != weight.service_name
+                || active_at(&weight.service_name, weight.registered_sequence)
+                    != Some(registered_event.service_version.as_str())
                 || registered_event.model_name != weight.model_name
                 || registered_event.target_version != weight.weight_version
                 || registered_event.parent_version != weight.parent_version
@@ -1422,73 +1544,21 @@ impl SoracloudInrouPersistedStateV1<'_> {
                         "promoted model weight must exactly match its promotion audit event",
                     ));
                 }
-                let latest_promotion = model_weight_audit_events
-                    .iter()
-                    .filter_map(|(sequence, event)| {
-                        (event.action
-                            == iroha_data_model::soracloud::SoraModelWeightActionV1::Promote
-                            && event.service_name == weight.service_name
-                            && event.model_name == weight.model_name
-                            && event.target_version == weight.weight_version)
-                            .then_some(*sequence)
-                    })
-                    .max();
-                if latest_promotion != Some(promoted_sequence) {
-                    return Err(invalid_soracloud_state(
-                        "soracloud_model_weight_versions",
-                        "promoted_sequence must be the latest promotion of that model weight",
-                    ));
-                }
-            }
-        }
-        for event in model_weight_audit_events
-            .iter()
-            .map(|(_sequence, event)| event)
-        {
-            let weight = model_weight_versions
-                .get(&(
-                    event.service_name.as_ref().to_owned(),
-                    event.model_name.clone(),
-                    event.target_version.clone(),
-                ))
-                .ok_or_else(|| {
-                    invalid_soracloud_state(
-                        "soracloud_model_weight_audit_events",
-                        "model-weight audit event has no authoritative target weight",
-                    )
-                })?;
-            if service_revisions
-                .get(&(
-                    event.service_name.as_ref().to_owned(),
-                    event.service_version.clone(),
-                ))
-                .is_none()
-                || event.parent_version != weight.parent_version
-            {
+            } else if registered_event.service_version != weight.service_version {
                 return Err(invalid_soracloud_state(
-                    "soracloud_model_weight_audit_events",
-                    "model-weight audit event references a missing revision or wrong lineage parent",
+                    "soracloud_model_weight_versions",
+                    "unpromoted weight must retain its registration revision",
                 ));
             }
-            let action_shape_is_valid = match event.action {
-                iroha_data_model::soracloud::SoraModelWeightActionV1::Register => {
-                    event.gate_approved.is_none() && event.rollback_reason.is_none()
-                }
-                iroha_data_model::soracloud::SoraModelWeightActionV1::Promote => {
-                    event.gate_approved == Some(true)
-                        && event.rollback_reason.is_none()
-                        && event.current_version.as_deref() == Some(event.target_version.as_str())
-                }
-                iroha_data_model::soracloud::SoraModelWeightActionV1::Rollback => {
-                    event.gate_approved.is_none()
-                        && event.rollback_reason.is_some()
-                        && event.current_version.as_deref() == Some(event.target_version.as_str())
-                }
-            };
-            if !action_shape_is_valid {
+            let key = (
+                &weight.service_name,
+                weight.model_name.as_str(),
+                weight.weight_version.as_str(),
+            );
+            if promotions.get(&key).copied() != weight.promoted_sequence {
                 return Err(invalid_soracloud_state(
-                    "soracloud_model_weight_audit_events",
-                    "model-weight audit event fields do not match its lifecycle action",
+                    "soracloud_model_weight_versions",
+                    "promoted_sequence must be the latest promotion of that model weight",
                 ));
             }
         }
@@ -1538,6 +1608,8 @@ impl SoracloudInrouPersistedStateV1<'_> {
             if registered_event.action
                 != iroha_data_model::soracloud::SoraModelArtifactActionV1::Register
                 || registered_event.service_name != artifact.service_name
+                || active_at(&artifact.service_name, artifact.registered_sequence)
+                    != Some(registered_event.service_version.as_str())
                 || registered_event.model_name != artifact.model_name
                 || registered_event.training_job_id != artifact.artifact_id
             {
@@ -1553,6 +1625,25 @@ impl SoracloudInrouPersistedStateV1<'_> {
                     version.clone(),
                 ))
             });
+            // Training registration precedes consumption. Bind the current record's
+            // last-update revision to the consuming weight's registration, leaving
+            // the original event unconsumed. User uploads register already consumed.
+            let last_update_version = match (source.kind, linked_weight) {
+                (
+                    iroha_data_model::soracloud::SoraModelProvenanceKindV1::TrainingJob,
+                    Some(weight),
+                ) => model_weight_audit_events
+                    .get(&weight.registered_sequence)
+                    .filter(|event| event.sequence > artifact.registered_sequence)
+                    .map(|event| &event.service_version),
+                _ => Some(&registered_event.service_version),
+            };
+            if last_update_version != Some(&artifact.service_version) {
+                return Err(invalid_soracloud_state(
+                    "soracloud_model_artifacts",
+                    "model artifact must bind its exact registration or later consumption revision",
+                ));
+            }
             match source.kind {
                 iroha_data_model::soracloud::SoraModelProvenanceKindV1::TrainingJob => {
                     let source_matches = source.id == artifact.training_job_id;
@@ -1685,19 +1776,9 @@ impl SoracloudInrouPersistedStateV1<'_> {
                     event.service_version.clone(),
                 ))
                 .is_none()
-                || (
-                    event.sequence,
-                    &event.service_version,
-                    &event.model_name,
-                    &event.training_job_id,
-                    &event.consumed_by_version,
-                ) != (
-                    artifact.registered_sequence,
-                    &artifact.service_version,
-                    &artifact.model_name,
-                    &artifact.artifact_id,
-                    &artifact.consumed_by_version,
-                )
+                || event.sequence != artifact.registered_sequence
+                || event.model_name != artifact.model_name
+                || event.training_job_id != artifact.artifact_id
             {
                 return Err(invalid_soracloud_state(
                     "soracloud_model_artifact_audit_events",
@@ -2873,13 +2954,10 @@ fn validate_soracloud_service_deployment_history(
                         usage.finalize_reporter,
                         &event.to_version,
                         folded_rollout.as_ref(),
-                    ) || assignment_bundle.service.execution_plane
-                        != iroha_data_model::soracloud::SoraServiceExecutionPlaneV1::HttpService
-                        || assignment_bundle.container.runtime
-                            != iroha_data_model::soracloud::SoraContainerRuntimeV1::Inrou
-                        || usage.assignment.placement.replica_slot
-                            > assignment_bundle.service.replicas.get()
-                        || usage.assignment.placement_reconciled_at_ms > event.block_timestamp_ms
+                    ) || !lease_usage_assignment_matches_bundle(
+                        &usage.assignment,
+                        assignment_bundle,
+                    ) || usage.assignment.placement_reconciled_at_ms > event.block_timestamp_ms
                     {
                         return Err(invalid_soracloud_state(
                             "soracloud_service_audit_events",
@@ -3575,80 +3653,152 @@ fn validate_soracloud_agent_apartment_records(
                 "autonomy history must exactly match checkpoint keys, byte accounting, and budget projections",
             ));
         }
-        for request in apartment.pending_wallet_requests.values() {
-            let event = agent_apartment_audit_events
-                .get(&request.created_sequence)
+        // Wallet IDs are signed client inputs. Replay each apartment in audit
+        // order so a direct approval is valid only while auto-approval was active.
+        use iroha_data_model::soracloud::{
+            SoraAgentApartmentActionV1 as AgentAction, SoraAgentWalletSpendRequestV1,
+        };
+        let declared = |name: &str| {
+            apartment
+                .manifest
+                .policy_capabilities
+                .iter()
+                .any(|capability| capability.as_ref() == name)
+        };
+        let mut wallet_sign = declared("wallet.sign");
+        let mut auto_approve = declared("wallet.auto_approve");
+        let mut used_request_ids = std::collections::BTreeSet::new();
+        let mut pending = BTreeMap::new();
+        let mut projected_wallet_daily_spend = BTreeMap::<String, (String, u64, Quantity)>::new();
+        for (_, event) in agent_apartment_audit_events
+            .iter()
+            .filter(|(_, event)| event.apartment_name == apartment.manifest.apartment_name)
+        {
+            match event.action {
+                AgentAction::PolicyRevoked => {
+                    match event.capability.as_deref() {
+                        Some("wallet.sign") => wallet_sign = false,
+                        Some("wallet.auto_approve") => auto_approve = false,
+                        _ => {}
+                    }
+                    continue;
+                }
+                AgentAction::WalletSpendRequested | AgentAction::WalletSpendApproved => {}
+                _ => continue,
+            }
+            let (Some(request_id), Some(asset_definition), Some(amount)) = (
+                event.request_id.as_deref(),
+                event.asset_definition.as_deref(),
+                event.amount.as_ref(),
+            ) else {
+                return Err(invalid_soracloud_state(
+                    "soracloud_agent_apartment_audit_events",
+                    "wallet spend must carry its signed request ID, asset and amount",
+                ));
+            };
+            if !wallet_sign || event.sequence <= apartment.deployed_sequence {
+                return Err(invalid_soracloud_state(
+                    "soracloud_agent_apartment_audit_events",
+                    "wallet spend requires an active wallet.sign capability",
+                ));
+            }
+            // An alias may have expired or changed owners after this event.
+            // The event commits the exact limit selected at its own block.
+            let resolved = AssetDefinitionId::parse_address_literal(asset_definition)
+                .ok()
+                .filter(|id| id.to_string() == asset_definition)
                 .ok_or_else(|| {
                     invalid_soracloud_state(
-                        "soracloud_agent_apartments",
-                        "pending wallet request is missing its creation audit event",
+                        "soracloud_agent_apartment_audit_events",
+                        "wallet event must identify a canonical resolved asset",
                     )
                 })?;
-            if event.action
-                != iroha_data_model::soracloud::SoraAgentApartmentActionV1::WalletSpendRequested
-                || event.apartment_name != apartment.manifest.apartment_name
-                || event.request_id.as_deref() != Some(request.request_id.as_str())
-                || event.asset_definition.as_deref() != Some(request.asset_definition.as_str())
-                || event.amount.as_ref() != Some(&request.amount)
-            {
-                return Err(invalid_soracloud_state(
-                    "soracloud_agent_apartments",
-                    "pending wallet request must exactly match its creation audit event",
-                ));
-            }
-        }
-        let mut approved_wallet_request_ids = std::collections::BTreeSet::new();
-        let mut projected_wallet_daily_spend = BTreeMap::<String, (String, u64, Quantity)>::new();
-        for (_sequence, event) in agent_apartment_audit_events.iter().filter(
-            |(_sequence, event)| {
-                event.apartment_name == apartment.manifest.apartment_name
-                    && event.action
-                        == iroha_data_model::soracloud::SoraAgentApartmentActionV1::WalletSpendApproved
-            },
-        ) {
-            let request_id = event.request_id.as_deref().ok_or_else(|| {
-                invalid_soracloud_state(
-                    "soracloud_agent_apartment_audit_events",
-                    "wallet-spend approval is missing request_id",
-                )
-            })?;
-            if !approved_wallet_request_ids.insert(request_id.to_owned()) {
-                return Err(invalid_soracloud_state(
-                    "soracloud_agent_apartment_audit_events",
-                    "wallet request_id must not be approved more than once",
-                ));
-            }
-            let asset_definition = event.asset_definition.as_deref().ok_or_else(|| {
-                invalid_soracloud_state(
-                    "soracloud_agent_apartment_audit_events",
-                    "wallet-spend approval is missing asset_definition",
-                )
-            })?;
-            let amount = event.amount.as_ref().ok_or_else(|| {
-                invalid_soracloud_state(
-                    "soracloud_agent_apartment_audit_events",
-                    "wallet-spend approval is missing amount",
-                )
-            })?;
-            let day_bucket = crate::smartcontracts::isi::soracloud::wallet_day_bucket(
-                event.block_timestamp_ms,
-            );
+            let limit = apartment
+                .manifest
+                .spend_limits
+                .iter()
+                .find(|limit| {
+                    let literal = limit.asset_definition.trim();
+                    let matches = match AssetDefinitionId::parse_address_literal(literal) {
+                        Ok(id) => id == resolved,
+                        Err(_) => literal
+                            .parse::<iroha_data_model::asset::AssetDefinitionAlias>()
+                            .is_ok(),
+                    };
+                    matches
+                        && event.payload_hash
+                            == Some(
+                                crate::smartcontracts::isi::soracloud::wallet_limit_commitment(
+                                    asset_definition,
+                                    limit,
+                                ),
+                            )
+                })
+                .ok_or_else(|| {
+                    invalid_soracloud_state(
+                        "soracloud_agent_apartment_audit_events",
+                        "wallet event must bind the exact manifest spend limit",
+                    )
+                })?;
+            let day_bucket =
+                crate::smartcontracts::isi::soracloud::wallet_day_bucket(event.block_timestamp_ms);
             let aggregate_key = format!("{asset_definition}:{day_bucket}");
-            if let Some((_asset, _day, spent)) =
-                projected_wallet_daily_spend.get_mut(&aggregate_key)
-            {
-                *spent = spent.checked_add(amount).map_err(|error| {
+            let projected = match projected_wallet_daily_spend.get(&aggregate_key) {
+                Some((_, _, spent)) => spent.checked_add(amount).map_err(|error| {
                     invalid_soracloud_state(
                         "soracloud_agent_apartments",
                         format!("wallet daily-spend projection overflows: {error}"),
                     )
-                })?;
-            } else {
-                projected_wallet_daily_spend.insert(
-                    aggregate_key,
-                    (asset_definition.to_owned(), day_bucket, amount.clone()),
-                );
+                })?,
+                None => amount.clone(),
+            };
+            if *amount > limit.max_per_tx || projected > limit.max_per_day {
+                return Err(invalid_soracloud_state(
+                    "soracloud_agent_apartment_audit_events",
+                    "wallet spend exceeds its committed per-transaction or daily limit",
+                ));
             }
+            if event.action == AgentAction::WalletSpendRequested {
+                if auto_approve || !used_request_ids.insert(request_id) {
+                    return Err(invalid_soracloud_state(
+                        "soracloud_agent_apartment_audit_events",
+                        "pending wallet request requires a fresh ID and manual approval policy",
+                    ));
+                }
+                pending.insert(
+                    request_id.to_owned(),
+                    SoraAgentWalletSpendRequestV1 {
+                        request_id: request_id.to_owned(),
+                        asset_definition: asset_definition.to_owned(),
+                        amount: amount.clone(),
+                        created_sequence: event.sequence,
+                    },
+                );
+                continue;
+            }
+            let approved = if auto_approve {
+                used_request_ids.insert(request_id)
+            } else {
+                pending.remove(request_id).is_some_and(|request| {
+                    request.asset_definition == asset_definition && request.amount == *amount
+                })
+            };
+            if !approved {
+                return Err(invalid_soracloud_state(
+                    "soracloud_agent_apartment_audit_events",
+                    "wallet approval requires a fresh automatic spend or an exact pending request",
+                ));
+            }
+            projected_wallet_daily_spend.insert(
+                aggregate_key,
+                (asset_definition.to_owned(), day_bucket, projected),
+            );
+        }
+        if apartment.pending_wallet_requests != pending {
+            return Err(invalid_soracloud_state(
+                "soracloud_agent_apartments",
+                "pending wallet requests must equal the unapproved request-event projection",
+            ));
         }
         if apartment.wallet_daily_spend.len() != projected_wallet_daily_spend.len() {
             return Err(invalid_soracloud_state(
@@ -3922,96 +4072,6 @@ fn validate_soracloud_agent_apartment_history(
                     ));
                 }
             }
-            iroha_data_model::soracloud::SoraAgentApartmentActionV1::WalletSpendRequested => {
-                let request_id = event.request_id.as_deref().ok_or_else(|| {
-                    invalid_soracloud_state(
-                        "soracloud_agent_apartment_audit_events",
-                        "wallet-spend request audit event is missing request_id",
-                    )
-                })?;
-                let asset_definition = event.asset_definition.as_deref().ok_or_else(|| {
-                    invalid_soracloud_state(
-                        "soracloud_agent_apartment_audit_events",
-                        "wallet-spend request audit event is missing asset_definition",
-                    )
-                })?;
-                let amount = event.amount.as_ref().ok_or_else(|| {
-                    invalid_soracloud_state(
-                        "soracloud_agent_apartment_audit_events",
-                        "wallet-spend request audit event is missing amount",
-                    )
-                })?;
-                let expected_request_id =
-                    format!("{}:wallet:{}", event.apartment_name, event.sequence);
-                let retained_pending = apartment
-                    .pending_wallet_requests
-                    .get(request_id)
-                    .is_some_and(|request| {
-                        request.created_sequence == event.sequence
-                            && request.asset_definition == asset_definition
-                            && &request.amount == amount
-                    });
-                let later_approval = agent_apartment_audit_events.iter().any(
-                    |(sequence, candidate)| {
-                        *sequence > event.sequence
-                            && candidate.action
-                                == iroha_data_model::soracloud::SoraAgentApartmentActionV1::WalletSpendApproved
-                            && candidate.apartment_name == event.apartment_name
-                            && candidate.request_id.as_deref() == Some(request_id)
-                            && candidate.asset_definition.as_deref()
-                                == Some(asset_definition)
-                            && candidate.amount.as_ref() == Some(amount)
-                    },
-                );
-                if request_id != expected_request_id || !(retained_pending || later_approval) {
-                    return Err(invalid_soracloud_state(
-                        "soracloud_agent_apartment_audit_events",
-                        "wallet-spend request must have its canonical id and remain pending or resolve to an exact later approval",
-                    ));
-                }
-            }
-            iroha_data_model::soracloud::SoraAgentApartmentActionV1::WalletSpendApproved => {
-                let request_id = event.request_id.as_deref().ok_or_else(|| {
-                    invalid_soracloud_state(
-                        "soracloud_agent_apartment_audit_events",
-                        "wallet-spend approval audit event is missing request_id",
-                    )
-                })?;
-                let asset_definition = event.asset_definition.as_deref().ok_or_else(|| {
-                    invalid_soracloud_state(
-                        "soracloud_agent_apartment_audit_events",
-                        "wallet-spend approval audit event is missing asset_definition",
-                    )
-                })?;
-                let amount = event.amount.as_ref().ok_or_else(|| {
-                    invalid_soracloud_state(
-                        "soracloud_agent_apartment_audit_events",
-                        "wallet-spend approval audit event is missing amount",
-                    )
-                })?;
-                let auto_approved_id =
-                    format!("{}:wallet:{}", event.apartment_name, event.sequence);
-                let matching_request = agent_apartment_audit_events.iter().any(
-                    |(sequence, candidate)| {
-                        *sequence < event.sequence
-                            && candidate.action
-                                == iroha_data_model::soracloud::SoraAgentApartmentActionV1::WalletSpendRequested
-                            && candidate.apartment_name == event.apartment_name
-                            && candidate.request_id.as_deref() == Some(request_id)
-                            && candidate.asset_definition.as_deref()
-                                == Some(asset_definition)
-                        && candidate.amount.as_ref() == Some(amount)
-                    },
-                );
-                if apartment.pending_wallet_requests.contains_key(request_id)
-                    || (request_id != auto_approved_id && !matching_request)
-                {
-                    return Err(invalid_soracloud_state(
-                        "soracloud_agent_apartment_audit_events",
-                        "wallet-spend approval must consume pending state and be canonical auto-approval or resolve an exact prior request",
-                    ));
-                }
-            }
             iroha_data_model::soracloud::SoraAgentApartmentActionV1::MessageEnqueued => {
                 let request_id = event.request_id.as_deref().ok_or_else(|| {
                     invalid_soracloud_state(
@@ -4128,6 +4188,31 @@ fn validate_soracloud_agent_apartment_history(
     Ok(())
 }
 
+fn lease_usage_assignment_matches_bundle(
+    assignment: &iroha_data_model::soracloud::SoraServiceLeaseReporterAssignmentV1,
+    bundle: &SoraDeploymentBundleV1,
+) -> bool {
+    use iroha_data_model::soracloud::{SoraContainerRuntimeV1, SoraServiceExecutionPlaneV1};
+
+    // Even a late terminal event carries the original available assignment.
+    // Its host may since have withdrawn its capability or lost its placement.
+    let placement = &assignment.placement;
+    assignment.service_version == bundle.service.service_version
+        && bundle.service.execution_plane == SoraServiceExecutionPlaneV1::HttpService
+        && bundle.container.runtime == SoraContainerRuntimeV1::Inrou
+        && (1..=bundle.service.replicas.get()).contains(&placement.replica_slot)
+        && placement.host_availability.is_available()
+        && bundle.service.placement_targets.iter().any(|target| {
+            target.validator_account_id == placement.validator_account_id
+                && target.peer_id == placement.peer_id
+        })
+        && bundle.container.inrou.as_ref().is_some_and(|inrou| {
+            inrou
+                .guest_images
+                .contains_key(&placement.selected_guest_isa)
+        })
+}
+
 fn lease_usage_assignment_version_is_writer_reachable(
     assignment_service_version: &str,
     finalize_reporter: bool,
@@ -4167,13 +4252,26 @@ fn replay_soracloud_service_lease_usage(
     accounted_storage_bytes: u64,
 ) -> Result<iroha_data_model::soracloud::SoraServiceLeaseStateV1, String> {
     use iroha_data_model::soracloud::{
-        SORA_SERVICE_LEASE_MAX_EGRESS_BYTES_PER_REPORTER_BLOCK_V1,
         SORA_SERVICE_LEASE_MAX_EGRESS_REPORTER_CHECKPOINTS_V1, SoraServiceLeaseEgressCheckpointV1,
-        SoraServiceLeaseStatusV1,
+        SoraServiceLeaseReporterAssignmentV1, SoraServiceLeaseStatusV1,
     };
 
     if prior.status == SoraServiceLeaseStatusV1::Suspended {
         return Err("suspended hosted-service leases have no first-release writer".to_owned());
+    }
+    if !usage.finalize_reporter
+        && !prior
+            .is_active_at(block_height, accounted_storage_bytes)
+            .map_err(|error| error.to_string())?
+    {
+        return Err("only terminal reports may settle an inactive hosted-service lease".to_owned());
+    }
+    let belongs_to_lease = |assignment: &SoraServiceLeaseReporterAssignmentV1| {
+        assignment.placement.economic_clock == prior.economic_clock
+            && assignment.placement.lease_started_height == prior.lease_started_height
+    };
+    if !belongs_to_lease(&usage.assignment) {
+        return Err("lease usage assignment belongs to another economic lease".to_owned());
     }
     let mut next = prior.clone();
     if usage.reporting_epoch == prior.reporting_epoch {
@@ -4219,8 +4317,10 @@ fn replay_soracloud_service_lease_usage(
             }
             let delta = usage.replica_accounted_egress_bytes - checkpoint.accounted_egress_bytes;
             let elapsed_blocks = block_height.saturating_sub(checkpoint.last_updated_height);
-            let maximum_delta = elapsed_blocks
-                .saturating_mul(SORA_SERVICE_LEASE_MAX_EGRESS_BYTES_PER_REPORTER_BLOCK_V1);
+            let maximum_delta = crate::soracloud_runtime::maximum_reporter_delta(
+                elapsed_blocks,
+                usage.finalize_reporter,
+            );
             if delta > maximum_delta {
                 return Err("lease usage exceeds the elapsed-block egress bound".to_owned());
             }
@@ -4265,15 +4365,16 @@ fn replay_soracloud_service_lease_usage(
                 "lease rollover trigger is not the one canonical successor transition".to_owned(),
             );
         }
-        if next
-            .egress_reporter_checkpoints
-            .iter()
-            .any(|checkpoint| !checkpoint.finalize_reporter)
-        {
-            return Err(
-                "every prior-epoch reporter checkpoint must be finalized before rollover"
-                    .to_owned(),
-            );
+        for checkpoint in &next.egress_reporter_checkpoints {
+            if !checkpoint.finalize_reporter {
+                return Err(
+                    "every prior-epoch reporter checkpoint must be finalized before rollover"
+                        .to_owned(),
+                );
+            }
+            if !belongs_to_lease(&checkpoint.assignment) {
+                return Err("rollover cannot settle another economic lease".to_owned());
+            }
         }
         let settled_delta = next
             .egress_reporter_checkpoints
@@ -4286,10 +4387,9 @@ fn replay_soracloud_service_lease_usage(
             .settled_egress_bytes
             .checked_add(settled_delta)
             .ok_or_else(|| "cumulative lease settlement overflows u128".to_owned())?;
-        if (
-            rollover.lease_started_height,
-            rollover.previous_reporting_epoch,
-        ) != (prior.lease_started_height, prior.reporting_epoch)
+        if rollover.economic_clock != prior.economic_clock
+            || rollover.lease_started_height != prior.lease_started_height
+            || rollover.previous_reporting_epoch != prior.reporting_epoch
             || rollover.new_reporting_epoch != successor
             || rollover.reporter_account_id != usage.assignment.placement.validator_account_id
             || rollover.active_service_version != usage.assignment.service_version
@@ -4332,28 +4432,14 @@ fn replay_soracloud_service_lease_usage(
     });
     next.refresh_accounted_egress_bytes()
         .map_err(|error| error.to_string())?;
-    match next
-        .status_at(block_height, accounted_storage_bytes)
-        .map_err(|error| error.to_string())?
-    {
-        SoraServiceLeaseStatusV1::Active => {
-            next.status = SoraServiceLeaseStatusV1::Active;
-            next.last_status_reason = None;
-        }
-        SoraServiceLeaseStatusV1::Exhausted => {
-            next.status = SoraServiceLeaseStatusV1::Exhausted;
-            next.last_status_reason =
-                Some("prepaid runtime balance exhausted by accounted egress usage".to_owned());
-        }
-        SoraServiceLeaseStatusV1::Expired => {
-            next.status = SoraServiceLeaseStatusV1::Expired;
-            next.last_status_reason =
-                Some("service lease expired before additional usage could be billed".to_owned());
-        }
-        SoraServiceLeaseStatusV1::Suspended => {
-            return Err("suspended hosted-service lease is not replayable in v1".to_owned());
-        }
-    }
+    next.validate_egress_allocation(accounted_storage_bytes)
+        .map_err(|error| error.to_string())?;
+    crate::smartcontracts::isi::soracloud::refresh_hosted_lease_status(
+        &mut next,
+        block_height,
+        accounted_storage_bytes,
+    )
+    .map_err(|error| error.to_string())?;
     Ok(next)
 }
 
@@ -4362,7 +4448,7 @@ mod soracloud_service_lease_replay_tests {
     use core::num::NonZeroU16;
 
     use super::{
-        lease_rollover_extends_settlement_chain,
+        lease_rollover_extends_settlement_chain, lease_usage_assignment_matches_bundle,
         lease_usage_assignment_version_is_writer_reachable, replay_soracloud_service_lease_usage,
     };
     use iroha_crypto::{Algorithm, Hash, KeyPair};
@@ -4434,6 +4520,85 @@ mod soracloud_service_lease_replay_tests {
     }
 
     #[test]
+    fn replay_requires_the_original_available_target_and_guest_in_the_admitted_revision() {
+        let mut bundle = crate::state::tests::sample_snapshot_hosted_service_bundle();
+        let target = bundle
+            .service
+            .placement_targets
+            .first()
+            .expect("admitted host");
+        let foreign = sample_assignment(&bundle.service.service_version);
+        let mut assignment = foreign.clone();
+        assignment.placement.validator_account_id = target.validator_account_id.clone();
+        assert!(!lease_usage_assignment_matches_bundle(&assignment, &bundle));
+        assignment.placement.peer_id = target.peer_id.clone();
+        assert!(lease_usage_assignment_matches_bundle(&assignment, &bundle));
+
+        let mut forged = assignment.clone();
+        forged.placement.validator_account_id = foreign.placement.validator_account_id;
+        assert!(!lease_usage_assignment_matches_bundle(&forged, &bundle));
+        forged = assignment.clone();
+        forged.placement.host_availability = SoraInrouReplicaHostAvailabilityV1::Unavailable;
+        assert!(!lease_usage_assignment_matches_bundle(&forged, &bundle));
+        forged = assignment.clone();
+        forged.placement.replica_slot = 2;
+        assert!(!lease_usage_assignment_matches_bundle(&forged, &bundle));
+
+        bundle
+            .container
+            .inrou
+            .as_mut()
+            .expect("Inrou revision")
+            .guest_images
+            .remove(&assignment.placement.selected_guest_isa);
+        assert!(!lease_usage_assignment_matches_bundle(&assignment, &bundle));
+    }
+
+    #[test]
+    fn replay_keeps_other_slots_independent_and_preserves_original_assignment_evidence() {
+        let first = sample_assignment("current");
+        let mut lease = finalized_lease(first.clone());
+        lease.replica_count = NonZeroU16::new(2).expect("two replicas");
+        lease.egress_reporter_checkpoints[0].finalize_reporter = false;
+        let mut second = first.clone();
+        second.placement.replica_slot = 2;
+        second.placement.placement_incarnation = Hash::new(b"second-placement");
+        let other_host = KeyPair::try_from_seed(vec![92; 32], Algorithm::Ed25519)
+            .expect("derive second lease reporter");
+        second.placement.validator_account_id = AccountId::new(other_host.public_key().clone());
+        second.placement.peer_id = PeerId::from(other_host.public_key().clone()).to_string();
+        let opener = SoraServiceLeaseUsageAuditV1 {
+            schema_version: SORA_SERVICE_LEASE_USAGE_AUDIT_VERSION_V1,
+            reporting_epoch: 1,
+            assignment: second,
+            replica_accounted_egress_bytes: 0,
+            finalize_reporter: false,
+        };
+        let opened = replay_soracloud_service_lease_usage(&lease, &opener, None, 11, 0)
+            .expect("a second slot may open independently of the first");
+        let mut terminal = SoraServiceLeaseUsageAuditV1 {
+            assignment: first.clone(),
+            replica_accounted_egress_bytes: 11,
+            finalize_reporter: true,
+            ..opener
+        };
+        terminal.assignment.placement_reconciled_at_ms += 1;
+        assert!(
+            replay_soracloud_service_lease_usage(&opened, &terminal, None, 12, 0)
+                .expect_err("a new reconciliation timestamp cannot rewrite the original evidence")
+                .contains("originally admitted assignment")
+        );
+        terminal.assignment = first;
+        let settled = replay_soracloud_service_lease_usage(&opened, &terminal, None, 12, 0)
+            .expect("the original terminal assignment still settles");
+        assert!(settled.egress_reporter_checkpoints[0].finalize_reporter);
+        assert_eq!(
+            settled.egress_reporter_checkpoints[1],
+            opened.egress_reporter_checkpoints[1]
+        );
+    }
+
+    #[test]
     fn retired_revision_terminal_usage_remains_writer_reachable() {
         let assignment = sample_assignment("retired");
         assert!(lease_usage_assignment_version_is_writer_reachable(
@@ -4459,6 +4624,54 @@ mod soracloud_service_lease_replay_tests {
             terminal.egress_reporter_checkpoints[0].accounted_egress_bytes,
             11
         );
+
+        // After reserving 99 blocks of runtime, the whole epoch has one MiB.
+        lease.prepaid_runtime_balance = "0.100".parse().expect("one MiB after runtime");
+        let mut at_limit = usage;
+        at_limit.replica_accounted_egress_bytes = 1 << 20;
+        let exhausted = replay_soracloud_service_lease_usage(&lease, &at_limit, None, 11, 0)
+            .expect("the last funded byte is replayable");
+        assert_eq!(exhausted.status, SoraServiceLeaseStatusV1::Exhausted);
+        let mut reopen = at_limit.clone();
+        reopen.finalize_reporter = false;
+        assert!(
+            replay_soracloud_service_lease_usage(&exhausted, &reopen, None, 12, 0)
+                .expect_err("an exhausted reporter cannot reopen at its terminal value")
+                .contains("inactive hosted-service lease")
+        );
+        at_limit.replica_accounted_egress_bytes += 1;
+        assert!(
+            replay_soracloud_service_lease_usage(&lease, &at_limit, None, 11, 0)
+                .expect_err("terminal updates cannot consume the reserved runtime budget")
+                .contains("fixed egress allocation")
+        );
+    }
+
+    #[test]
+    fn replay_allows_only_terminal_usage_at_lease_expiry() {
+        let assignment = sample_assignment("current");
+        let mut lease = finalized_lease(assignment.clone());
+        lease.egress_reporter_checkpoints[0].finalize_reporter = false;
+        let expiry = lease.lease_expires_height;
+        let mut usage = SoraServiceLeaseUsageAuditV1 {
+            schema_version: SORA_SERVICE_LEASE_USAGE_AUDIT_VERSION_V1,
+            reporting_epoch: 1,
+            assignment,
+            replica_accounted_egress_bytes: 11,
+            finalize_reporter: false,
+        };
+        replay_soracloud_service_lease_usage(&lease, &usage, None, expiry - 1, 0)
+            .expect("active usage is valid until expiry");
+        assert!(
+            replay_soracloud_service_lease_usage(&lease, &usage, None, expiry, 0)
+                .expect_err("active billing stops exactly at expiry")
+                .contains("inactive hosted-service lease")
+        );
+        usage.finalize_reporter = true;
+        let terminal = replay_soracloud_service_lease_usage(&lease, &usage, None, expiry, 0)
+            .expect("an outstanding terminal report still settles");
+        assert_eq!(terminal.status, SoraServiceLeaseStatusV1::Expired);
+        assert_eq!(terminal.accounted_egress_bytes, 11);
     }
 
     #[test]
@@ -4507,38 +4720,40 @@ mod soracloud_service_lease_replay_tests {
             replica_accounted_egress_bytes: 0,
             finalize_reporter: false,
         };
-        let opened = replay_soracloud_service_lease_usage(&lease, &usage, None, 11, 0)
+        assert!(
+            replay_soracloud_service_lease_usage(&lease, &usage, None, 11, 0)
+                .expect_err("a replacement cannot share an open slot with its predecessor")
+                .contains("different custodian")
+        );
+        let terminal = SoraServiceLeaseUsageAuditV1 {
+            assignment: original,
+            replica_accounted_egress_bytes: 11,
+            finalize_reporter: true,
+            ..usage.clone()
+        };
+        let finalized = replay_soracloud_service_lease_usage(&lease, &terminal, None, 11, 0)
+            .expect("the predecessor can deliver its exact terminal usage before replacement");
+        let opened = replay_soracloud_service_lease_usage(&finalized, &usage, None, 12, 0)
             .expect("the replacement placement opens its own zero counter");
         opened
             .validate()
             .expect("replacement checkpoints remain canonically ordered");
         assert_eq!(opened.egress_reporter_checkpoints.len(), 2);
-        assert_eq!(opened.accounted_egress_bytes, 10);
+        assert_eq!(opened.accounted_egress_bytes, 11);
         assert_eq!(
             opened.egress_reporter_checkpoints[0].assignment,
             replacement
         );
         assert_eq!(
             opened.egress_reporter_checkpoints[1],
-            lease.egress_reporter_checkpoints[0]
+            finalized.egress_reporter_checkpoints[0]
         );
-
-        usage.assignment = original;
-        usage.replica_accounted_egress_bytes = 11;
-        usage.finalize_reporter = true;
-        let finalized = replay_soracloud_service_lease_usage(&opened, &usage, None, 12, 0)
-            .expect("the predecessor can deliver its exact terminal usage after replacement");
-        assert_eq!(
-            finalized.egress_reporter_checkpoints[0],
-            opened.egress_reporter_checkpoints[0]
-        );
-        assert!(finalized.egress_reporter_checkpoints[1].finalize_reporter);
-        assert_eq!(finalized.accounted_egress_bytes, 11);
+        assert!(opened.egress_reporter_checkpoints[1].finalize_reporter);
 
         usage.assignment = replacement;
         usage.replica_accounted_egress_bytes = 1;
         usage.finalize_reporter = false;
-        let increased = replay_soracloud_service_lease_usage(&finalized, &usage, None, 13, 0)
+        let increased = replay_soracloud_service_lease_usage(&opened, &usage, None, 13, 0)
             .expect("the replacement counter increases independently");
         increased
             .validate()
@@ -4604,6 +4819,23 @@ mod soracloud_service_lease_replay_tests {
         rolled.validate().expect("valid successor lease");
         assert_eq!(rolled.egress_reporter_checkpoints[0].assignment, assignment);
         assert_eq!(rolled.accounted_egress_bytes, lease.accounted_egress_bytes);
+
+        let mut foreign_opener = usage.clone();
+        foreign_opener.assignment.placement.lease_started_height += 1;
+        assert!(
+            replay_soracloud_service_lease_usage(&lease, &foreign_opener, Some(&rollover), 11, 0)
+                .expect_err("the successor opener cannot move to a different lease")
+                .contains("another economic lease")
+        );
+        lease.egress_reporter_checkpoints[0]
+            .assignment
+            .placement
+            .lease_started_height += 1;
+        assert!(
+            replay_soracloud_service_lease_usage(&lease, &usage, Some(&rollover), 11, 0)
+                .expect_err("rollover cannot discard a foreign prior assignment")
+                .contains("another economic lease")
+        );
     }
 
     #[test]
@@ -4626,6 +4858,17 @@ mod soracloud_service_lease_replay_tests {
         let reopened = replay_soracloud_service_lease_usage(&lease, &usage, None, 11, 0)
             .expect("exact terminal value reopens the reporter");
         assert!(!reopened.egress_reporter_checkpoints[0].finalize_reporter);
+
+        let mut delayed = usage.clone();
+        delayed.finalize_reporter = true;
+        delayed.replica_accounted_egress_bytes +=
+            iroha_data_model::soracloud::SORA_SERVICE_LEASE_MAX_EGRESS_BYTES_PER_REPORTER_BLOCK_V1
+                + 1;
+        assert!(
+            replay_soracloud_service_lease_usage(&reopened, &delayed, None, 30, 0)
+                .expect_err("terminal replay cannot accumulate unused blocks")
+                .contains("egress bound")
+        );
 
         usage.replica_accounted_egress_bytes = 11;
         let increased = replay_soracloud_service_lease_usage(&reopened, &usage, None, 12, 0)
@@ -8905,6 +9148,9 @@ fn decode_world_fields(
         Hash,
         iroha_data_model::nexus::PrivateSettlementAbortReceiptV1,
     > = take_required(&mut map, "private_settlement_aborts")?;
+    let sccp_risk: Storage<u64, iroha_data_model::sccp::risk::SccpRiskV1> =
+        take_required(&mut map, "sccp_risk")?;
+    let sccp_release_at: Storage<String, u64> = take_required(&mut map, "sccp_release_at")?;
     let private_swap_pools: Storage<
         iroha_data_model::nexus::SwapPoolIdV1,
         iroha_data_model::nexus::SwapPoolRecordV1,
@@ -9161,6 +9407,12 @@ fn decode_world_fields(
         &musubi_locations_by_provider,
     )?;
     validate_automatic_replication_capacity_state(
+        crate::runtime::sorafs_reliability_enabled(runtime_selection.view().get()).map_err(
+            |error| json::Error::InvalidField {
+                field: "world.runtime_selection".into(),
+                message: error.to_string(),
+            },
+        )?,
         &capacity_declarations,
         &provider_owners,
         &provider_ingest_completion_authorities,
@@ -9374,6 +9626,8 @@ fn decode_world_fields(
         account_signing_keys,
         account_signing_key_reservations,
         private_swap_pools,
+        sccp_risk,
+        sccp_release_at,
         priced_settlement_bundles,
         private_swap_head_locks,
         private_swap_transitions,
@@ -9673,6 +9927,12 @@ fn validate_runtime_manifest_and_retirement_shapes(
 ) -> Result<(), StateRestoreError> {
     fn validate(cut: &impl WorldReadOnly, field: &str) -> Result<(), json::Error> {
         use iroha_data_model::runtime::retirement::MAX_RETIREMENT_DEFINITIONS;
+        crate::smartcontracts::isi::sorafs::reliability::validate_index(cut).map_err(
+            |message| json::Error::InvalidField {
+                field: field.into(),
+                message,
+            },
+        )?;
         for (index, (definition, record)) in cut.runtime_retirements().iter().enumerate() {
             if index >= MAX_RETIREMENT_DEFINITIONS {
                 return Err(json::Error::InvalidField {
@@ -10173,7 +10433,7 @@ fn parse_world(
             }
         },
     )?;
-    crate::smartcontracts::isi::kaigi::rebuild_kaigi_account_dependencies(&mut world).map_err(
+    crate::smartcontracts::isi::kaigi::stage_kaigi_snapshot_dependencies(&mut world).map_err(
         |error| match error {
             crate::execution_attempt::ExecutionAttemptError::Rejected(message) => {
                 StateRestoreError::Serialization(json::Error::InvalidField {

@@ -1,6 +1,8 @@
 //! Bounded assignment-authorized native source fallback; one verified chunk is buffered at a time.
 use super::*;
-use iroha_core::query::provider_ingest_source::authorize_provider_source_v1;
+use iroha_core::query::provider_ingest_source::{
+    PublisherSourceBindingV1, authorize_provider_source_v1, recovery_source_candidates_v1,
+};
 use iroha_crypto::Signature;
 use iroha_data_model::sorafs::publication::SorafsAssignedSourceRequestV1;
 use rand::{rand_core::TryRng as _, rngs::SysRng};
@@ -94,6 +96,45 @@ impl ProviderIngestAuthenticatedSourceRuntimeV1 for NativeAssignedSourceV1 {
 }
 impl ProviderIngestAuthenticatedSourceFetchV1 for NativeAssignedSourceV1 {
     type Fetched = VerifiedProviderIngestPayloadV1;
+    fn recovery_sources(
+        &self,
+        authorization: FinalizedProviderIngestAuthorizationV1,
+    ) -> ProviderIngestFutureV1<'_, Vec<[u8; 32]>> {
+        let resolver = Arc::clone(&self.resolver);
+        let configured = self.ids.clone();
+        Box::pin(async move {
+            crate::panic_recovery::join_recoverable(
+                crate::panic_recovery::spawn_blocking_recoverable(move || {
+                    if authorization.provider_id() != *resolver.provider.as_bytes()
+                        || authorization.musubi_context().is_some()
+                    {
+                        return Vec::new();
+                    }
+                    let (Ok(state), Ok(time)) = (resolver.state(), now()) else {
+                        return Vec::new();
+                    };
+                    let binding = PublisherSourceBindingV1 {
+                        provider_id: resolver.provider,
+                        order_id: ReplicationOrderId::new(authorization.order_id()),
+                        manifest_digest:
+                            iroha_data_model::sorafs::pin_registry::ManifestDigest::new(
+                                authorization.manifest_digest(),
+                            ),
+                        assignment_revision: 1,
+                    };
+                    let mut sources =
+                        recovery_source_candidates_v1(&state.view(), &binding, time / 1000)
+                            .unwrap_or_default();
+                    // This only narrows the candidate list. Both endpoints still
+                    // authorize every request against a fresh signed chain view.
+                    sources.retain(|id| configured.binary_search(id).is_ok());
+                    sources
+                }),
+            )
+            .await
+            .unwrap_or_default()
+        })
+    }
     fn fetch(
         &self,
         request: ProviderIngestSourceRequestV1,
@@ -494,6 +535,49 @@ fn verified_chunk(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    async fn configured_peer_is_not_recovery_evidence_before_state_binding() {
+        use iroha_data_model::sorafs::pin_registry::ManifestRootCid;
+
+        let mut config =
+            crate::sorafs_provider_ingest_runtime::tests::native_attestation_test_config();
+        config
+            .native_source_origins
+            .insert(hex::encode([3; 32]), "https://source.example".into());
+        let expected_qualification = configured_authenticated_source_qualification(&config);
+        let key = Arc::new(
+            KeyPair::try_from_seed(vec![0x31; 32], iroha_crypto::Algorithm::Ed25519).unwrap(),
+        );
+        let resolver = Arc::new(NativeResolverV1 {
+            config,
+            provider: ProviderId::new([1; 32]),
+            completion_signer: AccountId::new(key.public_key().clone()),
+            key,
+            state: Arc::new(OnceLock::new()),
+        });
+        let adapter = AuthenticatedSourceAdapterV1 {
+            source: Arc::new(NativeAssignedSourceV1::new(resolver).unwrap()),
+            expected_qualification,
+        };
+        let authorization = FinalizedProviderIngestAuthorizationV1::from_finalized_state(
+            1,
+            [2; 32],
+            [1; 32],
+            ReplicationOrderV1::recovery_id(&[4; 32], "REP-LOST-1"),
+            [4; 32],
+            ManifestRootCid::from_blake3_digest([5; 32])
+                .unwrap()
+                .as_bytes()
+                .to_vec(),
+            "sorafs.sf1@1.0.0".into(),
+            [6; 32],
+            [7; 32],
+            1,
+        )
+        .unwrap();
+        assert_eq!(adapter.source.source_provider_ids(), &[[3; 32]]);
+        assert!(adapter.recovery_sources(authorization).await.is_empty());
+    }
     #[test]
     fn source_chunk_matches_the_retained_ordinal_length_and_commitment() {
         use sorafs_car::publisher::{PublisherSourceChunkV1, PublisherSourceUploadV1};

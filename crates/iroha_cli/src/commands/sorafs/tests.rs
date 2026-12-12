@@ -1,3 +1,5 @@
+#[path = "reward_epoch_fixtures.rs"]
+mod reward_epoch_fixtures;
 use super::*;
 use crate::CliOutputFormat;
 use blake3::Hasher as Blake3Hasher;
@@ -67,3 +69,6 @@ use url::Url;
 include!("tests/part_01.rs");
 include!("tests/part_02.rs");
 include!("tests/part_03.rs");
+
+#[path = "tests/repair_plan.rs"]
+mod repair_plan;

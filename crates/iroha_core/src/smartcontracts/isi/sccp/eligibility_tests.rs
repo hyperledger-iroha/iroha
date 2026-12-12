@@ -238,9 +238,23 @@ fn reconciliation_self_claim_eligibility_uses_original_rate_and_refund_reserve()
         block.commit_world_overlay_for_testing().unwrap();
     }
     {
-        let mut block = parent.state.block(header(3));
+        let mut block = parent.state.block(header(500_000));
         let mut stx = block.transaction();
-        assert!(reconciliation::end_one(&mut stx, ETH, 1).unwrap());
+        reconciliation::tests::close_with_source(&mut stx);
+        let late_proof = signed(
+            &ed25519(RECIPIENT),
+            vec![submit(ETH, ONE_XOR, address_bytes(&account(RECIPIENT)))],
+        );
+        assert_eq!(
+            fees::exempt_class(&*stx.world, late_proof.payload(), None, 0),
+            None,
+            "a new claim cannot enroll after closure"
+        );
+        assert_eq!(
+            fees::exempt_class_in_block(&stx, late_proof.payload()).unwrap(),
+            Some(SccpExemptClassV1::SelfClaim),
+            "the original parent still had an open enrollment window"
+        );
         assert_eq!(
             fees::exempt_class(&*stx.world, transaction.payload(), None, 0),
             Some(SccpExemptClassV1::SelfClaim),
@@ -254,7 +268,7 @@ fn reconciliation_self_claim_eligibility_uses_original_rate_and_refund_reserve()
         stx.apply();
         block.commit_world_overlay_for_testing().unwrap();
     }
-    let mut block = parent.state.block(header(4));
+    let mut block = parent.state.block(header(500_001));
     let mut stx = block.transaction();
     // Test data reserves all remaining backing; the production classifier reads the
     // indexed sum without scanning or copying the pending-refund history.

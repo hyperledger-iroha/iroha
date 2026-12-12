@@ -24,6 +24,16 @@ theorem authority {who a : AccountId} {p : Perm} {w w' : World State}
     w.fam.genesis = true ∨ ∃ rule, classify p = some rule ∧ delegated w who p rule ⟨exchange true,some a⟩ = .ok true :=
   direct_authority h
 
+/-- The native issuer check also applies when Initial admits a genesis grant. -/
+theorem service_issuer {who a : AccountId} {p : Perm} {w w' : World State}
+    (h : (exec who a p).run w = .ok ((),w')) (selected : w.fam.special.serviceScoped p = true) :
+    (w.ledger.account who = true ∧ w.authz.holds who (unitToken "CanManageSoracloud") = true) ∧
+      serviceIssuable w.fam p = true := by
+  have guard := native_of_ok (c := .direct true a p) h
+    (!w.fam.special.serviceScoped p || serviceMutationAllowed w who p false, .policy)
+    (by simp [Cmd.native])
+  simpa [selected, serviceMutationAllowed] using guard
+
 theorem preserves {who a : AccountId} {p : Perm} {w w' : World State}
     (h : (exec who a p).run w = .ok ((),w')) (live : LiveMembership w.authz) :
     LiveMembership w'.authz := live_preserved (c := .direct true a p) h live
@@ -103,6 +113,12 @@ isi "iroha.grant" / "Permission" where
     "crates/iroha_core/src/executor_initial_permission_authority.rs::fn decode_exact_amx_approval_permission(",
     "crates/iroha_core/src/runtime/state_row_permission.rs::pub(crate) fn guard_account_change(",
     "crates/iroha_core/src/runtime/state_scope_permission.rs::pub(crate) fn guard_account_change(",
+    "crates/iroha_core/src/runtime/soracloud_service_permission.rs::pub(crate) fn guard_account_change(",
+    "crates/iroha_core/src/runtime/soracloud_service_permission.rs::pub fn selected(",
+    "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::pub fn soracloud_management_authority_is_authorized(",
+    "crates/iroha_core/src/runtime/soracloud_service_permission.rs::pub fn active(",
+    "crates/iroha_core/src/runtime/soracloud_service_permission.rs::pub fn token(",
+    "crates/iroha_core/src/runtime/soracloud_service_permission.rs::fn revocable(",
     "crates/iroha_core/src/runtime/state_scope_permission.rs::pub(super) fn revocation_executable(",
     "crates/iroha_core/src/executor_initial_permission_authority.rs::fn authority_can_enroll_dpn_account(",
     "crates/iroha_core/src/sns.rs::pub fn resolve_active_account_alias(",
@@ -121,7 +137,7 @@ isi "iroha.grant" / "Permission" where
   model := exec
   characterization := [characterization]
   effects := [within]
-  authority := [authority]
+  authority := [authority, service_issuer]
   invariant := [preserves]
   property := [scope_effect, exact_direct]
 
@@ -144,6 +160,16 @@ theorem authority {who a : AccountId} {p : Perm} {w w' : World State}
     (h : (exec who a p).run w = .ok ((),w')) :
     w.fam.genesis = true ∨ ∃ rule, classify p = some rule ∧ delegated w who p rule ⟨exchange false,some a⟩ = .ok true :=
   direct_authority h
+
+/-- Cleanup also accepts the parameter authority after the last manager has gone. -/
+theorem service_revoker {who a : AccountId} {p : Perm} {w w' : World State}
+    (h : (exec who a p).run w = .ok ((),w')) (selected : w.fam.special.serviceScoped p = true) :
+    w.authz.holds who (unitToken "CanSetParameters") = true ∨
+      (w.ledger.account who = true ∧ w.authz.holds who (unitToken "CanManageSoracloud") = true) := by
+  have guard := native_of_ok (c := .direct false a p) h
+    (!w.fam.special.serviceScoped p || serviceMutationAllowed w who p true, .policy)
+    (by simp [Cmd.native])
+  simpa [selected, serviceMutationAllowed] using guard
 
 theorem preserves {who a : AccountId} {p : Perm} {w w' : World State}
     (h : (exec who a p).run w = .ok ((),w')) (live : LiveMembership w.authz) :
@@ -224,6 +250,9 @@ isi "iroha.revoke" / "Permission" where
     "crates/iroha_core/src/executor_initial_permission_authority.rs::fn decode_exact_amx_approval_permission(",
     "crates/iroha_core/src/runtime/state_row_permission.rs::pub(crate) fn guard_account_change(",
     "crates/iroha_core/src/runtime/state_scope_permission.rs::pub(crate) fn guard_account_change(",
+    "crates/iroha_core/src/runtime/soracloud_service_permission.rs::pub(crate) fn guard_account_change(",
+    "crates/iroha_core/src/runtime/soracloud_service_permission.rs::pub fn selected(",
+    "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::pub fn soracloud_management_authority_is_authorized(",
     "crates/iroha_core/src/runtime/state_scope_permission.rs::pub(super) fn revocation_executable(",
     "crates/iroha_core/src/validation_fee.rs::pub(crate) fn enacted_validation_fee_payout_runtime_permission_owner(",
     "crates/iroha_core/src/validation_fee.rs::fn validated_policy_registry_in_world<",
@@ -238,7 +267,7 @@ isi "iroha.revoke" / "Permission" where
   model := exec
   characterization := [characterization]
   effects := [within]
-  authority := [authority]
+  authority := [authority, service_revoker]
   invariant := [preserves]
   property := [scope_effect, exact_direct]
 
@@ -299,6 +328,8 @@ isi "iroha.grant" / "Role" where
     "crates/iroha_core/src/executor_initial_permission_authority.rs::fn authority_owns_asset_definition(",
     "crates/iroha_core/src/executor_initial_permission_authority.rs::fn validate_initial_permission_or_role_mutation(",
     "crates/iroha_core/src/executor_initial_permission_authority.rs::fn normalize_role_permission_for_initial_executor(",
+    "crates/iroha_core/src/runtime/soracloud_service_permission.rs::pub(crate) fn guard_role_grant(",
+    "crates/iroha_core/src/runtime/soracloud_service_permission.rs::pub fn selected(",
     "crates/iroha_core/src/state.rs::pub(crate) fn invalidate_permission_cache_for_account(",
     "crates/iroha_core/src/state.rs::fn mark_dirty(",
     "crates/iroha_core/src/executor.rs::fn ensure_contract_deployment_permission_mutation_allowed(",
@@ -406,6 +437,8 @@ isi "iroha.revoke" / "Role" where
     "crates/iroha_core/src/executor_initial_permission_authority.rs::fn validate_initial_permission_or_role_mutation(",
     "crates/iroha_core/src/executor_initial_permission_authority.rs::fn initial_permission_revocation_allowed(",
     "crates/iroha_core/src/executor_initial_permission_authority.rs::fn normalize_role_permission_for_initial_executor(",
+    "crates/iroha_core/src/runtime/soracloud_service_permission.rs::pub(crate) fn guard_role_grant(",
+    "crates/iroha_core/src/runtime/soracloud_service_permission.rs::pub fn selected(",
     "crates/iroha_core/src/state.rs::pub(crate) fn invalidate_permission_cache_for_account(",
     "crates/iroha_core/src/state.rs::fn mark_dirty(",
     "crates/iroha_core/src/executor.rs::fn ensure_contract_deployment_permission_mutation_allowed(",

@@ -104,6 +104,327 @@ fn refund_record(
     }
 }
 
+fn validate_risk_cuts(world: &mut WorldData) -> Result<(), SccpRestoreError> {
+    let budget = world.sccp_committee_generations.allocation_budget().clone();
+    validate_pending_inbound(
+        &mut world.sccp_inbound_messages,
+        &mut world.sccp_outbound_messages,
+        &mut world.sccp_risk,
+        &mut world.sccp_release_at,
+        &mut world.sccp_routes,
+        &mut world.sccp_governance_revisions,
+        &budget,
+    )
+}
+
+#[test]
+fn risk_snapshot_binds_frozen_void_to_the_deployment_and_client_in_each_cut() {
+    use iroha_data_model::sccp::{
+        registry::SccpRouteActivationV1,
+        risk::{SccpRiskV1, risk_key},
+    };
+    let network = SccpNetworkV1::EthereumMainnet;
+    let subject = SccpGovernanceSubjectV1::LightClient(network);
+    for (frozen, proof, valid) in [
+        (false, 1, false),
+        (true, 3, false),
+        (true, 2, true),
+        (true, 1, true),
+        (true, 0, true),
+    ] {
+        let mut world = World::default();
+        let mut route = crate::smartcontracts::isi::sccp::test_support::sample_route(network);
+        let revision = route.revisions.get_mut(&1).unwrap();
+        revision.activation = SccpRouteActivationV1::InboundOnly;
+        revision.ever_activated = true;
+        revision.destination_frozen = frozen;
+        let mut block = world.block();
+        block.sccp_routes.insert(network, route.clone());
+        block.sccp_governance_revisions.insert(subject, 2);
+        block.sccp_risk.insert(
+            risk_key(network, 1),
+            SccpRiskV1 {
+                frozen_void_client_revision: proof,
+                ..SccpRiskV1::default()
+            },
+        );
+        block.commit();
+        assert_eq!(validate_risk_cuts(&mut world).is_ok(), valid, "current");
+        // Neither a later freeze nor a later client may validate a corrupt predecessor.
+        route.revisions.get_mut(&1).unwrap().destination_frozen = true;
+        let mut block = world.block();
+        block.sccp_routes.insert(network, route);
+        block.sccp_governance_revisions.insert(subject, 3);
+        block.commit();
+        assert_eq!(validate_risk_cuts(&mut world).is_ok(), valid, "undo");
+        world.block().commit();
+        validate_risk_cuts(&mut world).expect("stale or absent proof awaits re-verification");
+    }
+}
+
+#[test]
+fn risk_snapshot_checks_exact_face_deadline_and_unlock_ids_in_both_cuts() {
+    use iroha_data_model::sccp::{
+        deployment::SccpCommitteePinV1,
+        inbound::{
+            SccpInboundRecordV1, SccpInboundStatusV1, SccpPendingReasonV1, SccpSourceLocatorV1,
+        },
+        risk::{SccpRiskV1, risk_key},
+    };
+    use iroha_sccp::v1::payload::SccpTransferPayloadV1;
+
+    let network = SccpNetworkV1::EthereumMainnet;
+    let key = risk_key(network, 1);
+    let id = [0xAB; 32];
+    let pending = SccpInboundRecordV1 {
+        network,
+        revision: 1,
+        payload: SccpTransferPayloadV1::inbound(network, 1, 1, 3, vec![0x44; 20], vec![0xFE])
+            .unwrap()
+            .encode()
+            .unwrap(),
+        source_locator: SccpSourceLocatorV1 {
+            source_height: 1,
+            block_hash: [1; 32],
+            index_in_block: 0,
+        },
+        proven_at_height: 1,
+        fee_due: 0,
+        status: SccpInboundStatusV1::pending(SccpPendingReasonV1::Held),
+    };
+    let rotation = SccpCommitteePinV1 {
+        generation: 2,
+        committee_root: [5; 32],
+        start_height: 2,
+        until_ms: 1_000,
+    };
+    let exact = SccpRiskV1 {
+        pending_inbound_amount: 3,
+        latest_deadline_ms: 1,
+        proven_rotation: Some(rotation),
+        rotation_client_revision: 1,
+        ..SccpRiskV1::default()
+    };
+    let validate = validate_risk_cuts;
+    let malformed_rotations = [
+        SccpCommitteePinV1 {
+            generation: 1,
+            ..rotation
+        },
+        SccpCommitteePinV1 {
+            start_height: 1,
+            ..rotation
+        },
+        SccpCommitteePinV1 {
+            committee_root: [0; 32],
+            ..rotation
+        },
+        SccpCommitteePinV1 {
+            until_ms: 0,
+            ..rotation
+        },
+    ]
+    .map(|pin| {
+        (
+            SccpRiskV1 {
+                proven_rotation: Some(pin),
+                ..exact
+            },
+            hex::encode(id),
+        )
+    });
+    for (counter, unlock) in [
+        (
+            SccpRiskV1 {
+                pending_inbound_amount: 1,
+                ..exact
+            },
+            hex::encode(id),
+        ),
+        (
+            SccpRiskV1 {
+                latest_deadline_ms: 2,
+                ..exact
+            },
+            hex::encode(id),
+        ),
+        (
+            SccpRiskV1 {
+                proven_rotation: None,
+                ..exact
+            },
+            hex::encode(id),
+        ),
+        (
+            SccpRiskV1 {
+                rotation_client_revision: 0,
+                ..exact
+            },
+            hex::encode(id),
+        ),
+        (
+            SccpRiskV1 {
+                rotation_client_revision: 2,
+                ..exact
+            },
+            hex::encode(id),
+        ),
+        (exact, hex::encode_upper(id)),
+        (exact, hex::encode([0xAC; 32])),
+    ]
+    .into_iter()
+    .chain(malformed_rotations)
+    {
+        let mut world = World::default();
+        let mut block = world.block();
+        block.sccp_inbound_messages.insert(id, pending.clone());
+        block
+            .sccp_outbound_messages
+            .insert([2; 32], refund_record(1, false));
+        block.sccp_routes.insert(
+            network,
+            crate::smartcontracts::isi::sccp::test_support::sample_route(network),
+        );
+        block
+            .sccp_governance_revisions
+            .insert(SccpGovernanceSubjectV1::LightClient(network), 1);
+        block.sccp_risk.insert(key, exact);
+        block.sccp_release_at.insert(hex::encode(id), 100);
+        block.commit();
+        validate(&mut world).expect("a staged deployment may already have a proven rotation");
+
+        let mut block = world.block();
+        block.sccp_risk.insert(key, counter);
+        block.sccp_release_at.remove(hex::encode(id));
+        block.sccp_release_at.insert(unlock.clone(), 100);
+        block.commit();
+        assert!(validate(&mut world).is_err(), "malformed current");
+
+        let mut block = world.block();
+        block.sccp_risk.insert(key, exact);
+        // A new client revision cannot cure a future-version proof in the undo image.
+        block
+            .sccp_governance_revisions
+            .insert(SccpGovernanceSubjectV1::LightClient(network), 2);
+        block.sccp_release_at.remove(unlock);
+        block.sccp_release_at.insert(hex::encode(id), 100);
+        block.commit();
+        assert!(validate(&mut world).is_err(), "malformed undo");
+        world.block().commit();
+        validate(&mut world).expect("a stale pin may remain after a client change");
+    }
+
+    // Removal of a never-activated deployment must discard its installation proof
+    // in the same transaction. The predecessor still has the original deployment.
+    let mut world = World::default();
+    let mut block = world.block();
+    block.sccp_routes.insert(
+        network,
+        crate::smartcontracts::isi::sccp::test_support::sample_route(network),
+    );
+    block
+        .sccp_governance_revisions
+        .insert(SccpGovernanceSubjectV1::LightClient(network), 1);
+    block.sccp_risk.insert(
+        key,
+        SccpRiskV1 {
+            proven_rotation: Some(rotation),
+            rotation_client_revision: 1,
+            ..SccpRiskV1::default()
+        },
+    );
+    block.commit();
+    validate(&mut world).expect("installation before activation");
+    let mut block = world.block();
+    block.sccp_routes.remove(network);
+    block.commit();
+    assert!(validate(&mut world).is_err(), "orphaned rotation");
+    let mut block = world.block();
+    block.sccp_risk.remove(key);
+    block.commit();
+    assert!(validate(&mut world).is_err(), "orphaned undo rotation");
+    world.block().commit();
+    validate(&mut world).expect("no outstanding installation");
+}
+
+#[test]
+fn risk_snapshot_binds_closed_face_to_original_cutoff_and_undo() {
+    use iroha_data_model::sccp::{
+        light_client::SccpLcPointV1,
+        params::SCCP_MIN_FORGERY_EVIDENCE_GRACE_MS_V1,
+        reconciliation::{SccpReconciliationRatioV1, SccpReconciliationStateV1},
+        risk::{SccpProofWindowV1, SccpRiskV1, risk_key},
+    };
+    let mut world = World::default();
+    let key = (SccpNetworkV1::EthereumMainnet, 1);
+    let row_key = risk_key(key.0, key.1);
+    let window = SccpProofWindowV1 {
+        source: SccpLcPointV1 {
+            source_height: 3,
+            block_hash: [4; 32],
+            source_time_ms: 1 + SCCP_MIN_FORGERY_EVIDENCE_GRACE_MS_V1,
+        },
+        light_client_revision: 1,
+        start_lc: 10,
+        window_ms: SCCP_MIN_FORGERY_EVIDENCE_GRACE_MS_V1,
+        refund_shortfall: None,
+    };
+    let row = SccpRiskV1 {
+        latest_verified_height: 3,
+        pending_inbound_amount: 7,
+        proof_window: Some(window),
+        ..SccpRiskV1::default()
+    };
+    let mut block = world.block();
+    block.sccp_risk.insert(row_key, row);
+    block
+        .sccp_reconciliations
+        .try_insert_admitted(
+            key,
+            SccpReconciliationStateV1 {
+                opened_at_ms: 1,
+                closes_at_ms: window.source.source_time_ms + window.window_ms,
+                forged_supply: 0,
+                rho: Some(SccpReconciliationRatioV1 {
+                    backing: 5,
+                    denominator: 10,
+                }),
+                settled_face: 3,
+            },
+        )
+        .unwrap();
+    block.commit();
+    let validate = |world: &mut WorldData| {
+        validate_risk_windows(&mut world.sccp_reconciliations, &mut world.sccp_risk)
+    };
+    validate(&mut world).unwrap();
+    for corrupt in [
+        SccpRiskV1 {
+            pending_inbound_amount: 6,
+            ..row
+        },
+        SccpRiskV1 {
+            latest_verified_height: 4,
+            ..row
+        },
+        SccpRiskV1 {
+            proof_window: None,
+            ..row
+        },
+    ] {
+        let mut block = world.block();
+        block.sccp_risk.insert(row_key, corrupt);
+        block.commit();
+        assert!(validate(&mut world).is_err(), "bad current proof window");
+        let mut block = world.block();
+        block.sccp_risk.insert(row_key, row);
+        block.commit();
+        assert!(validate(&mut world).is_err(), "bad undo proof window");
+        world.block().commit();
+        validate(&mut world).unwrap();
+    }
+}
+
 #[test]
 fn reconciliation_snapshot_refuses_inexact_refund_counters_in_either_cut() {
     let key = (SccpNetworkV1::EthereumMainnet, 1);
@@ -319,6 +640,158 @@ fn reconciliation_snapshot_preserves_original_current_undo_and_rebuilds_due_orde
         records::earliest_due(&replacement, 10),
         Some((10, key.0, key.1))
     );
+}
+
+#[test]
+fn frozen_recovery_restores_both_cuts_and_rejects_skipped_unvetted_rows() {
+    use crate::smartcontracts::isi::sccp::light_client_set::RetainedSccpLcSet;
+    use iroha_data_model::sccp::light_client::{
+        SccpLcCheckpointDataV1, SccpLcCheckpointOriginV1, SccpLcFreezeReasonV1, SccpLcHeadV1,
+        SccpLcParliamentFreezeV1, SccpLcPointV1, SccpLightClientParamsV1,
+    };
+    use iroha_sccp::light_client::state::{SccpLcConsensusSetRefV1, state_hash};
+
+    let network = SccpNetworkV1::EthereumMainnet;
+    let marker = store::recovery_key(network);
+    let cursor = store::prune_cursor_key(network, true);
+    let params = SccpLightClientParamsV1::defaults_for(network).unwrap();
+    let head = SccpLcHeadV1 {
+        latest_set_id: 1,
+        latest_finalized: SccpLcPointV1 {
+            source_height: 100,
+            block_hash: [2; 32],
+            source_time_ms: 1_000,
+        },
+        last_progress_taira_ms: 8_000,
+    };
+    let frozen = Some(SccpLcFreezeReasonV1::Parliament(SccpLcParliamentFreezeV1 {
+        proposal_id: [1; 32],
+    }));
+    let client = SccpLightClientV1 {
+        params,
+        head,
+        frozen,
+        state_hash: state_hash(&params, &head, frozen.as_ref()),
+    };
+    let pin = SccpLcCheckpointV1 {
+        data: SccpLcCheckpointDataV1 {
+            source_height: 100,
+            block_hash: [2; 32],
+            state_root: None,
+            receipts_or_tx_root: [3; 32],
+            source_time_ms: 1_000,
+        },
+        recorded_at_taira_ms: 8_000,
+        origin: SccpLcCheckpointOriginV1::Parliament,
+    };
+    for malformed in [None, Some(0), Some(1)] {
+        let world = World::default();
+        let mut block = world.block();
+        block.sccp_light_clients.insert(network, client);
+        let set = RetainedSccpLcSet::admit(
+            SccpLcConsensusSetRefV1 {
+                set_id: 1,
+                valid_from_source_height: 100,
+                superseded_at_source_ms: None,
+                set_bytes: &[1],
+            },
+            block.sccp_light_client_sets.allocation_budget(),
+        )
+        .unwrap();
+        block
+            .sccp_light_client_sets
+            .try_insert_admitted((network, 1), set)
+            .unwrap();
+        block
+            .sccp_light_client_checkpoints
+            .insert((network, 100), pin);
+        block.sccp_light_client_checkpoints.insert(
+            (network, 150),
+            SccpLcCheckpointV1 {
+                data: SccpLcCheckpointDataV1 {
+                    source_height: 150,
+                    ..pin.data
+                },
+                origin: SccpLcCheckpointOriginV1::Advance,
+                ..pin
+            },
+        );
+        block.sccp_light_client_stride_index.insert(marker, 9_000);
+        block
+            .sccp_light_client_stride_index
+            .insert((network, 0), 100);
+        if malformed == Some(0) {
+            // A forged predecessor cursor would hide the non-Parliament row at 150.
+            block.sccp_light_client_stride_index.insert(cursor, 100);
+        }
+        block.commit();
+        let mut block = world.block();
+        if malformed != Some(1) {
+            block.sccp_light_client_checkpoints.remove((network, 150));
+        }
+        block.sccp_light_client_stride_index.insert(cursor, 100);
+        block.commit();
+        let mut restored = World::default();
+        let result = restore(&encoded(&world), &mut restored);
+        if malformed.is_some() {
+            assert!(result.is_err());
+            assert!(store::light_clients::is_empty(&restored.view()));
+            continue;
+        }
+        result.unwrap();
+        assert_eq!(
+            store::light_client_stride_index::get(&restored.view(), &cursor),
+            Some(&100)
+        );
+        let undo = restored.block_and_revert();
+        assert_eq!(store::light_client_stride_index::get(&undo, &cursor), None);
+        assert_eq!(
+            store::light_client_stride_index::get(&undo, &marker),
+            Some(&9_000)
+        );
+        assert!(store::light_client_checkpoints::contains(
+            &undo,
+            &(network, 150)
+        ));
+    }
+}
+
+#[test]
+fn pruning_progress_restores_current_and_predecessor_cursors_separately_from_source_strides() {
+    let world = World::default();
+    let network = SccpNetworkV1::EthereumMainnet;
+    let key = store::prune_cursor_key(network, true);
+    for height in [u64::MAX, 25] {
+        let mut block = world.block();
+        block.sccp_light_client_stride_index.insert(key, height);
+        block
+            .sccp_light_client_stride_index
+            .insert((network, key.1), 0);
+        block.commit();
+    }
+    let mut restored = World::default();
+    restore(&encoded(&world), &mut restored).unwrap();
+    assert_eq!(
+        store::light_client_stride_index::get(&restored.view(), &key),
+        Some(&25)
+    );
+    let undo = restored.block_and_revert();
+    assert_eq!(
+        store::light_client_stride_index::get(&undo, &key),
+        Some(&u64::MAX)
+    );
+    assert_eq!(
+        store::light_client_stride_index::get(&undo, &(network, key.1)),
+        Some(&0)
+    );
+    drop(undo);
+    for (key, height) in [(key, 0), ((SccpNetworkV1::SoraTaira, u64::MAX), 8)] {
+        let world = World::default();
+        let mut block = world.block();
+        block.sccp_light_client_stride_index.insert(key, height);
+        block.commit();
+        assert!(restore(&encoded(&world), &mut World::default()).is_err());
+    }
 }
 
 #[test]

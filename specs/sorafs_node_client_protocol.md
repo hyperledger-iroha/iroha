@@ -290,7 +290,7 @@ Responses include:
 - `X-Sora-Chunk-Range: start={start};end={end};chunks={count}` with chunk count
   covering the range.
 - `X-SoraFS-Chunker` echoing the manifest’s chunker handle.
-- Echoed `X-SoraFS-Stream-Token` / `X-SoraFS-Nonce`.
+- Echoed `X-SoraFS-Nonce` and `Cache-Control: private, no-store`.
 
 If the requested window is misaligned or extends past the stored payload, the
 gateway responds `416 Range Not Satisfiable` with `Content-Range: bytes */total`.
@@ -337,14 +337,14 @@ headers:
 |--------|-------|
 | `X-SoraFS-Nonce` | Required nonce echoed for auditing. |
 | `X-SoraFS-Chunker` | Optional but, when supplied, must match the stored manifest. |
-| `X-SoraFS-Stream-Token` | Required base64-encoded stream token; echoed in the response. |
+| `X-SoraFS-Stream-Token` | Required base64-encoded stream token. Request only. |
 
 Responses include:
 
 - Status `200 OK` with `Content-Type: application/octet-stream`.
 - `X-Sora-Chunk-Range: start={offset};end={offset+len-1};chunks=1`.
 - `X-SoraFS-Chunk-Digest: {chunk_digest}`.
-- Echoed `X-SoraFS-Nonce` and `X-SoraFS-Stream-Token`.
+- Echoed `X-SoraFS-Nonce` and `Cache-Control: private, no-store`.
 
 The gateway rejects missing or expired stream tokens with `401 Unauthorized`
 and enforces per-token byte budgets with `429` responses.
@@ -693,6 +693,35 @@ range-fetch diagnostic or compatibility fallback. CID-site and query-projection
 cache misses preserve local-cache lookup but fail with a capability-required
 error before remote hydration; implementations must not invent operator
 credentials.
+
+The Rust gateway scheduler coalesces up to 32 adjacent chunks from one file
+into a single block CAR request capped at 8 MiB. It reserves the entire byte
+range and one request under the selected provider’s limits and the session
+buffer. Each chunk remains individually verified and receipted. A complete
+range must pass nonce, Content-Range, canonical CAR and digest checks before
+any part reaches the sink. Failed groups consume one attempt per chunk and
+are rescheduled individually. A throttled request retains its retry budget.
+A custom per-chunk scoring policy keeps independent chunk dispatch.
+
+For anonymous public sites, a CID compliance check precedes the local-miss
+signal `503` with `X-SoraFS-Origin-Availability: missing`. A generic `503`
+does not indicate a cold replica. Successful local site reads carry
+`Sora-Content-Cid` and `Cache-Control: private, no-store` so a future request
+must pass current gateway policy.
+
+The shared-edge renderer accepts repeated
+`--sorafs-site CID:INDEX_SHA256=SLUG[,SLUG...]` arguments. The digest pins
+the expected `index.html` bytes from the approved release separately from its
+DAG root. For each explicitly selected roster origin, the renderer reads
+`GET /` under the isolated CID hostname and checks the response CID, length
+and bytes. Only verified origins enter the rendered read pool. A policy
+refusal, unmarked HTTP error or wrong content aborts rendering. The edge
+retries transport errors only and strips credentials on these anonymous
+routes. Storage and mutation routes retain the configured validator pin.
+`--verify-sorafs-site CID:INDEX_SHA256` independently measures a public
+HTTPS GET and fails on a redirect, refusal or content mismatch. This checks
+the entry document only. Re-render after changes to replica placement.
+No route is installed or reloaded by either operation.
 
 Request parameters must honour the provider’s advertisement:
 

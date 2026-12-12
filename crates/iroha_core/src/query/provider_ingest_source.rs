@@ -1,4 +1,4 @@
-//! Exact live native replication authority for initial provider source reads.
+//! Exact live native replication authority for initial and supplemental source reads.
 use crate::{
     query::{
         provider_admission::{
@@ -127,6 +127,49 @@ pub fn authorize_publisher_source_v1(
     })
 }
 
+/// Discover surviving sources for an exact one-copy supplemental assignment.
+///
+/// This provides routing hints only. Both peers must independently call
+/// [`authorize_provider_source_v1`] for each requested source and chunk.
+///
+/// # Errors
+/// Rejects an inactive or unselected recovery, a different manifest, provider
+/// or revision, or inconsistent ticket, placement or completion evidence.
+pub fn recovery_source_candidates_v1(
+    view: &StateView<'_>,
+    binding: &PublisherSourceBindingV1,
+    now_secs: u64,
+) -> Result<Vec<[u8; 32]>, ProviderSourceAuthorizationErrorV1> {
+    let rejected = ProviderSourceAuthorizationErrorV1;
+    let world = view.world();
+    let pin = world
+        .pin_manifests()
+        .get(&binding.manifest_digest)
+        .ok_or(rejected)?;
+    let order = world
+        .replication_orders()
+        .get(&binding.order_id)
+        .ok_or(rejected)?;
+    let finalized = view.authenticated_query_ledger_time_ms().ok_or(rejected)? / 1_000;
+    if now_secs == 0
+        || order.issued_epoch > finalized
+        || binding.order_id != order.order_id
+        || binding.manifest_digest != pin.digest
+        || binding.assignment_revision != order.assignment_revision
+    {
+        return Err(rejected);
+    }
+    crate::smartcontracts::isi::sorafs::reliability::recovery::source_candidates(
+        world,
+        pin,
+        order,
+        binding.provider_id,
+        finalized.max(now_secs),
+    )
+    .map(|ids| ids.into_iter().collect())
+    .map_err(|_| rejected)
+}
+
 /// Verify both admissions, the requester's exact governed completion signer and scoped permission, exact assignment and pin.
 /// Call before and after source I/O; the caller independently authenticates `authority`.
 /// One exact-view native reader covers the complete check under the existing native Check limits
@@ -220,16 +263,35 @@ pub fn authorize_provider_source_v1(
             || canonical.chunking_profile != pin.chunker.to_handle()
             || canonical.issued_at != order.issued_epoch
             || canonical.deadline_at != order.deadline_epoch
-            || [request.target_provider, request.source_provider]
+            || !canonical
+                .assignments
                 .iter()
-                .any(|provider| {
-                    !canonical
-                        .assignments
-                        .iter()
-                        .any(|assignment| assignment.provider_id == *provider)
-                })
+                .any(|slot| slot.provider_id == request.target_provider)
         {
             return Err(rejected);
+        }
+        if !canonical
+            .assignments
+            .iter()
+            .any(|slot| slot.provider_id == request.source_provider)
+        {
+            // Only a ticket-bound single-copy recovery may read outside its
+            // own assignment list. Recompute survivors on this certified cut.
+            if canonical.recovery_ticket().is_none()
+                || !recovery_source_candidates_v1(
+                    view,
+                    &PublisherSourceBindingV1 {
+                        provider_id: target,
+                        order_id: ReplicationOrderId::new(request.order_id),
+                        manifest_digest: ManifestDigest::new(request.manifest_digest),
+                        assignment_revision: request.assignment_revision,
+                    },
+                    now_secs,
+                )?
+                .contains(&request.source_provider)
+            {
+                return Err(rejected);
+            }
         }
         Ok(())
     })
@@ -666,6 +728,10 @@ mod tests {
         let view = state.view();
         assert_eq!(
             authorize_publisher_source_v1(&view, &account, &binding, 1),
+            Err(ProviderSourceAuthorizationErrorV1)
+        );
+        assert_eq!(
+            recovery_source_candidates_v1(&view, &binding, 1),
             Err(ProviderSourceAuthorizationErrorV1)
         );
         let request = SorafsAssignedSourceRequestV1 {

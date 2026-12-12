@@ -1476,7 +1476,9 @@ pub fn ton_sccp_transfer_payload_v1(
     let message = ton_transaction_out_message(&boc, transaction, message_index)?;
     match ton_parse_sccp_ext_out(&boc, message, &minter)? {
         TonSccpEventV1::TransferToTaira { payload, .. } => Some(payload),
-        TonSccpEventV1::Finalized { .. } | TonSccpEventV1::Voided { .. } => None,
+        TonSccpEventV1::Finalized { .. }
+        | TonSccpEventV1::Rotation { .. }
+        | TonSccpEventV1::Voided { .. } => None,
     }
 }
 
@@ -2707,6 +2709,7 @@ fn ton_hashmap_aug_e_root(
 
 #[derive(Clone, Copy, Debug)]
 struct TonParsedTransaction {
+    now: u32,
     out_message_count: u16,
     auxiliary_index: usize,
     description_index: usize,
@@ -2736,7 +2739,7 @@ fn ton_parse_transaction(
     if previous_logical_time >= logical_time {
         return None;
     }
-    reader.read_u64(32)?; // now
+    let now = u32::try_from(reader.read_u64(32)?).ok()?;
     let out_message_count = u16::try_from(reader.read_u64(15)?).ok()?;
     if out_message_count == 0 || out_message_count > 512 {
         return None;
@@ -2765,6 +2768,7 @@ fn ton_parse_transaction(
         return None;
     }
     Some(TonParsedTransaction {
+        now,
         out_message_count,
         auxiliary_index,
         description_index,
@@ -3015,6 +3019,8 @@ const TON_MC_STATE_EXTRA_CONSTRUCTOR: u16 = 0xcc26;
 const TON_SCCP_TRANSFER_TO_TAIRA_OP: u32 = 0x5343_5454;
 const TON_SCCP_FINALIZED_OP: u32 = 0x5343_464e;
 const TON_SCCP_VOIDED_OP: u32 = 0x5343_564f;
+const TON_SCCP_ROTATED_OP: u32 = 0x5343_5252;
+const TON_SCCP_CHECKPOINTED_OP: u32 = 0x5343_4b4e;
 const TON_SNAKE_CHUNK_BYTES: usize = 127;
 const TON_MAX_SNAKE_BYTES: usize = 4 * 1024;
 
@@ -3091,6 +3097,21 @@ pub struct TonShardHeaderV1 {
 /// An SCCP external-out message of the minter.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum TonSccpEventV1<P = Vec<u8>> {
+    /// `sccp_committee_rotated` following its minter's installing `sccp_checkpointed`.
+    Rotation {
+        /// Installed successor generation.
+        generation: u64,
+        /// Installed committee root.
+        committee_root: H256,
+        /// Destination trust deadline.
+        until_ms: u64,
+        /// Height immediately after the handoff.
+        start_height: u64,
+        /// Recorded handoff header identifier.
+        checkpoint_id: H256,
+        /// The transaction's authenticated `now` in milliseconds.
+        source_time_ms: u64,
+    },
     /// `SccpFinalizedEvent`, whose amount is bound by the original payload preimage.
     Finalized {
         /// Finalized message identity.
@@ -3125,6 +3146,21 @@ pub enum TonSccpEventV1<P = Vec<u8>> {
 impl TonSccpEventV1<Buffer<u8>> {
     fn into_detached(self) -> Option<TonSccpEventV1> {
         Some(match self {
+            Self::Rotation {
+                generation,
+                committee_root,
+                until_ms,
+                start_height,
+                checkpoint_id,
+                source_time_ms,
+            } => TonSccpEventV1::Rotation {
+                generation,
+                committee_root,
+                until_ms,
+                start_height,
+                checkpoint_id,
+                source_time_ms,
+            },
             Self::Finalized { message_id, nonce } => {
                 TonSccpEventV1::Finalized { message_id, nonce }
             }
@@ -3615,6 +3651,46 @@ fn ton_parse_sccp_event_body_with(
     body.exhausted().then_some(event)
 }
 
+/// Read the adjacent external-out pair from a single proven transaction. An isolated
+/// rotation, a cached handoff, or a checkpoint from a different minter cannot qualify.
+fn ton_parse_sccp_rotation(
+    boc: &TonBoc,
+    transaction: TonParsedTransaction,
+    message_index: u16,
+    minter: &H256,
+    mut rotation: TonBitReader<'_>,
+) -> Option<TonSccpEventV1<Buffer<u8>>> {
+    let generation = rotation.read_u64(64)?;
+    let committee_root = rotation.read_h256()?;
+    let until_ms = rotation.read_u64(64)?;
+    let start_height = rotation.read_u64(64)?;
+    if !rotation.exhausted() || generation < 2 || !nonzero(&committee_root) || until_ms == 0 {
+        return None;
+    }
+    let previous = ton_transaction_out_message(boc, transaction, message_index.checked_sub(1)?)?;
+    let mut checkpoint = ton_sccp_ext_out_body(boc, previous, minter)?;
+    if checkpoint.read_u64(32)? != u64::from(TON_SCCP_CHECKPOINTED_OP) {
+        return None;
+    }
+    let height = checkpoint.read_u64(64)?;
+    let checkpoint_id = checkpoint.read_h256()?;
+    if !checkpoint.exhausted()
+        || height == 0
+        || height.checked_add(1)? != start_height
+        || !nonzero(&checkpoint_id)
+    {
+        return None;
+    }
+    Some(TonSccpEventV1::Rotation {
+        generation,
+        committee_root,
+        until_ms,
+        start_height,
+        checkpoint_id,
+        source_time_ms: u64::from(transaction.now) * 1_000,
+    })
+}
+
 /// The transaction reference of `account` at `lt` in a block's `account_blocks`, possibly a
 /// pruned branch: its (merkle-opened) cell index.
 fn ton_transaction_ref_in_block(
@@ -3723,8 +3799,15 @@ pub fn ton_open_sccp_event_with(
     }
     let message = ton_transaction_out_message(&tx_boc, transaction, message_index)
         .ok_or(TonNativeSourceError::InvalidOutboundMessage)?;
-    ton_parse_sccp_ext_out_with(&tx_boc, message, &minter, memory)
-        .ok_or(TonNativeSourceError::InvalidOutboundMessage)
+    let invalid_message = TonNativeSourceError::InvalidOutboundMessage;
+    let body = ton_sccp_ext_out_body(&tx_boc, message, &minter).ok_or(invalid_message)?;
+    let mut selected = body.clone();
+    if selected.read_u64(32) == Some(u64::from(TON_SCCP_ROTATED_OP)) {
+        ton_parse_sccp_rotation(&tx_boc, transaction, message_index, &minter, selected)
+    } else {
+        ton_parse_sccp_event_body_with(&tx_boc, body, memory)
+    }
+    .ok_or(invalid_message)
 }
 
 #[cfg(test)]

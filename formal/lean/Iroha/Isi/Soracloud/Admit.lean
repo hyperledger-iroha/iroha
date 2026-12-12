@@ -37,13 +37,15 @@ def addRevision (s : State) (b : Bundle) (d : Deployment) : State :=
   { s with svc := { s.svc with
       revisions := fun sv v => if sv = b.service ∧ v = b.version then some b
         else s.svc.revisions sv v
-      deployments := putDeployment s.svc.deployments d } }
+      deployments := putDeployment s.svc.deployments d
+      runtime := if (s.deployment b.service).isSome then upd s.svc.runtime b.service none
+        else s.svc.runtime } }
 
 /-- Append one service audit event under its sequence. -/
 def log (s : State) (e : ServiceEvent) : State :=
   { s with seq := e.seq, svc := { s.svc with events := e :: s.svc.events } }
 
-/-- `carry_inrou_placement_across_atomic_upgrade`. -/
+/-- `carry_inrou_placement_across_revision_change`. -/
 def carry (s : State) (service old new : Nat) : Option State :=
   match s.inrou.placements (service, old) with
   | none => some s
@@ -99,22 +101,32 @@ def isAbsent : Precondition → Bool
   | .absent => true
   | _ => false
 
+/-- A fresh service name requires the global grant. Scoped releases require each
+material operation supplied by the same admission. -/
+def authorized (upgrade : Bool) (w : W) (a : AccountId) (x : Args) : Bool :=
+  if upgrade then
+    serviceOp w a x.bundle.service .release &&
+      (x.configs.isEmpty || serviceOp w a x.bundle.service .config) &&
+      (x.secrets.isEmpty || serviceOp w a x.bundle.service .secret)
+  else w.authz.holds a manage
+
 /-- Guards shared by both actions, before the deployment is read. -/
-def preflight (a : AccountId) (x : Args) : Prog State Unit := do
-  requirePerm a manage
+def preflight (upgrade : Bool) (a : AccountId) (x : Args) : Prog State Unit := do
+  let w ← view
+  require (authorized upgrade w a x) .unauthorized
   require (x.signed a) .verification
   require (x.bundle.supported && x.secrets.all (·.2.2.supported)) .policy
   require x.bundle.admissible .malformed
 
-def Preflight (a : AccountId) (x : Args) (w : W) : Prop :=
-  w.authz.holds a manage = true ∧ x.signed a = true ∧ x.bundle.supported = true ∧
+def Preflight (upgrade : Bool) (a : AccountId) (x : Args) (w : W) : Prop :=
+  authorized upgrade w a x = true ∧ x.signed a = true ∧ x.bundle.supported = true ∧
   x.secrets.all (·.2.2.supported) = true ∧ x.bundle.admissible = true
 
-theorem preflight_ok (a x) (w w' : W) {u : Unit} :
-    (preflight a x).run w = .ok (u, w') ↔ Preflight a x w ∧ w' = w := by
+theorem preflight_ok (upgrade a x) (w w' : W) {u : Unit} :
+    (preflight upgrade a x).run w = .ok (u, w') ↔ Preflight upgrade a x w ∧ w' = w := by
   isi_ok [preflight, Preflight]
 
-theorem preflight_within (a x) : (preflight a x).Within Effects.tables := by
+theorem preflight_within (upgrade a x) : (preflight upgrade a x).Within Effects.tables := by
   unfold preflight; effects
 
 end Iroha.Isi.Soracloud.Admit

@@ -1290,6 +1290,7 @@ fn mock_control_plane_status_payload(service_names: &[&str]) -> norito::json::Va
             public_discovery_url: None,
             public_discovery_cid_host_url: None,
             latest_revision: None,
+            inrou_readiness: None,
             active_rollout: None,
             last_rollout: None,
         })
@@ -1432,6 +1433,50 @@ fn mock_prior_service_status(workspace: &Path, final_status: &Value) -> Value {
             "latest_revision".to_owned(),
             json::to_value(&revision).expect("revision"),
         );
+        if revision.runtime == SoraContainerRuntimeV1::Inrou {
+            let terms = service.economics;
+            let lease = SoraServiceLeaseStateV1 {
+                schema_version: iroha::data_model::soracloud::SORA_SERVICE_LEASE_STATE_VERSION_V1,
+                economic_clock:
+                    iroha::data_model::soracloud::SoraServiceLeaseClockV1::CanonicalBlockHeight,
+                status: SoraServiceLeaseStatusV1::Active,
+                quota_class: terms.quota_class,
+                replica_count: service.replicas,
+                deployment_deposit: terms.deployment_deposit,
+                prepaid_runtime_balance: terms.prepaid_runtime_balance,
+                runtime_price_per_block: terms.runtime_price_per_block,
+                storage_price_per_gib_block: terms.storage_price_per_gib_block,
+                egress_price_per_mib: terms.egress_price_per_mib,
+                lease_started_height: 1,
+                lease_expires_height: 1 + terms.lease_duration_blocks.get(),
+                reporting_epoch: 1,
+                settled_egress_bytes: 0,
+                egress_reporter_checkpoints: Vec::new(),
+                accounted_egress_bytes: 0,
+                last_status_reason: None,
+            };
+            object.insert(
+                "service_lease".to_owned(),
+                json::to_value(&ServiceLeaseStatusOutput {
+                    effective_status: lease.status,
+                    remaining_runtime_balance: lease.prepaid_runtime_balance.clone(),
+                    authoritative_state: lease,
+                })
+                .unwrap(),
+            );
+            object.insert(
+                "inrou_readiness".to_owned(),
+                norito::json!({
+                    "service_version": (revision.service_version),
+                    "service_manifest_hash": (revision.service_manifest_hash),
+                    "container_manifest_hash": (revision.container_manifest_hash),
+                    "process_generation": (revision.process_generation),
+                    "desired_replicas": (revision.replicas),
+                    "healthy_replicas": (revision.replicas),
+                    "ready": true
+                }),
+            );
+        }
     }
     decode_network_control_plane_snapshot(&status).expect("canonical prior service status");
     status
@@ -1737,6 +1782,7 @@ fn status_output_projects_embedded_control_plane_services() {
         config_entry_count: 0,
         secret_entry_count: 0,
         service_lease: None,
+        inrou_readiness: None,
         public_discovery_content_cid: Some("bafyteststatus".to_owned()),
         public_discovery_url: Some(
             "https://taira.sora.org/sorafs/cid/bafyteststatus/index.json".to_owned(),

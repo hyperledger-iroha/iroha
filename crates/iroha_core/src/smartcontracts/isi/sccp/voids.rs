@@ -108,6 +108,7 @@ pub fn execute_submit_void(
     if store::parameters::get(world).is_none() {
         return Err(refuse("SCCP does not exist on this network"));
     }
+    super::reconciliation::check_open(world, (network, revision))?;
     let deployment = store::routes::get(world, &network)
         .and_then(|route| route.revisions.get(&revision))
         .filter(|record| record.activation != SccpRouteActivationV1::Staged)
@@ -129,6 +130,11 @@ pub fn execute_submit_void(
     if !emitter.matches(&deployment) {
         return Err(refuse("the void was not emitted by this deployment"));
     }
+    super::reconciliation::accept_proof(
+        state_transaction,
+        (network, revision),
+        verified.finality_height,
+    )?;
     apply_void(
         state_transaction,
         network,
@@ -161,6 +167,7 @@ pub fn apply_void(
     revision: u32,
     void: SccpProvenVoidV1,
 ) -> Result<(), Error> {
+    super::reconciliation::check_open(&*state_transaction.world, (network, revision))?;
     check_void_range(network, &void)?;
     let height = state_transaction._curr_block.height().get();
     let mut releases = inline_refund_budget(state_transaction);
@@ -216,6 +223,18 @@ pub fn apply_void(
     }
     if void.kind == SccpVoidKindV1::Frozen {
         changed |= registry::apply_frozen_void(state_transaction, network, revision)?;
+        // The freeze is sticky. A replacement client can independently confirm
+        // the deployment fact, but only Recorded nonces above can move funds.
+        let subject =
+            iroha_data_model::sccp::governance::SccpGovernanceSubjectV1::LightClient(network);
+        let client_revision = store::governance_revision(&*state_transaction.world, &subject);
+        let key = (network, revision);
+        let mut row = super::risk::get(&*state_transaction.world, key);
+        if client_revision > row.frozen_void_client_revision {
+            row.frozen_void_client_revision = client_revision;
+            super::risk::put(state_transaction, key, row)?;
+            changed = true;
+        }
     }
     if changed {
         Ok(())

@@ -38,9 +38,19 @@ def modifyFirst {α : Type} (p : α → Bool) (f : α → α) : List α → List
 
 /-- Guards of an update of an existing checkpoint; `active` means currently assigned. -/
 def updateOk (x : Report) (c : Checkpoint) (active : Bool) (height : Nat) : Bool :=
+  let elapsed := height - c.updatedAt
+  let blocks := if x.final then min elapsed 1 else elapsed
   !(active && c.final && !x.final && x.bytes != c.bytes) && decide (c.bytes ≤ x.bytes) &&
   (active || (x.final && !c.final)) &&
-  decide (x.bytes - c.bytes ≤ min ((height - c.updatedAt) * maxEgressPerBlock) maxU64)
+  decide (x.bytes - c.bytes ≤ min (blocks * maxEgressPerBlock) maxU64)
+
+/-- Waiting after reassignment cannot increase the terminal allowance beyond one block.
+The bound is zero in the same block. -/
+theorem terminal_bound {x : Report} {c : Checkpoint} {active : Bool} {height : Nat}
+    (h : updateOk x c active height = true) (hf : x.final = true) :
+    x.bytes - c.bytes ≤ min (height - c.updatedAt) 1 * maxEgressPerBlock := by
+  simp only [updateOk, hf, if_true, Bool.and_eq_true, decide_eq_true_eq] at h
+  exact Nat.le_trans h.2 (Nat.min_le_left _ _)
 
 def updated (x : Report) (height : Nat) (c : Checkpoint) : Checkpoint :=
   { c with bytes := x.bytes, updatedAt := height, final := x.final }
@@ -91,14 +101,31 @@ def apply (l : Lease) (x : Report) (a : AccountId) (e : Option Evidence) (height
             epoch := next, settled := settled, checkpoints := [opened x ev next height] } true)
       else none
 
-/-- Sort, recompute the total and refresh the status. -/
+def checkShares (l : Lease) (storage : Nat) : Option Lease :=
+  if l.allocated storage then some l else none
+
+theorem checkShares_ok {l l' : Lease} {storage : Nat} (h : checkShares l storage = some l') :
+    l' = l ∧ l'.allocated storage = true := by
+  unfold checkShares at h
+  split at h
+  · cases h; exact ⟨rfl, by assumption⟩
+  · contradiction
+
+/-- Sort, recompute the total, check the slot shares and refresh the status. -/
 def finish (l : Lease) (height storage : Nat) : Option Lease := do
   let cs := l.checkpoints.mergeSort (fun x y => !lexLt y.key x.key)
   let l1 := { l with checkpoints := cs }
   let total ← l1.recomputed
   let l2 := { l1 with accounted := total }
   let st ← l2.statusAt height storage
-  return { l2 with status := if st = .suspended then l2.status else st }
+  checkShares { l2 with status := if st = .suspended then l2.status else st } storage
+
+theorem finish_allocated {l l' : Lease} {height storage : Nat}
+    (h : finish l height storage = some l') : l'.allocated storage = true := by
+  unfold finish at h
+  simp only [Option.bind_eq_bind, Option.bind_eq_some_iff] at h
+  obtain ⟨_, _, _, _, h⟩ := h
+  exact (checkShares_ok h).2
 
 theorem sum_perm {l l' : List Nat} (h : l.Perm l') : l.sum = l'.sum := by
   induction h with
@@ -112,8 +139,9 @@ theorem finish_spec {l l' : Lease} {height storage : Nat} (h : finish l height s
     l'.prepaid = l.prepaid ∧ l'.expires = l.expires ∧ l'.accounted = l.settled + l.checkpointBytes ∧
     l'.checkpointBytes = l.checkpointBytes := by
   unfold finish at h
-  simp only [Option.bind_eq_bind, Option.bind_eq_some_iff, Option.pure_def, Option.some.injEq] at h
-  obtain ⟨total, ht, st, _, rfl⟩ := h
+  simp only [Option.bind_eq_bind, Option.bind_eq_some_iff] at h
+  obtain ⟨total, ht, st, _, hc⟩ := h
+  obtain ⟨rfl, _⟩ := checkShares_ok hc
   have hp : ((l.checkpoints.mergeSort (fun x y => !lexLt y.key x.key)).map (·.bytes)).sum =
       (l.checkpoints.map (·.bytes)).sum :=
     sum_perm ((List.mergeSort_perm _ _).map _)

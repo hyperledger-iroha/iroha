@@ -93,6 +93,15 @@ pub fn read_policy_document(file: &mut File, path: &Path, label: &str) -> io::Re
     read_policy_document_with_hook(file, path, label, || Ok(()))
 }
 
+/// Read a stable, regular Taikai input with a caller-supplied byte limit.
+///
+/// # Errors
+/// Rejects indirect, changing, non-regular or oversized files.
+pub fn read_bounded_input(path: &Path, label: &str, limit: u64) -> io::Result<Vec<u8>> {
+    let mut file = open_regular_input(path, label)?;
+    read_bounded_with_hook(&mut file, path, label, limit, "input", || Ok(()))
+}
+
 fn open_regular_input_with_hook<F>(path: &Path, label: &str, before_open: F) -> io::Result<File>
 where
     F: FnOnce() -> io::Result<()>,
@@ -168,6 +177,27 @@ fn read_policy_document_with_hook<F>(
 where
     F: FnOnce() -> io::Result<()>,
 {
+    read_bounded_with_hook(
+        file,
+        path,
+        label,
+        MAX_TAIKAI_POLICY_DOCUMENT_BYTES,
+        "policy document",
+        before_read,
+    )
+}
+
+fn read_bounded_with_hook<F>(
+    file: &mut File,
+    path: &Path,
+    label: &str,
+    limit: u64,
+    kind: &str,
+    before_read: F,
+) -> io::Result<Vec<u8>>
+where
+    F: FnOnce() -> io::Result<()>,
+{
     let initial_metadata = FileMetadata::of(file).map_err(|err| {
         context(
             err,
@@ -175,17 +205,21 @@ where
         )
     })?;
     let advertised_len = initial_metadata.len();
-    if advertised_len > MAX_TAIKAI_POLICY_DOCUMENT_BYTES {
+    if advertised_len > limit {
         return Err(invalid(format!(
-            "{label} `{}` exceeds the {MAX_TAIKAI_POLICY_DOCUMENT_BYTES}-byte policy document limit",
+            "{label} `{}` exceeds the {limit}-byte {kind} limit",
             path.display()
         )));
     }
-    let capacity = usize::try_from(advertised_len).expect("bounded document length fits usize");
-    let mut bytes = Vec::with_capacity(capacity);
+    let capacity =
+        usize::try_from(advertised_len).map_err(|_| invalid("input exceeds host size".into()))?;
+    let mut bytes = Vec::new();
+    bytes
+        .try_reserve_exact(capacity)
+        .map_err(io::Error::other)?;
     before_read()?;
     (&mut *file)
-        .take(MAX_TAIKAI_POLICY_DOCUMENT_BYTES + 1)
+        .take(advertised_len.saturating_add(1))
         .read_to_end(&mut bytes)
         .map_err(|err| {
             context(
@@ -194,9 +228,9 @@ where
             )
         })?;
     let bytes_read = u64::try_from(bytes.len()).expect("bounded document length fits u64");
-    if bytes_read > MAX_TAIKAI_POLICY_DOCUMENT_BYTES {
+    if bytes_read > limit {
         return Err(invalid(format!(
-            "{label} `{}` grew beyond the {MAX_TAIKAI_POLICY_DOCUMENT_BYTES}-byte policy document limit while reading",
+            "{label} `{}` grew beyond the {limit}-byte {kind} limit while reading",
             path.display()
         )));
     }
@@ -227,6 +261,7 @@ where
         label,
         "while it was being read",
     )?;
+    ensure_same_input_identity(file, &open_identity_input(path)?, path, label)?;
     Ok(bytes)
 }
 
@@ -809,6 +844,30 @@ mod tests {
         let error = canonical_bundle_relative_path(Path::new("../escape"))
             .expect_err("parent components are not canonical");
         assert!(error.to_string().contains("not a canonical relative path"));
+    }
+
+    #[test]
+    fn bounded_input_enforces_the_specific_limit_and_identity() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sample");
+        fs::write(&path, b"abc").unwrap();
+        assert_eq!(read_bounded_input(&path, "media", 3).unwrap(), b"abc");
+        assert!(
+            read_bounded_input(&path, "media", 2)
+                .unwrap_err()
+                .to_string()
+                .contains("2-byte")
+        );
+        let mut file = open_regular_input(&path, "media").unwrap();
+        let replacement = dir.path().join("new");
+        fs::write(&replacement, b"abc").unwrap();
+        assert!(
+            read_bounded_with_hook(&mut file, &path, "media", 3, "input", || fs::rename(
+                replacement,
+                &path
+            ))
+            .is_err()
+        );
     }
 
     #[test]

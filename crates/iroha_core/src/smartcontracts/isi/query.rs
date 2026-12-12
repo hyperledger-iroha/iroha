@@ -792,6 +792,14 @@ pub(crate) fn query_transport_error(error: QueryAttemptError) -> Error {
     }
 }
 
+// In debug builds a match can reserve space for the temporaries of every
+// expanded arm at once. Give each typed query its own frame so an IVM lookup
+// only pays for the selected decoder, iterator and result conversions.
+#[inline(never)]
+fn execute_query_variant<T, E>(execute: impl FnOnce() -> Result<T, E>) -> Result<T, E> {
+    execute()
+}
+
 trait ExecuteSingularQuery {
     fn execute(
         self,
@@ -817,9 +825,9 @@ impl ExecuteSingularQuery for SingularQueryBox {
                     SingularQueryBox::FindSorafsCitizenBondSnapshot(_) => {
                         Err(Error::Find(FindError::SorafsCitizenBondSnapshot).into())
                     }
-                    $(SingularQueryBox::$variant(q) => {
+                    $(SingularQueryBox::$variant(q) => execute_query_variant(|| {
                         Ok(SingularQueryOutputBox::from(q.execute(state)?))
-                    })+
+                    }),)+
                 }
             };
         }
@@ -3991,6 +3999,57 @@ mod tests {
             Err(Error::GasBudgetExceeded),
             "an overflowing weighted term must fail before its independent cap is consulted"
         );
+    }
+    #[test]
+    fn typed_query_dispatch_fits_on_a_bounded_stack() {
+        use iroha_data_model::query::asset::prelude::FindAssetDefinitionById;
+
+        let state = State::new_for_testing(
+            world_with_test_domains(),
+            Kura::blank_kura_for_testing(),
+            LiveQueryStore::start_test(),
+        );
+        // The executor and VM are still on the stack when a contract queries
+        // State. Exercise dispatch with only a fraction of a test thread's stack.
+        std::thread::scope(|scope| {
+            std::thread::Builder::new()
+                .stack_size(512 * 1024)
+                .spawn_scoped(scope, || {
+                    let view = state.query_view();
+                    let handle = view.query_handle();
+                    let (id, _) = view.world().asset_definitions().iter().next().unwrap();
+                    let lookup = || ValidQueryRequest {
+                        request: QueryRequest::Singular(
+                            FindAssetDefinitionById::new(id.clone()).into(),
+                        ),
+                        limits: QueryLimits::default(),
+                    };
+                    let response = lookup()
+                        .execute_ephemeral(handle, &view, &ALICE_ID)
+                        .unwrap();
+                    assert!(matches!(
+                        &response,
+                        QueryResponse::Singular(SingularQueryOutputBox::AssetDefinition(asset))
+                            if asset.id() == id
+                    ));
+                    assert_eq!(
+                        lookup().execute(handle, &view, &ALICE_ID).unwrap(),
+                        response
+                    );
+
+                    let domains =
+                        || domain_request_with_payload(norito::codec::Encode::encode(&FindDomains));
+                    assert_eq!(
+                        domains()
+                            .execute_ephemeral(handle, &view, &ALICE_ID)
+                            .unwrap(),
+                        domains().execute(handle, &view, &ALICE_ID).unwrap(),
+                    );
+                })
+                .expect("spawn bounded query thread")
+                .join()
+                .expect("dispatch on a bounded stack");
+        });
     }
     #[test]
     fn metered_singular_alias_query_preserves_ivm_execution() {

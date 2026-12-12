@@ -43,6 +43,8 @@ pub mod chunk_store_cli;
 pub mod chunker_registry;
 mod chunker_registry_data;
 #[cfg(feature = "manifest")]
+pub mod da_commitments;
+#[cfg(feature = "manifest")]
 pub mod da_payload;
 #[cfg(feature = "manifest")]
 pub mod da_recovery;
@@ -81,6 +83,8 @@ pub mod streaming_verifier;
 #[cfg(feature = "cli")]
 pub mod taikai;
 pub mod taikai_bundle;
+#[cfg(feature = "manifest")]
+pub mod taikai_publication;
 #[cfg(feature = "manifest")]
 pub mod trustless;
 #[cfg(feature = "manifest")]

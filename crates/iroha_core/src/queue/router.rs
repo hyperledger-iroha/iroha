@@ -10280,7 +10280,7 @@ mod sccp_routing_tests {
         let samples = SampleInstructions::all();
         assert_eq!(
             samples.len(),
-            11,
+            13,
             "the complete current SCCP instruction surface"
         );
         for (index, instruction) in samples.iter().enumerate() {

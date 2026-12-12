@@ -269,8 +269,11 @@ pass the saved `da_request.json` and `da_response.json` to
 `iroha app da authorize-pin --request da_request.json --response da_response.json --operator-public-key KEY`
 using the producer's CLI configuration and the trusted Torii receipt verification
 key. Set `submission.pinScopeSignature` to the resulting signature bytes and
-resubmit the same request. The final `accepted` status acknowledges local
-admission. Native publication supplies the independent provider evidence.
+resubmit the same request. A finalized `.taikaiSegment` pin returns `published`
+for local stream publication. Other DA classes return `accepted` for local
+admission. A finalized duplicate can return either class's corresponding
+status on the first call. Provider storage confirmation requires independent
+evidence.
 
 Configure the client with its local network signing context and canonical account credentials for prove and verify calls. Use `getDaProofPolicies`,
 `listDaCommitments`, `proveDaCommitment`, `verifyDaCommitment`,

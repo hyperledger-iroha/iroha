@@ -9,13 +9,13 @@
 //! instruction's network.
 //!
 //! A verified proof yields one [`SccpNormalizedEventV1`]: a `TransferToTaira` burn, a
-//! `Finalized` outbound mint or a `Void` of outbound nonces, with the emitter the caller
+//! `Finalized` outbound mint, a `Rotation` or a `Void` of outbound nonces, with the emitter the caller
 //! compares to the revision's deployment.
 
 use iroha_data_model::{
     bridge::SccpNetworkV1,
     sccp::{
-        deployment::SccpDeploymentV1,
+        deployment::{SccpCommitteePinV1, SccpDeploymentV1},
         inbound::{SccpSourceLocatorV1, SccpSourceProofBytesV1},
         light_client::{
             SccpLcAdvanceBytesV1, SccpLcBootstrapV1, SccpLcCheckpointV1, SccpLcEvidenceBytesV1,
@@ -68,7 +68,7 @@ fn mismatch(expected: SccpNetworkV1, found: SccpNetworkV1) -> Result<(), SccpLcE
     }
 }
 
-/// Inbound or void proof (`SubmitSccpInboundMessageV1.proof`, `SubmitSccpOutboundVoidV1.proof`).
+/// Source proof of a transfer, finalized mint, committee rotation or void.
 #[derive(
     Clone,
     Debug,
@@ -356,7 +356,7 @@ impl SccpLcAdvanceV1 {
 }
 
 impl SccpSourceProofV1 {
-    /// Wrap the frame for `SubmitSccpInboundMessageV1` or `SubmitSccpOutboundVoidV1`.
+    /// Wrap the frame as bounded source proof bytes.
     ///
     /// # Errors
     ///
@@ -431,6 +431,27 @@ impl SccpSourceEmitterV1 {
 /// Source event yielded by a verified proof (§4.12.1 step 4, §4.16).
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum SccpNormalizedEventV1<Sender = PayloadAccountV1> {
+    /// A destination installed the successor immediately after recording its handoff
+    /// checkpoint in the same successful transaction (§4.10). The caller must also
+    /// bind this checkpoint to the original Taira decision and the registered emitter.
+    Rotation {
+        /// Emitting deployment for both the checkpoint and rotation.
+        emitter: SccpSourceEmitterV1,
+        /// Installed successor generation.
+        generation: u64,
+        /// Installed successor committee.
+        committee_root: [u8; 32],
+        /// Inclusive trust deadline on this destination.
+        until_ms: u64,
+        /// Successor start height, exactly one after the checkpoint height.
+        start_height: u64,
+        /// The deployment's recorded `keccak256(X)` at `start_height - 1`.
+        checkpoint_id: [u8; 32],
+        /// Authenticated EVM block or TON transaction time used by the deployment.
+        source_time_ms: u64,
+        /// Position of the rotation.
+        locator: SccpSourceLocatorV1,
+    },
     /// An outbound mint finalized on the destination, authenticated by its source proof.
     Finalized {
         /// Emitting destination contract.
@@ -477,11 +498,56 @@ pub enum SccpNormalizedEventV1<Sender = PayloadAccountV1> {
 }
 
 impl<Sender> SccpNormalizedEventV1<Sender> {
+    /// Bind a verified rotation to the authenticated Taira handoff and registered deployment.
+    /// The destination starts the inclusive validity interval at the earlier clock. Callers
+    /// must establish event finality and original native history independently.
+    #[must_use]
+    pub fn rotation_installation(
+        &self,
+        deployment: &SccpDeploymentV1,
+        x: &crate::v1::finality::SccpFinalityHeaderV1,
+    ) -> Option<SccpCommitteePinV1> {
+        let Self::Rotation {
+            emitter,
+            generation,
+            committee_root,
+            until_ms,
+            start_height,
+            checkpoint_id,
+            source_time_ms,
+            ..
+        } = self
+        else {
+            return None;
+        };
+        let deadline = crate::v1::committee::rotation_deadline(x, *source_time_ms);
+        if !x.is_active()
+            || !x.is_rotation()
+            || !emitter.matches(deployment)
+            || x.height().checked_add(1) != Some(*start_height)
+            || x.generation().checked_add(1) != Some(*generation)
+            || *committee_root != x.next_committee_root()
+            || *checkpoint_id != crate::v1::finality::checkpoint_id(x.as_bytes())
+            || *until_ms != deadline
+            || deadline < *source_time_ms
+        {
+            return None;
+        }
+        let pin = SccpCommitteePinV1 {
+            generation: *generation,
+            committee_root: *committee_root,
+            start_height: *start_height,
+            until_ms: *until_ms,
+        };
+        pin.is_well_formed().then_some(pin)
+    }
+
     /// Emitting contract.
     #[must_use]
     pub const fn emitter(&self) -> &SccpSourceEmitterV1 {
         match self {
-            Self::Finalized { emitter, .. }
+            Self::Rotation { emitter, .. }
+            | Self::Finalized { emitter, .. }
             | Self::TransferToTaira { emitter, .. }
             | Self::Void { emitter, .. } => emitter,
         }
@@ -491,14 +557,15 @@ impl<Sender> SccpNormalizedEventV1<Sender> {
     #[must_use]
     pub const fn locator(&self) -> &SccpSourceLocatorV1 {
         match self {
-            Self::Finalized { locator, .. }
+            Self::Rotation { locator, .. }
+            | Self::Finalized { locator, .. }
             | Self::TransferToTaira { locator, .. }
             | Self::Void { locator, .. } => locator,
         }
     }
 }
 
-/// Result of an accepted inbound, finalized-mint or void proof.
+/// Result of an accepted inbound, finalized-mint, rotation or void proof.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SccpVerifiedProofV1 {
     /// Normalized source event.
@@ -597,6 +664,54 @@ mod tests {
         assert!(SccpSourceEmitterV1::Ton([9; 32]).matches(&ton));
         assert!(!SccpSourceEmitterV1::Evm([9; 20]).matches(&ton));
         assert!(!SccpSourceEmitterV1::Ton([7; 32]).matches(&evm));
+    }
+
+    #[test]
+    fn rotation_installation_binds_original_handoff_and_inclusive_destination_deadline() {
+        use crate::v1::finality::{
+            FLAG_ACTIVE, FLAG_ROTATION, SccpFinalityHeaderFieldsV1, SccpFinalityHeaderV1,
+            checkpoint_id,
+        };
+        let deployment = SccpDeploymentV1::Evm(SccpEvmDeploymentV1 {
+            address: [7; 20],
+            runtime_code_hash: [1; 32],
+        });
+        let x = SccpFinalityHeaderV1::from_fields(&SccpFinalityHeaderFieldsV1 {
+            network_id: [3; 32],
+            height: 2,
+            timestamp_ms: 5_000,
+            generation: 1,
+            committee_root: [4; 32],
+            next_committee_root: [5; 32],
+            validity_ms: 1_209_600_000,
+            flags: FLAG_ACTIVE | FLAG_ROTATION,
+            ..SccpFinalityHeaderFieldsV1::default()
+        })
+        .unwrap();
+        let deadline = x.timestamp_ms() + x.validity_ms();
+        let rotation = |source_time_ms, until_ms| SccpNormalizedEventV1::<()>::Rotation {
+            emitter: SccpSourceEmitterV1::Evm([7; 20]),
+            generation: 2,
+            committee_root: [5; 32],
+            start_height: 3,
+            checkpoint_id: checkpoint_id(x.as_bytes()),
+            source_time_ms,
+            until_ms,
+            locator: SccpSourceLocatorV1 {
+                source_height: 3,
+                block_hash: [6; 32],
+                index_in_block: 1,
+            },
+        };
+        for (source, until, valid) in [
+            (4_999, deadline - 1, true),
+            (4_999, deadline, false),
+            (deadline, deadline, true),
+            (deadline + 1, deadline, false),
+        ] {
+            let pin = rotation(source, until).rotation_installation(&deployment, &x);
+            assert_eq!(pin.map(|p| p.until_ms), valid.then_some(until));
+        }
     }
 
     #[test]

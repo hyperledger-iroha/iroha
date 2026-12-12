@@ -16607,6 +16607,18 @@ fn inrou_host_advertise_rejects_zero_fields_before_signature_verification()
     Ok(())
 }
 #[test]
+fn inrou_heartbeat_skips_placement_only_across_continuous_eligibility() {
+    let previous = sample_inrou_host_capability(ALICE_ID.clone(), 10, 110);
+    let mut next = previous.clone();
+    next.advertised_at_ms = 100;
+    next.heartbeat_expires_at_ms = 200;
+    assert!(inrou_host_heartbeat_only(&previous, &next, 100));
+    assert!(!inrou_host_heartbeat_only(&previous, &next, 110));
+    assert!(!inrou_host_heartbeat_only(&next, &previous, 100));
+    next.max_storage_bytes -= 1;
+    assert!(!inrou_host_heartbeat_only(&previous, &next, 100));
+}
+#[test]
 fn inrou_host_advertise_records_exact_active_peer_binding() -> Result<(), eyre::Report> {
     permissioned_soracloud_state!(kura, state);
     soracloud_transaction_at!(state, header, state_block, state_transaction, 10);
@@ -18001,6 +18013,7 @@ fn inrou_reconciliation_keeps_same_lease_host_sticky_and_reassigns_only_new_leas
     bundle.service.execution_plane = SoraServiceExecutionPlaneV1::HttpService;
     bundle.service.replicas = NonZeroU16::new(2).expect("nonzero");
     bundle.service.placement_targets = sample_inrou_placement_targets();
+    bundle.service.economics.lease_duration_blocks = NonZeroU64::new(100).expect("fixture term");
     bundle.service.lease_volumes = sample_inrou_lease_volumes();
     bundle.service.state_bindings.clear();
     bundle.service.handlers.clear();
@@ -18248,6 +18261,139 @@ fn set_inrou_replica_runtime_state_records_matching_placement() -> Result<(), ey
     );
     Ok(())
 }
+#[test]
+fn terminal_usage_retires_health_before_the_same_host_renews_its_advert() -> Result<(), eyre::Report>
+{
+    permissioned_soracloud_state!(kura, state);
+    soracloud_transaction_at!(state, header, state_block, stx, 5_000);
+    let (_, runtime) =
+        seed_active_inrou_replica_runtime_fixture(&mut stx, "terminal_health", "1.0.0")?;
+    let publish = isi::SetSoracloudInrouReplicaRuntimeState {
+        state: runtime.clone(),
+    };
+    publish.clone().execute(&ALICE_ID, &mut stx)?;
+    let key = inrou_replica_runtime_key(
+        &runtime.service_name,
+        &runtime.service_version,
+        runtime.replica_slot,
+    );
+    let lease = stx
+        .world
+        .soracloud_service_deployments
+        .get(&runtime.service_name)
+        .unwrap()
+        .service_lease
+        .as_ref()
+        .unwrap();
+    assert!(crate::soracloud_runtime::inrou_runtime_has_open_checkpoint(
+        lease, &runtime
+    ));
+    let mut report = isi::ReportSoracloudServiceLeaseUsage {
+        service_name: runtime.service_name.clone(),
+        lease_started_height: lease.lease_started_height,
+        reporting_epoch: runtime.reporting_epoch,
+        active_service_version: runtime.service_version.clone(),
+        replica_slot: runtime.replica_slot,
+        placement_incarnation: runtime.placement_incarnation,
+        replica_accounted_egress_bytes: 0,
+        finalize_reporter: true,
+    };
+    // Heartbeat expiry can be observed without a placement reconciliation.
+    let advert = stx
+        .world
+        .soracloud_inrou_host_capabilities
+        .get_mut(&ALICE_ID)
+        .expect("host advert");
+    let capability = advert.clone();
+    advert.heartbeat_expires_at_ms = 5_000;
+    report.clone().execute(&ALICE_ID, &mut stx)?;
+    assert!(
+        stx.world
+            .soracloud_inrou_replica_runtime
+            .get(&key)
+            .is_none()
+    );
+    report.clone().execute(&ALICE_ID, &mut stx)?;
+
+    isi::AdvertiseSoracloudInrouHost {
+        provenance: inrou_host_advertise_provenance(&capability),
+        capability,
+    }
+    .execute(&ALICE_ID, &mut stx)?;
+    let error = publish
+        .clone()
+        .execute(&ALICE_ID, &mut stx)
+        .expect_err("an advert alone cannot reopen finalized usage");
+    assert_invariant_contains(&error, "finalized Inrou usage checkpoint");
+    report.finalize_reporter = false;
+    report.execute(&ALICE_ID, &mut stx)?;
+    assert!(
+        stx.world
+            .soracloud_inrou_replica_runtime
+            .get(&key)
+            .is_none()
+    );
+    publish.execute(&ALICE_ID, &mut stx)?;
+    assert_eq!(
+        stx.world.soracloud_inrou_replica_runtime.get(&key),
+        Some(&runtime)
+    );
+    Ok(())
+}
+
+#[test]
+fn terminal_usage_preserves_successor_health_at_the_same_slot() -> Result<(), eyre::Report> {
+    for changed_field in ["validator", "incarnation", "epoch"] {
+        permissioned_soracloud_transaction!(kura, state, state_block, stx);
+        let (_, runtime) =
+            seed_active_inrou_replica_runtime_fixture(&mut stx, "successor_health", "1.0.0")?;
+        let key = inrou_replica_runtime_key(
+            &runtime.service_name,
+            &runtime.service_version,
+            runtime.replica_slot,
+        );
+        let mut successor = runtime.clone();
+        match changed_field {
+            "validator" => successor.validator_account_id = BOB_ID.clone(),
+            "incarnation" => successor.placement_incarnation = Hash::new(b"new-owner"),
+            _ => successor.reporting_epoch += 1,
+        }
+        stx.world
+            .soracloud_inrou_replica_runtime
+            .insert(key.clone(), successor.clone());
+        stx.world
+            .soracloud_inrou_host_capabilities
+            .remove(ALICE_ID.clone());
+        let lease_started_height = stx
+            .world
+            .soracloud_service_deployments
+            .get(&runtime.service_name)
+            .unwrap()
+            .service_lease
+            .as_ref()
+            .unwrap()
+            .lease_started_height;
+        let report = isi::ReportSoracloudServiceLeaseUsage {
+            service_name: runtime.service_name,
+            lease_started_height,
+            reporting_epoch: runtime.reporting_epoch,
+            active_service_version: runtime.service_version,
+            replica_slot: runtime.replica_slot,
+            placement_incarnation: runtime.placement_incarnation,
+            replica_accounted_egress_bytes: 0,
+            finalize_reporter: true,
+        };
+        report.clone().execute(&ALICE_ID, &mut stx)?;
+        report.execute(&ALICE_ID, &mut stx)?;
+        assert_eq!(
+            stx.world.soracloud_inrou_replica_runtime.get(&key),
+            Some(&successor),
+            "a distinct {changed_field} must survive terminal delivery and replay",
+        );
+    }
+    Ok(())
+}
+
 #[test]
 fn set_inrou_replica_runtime_state_rejects_zero_version_and_timestamp() -> Result<(), eyre::Report>
 {
@@ -19558,6 +19704,18 @@ fn inrou_reconciliation_counts_only_allowlisted_capable_validators() -> Result<(
     assert_eq!(placement.eligible_validator_count, 1);
     assert_eq!(placement.placements.len(), 1);
     assert_eq!(placement.placements[0].validator_account_id, *ALICE_ID);
+    let previous = placement.clone();
+    let mut heartbeat = previous.clone();
+    heartbeat.reconciled_at_ms += 1;
+    record_inrou_service_placement(&mut stx, heartbeat)?;
+    assert_eq!(
+        stx.world.soracloud_inrou_service_placements.get(&(
+            previous.service_name.to_string(),
+            previous.service_version.clone()
+        )),
+        Some(&previous),
+        "an unchanged placement must retain its original evidence timestamp"
+    );
     Ok(())
 }
 #[test]
@@ -19874,6 +20032,7 @@ fn deploy_soracloud_service_rejects_missing_replica_private_http_service_data_vo
     bundle.service.state_bindings.clear();
     bundle.service.handlers.clear();
     bundle.service.artifacts[0].handler_name = None;
+    bundle.service.economics.lease_duration_blocks = NonZeroU64::new(100).expect("fixture term");
     bundle.service.lease_volumes = vec![SoraLeaseVolumeBindingV1 {
         volume_name: "root_disk".parse().expect("valid name"),
         kind: SoraLeaseVolumeKindV1::PersistentRootLeaseVolume,
@@ -19907,11 +20066,13 @@ fn initial_executor_soracloud_lease_usage_and_runtime_preserve_exact_assignment(
     bundle.service.execution_plane =
         iroha_data_model::soracloud::SoraServiceExecutionPlaneV1::HttpService;
     bundle.service.placement_targets = sample_inrou_placement_targets();
+    bundle.service.replicas = NonZeroU16::new(1).unwrap();
     bundle.service.economics = SoraHttpServiceEconomicsV1 {
         schema_version: iroha_data_model::soracloud::SORA_HTTP_SERVICE_ECONOMICS_VERSION_V1,
         quota_class: "taira-open".to_string(),
         deployment_deposit: "1".parse().expect("deployment deposit"),
-        prepaid_runtime_balance: "0.000005".parse().expect("runtime balance"),
+        // 100 blocks of runtime + 9 GiB storage, and exactly one MiB of responses.
+        prepaid_runtime_balance: "0.000006".parse().expect("runtime balance"),
         runtime_price_per_block: "0.000000001".parse().expect("runtime price"),
         storage_price_per_gib_block: "0.000000001".parse().expect("storage price"),
         egress_price_per_mib: "0.000005".parse().expect("egress price"),
@@ -20059,6 +20220,20 @@ fn initial_executor_soracloud_lease_usage_and_runtime_preserve_exact_assignment(
         usage_tx,
         successor_height
     );
+    let excess = isi::ReportSoracloudServiceLeaseUsage {
+        service_name: bundle.service.service_name.clone(),
+        lease_started_height,
+        reporting_epoch,
+        active_service_version: bundle.service.service_version.clone(),
+        replica_slot: 1,
+        placement_incarnation: runtime_state.placement_incarnation,
+        replica_accounted_egress_bytes: 1024 * 1024 + 1,
+        finalize_reporter: false,
+    };
+    assert_initial_soracloud_core_denial(
+        execute_initial_soracloud(excess, &ALICE_ID, &mut usage_tx).unwrap_err(),
+        "fixed egress allocation",
+    );
     execute_initial_soracloud(
         isi::ReportSoracloudServiceLeaseUsage {
             service_name: bundle.service.service_name.clone(),
@@ -20087,6 +20262,66 @@ fn initial_executor_soracloud_lease_usage_and_runtime_preserve_exact_assignment(
             .last_status_reason
             .as_deref()
             .is_some_and(|reason| { reason.contains("prepaid runtime balance exhausted") })
+    );
+    let key = (
+        bundle.service.service_name.to_string(),
+        bundle.service.service_version.clone(),
+    );
+    let owner = &usage_tx
+        .world
+        .soracloud_inrou_service_placements
+        .get(&key)
+        .unwrap()
+        .placements[0];
+    assert_eq!(
+        owner.placement_incarnation,
+        runtime_state.placement_incarnation
+    );
+    assert_eq!(
+        owner.host_availability,
+        SoraInrouReplicaHostAvailabilityV1::Unavailable
+    );
+    let unchanged =
+        build_http_service_lease_state(&bundle, Some(deployment), lease_started_height + 1, true)?
+            .expect("hosted lease");
+    assert_eq!(unchanged.status, SoraServiceLeaseStatusV1::Exhausted);
+    assert_eq!(unchanged.last_status_reason, lease.last_status_reason);
+    let mut raised = bundle.clone();
+    raised.service.service_version = "1.1.0".to_owned();
+    raised.service.economics.prepaid_runtime_balance = "0.000011".parse()?;
+    raised.service.rollout.max_unavailable_replicas = 1;
+    let precondition = exact_service_revision_precondition(&bundle, 1);
+    isi::UpgradeSoracloudService {
+        bundle: raised.clone(),
+        initial_service_configs: BTreeMap::new(),
+        initial_service_secrets: BTreeMap::new(),
+        provenance: bundle_provenance_with_precondition(&raised, &precondition),
+        precondition,
+    }
+    .execute(&ALICE_ID, &mut usage_tx)?;
+    let key = (key.0, raised.service.service_version);
+    let renewed = usage_tx
+        .world
+        .soracloud_service_deployments
+        .get(&bundle.service.service_name)
+        .and_then(|deployment| deployment.service_lease.as_ref())
+        .expect("renewed lease");
+    assert_eq!(renewed.status, SoraServiceLeaseStatusV1::Active);
+    assert_eq!(renewed.last_status_reason, None);
+    let resumed = &usage_tx
+        .world
+        .soracloud_inrou_service_placements
+        .get(&key)
+        .unwrap()
+        .placements[0];
+    assert_eq!(
+        resumed.placement_incarnation,
+        runtime_state.placement_incarnation
+    );
+    assert_eq!(resumed.validator_account_id, *ALICE_ID);
+    assert_eq!(
+        resumed.host_availability,
+        SoraInrouReplicaHostAvailabilityV1::Available
     );
     Ok(())
 }
@@ -20396,6 +20631,146 @@ fn service_material_generation_exhaustion_fails_closed() -> Result<(), eyre::Rep
     );
     Ok(())
 }
+fn publish_healthy_service(
+    stx: &mut StateTransaction<'_, '_>,
+    bundle: &SoraDeploymentBundleV1,
+) -> Result<(), InstructionExecutionError> {
+    isi::SetSoracloudRuntimeState {
+        state: SoraServiceRuntimeStateV1 {
+            schema_version: iroha_data_model::soracloud::SORA_SERVICE_RUNTIME_STATE_VERSION_V1,
+            service_name: bundle.service.service_name.clone(),
+            active_service_version: bundle.service.service_version.clone(),
+            health_status: iroha_data_model::soracloud::SoraServiceHealthStatusV1::Healthy,
+            load_factor_bps: 0,
+            materialized_bundle_hash: bundle.container.bundle_hash,
+        },
+    }
+    .execute(&ALICE_ID, stx)
+}
+
+#[test]
+fn new_process_generation_drops_health_but_keeps_same_revision_placement()
+-> Result<(), eyre::Report> {
+    permissioned_soracloud_transaction!(kura, state, state_block, stx);
+    let (bundle, runtime) =
+        seed_active_inrou_replica_runtime_fixture(&mut stx, "restart_health", "1.0.0")?;
+    let name = &bundle.service.service_name;
+    let key = inrou_replica_runtime_key(name, &runtime.service_version, runtime.replica_slot);
+    let revision = (key.0.clone(), key.1.clone());
+    let placement = stx
+        .world
+        .soracloud_inrou_service_placements
+        .get(&revision)
+        .cloned();
+    isi::SetSoracloudInrouReplicaRuntimeState { state: runtime }.execute(&ALICE_ID, &mut stx)?;
+    publish_healthy_service(&mut stx, &bundle)?;
+    let mut deployment = stx
+        .world
+        .soracloud_service_deployments
+        .get(name)
+        .cloned()
+        .unwrap();
+    record_deployment_state(&mut stx, deployment.clone())?;
+    assert!(stx.world.soracloud_service_runtime.get(name).is_some());
+    assert!(
+        stx.world
+            .soracloud_inrou_replica_runtime
+            .get(&key)
+            .is_some()
+    );
+    deployment.process_generation += 1;
+    deployment.process_started_sequence = next_soracloud_audit_sequence(&stx)?;
+    record_deployment_state(&mut stx, deployment)?;
+    assert!(stx.world.soracloud_service_runtime.get(name).is_none());
+    assert!(
+        stx.world
+            .soracloud_inrou_replica_runtime
+            .get(&key)
+            .is_none()
+    );
+    assert_eq!(
+        stx.world.soracloud_inrou_service_placements.get(&revision),
+        placement.as_ref()
+    );
+    Ok(())
+}
+
+#[test]
+fn service_upgrade_restores_admission_time_app_pin_and_invalidates_health()
+-> Result<(), eyre::Report> {
+    permissioned_soracloud_transaction!(kura, state, state_block, stx);
+    let baseline = sample_bundle("portal", "1.0.0", 0);
+    let candidate = sample_bundle("portal", "1.1.0", 100);
+    let app = sample_app_infra_manifest_for_bundle(&baseline, "1.0.0");
+    isi::DeploySoracloudService {
+        bundle: baseline.clone(),
+        initial_service_configs: BTreeMap::new(),
+        initial_service_secrets: BTreeMap::new(),
+        precondition: SoraServiceMutationPreconditionV1::ServiceAbsent,
+        provenance: bundle_provenance(&baseline),
+    }
+    .execute(&ALICE_ID, &mut stx)?;
+    publish_healthy_service(&mut stx, &baseline)?;
+    let absent = SoraAppInfraMutationPreconditionV1::AppAbsent;
+    isi::DeploySoracloudAppInfra {
+        manifest: app.clone(),
+        precondition: absent.clone(),
+        provenance: app_infra_provenance_with_precondition(&app, &absent),
+    }
+    .execute(&ALICE_ID, &mut stx)?;
+    let precondition = exact_service_revision_precondition(&baseline, 1);
+    isi::UpgradeSoracloudService {
+        bundle: candidate.clone(),
+        initial_service_configs: BTreeMap::new(),
+        initial_service_secrets: BTreeMap::new(),
+        precondition: precondition.clone(),
+        provenance: bundle_provenance_with_precondition(&candidate, &precondition),
+    }
+    .execute(&ALICE_ID, &mut stx)?;
+    assert!(
+        stx.world
+            .soracloud_service_runtime
+            .get(&baseline.service.service_name)
+            .is_none()
+    );
+    stx.apply();
+    state_block.commit_world_overlay_for_testing()?;
+    let mut restored = crate::state::deserialize::decode_world_component_for_testing(&state.world)
+        .expect("restore admitted topology after an independent service upgrade");
+    // A consistent manifest and app event must still reject a future service
+    // revision, even when that revision is active at the snapshot tip.
+    let mut topology = restored
+        .soracloud_app_infra_states
+        .view()
+        .get(&app.app_name)
+        .expect("restored topology")
+        .clone();
+    assert_eq!(topology.manifest, app);
+    topology.manifest = sample_app_infra_manifest_for_bundle(&candidate, "1.0.0");
+    topology.current_manifest_hash = topology.manifest.manifest_hash();
+    let mut event = restored
+        .soracloud_app_infra_audit_events
+        .view()
+        .get(&topology.updated_sequence)
+        .expect("app admission")
+        .clone();
+    event.app_manifest_hash = topology.current_manifest_hash;
+    restored
+        .soracloud_app_infra_states
+        .insert(app.app_name, topology);
+    restored
+        .soracloud_app_infra_audit_events
+        .insert(event.sequence, event);
+    let error = crate::state::deserialize::decode_world_component_for_testing(&restored)
+        .err()
+        .expect("future topology pin must fail");
+    assert!(
+        error.to_string().contains("active at topology admission"),
+        "{error}"
+    );
+    Ok(())
+}
+
 #[test]
 fn upgrade_soracloud_service_starts_canary_rollout() -> Result<(), eyre::Report> {
     permissioned_soracloud_state!(kura, state);
@@ -20455,6 +20830,8 @@ fn upgrade_inrou_service_rejects_partial_canary_before_revision_admission()
         bundle.service.execution_plane = SoraServiceExecutionPlaneV1::HttpService;
         bundle.service.placement_targets = sample_inrou_placement_targets();
         bundle.service.state_bindings.clear();
+        bundle.service.economics.lease_duration_blocks =
+            NonZeroU64::new(100).expect("fixture term");
         bundle.service.lease_volumes = sample_inrou_lease_volumes();
         bundle.service.handlers.clear();
         bundle.service.artifacts.clear();
@@ -20531,6 +20908,25 @@ fn atomic_inrou_upgrade_preserves_the_exact_same_lease_placement() -> Result<(),
     let mut candidate_bundle = baseline_bundle.clone();
     candidate_bundle.service.service_version = candidate_version.to_owned();
     let precondition = exact_service_revision_precondition(&baseline_bundle, 1);
+    candidate_bundle.service.rollout.max_unavailable_replicas = 0;
+    let error = isi::UpgradeSoracloudService {
+        bundle: candidate_bundle.clone(),
+        initial_service_configs: BTreeMap::new(),
+        initial_service_secrets: BTreeMap::new(),
+        precondition: precondition.clone(),
+        provenance: bundle_provenance_with_precondition(&candidate_bundle, &precondition),
+    }
+    .execute(&ALICE_ID, &mut stx)
+    .expect_err("an atomic switch cannot promise uninterrupted service");
+    assert_invalid_parameter_contains(&error, "max_unavailable_replicas");
+    assert_eq!(
+        stx.world
+            .soracloud_inrou_service_placements
+            .get(&baseline_key),
+        Some(&baseline_placement)
+    );
+    candidate_bundle.service.rollout.max_unavailable_replicas =
+        candidate_bundle.service.replicas.get();
     isi::UpgradeSoracloudService {
         bundle: candidate_bundle.clone(),
         initial_service_configs: BTreeMap::new(),
@@ -20585,6 +20981,34 @@ fn atomic_inrou_upgrade_preserves_the_exact_same_lease_placement() -> Result<(),
             .is_none(),
         "baseline runtime telemetry must not survive the atomic revision switch"
     );
+    publish_healthy_service(&mut stx, &candidate_bundle)?;
+    let service = baseline_bundle.service.service_name.clone();
+    isi::RollbackSoracloudService {
+        service_name: service.clone(),
+        target_version: baseline_version.to_owned(),
+        provenance: rollback_provenance(&service, baseline_version),
+    }
+    .execute(&ALICE_ID, &mut stx)?;
+    assert!(stx.world.soracloud_service_runtime.get(&service).is_none());
+    assert!(
+        stx.world
+            .soracloud_inrou_service_placements
+            .get(&candidate_key)
+            .is_none()
+    );
+    assert_eq!(
+        stx.world
+            .soracloud_inrou_service_placements
+            .get(&baseline_key)
+            .expect("rollback restores placement at the active key")
+            .placements,
+        baseline_placement.placements,
+        "rollback must not mint a new host or disk identity"
+    );
+    stx.apply();
+    state_block.commit_world_overlay_for_testing()?;
+    crate::state::deserialize::decode_world_component_for_testing(&state.world)
+        .expect("restore a placed and rolled-back Inrou deployment");
     Ok(())
 }
 
@@ -20600,6 +21024,7 @@ fn advance_rollout_rejects_inrou_even_if_active_rollout_state_is_present()
     bundle.service.execution_plane = SoraServiceExecutionPlaneV1::HttpService;
     bundle.service.placement_targets = sample_inrou_placement_targets();
     bundle.service.state_bindings.clear();
+    bundle.service.economics.lease_duration_blocks = NonZeroU64::new(100).expect("fixture term");
     bundle.service.lease_volumes = sample_inrou_lease_volumes();
     bundle.service.handlers.clear();
     bundle.service.artifacts.clear();
@@ -20764,6 +21189,7 @@ fn unhealthy_rollout_auto_rolls_back_to_baseline() -> Result<(), eyre::Report> {
     }
     .execute(&ALICE_ID, &mut stx)?;
     let service_name: iroha_model_base::name::Name = "portal".parse().expect("valid");
+    publish_healthy_service(&mut stx, &upgrade_bundle)?;
     let rollout_handle = latest_service_audit_event(&stx, &service_name)
         .and_then(|event| event.rollout_state.map(|rollout| rollout.rollout_handle))
         .expect("rollout handle");
@@ -20783,6 +21209,12 @@ fn unhealthy_rollout_auto_rolls_back_to_baseline() -> Result<(), eyre::Report> {
         ),
     }
     .execute(&ALICE_ID, &mut stx)?;
+    assert!(
+        stx.world
+            .soracloud_service_runtime
+            .get(&service_name)
+            .is_some()
+    );
     let mut exhausted_deployment = stx
         .world
         .soracloud_service_deployments
@@ -20845,8 +21277,16 @@ fn unhealthy_rollout_auto_rolls_back_to_baseline() -> Result<(), eyre::Report> {
         ),
     }
     .execute(&ALICE_ID, &mut stx)?;
+    assert!(
+        stx.world
+            .soracloud_service_runtime
+            .get(&service_name)
+            .is_none()
+    );
     stx.apply();
     state_block.commit_world_overlay_for_testing()?;
+    crate::state::deserialize::decode_world_component_for_testing(&state.world)
+        .expect("restore automatic rollback after candidate health was published");
     let view = state.view();
     let world = view.world();
     let deployment = world
@@ -20874,6 +21314,8 @@ fn upgrade_inrou_service_rejects_execution_plane_and_runtime_change() -> Result<
     deploy_bundle.service.execution_plane = SoraServiceExecutionPlaneV1::HttpService;
     deploy_bundle.service.placement_targets = sample_inrou_placement_targets();
     deploy_bundle.service.state_bindings.clear();
+    deploy_bundle.service.economics.lease_duration_blocks =
+        NonZeroU64::new(100).expect("fixture term");
     deploy_bundle.service.lease_volumes = sample_inrou_lease_volumes();
     deploy_bundle.service.handlers.clear();
     deploy_bundle.service.artifacts.clear();
@@ -20987,6 +21429,8 @@ fn rollback_soracloud_service_reuses_admitted_revision() -> Result<(), eyre::Rep
     .execute(&ALICE_ID, &mut stx)?;
     stx.apply();
     state_block.commit_world_overlay_for_testing()?;
+    crate::state::deserialize::decode_world_component_for_testing(&state.world)
+        .expect("restore explicit rollback");
     let view = state.view();
     let world = view.world();
     let deployment = world
@@ -23500,6 +23944,15 @@ fn register_soracloud_model_artifact_records_authoritative_state() -> Result<(),
 }
 #[test]
 fn model_weight_lifecycle_updates_authoritative_registry_state() -> Result<(), eyre::Report> {
+    check_model_weight_lifecycle(false)
+}
+
+#[test]
+fn model_weight_consumption_restores_across_service_upgrade() -> Result<(), eyre::Report> {
+    check_model_weight_lifecycle(true)
+}
+
+fn check_model_weight_lifecycle(upgrade_before_consumption: bool) -> Result<(), eyre::Report> {
     initial_permissioned_soracloud_transaction!(kura, state, state_block, stx);
     deploy_uploaded_model_service(&mut stx)?;
     let training = TrainingStartFixture::portal();
@@ -23532,6 +23985,20 @@ fn model_weight_lifecycle_updates_authoritative_registry_state() -> Result<(), e
         ),
     })
     .execute(&ALICE_ID, &mut stx)?;
+    if upgrade_before_consumption {
+        let prior = sample_training_bundle("portal", "1.0.0");
+        let next = sample_training_bundle("portal", "1.1.0");
+        let precondition = exact_service_revision_precondition(&prior, 1);
+        isi::UpgradeSoracloudService {
+            provenance: bundle_provenance_with_precondition(&next, &precondition),
+            bundle: next,
+            initial_service_configs: BTreeMap::new(),
+            initial_service_secrets: BTreeMap::new(),
+            precondition,
+        }
+        .execute(&ALICE_ID, &mut stx)?;
+    }
+    let weight_sequence = 5 + u64::from(upgrade_before_consumption);
     iroha_data_model::isi::InstructionBox::from(isi::RegisterSoracloudModelWeight {
         service_name: service_name.clone(),
         model_name: "vision_model".to_string(),
@@ -23589,6 +24056,28 @@ fn model_weight_lifecycle_updates_authoritative_registry_state() -> Result<(), e
     .expect_err("rollback to current version should fail");
     stx.apply();
     state_block.commit_world_overlay_for_testing()?;
+    let mut restored = crate::state::deserialize::decode_world_component_for_testing(&state.world)
+        .expect("restore training registration after weight consumption");
+    let mut registration = restored
+        .soracloud_model_artifact_audit_events
+        .view()
+        .get(&4)
+        .expect("artifact registration")
+        .clone();
+    assert_eq!(registration.service_version, "1.0.0");
+    registration.consumed_by_version = Some("v2".to_owned());
+    restored
+        .soracloud_model_artifact_audit_events
+        .insert(registration.sequence, registration);
+    let error = crate::state::deserialize::decode_world_component_for_testing(&restored)
+        .err()
+        .expect("consumption must not alter an earlier training registration");
+    assert!(
+        error
+            .to_string()
+            .contains("training-job artifact provenance"),
+        "{error}"
+    );
     let view = state.view();
     let world = view.world();
     let registry = world
@@ -23609,13 +24098,21 @@ fn model_weight_lifecycle_updates_authoritative_registry_state() -> Result<(), e
         .expect("artifact record");
     assert_eq!(registry.current_version.as_deref(), Some("v2"));
     assert_eq!(version.training_job_id, "job-1");
-    assert_eq!(version.promoted_sequence, Some(6));
+    assert_eq!(version.promoted_sequence, Some(weight_sequence + 1));
     assert_eq!(version.gate_report_hash, Some(gate_report_hash));
     assert_eq!(artifact.consumed_by_version.as_deref(), Some("v2"));
     assert_eq!(
+        artifact.service_version,
+        if upgrade_before_consumption {
+            "1.1.0"
+        } else {
+            "1.0.0"
+        }
+    );
+    assert_eq!(
         world
             .soracloud_model_weight_audit_events()
-            .get(&5)
+            .get(&weight_sequence)
             .expect("weight register audit")
             .action,
         SoraModelWeightActionV1::Register
@@ -23623,7 +24120,7 @@ fn model_weight_lifecycle_updates_authoritative_registry_state() -> Result<(), e
     assert_eq!(
         world
             .soracloud_model_weight_audit_events()
-            .get(&6)
+            .get(&(weight_sequence + 1))
             .expect("weight promote audit")
             .action,
         SoraModelWeightActionV1::Promote
@@ -23706,6 +24203,21 @@ fn rollback_soracloud_model_weight_updates_authoritative_registry_state() -> Res
             ),
         }
         .execute(&ALICE_ID, &mut stx)?;
+        let premature = isi::RollbackSoracloudModelWeight {
+            service_name: service_name.clone(),
+            model_name: "vision_model".to_owned(),
+            target_version: weight_version.to_owned(),
+            reason: "unapproved candidate".to_owned(),
+            provenance: model_weight_rollback_provenance(
+                &service_name,
+                "vision_model",
+                weight_version,
+                "unapproved candidate",
+            ),
+        }
+        .execute(&ALICE_ID, &mut stx)
+        .expect_err("an admitted weight must pass the promotion gate before rollback");
+        assert_invariant_contains(&premature, "never been promoted");
         let gate_report_hash = Hash::new(format!("gate-{weight_version}"));
         isi::PromoteSoracloudModelWeight {
             service_name: service_name.clone(),
@@ -23754,6 +24266,27 @@ fn rollback_soracloud_model_weight_updates_authoritative_registry_state() -> Res
     .execute(&ALICE_ID, &mut stx)?;
     stx.apply();
     state_block.commit_world_overlay_for_testing()?;
+    let mut restored = crate::state::deserialize::decode_world_component_for_testing(&state.world)
+        .expect("restore consumed artifacts after weight rollback");
+    let mut promotion = restored
+        .soracloud_model_weight_audit_events
+        .view()
+        .get(&6)
+        .expect("first promotion")
+        .clone();
+    promotion.action = SoraModelWeightActionV1::Rollback;
+    promotion.gate_approved = None;
+    promotion.rollback_reason = Some("skipped gate".to_owned());
+    restored
+        .soracloud_model_weight_audit_events
+        .insert(6, promotion);
+    let error = crate::state::deserialize::decode_world_component_for_testing(&restored)
+        .err()
+        .expect("an initial rollback cannot replace the gate");
+    assert!(
+        error.to_string().contains("previously promoted weight"),
+        "{error}"
+    );
     let view = state.view();
     let world = view.world();
     let registry = world
@@ -24289,8 +24822,11 @@ fn soracloud_uploaded_model_register_rejects_duplicate_model_version() -> Result
 #[test]
 fn soracloud_uploaded_model_finalize_uses_sorafs_pin_metadata_without_chunks()
 -> Result<(), eyre::Report> {
-    permissioned_soracloud_transaction!(kura, state, state_block, stx);
-    let service_bundle = sample_training_bundle("portal", "1.0.0");
+    initial_permissioned_soracloud_transaction!(kura, state, state_block, stx);
+    let mut service_bundle = sample_bundle("portal", "1.0.0", 0);
+    service_bundle.container.capabilities.allow_model_training = false;
+    service_bundle.container.capabilities.allow_model_inference = true;
+    service_bundle.service.container.manifest_hash = service_bundle.container_manifest_hash();
     isi::DeploySoracloudService {
         bundle: service_bundle.clone(),
         initial_service_configs: BTreeMap::new(),
@@ -24342,7 +24878,7 @@ fn soracloud_uploaded_model_finalize_uses_sorafs_pin_metadata_without_chunks()
         .soracloud_model_registries
         .get(&(service_name.as_ref().to_owned(), "vision_model".to_string()))
         .expect("model registry");
-    assert_eq!(registry.current_version.as_deref(), Some("v1"));
+    assert_eq!(registry.current_version, None);
     assert_eq!(registry.updated_sequence, weight_sequence);
     let weight = stx
         .world
@@ -24386,6 +24922,75 @@ fn soracloud_uploaded_model_finalize_uses_sorafs_pin_metadata_without_chunks()
     assert_eq!(
         crate::soracloud_runtime::latest_soracloud_sequence(&stx.world),
         artifact_sequence
+    );
+    let gate_report_hash = Hash::new(b"upload gate");
+    let promote = |gate_approved| isi::PromoteSoracloudModelWeight {
+        service_name: service_name.clone(),
+        model_name: "vision_model".to_owned(),
+        weight_version: bundle.weight_version.clone(),
+        gate_approved,
+        gate_report_hash,
+        provenance: model_weight_promote_provenance(
+            &service_name,
+            "vision_model",
+            &bundle.weight_version,
+            gate_approved,
+            gate_report_hash,
+        ),
+    };
+    let err = promote(false)
+        .execute(&ALICE_ID, &mut stx)
+        .expect_err("finalization cannot open the promotion gate");
+    assert_invariant_contains(&err, "gate is not approved");
+    insert_uploaded_model_pin(&mut stx, digest, PinStatus::Retired(2));
+    let err = promote(true)
+        .execute(&ALICE_ID, &mut stx)
+        .expect_err("selecting a retired upload must fail");
+    assert_invariant_contains(&err, "retired at epoch");
+    insert_uploaded_model_pin(&mut stx, digest, PinStatus::Approved(1));
+    promote(true).execute(&ALICE_ID, &mut stx)?;
+
+    let mut candidate = bundle.clone();
+    candidate.weight_version = "v2".to_owned();
+    isi::RegisterSoracloudUploadedModelBundle {
+        bundle: candidate.clone(),
+        provenance: uploaded_model_bundle_provenance(&candidate),
+    }
+    .execute(&ALICE_ID, &mut stx)?;
+    sample_uploaded_model_finalize_instruction(&candidate, "artifact-v2", candidate.bundle_root)
+        .execute(&ALICE_ID, &mut stx)?;
+    let registry = stx
+        .world
+        .soracloud_model_registries
+        .get(&(service_name.to_string(), "vision_model".to_owned()))
+        .expect("registry");
+    assert_eq!(registry.current_version.as_deref(), Some("v1"));
+    let candidate_sequence = registry.updated_sequence;
+    stx.apply();
+    state_block.commit_world_overlay_for_testing()?;
+    let mut state = state;
+    Arc::get_mut(&mut state)
+        .expect("fixture exclusively retains original State")
+        .world
+        .seed_snapshot_pin_replication(digest);
+    let mut restored = crate::state::deserialize::decode_world_component_for_testing(&state.world)
+        .expect("restore a promoted upload followed by a pending candidate");
+    let mut event = restored
+        .soracloud_model_weight_audit_events
+        .view()
+        .get(&candidate_sequence)
+        .expect("candidate registration")
+        .clone();
+    event.current_version = Some("v2".to_owned());
+    restored
+        .soracloud_model_weight_audit_events
+        .insert(candidate_sequence, event);
+    let error = crate::state::deserialize::decode_world_component_for_testing(&restored)
+        .err()
+        .expect("registration cannot select a new version");
+    assert!(
+        error.to_string().contains("previously promoted weight"),
+        "{error}"
     );
     Ok(())
 }

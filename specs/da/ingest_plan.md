@@ -7,6 +7,14 @@ metadata and retains the erasure-coded source. Producers can publish the finaliz
 source through the paid SoraFS publisher. This specification covers admission,
 block inclusion and the handoff to storage providers.
 
+[Live Taikai publication](../taikai_segment_envelope.md#opening-and-publishing-a-stream)
+uses the same signed transport and local source store. A successful
+fee-bearing stream transaction authorizes its publisher. The generic DA
+producer roster and consensus proposal queue below apply to ordinary DA.
+Torii reserves the epoch prefix `0xfa` for paid stream replay partitions.
+Multipart descriptors carry `stream_transaction` for Taikai and null for
+ordinary DA. Each part requires the same opening and authenticated owner.
+
 ## Goals
 
 - Accept large blobs (Taikai segments, lane sidecars, governance artefacts)
@@ -31,7 +39,7 @@ signed receipt and exact pin scope. Clients select the response format with
 
 | Response | Meaning |
 | --- | --- |
-| 202 Accepted | Local ingest completed. The response reports `pending_pin_authorization` or `accepted`. |
+| 202 Accepted | Local ingest completed. The response reports `pending_pin_authorization`, `accepted` for generic DA or `published` for live Taikai. |
 | 400 Bad Request | Schema/size violation (see validation checks). |
 | 401 Unauthorized | Missing or invalid canonical account authentication. |
 | 409 Conflict | Duplicate `client_blob_id` with mismatched metadata. |
@@ -697,13 +705,21 @@ qualification campaign have separate failure domains. [Four-validator rehearsal]
 spool. Before writing any source shard, Torii durably reserves the ticket in
 `source-quota/`. The charge covers each shard rounded to 4 KiB, a 4 KiB
 metadata allowance per shard, the directory and completion marker, and one
-staged shard. The journal holds at most 4,096 tickets. Private control files
+staged shard. Taikai tickets also reserve two 4 KiB blocks for the publication
+marker and its directory entry. The journal holds at most 4,096 tickets. Private control files
 and filesystem-specific allocation overhead are additional. Each manifest
 spool needs capacity for this budget alongside multipart staging, receipts
 and other services sharing its filesystem.
 
 Identical retries reuse the original charge, including after restart. A full
-spool refuses new custody with HTTP 507. A new admission can reclaim up to
+spool refuses new custody with HTTP 507. For a paid Taikai request, Torii
+holds a provisional replay reservation until the source quota check succeeds.
+It freezes the signed server assignment under the quota and writer locks
+before charging the ticket. A capacity refusal leaves the sequence available
+and the publisher can retry identical bytes after the spool drains. An
+existing assignment always keeps its original deadline.
+
+A new admission can reclaim up to
 four expired tickets using finalized block time. The deadline is the later of
 the frozen server assignment and manifest issuance plus the longer negotiated
 hot or cold period. Active source writers, verified receipt readers and queued
@@ -716,9 +732,12 @@ within its configured budget until another admission triggers reclamation.
 ### Resumable DA uploads
 
 `POST /v1/da/ingest/parts` accepts account-authenticated JSON with an `upload`
-descriptor and a tagged `action`. Every request checks the producer's committed
-lane and epoch admission. The descriptor carries the network, lane, epoch,
-transmitted length and BLAKE3 digest of the wire payload, including compression.
+descriptor and a tagged `action`. The descriptor carries the network, lane,
+epoch, `stream_transaction`, transmitted length and BLAKE3 digest of the
+wire payload, including compression. For ordinary DA, `stream_transaction`
+is null and each request checks the producer's committed lane and epoch
+admission. For Taikai, each request authenticates the paid opening hash,
+owner, lane and replay partition. Finish also checks the signed media scope.
 
 `Begin` returns the first missing part. `Put` takes that zero-based index and
 standard padded base64 bytes. Parts are 1 MiB except for the last part.

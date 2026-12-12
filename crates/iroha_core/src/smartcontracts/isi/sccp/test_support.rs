@@ -127,7 +127,7 @@ fn address(seed: u8) -> [u8; 20] {
     [seed; 20]
 }
 
-/// Populated values of the eight SCCP v1 instructions.
+/// Populated values of the SCCP v1 instructions.
 pub struct SampleInstructions;
 
 impl SampleInstructions {
@@ -146,6 +146,30 @@ impl SampleInstructions {
             expected_revision: 1,
             amount: Numeric::new(1_500_000_000_u64, 9),
             recipient: vec![0x22; 20],
+        }
+    }
+
+    /// Return an explicit voluntary contribution to a specific reconciliation window.
+    pub(crate) fn fund() -> iroha_data_model::isi::sccp::FundSccpReconciliationV1 {
+        iroha_data_model::isi::sccp::FundSccpReconciliationV1 {
+            network: SccpNetworkV1::EthereumMainnet,
+            revision: 1,
+            quarantine_certificate_id: [7; 32],
+            opened_at_ms: 1,
+            expected_liability: 0,
+            amount: Numeric::new(1_u64, 0),
+        }
+    }
+
+    /// Return a bounded rotation proof with its original header.
+    pub(crate) fn rotation() -> iroha_data_model::isi::sccp::ProveSccpRotationV1 {
+        iroha_data_model::isi::sccp::ProveSccpRotationV1 {
+            network: SccpNetworkV1::EthereumMainnet,
+            revision: 1,
+            proof: SccpSourceProofBytesV1::new(vec![1]).expect("bounded proof"),
+            header: [2; 221],
+            result_body: [3; 32],
+            anchor: None,
         }
     }
 
@@ -235,6 +259,8 @@ impl SampleInstructions {
                 anchor: None,
             }
             .into(),
+            Self::fund().into(),
+            Self::rotation().into(),
         ]
     }
 }
@@ -563,6 +589,7 @@ pub fn install_outbound_route(
 
     store::parameters::set(state_transaction, Some(SccpParametersV1::taira_default()));
     escrow::create_route_escrows(state_transaction).expect("route escrows");
+    install_exposure_fixture(state_transaction, SccpNetworkV1::EthereumMainnet);
     let mut route = store::routes::get(&*state_transaction.world, &SccpNetworkV1::EthereumMainnet)
         .cloned()
         .expect("route");
@@ -689,6 +716,7 @@ pub fn funded_xor_state_with_network(
     )
     .unwrap();
     parameters.commit();
+    crate::runtime::activate_additions_for_testing(&state.world, "iroha.sccp.risk.v1").unwrap();
     state
 }
 
@@ -964,4 +992,102 @@ pub fn generation_fixture_data(
     data.end = source.end;
     data.dest_cleared_lc = source.dest_cleared_lc;
     data
+}
+
+/// Seed authenticated-state-shaped exposure inputs for component checking.
+/// The synthetic head is only for eligibility. No source proof verifies against it.
+pub fn install_exposure_fixture(
+    stx: &mut crate::state::StateTransaction<'_, '_>,
+    network: SccpNetworkV1,
+) {
+    install_exposure_with_bond(stx, network, 10_000_000 * ONE_XOR, 1_000);
+}
+
+/// Install the fixture committee with an explicit self-bond and slash rate for boundary vectors.
+pub fn install_exposure_with_bond(
+    stx: &mut crate::state::StateTransaction<'_, '_>,
+    network: SccpNetworkV1,
+    bond: u128,
+    max_slash_bps: u16,
+) {
+    use super::store;
+    use iroha_crypto::PublicKey;
+    use iroha_data_model::{
+        nexus::{PublicLaneStakeShare, PublicLaneValidatorRecord, PublicLaneValidatorStatus},
+        sccp::generation::SccpGenerationMemberV1,
+    };
+    use iroha_model_base::{peer::PeerId, topology::LaneId};
+    let mut policy = crate::sumeragi::test_chain::staking_fixture_policy(
+        iroha_data_model::sccp::escrow::sccp_taira_xor_asset_definition_id(),
+    );
+    policy.max_slash_bps = max_slash_bps;
+    stx.world
+        .set_parameter_for_testing(iroha_data_model::parameter::Parameter::Custom(
+            policy.into_custom_parameter().unwrap(),
+        ))
+        .unwrap();
+    let amount = super::escrow::xor_quantity(bond).expect("fixture self-bond");
+    let mut generation = sample_generation_at(1, 1);
+    generation.members.clear();
+    for index in 0..generation.keys.len() {
+        let validator = authority(u8::try_from(index + 50).unwrap());
+        generation.members.push(Some(SccpGenerationMemberV1 {
+            lane_id: LaneId::SINGLE,
+            validator: validator.clone(),
+            activation_height: 1,
+        }));
+        stx.world.public_lane_validators.insert(
+            (LaneId::SINGLE, validator.clone()),
+            PublicLaneValidatorRecord {
+                lane_id: LaneId::SINGLE,
+                validator: validator.clone(),
+                peer_id: PeerId::new(
+                    PublicKey::from_bytes(Algorithm::BlsNormal, &generation.keys[index]).unwrap(),
+                ),
+                stake_account: validator.clone(),
+                total_stake: amount.clone(),
+                self_stake: amount.clone(),
+                metadata: iroha_model_base::metadata::Metadata::default(),
+                status: PublicLaneValidatorStatus::Active,
+                activation_height: 1,
+                election_exit_height: None,
+                deactivation_height: None,
+            },
+        );
+        stx.world.public_lane_stake_shares.insert(
+            (LaneId::SINGLE, validator.clone(), validator.clone()),
+            PublicLaneStakeShare {
+                lane_id: LaneId::SINGLE,
+                validator: validator.clone(),
+                staker: validator,
+                bonded: amount.clone(),
+                pending_unbonds: std::collections::BTreeMap::default(),
+                metadata: iroha_model_base::metadata::Metadata::default(),
+            },
+        );
+    }
+
+    install_generation(stx, 1, &generation).expect("backed generation");
+    store::committee_current::set(stx, 1);
+    store::light_clients::insert(stx, network, exposure_client(network)).expect("fixture client");
+}
+
+/// Synthetic freshness input only. No source proof verifies against this head.
+pub fn exposure_client(network: SccpNetworkV1) -> SccpLightClientV1 {
+    let seed = 1u8;
+    let height = 1u64;
+    SccpLightClientV1 {
+        params: SccpLightClientParamsV1::defaults_for(network).expect("external network"),
+        head: SccpLcHeadV1 {
+            latest_set_id: u64::from(seed),
+            latest_finalized: SccpLcPointV1 {
+                source_height: height,
+                block_hash: word(seed),
+                source_time_ms: height * 12_000,
+            },
+            last_progress_taira_ms: height * 4_000,
+        },
+        frozen: None,
+        state_hash: word(seed),
+    }
 }

@@ -4,7 +4,7 @@ use crate::por::test_support::{
     resign_sample_proof as resign_por_sample_proof,
     resign_sample_verdict as resign_por_sample_verdict,
     sample_auditor_keys as por_sample_auditor_keys, sample_challenge as por_sample_challenge,
-    sample_proof as por_sample_proof, sample_provider_key as por_sample_provider_key,
+    sample_provider_key as por_sample_provider_key,
     sample_replay_archive_head as por_sample_replay_archive_head,
     sample_replay_archive_record_and_head as por_sample_replay_archive_record_and_head,
     sample_verdict as por_sample_verdict,
@@ -385,11 +385,11 @@ fn node_archive_startup_reconciles_and_persists_an_exact_first_append_prefix() {
     )
     .expect("start against an empty exact archive");
     let challenge = por_sample_challenge();
-    let proof = por_sample_proof(&challenge);
+    let (proof, evidence) = por::witness::sample_witnessed_proof(&challenge);
     let verdict = por_sample_verdict(&challenge, proof.proof_digest());
     node.record_por_challenge(&challenge)
         .expect("checkpoint challenge");
-    node.record_por_proof(&proof, &por_sample_provider_key())
+    node.record_por_proof_with_authority_update(&proof, &por_sample_provider_key(), &evidence)
         .expect("checkpoint proof");
     node.record_por_verdict(&verdict, &por_sample_auditor_keys(), 1)
         .expect("checkpoint finalized terminal");
@@ -8608,9 +8608,9 @@ fn por_ingestion_status_tracks_backlog_and_history() {
     assert_eq!(initial.providers.len(), 1);
     assert_eq!(initial.providers[0].pending_challenges, 1);
     assert_eq!(initial.providers[0].last_success_unix, None);
-    let proof = por_sample_proof(&challenge);
+    let (proof, evidence) = por::witness::sample_witnessed_proof(&challenge);
     handle
-        .record_por_proof(&proof, &por_sample_provider_key())
+        .record_por_proof_with_authority_update(&proof, &por_sample_provider_key(), &evidence)
         .expect("record proof succeeds");
     let verdict = por_sample_verdict(&challenge, proof.proof_digest());
     handle
@@ -8651,9 +8651,9 @@ fn por_authority_updates_advance_one_durable_record_and_survive_restart() {
             .expect("exact challenge replay returns the same authority record"),
         challenge_update
     );
-    let proof = por_sample_proof(&challenge);
+    let (proof, evidence) = por::witness::sample_witnessed_proof(&challenge);
     let proof_update = handle
-        .record_por_proof_with_authority_update(&proof, &por_sample_provider_key())
+        .record_por_proof_with_authority_update(&proof, &por_sample_provider_key(), &evidence)
         .expect("durably record proof with bounded authority update");
     assert_eq!(proof_update.generation, 3);
     assert_eq!(proof_update.status.proof_digest, Some(proof.proof_digest()));
@@ -8688,20 +8688,20 @@ fn por_validation_failures_report_no_mutation_for_projection_preservation() {
         .record_por_challenge_with_authority_update(&challenge)
         .expect("record authority challenge");
     let before = handle.por_status_authority_snapshot().unwrap();
-    let mut unknown = por_sample_proof(&challenge);
+    let (mut unknown, evidence) = por::witness::sample_witnessed_proof(&challenge);
     unknown.challenge_id = [0xE1; 32];
     resign_por_sample_proof(&mut unknown);
     let error = handle
-        .record_por_proof_with_authority_update(&unknown, &por_sample_provider_key())
+        .record_por_proof_with_authority_update(&unknown, &por_sample_provider_key(), &evidence)
         .expect_err("valid signed unknown proof is rejected before mutation");
     assert_eq!(error.disposition(), PorMutationDispositionV1::NoMutation);
     assert!(!error.disposition().invalidates_projection());
     assert_eq!(handle.por_status_authority_snapshot().unwrap(), before);
-    let mut mismatched = por_sample_proof(&challenge);
+    let (mut mismatched, evidence) = por::witness::sample_witnessed_proof(&challenge);
     mismatched.manifest_digest = [0xE2; 32];
     resign_por_sample_proof(&mut mismatched);
     let error = handle
-        .record_por_proof_with_authority_update(&mismatched, &por_sample_provider_key())
+        .record_por_proof_with_authority_update(&mismatched, &por_sample_provider_key(), &evidence)
         .expect_err("valid signed mismatched proof is rejected before mutation");
     assert_eq!(error.disposition(), PorMutationDispositionV1::NoMutation);
     assert!(!error.disposition().invalidates_projection());
@@ -8712,13 +8712,13 @@ fn por_reputation_admission_replays_without_duplicate_after_ack_checkpoint_failu
     let (cfg, _dir) = storage_config_with_temp_dir();
     let handle = NodeHandle::new(cfg.clone());
     let challenge = por_sample_challenge();
-    let proof = por_sample_proof(&challenge);
+    let (proof, evidence) = por::witness::sample_witnessed_proof(&challenge);
     let verdict = por_sample_verdict(&challenge, proof.proof_digest());
     handle
         .record_por_challenge(&challenge)
         .expect("record challenge");
     handle
-        .record_por_proof(&proof, &por_sample_provider_key())
+        .record_por_proof_with_authority_update(&proof, &por_sample_provider_key(), &evidence)
         .expect("record proof");
     handle
         .record_por_verdict(&verdict, &por_sample_auditor_keys(), 1)

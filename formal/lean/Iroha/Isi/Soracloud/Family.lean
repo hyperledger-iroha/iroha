@@ -75,7 +75,7 @@ theorem agent_inv {w w' : W} (hs : Agent.Step w w') (h : Inv w.fam) :
       (Agent.Request.ok ..).1 h'
     exact ⟨h.agentCommit (next_le hn), next_le hn⟩
   | approve h' =>
-    obtain ⟨_, _, _, n, hn, r, _, _, _, q, _, _, _, _, l, _, _, t, _, _, _, rfl⟩ :=
+    obtain ⟨_, _, _, n, hn, r, _, _, _, q, _, _, _, _, l, _, _, _, t, _, _, _, rfl⟩ :=
       (Agent.Approve.ok ..).1 h'
     exact ⟨h.agentCommit (next_le hn), next_le hn⟩
   | enqueue h' =>
@@ -124,11 +124,11 @@ theorem model_inv {w w' : W} (hs : Model.Step w w') (h : Inv w.fam) :
     exact ⟨⟨h.fresh.grow (next_le hn) keep keep keep keep keep
       (added (f := WeightEvent.seq) (Nat.le_refl _)) keep, h.fhe⟩, next_le hn⟩
   | promote h' =>
-    obtain ⟨_, _, _, _, n, hn, d, _, g, _, _, v, _, rfl⟩ := (Model.Promote.ok ..).1 h'
+    obtain ⟨_, _, _, _, n, hn, d, _, g, _, _, v, _, _, rfl⟩ := (Model.Promote.ok ..).1 h'
     exact ⟨⟨h.fresh.grow (next_le hn) keep keep keep keep keep
       (added (f := WeightEvent.seq) (Nat.le_refl _)) keep, h.fhe⟩, next_le hn⟩
   | rollback h' =>
-    obtain ⟨_, _, _, _, n, hn, d, _, g, _, _, _, rfl⟩ := (Model.Rollback.ok ..).1 h'
+    obtain ⟨_, _, _, _, n, hn, d, _, g, _, _, v, _, _, _, rfl⟩ := (Model.Rollback.ok ..).1 h'
     exact ⟨⟨h.fresh.grow (next_le hn) keep keep keep keep keep
       (added (f := WeightEvent.seq) (Nat.le_refl _)) keep, h.fhe⟩, next_le hn⟩
   | upload h' =>

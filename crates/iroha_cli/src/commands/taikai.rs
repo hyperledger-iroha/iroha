@@ -2,12 +2,10 @@
 //!
 //! Provides helpers for bundling broadcast segments into deterministic CAR archives and Norito
 //! envelopes so downstream services can index and publish them without re-deriving ingest metadata.
-use super::da_common::{
-    DaPublisher, metadata_map_to_extra, parse_blob_class, parse_fec_scheme, parse_storage_class,
-};
+use super::da_common::{DaPublisher, metadata_map_to_extra, parse_fec_scheme, parse_storage_class};
 use crate::cli_output::print_with_optional_text;
 use crate::{CliOutputFormat, Run, RunContext};
-use blake3::Hasher;
+mod publication;
 use clap::ValueEnum;
 use eyre::{Result, WrapErr, eyre};
 use iroha::{
@@ -26,13 +24,22 @@ use iroha::{
         },
     },
 };
+use iroha_crypto::HashOf;
+use iroha_data_model::{
+    Level,
+    isi::Log,
+    taikai::TaikaiStreamBindingV1,
+    transaction::{FeeChargeKind, FeePaymentIntent, SignedTransaction},
+};
 use iroha_fs::FileMetadata;
+use iroha_model_base::metadata::Metadata;
 use iroha_model_base::name::Name;
 use iroha_model_base::topology::LaneId;
 use norito::{
     NoritoSerialize,
     json::{self, JsonSerialize, Map, Value},
 };
+use publication::{PublicationOptions, PublisherJournal};
 use rand::{
     RngExt, SeedableRng,
     rand_core::TryCryptoRng,
@@ -61,6 +68,8 @@ const DEFAULT_LADDER_PRESETS_JSON: &str =
 const MAX_TAIKAI_POLICY_OUTPUT_SNAPSHOT_BYTES: u64 = 4 * 1024 * 1024;
 #[derive(clap::Subcommand, Debug)]
 pub enum Command {
+    /// Open a stream with a paid, signed transaction. Use its hash for publication.
+    OpenStream(OpenStreamArgs),
     /// Bundle a Taikai segment into a CAR archive and Norito envelope.
     Bundle(BundleArgs),
     /// Emit a CEK rotation receipt for a Taikai stream.
@@ -75,6 +84,7 @@ impl Run for Command {
     #[allow(clippy::too_many_lines)]
     fn run<C: RunContext>(self, context: &mut C) -> Result<()> {
         match self {
+            Command::OpenStream(args) => args.run(context),
             Command::Bundle(args) => args.run(context),
             Command::CekRotate(args) => args.run(context),
             Command::RptAttest(args) => args.run(context),
@@ -118,6 +128,78 @@ impl EdgeProtocol {
     }
     fn slug(self) -> &'static str {
         self.as_str()
+    }
+}
+/// An ordinary fee-paying transaction binds the publisher to its chosen event, stream and lane.
+#[derive(clap::Args, Debug)]
+pub struct OpenStreamArgs {
+    /// Broadcast event within the signing account's namespace.
+    #[arg(long)]
+    pub event_id: String,
+    /// Stream within this event.
+    #[arg(long)]
+    pub stream_id: String,
+    /// DA lane for all renditions of the new stream.
+    #[arg(long, default_value_t = 0)]
+    pub da_lane: u32,
+}
+
+impl OpenStreamArgs {
+    fn require_paid_intent(intent: &FeePaymentIntent) -> Result<()> {
+        eyre::ensure!(
+            intent
+                .charge_limits()
+                .iter()
+                .any(|limit| limit.kind == FeeChargeKind::Nexus && !limit.max_amount.is_zero()),
+            "opening a Taikai stream requires a positive Nexus transaction fee"
+        );
+        Ok(())
+    }
+
+    fn metadata(&self, mut metadata: Metadata) -> Result<Metadata> {
+        let event = parse_name(&self.event_id, "event-id")?;
+        let stream = parse_name(&self.stream_id, "stream-id")?;
+        eyre::ensure!(
+            metadata
+                .insert("taikai.event_id".parse()?, event.as_ref())
+                .is_none()
+                && metadata
+                    .insert("taikai.stream_id".parse()?, stream.as_ref())
+                    .is_none()
+                && metadata
+                    .insert("taikai.lane_id".parse()?, self.da_lane)
+                    .is_none(),
+            "stream identification metadata is reserved for taikai open-stream"
+        );
+        Ok(metadata)
+    }
+}
+impl Run for OpenStreamArgs {
+    fn run<C: RunContext>(self, context: &mut C) -> Result<()> {
+        eyre::ensure!(
+            !context.input_instructions() && !context.output_instructions(),
+            "taikai open-stream requires a single paid transaction"
+        );
+        let metadata =
+            self.metadata(context.transaction_metadata().cloned().unwrap_or_default())?;
+        let client = crate::BlockingClient::from_client(context.client_from_config()?)?;
+        let (transaction, quote) = crate::quote_and_sign_transaction(
+            &client,
+            [Log::new(Level::INFO, "Taikai stream opened".to_owned())].into(),
+            context.transaction_fee_payment()?,
+            metadata,
+        )?;
+        Self::require_paid_intent(transaction.fee_payment_intent())?;
+        let hash = client.submit_transaction_and_wait(&transaction)?;
+        match context.output_format() {
+            CliOutputFormat::Json => context.print_data(&crate::json_utils::json_object(
+                crate::transaction_submission_receipt_fields(hash, &transaction, &quote)?,
+            )?),
+            CliOutputFormat::Text => {
+                crate::print_fee_quote_text(context, &quote)?;
+                context.println(format_args!("Taikai stream transaction {hash}"))
+            }
+        }
     }
 }
 #[derive(clap::Args, Debug)]
@@ -176,6 +258,9 @@ pub struct BundleArgs {
     /// Deterministic manifest hash emitted by the ingest pipeline (hex).
     #[arg(long, value_name = "HEX")]
     pub manifest_hash: String,
+    /// Fixed DA source chunk size from the manifest, in bytes.
+    #[arg(long, default_value_t = 262_144)]
+    pub da_chunk_size: u32,
     /// Storage ticket identifier assigned by the orchestrator (hex).
     #[arg(long, value_name = "HEX")]
     pub storage_ticket: String,
@@ -208,6 +293,7 @@ impl Run for BundleArgs {
         };
         let summary = bundle_segment(&BundleRequest {
             payload_path: &self.payload,
+            da_chunk_size: self.da_chunk_size,
             payload_bytes: None,
             car_out: &self.car_out,
             envelope_out: &self.envelope_out,
@@ -357,7 +443,7 @@ pub struct IngestWatchArgs {
     /// Directory that receives CMAF fragments (e.g., `.m4s` files).
     #[arg(long, value_name = "PATH")]
     pub source_dir: PathBuf,
-    /// Optional output root; defaults to `./artifacts/taikai/ingest_run_<timestamp>/`.
+    /// Output root. Paid streams default to a stable directory named by the opening hash.
     #[arg(long, value_name = "PATH")]
     pub output_root: Option<PathBuf>,
     /// Optional NDJSON summary file containing one entry per processed segment.
@@ -378,9 +464,32 @@ pub struct IngestWatchArgs {
     /// Presentation timestamp (start) in microseconds for the first processed segment.
     #[arg(long, value_name = "MICROS", default_value_t = 0)]
     pub first_segment_pts: u64,
-    /// Sequence number to use for the first processed segment.
+    /// First media sequence of this rendition, independent of DA ordering.
     #[arg(long, default_value_t = 0)]
     pub sequence_start: u64,
+    /// First DA sequence for a new journal, shared by every rendition.
+    #[arg(long, default_value_t = 0)]
+    pub da_sequence_start: u64,
+    /// Shared durable journal directory for all rendition watchers of this stream.
+    #[arg(long, value_name = "PATH")]
+    pub da_journal_dir: Option<PathBuf>,
+    /// Exact hash returned by taikai open-stream. Without it offline output is a draft.
+    #[arg(long, value_name = "HASH", required_if_eq("publish_da", "true"))]
+    pub stream_transaction_hash: Option<HashOf<SignedTransaction>>,
+    /// Seal each window of this many fragments per rendition (1 to 120, starting at sequence 0).
+    #[arg(long, value_name = "COUNT", requires = "stream_transaction_hash")]
+    pub checkpoint_segments: Option<u64>,
+    /// All renditions in each routing manifest, comma-separated. Defaults to this rendition.
+    #[arg(
+        long,
+        value_delimiter = ',',
+        value_name = "NAMES",
+        requires = "checkpoint_segments"
+    )]
+    pub checkpoint_renditions: Vec<String>,
+    /// Optional Norito JSON DA rent policy matching the node's configuration.
+    #[arg(long, value_name = "PATH")]
+    pub da_rent_policy: Option<PathBuf>,
     /// Optional ladder preset identifier (see `fixtures/taikai/ladder_presets.json`).
     #[arg(long)]
     pub ladder_preset: Option<String>,
@@ -418,7 +527,7 @@ pub struct IngestWatchArgs {
     #[arg(long, value_name = "COUNT")]
     pub max_segments: Option<u64>,
     /// Poll interval in milliseconds between directory scans.
-    #[arg(long, value_name = "MILLIS", default_value_t = 1000)]
+    #[arg(long, value_name = "MILLIS", default_value_t = 50)]
     pub poll_interval_ms: u64,
     /// Drift warning threshold in milliseconds.
     #[arg(long, value_name = "MILLIS", default_value_t = 1500)]
@@ -426,12 +535,9 @@ pub struct IngestWatchArgs {
     /// Lane identifier supplied in DA ingest requests (default: 0 / single-lane).
     #[arg(long = "da-lane", default_value_t = 0)]
     pub da_lane: u32,
-    /// Epoch identifier for DA ingest requests.
-    #[arg(long = "da-epoch", default_value_t = 0)]
-    pub da_epoch: u64,
-    /// Blob-class label (`taikai_segment`, `nexus_lane_sidecar`, `governance_artifact`, `custom:<id>`).
-    #[arg(long = "da-blob-class", default_value = "taikai_segment")]
-    pub da_blob_class: String,
+    /// Epoch for offline drafts. A paid opening transaction derives its own epoch.
+    #[arg(long, conflicts_with = "stream_transaction_hash")]
+    pub da_epoch: Option<u64>,
     /// Codec label recorded in DA ingest requests (default `taikai.cmaf`).
     #[arg(long = "da-blob-codec", default_value = "taikai.cmaf")]
     pub da_blob_codec: String,
@@ -445,8 +551,8 @@ pub struct IngestWatchArgs {
     /// Number of data shards for the erasure profile (default 10).
     #[arg(long = "da-data-shards", default_value_t = 10)]
     pub da_data_shards: u16,
-    /// Number of parity shards for the erasure profile (default 4).
-    #[arg(long = "da-parity-shards", default_value_t = 4)]
+    /// Number of parity shards for the erasure profile (default 2).
+    #[arg(long = "da-parity-shards", default_value_t = 2)]
     pub da_parity_shards: u16,
     /// Chunk alignment (chunks per availability slice).
     #[arg(long = "da-chunk-alignment", default_value_t = 10)]
@@ -454,14 +560,14 @@ pub struct IngestWatchArgs {
     /// FEC scheme label (`rs12_10`, `rswin14_10`, `rs18_14`, `custom:<id>`).
     #[arg(long = "da-fec-scheme", default_value = "rs12_10")]
     pub da_fec_scheme: String,
-    /// Hot-retention period in seconds.
-    #[arg(long = "da-hot-retention-secs", default_value_t = 604_800)]
+    /// Hot retention in seconds for new segments. Retries keep the signed policy.
+    #[arg(long = "da-hot-retention-secs", default_value_t = 86_400)]
     pub da_hot_retention_secs: u64,
-    /// Cold-retention period in seconds.
-    #[arg(long = "da-cold-retention-secs", default_value_t = 7_776_000)]
+    /// Cold retention in seconds for new segments. Retries keep the signed policy.
+    #[arg(long = "da-cold-retention-secs", default_value_t = 1_209_600)]
     pub da_cold_retention_secs: u64,
     /// Required replica count for DA retention.
-    #[arg(long = "da-required-replicas", default_value_t = 3)]
+    #[arg(long = "da-required-replicas", default_value_t = 5)]
     pub da_required_replicas: u16,
     /// Storage class label for DA retention (`hot`, `warm`, `cold`).
     #[arg(long = "da-storage-class", default_value = "hot")]
@@ -485,24 +591,43 @@ impl Run for IngestWatchArgs {
         if self.segment_duration == 0 {
             return Err(eyre!("--segment-duration must be greater than zero"));
         }
-        let source_dir = self.source_dir.canonicalize().wrap_err_with(|| {
-            format!(
-                "failed to access source directory `{}`",
-                self.source_dir.display()
-            )
-        })?;
-        if !source_dir.is_dir() {
-            return Err(eyre!(
-                "source directory `{}` is not a directory",
-                source_dir.display()
-            ));
-        }
-        let output_layout = IngestOutputLayout::new(self.output_root.clone())?;
-        let mut summary_writer = match &self.summary_out {
-            Some(path) => Some(IngestSummaryLog::create(path)?),
-            None => None,
+        // An encoder may retire the entire source directory between attempts.
+        // A durable pending entry contains all bytes needed to complete it.
+        let source_dir = match self.source_dir.canonicalize() {
+            Ok(dir) if dir.is_dir() => Some(dir),
+            Ok(_) => return Err(eyre!("expected a source directory")),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
+            Err(err) => return Err(err.into()),
         };
-        let da_opts = build_da_ingest_opts(&self)?;
+        let options = PublicationOptions::new(&self)?;
+        let output_layout = IngestOutputLayout::new(self.output_root.clone().or_else(|| {
+            self.stream_transaction_hash.map(|hash| {
+                PathBuf::from("artifacts/taikai")
+                    .join(if self.publish_da {
+                        "published"
+                    } else {
+                        "signed"
+                    })
+                    .join(hash.to_string())
+            })
+        }))?;
+        let journal = PublisherJournal::open(&options, context.config(), &output_layout)?;
+        let (mut last, mut pending, anchor_pts) = journal.resume(&options)?;
+        let source_dir = match source_dir {
+            Some(dir) => dir,
+            None if pending.is_some() => std::path::absolute(&self.source_dir)?,
+            None => {
+                return Err(eyre!(
+                    "missing source directory `{}`",
+                    self.source_dir.display()
+                ));
+            }
+        };
+        let mut summary_writer = self
+            .summary_out
+            .as_deref()
+            .map(IngestSummaryLog::create)
+            .transpose()?;
         let publisher = if self.publish_da {
             Some(DaPublisher::new(
                 context.config(),
@@ -514,29 +639,12 @@ impl Run for IngestWatchArgs {
         } else {
             None
         };
-        let preset_store = LadderPresetStore::load(self.ladder_presets.as_deref())?;
-        let descriptor = resolve_track_descriptor(&self, &preset_store)?;
-        let track = descriptor.build_metadata()?;
-        let extra_metadata = match &self.metadata_json {
-            Some(path) => Some(load_extra_metadata(path)?),
-            None => None,
-        };
-        let event_name = parse_name(&self.event_id, "event-id")?;
-        let stream_name = parse_name(&self.stream_id, "stream-id")?;
-        let rendition_name = parse_name(&self.rendition_id, "rendition-id")?;
-        let event_id = TaikaiEventId::new(event_name);
-        let stream_id = TaikaiStreamId::new(stream_name);
-        let rendition_id = TaikaiRenditionId::new(rendition_name);
-        let poll_interval = Duration::from_millis(self.poll_interval_ms.max(100));
+        let poll_interval = Duration::from_millis(self.poll_interval_ms.max(10));
         let matcher = ExtensionMatcher::new(&self.match_ext)?;
-        let metadata_template = extra_metadata;
-        let anchors = DriftAnchors::new(self.first_segment_pts)?;
-        let mut seen = HashSet::new();
+        let anchors = DriftAnchors::new(anchor_pts)?;
         let mut processed = 0_u64;
-        let mut sequence = self.sequence_start;
-        let mut pts = self.first_segment_pts;
         context.println(format_args!(
-            "Taikai ingest watcher: source=`{}` output=`{}` duration={}µs preset={}",
+            "Taikai ingest watcher source=`{}` output=`{}` duration={}µs preset={}",
             source_dir.display(),
             output_layout.root.display(),
             self.segment_duration,
@@ -544,68 +652,87 @@ impl Run for IngestWatchArgs {
                 .as_deref()
                 .unwrap_or("<manual configuration>")
         ))?;
-        loop {
-            let mut batch = Vec::new();
-            for entry in fs::read_dir(&source_dir)
-                .wrap_err_with(|| format!("failed to read `{}`", source_dir.display()))?
-            {
-                let entry = entry
-                    .wrap_err_with(|| format!("failed to iterate `{}`", source_dir.display()))?;
-                let path = entry.path();
-                if !path.is_file() || !matcher.matches(&path) {
-                    continue;
+        if self.stream_transaction_hash.is_none() {
+            context.println(
+                "Offline draft only. Supply --stream-transaction-hash to sign for a paid stream.",
+            )?;
+        }
+        while self.max_segments.is_none_or(|limit| processed < limit) {
+            // The encoder publishes closed, immutable names in lexicographic order.
+            // Bound discovery memory even if a full event remains on disk.
+            const SCAN_BATCH: usize = 64;
+            let mut batch = std::collections::BTreeSet::new();
+            if let Some(retry) = pending.take() {
+                let name = retry.source;
+                eyre::ensure!(
+                    Path::new(&name).file_name() == Some(name.as_ref()),
+                    "invalid pending source name"
+                );
+                let policy = retry.retention;
+                context.println(format_args!(
+                    "Resuming DA sequence {} with its signed retention policy (hot={}s cold={}s replicas={} storage={:?} tag={:?}). Retention flags apply to new segments only.",
+                    retry.sequence, policy.hot_retention_secs, policy.cold_retention_secs,
+                    policy.required_replicas, policy.storage_class, policy.governance_tag.0,
+                ))?;
+                batch.insert(name);
+            } else {
+                for entry in fs::read_dir(&source_dir)? {
+                    let entry = entry?;
+                    match entry.file_type() {
+                        Ok(kind) if kind.is_file() && matcher.matches(&entry.path()) => {}
+                        Ok(_) => continue,
+                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                        Err(error) => return Err(error.into()),
+                    }
+                    let name = entry
+                        .file_name()
+                        .into_string()
+                        .map_err(|_| eyre!("Taikai sources must have UTF-8 filenames"))?;
+                    if last.as_ref().is_none_or(|previous| &name > previous) {
+                        batch.insert(name);
+                        if batch.len() > SCAN_BATCH {
+                            batch.pop_last();
+                        }
+                    }
                 }
-                let canonical = path.canonicalize().unwrap_or_else(|_| path.clone());
-                if seen.contains(&canonical) {
-                    continue;
-                }
-                batch.push(canonical);
             }
-            batch.sort();
-            for path in batch {
-                if self.max_segments.is_some_and(|limit| processed >= limit) {
-                    context.println("ingest watcher reached --max-segments; exiting")?;
-                    return Ok(());
-                }
-                let summary = process_ingest_file(
+            if batch.is_empty() {
+                thread::sleep(poll_interval);
+                continue;
+            }
+            for name in batch {
+                let path = source_dir.join(&name);
+                let summary = journal.process(
                     &path,
                     &output_layout,
-                    &da_opts,
-                    publisher.as_ref(),
+                    &options,
                     context.config(),
-                    &event_id,
-                    &stream_id,
-                    &rendition_id,
-                    &track,
-                    metadata_template.as_ref(),
-                    sequence,
-                    pts,
-                    self.segment_duration,
-                    self.ingest_latency_ms,
-                    self.ingest_node_id.as_deref(),
+                    publisher
+                        .as_ref()
+                        .map(|sink| -> &dyn publication::PublicationSink { sink }),
                     &anchors,
+                    summary_writer.as_mut(),
                 )?;
-                emit_ingest_summary(context, &path, &summary, processed, self.drift_warn_ms)?;
-                if let Some(writer) = summary_writer.as_mut() {
-                    writer.write_entry(&path, &summary)?;
+                if let Some(summary) = summary {
+                    last = Some(name);
+                    emit_ingest_summary(context, &path, &summary, processed, self.drift_warn_ms)?;
+                    processed = processed
+                        .checked_add(1)
+                        .ok_or_else(|| eyre!("processed segment counter overflowed"))?;
+                } else {
+                    // Another watcher advanced this rendition, or a sibling is still
+                    // sealing the current checkpoint. Never skip a waiting fragment.
+                    (last, pending, _) = journal.resume(&options)?;
+                    thread::sleep(poll_interval);
+                    break;
                 }
-                seen.insert(path);
-                processed = processed
-                    .checked_add(1)
-                    .ok_or_else(|| eyre!("processed segment counter overflowed"))?;
-                sequence = sequence
-                    .checked_add(1)
-                    .ok_or_else(|| eyre!("segment sequence overflowed"))?;
-                pts = pts
-                    .checked_add(u64::from(self.segment_duration))
-                    .ok_or_else(|| eyre!("segment PTS overflowed"))?;
+                if self.max_segments.is_some_and(|limit| processed >= limit) {
+                    break;
+                }
             }
-            if self.max_segments.is_some_and(|limit| processed >= limit) {
-                context.println("ingest watcher completed requested workload")?;
-                return Ok(());
-            }
-            thread::sleep(poll_interval);
         }
+        context.println("ingest watcher completed requested workload")?;
+        Ok(())
     }
 }
 #[derive(clap::Args, Debug)]
@@ -1835,7 +1962,7 @@ fn parse_ladder_presets_json(contents: &str) -> Result<HashMap<String, TrackDesc
 type DaIngestOpts = DaIngestParams;
 fn build_da_ingest_opts(args: &IngestWatchArgs) -> Result<DaIngestOpts> {
     let lane_id = LaneId::new(args.da_lane);
-    let blob_class = parse_blob_class(&args.da_blob_class)?;
+    let blob_class = iroha_data_model::da::types::BlobClass::TaikaiSegment;
     let blob_codec = BlobCodec::new(args.da_blob_codec.clone());
     let fec_scheme = parse_fec_scheme(&args.da_fec_scheme)?;
     let erasure_profile = ErasureProfile {
@@ -1855,8 +1982,11 @@ fn build_da_ingest_opts(args: &IngestWatchArgs) -> Result<DaIngestOpts> {
     };
     Ok(DaIngestOpts {
         lane_id,
-        epoch: args.da_epoch,
-        sequence: args.sequence_start,
+        epoch: args
+            .stream_transaction_hash
+            .map(|hash| TaikaiStreamBindingV1::new(hash).epoch())
+            .unwrap_or_else(|| args.da_epoch.unwrap_or_default()),
+        sequence: args.da_sequence_start,
         blob_class,
         blob_codec,
         erasure_profile,
@@ -1864,12 +1994,6 @@ fn build_da_ingest_opts(args: &IngestWatchArgs) -> Result<DaIngestOpts> {
         chunk_size: args.da_chunk_size,
         client_blob_id: None,
     })
-}
-fn merge_metadata(mut base: ExtraMetadata, overlay: Option<&ExtraMetadata>) -> ExtraMetadata {
-    if let Some(extra) = overlay {
-        base.items.extend(extra.items.clone());
-    }
-    base
 }
 fn ensure_video_codec(codec: &TaikaiCodec) -> Result<()> {
     match codec {
@@ -2188,7 +2312,7 @@ impl IngestOutputLayout {
             &da_request_dir,
             &da_receipt_dir,
         ] {
-            fs::create_dir_all(dir)
+            iroha_fs::OwnerDirectory::open_or_create(dir)
                 .wrap_err_with(|| format!("failed to create `{}`", dir.display()))?;
         }
         Ok(Self {
@@ -2201,13 +2325,16 @@ impl IngestOutputLayout {
             da_receipt_dir,
         })
     }
-    fn allocate_paths(&self, source: &Path, sequence: u64) -> IngestOutputPaths {
+    fn allocate_paths(&self, source: &Path, sequence: u64, da_sequence: u64) -> IngestOutputPaths {
         let stem = source
             .file_stem()
             .and_then(|value| value.to_str())
             .filter(|value| !value.is_empty())
             .map_or_else(|| "segment".to_string(), sanitize_slug);
-        let slug = format!("{stem}_{sequence:020}");
+        // Keep the longest suffix and both sequence numbers within a 255-byte
+        // filesystem component. Sanitization produces ASCII only.
+        let stem = &stem[..stem.len().min(180)];
+        let slug = format!("{stem}_{sequence:020}_{da_sequence:020}");
         IngestOutputPaths {
             slug: slug.clone(),
             car: self.car_dir.join(format!("{slug}.car")),
@@ -2218,6 +2345,10 @@ impl IngestOutputLayout {
     }
     fn allocate_da_paths(&self, slug: &str) -> DaRequestPaths {
         DaRequestPaths {
+            manifest: self.da_request_dir.join(format!("{slug}.manifest.norito")),
+            manifest_json: self.da_request_dir.join(format!("{slug}.manifest.json")),
+            ssm: self.da_request_dir.join(format!("{slug}.ssm.norito")),
+            trm: self.da_request_dir.join(format!("{slug}.trm.norito")),
             request: self.da_request_dir.join(format!("{slug}.request.norito")),
             request_json: self.da_request_dir.join(format!("{slug}.request.json")),
             receipt: self.da_receipt_dir.join(format!("{slug}.receipt.norito")),
@@ -2233,6 +2364,10 @@ struct IngestOutputPaths {
     metadata: PathBuf,
 }
 struct DaRequestPaths {
+    manifest: PathBuf,
+    manifest_json: PathBuf,
+    ssm: PathBuf,
+    trm: PathBuf,
     request: PathBuf,
     request_json: PathBuf,
     receipt: PathBuf,
@@ -2292,6 +2427,12 @@ struct IngestSummary {
     drift_ms: i128,
     live_edge_drift_ms: i32,
     da_request_path: PathBuf,
+    manifest_path: PathBuf,
+    manifest_json_path: PathBuf,
+    ssm_path: Option<PathBuf>,
+    trm_path: Option<PathBuf>,
+    da_sequence: u64,
+    stream_transaction: Option<HashOf<SignedTransaction>>,
     da_receipt_path: Option<PathBuf>,
     slug: String,
     manifest_hash: BlobDigest,
@@ -2303,36 +2444,104 @@ struct IngestSummary {
     ingest_latency_ms: Option<u32>,
     ingest_node_id: Option<String>,
 }
+/// The journal reserves one append position before any network submission.
+/// A retry may only finish the same line in the same file.
+#[derive(Debug, norito::codec::Encode, norito::codec::Decode, norito::NoritoSchema)]
+#[norito_schema(name = "iroha_cli::taikai::publication::SummaryPosition")]
+struct SummaryPosition {
+    offset: u64,
+    identity: (u8, u64, [u8; 16]),
+}
+
 struct IngestSummaryLog {
+    path: PathBuf,
     file: File,
 }
 impl IngestSummaryLog {
     fn create(path: &Path) -> Result<Self> {
-        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-            fs::create_dir_all(parent).wrap_err_with(|| {
-                format!("failed to create summary directory `{}`", parent.display())
-            })?;
-        }
-        let file = OpenOptions::new()
-            .create(true)
-            .truncate(true)
-            .write(true)
+        let parent = iroha_fs::OwnerDirectory::open_or_create(policy_output_parent(path))?;
+        validate_policy_output_target(path, "Taikai ingest summary")?;
+        let mut options = OpenOptions::new();
+        options.create(true).read(true).append(true);
+        set_policy_no_follow(&mut options);
+        let file = options
             .open(path)
-            .wrap_err_with(|| {
-                format!("failed to create ingest summary file `{}`", path.display())
-            })?;
-        Ok(Self { file })
+            .wrap_err_with(|| format!("failed to open ingest summary `{}`", path.display()))?;
+        iroha_fs::FileSnapshot::of(&file, false)?;
+        file.sync_all()?;
+        parent.sync()?;
+        Ok(Self {
+            path: path.to_owned(),
+            file,
+        })
     }
-    fn write_entry(&mut self, source: &Path, summary: &IngestSummary) -> Result<()> {
+
+    fn require_original(&self, position: &SummaryPosition) -> Result<()> {
+        let parent = iroha_fs::OwnerDirectory::open(policy_output_parent(&self.path))?;
+        let name = self
+            .path
+            .file_name()
+            .ok_or_else(|| eyre!("missing summary filename"))?;
+        parent.require_same_regular_file(name, &self.file)?;
+        eyre::ensure!(
+            iroha_fs::FileIdentity::of(&self.file)?.local_parts() == position.identity,
+            "Taikai summary file changed during publication"
+        );
+        Ok(())
+    }
+
+    fn position(&self) -> Result<SummaryPosition> {
+        let position = SummaryPosition {
+            offset: self.file.metadata()?.len(),
+            identity: iroha_fs::FileIdentity::of(&self.file)?.local_parts(),
+        };
+        self.require_original(&position)?;
+        if position.offset != 0 {
+            let mut end = [0];
+            iroha_fs::read_exact_at(&self.file, &mut end, position.offset - 1)?;
+            eyre::ensure!(
+                end == *b"\n",
+                "summary ends in a different incomplete publication"
+            );
+        }
+        Ok(position)
+    }
+
+    fn write_entry(
+        &mut self,
+        source: &Path,
+        summary: &IngestSummary,
+        position: &SummaryPosition,
+    ) -> Result<()> {
         let value = build_ingest_summary_value(source, summary);
-        let rendered = norito::json::to_json(&value)
-            .map_err(|err| eyre!("failed to render ingest summary JSON: {err}"))?;
-        self.file
-            .write_all(rendered.as_bytes())
-            .wrap_err("failed to write ingest summary line")?;
-        self.file
-            .write_all(b"\n")
-            .wrap_err("failed to finalise ingest summary line")?;
+        let mut line = norito::json::to_vec(&value)?;
+        line.push(b'\n');
+        self.file.lock()?;
+        let result = self.append_entry(&line, position);
+        self.file.unlock()?;
+        result
+    }
+
+    fn append_entry(&mut self, line: &[u8], position: &SummaryPosition) -> Result<()> {
+        self.require_original(position)?;
+        let len = self.file.metadata()?.len();
+        let written = len
+            .checked_sub(position.offset)
+            .ok_or_else(|| eyre!("Taikai summary was truncated during publication"))?;
+        let prefix_len = usize::try_from(written.min(u64::try_from(line.len())?))?;
+        if prefix_len != 0 {
+            let mut prefix = vec![0; prefix_len];
+            iroha_fs::read_exact_at(&self.file, &mut prefix, position.offset)?;
+            eyre::ensure!(
+                line.starts_with(&prefix),
+                "another publication occupies the reserved summary position"
+            );
+        }
+        // Never truncate a possibly unrelated line. Complete only the exact
+        // missing suffix and repeat the durability fence after an uncertain sync.
+        self.file.write_all(&line[prefix_len..])?;
+        self.file.sync_all()?;
+        self.require_original(position)?;
         Ok(())
     }
 }
@@ -2340,6 +2549,31 @@ fn build_ingest_summary_value(source: &Path, summary: &IngestSummary) -> Value {
     let mut map = Map::new();
     map.insert("payload".into(), Value::from(path_to_string(source)));
     map.insert("slug".into(), Value::from(summary.slug.clone()));
+    map.insert("da_sequence".into(), Value::from(summary.da_sequence));
+    map.insert(
+        "da_chunk_size".into(),
+        Value::from(summary.bundle.da_chunk_size),
+    );
+    map.insert(
+        "stream_transaction".into(),
+        summary
+            .stream_transaction
+            .map_or(Value::Null, |hash| Value::from(hash.to_string())),
+    );
+    map.insert(
+        "draft".into(),
+        Value::from(summary.stream_transaction.is_none()),
+    );
+    map.insert(
+        "status".into(),
+        Value::from(
+            match (&summary.stream_transaction, &summary.da_receipt_path) {
+                (None, _) => "draft",
+                (Some(_), None) => "signed",
+                (Some(_), Some(_)) => "published",
+            },
+        ),
+    );
     map.insert(
         "car".into(),
         Value::from(path_to_string(&summary.bundle.car_out)),
@@ -2359,6 +2593,22 @@ fn build_ingest_summary_value(source: &Path, summary: &IngestSummary) -> Value {
     map.insert(
         "da_request".into(),
         Value::from(path_to_string(&summary.da_request_path)),
+    );
+    map.insert(
+        "da_manifest".into(),
+        Value::from(path_to_string(&summary.manifest_path)),
+    );
+    map.insert(
+        "da_manifest_json".into(),
+        Value::from(path_to_string(&summary.manifest_json_path)),
+    );
+    map.insert(
+        "ssm".into(),
+        optional_path_value(summary.ssm_path.as_deref()),
+    );
+    map.insert(
+        "trm".into(),
+        optional_path_value(summary.trm_path.as_deref()),
     );
     map.insert(
         "da_receipt".into(),
@@ -2446,6 +2696,7 @@ fn build_bundle_summary_value(summary: &BundleSummary) -> Value {
         Value::from(hex::encode(summary.chunk_root.as_bytes())),
     );
     map.insert("chunk_count".into(), Value::from(summary.chunk_count));
+    map.insert("da_chunk_size".into(), Value::from(summary.da_chunk_size));
     map.insert(
         "car_out".into(),
         Value::from(path_to_string(&summary.car_out)),
@@ -2605,6 +2856,7 @@ mod summary_tests {
             car_pointer: TaikaiCarPointer::new("bafycarcid", BlobDigest::new([0x11; 32]), 1_024),
             chunk_root: BlobDigest::new([0x22; 32]),
             chunk_count: 4,
+            da_chunk_size: 262_144,
             car_out: PathBuf::from("/tmp/out.car"),
             envelope_out: PathBuf::from("/tmp/out.to"),
             indexes: TaikaiEnvelopeIndexes { time_key, cid_key },
@@ -2621,6 +2873,12 @@ mod summary_tests {
             drift_ms: 33,
             live_edge_drift_ms: -7,
             da_request_path: PathBuf::from("/tmp/out.request.norito"),
+            manifest_path: PathBuf::from("/tmp/out.manifest.norito"),
+            manifest_json_path: PathBuf::from("/tmp/out.manifest.json"),
+            ssm_path: None,
+            trm_path: None,
+            da_sequence: 8,
+            stream_transaction: None,
             da_receipt_path: Some(PathBuf::from("/tmp/out.receipt.norito")),
             slug: "segment_00000000000000000000".to_string(),
             manifest_hash: BlobDigest::new([0x33; 32]),
@@ -2661,6 +2919,13 @@ mod summary_tests {
         );
         assert_eq!(map.get("chunk_count").and_then(Value::as_u64), Some(4));
         assert_eq!(map.get("sequence").and_then(Value::as_u64), Some(9));
+        assert_eq!(map.get("da_sequence").and_then(Value::as_u64), Some(8));
+        assert_eq!(
+            map.get("da_chunk_size").and_then(Value::as_u64),
+            Some(262_144)
+        );
+        assert_eq!(map.get("draft").and_then(Value::as_bool), Some(true));
+        assert_eq!(map.get("status").and_then(Value::as_str), Some("draft"));
         assert_eq!(
             map.get("segment_start_pts").and_then(Value::as_u64),
             Some(777)
@@ -2753,159 +3018,6 @@ mod summary_tests {
         assert!(text.contains("receipt_out: /tmp/out.to"));
         assert!(text.contains("json_out: /tmp/out.json"));
     }
-}
-#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
-fn process_ingest_file(
-    payload_path: &Path,
-    layout: &IngestOutputLayout,
-    da_opts: &DaIngestOpts,
-    publisher: Option<&DaPublisher>,
-    config: &Config,
-    event_id: &TaikaiEventId,
-    stream_id: &TaikaiStreamId,
-    rendition_id: &TaikaiRenditionId,
-    track: &TaikaiTrackMetadata,
-    metadata: Option<&ExtraMetadata>,
-    sequence: u64,
-    segment_pts: u64,
-    segment_duration: u32,
-    ingest_latency_override: Option<u32>,
-    ingest_node_id: Option<&str>,
-    anchors: &DriftAnchors,
-) -> Result<IngestSummary> {
-    let outputs = layout.allocate_paths(payload_path, sequence);
-    let slug = outputs.slug.clone();
-    let payload_bytes = fs::read(payload_path)
-        .wrap_err_with(|| format!("failed to read payload `{}`", payload_path.display()))?;
-    if payload_bytes.is_empty() {
-        return Err(eyre!(
-            "payload `{}` is empty; segments must contain data",
-            payload_path.display()
-        ));
-    }
-    let manifest_hash = BlobDigest::from_hash(blake3::hash(&payload_bytes));
-    let storage_ticket =
-        derive_storage_ticket(&manifest_hash, event_id, stream_id, rendition_id, sequence);
-    let now = SystemTime::now();
-    let wallclock_duration = now
-        .duration_since(UNIX_EPOCH)
-        .map_err(|err| eyre!("clock drifted before UNIX_EPOCH: {err}"))?;
-    let wallclock_ms = wallclock_duration.as_millis();
-    let drift_ms = anchors.measure(segment_pts, wallclock_ms);
-    let live_edge_drift_i32 =
-        i32::try_from(drift_ms.clamp(i128::from(i32::MIN), i128::from(i32::MAX)))
-            .expect("clamp enforces i32 bounds");
-    let wallclock_unix_ms =
-        u64::try_from(wallclock_ms).map_err(|_| eyre!("wallclock timestamp exceeds u64::MAX"))?;
-    let ingest_latency_ms = compute_ingest_latency_ms(ingest_latency_override, payload_path, now);
-    let ingest_node_owned = ingest_node_id.map(ToOwned::to_owned);
-    let summary = bundle_segment(&BundleRequest {
-        payload_path,
-        payload_bytes: Some(payload_bytes.as_slice()),
-        car_out: &outputs.car,
-        envelope_out: &outputs.envelope,
-        indexes_out: Some(&outputs.indexes),
-        ingest_metadata_out: Some(&outputs.metadata),
-        manifest_hash,
-        storage_ticket,
-        event_id: event_id.clone(),
-        stream_id: stream_id.clone(),
-        rendition_id: rendition_id.clone(),
-        track: track.clone(),
-        segment_sequence: sequence,
-        segment_start_pts: segment_pts,
-        segment_duration,
-        wallclock_unix_ms,
-        ingest_latency_ms,
-        live_edge_drift_ms: Some(live_edge_drift_i32),
-        ingest_node_id: ingest_node_owned.clone(),
-        extra_metadata: metadata.cloned(),
-    })?;
-    let ingest_metadata = metadata_map_to_extra(&summary.ingest_metadata)?;
-    let combined_metadata = merge_metadata(ingest_metadata, metadata);
-    let mut request_params = da_opts.clone();
-    request_params.sequence = sequence;
-    request_params = request_params.with_client_blob_id(manifest_hash);
-    let request = da::build_da_request(
-        config.network_id,
-        config.account.clone(),
-        payload_bytes,
-        &request_params,
-        combined_metadata,
-        &config.key_pair,
-        None,
-    )?;
-    let request_bytes = norito::to_bytes(&request).wrap_err("failed to encode DA request")?;
-    let request_json = norito::json::to_json_pretty(&request)
-        .map_err(|err| eyre!("failed to render DA request JSON: {err}"))?;
-    let da_paths = layout.allocate_da_paths(&outputs.slug);
-    fs::write(&da_paths.request, &request_bytes).wrap_err_with(|| {
-        format!(
-            "failed to write DA request `{}`",
-            da_paths.request.display()
-        )
-    })?;
-    fs::write(&da_paths.request_json, request_json.as_bytes()).wrap_err_with(|| {
-        format!(
-            "failed to write DA request JSON `{}`",
-            da_paths.request_json.display()
-        )
-    })?;
-    let receipt_path = if let Some(publisher) = publisher {
-        let receipt = publisher.publish(&request_bytes)?;
-        fs::write(&da_paths.receipt, &receipt.bytes).wrap_err_with(|| {
-            format!(
-                "failed to write DA receipt `{}`",
-                da_paths.receipt.display()
-            )
-        })?;
-        fs::write(&da_paths.receipt_json, receipt.json.as_bytes()).wrap_err_with(|| {
-            format!(
-                "failed to write DA receipt JSON `{}`",
-                da_paths.receipt_json.display()
-            )
-        })?;
-        Some(da_paths.receipt.clone())
-    } else {
-        None
-    };
-    Ok(IngestSummary {
-        bundle: summary,
-        drift_ms,
-        live_edge_drift_ms: live_edge_drift_i32,
-        da_request_path: da_paths.request,
-        da_receipt_path: receipt_path,
-        slug,
-        manifest_hash,
-        storage_ticket,
-        sequence,
-        segment_start_pts: segment_pts,
-        segment_duration,
-        wallclock_unix_ms,
-        ingest_latency_ms,
-        ingest_node_id: ingest_node_owned,
-    })
-}
-fn derive_storage_ticket(
-    digest: &BlobDigest,
-    event_id: &TaikaiEventId,
-    stream_id: &TaikaiStreamId,
-    rendition_id: &TaikaiRenditionId,
-    sequence: u64,
-) -> StorageTicketId {
-    let mut hasher = Hasher::new();
-    hasher.update(digest.as_bytes());
-    hash_storage_ticket_name(&mut hasher, event_id.as_name());
-    hash_storage_ticket_name(&mut hasher, stream_id.as_name());
-    hash_storage_ticket_name(&mut hasher, rendition_id.as_name());
-    hasher.update(&sequence.to_le_bytes());
-    StorageTicketId::from_hash(hasher.finalize())
-}
-fn hash_storage_ticket_name(hasher: &mut Hasher, name: &Name) {
-    let bytes = name.as_ref().as_bytes();
-    let length = u64::try_from(bytes.len()).expect("canonical Name length fits u64");
-    hasher.update(&length.to_le_bytes());
-    hasher.update(bytes);
 }
 fn emit_ingest_summary<C: RunContext>(
     context: &mut C,
@@ -3583,26 +3695,6 @@ mod tests {
         assert!(error.to_string().contains("policy document limit"));
     }
     #[test]
-    fn storage_ticket_derivation_length_prefixes_names() {
-        let digest = BlobDigest::new([0xA5; 32]);
-        let rendition = TaikaiRenditionId::new(Name::from_str("d").expect("name"));
-        let first = derive_storage_ticket(
-            &digest,
-            &TaikaiEventId::new(Name::from_str("ab").expect("name")),
-            &TaikaiStreamId::new(Name::from_str("c").expect("name")),
-            &rendition,
-            7,
-        );
-        let second = derive_storage_ticket(
-            &digest,
-            &TaikaiEventId::new(Name::from_str("a").expect("name")),
-            &TaikaiStreamId::new(Name::from_str("bc").expect("name")),
-            &rendition,
-            7,
-        );
-        assert_ne!(first, second, "distinct Taikai identities must not collide");
-    }
-    #[test]
     fn ensure_codec_validation_matches_track_kind() {
         assert!(ensure_video_codec(&TaikaiCodec::Av1Main).is_ok());
         assert!(ensure_video_codec(&TaikaiCodec::AacLc).is_err());
@@ -3778,6 +3870,7 @@ mod tests {
             segment_duration: 1_000_000,
             wallclock_unix_ms: 1_700_000_000_000,
             manifest_hash: "aa".repeat(32),
+            da_chunk_size: 262_144,
             storage_ticket: "bb".repeat(32),
             ingest_latency_ms: None,
             live_edge_drift_ms: None,

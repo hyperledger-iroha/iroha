@@ -4,16 +4,22 @@ use super::*;
 use crate::smartcontracts::isi::sccp::{
     forgery::{
         execute_forgery,
-        tests::{active_member_chain, future},
+        tests::{future, keys, recovery_chain},
     },
     governance::enact,
+    registry,
     test_support::{blank_state, header, install_generation, sample_generation_at, sample_route},
+    voids::{SccpProvenVoidV1, apply_void},
 };
 use crate::state::StateReadOnly;
 use iroha_data_model::{
     block::BlockHeader,
     bridge::SccpNetworkV1,
-    sccp::governance::{SccpGovernanceActionV1, SccpGovernanceProposalV1},
+    sccp::{
+        governance::{SccpGovernanceActionV1, SccpGovernanceProposalV1},
+        outbound::SccpVoidKindV1,
+        registry::SccpRouteActivationV1,
+    },
 };
 use std::num::NonZeroU64;
 
@@ -36,7 +42,8 @@ fn attest_action(at: SccpDeploymentProgressV1) -> SccpAttestDeploymentProgressAc
 
 #[test]
 fn native_offence_release_and_later_attestation_never_lower_the_floor() {
-    let (chain, keys) = active_member_chain();
+    let chain = recovery_chain(1_000);
+    let keys = keys();
     let evidence = future(&chain, &keys);
     let parent = chain.state().view().native_execution_tip().unwrap();
     let header = BlockHeader::new(
@@ -49,6 +56,7 @@ fn native_offence_release_and_later_attestation_never_lower_the_floor() {
     let mut block = chain.state().block(header);
     let mut stx = block.transaction_for_callback_testing();
     store::routes::insert(&mut stx, NETWORK, sample_route(NETWORK)).unwrap();
+    registry::set_activation(&mut stx, NETWORK, 1, SccpRouteActivationV1::Bidirectional).unwrap();
     execute_forgery(&evidence, &mut stx).unwrap();
     let mut route = store::routes::get(&*stx.world, &NETWORK).unwrap().clone();
     assert!(route.revisions[&1].forgery_held(store::forgery_max_generation(&*stx.world)));
@@ -63,8 +71,55 @@ fn native_offence_release_and_later_attestation_never_lower_the_floor() {
             attest_action(SccpDeploymentProgressV1::Frozen),
         )],
     };
-    // Effect component receives a cause; this is not a claim that the unavailable
-    // production Parliament ballot admitted or certified the proposal.
+    assert!(attest(&mut stx, &attest_action(SccpDeploymentProgressV1::Frozen)).is_err());
+    assert_eq!(store::routes::get(&*stx.world, &NETWORK), Some(&route));
+    assert_eq!(stx.world.internal_event_buf.len(), events);
+    let subject = SccpGovernanceSubjectV1::LightClient(NETWORK);
+    store::set_governance_revision(&mut stx, subject.clone(), 1);
+    store::light_clients::insert(
+        &mut stx,
+        NETWORK,
+        crate::smartcontracts::isi::sccp::test_support::exposure_client(NETWORK),
+    )
+    .unwrap();
+    // A clean expired deployment may void an unused nonce even with no queued
+    // outbound. Apply the verified event and require separate clean-history review.
+    apply_void(
+        &mut stx,
+        NETWORK,
+        1,
+        SccpProvenVoidV1 {
+            kind: SccpVoidKindV1::Frozen,
+            first_nonce: 9,
+            count: 1,
+            message_id_or_zero: [0; 32],
+        },
+    )
+    .unwrap();
+    let frozen = &store::routes::get(&*stx.world, &NETWORK).unwrap().revisions[&1];
+    assert!(frozen.destination_frozen);
+    assert_eq!(frozen.activation, SccpRouteActivationV1::InboundOnly);
+    assert!(frozen.forgery_held(store::forgery_max_generation(&*stx.world)));
+    let events = stx.world.internal_event_buf.len();
+    store::set_governance_revision(&mut stx, subject, 2);
+    attest(&mut stx, &attest_action(SccpDeploymentProgressV1::Frozen))
+        .expect_err("replacement must authenticate the frozen void");
+    let refresh = |stx: &mut StateTransaction<'_, '_>| {
+        apply_void(
+            stx,
+            NETWORK,
+            1,
+            SccpProvenVoidV1 {
+                kind: SccpVoidKindV1::Frozen,
+                first_nonce: 9,
+                count: 1,
+                message_id_or_zero: [0; 32],
+            },
+        )
+    };
+    refresh(&mut stx).expect("reauthentication changes only proof provenance");
+    refresh(&mut stx).expect_err("no repeat within one revision");
+    assert_eq!(stx.world.internal_event_buf.len(), events);
     enact(&mut stx, [1; 32], [2; 32], S0, &proposal).unwrap();
     route = store::routes::get(&*stx.world, &NETWORK).unwrap().clone();
     assert_eq!(route.revisions[&1].forgery_floor, u64::MAX);
@@ -88,6 +143,7 @@ fn native_offence_release_and_later_attestation_never_lower_the_floor() {
 #[test]
 fn attestation_authenticates_generation_root_and_refuses_unknown_revision() {
     let state = blank_state();
+    crate::runtime::activate_additions_for_testing(&state.world, "iroha.sccp.risk.v1").unwrap();
     let mut block = state.block(header(5));
     let mut stx = block.transaction();
     store::routes::insert(&mut stx, NETWORK, sample_route(NETWORK)).unwrap();
@@ -129,11 +185,68 @@ fn attestation_authenticates_generation_root_and_refuses_unknown_revision() {
         .is_err()
     );
     assert_eq!(store::routes::get(&*stx.world, &NETWORK), Some(&before));
+    let later = sample_generation_at(2, 2);
+    install_generation(&mut stx, 2, &later).unwrap();
+    let error = attest(
+        &mut stx,
+        &attest_action(SccpDeploymentProgressV1::Generation {
+            generation: 2,
+            committee_root: later.committee_root,
+        }),
+    )
+    .expect_err("even a genuine Taira root does not prove installation");
+    assert!(error.to_string().contains("proven rotation"), "{error}");
+    assert_eq!(store::routes::get(&*stx.world, &NETWORK), Some(&before));
+    assert_eq!(stx.world.internal_event_buf.len(), events);
+    use crate::smartcontracts::isi::sccp::{risk, test_support::sample_pin};
+    let action = attest_action(SccpDeploymentProgressV1::Generation {
+        generation: 2,
+        committee_root: later.committee_root,
+    });
+    let mut row = risk::get(&*stx.world, (NETWORK, 1));
+    let subject = SccpGovernanceSubjectV1::LightClient(NETWORK);
+    store::set_governance_revision(&mut stx, subject.clone(), 1);
+    let mut client = crate::smartcontracts::isi::sccp::test_support::exposure_client(NETWORK);
+    store::light_clients::insert(&mut stx, NETWORK, client).unwrap();
+    row.rotation_client_revision = 1;
+    let mut pin = sample_pin(&later);
+    pin.start_height += 1;
+    row.proven_rotation = Some(pin);
+    risk::put(&mut stx, (NETWORK, 1), row).unwrap();
+    attest(&mut stx, &action).expect_err("wrong handoff height");
+    row.proven_rotation = Some(sample_pin(&later));
+    risk::put(&mut stx, (NETWORK, 1), row).unwrap();
+    assert_eq!(store::routes::get(&*stx.world, &NETWORK), Some(&before));
+    client.frozen = Some(
+        iroha_data_model::sccp::light_client::SccpLcFreezeReasonV1::Parliament(
+            iroha_data_model::sccp::light_client::SccpLcParliamentFreezeV1 {
+                proposal_id: [1; 32],
+            },
+        ),
+    );
+    store::light_clients::insert(&mut stx, NETWORK, client).unwrap();
+    attest(&mut stx, &action).expect_err("frozen client cannot establish progress");
+    client.frozen = None;
+    store::light_clients::insert(&mut stx, NETWORK, client).unwrap();
+    store::set_governance_revision(&mut stx, subject, 2);
+    attest(&mut stx, &action).expect_err("new verifier must reauthenticate progress");
+    let newest = sample_generation_at(3, 3);
+    install_generation(&mut stx, 3, &newest).unwrap();
+    store::committee_current::set(&mut stx, 3);
+    row.proven_rotation = Some(sample_pin(&newest));
+    row.rotation_client_revision = 2;
+    risk::put(&mut stx, (NETWORK, 1), row).unwrap();
+    attest(&mut stx, &action).expect("later proof supports only the reviewed floor");
+    assert_eq!(
+        store::routes::get(&*stx.world, &NETWORK).unwrap().revisions[&1].forgery_floor,
+        2
+    );
 }
 
 #[test]
 fn quarantine_retains_its_original_cause_across_replays_and_progress() {
     let state = blank_state();
+    crate::runtime::activate_additions_for_testing(&state.world, "iroha.sccp.risk.v1").unwrap();
     let mut block = state.block(header(5));
     let mut stx = block.transaction();
     store::routes::insert(&mut stx, NETWORK, sample_route(NETWORK)).unwrap();
@@ -158,6 +271,25 @@ fn quarantine_retains_its_original_cause_across_replays_and_progress() {
         "SCCP quarantine must preserve its original permanent cause"
     );
     assert_eq!(stx.world.internal_event_buf.len(), events);
+    store::set_governance_revision(&mut stx, SccpGovernanceSubjectV1::LightClient(NETWORK), 1);
+    store::light_clients::insert(
+        &mut stx,
+        NETWORK,
+        crate::smartcontracts::isi::sccp::test_support::exposure_client(NETWORK),
+    )
+    .unwrap();
+    apply_void(
+        &mut stx,
+        NETWORK,
+        1,
+        SccpProvenVoidV1 {
+            kind: SccpVoidKindV1::Frozen,
+            first_nonce: 9,
+            count: 1,
+            message_id_or_zero: [0; 32],
+        },
+    )
+    .unwrap();
     attest(&mut stx, &attest_action(SccpDeploymentProgressV1::Frozen)).unwrap();
     assert_eq!(
         store::routes::get(&*stx.world, &NETWORK).unwrap().revisions[&1].quarantine,
@@ -184,6 +316,7 @@ fn quarantined_retirement_requires_the_single_completed_reconciliation_window() 
         registry::SccpRouteActivationV1,
     };
     let state = blank_state();
+    crate::runtime::activate_additions_for_testing(&state.world, "iroha.sccp.risk.v1").unwrap();
     let mut block = state.block(header(5));
     let mut stx = block.transaction();
     store::parameters::set(&mut stx, Some(SccpParametersV1::taira_default()));
@@ -261,11 +394,11 @@ fn quarantined_retirement_requires_the_single_completed_reconciliation_window() 
     assert!(!reconciliation::end_one(&mut stx, NETWORK, 1).unwrap());
     stx.apply();
     block.commit_world_overlay_for_testing().unwrap();
-    let mut block = state.block(header(6));
+    let mut block = state.block(header(500_000));
     let mut stx = block.transaction();
     // This directly tests the rank-3 reducer. The production shared pass must acquire
     // its original higher-rank receipt before it can call this reducer.
-    assert!(reconciliation::end_one(&mut stx, NETWORK, 1).unwrap());
+    reconciliation::tests::close_with_source(&mut stx);
     assert!(reconciliation::is_reconciled(&*stx.world, NETWORK, 1));
     enact(
         &mut stx,

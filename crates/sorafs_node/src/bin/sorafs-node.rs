@@ -29,13 +29,14 @@ use sorafs_manifest::{
     validate_manifest,
 };
 use sorafs_node::{
-    NodeHandle, PorVerdictOutcome,
+    PorVerdictStats,
     config::StorageConfig,
     operator_preseed::{
         install_operator_preseed_store_receipt_staging, operator_preseed_store_receipt_dir,
         operator_preseed_store_receipt_path, preflight_operator_preseed_store_receipt,
         read_operator_preseed_store_receipt, recover_operator_preseed_store_receipt_staging,
     },
+    por::witness::inspect_por_metadata_v1,
     store::StorageBackend,
 };
 #[cfg(unix)]
@@ -88,7 +89,7 @@ fn print_usage() {
 fn print_por_usage() {
     eprintln!(
         "Usage: sorafs-node ingest por --data-dir=<dir> --challenge=<path> --proof=<path> [--verdict=<path>] [--manifest-id=<hex>] [--json-out=<path>]\n\n\
-         Offline replay helper: verifies embedded signatures and lifecycle binding, but does not establish provider admission, trusted-auditor membership, or beacon/VRF provenance. Failed verdicts remain in the node's durable repair outbox; production mutation and repair reconciliation must use Torii's authenticated lifecycle."
+         Offline metadata check only. Checks embedded signatures and lifecycle binding in isolation. The authenticated Torii route checks provider admission, trusted auditors and byte-bearing evidence before writing live state."
     );
 }
 #[derive(Default)]
@@ -1582,19 +1583,7 @@ fn ingest_por_command(args: Vec<String>) -> Result<(), String> {
             ));
         }
     }
-    let handle = NodeHandle::try_new(storage_config).map_err(|err| {
-        format!(
-            "failed to initialise SoraFS runtime from {}: {err}",
-            data_dir.display()
-        )
-    })?;
-    handle
-        .record_por_challenge_with_authority_update(&challenge)
-        .map_err(|err| format!("failed to record challenge: {err}"))?;
-    handle
-        .record_por_proof_with_authority_update(&proof, &proof.signature.public_key)
-        .map_err(|err| format!("failed to record proof: {err}"))?;
-    let verdict_snapshot = if let Some(verdict_path) = opts.verdict_path {
+    let verdict = if let Some(verdict_path) = opts.verdict_path {
         let verdict_bytes = read_bounded_por_file(
             &verdict_path,
             "verdict",
@@ -1614,19 +1603,13 @@ fn ingest_por_command(args: Vec<String>) -> Result<(), String> {
         if verdict.manifest_digest != proof.manifest_digest {
             return Err("verdict manifest digest mismatches proof".to_string());
         }
-        let embedded_auditor_keys = verdict
-            .auditor_signatures
-            .iter()
-            .map(|signature| signature.public_key.clone())
-            .collect::<Vec<_>>();
-        let outcome = handle
-            .record_por_verdict_with_authority_update(&verdict, &embedded_auditor_keys, 1)
-            .map(|(outcome, _update)| outcome)
-            .map_err(|err| format!("failed to record verdict: {err}"))?;
-        Some((verdict, outcome))
+        Some(verdict)
     } else {
         None
     };
+    let stats = inspect_por_metadata_v1(&challenge, &proof, verdict.as_ref())
+        .map_err(|err| format!("invalid PoR metadata: {err}"))?;
+    let verdict_snapshot = verdict.zip(stats);
     let summary = build_por_summary(
         &opts.manifest_id,
         &challenge,
@@ -1681,11 +1664,11 @@ fn build_por_summary(
     manifest_id: &Option<String>,
     challenge: &PorChallengeV1,
     proof: &PorProofV1,
-    verdict: Option<&(AuditVerdictV1, PorVerdictOutcome)>,
+    verdict: Option<&(AuditVerdictV1, PorVerdictStats)>,
 ) -> norito::json::Map {
     use norito::json::{Map, Value};
     let mut map = Map::new();
-    map.insert("status".to_owned(), Value::from("accepted"));
+    map.insert("status".to_owned(), Value::from("metadata_valid"));
     if let Some(id) = manifest_id {
         map.insert("manifest_id_hex".to_owned(), Value::from(id.clone()));
     }
@@ -1713,13 +1696,13 @@ fn build_por_summary(
     );
     if let Some((verdict, outcome)) = verdict {
         map.insert(
-            "verdict".to_owned(),
+            "claimed_verdict".to_owned(),
             Value::Object(render_verdict_summary(verdict, outcome)),
         );
     }
     map
 }
-fn render_verdict_summary(verdict: &AuditVerdictV1, outcome: &PorVerdictOutcome) -> Map {
+fn render_verdict_summary(verdict: &AuditVerdictV1, outcome: &PorVerdictStats) -> Map {
     let mut map = Map::new();
     let outcome_literal = match verdict.outcome {
         AuditOutcomeV1::Success => "success",
@@ -1729,25 +1712,15 @@ fn render_verdict_summary(verdict: &AuditVerdictV1, outcome: &PorVerdictOutcome)
     map.insert("outcome".to_owned(), Value::from(outcome_literal));
     map.insert(
         "success_samples".to_owned(),
-        Value::from(outcome.stats.success_samples),
+        Value::from(outcome.success_samples),
     );
     map.insert(
         "failed_samples".to_owned(),
-        Value::from(outcome.stats.failed_samples),
+        Value::from(outcome.failed_samples),
     );
     if let Some(reason) = verdict.failure_reason.clone() {
         map.insert("failure_reason".to_owned(), Value::from(reason));
     }
-    if let Some(task_id) = outcome.repair_task_id {
-        map.insert(
-            "repair_task_id_hex".to_owned(),
-            Value::from(hex::encode(task_id)),
-        );
-    }
-    map.insert(
-        "consecutive_failures".to_owned(),
-        Value::from(outcome.consecutive_failures),
-    );
     map.insert(
         "decided_at_unix".to_owned(),
         Value::from(verdict.decided_at),

@@ -15,6 +15,15 @@ include!("tests/part_04.rs");
 include!("tests/part_05.rs");
 include!("tests/part_06.rs");
 
+#[path = "tests/readiness.rs"]
+mod readiness_tests;
+#[cfg(unix)]
+#[path = "tests/rolling_preseed.rs"]
+mod rolling_preseed_tests;
+#[path = "tests/wait.rs"]
+mod wait_tests;
+use readiness_tests::mock_commit_app_status;
+
 fn prepared_inrou_test_transaction(key: &KeyPair) -> SignedTransaction {
     use iroha_data_model::{
         Level,

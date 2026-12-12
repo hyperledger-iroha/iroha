@@ -22,6 +22,7 @@ def pureOps : Pure where
   relaySize := fun _ _ => 10
   feedbackSize := fun _ _ => 10
   keyOk := fun _ => true
+  participantRoot := fun _ _ _ _ _ _ => 0
   verifyAuth := fun _ _ _ _ => true
   verifyUsage := fun _ _ _ _ _ _ _ _ _ => true
 
@@ -58,15 +59,18 @@ def callRec : Record where
   participants := []
   noted := []
   rest := 0
+  authenticated := false
+  admission := []
+  rate := 36000
 
-def relayRec : Relay := ⟨7, 5⟩
+def relayRec : Relay := ⟨7, 5, relayLeaseMs⟩
 
 def kstate : State where
   domains := fun d => d == 1
   calls := fun id => if id = callId then some callRec else none
   relays := fun d a => if d = 1 && (a = relay1 || a = relay2 || a = relay3) then some relayRec else none
   feedback := fun _ _ => none
-  registry := []
+  registry := [(relay1, 1), (relay2, 1), (relay3, 1)]
   allow := fun _ => none
   deps := fun a => if a = host then [.call callId] else []
   lineage := lineage

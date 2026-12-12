@@ -15,6 +15,7 @@ use sorafs_car::{
         MANIFEST_BUILDER_REPORT_SCHEMA_V1, chunk_fetch_plan_from_json, chunk_fetch_plan_to_string,
         try_chunk_fetch_specs_to_json,
     },
+    gateway::{MAX_COUNCIL_ENVELOPE_BYTES, verify_council_submission},
     por_json::{parse_proof_spec, proof_from_value, proof_to_value, sample_to_map, tree_to_value},
 };
 #[path = "common/output_fs.rs"]
@@ -54,7 +55,7 @@ impl CouncilSigningSeed {
 }
 impl Drop for CouncilSigningSeed {
     fn drop(&mut self) {
-        self.0.fill(0);
+        iroha_crypto::zeroize_value_for_confidential_discard(&mut self.0);
     }
 }
 fn main() {
@@ -580,7 +581,8 @@ fn run() -> Result<(), String> {
         .extend_metadata(opts.metadata)
         .build()
         .map_err(|err| err.to_string())?;
-    if let Some(seed) = opts.council_signing_seed.take() {
+    let council_signing_seed = opts.council_signing_seed.take();
+    if let Some(seed) = council_signing_seed.as_ref() {
         attach_council_signature(&mut manifest, seed.as_bytes())?;
     }
     validate_completed_manifest(&manifest)?;
@@ -621,9 +623,6 @@ fn run() -> Result<(), String> {
             aad,
         });
     }
-    if let Some(path) = &opts.manifest_out {
-        write_manifest(path, &manifest_bytes)?;
-    }
     if let Some(path) = &opts.manifest_signatures_in {
         verify_manifest_signatures_file(
             path,
@@ -633,22 +632,20 @@ fn run() -> Result<(), String> {
             manifest_filename.as_deref(),
         )?;
     }
+    if let Some(path) = &opts.manifest_out {
+        write_manifest(path, &manifest_bytes)?;
+    }
     if let Some(path) = &opts.manifest_signatures_out {
-        if manifest.governance.council_signatures.is_empty() {
-            return Err("--manifest-signatures-out requires at least one council signature".into());
-        }
+        let seed = council_signing_seed.as_ref().ok_or_else(|| {
+            "--manifest-signatures-out requires --council-signing-key-file to sign the final manifest digest"
+                .to_owned()
+        })?;
         let manifest_filename = manifest_filename.as_deref().ok_or_else(|| {
             "manifest filename unavailable; provide --manifest-out=<path>".to_string()
         })?;
-        write_manifest_signatures_file(
-            path,
-            descriptor,
-            &manifest,
-            &manifest_digest,
-            chunk_digest_sha3,
-            manifest_filename,
-        )?;
+        write_manifest_signatures_file(path, &manifest, seed, manifest_filename)?;
     }
+    drop(council_signing_seed);
     if let Some(hybrid) = hybrid_output.as_ref() {
         if let Some(path) = &opts.hybrid_envelope_out {
             write_binary(path, &hybrid.bytes)?;
@@ -816,7 +813,7 @@ fn usage() -> &'static str {
      [--metadata=key:value] \
      [--manifest-out=path] \
      [--manifest-signatures-in=path] \
-     [--manifest-signatures-out=path] \
+     [--manifest-signatures-out=path] (approval submission over final digest; requires --council-signing-key-file) \
      [--car-out=path] \
      [--json-out=path] \
      [--chunk-fetch-plan-out=path] \
@@ -1289,6 +1286,12 @@ fn build_council_signature(
     Ok(sorafs_manifest::CouncilSignature { signer, signature })
 }
 fn validate_council_signer_inputs(opts: &Options) -> Result<(), String> {
+    if opts.manifest_signatures_out.is_some() && opts.council_signing_seed.is_none() {
+        return Err(
+            "--manifest-signatures-out requires --council-signing-key-file to sign the final manifest digest"
+                .into(),
+        );
+    }
     if opts.council_signing_seed.is_some() {
         if !opts.council_signatures.is_empty() || opts.council_signature_public.is_some() {
             return Err(
@@ -1706,125 +1709,44 @@ fn verify_manifest_signatures_file(
     chunk_digest_sha3: [u8; 32],
     manifest_filename: Option<&str>,
 ) -> Result<(), String> {
-    let contents = fs::read_to_string(path)
+    let file = File::open(path)
+        .map_err(|err| format!("failed to open manifest signatures {path:?}: {err}"))?;
+    let mut contents = Vec::new();
+    file.take((MAX_COUNCIL_ENVELOPE_BYTES + 1) as u64)
+        .read_to_end(&mut contents)
         .map_err(|err| format!("failed to read manifest signatures {path:?}: {err}"))?;
-    let value: Value = norito::json::from_str(&contents)
-        .map_err(|err| format!("failed to parse manifest signatures json {path:?}: {err}"))?;
-    let canonical_profile = format!(
+    if contents.len() > MAX_COUNCIL_ENVELOPE_BYTES {
+        return Err("manifest signatures envelope exceeds the 1 MiB approval limit".into());
+    }
+    let evidence = verify_council_submission(&contents, manifest_filename)?;
+    let profile = format!(
         "{}.{}@{}",
         descriptor.namespace, descriptor.name, descriptor.semver
     );
-    let profile = value
-        .get("profile")
-        .and_then(Value::as_str)
-        .ok_or_else(|| "manifest signatures file missing `profile` field".to_string())?;
-    if profile != canonical_profile {
-        let aliases = value
-            .get("profile_aliases")
-            .and_then(Value::as_array)
-            .map(|array| {
-                array
-                    .iter()
-                    .filter_map(Value::as_str)
-                    .collect::<Vec<&str>>()
-            })
-            .unwrap_or_default();
-        if !aliases.iter().any(|alias| *alias == canonical_profile) {
-            return Err(format!(
-                "manifest signatures profile `{profile}` does not match expected `{canonical_profile}`"
-            ));
-        }
+    if evidence.profile() != profile {
+        return Err("manifest signatures profile does not match expected profile".into());
     }
-    if let (Some(expected_name), Some(actual_name)) = (
-        manifest_filename,
-        value.get("manifest").and_then(Value::as_str),
-    ) && actual_name != expected_name
+    if evidence.manifest_digest() != manifest_digest.as_bytes()
+        || evidence.chunk_digest() != &chunk_digest_sha3
     {
-        return Err(format!(
-            "manifest signatures references `{actual_name}`, expected `{expected_name}`"
-        ));
-    }
-    let manifest_hex = value
-        .get("manifest_blake3")
-        .and_then(Value::as_str)
-        .ok_or_else(|| "manifest signatures file missing `manifest_blake3` field".to_string())?;
-    let expected_manifest_hex = hex::encode(manifest_digest.as_bytes());
-    if manifest_hex != expected_manifest_hex {
-        return Err(format!(
-            "manifest signatures digest `{manifest_hex}` does not match computed `{expected_manifest_hex}`"
-        ));
-    }
-    let chunk_hex = value
-        .get("chunk_digest_sha3_256")
-        .and_then(Value::as_str)
-        .ok_or_else(|| {
-            "manifest signatures file missing `chunk_digest_sha3_256` field".to_string()
-        })?;
-    let expected_chunk_hex = hex::encode(chunk_digest_sha3);
-    if chunk_hex != expected_chunk_hex {
-        return Err(format!(
-            "manifest signatures chunk digest `{chunk_hex}` does not match computed `{expected_chunk_hex}`"
-        ));
-    }
-    let signatures = value
-        .get("signatures")
-        .and_then(Value::as_array)
-        .ok_or_else(|| "manifest signatures file missing `signatures` array".to_string())?;
-    if signatures.is_empty() {
-        return Err("manifest signatures file must contain at least one signature entry".into());
-    }
-    for entry in signatures {
-        let obj = entry
-            .as_object()
-            .ok_or_else(|| "manifest signatures entry is not an object".to_string())?;
-        let signer_hex = obj
-            .get("signer")
-            .and_then(Value::as_str)
-            .ok_or_else(|| "signature entry missing `signer` field".to_string())?;
-        let signature_hex = obj
-            .get("signature")
-            .and_then(Value::as_str)
-            .ok_or_else(|| "signature entry missing `signature` field".to_string())?;
-        let signer_bytes = parse_hex_vec(signer_hex)?;
-        let signature_bytes = parse_hex_vec(signature_hex)?;
-        if signature_bytes.len() != 64 {
-            return Err(format!(
-                "signature entry for signer `{signer_hex}` must contain 64-byte signature"
-            ));
-        }
-        let public_key = PublicKey::from_bytes(Algorithm::Ed25519, &signer_bytes)
-            .map_err(|err| format!("invalid council signature signer `{signer_hex}`: {err}"))?;
-        let signature = iroha_crypto::ed25519_parse_signature(&signature_bytes).map_err(|err| {
-            format!("invalid council signature material for signer `{signer_hex}`: {err}")
-        })?;
-        signature
-            .verify(&public_key, manifest_digest.as_bytes())
-            .map_err(|err| {
-                format!("failed to verify council signature for signer `{signer_hex}`: {err}")
-            })?;
-        if let Some(multihash) = obj.get("signer_multihash").and_then(Value::as_str) {
-            let expected_multihash = public_key.to_string();
-            if multihash != expected_multihash {
-                return Err(format!(
-                    "signer multihash `{multihash}` does not match expected `{expected_multihash}` for signer `{signer_hex}`"
-                ));
-            }
-        }
+        return Err(
+            "manifest signatures digest does not match computed manifest or chunk plan".into(),
+        );
     }
     Ok(())
 }
 fn write_manifest_signatures_file(
     path: &Path,
-    descriptor: &chunker_registry::ChunkerProfileDescriptor,
     manifest: &sorafs_manifest::ManifestV1,
-    manifest_digest: &Hash,
-    chunk_digest_sha3: [u8; 32],
+    seed: &CouncilSigningSeed,
     manifest_filename: &str,
 ) -> Result<(), String> {
+    validate_completed_manifest(manifest)?;
+    let manifest_digest = manifest.digest().map_err(|err| err.to_string())?;
     let mut root = Map::new();
     let profile_handle = format!(
         "{}.{}@{}",
-        descriptor.namespace, descriptor.name, descriptor.semver
+        manifest.chunking.namespace, manifest.chunking.name, manifest.chunking.semver
     );
     let profile_aliases = vec![Value::from(profile_handle.clone())];
     root.insert("profile".to_owned(), Value::from(profile_handle));
@@ -1839,26 +1761,32 @@ fn write_manifest_signatures_file(
     );
     root.insert(
         "chunk_digest_sha3_256".to_owned(),
-        Value::from(hex::encode(chunk_digest_sha3)),
+        Value::from(hex::encode(&manifest.chunk_digest_sha3_256)),
     );
-    let mut signature_entries = Vec::new();
-    for sig in &manifest.governance.council_signatures {
-        let signer_hex = hex::encode(sig.signer);
-        let signature_hex = hex::encode(&sig.signature);
-        let signer_multihash = PublicKey::from_bytes(Algorithm::Ed25519, &sig.signer)
-            .map_err(|err| format!("invalid council signature signer `{signer_hex}`: {err}"))?
-            .to_string();
-        let mut entry = Map::new();
-        entry.insert("algorithm".to_owned(), Value::from("ed25519"));
-        entry.insert("signer".to_owned(), Value::from(signer_hex));
-        entry.insert("signature".to_owned(), Value::from(signature_hex));
-        entry.insert("signer_multihash".to_owned(), Value::from(signer_multihash));
-        signature_entries.push(Value::Object(entry));
-    }
-    root.insert("signatures".to_owned(), Value::Array(signature_entries));
+    // Embedded signatures authenticate the manifest with its signature list removed.
+    // Approval authenticates the final registered bytes, so it needs a fresh signature.
+    let signing_key = SigningKey::from_bytes(seed.as_bytes());
+    let signer = signing_key.verifying_key().to_bytes();
+    let signature = signing_key.sign(manifest_digest.as_bytes());
+    let signer_multihash = PublicKey::from_bytes(Algorithm::Ed25519, &signer)
+        .map_err(|err| format!("invalid approval signer: {err}"))?
+        .to_string();
+    let mut entry = Map::new();
+    entry.insert("algorithm".to_owned(), Value::from("ed25519"));
+    entry.insert("signer".to_owned(), Value::from(hex::encode(&signer)));
+    entry.insert(
+        "signature".to_owned(),
+        Value::from(hex::encode(&signature.to_bytes())),
+    );
+    entry.insert("signer_multihash".to_owned(), Value::from(signer_multihash));
+    root.insert(
+        "signatures".to_owned(),
+        Value::Array(vec![Value::Object(entry)]),
+    );
     let mut serialized = to_string_pretty(&Value::Object(root))
         .map_err(|err| format!("failed to serialise manifest signatures JSON: {err}"))?;
     serialized.push('\n');
+    verify_council_submission(serialized.as_bytes(), Some(manifest_filename))?;
     write_json(path, &serialized)
 }
 fn write_manifest(path: &Path, bytes: &[u8]) -> Result<(), String> {
@@ -2094,6 +2022,25 @@ mod tests {
                 .expect_err("conflicting public key input must fail")
                 .contains("mutually exclusive")
         );
+    }
+    #[test]
+    fn approval_envelope_output_requires_signing_custody_before_payload_io() {
+        let mut opts = Options {
+            manifest_signatures_out: Some(PathBuf::from("approval.json")),
+            council_signatures: vec![CouncilSignature {
+                signer: [0x11; 32],
+                signature: vec![0x22; 64],
+            }],
+            ..Options::default()
+        };
+        assert!(
+            validate_council_signer_inputs(&opts)
+                .expect_err("detached signatures cannot authorize a different final digest")
+                .contains("requires --council-signing-key-file")
+        );
+        opts.council_signatures.clear();
+        opts.council_signing_seed = Some(CouncilSigningSeed([0xAB; 32]));
+        validate_council_signer_inputs(&opts).expect("explicit signing custody");
     }
     #[cfg(unix)]
     #[test]
@@ -2386,29 +2333,270 @@ mod tests {
     }
     #[test]
     fn manifest_signatures_writer_rejects_invalid_signer_material() {
-        let descriptor = chunker_registry::default_descriptor();
-        let manifest_digest = Hash::from_bytes([0x33; 32]);
-        let chunk_digest_sha3 = [0x44; 32];
+        let seed = CouncilSigningSeed([0xAB; 32]);
         for (label, signer_bytes) in [
             ("small-order", SMALL_ORDER_ED25519),
             ("noncanonical", NONCANONICAL_ED25519_IDENTITY),
         ] {
             let manifest = manifest_with_council_signature(signer_bytes, vec![0xCD; 64]);
             let file = NamedTempFile::new().expect("temp file");
-            let err = write_manifest_signatures_file(
-                file.path(),
-                descriptor,
-                &manifest,
-                &manifest_digest,
-                chunk_digest_sha3,
-                "manifest.norito",
-            )
-            .expect_err("invalid signer material must fail closed");
+            let err =
+                write_manifest_signatures_file(file.path(), &manifest, &seed, "manifest.norito")
+                    .expect_err("invalid signer material must fail closed");
             assert!(
-                err.contains("invalid council signature signer"),
+                err.starts_with("completed manifest failed canonical validation:")
+                    && err.contains("council signer at index 0 is invalid"),
                 "{label} signer produced unexpected error: {err}"
             );
         }
+    }
+    #[test]
+    fn manifest_signatures_writer_reader_roundtrip_binds_final_manifest() {
+        let (_temp, root) = canonical_tempdir();
+        let path = root.join("approval.json");
+        let seed = CouncilSigningSeed([0xAB; 32]);
+        let mut manifest = unsigned_test_manifest();
+        let unsigned_digest = manifest.digest().unwrap();
+        attach_council_signature(&mut manifest, seed.as_bytes()).unwrap();
+        let final_digest = manifest.digest().unwrap();
+        assert_ne!(final_digest, unsigned_digest);
+        let canonical_manifest = manifest.encode().unwrap();
+        write_manifest_signatures_file(&path, &manifest, &seed, "manifest.norito").unwrap();
+        verify_manifest_signatures_file(
+            &path,
+            chunker_registry::default_descriptor(),
+            &final_digest,
+            manifest.chunk_digest_sha3_256,
+            Some("manifest.norito"),
+        )
+        .expect("approval signature verifies against the registered final digest");
+        assert_eq!(manifest.encode().unwrap(), canonical_manifest);
+        let envelope: Value = norito::json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert_eq!(
+            envelope["manifest_blake3"].as_str(),
+            Some(hex::encode(final_digest.as_bytes()).as_str())
+        );
+        assert_ne!(
+            envelope["signatures"][0]["signature"].as_str(),
+            Some(hex::encode(&manifest.governance.council_signatures[0].signature).as_str())
+        );
+        assert!(
+            verify_manifest_signatures_file(
+                &path,
+                chunker_registry::default_descriptor(),
+                &unsigned_digest,
+                manifest.chunk_digest_sha3_256,
+                Some("manifest.norito"),
+            )
+            .unwrap_err()
+            .contains("does not match computed")
+        );
+    }
+    #[test]
+    fn manifest_signatures_reader_requires_exact_profile_even_with_expected_alias() {
+        let (_temp, root) = canonical_tempdir();
+        let path = root.join("approval.json");
+        let seed = CouncilSigningSeed([0xAB; 32]);
+        let mut manifest = unsigned_test_manifest();
+        attach_council_signature(&mut manifest, seed.as_bytes()).unwrap();
+        let digest = manifest.digest().unwrap();
+        write_manifest_signatures_file(&path, &manifest, &seed, "manifest.to").unwrap();
+        let verify = || {
+            verify_manifest_signatures_file(
+                &path,
+                chunker_registry::default_descriptor(),
+                &digest,
+                manifest.chunk_digest_sha3_256,
+                Some("manifest.to"),
+            )
+        };
+        verify().expect("canonical writer profile is accepted");
+        let mut envelope: Value = norito::json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        let profile = envelope["profile"].as_str().unwrap().to_owned();
+        assert_eq!(
+            envelope["profile_aliases"][0].as_str(),
+            Some(profile.as_str()),
+            "the expected profile remains present in the aliases"
+        );
+        envelope
+            .as_object_mut()
+            .unwrap()
+            .insert("profile".into(), Value::from("sorafs.other@1.0.0"));
+        fs::write(&path, to_string_pretty(&envelope).unwrap()).unwrap();
+        assert!(
+            verify().unwrap_err().contains("profile is not registered"),
+            "an alias must not substitute for the canonical approval profile"
+        );
+        envelope
+            .as_object_mut()
+            .unwrap()
+            .insert("profile".into(), Value::from(profile));
+        fs::write(&path, to_string_pretty(&envelope).unwrap()).unwrap();
+        verify().expect("restoring only the canonical profile restores acceptance");
+    }
+    #[test]
+    fn manifest_signatures_writer_and_reader_reject_noncanonical_filenames() {
+        let (_temp, root) = canonical_tempdir();
+        let path = root.join("approval.json");
+        let seed = CouncilSigningSeed([0xAB; 32]);
+        let mut manifest = unsigned_test_manifest();
+        attach_council_signature(&mut manifest, seed.as_bytes()).unwrap();
+        let digest = manifest.digest().unwrap();
+        write_manifest_signatures_file(&path, &manifest, &seed, "manifest.to").unwrap();
+        let original = fs::read(&path).unwrap();
+        let envelope: Value = norito::json::from_slice(&original).unwrap();
+        for name in [
+            String::new(),
+            " manifest.to".into(),
+            "manifest.to ".into(),
+            "\u{a0}manifest.to".into(),
+            "manifest\n.to".into(),
+            "manifest\t.to".into(),
+            "manifest\0.to".into(),
+            "m".repeat(255 + 1),
+            "é".repeat(128),
+        ] {
+            fs::write(&path, &original).unwrap();
+            assert!(
+                write_manifest_signatures_file(&path, &manifest, &seed, &name)
+                    .unwrap_err()
+                    .contains("filename must be canonical"),
+                "writer accepted {name:?}"
+            );
+            assert_eq!(
+                fs::read(&path).unwrap(),
+                original,
+                "refusal modified the output"
+            );
+            let mut malformed = envelope.clone();
+            malformed
+                .as_object_mut()
+                .unwrap()
+                .insert("manifest".into(), Value::from(name.clone()));
+            fs::write(&path, to_string_pretty(&malformed).unwrap()).unwrap();
+            for expected in [None, Some(name.as_str())] {
+                assert!(
+                    verify_manifest_signatures_file(
+                        &path,
+                        chunker_registry::default_descriptor(),
+                        &digest,
+                        manifest.chunk_digest_sha3_256,
+                        expected,
+                    )
+                    .unwrap_err()
+                    .contains("filename must be canonical"),
+                    "reader accepted {name:?}"
+                );
+            }
+        }
+    }
+    #[test]
+    fn manifest_signatures_filename_bounds_and_optional_field_match_approval() {
+        let (_temp, root) = canonical_tempdir();
+        let path = root.join("approval.json");
+        let seed = CouncilSigningSeed([0xAB; 32]);
+        let mut manifest = unsigned_test_manifest();
+        attach_council_signature(&mut manifest, seed.as_bytes()).unwrap();
+        let digest = manifest.digest().unwrap();
+        let verify = |expected: Option<&str>| {
+            verify_manifest_signatures_file(
+                &path,
+                chunker_registry::default_descriptor(),
+                &digest,
+                manifest.chunk_digest_sha3_256,
+                expected,
+            )
+        };
+        for name in ["m".into(), "manifest é.to".into(), "m".repeat(255)] {
+            write_manifest_signatures_file(&path, &manifest, &seed, &name).unwrap();
+            verify(Some(name.as_str())).expect("canonical filename roundtrip");
+        }
+        let mut envelope: Value = norito::json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        envelope.as_object_mut().unwrap().remove("manifest");
+        fs::write(&path, to_string_pretty(&envelope).unwrap()).unwrap();
+        verify(None).expect("Core permits the optional manifest label to be absent");
+        envelope
+            .as_object_mut()
+            .unwrap()
+            .insert("manifest".into(), Value::from(7_u64));
+        fs::write(&path, to_string_pretty(&envelope).unwrap()).unwrap();
+        assert!(
+            verify(None)
+                .unwrap_err()
+                .contains("filename must be a string")
+        );
+    }
+    #[test]
+    fn manifest_signatures_reader_rejects_tampering_and_unsigned_signature_reuse() {
+        let (_temp, root) = canonical_tempdir();
+        let path = root.join("approval.json");
+        let seed = CouncilSigningSeed([0xAB; 32]);
+        let mut manifest = unsigned_test_manifest();
+        attach_council_signature(&mut manifest, seed.as_bytes()).unwrap();
+        let digest = manifest.digest().unwrap();
+        write_manifest_signatures_file(&path, &manifest, &seed, "manifest.norito").unwrap();
+        let original: Value = norito::json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        for field in [
+            "signature",
+            "signer",
+            "manifest_blake3",
+            "chunk_digest_sha3_256",
+        ] {
+            let mut envelope = original.clone();
+            let object = envelope.as_object_mut().unwrap();
+            match field {
+                "signature" | "signer" => {
+                    let entry = object
+                        .get_mut("signatures")
+                        .unwrap()
+                        .as_array_mut()
+                        .unwrap()[0]
+                        .as_object_mut()
+                        .unwrap();
+                    let replacement = if field == "signature" {
+                        hex::encode(&manifest.governance.council_signatures[0].signature)
+                    } else {
+                        hex::encode(
+                            &SigningKey::from_bytes(&[0xCD; 32])
+                                .verifying_key()
+                                .to_bytes(),
+                        )
+                    };
+                    entry.insert(field.into(), Value::from(replacement));
+                }
+                _ => {
+                    object.insert(field.into(), Value::from(hex::encode(&[0xCD; 32])));
+                }
+            }
+            fs::write(&path, to_string_pretty(&envelope).unwrap()).unwrap();
+            assert!(
+                verify_manifest_signatures_file(
+                    &path,
+                    chunker_registry::default_descriptor(),
+                    &digest,
+                    manifest.chunk_digest_sha3_256,
+                    Some("manifest.norito"),
+                )
+                .is_err(),
+                "approval must reject altered {field}"
+            );
+        }
+    }
+    #[test]
+    fn manifest_signatures_reader_bounds_json_before_parsing() {
+        let file = NamedTempFile::new().unwrap();
+        fs::write(file.path(), vec![b' '; MAX_COUNCIL_ENVELOPE_BYTES + 1]).unwrap();
+        assert!(
+            verify_manifest_signatures_file(
+                file.path(),
+                chunker_registry::default_descriptor(),
+                &Hash::from_bytes([0x33; 32]),
+                [0x44; 32],
+                Some("manifest.norito"),
+            )
+            .unwrap_err()
+            .contains("exceeds the 1 MiB approval limit")
+        );
     }
     #[test]
     fn write_manifest_creates_parent_and_writes_all_bytes() {

@@ -1,5 +1,40 @@
 include!("../../sorafs_nonce_rng_tests.rs");
 test_items! {
+    fn strict_fetch_refuses_before_resolving_a_storage_ticket() {
+        use clap::Parser as _;
+
+        #[derive(clap::Parser, Debug)]
+        struct Parser {
+            #[command(flatten)]
+            fetch: FetchArgs,
+        }
+
+        let mut context = TestContext::new();
+        let ticket = "ab".repeat(32);
+        for flags in [
+            ["--transport-policy=soranet-strict", "--transport-policy-override=direct-only"],
+            ["--transport-policy=direct-only", "--transport-policy-override=soranet-strict"],
+            ["--transport-policy=direct-only", "--write-mode=upload-pq-only"],
+        ] {
+            let parsed = Parser::try_parse_from([
+                "sorafs-fetch-test",
+                "--storage-ticket",
+                ticket.as_str(),
+                "--torii-url=invalid-url",
+                "--gateway-provider=name=relay",
+                flags[0],
+                flags[1],
+            ])
+            .expect("strict fetch flags");
+            let error = parsed.fetch.run(&mut context).expect_err("strict transport unavailable");
+            assert!(matches!(
+                error.downcast_ref::<sorafs_orchestrator::OrchestratorError>(),
+                Some(sorafs_orchestrator::OrchestratorError::EstablishedRouteRequired)
+            ));
+        }
+        assert!(context.printed.is_empty());
+    }
+
     fn persisted_guard_cache_requires_a_key_and_enforces_the_file_bound() {
         let temporary = TempDir::new().expect("temporary directory");
         let cache = temporary.path().join("guards.norito");
@@ -985,56 +1020,23 @@ fn log_daemon_summary_emits_json_in_json_mode() {
     assert_eq!(ctx.printed, vec!["json"]);
 }
 }
+fn sample_reward_config() -> RewardConfig {
+    let routes = [(0x21, 5_000, "relay-a"), (0x43, 7_500, "relay-b"), (0xab, 2_000, "beneficiary")]
+        .into_iter()
+        .map(|(id, amount, account)| RelayPayoutRouteV1 {
+            first_epoch: 1,
+            last_epoch: 10,
+            bond: RelayBondLedgerEntryV1 {
+                relay_id: [id; 32],
+                ..sample_bond_entry(amount)
+            },
+            beneficiary: sample_account_id(account),
+        })
+        .collect();
+    reward_epoch_fixtures::reward_config(sample_account_id("treasury"), routes)
+}
 fn sample_reward_config_json() -> norito::json::Value {
-    let mut policy = norito::json::Map::new();
-    policy.insert(
-        "minimum_exit_bond".to_string(),
-        norito::json::Value::String("1000".to_string()),
-    );
-    policy.insert(
-        "bond_asset_id".to_string(),
-        norito::json::Value::String(xor_asset_id().to_string()),
-    );
-    policy.insert(
-        "uptime_floor_per_mille".to_string(),
-        norito::json::Value::Number(900u64.into()),
-    );
-    policy.insert(
-        "slash_penalty_basis_points".to_string(),
-        norito::json::Value::Number(250u64.into()),
-    );
-    policy.insert(
-        "activation_grace_epochs".to_string(),
-        norito::json::Value::Number(0u64.into()),
-    );
-    let mut root = norito::json::Map::new();
-    root.insert("policy".to_string(), norito::json::Value::Object(policy));
-    root.insert(
-        "base_reward".to_string(),
-        norito::json::Value::String("100".to_string()),
-    );
-    root.insert(
-        "uptime_weight_per_mille".to_string(),
-        norito::json::Value::Number(500u64.into()),
-    );
-    root.insert(
-        "bandwidth_weight_per_mille".to_string(),
-        norito::json::Value::Number(500u64.into()),
-    );
-    root.insert(
-        "compliance_penalty_basis_points".to_string(),
-        norito::json::Value::Number(0u64.into()),
-    );
-    root.insert(
-        "bandwidth_target_bytes".to_string(),
-        norito::json::Value::Number(1_000u64.into()),
-    );
-    root.insert(
-        "budget_approval_id".to_string(),
-        norito::json::Value::String(sample_budget_id_hex()),
-    );
-    root.insert("metrics_log_path".to_string(), norito::json::Value::Null);
-    norito::json::Value::Object(root)
+    norito::json::to_value(&RewardConfigState::from(&sample_reward_config())).unwrap()
 }
 fn sample_bond_entry(amount: u32) -> RelayBondLedgerEntryV1 {
     RelayBondLedgerEntryV1 {

@@ -86,6 +86,7 @@ impl DoSControls {
     ) -> Result<Self, ConfigError> {
         let puzzle = config.puzzle_parameters()?;
         let quotas_cfg = config.quotas_for_mode(mode);
+        quotas_cfg.validate()?;
         let mut slowloris_cfg = config.slowloris.clone();
         slowloris_cfg.apply_defaults();
         let remote_params = RateLimitParams::from_remote(&quotas_cfg);
@@ -215,7 +216,7 @@ impl DoSControls {
     }
     /// Same as [`Self::record_pow_failure`] but accepts an explicit timestamp.
     pub fn record_pow_failure_at(&self, attempt: &AttemptContext, elapsed: Duration, now: Instant) {
-        self.observe_slowloris_success_at(attempt.remote, elapsed, now);
+        self.record_failure_at(attempt, elapsed, now);
     }
     /// Records a timeout while reading the handshake.
     pub fn record_timeout(&self, attempt: &AttemptContext, _elapsed: Duration) {
@@ -236,7 +237,11 @@ impl DoSControls {
     }
     /// Same as [`Self::record_failure`] but accepts an explicit timestamp.
     pub fn record_failure_at(&self, attempt: &AttemptContext, elapsed: Duration, now: Instant) {
-        self.observe_slowloris_success_at(attempt.remote, elapsed, now);
+        // Fast invalid credentials neither earn credit nor count as a slow
+        // observation. Only an admitted fast handshake can reduce a score.
+        if elapsed >= Duration::from_millis(self.slowloris.cfg.max_handshake_millis) {
+            self.record_timeout_at(attempt, elapsed, now);
+        }
     }
     fn observe_slowloris_success_at(&self, ip: IpAddr, elapsed: Duration, now: Instant) {
         if let Some(penalty) = self
@@ -660,6 +665,9 @@ struct RateLimiter<K> {
     params: RateLimitParams,
     entries: HashMap<K, RateEntry>,
     last_cleanup: Option<Instant>,
+    // After scanning a saturated table, no entry can expire before this
+    // interval ends. New sources must not each induce a full-map scan.
+    full_until: Option<RateCooldown>,
     active_cooldowns: u64,
 }
 /// Snapshot of quota settings for metrics and compliance logging.
@@ -707,27 +715,32 @@ where
             params,
             entries: HashMap::new(),
             last_cleanup: None,
+            full_until: None,
             active_cooldowns: 0,
         }
     }
     fn check(&mut self, key: K, now: Instant) -> Result<(), Duration> {
         self.maybe_cleanup(now);
-        if let Some(cooldown) = self.entries.get(&key).and_then(|entry| entry.cooldown) {
+        if let Some(entry) = self.entries.get_mut(&key)
+            && let Some(cooldown) = entry.cooldown
+        {
             let remaining = cooldown.remaining(now);
             if !remaining.is_zero() {
                 return Err(remaining);
             }
-            self.entries.remove(&key);
+            entry.cooldown = None;
             self.active_cooldowns = self.active_cooldowns.saturating_sub(1);
+            if entry.count == 0 {
+                self.entries.remove(&key);
+                self.full_until = None;
+            }
         }
         if self.params.burst == 0 {
             // A zero burst disables ordinary quota accounting, but externally
             // imposed cooldowns (for example slowloris penalties) still occupy
             // the bounded table. Fail closed for unseen clients while every
             // slot contains an active penalty.
-            if self.entries.len() >= self.params.max_entries {
-                self.cleanup(now);
-            }
+            self.reclaim_capacity(now);
             return if self.entries.len() >= self.params.max_entries {
                 Err(self.params.cooldown)
             } else {
@@ -735,9 +748,7 @@ where
             };
         }
         if !self.entries.contains_key(&key) {
-            if self.entries.len() >= self.params.max_entries {
-                self.cleanup(now);
-            }
+            self.reclaim_capacity(now);
             if self.entries.len() >= self.params.max_entries || self.entries.try_reserve(1).is_err()
             {
                 return Err(self.params.cooldown);
@@ -755,13 +766,17 @@ where
             entry.window_start = now;
             entry.count = 0;
         }
-        entry.count = entry.count.saturating_add(1);
-        if entry.count > self.params.burst {
-            entry.cooldown = Some(RateCooldown::new(now, self.params.cooldown));
-            entry.count = self.params.burst;
+        if entry.count >= self.params.burst {
+            // A short cooldown cannot replenish a burst within the same
+            // fixed observation window. Compare before incrementing so a
+            // configured u32::MAX burst still has a finite boundary.
+            let remaining = self.params.window.saturating_sub(elapsed);
+            let duration = self.params.cooldown.max(remaining);
+            entry.cooldown = Some(RateCooldown::new(now, duration));
             self.active_cooldowns = self.active_cooldowns.saturating_add(1);
-            return Err(self.params.cooldown);
+            return Err(duration);
         }
+        entry.count += 1;
         Ok(())
     }
     fn impose_cooldown(&mut self, key: K, now: Instant, cooldown: Duration) {
@@ -772,9 +787,7 @@ where
         };
         self.maybe_cleanup(now);
         if !self.entries.contains_key(&key) {
-            if self.entries.len() >= self.params.max_entries {
-                self.cleanup(now);
-            }
+            self.reclaim_capacity(now);
             if self.entries.len() >= self.params.max_entries || self.entries.try_reserve(1).is_err()
             {
                 return;
@@ -785,8 +798,7 @@ where
             count: 0,
             cooldown: None,
         });
-        entry.window_start = now;
-        entry.count = 0;
+        // A separate slowloris penalty must not refund the existing burst.
         let had_cached_cooldown = entry.cooldown.is_some();
         if entry
             .cooldown
@@ -801,6 +813,13 @@ where
     fn cooldown_count(&self) -> u64 {
         self.active_cooldowns
     }
+    fn reclaim_capacity(&mut self, now: Instant) {
+        if self.entries.len() >= self.params.max_entries
+            && self.full_until.is_none_or(|delay| !delay.is_active(now))
+        {
+            self.cleanup(now);
+        }
+    }
     fn maybe_cleanup(&mut self, now: Instant) {
         let interval = self
             .params
@@ -809,7 +828,7 @@ where
             .min(Duration::from_secs(1));
         let due = self.last_cleanup.is_none_or(|last| {
             now.checked_duration_since(last)
-                .is_none_or(|elapsed| elapsed >= interval)
+                .is_some_and(|elapsed| elapsed >= interval)
         });
         if due {
             self.cleanup(now);
@@ -817,21 +836,30 @@ where
     }
     fn cleanup(&mut self, now: Instant) {
         self.last_cleanup = Some(now);
-        let horizon = self.params.window.saturating_add(self.params.cooldown);
+        let mut earliest = Duration::MAX;
         let mut active_cooldowns = 0_u64;
         self.entries.retain(|_, entry| {
-            if let Some(cooldown) = entry.cooldown {
-                let active = cooldown.is_active(now);
-                if active {
-                    active_cooldowns = active_cooldowns.saturating_add(1);
-                }
-                return active;
+            let quota = if entry.count == 0 {
+                Duration::ZERO
+            } else {
+                self.params.window.saturating_sub(
+                    now.checked_duration_since(entry.window_start)
+                        .unwrap_or_default(),
+                )
+            };
+            let penalty = entry.cooldown.map_or(Duration::ZERO, |c| c.remaining(now));
+            if penalty.is_zero() {
+                entry.cooldown = None;
+            } else {
+                active_cooldowns += 1;
             }
-            now.checked_duration_since(entry.window_start)
-                .unwrap_or_default()
-                <= horizon
+            let retention = quota.max(penalty);
+            earliest = earliest.min(retention);
+            !retention.is_zero()
         });
         self.active_cooldowns = active_cooldowns;
+        self.full_until = (self.entries.len() >= self.params.max_entries)
+            .then(|| RateCooldown::new(now, earliest));
     }
 }
 /// Events observed by the slowloris detector.
@@ -980,6 +1008,105 @@ mod tests {
         assert_eq!(err, Duration::from_secs(2));
     }
     #[test]
+    fn fixed_burst_survives_short_cooldowns_and_external_penalties() {
+        let params = RateLimitParams::new(Duration::from_secs(60), 2, Duration::from_secs(3), 8);
+        let mut limiter = RateLimiter::new(params);
+        let start = Instant::now();
+        let ip = IpAddr::from([192, 0, 2, 1]);
+        let at = |seconds| start + Duration::from_secs(seconds);
+        assert_eq!(limiter.check(ip, start), Ok(()));
+        limiter.impose_cooldown(ip, at(1), Duration::from_secs(5));
+        assert_eq!(limiter.check(ip, at(5)), Err(Duration::from_secs(1)));
+        assert_eq!(limiter.check(ip, at(6)), Ok(()));
+        assert_eq!(limiter.check(ip, at(7)), Err(Duration::from_secs(53)));
+        assert_eq!(limiter.check(ip, at(59)), Err(Duration::from_secs(1)));
+        assert_eq!(limiter.cooldown_count(), 1);
+        assert_eq!(limiter.check(ip, at(60)), Ok(()));
+        assert_eq!(limiter.cooldown_count(), 0);
+        assert_eq!(limiter.check(ip, at(118)), Ok(()));
+        assert_eq!(limiter.check(ip, at(119)), Err(Duration::from_secs(3)));
+        assert_eq!(limiter.check(ip, at(120)), Err(Duration::from_secs(2)));
+        assert_eq!(limiter.check(ip, at(122)), Ok(()));
+    }
+
+    #[test]
+    fn maximum_burst_cannot_saturate_into_unlimited_admission() {
+        let mut limiter = RateLimiter::new(RateLimitParams::new(
+            Duration::from_secs(1),
+            u32::MAX,
+            Duration::from_secs(2),
+            1,
+        ));
+        let now = Instant::now();
+        limiter.entries.insert(
+            1,
+            RateEntry {
+                window_start: now,
+                count: u32::MAX - 1,
+                cooldown: None,
+            },
+        );
+        assert_eq!(limiter.check(1, now), Ok(()));
+        assert_eq!(limiter.check(1, now), Err(Duration::from_secs(2)));
+    }
+
+    #[test]
+    fn saturated_quota_table_batches_misses_until_the_first_expiry() {
+        let mut limiter = RateLimiter::new(RateLimitParams::new(
+            Duration::from_millis(800),
+            1,
+            Duration::from_secs(1),
+            1,
+        ));
+        let start = Instant::now();
+        assert_eq!(limiter.check(1, start), Ok(()));
+        let at = |millis| start + Duration::from_millis(millis);
+        assert!(limiter.check(2, at(1)).is_err());
+        let scan = limiter.last_cleanup;
+        for key in 3..256 {
+            assert!(limiter.check(key, at(key)).is_err());
+            assert_eq!(limiter.last_cleanup, scan);
+        }
+        assert_eq!(limiter.check(2, at(800)), Ok(()));
+        assert_eq!(limiter.entries.len(), 1);
+    }
+
+    #[test]
+    fn fast_rejections_do_not_erase_slowloris_scores_for_the_same_nat() {
+        let mut cfg = PowConfig {
+            slowloris: SlowlorisConfig {
+                enabled: true,
+                timeout_threshold: 2,
+                max_handshake_millis: 500,
+                penalty_secs: 7,
+                ..SlowlorisConfig::default()
+            },
+            ..PowConfig::default()
+        };
+        cfg.apply_defaults().unwrap();
+        let controls =
+            DoSControls::new(&cfg, None, Arc::new(Metrics::new()), RelayMode::Entry).unwrap();
+        let start = Instant::now();
+        let first = "192.0.2.1:4000".parse().unwrap();
+        let other = "[::ffff:192.0.2.1]:4001".parse().unwrap();
+        let attempt = controls.begin_at(first, None, start).unwrap();
+        controls.record_timeout_at(&attempt, Duration::from_secs(5), start);
+        let rejected = controls.begin_at(other, None, start).unwrap();
+        controls.record_pow_failure_at(&rejected, Duration::ZERO, start);
+        controls.record_failure_at(&rejected, Duration::ZERO, start);
+        controls.record_failure_at(&attempt, Duration::from_millis(500), start);
+        assert_eq!(
+            controls.begin_at(other, None, start).unwrap_err().cooldown,
+            Duration::from_secs(7)
+        );
+        assert!(
+            controls
+                .begin_at(first, None, start + Duration::from_secs(7))
+                .is_ok()
+        );
+    }
+
+    #[test]
     fn rate_limiter_rejects_new_keys_at_capacity_without_overshoot() {
         let cooldown = Duration::from_secs(2);
         let params = RateLimitParams::new(Duration::from_secs(60), 2, cooldown, 2);
@@ -1052,6 +1179,16 @@ mod tests {
         assert_eq!(limiter.check(other, now), Ok(()));
         assert_eq!(limiter.check(throttled, now), Err(maximum));
     }
+    #[test]
+    fn programmatic_admission_rejects_unbounded_quota_tables() {
+        let mut cfg = PowConfig::default();
+        cfg.quotas.max_entries = usize::MAX;
+        assert!(matches!(
+            DoSControls::new(&cfg, None, Arc::new(Metrics::new()), RelayMode::Entry),
+            Err(ConfigError::Quota(_))
+        ));
+    }
+
     #[test]
     fn remote_quota_throttle_sets_active_gauge() {
         let metrics = Arc::new(Metrics::new());

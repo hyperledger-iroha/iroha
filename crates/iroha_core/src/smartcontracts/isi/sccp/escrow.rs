@@ -6,7 +6,8 @@
 //! unregistration of it (the guards live in `asset.rs` and `domain.rs` and call
 //! [`is_escrow`]), and `balance(escrow(route)) = Σ_r liability(r) + stranded(route)`.
 //!
-//! Only three movements touch an escrow: [`lock`] (credit by `RecordSccpMessage`), [`release`]
+//! Only three movements touch an escrow: [`lock`] (credit by an outbound record or voluntary
+//! reconciliation contribution), [`release`]
 //! (debit by an inbound release, an outbound refund or a Parliament-enacted
 //! `ReleaseStranded`) and [`strand`], which keeps the amount in the escrow and books it as
 //! `stranded(route)`. Liability bookkeeping belongs to the callers. [`precheck_release`] runs
@@ -109,8 +110,8 @@ fn escrow_asset(
     ))
 }
 
-/// Lock `amount` Taira units of XOR from `from` into `network`'s route escrow for the outbound
-/// message `message_id`.
+/// Lock `amount` Taira units of XOR from `from` into `network`'s route escrow for an
+/// outbound message or a domain-separated reconciliation contribution.
 ///
 /// `from` must be the transaction authority: only its own balance can be locked.
 ///
@@ -122,7 +123,7 @@ pub fn lock(
     network: SccpNetworkV1,
     from: &AccountId,
     amount: u128,
-    message_id: [u8; 32],
+    binding: [u8; 32],
 ) -> Result<(), Error> {
     let escrow = escrow_asset(&*state_transaction.world, network)?;
     let source = AssetId::of(escrow.definition().clone(), from.clone());
@@ -132,7 +133,7 @@ pub fn lock(
         source,
         escrow,
         xor_quantity(amount)?,
-        message_id,
+        binding,
     )
 }
 

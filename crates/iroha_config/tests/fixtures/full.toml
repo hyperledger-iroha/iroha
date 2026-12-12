@@ -118,8 +118,8 @@ max_record_bytes = 134217728
 max_archive_entries = 1000000
 max_total_bytes = 68719476736
 max_providers_per_anchor = 1024
-max_orders_per_provider = 256
-max_total_orders_per_anchor = 256
+max_orders_per_provider = 4096
+max_total_orders_per_anchor = 4096
 max_page_rows = 64
 max_kura_tip_lag_blocks = 2
 

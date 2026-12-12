@@ -1,4 +1,5 @@
 //! PoR challenge/proof tracking for the embedded storage node.
+pub mod witness;
 use crate::store::StoredManifest;
 use ed25519_dalek::{Signature, VerifyingKey};
 use iroha_data_model::sorafs::{
@@ -1362,6 +1363,9 @@ impl Default for PorTrackerState {
 #[norito_schema(name = "sorafs_node::por::PorTrackerCheckpointV1")]
 #[derive(Debug, Clone, PartialEq, Eq, NoritoSerialize, NoritoDeserialize)]
 pub(crate) struct PorTrackerCheckpointV1 {
+    // Required local format fence. A checkpoint accepting digest-only proofs
+    // must never mint a verified terminal when resumed by this writer.
+    witnessed_admission: u8,
     pending: Vec<ChallengeState>,
     finalized: Vec<FinalizedChallengeStateV1>,
     compacted_statuses: Vec<PorChallengeStatusV1>,
@@ -1792,6 +1796,27 @@ impl PorTracker {
         }
         Ok(PorChallengeRecordOutcomeV1::Inserted)
     }
+    /// Check the local receipt clock for the first delivery under the same
+    /// transaction lock as insertion. Exact retries keep their original window.
+    pub(crate) fn validate_receipt_time(
+        &self,
+        proof: &PorProofV1,
+        received_at: u64,
+    ) -> Result<(), PorTrackerError> {
+        let tracker = self.inner.read().expect("por tracker poisoned");
+        if let Some(state) = tracker.pending.get(&proof.challenge_id)
+            && state.proof_digest.is_none()
+            && (received_at < state.challenge.issued_at
+                || received_at > state.challenge.deadline_at)
+        {
+            return Err(PorTrackerError::ProofOutsideChallengeWindow {
+                submitted_at: received_at,
+                issued_at: state.challenge.issued_at,
+                deadline_at: state.challenge.deadline_at,
+            });
+        }
+        Ok(())
+    }
     /// Register a PoR proof response authenticated by provider admission.
     pub(crate) fn record_proof(
         &self,
@@ -2206,6 +2231,7 @@ impl PorTracker {
             .collect::<Vec<_>>();
         compacted_statuses.sort_by_key(|status| status.challenge_id);
         PorTrackerCheckpointV1 {
+            witnessed_admission: 1,
             pending,
             finalized,
             compacted_statuses,
@@ -2884,6 +2910,11 @@ impl PorTracker {
         checkpoint: PorTrackerCheckpointV1,
     ) -> Result<(), PorTrackerError> {
         let mut tracker = self.inner.write().expect("por tracker poisoned");
+        if checkpoint.witnessed_admission != 1 {
+            return Err(PorTrackerError::InvalidCheckpoint(
+                "PoR checkpoint lacks byte-bearing admission".to_owned(),
+            ));
+        }
         if checkpoint.pending.len() > tracker.entry_limit {
             return Err(PorTrackerError::PendingRetentionExhausted {
                 limit: tracker.entry_limit,
@@ -3497,6 +3528,9 @@ pub enum PorTrackerError {
     /// Challenge payload failed structural validation.
     #[error("challenge invalid: {0}")]
     ChallengeInvalid(#[source] sorafs_manifest::por::PorChallengeValidationError),
+    /// A byte-bearing CAR witness failed verification against the approved pin.
+    #[error("invalid PoR evidence: {0}")]
+    InvalidWitness(&'static str),
     /// Proof payload failed structural validation.
     #[error("proof invalid: {0}")]
     ProofInvalid(#[from] PorProofValidationError),
@@ -3871,7 +3905,7 @@ pub mod test_support {
         )
         .expect("valid replay-archive test binding");
         let challenge = sample_challenge();
-        let proof = sample_proof(&challenge);
+        let (proof, _) = witness::sample_witnessed_proof(&challenge);
         let tracker = PorTracker::default();
         tracker
             .record_challenge(&challenge)

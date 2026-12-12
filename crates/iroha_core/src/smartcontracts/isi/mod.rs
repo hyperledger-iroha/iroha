@@ -959,20 +959,23 @@ define_instruction_handlers! {
     > => CoreAuthorized [asset_effect = NoNumericAssetEffect],
     // Core enforces every SCCP v1 rule (`specs/sccp.md` §4.19); exact user payments and
     // protected custody retain the common numeric mutation and fee checks.
-    dispatch_instruction::<iroha_data_model::isi::sccp::InitializeSccpV1> => CoreAuthorized,
+    dispatch_instruction::<iroha_data_model::isi::sccp::InitializeSccpV1> => CoreAuthorized [asset_effect = NoNumericAssetEffect],
     dispatch_instruction::<iroha_data_model::isi::sccp::AcceptSccpPausePanelSeatV1> => CoreAuthorized [asset_effect = NoNumericAssetEffect],
     dispatch_instruction::<iroha_data_model::isi::sccp::EndorseSccpFastPauseV1> => CoreAuthorized [asset_effect = NoNumericAssetEffect],
     dispatch_instruction::<iroha_data_model::isi::chain::Keepalive> => CoreAuthorized [asset_effect = NoNumericAssetEffect],
-    dispatch_instruction::<iroha_data_model::isi::sccp::RecordSccpMessage> => CoreAuthorized,
-    dispatch_instruction::<iroha_data_model::isi::sccp::SubmitSccpInboundMessageV1> => CoreAuthorized,
-    dispatch_instruction::<iroha_data_model::isi::sccp::SettleSccpV1> => CoreAuthorized,
-    dispatch_instruction::<iroha_data_model::isi::sccp::SubmitSccpOutboundVoidV1> => CoreAuthorized,
-    dispatch_instruction::<iroha_data_model::isi::sccp::ProveSccpForgedMintV1> => CoreAuthorized,
-    dispatch_instruction::<iroha_data_model::isi::sccp::SubmitSccpForgeryEvidenceV1> => CoreAuthorized,
-    dispatch_instruction::<iroha_data_model::isi::sccp::AdvanceSccpLightClientV1> => CoreAuthorized,
+    dispatch_instruction::<iroha_data_model::isi::sccp::RecordSccpMessage> => CoreAuthorized [asset_effect = MayAffectNumericAssets],
+    dispatch_instruction::<iroha_data_model::isi::sccp::SubmitSccpInboundMessageV1> => CoreAuthorized [asset_effect = MayAffectNumericAssets],
+    dispatch_instruction::<iroha_data_model::isi::sccp::SettleSccpV1> => CoreAuthorized [asset_effect = MayAffectNumericAssets],
+    dispatch_instruction::<iroha_data_model::isi::sccp::SubmitSccpOutboundVoidV1> => CoreAuthorized [asset_effect = MayAffectNumericAssets],
+    dispatch_instruction::<iroha_data_model::isi::sccp::ProveSccpForgedMintV1> => CoreAuthorized [asset_effect = NoNumericAssetEffect],
+    dispatch_instruction::<iroha_data_model::isi::sccp::FundSccpReconciliationV1> => CoreAuthorized [asset_effect = MayAffectNumericAssets],
+    dispatch_instruction::<iroha_data_model::isi::sccp::ProveSccpRotationV1> => CoreAuthorized [asset_effect = NoNumericAssetEffect],
+    // Evidence records a pending offence. The penalty pipeline owns any later slash.
+    dispatch_instruction::<iroha_data_model::isi::sccp::SubmitSccpForgeryEvidenceV1> => CoreAuthorized [asset_effect = NoNumericAssetEffect],
+    dispatch_instruction::<iroha_data_model::isi::sccp::AdvanceSccpLightClientV1> => CoreAuthorized [asset_effect = NoNumericAssetEffect],
     dispatch_instruction::<
         iroha_data_model::isi::sccp::ReportSccpLightClientEquivocationV1
-    > => CoreAuthorized,
+    > => CoreAuthorized [asset_effect = NoNumericAssetEffect],
 }
 /// Enforce the selected owner policy before executing the unchanged native mutation.
 fn dispatch_restricted_dataspace_read_successor(
@@ -990,6 +993,33 @@ fn dispatch_restricted_dataspace_read_successor(
                 .attempt_error_to_validation_fail(error)
                 .to_string(),
         )));
+    }
+    NATIVE_INSTRUCTIONS
+        .get(instruction)
+        .and_then(|native| (native.handler)(instruction, authority, state_transaction))
+}
+
+/// The successor shares the typed decoder with its predecessor. Each instruction's
+/// owner checks the entire governed binding group before applying the new rules.
+fn dispatch_sorafs_reliability(
+    instruction: &InstructionBox,
+    authority: &AccountId,
+    state_transaction: &mut StateTransaction<'_, '_>,
+) -> Option<Result<(), Error>> {
+    NATIVE_INSTRUCTIONS
+        .get(instruction)
+        .and_then(|native| (native.handler)(instruction, authority, state_transaction))
+}
+
+/// Resolve the five rebound SCCP entry points together. Check the complete selection,
+/// including both storage owners, before dispatching any proof or monetary effect.
+fn dispatch_sccp_risk(
+    instruction: &InstructionBox,
+    authority: &AccountId,
+    state_transaction: &mut StateTransaction<'_, '_>,
+) -> Option<Result<(), Error>> {
+    if let Err(error) = sccp::risk::require_selected(&*state_transaction.world) {
+        return Some(Err(error));
     }
     NATIVE_INSTRUCTIONS
         .get(instruction)
@@ -1037,9 +1067,27 @@ static ADDITION_HANDLERS: std::sync::LazyLock<
     // handlers, which refuse them: a transfer then requires its certified reservation.
     let native_game_export: InstructionHandler =
         dispatch_instruction::<iroha_data_model::isi::game_partition::ExportGameUnitV1>;
+    let reliability: InstructionHandler = dispatch_sorafs_reliability;
+    let sccp_risk: InstructionHandler = dispatch_sccp_risk;
     let native_game_import: InstructionHandler =
         dispatch_instruction::<iroha_data_model::isi::game_partition::ImportGameUnitV1>;
     std::collections::BTreeMap::from([
+        (
+            crate::runtime::catalog::additions::SCCP_RISK.module,
+            crate::runtime::catalog::additions::SCCP_RISK
+                .rebinds
+                .iter()
+                .map(|wire| (*wire, sccp_risk))
+                .collect(),
+        ),
+        (
+            crate::runtime::catalog::additions::SORAFS_RELIABILITY.module,
+            crate::runtime::catalog::additions::SORAFS_RELIABILITY
+                .rebinds
+                .iter()
+                .map(|wire| (*wire, reliability))
+                .collect(),
+        ),
         (
             crate::runtime::catalog::additions::MULTISIG_REGISTRATION.module,
             std::collections::BTreeMap::from([(CustomInstruction::WIRE_ID, multisig_registration)]),
@@ -1397,13 +1445,90 @@ mod registry_dispatch_tests {
     }
     #[test]
     fn every_sccp_wire_instruction_has_a_reviewed_initial_disposition() {
-        assert_reviewed_initial_family("iroha_data_model::isi::sccp::", &(BTreeSet::new()));
+        use iroha_data_model::isi::sccp::{
+            FundSccpReconciliationV1, RecordSccpMessage, SettleSccpV1, SubmitSccpInboundMessageV1,
+            SubmitSccpOutboundVoidV1,
+        };
+        let family = "iroha_data_model::isi::sccp::";
+        assert_reviewed_initial_family(family, &BTreeSet::new());
+        assert_reviewed_asset_effect_family(
+            family,
+            13,
+            &BTreeSet::from([
+                core::any::type_name::<RecordSccpMessage>(),
+                core::any::type_name::<FundSccpReconciliationV1>(),
+                core::any::type_name::<SettleSccpV1>(),
+                core::any::type_name::<SubmitSccpInboundMessageV1>(),
+                core::any::type_name::<SubmitSccpOutboundVoidV1>(),
+            ]),
+        );
         for instruction in crate::smartcontracts::isi::sccp::test_support::SampleInstructions::all()
         {
             assert_eq!(
                 registered_native_instruction_initial_admission(&instruction),
                 Some(InitialNativeInstructionAdmission::CoreAuthorized),
                 "{instruction:?}"
+            );
+        }
+    }
+    #[test]
+    fn sccp_rebound_handlers_require_the_complete_accounting_selection() {
+        use crate::{
+            runtime::catalog::additions::SCCP_RISK,
+            smartcontracts::isi::sccp::test_support::{
+                SampleInstructions, authority, blank_state, header,
+            },
+        };
+        let state = blank_state();
+        crate::runtime::activate_additions_for_testing(&state.world, SCCP_RISK.module).unwrap();
+        let mut block = state.block(header(2));
+        let mut stx = block.transaction();
+        let signer = authority(1);
+        let mut rebound = Vec::new();
+        for instruction in SampleInstructions::all() {
+            let wire = iroha_data_model::isi::instruction_wire_id(&instruction).unwrap();
+            if !SCCP_RISK.rebinds.contains(&wire) {
+                continue;
+            }
+            let binding = stx
+                .world
+                .runtime_selection()
+                .bindings
+                .iter()
+                .find(|binding| binding.wire_id == wire)
+                .unwrap();
+            let handler = native_handler(Some(binding.implementation), &instruction).unwrap();
+            // With a complete selection the typed handler decides the missing route.
+            if instruction
+                .as_any()
+                .is::<iroha_data_model::isi::sccp::RecordSccpMessage>()
+            {
+                let error = handler(&instruction, &signer, &mut stx)
+                    .unwrap()
+                    .unwrap_err();
+                assert!(
+                    error
+                        .to_string()
+                        .contains("SCCP does not exist on this network")
+                );
+            }
+            rebound.push((instruction, handler));
+        }
+        assert_eq!(rebound.len(), SCCP_RISK.rebinds.len());
+        // Even a previously resolved handler must refuse an incomplete group.
+        stx.world
+            .runtime_selection
+            .get_mut()
+            .bindings
+            .retain(|binding| binding.wire_id != SCCP_RISK.instructions[0]);
+        for (instruction, handler) in rebound {
+            let error = handler(&instruction, &signer, &mut stx)
+                .unwrap()
+                .unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .contains("SCCP risk accounting is not selected")
             );
         }
     }

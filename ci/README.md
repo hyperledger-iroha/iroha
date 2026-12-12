@@ -16,11 +16,20 @@ its bounded runtime, the ordinary coverage requirement remains in force.
 ## Affected Rust lanes
 
 `ci/rust_lanes.toml` assigns every Cargo workspace package to exactly one
-validation lane. `scripts/rust_ci.py` reads locked Cargo metadata, identifies
+validation lane. Lane names must match `[a-z0-9][a-z0-9_-]*` because CI uses
+them in artifact and cache keys. `scripts/rust_ci.py` reads locked Cargo metadata, identifies
 the package that owns each changed path, and expands that seed through the
-workspace reverse-dependency graph. The PR workflow runs locked Clippy, build,
+workspace reverse-dependency graph. A dev-only edge selects the dependent's
+tests and stops there. Normal and build edges continue through workspace and
+external packages, including when the same dependency also has a dev edge.
+The PR workflow runs locked Clippy, build,
 test, and documentation commands for the resulting package sets, then exposes
 one required aggregate result.
+
+Run `scripts/ci_check_shielded_merkle.sh` for the shielded commitment vectors
+and membership proofs, or `scripts/sm_interop_matrix.sh` for SM interoperability
+with available OpenSSL and Tongsuo tools. Both select modules in the shared
+`iroha_crypto_group_01` test binary and accept extra Cargo test arguments.
 
 Binary-free execution packages run in separate data-model, IVM/Kotodama,
 KAGEMUSHA proof, and general execution jobs. Each selected package keeps its

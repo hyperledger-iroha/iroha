@@ -187,6 +187,14 @@ impl RoutingAuthoritySource for CommittedRoutingAuthoritySource<'_> {
             identity,
             self.state_view.world().pin_manifests().iter(),
             self.state_view.world().replication_orders().iter(),
+            |pin, order| {
+                iroha_core::smartcontracts::isi::sorafs::routing_loss(
+                    self.state_view.world(),
+                    pin,
+                    order,
+                )
+                .map_err(|_| RoutingAuthorityError::Corrupt)
+            },
         )
     }
 }

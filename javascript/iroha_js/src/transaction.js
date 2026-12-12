@@ -13,6 +13,7 @@ import {
   exactRegisterDataspaceAssetDefinitionJson,
 } from "./norito.js";
 import { networkIdBytes } from "./networkId.js";
+import { KotodamaQuantity, NumericV1, NumericV1Error } from "./numericV1.js";
 import { parseStrictLosslessJson } from "./strictLosslessJson.js";
 import {
   defaultNativeRuntime,
@@ -409,28 +410,30 @@ function canonicalFeeUnsigned(value, context, { nonZero = false } = {}) {
     throw new TypeError(`${context} must be a canonical unsigned integer`);
   }
   const parsed = BigInt(literal);
-  if (parsed > 0xffff_ffff_ffff_ffffn || (nonZero && parsed === 0n)) {
+  if (parsed < 0n || parsed > 0xffff_ffff_ffff_ffffn || (nonZero && parsed === 0n)) {
     throw new RangeError(`${context} is outside its canonical u64 range`);
   }
   return literal;
+}
+
+function parseFeeQuantity(literal, context) {
+  try {
+    const quantity = NumericV1.decodeQuantityJson(literal);
+    if (quantity.mantissa > 0n) return quantity;
+  } catch (error) {
+    if (!(error instanceof NumericV1Error)) throw error;
+  }
+  throw new TypeError(`${context} must be a canonical positive quantity`);
 }
 
 function canonicalFeeQuantity(value, context) {
   if (typeof value === "number") {
     throw new TypeError(`${context} must not use a JavaScript number`);
   }
-  let literal;
-  if (typeof value === "string" || typeof value === "bigint") {
-    literal = String(value);
-  } else if (value && typeof value.toString === "function") {
-    literal = value.toString();
-  } else {
-    throw new TypeError(`${context} must be a canonical positive quantity`);
-  }
-  if (!/^(?:0|[1-9]\d*)(?:\.\d*[1-9])?$/u.test(literal) || literal === "0") {
-    throw new TypeError(`${context} must be a canonical positive quantity`);
-  }
-  return literal;
+  const literal = value instanceof KotodamaQuantity
+    ? NumericV1.encodeQuantityJson(value)
+    : typeof value === "bigint" ? value.toString() : value;
+  return parseFeeQuantity(literal, context).toString();
 }
 
 /**
@@ -1251,17 +1254,14 @@ const FEE_LIMIT_MARGIN_BPS_DEFAULT = 20_000;
 
 /** Scale one canonical positive quantity by `marginBps / 10000`, rounding up. */
 function scaleFeeLimit(maxAmount, marginBps, context) {
-  const match = /^(0|[1-9]\d*)(?:\.(\d*[1-9]))?$/u.exec(String(maxAmount));
-  if (!match) {
-    throw new TypeError(`${context} must be a canonical positive quantity`);
-  }
-  const fraction = match[2] ?? "";
-  const mantissa = BigInt(match[1] + fraction);
+  const { mantissa, scale } = parseFeeQuantity(maxAmount, context);
   const scaled = (mantissa * BigInt(marginBps) + 9_999n) / 10_000n;
-  const digits = scaled.toString().padStart(fraction.length + 1, "0");
-  const whole = digits.slice(0, digits.length - fraction.length);
-  const decimals = digits.slice(digits.length - fraction.length).replace(/0+$/u, "");
-  return decimals.length === 0 ? whole : `${whole}.${decimals}`;
+  try {
+    return new KotodamaQuantity(scaled, scale).toString();
+  } catch (error) {
+    if (!(error instanceof NumericV1Error)) throw error;
+    throw new RangeError(`${context} exceeds the quantity range after scaling`);
+  }
 }
 
 /**
@@ -1288,15 +1288,23 @@ export function feePaymentFromQuote(quote, options = {}) {
   }
   const feePayment = {
     payer: intent.payer,
-    chargeLimits: value.charge_limits.map((limit, index) => ({
-      kind: limit?.kind?.kind === "pipeline_gas" ? "pipelineGas" : "nexus",
-      assetDefinitionId: limit?.asset_definition_id,
-      maxAmount: scaleFeeLimit(
-        limit?.max_amount,
-        marginBps,
-        `quote.intent.value.charge_limits[${index}].max_amount`,
-      ),
-    })),
+    chargeLimits: value.charge_limits.map((limit, index) => {
+      const kind = limit?.kind?.kind;
+      if ((kind !== "nexus" && kind !== "pipeline_gas") || limit.kind.value !== null) {
+        throw new TypeError(
+          `quote.intent.value.charge_limits[${index}].kind must tag nexus or pipeline_gas with a null value`,
+        );
+      }
+      return {
+        kind: kind === "pipeline_gas" ? "pipelineGas" : "nexus",
+        assetDefinitionId: limit.asset_definition_id,
+        maxAmount: scaleFeeLimit(
+          limit.max_amount,
+          marginBps,
+          `quote.intent.value.charge_limits[${index}].max_amount`,
+        ),
+      };
+    }),
   };
   if (value.gas_limit !== null && value.gas_limit !== undefined) {
     feePayment.gasLimit = value.gas_limit;

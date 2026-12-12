@@ -387,6 +387,25 @@ struct AuthenticatedSourceAdapterV1 {
 }
 impl ProviderIngestAuthenticatedSourceFetchV1 for AuthenticatedSourceAdapterV1 {
     type Fetched = VerifiedProviderIngestPayloadV1;
+    fn recovery_sources(
+        &self,
+        authorization: FinalizedProviderIngestAuthorizationV1,
+    ) -> ProviderIngestFutureV1<'_, Vec<[u8; 32]>> {
+        Box::pin(async move {
+            let qualified = || {
+                validate_authenticated_source_qualification(
+                    self.source.as_ref(),
+                    self.expected_qualification,
+                )
+                .is_ok()
+            };
+            if !qualified() {
+                return Vec::new();
+            }
+            let sources = self.source.recovery_sources(authorization).await;
+            if qualified() { sources } else { Vec::new() }
+        })
+    }
     fn fetch(
         &self,
         request: ProviderIngestSourceRequestV1,
@@ -691,20 +710,27 @@ impl ProviderIngestFinalizedCompletionAuthorityV1 for State {
     ) -> bool {
         let view = self.query_view();
         let world = view.world();
-        expected.is_valid()
-            && world.accounts().get(&expected.provider_owner).is_some()
-            && world.accounts().get(&expected.completion_signer).is_some()
-            && world.provider_owners().get(&provider_id) == Some(&expected.provider_owner)
-            && world
-                .provider_ingest_completion_authorities()
-                .get(&provider_id)
-                == Some(expected)
-            && iroha_core::query::provider_ingest_source::has_provider_completion_permission_v1(
-                world,
-                &expected.completion_signer,
-                provider_id,
-            )
+        provider_ingest_authority_matches_v1(world, provider_id, expected)
     }
+}
+fn provider_ingest_authority_matches_v1(
+    world: &impl iroha_core::state::WorldReadOnly,
+    provider_id: ProviderId,
+    expected: &ProviderIngestCompletionAuthorityV1,
+) -> bool {
+    expected.is_valid()
+        && world.accounts().get(&expected.provider_owner).is_some()
+        && world.accounts().get(&expected.completion_signer).is_some()
+        && world.provider_owners().get(&provider_id) == Some(&expected.provider_owner)
+        && world
+            .provider_ingest_completion_authorities()
+            .get(&provider_id)
+            == Some(expected)
+        && iroha_core::query::provider_ingest_source::has_provider_completion_permission_v1(
+            world,
+            &expected.completion_signer,
+            provider_id,
+        )
 }
 // Native composition retains this full-authority guard around its exact dedicated-key signer.
 #[derive(Clone)]
@@ -1284,33 +1310,28 @@ impl NativeProviderIngestLocalStorageV1 {
     }
 }
 
-fn staged_publisher_authority_rejected_v1() -> StorageError {
+fn provider_ingest_authority_rejected_v1() -> StorageError {
     StorageError::Io(io::Error::new(
         io::ErrorKind::PermissionDenied,
-        "publisher staging current native authority unavailable",
+        "provider ingest current native authority unavailable",
     ))
 }
-fn staged_publisher_unix_now_v1() -> std::result::Result<u64, StorageError> {
+fn provider_ingest_unix_now_v1() -> std::result::Result<u64, StorageError> {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|elapsed| elapsed.as_secs())
-        .map_err(|_| staged_publisher_authority_rejected_v1())
+        .map_err(|_| provider_ingest_authority_rejected_v1())
 }
-#[cfg(test)]
-fn current_staged_publisher_assignment_v1(
-    state: &State,
-    authorization: &FinalizedProviderIngestAuthorizationV1,
-    expected_revision: Option<u64>,
-) -> std::result::Result<u64, StorageError> {
-    let view = state.view();
-    let now = staged_publisher_unix_now_v1()?;
-    current_staged_publisher_assignment_in_view_v1(&view, authorization, expected_revision, now)
+#[derive(PartialEq, Eq)]
+struct CurrentProviderIngestAssignmentV1 {
+    revision: u64,
+    completion: ProviderIngestCompletionAuthorityV1,
 }
-/// Capture the exact assignment revision and check current authority on every storage boundary.
+/// Pin the exact assignment revision and governed signer through staging or remote ingestion.
 ///
 /// An unchanged committed head cannot extend provider admission or establish that durable
 /// finality remains readable. Each invocation releases its State view before returning to storage.
-fn staged_publisher_authority_callback_v1<'a>(
+fn provider_ingest_authority_callback_v1<'a>(
     state: &'a State,
     authorization: &'a FinalizedProviderIngestAuthorizationV1,
     mut now: impl FnMut() -> std::result::Result<u64, StorageError> + 'a,
@@ -1321,27 +1342,28 @@ fn staged_publisher_authority_callback_v1<'a>(
     ),
     StorageError,
 > {
-    let revision = {
+    let assignment = {
         let view = state.view();
-        current_staged_publisher_assignment_in_view_v1(&view, authorization, None, now()?)?
+        current_provider_ingest_assignment_v1(&view, authorization, now()?)?
     };
-    Ok((revision, move || {
+    Ok((assignment.revision, move || {
         let view = state.view();
-        current_staged_publisher_assignment_in_view_v1(&view, authorization, Some(revision), now()?)
-            .map(|_| ())
+        if current_provider_ingest_assignment_v1(&view, authorization, now()?)? != assignment {
+            return Err(provider_ingest_authority_rejected_v1());
+        }
+        Ok(())
     }))
 }
-/// Exact live-authority check for one committed view and wall-clock second.
-fn current_staged_publisher_assignment_in_view_v1(
+/// Exact live authority for one committed view and wall-clock second.
+fn current_provider_ingest_assignment_v1(
     view: &iroha_core::state::StateView<'_>,
     authorization: &FinalizedProviderIngestAuthorizationV1,
-    expected_revision: Option<u64>,
     now: u64,
-) -> std::result::Result<u64, StorageError> {
+) -> std::result::Result<CurrentProviderIngestAssignmentV1, StorageError> {
     use iroha_core::query::provider_ingest_source::{
         PublisherSourceBindingV1, authorize_publisher_source_v1,
     };
-    let rejected = staged_publisher_authority_rejected_v1;
+    let rejected = provider_ingest_authority_rejected_v1;
     authorization.validate().map_err(|_| rejected())?;
     let floor = authorization.admission_finalized_cursor();
     iroha_core::query::signer_finality::verify_signer_finality_v1(
@@ -1361,7 +1383,13 @@ fn current_staged_publisher_assignment_in_view_v1(
         .pin_manifests()
         .get(&order.manifest_digest)
         .ok_or_else(rejected)?;
-    if expected_revision.is_some_and(|revision| revision != order.assignment_revision)
+    let provider_id = ProviderId::new(authorization.provider_id());
+    let completion = view
+        .world()
+        .provider_ingest_completion_authorities()
+        .get(&provider_id)
+        .ok_or_else(rejected)?;
+    if !provider_ingest_authority_matches_v1(view.world(), provider_id, completion)
         || pin.digest.as_bytes() != &authorization.manifest_digest()
         || pin.root_cid.as_bytes().as_slice() != authorization.manifest_cid()
         || pin.content_length != authorization.content_length()
@@ -1383,7 +1411,10 @@ fn current_staged_publisher_assignment_in_view_v1(
         now,
     )
     .map_err(|_| rejected())?;
-    Ok(order.assignment_revision)
+    Ok(CurrentProviderIngestAssignmentV1 {
+        revision: order.assignment_revision,
+        completion: completion.clone(),
+    })
 }
 struct DeadlineBoundedReaderV1 {
     inner: Box<dyn Read + Send>,
@@ -1413,12 +1444,10 @@ enum DeadlineBoundedReaderTerminalStateV1 {
     Failed(io::ErrorKind),
 }
 impl DeadlineBoundedReaderV1 {
-    fn new(inner: Box<dyn Read + Send>, timeout: Duration, expected_bytes: u64) -> Self {
+    fn new(inner: Box<dyn Read + Send>, deadline: Instant, expected_bytes: u64) -> Self {
         Self {
             inner,
-            deadline: Instant::now()
-                .checked_add(timeout)
-                .unwrap_or_else(Instant::now),
+            deadline,
             remaining: expected_bytes,
             terminal_state: DeadlineBoundedReaderTerminalStateV1::Pending,
             #[cfg(test)]
@@ -1469,6 +1498,20 @@ impl DeadlineBoundedReaderV1 {
             ));
         }
         Ok(())
+    }
+    fn require_publishable(&mut self) -> io::Result<()> {
+        if !matches!(
+            self.terminal_state,
+            DeadlineBoundedReaderTerminalStateV1::Authenticated
+        ) {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "provider-ingest publication requires authenticated EOF",
+            ));
+        }
+        // EOF authenticates the transport once. Local CAR verification, fsync and waiting for
+        // the publication lock must also fit the operation deadline, without reopening transport.
+        self.require_live_deadline()
     }
     fn authenticate_terminal_eof(&mut self) -> io::Result<usize> {
         self.require_live_deadline()?;
@@ -1576,10 +1619,10 @@ impl ProviderIngestLocalStorageV1<VerifiedProviderIngestPayloadV1>
                     if existing.is_some() {
                         return Ok(existing);
                     }
-                    let (revision, mut current_authority) = staged_publisher_authority_callback_v1(
+                    let (revision, mut current_authority) = provider_ingest_authority_callback_v1(
                         &state,
                         &authorization,
-                        staged_publisher_unix_now_v1,
+                        provider_ingest_unix_now_v1,
                     )
                     .map_err(|_| ProviderIngestLocalStorageErrorV1::Retryable)?;
                     if node
@@ -1604,56 +1647,40 @@ impl ProviderIngestLocalStorageV1<VerifiedProviderIngestPayloadV1>
         &self,
         authorization: FinalizedProviderIngestAuthorizationV1,
         musubi_archive: Option<ProviderIngestFinalizedMusubiArchiveClaimV1>,
-        mut fetched: VerifiedProviderIngestPayloadV1,
+        fetched: VerifiedProviderIngestPayloadV1,
     ) -> ProviderIngestFutureV1<
         '_,
         std::result::Result<ProviderIngestLocalStoredV1, ProviderIngestLocalStorageErrorV1>,
     > {
         let node = self.node.clone();
+        let state = Arc::clone(&self.state);
         let operation_timeout = self.operation_timeout;
         Box::pin(async move {
             validate_verified_payload(&authorization, &fetched.manifest, &fetched.plan)?;
-            fetched.reader = Box::new(DeadlineBoundedReaderV1::new(
-                fetched.reader,
-                operation_timeout,
-                authorization.content_length(),
-            ));
+            // Dispatch delay and native-State qualification consume the same storage budget.
+            let operation_deadline = Instant::now()
+                .checked_add(operation_timeout)
+                .unwrap_or_else(Instant::now);
             let (result_sender, result_receiver) = tokio::sync::oneshot::channel();
             let thread = crate::panic_recovery::spawn_thread_recoverable(
                 std::thread::Builder::new().name("sorafs-provider-ingest-store".to_owned()),
                 move || {
-                    let result = match node.ingest_manifest(
-                        &fetched.manifest,
-                        &fetched.plan,
-                        &mut fetched.reader,
-                    ) {
-                        Ok(manifest_id) => finish_newly_admitted_manifest_verification(
-                            manifest_id.as_str(),
-                            verify_existing_manifest(
-                                &node,
-                                &authorization,
-                                musubi_archive.as_ref(),
-                            ),
-                        ),
-                        Err(NodeStorageError::Storage(StorageError::ManifestExists {
-                            manifest_id,
-                        })) => {
-                            match verify_existing_manifest(
-                                &node,
-                                &authorization,
-                                musubi_archive.as_ref(),
-                            ) {
-                                Ok(Some(stored)) if stored.manifest_id() == manifest_id => {
-                                    Ok(stored)
-                                }
-                                Ok(Some(_) | None) => {
-                                    Err(ProviderIngestLocalStorageErrorV1::Permanent)
-                                }
-                                Err(error) => Err(error),
-                            }
-                        }
-                        Err(error) => Err(classify_storage_error(&error)),
-                    };
+                    let result = (|| {
+                        let (_, mut current_authority) = provider_ingest_authority_callback_v1(
+                            &state,
+                            &authorization,
+                            provider_ingest_unix_now_v1,
+                        )
+                        .map_err(|error| classify_storage_backend_error(&error))?;
+                        store_verified_provider_payload_v1(
+                            &node,
+                            &authorization,
+                            musubi_archive.as_ref(),
+                            fetched,
+                            operation_deadline,
+                            &mut current_authority,
+                        )
+                    })();
                     let _ = result_sender.send(result);
                 },
             )
@@ -1667,6 +1694,44 @@ impl ProviderIngestLocalStorageV1<VerifiedProviderIngestPayloadV1>
             }
             result
         })
+    }
+}
+fn store_verified_provider_payload_v1(
+    node: &NodeHandle,
+    authorization: &FinalizedProviderIngestAuthorizationV1,
+    musubi_archive: Option<&ProviderIngestFinalizedMusubiArchiveClaimV1>,
+    fetched: VerifiedProviderIngestPayloadV1,
+    operation_deadline: Instant,
+    current_authority: &mut impl FnMut() -> std::result::Result<(), StorageError>,
+) -> std::result::Result<ProviderIngestLocalStoredV1, ProviderIngestLocalStorageErrorV1> {
+    let mut reader = DeadlineBoundedReaderV1::new(
+        fetched.reader,
+        operation_deadline,
+        authorization.content_length(),
+    );
+    let result = node.ingest_manifest_guarded(
+        &fetched.manifest,
+        &fetched.plan,
+        &mut reader,
+        &mut |reader| {
+            reader.require_publishable().map_err(StorageError::Io)?;
+            current_authority()?;
+            reader.require_publishable().map_err(StorageError::Io)
+        },
+    );
+    match result {
+        Ok(manifest_id) => finish_newly_admitted_manifest_verification(
+            manifest_id.as_str(),
+            verify_existing_manifest(node, authorization, musubi_archive),
+        ),
+        Err(NodeStorageError::Storage(StorageError::ManifestExists { manifest_id })) => {
+            match verify_existing_manifest(node, authorization, musubi_archive) {
+                Ok(Some(stored)) if stored.manifest_id() == manifest_id => Ok(stored),
+                Ok(Some(_) | None) => Err(ProviderIngestLocalStorageErrorV1::Permanent),
+                Err(error) => Err(error),
+            }
+        }
+        Err(error) => Err(classify_storage_error(&error)),
     }
 }
 /// Finish verification after this provider-ingest call admitted a manifest.

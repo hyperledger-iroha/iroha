@@ -10,8 +10,7 @@
 use super::{
     replay_lock::ExclusiveLedgerLock,
     snapshot_file::{
-        BoundedWriter, create_temporary_direct_regular_file, persist_temporary_snapshot,
-        read_optional_bounded_regular_file,
+        BoundedWriter, create_temporary_direct_regular_file, read_optional_bounded_regular_file,
     },
 };
 use blake3::Hasher;
@@ -412,7 +411,7 @@ fn read_token_signature(
     Ok(signature.to_vec())
 }
 /// Admission token verifier configured with an issuer key and replay store.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct AdmissionTokenVerifier {
     issuer_key: Arc<MlDsaPreparedVerifyingKey>,
     issuer_fingerprint: [u8; 32],
@@ -420,6 +419,15 @@ pub struct AdmissionTokenVerifier {
     clock_skew: Duration,
     replay_store: Arc<Mutex<dyn TokenStore + Send>>,
     pending_replays: Arc<Mutex<HashSet<[u8; 32]>>>,
+}
+impl fmt::Debug for AdmissionTokenVerifier {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("AdmissionTokenVerifier")
+            .field("max_ttl", &self.max_ttl)
+            .field("clock_skew", &self.clock_skew)
+            .finish_non_exhaustive()
+    }
 }
 impl AdmissionTokenVerifier {
     /// Construct a new verifier with mandatory single-use replay protection.
@@ -763,33 +771,31 @@ pub trait TokenStore: std::fmt::Debug + Send {
     /// Check if the store currently contains a non-expired token id.
     ///
     /// # Errors
-    /// Returns [`TokenStoreError`] if a previously failed store mutation cannot
-    /// be made durable before the result is returned.
+    /// Returns [`TokenStoreError`] on lost custody or failed persistence.
     fn contains(&mut self, token_id: &[u8; 32], now: SystemTime) -> Result<bool, TokenStoreError>;
     /// Number of non-expired entries tracked by the store.
     ///
     /// # Errors
-    /// Returns [`TokenStoreError`] if a previously failed store mutation cannot
-    /// be made durable before the count is returned.
+    /// Returns [`TokenStoreError`] on lost custody or failed persistence.
     fn len(&mut self, now: SystemTime) -> Result<usize, TokenStoreError>;
     /// Purge expired entries and return the number removed.
     ///
     /// # Errors
-    /// Returns [`TokenStoreError`] if the store cannot persist updates after pruning.
+    /// Returns [`TokenStoreError`] on lost custody or failed persistence.
     fn purge_expired(&mut self, now: SystemTime) -> Result<usize, TokenStoreError>;
 }
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 struct TokenRecord {
     expires_at: SystemTime,
 }
-#[derive(Debug, NoritoSerialize, NoritoDeserialize, norito::NoritoSchema)]
+#[derive(NoritoSerialize, NoritoDeserialize, norito::NoritoSchema)]
 #[norito_schema(name = "iroha_crypto::soranet::token::TokenStoreEntry")]
 struct TokenStoreEntry {
     id: [u8; 32],
     expires_at_secs: u64,
     expires_at_nanos: u32,
 }
-#[derive(Debug, NoritoSerialize, NoritoDeserialize)]
+#[derive(NoritoSerialize, NoritoDeserialize)]
 #[norito(decode_from_slice)]
 #[derive(norito::NoritoSchema)]
 #[norito_schema(name = "iroha_crypto::soranet::token::TokenStoreSnapshot")]
@@ -806,11 +812,19 @@ struct TokenStoreSnapshot {
 /// replay record is never discarded to admit a newer token. Every operation
 /// advances an in-memory monotonic wall-clock high-water mark, so a clock
 /// rollback cannot reactivate an expired record.
-#[derive(Debug)]
 pub struct InMemoryTokenStore {
     limits: TokenStoreLimits,
     high_watermark: SystemTime,
     records: HashMap<[u8; 32], TokenRecord>,
+}
+impl fmt::Debug for InMemoryTokenStore {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("InMemoryTokenStore")
+            .field("capacity", &self.limits.max_entries)
+            .field("records", &self.records.len())
+            .finish_non_exhaustive()
+    }
 }
 impl InMemoryTokenStore {
     /// Create a new store with validated limits.
@@ -890,13 +904,22 @@ impl TokenStore for InMemoryTokenStore {
 /// operations and rejected insertion decisions durably advance a monotonic clock high-water mark.
 /// Read-only queries retain expired records and do not write merely because wall time advanced;
 /// after clock rollback, a retained record becomes active again and therefore fails closed.
-#[derive(Debug)]
+/// A detected loss of lock custody disables reads and writes until the store is reopened.
 pub struct PersistentTokenStore {
     limits: TokenStoreLimits,
     high_watermark: SystemTime,
     records: HashMap<[u8; 32], TokenRecord>,
     dirty: bool,
     ledger_lock: ExclusiveLedgerLock,
+}
+impl fmt::Debug for PersistentTokenStore {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("PersistentTokenStore")
+            .field("capacity", &self.limits.max_entries)
+            .field("records", &self.records.len())
+            .finish_non_exhaustive()
+    }
 }
 impl PersistentTokenStore {
     /// Load or create a persistent token store at `path`.
@@ -1038,7 +1061,13 @@ impl PersistentTokenStore {
         }
         self.high_watermark
     }
+    fn require_owned(&mut self) -> Result<(), TokenStoreError> {
+        self.ledger_lock
+            .require_owned()
+            .map_err(|err| TokenStoreError::Io(err.to_string()))
+    }
     fn effective_now_for_read(&mut self, now: SystemTime) -> Result<SystemTime, TokenStoreError> {
+        self.require_owned()?;
         // Read-only observations never prune records or advance the durable
         // clock. Retaining an entry makes a later clock rollback stricter: the
         // entry becomes active again. A dirty mutation is different; no later
@@ -1089,12 +1118,8 @@ impl PersistentTokenStore {
         tmp.as_file()
             .sync_all()
             .map_err(|err| TokenStoreError::Io(err.to_string()))?;
-        persist_temporary_snapshot(tmp, self.ledger_lock.custody(), "token replay snapshot")
-            .map_err(|err| TokenStoreError::Io(err.to_string()))?;
-        #[cfg(unix)]
         self.ledger_lock
-            .custody()
-            .sync_parent()
+            .publish(tmp, "token replay snapshot")
             .map_err(|err| TokenStoreError::Io(err.to_string()))?;
         self.dirty = false;
         Ok(())
@@ -1107,6 +1132,7 @@ impl TokenStore for PersistentTokenStore {
         expires_at: SystemTime,
         now: SystemTime,
     ) -> Result<TokenInsertOutcome, TokenStoreError> {
+        self.require_owned()?;
         let effective_now = self.observe_now(now);
         self.prune_expired(effective_now);
         if is_expired(expires_at, effective_now) {
@@ -1160,6 +1186,7 @@ impl TokenStore for PersistentTokenStore {
             .count())
     }
     fn purge_expired(&mut self, now: SystemTime) -> Result<usize, TokenStoreError> {
+        self.require_owned()?;
         let before = self.records.len();
         let effective_now = self.observe_now(now);
         self.prune_expired(effective_now);
@@ -1358,7 +1385,7 @@ pub enum MintError {
     Signature(MlDsaError),
 }
 /// Errors raised while verifying a token.
-#[derive(Debug, Error)]
+#[derive(Error)]
 pub enum VerifyError {
     /// Token issuer fingerprint did not match the configured public key.
     #[error("token issuer fingerprint mismatch")]
@@ -1411,6 +1438,12 @@ pub enum VerifyError {
     /// Token was already consumed.
     #[error("token replay detected")]
     Replay([u8; 32]),
+}
+impl fmt::Debug for VerifyError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // Display omits the token ID and issuer fingerprint carried by these errors.
+        fmt::Display::fmt(self, formatter)
+    }
 }
 /// Check whether a frame begins with the token magic prefix.
 #[must_use]
@@ -2502,7 +2535,7 @@ mod tests {
         let id = TOKEN_CASES[10].0;
         let fixture =
             minted_token_with_expectation(13, 300, "ML-DSA keypair generation should succeed");
-        let (verifier, _store) = fixture.verifier_with_store(900, 900, 5);
+        let (verifier, store) = fixture.verifier_with_store(900, 900, 5);
         let now = fixture.issued + Duration::from_secs(5);
         verifier
             .verify(&fixture.token, &RELAY_ID, &TRANSCRIPT, now)
@@ -2510,6 +2543,15 @@ mod tests {
         let err = verifier
             .verify(&fixture.token, &RELAY_ID, &TRANSCRIPT, now)
             .expect_err("replay must be blocked");
+        assert_eq!(format!("{err:#?}"), "token replay detected");
+        assert_eq!(
+            format!("{verifier:?}"),
+            "AdmissionTokenVerifier { max_ttl: 900s, clock_skew: 5s, .. }"
+        );
+        assert_eq!(
+            format!("{:?}", &*store.lock().expect("store lock")),
+            "InMemoryTokenStore { capacity: 4, records: 1, .. }"
+        );
         assert!(matches!(err, VerifyError::Replay(_)), "{id}");
     }
     #[test]
@@ -3033,8 +3075,44 @@ mod tests {
         );
         drop(owner);
         fixture.load().expect("lock released with owner");
+        #[cfg(unix)]
+        assert_replaced_lock_invalidates_owner(&fixture);
     }
     // typed-matrix-residual:end token-runners
+
+    #[cfg(unix)]
+    fn assert_replaced_lock_invalidates_owner(fixture: &PersistentStoreFixture) {
+        let sidecar = fixture.path.with_extension("norito.lock");
+        let saved = fixture.path.with_file_name("saved.lock");
+        let now = fixture.now;
+        let expiry = now + Duration::from_secs(60);
+        let id = [0xAB; 32];
+        let mut stale = fixture.load().unwrap();
+        std::fs::rename(&sidecar, &saved).unwrap();
+        let mut current = fixture.load().unwrap();
+        assert_eq!(
+            current.insert(id, expiry, now).unwrap().status,
+            TokenInsertStatus::Accepted
+        );
+        assert_eq!(
+            format!("{current:?}"),
+            "PersistentTokenStore { capacity: 2, records: 1, .. }"
+        );
+        let committed = std::fs::read(&fixture.path).unwrap();
+        assert!(matches!(
+            stale.contains(&id, now),
+            Err(TokenStoreError::Io(_))
+        ));
+        drop(current);
+        std::fs::rename(saved, sidecar).unwrap();
+        assert!(stale.len(now).is_err());
+        assert!(stale.purge_expired(now).is_err());
+        assert!(stale.insert(id, expiry, now).is_err());
+        assert!(stale.records.is_empty());
+        assert_eq!(std::fs::read(&fixture.path).unwrap(), committed);
+        drop(stale);
+        assert!(fixture.load().unwrap().contains(&id, now).unwrap());
+    }
 }
 
 #[cfg(test)]

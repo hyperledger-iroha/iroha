@@ -51,9 +51,10 @@ fn signer(seed: u8) -> KeyPair {
 /// Run `test` on a post-genesis block where live SCCP accepts an Ethereum record and the
 /// signed authority holds 10 XOR and may register its own triggers.
 fn with_record_fixture(test: impl FnOnce(&mut StateBlock<'_>, &AccountId)) {
-    crate::validation_fee::tests::with_validation_fee_payout_block_at_time(
+    crate::validation_fee::tests::with_validation_fee_payout_block_and_module(
         2,
         2_000,
+        Some("iroha.sccp.risk.v1"),
         |block, authority, _, _| {
             assert_eq!(*authority, AccountId::new(signer(55).public_key().clone()));
             let mut tx = block.transaction_for_callback_testing();

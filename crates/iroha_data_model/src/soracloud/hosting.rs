@@ -249,7 +249,7 @@ pub struct SoraInrouServicePlacementRecordV1 {
     pub eligible_validator_count: u32,
     /// Assigned replica placements in deterministic slot order.
     pub placements: Vec<SoraInrouReplicaPlacementV1>,
-    /// Timestamp of the last placement reconciliation.
+    /// Consensus timestamp of the reconciliation that last changed this record.
     pub reconciled_at_ms: u64,
     /// Latest placement error, when not all requested slots could be assigned.
     #[norito(required)]
@@ -1680,7 +1680,8 @@ pub struct SoraAgentApartmentAuditEventV1 {
     /// Optional mailbox channel associated with the event.
     #[norito(required)]
     pub channel: Option<String>,
-    /// Optional payload hash associated with the event.
+    /// Payload hash associated with the event. For a wallet request or approval
+    /// this commits the resolved asset and the selected manifest spend limit.
     #[norito(required)]
     pub payload_hash: Option<Hash>,
     /// Optional artifact hash associated with the event.

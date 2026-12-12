@@ -200,7 +200,9 @@ pub(super) fn eligible_from(
     match claim_of(instructions, authority) {
         None => false,
         Some(Claim::Prove { submit, .. }) => {
-            decode_payload(submit).is_ok_and(|payload| recipient_claims(&payload, authority, fee))
+            !super::reconciliation::claims_closed(source, (submit.network, submit.revision))
+                && decode_payload(submit)
+                    .is_ok_and(|payload| recipient_claims(&payload, authority, fee))
         }
         Some(Claim::Settle(message_id)) => source.inbound(&message_id).is_some_and(|record| {
             record.status.is_pending()
@@ -209,6 +211,7 @@ pub(super) fn eligible_from(
                         && super::eligibility::inbound_may_progress(
                             source,
                             record,
+                            &message_id,
                             payload.amount,
                             committed_time_ms,
                         )
@@ -353,6 +356,16 @@ pub fn preverify(
             view.committed_time_ms(),
         )
         .map_err(SccpAdmissionRejectV1::from_attempt)?;
+    super::reconciliation::check_cutoff(
+        world,
+        (submit.network, submit.revision),
+        verified.finality_height,
+        view.committed_time_ms(),
+        overlay
+            .light_client(submit.network)
+            .map(|client| client.head.latest_finalized),
+    )
+    .map_err(|error| reject(error.to_string()))?;
     match &verified.event {
         iroha_sccp::light_client::proof::SccpNormalizedEventV1::TransferToTaira {
             emitter,

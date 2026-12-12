@@ -20,6 +20,20 @@ sys.modules[SPEC.name] = PUBLISHER
 SPEC.loader.exec_module(PUBLISHER)
 
 
+def test_sample_renditions_describe_one_presentation_interval() -> None:
+    tracks = [
+        PUBLISHER.load_config(SCRIPT.parent / name)
+        for name in ("sample_config.json", "sample_config_720p.json", "sample_config_audio.json")
+    ]
+    assert len({track.rendition_id for track in tracks}) == 3
+    intervals = {
+        (track.event_id, track.stream_id, track.sequence, track.start_pts,
+         track.duration, track.wallclock_unix_ms)
+        for track in tracks
+    }
+    assert len(intervals) == 1
+
+
 def _write_config(path: Path, payload: Path, rendition: str) -> Path:
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(
@@ -64,6 +78,44 @@ def test_plan_rejects_cross_config_output_collision(tmp_path: Path) -> None:
 
     with pytest.raises(ValueError, match="aliases .* output"):
         PUBLISHER.plan_bundles([first, second], tmp_path / "out", None)
+
+
+def test_sample_preserves_bundler_geometry_and_track_for_rehydration(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    payload = tmp_path / "input.m4s"
+    payload.write_bytes(b"x" * 2049)
+    config = _write_config(tmp_path / "sample.json", payload, "720p")
+    raw = json.loads(config.read_text())
+    raw["ingest"]["da_chunk_size"] = 1024
+    config.write_text(json.dumps(raw))
+    out = tmp_path / "out"
+    aggregate = tmp_path / "summary.json"
+    summary = {
+        "ingest": raw["ingest"],
+        "track": raw["track"],
+        "chunk": {"count": 3},
+        "car": {"size_bytes": 2450},
+    }
+
+    def bundle(command, **kwargs):
+        assert command[command.index("--da-chunk-size") + 1] == "1024"
+        target = Path(command[command.index("--summary-out") + 1])
+        assert target == out / "input.summary.json"
+        target.write_text(json.dumps(summary))
+        return PUBLISHER.subprocess.CompletedProcess(command, 0)
+
+    monkeypatch.setattr(PUBLISHER.subprocess, "run", bundle)
+    monkeypatch.setattr(
+        sys, "argv", [str(SCRIPT), "--config", str(config), "--out-dir", str(out),
+                      "--summary-json", str(aggregate)],
+    )
+    PUBLISHER.main()
+    assert json.loads(aggregate.read_text()) == [
+        {"config": str(config.resolve()), **summary}
+    ]
+    with pytest.raises(ValueError, match="aliases summary output"):
+        PUBLISHER.plan_bundles([config], out, out / "input.summary.json")
 
 
 def test_plan_rejects_output_that_aliases_another_config_input(tmp_path: Path) -> None:

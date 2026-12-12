@@ -85,8 +85,7 @@ pub fn valid_record(key: &Key, value: &SccpReconciliationStateV1) -> bool {
         && value.rho.map_or(value.settled_face == 0, |ratio| {
             ratio.denominator > 0
                 && ratio.backing <= ratio.denominator
-                && (ratio.backing.checked_add(value.forged_supply) == Some(ratio.denominator)
-                    || (ratio.backing == 0 && value.forged_supply == 0 && ratio.denominator == 1))
+                && value.settled_face <= ratio.denominator
         })
 }
 /// Only real external networks and nonzero revisions own reconciliation state.

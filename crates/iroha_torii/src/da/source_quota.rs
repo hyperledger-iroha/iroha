@@ -33,6 +33,7 @@ struct Reservation {
     expires: u64,
     charge: u64,
     chunks: u32,
+    taikai: bool,
 }
 
 #[derive(
@@ -70,6 +71,10 @@ impl Reservation {
             )
             .ok_or_else(|| invalid("DA retention deadline overflow"))?;
         let mut charge = 2 * BLOCK; // directory and completion marker
+        let taikai = manifest.blob_class == iroha_data_model::da::types::BlobClass::TaikaiSegment;
+        if taikai {
+            charge += 2 * BLOCK; // compact publication marker and directory entry
+        }
         let mut staging = BLOCK;
         for (i, chunk) in manifest.chunks.iter().enumerate() {
             if i != chunk.index as usize
@@ -83,6 +88,7 @@ impl Reservation {
             staging = staging.max(bytes + BLOCK);
         }
         Ok(Self {
+            taikai,
             ticket: *manifest.storage_ticket.as_bytes(),
             manifest: digest,
             expires,
@@ -260,6 +266,9 @@ fn release(root: &OwnerDirectory, row: &Reservation) -> io::Result<()> {
         }
         dir.remove_empty()?;
     }
+    if row.taikai {
+        super::super::taikai::window::release_confirmation(root, &row.ticket)?;
+    }
     Ok(())
 }
 
@@ -272,6 +281,7 @@ pub(super) fn reserve(
     assigned: u64,
     finalized: u64,
     budget: u64,
+    on_admit: impl FnOnce() -> io::Result<()>,
 ) -> io::Result<Lease> {
     let wanted = Reservation::new(manifest, digest, assigned)?;
     if wanted.expires <= finalized {
@@ -383,6 +393,10 @@ pub(super) fn reserve(
             &stripe(&wanted.ticket),
             super::super::rs16::MAX_CHUNK_SIZE_BYTES as usize,
         )?;
+        // The journal lock still protects capacity and the stripe excludes
+        // other writers. Freeze the selected assignment before charging a
+        // ticket, but never freeze a proposal rejected for lack of space.
+        on_admit()?;
         if let Err(at) = existing {
             rows.insert(at, wanted.clone());
             write_index(&control, &index)?;

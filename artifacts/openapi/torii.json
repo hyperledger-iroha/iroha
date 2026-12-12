@@ -10437,10 +10437,11 @@
             "$ref": "#/components/schemas/DaIngestReceipt"
           },
           "status": {
-            "description": "pending_pin_authorization requests controller signatures on the returned scope. accepted confirms pin authorization and may precede block inclusion.",
+            "description": "pending_pin_authorization requests controller signatures on the returned scope. accepted confirms pin authorization and may precede block inclusion. published confirms a producer-authorized local Taikai pin, with no claim of independent replication.",
             "enum": [
               "pending_pin_authorization",
-              "accepted"
+              "accepted",
+              "published"
             ],
             "type": "string"
           }
@@ -23489,6 +23490,13 @@
             "minimum": 0,
             "type": "integer"
           },
+          "expires_at_ms": {
+            "description": "Exclusive call cutoff in committed ledger milliseconds since Unix epoch. An open call at or beyond this time is expired.",
+            "format": "uint64",
+            "maximum": 18446744073709551615,
+            "minimum": 0,
+            "type": "integer"
+          },
           "gas_rate_per_minute": {
             "format": "uint64",
             "maximum": 18446744073709551615,
@@ -23558,7 +23566,8 @@
           "status": {
             "enum": [
               "active",
-              "ended"
+              "ended",
+              "expired"
             ],
             "type": "string"
           },
@@ -23590,6 +23599,7 @@
           "commitment_count",
           "created_at_ms",
           "domain",
+          "expires_at_ms",
           "gas_rate_per_minute",
           "metadata",
           "nullifier_count",
@@ -23783,6 +23793,13 @@
             "pattern": "^[0-9a-f]{64}$",
             "type": "string"
           },
+          "lease_expires_at_ms": {
+            "description": "Exclusive operator lease cutoff in committed ledger milliseconds since Unix epoch. Expired registrations remain visible for diagnostics.",
+            "format": "uint64",
+            "maximum": 18446744073709551615,
+            "minimum": 3600000,
+            "type": "integer"
+          },
           "relay_id": {
             "description": "Relay account identifier rendered as canonical I105 literal.",
             "type": "string"
@@ -23805,7 +23822,8 @@
           "relay_id",
           "domain",
           "bandwidth_class",
-          "hpke_fingerprint_hex"
+          "hpke_fingerprint_hex",
+          "lease_expires_at_ms"
         ],
         "type": "object"
       },
@@ -44579,6 +44597,16 @@
           "network": {
             "$ref": "#/components/schemas/SccpExternalNetworkV1"
           },
+          "pending_refunds": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/SccpU128DecimalV1"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "quarantine": {
             "oneOf": [
               {
@@ -44604,6 +44632,16 @@
             "maximum": 4294967295,
             "minimum": 1,
             "type": "integer"
+          },
+          "risk": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/SccpRiskV1"
+              },
+              {
+                "type": "null"
+              }
+            ]
           }
         },
         "required": [
@@ -44612,7 +44650,9 @@
           "forgery_floor",
           "held",
           "quarantine",
-          "reconciliation"
+          "reconciliation",
+          "pending_refunds",
+          "risk"
         ],
         "type": "object"
       },
@@ -45802,6 +45842,37 @@
           }
         ]
       },
+      "SccpLcPointV1": {
+        "additionalProperties": false,
+        "description": "Authenticated finalized source point. TON uses the masterchain.",
+        "properties": {
+          "block_hash": {
+            "description": "Exactly 32 bytes as hexadecimal; Norito JSON emits uppercase.",
+            "maxLength": 64,
+            "minLength": 64,
+            "pattern": "^[0-9A-Fa-f]{64}$",
+            "type": "string"
+          },
+          "source_height": {
+            "format": "uint64",
+            "maximum": 18446744073709551615,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "source_time_ms": {
+            "format": "uint64",
+            "maximum": 18446744073709551615,
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "source_height",
+          "block_hash",
+          "source_time_ms"
+        ],
+        "type": "object"
+      },
       "SccpLcProfileStatusV1": {
         "additionalProperties": false,
         "description": "Active compiled light-client profile and its retained activation metadata.",
@@ -46135,8 +46206,9 @@
             "$ref": "#/components/schemas/SccpPositiveU128DecimalV1"
           },
           "outbound_ttl_ms": {
+            "description": "TTL plus the heartbeat and a one-day margin must fit the committee validity.",
             "format": "uint64",
-            "maximum": 7776000000,
+            "maximum": 2502000000,
             "minimum": 86400000,
             "type": "integer"
           }
@@ -46329,6 +46401,51 @@
         "pattern": "^[1-9][0-9]{0,38}$",
         "type": "string"
       },
+      "SccpProofWindowV1": {
+        "additionalProperties": false,
+        "description": "Immutable source cutoff, effective proof grace and any priority refund haircut.",
+        "properties": {
+          "light_client_revision": {
+            "format": "uint64",
+            "maximum": 18446744073709551615,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "refund_shortfall": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/SccpReconciliationRatioV1"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "source": {
+            "$ref": "#/components/schemas/SccpLcPointV1"
+          },
+          "start_lc": {
+            "format": "uint64",
+            "maximum": 18446744073709551615,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "window_ms": {
+            "format": "uint64",
+            "maximum": 18446744073709551615,
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "source",
+          "light_client_revision",
+          "start_lc",
+          "window_ms",
+          "refund_shortfall"
+        ],
+        "type": "object"
+      },
       "SccpQuarantineV1": {
         "additionalProperties": false,
         "description": "Permanent Parliament quarantine, retained after reconciliation.",
@@ -46391,7 +46508,7 @@
       },
       "SccpReconciliationRatioV1": {
         "additionalProperties": false,
-        "description": "Immutable rate B / (B + F), with denominator one when both are zero.",
+        "description": "Fixed allocation per unit of eligible face, with denominator one for an empty pool.",
         "properties": {
           "backing": {
             "maximum": 340282366920938463463374607431768211455,
@@ -46412,7 +46529,7 @@
       },
       "SccpReconciliationStateV1": {
         "additionalProperties": false,
-        "description": "Fixed-size reconciliation accounting. Null rho means the proof window is open; a fixed ratio means Reconciled. Proof-id history is omitted.",
+        "description": "Reconciliation accounting. The next source check or proof deadline is closes_at_ms. A fixed rho ends enrollment. Proof-id history is omitted.",
         "properties": {
           "closes_at_ms": {
             "format": "uint64",
@@ -46532,6 +46649,123 @@
           "amount",
           "recipient",
           "memo"
+        ],
+        "type": "object"
+      },
+      "SccpRiskV1": {
+        "additionalProperties": false,
+        "description": "Exact selected accounting record for one deployment revision. Gross release and pending amounts are decimal strings in Taira units.",
+        "properties": {
+          "frozen_void_client_revision": {
+            "description": "Light client governance revision authenticating the frozen void. Zero until proven.",
+            "format": "uint64",
+            "maximum": 18446744073709551615,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "latest_deadline_ms": {
+            "format": "uint64",
+            "maximum": 18446744073709551615,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "latest_verified_height": {
+            "format": "uint64",
+            "maximum": 18446744073709551615,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "pending_inbound_amount": {
+            "$ref": "#/components/schemas/SccpU128DecimalV1"
+          },
+          "proof_window": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/SccpProofWindowV1"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "proven_rotation": {
+            "oneOf": [
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "committee_root": {
+                    "description": "Exactly 32 bytes as hexadecimal; Norito JSON emits uppercase.",
+                    "maxLength": 64,
+                    "minLength": 64,
+                    "not": {
+                      "const": "0000000000000000000000000000000000000000000000000000000000000000"
+                    },
+                    "pattern": "^[0-9A-Fa-f]{64}$",
+                    "type": "string"
+                  },
+                  "generation": {
+                    "format": "uint64",
+                    "maximum": 18446744073709551615,
+                    "minimum": 1,
+                    "type": "integer"
+                  },
+                  "start_height": {
+                    "format": "uint64",
+                    "maximum": 18446744073709551615,
+                    "minimum": 1,
+                    "type": "integer"
+                  },
+                  "until_ms": {
+                    "format": "uint64",
+                    "maximum": 18446744073709551615,
+                    "minimum": 1,
+                    "type": "integer"
+                  }
+                },
+                "required": [
+                  "generation",
+                  "committee_root",
+                  "start_height",
+                  "until_ms"
+                ],
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "release_day": {
+            "format": "uint64",
+            "maximum": 18446744073709551615,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "released_previous": {
+            "$ref": "#/components/schemas/SccpU128DecimalV1"
+          },
+          "released_today": {
+            "$ref": "#/components/schemas/SccpU128DecimalV1"
+          },
+          "rotation_client_revision": {
+            "description": "Light client governance revision authenticating this installation. Zero when no installation has been proven.",
+            "format": "uint64",
+            "maximum": 18446744073709551615,
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "proven_rotation",
+          "rotation_client_revision",
+          "frozen_void_client_revision",
+          "pending_inbound_amount",
+          "latest_deadline_ms",
+          "latest_verified_height",
+          "proof_window",
+          "release_day",
+          "released_today",
+          "released_previous"
         ],
         "type": "object"
       },
@@ -76878,6 +77112,17 @@
                       "network_id": {
                         "$ref": "#/components/schemas/NetworkId"
                       },
+                      "stream_transaction": {
+                        "description": "Paid stream opening transaction for every Taikai upload action. Use null for ordinary DA.",
+                        "oneOf": [
+                          {
+                            "$ref": "#/components/schemas/DaIrohaHash"
+                          },
+                          {
+                            "type": "null"
+                          }
+                        ]
+                      },
                       "wire_bytes": {
                         "maximum": 67108864,
                         "minimum": 1,
@@ -76892,6 +77137,7 @@
                       "network_id",
                       "lane_id",
                       "epoch",
+                      "stream_transaction",
                       "wire_bytes",
                       "wire_hash"
                     ],
@@ -132286,6 +132532,168 @@
           "stableRouteId": "sorafs.publish_source.stage"
         },
         "x-iroha-tool-effect": "write"
+      }
+    },
+    "/v1/sorafs/repair/plan": {
+      "post": {
+        "description": "Prepare an unsigned supplemental replication order for a failed or escalated repair ticket. The issuer needs CanIssueSorafsReplicationOrder on the same certified ledger view. Planning checks a surviving source and an independent spare. It reserves no capacity and signs or submits no transaction. Issuance rechecks the order against current ledger state.",
+        "requestBody": {
+          "content": {
+            "application/x-norito": {
+              "schema": {
+                "format": "binary",
+                "maxLength": 4096,
+                "type": "string",
+                "x-iroha-norito-schema": "sorafs_manifest::repair::RepairTicketId"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/x-norito": {
+                "schema": {
+                  "format": "binary",
+                  "maxLength": 65536,
+                  "type": "string",
+                  "x-iroha-norito-schema": "iroha_data_model::isi::sorafs::IssueReplicationOrder"
+                }
+              }
+            },
+            "description": "Unsigned replacement instruction for review.",
+            "headers": {
+              "Cache-Control": {
+                "description": "Authenticated responses which must never be retained.",
+                "required": true,
+                "schema": {
+                  "const": "private, no-store",
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Malformed or noncanonical bounded Norito request.",
+            "headers": {
+              "Cache-Control": {
+                "description": "Authenticated responses which must never be retained.",
+                "required": true,
+                "schema": {
+                  "const": "private, no-store",
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Fresh exact-network canonical account signature required.",
+            "headers": {
+              "Cache-Control": {
+                "description": "Authenticated responses which must never be retained.",
+                "required": true,
+                "schema": {
+                  "const": "private, no-store",
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Caller rejected by account admission.",
+            "headers": {
+              "Cache-Control": {
+                "description": "Authenticated responses which must never be retained.",
+                "required": true,
+                "schema": {
+                  "const": "private, no-store",
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Current selection, issuer, ticket, surviving copies or spare capacity cannot support this recovery.",
+            "headers": {
+              "Cache-Control": {
+                "description": "Authenticated responses which must never be retained.",
+                "required": true,
+                "schema": {
+                  "const": "private, no-store",
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "Request or prepared order exceeds its byte bound.",
+            "headers": {
+              "Cache-Control": {
+                "description": "Authenticated responses which must never be retained.",
+                "required": true,
+                "schema": {
+                  "const": "private, no-store",
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Query admission limit reached.",
+            "headers": {
+              "Cache-Control": {
+                "description": "Authenticated responses which must never be retained.",
+                "required": true,
+                "schema": {
+                  "const": "private, no-store",
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Current native finalized authority unavailable.",
+            "headers": {
+              "Cache-Control": {
+                "description": "Authenticated responses which must never be retained.",
+                "required": true,
+                "schema": {
+                  "const": "private, no-store",
+                  "type": "string"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "IrohaCanonicalAccount": [],
+            "IrohaCanonicalNonce": [],
+            "IrohaCanonicalSignature": [],
+            "IrohaCanonicalTimestampMs": []
+          },
+          {
+            "IrohaCanonicalWitness": []
+          },
+          {
+            "IrohaCanonicalAccount": [],
+            "IrohaCanonicalNonce": [],
+            "IrohaCanonicalPublicKey": [],
+            "IrohaCanonicalSignature": [],
+            "IrohaCanonicalTimestampMs": []
+          }
+        ],
+        "tags": [
+          "SoraFS"
+        ],
+        "x-iroha-route-auth": {
+          "admission": "authenticated_account",
+          "authentication": "canonical_account_signature",
+          "schemaVersion": 1,
+          "stableRouteId": "sorafs.repair.plan"
+        },
+        "x-iroha-tool-effect": "expensive"
       }
     },
     "/v1/sorafs/repair/source": {

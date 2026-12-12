@@ -404,6 +404,7 @@ impl Drop for ManifestRetirementIntent<'_> {
 struct StorageState {
     index: ManifestIndex,
     manifests: BTreeMap<String, Arc<StoredManifest>>,
+    manifest_cids: ManifestCidIndex,
     total_bytes: u64,
     reserved_bytes: u64,
     pdp_tree_bytes: u64,
@@ -2739,6 +2740,7 @@ impl StorageBackend {
                 Arc::new(stored_manifest),
             );
         }
+        let manifest_cids = ManifestCidIndex::rebuild(&manifests)?;
         let chunk_refcounts = counted_refcounts(startup_refcount_digests, &index_path)?;
         let max_capacity = config.max_capacity_bytes().0;
         if total_bytes > max_capacity {
@@ -2775,6 +2777,7 @@ impl StorageBackend {
         let state = StorageState {
             index,
             manifests,
+            manifest_cids,
             total_bytes,
             reserved_bytes: 0,
             pdp_tree_bytes,
@@ -2984,6 +2987,7 @@ impl StorageBackend {
                     corrupt_storage_state(stored.manifest_path(), "manifest path has no parent")
                 })?
                 .to_path_buf();
+            let cid_removal = state.manifest_cids.removal_position(&stored)?;
             let mut new_index = try_clone_manifest_index(&state.index)?;
             let refcounts = refcounts_with_removed(
                 &state.chunk_refcounts,
@@ -3083,6 +3087,7 @@ impl StorageBackend {
             state.total_bytes = state.index.total_bytes;
             state.pdp_tree_bytes = new_pdp_tree_bytes;
             state.manifests.remove(manifest_id);
+            state.manifest_cids.remove(cid_removal);
             state.chunk_refcounts = refcounts;
             drop(state);
             if let Some(error) = durability_error {
@@ -3345,7 +3350,7 @@ impl StorageBackend {
 
     /// Perform the normal verified ingest, checking live authority just before serialized publication.
     /// The callback must release any external state view before returning; storage never retains it.
-    fn ingest_manifest_guarded<R: Read>(
+    pub(crate) fn ingest_manifest_guarded<R: Read>(
         &self,
         manifest: &ManifestV1,
         plan: &CarBuildPlan,
@@ -3616,6 +3621,7 @@ impl StorageBackend {
                 return Err(StorageError::from(err));
             }
         }
+        let cid_insertion = state.manifest_cids.prepare_insert(&stored_manifest)?;
         // All payload and metadata checks are finished. Refusal here leaves the transaction
         // in staging, so the existing guards remove it and release every reservation.
         before_publish(reader)?;
@@ -3656,6 +3662,7 @@ impl StorageBackend {
         state
             .manifests
             .insert(runtime_manifest_id, Arc::new(stored_manifest));
+        state.manifest_cids.insert_prepared(cid_insertion);
         state.chunk_refcounts = refcounts;
         reservation.release(&mut state);
         if let Some(error) = durability_error {
@@ -3666,6 +3673,7 @@ impl StorageBackend {
         Ok(manifest_id)
     }
 }
+include!("store_cid_index.rs");
 include!("store_manifest_lookup.rs");
 impl StorageBackend {
     /// Run work while holding the manifest lifecycle read lease.
@@ -5405,6 +5413,7 @@ fn invalid_chunk_file(record: &ChunkFileRecord, reason: &str) -> ChunkStoreError
 }
 #[cfg(test)]
 mod tests {
+    include!("store_cid_index_tests.rs");
     include!("store_repair_cursor_tests.rs");
     include!("store_fixture_and_ownership_tests.rs");
     include!("store_manifest_payload_integrity_tests.rs");
@@ -5417,6 +5426,11 @@ mod tests {
         let temp_dir = tempfile::tempdir().expect("create temp dir");
         let payload = b"GC transaction rollback payload";
         let (config, backend, manifest_id) = ingest_test_payload(&temp_dir, payload, 0xA3);
+        let cid = backend
+            .manifest(&manifest_id)
+            .unwrap()
+            .manifest_cid()
+            .to_vec();
         let manifest_dir = backend.manifests_dir.join(&manifest_id);
         let trash_root = backend.root_dir.join(GC_TRASH_DIR_NAME);
         let trash_path = trash_root.join(format!("{manifest_id}-999-1"));
@@ -5425,6 +5439,13 @@ mod tests {
         fs::rename(&manifest_dir, &trash_path).expect("simulate pre-index GC move");
         let recovered = StorageBackend::new(config).expect("recover pre-index GC transaction");
         assert!(recovered.manifest(&manifest_id).is_some());
+        assert_eq!(
+            recovered
+                .manifest_by_cid_prefer_site(&cid)
+                .unwrap()
+                .manifest_id(),
+            manifest_id
+        );
         assert!(manifest_dir.is_dir());
         assert!(!trash_path.exists());
     }
@@ -5433,6 +5454,11 @@ mod tests {
         let temp_dir = tempfile::tempdir().expect("create temp dir");
         let payload = b"GC transaction completion payload";
         let (config, backend, manifest_id) = ingest_test_payload(&temp_dir, payload, 0xA4);
+        let cid = backend
+            .manifest(&manifest_id)
+            .unwrap()
+            .manifest_cid()
+            .to_vec();
         let manifest_dir = backend.manifests_dir.join(&manifest_id);
         let trash_root = backend.root_dir.join(GC_TRASH_DIR_NAME);
         let trash_path = trash_root.join(format!("{manifest_id}-999-2"));
@@ -5441,6 +5467,7 @@ mod tests {
         fs::rename(&manifest_dir, &trash_path).expect("simulate committed GC move");
         replace_with_empty_index(&config);
         let recovered = StorageBackend::new(config).expect("finish committed GC transaction");
+        assert!(recovered.manifest_by_cid_prefer_site(&cid).is_none());
         assert_eq!(recovered.manifest_count(), 0);
         assert!(!manifest_dir.exists());
         assert!(!trash_path.exists());

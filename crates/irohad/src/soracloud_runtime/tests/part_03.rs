@@ -849,7 +849,7 @@ fn inrou_startup_qualification_rejects_configuration_drift() {
     config.production_mode = false;
     config.inrou = iroha_config::parameters::actual::SoracloudRuntimeInrou::default();
     let mut manager = SoracloudRuntimeManager::new(config.clone(), test_state())
-        .preflight_startup()
+        .preflight_startup(&StorageConfig::builder().enabled(false).build())
         .expect("disabled Inrou needs no host launcher");
     manager
         .qualify_inrou_startup_capability()
@@ -863,7 +863,7 @@ fn inrou_startup_qualification_rejects_configuration_drift() {
             .to_string()
             .contains("changed after startup qualification")
     );
-    assert_eq!(manager.inrou_startup_qualified_config, Some(config));
+    assert_eq!(manager.inrou_startup_checked_config, Some(config));
 }
 #[test]
 fn inrou_startup_qualification_failure_never_publishes_a_qualification() {
@@ -874,8 +874,219 @@ fn inrou_startup_qualification_failure_never_publishes_a_qualification() {
     config.egress.default_allow = true;
     let mut manager = SoracloudRuntimeManager::new(config, test_state());
     assert!(manager.qualify_inrou_startup_capability().is_err());
-    assert!(manager.inrou_startup_qualified_config.is_none());
+    assert!(manager.inrou_startup_checked_config.is_none());
     assert!(manager.inrou_startup_capability.is_none());
+}
+#[test]
+fn inrou_validator_preflight_rejects_uncertain_custody_and_invalid_configuration() -> Result<()> {
+    let temp = canonical_runtime_fixture_tempdir()?;
+    let config = test_runtime_manager_config(canonical_test_runtime_state_dir(&temp)?)
+        .with_local_host_identity(ALICE_ID.clone(), canonical_inrou_test_peer_id());
+    let mut manager = SoracloudRuntimeManager::new(config, test_state());
+    let error = manager
+        .fence_failed_inrou_startup(eyre::eyre!("probe failed"), |_| {
+            eyre::bail!("worker remains")
+        })
+        .expect_err("startup must fail when worker custody is uncertain");
+    assert!(format!("{error:#}").contains("worker remains"));
+    assert!(manager.inrou_startup_checked_config.is_none());
+    manager.config.inrou.portable_vm_gid = None;
+    assert!(attest_inrou_startup_vacancy(&manager.config.inrou).is_err());
+    let storage = StorageConfig::builder().enabled(false).build();
+    assert!(manager.preflight_startup(&storage).is_err());
+    Ok(())
+}
+#[tokio::test(flavor = "multi_thread")]
+async fn inrou_failed_preflight_fences_still_assigned_host_and_submits_withdrawal() -> Result<()> {
+    let mut state = test_state();
+    let bundle = sample_inrou_test_bundle()?;
+    let peer = canonical_inrou_test_peer_id();
+    let isa = current_host_inrou_guest_isa().expect("supported host ISA");
+    {
+        let world = &mut Arc::get_mut(&mut state).expect("unique test state").world;
+        insert_service_revision_fixture(world, &bundle);
+        insert_service_deployment_fixture(world, &bundle, sample_deployment_state(&bundle));
+    }
+    insert_local_inrou_service_placement_fixture(&mut state, &bundle, peer, isa);
+    insert_local_inrou_host_capability_fixture(&mut state, &bundle, peer, isa);
+    push_committed_test_block_hash(&mut state, 1)?;
+    let temp = canonical_runtime_fixture_tempdir()?;
+    let config = test_runtime_manager_config(canonical_test_runtime_state_dir(&temp)?)
+        .with_local_host_identity(ALICE_ID.clone(), peer);
+    let storage = StorageConfig::builder()
+        .enabled(false)
+        .data_dir(temp.path().join("missing-receipts"))
+        .build();
+    let manager = SoracloudRuntimeManager::new(config, state);
+    #[cfg(not(target_os = "linux"))]
+    let manager = manager.preflight_startup(&storage)?;
+    #[cfg(target_os = "linux")]
+    let manager = {
+        let mut manager = manager;
+        // The privileged cgroup and slot-lock checks run only in the KVM suite.
+        manager.fence_failed_inrou_startup(eyre::eyre!("missing receipts"), |_| Ok(()))?;
+        manager
+    };
+    // An ordinary repeated check must never re-enable a fenced process.
+    let manager = manager.preflight_startup(&storage)?;
+    assert!(manager.inrou_startup_capability.is_none());
+    assert!(manager.operator_preseed_store.is_none());
+    assert_eq!(manager.hosted_http_concurrency_limit(), 0);
+    let sink = Arc::new(StartupQualifiedSmokeRuntimeMutationSink::default());
+    let mut supervisor = Supervisor::new();
+    let shutdown = supervisor.shutdown_signal();
+    let (handle, child) = manager
+        .with_mutation_sink(sink.clone())
+        .start(shutdown.clone())?;
+    supervisor.monitor(child);
+    assert!(sink.inner.submitted_inrou_host_capabilities().is_empty());
+    assert_eq!(sink.inner.submitted_inrou_host_withdrawals(), 1);
+    assert_eq!(sink.inner.submitted_inrou_placement_reconciles(), 1);
+    assert!(
+        !handle
+            .snapshot
+            .read()
+            .services
+            .contains_key(bundle.service.service_name.as_ref())
+    );
+    shutdown.send();
+    supervisor
+        .start()
+        .await
+        .map_err(|error| eyre::eyre!("{error:?}"))?;
+    Ok(())
+}
+#[test]
+fn inrou_stale_application_preseed_retries_startup_only_after_vacancy() -> Result<()> {
+    let temp = canonical_runtime_fixture_tempdir()?;
+    let state_dir = canonical_test_runtime_state_dir(&temp)?;
+    let kernel = state_dir.join("vmlinux");
+    let rootfs = state_dir.join("rootfs.ext4");
+    fs::write(&kernel, b"trusted-kernel")?;
+    fs::write(&rootfs, b"trusted-rootfs")?;
+    let isa = current_host_inrou_guest_isa().expect("supported guest ISA");
+    let peer = canonical_inrou_test_peer_id();
+    let (store, guest) =
+        create_portable_inrou_operator_preseed_artifact(&temp, isa, &kernel, &rootfs, None)?;
+    let stale = b"previous application revision";
+    let (plan, manifest) = build_sorafs_manifest(stale)?;
+    ingest_operator_preseed_payload(&store, &plan, &manifest, stale)?;
+    let mut bundle = sample_inrou_test_bundle()?;
+    let image = bundle
+        .container
+        .inrou
+        .as_mut()
+        .expect("guest manifest")
+        .guest_images
+        .get_mut(&isa)
+        .expect("assigned image");
+    image.published_artifact = guest.clone();
+    image.initrd_image_path = None;
+    bundle.container.bundle_hash = Hash::new(b"current application revision");
+    bundle.service.container.manifest_hash = bundle.container_manifest_hash();
+    let mut deterministic = load_deployment_bundle_fixture()?;
+    deterministic.service.service_name = "independent_ivm".parse()?;
+    let mut state = test_state();
+    {
+        let world = &mut Arc::get_mut(&mut state).expect("unique test state").world;
+        for service in [&bundle, &deterministic] {
+            insert_service_revision_fixture(world, service);
+            insert_service_deployment_fixture(world, service, sample_deployment_state(service));
+        }
+    }
+    insert_local_inrou_service_placement_fixture(&mut state, &bundle, peer, isa);
+    insert_local_inrou_host_capability_fixture(&mut state, &bundle, peer, isa);
+    push_committed_test_block_hash(&mut state, 1)?;
+    let config = test_runtime_manager_config_with_trusted_guest(state_dir, guest)
+        .with_local_host_identity(ALICE_ID.clone(), peer);
+    let sink = Arc::new(RecordingRuntimeMutationSink::default());
+    let mut manager = inrou_capability_unit_test_manager(config, state)
+        .with_operator_preseed_store(
+            Arc::clone(&store),
+            qualified_test_operator_preseed_manifests(&store),
+        )?
+        .with_mutation_sink(sink.clone());
+    manager.ensure_trusted_inrou_guest_artifact_preseeded()?;
+    manager.inrou_startup_checked_config = Some(manager.config.clone());
+    let mut manager = Arc::new(manager);
+    fs::create_dir_all(manager.artifacts_root())?;
+    let snapshot = {
+        let view = manager.state.view();
+        build_runtime_snapshot(
+            &view,
+            &collect_service_revision_registry(&view),
+            (&manager.config.state_dir, &manager.artifacts_root()),
+            &manager.config.cache_budgets,
+            manager.config.local_validator_account_id.as_ref(),
+            manager.config.local_peer_id.as_deref(),
+            true,
+        )?
+    };
+    let failed_hydration = |manager: &SoracloudRuntimeManager| {
+        manager
+            .hydrate_missing_artifacts(&manager.state.view(), &snapshot)
+            .wrap_err("initial reconciliation")
+            .expect_err("the old application's qualification must never authorize the new one")
+    };
+    let error = failed_hydration(&manager);
+    assert_report_contains(&error, "no exact current operator-preseed qualification");
+    let blocked =
+        SoracloudRuntimeManager::retry_after_inrou_hydration_failure(&mut manager, error, |_| {
+            eyre::bail!("unproven worker custody")
+        })
+        .expect_err("a hosting failure cannot excuse an unproven shutdown");
+    assert_report_contains(&blocked, "unproven worker custody");
+    let error = failed_hydration(&manager);
+    SoracloudRuntimeManager::retry_after_inrou_hydration_failure(&mut manager, error, |_| Ok(()))?;
+    assert_eq!(manager.hosted_http_concurrency_limit(), 0);
+    assert!(manager.operator_preseed_store.is_none());
+    assert_eq!(sink.submitted_inrou_host_withdrawals(), 1);
+    assert!(sink.submitted_inrou_host_capabilities().is_empty());
+    let snapshot = manager.snapshot.read();
+    assert!(
+        !snapshot
+            .services
+            .contains_key(bundle.service.service_name.as_ref())
+    );
+    assert!(
+        snapshot
+            .services
+            .contains_key(deterministic.service.service_name.as_ref())
+    );
+    Ok(())
+}
+#[test]
+fn inrou_hydration_retry_preserves_independent_startup_errors() -> Result<()> {
+    let mut state = test_state();
+    let deterministic = load_deployment_bundle_fixture()?;
+    insert_service_deployment_fixture(
+        &mut Arc::get_mut(&mut state).expect("unique test state").world,
+        &deterministic,
+        sample_deployment_state(&deterministic),
+    );
+    let temp = canonical_runtime_fixture_tempdir()?;
+    let mut manager = Arc::new(inrou_capability_unit_test_manager(
+        test_runtime_manager_config(canonical_test_runtime_state_dir(&temp)?),
+        state,
+    ));
+    let deterministic_error = manager
+        .initialize_for_startup()
+        .expect_err("the deterministic deployment has no committed revision");
+    let error = SoracloudRuntimeManager::retry_after_inrou_hydration_failure(
+        &mut manager,
+        deterministic_error,
+        |_| panic!("a deterministic failure must not trigger a hosting retry"),
+    )
+    .expect_err("unrelated errors must propagate");
+    assert_report_contains(&error, "references missing current admitted revision");
+    let error = SoracloudRuntimeManager::retry_after_inrou_hydration_failure(
+        &mut manager,
+        eyre::eyre!(AssignedInrouHydrationFailure),
+        |_| Ok(()),
+    )
+    .expect_err("the fenced retry must still verify every independent deployment");
+    assert_report_contains(&error, "references missing current admitted revision");
+    Ok(())
 }
 #[test]
 fn inrou_capability_activates_only_after_exact_host_preflight() {
@@ -1614,6 +1825,45 @@ fn build_runtime_snapshot_projects_authoritative_inrou_placement() -> Result<()>
         selected_guest_isa
     );
     assert_eq!(plan.health_status, SoraServiceHealthStatusV1::Hydrating);
+    // A process restart can retain the placement. Its old listener and health
+    // must never be copied into the new process generation's replica state.
+    let service_dir = Path::new(&plan.materialization_dir);
+    fs::create_dir_all(service_dir)?;
+    let old_url = "http://127.0.0.1:5353";
+    write_hosted_http_runtime_state(
+        service_dir,
+        (
+            &plan.service_name,
+            &plan.service_version,
+            expected_process_generation + 1,
+        ),
+        SoraServiceHealthStatusV1::Healthy,
+        (Some(old_url), Some(123)),
+        0,
+        None,
+        vec![SoracloudHostedHttpReplicaRuntimeStateV1 {
+            replica_slot: replica.replica_slot,
+            placement_incarnation: replica.placement_incarnation.clone(),
+            health_status: SoraServiceHealthStatusV1::Healthy,
+            listen_base_url: Some(old_url.to_owned()),
+            pid: Some(123),
+            last_error: None,
+            updated_at_ms: 1,
+        }],
+    )?;
+    let refreshed = build_runtime_snapshot(
+        &view,
+        &bundle_registry,
+        (&config.state_dir, &config.state_dir.join("artifacts")),
+        &config.cache_budgets,
+        config.local_validator_account_id.as_ref(),
+        config.local_peer_id.as_deref(),
+        true,
+    )?;
+    let observed = &refreshed.services[&plan.service_name][&plan.service_version].local_replicas[0];
+    assert_eq!(observed.health_status, SoraServiceHealthStatusV1::Hydrating);
+    assert!(observed.listen_base_url.is_none());
+    assert!(observed.pid.is_none());
     Ok(())
 }
 #[test]
@@ -1781,14 +2031,24 @@ fn reconcile_error_quarantines_existing_inrou_worker_and_snapshot_plan() -> Resu
             bundle.service.service_name.as_ref(),
         ),
     };
+    #[cfg(not(target_os = "linux"))]
     let child = Command::new("/bin/sleep")
         .arg("60")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()?;
+    #[cfg(target_os = "linux")]
+    let child = {
+        // A reaped direct child without a lifetime cgroup is insufficient
+        // evidence of teardown. This fixture uses no privileged operations.
+        let mut child = Command::new("/bin/true").spawn()?;
+        child.wait()?;
+        child
+    };
     let child_pid = child.id();
     let worker = HostedHttpWorker {
+        shutdown: HostedHttpWorkerShutdown::Running,
         cache_key,
         child,
         log_drains: Vec::new(),
@@ -1806,18 +2066,35 @@ fn reconcile_error_quarantines_existing_inrou_worker_and_snapshot_plan() -> Resu
         #[cfg(target_os = "linux")]
         cgroup: None,
     };
-    let manager = SoracloudRuntimeManager::new(config, Arc::clone(&state));
+    let sink = Arc::new(RecordingRuntimeMutationSink::default());
+    let manager =
+        SoracloudRuntimeManager::new(config, Arc::clone(&state)).with_mutation_sink(sink.clone());
     *manager.snapshot.write() = snapshot;
     manager
         .hosted_http_workers
         .lock()
         .insert(reporter_key, Arc::new(parking_lot::Mutex::new(worker)));
+    #[cfg(target_os = "linux")]
+    {
+        let error = manager
+            .reconcile_hosted_http_workers(&state.view(), &SoracloudRuntimeSnapshot::default())
+            .expect_err("terminal reporting requires proven cgroup teardown");
+        assert!(format!("{error:#}").contains("lifetime cgroup"));
+        assert!(sink.submitted_service_lease_usage().is_empty());
+    }
     fs::write(&state_dir, b"not a directory")?;
 
     let _reconcile_error = manager
         .reconcile_once()
         .expect_err("an unusable runtime state directory must fail reconciliation");
+    #[cfg(not(target_os = "linux"))]
     assert!(manager.hosted_http_workers.lock().is_empty());
+    #[cfg(target_os = "linux")]
+    {
+        assert_eq!(manager.hosted_http_workers.lock().len(), 1);
+        assert!(manager.reconcile_once().is_err());
+        assert!(sink.submitted_service_lease_usage().is_empty());
+    }
     assert!(
         manager.snapshot.read().services.values().all(|versions| {
             versions

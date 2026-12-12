@@ -1,13 +1,14 @@
 # Taikai Segment Envelope V1
 
-_Status: Draft update 2026-03-24 (TRM/SSM spec minted)_ — Owners: Media Platform WG / DA Program / Networking TL  
+_Implementation contract for live publication, signed media and window checkpoints._
 Related roadmap item: **SNNet-13 Taikai mass-broadcast platform**
 
 The Taikai Segment Envelope (TSE) is the canonical metadata record that binds a
 live broadcast segment to its deterministic data availability artefacts and
-playback descriptors. Publishers emit one envelope per CMAF fragment (per
-rendition) once the ingest service has persisted the payload into SoraFS and
-computed the manifest commitments. Downstream consumers (gateways, SDKs,
+playback descriptors. Publishers prepare one envelope per CMAF fragment per
+rendition and sign its digest before submission. Torii reconstructs the
+envelope and verifies the signed commitments before accepting the fragment.
+Downstream consumers (gateways, SDKs,
 analytics) rely on the envelope to stitch manifests, CAR archives, and
 instrumentation without re-deriving ingest metadata.
 
@@ -22,16 +23,16 @@ tooling.
 | Field | Type | Description |
 | --- | --- | --- |
 | `version` | `u16` | Envelope format version. V1 hard-codes this to `1`. |
-| `event_id` | `TaikaiEventId` | Stable identifier for the broadcast (conference, launch, etc.). Backed by the canonical `Name` type so governance naming rules apply. |
+| `event_id` | `TaikaiEventId` | Stable identifier for the broadcast (conference, launch, etc.). Uses the canonical `Name` syntax within the publisher’s stream. |
 | `stream_id` | `TaikaiStreamId` | Logical feed within the event (e.g., `stage-a`, `backstage`, `sign-language`). |
 | `rendition_id` | `TaikaiRenditionId` | CMAF ladder rung; one envelope is emitted for every rendition of the segment. |
-| `track` | `TaikaiTrackMetadata` | Codec + bitrate metadata. `TaikaiCodec` enumerates governance-approved codecs (`AvcHigh`, `HevcMain10`, `Av1Main`, `AacLc`, `Opus`) with a `Custom(String)` escape hatch. Optional resolution (`TaikaiResolution`) and channel layout (`TaikaiAudioLayout`) fields capture video and audio specifics. |
+| `track` | `TaikaiTrackMetadata` | Codec + bitrate metadata. `TaikaiCodec` enumerates supported codecs (`AvcHigh`, `HevcMain10`, `Av1Main`, `AacLc`, `Opus`) with a `Custom(String)` escape hatch. Optional resolution (`TaikaiResolution`) and channel layout (`TaikaiAudioLayout`) fields capture video and audio specifics. |
 | `segment_sequence` | `u64` | Monotonic counter per rendition. Used for CAR index ordering and loss detection. |
 | `segment_start_pts` | `SegmentTimestamp` | Presentation timestamp offset (microseconds since stream origin). Drives time-based indexes and player seeking. |
 | `segment_duration` | `SegmentDuration` | Presentation duration (microseconds). Ensures manifests and CMAF chunk boundaries align. |
 | `wallclock_unix_ms` | `u64` | Unix timestamp (milliseconds) when the segment left the encoder, establishing cross-region ordering for analytics. |
 | `ingest` | `TaikaiIngestPointer` | Links to deterministic ingest artefacts: manifest hash (`BlobDigest`), storage ticket (`StorageTicketId`), chunk Merkle root (`BlobDigest`), chunk count, and the CAR pointer (`TaikaiCarPointer`). |
-| `instrumentation` | `TaikaiInstrumentation` | Optional telemetry hints (encoder→ingest latency, ingest node identifier). |
+| `instrumentation` | `TaikaiInstrumentation` | Optional telemetry hints for latency, live-edge drift and ingest node identity. |
 | `metadata` | `ExtraMetadata` | Open metadata channel with governance-aware visibility controls, shared with other DA artefacts. |
 
 ### CAR Pointer
@@ -44,16 +45,17 @@ CAR commitments even when byte-streaming the archive.
 
 ### Instrumentation
 
-`TaikaiInstrumentation` starts with two optional hints:
+`TaikaiInstrumentation` carries three optional hints.
+
 - `encoder_to_ingest_latency_ms`: duration between encoder output and Torii
   ingest acceptance.
+- `live_edge_drift_ms`: signed drift at ingest. Negative values indicate
+  that the fragment is ahead of the live edge.
 - `ingest_node_id`: identifier for the ingest worker that sealed the segment.
-
-Additional metrics can extend the struct in future revisions without breaking
 
 ## Indices and Determinism
 
-The ingest service will emit two canonical indexes backed by the envelope:
+The ingest service derives two canonical keys from the envelope.
 
 1. **Time index** — keyed by `(event_id, stream_id, rendition_id,
    segment_start_pts)` to drive fast range scans when a player resumes at `t`.
@@ -61,8 +63,9 @@ The ingest service will emit two canonical indexes backed by the envelope:
    ingest.car.cid_multibase)` for deterministic CAR lookups and provenance
    auditing.
 
-Both indexes use the envelope payload verbatim (no recomputed hashes) so every
-consumer observes identical ordering and digest bindings.
+The keys are local to the stream. Consumers that index multiple streams must
+also scope lookups by the signed opening transaction hash, since publishers
+can reuse event, stream and rendition names.
 
 Helper types in `iroha_data_model::taikai` capture these keys explicitly:
 
@@ -75,11 +78,16 @@ persist the indices without reassembling tuples manually.
 
 ### Required Ingest Metadata
 
-`/v1/da/ingest` expects Taikai uploads to provide the following metadata keys
-(all values encoded as UTF-8 strings inside `ExtraMetadata`):
+For live publication, `/v1/da/ingest` requires the caller's canonical
+`DaManifestV1` bytes in `norito_manifest`. Entries in `ExtraMetadata` use
+UTF-8 strings except for the two binary manifests below. Add those after
+preparing the DA manifest and before signing the outer request.
 
 | Key | Value | Notes |
 | --- | --- | --- |
+| `taikai.stream_transaction` | Canonical signed transaction hash from stream opening | Required for live ingest |
+| `taikai.ssm` | Norito bytes of `TaikaiSegmentSigningManifestV1` | Required for every segment |
+| `taikai.trm` | Norito bytes of `TaikaiRoutingManifestV1` | Only on the segment that closes a routing window |
 | `taikai.event_id` | Event name (`Name` rules apply) | Required |
 | `taikai.stream_id` | Stream identifier (`Name`) | Required |
 | `taikai.rendition_id` | Rendition identifier (`Name`) | Required |
@@ -101,8 +109,8 @@ independent. The former orders one rendition; the latter is the replay nonce
 for the whole `(lane_id, epoch)` request stream. Publishers must not force the
 two counters to match, particularly when interleaving multiple renditions.
 
-The CLI bundler can emit this JSON map via `--ingest-metadata-out`, ensuring the
-exact key spellings required by Torii.
+The CLI bundler emits the segment fields via `--ingest-metadata-out`.
+The publishing watcher adds the opening reference and signs the media.
 
 Prometheus exports `taikai_ingest_live_edge_drift_signed_ms` to retain the signed
 drift reported in these fields. The histogram `taikai_ingest_live_edge_drift_ms`
@@ -123,19 +131,38 @@ continues to track absolute magnitudes for latency bucketing.
 - The `metadata` field reuses the DA `ExtraMetadata` container, so existing
   governance-only encryption semantics apply.
 
-## Producer Responsibilities
+## Opening and publishing a stream
 
-1. Complete DA ingest for the segment and obtain the canonical `DaManifestV1`
-   hash + storage ticket.
-2. Compute the CAR digest/CID using `sorafs_car::CarWriter` and populate
-   `TaikaiCarPointer`.
-3. Populate the envelope fields and sign or attest as per GAR v2 policy (to be
-   finalised alongside SNNet-9).
-4. Persist the envelope in the publisher log, enqueue it for the SoraNS anchor
-   service, and push it to downstream SDKs.
-5. Include the metadata keys above when submitting the CMAF payload to
-   `/v1/da/ingest`. The bundler's `--ingest-metadata-out` file can be fed into
-   the ingest client as-is.
+Anyone can open a stream. The publisher signs one ordinary transaction with
+`taikai.event_id` and `taikai.stream_id` as JSON strings and `taikai.lane_id`
+as an unsigned JSON integer. The CLI uses a log instruction. Torii verifies
+the successful execution and positive Nexus fee receipt against the signed
+transaction and committed height. A rejected call, a zero fee or a hash
+without authenticated history grants no rights. The ordinary signed fee
+intent determines who settles the charge, including sponsored payment.
+
+The full transaction hash identifies the stream. Event and stream names can
+repeat across publishers. Opening needs no producer roster, council signature,
+GAR or SoraNS registration. A publisher cannot use this path to claim a
+global registry alias. The transaction authority, signed request owner, HTTP
+principal and signing manifest publisher must agree.
+
+1. Prepare the canonical manifest, ticket and envelope with
+   `sorafs_car::taikai_publication::prepare_publication`. Fixed-width DA chunks
+   determine the PoR root and chunk count. The SF-1 CAR has its own boundaries.
+2. Sign the SSM over the stream reference and exact commitments. Sign the DA
+   request after inserting the SSM and any closing TRM. Multipart uploads
+   carry the same transaction hash on each part and again on completion.
+3. Authenticate the operator receipt and sign the returned pin scope and
+   commitment digest. Resubmit the same content with these witnesses.
+   `published` confirms the local pin. Independent custody requires separate
+   replication and readback evidence.
+
+The per-stream DA sequence begins at zero. The replay epoch uses the low
+56 bits of the first eight hash bytes interpreted little-endian and a high
+byte of `0xfa`. Torii reserves this range for stream cursors. The prefix
+confers no authority. Every request verifies the full hash. Keep the same
+journal across restarts and all renditions of a stream.
 
 ## Bundler CLI
 
@@ -277,7 +304,7 @@ taikai-trm-<lane>-<epoch>-<sequence>-<storage_ticket>-<fingerprint>.norito
 
 These files mirror the manifest/PDP spool and provide the inputs required by
 the SoraNS anchor service; the SSM file contains the Norito-encoded
-`TaikaiSegmentSigningManifestV1` (including alias proofs) that was verified
+`TaikaiSegmentSigningManifestV1` (including the opening transaction reference) that was verified
 during admission, and the optional TRM file persists the
 `TaikaiRoutingManifestV1` window when publishers provide `taikai.trm`
 metadata. Configure Torii with `torii.da_ingest.taikai_anchor` (`endpoint`,
@@ -287,6 +314,29 @@ background uploader that periodically scans the spool and POSTs Taikai payloads
 to the anchor endpoint. Production endpoints must use HTTPS; plain HTTP is
 accepted only for loopback hosts. The worker does not follow redirects and the
 request timeout covers both upload and receipt download.
+
+#### Anchor request and delivery order
+
+Torii sends a JSON object with `base_id`, `envelope_base64`, `indexes` and
+`ssm_base64`. A checkpoint also carries `trm_base64`, `lineage_hint` and
+`window_seal` together. Binary fields use padded standard Base64 of the exact
+framed Norito bytes. The maximum encoded request is 16 MiB. `base_id` is the
+spool identifier encoded in lowercase hexadecimal with hyphens separating
+the DA lane (8 digits), epoch (16), DA sequence (16), storage ticket (64)
+and replay fingerprint (64). The receiver reads this identifier directly from
+the POST body. Media sequence numbers have a separate scope.
+
+The durable `taikai-ready-<base_id>.ok` marker contains exactly
+`fragment-v1\n` or `window-v1\n` (one final LF). A checkpoint missing its
+TRM or lineage hint stays pending even if both files disappear.
+
+At each poll the worker selects ready envelopes in ascending `base_id` order
+up to the highest identifier observed on the first scan. It selects up to
+1,024 filenames per scan and processes pages of 16. Up to eight bodies
+can be prepared while eight are in delivery. Only one checkpoint POST may
+be in flight. Independent fragments may complete out of order. Failed
+candidates remain eligible for the next poll while later pages continue.
+Responses outside HTTP 2xx fail delivery, including redirects.
 
 #### Signed anchor acknowledgement contract
 
@@ -317,10 +367,12 @@ pinned signature, then durably creates the no-clobber
 companions. Restart and retention scans repeat the same verification against
 the request capture. Empty bodies, status-only replies, legacy timestamp
 markers, mismatched IDs or digests, wrong signers, and malformed receipts never
-count as delivery. Existing invalid `.ok` markers are quarantined as
-`taikai-anchor-<base_id>.ok.invalid-<blake3>`; the source upload remains pending
-and the scan continues with other entries. There is no timestamp or file
-presence fallback.
+count as delivery. The worker quarantines invalid, readable markers as
+`taikai-anchor-<filename_digest>.invalid-<marker_digest>` using lowercase
+BLAKE3 digests of the complete file name and contents. The source upload
+remains pending and the scan continues with other entries. For retired
+uploads Torii retains the newest 64 verified receipt and request pairs by
+`(acknowledged_unix_secs, base_id)`.
 
 ## Consumer Expectations
 
@@ -355,7 +407,7 @@ can verify before delivering segments.
 | `stream_id` | `TaikaiStreamId` | Logical stream (`stage-a`, `sign-language`, etc.). |
 | `segment_window` | `SegmentWindow` (`first` \| `last`) | Inclusive sequence range covered by this manifest. |
 | `renditions` | `Vec<TaikaiRenditionRouteV1>` | Per-rendition routing records (see below). |
-| `alias_binding` | `TaikaiAliasBinding` | Human-readable anchor (`docs.taikai`, `launch.sora`) plus SoraNS namespace + TTL. |
+| `alias_binding` | `TaikaiAliasBinding` | Stream-local routing identity derived from the opening transaction. |
 
 `TaikaiRenditionRouteV1` entries carry:
 
@@ -367,9 +419,10 @@ can verify before delivering segments.
 | `availability_class` | `TaikaiAvailabilityClass` | `Hot`, `Warm`, or `Cold` replication policy. |
 | `ssm_range` | `RangeInclusive<u64>` | Segment sequences for which SSMs must be available. |
 
-`TaikaiAliasBinding` reuses the existing SoraNS alias proof vocabulary
-(`AliasBindingV1`, `AliasProofBundleV1`) but adds Taikai-specific metadata so
-gateways can emit meaningful `Sora-Name` and `Sora-Proof` headers for viewers.
+`TaikaiStreamBindingV1::alias_binding()` sets the namespace to `taikai`,
+the name to the lowercase hex transaction hash, and the proof bytes to the
+raw hash. These fields scope the lineage and media slots. The fee receipt
+comes from committed execution history.
 
 #### Validation rules
 
@@ -394,6 +447,72 @@ rails as the runtime. When manifests fail validation, the CLI surfaces
 actionable errors and Torii logs the offending rendition/window pair so
 publishers can correct their automation before retrying.
 
+#### Sealed routing windows
+
+Torii records one immutable, pin-authorized media slot at
+`taikai/window-slots/<position>/<slot>.json`. Both digests use lowercase
+hexadecimal. Each position groups up to 32 renditions of one media sequence.
+Writers stage files separately in `taikai/window-staging/<stripe>`, keyed
+by the first byte of the slot digest. An interrupted write can leave one
+temporary file per stripe. The next writer reconciles it under the stripe
+lock before publishing. An exact replay succeeds. A different envelope for the same slot
+fails even if the DA replay coordinates changed. Each record is bounded to
+1 KiB. A committed checkpoint closes all media sequences through its
+inclusive end for that stream, including across restarts and changes in
+rendition names. The replay boundary lives in the durable lineage record.
+
+After validating the signed checkpoint acknowledgement against the exact
+captured request, Torii checks the local lineage and retires only slots
+matching records in the acknowledged seal. Torii then removes the empty
+position directories. Interrupted removal can resume with missing slots or
+positions. A fragment acknowledgement alone never retires a slot.
+Streams without checkpoints retain individual slot evidence.
+
+Each confirmed pin also has a 32-byte digest under
+`taikai-published/<storage_ticket>`. It commits to the exact Norito pin
+scope and the BLAKE3 digests of the SSM and any TRM, using BLAKE3
+derive-key context `iroha.taikai.published-pin.v1`. A verified retry
+can recover the result after checkpoint cleanup without recreating a
+slot. Source quota charges two additional 4 KiB blocks per Taikai
+reservation for this record and its directory entry. Source reclamation
+removes the record only after finalized chain time reaches the lease
+deadline and no reader or writer holds the source.
+
+A closing TRM must contain 1–32 distinct renditions. Torii requires one
+slot for every sequence in every advertised `ssm_range`. The union of the
+ranges must cover the manifest window. Every slot already published at a
+position in the window must appear in the corresponding rendition's range.
+Torii repeats this check under the stream lock before closing the window.
+A pending proposal alone does not occupy a slot. Each route's last slot must match
+both `latest_manifest_hash` and `latest_car`. The submitting segment ends
+its route and the manifest window. During admission Torii may use that
+segment in memory for its own slot. Missing predecessors prevent lineage
+advancement and the publisher can retry once they are pinned. The anchor
+worker reconstructs the window exclusively from durable slots, including
+the closing segment, before posting.
+
+`window_seal` contains `version` (1), `trm_hash`, `root`, and `records`.
+Each array element contains a `digest` and a `record` object with `slot`,
+`rendition`, `sequence`, `envelope_hash`, `manifest_hash`, and `car`
+(`TaikaiCarPointer`). Digest fields use the Norito JSON encoding of
+`BlobDigest`. The hashes of the TRM and envelope are BLAKE3 over their
+canonical framed Norito bytes. To reproduce the commitments, concatenate
+the following binary inputs in order, using raw 32-byte digests, unsigned
+64-bit little-endian integers and BLAKE3 derive-key mode with the indicated
+context strings.
+
+| Commitment | Context | Input |
+| --- | --- | --- |
+| Local position | `iroha.taikai.media-position.v1` | Alias namespace, alias name, event and stream, each a byte length followed by UTF-8 bytes, then media sequence. |
+| `slot` | `iroha.taikai.media-slot.v1` | Alias namespace, alias name, event, stream and rendition, each a byte length followed by UTF-8 bytes, then media sequence. |
+| `digest` | `iroha.taikai.media-record.v1` | Slot, envelope hash, manifest hash, CAR digest, CAR size in bytes and the UTF-8 multibase CID. |
+| `root` | `iroha.taikai.window-seal.v1` | TRM hash followed by record digests in ascending rendition identifier order and then ascending media sequence order. |
+
+The receiver can recompute the slot identities, coverage, heads and root
+from the TRM and seal. The signed acknowledgement binds the exact POST
+bytes, including this index. Playback still requires independent retrieval
+and verification of the referenced media.
+
 ### Alias rotation telemetry
 
 Every accepted TRM now produces deterministic telemetry so operators can audit
@@ -417,22 +536,21 @@ Torii persists a lineage ledger for every alias under
 `taikai-trm-state-<alias_slug>.json`. Each record captures the alias namespace,
 alias name, last `segment_window`, manifest digest, and the time the manifest
 was accepted. When `/v1/da/ingest` receives a TRM for a given alias it loads the
-cached record and rejects the submission if the manifest digest matches the last
-accepted digest or if the new window overlaps the stored range. This ensures
-publishers can only advance windows forward and prevents replaying stale
-manifests.
+cached record. The first window starts at zero. Every new window must begin
+one sequence after the previous end. A previously accepted digest cannot
+advance the lineage a second time.
 
-In addition, every queued Taikai artefact now includes a lineage hint stored at
+Each queued checkpoint includes a lineage hint stored at
 `taikai-lineage-<lane>-<epoch>-<sequence>-<storage_ticket>-<fingerprint>.json`.
 The anchor worker reads this file and adds a `lineage_hint` object to the POST
-payload alongside `envelope_base64`, `indexes`, `ssm_base64`, and `trm_base64`.
+payload alongside the routing manifest and window seal.
 The hint has the shape:
 
 ```json
 {
   "version": 1,
-  "alias_namespace": "sora",
-  "alias_name": "docs",
+  "alias_namespace": "taikai",
+  "alias_name": "73146e3619ea586c24b5ce715debb09342d3fd31267e14534ffd03886620dd89",
   "previous_manifest_digest_hex": "cafebabe...",
   "previous_window_start_sequence": 1201,
   "previous_window_end_sequence": 1320,
@@ -441,11 +559,11 @@ The hint has the shape:
 ```
 
 When an alias has no prior TRM the `previous_*` fields are `null`. Anchors and
-governance tooling can use this hint to confirm that windows are rolling forward
+monitoring tools can use this hint to confirm that windows are rolling forward
 and to reconcile the routing manifest history without re-reading the lineage
 ledger.
 
-#### Anchor governance evidence bundle
+#### Anchor evidence bundle
 
 Roadmap SN13-C now requires SoraNS anchors to preserve both the persisted
 lineage ledger (`taikai-trm-state-<alias_slug>.json`) and the emitted hint for
@@ -459,7 +577,7 @@ every routing window. Operators should:
    files.
 3. Hash each artefact and record it in the
    [`taikai_anchor_lineage_packet.md`](../fixtures/documentation/taikai_anchor_lineage_packet.md)
-   template so governance packets can assert which manifest window superseded
+   template so audit records can assert which manifest window superseded
    the previous one. The template mirrors the repo evidence workflow, so you
    can reuse `scripts/repo_evidence_manifest.py` to produce a manifest covering
    the lineage ledger, hint, POST capture, and GAR/TRM digests.
@@ -477,7 +595,7 @@ windows. The panel plots `increase(taikai_trm_alias_rotations_total[5m])`
 grouped by alias so operators can verify that new TRMs land at the cadence
 promised in SN13-C. Wire alerts to fire when no rotations occur within the
 expected timebox or when multiple rotations hit the same alias within a short
-interval—both conditions indicate lineage mismatches that require governance
+interval—both conditions indicate lineage mismatches that require operator
 review.
 
 ### Segment Signing Manifest (SSM)
@@ -492,96 +610,24 @@ review.
 | `publisher_key` | `PublicKey` | Key used to sign the SSM. |
 | `signature` | `SignatureOf<TaikaiSegmentSigningBodyV1>` | Detached signature covering the fields above. |
 | `signed_unix_ms` | `u64` | Non-zero millisecond timestamp when the signature was produced. |
-| `alias_binding` | `TaikaiAliasBinding` | Alias namespace, name, and proof stapled into `Sora-Proof` headers. |
+| `segment_sequence` | `u64` | Per-rendition sequence authenticated by the signature. |
+| `stream` | `TaikaiStreamBindingV1` | Full signed transaction hash of the paid stream opening. |
 
-SSMs bundle the exact bytes that the publisher signed, avoiding opportunistic
-hash recomputation inside Torii or the anchor service. The `alias_proof` field
-lets gateways propagate the proof they received from SoraNS without fetching it
-out-of-band, reducing ingress load during large Taikai launches.
+The signature covers every body field. The publisher supplies the exact
+Norito-encoded manifest, including a positive issuance time. Torii rebuilds
+its commitments and verifies the publisher and envelope before assigning
+a replay identity. The outer request also authenticates the optional TRM.
+Only the producer can close a window. Torii checks coverage before accepting
+the request and persists a media slot only after pin authorization.
 
-### Publisher Signing & SoraNS Anchoring
+### Live publication and storage
 
-1. **Manifest and envelope finalisation** — Before admission, the publisher
-   builds the complete `DaManifestV1`, assigns a non-zero `issued_at_unix`, and
-   derives the envelope and CAR commitments. Torii recomputes every manifest
-   field and the storage ticket, but preserves that caller-supplied Taikai
-   issuance time in the canonical manifest bytes.
-2. **Alias proof acquisition** — The publisher requests an alias proof from the
-   SoraNS service (`POST /v1/sorans/alias_proof`) for the canonical manifest CID.
-   This must precede signing because the complete alias binding is part of the
-   signed SSM body.
-3. **SSM construction and ingest** — The publisher builds and signs
-   `TaikaiSegmentSigningManifestV1` using the envelope hash, manifest hash, CAR
-   digest, alias proof, and publisher metadata, then submits both the exact
-   caller-supplied `norito_manifest` and `taikai.ssm` in the signed DA request.
-   In V1 the authenticated DA owner must equal the SSM `publisher_account`;
-   relaying requires a future signed delegation capability rather than an
-   alternate owner. Because the outer request signature covers every metadata
-   value, this equality also authenticates the exact optional `taikai.trm`
-   bytes as publisher-authorized. Torii verifies these bindings before
-   persisting artefacts for the anchor task; the anchor task does not create or
-   mutate the admitted SSM.
-4. **TRM emission** — When a window completes (e.g., every 120 segments) the
-   anchor task assembles the TRM: combining the stream/rendition policies,
-   rolling window boundaries, replication assignments, and the set of SSM ids
-   referenced by that window. The TRM is posted to the SoraNS anchor endpoint,
-   which stores it under the human-readable alias and returns a manifest id.
-5. **Gateway distribution** — Alias proofs and TRM ids are written to the
-   gateway manifest cache. Operators verify them via the existing
-   `sorafs alias verify` helper before deploying a new Taikai release.
-
-The SoraNS anchor API accepts the following payload (simplified):
-
-```json
-{
-  "alias": "docs.sora",
-  "trm": "<TaikaiRoutingManifestV1 Norito bytes (base64)>",
-  "ssm_refs": ["b3f1…", "2a9d…"],
-  "publisher_account": "<i105-account-id>"
-}
-```
-
-Responses include the aliased manifest id, `Sora-Proof` header, and TTL so
-Torii can update its local cache before the next submission.
-
-### Torii Admission & Proof Verification
-
-Torii admission now requires Taikai uploads to provide both the envelope and a
-matching SSM:
-
-1. Clients submit the CMAF payload with the ingest metadata table documented
-   earlier, a `taikai.ssm` field containing the Norito-encoded SSM, and the
-   exact caller-supplied `norito_manifest` whose non-zero `issued_at_unix` was
-   used to derive the SSM commitments. A Taikai request carrying `taikai.ssm`
-   without that manifest is rejected. Once a routing window is ready, the same
-   request includes `taikai.trm` containing the Norito-encoded
-   `TaikaiRoutingManifestV1` so Torii can spool it alongside the envelope.
-2. Torii recomputes the envelope hash/manifest hash/car digest locally and
-   verifies the publisher signature. The outer authenticated DA owner must be
-   the same canonical account as the SSM publisher, so pin quota, SSM
-   authority, TRM authority, and persisted lineage have one principal. If any
-   identity or digest mismatch occurs, admission fails before Taikai artefacts
-   are spooled.
-3. The alias proof embedded in the SSM is validated through
-   `sorafs_manifest::alias_cache` against the operator-controlled
-   `sorafs.discovery.admission` council roster and signature threshold. Torii
-   fails closed when that trust policy is unavailable. Council signatures
-   authenticate the registry root, while the Merkle proof authenticates the
-   complete alias-binding leaf; a signer key carried only by the proof is never
-   a trust root. The leaf's `manifest_cid` must equal the canonical first-release
-   manifest CID derived from the BLAKE3 digest of the exact admitted
-   `DaManifestV1` bytes (`canonical_manifest_root_cid(manifest_hash)`), so a
-   genuine proof for another manifest cannot be stapled onto the segment. Cache
-   evaluation then emits `torii_alias_cache_*` metrics and reuses the existing
-   SoraFS expiry warnings (`Sora-Proof-Status` headers).
-4. Successful uploads atomically spool the envelope, SSM, and (when provided)
-   TRM window record. The anchor payload now includes `trm_base64` so the
-   SoraNS uploader receives the routing manifest together with the envelope
-   artefacts. The TRM lineage guard rejects duplicate digests and any incoming
-   window that overlaps an already accepted alias window, so older or replayed
-   routing manifests cannot displace a newer accepted window.
-5. Audit logs record `(manifest_digest, alias_name, ssm_digest)` so the SoraNS
-   anchor service and governance panels can trace every broadcast segment.
+The local media quote is the configured GiB-month rate multiplied by actual
+bytes and the greater of hot and cold retention seconds, divided by
+`2^30 × 30 × 86400`. Round upward once to the smallest XOR unit. The quote
+describes storage cost. It creates no extra stream opening fee. Generic DA
+keeps its own rent and producer admission rules. Live media never enters the
+generic block proposal queue through this endpoint.
 
 Torii stamps additional DA metadata during ingest so downstream DA and proof
 pipelines can react deterministically:
@@ -591,34 +637,14 @@ pipelines can react deterministically:
 
 Torii rejects Taikai submissions whose `da.proof.tier` no longer matches the
 enforced retention class, ensuring PDP/PoTR schedulers consume authenticated
-metadata only. Taikai V1 does not define `taikai.cache_hint`; viewers retrieve
-segments through the normal bounded multi-provider SoraFS fetch path, without
-a dedicated cache, queue, gossip profile, or cache configuration.
+metadata only.
 
-Gateways enforce the same verification steps by running `xtask sorafs alias
-verify --taikai` inside CI. The helper fetches TRMs/SSMs, validates the
-publisher signatures, and asserts that the CAR digests match the manifests
-returned by Torii. These hooks block deployment when:
+## Verification boundaries
 
-- the alias proof expires (`Sora-Proof-Status: expired`),
-- the SSM signature fails,
-- or the TRM window does not reference the head segment uploaded by the
-  publisher.
-
-## Integration Status
-
-- Torii ingest hooks validate Taikai envelopes, SSMs, TRMs, lineage state, and
-  proof-tier metadata before spooling the accepted artifacts for SoraNS
-  anchoring.
-- Broadcast licensing and metric directives belong in governed GAR policy
-  documents. TRM and SSM V1 do not carry unowned free-form policy fields;
-  future GAR revisions can evolve independently of the envelope layout.
-- Runtime telemetry exposes deterministic Taikai ingest, viewer, live-edge,
-  and rebuffer metrics. There is no Taikai-specific cache dashboard or
-  cache/queue/shard telemetry. Viewer SDKs consume the same
-  `TaikaiSegmentEnvelopeV1` schema and can add product-specific UX without
-  changing the canonical envelope.
-
-The current implementation provides the shared data model, schema metadata, CLI
-bundler, Torii ingestion hooks, SoraNS anchoring payloads, and lineage replay
-guards required for deterministic publishing.
+`taikai_viewer` can check a local signed presentation against a pinned
+publisher key and stream transaction hash. It verifies each manifest,
+envelope, signature and CAR, including any supplied replacement CAR, before
+publishing HLS output. Callers separately pin the init segments.
+The offline verifier cannot establish payment, finality or independent
+replication. A live presentation may resume at an aligned discontinuity.
+Archive verification requires contiguous coverage.

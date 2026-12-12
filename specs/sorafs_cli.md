@@ -53,16 +53,16 @@ Guard cache key material is deliberately omitted.
 ```bash
 cargo run -p sorafs_orchestrator --bin sorafs_cli -- \
   car pack \
-  --input fixtures/payload.bin \
-  --car-out artifacts/payload.car \
-  --plan-out artifacts/chunk_plan.json \
-  --summary-out artifacts/car_summary.json
+  --input=fixtures/payload.bin \
+  --car-out=artifacts/payload.car \
+  --plan-out=artifacts/chunk_plan.json \
+  --summary-out=artifacts/car_summary.json
 
 cargo run -p sorafs_orchestrator --bin sorafs_cli -- \
   manifest build \
-  --summary artifacts/car_summary.json \
-  --manifest-out artifacts/manifest.to \
-  --manifest-json-out artifacts/manifest.json \
+  --summary=artifacts/car_summary.json \
+  --manifest-out=artifacts/manifest.to \
+  --manifest-json-out=artifacts/manifest.json \
   --pin-min-replicas=3 \
   --pin-storage-class=warm \
   --pin-retention-epoch="$SORAFS_RETENTION_EPOCH"
@@ -71,7 +71,8 @@ cargo run -p sorafs_orchestrator --bin sorafs_cli -- \
 
 Looking for a turnkey script? `fixtures/documentation/sorafs_cli_quickstart.sh` wraps the
 commands above into a single workflow that expects standard environment
-variables (`SORA_PAYLOAD`, `TORII_URL`, etc.) and writes
+variables (`SORA_PAYLOAD`, `TORII_URL`, `SORA_NETWORK_ID`, `SORA_RETENTION_EPOCH`,
+`SORA_AUTHORITY`, and `SORA_PRIVATE_KEY_FILE`) and writes
 every summary JSON to an output directory. It is ideal for CI runners or for
 developers who want to capture canonical artefacts without typing each step.
 For release authentication, see `scripts/release_sorafs_cli.sh`. It requires an
@@ -87,12 +88,17 @@ Key behaviours:
 
 - `--chunker-handle` defaults to `sorafs.sf1@1.0.0`. Pass an explicit handle to
   switch chunking profiles once the registry grows additional entries.
+- `fetch --manifest-cid` takes the canonical 36-byte root CID in lowercase hex.
+  The 32-byte manifest digest belongs in `--manifest-id`. A manifest report
+  can supply the root CID after the embedded manifest matches the requested
+  digest, profile and chunk plan. For `--manifest-envelope`, pass canonical
+  base64 of the exact council-approval JSON retained by the registry.
 - The manifest builder reads the JSON emitted by `car pack`, applies optional
   pin-policy overrides (`--pin-*` flags), and writes both Norito binary output
   and (optionally) a JSON view for debugging.
 - `iroha app sorafs toolkit pack` requires `--pin-retention-epoch` as an explicit
   future absolute Unix second and accepts `--pin-min-replicas` (default three).
-  Standalone `manifest build` also accepts both policy fields. Select the prepaid
+  Standalone `manifest build` requires a positive absolute retention epoch and accepts an optional replica count. Select the prepaid
   retention deadline explicitly; `86400` is a historical absolute timestamp, not a
   one-day duration.
 - `toolkit pack` outputs must be distinct files that neither replace the input nor lie
@@ -176,9 +182,9 @@ cargo run -p sorafs_orchestrator --bin sorafs_cli -- \
   --manifest=artifacts/manifest.to \
   --chunk-plan=artifacts/chunk_plan.json \
   --torii-url=https://localhost:8080 \
-  --network-id=<genesis-header-hash> \
-  --authority=<i105-account-id> \
-  --private-key=ed25519:0123...cafe \
+  --network-id="$IROHA_NETWORK_ID" \
+  --authority="$IROHA_AUTHORITY" \
+  --private-key-file="$IROHA_PRIVATE_KEY_FILE" \
   --summary-out=artifacts/manifest.submit.json \
   --response-out=artifacts/manifest.submit.body
 ```
@@ -214,10 +220,10 @@ cargo run -p sorafs_orchestrator --bin sorafs_cli -- \
 ```bash
 cargo run -p sorafs_orchestrator --bin sorafs_cli -- \
   proof verify \
-  --manifest artifacts/manifest.to \
-  --car artifacts/payload.car \
-  --chunk-plan artifacts/chunk_plan.json \
-  --summary-out artifacts/manifest.verify.json
+  --manifest=artifacts/manifest.to \
+  --car=artifacts/payload.car \
+  --chunk-plan=artifacts/chunk_plan.json \
+  --summary-out=artifacts/manifest.verify.json
 ```
 
 The verifier emits the canonical payload digest, chunk count, PoR chunk digest,
@@ -311,8 +317,8 @@ sorafs_cli fetch \
   --local-proxy-manifest-out artifacts/proxy_manifest.json \
   --local-proxy-mode bridge \
   --local-proxy-norito-spool storage/streaming/soranet_routes \
-  --local-proxy-kaigi-spool storage/streaming/soranet_routes \
-  --local-proxy-kaigi-policy authenticated \
+  --local-proxy-kaigi-spool=storage/kaigi/public \
+  --local-proxy-kaigi-policy=public \
   --max-peers=2 \
   --retry-budget=4
 ```
@@ -392,7 +398,7 @@ orchestrator. A machine-readable summary is emitted to stdout (and, when
   credential and never log or archive it. The ordinary JSON summary carries
   only the public fields under `local_proxy_manifest` and omits
   `client_capability_hex`.
-- `--local-proxy-kaigi-spool=PATH`/`--local-proxy-kaigi-policy=public|authenticated` override the Kaigi spool directory and advertised room policy for a single run, matching the Norito overrides.
+- `--local-proxy-kaigi-spool=PATH` and `--local-proxy-kaigi-policy=public` explicitly enable public file delivery. Omitted or authenticated policies are rejected.
 
 - `chunk_count`, `assembled_bytes`, and `payload` (base64) for quick integrity
   checks in CI pipelines.

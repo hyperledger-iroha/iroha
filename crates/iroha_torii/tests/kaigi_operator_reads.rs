@@ -161,6 +161,21 @@ fn kaigi_relay_openapi_matches_runtime_output_bounds() {
     assert_eq!(summary["bandwidth_class"]["minimum"].as_u64(), Some(1));
     assert_eq!(summary["bandwidth_class"]["maximum"].as_u64(), Some(255));
     assert_eq!(
+        summary["lease_expires_at_ms"]["minimum"].as_u64(),
+        Some(iroha_data_model::kaigi::KAIGI_RELAY_LEASE_MS_V1)
+    );
+    assert_eq!(
+        summary["lease_expires_at_ms"]["format"].as_str(),
+        Some("uint64")
+    );
+    assert!(
+        schemas["KaigiRelaySummary"]["required"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|field| field.as_str() == Some("lease_expires_at_ms"))
+    );
+    assert_eq!(
         summary["hpke_fingerprint_hex"]["pattern"].as_str(),
         Some("^[0-9a-f]{64}$")
     );

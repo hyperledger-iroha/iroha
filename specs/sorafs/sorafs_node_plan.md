@@ -127,7 +127,7 @@ evidence, governance policy tuning, and SDK management ergonomics.
 | Capability | Status | References |
 |------------|--------|------------|
 | PoR ingestion worker and status endpoint | Implemented locally. | `crates/sorafs_node/src/lib.rs`, `crates/iroha_torii/src/sorafs/api.rs`, `crates/iroha_torii/src/routing.rs`. |
-| Challenge queue and replay plumbing | Implemented locally through `PorCoordinatorRuntime` storage interactions and operator replay. | `crates/sorafs_node/src/por.rs`, `crates/sorafs_node/src/bin/sorafs-node.rs`. |
+| Challenge queue and replay plumbing | The scheduler owns live challenges. Offline replay uses an isolated tracker. | `crates/sorafs_node/src/por.rs`, `crates/sorafs_node/src/bin/sorafs-node.rs`. |
 | Governance telemetry | Implemented locally for ingest backlog/failure counters and dashboard export. | `crates/iroha_telemetry/src/metrics.rs`, `specs/sorafs_observability_plan.md`. |
 | Operator tooling | Implemented locally with `sorafs-node ingest por` and runbook coverage. | `crates/sorafs_node/src/bin/sorafs-node.rs`, `specs/sorafs/runbooks/sorafs_node_ops.md`. |
 
@@ -137,10 +137,11 @@ evidence, governance policy tuning, and SDK management ergonomics.
   timestamps per provider while preserving total provider counts and Torii updates
   `torii_sorafs_por_ingest_backlog`/`torii_sorafs_por_ingest_failures_total` so the dashboards track stalled manifests
   automatically.【crates/sorafs_node/src/lib.rs:510】【crates/iroha_torii/src/sorafs/api.rs:1883】【crates/iroha_torii/src/routing.rs:7244】【crates/iroha_telemetry/src/metrics.rs:5390】
-- ✅ `sorafs-node ingest por` now replays PoR challenges, proofs, and optional verdicts against the embedded
-  storage worker, emitting JSON summaries so operators can validate artefacts and archive evidence before calling
-  the HTTP API. Regression tests cover the new flow and the repository-local runbook describes the workflow for SREs
-  preparing governance tickets.【crates/sorafs_node/src/bin/sorafs-node.rs:184】【crates/sorafs_node/tests/cli.rs:103】【specs/sorafs/runbooks/sorafs_node_ops.md:57】
+- `sorafs-node ingest por` checks signed metadata offline and emits
+  `metadata_valid` with optional `claimed_verdict` statistics. Live admission
+  requires [byte-bearing CAR witnesses](../sorafs_por_plan.md#norito-payloads)
+  verified against an approved finalized pin. The [replay helper](runbooks/sorafs_node_ops.md#por-proof-rehearsal)
+  cannot write to the live lifecycle.
 
 These shipped items keep SF‑3 aligned with SF‑9 (PoR automation). Live rollout
 evidence and hosted governance archive hand-offs remain tracked in `roadmap.md`.

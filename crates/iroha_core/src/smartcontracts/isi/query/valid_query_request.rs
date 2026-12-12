@@ -220,32 +220,34 @@ impl ValidQueryRequest {
                 )?;
                 macro_rules! run_query {
                     ($itemty:ty, $find:ty, $decoder:ident, $predicate_bytes:ident, $selector_bytes:ident, $query_payload:ident, $params:ident, $stored_cursor_budget:ident) => {{
-                        let pred: iroha_data_model::query::dsl::CompoundPredicate<$itemty> =
-                            $decoder.decode($predicate_bytes)?;
-                        let sel: iroha_data_model::query::dsl::SelectorTuple<$itemty> =
-                            $decoder.decode($selector_bytes)?;
-                        let concrete: $find = $decoder.decode($query_payload)?;
-                        let (iter, source_stats) = execute_iterable_source(
-                            concrete,
-                            pred,
-                            $params,
-                            limits,
-                            ordinary_memory::OrdinaryCursorMode::Stored,
-                            state,
-                        )
-                        .map_err(query_transport_error)?;
-                        let output = handle_iter_start_stored_replayable(
-                            iter,
-                            sel,
-                            $params,
-                            limits,
-                            live_query_store,
-                            authority,
-                            $stored_cursor_budget,
-                            replay_state.cloned(),
-                            source_stats,
-                        )?;
-                        return Ok(QueryResponse::Iterable(output));
+                        return execute_query_variant(|| {
+                            let pred: iroha_data_model::query::dsl::CompoundPredicate<$itemty> =
+                                $decoder.decode($predicate_bytes)?;
+                            let sel: iroha_data_model::query::dsl::SelectorTuple<$itemty> =
+                                $decoder.decode($selector_bytes)?;
+                            let concrete: $find = $decoder.decode($query_payload)?;
+                            let (iter, source_stats) = execute_iterable_source(
+                                concrete,
+                                pred,
+                                $params,
+                                limits,
+                                ordinary_memory::OrdinaryCursorMode::Stored,
+                                state,
+                            )
+                            .map_err(query_transport_error)?;
+                            let output = handle_iter_start_stored_replayable(
+                                iter,
+                                sel,
+                                $params,
+                                limits,
+                                live_query_store,
+                                authority,
+                                $stored_cursor_budget,
+                                replay_state.cloned(),
+                                source_stats,
+                            )?;
+                            Ok(QueryResponse::Iterable(output))
+                        });
                     }};
                 }
                 match item {
@@ -879,29 +881,31 @@ impl ValidQueryRequest {
                 )?;
                 macro_rules! run_query {
                     ($itemty:ty, $find:ty, $decoder:ident, $predicate_bytes:ident, $selector_bytes:ident, $query_payload:ident, $params:ident) => {{
-                        let concrete: $find = $decoder.decode($query_payload)?;
-                        let pred: iroha_data_model::query::dsl::CompoundPredicate<$itemty> =
-                            $decoder.decode($predicate_bytes)?;
-                        let sel: iroha_data_model::query::dsl::SelectorTuple<$itemty> =
-                            $decoder.decode($selector_bytes)?;
-                        let (iter, source_stats) = execute_iterable_source(
-                            concrete,
-                            pred,
-                            $params,
-                            limits,
-                            ordinary_memory::OrdinaryCursorMode::Ephemeral,
-                            state,
-                        )?;
-                        let (output, processed_items) =
-                            apply_query_postprocessing_ephemeral_with_budget_from_stats(
-                                iter,
-                                sel,
+                        return execute_query_variant(|| {
+                            let concrete: $find = $decoder.decode($query_payload)?;
+                            let pred: iroha_data_model::query::dsl::CompoundPredicate<$itemty> =
+                                $decoder.decode($predicate_bytes)?;
+                            let sel: iroha_data_model::query::dsl::SelectorTuple<$itemty> =
+                                $decoder.decode($selector_bytes)?;
+                            let (iter, source_stats) = execute_iterable_source(
+                                concrete,
+                                pred,
                                 $params,
                                 limits,
-                                budget_items,
-                                source_stats,
+                                ordinary_memory::OrdinaryCursorMode::Ephemeral,
+                                state,
                             )?;
-                        return Ok((QueryResponse::Iterable(output), processed_items));
+                            let (output, processed_items) =
+                                apply_query_postprocessing_ephemeral_with_budget_from_stats(
+                                    iter,
+                                    sel,
+                                    $params,
+                                    limits,
+                                    budget_items,
+                                    source_stats,
+                                )?;
+                            Ok((QueryResponse::Iterable(output), processed_items))
+                        });
                     }};
                 }
                 match item {

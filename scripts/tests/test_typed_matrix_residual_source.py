@@ -20,7 +20,7 @@ TOKEN_IDS_SHA256 = (
     "aa4457f2408a762027e520a5911f1ce07257ee52b942a0e9ee2e2c538fb8d067"
 )
 TOKEN_DIRECT_SHA256 = (
-    "564bb48c47ccff1d5468c6debe98e0df97c71f2648f46fa825aa98fc554c9228"
+    "b0268efc0067dfeec421f934890ac782af706ae86bac3311575a119fa45c9597"
 )
 
 TOKEN_IDS = (
@@ -103,6 +103,7 @@ TOKEN_SECURITY_MARKERS = (
     "fn required_replay_store_makes_admission_tokens_single_use()",
     "fn persistent_store_rejects_bare_legacy_snapshot()",
     "fn persistent_store_retries_dirty_snapshot_after_failed_write()",
+    "assert_replaced_lock_invalidates_owner(&fixture);",
 )
 
 TOKEN_SUPPORT_START = "    struct MintedTokenFixture {"
@@ -401,6 +402,14 @@ class TypedMatrixResidualSourceTest(unittest.TestCase):
             "row order": source.replace(first_rows, swapped_rows, 1),
             "missing id diagnostic": missing_diagnostic,
             "callback abstraction": forbidden_callback,
+            "missing lock replacement check": source.replace(
+                "assert_replaced_lock_invalidates_owner(&fixture);", "", 1
+            ),
+            "changed replay verification precondition": source.replace(
+                "&[1; crate::ML_DSA_65_PUBLIC_KEY_BYTES]",
+                "&[2; crate::ML_DSA_65_PUBLIC_KEY_BYTES]",
+                1,
+            ),
         }
         for label, mutation in mutations.items():
             self.assertNotEqual(mutation, source, label)

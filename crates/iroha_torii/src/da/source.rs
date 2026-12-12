@@ -25,10 +25,10 @@ pub(super) fn retain(
     request: &DaIngestRequest,
     store: &ChunkStore,
     payload: &[u8],
-    manifest: &DaManifestV1,
-    manifest_hash: &[u8; 32],
+    (manifest, manifest_hash): (&DaManifestV1, &[u8; 32]),
     // Retention starts at the original frozen assignment. Only the finalized clock enables expiry.
     (assigned, finalized, budget): (u64, u64, u64),
+    on_admit: impl FnOnce() -> io::Result<()>,
 ) -> Result<Lease, (StatusCode, String)> {
     let storage_error = |error: io::Error| {
         (
@@ -45,8 +45,19 @@ pub(super) fn retain(
             "missing DA source directory",
         )));
     }
-    let lease = quota::reserve(spool, manifest, *manifest_hash, assigned, finalized, budget)
-        .map_err(storage_error)?;
+    let lease = quota::reserve(
+        spool,
+        manifest,
+        *manifest_hash,
+        assigned,
+        finalized,
+        budget,
+        on_admit,
+    )
+    .map_err(|error| match error.kind() {
+        io::ErrorKind::AlreadyExists => (StatusCode::CONFLICT, error.to_string()),
+        _ => storage_error(error),
+    })?;
     let ticket = hex::encode(manifest.storage_ticket.as_bytes());
     let root = OwnerDirectory::open_or_create(spool).map_err(storage_error)?;
     let ticket_dir = root

@@ -35,6 +35,29 @@ witness "soracloud::DeploySoracloudService" := deploy_succeeds
 theorem upgradeService_succeeds : (Upgrade.exec alice upgradeArgs).succeeds world = true := by decide +kernel
 witness "soracloud::UpgradeSoracloudService" := upgradeService_succeeds
 
+/-- A release-only maintainer can upgrade its service without a platform grant. -/
+def maintainer : AccountId := ⟨2⟩
+
+def releaseWorld : W :=
+  { world with authz := { world.authz with direct := fun a =>
+      if a = maintainer then [ServiceOperation.release.token 7] else world.authz.direct a } }
+
+theorem scoped_release_succeeds :
+    (Upgrade.exec maintainer upgradeArgs).succeeds releaseWorld = true := by decide +kernel
+
+theorem scoped_release_limits :
+    (Deploy.exec maintainer deployArgs).succeeds releaseWorld = false ∧
+    (Upgrade.exec maintainer { upgradeArgs with configs := [(4, 5)] }).succeeds releaseWorld = false ∧
+    (Upgrade.exec maintainer { upgradeArgs with bundle := { bundle 2 with resourcesId := 2 } }).succeeds
+      releaseWorld = false ∧
+    serviceOp releaseWorld maintainer 7 .secret = false ∧ serviceOp releaseWorld maintainer 7 .state = false ∧
+    serviceOp releaseWorld maintainer 8 .release = false := by decide +kernel
+
+theorem restricted_release_denied :
+    (Upgrade.exec maintainer upgradeArgs).succeeds
+      { releaseWorld with fam := { state with env := { env with servicePermissionActive := false } } } =
+        false := by decide +kernel
+
 def upgraded : W := after (Upgrade.exec alice upgradeArgs) world
 
 /-- Roll service 7 back from revision 2 to revision 1. -/

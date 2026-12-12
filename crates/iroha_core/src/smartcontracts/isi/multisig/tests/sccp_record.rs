@@ -79,9 +79,10 @@ fn assert_recorded_from(tx: &StateTransaction<'_, '_>, multisig: &AccountId) {
 #[test]
 fn signed_multisig_approval_records_and_opaque_paths_cannot() {
     // Instruction execution needs the immutable root scope of an original signed genesis.
-    crate::validation_fee::tests::with_validation_fee_payout_block_at_time(
+    crate::validation_fee::tests::with_validation_fee_payout_block_and_module(
         2,
         2_000,
+        Some("iroha.sccp.risk.v1"),
         |block, signer1, _, _| record_through_signed_multisig(block, signer1),
     );
 }
@@ -144,9 +145,10 @@ fn record_through_signed_multisig(block: &mut crate::state::StateBlock<'_>, sign
 fn signed_transactions_record_through_multisig_end_to_end() {
     // The complete signed-transaction executor admits the propose and approve transactions;
     // the approval that reaches quorum records from the multisig account.
-    crate::validation_fee::tests::with_validation_fee_payout_block_at_time(
+    crate::validation_fee::tests::with_validation_fee_payout_block_and_module(
         2,
         2_000,
+        Some("iroha.sccp.risk.v1"),
         |block, authority, _, _| {
             let network_id = block.network_id;
             let key_pair = KeyPair::from_seed(vec![55; 32], Algorithm::Ed25519);

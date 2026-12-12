@@ -276,6 +276,41 @@ fn checkpoint_recording_matches_eviction_and_never_replaces_an_original_id() {
 }
 
 #[test]
+fn reported_default_send_until_matches_the_last_admissible_wallet_send() {
+    use iroha_data_model::sccp::params::{
+        SCCP_DEFAULT_INCLUSION_MARGIN_MS_V1, SCCP_RECORD_DRIFT_MARGIN_MS_V1, SccpParametersV1,
+    };
+
+    let fixture = Fixture::new();
+    let parameters = SccpParametersV1::taira_default();
+    let margin = SCCP_DEFAULT_INCLUSION_MARGIN_MS_V1 + SCCP_RECORD_DRIFT_MARGIN_MS_V1;
+    for flavor in [DestinationFlavor::Evm, DestinationFlavor::Ton] {
+        let steps = [fixture.rotation(1, 101, &fixture)];
+        let plan = verify_rotation_steps(&steps, &context(&fixture, flavor), 2).unwrap();
+        let last = parameters
+            .default_send_until_ms(fixture.state.until_ms)
+            .unwrap();
+        let check = |now| {
+            check_committee_horizon(
+                &fixture.state,
+                &plan,
+                now,
+                parameters.outbound_ttl_ms,
+                margin,
+            )
+        };
+        assert_eq!(check(last), Ok(()));
+        assert_eq!(
+            check(last + 1),
+            Err(CommitteeHorizonError::ExpiresTooSoon {
+                until_ms: fixture.state.until_ms,
+                required_until_ms: fixture.state.until_ms + 1,
+            })
+        );
+    }
+}
+
+#[test]
 fn trust_horizon_rejects_overflow_without_shortening_the_requested_interval() {
     let mut fixture = Fixture::new();
     fixture.state.until_ms = u64::MAX;

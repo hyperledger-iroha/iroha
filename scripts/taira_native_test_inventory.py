@@ -343,7 +343,7 @@ NATIVE_CORE_TEST_OWNERS = (
         'below_quorum_current_frame_cannot_finish_pending_archive_capture',
         'restart_binds_archives_after_replay_and_captures_the_missing_tip_once',
         'binding_refuses_unpublished_execution_and_captures_the_published_tip',
-        'provider_archive_bound_holds_the_commit_until_retention_frees_capacity',
+        'provider_archive_bound_suspends_ingest_without_holding_commit',
         'provider_archive_retention_runs_beside_commit_capture_across_many_bounds',
     )),
     ('native original execution and undo', 'state/native_execution_tip.rs', 'state/native_execution_tip/tests.rs', 'tests', 'state::native_execution_tip::tests', (

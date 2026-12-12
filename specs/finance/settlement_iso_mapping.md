@@ -439,8 +439,11 @@ iroha app settlement dvp \
 * `SupplementaryData` must be canonical JSON (UTF‑8, sorted keys, JSON-native
   escaping). SDK helpers enforce this so signatures, telemetry hashes, and ISO
   payload archives remain deterministic across rebuilds.
-* Currency amounts follow ISO 4217 fraction digits (for example JPY has 0
-  decimals, USD has 2); the bridge clamps Norito numeric precision accordingly.
+* Inbound payment amounts, securities cash legs and confirmations, and both
+  collateral substitution amounts must fit the message profile's currency
+  precision. Unlisted currencies default to two fractional digits. Configure
+  currency limits such as zero for JPY or three for KWD on each applicable
+  profile. Excess precision is rejected before admission.
 * The CLI settlement helpers (`iroha app settlement ... --atomicity ...`) now emit
   Norito instructions whose execution plans map 1:1 to `Plan/ExecutionOrder` and
   `Plan/Atomicity` above.
@@ -548,6 +551,7 @@ iroha app settlement dvp \
 ### pacs.004 return mapping notes
 
 - An authenticated inbound return creates a separately journaled `reported_return` linked to the original message and immutable payload/carrier identity. It preserves the original successful settlement and never asserts a native reverse transfer. The report binds the original parties and profile, currency, and positive returned amount no greater than the original amount.
+- The returned amount inherits the currency precision of the original inbound `pacs.008` or `pacs.009` profile. An explicit `pacs.004` currency limit can tighten this bound. Torii counts fractional digits, including trailing zeroes, before admitting the report, even while the original payment is pending.
 - When the original exists but its canonical execution is unresolved, the report remains `pending_original` and pins its original through retention and restart. The canonical reader resolves successful native business effects to `external_report` and conflicting terms to `invalid_terms`. For native intent payments, rejection of one attempted carrier leaves the report pending because a different exact carrier may settle that intent; it is not business non-execution evidence. For non-native original instructions the exact canonical rejection maps to `original_rejected`; publication wakes local reconciliation even after the final block. A locally rejected original without an assigned or queued carrier resolves to `original_not_submitted`, a gateway observation without a native execution or non-execution claim. Missing originals are rejected because no authenticated binding is available. An actual refund requires a separate authorized reverse payment and its independently verified receipt.
 
 - return fixtures now normalise `ChrgBr` (`DEBT`/`CRED`/`SHAR`/`SLEV`) and proprietary return reasons exposed as `TxInf[*]/RtrdRsn/Prtry`, so bridge consumers can replay fee attribution and operator codes without re-parsing the XML envelope.

@@ -8,6 +8,7 @@
 //! Accepted requests then require
 //! a fresh current Serving observation under the same original operation deadline.
 use iroha_config::parameters::is_production_runtime_handle;
+use iroha_core::query::stream_token_gateway::observation::VerifiedStreamTokenGatewayCheckV1;
 use iroha_data_model::sorafs::reputation::StreamTokenValidationStatusV1;
 use iroha_data_model::sorafs::stream_token_gateway::{
     STREAM_TOKEN_GATEWAY_RECONCILE_MAX_ITEMS_V1, StreamTokenGatewayAdmissionAckV1,
@@ -21,7 +22,7 @@ use std::{
     sync::{Arc, Mutex, OnceLock, Weak},
     time::{Duration, Instant},
 };
-/// Background scheduling decision, distinct from an authenticated empty pending result.
+/// Recovery scheduling decision, distinct from an authenticated empty pending result.
 #[derive(Debug)]
 pub enum StreamTokenGatewayReconciliationReadV1 {
     /// Complete native preparation found no local work. No Check was signed or consumed.
@@ -83,6 +84,26 @@ pub trait StreamTokenGatewayAdmissionProviderV1: Send + Sync + fmt::Debug {
         request: &StreamTokenGatewayAdmissionRequestV1,
         deadline: Instant,
     ) -> Result<StreamTokenGatewayAdmissionResultV1, StreamTokenGatewayAdmissionErrorV1>;
+    /// Admit and retain this call's move-only Admission proof for the reputation owner.
+    ///
+    /// Providers without a native proof perform an independent delivery check. Torii holds
+    /// the proof only on this physical request's stack while reconciling predecessors.
+    ///
+    /// # Errors
+    /// Propagates the exact admission failure under the original deadline.
+    fn admit_for_delivery(
+        &self,
+        request: &StreamTokenGatewayAdmissionRequestV1,
+        deadline: Instant,
+    ) -> Result<
+        (
+            StreamTokenGatewayAdmissionResultV1,
+            Option<Box<VerifiedStreamTokenGatewayCheckV1>>,
+        ),
+        StreamTokenGatewayAdmissionErrorV1,
+    > {
+        self.admit(request, deadline).map(|result| (result, None))
+    }
     /// Return the oldest pending callback rows in gateway-sequence order.
     ///
     /// # Errors
@@ -94,18 +115,20 @@ pub trait StreamTokenGatewayAdmissionProviderV1: Send + Sync + fmt::Debug {
         max_items: u32,
         deadline: Instant,
     ) -> Result<StreamTokenGatewayAdmissionReadbackV1, StreamTokenGatewayAdmissionErrorV1>;
-    /// Prepare background recovery under the original deadline, without signing an empty poll.
+    /// Prepare callback recovery under the original deadline, without signing an empty poll.
     ///
     /// Idle requires complete native preparation, including finality and current permissions;
     /// a preparation error must remain an error. Only a complete, unmetered prepared prefix
     /// matching the live foreground's original singleton commitment may skip a nonempty poll.
-    /// All other pending work requires the same signed Check as `pending`.
+    /// Before Admission, the caller supplies no foreground digest. All nonempty work then
+    /// requires the same signed Check as `pending`. Only background recovery may defer a
+    /// foreground-owned singleton.
     ///
     /// # Errors
     ///
     /// Returns an error if native preparation, current authority, pending readback,
     /// or the original deadline check fails, including when no work is pending.
-    fn pending_for_background(
+    fn pending_for_reconciliation(
         &self,
         max_items: u32,
         deadline: Instant,
@@ -123,6 +146,24 @@ pub trait StreamTokenGatewayAdmissionProviderV1: Send + Sync + fmt::Debug {
         record: &StreamTokenGatewayAdmissionRecordV1,
         deadline: Instant,
     ) -> Result<StreamTokenGatewayAdmissionAckV1, StreamTokenGatewayAdmissionErrorV1>;
+    /// Acknowledge the exact pending Accepted record and consume its final Serving proof.
+    ///
+    /// Only the last callback for the caller's own physical attempt may use this operation.
+    /// The Serving proof must authenticate the original acknowledgement execution and its
+    /// Delivered reputation record. This operation makes no first-write or replay claim.
+    ///
+    /// # Errors
+    /// Refuses an unsuccessful acknowledgement or a missing, stale or substituted Serving
+    /// proof under the original deadline.
+    fn acknowledge_for_serving(
+        &self,
+        request: &StreamTokenGatewayAdmissionRequestV1,
+        record: &StreamTokenGatewayAdmissionRecordV1,
+        deadline: Instant,
+    ) -> Result<StreamTokenGatewayAdmissionRecordV1, StreamTokenGatewayAdmissionErrorV1> {
+        self.acknowledge(record, deadline)?;
+        self.confirm_serving(request, record, deadline)
+    }
     /// Idempotently release one accepted cross-replica concurrency lease.
     ///
     /// A crashed caller need not run this method: the deployment provider must expire the lease at
@@ -182,6 +223,20 @@ pub trait StreamTokenReputationDeliveryV1: Send + Sync + fmt::Debug {
         record: &StreamTokenGatewayAdmissionRecordV1,
         deadline: Instant,
     ) -> Result<(), StreamTokenGatewayAdmissionErrorV1>;
+    /// Consume the current request's exact original Admission Check after prefix validation.
+    ///
+    /// # Errors
+    /// Rejects providers without native proof custody, mismatched sources and failed
+    /// reauthentication. A rejected proof must never trigger a replacement signature.
+    fn deliver_from_admission(
+        &self,
+        _request: &StreamTokenGatewayAdmissionRequestV1,
+        _record: &StreamTokenGatewayAdmissionRecordV1,
+        _deadline: Instant,
+        _proof: VerifiedStreamTokenGatewayCheckV1,
+    ) -> Result<(), StreamTokenGatewayAdmissionErrorV1> {
+        Err(StreamTokenGatewayAdmissionErrorV1::BindingMismatch)
+    }
 }
 // One process-local scheduling hint per capture. The foreground owns the strong reference
 // only while it can finish this specific request. It never supplies evidence of delivery.
@@ -313,10 +368,10 @@ impl StreamTokenAdmissionCaptureV1 {
         self.ensure_configured_binding(deadline)?;
         // The externally visible Admit can precede the return of its authenticated readback.
         let foreground = self.track_foreground(request, deadline);
-        let admission = self.provider.admit(request, deadline)?;
+        let (admission, proof) = self.provider.admit_for_delivery(request, deadline)?;
         admission.validate_for_request(request, self.expected_qualification)?;
         self.ensure_configured_binding(deadline)?;
-        match admission.delivery_state {
+        let required = match admission.delivery_state {
             StreamTokenGatewayAdmissionDeliveryStateV1::Pending {
                 predecessor_sequence,
             } => {
@@ -334,17 +389,47 @@ impl StreamTokenAdmissionCaptureV1 {
                         let _ = owner.pending_digest.set(digest);
                     }
                 }
-                self.reconcile_until(Some(&admission.record), deadline)?;
+                self.reconcile_until(Some(&admission.record), deadline)?
             }
             StreamTokenGatewayAdmissionDeliveryStateV1::AcknowledgedExactReplay { .. } => {
+                RequiredRecord::Acknowledged
+            }
+        };
+        let accepted = admission.record.outcome.status == StreamTokenValidationStatusV1::Accepted;
+        match required {
+            RequiredRecord::Absent => {
+                return Err(StreamTokenGatewayAdmissionErrorV1::SubstitutedOutcome);
+            }
+            RequiredRecord::Acknowledged => {
                 self.deliver_acknowledged_replay(&admission.record, deadline)?;
             }
+            RequiredRecord::Pending if accepted => {
+                // Every predecessor is already acknowledged. Keep this callback's durable
+                // acknowledgement and final serving handoff together under one deadline.
+                ensure_live(deadline)?;
+                if let Some(proof) = proof {
+                    self.reputation.deliver_from_admission(
+                        request,
+                        &admission.record,
+                        deadline,
+                        *proof,
+                    )?;
+                } else {
+                    self.reputation.deliver(&admission.record, deadline)?;
+                }
+                self.ensure_configured_binding(deadline)?;
+            }
+            RequiredRecord::Pending => self.deliver_record(&admission.record, deadline)?,
         }
         ensure_live(deadline)?;
-        if admission.record.outcome.status == StreamTokenValidationStatusV1::Accepted {
-            let serving = self
-                .provider
-                .confirm_serving(request, &admission.record, deadline)?;
+        if accepted {
+            let serving = if required == RequiredRecord::Pending {
+                self.provider
+                    .acknowledge_for_serving(request, &admission.record, deadline)?
+            } else {
+                self.provider
+                    .confirm_serving(request, &admission.record, deadline)?
+            };
             if serving != admission.record {
                 return Err(StreamTokenGatewayAdmissionErrorV1::SubstitutedOutcome);
             }
@@ -429,11 +514,11 @@ impl StreamTokenAdmissionCaptureV1 {
     ) -> Result<StreamTokenReconciliationOutcomeV1, StreamTokenGatewayAdmissionErrorV1> {
         let deadline = self.begin_operation()?;
         self.ensure_configured_binding(deadline)?;
-        let pending =
-            self.provider
-                .pending_for_background(self.reconcile_max_items, deadline, &|| {
-                    self.foreground_pending_digest()
-                })?;
+        let pending = self.provider.pending_for_reconciliation(
+            self.reconcile_max_items,
+            deadline,
+            &|| self.foreground_pending_digest(),
+        )?;
         self.ensure_configured_binding(deadline)?;
         match pending {
             StreamTokenGatewayReconciliationReadV1::Idle => {
@@ -479,18 +564,41 @@ impl StreamTokenAdmissionCaptureV1 {
         &self,
         required_record: Option<&StreamTokenGatewayAdmissionRecordV1>,
         deadline: Instant,
-    ) -> Result<u32, StreamTokenGatewayAdmissionErrorV1> {
+    ) -> Result<RequiredRecord, StreamTokenGatewayAdmissionErrorV1> {
         let mut delivered = 0_u32;
         loop {
-            let batch = self.reconcile_one_batch(required_record, deadline)?;
+            let batch = if required_record.is_some() {
+                // A concrete record always needs an authenticated ordered prefix.
+                self.reconcile_one_batch(required_record, deadline)?
+            } else {
+                // Before Admit, emptiness only skips optional recovery. A racing record
+                // still precedes ours in the signed post-admission prefix.
+                self.ensure_configured_binding(deadline)?;
+                let read = self.provider.pending_for_reconciliation(
+                    self.reconcile_max_items,
+                    deadline,
+                    &|| None,
+                )?;
+                self.ensure_configured_binding(deadline)?;
+                match read {
+                    StreamTokenGatewayReconciliationReadV1::Idle => {
+                        return Ok(RequiredRecord::Absent);
+                    }
+                    StreamTokenGatewayReconciliationReadV1::ForegroundInProgress => {
+                        return Err(StreamTokenGatewayAdmissionErrorV1::SubstitutedOutcome);
+                    }
+                    StreamTokenGatewayReconciliationReadV1::Checked(pending) => {
+                        self.reconcile_readback(None, deadline, &pending)?
+                    }
+                }
+            };
             delivered = delivered
                 .checked_add(batch.delivered)
                 .ok_or(StreamTokenGatewayAdmissionErrorV1::SubstitutedOutcome)?;
-            if required_record.is_none() && batch.delivered == 0 {
-                return Ok(delivered);
-            }
-            if required_record.is_some() && batch.required_record_delivered {
-                return Ok(delivered);
+            if batch.required != RequiredRecord::Absent
+                || (required_record.is_none() && batch.delivered == 0)
+            {
+                return Ok(batch.required);
             }
             if batch.delivered == 0 || delivered > self.expected_qualification.max_pending {
                 return Err(StreamTokenGatewayAdmissionErrorV1::Unavailable);
@@ -515,14 +623,13 @@ impl StreamTokenAdmissionCaptureV1 {
         pending.validate(self.reconcile_max_items, self.expected_qualification)?;
         self.ensure_configured_binding(deadline)?;
         let mut delivery_count = pending.records.len();
-        let mut required_record_delivered = false;
+        let mut required_state = RequiredRecord::Absent;
         if let Some(required) = required_record {
             let required_sequence = required.outcome.binding.gateway_sequence;
             if pending.acknowledged_through_sequence >= required_sequence {
-                self.deliver_acknowledged_replay(required, deadline)?;
                 return Ok(StreamTokenReconcileBatchV1 {
                     delivered: 0,
-                    required_record_delivered: true,
+                    required: RequiredRecord::Acknowledged,
                 });
             }
             if pending.high_water_sequence < required_sequence {
@@ -537,8 +644,10 @@ impl StreamTokenAdmissionCaptureV1 {
                     if &pending.records[position] != required {
                         return Err(StreamTokenGatewayAdmissionErrorV1::SubstitutedOutcome);
                     }
-                    delivery_count = position + 1;
-                    required_record_delivered = true;
+                    // Only drain predecessors here. The caller finishes the exact
+                    // required record, after the full signed prefix has been validated.
+                    delivery_count = position;
+                    required_state = RequiredRecord::Pending;
                 }
                 None if pending.records.len() == self.reconcile_max_items as usize => {}
                 None => return Err(StreamTokenGatewayAdmissionErrorV1::SubstitutedOutcome),
@@ -551,7 +660,7 @@ impl StreamTokenAdmissionCaptureV1 {
         Ok(StreamTokenReconcileBatchV1 {
             delivered: u32::try_from(delivery_count)
                 .map_err(|_| StreamTokenGatewayAdmissionErrorV1::SubstitutedOutcome)?,
-            required_record_delivered,
+            required: required_state,
         })
     }
     fn deliver_acknowledged_replay(
@@ -610,9 +719,15 @@ fn ensure_live(deadline: Instant) -> Result<(), StreamTokenGatewayAdmissionError
     Ok(())
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RequiredRecord {
+    Absent,
+    Pending,
+    Acknowledged,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct StreamTokenReconcileBatchV1 {
     delivered: u32,
-    required_record_delivered: bool,
+    required: RequiredRecord,
 }
 #[cfg(test)]
 #[path = "stream_token_admission/tests.rs"]

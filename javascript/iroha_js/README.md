@@ -868,8 +868,10 @@ charge kind and asset, multiplies each maximum by `feeLimitMarginBps / 10000`
 (default 2x, rounded up) and builds the wallet-authored payload. The wallet
 account pays the fee and must hold the fee asset.
 `feePaymentFromQuote(quote, { marginBps })` converts a quote's signed intent
-(authority or sponsor) into the `feePayment` input with the same scaling;
-maxima are rounded up at the quoted decimal scale.
+(authority or sponsor) into the `feePayment` input with the same scaling.
+It accepts the `nexus` and `pipeline_gas` charge kinds and rounds each maximum
+up at the quoted decimal scale. Both the quoted and scaled maxima must be
+positive, exact V1 quantities.
 
 `reviewTransactionPayload(payloadBytes, { networkId, authority })` decodes an
 unsigned payload natively for a signer and returns
@@ -947,11 +949,14 @@ exist; proving is exposed only by protocol-specific typed APIs.
 
 `buildKaigiAuthorizationProofV1()` consumes a mutable, canonical nonzero Pasta
 Fp blinding and returns raw 32-byte commitment, nullifier, authorization, and
-pre-roster-root buffers plus the canonical proof envelope. Its required context
+pre-state digest buffers plus the canonical proof envelope. Its required context
 is a typed deployment `NetworkId`, canonical call domain/name, full original host
 and participant `AccountId` values, an exact `bigint` participation sequence,
-one of `hostCreate`, `join`, `leave`, or `hostEnd`, and the exact pre-state root.
-The blinding buffer is cleared on success and rejection; callers must keep any
+and one of `hostCreate`, `join`, `leave`, or `hostEnd`. Only the two host actions
+take `preRosterRoot`. Join requires a vacant standing and leave requires the
+stored `activeCommitment`. Pass the returned `preRosterRoot` to the instruction's
+`rosterRoot` field for all four actions.
+The blinding buffer is cleared on success and rejection. Callers must keep any
 separate copies under their own secret-lifetime policy. This API requires the
 native prover, which verifies the generated envelope through the canonical Core
 backend before returning it. Browser calls clear a supplied mutable blinding
@@ -2487,7 +2492,9 @@ const kaigiCreateTx = buildCreateKaigiTransaction({
   privateKey,
 });
 
-const kaigiJoinTx = buildJoinKaigiTransaction({
+// The default room is authenticated. The host first invites the participant.
+// After this commits, the participant must sign their own JoinKaigi.
+const kaigiInvitationTx = buildJoinKaigiTransaction({
   networkId,
   authority,
   feePayment,
@@ -2506,7 +2513,7 @@ console.log(Buffer.from(assetDefinitionAndMintTx.hash).toString("hex"));
 console.log(Buffer.from(assetDefinitionMintAndTransferTx.hash).toString("hex"));
 console.log(Buffer.from(genericTx.hash).toString("hex"));
 console.log(Buffer.from(kaigiCreateTx.hash).toString("hex"));
-console.log(Buffer.from(kaigiJoinTx.hash).toString("hex"));
+console.log(Buffer.from(kaigiInvitationTx.hash).toString("hex"));
 
 // The exported instruction builders cover register, mint/burn, transfer,
 // permission and key/value, trigger, governance, RWA, confidential-asset,
@@ -3083,9 +3090,11 @@ console.log("manifest lane", daBundle.lane_id, "chunks", daBundle.chunk_plan.chu
 ```
 
 The offline CLI checks the original signed request and the operator-signed receipt
-before signing the pin scope. An already admitted duplicate can return
-`accepted` on the first call. This status acknowledges local admission.
-Native publication supplies independent storage confirmation. Offline request
+before signing the pin scope. A finalized `TaikaiSegment` pin returns
+`published` for local stream publication. Other DA classes, including the
+sidecar above, return `accepted` for local admission. An already finalized
+duplicate can return the corresponding status on the first call. Provider
+storage confirmation requires independent evidence. Offline request
 preparation with `noSubmit` still signs the network, owner, lane, epoch, sequence,
 canonical payload digest and length, and complete request-content commitment.
 
@@ -3191,9 +3200,23 @@ diagnostic or unsigned remote-hydration fallback. Without a valid capability, a
 cache miss returns a capability-required error while already-local content
 remains available.
 
+`fetchDaPayloadViaGateway` and `proveDaAvailabilityToDir` take gateway policy
+through `fetchOptions`. Both refuse `transportPolicy: "soranet-strict"`,
+`policyOverride.transportPolicy: "soranet-strict"`, or
+`writeMode: "upload-pq-only"` before the Torii manifest lookup. The direct
+gateway cannot establish a private route. A direct override cannot relax a
+strict base policy.
+
 `fetchDaPayloadViaGateway` automatically derives the chunker handle from the manifest bundle when you omit `chunkerHandle`, and the exported `deriveDaChunkerHandle` helper surfaces the same logic for bespoke tooling. `generateDaProofSummary` reuses the Norito + PoR logic from the CLI via the native binding so proofs remain identical across SDKs.
 
 > **Multi-source enforcement:** the JS SDK requires at least two gateway providers for every orchestrated fetch. This matches the SF-6c roadmap requirement and keeps `cargo xtask sorafs-adoption-check` green by default.
+
+For `sorafsGatewayFetch`, `manifestCidHex` is exact lowercase hex of the 36-byte
+CIDv1 dag-cbor/BLAKE3-256 root, while `manifestIdHex` remains the 32-byte manifest
+digest. When supplying `manifestEnvelopeB64`, use canonical standard base64 of the
+exact council-approval JSON whose digest is retained on chain. The encoded header
+must be nonempty, contain no whitespace and fit in 64 KiB. Omit the option when
+you have no approval evidence.
 
 Every gateway fetch also exposes the orchestrator’s scoreboard metadata so you
 can attach the same evidence bundle as the CLI. `gatewayResult.metadata`
@@ -3306,6 +3329,9 @@ console.log("order transaction hash", orderResult.payload?.tx_hash);
 await torii.submitSorafsOrderbookCancel(signedCancelOrderTransaction, {
   expectedReceiptSigner: toriiReceiptPublicKey,
 });
+// Under the reliability selection the channel buyer verifies the delivered
+// bytes and signs the transaction containing the provider's exact receipt.
+// expectedReceiptSigner authenticates Torii's submission response.
 await torii.submitSorafsOrderbookReceipt(signedRecordReceiptTransaction, {
   expectedReceiptSigner: toriiReceiptPublicKey,
 });
@@ -3367,8 +3393,10 @@ telemetry observations are owned by finalized ledger/coordinator workflows;
 there is no client-side challenge or manual observation API.
 
 ```js
-await torii.recordSorafsPorProof({ proof: porProofBytes });
-await torii.recordSorafsPorVerdict({ verdict: porVerdictBytes });
+// Use the exact rows from prepare_scheduled_por_witnesses_v1 in signed sample order.
+// Configure each client's operatorSigningContext for its own role.
+await providerTorii.recordSorafsPorProof({ proof: porProofBytes, witnesses: carWitnessRows });
+await auditorTorii.recordSorafsPorVerdict({ verdict: porVerdictBytes });
 
 const porStatuses = await torii.getSorafsPorStatus({ providerHex: providerIdHex });
 const porExport = await torii.exportSorafsPorStatus({ startEpoch: 1024, endEpoch: 1032 });
@@ -3660,12 +3688,30 @@ precomputed operator headers are rejected. List and health also fail closed at
 Torii's hard relay diagnostic cap instead of materializing an unbounded
 registry. Keep signer material runtime-only.
 
+Both relay list entries and detail responses carry `lease_expires_at_ms`.
+Compare that deadline to committed ledger time before selecting a hop. A
+health report cannot renew an operator lease.
+
 `streamKaigiRelayEvents` yields strongly-typed SSE payloads so you can feed
 operators dashboards without reimplementing filtering/normalisation logic. Its
 SSE handshake is signed by an account rather than an operator: configure
 `canonicalRequestAuth` on the client or pass `canonicalAuth`.
 
 ### Running a private call
+
+`getKaigiCall` and `getKaigiCallParticipation` report `expires_at_ms` in
+milliseconds and the lifecycle status at committed ledger time. At the cutoff
+an open call becomes `expired`. Only `active` calls can admit members. For an
+authenticated room the host first signs a proofless `JoinKaigi` targeting the
+invitee. The invitee signs their own join to consume that single-use grant.
+Public rooms permit self-join unless the host has revoked admission.
+Check `admission_granted` on your signed standing before preparing a proof.
+A positive response reserves no seat and can change before submission.
+
+Private mode proves knowledge of a secret opening. Ledger participants can
+still see account identities, signed transactions and submitted metadata.
+Keep contact details, media and key material out of metadata and signals.
+The JavaScript proof and signaling APIs do not encrypt media.
 
 `generateKaigiBlindingV1()` samples the private opening of one participation.
 Keep it under owner-only custody and pass a fresh copy to each proof, because each
@@ -3674,6 +3720,9 @@ proof clears the buffer it receives. A private create binds the deterministic
 
 ```js
 const standing = await torii.getKaigiCallParticipation(callId);
+if (!standing?.admission_granted) {
+  throw new Error("The current call policy does not permit this account to join.");
+}
 const artifacts = buildKaigiAuthorizationProofV1({
   networkId,
   callId: { domainId, callName },
@@ -3681,7 +3730,6 @@ const artifacts = buildKaigiAuthorizationProofV1({
   subjectId: standing.original_account_id,
   participationSequence: BigInt(standing.sequence),
   action: "join",
-  preRosterRoot: Buffer.from(standing.roster_root_hex, "hex"),
   blinding: Uint8Array.from(blinding),
 });
 ```
@@ -3689,12 +3737,13 @@ const artifacts = buildKaigiAuthorizationProofV1({
 `getKaigiCallParticipation` is signed and reports only the signing account's own
 standing, from one committed state. It withholds `host_account_id` until the
 account is the host or has a retained participation, so a first join takes the host
-from the invitation. A proof binds the exact roster root, so an action that loses a
-race with another roster change is rejected. The public status route carries no
-rejection reason, so after a `Rejected` status read the standing again: if
-`roster_root_hex` moved, prove again. A rejected attempt is still charged its full fee,
-so read the standing once more after proving and submit only if the root has not moved,
-and wait a random moment before retrying after a loss. `streamKaigiCallEvents` also reports `relay_manifest_updated`, after which
+from the invitation. To leave, use `action: "leave"` and supply
+`activeCommitment: Buffer.from(standing.active_commitment_hex, "hex")`.
+Other members' roster changes leave these proofs valid. If your own standing
+changes, re-read it before proving again. Host end and usage still require the
+current global roster root. A rejected submission costs the full fee.
+
+`streamKaigiCallEvents` also reports `relay_manifest_updated`, after which
 participants should re-read the manifest from `getKaigiCall`, and `usage_updated`.
 
 ## ISO 20022 Bridge
@@ -3743,15 +3792,18 @@ before dispatch.
 
 `submitIsoPacs008` and `submitIsoPacs009` accept strings or binary buffers and
 enforce `application/xml` content-type by default. `submitIsoPacs008AndWait` /
-`submitIsoPacs009AndWait` build on those helpers to poll `/v1/iso20022/messages`
-until the bridge reports a deterministic terminal state. Provide `wait` options
-to customise the cadence, attach telemetry hooks, or opt into resolving as soon
-as an `Accepted` status arrives (even before the Torii transaction hash is
-available). If you already have a message identifier, call
-`waitForIsoMessageStatus(messageId, waitOptions)` directly. Both helpers also
-accept an `AbortSignal` so CI and long-running scripts can cancel pending
-polls—pass `signal` inside `wait` options or call
-`getIsoMessageStatus(id, { signal })` when you only need a single fetch.
+`submitIsoPacs009AndWait` poll `/v1/iso20022/messages` until the bridge reports
+`Rejected` or `Accepted` with `pacs002_code: "ACSC"`. An assigned transaction hash
+can precede execution. Polling continues through `Pending` and `Accepted` with
+`ACSP` even when a hash is present. Set `wait.resolveOnAccepted` to `true` to
+return on any `Accepted` observation. These observations alone do not verify
+monetary settlement.
+
+If you already have a message identifier, call
+`waitForIsoMessageStatus(messageId, waitOptions)` directly or use
+`getIsoMessageStatus(id, { signal })` for a single fetch. Both reject a response
+for another message. Polls inherit the submission's `signal` and `retryProfile`
+unless overridden inside `wait`. An `AbortSignal` can cancel a pending poll.
 Unknown fields inside `wait` options are rejected up front so mis-configured
 automation fails before any network traffic is sent. Non-zero `pollIntervalMs`
 values below 10 ms are rejected to avoid tight spin loops; keep `0` only for
@@ -3941,8 +3993,11 @@ values still throw before submission.
 
 Cash amounts are normalised to the correct ISO 4217 minor units before emission (for example,
 `JPY` rejects fractional values, while `BHD` pads to three decimals). The helpers pad shorter
-values with zeros and reject inputs that exceed the allowed precision so callers cannot produce
-non-compliant interbank payloads.
+values with zeros and reject excess precision for both numbers and decimal strings.
+Payments require a positive amount. Account reports can show zero balances.
+Check that the selected rail profile permits the currency's precision.
+Use decimal strings to preserve exact input, especially for amounts above
+`Number.MAX_SAFE_INTEGER`, where strings are required.
 
 The `recipes/iso_bridge_builder.mjs` example wires those helpers into a CLI that
 requires retained UETR/native terms from environment variables or a JSON config

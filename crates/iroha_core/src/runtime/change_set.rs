@@ -604,6 +604,7 @@ pub fn activate_due(
         };
         let current = wtx.runtime_selection.get().clone();
         let mut support_refusal = None;
+        let mut replication_index = std::collections::BTreeMap::new();
         let applied = if ready(&record, id, height, now_ms, committee) {
             record
                 .change_set
@@ -644,6 +645,16 @@ pub fn activate_due(
                         iroha_logger::warn!(change_set = %id, %reason, "change set lapses");
                         return false;
                     }
+                    // An SCCP corridor may still have outstanding proofs and refunds. A
+                    // successor must keep its active verifier under the new services.
+                    if !super::catalog::sccp::retains_profiles(&*wtx, &applied.selection) {
+                        iroha_logger::warn!(change_set = %id, "change set would strand an active SCCP verifier");
+                        return false;
+                    }
+                    if !crate::smartcontracts::isi::sccp::risk::preserves_obligations(&*wtx, &applied.selection) {
+                        iroha_logger::warn!(change_set = %id, "change set would strand SCCP accounting");
+                        return false;
+                    }
                     // A successor that strands a live obligation never activates (§7.2).
                     let stranded = super::obligations::stranded(
                         &current,
@@ -670,6 +681,12 @@ pub fn activate_due(
                             support_refusal = Some(original);
                             return false;
                         }
+                    }
+                    if let Err(reason) = super::soracloud_service_permission::check_transition(
+                        &*wtx, &current, &applied.selection,
+                    ) {
+                        iroha_logger::warn!(change_set = %id, %reason, "change set lapses");
+                        return false;
                     }
                     let scoped_before = super::state_scope_permission::selected(&current);
                     let scoped_after = super::state_scope_permission::selected(&applied.selection);
@@ -726,6 +743,13 @@ pub fn activate_due(
                         iroha_logger::warn!(change_set = %id, %reason, "change set lapses");
                         return false;
                     }
+                    replication_index = match super::sorafs_reliability::check_transition(&*wtx, &current, &applied.selection, now_ms) {
+                        Ok(index) => index,
+                        Err(reason) => {
+                            iroha_logger::warn!(change_set = %id, %reason, "change set lapses");
+                            return false;
+                        }
+                    };
                     if let Err(reason) = super::native_amx_capture::check_transition(&*wtx, &current, &applied.selection) {
                         iroha_logger::warn!(change_set = %id, %reason, "change set lapses");
                         return false;
@@ -784,6 +808,9 @@ pub fn activate_due(
             return Err(original.into_block_start(height));
         }
         let event = if let Some(applied) = applied {
+            for (key, value) in replication_index {
+                wtx.smart_contract_state.insert(key, value);
+            }
             for (definition, descriptor) in applied.published {
                 wtx.runtime_definitions.insert(definition, descriptor);
             }
@@ -903,6 +930,12 @@ pub fn lapse_reason(
     if let Some(reason) = super::migration::blocked(wtx, &record.change_set, &current, &staged) {
         return Some(reason);
     }
+    if !super::catalog::sccp::retains_profiles(wtx, &applied.selection) {
+        return Some("change set would strand an active SCCP verifier".into());
+    }
+    if !crate::smartcontracts::isi::sccp::risk::preserves_obligations(wtx, &applied.selection) {
+        return Some("change set would strand SCCP accounting".into());
+    }
     let live = super::obligations::LiveObligations::of(wtx).with_registered(wtx, now_ms);
     if let Some(reason) =
         super::obligations::stranded(&current, &applied.selection, &published, &live)
@@ -916,6 +949,11 @@ pub fn lapse_reason(
         // Unsupported selection and interrupted support checks stop the node. The actual
         // activation reports that stop without converting it into a ledger lapse.
         Ok(super::attestation::ReleaseSupport::Missing(_)) | Err(_) => return None,
+    }
+    if let Err(reason) =
+        super::soracloud_service_permission::check_transition(wtx, &current, &applied.selection)
+    {
+        return Some(reason);
     }
     if !super::state_row_permission::selected(&current)
         && super::state_row_permission::selected(&applied.selection)
@@ -931,6 +969,11 @@ pub fn lapse_reason(
         (Ok(false), Ok(true))
     ) && let Err(reason) =
         crate::smartcontracts::isi::sorafs_authority::validate_activation_inventory(wtx)
+    {
+        return Some(reason);
+    }
+    if let Err(reason) =
+        super::sorafs_reliability::check_transition(wtx, &current, &applied.selection, now_ms)
     {
         return Some(reason);
     }

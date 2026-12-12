@@ -359,13 +359,13 @@ impl StreamTokenGatewayAdmissionProviderV1 for DurableProvider {
                 .collect(),
         })
     }
-    fn pending_for_background(
+    fn pending_for_reconciliation(
         &self,
         max_items: u32,
         deadline: Instant,
         foreground_digest: &dyn Fn() -> Option<[u8; 32]>,
     ) -> Result<StreamTokenGatewayReconciliationReadV1, StreamTokenGatewayAdmissionErrorV1> {
-        self.note_call("background", deadline)?;
+        self.note_call("prepare_recovery", deadline)?;
         if self.state.lock().unwrap().qualification_unavailable {
             return Err(StreamTokenGatewayAdmissionErrorV1::Unavailable);
         }
@@ -411,6 +411,16 @@ impl StreamTokenGatewayAdmissionProviderV1 for DurableProvider {
         }
         state.acknowledged_through = sequence;
         Ok(StreamTokenGatewayAdmissionAckV1::Acknowledged)
+    }
+    fn acknowledge_for_serving(
+        &self,
+        request: &StreamTokenGatewayAdmissionRequestV1,
+        record: &StreamTokenGatewayAdmissionRecordV1,
+        deadline: Instant,
+    ) -> Result<StreamTokenGatewayAdmissionRecordV1, StreamTokenGatewayAdmissionErrorV1> {
+        self.note_call("acknowledge_for_serving", deadline)?;
+        self.acknowledge(record, deadline)?;
+        self.confirm_serving(request, record, deadline)
     }
     fn release_lease(
         &self,
@@ -509,6 +519,81 @@ fn acknowledged_admit_replay_replays_reputation_and_requires_exact_ack_readback(
     );
     assert_eq!(provider.acknowledged_through(), 1);
     assert_eq!(reputation.calls().len(), 2);
+    let state = provider.state.lock().unwrap();
+    assert_eq!(
+        state
+            .calls
+            .iter()
+            .filter(|(phase, _)| *phase == "acknowledge_for_serving")
+            .count(),
+        1,
+        "exact replay must use its own standalone acknowledgement classification"
+    );
+}
+
+#[test]
+fn pre_admit_idle_never_omits_a_racing_predecessor_or_the_signed_required_prefix() {
+    let provider = Arc::new(DurableProvider::new());
+    let reputation = Arc::new(ReputationProbe::default());
+    let capture = capture(provider.clone(), reputation.clone(), 1);
+    let deadline = test_deadline();
+    let request_for = |nonce| request(nonce, VALIDATED_AT_MS, VALIDATED_AT_MS / 1_000 + 600, 2);
+    let first = provider
+        .admit(&request_for("racing-predecessor"), deadline)
+        .unwrap()
+        .record;
+    // Model an empty scheduling cut just before the other replica's admission.
+    provider.script_pending([Some(StreamTokenGatewayAdmissionReadbackV1 {
+        acknowledged_through_sequence: 0,
+        high_water_sequence: 0,
+        records: Vec::new(),
+    })]);
+    provider.state.lock().unwrap().calls.clear();
+    let second = capture.admit(&request_for("own-record"), deadline).unwrap();
+    assert_eq!(
+        reputation.calls(),
+        vec![(first, deadline), (second, deadline)]
+    );
+    let state = provider.state.lock().unwrap();
+    assert_eq!(state.acknowledged_through, 2);
+    assert_eq!(
+        state
+            .calls
+            .iter()
+            .map(|(name, _)| *name)
+            .collect::<Vec<_>>(),
+        [
+            "prepare_recovery",
+            "pending",
+            "admit",
+            "pending",
+            "acknowledge",
+            "pending",
+            "acknowledge_for_serving",
+            "acknowledge",
+            "confirm_serving",
+        ]
+    );
+}
+
+#[test]
+fn pre_admit_recovery_refusal_never_becomes_an_idle_hint() {
+    let provider = Arc::new(DurableProvider::new());
+    let reputation = Arc::new(ReputationProbe::default());
+    let capture = capture(provider.clone(), reputation.clone(), 1);
+    provider.state.lock().unwrap().qualification_unavailable = true;
+    let req = request(
+        "bad-recovery",
+        VALIDATED_AT_MS,
+        VALIDATED_AT_MS / 1_000 + 600,
+        2,
+    );
+    assert_eq!(
+        capture.admit(&req, test_deadline()),
+        Err(StreamTokenGatewayAdmissionErrorV1::Unavailable)
+    );
+    assert!(provider.state.lock().unwrap().records.is_empty());
+    assert!(reputation.calls().is_empty());
 }
 #[test]
 fn omitted_required_row_is_rejected_before_any_callback() {

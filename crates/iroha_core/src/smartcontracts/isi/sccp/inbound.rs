@@ -101,7 +101,9 @@ pub fn bind_transfer_event(
             }
             Ok(*locator)
         }
-        SccpNormalizedEventV1::Void { .. } | SccpNormalizedEventV1::Finalized { .. } => {
+        SccpNormalizedEventV1::Void { .. }
+        | SccpNormalizedEventV1::Finalized { .. }
+        | SccpNormalizedEventV1::Rotation { .. } => {
             Err(refuse("the proof does not prove a transfer to Taira"))
         }
     }
@@ -220,6 +222,7 @@ pub fn execute_submit_inbound(
     let world = &*state_transaction.world;
     let params = (*store::parameters::get(world))
         .ok_or_else(|| refuse("SCCP does not exist on this network"))?;
+    super::reconciliation::check_open(world, (network, revision))?;
     let deployment = store::routes::get(world, &network)
         .and_then(|route| route.revisions.get(&revision))
         .filter(|record| record.activation != SccpRouteActivationV1::Staged)
@@ -242,6 +245,11 @@ pub fn execute_submit_inbound(
         &payload,
         &message_id,
         &payload_hash,
+    )?;
+    super::reconciliation::accept_proof(
+        state_transaction,
+        (network, revision),
+        verified.finality_height,
     )?;
     let fee_due = proof_fee_due(
         state_transaction,
@@ -290,6 +298,9 @@ pub fn record_proven(
     if store::inbound_messages::contains(&*state_transaction.world, &message_id) {
         return Err(refuse("the message is already proven"));
     }
+    super::reconciliation::check_open(&*state_transaction.world, (network, revision))?;
+    super::risk::enroll(state_transaction, message_id)?;
+    super::reconciliation::adjust_face(state_transaction, (network, revision), amount, true)?;
     let height = state_transaction._curr_block.height().get();
     store::inbound_messages::insert(
         state_transaction,

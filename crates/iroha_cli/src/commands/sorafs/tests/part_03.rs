@@ -248,7 +248,7 @@ fn incentives_compute_generates_instruction() {
     let metrics = sample_metrics();
     let mut metrics_file = NamedTempFile::new().expect("metrics file");
     metrics_file
-        .write_all(&to_bytes(&metrics).expect("encode metrics"))
+        .write_all(&reward_epoch_fixtures::report(&metrics, sample_budget_id()))
         .expect("write metrics");
     let bond = sample_bond_entry(2_000);
     let mut bond_file = NamedTempFile::new().expect("bond file");
@@ -258,6 +258,7 @@ fn incentives_compute_generates_instruction() {
     let instruction_file = NamedTempFile::new().expect("instruction file");
     let instruction_path = instruction_file.path().to_path_buf();
     let args = IncentivesComputeArgs {
+        approved_budget: sample_budget_id_hex(),
         config: config_file.path().to_path_buf(),
         metrics: metrics_file.path().to_path_buf(),
         bond: bond_file.path().to_path_buf(),
@@ -409,7 +410,7 @@ fn incentives_service_shadow_run_generates_summary() {
         let file_path = metrics_dir.join(format!("relay-{relay_hex}-epoch-{epoch}.to"));
         fs::write(
             &file_path,
-            to_bytes(&metrics).expect("encode metrics snapshot"),
+            reward_epoch_fixtures::report(&metrics, sample_budget_id()),
         )
         .expect("write metrics snapshot");
     };
@@ -488,6 +489,7 @@ fn incentives_service_shadow_run_generates_summary() {
     )
     .expect("write config");
     let args = IncentivesServiceShadowRunArgs {
+        approved_budget: sample_budget_id_hex(),
         state: state_path.clone(),
         config: config_path,
         metrics_dir: metrics_dir.clone(),
@@ -521,6 +523,7 @@ fn incentives_service_shadow_run_rejects_state_without_budget_id() {
     let config_path = tmp_dir.path().join("shadow_config.json");
     fs::write(&config_path, r#"{"relays": []}"#).expect("write config");
     let args = IncentivesServiceShadowRunArgs {
+        approved_budget: sample_budget_id_hex(),
         state: state_path,
         config: config_path,
         metrics_dir,
@@ -580,6 +583,9 @@ fn incentives_state_roundtrip_serializes() {
         activation_grace_epochs: 0,
     };
     let reward_config = RewardConfig {
+        treasury_account: sample_account_id("treasury"),
+        payout_routes: sample_reward_config().payout_routes,
+        epoch_policy: reward_epoch_fixtures::policy(),
         policy: policy.clone(),
         base_reward: Quantity::from(75_u32),
         uptime_weight_per_mille: 600,
@@ -616,6 +622,7 @@ fn incentives_service_init_rejects_missing_budget_id() {
     let tmp_dir = tempfile::tempdir().expect("temp dir");
     let state_path = tmp_dir.path().join("payout_state.json");
     let args = IncentivesServiceInitArgs {
+        approved_budget: sample_budget_id_hex(),
         state: state_path.clone(),
         config: config_file.path().to_path_buf(),
         treasury_account: sample_account_literal("treasury"),
@@ -635,6 +642,8 @@ fn incentives_service_process_rejects_state_without_budget_id() {
     let metrics_file = write_metrics_file(&sample_metrics());
     let bond_file = write_bond_file(&sample_bond_entry(2_000));
     let args = IncentivesServiceProcessArgs {
+        finality: RewardFinalityArgs::default(),
+        approved_budget: sample_budget_id_hex(),
         state: state_path,
         metrics: vec![metrics_file.path().to_path_buf()],
         bond: vec![bond_file.path().to_path_buf()],
@@ -682,6 +691,7 @@ fn incentives_service_audit_flags_underbonded_relay() {
     )
     .expect("write daemon config");
     let args = IncentivesServiceAuditArgs {
+        approved_budget: Some(sample_budget_id_hex()),
         state: state_path,
         config: daemon_config,
         scopes: vec![IncentiveAuditScope::Bond],
@@ -714,6 +724,7 @@ fn incentives_service_audit_flags_budget_mismatch_and_missing() {
     let daemon_config = tmp_dir.path().join("daemon_config.json");
     fs::write(&daemon_config, r#"{"relays": []}"#).expect("write daemon config");
     let args = IncentivesServiceAuditArgs {
+        approved_budget: Some(sample_budget_id_hex()),
         state: state_path,
         config: daemon_config,
         scopes: vec![IncentiveAuditScope::Budget],
@@ -755,6 +766,8 @@ fn incentives_service_process_records_reward() {
     let bond_file = write_bond_file(&sample_bond_entry(2_000));
     let instruction_out = NamedTempFile::new().expect("instruction file");
     let args = IncentivesServiceProcessArgs {
+        finality: RewardFinalityArgs::default(),
+        approved_budget: sample_budget_id_hex(),
         state: state_path.clone(),
         metrics: vec![metrics_file.path().to_path_buf()],
         bond: vec![bond_file.path().to_path_buf()],
@@ -793,7 +806,7 @@ fn incentives_daemon_rejects_state_without_budget_id() {
     relay_entry.insert("relay_id".to_string(), Value::String(relay_hex));
     relay_entry.insert(
         "beneficiary".to_string(),
-        Value::String(sample_account_literal("relay-a")),
+        Value::String(sample_account_literal("beneficiary")),
     );
     relay_entry.insert(
         "bond_path".to_string(),
@@ -811,6 +824,7 @@ fn incentives_daemon_rejects_state_without_budget_id() {
     )
     .expect("write config");
     let daemon_args = IncentivesServiceDaemonArgs {
+        approved_budget: sample_budget_id_hex(),
         state: state_path,
         config: config_path,
         metrics_dir,
@@ -840,7 +854,7 @@ fn incentives_daemon_reports_budget_hash() {
         metrics_dir.join(format!("relay-{relay_hex}-epoch-{}.to", metrics.epoch));
     fs::write(
         &metrics_path,
-        to_bytes(&metrics).expect("encode metrics snapshot"),
+        reward_epoch_fixtures::report(&metrics, sample_budget_id()),
     )
     .expect("write metrics");
     let bond_entry = sample_bond_entry(2_000);
@@ -849,7 +863,7 @@ fn incentives_daemon_reports_budget_hash() {
     relay_entry.insert("relay_id".to_string(), Value::String(relay_hex));
     relay_entry.insert(
         "beneficiary".to_string(),
-        Value::String(sample_account_literal("relay-a")),
+        Value::String(sample_account_literal("beneficiary")),
     );
     relay_entry.insert(
         "bond_path".to_string(),
@@ -867,6 +881,7 @@ fn incentives_daemon_reports_budget_hash() {
     )
     .expect("write config");
     let daemon_args = IncentivesServiceDaemonArgs {
+        approved_budget: sample_budget_id_hex(),
         state: state_path,
         config: config_path,
         metrics_dir,
@@ -899,6 +914,8 @@ fn incentives_service_dispute_flow_updates_state() {
     let metrics_file = write_metrics_file(&sample_metrics());
     let bond_file = write_bond_file(&sample_bond_entry(2_000));
     let process_args = IncentivesServiceProcessArgs {
+        finality: RewardFinalityArgs::default(),
+        approved_budget: sample_budget_id_hex(),
         state: state_path.clone(),
         metrics: vec![metrics_file.path().to_path_buf()],
         bond: vec![bond_file.path().to_path_buf()],
@@ -937,6 +954,7 @@ fn incentives_service_dispute_flow_updates_state() {
     assert_eq_compact! { stored.requested_adjustment.as_ref().expect("adjustment present").amount => Quantity::from_str("25").expect("quantity literal") };
     let transfer_file = NamedTempFile::new().expect("transfer file");
     let resolve_args = IncentivesServiceDisputeResolveArgs {
+        approved_budget: sample_budget_id_hex(),
         state: state_path.clone(),
         dispute_id: stored.id,
         resolution: IncentivesDisputeResolutionKind::Credit,

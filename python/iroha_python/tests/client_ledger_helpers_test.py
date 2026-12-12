@@ -5,7 +5,7 @@ import copy
 import hashlib
 import inspect
 import json
-from decimal import Decimal
+from decimal import Decimal, Inexact, localcontext
 from pathlib import Path
 from typing import Callable
 from urllib.parse import quote, urlsplit
@@ -2303,7 +2303,21 @@ def test_asset_balance_rejects_wrong_network_prefix_without_retry() -> None:
     assert call["allow_redirects"] is False
 
 
-def test_asset_balance_sums_every_matching_bucket_across_pages() -> None:
+@pytest.mark.parametrize(
+    ("first", "second", "expected"),
+    [
+        ("1.5", "2", "3.5"),
+        pytest.param(
+            str((1 << 511) - 1),
+            "0." + "0" * 27 + "1",
+            f"{(1 << 511) - 1}.{'0' * 27}1",
+            id="largest-integer-plus-smallest-fraction",
+        ),
+    ],
+)
+def test_asset_balance_sums_every_matching_bucket_across_pages(
+    first: str, second: str, expected: str
+) -> None:
     account = account_address(0x6B)
     alias = "ds#wonderland.is"
     session = FakeSession(
@@ -2317,7 +2331,7 @@ def test_asset_balance_sums_every_matching_bucket_across_pages() -> None:
                             "asset_alias": alias,
                             "scope": "global",
                             "account_id": account,
-                            "quantity": "1.5",
+                            "quantity": first,
                         }
                     ],
                     "next_cursor": "c2",
@@ -2332,7 +2346,7 @@ def test_asset_balance_sums_every_matching_bucket_across_pages() -> None:
                             "asset_alias": alias,
                             "scope": "dataspace:7",
                             "account_id": account,
-                            "quantity": "2",
+                            "quantity": second,
                         },
                         {
                             "asset": "OTHER",
@@ -2349,7 +2363,11 @@ def test_asset_balance_sums_every_matching_bucket_across_pages() -> None:
     )
     client = ToriiClient("http://torii.example", session=session, max_retries=0, chain_discriminant=753)
 
-    assert client.asset_balance(account, alias) == Decimal("3.5")
+    with localcontext() as context:
+        context.prec = 3
+        context.traps[Inexact] = True
+        assert client.asset_balance(account, alias) == Decimal(expected)
+        assert context.prec == 3
     expected_filter = {"op": "eq", "args": ["asset_alias", alias]}
     assert [json.loads(call["data"]) for call in session.calls] == [
         {"filter": expected_filter},

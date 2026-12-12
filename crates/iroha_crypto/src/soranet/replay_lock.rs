@@ -1,18 +1,26 @@
 //! Process-lifetime ownership lock for durable replay ledgers.
-use super::snapshot_file::CustodiedSnapshotPath;
 #[cfg(unix)]
 use super::snapshot_file::SNAPSHOT_O_NOFOLLOW_FLAG;
+use super::snapshot_file::{CustodiedSnapshotPath, persist_temporary_snapshot};
 use std::{
     ffi::OsString,
+    fmt,
     fs::{File, OpenOptions},
     io,
     path::{Path, PathBuf},
 };
+use tempfile::NamedTempFile;
 /// Exclusive advisory lock held for as long as a persistent ledger is open.
-#[derive(Debug)]
 pub(super) struct ExclusiveLedgerLock {
-    _file: File,
+    file: File,
+    path: PathBuf,
     custody: CustodiedSnapshotPath,
+    poisoned: bool,
+}
+impl fmt::Debug for ExclusiveLedgerLock {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("ExclusiveLedgerLock(<redacted>)")
+    }
 }
 impl ExclusiveLedgerLock {
     /// Acquire the sidecar lock associated with `ledger_path`.
@@ -22,10 +30,7 @@ impl ExclusiveLedgerLock {
         if has_reserved_lock_suffix(ledger_path) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                format!(
-                    "replay ledger path uses the reserved .lock suffix: {}",
-                    ledger_path.display()
-                ),
+                "replay ledger path uses the reserved .lock suffix",
             ));
         }
         let custody = CustodiedSnapshotPath::prepare(ledger_path)?;
@@ -48,18 +53,54 @@ impl ExclusiveLedgerLock {
         custody.validate_opened_file(&lock_path, &file, "replay ledger lock")?;
         file.try_lock().map_err(|error| {
             io::Error::other(format!(
-                "failed to acquire exclusive replay-ledger lock {}: {error}",
-                lock_path.display()
+                "failed to acquire exclusive replay-ledger lock: {error}"
             ))
         })?;
-        custody.validate_opened_file(&lock_path, &file, "replay ledger lock")?;
-        Ok(Self {
-            _file: file,
+        let mut lock = Self {
+            file,
+            path: lock_path,
             custody,
-        })
+            poisoned: false,
+        };
+        lock.require_owned()?;
+        Ok(lock)
     }
     pub(super) fn custody(&self) -> &CustodiedSnapshotPath {
         &self.custody
+    }
+    /// A failed identity check invalidates this handle even if its original
+    /// inode reappears. Another owner may have advanced the ledger meanwhile.
+    pub(super) fn require_owned(&mut self) -> io::Result<()> {
+        if self.poisoned
+            || self
+                .custody
+                .validate_opened_file(&self.path, &self.file, "replay ledger lock")
+                .is_err()
+        {
+            self.poisoned = true;
+            return Err(io::Error::other(
+                "replay ledger lock custody lost, reopen required",
+            ));
+        }
+        Ok(())
+    }
+    /// Report an observed loss of custody without performing filesystem I/O.
+    pub(super) fn is_poisoned(&self) -> bool {
+        self.poisoned
+    }
+    /// Publish a synced snapshot under the same named lock. Recheck even if
+    /// the write fails so an observed lock loss cannot turn into a dirty retry.
+    pub(super) fn publish(
+        &mut self,
+        temporary: NamedTempFile,
+        subject: &'static str,
+    ) -> io::Result<()> {
+        self.require_owned()?;
+        let result = persist_temporary_snapshot(temporary, &self.custody, subject).map(drop);
+        #[cfg(unix)]
+        let result = result.and_then(|()| self.custody.sync_parent());
+        self.require_owned()?;
+        result
     }
 }
 fn has_reserved_lock_suffix(path: &Path) -> bool {
@@ -95,6 +136,32 @@ fn lock_path(ledger_path: &Path) -> PathBuf {
 mod tests {
     use super::*;
     use tempfile::tempdir;
+    #[cfg(unix)]
+    #[test]
+    fn staged_snapshot_cannot_publish_after_lock_replacement() {
+        use super::super::snapshot_file::create_temporary_direct_regular_file;
+        use std::{fs, io::Write as _};
+
+        let directory = tempdir().unwrap();
+        let ledger = directory.path().join("private-replay.nrt");
+        let mut owner = ExclusiveLedgerLock::acquire(&ledger).unwrap();
+        assert_eq!(format!("{owner:#?}"), "ExclusiveLedgerLock(<redacted>)");
+        let mut staged =
+            create_temporary_direct_regular_file(owner.custody(), "test snapshot").unwrap();
+        staged.write_all(b"stale writer").unwrap();
+        staged.as_file().sync_all().unwrap();
+
+        let sidecar = lock_path(&ledger);
+        let saved = directory.path().join("original");
+        fs::rename(&sidecar, &saved).unwrap();
+        let replacement = ExclusiveLedgerLock::acquire(&ledger).unwrap();
+        assert!(owner.publish(staged, "test snapshot").is_err());
+        assert!(!ledger.exists());
+        assert!(owner.is_poisoned());
+        drop(replacement);
+        fs::rename(saved, sidecar).unwrap();
+        assert!(owner.require_owned().is_err());
+    }
     #[cfg(unix)]
     #[test]
     fn ledger_lock_excludes_concurrent_owner_and_releases_on_drop() {

@@ -601,12 +601,20 @@ impl Drop for SoracloudInvocationGuard {
 thread_local! {
     static SORACLOUD_TEST_SUBMITTED_TX_HASH: RefCell<Option<Hash>> = const { RefCell::new(None) };
 }
+pub(crate) mod readiness;
+mod rolling_preseed;
+mod wait;
+use readiness::InrouReadiness;
+use rolling_preseed::{InrouPreseedHostArgs, PreseedPreparation, load_publication_qualification};
+
 /// Soracloud control-plane commands.
 #[derive(clap::Subcommand, Debug)]
 pub enum Command {
     /// Scaffold and deploy multi-service Soracloud apps.
     #[command(subcommand)]
     App(AppCommand),
+    /// Wait for committed Inrou health using a saved receipt without resubmitting.
+    Wait(wait::WaitArgs),
     /// Single-service Soracloud manifest and control-plane helpers.
     #[command(subcommand)]
     Service(ServiceCommand),
@@ -624,6 +632,7 @@ impl Command {
     pub(crate) fn allows_fallback_config(&self) -> bool {
         match self {
             Self::App(command) => command.allows_fallback_config(),
+            Self::Wait(_) => false,
             Self::Service(command) => command.allows_fallback_config(),
             Self::Model(_) => ModelCommand::allows_fallback_config(),
             Self::Hf(_) => HfCommand::allows_fallback_config(),
@@ -656,6 +665,8 @@ pub enum ServiceCommand {
     /// Qualify exact Inrou artifacts in offline validator stores and emit a durable receipt.
     #[command(name = "preseed")]
     Preseed(InrouServicePreseedArgs),
+    /// Ingest one signed app or service plan in this validator's offline store.
+    PreseedHost(InrouPreseedHostArgs),
     /// Validate manifests and register a new service deployment.
     Deploy(DeployArgs),
     /// Show authoritative Soracloud service state (all services or one service).
@@ -822,7 +833,11 @@ impl AppCommand {
             }
             Self::Release(args) => {
                 let output = args.run(&context.config().account, &context.config().key_pair)?;
-                context.print_data(&output)
+                context.print_data(&output)?;
+                if output.mode != "dry_run" && !output.report.ok {
+                    return Err(eyre!("{}", output.report.next_action));
+                }
+                Ok(())
             }
             Self::Status(args) => context.print_data(&args.run()?),
         }
@@ -839,6 +854,7 @@ impl Run for Command {
         });
         match self {
             Command::App(command) => command.run(context),
+            Command::Wait(args) => args.run(context),
             Command::Service(command) => command.run(context),
             Command::Model(command) => command.run(context),
             Command::Hf(command) => command.run(context),
@@ -872,6 +888,13 @@ impl ServiceCommand {
             Self::SyncManifests(args) => context.print_data(&args.run()?),
             Self::Preseed(args) => {
                 let output = args.run(&context.config().key_pair)?;
+                context.print_data(&output)
+            }
+            Self::PreseedHost(args) => {
+                let output = args.run(
+                    &context.config().key_pair,
+                    &context.config().network_id.to_string(),
+                )?;
                 context.print_data(&output)
             }
             Self::Deploy(args) => {
@@ -1544,6 +1567,19 @@ pub struct WorkspaceMutationArgs {
     /// Optional JSON file containing a map of inline secret envelopes committed atomically with deploy or upgrade.
     #[arg(long, value_name = "PATH")]
     initial_secrets: Option<PathBuf>,
+    /// Forward an absolute local preseed qualification to the generated script.
+    #[arg(long, value_name = "PATH")]
+    inrou_preseed_receipt: Option<PathBuf>,
+    /// Forward one absolute signed receipt for each validator in a rolling preseed.
+    #[arg(
+        long = "inrou-host-receipt",
+        value_name = "PATH",
+        conflicts_with = "inrou_preseed_receipt"
+    )]
+    inrou_host_receipts: Vec<PathBuf>,
+    /// Forward an absolute output path for the signed release receipt used by `soracloud wait`.
+    #[arg(long, value_name = "PATH")]
+    receipt_out: Option<PathBuf>,
     /// Torii base URL forwarded to the workspace entrypoint through `TORII_URL`.
     #[arg(long, value_name = "URL")]
     torii_url: Option<String>,
@@ -1558,6 +1594,43 @@ pub struct WorkspaceMutationArgs {
     dry_run: bool,
 }
 impl WorkspaceMutationArgs {
+    // The script runs in the manifest directory. Preserve receipt paths exactly,
+    // including the fresh output file which cannot be canonicalized yet.
+    fn workspace_mutation_args(
+        &self,
+        initial_configs: Option<&Path>,
+        initial_secrets: Option<&Path>,
+    ) -> Result<Vec<std::ffi::OsString>> {
+        let mut args = Vec::new();
+        for (flag, path) in [
+            ("--initial-configs", initial_configs),
+            ("--initial-secrets", initial_secrets),
+            (
+                "--inrou-preseed-receipt",
+                self.inrou_preseed_receipt.as_deref(),
+            ),
+            ("--receipt-out", self.receipt_out.as_deref()),
+        ]
+        .into_iter()
+        .filter_map(|(flag, path)| path.map(|path| (flag, path)))
+        .chain(
+            self.inrou_host_receipts
+                .iter()
+                .map(|path| ("--inrou-host-receipt", path.as_path())),
+        ) {
+            if !path.is_absolute() {
+                return Err(eyre!(
+                    "{flag} requires an absolute path for workspace scripts"
+                ));
+            }
+            args.push(flag.into());
+            args.push(path.as_os_str().to_owned());
+        }
+        args.push("--timeout-secs".into());
+        args.push(self.timeout_secs.to_string().into());
+        Ok(args)
+    }
+
     fn run(self, mode: MutationMode) -> Result<ServiceWorkspaceMutationScriptOutput> {
         let plan = build_service_workspace_plan(&self.container, &self.service)?;
         let ServiceWorkspacePlan {
@@ -1588,12 +1661,11 @@ impl WorkspaceMutationArgs {
         let initial_secrets =
             canonicalize_cli_arg_path(self.initial_secrets.as_deref(), "--initial-secrets")?;
         let sorafs_retention_epoch = self.sorafs_retention_epoch.get().to_string();
-        let command = build_service_workspace_mutation_command(
-            script_name,
-            self.timeout_secs,
-            initial_configs.as_deref(),
-            initial_secrets.as_deref(),
-        );
+        let args =
+            self.workspace_mutation_args(initial_configs.as_deref(), initial_secrets.as_deref())?;
+        let command = std::iter::once(format!("./{script_name}"))
+            .chain(args.iter().map(|arg| arg.to_string_lossy().into_owned()))
+            .collect();
         let mut notes = plan_notes;
         notes.push(format!(
             "{} will run through the manifest-adjacent root script after exporting TORII_URL and the exact SoraFS retention epoch {}",
@@ -1641,15 +1713,7 @@ impl WorkspaceMutationArgs {
         if let Some(api_token) = self.api_token.as_deref() {
             process.env("API_TOKEN", api_token);
         }
-        if let Some(path) = initial_configs.as_deref() {
-            process.arg("--initial-configs").arg(path);
-        }
-        if let Some(path) = initial_secrets.as_deref() {
-            process.arg("--initial-secrets").arg(path);
-        }
-        process
-            .arg("--timeout-secs")
-            .arg(self.timeout_secs.to_string());
+        process.args(args);
         let status = process.status().wrap_err_with(|| {
             format!(
                 "failed to run {} script `{}` resolved from `{}` and `{}`",
@@ -1986,6 +2050,12 @@ define_torii_args! {
         /// Absolute owner-only ingest qualification produced by `soracloud app preseed`.
         #[arg(long = "inrou-preseed-receipt", value_name = "PATH")]
         inrou_preseed_receipt: Option<PathBuf>,
+        /// One signed validator receipt per planned host, in any order.
+        #[arg(long = "inrou-host-receipt", value_name = "PATH", conflicts_with = "inrou_preseed_receipt")]
+        inrou_host_receipts: Vec<PathBuf>,
+        /// Save the committed Inrou transaction and revision for `soracloud wait` in a new absolute owner-only file.
+        #[arg(long, value_name = "PATH")]
+        receipt_out: Option<PathBuf>,
     }
 }
 impl AppReleaseMutationArgs {
@@ -2049,6 +2119,7 @@ impl AppReleaseMutationArgs {
                     container,
                     service: service_manifest_payload,
                 };
+                validate_inrou_upgrade_budget(mode, &bundle)?;
                 Ok((service, container_manifest, service_manifest, bundle))
             })
             .collect::<Result<Vec<_>>>()?;
@@ -2062,9 +2133,15 @@ impl AppReleaseMutationArgs {
                 .iter()
                 .map(|(_, _, _, bundle)| bundle),
         );
-        let preseed_qualification = load_inrou_preseed_qualification(
+        let receipt = wait::ReceiptOutput::prepare(
+            self.receipt_out.as_deref(),
+            required_preseed_store_count.is_some(),
+        )?;
+        let preseed_qualification = load_publication_qualification(
             required_preseed_store_count,
             self.inrou_preseed_receipt.as_deref(),
+            &self.inrou_host_receipts,
+            key_pair.public_key(),
         )?;
         if let Some(qualification) = preseed_qualification.as_ref() {
             let placement_targets = qualification.placement_targets();
@@ -2246,7 +2323,7 @@ impl AppReleaseMutationArgs {
             let (_, current_host_status) =
                 decode_network_control_plane_snapshot(&current_host_status)?;
             require_active_inrou_qualification_targets(
-                qualification,
+                &qualification.placement_targets(),
                 &current_host_status.active_inrou_hosts,
             )?;
         }
@@ -2403,7 +2480,7 @@ impl AppReleaseMutationArgs {
             )?;
             let (_, current_status) = decode_network_control_plane_snapshot(&current_status)?;
             require_active_inrou_qualification_targets(
-                qualification,
+                &qualification.placement_targets(),
                 &current_status.active_inrou_hosts,
             )?;
         }
@@ -2413,6 +2490,7 @@ impl AppReleaseMutationArgs {
             &torii_url,
             self.api_token.as_deref(),
             self.timeout_secs,
+            receipt,
         )
         .wrap_err("failed to submit canonical app-level Soracloud infra mutation")?;
         for service in &mut services {
@@ -2471,6 +2549,10 @@ define_torii_args! {
 }
 impl AppStatusArgs {
     fn run(self) -> Result<AppStatusOutput> {
+        self.run_with_expected_generation(None)
+    }
+
+    fn run_with_expected_generation(self, generation: Option<u64>) -> Result<AppStatusOutput> {
         let manifest_path = self.manifest.clone();
         let manifest_dir = manifest_path
             .parent()
@@ -2508,17 +2590,19 @@ impl AppStatusArgs {
             self.api_token.as_deref(),
             self.timeout_secs,
         )?;
+        let app = decode_app_infra_status(&app_payload)?
+            .apps
+            .into_iter()
+            .next()
+            .ok_or_else(|| eyre!("missing authoritative app revision"))?;
         let app_infra_status = Some(app_payload);
         let source = "torii_app_infra".to_owned();
-        let service_status_note = None;
         let (_, control_plane) = decode_network_control_plane_snapshot(&payload)?;
         let mut control_plane_services = BTreeMap::new();
         for service in control_plane.services {
             let service_name = service.service_name.clone();
-            let encoded = json::to_value(&service)
-                .wrap_err("failed to encode exact Soracloud service status")?;
             if control_plane_services
-                .insert(service_name.clone(), encoded)
+                .insert(service_name.clone(), service)
                 .is_some()
             {
                 return Err(eyre!(
@@ -2527,6 +2611,24 @@ impl AppStatusArgs {
             }
         }
         let mut services = Vec::with_capacity(manifest.services.len());
+        let mut blockers = Vec::new();
+        // A stale workspace cannot make the committed app appear healthy by omitting
+        // a hosted service or changing its declared execution plane.
+        let mut unreconciled_inrou = app
+            .manifest
+            .services
+            .iter()
+            .filter(|reference| reference.runtime == SoraContainerRuntimeV1::Inrou)
+            .map(|reference| reference.service_name.clone())
+            .collect::<BTreeSet<_>>();
+        if let Some(version) = &manifest.app_version
+            && version != &app.current_app_version
+        {
+            blockers.push(format!(
+                "requested app version `{version}` differs from the committed version `{}`",
+                app.current_app_version
+            ));
+        }
         let mut hosted_http_service_count = 0_u32;
         let mut deterministic_service_count = 0_u32;
         for service_ref in &manifest.services {
@@ -2548,6 +2650,7 @@ impl AppStatusArgs {
                 == SoraServiceExecutionPlaneV1::DeterministicService
                 && container.runtime == SoraContainerRuntimeV1::Ivm;
             if is_hosted_http {
+                unreconciled_inrou.remove(&service.service_name);
                 hosted_http_service_count += 1;
             }
             if is_deterministic {
@@ -2564,13 +2667,21 @@ impl AppStatusArgs {
             if is_deterministic {
                 notes.push("app service targets the deterministic IVM production plane".to_owned());
             }
-            let live_status = control_plane_services.get(service_name.as_str()).cloned();
-            if live_status.is_none() {
-                notes.push(
-                    "service is declared in the app manifest but no matching Torii control-plane entry was returned"
-                        .to_owned(),
-                );
+            let live = control_plane_services.get(service_name.as_str());
+            let blocker = match live {
+                None => Some(format!(
+                    "service `{service_name}` is declared in the app manifest but no matching Torii control-plane entry was returned"
+                )),
+                Some(status) if is_hosted_http => {
+                    readiness::app_blocker(&service, &app.manifest, status, generation)
+                }
+                Some(_) => None,
+            };
+            if let Some(message) = blocker {
+                notes.push(message.clone());
+                blockers.push(message);
             }
+            let live_status = live.map(json::to_value).transpose()?;
             let workspace_scripts = app_service_workspace_scripts(service_workspace_dir.as_deref());
             services.push(AppServiceStatusOutput {
                 service_name,
@@ -2597,6 +2708,9 @@ impl AppStatusArgs {
                 notes,
             });
         }
+        blockers.extend(unreconciled_inrou.into_iter().map(|name| {
+            format!("committed Inrou service `{name}` is missing from the local hosted services")
+        }));
         let has_mixed_planes = hosted_http_service_count > 0 && deterministic_service_count > 0;
         let mut notes = Vec::new();
         if has_mixed_planes {
@@ -2605,19 +2719,9 @@ impl AppStatusArgs {
                     .to_owned(),
             );
         }
-        if let Some(note) = service_status_note {
-            notes.push(note);
+        if hosted_http_service_count > 0 {
+            notes.push("Inrou readiness covers all replicas of the exact committed app revision. Public route checks are separate.".to_owned());
         }
-        let blockers = services
-            .iter()
-            .filter(|service| !service.present_in_control_plane)
-            .map(|service| {
-                format!(
-                    "service `{}` is absent from the Torii control-plane status payload",
-                    service.service_name
-                )
-            })
-            .collect::<Vec<_>>();
         let ok = blockers.is_empty();
         let report = build_soracloud_app_report(
             manifest.app_name.clone(),
@@ -2631,10 +2735,10 @@ impl AppStatusArgs {
                 skipped_app_phase("sign", "app status is read-only"),
                 skipped_app_phase("submit", "app status is read-only"),
                 app_phase_report("status", ok, notes.clone()),
-                skipped_app_phase("verify", "status reports control-plane presence only"),
+                skipped_app_phase("verify", "app status does not probe public routes"),
             ],
             AppReportInfrastructure {
-                app_infra_manifest_hash: None,
+                app_infra_manifest_hash: Some(app.current_manifest_hash),
                 routes: routes.clone(),
                 services: app_report_services_from_status(&services),
                 static_site: manifest.static_site.clone(),
@@ -2962,7 +3066,7 @@ impl AppDoctorArgs {
         let mut notes = plan.notes.clone();
         if ok {
             notes.push(
-                "doctor validated local source artifacts and the split-plane release contract; the canonical app-infra manifest is validated only after release publishes immutable artifacts"
+                "Doctor validated local source artifacts and the split-plane release contract. Use app status after submission to check the committed revision and Inrou runtime readiness."
                     .to_owned(),
             );
         } else {
@@ -3022,12 +3126,12 @@ impl AppDoctorArgs {
         })
     }
 }
-/// Arguments for `soracloud app release`.
+/// Result of a local ingest or portable plan export.
 #[derive(Clone, Debug, JsonSerialize)]
 struct InrouPreseedQualificationOutput {
     status: String,
     receipt_path: String,
-    receipt: OperatorPreseedSessionReceiptV1,
+    receipt: Option<OperatorPreseedSessionReceiptV1>,
 }
 
 /// Arguments for the separate offline `soracloud service preseed` phase.
@@ -3048,6 +3152,11 @@ pub struct InrouServicePreseedArgs {
     /// Exact validator account, active peer identity, and offline `SoraFS` store root.
     #[arg(long = "inrou-preseed-target", value_name = "VALIDATOR,PEER,PATH")]
     inrou_preseed_targets: Vec<InrouOperatorPreseedTargetArg>,
+    /// Export a signed portable plan for this complete roster instead of opening stores.
+    #[arg(long = "inrou-preseed-placement", value_name = "VALIDATOR,PEER",
+        value_parser = parse_inrou_placement_target_identity,
+        conflicts_with_all = ["inrou_preseed_targets", "inrou_preseed_helper", "inrou_preseed_helper_sha256"])]
+    inrou_preseed_placements: Vec<SoraInrouPlacementTargetV1>,
     /// Exact common configured capacity of every selected store.
     #[arg(long = "inrou-preseed-max-capacity-bytes", value_name = "BYTES")]
     inrou_preseed_max_capacity_bytes: Option<NonZeroU64>,
@@ -3057,7 +3166,7 @@ pub struct InrouServicePreseedArgs {
     /// Lowercase SHA-256 of the exact offline helper.
     #[arg(long = "inrou-preseed-helper-sha256", value_name = "HEX")]
     inrou_preseed_helper_sha256: Option<String>,
-    /// Absolute owner-only output path for the immutable online qualification.
+    /// Absolute owner-only receipt file, or a fresh output directory for a portable plan.
     #[arg(long = "receipt-out", value_name = "PATH")]
     receipt_out: PathBuf,
     /// Positive helper readiness/release timeout.
@@ -3080,14 +3189,14 @@ impl InrouServicePreseedArgs {
         let required_count = required_inrou_preseed_store_count([&bundle]).ok_or_else(|| {
             eyre!("soracloud service preseed requires an HttpService + Inrou manifest pair")
         })?;
-        let config = validate_inrou_operator_preseed(
-            Some(required_count),
+        let config = PreseedPreparation::new(
+            required_count,
+            self.inrou_preseed_placements,
             &self.inrou_preseed_targets,
             self.inrou_preseed_max_capacity_bytes,
             self.inrou_preseed_helper.as_deref(),
             self.inrou_preseed_helper_sha256.as_deref(),
-        )?
-        .expect("required Inrou preseed returns a configuration");
+        )?;
         bind_exact_inrou_placement_targets(&mut bundle.service, &config.placement_targets())?;
         let workspace_dir = direct_service_artifact_workspace_dir(
             &self.container,
@@ -3112,22 +3221,12 @@ impl InrouServicePreseedArgs {
             prepared.artifacts.push(discovery);
         }
         let artifact_refs = distinct_prepared_sorafs_artifacts(prepared.artifacts.iter());
-        let session =
-            start_inrou_operator_preseed_session(Some(&config), &artifact_refs, self.timeout_secs)?
-                .expect("required Inrou preseed starts a session");
-        let receipt = session.receipt.clone();
-        let (receipt_path, _) =
-            write_inrou_preseed_qualification_file(&self.receipt_out, &receipt)?;
-        if session.finish()? != receipt {
-            return Err(eyre!(
-                "released Inrou preseed helper returned a different durable qualification"
-            ));
-        }
-        Ok(InrouPreseedQualificationOutput {
-            status: "qualified_offline".to_owned(),
-            receipt_path: receipt_path.to_string_lossy().into_owned(),
-            receipt,
-        })
+        config.finish(
+            &artifact_refs,
+            &self.receipt_out,
+            self.timeout_secs,
+            key_pair,
+        )
     }
 }
 
@@ -3143,6 +3242,11 @@ pub struct InrouAppPreseedArgs {
     /// Exact validator account, active peer identity, and offline `SoraFS` store root.
     #[arg(long = "inrou-preseed-target", value_name = "VALIDATOR,PEER,PATH")]
     inrou_preseed_targets: Vec<InrouOperatorPreseedTargetArg>,
+    /// Export a signed portable plan for this complete roster instead of opening stores.
+    #[arg(long = "inrou-preseed-placement", value_name = "VALIDATOR,PEER",
+        value_parser = parse_inrou_placement_target_identity,
+        conflicts_with_all = ["inrou_preseed_targets", "inrou_preseed_helper", "inrou_preseed_helper_sha256"])]
+    inrou_preseed_placements: Vec<SoraInrouPlacementTargetV1>,
     /// Exact common configured capacity of every selected store.
     #[arg(long = "inrou-preseed-max-capacity-bytes", value_name = "BYTES")]
     inrou_preseed_max_capacity_bytes: Option<NonZeroU64>,
@@ -3152,7 +3256,7 @@ pub struct InrouAppPreseedArgs {
     /// Lowercase SHA-256 of the exact offline helper.
     #[arg(long = "inrou-preseed-helper-sha256", value_name = "HEX")]
     inrou_preseed_helper_sha256: Option<String>,
-    /// Absolute owner-only output path for the immutable online qualification.
+    /// Absolute owner-only receipt file, or a fresh output directory for a portable plan.
     #[arg(long = "receipt-out", value_name = "PATH")]
     receipt_out: PathBuf,
     /// Positive helper readiness/release timeout.
@@ -3208,14 +3312,14 @@ impl InrouAppPreseedArgs {
                 .ok_or_else(|| {
                     eyre!("soracloud app preseed requires at least one HttpService + Inrou service")
                 })?;
-        let config = validate_inrou_operator_preseed(
-            Some(required_count),
+        let config = PreseedPreparation::new(
+            required_count,
+            self.inrou_preseed_placements,
             &self.inrou_preseed_targets,
             self.inrou_preseed_max_capacity_bytes,
             self.inrou_preseed_helper.as_deref(),
             self.inrou_preseed_helper_sha256.as_deref(),
-        )?
-        .expect("required Inrou app preseed returns a configuration");
+        )?;
         let placement_targets = config.placement_targets();
         let mut artifacts = Vec::new();
         for (service, container_path, service_path, mut bundle) in bundles {
@@ -3256,22 +3360,12 @@ impl InrouAppPreseedArgs {
             artifacts.extend(prepared.artifacts);
         }
         let artifact_refs = distinct_prepared_sorafs_artifacts(artifacts.iter());
-        let session =
-            start_inrou_operator_preseed_session(Some(&config), &artifact_refs, self.timeout_secs)?
-                .expect("required Inrou app preseed starts a session");
-        let receipt = session.receipt.clone();
-        let (receipt_path, _) =
-            write_inrou_preseed_qualification_file(&self.receipt_out, &receipt)?;
-        if session.finish()? != receipt {
-            return Err(eyre!(
-                "released Inrou preseed helper returned a different durable qualification"
-            ));
-        }
-        Ok(InrouPreseedQualificationOutput {
-            status: "qualified_offline".to_owned(),
-            receipt_path: receipt_path.to_string_lossy().into_owned(),
-            receipt,
-        })
+        config.finish(
+            &artifact_refs,
+            &self.receipt_out,
+            self.timeout_secs,
+            key_pair,
+        )
     }
 }
 
@@ -3305,6 +3399,16 @@ pub struct AppReleaseArgs {
     /// Absolute owner-only ingest qualification from `soracloud app preseed`.
     #[arg(long = "inrou-preseed-receipt", value_name = "PATH")]
     inrou_preseed_receipt: Option<PathBuf>,
+    /// One signed validator receipt per planned host, in any order.
+    #[arg(
+        long = "inrou-host-receipt",
+        value_name = "PATH",
+        conflicts_with = "inrou_preseed_receipt"
+    )]
+    inrou_host_receipts: Vec<PathBuf>,
+    /// Save the committed Inrou release for `soracloud wait` in a new absolute owner-only file.
+    #[arg(long, value_name = "PATH", conflicts_with = "dry_run")]
+    receipt_out: Option<PathBuf>,
 }
 impl AppReleaseArgs {
     fn run(self, authority: &AccountId, key_pair: &KeyPair) -> Result<AppReleaseOutput> {
@@ -3373,10 +3477,13 @@ impl AppReleaseArgs {
                 doctor.report.blockers.join(", ")
             ));
         }
+        let saved_receipt = self.receipt_out.is_some();
         let mutation_args = AppReleaseMutationArgs {
             manifest: self.manifest.clone(),
             sorafs_retention_epoch: self.sorafs_retention_epoch,
             inrou_preseed_receipt: self.inrou_preseed_receipt.clone(),
+            inrou_host_receipts: self.inrou_host_receipts.clone(),
+            receipt_out: self.receipt_out,
             torii_url: Some(torii_url.clone()),
             api_token: self.api_token.clone(),
             timeout_secs: self.timeout_secs,
@@ -3390,25 +3497,38 @@ impl AppReleaseArgs {
             api_token: self.api_token.clone(),
             timeout_secs: self.timeout_secs,
         }
-        .run()?;
+        // App release submits a deploy. A later restart cannot confirm that initial process.
+        .run_with_expected_generation(Some(readiness::INITIAL_PROCESS_GENERATION))
+        .wrap_err(if saved_receipt {
+            "app submission succeeded but status could not confirm the revision. Use `soracloud wait` with the saved receipt"
+        } else {
+            "app submission succeeded but status could not confirm the revision. Check app status before retrying"
+        })?;
         notes.extend(status_response.notes.iter().cloned());
-        if !status_response.report.ok {
-            return Err(eyre!(
-                "release status contains app-level blockers: {}",
-                status_response.report.blockers.join(", ")
-            ));
-        }
-        let live_verifications =
-            verify_app_live_targets(&live_verification_targets, self.timeout_secs)?;
-        notes.push(format!(
-            "verified {} live route/health target(s) with exact 2xx responses",
-            live_verifications.len()
-        ));
         let app_infra_manifest_hash = release_response.app_infra_manifest_hash;
+        let committed = app_infra_manifest_hash.is_some()
+            && status_response.report.app_infra_manifest_hash == app_infra_manifest_hash;
+        let mut blockers = status_response.report.blockers.clone();
+        if !committed {
+            blockers.push("Torii has not confirmed the submitted app manifest hash".to_owned());
+        }
+        let ready = committed && status_response.report.ok;
+        let live_verifications = if ready {
+            let results = verify_app_live_targets(&live_verification_targets, self.timeout_secs)
+                .wrap_err("the app revision is committed but live verification failed. Check app status before retrying")?;
+            notes.push(format!(
+                "verified {} live route/health target(s) with exact 2xx responses",
+                results.len()
+            ));
+            results
+        } else {
+            notes.extend(blockers.iter().cloned());
+            Vec::new()
+        };
         let report = build_soracloud_app_report(
             plan.app_name.clone(),
             plan.manifest_path.clone(),
-            status_response.report.ok,
+            ready,
             vec![
                 app_phase_report(
                     "build",
@@ -3430,22 +3550,33 @@ impl AppReleaseArgs {
                 ),
                 app_phase_report(
                     "status",
-                    status_response.report.ok,
-                    status_response.notes.clone(),
+                    ready,
+                    if ready {
+                        status_response.notes.clone()
+                    } else {
+                        blockers.clone()
+                    },
                 ),
-                app_phase_report(
-                    "verify",
-                    true,
-                    live_verifications
-                        .iter()
-                        .map(|verification| {
-                            format!(
-                                "{} returned HTTP {} at {}",
-                                verification.label, verification.status_code, verification.url
-                            )
-                        })
-                        .collect(),
-                ),
+                if ready {
+                    app_phase_report(
+                        "verify",
+                        true,
+                        live_verifications
+                            .iter()
+                            .map(|verification| {
+                                format!(
+                                    "{} returned HTTP {} at {}",
+                                    verification.label, verification.status_code, verification.url
+                                )
+                            })
+                            .collect(),
+                    )
+                } else {
+                    skipped_app_phase(
+                        "verify",
+                        "waiting for the exact committed revision and all healthy Inrou replicas",
+                    )
+                },
             ],
             AppReportInfrastructure {
                 app_infra_manifest_hash,
@@ -3453,16 +3584,25 @@ impl AppReleaseArgs {
                 services: app_report_services_from_plan(&plan.services),
                 static_site: None,
             },
-            status_response.report.blockers.clone(),
-            if status_response.report.ok {
+            blockers,
+            if ready {
                 "Release submitted, reconciled against authoritative status, and passed live route/health verification.".to_owned()
+            } else if saved_receipt {
+                "Run `iroha soracloud wait --receipt PATH --torii-url URL` with the saved receipt. Live route verification is still pending.".to_owned()
             } else {
-                "Resolve status blockers before promoting the rollout.".to_owned()
+                "Check `iroha soracloud app status` for this submission before retrying. Live route verification is still pending.".to_owned()
             },
         );
         Ok(AppReleaseOutput {
             report,
-            mode: "completed".to_owned(),
+            mode: if ready {
+                "completed"
+            } else if committed {
+                "committed_pending_readiness"
+            } else {
+                "revision_unconfirmed"
+            }
+            .to_owned(),
             release_mode,
             torii_url,
             uses_api_token,
@@ -3919,25 +4059,6 @@ fn canonicalize_cli_arg_path(path: Option<&Path>, flag_name: &str) -> Result<Opt
         .wrap_err_with(|| format!("failed to resolve {flag_name} path `{}`", path.display()))?;
     Ok(Some(canonical))
 }
-fn build_service_workspace_mutation_command(
-    script_name: &str,
-    timeout_secs: u64,
-    initial_configs: Option<&Path>,
-    initial_secrets: Option<&Path>,
-) -> Vec<String> {
-    let mut command = vec![format!("./{script_name}")];
-    if let Some(path) = initial_configs {
-        command.push("--initial-configs".to_owned());
-        command.push(path.to_string_lossy().into_owned());
-    }
-    if let Some(path) = initial_secrets {
-        command.push("--initial-secrets".to_owned());
-        command.push(path.to_string_lossy().into_owned());
-    }
-    command.push("--timeout-secs".to_owned());
-    command.push(timeout_secs.to_string());
-    command
-}
 #[cfg(test)]
 fn build_app_release_workspace_command(timeout_secs: u64) -> Vec<String> {
     vec![
@@ -4245,9 +4366,19 @@ fn build_direct_service_mutation_output(
 ) -> ServiceMutationOutput {
     let mut notes = plan.notes;
     notes.push(format!(
-        "{} reconciled the local manifest pair against live Torii status",
+        "{} submitted the manifest pair and checked live Torii status",
         mode.label_lowercase()
     ));
+    if let Some(state) = response
+        .get("deployment_status")
+        .and_then(json::Value::as_str)
+    {
+        notes.push(match state {
+            "ready" => "All replicas of the submitted Inrou revision have healthy runtime reports.",
+            "committed_pending_readiness" => "The Inrou revision is committed. Check service status for the remaining healthy runtime reports.",
+            _ => "The submitted Inrou revision has not yet been confirmed in service status. Check the submission before retrying.",
+        }.to_owned());
+    }
     if uses_api_token {
         notes.push("API token was forwarded to the Torii control plane".to_owned());
     }
@@ -4642,6 +4773,12 @@ define_torii_args! {
         /// Absolute owner-only ingest qualification produced by `soracloud service preseed`.
         #[arg(long = "inrou-preseed-receipt", value_name = "PATH")]
         inrou_preseed_receipt: Option<PathBuf>,
+        /// One signed validator receipt per planned host, in any order.
+        #[arg(long = "inrou-host-receipt", value_name = "PATH", conflicts_with = "inrou_preseed_receipt")]
+        inrou_host_receipts: Vec<PathBuf>,
+        /// Save the committed Inrou transaction and revision for `soracloud wait` in a new absolute owner-only file.
+        #[arg(long, value_name = "PATH")]
+        receipt_out: Option<PathBuf>,
     }
 }
 macro_rules! impl_service_bundle_mutation {
@@ -4654,19 +4791,27 @@ macro_rules! impl_service_bundle_mutation {
                 key_pair: &KeyPair,
             ) -> Result<ServiceMutationOutput> {
                 let release_identity = SorafsReleaseIdentityV1::new(self.sorafs_retention_epoch);
-                let plan = build_service_workspace_plan(&self.container, &self.service)?;
+                let mut plan = build_service_workspace_plan(&self.container, &self.service)?;
                 let container: UnpublishedContainerManifestV1 = load_json(&self.container)?;
                 let service: SoraServiceManifestV1 = load_json(&self.service)?;
                 let mut bundle = UnpublishedDeploymentBundleV1 { container, service };
+                validate_inrou_upgrade_budget(mode, &bundle)?;
                 let workspace_dir = direct_service_artifact_workspace_dir(
                     &self.container,
                     &self.service,
                     &self.bundle_file,
                 );
                 validate_inrou_preseed_artifact_count([&bundle])?;
-                let preseed_qualification = load_inrou_preseed_qualification(
-                    required_inrou_preseed_store_count([&bundle]),
+                let required_stores = required_inrou_preseed_store_count([&bundle]);
+                let receipt = wait::ReceiptOutput::prepare(
+                    self.receipt_out.as_deref(),
+                    required_stores.is_some(),
+                )?;
+                let preseed_qualification = load_publication_qualification(
+                    required_stores,
                     self.inrou_preseed_receipt.as_deref(),
+                    &self.inrou_host_receipts,
+                    key_pair.public_key(),
                 )?;
                 if let Some(qualification) = preseed_qualification.as_ref() {
                     bind_exact_inrou_placement_targets(
@@ -4738,7 +4883,7 @@ macro_rules! impl_service_bundle_mutation {
                     let (_, current_host_status) =
                         decode_network_control_plane_snapshot(&current_host_status)?;
                     require_active_inrou_qualification_targets(
-                        qualification,
+                        &qualification.placement_targets(),
                         &current_host_status.active_inrou_hosts,
                     )?;
                 }
@@ -4779,7 +4924,7 @@ macro_rules! impl_service_bundle_mutation {
                     let (_, current_status) =
                         decode_network_control_plane_snapshot(&current_status)?;
                     require_active_inrou_qualification_targets(
-                        qualification,
+                        &qualification.placement_targets(),
                         &current_status.active_inrou_hosts,
                     )?;
                 }
@@ -4790,6 +4935,7 @@ macro_rules! impl_service_bundle_mutation {
                     initial_service_secrets,
                     precondition,
                     SoracloudMutationTarget {
+                        receipt,
                         torii_url: &torii_url,
                         api_token: self.api_token.as_deref(),
                         timeout_secs: self.timeout_secs,
@@ -4797,6 +4943,11 @@ macro_rules! impl_service_bundle_mutation {
                         key_pair,
                     },
                 )?;
+                if self.receipt_out.is_some() {
+                    plan.notes.push(
+                        "Use `iroha soracloud wait --receipt PATH --torii-url URL` with the saved release receipt to check readiness without submitting again.".to_owned(),
+                    );
+                }
                 Ok(build_direct_service_mutation_output(
                     ServiceManifestPaths {
                         container_manifest: &self.container,
@@ -4846,6 +4997,12 @@ define_torii_args! {
         /// Absolute owner-only ingest qualification produced by `soracloud service preseed`.
         #[arg(long = "inrou-preseed-receipt", value_name = "PATH")]
         inrou_preseed_receipt: Option<PathBuf>,
+        /// One signed validator receipt per planned host, in any order.
+        #[arg(long = "inrou-host-receipt", value_name = "PATH", conflicts_with = "inrou_preseed_receipt")]
+        inrou_host_receipts: Vec<PathBuf>,
+        /// Save the committed Inrou transaction and revision for `soracloud wait` in a new absolute owner-only file.
+        #[arg(long, value_name = "PATH")]
+        receipt_out: Option<PathBuf>,
     }
 }
 impl_service_bundle_mutation!(UpgradeArgs);
@@ -6934,6 +7091,7 @@ fn canonical_taira_inrou_canary_deploy_bundle() -> Result<(UnpublishedDeployment
     service.rollout.canary_percent = 100;
     service.execution_plane = SoraServiceExecutionPlaneV1::HttpService;
     service.replicas = NonZeroU16::new(4).expect("four replicas");
+    service.rollout.max_unavailable_replicas = service.replicas.get();
     service.route = Some(SoraRouteTargetV1 {
         host: TAIRA_INROU_CANARY_ROUTE_HOST_V1.to_owned(),
         path_prefix: TAIRA_INROU_CANARY_ROUTE_PREFIX_V1.to_owned(),
@@ -7095,6 +7253,11 @@ fn validate_taira_inrou_canary_service(service: &SoraServiceManifestV1) -> Resul
     if service.rollout.canary_percent != 100 {
         return Err(eyre!(
             "Taira Inrou canary requires rollout.canary_percent = 100 so upgrades promote atomically without doubling four-replica placement demand"
+        ));
+    }
+    if service.rollout.max_unavailable_replicas != service.replicas.get() {
+        return Err(eyre!(
+            "Taira Inrou canary requires rollout.max_unavailable_replicas = 4 for atomic replacement"
         ));
     }
     Ok(())
@@ -10519,6 +10682,25 @@ fn derive_app_infra_mutation_precondition(
 fn status_tagged_enum_name<'a>(value: &'a json::Value, field: &str) -> Option<&'a str> {
     value.as_object()?.get(field)?.as_str()
 }
+fn validate_inrou_upgrade_budget(
+    mode: MutationMode,
+    bundle: &UnpublishedDeploymentBundleV1,
+) -> Result<()> {
+    let service = &bundle.service;
+    if mode == MutationMode::Upgrade
+        && bundle.container.runtime == SoraContainerRuntimeV1::Inrou
+        && service.rollout.max_unavailable_replicas < service.replicas.get()
+    {
+        return Err(eyre!(
+            "atomic Inrou upgrade of `{}` can stop all {} replicas, exceeding rollout.max_unavailable_replicas = {}",
+            service.service_name,
+            service.replicas,
+            service.rollout.max_unavailable_replicas
+        ));
+    }
+    Ok(())
+}
+
 fn preflight_service_upgrade_identity(
     status: &json::Value,
     service_manifest: &SoraServiceManifestV1,
@@ -11271,6 +11453,8 @@ struct ServiceStatusOutput {
     public_discovery_cid_host_url: Option<String>,
     #[norito(required)]
     latest_revision: Option<ControlPlaneServiceRevision>,
+    #[norito(default, skip_serializing_if = "Option::is_none")]
+    inrou_readiness: Option<InrouReadiness>,
     #[norito(required)]
     active_rollout: Option<RolloutRuntimeState>,
     #[norito(required)]
@@ -12723,6 +12907,9 @@ fn decode_network_control_plane_snapshot(
             decoded_service_count
         ));
     }
+    for service in &control_plane.services {
+        service.validate_inrou_readiness()?;
+    }
     let mut previous_active_validator: Option<&AccountId> = None;
     for (index, capability) in control_plane.active_inrou_hosts.iter().enumerate() {
         capability
@@ -14170,6 +14357,7 @@ impl Drop for SoracloudTempDir {
     }
 }
 struct SoracloudMutationTarget<'a> {
+    receipt: Option<wait::ReceiptOutput>,
     torii_url: &'a str,
     api_token: Option<&'a str>,
     timeout_secs: u64,
@@ -14183,6 +14371,7 @@ fn run_service_bundle_mutation(
     initial_service_secrets: BTreeMap<String, SecretEnvelopeV1>,
     precondition: SoraServiceMutationPreconditionV1,
     SoracloudMutationTarget {
+        receipt,
         torii_url,
         api_token,
         timeout_secs,
@@ -14198,7 +14387,7 @@ fn run_service_bundle_mutation(
         Some(authority),
         key_pair,
     )?;
-    run_signed_service_bundle_mutation(mode, &request, torii_url, api_token, timeout_secs)
+    run_signed_service_bundle_mutation(mode, &request, torii_url, api_token, timeout_secs, receipt)
 }
 fn run_signed_service_bundle_mutation(
     mode: MutationMode,
@@ -14206,25 +14395,54 @@ fn run_signed_service_bundle_mutation(
     torii_url: &str,
     api_token: Option<&str>,
     timeout_secs: u64,
+    receipt: Option<wait::ReceiptOutput>,
 ) -> Result<norito::json::Value> {
     let service_name = request.bundle.service.service_name.to_string();
     let endpoint_path = match mode {
         MutationMode::Deploy => "v1/soracloud/deploy",
         MutationMode::Upgrade => "v1/soracloud/upgrade",
     };
+    let expected = (request.bundle.container.runtime == SoraContainerRuntimeV1::Inrou)
+        .then(|| readiness::ExpectedInrouRevision::new(&request.bundle, &request.precondition))
+        .transpose()?;
     let (_, payload) =
         post_torii_soracloud_mutation(torii_url, endpoint_path, request, api_token, timeout_secs)?;
+    if let Some(receipt) = receipt {
+        receipt.save(&payload, None, expected.iter().cloned().collect())?;
+    }
     let (_, status_payload) =
-        fetch_torii_soracloud_status(torii_url, Some(&service_name), api_token, timeout_secs)?;
-    build_service_mutation_output(
-        &payload,
-        &status_payload,
-        &service_name,
-        match mode {
-            MutationMode::Deploy => "Deploy",
-            MutationMode::Upgrade => "Upgrade",
-        },
-    )
+        fetch_torii_soracloud_status(torii_url, Some(&service_name), api_token, timeout_secs)
+            .wrap_err_with(|| {
+                let submitted = payload.get("submitted_tx_hash").and_then(json::Value::as_str).unwrap_or_default();
+                format!("service transaction `{submitted}` was submitted but status could not confirm it. Check service status before retrying")
+            })?;
+    let action = match mode {
+        MutationMode::Deploy => "Deploy",
+        MutationMode::Upgrade => "Upgrade",
+    };
+    let inrou = expected.is_some();
+    // The validated, service-filtered snapshot may still precede a new deployment.
+    // Keep the receipt without fabricating a current revision or a health report.
+    let mut output = if inrou
+        && status_payload
+            .pointer("/control_plane/service_count")
+            .and_then(json::Value::as_u64)
+            == Some(0)
+    {
+        let mut output = norito::json!({"service_name": service_name, "action": action});
+        merge_submission_metadata(&mut output, &payload)?;
+        output
+    } else {
+        build_service_mutation_output(&payload, &status_payload, &service_name, action)?
+    };
+    if let Some(expected) = expected {
+        let state = expected.deployment_status(&output)?;
+        output
+            .as_object_mut()
+            .ok_or_else(|| eyre!("service mutation did not produce an object"))?
+            .insert("deployment_status".to_owned(), json::Value::from(state));
+    }
+    Ok(output)
 }
 fn run_app_infra_mutation(
     mode: MutationMode,
@@ -14232,14 +14450,27 @@ fn run_app_infra_mutation(
     torii_url: &str,
     api_token: Option<&str>,
     timeout_secs: u64,
+    receipt: Option<wait::ReceiptOutput>,
 ) -> Result<norito::json::Value> {
     let endpoint_path = match mode {
         MutationMode::Deploy => "v1/soracloud/apps/deploy",
         MutationMode::Upgrade => "v1/soracloud/apps/upgrade",
     };
+    let expected = request
+        .deploy_services
+        .iter()
+        .chain(&request.upgrade_services)
+        .filter(|service| service.bundle.container.runtime == SoraContainerRuntimeV1::Inrou)
+        .map(|service| {
+            readiness::ExpectedInrouRevision::new(&service.bundle, &service.precondition)
+        })
+        .collect::<Result<Vec<_>>>()?;
     let (endpoint, payload) =
         post_torii_soracloud_mutation(torii_url, endpoint_path, request, api_token, timeout_secs)?;
     decode_soracloud_submission_receipt(&payload)?;
+    if let Some(receipt) = receipt {
+        receipt.save(&payload, Some(&request.manifest), expected)?;
+    }
     Ok(norito::json!({
         "app_infra_endpoint": endpoint,
         "app_infra_manifest_hash": (request.manifest.manifest_hash()),
@@ -14574,7 +14805,7 @@ fn fetch_existing_public_service_discovery_registry(
     let (_, status, content_type, body) = send_torii_soracloud_authenticated_get(
         endpoint,
         api_token,
-        timeout_secs,
+        Duration::from_secs(timeout_secs.max(1)),
         "Torii public-discovery config status",
     )?;
     if status == reqwest::StatusCode::NOT_FOUND {
@@ -14621,6 +14852,12 @@ fn sign_soracloud_payload(key_pair: &KeyPair, payload: &[u8]) -> Result<Signatur
     Signature::try_new(key_pair.private_key(), payload)
         .wrap_err("failed to sign Soracloud CLI payload")
 }
+fn signing_bytes(domain: &[u8], value: &impl JsonSerialize) -> Result<Vec<u8>> {
+    let mut bytes = domain.to_vec();
+    bytes.extend(json::to_vec(value)?);
+    Ok(bytes)
+}
+
 fn signed_manifest_provenance(key_pair: &KeyPair, payload: &[u8]) -> Result<ManifestProvenance> {
     Ok(ManifestProvenance {
         signer: key_pair.public_key().clone(),
@@ -15851,7 +16088,7 @@ impl LoadedInrouPreseedQualification {
 }
 
 fn require_active_inrou_qualification_targets(
-    qualification: &LoadedInrouPreseedQualification,
+    targets: &BTreeSet<SoraInrouPlacementTargetV1>,
     active_hosts: &[SoraInrouHostCapabilityRecordV1],
 ) -> Result<()> {
     let mut active_by_validator = BTreeMap::new();
@@ -15879,20 +16116,20 @@ fn require_active_inrou_qualification_targets(
             ));
         }
     }
-    for target in &qualification.targets {
+    for target in targets {
         let active_peer = active_by_validator
-            .get(&target.placement.validator_account_id)
+            .get(&target.validator_account_id)
             .ok_or_else(|| {
                 eyre!(
                     "qualified Inrou target `{}` is not an active advertised validator host",
-                    target.placement.validator_account_id
+                    target.validator_account_id
                 )
             })?;
-        if *active_peer != target.placement.peer_id {
+        if *active_peer != target.peer_id {
             return Err(eyre!(
                 "qualified Inrou target `{}` binds peer `{}`, but the active capability binds `{}`",
-                target.placement.validator_account_id,
-                target.placement.peer_id,
+                target.validator_account_id,
+                target.peer_id,
                 active_peer
             ));
         }
@@ -16013,7 +16250,7 @@ fn load_inrou_preseed_qualification(
 
 fn write_inrou_preseed_qualification_file(
     destination: &Path,
-    receipt: &OperatorPreseedSessionReceiptV1,
+    receipt: &impl JsonSerialize,
 ) -> Result<(PathBuf, Vec<u8>)> {
     if !destination.is_absolute() {
         return Err(eyre!(
@@ -16026,6 +16263,11 @@ fn write_inrou_preseed_qualification_file(
         .ok_or_else(|| eyre!("--receipt-out must have a parent directory"))?;
     validate_taira_stage_owned_entry(parent, true, "Inrou qualification output directory")?;
     let bytes = json::to_vec(receipt).wrap_err("encode canonical Inrou preseed qualification")?;
+    if bytes.len() as u64 > INROU_PRESEED_RECEIPT_MAX_BYTES {
+        return Err(eyre!(
+            "Inrou qualification exceeds the durable receipt limit"
+        ));
+    }
     let stage = parent.join(format!(
         ".inrou-preseed-receipt-{}.tmp",
         hex::encode(Hash::new(&bytes).as_ref())
@@ -20098,7 +20340,7 @@ fn build_message_ack_output(
 fn send_torii_soracloud_authenticated_get(
     endpoint: reqwest::Url,
     api_token: Option<&str>,
-    timeout_secs: u64,
+    timeout: Duration,
     response_context: &'static str,
 ) -> Result<(
     reqwest::Url,
@@ -20110,7 +20352,7 @@ fn send_torii_soracloud_authenticated_get(
         .wrap_err("Soracloud protected GET requires an initialized local account signer")?;
     let auth_headers = build_soracloud_read_auth_headers(&submission_config, &endpoint)?;
     let client = BlockingHttpClient::builder()
-        .timeout(Duration::from_secs(timeout_secs.max(1)))
+        .timeout(timeout)
         .redirect(reqwest::redirect::Policy::none())
         .retry(reqwest::retry::never())
         .build()
@@ -20144,7 +20386,7 @@ fn fetch_torii_soracloud_authenticated_json(
     let (endpoint, status, content_type, body) = send_torii_soracloud_authenticated_get(
         endpoint,
         api_token,
-        timeout_secs,
+        Duration::from_secs(timeout_secs.max(1)),
         response_context,
     )?;
     let payload =
@@ -22018,6 +22260,7 @@ fn build_split_app_live_service_bundle(
         tls_mode: SoraTlsModeV1::Required,
     });
     service.replicas = NonZeroU16::new(1).expect("nonzero literal");
+    service.rollout.max_unavailable_replicas = service.replicas.get();
     service.state_bindings.clear();
     service.lease_volumes = default_split_app_live_lease_volumes();
     service.handlers.clear();
@@ -22233,6 +22476,7 @@ fn apply_init_template_defaults(
                 tls_mode: SoraTlsModeV1::Required,
             });
             service.replicas = NonZeroU16::new(1).expect("nonzero literal");
+            service.rollout.max_unavailable_replicas = service.replicas.get();
             service.state_bindings.clear();
             service.lease_volumes = default_generic_http_service_lease_volumes();
             service.handlers.clear();

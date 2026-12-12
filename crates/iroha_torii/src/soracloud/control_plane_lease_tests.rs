@@ -226,6 +226,7 @@ fn control_plane_snapshot_serializes_authoritative_lease_accounting() {
     authoritative_state.egress_reporter_checkpoints[0].accounted_egress_bytes = 512;
     authoritative_state.accounted_egress_bytes = 2_560;
     let snapshot = ControlPlaneServiceSnapshot {
+        inrou_readiness: None,
         service_name: "web_portal".to_owned(),
         current_version: "1.0.0".to_owned(),
         revision_count: 1,

@@ -20811,6 +20811,7 @@ public final class ToriiClient: ToriiTransactionEntrypointSubmitting, @unchecked
         proofSummaryGenerator: DaProofSummaryGenerating = NativeDaProofSummaryGenerator.shared,
         cancellationHandler: (@Sendable () -> Void)? = nil
     ) async throws -> ToriiDaGatewayFetchResult {
+        try options?.validateDirectGatewayTransport()
         guard !providers.isEmpty else {
             throw ToriiClientError.invalidPayload("at least one gateway provider must be supplied")
         }
@@ -20870,6 +20871,7 @@ public final class ToriiClient: ToriiTransactionEntrypointSubmitting, @unchecked
         proofSummaryGenerator: DaProofSummaryGenerating = NativeDaProofSummaryGenerator.shared,
         fileManager: FileManager = .default
     ) async throws -> (ToriiDaGatewayFetchResult, ToriiDaAvailabilityPersistedPaths) {
+        try options?.validateDirectGatewayTransport()
         guard !providers.isEmpty else {
             throw ToriiClientError.invalidPayload("at least one gateway provider must be supplied")
         }
@@ -20979,10 +20981,11 @@ public final class ToriiClient: ToriiTransactionEntrypointSubmitting, @unchecked
         }
         let payload = try decodeJSON(ToriiDaIngestSubmitPayload.self, from: data)
         let hasPinWitness = submission.pinScopeSignature != nil
-        switch payload.status {
-        case "pending_pin_authorization" where !hasPinWitness, "accepted" where hasPinWitness || payload.duplicate:
-            break
-        default:
+        let finalStatus = submission.blobClass == .taikaiSegment ? "published" : "accepted"
+        let validStatus = payload.status == "pending_pin_authorization"
+            ? !hasPinWitness
+            : payload.status == finalStatus && (hasPinWitness || payload.duplicate)
+        guard validStatus else {
             throw ToriiClientError.invalidPayload("DA acknowledgement status does not match the submitted pin authorization")
         }
         guard let scope = payload.pinScope, let receipt = payload.receipt,

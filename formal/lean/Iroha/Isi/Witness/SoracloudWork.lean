@@ -111,6 +111,19 @@ theorem uploadFinalize_succeeds : (Uploaded.Finalize.exec alice ⟨7, 3, 3, 40, 
     uploaded = true := by decide +kernel
 witness "soracloud::FinalizeSoracloudUploadedModelBundle" := uploadFinalize_succeeds
 
+def finalized : W :=
+  after (Uploaded.Finalize.exec alice ⟨7, 3, 3, 40, 30, 31, hashes, sig, true⟩) uploaded
+
+theorem upload_requires_approval_and_pin :
+    let service := { bundle 1 with training := false, inference := true }
+    let inference := { finalized with fam.svc.revisions := fun _ _ => some service }
+    let promote := Model.Promote.exec alice ⟨7, 3, 30, true, sig, true⟩
+    (Model.Rollback.exec alice ⟨7, 3, 30, 10, sig, true⟩).succeeds inference = false ∧
+      (Model.Promote.exec alice ⟨7, 3, 30, false, sig, true⟩).succeeds inference = false ∧
+      promote.succeeds {inference with fam.env.pins := fun _ => none} = false ∧
+      promote.succeeds inference = true := by
+  decide +kernel
+
 /-! ## Shared leases (fee 1000 per window of 100 ms) -/
 
 def hf : Hf.Args := ⟨1, 1, 7, none, 100, usd, 1000, sig, true⟩

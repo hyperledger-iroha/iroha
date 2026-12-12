@@ -1,12 +1,12 @@
 //! Current archive ownership after State publication, using genuine four-validator certificates.
 //!
-//! Archive failure retains an already committed decision; retry may capture it, but cannot execute or notify it twice.
+//! Authentication failures retain the committed decision. Provider capacity failures suspend only ingestion.
 use super::*;
 use crate::{
     query::{
         provider_ingest_finalized::{
-            ProviderIngestFinalizedArchiveBoundsV1, ProviderIngestFinalizedArchiveErrorV1,
-            ProviderIngestFinalizedArchiveInsertOutcomeV1,
+            ProviderIngestArchiveRecoveryV1, ProviderIngestFinalizedArchiveBoundsV1,
+            ProviderIngestFinalizedArchiveErrorV1, ProviderIngestFinalizedArchiveInsertOutcomeV1,
             ProviderIngestFinalizedArchiveRetentionApprovalRecordV1,
             ProviderIngestFinalizedArchiveRetentionAuthorityBindingV1,
             ProviderIngestFinalizedArchiveRetentionAuthorityExternalErrorV1,
@@ -1109,15 +1109,14 @@ fn provider_only_archives(
     (directory, provider, archives)
 }
 
-/// The full bound failure through the production commit path: at the bound the commit stays
-/// pending and this node cannot advance, until the retention worker's step frees capacity and the
-/// same retained commit completes without executing or notifying twice.
+/// The signed decision is acknowledged once, even before the retention worker
+/// frees room. No provider assignment is served across the gap.
 #[test]
-fn provider_archive_bound_holds_the_commit_until_retention_frees_capacity() {
-    run(provider_archive_bound_holds_the_commit_until_retention_frees_capacity_case);
+fn provider_archive_bound_suspends_ingest_without_holding_commit() {
+    run(provider_archive_bound_suspends_ingest_without_holding_commit_case);
 }
 
-fn provider_archive_bound_holds_the_commit_until_retention_frees_capacity_case() {
+fn provider_archive_bound_suspends_ingest_without_holding_commit_case() {
     let mut chain = chain();
     let (_directory, provider, archives) = provider_only_archives(4);
     archives.capture(&chain.state().view()).unwrap();
@@ -1133,38 +1132,28 @@ fn provider_archive_bound_holds_the_commit_until_retention_frees_capacity_case()
     context.applied_watch = Arc::new(crate::sumeragi::lanes::global::AppliedWatch::new(4, None));
     let mut worker = worker(&context, archives);
     let (block, qc) = super::publication_tests::executed(&chain, &mut worker);
-    let original = prepare_and_append(&mut worker, &block, &qc);
-
-    for _ in 0..2 {
-        let PublicationError::Retryable(reason) = worker.commit(&block, &qc).unwrap_err() else {
-            panic!("a full archive is a retained commit refusal, not a resource deferral");
-        };
-        assert!(
-            reason.contains("provider-ingest archive capture failed"),
-            "{reason}"
-        );
-        assert_eq!(
-            worker.applied.0, 4,
-            "this node cannot advance past the bound"
-        );
-        assert_eq!(worker.state.view().height(), 5);
-        assert_eq!(
-            worker
-                .pending_commit
-                .as_ref()
-                .unwrap()
-                .native_contexts
-                .canonical_bytes()
-                .as_ptr() as usize,
-            original
-        );
-        assert!(events.try_recv().is_err());
-    }
-
-    // What the worker's reader does on every tick. The archive is one behind the held commit.
-    let _ = provider
+    prepare_and_append(&mut worker, &block, &qc);
+    let completed = worker.commit(&block, &qc).unwrap();
+    assert!(worker.pending_commit.is_none());
+    assert_eq!(worker.applied, (5, qc.block_hash));
+    assert!(provider.capture_suspended());
+    let qualification = provider
         .qualify_against_certified_tip(&chain.state().view(), chain.kura(), 1)
         .unwrap();
+    assert_eq!(qualification.archive_tip().height, 4);
+    let provider_id = iroha_data_model::sorafs::capacity::ProviderId::new([0x11; 32]);
+    assert!(matches!(
+        provider.read_provider_page(qualification.archive_tip(), provider_id, None, 1),
+        Err(ProviderIngestFinalizedArchiveErrorV1::ArchiveUnavailable { .. })
+    ));
+    let mut recovery = ProviderIngestArchiveRecoveryV1::default();
+    assert!(recovery.retry(&provider, chain.state()).is_err());
+    assert!(provider.capture_suspended());
+    assert!(
+        events.try_recv().is_ok(),
+        "notifications precede archive recovery"
+    );
+    while events.try_recv().is_ok() {}
     let authority = SealedRetentionAuthority::default();
     let step = provider
         .reconcile_retention_once(
@@ -1183,14 +1172,11 @@ fn provider_archive_bound_holds_the_commit_until_retention_frees_capacity_case()
         "the bound was reached, so the worker's step must free capacity: {step:?}"
     );
 
-    let completed = worker.commit(&block, &qc).unwrap();
-    assert!(worker.pending_commit.is_none());
-    assert_eq!(worker.applied, (5, qc.block_hash));
-    let mut emitted = 0;
-    while events.try_recv().is_ok() {
-        emitted += 1;
-    }
-    assert!(emitted > 0, "the retained notifications are published");
+    recovery.retry(&provider, chain.state()).unwrap();
+    assert!(!provider.capture_suspended());
+    provider
+        .read_provider_page(qualification.archive_tip(), provider_id, None, 1)
+        .unwrap();
     assert_eq!(
         worker.commit(&block, &qc).unwrap(),
         completed,
@@ -1205,7 +1191,7 @@ fn provider_archive_bound_holds_the_commit_until_retention_frees_capacity_case()
 }
 
 /// A retention step and commit capture overlap at every height through several bound crossings,
-/// as they do in a node. Capture only ever sees a brief busy index, and no commit is lost.
+/// as they do in a node. Provider capture catches up after every compaction.
 #[test]
 fn provider_archive_retention_runs_beside_commit_capture_across_many_bounds() {
     run(provider_archive_retention_runs_beside_commit_capture_across_many_bounds_case);
@@ -1248,22 +1234,23 @@ fn provider_archive_retention_runs_beside_commit_capture_across_many_bounds_case
             let mut extra_steps = 0_u32;
             loop {
                 match archives.capture(&state.view()) {
-                    Ok(()) => break,
-                    // The driver retries these with the same retained commit.
-                    Err(PublicationError::Deferred(_)) => {}
-                    Err(PublicationError::Retryable(reason))
-                        if reason.contains("provider-ingest archive capture failed") =>
-                    {
-                        // At the bound with this height's step already over, the next step frees it.
-                        if retention.is_finished() && retention_step() {
-                            extra_steps += 1;
+                    Ok(()) if !provider.capture_suspended() => break,
+                    Ok(()) => {
+                        if retention.is_finished() {
+                            extra_steps += u32::from(retention_step());
+                            ProviderIngestArchiveRecoveryV1::default()
+                                .retry(&provider, &state)
+                                .unwrap();
+                            assert!(!provider.capture_suspended());
+                            break;
                         }
                     }
+                    Err(PublicationError::Deferred(_)) => {}
                     Err(error) => panic!("unexpected capture refusal: {error}"),
                 }
                 assert!(
                     std::time::Instant::now() < deadline,
-                    "a retention step must free capacity for the retained commit"
+                    "a retention step must free capacity for provider capture"
                 );
                 std::thread::yield_now();
             }

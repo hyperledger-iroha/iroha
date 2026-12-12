@@ -7,7 +7,6 @@ const ISO_STATUS_VALUES = new Map([
   ["pending", "Pending"],
   ["accepted", "Accepted"],
   ["rejected", "Rejected"],
-  ["committed", "Committed"],
 ]);
 const PACS002_STATUS_CODES = new Set(["ACTC", "ACSP", "ACSC", "ACWC", "PDNG", "RJCT"]);
 

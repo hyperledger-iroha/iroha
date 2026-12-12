@@ -133,7 +133,9 @@ impl KaigiPrivateParticipationLedgerV1 {
         &self.entries
     }
 
-    fn validate(&self) -> Result<(), KaigiPrivateParticipationErrorV1> {
+    fn validate(
+        &self,
+    ) -> Result<Vec<KaigiAuthorizationScalarV1>, KaigiPrivateParticipationErrorV1> {
         if self.entries.len() > KAIGI_MAX_PARTICIPANTS_V1
             || self.entries.iter().any(|entry| {
                 entry.sequence == 0
@@ -146,21 +148,16 @@ impl KaigiPrivateParticipationLedgerV1 {
         {
             return Err(KaigiPrivateParticipationErrorV1::InvalidState);
         }
-        let commitments = self.sorted_active_commitments();
-        if commitments.windows(2).any(|pair| pair[0] == pair[1]) {
-            return Err(KaigiPrivateParticipationErrorV1::InvalidState);
-        }
-        Ok(())
-    }
-
-    fn sorted_active_commitments(&self) -> Vec<KaigiAuthorizationScalarV1> {
         let mut commitments = self
             .entries
             .iter()
             .filter_map(|entry| entry.active_commitment)
             .collect::<Vec<_>>();
         commitments.sort_unstable();
-        commitments
+        if commitments.windows(2).any(|pair| pair[0] == pair[1]) {
+            return Err(KaigiPrivateParticipationErrorV1::InvalidState);
+        }
+        Ok(commitments)
     }
 
     /// Check that every live subject owns exactly one current roster entry.
@@ -173,12 +170,12 @@ impl KaigiPrivateParticipationLedgerV1 {
         &self,
         roster: &[KaigiAuthorizationScalarV1],
     ) -> Result<(), KaigiPrivateParticipationErrorV1> {
-        self.validate()?;
+        let active = self.validate()?;
         let mut observed = roster.to_vec();
         observed.sort_unstable();
         // `validate` already rejected duplicate live commitments, so equality
         // with the sorted live set also rejects duplicate roster entries.
-        if observed != self.sorted_active_commitments() {
+        if observed != active {
             return Err(KaigiPrivateParticipationErrorV1::InvalidState);
         }
         Ok(())
@@ -411,6 +408,8 @@ mod tests {
         let mut ledger = KaigiPrivateParticipationLedgerV1::default();
         ledger.commit_join(&subject(1), 1, commitment(3)).unwrap();
         ledger.commit_join(&subject(2), 1, commitment(5)).unwrap();
+        assert_eq!(ledger.validate().unwrap(), roster(&[3, 5]));
+        ledger.validate_against_roster(&roster(&[5, 3])).unwrap();
         let wire = norito::to_bytes(&ledger).unwrap();
         assert_eq!(
             norito::decode_from_bytes::<KaigiPrivateParticipationLedgerV1>(&wire).unwrap(),

@@ -6,7 +6,10 @@ summary: Reference build job plus protected aggregate release-manifest authentic
 # SoraFS CI Cookbook
 
 Keep content preparation separate from release authentication. An ordinary build
-job can create and verify deterministic SoraFS artifacts:
+job can create and verify deterministic SoraFS artifacts. Configure the reviewed
+`SORAFS_RETENTION_EPOCH` CI variable as a positive Unix-seconds deadline and reuse
+it for reproduction; a live submission needs more than 24 hours remaining after
+finalization.
 
 ```yaml
 name: sorafs-candidate
@@ -21,6 +24,8 @@ permissions:
 jobs:
   candidate:
     runs-on: ubuntu-latest
+    env:
+      RETENTION_EPOCH: ${{ vars.SORAFS_RETENTION_EPOCH }}
     steps:
       - uses: actions/checkout@<reviewed-full-sha>
       - name: Package and verify payload
@@ -32,6 +37,7 @@ jobs:
             --plan-out=artifacts/chunk_plan.json \
             --summary-out=artifacts/car_summary.json
           sorafs_cli manifest build \
+            --pin-retention-epoch="${RETENTION_EPOCH:?set the reviewed Unix-seconds deadline}" \
             --summary=artifacts/car_summary.json \
             --manifest-out=artifacts/manifest.to
           sorafs_cli proof verify \

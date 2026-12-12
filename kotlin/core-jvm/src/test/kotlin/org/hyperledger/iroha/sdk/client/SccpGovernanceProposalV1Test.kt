@@ -108,6 +108,17 @@ class SccpGovernanceProposalV1Test {
     }
 
     @Test
+    fun outboundTtlMustLeaveAHeartbeatAndThePinMargin() {
+        val proposal = SccpProposalFixtures.proposal("set_parameters")
+        val body = SccpProposalFixtures.body(proposal)
+        val path = listOf("next", "outbound_ttl_ms")
+        SccpProposalFixtures.replace(body, path, 12 * 86_400_000)
+        read(proposal)
+        SccpProposalFixtures.replace(body, path, 12 * 86_400_000 + 1)
+        assertFailsWith<IllegalArgumentException> { read(proposal) }
+    }
+
+    @Test
     fun registrationAndBootstrapBoundsAreNetworkSpecific() {
         for (name in SccpProposalFixtures.networks) {
             val value = SccpProposalFixtures.proposal("register_route", name)
@@ -384,7 +395,7 @@ class SccpGovernanceProposalV1Test {
                 "committee_heartbeat_ms" to 3_599_999, "committee_heartbeat_ms" to SAFE_MAX,
                 "forgery_evidence_grace_ms" to 86_399_999, "forgery_evidence_grace_ms" to 2_592_000_001L,
                 "destination_progress_cap_ms" to 2_592_000_001L, "outbound_ttl_ms" to 86_399_999,
-                "outbound_ttl_ms" to 7_776_000_001L, "min_outbound_amount" to "0", "min_outbound_amount" to "1000000000000001",
+                "outbound_ttl_ms" to 2_502_000_001L, "min_outbound_amount" to "0", "min_outbound_amount" to "1000000000000001",
                 "inbound_self_claim_fee" to "10000000001", "max_exempt_transactions_per_block" to 7,
                 "max_exempt_transactions_per_block" to 1025, "fast_pause_panel_seats" to 6,
                 "fast_pause_panel_term_ms" to 3_599_999, "fast_pause_panel_term_ms" to SAFE_MAX + 1,

@@ -515,6 +515,22 @@ pub struct SyntheticKeyBlockV1 {
 /// What a synthetic minter transaction emits.
 #[derive(Clone, Debug)]
 pub enum SyntheticTonEventV1 {
+    /// Rotation with an optional adjacent checkpoint. Separate emitter and height
+    /// fields allow testing signed transactions that must fail pairing.
+    Rotation {
+        /// Installed generation.
+        generation: u64,
+        /// Successor root.
+        committee_root: [u8; 32],
+        /// Installed deadline.
+        until_ms: u64,
+        /// First height of the successor.
+        start_height: u64,
+        /// Transaction time, in seconds.
+        now: u32,
+        /// Emitting account, handoff height and recorded header id.
+        checkpoint: Option<([u8; 32], u64, [u8; 32])>,
+    },
     /// `SccpFinalizedEvent`; the event contains no amount field.
     Finalized {
         /// Finalized message identity.
@@ -942,6 +958,19 @@ impl SyntheticTonChainV1 {
         let mut body = BitsV1::new();
         let mut body_refs = Vec::new();
         match event {
+            SyntheticTonEventV1::Rotation {
+                generation,
+                committee_root,
+                until_ms,
+                start_height,
+                ..
+            } => {
+                body.uint(0x5343_5252, 32)
+                    .uint(u128::from(*generation), 64)
+                    .bytes(committee_root)
+                    .uint(u128::from(*until_ms), 64)
+                    .uint(u128::from(*start_height), 64);
+            }
             SyntheticTonEventV1::Finalized { message_id, nonce } => {
                 body.uint(0x5343_464e, 32)
                     .bytes(message_id)
@@ -999,6 +1028,13 @@ impl SyntheticTonChainV1 {
         event: SyntheticTonEventV1,
         master_time: u32,
     ) -> SccpSourceProofBytesV1 {
+        let message_index = u16::from(matches!(
+            &event,
+            SyntheticTonEventV1::Rotation {
+                checkpoint: Some(_),
+                ..
+            }
+        ));
         let genesis = self.genesis_shard();
         let block = self.shard_block(10, &genesis, &genesis, &minter, Some(&(500, event, true)));
         let (anchor, _) = self.master_block(150, 100, 0, master_time, &block.link.block_id, &[], 4);
@@ -1008,7 +1044,7 @@ impl SyntheticTonChainV1 {
             event_block_proof: block.link.header_proof,
             transaction: block.transaction.expect("successful synthetic transaction"),
             transaction_lt: 500,
-            message_index: 0,
+            message_index,
             minter,
         };
         match self.network {
@@ -1087,29 +1123,45 @@ impl SyntheticTonChainV1 {
         event: &SyntheticTonEventV1,
         succeed: bool,
     ) -> usize {
-        let body = Self::event_body(arena, event);
-        let mut message = BitsV1::new();
-        message
-            .uint(0b11, 2)
-            .std_address(0, minter)
-            .uint(0, 2)
-            .uint(u128::from(lt), 64)
-            .uint(1, 32)
-            .bit(false)
-            .bit(true);
-        let message = arena.cell(&message, &[body]);
-        let out_messages = hashmap_edge(
-            arena,
-            &[(
-                key_bits(&0_u16.to_be_bytes(), 15),
+        let (now, checkpoint) = match event {
+            SyntheticTonEventV1::Rotation {
+                now, checkpoint, ..
+            } => (*now, *checkpoint),
+            _ => (1, None),
+        };
+        let mut messages = Vec::new();
+        let mut emit = |arena: &mut CellArenaV1, sender: &[u8; 32], body: usize| {
+            let index = u16::try_from(messages.len()).expect("at most two events");
+            let mut message = BitsV1::new();
+            message
+                .uint(0b11, 2)
+                .std_address(0, sender)
+                .uint(0, 2)
+                .uint(u128::from(lt) + u128::from(index), 64)
+                .uint(u128::from(now), 32)
+                .bit(false)
+                .bit(true);
+            let message = arena.cell(&message, &[body]);
+            messages.push((
+                key_bits(&(index << 1).to_be_bytes(), 15),
                 LeafV1 {
                     bits: BitsV1::new(),
                     refs: vec![message],
                 },
-            )],
-            15,
-            None,
-        );
+            ));
+        };
+        if let Some((sender, height, checkpoint_id)) = checkpoint {
+            let mut body = BitsV1::new();
+            body.uint(0x5343_4b4e, 32)
+                .uint(u128::from(height), 64)
+                .bytes(&checkpoint_id);
+            let body = arena.cell(&body, &[]);
+            emit(arena, &sender, body);
+        }
+        let body = Self::event_body(arena, event);
+        emit(arena, minter, body);
+        let count = messages.len() as u128;
+        let out_messages = hashmap_edge(arena, &messages, 15, None);
         let out_messages = arena.cell(&out_messages.bits, &out_messages.refs);
         let mut auxiliary = BitsV1::new();
         auxiliary.bit(false).bit(true);
@@ -1141,10 +1193,10 @@ impl SyntheticTonChainV1 {
             .bit(false)
             .int(0, 32)
             .bit(false)
-            .uint(1, 16)
+            .uint(count, 16)
             .uint(0, 16)
             .uint(0, 16)
-            .uint(1, 16)
+            .uint(count, 16)
             .uint(0, 256)
             .uint(0, 3)
             .uint(0, 3);
@@ -1172,8 +1224,8 @@ impl SyntheticTonChainV1 {
             .uint(u128::from(lt), 64)
             .uint(0, 256)
             .uint(u128::from(lt - 1), 64)
-            .uint(1, 32)
-            .uint(1, 15)
+            .uint(u128::from(now), 32)
+            .uint(count, 15)
             .uint(2, 2)
             .uint(2, 2)
             .zero_currency();

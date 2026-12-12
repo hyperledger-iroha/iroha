@@ -493,8 +493,9 @@ pub struct SccpGovernanceProposalStatusV1 {
     pub created_height: u64,
     /// The proposal.
     pub proposal: iroha_data_model::sccp::governance::SccpGovernanceProposalV1,
-    /// A new attempt would pass the SCCP preflight: every base revision is current and every
-    /// registered destination word is unused.
+    /// Base revisions are current, destination words unused, and any TON initialization has
+    /// a qualified latency bound. Attempt creation also verifies the TON bootstrap through
+    /// that bound under its executing block's time and active profile.
     pub admissible: bool,
     /// The newest Parliament attempt, if any.
     #[norito(required)]

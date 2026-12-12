@@ -1483,11 +1483,18 @@ fn explicit_location_invalidation_preserves_a_protected_archives_replica_quorum(
     let error = ensure_locations_may_be_invalidated(&[invalidated_key], &world_view)
         .expect_err("one remaining fetchable replica is not a healthy release floor");
     assert!(error.to_string().contains("quorum-healthy"));
+    use crate::smartcontracts::isi::sorafs::reliability::check_location_retirement;
+    assert!(check_location_retirement(&world_view, invalidated_key, true, 9, 10).is_err());
+    assert!(check_location_retirement(&world_view, invalidated_key, false, 10, 10).is_err());
+    check_location_retirement(&world_view, invalidated_key, true, 10, 10)
+        .expect("a missed renewal cannot veto the mandatory expiry block");
 }
 /// Retain a deterministic log-only genesis anchor for these seeded ISI unit states.
 /// Advertising only its hash would make ordinary `StateBlock` creation fail DA hydration
 /// before any native archive authorization or exact-receipt check could execute.
-fn archive_replay_genesis_at(creation_time_ms: u64) -> iroha_data_model::block::SignedBlock {
+pub(in crate::smartcontracts::isi) fn archive_replay_genesis_at(
+    creation_time_ms: u64,
+) -> iroha_data_model::block::SignedBlock {
     let key = KeyPair::try_from_seed(vec![0xA6; 32], Algorithm::Ed25519)
         .expect("archive replay genesis fixture key");
     let authority = AccountId::new(key.public_key().clone());

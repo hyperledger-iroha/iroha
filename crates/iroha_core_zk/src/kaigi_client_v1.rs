@@ -1,8 +1,8 @@
 //! Client-side construction of final Kaigi authorization and usage artifacts.
 //!
 //! Core recomputes every public value from authenticated call state, so a client
-//! must supply the exact original identities, ledger-owned sequence or segment and
-//! current roster root. Each returned proof has passed local native verification.
+//! must supply the original identities, ledger-owned sequence or segment and
+//! the state specific to its action. Each proof passes local native verification.
 
 use crate::{ZK_BACKEND_NATIVE_PIPA_R, hash_vk, native_pipa_r};
 use ff::{Field as _, PrimeField as _};
@@ -12,7 +12,7 @@ use iroha_data_model::{
     account::AccountId,
     confidential::ConfidentialStatus,
     kaigi::{
-        KaigiId, KaigiParticipantCommitment, KaigiParticipantNullifier,
+        KaigiId, KaigiParticipantCommitment, KaigiParticipantNullifier, KaigiRecord,
         authorization::KaigiAuthorizationIdentitiesV1, scalar::KaigiAuthorizationScalarV1,
     },
     proof::{VerifyingKeyId, VerifyingKeyRecord},
@@ -73,7 +73,7 @@ pub struct KaigiAuthorizationArtifactsV1 {
     pub commitment: KaigiParticipantCommitment,
     /// Action-separated nullifier.
     pub nullifier: KaigiParticipantNullifier,
-    /// Exact pre-action roster root the proof binds.
+    /// Subject-specific pre-state digest for Join/Leave, global root for host actions.
     pub roster_root: Hash,
     /// Canonical Norito `OpenVerifyEnvelope`.
     pub proof: Vec<u8>,
@@ -119,6 +119,76 @@ pub fn sample_kaigi_blinding_v1<E: std::fmt::Display>(
     ))
 }
 
+/// The complete pre-state an action needs, in addition to the identities and sequence.
+/// Independent members can prove against the same call snapshot. Core still enforces
+/// call status, the live capacity and the exact owner of each active commitment.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KaigiAuthorizationStateV1 {
+    /// The deterministic empty roster.
+    HostCreate,
+    /// The subject has no live commitment at this sequence.
+    Join,
+    /// The subject owns this exact live commitment at this sequence.
+    Leave(KaigiAuthorizationScalarV1),
+    /// The complete current roster root.
+    HostEnd(Hash),
+}
+
+impl KaigiAuthorizationStateV1 {
+    /// Select the pre-state from an authenticated record and original subject.
+    ///
+    /// # Errors
+    /// Fails if a participant's standing does not permit the requested transition.
+    pub fn from_record(
+        record: &KaigiRecord,
+        subject: &AccountId,
+        action: KaigiAuthorizationActionV1,
+    ) -> Result<Self, KaigiClientErrorV1> {
+        match action {
+            KaigiAuthorizationActionV1::HostCreate => Ok(Self::HostCreate),
+            KaigiAuthorizationActionV1::HostEnd => Ok(Self::HostEnd(record.roster_root())),
+            KaigiAuthorizationActionV1::Join => {
+                record
+                    .private_participation
+                    .prepare_join(subject)
+                    .map_err(|error| KaigiClientErrorV1::Context(error.to_string()))?;
+                Ok(Self::Join)
+            }
+            KaigiAuthorizationActionV1::Leave => record
+                .private_participation
+                .entries()
+                .iter()
+                .find(|entry| entry.original_account() == subject)
+                .and_then(|entry| entry.active_commitment())
+                .map(Self::Leave)
+                .ok_or_else(|| KaigiClientErrorV1::Context("missing live Kaigi commitment".into())),
+        }
+    }
+}
+
+// Each digest is a complete fixed-width input, including the network. The
+// presence byte distinguishes a vacant slot from a valid zero commitment.
+fn participation_root(
+    [network, call, host, subject]: [&[u8; 32]; 4],
+    sequence: u64,
+    action: KaigiAuthorizationActionV1,
+    active: Option<KaigiAuthorizationScalarV1>,
+) -> Hash {
+    Hash::new_from_chunks(&[
+        b"iroha:kaigi:participation:v1\0",
+        network,
+        call,
+        host,
+        subject,
+        &sequence.to_le_bytes(),
+        &(action as u64).to_le_bytes(),
+        &[u8::from(active.is_some())],
+        active
+            .as_ref()
+            .map_or(&[][..], |value| value.as_bytes().as_slice()),
+    ])
+}
+
 /// Project explicit ledger values into the authorization relation's public context.
 ///
 /// # Errors
@@ -130,11 +200,31 @@ pub fn kaigi_authorization_context_v1(
     host: &AccountId,
     subject: &AccountId,
     sequence: u64,
-    action: KaigiAuthorizationActionV1,
-    pre_roster_root: &Hash,
+    state: KaigiAuthorizationStateV1,
 ) -> Result<KaigiAuthorizationContextV1, KaigiClientErrorV1> {
+    use KaigiAuthorizationActionV1 as Action;
     let identities = KaigiAuthorizationIdentitiesV1::new(network, call, host, subject)
         .map_err(KaigiClientErrorV1::Identity)?;
+    let ids = [
+        network.as_bytes(),
+        identities.call_id.as_bytes(),
+        identities.host_id.as_bytes(),
+        identities.subject_id.as_bytes(),
+    ];
+    let (action, pre_roster_root) = match state {
+        KaigiAuthorizationStateV1::HostCreate => {
+            (Action::HostCreate, KaigiRecord::compute_roster_root(&[]))
+        }
+        KaigiAuthorizationStateV1::HostEnd(root) => (Action::HostEnd, root),
+        KaigiAuthorizationStateV1::Join => (
+            Action::Join,
+            participation_root(ids, sequence, Action::Join, None),
+        ),
+        KaigiAuthorizationStateV1::Leave(stored) => (
+            Action::Leave,
+            participation_root(ids, sequence, Action::Leave, Some(stored)),
+        ),
+    };
     let context = KaigiAuthorizationContextV1 {
         network_id: *network.as_bytes(),
         call_id: identities.call_id.words(),
@@ -142,7 +232,7 @@ pub fn kaigi_authorization_context_v1(
         subject_id: identities.subject_id.words(),
         participation_sequence: sequence,
         action,
-        pre_roster_root: (*pre_roster_root).into(),
+        pre_roster_root: pre_roster_root.into(),
     };
     context
         .validate()
@@ -176,7 +266,8 @@ pub fn prove_kaigi_authorization_artifacts_v1(
 ) -> Result<KaigiAuthorizationArtifactsV1, KaigiClientErrorV1> {
     let outputs = compute_authorization_v1(&context, &witness)
         .map_err(|error| KaigiClientErrorV1::Context(error.to_string()))?;
-    let pre_roster_root = context.pre_roster_root;
+    let pre_roster_root = Hash::from_marked_bytes(context.pre_roster_root)
+        .ok_or_else(|| KaigiClientErrorV1::Context("invalid Kaigi pre-state hash".into()))?;
     let envelope = native_pipa_r::prove_kaigi_authorization(context, witness)?;
     Ok(KaigiAuthorizationArtifactsV1 {
         commitment: KaigiParticipantCommitment {
@@ -185,7 +276,7 @@ pub fn prove_kaigi_authorization_artifacts_v1(
         nullifier: KaigiParticipantNullifier {
             digest: canonical_scalar(outputs.nullifier.to_repr())?,
         },
-        roster_root: Hash::prehashed(pre_roster_root),
+        roster_root: pre_roster_root,
         proof: norito::encode_canonical(&envelope).map_err(KaigiClientErrorV1::Encoding)?,
     })
 }
@@ -297,7 +388,7 @@ pub fn kaigi_verifying_key_registrations_v1()
 mod tests {
     use super::*;
     use iroha_crypto::{Algorithm, HashOf, KeyPair};
-    use iroha_data_model::{kaigi::KaigiRecord, proof::ProofBox};
+    use iroha_data_model::proof::ProofBox;
     use std::convert::Infallible;
 
     fn account(seed: u8) -> AccountId {
@@ -375,6 +466,77 @@ mod tests {
     }
 
     #[test]
+    fn membership_root_binds_every_original_identity_and_the_exact_live_opening() {
+        use KaigiAuthorizationActionV1::{Join, Leave};
+        let ids = [&[1; 32], &[2; 32], &[3; 32], &[4; 32]];
+        let vacant = participation_root(ids, 5, Join, None);
+        let zero = KaigiAuthorizationScalarV1::default();
+        let live = participation_root(ids, 5, Leave, Some(zero));
+        // Independent BLAKE2b-256 vectors with the Iroha hash marker.
+        assert_eq!(
+            hex::encode(vacant.as_ref()),
+            "8a23d1851dd077206fa7a9eed76bb983e5a5ce25b88e71147b0914936d379f15"
+        );
+        assert_eq!(
+            hex::encode(live.as_ref()),
+            "1f202a6e00d073a77cc9f57ae410f333bd5d07fb7372b77f66baa9efe0f976fd"
+        );
+        for index in 0..4 {
+            let mut changed = ids;
+            changed[index] = &[9; 32];
+            assert_ne!(participation_root(changed, 5, Join, None), vacant);
+        }
+        assert_ne!(participation_root(ids, 6, Join, None), vacant);
+        assert_ne!(participation_root(ids, 5, Leave, None), vacant);
+        assert_ne!(participation_root(ids, 5, Leave, None), live);
+        assert_ne!(
+            participation_root(
+                ids,
+                5,
+                Leave,
+                KaigiAuthorizationScalarV1::from_le_bytes([1; 32])
+            ),
+            live
+        );
+    }
+
+    #[test]
+    fn record_projection_tracks_one_subject_across_other_roster_changes() {
+        use KaigiAuthorizationActionV1::{Join, Leave};
+        use iroha_data_model::kaigi::{KaigiPrivacyMode, KaigiRoomPolicy, NewKaigi};
+        let host = account(1);
+        let subject = account(2);
+        let mut template = NewKaigi::with_defaults(call(), host);
+        template.privacy_mode = KaigiPrivacyMode::ZkRosterV1;
+        template.room_policy = KaigiRoomPolicy::Public;
+        let mut record = KaigiRecord::from_new(&template, 0);
+        let project = |record: &KaigiRecord, action| {
+            KaigiAuthorizationStateV1::from_record(record, &subject, action)
+        };
+        assert_eq!(
+            project(&record, Join).unwrap(),
+            KaigiAuthorizationStateV1::Join
+        );
+        assert!(project(&record, Leave).is_err());
+        let stored = KaigiAuthorizationScalarV1::default();
+        record
+            .private_participation
+            .commit_join(&subject, 1, stored)
+            .unwrap();
+        record.push_commitment(KaigiParticipantCommitment { commitment: stored });
+        assert!(project(&record, Join).is_err());
+        let before = project(&record, Leave).unwrap();
+        assert_eq!(before, KaigiAuthorizationStateV1::Leave(stored));
+        let other = KaigiAuthorizationScalarV1::from_le_bytes([1; 32]).unwrap();
+        record
+            .private_participation
+            .commit_join(&account(3), 1, other)
+            .unwrap();
+        record.push_commitment(KaigiParticipantCommitment { commitment: other });
+        assert_eq!(project(&record, Leave).unwrap(), before);
+    }
+
+    #[test]
     fn host_lifecycle_artifacts_verify_and_bind_the_stored_opening() {
         let host = account(1);
         let empty_root = KaigiRecord::compute_roster_root(&[]);
@@ -384,8 +546,7 @@ mod tests {
             &host,
             &host,
             0,
-            KaigiAuthorizationActionV1::HostCreate,
-            &empty_root,
+            KaigiAuthorizationStateV1::HostCreate,
         )
         .unwrap();
         let created = prove_kaigi_authorization_artifacts_v1(create, witness(9)).unwrap();
@@ -415,10 +576,10 @@ mod tests {
         let host = account(1);
         let root = KaigiRecord::compute_roster_root(&[]);
         for (subject, sequence, action) in [
-            (account(2), 0, KaigiAuthorizationActionV1::HostCreate),
-            (account(2), 0, KaigiAuthorizationActionV1::Join),
-            (host.clone(), 1, KaigiAuthorizationActionV1::Join),
-            (host.clone(), 1, KaigiAuthorizationActionV1::HostEnd),
+            (account(2), 0, KaigiAuthorizationStateV1::HostCreate),
+            (account(2), 0, KaigiAuthorizationStateV1::Join),
+            (host.clone(), 1, KaigiAuthorizationStateV1::Join),
+            (host.clone(), 1, KaigiAuthorizationStateV1::HostEnd(root)),
         ] {
             assert!(matches!(
                 kaigi_authorization_context_v1(
@@ -428,7 +589,6 @@ mod tests {
                     &subject,
                     sequence,
                     action,
-                    &root,
                 ),
                 Err(KaigiClientErrorV1::Context(_))
             ));

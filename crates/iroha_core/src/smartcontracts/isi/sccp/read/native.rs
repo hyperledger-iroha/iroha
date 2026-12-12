@@ -1157,4 +1157,6 @@ mod certificate_producer_tests;
 #[cfg(test)]
 mod control_producer_tests;
 #[cfg(test)]
+mod exposure_fixture;
+#[cfg(test)]
 mod message_producer_tests;

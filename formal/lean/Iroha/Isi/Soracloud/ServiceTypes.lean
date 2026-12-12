@@ -86,6 +86,10 @@ structure Bundle where
   guests : List (Nat × Nat)
   inrouManifest : Nat
   economics : Economics
+  /-- Identities of the complete resources and capabilities descriptors. -/
+  resourcesId : Nat
+  capabilitiesId : Nat
+  maxUnavailable : Nat
   canary : Nat
   maxFailures : Nat
   requiredConfigs : List Nat
@@ -105,13 +109,22 @@ structure Bundle where
   structOk : Bool
   deriving DecidableEq, Repr
 
+/-- Minimum for the whole term, with storage rounded once across all replicas. -/
+def Bundle.funded (b : Bundle) : Bool :=
+  let bytes := (b.volumes.map (·.maxBytes)).sum * b.replicas
+  let units := ceilDiv bytes (1024 * 1024 * 1024)
+  let e := b.economics
+  let fixed := (e.runtimePrice + units * e.storagePrice) * e.duration
+  decide (bytes ≤ maxU128 ∧ units * e.duration ≤ maxU128 ∧
+    fixed + e.egressPrice ≤ e.prepaid)
+
 /-- `validate_for_admission`: plane/runtime agreement and the single-revision rule are explicit. -/
 def Bundle.admissible (b : Bundle) : Bool :=
   b.structOk && decide (b.canary ≤ 100) && decide (0 < b.maxFailures) && decide (0 < b.replicas) &&
   decide (0 < b.economics.duration) &&
     match b.plane with
     | .deterministic => b.runtime == .ivm && b.targets.isEmpty
-    | .http => b.runtime == .inrou && !(decide (0 < b.canary) && decide (b.canary < 100)) &&
+    | .http => b.funded && b.runtime == .inrou && !(decide (0 < b.canary) && decide (b.canary < 100)) &&
         !b.targets.isEmpty && decide (b.replicas ≤ b.targets.length)
 
 /-- `SoraDeploymentBundleV1::require_production_support`. -/

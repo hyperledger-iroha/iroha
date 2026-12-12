@@ -21,8 +21,8 @@ function createClientWithStatusSequence(statusSequence) {
   return { client, pollLog };
 }
 
-function isoStatus(status, transactionHash) {
-  const record = { status };
+function isoStatus(status, transactionHash, pacs002Code) {
+  const record = { status, pacs002_code: pacs002Code ?? null };
   if (transactionHash !== undefined) {
     record.transaction_hash = transactionHash;
   }
@@ -50,23 +50,24 @@ test("getIsoMessageStatus rejects unsupported option fields before fetching", as
   assert.equal(fetchCalls, 0);
 });
 
-test("waitForIsoMessageStatus resolves once a committed status is observed", async () => {
+test("waitForIsoMessageStatus resolves once Accepted reaches ACSC", async () => {
   const { client, pollLog } = createClientWithStatusSequence([
     null,
-    isoStatus("accepted"),
-    isoStatus("committed", "0xabc123"),
+    isoStatus("Accepted", "0xabc123", "ACSP"),
+    isoStatus("Accepted", "0xabc123", "ACSC"),
   ]);
   const status = await client.waitForIsoMessageStatus("iso-demo", {
     pollIntervalMs: 0,
     maxAttempts: 5,
   });
-  assert.equal(status?.status, "committed");
+  assert.equal(status?.status, "Accepted");
+  assert.equal(status?.pacs002_code, "ACSC");
   assert.equal(status?.transaction_hash, "0xabc123");
   assert.equal(pollLog.length, 3);
 });
 
 test("waitForIsoMessageStatus rejects sub-minimum non-zero poll intervals", async () => {
-  const { client, pollLog } = createClientWithStatusSequence([isoStatus("pending")]);
+  const { client, pollLog } = createClientWithStatusSequence([isoStatus("Pending")]);
   await assert.rejects(
     () =>
       client.waitForIsoMessageStatus("iso-too-fast", {
@@ -83,7 +84,7 @@ test("waitForIsoMessageStatus rejects sub-minimum non-zero poll intervals", asyn
 });
 
 test("waitForIsoMessageStatus rejects unsupported option fields", async () => {
-  const { client, pollLog } = createClientWithStatusSequence([isoStatus("pending")]);
+  const { client, pollLog } = createClientWithStatusSequence([isoStatus("Pending")]);
   await assert.rejects(
     () =>
       client.waitForIsoMessageStatus("iso-unsupported", {
@@ -103,20 +104,25 @@ test("waitForIsoMessageStatus rejects unsupported option fields", async () => {
 });
 
 test("waitForIsoMessageStatus can resolve on accepted statuses without a transaction hash", async () => {
-  const { client } = createClientWithStatusSequence([isoStatus("accepted"), isoStatus("committed")]);
+  const { client, pollLog } = createClientWithStatusSequence([
+    isoStatus("Accepted", null, "ACSP"),
+    isoStatus("Accepted", "0xabc123", "ACSC"),
+  ]);
   const status = await client.waitForIsoMessageStatus("iso-accepted", {
     pollIntervalMs: 0,
     maxAttempts: 2,
     resolveOnAcceptedWithoutTransaction: true,
   });
-  assert.equal(status?.status, "accepted");
+  assert.equal(status?.status, "Accepted");
+  assert.equal(status?.pacs002_code, "ACSP");
+  assert.equal(pollLog.length, 1);
   assert.equal(status?.transaction_hash ?? null, null);
 });
 
 test("waitForIsoMessageStatus rejects with IsoMessageTimeoutError when retries are exhausted", async () => {
   const { client } = createClientWithStatusSequence([
-    isoStatus("accepted"),
-    isoStatus("pending"),
+    isoStatus("Accepted"),
+    isoStatus("Pending"),
   ]);
   await assert.rejects(
     client.waitForIsoMessageStatus("iso-timeout", {
@@ -127,7 +133,7 @@ test("waitForIsoMessageStatus rejects with IsoMessageTimeoutError when retries a
       assert.ok(error instanceof IsoMessageTimeoutError);
       assert.equal(error.messageId, "iso-timeout");
       assert.equal(error.attempts, 2);
-      assert.equal(error.lastStatus?.status, "pending");
+      assert.equal(error.lastStatus?.status, "Pending");
       return true;
     },
   );
@@ -136,7 +142,7 @@ test("waitForIsoMessageStatus rejects with IsoMessageTimeoutError when retries a
 test("waitForIsoMessageStatus forwards each poll to onPoll observers", async () => {
   const { client } = createClientWithStatusSequence([
     null,
-    isoStatus("accepted", "0xfeed"),
+    isoStatus("Accepted", "0xfeed"),
   ]);
   const attempts = [];
   const status = await client.waitForIsoMessageStatus("iso-onpol", {
@@ -154,7 +160,7 @@ test("waitForIsoMessageStatus forwards each poll to onPoll observers", async () 
   );
   assert.deepEqual(
     attempts.map((entry) => entry.status),
-    [null, isoStatus("accepted", "0xfeed")],
+    [null, isoStatus("Accepted", "0xfeed")],
   );
 });
 
@@ -169,9 +175,9 @@ test("waitForIsoMessageStatus forwards retry profile and signal to status polls"
   client.getIsoMessageStatus = async (messageId, options) => {
     calls.push({ messageId, options });
     if (calls.length === 1) {
-      return isoStatus("pending");
+      return isoStatus("Pending");
     }
-    return isoStatus("committed", "0xabc");
+    return isoStatus("Accepted", "0xabc", "ACSC");
   };
   const status = await client.waitForIsoMessageStatus("iso-retry", {
     pollIntervalMs: 0,

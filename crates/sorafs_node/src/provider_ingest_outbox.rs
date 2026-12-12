@@ -488,6 +488,9 @@ pub enum ProviderIngestCancellationReasonV1 {
     OrderCompletedByOther,
     /// The manifest was retired.
     ManifestRetired,
+    /// A later complete provider assignment interval no longer lists this order.
+    /// A strictly later assignment can admit the same content again.
+    AssignmentWithdrawn,
 }
 /// Opaque runtime identity owning one source lease.
 #[derive(
@@ -4583,6 +4586,83 @@ impl ProviderIngestOutbox {
             .sort_by_key(|entry| entry.authorization.job_id);
         self.persist_candidate(&mut state, candidate)
     }
+    /// Reconcile the exact interval (after, through] of a validated provider
+    /// projection. Absence proves withdrawal of this local assignment only.
+    /// A newer projection can reassign the provider, but never revive a signed
+    /// transaction, old source lease or prior admission anchor.
+    pub(crate) fn reconcile_assignment_interval(
+        &self,
+        cursor: ProviderIngestFinalizedCursorV1,
+        provider: [u8; 32],
+        after: Option<[u8; 32]>,
+        through: Option<[u8; 32]>,
+        present: &std::collections::BTreeMap<[u8; 32], [u8; 32]>,
+        terminal_rows: usize,
+    ) -> Result<usize, ProviderIngestOutboxError> {
+        let mut state = self.lock_state()?;
+        validate_retained_finalized_snapshot(&state.checkpoint, Some(cursor))?;
+        let in_interval = |authorization: &FinalizedProviderIngestAuthorizationV1| {
+            authorization.provider_id == provider
+                && after.is_none_or(|id| id < authorization.order_id)
+                && through.is_none_or(|id| authorization.order_id <= id)
+        };
+        let withdrawn = |entry: &StoredActiveProviderIngestV1| {
+            in_interval(&entry.authorization)
+                && entry.authorization.finalized_height() < cursor.height
+                && !present.contains_key(&entry.authorization.order_id)
+        };
+        let reassigned = |entry: &StoredTerminalProviderIngestV1| {
+            in_interval(&entry.authorization)
+                && matches!(
+                    &entry.outcome,
+                    StoredProviderIngestTerminalOutcomeV1::Cancelled {
+                        reason: ProviderIngestCancellationReasonV1::AssignmentWithdrawn,
+                        observed_finalized_cursor,
+                    } if observed_finalized_cursor.height < cursor.height
+                )
+                && present.get(&entry.authorization.order_id) == Some(&entry.authorization.job_id)
+        };
+        if !state.checkpoint.active.iter().any(withdrawn)
+            && !state.checkpoint.terminal.iter().any(reassigned)
+        {
+            return Ok(0);
+        }
+        let mut candidate = state.checkpoint.clone();
+        candidate.terminal.retain(|entry| !reassigned(entry));
+        prune_terminal_entries(&mut candidate, cursor.height, self.policy);
+        // Reserve space for explicit completions and cancellations on this
+        // page first. Never evict a protected tombstone to make room.
+        let room = self
+            .policy
+            .max_terminal_entries
+            .saturating_sub(candidate.terminal.len())
+            .saturating_sub(terminal_rows);
+        let mut cancelled = 0;
+        let active = std::mem::take(&mut candidate.active);
+        for entry in active {
+            if cancelled < room && withdrawn(&entry) {
+                candidate.terminal.push(StoredTerminalProviderIngestV1 {
+                    sequence: entry.sequence,
+                    authorization: entry.authorization,
+                    outcome: StoredProviderIngestTerminalOutcomeV1::Cancelled {
+                        reason: ProviderIngestCancellationReasonV1::AssignmentWithdrawn,
+                        observed_finalized_cursor: cursor,
+                    },
+                });
+                cancelled += 1;
+            } else {
+                candidate.active.push(entry);
+            }
+        }
+        if cancelled != 0 || state.checkpoint.terminal.len() != candidate.terminal.len() {
+            candidate
+                .terminal
+                .sort_by_key(|entry| entry.authorization.job_id);
+            self.persist_candidate(&mut state, candidate)?;
+        }
+        Ok(cancelled)
+    }
+
     /// Deterministically prune only governed terminal tombstones.
     #[cfg(test)]
     pub fn prune_terminal(
@@ -7686,6 +7766,58 @@ mod tests {
             [cursor(9)],
             "a terminal job no longer pins its admission anchor"
         );
+    }
+    #[test]
+    fn missing_assignment_releases_only_older_admissions_in_the_authenticated_interval() {
+        let outbox = ProviderIngestOutbox::in_memory(policy()).unwrap();
+        for order in 1..=4 {
+            outbox.enqueue(authorization(order, 7)).unwrap();
+        }
+        observe_finalized(&outbox, cursor(8));
+        let retained = authorization(3, 8);
+        let rows = std::collections::BTreeMap::from([(retained.order_id(), retained.job_id())]);
+        let reconcile = |head| {
+            outbox.reconcile_assignment_interval(
+                cursor(head),
+                retained.provider_id(),
+                Some([1; 32]),
+                Some([3; 32]),
+                &rows,
+                0,
+            )
+        };
+        assert_eq!(
+            reconcile(7),
+            Err(ProviderIngestOutboxError::StaleFinalizedCursor)
+        );
+        assert_eq!(reconcile(8).unwrap(), 1);
+        assert_eq!(reconcile(8).unwrap(), 0);
+        assert_eq!(outbox.active_admission_cursors().unwrap().len(), 3);
+        let returned = authorization(2, 9);
+        assert!(matches!(
+            outbox.status(returned.job_id()).unwrap().state,
+            ProviderIngestDeliveryStateV1::Cancelled {
+                reason: ProviderIngestCancellationReasonV1::AssignmentWithdrawn,
+                ..
+            }
+        ));
+        let rows = std::collections::BTreeMap::from([(returned.order_id(), returned.job_id())]);
+        observe_finalized(&outbox, cursor(9));
+        outbox
+            .reconcile_assignment_interval(
+                cursor(9),
+                returned.provider_id(),
+                Some([1; 32]),
+                Some([2; 32]),
+                &rows,
+                0,
+            )
+            .unwrap();
+        assert!(matches!(
+            outbox.enqueue(returned.clone()).unwrap(),
+            ProviderIngestEnqueueResultV1::Inserted { .. }
+        ));
+        assert_eq!(outbox.authorization(returned.job_id()).unwrap(), returned);
     }
     #[test]
     fn stable_job_identity_excludes_advancing_admission_cursor() {

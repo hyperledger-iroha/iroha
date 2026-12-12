@@ -5,8 +5,13 @@ import {
   buildSamplePacs009Message,
   type BuildPacs008Options,
   type BuildPacs009Options,
+  type IsoBridgeStatus,
   type IsoNexusSettlement,
 } from "../../../index.js";
+
+// @ts-expect-error Committed describes a pipeline status outside the ISO bridge lifecycle.
+const pipelineStatus: IsoBridgeStatus = "Committed";
+void pipelineStatus;
 
 declare const terms: IsoNexusSettlement;
 declare const customer: BuildPacs008Options;

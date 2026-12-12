@@ -341,28 +341,12 @@ pub(super) fn send<C: RunContext>(context: &mut C, args: &SendArgs) -> Result<()
             )?
         }
         SccpDeploymentV1::Ton(deployment) => {
-            let keys = original.verify_pin_generation(
-                client
-                    .sccp()
-                    .committee(revision.initial_committee.generation)?,
-                &revision.initial_committee,
-            )?;
-            let init = iroha_sccp::v1::ton_cell::TonMinterInitV1 {
-                network,
-                taira_network_id: original.network,
-                consensus_instance: original.instance,
-                route_revision: revision.revision,
-                max_supply: revision.max_wrapped_supply,
-                pin: revision.initial_committee,
-                keys,
-                wallet_code: deployment.wallet_code,
-                bucket_code: deployment.bucket_code,
-            };
-            ensure!(
-                iroha_sccp::v1::ton_cell::minter_account_id(&init, deployment.minter_code)?
-                    == deployment.master_account,
-                "registered minter differs from its canonical StateInit"
-            );
+            original.verify_registered_ton_minter(network, revision, |height| {
+                client.client().get_sumeragi_finality_proof(
+                    height,
+                    iroha::data_model::block::consensus::SumeragiRootScope::Global,
+                )
+            })?;
             ton::TonDestination::connect(
                 &context.sccp_config()?,
                 &args.rpc_url,

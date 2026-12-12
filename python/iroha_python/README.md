@@ -54,6 +54,19 @@ report includes the fixture/log digests and actual package origins. The runner
 must independently retain source, executable and installed-wheel custody; this
 component check sends no transaction and does not qualify a live execution.
 
+The native `sorafs_gateway_fetch` option `manifest_cid_hex` is exact lowercase hex
+of the 36-byte CIDv1 dag-cbor/BLAKE3-256 root. The separate `manifest_id_hex`
+remains a 32-byte manifest digest. For `manifest_envelope_b64`, use canonical
+standard base64 of the exact council-approval JSON whose digest is retained on
+chain. The encoded header must be nonempty, contain no whitespace and fit in
+64 KiB. Omit the option when you have no approval evidence.
+
+The native gateway uses direct HTTPS. It refuses `transport_policy="soranet-strict"`,
+a `policy_override` dictionary requesting that transport, or
+`write_mode="upload-pq-only"` before provider or proxy setup. A direct
+override cannot relax a strict base policy. Anonymity policy labels express
+provider preferences and cannot establish a private route.
+
 ## Quickstart
 
 Build and install the package from the same Iroha source revision as the node
@@ -1168,8 +1181,10 @@ for completion in client.iter_trigger_completions(filter=F.block_height >= 1_200
 proof_payload = b"...PorProofV1 bytes..."
 verdict_payload = b"...AuditVerdictV1 bytes..."
 
-proof = client.record_sorafs_por_proof(proof=proof_payload)
-verdict = client.record_sorafs_por_verdict(verdict=verdict_payload)
+# Use the exact rows from prepare_scheduled_por_witnesses_v1 in signed sample order.
+# Configure each client's operator_signing_context for its own role.
+proof = provider_client.record_sorafs_por_proof(proof=proof_payload, witnesses=car_witness_rows)
+verdict = auditor_client.record_sorafs_por_verdict(verdict=verdict_payload)
 status_bytes = client.get_sorafs_por_status(manifest_hex="ab" * 32, status="verified")
 weekly_report = client.get_sorafs_por_weekly_report("2026-W05")
 ingestion = client.get_sorafs_por_ingestion_status(manifest_hex="ab" * 32)
@@ -1294,6 +1309,9 @@ client.submit_sorafs_orderbook_cancel(
     b"...versioned SignedTransaction with one CancelSorafsOrderbookOrder ISI...",
     expected_receipt_signer=torii_receipt_public_key,
 )
+# Under the reliability selection the channel buyer verifies the delivered
+# bytes and signs the transaction containing the provider's exact receipt.
+# expected_receipt_signer authenticates Torii's submission response.
 client.submit_sorafs_orderbook_receipt(
     b"...versioned SignedTransaction with one RecordSorafsOrderbookSettlementReceipt ISI...",
     expected_receipt_signer=torii_receipt_public_key,
@@ -2884,6 +2902,12 @@ once with transport retries and redirect following disabled. `profile` is a
 signed query parameter; bearer/API tokens, application-account auth headers,
 the retired `X-Iroha-Iso-Profile` header, and precomputed operator headers are
 rejected before dispatch.
+
+`wait_for_iso_message_status` and both `submit_iso_pacs*_and_wait` methods
+wait for rejection or settlement. Torii reports settlement as `Accepted` with
+`pacs002_code="ACSC"`. Set `resolve_on_accepted=True` to return earlier on
+acceptance. The submit helpers validate the `wait` options before sending a
+payment. A response for another message ID fails before the poll callback runs.
 
 ## Configuration & overrides
 

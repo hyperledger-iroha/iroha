@@ -32,6 +32,13 @@ exec python3 /var/lib/soracloud/materialization/bundle/app/inrou-health.py
             initrd_image.as_deref(),
         )?;
     let bundle_bytes = create_inrou_application_bundle_archive_for_linux_test()?;
+    let (app_plan, app_manifest) = build_sorafs_manifest(&bundle_bytes)?;
+    ingest_operator_preseed_payload(
+        &operator_preseed_store,
+        &app_plan,
+        &app_manifest,
+        &bundle_bytes,
+    )?;
     let mut bundle = sample_inrou_test_bundle()?;
     bundle.container.args = vec!["-lc".to_owned(), python_http_server];
     bundle.container.bundle_path = "/bundles/inrou-portable-smoke.tgz".to_owned();
@@ -63,7 +70,34 @@ exec python3 /var/lib/soracloud/materialization/bundle/app/inrou-health.py
     bundle.service.container.manifest_hash = bundle.container_manifest_hash();
     bundle.validate_for_admission()?;
     let mut state = test_state();
-    let deployment_state = sample_deployment_state(&bundle);
+    let mut deployment_state = sample_deployment_state(&bundle);
+    // Boot from the same admitted zero checkpoint and durable local counter
+    // required of a freshly assigned production worker.
+    let lease = deployment_state
+        .service_lease
+        .as_mut()
+        .expect("hosted lease");
+    let incarnation = Hash::new(b"placement-1");
+    let mut checkpoint = sample_lease_egress_checkpoint(
+        (lease.reporting_epoch, lease.lease_started_height),
+        bundle.service.service_version.clone(),
+        1,
+        incarnation,
+        ALICE_ID.clone(),
+        0,
+        false,
+    );
+    checkpoint.assignment.placement.selected_guest_isa = selected_guest_isa;
+    lease.egress_reporter_checkpoints.push(checkpoint);
+    InrouDurableEgressCheckpoint::load_or_create(
+        temp_dir.path(),
+        bundle.service.service_name.as_ref(),
+        (lease.lease_started_height, lease.reporting_epoch),
+        &bundle.service.service_version,
+        (1, &incarnation),
+        &ALICE_ID,
+        None,
+    )?;
     let local_peer_id = canonical_inrou_test_peer_id();
     {
         let world = &mut Arc::get_mut(&mut state).expect("unique test state").world;
@@ -76,6 +110,13 @@ exec python3 /var/lib/soracloud/materialization/bundle/app/inrou-health.py
         local_peer_id,
         selected_guest_isa,
     );
+    insert_local_inrou_host_capability_fixture(
+        &mut state,
+        &bundle,
+        local_peer_id,
+        selected_guest_isa,
+    );
+    push_committed_test_block_hash(&mut state, 1)?;
     let artifacts_root = temp_dir.path().join("artifacts");
     fs::create_dir_all(&artifacts_root)?;
     fs::write(
@@ -153,7 +194,7 @@ exec python3 /var/lib/soracloud/materialization/bundle/app/inrou-health.py
                 &build_hosted_http_service_volume_dir(
                     temp_dir.path(),
                     "web_portal",
-                    "2026.02.0",
+                    Some("2026.02.0"),
                     1,
                     "root_disk",
                 ),
@@ -167,7 +208,7 @@ exec python3 /var/lib/soracloud/materialization/bundle/app/inrou-health.py
                 &build_hosted_http_service_volume_dir(
                     temp_dir.path(),
                     "web_portal",
-                    "2026.02.0",
+                    None,
                     1,
                     "index_state",
                 ),

@@ -28,6 +28,7 @@ def State.commitService (s : State) (d : Deployment) (e : ServiceEvent) : State 
     seq := e.seq
     svc := { s.svc with
       deployments := putDeployment s.svc.deployments d
+      runtime := if e.action = .rollback then upd s.svc.runtime d.service none else s.svc.runtime
       events := e :: s.svc.events } }
 
 /-- The audit event of a transition that keeps the active version. -/

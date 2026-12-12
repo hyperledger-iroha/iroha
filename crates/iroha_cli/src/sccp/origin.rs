@@ -74,7 +74,7 @@ pub(super) struct AuthenticatedPin {
     pub keys: Vec<[u8; 48]>,
 }
 
-fn bounded_read(path: &Path, maximum: usize) -> Result<Vec<u8>> {
+pub(super) fn bounded_read(path: &Path, maximum: usize) -> Result<Vec<u8>> {
     let mut bytes = Vec::new();
     std::fs::File::open(path)?
         .take(maximum as u64 + 1)
@@ -176,6 +176,13 @@ pub(super) struct AuthenticatedOrigin {
     world: VerifiedWorldStateSnapshotV1,
     element_count: usize,
     verifier: SumeragiFinalityVerifier,
+}
+
+/// Installation and frozen-void evidence authenticated by the current unfrozen client.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct VerifiedProgress {
+    pub rotation: Option<SccpCommitteePinV1>,
+    pub frozen_void: bool,
 }
 
 impl AuthenticatedOrigin {
@@ -290,6 +297,39 @@ impl AuthenticatedOrigin {
             "authenticated committee keys have a different root"
         );
         Ok(record)
+    }
+
+    /// Only a completed chunk needs an external path. Cross-check it against both
+    /// the retained root and the native decision authenticated during the original walk.
+    pub fn completed_witness(
+        &self,
+        height: u64,
+        anchor: SccpAnchorV1,
+        fetch: impl FnOnce(NonZeroU64) -> Result<iroha_sccp::api::SccpAnchorWitnessBundleV1>,
+    ) -> Result<Option<SccpAnchorWitnessV1>> {
+        use iroha_sccp::v1::evidence::anchor_chunk_position;
+        let (chunk, _) = anchor_chunk_position(height)
+            .filter(|_| height <= self.height())
+            .ok_or_else(|| eyre!("anchor height is outside the selected cut"))?;
+        let (open, _) =
+            anchor_chunk_position(self.height()).ok_or_else(|| eyre!("zero native tip"))?;
+        if chunk == open {
+            return Ok(None);
+        }
+        let response = fetch(NonZeroU64::new(height).ok_or_else(|| eyre!("zero anchor height"))?)?;
+        ensure!(
+            response.height == height && response.chunk == chunk,
+            "anchor response names another height"
+        );
+        let witness = response
+            .witness
+            .ok_or_else(|| eyre!("completed anchor witness unavailable"))?;
+        self.verify_anchor_witness(height, &witness)?;
+        ensure!(
+            witness.core_hash == anchor.core_hash && witness.result == anchor.result,
+            "anchor witness differs from original contiguous native verification"
+        );
+        Ok(Some(witness))
     }
 
     /// Bind a completed anchor path to the exact original retained chunk root.
@@ -730,6 +770,23 @@ mod tests {
             verifier: native.verifier(),
         };
         original.verify_anchor_witness(1, &witness).unwrap();
+        let anchor = SccpAnchorV1 {
+            core_hash: witness.core_hash,
+            result: witness.result,
+        };
+        assert!(
+            original
+                .completed_witness(1, anchor, |_| panic!("open chunk"))
+                .unwrap()
+                .is_none()
+        );
+        for height in [0, original.height() + 1] {
+            assert!(
+                original
+                    .completed_witness(height, anchor, |_| panic!("outside cut"))
+                    .is_err()
+            );
+        }
         assert!(original.verify_anchor_witness(0, &witness).is_err());
         assert!(original.verify_anchor_witness(2, &witness).is_err());
         assert!(original.verify_anchor_witness(4097, &witness).is_err());

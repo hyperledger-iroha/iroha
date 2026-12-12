@@ -5,7 +5,7 @@ import Iroha.Isi.Witness.KaigiBase
 namespace Iroha.Isi.Witness.Kaigi
 open Iroha Iroha.Isi.Kaigi
 
-theorem create_succeeds : (create ctx host ⟨newId, host, none, some 8, false, none, 0, noArtifacts⟩).succeeds
+theorem create_succeeds : (create ctx host ⟨newId, host, none, some 8, false, none, 0, false, 0, noArtifacts⟩).succeeds
     base = true := by decide +kernel
 witness "iroha.instruction.v1::kaigi::CreateKaigi" := create_succeeds
 
@@ -41,7 +41,7 @@ theorem health_succeeds :
 witness "iroha.instruction.v1::kaigi::ReportKaigiRelayHealth" := health_succeeds
 
 theorem register_succeeds : (registerRelay ctx relay1 ⟨relay1, 7, 5⟩).succeeds
-    { base with fam := { kstate with relays := fun _ _ => none } } = true := by decide +kernel
+    { base with fam := { kstate with relays := fun _ _ => none, registry := [] } } = true := by decide +kernel
 witness "iroha.instruction.v1::kaigi::RegisterKaigiRelay" := register_succeeds
 
 /-- Relay 1 is registered in domain 1 and no call names it. -/

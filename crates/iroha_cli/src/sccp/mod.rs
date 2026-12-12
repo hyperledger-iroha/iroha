@@ -58,6 +58,7 @@ use iroha::{
         isi::{InstructionBox, sccp::RecordSccpMessage},
         sccp::{
             light_client::{SccpLcCheckpointV1, SccpLcConsensusSetV1, SccpLightClientV1},
+            params::SCCP_DEFAULT_INCLUSION_MARGIN_MS_V1,
             registry::SccpRouteActivationV1,
         },
     },
@@ -86,7 +87,7 @@ pub enum Command {
     Info,
     /// List the routes with their revisions, escrows and liabilities.
     Routes,
-    /// Inspect held revisions or prove an authenticated forged destination mint.
+    /// Inspect holds, prove a forged mint or prepare a rotation proof or voluntary contribution.
     #[command(subcommand)]
     Reconcile(reconcile::Command),
     /// Inspect standing pause panels, retained rounds and current eligibility availability.
@@ -374,7 +375,7 @@ pub struct SendArgs {
     #[arg(long, default_value = "")]
     rpc_url: String,
     /// Expected inclusion latency, added to twice the protocol maximum clock-drift bound.
-    #[arg(long, default_value_t = 60_000, value_parser = clap::value_parser!(u64).range(1..))]
+    #[arg(long, default_value_t = SCCP_DEFAULT_INCLUSION_MARGIN_MS_V1, value_parser = clap::value_parser!(u64).range(1..))]
     inclusion_margin_ms: u64,
     /// Durable transfer identity and exact-byte recovery choice.
     #[command(flatten)]

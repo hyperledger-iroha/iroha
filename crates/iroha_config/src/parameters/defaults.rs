@@ -1773,9 +1773,9 @@ pub mod sorafs {
                 /// Maximum provider projections admitted at one anchor.
                 pub const MAX_PROVIDERS_PER_ANCHOR: usize = 1_024;
                 /// Maximum assigned orders admitted for one provider at one anchor.
-                pub const MAX_ORDERS_PER_PROVIDER: usize = 256;
+                pub const MAX_ORDERS_PER_PROVIDER: usize = 4_096;
                 /// Maximum aggregate provider/order rows admitted at one anchor.
-                pub const MAX_TOTAL_ORDERS_PER_ANCHOR: usize = 256;
+                pub const MAX_TOTAL_ORDERS_PER_ANCHOR: usize = 4_096;
                 /// Maximum rows returned by one provider-indexed archive page.
                 pub const MAX_PAGE_ROWS: usize = 64;
                 /// Maximum authenticated lag between the Kura and archive tips.

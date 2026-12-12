@@ -7058,6 +7058,15 @@ impl Executor {
                         index,
                         contract_runtime_context.is_none() && entrypoint_authorization.is_none(),
                     );
+                    state_transaction.direct_orderbook_ack =
+                        crate::smartcontracts::isi::sorafs_orderbook::capture_delivery_ack(
+                            state_transaction,
+                            transaction,
+                            isi,
+                            index,
+                            contract_runtime_context.is_none()
+                                && entrypoint_authorization.is_none(),
+                        )?;
                     let result = state_transaction.with_trigger_lifecycle_origin(
                         lifecycle_origin,
                         |state_transaction| {
@@ -7096,6 +7105,7 @@ impl Executor {
                     state_transaction.current_direct_reputation_policy_origin = None;
                     state_transaction.current_direct_sorafs_admission_initialization = false;
                     state_transaction.current_direct_final_promotion_operation_origin = None;
+                    state_transaction.direct_orderbook_ack = None;
                     state_transaction.current_direct_musubi_pin_outbox_origin = None;
                     result?;
                     if let Some(authorization) = entrypoint_authorization {
@@ -7279,6 +7289,7 @@ impl Executor {
         state_transaction.current_direct_stream_token_gateway_instruction_index = None;
         state_transaction.current_direct_stream_token_reputation_payload = None;
         state_transaction.current_direct_reputation_policy_origin = None;
+        state_transaction.direct_orderbook_ack = None;
         state_transaction.current_direct_musubi_pin_outbox_origin = None;
         let resolved = Self::resolve_contract_invocation(state_transaction, call, ivm_cache)?;
         Self::execute_resolved_contract_invocation(
@@ -7319,6 +7330,7 @@ impl Executor {
         state_transaction.current_direct_stream_token_gateway_instruction_index = None;
         state_transaction.current_direct_stream_token_reputation_payload = None;
         state_transaction.current_direct_reputation_policy_origin = None;
+        state_transaction.direct_orderbook_ack = None;
         state_transaction.current_direct_musubi_pin_outbox_origin = None;
         root_scope::ensure_contract_scope(state_transaction, &call.contract_address)?;
         let ResolvedContractInvocation {
@@ -8431,6 +8443,7 @@ impl Executor {
                                 )?;
                             state_transaction.current_direct_final_promotion_operation_origin =
                                 None;
+                            state_transaction.direct_orderbook_ack = None;
                             state_transaction.current_direct_musubi_pin_outbox_origin = None;
                             state_transaction.arm_direct_privacy_instruction_v1(
                                 transaction,
@@ -8475,6 +8488,7 @@ impl Executor {
                                 .current_direct_stream_token_gateway_instruction_index = None;
                             state_transaction.current_direct_final_promotion_operation_origin =
                                 None;
+                            state_transaction.direct_orderbook_ack = None;
                             state_transaction.current_direct_musubi_pin_outbox_origin = None;
                             result?;
                         }
@@ -8489,6 +8503,7 @@ impl Executor {
                                 .current_direct_stream_token_gateway_instruction_index = None;
                             state_transaction.current_direct_final_promotion_operation_origin =
                                 None;
+                            state_transaction.direct_orderbook_ack = None;
                             state_transaction.current_direct_musubi_pin_outbox_origin = None;
                             let remaining = live_batch_contract_execution_limit(
                                 gas_limit,

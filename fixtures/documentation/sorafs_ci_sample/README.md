@@ -39,6 +39,7 @@ sorafs_cli car pack \
 
 sorafs_cli manifest build \
   --summary=fixtures/sorafs_manifest/ci_sample/car_summary.json \
+  --pin-retention-epoch=86400 \
   --manifest-out=fixtures/sorafs_manifest/ci_sample/manifest.to \
   --manifest-json-out=fixtures/sorafs_manifest/ci_sample/manifest.json
 
@@ -48,6 +49,10 @@ sorafs_cli proof verify \
   --chunk-plan=fixtures/sorafs_manifest/ci_sample/chunk_plan.json \
   --summary-out=fixtures/sorafs_manifest/ci_sample/proof.json
 ```
+
+The explicit retention value `86400` matches the checked-in offline fixture
+manifest. It is a historical Unix-seconds deadline, so this fixture is not a
+current pin-registration candidate.
 
 If any step produces different hashes, investigate before updating the fixtures.
 The CI workflows rely on deterministic output to detect regressions.

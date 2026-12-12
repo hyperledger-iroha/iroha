@@ -15,14 +15,24 @@ theorem nextProcess_eq {g p : Nat} (h : nextProcess g = some p) : 0 < g ∧ p = 
   · cases h
   · exact ⟨by omega, (addMax_eq_some.1 h).2⟩
 
+/-- Scoped releases preserve the authorized allocation even on a return to an older revision. -/
+def termsAllowed (manager : Bool) (cur cand : Bundle) : Bool :=
+  manager || (cur.economics == cand.economics && cur.resourcesId == cand.resourcesId &&
+    cur.capabilitiesId == cand.capabilitiesId && cur.replicas == cand.replicas)
+
+/-- Inrou cutover may stop all replicas, which the signed candidate must allow. -/
+def revisionAllowed (manager : Bool) (cur cand : Bundle) : Bool :=
+  cur.sameIdentity cand && termsAllowed manager cur cand &&
+    (cand.runtime != .inrou || decide (cand.replicas ≤ cand.maxUnavailable))
+
 def exec (a : AccountId) (x : Args) : Prog State Unit := do
-  preflight a x
+  preflight true a x
   let w ← view
   let d ← expect (w.fam.deployment x.bundle.service) .notFound
   require (exactMatches x.precondition d) .policy
   require d.active.isNone .policy
   let cur ← expect (w.fam.activeBundle d) .notFound
-  require (cur.sameIdentity x.bundle) .policy
+  require (revisionAllowed (w.authz.holds a manage) cur x.bundle) .policy
   let p ← expect (nextProcess d.process) .policy
   expectNone (w.fam.svc.revisions x.bundle.service x.bundle.version) .alreadyExists
   require (d.version != x.bundle.version) .policy
@@ -59,9 +69,9 @@ def Plan.row (q : Plan) (x : Args) (d : Deployment) : Deployment :=
 def Plan.event (q : Plan) (x : Args) (d : Deployment) (height : Nat) : ServiceEvent :=
   admitEvent (q.row x d) .upgrade (some d.version) q.n height
 
-def Accepts (s : State) (x : Args) (d : Deployment) (q : Plan) : Prop :=
+def Accepts (manager : Bool) (s : State) (x : Args) (d : Deployment) (q : Plan) : Prop :=
   exactMatches x.precondition d = true ∧ d.active.isNone = true ∧
-  s.activeBundle d = some q.cur ∧ q.cur.sameIdentity x.bundle = true ∧
+  s.activeBundle d = some q.cur ∧ revisionAllowed manager q.cur x.bundle = true ∧
   nextProcess d.process = some q.p ∧ s.svc.revisions x.bundle.service x.bundle.version = none ∧
   (d.version != x.bundle.version) = true ∧ s.next = some q.n ∧
   nextGen x.configs.isEmpty d.configGen = some q.cg ∧
@@ -76,8 +86,9 @@ def Accepts (s : State) (x : Args) (d : Deployment) (q : Plan) : Prop :=
   (q.event x d s.env.height).valid = true
 
 def Step (a : AccountId) (x : Args) (w w' : W) : Prop :=
-  Preflight a x w ∧ ∃ d, w.fam.deployment x.bundle.service = some d ∧
-  ∃ q, Accepts w.fam x d q ∧ w' = { w with fam := log q.placed (q.event x d w.fam.env.height) }
+  Preflight true a x w ∧ ∃ d, w.fam.deployment x.bundle.service = some d ∧
+  ∃ q, Accepts (w.authz.holds a manage) w.fam x d q ∧
+    w' = { w with fam := log q.placed (q.event x d w.fam.env.height) }
 
 theorem ok (a x) (w w' : W) : (exec a x).run w = .ok ((), w') ↔ Step a x w w' := by
   isi_ok [exec, preflight_ok]
@@ -95,8 +106,25 @@ theorem within (a x) : (exec a x).Within Effects.tables := by
   unfold exec; effects [preflight_within]
 
 theorem authority {a x} {w w' : W} (h : (exec a x).run w = .ok ((), w')) :
-    w.authz.holds a manage = true ∧ x.signed a = true :=
+    authorized true w a x = true ∧ x.signed a = true :=
   ⟨((ok ..).1 h).1.1, ((ok ..).1 h).1.2.1⟩
+
+/-- A release grant alone never authorizes a larger allocation or different capabilities. -/
+theorem scoped_terms {a x} {w w' : W} (h : (exec a x).run w = .ok ((), w'))
+    (hm : w.authz.holds a manage = false) :
+    ∃ d cur, w.fam.deployment x.bundle.service = some d ∧ w.fam.activeBundle d = some cur ∧
+      cur.economics = x.bundle.economics ∧ cur.resourcesId = x.bundle.resourcesId ∧
+      cur.capabilitiesId = x.bundle.capabilitiesId ∧ cur.replicas = x.bundle.replicas := by
+  obtain ⟨_, d, hd, q, ⟨_, _, hc, ha, _⟩, _⟩ := (ok ..).1 h
+  simp only [revisionAllowed, termsAllowed, hm, Bool.false_or, Bool.and_eq_true, beq_iff_eq] at ha
+  obtain ⟨⟨⟨he, hr⟩, hcap⟩, hn⟩ := ha.1.2
+  exact ⟨d, q.cur, hd, hc, he, hr, hcap, hn⟩
+
+theorem atomic_cutover {a x} {w w' : W} (h : (exec a x).run w = .ok ((), w'))
+    (hi : x.bundle.runtime = .inrou) : x.bundle.replicas ≤ x.bundle.maxUnavailable := by
+  obtain ⟨_, _, _, _, ⟨_, _, _, ha, _⟩, _⟩ := (ok ..).1 h
+  simp only [revisionAllowed, Bool.and_eq_true] at ha
+  simpa [hi] using ha.2
 
 theorem carry_frame {s s' : State} {sv o nw : Nat} (h : carry s sv o nw = some s') :
     s'.env = s.env ∧ s'.seq = s.seq ∧ s'.svc = s.svc ∧ s'.hf = s.hf ∧ s'.agents = s.agents ∧
@@ -120,8 +148,9 @@ theorem place_frame {s s' : State} {b : Bundle} {o : Nat} (h : placeUpgrade s b 
     exact ⟨b1.trans a1, b2.trans a2, b3.trans a3, b4.trans a4, b5.trans a5, b6.trans a6⟩
   · cases h; exact ⟨rfl, rfl, rfl, rfl, rfl, rfl⟩
 
-theorem step_service {x} {w w' : W} {d : Deployment} {q : Plan}
-    (hq : Accepts w.fam x d q) (hw : w' = { w with fam := log q.placed (q.event x d w.fam.env.height) }) :
+theorem step_service {manager x} {w w' : W} {d : Deployment} {q : Plan}
+    (hq : Accepts manager w.fam x d q)
+    (hw : w' = { w with fam := log q.placed (q.event x d w.fam.env.height) }) :
     w'.fam.deployment x.bundle.service = some (q.row x d) ∧
     (∀ k, k ≠ x.bundle.service → w'.fam.deployment k = w.fam.deployment k) ∧
     w'.fam.seq = w.fam.seq + 1 := by
@@ -168,37 +197,45 @@ theorem advances {a x} {w w' : W} (h : (exec a x).run w = .ok ((), w')) :
     · exact hb
     · rintro ⟨rfl, rfl⟩; rw [hr] at hb; cases hb
 
-/-- The existing lease keeps its incarnation, reporting epoch, settled usage and checkpoints. The
-added prepaid balance is the bundle's declaration; no value moves. -/
+/-- The existing lease keeps its incarnation, reporting epoch, settled usage and checkpoints.
+Credit and duration are lifetime ceilings. Repeating the same declaration cannot add either. -/
 theorem lease_kept {a x} {w w' : W} (h : (exec a x).run w = .ok ((), w'))
     {d : Deployment} (hd : w.fam.deployment x.bundle.service = some d) {l : Lease}
     (hl : d.lease = some l) (hp : x.bundle.plane = .http) :
     w'.ledger = w.ledger ∧ ∃ d' l', w'.fam.deployment x.bundle.service = some d' ∧
       d'.lease = some l' ∧ l'.started = l.started ∧ l'.epoch = l.epoch ∧ l'.settled = l.settled ∧
-      l'.checkpoints = l.checkpoints ∧ l.prepaid ≤ l'.prepaid ∧ l.expires ≤ l'.expires := by
+      l'.checkpoints = l.checkpoints ∧ l'.prepaid = max l.prepaid x.bundle.economics.prepaid ∧
+      l'.expires = max l.expires (l.started + x.bundle.economics.duration) := by
   obtain ⟨_, d₀, hd₀, q, hq, hw⟩ := (ok ..).1 h
   rw [hd] at hd₀; cases hd₀
   obtain ⟨e1, _, _⟩ := step_service hq hw
   obtain ⟨_, _, _, _, _, _, _, _, _, _, _, _, _, hb, _⟩ := hq
-  obtain ⟨l', hl', a1, a2, a3, a4, _, a6, a7, _⟩ := buildLease_keeps hl hp hb
+  obtain ⟨l', hl', a1, a2, a3, a4, _, _, _, _, a6, a7⟩ := buildLease_keeps hl hp hb
   exact ⟨by rw [hw], q.row x d, l', e1, hl', a1, a2, a3, a4, a6, a7⟩
 
 isi "soracloud::UpgradeSoracloudService" where
   rust := ["crates/iroha_core/src/smartcontracts/isi/soracloud.rs::impl Execute for isi::UpgradeSoracloudService {",
     "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::fn admit_bundle(",
+    "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::fn require_service_operation(",
+    "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::fn enforce_service_release_scope(",
+    "crates/iroha_core/src/runtime/soracloud_service_permission.rs::pub fn token(",
+    "crates/iroha_core/src/runtime/soracloud_service_permission.rs::pub fn active(",
+    "crates/iroha_core/src/runtime/soracloud_service_permission.rs::pub fn selected(",
     "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::fn enforce_service_mutation_precondition(",
     "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::fn enforce_service_upgrade_identity(",
     "crates/iroha_core/src/soracloud_runtime.rs::pub fn validate_soracloud_service_revision_identity(",
     "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::fn next_service_process_generation(",
     "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::fn build_rollout_state(",
-    "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::fn carry_inrou_placement_across_atomic_upgrade(",
+    "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::fn record_deployment_state(",
+    "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::fn carry_inrou_placement_across_revision_change(",
     "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::fn reconcile_inrou_service_placements(",
+    "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::pub(crate) fn refresh_hosted_lease_status(",
     "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::fn build_http_service_lease_state("]
   model := exec
   characterization := [ok]
   effects := [within]
-  authority := [authority]
+  authority := [authority, scoped_terms]
   conservation := [lease_kept]
-  invariant := [advances]
+  invariant := [advances, atomic_cutover]
 
 end Iroha.Isi.Soracloud.Upgrade

@@ -46,11 +46,15 @@ pub enum Command {
     UnregisterRelay(UnregisterRelayArgs),
     /// Replace or clear the relay manifest for an existing Kaigi session.
     SetRelayManifest(SetRelayManifestArgs),
+    /// Grant one invitation or lift a public-room ban as host.
+    Invite(AdmissionArgs),
+    /// Cancel an invitation or evict an active member as host.
+    Revoke(AdmissionArgs),
     /// Join a Kaigi session.
     Join(JoinArgs),
     /// Leave a Kaigi session.
     Leave(LeaveArgs),
-    /// End an active Kaigi session.
+    /// End as host or finalize an expired call using only its ID.
     End(EndArgs),
     /// Record usage statistics for a Kaigi session.
     RecordUsage(RecordUsageArgs),
@@ -69,6 +73,8 @@ impl Run for Command {
             Command::RegisterRelay(args) => args.run(context),
             Command::UnregisterRelay(args) => args.run(context),
             Command::SetRelayManifest(args) => args.run(context),
+            Command::Invite(args) => args.submit(context, true),
+            Command::Revoke(args) => args.submit(context, false),
             Command::Join(args) => args.run(context),
             Command::Leave(args) => args.run(context),
             Command::End(args) => args.run(context),
@@ -99,20 +105,20 @@ pub struct CreateArgs {
     /// Maximum concurrent participants excluding the host (1..=4096).
     #[arg(long, value_name = "U32")]
     pub max_participants: Option<u32>,
-    /// Gas rate charged per minute (defaults to 0).
+    /// Rate per minute of host-reported usage. No funds move.
     #[arg(long, value_name = "U64", default_value_t = 0)]
     pub gas_rate_per_minute: u64,
-    /// Optional host billing account that will cover usage (canonical I105 account literal).
+    /// Optional host account for the usage report (canonical I105 account literal).
     /// Third-party delegated billing is not supported in the first release.
     #[arg(long, value_name = "ACCOUNT-ID")]
     pub billing_account: Option<String>,
     /// Optional scheduled start timestamp (milliseconds since epoch).
     #[arg(long, value_name = "U64")]
     pub scheduled_start_ms: Option<u64>,
-    /// Privacy mode for the session (defaults to `transparent`).
+    /// Proof policy. Both modes expose account identities and timing on the ledger.
     #[arg(long, value_enum, default_value_t = PrivacyModeArg::Transparent)]
     pub privacy_mode: PrivacyModeArg,
-    /// Room access policy controlling viewer authentication.
+    /// Authenticated rooms require one host invitation per join.
     #[arg(long, value_enum, default_value_t = RoomPolicyArg::Authenticated)]
     pub room_policy: RoomPolicyArg,
     /// Path to a JSON file describing the relay manifest (optional).
@@ -131,7 +137,7 @@ pub struct CreateArgs {
     /// Canonical Pasta nullifier (little-endian hex) preventing proof replay (privacy mode).
     #[arg(long, value_name = "HEX")]
     pub nullifier_hex: Option<String>,
-    /// Roster Merkle root bound into the proof transcript (privacy mode).
+    /// Empty roster Merkle root bound into the private create proof.
     #[arg(long, value_name = "HEX")]
     pub roster_root_hex: Option<String>,
     /// Proof bytes attesting ownership (hex encoding of raw bytes).
@@ -186,7 +192,14 @@ impl Run for CreateArgs {
             .secret_file
             .is_some()
             .then(|| join_hint(&self.domain, &self.call_name, Some(&host)));
+        let authenticated = template.room_policy == KaigiRoomPolicy::Authenticated;
         context.finish([create_instruction(template, privacy)])?;
+        if authenticated {
+            eprintln!(
+                "Before each join, run iroha app kaigi invite --domain {} --call-name {} --participant <account-id>",
+                self.domain, self.call_name
+            );
+        }
         if let Some(hint) = join_hint {
             eprintln!("participants join with: {hint}");
         }
@@ -200,9 +213,8 @@ const PROOF_ARTIFACT_ARGS: [&str; 4] = [
     "roster_root_hex",
     "proof_hex",
 ];
-/// Attempts for one private action that may reach the ledger. Each retry reads current
-/// state and proves again, since a proof is bound to the exact roster root the ledger holds
-/// when it executes. A rejected attempt pays the full transaction fee, so this stays small.
+/// Host end and usage require the current global roster root. Each rejected attempt
+/// pays a full transaction fee, so only these actions use a bounded retry loop.
 const PRIVATE_SUBMIT_ATTEMPTS: usize = 3;
 /// Proofs one action may discard because the call moved while they were being made.
 /// A discarded proof costs time and no fee.
@@ -211,10 +223,7 @@ const PRIVATE_DISCARDED_PROOFS: usize = 16;
 /// retry together lose together and each pays, so spreading them over about a block lets
 /// the later ones see the new root before they spend anything.
 const PRIVATE_RETRY_SPREAD_MS: u64 = 3_000;
-/// Submit a private action, re-proving when other activity changed the call first.
-///
-/// Roster changes serialize per call, so in a busy call an honest action can lose
-/// the race and be rejected without having done anything wrong, and still pay for it.
+/// Re-prove host end or usage if the roster or usage segment changed first.
 fn submit_with_fresh_proof<C: RunContext>(
     context: &mut C,
     call_id: &KaigiId,
@@ -319,7 +328,7 @@ pub struct QuickstartArgs {
     /// Host account identifier responsible for the call (canonical I105 account literal).
     #[arg(long, value_name = "ACCOUNT-ID")]
     pub host: Option<String>,
-    /// Room access policy controlling viewer authentication.
+    /// Authenticated rooms require one host invitation per join.
     #[arg(long, value_enum, default_value_t = RoomPolicyArg::Authenticated)]
     pub room_policy: RoomPolicyArg,
     /// Path to a JSON file describing the relay manifest (optional).
@@ -455,6 +464,13 @@ fn render_quickstart_text(summary: &QuickstartSummary, summary_out: Option<&Path
     let _ = writeln!(out, "torii_url: {}", summary.torii_url);
     let _ = writeln!(out, "room_policy: {}", summary.room_policy);
     let _ = writeln!(out, "privacy_mode: {}", summary.privacy_mode);
+    if summary.room_policy == "Authenticated" {
+        let _ = writeln!(
+            out,
+            "Before each join the host runs iroha app kaigi invite --domain {} --call-name {} --participant <account-id>",
+            summary.domain, summary.call_name
+        );
+    }
     let _ = writeln!(out, "join_hint: {}", summary.join_hint);
     if let Some(path) = summary_out {
         let _ = writeln!(out, "summary_out: {}", path.display());
@@ -583,6 +599,51 @@ impl Run for SetRelayManifestArgs {
     }
 }
 #[derive(Args, Debug)]
+pub struct AdmissionArgs {
+    /// Domain hosting this call.
+    #[arg(long)]
+    pub domain: String,
+    /// Permanent call name.
+    #[arg(long)]
+    pub call_name: String,
+    /// Current participant account to invite or revoke.
+    #[arg(long)]
+    pub participant: String,
+}
+impl AdmissionArgs {
+    fn submit<C: RunContext>(self, context: &mut C, grant: bool) -> Result<()> {
+        use iroha::data_model::isi::kaigi::{JoinKaigi, LeaveKaigi};
+        let call_id = parse_call_id(&self.domain, &self.call_name)?;
+        let participant = crate::resolve_account_id(context, &self.participant)?;
+        ensure!(
+            participant != context.config().account,
+            "the host cannot invite or revoke itself"
+        );
+        let instruction: iroha::data_model::isi::InstructionBox = if grant {
+            JoinKaigi {
+                call_id,
+                participant,
+                commitment: None,
+                nullifier: None,
+                roster_root: None,
+                proof: None,
+            }
+            .into()
+        } else {
+            LeaveKaigi {
+                call_id,
+                participant,
+                commitment: None,
+                nullifier: None,
+                roster_root: None,
+                proof: None,
+            }
+            .into()
+        };
+        context.finish([instruction])
+    }
+}
+#[derive(Args, Debug)]
 pub struct JoinArgs {
     /// Domain identifier hosting the call.
     #[arg(long, value_name = "DOMAIN-ID")]
@@ -607,7 +668,7 @@ pub struct JoinArgs {
     /// Canonical Pasta nullifier (little-endian hex) preventing duplicate joins (privacy mode).
     #[arg(long, value_name = "HEX")]
     pub nullifier_hex: Option<String>,
-    /// Roster Merkle root bound into the proof transcript (privacy mode).
+    /// Participant pre-state digest returned by the private join prover.
     #[arg(long, value_name = "HEX")]
     pub roster_root_hex: Option<String>,
     /// Proof bytes attesting ownership (hex encoding of raw bytes).
@@ -619,6 +680,7 @@ impl Run for JoinArgs {
         let call_id = parse_call_id(&self.domain, &self.call_name)?;
         let participant = crate::resolve_account_id(context, &self.participant)
             .wrap_err("failed to resolve participant account")?;
+        ensure_signed_by_participant(context, &participant)?;
         let host = self
             .host
             .map(|host| crate::resolve_account_id(context, &host))
@@ -637,17 +699,14 @@ impl Run for JoinArgs {
             ))
         };
         if let Some(secret_file) = self.secret_file {
-            ensure_signed_by_participant(context, &participant)?;
-            return submit_with_fresh_proof(context, &call_id, |context| {
-                private::authorize_call_action(
-                    context,
-                    &call_id,
-                    private::CallAction::Join,
-                    host.as_ref(),
-                    &secret_file,
-                )
-                .map(instruction)
-            });
+            let proof = private::authorize_call_action(
+                context,
+                &call_id,
+                private::CallAction::Join,
+                host.as_ref(),
+                &secret_file,
+            )?;
+            return context.finish([instruction(proof)]);
         }
         let privacy = parse_optional_privacy_artifacts(
             self.commitment_hex.as_deref(),
@@ -658,11 +717,11 @@ impl Run for JoinArgs {
         with_private_call_hint(context.finish([instruction(privacy)]))
     }
 }
-/// Core requires a private join or leave to carry the participant's own signature.
+/// Keep participant actions separate from the host's invite and revoke commands.
 fn ensure_signed_by_participant<C: RunContext>(context: &C, participant: &AccountId) -> Result<()> {
     eyre::ensure!(
         participant == &context.config().account,
-        "private Kaigi participation must be signed by the participant: configure the CLI with the --participant account"
+        "Kaigi participation must be signed by the participant. Hosts use invite or revoke"
     );
     Ok(())
 }
@@ -751,7 +810,7 @@ pub struct LeaveArgs {
     /// Canonical Pasta nullifier (little-endian hex) from an external prover.
     #[arg(long, value_name = "HEX")]
     pub nullifier_hex: Option<String>,
-    /// Current roster root bound by an external prover's proof.
+    /// Participant pre-state digest returned by the private leave prover.
     #[arg(long, value_name = "HEX")]
     pub roster_root_hex: Option<String>,
     /// Final authorization proof from an external prover (hex encoding of raw bytes).
@@ -763,6 +822,7 @@ impl Run for LeaveArgs {
         let call_id = parse_call_id(&self.domain, &self.call_name)?;
         let participant = crate::resolve_account_id(context, &self.participant)
             .wrap_err("failed to resolve participant account")?;
+        ensure_signed_by_participant(context, &participant)?;
         let instruction = |privacy: ParsedKaigiPrivacyArtifacts| {
             iroha::data_model::isi::Instruction::into_instruction_box(Box::new(
                 iroha::data_model::isi::kaigi::LeaveKaigi {
@@ -776,17 +836,14 @@ impl Run for LeaveArgs {
             ))
         };
         if let Some(secret_file) = self.secret_file {
-            ensure_signed_by_participant(context, &participant)?;
-            return submit_with_fresh_proof(context, &call_id, |context| {
-                private::authorize_call_action(
-                    context,
-                    &call_id,
-                    private::CallAction::Leave,
-                    None,
-                    &secret_file,
-                )
-                .map(instruction)
-            });
+            let proof = private::authorize_call_action(
+                context,
+                &call_id,
+                private::CallAction::Leave,
+                None,
+                &secret_file,
+            )?;
+            return context.finish([instruction(proof)]);
         }
         let privacy = parse_optional_privacy_artifacts(
             self.commitment_hex.as_deref(),
@@ -805,7 +862,7 @@ pub struct EndArgs {
     /// Call name within the domain.
     #[arg(long, value_name = "NAME")]
     pub call_name: String,
-    /// Optional end timestamp between call creation and the current block time.
+    /// Must match the executing block time if supplied. Omit for expiry finalization.
     #[arg(long, value_name = "U64")]
     pub ended_at_ms: Option<u64>,
     /// Owner-only file holding the secret the host created the private call with.
@@ -818,7 +875,7 @@ pub struct EndArgs {
     /// Canonical Pasta nullifier (little-endian hex) preventing proof replay (privacy mode).
     #[arg(long, value_name = "HEX")]
     pub nullifier_hex: Option<String>,
-    /// Roster Merkle root bound into the proof transcript (privacy mode).
+    /// Current roster Merkle root bound into the private end proof.
     #[arg(long, value_name = "HEX")]
     pub roster_root_hex: Option<String>,
     /// Proof bytes attesting ownership (hex encoding of raw bytes).
@@ -870,10 +927,10 @@ pub struct RecordUsageArgs {
     /// Call name within the domain.
     #[arg(long, value_name = "NAME")]
     pub call_name: String,
-    /// Duration in milliseconds for this usage segment.
+    /// Segment duration in milliseconds. Total usage cannot exceed elapsed call time.
     #[arg(long, value_name = "U64")]
     pub duration_ms: u64,
-    /// Gas billed for this segment.
+    /// Increment to reach the cumulative rounded quote. This records usage only.
     #[arg(long, value_name = "U64", default_value_t = 0)]
     pub billed_gas: u64,
     /// Owner-only file holding the secret the host created the private call with.
@@ -1038,6 +1095,7 @@ fn render_call_text(view: &Value) -> String {
             "nullifier_count",
             "roster_root_hex",
             "created_at_ms",
+            "expires_at_ms",
             "ended_at_ms",
             "total_duration_ms",
             "total_billed_gas",
@@ -1065,7 +1123,9 @@ fn render_standing_text(standing: &Value) -> String {
             "status",
             "privacy_mode",
             "is_host",
+            "expires_at_ms",
             "active",
+            "admission_granted",
             "original_account_id",
             "host_account_id",
             "sequence",
@@ -1247,6 +1307,27 @@ mod tests {
         let mut cli_argv = vec!["test"];
         cli_argv.extend_from_slice(args);
         TestCli::parse_from(cli_argv).command
+    }
+    #[test]
+    fn admission_commands_separate_the_host_from_the_joining_account() {
+        for name in ["invite", "revoke"] {
+            let cmd = parse_command(&[
+                name,
+                "--domain",
+                "kaigi.universal",
+                "--call-name",
+                "team",
+                "--participant",
+                PARTICIPANT_ACCOUNT,
+            ]);
+            match cmd {
+                Command::Invite(args) if name == "invite" => {
+                    assert_eq!(args.participant, PARTICIPANT_ACCOUNT)
+                }
+                Command::Revoke(args) if name == "revoke" => assert_eq!(args.call_name, "team"),
+                other => panic!("unexpected command {other:?}"),
+            }
+        }
     }
     #[test]
     fn clap_parses_create_with_final_privacy_mode() {

@@ -467,6 +467,50 @@ fn internal_pipeline_candidate_rolls_back_incoherent_policy_before_publication()
 }
 
 #[test]
+fn final_and_restored_policies_reserve_the_signed_x509_context_at_the_same_height() {
+    // The ceiling-proof X.509 fixture charges 9,521,195 action bytes. Its signed frame
+    // is 9,804,688 bytes, already larger than the inline-only bound of 9,804,407.
+    // Keep these boundaries independent of the production sizing function.
+    let world = scheduled_world([16 * MIB; 3]);
+    let limits = PrivacyConsensusLimitsV1 {
+        max_action_bytes: 9_521_195,
+        max_privacy_bytes_per_transaction: 9_521_195,
+        ..PrivacyConsensusLimitsV1::taira_default()
+    };
+    let required = 9_804_724;
+    let mut policy = PrivacyConsensusPolicyV1 {
+        current_limits: limits,
+        pending_update: None,
+    };
+    for height in [3, 10] {
+        if height == 10 {
+            policy.current_limits.max_action_bytes -= 1;
+            policy.pending_update = Some(PrivacyConsensusPolicyUpdateV1 {
+                scheduled_at_height: 2,
+                effective_at_height: height,
+                next_limits: limits,
+            });
+        }
+        set_privacy(&world, policy);
+        set_caps(&world, required, 16 * MIB);
+        validate_final_policy(&world.view(), 2).unwrap();
+        validate_restored_policy(&world.view(), 2).unwrap();
+        set_caps(&world, required - 1, 16 * MIB);
+        let expected = PolicyCoherenceError::Effective(SuccessorResourceCoherenceError::AtHeight {
+            effective_height: height,
+            error: ResourceCoherenceError::PrivacyActionContextExceedsTransaction {
+                max_action_bytes: limits.max_action_bytes,
+                max_signatures: 16,
+                required_transaction_bytes: required,
+                max_transaction_bytes: required - 1,
+            },
+        });
+        assert_eq!(validate_final_policy(&world.view(), 2), Err(expected));
+        assert_eq!(validate_restored_policy(&world.view(), 2), Err(expected));
+    }
+}
+
+#[test]
 fn restore_checks_the_action_context_at_exact_and_one_over_signature_caps() {
     let world = scheduled_world([16 * MIB; 3]);
     let limits = PrivacyConsensusLimitsV1::taira_default();

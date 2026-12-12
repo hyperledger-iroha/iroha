@@ -279,8 +279,11 @@ pub(super) const OTHER_DOMAINS: &[OtherDomains] = &[
     },
     OtherDomains {
         usage: Use::Name,
-        reason: "Release catalog module name that drafts the scoped State read permission.",
-        literals: &[r"iroha.permission.state_scope.v1"],
+        reason: "Release catalog names for scoped State reads and single-service administration.",
+        literals: &[
+            r"iroha.permission.state_scope.v1",
+            r"iroha.permission.soracloud_service.v1",
+        ],
     },
     OtherDomains {
         usage: Use::Name,
@@ -1329,6 +1332,8 @@ pub(super) const OTHER_DOMAINS: &[OtherDomains] = &[
             r"sorafs_pin_accounting_v1/expiry/",
             r"sorafs_pin_accounting_v1/global",
             r"sorafs_pin_accounting_v1/lineage/",
+            r"sorafs_pin_accounting_v1/recycle_cursor",
+            r"sorafs_pin_accounting_v1/replication/",
             r"sorafs_pin_accounting_v1/status/",
             r"user/sorafs_reserve_state_v1",
         ],
@@ -1873,6 +1878,8 @@ pub(super) const OTHER_DOMAINS: &[OtherDomains] = &[
             r"iroha.runtime.ivm_c10.v1:ExecutionOutputC10V1:TransactionResultC10V1:EventBoxC10V1:profile-bound-dispatch-v1",
             r"iroha.runtime.lifecycle.v1",
             r"iroha.sorafs.authority_governance.v1",
+            r"iroha.sorafs.placement.v1",
+            r"iroha.sorafs.reliability.v1",
             r"iroha.world.lthash16.v1",
             r"iroha:ironwood:qualification-evidence:v1\0",
             r"iroha:runtime:addition:v1\0",

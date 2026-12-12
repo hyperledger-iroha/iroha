@@ -17,8 +17,10 @@ def Deployment.volumesBound (d : Deployment) (b : Bundle) : Bool :=
   | some l => d.volumes.all (fun s => s.started == l.started && s.expires == l.expires)
   | none => true
 
-/-- `resolve_active_inrou_placement_record`. -/
-def State.activeRecord (s : State) (service version : Nat) : Option (Option PlacementRecord) :=
+/-- `inrou_placement_record_at`. Both lookups require the original lease term.
+Only routing and mutation authority also require serving status. -/
+def State.placementRecordAt (s : State) (service version : Nat) (requireServing : Bool) :
+    Option (Option PlacementRecord) :=
   match s.inrou.placements (service, version) with
   | none => some none
   | some r =>
@@ -33,7 +35,9 @@ def State.activeRecord (s : State) (service version : Nat) : Option (Option Plac
         | some b =>
           if !(b.admissible && b.service == service && b.version == version && b.runtime == .inrou &&
               b.plane == .http && d.volumesBound b) then none
-          else match d.leaseActive s.env.height with
+          else if !d.lease.any (fun l => decide (l.started ≤ s.env.height ∧ s.env.height < l.expires))
+            then some none
+          else match (if requireServing then d.leaseActive s.env.height else some true) with
             | none => none
             | some false => some none
             | some true =>
@@ -42,10 +46,14 @@ def State.activeRecord (s : State) (service version : Nat) : Option (Option Plac
               else if r.desired == b.replicas && d.serviceHash == b.serviceHash &&
                   d.containerHash == b.containerHash then some (some r) else none
 
-/-- Reservation of every active record. Records of other revisions contribute nothing. -/
+/-- `resolve_active_inrou_placement_record`. -/
+def State.activeRecord (s : State) (service version : Nat) : Option (Option PlacementRecord) :=
+  s.placementRecordAt service version true
+
+/-- Reserve every current in-term placement, even while service is suspended or exhausted. -/
 def State.activeUsage (s : State) : Option UsageMap :=
   s.svc.deployments.foldlM (fun m d => do
-    match ← s.activeRecord d.service d.version with
+    match ← s.placementRecordAt d.service d.version false with
     | none => return m
     | some r =>
       let b ← s.svc.revisions d.service d.version

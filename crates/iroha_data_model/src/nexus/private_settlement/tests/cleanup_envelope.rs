@@ -109,7 +109,7 @@ fn original_large_roster_cleanup_fits_the_complete_admitted_carrier_envelope() {
         .map(|index| {
             let mut seed = vec![0x4c; 32];
             seed[..8].copy_from_slice(&(index as u64).to_le_bytes());
-            KeyPair::from_seed(seed, Algorithm::MlDsa)
+            KeyPair::from_seed(seed, Algorithm::MlDsa87)
         })
         .collect();
     let signing_members: Vec<_> = signers
@@ -117,14 +117,14 @@ fn original_large_roster_cleanup_fits_the_complete_admitted_carrier_envelope() {
         .map(|key| MultisigMember::new(key.public_key().clone(), 1).unwrap())
         .collect();
     // Non-signing public members remain part of the exact original controller. The account
-    // codec accepts these canonical ML-DSA public encodings; no private keys are invented.
+    // codec accepts these canonical ML-DSA-87 public encodings; no private keys are invented.
     let (_, template) = signers[0].public_key().to_bytes();
     let extra: Vec<_> = (0_u64..2_048)
         .map(|index| {
             let mut public = template.to_vec();
             public[..32].copy_from_slice(Hash::new(index.to_le_bytes()).as_ref());
             MultisigMember::new(
-                iroha_crypto::PublicKey::from_bytes(Algorithm::MlDsa, &public).unwrap(),
+                iroha_crypto::PublicKey::from_bytes(Algorithm::MlDsa87, &public).unwrap(),
                 1,
             )
             .unwrap()
@@ -149,6 +149,12 @@ fn original_large_roster_cleanup_fits_the_complete_admitted_carrier_envelope() {
     signed.verify_signature().unwrap();
     let limit = usize::try_from(PRIVATE_SETTLEMENT_MAX_CLEANUP_TRANSACTION_BYTES_V1).unwrap();
     assert!(bytes(&signed) < limit);
+    let required = |register: &SignedTransaction, barrier: &PrivateSettlementPrepareBarrierV1| {
+        let continuation = private_settlement_required_continuation_bytes_v1(register, barrier)
+            .expect("reserve the original Finalize and Abort frames");
+        bytes(register).max(usize::try_from(continuation).unwrap())
+    };
+    assert!(required(&signed, &initial) <= limit);
 
     // Counting reuses fixed-width signature encodings only as a transport probe. It never
     // verifies or submits these substituted messages. The selected originals are signed below.
@@ -157,7 +163,7 @@ fn original_large_roster_cleanup_fits_the_complete_admitted_carrier_envelope() {
         let probe = builder(&barrier, false)
             .with_multisig_signatures(signed.multisig_signatures().unwrap().clone())
             .build_with_signature(signed.signature().payload().clone());
-        bytes(&probe)
+        required(&probe, &barrier)
     };
     assert!(measured(extra.len()) > limit);
     let (mut fitting, mut refused) = (0, extra.len());
@@ -189,14 +195,16 @@ fn original_large_roster_cleanup_fits_the_complete_admitted_carrier_envelope() {
     assert_eq!(register.authority(), abort.authority());
     assert_eq!(register.fee_payment_intent(), abort.fee_payment_intent());
     assert!(bytes(&register) <= limit);
+    assert!(required(&register, &barrier) <= limit);
     assert!(measured(fitting + 1) > limit);
     assert!(bytes(&abort) < bytes(&register));
     eprintln!(
-        "PRIVATE_CLEANUP_ENVELOPE signers={count} original_members={} legs={} register={} abort={} next_member_register={} ceiling={limit}",
+        "PRIVATE_CLEANUP_ENVELOPE signers={count} original_members={} legs={} register={} abort={} reserved={} next_member_reserved={} ceiling={limit}",
         count + fitting,
         ATOMIC_PRIVATE_SETTLEMENT_MAX_LEGS_V1,
         bytes(&register),
         bytes(&abort),
+        required(&register, &barrier),
         measured(fitting + 1),
     );
 }

@@ -1290,6 +1290,8 @@ macro_rules! with_world_overlay_fields {
             account_signing_keys,
             account_signing_key_reservations,
             private_swap_pools,
+            sccp_risk,
+            sccp_release_at,
             priced_settlement_bundles,
             private_swap_head_locks,
             private_swap_transitions,
@@ -4400,6 +4402,10 @@ pub struct WorldData {
     /// Swap pools of priced private settlement: owner, immutable configuration, initial and
     /// current head (`iroha.private_swap.v1` addition, `specs/private_swap.md`).
     pub(crate) private_swap_pools: Storage<SwapPoolIdV1, SwapPoolRecordV1>,
+    /// Per-revision SCCP claim and gross release accounting.
+    pub(crate) sccp_risk: Storage<u64, iroha_data_model::sccp::risk::SccpRiskV1>,
+    /// SCCP liability-clock unlock by complete, lowercase message ID.
+    pub(crate) sccp_release_at: Storage<String, u64>,
     /// Priced private-settlement bundles: the live registration with its recorded Commit
     /// certificates, or the terminal receipt or release.
     pub(crate) priced_settlement_bundles: Storage<PricedBundleIdV1, PricedBundleStateV1>,
@@ -5535,6 +5541,10 @@ pub struct WorldBlockFields<'world> {
         StorageField<'world, AccountId, AccountSigningKeyReservationV1>,
     /// Swap pools of priced private settlement.
     pub(crate) private_swap_pools: StorageField<'world, SwapPoolIdV1, SwapPoolRecordV1>,
+    /// Per-revision SCCP claim and gross release accounting.
+    pub(crate) sccp_risk: StorageField<'world, u64, iroha_data_model::sccp::risk::SccpRiskV1>,
+    /// SCCP liability-clock unlock by complete, lowercase message ID.
+    pub(crate) sccp_release_at: StorageField<'world, String, u64>,
     /// Priced private-settlement bundles.
     pub(crate) priced_settlement_bundles:
         StorageField<'world, PricedBundleIdV1, PricedBundleStateV1>,
@@ -6897,6 +6907,8 @@ impl WorldBlock<'_> {
             account_signing_keys,
             account_signing_key_reservations,
             private_swap_pools,
+            sccp_risk,
+            sccp_release_at,
             priced_settlement_bundles,
             private_swap_head_locks,
             private_swap_transitions,
@@ -7177,6 +7189,8 @@ impl WorldBlock<'_> {
             sccp_light_client_checkpoints,
             sccp_light_client_stride_index,
             sccp_light_client_profiles,
+            sccp_risk,
+            sccp_release_at,
         );
         Ok(())
     }
@@ -7482,6 +7496,10 @@ pub struct WorldTransaction<'block, 'world> {
         StorageTransaction<'block, AccountId, AccountSigningKeyReservationV1>,
     /// Swap pools of priced private settlement.
     pub(crate) private_swap_pools: StorageTransaction<'block, SwapPoolIdV1, SwapPoolRecordV1>,
+    /// Per-revision SCCP claim and gross release accounting.
+    pub(crate) sccp_risk: StorageTransaction<'block, u64, iroha_data_model::sccp::risk::SccpRiskV1>,
+    /// SCCP liability-clock unlock by complete, lowercase message ID.
+    pub(crate) sccp_release_at: StorageTransaction<'block, String, u64>,
     /// Priced private-settlement bundles.
     pub(crate) priced_settlement_bundles:
         StorageTransaction<'block, PricedBundleIdV1, PricedBundleStateV1>,
@@ -9879,6 +9897,10 @@ pub struct WorldView<'world> {
         StorageView<'world, AccountId, AccountSigningKeyReservationV1>,
     /// Swap pools of priced private settlement.
     pub(crate) private_swap_pools: StorageView<'world, SwapPoolIdV1, SwapPoolRecordV1>,
+    /// Per-revision SCCP claim and gross release accounting.
+    pub(crate) sccp_risk: StorageView<'world, u64, iroha_data_model::sccp::risk::SccpRiskV1>,
+    /// SCCP liability-clock unlock by complete, lowercase message ID.
+    pub(crate) sccp_release_at: StorageView<'world, String, u64>,
     /// Priced private-settlement bundles.
     pub(crate) priced_settlement_bundles:
         StorageView<'world, PricedBundleIdV1, PricedBundleStateV1>,
@@ -15512,6 +15534,9 @@ pub struct StateTransaction<'block, 'state> {
     pub(crate) current_direct_final_promotion_operation_origin: Option<
         iroha_data_model::sorafs::final_promotion_authority::FinalPromotionOperationOriginV1,
     >,
+    /// Original buyer signature over one provider-signed delivery. Never persisted in State.
+    pub(crate) direct_orderbook_ack:
+        Option<crate::smartcontracts::isi::sorafs_orderbook::DirectOrderbookAck>,
     /// One-use original sole signed native pin-outbox operation; never serialized into State.
     pub(crate) current_direct_musubi_pin_outbox_origin:
         Option<crate::smartcontracts::isi::musubi::PinOutboxOperationOrigin>,
@@ -22464,6 +22489,10 @@ macro_rules! world_ro_accessors {
             storage account_signing_key_reservations: AccountId => AccountSigningKeyReservationV1;
             /// Swap pools of priced private settlement.
             storage private_swap_pools: SwapPoolIdV1 => SwapPoolRecordV1;
+            /// SCCP per-revision exposure accounting.
+            storage sccp_risk: u64 => iroha_data_model::sccp::risk::SccpRiskV1;
+            /// Liability-clock release time for each registered burn.
+            storage sccp_release_at: String => u64;
             /// Priced private-settlement bundles.
             storage priced_settlement_bundles: PricedBundleIdV1 => PricedBundleStateV1;
             /// The live priced registration that holds each swap pool.
@@ -26464,6 +26493,8 @@ impl WorldTransaction<'_, '_> {
             account_signing_keys: _,
             account_signing_key_reservations: _,
             private_swap_pools: _,
+            sccp_risk: _,
+            sccp_release_at: _,
             priced_settlement_bundles: _,
             private_swap_head_locks: _,
             private_swap_transitions: _,
@@ -26953,6 +26984,8 @@ impl WorldTransaction<'_, '_> {
         self.account_signing_keys.apply();
         self.account_signing_key_reservations.apply();
         self.private_swap_pools.apply();
+        self.sccp_risk.apply();
+        self.sccp_release_at.apply();
         self.priced_settlement_bundles.apply();
         self.private_swap_head_locks.apply();
         self.private_swap_transitions.apply();
@@ -29178,6 +29211,28 @@ impl State {
     pub fn metrics(&self) -> &StateTelemetry {
         &self.telemetry
     }
+    /// Validate route leases at the two authenticated ledger times. Checking
+    /// undo at today's tip would allow a still-live route in the predecessor
+    /// to lose its key during restoration.
+    fn rebuild_kaigi_dependency_layers(
+        &mut self,
+        current_ms: Option<u64>,
+    ) -> core::result::Result<(), ExecutionAttemptError<String>> {
+        let previous_ms = (*self.native_execution_tip.predecessor_view().get())
+            .flatten()
+            .map(NativeExecutionTip::creation_time_ms);
+        crate::smartcontracts::isi::kaigi::rebuild_kaigi_account_dependencies_at(
+            &mut self.world,
+            current_ms,
+            previous_ms,
+        )
+        .map_err(|error| {
+            error.map_rejection(|error| {
+                format!("failed to rebuild Kaigi account dependencies: {error}")
+            })
+        })
+    }
+
     pub(crate) fn rebuild_derived_state_indexes(
         &mut self,
     ) -> core::result::Result<(), ExecutionAttemptError<String>> {
@@ -29189,15 +29244,7 @@ impl State {
                 })
             },
         )?;
-        crate::smartcontracts::isi::kaigi::rebuild_kaigi_account_dependencies_at(
-            &mut self.world,
-            kaigi_retained_timestamp_ceiling,
-        )
-        .map_err(|error| {
-            error.map_rejection(|error| {
-                format!("failed to rebuild Kaigi account dependencies: {error}")
-            })
-        })?;
+        self.rebuild_kaigi_dependency_layers(kaigi_retained_timestamp_ceiling)?;
         let nexus = self.nexus_snapshot();
         let world = self.world_view_with_nexus(&nexus);
         crate::smartcontracts::isi::kaigi::validate_rebuilt_kaigi_relay_registry(&world).map_err(
@@ -29267,7 +29314,10 @@ impl State {
         &mut self,
         emergency_fast: bool,
     ) -> core::result::Result<(), ExecutionAttemptError<String>> {
-        // Two small tables: checked on every restore path, the emergency one included.
+        // The staged World had no authenticated clock. Complete both
+        // time-dependent route checks even on the emergency restore path.
+        let kaigi_retained_timestamp_ceiling = self.latest_block_creation_time_ms_fast();
+        self.rebuild_kaigi_dependency_layers(kaigi_retained_timestamp_ceiling)?;
         self.validate_private_swap_network_binding()?;
         if emergency_fast {
             iroha_logger::warn!(
@@ -29275,7 +29325,6 @@ impl State {
             );
             return Ok(());
         }
-        let kaigi_retained_timestamp_ceiling = self.latest_block_creation_time_ms_fast();
         let nexus = self.nexus_snapshot();
         let world = self.world_view_with_nexus(&nexus);
         crate::smartcontracts::isi::kaigi::validate_rebuilt_kaigi_relay_registry(&world).map_err(
@@ -41239,6 +41288,7 @@ impl<'state> StateBlock<'state> {
             current_direct_stream_token_reputation_payload: None,
             current_direct_reputation_policy_origin: None,
             current_direct_final_promotion_operation_origin: None,
+            direct_orderbook_ack: None,
             current_direct_musubi_pin_outbox_origin: None,
             current_direct_sorafs_admission_initialization: false,
             rwa_generated_id_ordinal: 0,

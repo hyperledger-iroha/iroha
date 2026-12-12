@@ -32,7 +32,10 @@ pub(crate) mod native_game_capture;
 pub(crate) mod obligations;
 pub(crate) mod restricted_dataspace_read;
 pub(crate) mod retirement;
+pub mod soracloud_service_permission;
 pub(crate) mod sorafs_authority;
+mod sorafs_reliability;
+pub use sorafs_reliability::sorafs_reliability_enabled;
 /// The owner-authorized, all-four-certified one-time Taira SoraFS transition.
 pub mod sorafs_repair;
 pub mod state_row_permission;
@@ -112,7 +115,9 @@ pub fn activate_additions_for_testing(
         || through == catalog::additions::RUNTIME_RETIREMENT.module
         || through == catalog::additions::CHILD_ADMIN.module
         || through == catalog::additions::MULTISIG_REGISTRATION.module
+        || through == catalog::additions::SCCP_RISK.module
         || through == catalog::additions::PRIVATE_SWAP.module
+        || through == catalog::additions::SORAFS_RELIABILITY.module
     {
         &catalog.additions[last..=last]
     } else {
@@ -126,7 +131,9 @@ pub fn activate_additions_for_testing(
             || (addition.module == catalog::additions::IVM_C10.module
                 && catalog::ivm_c10::selected(&current))
             || ((addition.module == catalog::additions::RESTRICTED_DATASPACE_READ.module
-                || addition.module == catalog::additions::MULTISIG_REGISTRATION.module)
+                || addition.module == catalog::additions::SCCP_RISK.module
+                || addition.module == catalog::additions::MULTISIG_REGISTRATION.module
+                || addition.module == catalog::additions::SORAFS_RELIABILITY.module)
                 && addition.rebinds.keys().all(|wire| {
                     current.bindings.iter().any(|binding| {
                         binding.wire_id == *wire
@@ -146,6 +153,13 @@ pub fn activate_additions_for_testing(
         let applied = change
             .apply(&current, &published)
             .map_err(|error| error.to_string())?;
+        if addition.module == catalog::additions::SORAFS_RELIABILITY.module {
+            for (key, value) in
+                sorafs_reliability::check_transition(&block, &current, &applied.selection, 0)?
+            {
+                block.smart_contract_state.insert(key, value);
+            }
+        }
         for (definition, descriptor) in applied.published {
             block.runtime_definitions.insert(definition, descriptor);
         }
@@ -291,14 +305,19 @@ pub(crate) fn uninstalled_world_members(
 /// # Errors
 /// The catalog cannot be built (a build defect).
 pub fn draftable_modules() -> Result<Vec<&'static str>, CatalogError> {
-    Ok(release_catalog()?
+    let catalog = release_catalog()?;
+    let verifiers: std::collections::BTreeSet<_> =
+        catalog.sccp_verifiers().map(|(name, _, _)| name).collect();
+    Ok(catalog
         .additions
         .iter()
         .map(|addition| addition.module)
+        .chain(verifiers)
         .chain([
             iroha_data_model::runtime::keyed_state::PROFILE_NAME,
             catalog::parameters::MODULE,
             content_publish_permission::MODULE,
+            soracloud_service_permission::MODULE,
             state_scope_permission::MODULE,
         ])
         .collect())
@@ -349,6 +368,16 @@ fn draft_addition_for_selection(
             reason,
         });
     }
+    if module.starts_with(catalog::sccp::PREFIX) {
+        return release_catalog()?.sccp_activation(
+            module,
+            world.runtime_selection(),
+            &published,
+            network,
+            effective_height,
+            qualification,
+        );
+    }
     if module == catalog::parameters::MODULE {
         return release_catalog()?.parameter_activation(
             world.runtime_selection(),
@@ -360,6 +389,15 @@ fn draft_addition_for_selection(
     }
     if module == state_scope_permission::MODULE {
         return state_scope_permission::activation(
+            world.runtime_selection(),
+            &published,
+            network,
+            effective_height,
+            qualification,
+        );
+    }
+    if module == soracloud_service_permission::MODULE {
+        return soracloud_service_permission::activation(
             world.runtime_selection(),
             &published,
             network,

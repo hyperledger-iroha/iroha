@@ -584,20 +584,30 @@ mod tests {
             required > exact_signed_bytes,
             "Register must reserve its future Finalize envelope"
         );
-        let actual_finalize = TransactionBuilder::new(
+        // Match the projected context with a genuinely signed single-key Finalize.
+        // Its frame already includes the primary signature and complete authority.
+        let mut metadata = transaction.metadata().clone();
+        for key in ["tx_sequence", "expires_at_height"] {
+            metadata.insert(
+                key.parse().unwrap(),
+                iroha_primitives::json::Json::new(u64::MAX),
+            );
+        }
+        let mut finalize = TransactionBuilder::new(
             bundle.manifest.network_id,
             bundle.manifest.sponsor.clone(),
             bundle.manifest.public_fee_intent.clone(),
         )
-        .with_instructions([FinalizeAtomicPrivateSettlementV1::new(bundle)])
-        .sign(sponsor_key.private_key());
+        .with_metadata(metadata)
+        .with_instructions([FinalizeAtomicPrivateSettlementV1::new(bundle)]);
+        finalize.set_nonce(NonZeroU32::MAX);
+        finalize.set_ttl(std::time::Duration::from_millis(1));
+        let actual_finalize = finalize.sign(sponsor_key.private_key());
         actual_finalize.verify_signature().unwrap();
-        assert!(
-            SignedTransaction::canonical_frame_len_from_wire_len_v1(
-                actual_finalize.encode_wire_v1().unwrap().len()
-            )
-            .unwrap() as u64
-                <= required
+        assert_eq!(
+            required,
+            norito::encode_canonical(&actual_finalize).unwrap().len() as u64 + 16 * 17_085,
+            "reserve all ML-DSA-87 signer slots exactly once"
         );
         assert_eq!(
             binding.consume(

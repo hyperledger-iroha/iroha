@@ -8,7 +8,7 @@ use iroha::data_model::{
     sccp::{generation::SccpAnchorV1, native::SccpForgeryRuleV1},
 };
 use iroha_sccp::v1::{
-    evidence::{anchor_chunk_position, forgery_evidence_id},
+    evidence::forgery_evidence_id,
     finality::{SccpFinalityHeaderV1, verify_certificate},
 };
 use std::{
@@ -163,29 +163,11 @@ pub(super) fn inspect<C: RunContext>(
     };
     evidence.anchor = None;
     if matches!(rule, SccpForgeryRuleV1::E3 | SccpForgeryRuleV1::E4) {
-        let (chunk, _) =
-            anchor_chunk_position(header.height()).ok_or_else(|| eyre!("zero claim height"))?;
-        let (open, _) =
-            anchor_chunk_position(original.height()).ok_or_else(|| eyre!("zero native tip"))?;
-        if chunk < open {
-            let response = client
-                .sccp()
-                .anchor_witness(std::num::NonZeroU64::new(header.height()).unwrap())?;
-            ensure!(
-                response.height == header.height() && response.chunk == chunk,
-                "anchor response names another height"
-            );
-            let witness = response
-                .witness
-                .ok_or_else(|| eyre!("completed anchor witness unavailable"))?;
-            original.verify_anchor_witness(header.height(), &witness)?;
-            let native = anchor.ok_or_else(|| eyre!("original native anchor unavailable"))?;
-            ensure!(
-                witness.core_hash == native.core_hash && witness.result == native.result,
-                "anchor witness differs from original contiguous native verification"
-            );
-            evidence.anchor = Some(witness);
-        }
+        evidence.anchor = original.completed_witness(
+            header.height(),
+            anchor.ok_or_else(|| eyre!("original native anchor unavailable"))?,
+            |height| Ok(client.sccp().anchor_witness(height)?),
+        )?;
     }
     Ok(Some(Candidate {
         network_id: original.network,

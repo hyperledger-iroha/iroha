@@ -522,7 +522,33 @@ fn sccp_forgery_hold_schema_is_the_typed_scalar_reconciliation_view() {
         certificate_id: [7; 32],
         since_height: 1,
     };
+    let source = iroha_data_model::sccp::light_client::SccpLcPointV1 {
+        source_time_ms: 3,
+        source_height: 4,
+        block_hash: [9; 32],
+    };
+    let window = iroha_data_model::sccp::risk::SccpProofWindowV1 {
+        source,
+        light_client_revision: 5,
+        start_lc: 6,
+        window_ms: 7,
+        refund_shortfall: None,
+    };
+    let risk = iroha_data_model::sccp::risk::SccpRiskV1 {
+        rotation_client_revision: 2,
+        proven_rotation: Some(iroha_data_model::sccp::deployment::SccpCommitteePinV1 {
+            generation: 3,
+            start_height: 42,
+            committee_root: [7; 32],
+            until_ms: 1_000_000,
+        }),
+        proof_window: Some(window),
+        pending_inbound_amount: u128::MAX,
+        ..Default::default()
+    };
     let row = SccpForgeryHoldRevisionV1 {
+        pending_refunds: Some(u128::MAX),
+        risk: Some(risk),
         network: SccpNetworkV1::EthereumMainnet,
         revision: 1,
         forgery_floor: 2,
@@ -544,6 +570,12 @@ fn sccp_forgery_hold_schema_is_the_typed_scalar_reconciliation_view() {
             })
             .unwrap(),
         ),
+        (
+            "SccpProofWindowV1",
+            norito::json::to_value(&window).unwrap(),
+        ),
+        ("SccpRiskV1", norito::json::to_value(&risk).unwrap()),
+        ("SccpLcPointV1", norito::json::to_value(&source).unwrap()),
         (
             "SccpReconciliationRatioV1",
             norito::json::to_value(&ratio).unwrap(),
@@ -801,6 +833,10 @@ fn sccp_governance_schema_uses_native_pin_and_current_parameters() {
         &schemas,
         "SccpParametersV1",
         &norito::json::to_value(&SccpParametersV1::taira_default()).unwrap(),
+    );
+    assert_eq!(
+        schemas["SccpParametersV1"]["properties"]["outbound_ttl_ms"]["maximum"].as_u64(),
+        Some(iroha_data_model::sccp::params::SCCP_MAX_OUTBOUND_TTL_MS_V1)
     );
     let registration = SccpRegisterRouteActionV1 {
         network: iroha_data_model::bridge::SccpNetworkV1::EthereumMainnet,

@@ -456,22 +456,16 @@ async fn iso_reported_return_preserves_native_success_and_balances() {
         .expect("successful original payment");
     let runtime = fixture.app.iso_bridge.as_ref().unwrap();
     let before = runtime.message_status("outcome-payment").unwrap();
-    let body = include_str!("../../../../../fixtures/iso20022/live_pacs004_test_template.xml")
-        .replace("{business_message_id}-orig", "outcome-payment")
-        .replace("{business_message_id}", "outcome-return")
-        .replace("{msg_def_id}", "pacs.004.001.09")
-        .replace("{business_service}", "generic-iso20022");
-    let (status, JsonBody(report)) = handler_iso_lifecycle_submit(
-        fixture.app.clone(),
-        operator_signatures::AuthenticatedOperatorPublicKey(fixture.operator.public_key().clone()),
-        HeaderMap::new(),
-        HashMap::new(),
-        "127.0.0.1:8080".parse().unwrap(),
-        body.into(),
-        ("pacs.004", "v1/iso20022/pacs004"),
-    )
-    .await
-    .expect("authenticated external return report");
+    assert!(matches!(
+        fixture.submit_return("5.001").await,
+        Err(Error::Query(iroha_data_model::ValidationFail::NotPermitted(reason)))
+            if reason.contains("TxInf[0]/RtrdInstdAmt")
+    ));
+    assert!(runtime.message_status("outcome-return").is_none());
+    let (status, JsonBody(report)) = fixture
+        .submit_return("10.00")
+        .await
+        .expect("authenticated external return report");
     assert_eq!(status, StatusCode::ACCEPTED);
     assert_eq!(report["lifecycle_action"].as_str(), Some("recorded_return"));
     let external = &report["reported_return"];
@@ -524,12 +518,14 @@ async fn iso_reported_return_preserves_native_success_and_balances() {
 impl IsoPaymentOutcomeFixture {
     async fn submit_return(
         &self,
+        amount: &str,
     ) -> Result<(StatusCode, JsonBody<norito::json::native::Value>), Error> {
         let body = include_str!("../../../../../fixtures/iso20022/live_pacs004_test_template.xml")
             .replace("{business_message_id}-orig", "outcome-payment")
             .replace("{business_message_id}", "outcome-return")
             .replace("{msg_def_id}", "pacs.004.001.09")
-            .replace("{business_service}", "generic-iso20022");
+            .replace("{business_service}", "generic-iso20022")
+            .replace(">10.00<", &format!(">{amount}<"));
         handler_iso_lifecycle_submit(
             self.app.clone(),
             operator_signatures::AuthenticatedOperatorPublicKey(self.operator.public_key().clone()),
@@ -559,7 +555,7 @@ async fn iso_reported_return_wakes_idle_worker_after_final_payment() {
     let transaction = fixture.pending_payment.take().unwrap();
     assert_eq!(fixture.chain.commit(vec![transaction]), vec![true]);
     // No block event is forwarded: the final report itself must wake the existing worker.
-    let (_, JsonBody(report)) = fixture.submit_return().await.unwrap();
+    let (_, JsonBody(report)) = fixture.submit_return("10.00").await.unwrap();
     assert_eq!(
         report["reported_return"]["disposition"].as_str(),
         Some("pending_original")
@@ -599,7 +595,7 @@ async fn iso_reported_return_wakes_idle_worker_after_final_payment() {
 async fn iso_reported_return_recovers_original_outcome_after_restart() {
     for rejected in [false, true] {
         let fixture = IsoPaymentOutcomeFixture::new(rejected);
-        let (_, JsonBody(report)) = fixture.submit_return().await.unwrap();
+        let (_, JsonBody(report)) = fixture.submit_return("10.00").await.unwrap();
         assert_eq!(
             report["reported_return"]["disposition"].as_str(),
             Some("pending_original")
@@ -683,7 +679,7 @@ async fn iso_reported_return_canonical_success_supersedes_local_queue_expiry() {
     let runtime = fixture.app.iso_bridge.as_ref().unwrap();
     assert!(runtime.mark_transaction_expired(&fixture.transaction_hash.to_string()));
     fixture
-        .submit_return()
+        .submit_return("10.00")
         .await
         .expect("retain report against exact expired carrier");
     reconcile_iso_bridge_transactions(runtime, &fixture.app).expect("canonical original recovery");

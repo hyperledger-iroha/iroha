@@ -88,11 +88,24 @@ CID gateway URL template for the frontend.
 
 ## Publish + deploy the mixed app
 
+Before publication, prepare the exact release with `iroha soracloud app preseed`.
+Use the same retention epoch and publisher throughout. Collect a signed
+`service preseed-host` receipt from every planned validator. The example
+assumes three hosts and a new output file in an owner-only directory.
+
 ```bash
-SORAFS_RETENTION_EPOCH=2000000000 TORII_URL=http://127.0.0.1:8080 ./release.sh
-iroha soracloud app release --manifest ./app_manifest.json --torii-url http://127.0.0.1:8080 --sorafs-retention-epoch 2000000000 --dry-run
-iroha soracloud app release --manifest ./app_manifest.json --torii-url http://127.0.0.1:8080 --sorafs-retention-epoch 2000000000
+export SORAFS_RETENTION_EPOCH=2000000000 TORII_URL=http://127.0.0.1:8080
+./release.sh \
+  --inrou-host-receipt "$HOME/private/host-1.json" \
+  --inrou-host-receipt "$HOME/private/host-2.json" \
+  --inrou-host-receipt "$HOME/private/host-3.json" \
+  --receipt-out "$HOME/private/release.json"
+iroha soracloud wait --receipt "$HOME/private/release.json" --torii-url "$TORII_URL"
 ```
+
+If readiness is pending, rerun only `soracloud wait` with the same account,
+network and receipt. This checks committed runtime health. Verify the public
+route separately if the initial release did not reach its live check.
 
 Choose a future Unix-second SoraFS retention boundary for the release and
 reuse that exact value on every retry. It is part of each manifest identity.
@@ -104,8 +117,7 @@ and then runs `iroha soracloud app doctor`.
 `release.sh` executes `iroha soracloud app release`, whose single V1 path runs
 the build and doctor checks before publication and submission. It then requires
 authoritative status reconciliation plus a real live 2xx health response. The
-CLI performs the publication without manual pin or SSH-only steps; no build
-bypass or direct app deploy exists.
+CLI checks the exact preseed evidence before publication.
 
 Each service entry in the app manifest carries a `bundle_file`, so the sync
 step refreshes both `container.bundle_hash` and the referenced service

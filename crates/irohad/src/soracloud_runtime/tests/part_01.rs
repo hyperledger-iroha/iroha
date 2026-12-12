@@ -1715,10 +1715,14 @@ fn sample_deployment_state(bundle: &SoraDeploymentBundleV1) -> SoraServiceDeploy
             quota_class: "taira-open".to_owned(),
             replica_count: bundle.service.replicas,
             deployment_deposit: "1".parse().expect("deployment deposit"),
-            prepaid_runtime_balance: "50".parse().expect("runtime balance"),
-            runtime_price_per_block: "0.00025".parse().expect("runtime price"),
-            storage_price_per_gib_block: "0.000025".parse().expect("storage price"),
-            egress_price_per_mib: "0.000005".parse().expect("egress price"),
+            prepaid_runtime_balance: bundle.service.economics.prepaid_runtime_balance.clone(),
+            runtime_price_per_block: bundle.service.economics.runtime_price_per_block.clone(),
+            storage_price_per_gib_block: bundle
+                .service
+                .economics
+                .storage_price_per_gib_block
+                .clone(),
+            egress_price_per_mib: bundle.service.economics.egress_price_per_mib.clone(),
             lease_started_height: 1,
             lease_expires_height: 100,
             reporting_epoch: 1,
@@ -2607,6 +2611,56 @@ fn inrou_placement_reconcile_tracks_host_availability_drift_without_retrying_sta
     Ok(())
 }
 
+#[test]
+fn inrou_placement_reconcile_accepts_inactive_sticky_owner_only_when_unavailable() -> Result<()> {
+    let mut bundle = sample_inrou_test_bundle()?;
+    bundle.service.economics.lease_duration_blocks = NonZeroU64::new(1).unwrap();
+    let mut deployment = sample_deployment_state(&bundle);
+    let lease = deployment.service_lease.as_mut().expect("hosted lease");
+    lease.status = SoraServiceLeaseStatusV1::Suspended;
+    lease.lease_expires_height = 2;
+    for volume in &mut deployment.lease_volume_states {
+        volume.lease_expires_height = 2;
+    }
+    let mut state = test_state();
+    {
+        let world = &mut Arc::get_mut(&mut state).expect("unique test state").world;
+        insert_service_revision_fixture(world, &bundle);
+        insert_service_deployment_fixture(world, &bundle, deployment);
+    }
+    let peer = canonical_inrou_test_peer_id();
+    let isa = current_host_inrou_guest_isa().expect("supported guest ISA");
+    insert_local_inrou_service_placement_fixture(&mut state, &bundle, peer, isa);
+    insert_local_inrou_host_capability_fixture(&mut state, &bundle, peer, isa);
+    push_committed_test_block_hash(&mut state, 1)?;
+    let registry = collect_service_revision_registry(&state.view());
+    assert!(SoracloudRuntimeManager::inrou_placement_reconcile_needed(
+        &state.view(),
+        &registry,
+    )?);
+    let key = (
+        bundle.service.service_name.to_string(),
+        bundle.service.service_version.clone(),
+    );
+    let placements = Arc::get_mut(&mut state)
+        .expect("unique test state")
+        .world
+        .soracloud_inrou_service_placements_mut_for_testing();
+    let mut record = placements.view().get(&key).cloned().expect("placement");
+    record.placements[0].host_availability = SoraInrouReplicaHostAvailabilityV1::Unavailable;
+    placements.insert(key, record);
+    assert!(!SoracloudRuntimeManager::inrou_placement_reconcile_needed(
+        &state.view(),
+        &registry,
+    )?);
+    push_committed_test_block_hash(&mut state, 2)?;
+    assert!(
+        SoracloudRuntimeManager::inrou_placement_reconcile_needed(&state.view(), &registry)?,
+        "expiry releases even a suspended slot"
+    );
+    Ok(())
+}
+
 fn soracloud_entrypoint(name: &str, entry_pc: u64) -> ivm::EmbeddedEntrypointDescriptor {
     ivm::EmbeddedEntrypointDescriptor {
         name: name.to_owned(),
@@ -2910,6 +2964,8 @@ fn sample_published_inrou_guest_image_artifact(seed: u8) -> SoraPublishedInrouGu
 }
 fn sample_inrou_test_bundle() -> Result<SoraDeploymentBundleV1> {
     let mut bundle = load_deployment_bundle_fixture()?;
+    // sample_deployment_state reserves the complete term from height 1 to 100.
+    bundle.service.economics.lease_duration_blocks = NonZeroU64::new(99).expect("lease term");
     bundle.container.runtime = SoraContainerRuntimeV1::Inrou;
     bundle.container.inrou = Some(iroha_data_model::soracloud::SoraInrouManifestV1 {
         schema_version: iroha_data_model::soracloud::SORA_INROU_MANIFEST_VERSION_V1,

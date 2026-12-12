@@ -25,7 +25,6 @@ impl AnchorSender for MockAnchorSender {
     async fn send(
         &self,
         endpoint: &Url,
-        base_id: &str,
         body: &str,
         api_token: Option<&str>,
     ) -> Result<Vec<u8>, AnchorSendError> {
@@ -34,7 +33,7 @@ impl AnchorSender for MockAnchorSender {
             body.to_owned(),
             api_token.map(str::to_owned),
         ));
-        Ok(signed_anchor_receipt(base_id, body))
+        Ok(receipt_for_anchor_post(body))
     }
 }
 struct BlockingSentinelAnchorSender {
@@ -46,7 +45,6 @@ impl AnchorSender for BlockingSentinelAnchorSender {
     async fn send(
         &self,
         endpoint: &Url,
-        base_id: &str,
         body: &str,
         api_token: Option<&str>,
     ) -> Result<Vec<u8>, AnchorSendError> {
@@ -60,7 +58,7 @@ impl AnchorSender for BlockingSentinelAnchorSender {
         async_fs::create_dir(&self.sentinel_path)
             .await
             .expect("block sentinel path");
-        Ok(signed_anchor_receipt(base_id, body))
+        Ok(receipt_for_anchor_post(body))
     }
 }
 #[derive(Default)]
@@ -72,7 +70,6 @@ impl AnchorSender for FailingAnchorSender {
     async fn send(
         &self,
         endpoint: &Url,
-        _base_id: &str,
         body: &str,
         api_token: Option<&str>,
     ) -> Result<Vec<u8>, AnchorSendError> {
@@ -96,7 +93,6 @@ impl AnchorSender for FirstFailingAnchorSender {
     async fn send(
         &self,
         endpoint: &Url,
-        base_id: &str,
         body: &str,
         api_token: Option<&str>,
     ) -> Result<Vec<u8>, AnchorSendError> {
@@ -115,7 +111,7 @@ impl AnchorSender for FirstFailingAnchorSender {
                 "anchor service unavailable for first upload",
             )));
         }
-        Ok(signed_anchor_receipt(base_id, body))
+        Ok(receipt_for_anchor_post(body))
     }
 }
 struct FirstBlockingSentinelAnchorSender {
@@ -127,7 +123,6 @@ impl AnchorSender for FirstBlockingSentinelAnchorSender {
     async fn send(
         &self,
         endpoint: &Url,
-        base_id: &str,
         body: &str,
         api_token: Option<&str>,
     ) -> Result<Vec<u8>, AnchorSendError> {
@@ -149,7 +144,7 @@ impl AnchorSender for FirstBlockingSentinelAnchorSender {
                 .await
                 .expect("block first sentinel path");
         }
-        Ok(signed_anchor_receipt(base_id, body))
+        Ok(receipt_for_anchor_post(body))
     }
 }
 
@@ -162,7 +157,6 @@ impl AnchorSender for StaticAnchorResponseSender {
     async fn send(
         &self,
         _endpoint: &Url,
-        _base_id: &str,
         _body: &str,
         _api_token: Option<&str>,
     ) -> Result<Vec<u8>, AnchorSendError> {
@@ -196,7 +190,7 @@ async fn write_minimal_taikai_anchor_artifacts(spool_dir: &Path, base_id: &str) 
         spool_dir.join(format!(
             "{TAIKAI_ANCHOR_READY_PREFIX}{base_id}{TAIKAI_ANCHOR_READY_SUFFIX}"
         )),
-        b"ready-v1\n",
+        b"fragment-v1\n",
     )
     .await
     .expect("write readiness marker");
@@ -228,6 +222,14 @@ fn taikai_anchor_config(api_token: Option<&str>) -> DaTaikaiAnchor {
 }
 fn anchor_signer() -> KeyPair {
     checked_fixture_ed25519_keypair(0xA7)
+}
+fn receipt_for_anchor_post(request_body: &str) -> Vec<u8> {
+    let payload: Value = json::from_str(request_body).expect("anchor request JSON");
+    let base_id = payload
+        .get("base_id")
+        .and_then(Value::as_str)
+        .expect("the anchor must receive the replay identifier on the wire");
+    signed_anchor_receipt(base_id, request_body)
 }
 fn signed_anchor_receipt(base_id: &str, request_body: &str) -> Vec<u8> {
     signed_anchor_receipt_with_signer(base_id, request_body, &anchor_signer())
@@ -278,6 +280,348 @@ fn assert_path_remains_symlink(path: &Path, target: &Path) {
     assert!(target.exists(), "symlink target should not be removed");
 }
 #[tokio::test]
+async fn taikai_anchor_http_retry_recovers_exact_receipt_from_post_alone() {
+    let AnchorFixture {
+        _dir,
+        spool_dir,
+        base_id,
+    } = minimal_anchor_fixture(ANCHOR_BASE_ID).await;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("loopback listener");
+    let mut config = taikai_anchor_config(None);
+    config.endpoint =
+        Url::parse(&format!("http://{}/anchor", listener.local_addr().unwrap())).unwrap();
+    let calls = Arc::new(AsyncMutex::new(Vec::<String>::new()));
+    let http_calls = Arc::clone(&calls);
+    let app = axum::Router::new().route(
+        "/anchor",
+        axum::routing::post(move |body: String| {
+            let calls = Arc::clone(&http_calls);
+            async move {
+                let mut calls = calls.lock().await;
+                calls.push(body);
+                let receipt = receipt_for_anchor_post(&calls[0]);
+                if calls.len() == 1 {
+                    // Simulate losing the response after durable acceptance.
+                    (axum::http::StatusCode::SERVICE_UNAVAILABLE, Vec::new())
+                } else if calls.len() == 2 {
+                    // A signed body on a redirect cannot complete delivery.
+                    (axum::http::StatusCode::TEMPORARY_REDIRECT, receipt)
+                } else {
+                    (axum::http::StatusCode::OK, receipt)
+                }
+            }
+        }),
+    );
+    let (stop, stopped) = tokio::sync::oneshot::channel();
+    let server = tokio::spawn(async move {
+        axum::serve(listener, app)
+            .with_graceful_shutdown(async {
+                let _ = stopped.await;
+            })
+            .await
+            .expect("serve anchor fixture");
+    });
+    let sentinel = spool_dir.join(format!("taikai-anchor-{base_id}.ok"));
+    let source = spool_dir.join(format!("taikai-envelope-{base_id}.norito"));
+    let sender = taikai_ingest::HttpAnchorSender::new(config.request_timeout).unwrap();
+    let err = process_batch(&spool_dir, &config, &sender)
+        .await
+        .expect_err("first reply is lost");
+    assert!(err.contains("503"), "{err}");
+    assert!(source.is_file() && !sentinel.exists());
+    let capture =
+        fs::read_to_string(spool_dir.join(format!("taikai-anchor-request-{base_id}.json")))
+            .unwrap();
+    let restarted = taikai_ingest::HttpAnchorSender::new(config.request_timeout).unwrap();
+    let err = process_batch(&spool_dir, &config, &restarted)
+        .await
+        .expect_err("redirect must fail closed");
+    assert!(err.contains("307"), "{err}");
+    assert!(source.is_file() && !sentinel.exists());
+    process_batch(&spool_dir, &config, &restarted)
+        .await
+        .expect("retry over HTTP");
+    assert!(!source.exists());
+    assert_eq!(
+        fs::read(&sentinel).unwrap(),
+        signed_anchor_receipt(base_id, &capture)
+    );
+    process_batch(&spool_dir, &config, &restarted)
+        .await
+        .expect("receipt suppresses further POSTs");
+    assert_eq!(
+        calls.lock().await.as_slice(),
+        &[capture.clone(), capture.clone(), capture]
+    );
+    stop.send(()).unwrap();
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn taikai_anchor_never_retires_a_capture_replaced_in_flight() {
+    struct ReplacingSender(PathBuf);
+    #[async_trait]
+    impl AnchorSender for ReplacingSender {
+        async fn send(
+            &self,
+            _endpoint: &Url,
+            body: &str,
+            _api_token: Option<&str>,
+        ) -> Result<Vec<u8>, AnchorSendError> {
+            let mut replacement = body.as_bytes().to_vec();
+            replacement[0] ^= 1;
+            fs::write(&self.0, replacement)?;
+            Ok(receipt_for_anchor_post(body))
+        }
+    }
+
+    let AnchorFixture {
+        _dir,
+        spool_dir,
+        base_id,
+    } = minimal_anchor_fixture(ANCHOR_BASE_ID).await;
+    let sender = ReplacingSender(spool_dir.join(format!("taikai-anchor-request-{base_id}.json")));
+    let err = process_batch(&spool_dir, &taikai_anchor_config(None), &sender)
+        .await
+        .unwrap_err();
+    assert!(err.contains("capture changed during delivery"), "{err}");
+    assert!(
+        spool_dir
+            .join(format!("taikai-envelope-{base_id}.norito"))
+            .is_file()
+    );
+    assert!(
+        !spool_dir
+            .join(format!("taikai-anchor-{base_id}.ok"))
+            .exists()
+    );
+}
+
+#[tokio::test]
+async fn taikai_anchor_independent_fragments_reach_the_receiver_concurrently() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct RendezvousSender {
+        pairs: tokio::sync::Barrier,
+        active: AtomicUsize,
+        peak: AtomicUsize,
+    }
+    #[async_trait]
+    impl AnchorSender for RendezvousSender {
+        async fn send(
+            &self,
+            _endpoint: &Url,
+            body: &str,
+            _api_token: Option<&str>,
+        ) -> Result<Vec<u8>, AnchorSendError> {
+            let active = self.active.fetch_add(1, Ordering::SeqCst) + 1;
+            self.peak.fetch_max(active, Ordering::SeqCst);
+            self.pairs.wait().await;
+            self.active.fetch_sub(1, Ordering::SeqCst);
+            Ok(receipt_for_anchor_post(body))
+        }
+    }
+    let dir = tempdir().unwrap();
+    let spool = dir.path().join(TAIKAI_SPOOL_SUBDIR);
+    for seq in 0..taikai::TAIKAI_ANCHOR_BATCH_MAX {
+        let id = format!("{seq:08x}{}", &ANCHOR_BASE_ID[8..]);
+        write_minimal_taikai_anchor_artifacts(&spool, &id).await;
+    }
+    let sender = RendezvousSender {
+        pairs: tokio::sync::Barrier::new(2),
+        active: AtomicUsize::new(0),
+        peak: AtomicUsize::new(0),
+    };
+    tokio::time::timeout(
+        Duration::from_secs(20),
+        process_batch(&spool, &taikai_anchor_config(None), &sender),
+    )
+    .await
+    .expect("the first POST must not block the next independent fragment")
+    .expect("fragment processing");
+    assert!((2..=8).contains(&sender.peak.load(Ordering::SeqCst)));
+    assert_eq!(sender.active.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+#[ignore = "900 signed HTTP uploads with durable captures and acknowledgements"]
+async fn taikai_anchor_900_arrival_burst_with_persistent_first_page_failures() {
+    // Thirty arrivals per second for a 30-second poll. This measures the
+    // worker only, excluding media production, admission and poll latency.
+    const ARRIVALS: usize = 900;
+    const FAILURES: usize = taikai::TAIKAI_ANCHOR_BATCH_MAX;
+    let dir = tempdir().unwrap();
+    let spool = dir.path().join(TAIKAI_SPOOL_SUBDIR);
+    fs::create_dir(&spool).unwrap();
+    let fixture = taikai_envelope_fixture();
+    let suffix = ANCHOR_BASE_ID.splitn(4, '-').nth(3).unwrap();
+    let base_id = |sequence: usize| format!("00000001-0000000000000002-{sequence:016x}-{suffix}");
+    for sequence in (0..ARRIVALS).rev() {
+        let id = base_id(sequence);
+        let mut envelope = fixture.envelope.clone();
+        envelope.segment_sequence = sequence as u64;
+        let bytes = to_bytes(&envelope).unwrap();
+        let ssm = build_ssm_bytes(
+            envelope.ingest.manifest_hash,
+            envelope.ingest.car.car_digest,
+            BlobDigest::from_hash(blake3_hash(&bytes)),
+            envelope.segment_sequence,
+            1_750_000_000,
+        );
+        fs::write(spool.join(format!("taikai-envelope-{id}.norito")), bytes).unwrap();
+        fs::write(
+            spool.join(format!("taikai-indexes-{id}.json")),
+            &fixture.indexes_json,
+        )
+        .unwrap();
+        fs::write(spool.join(format!("taikai-ssm-{id}.norito")), ssm).unwrap();
+        fs::write(
+            spool.join(format!("taikai-ready-{id}.ok")),
+            b"fragment-v1\n",
+        )
+        .unwrap();
+    }
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut config = taikai_anchor_config(None);
+    config.endpoint =
+        Url::parse(&format!("http://{}/anchor", listener.local_addr().unwrap())).unwrap();
+    let calls = Arc::new(AsyncMutex::new(
+        BTreeMap::<String, (blake3::Hash, usize)>::new(),
+    ));
+    let received = Arc::clone(&calls);
+    let signer = Arc::new(anchor_signer());
+    let app = axum::Router::new().route(
+        "/anchor",
+        axum::routing::post(move |body: String| {
+            let calls = Arc::clone(&received);
+            let signer = Arc::clone(&signer);
+            async move {
+                let payload: Value = json::from_str(&body).unwrap();
+                let id = payload.get("base_id").and_then(Value::as_str).unwrap();
+                let sequence = usize::from_str_radix(id.split('-').nth(2).unwrap(), 16).unwrap();
+                let digest = blake3_hash(body.as_bytes());
+                let attempt = {
+                    let mut calls = calls.lock().await;
+                    let entry = calls.entry(id.to_owned()).or_insert((digest, 0));
+                    assert_eq!(entry.0, digest, "retry must be byte-identical");
+                    entry.1 += 1;
+                    entry.1
+                };
+                tokio::time::sleep(Duration::from_millis(10)).await;
+                if sequence < FAILURES && attempt <= 2 {
+                    (axum::http::StatusCode::SERVICE_UNAVAILABLE, Vec::new())
+                } else {
+                    (
+                        axum::http::StatusCode::OK,
+                        signed_anchor_receipt_with_signer(id, &body, &signer),
+                    )
+                }
+            }
+        }),
+    );
+    let (stop, stopped) = tokio::sync::oneshot::channel();
+    let server = tokio::spawn(async move {
+        axum::serve(listener, app)
+            .with_graceful_shutdown(async {
+                let _ = stopped.await;
+            })
+            .await
+            .unwrap();
+    });
+    let sender = taikai_ingest::HttpAnchorSender::new(config.request_timeout).unwrap();
+    for pass in 1..=3 {
+        let started = std::time::Instant::now();
+        let result = process_batch(&spool, &config, &sender).await;
+        let elapsed = started.elapsed();
+        eprintln!(
+            "Taikai burst pass {pass} took {elapsed:?} for {} POSTs with a 10 ms loopback delay",
+            if pass == 1 { ARRIVALS } else { FAILURES }
+        );
+        if pass < 3 {
+            assert!(result.unwrap_err().contains("503"));
+        } else {
+            result.unwrap();
+        }
+        let calls = calls.lock().await;
+        assert_eq!(calls.len(), ARRIVALS);
+        for sequence in 0..ARRIVALS {
+            let id = base_id(sequence);
+            assert_eq!(calls[&id].1, if sequence < FAILURES { pass } else { 1 });
+            assert_eq!(
+                spool.join(format!("taikai-envelope-{id}.norito")).exists(),
+                sequence < FAILURES && pass < 3
+            );
+        }
+        let retained = fs::read_dir(&spool)
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|entry| {
+                let name = entry.file_name();
+                let name = name.to_string_lossy();
+                name.starts_with("taikai-anchor-") && name.ends_with(".ok")
+            })
+            .count();
+        assert_eq!(retained, taikai::TAIKAI_ANCHOR_ACK_RETENTION_MAX);
+    }
+    stop.send(()).unwrap();
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn taikai_anchor_failed_page_cannot_starve_later_ready_envelopes() {
+    let dir = tempdir().expect("tempdir");
+    let spool_dir = dir.path().join(TAIKAI_SPOOL_SUBDIR);
+    let base_ids = (0..taikai::TAIKAI_ANCHOR_BATCH_MAX + 2)
+        .map(|sequence| format!("{sequence:08x}{}", &ANCHOR_BASE_ID[8..]))
+        .collect::<Vec<_>>();
+    for id in base_ids.iter().rev() {
+        write_minimal_taikai_anchor_artifacts(&spool_dir, id).await;
+    }
+    let config = taikai_anchor_config(None);
+    let failing = FailingAnchorSender::default();
+    process_batch(&spool_dir, &config, &failing)
+        .await
+        .expect_err("all POSTs fail");
+    let calls = failing.calls.lock().await;
+    assert_eq!(calls.len(), base_ids.len(), "exactly one attempt per id");
+    for ((_, body, _), id) in calls.iter().zip(&base_ids) {
+        let payload: Value = json::from_str(body).unwrap();
+        assert_eq!(
+            payload.get("base_id").and_then(Value::as_str),
+            Some(id.as_str())
+        );
+    }
+    drop(calls);
+    for id in &base_ids[..taikai::TAIKAI_ANCHOR_BATCH_MAX] {
+        fs::write(
+            spool_dir.join(format!("taikai-indexes-{id}.json")),
+            b"invalid",
+        )
+        .unwrap();
+    }
+    let healthy = MockAnchorSender::default();
+    process_batch(&spool_dir, &config, &healthy)
+        .await
+        .expect_err("first page remains corrupt");
+    assert_eq!(healthy.calls.lock().await.len(), 2);
+    for (index, id) in base_ids.iter().enumerate() {
+        let delivered = index >= taikai::TAIKAI_ANCHOR_BATCH_MAX;
+        assert_eq!(
+            spool_dir.join(format!("taikai-anchor-{id}.ok")).is_file(),
+            delivered
+        );
+        assert_eq!(
+            spool_dir
+                .join(format!("taikai-envelope-{id}.norito"))
+                .is_file(),
+            !delivered
+        );
+    }
+}
+#[tokio::test]
 async fn taikai_collect_pending_uploads_sorts_by_base_id() {
     let dir = tempdir().expect("tempdir");
     let spool_dir = dir.path().join(TAIKAI_SPOOL_SUBDIR);
@@ -312,7 +656,7 @@ async fn taikai_anchor_collection_waits_for_durable_readiness_marker() {
             .is_empty(),
         "an envelope must remain invisible until its durable receipt publishes readiness"
     );
-    async_fs::write(&ready_path, b"ready-v1\n")
+    async_fs::write(&ready_path, b"fragment-v1\n")
         .await
         .expect("restore readiness marker");
     assert_eq!(
@@ -366,6 +710,12 @@ async fn taikai_anchor_processing_continues_after_candidate_load_failure() {
 }
 #[tokio::test]
 async fn taikai_anchor_processing_generates_payload_and_sentinel() {
+    for committed in [false, true] {
+        check_checkpoint_anchor_retirement(committed).await;
+    }
+}
+
+async fn check_checkpoint_anchor_retirement(committed: bool) {
     let dir = tempdir().expect("tempdir");
     let spool_dir = dir.path().join(TAIKAI_SPOOL_SUBDIR);
     async_fs::create_dir_all(&spool_dir)
@@ -373,7 +723,10 @@ async fn taikai_anchor_processing_generates_payload_and_sentinel() {
         .expect("create spool");
     let base_id = "00000001-0000000000000002-0000000000000003-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
     let envelope_path = spool_dir.join(format!("taikai-envelope-{base_id}.norito"));
-    async_fs::write(&envelope_path, b"envelope-bytes")
+    let artifacts = taikai_envelope_fixture();
+    let envelope: TaikaiSegmentEnvelopeV1 =
+        norito::decode_from_bytes(&artifacts.envelope_bytes).unwrap();
+    async_fs::write(&envelope_path, &artifacts.envelope_bytes)
         .await
         .expect("write envelope");
     let indexes = TaikaiEnvelopeIndexes {
@@ -403,25 +756,49 @@ async fn taikai_anchor_processing_generates_payload_and_sentinel() {
         spool_dir.join(format!(
             "{TAIKAI_ANCHOR_READY_PREFIX}{base_id}{TAIKAI_ANCHOR_READY_SUFFIX}"
         )),
-        b"ready-v1\n",
+        b"window-v1\n",
     )
     .await
     .expect("write readiness marker");
-    let trm_bytes = sample_trm_bytes();
+    assert!(
+        collect_pending_uploads(&spool_dir)
+            .await
+            .err()
+            .expect("both checkpoint artifacts missing")
+            .contains("incomplete Taikai checkpoint")
+    );
+    let mut trm: TaikaiRoutingManifestV1 = norito::decode_from_bytes(&sample_trm_bytes()).unwrap();
+    trm.segment_window =
+        TaikaiSegmentWindow::new(envelope.segment_sequence, envelope.segment_sequence);
+    trm.renditions[0].ssm_range = trm.segment_window;
+    trm.renditions[0].latest_manifest_hash = envelope.ingest.manifest_hash;
+    trm.renditions[0].latest_car = envelope.ingest.car.clone();
+    let trm_bytes = to_bytes(&trm).unwrap();
     let trm_path = spool_dir.join(format!("taikai-trm-{base_id}.norito"));
     async_fs::write(&trm_path, &trm_bytes)
         .await
         .expect("write trm");
+    assert!(
+        collect_pending_uploads(&spool_dir)
+            .await
+            .err()
+            .expect("missing lineage hint")
+            .contains("incomplete Taikai checkpoint")
+    );
+    let previous_digest = hex::encode([0xab; 32]);
     let mut lineage_hint = Map::new();
     lineage_hint.insert("version".into(), Value::from(1));
     lineage_hint.insert("alias_namespace".into(), Value::from("sora"));
     lineage_hint.insert("alias_name".into(), Value::from("docs"));
     lineage_hint.insert(
         "previous_manifest_digest_hex".into(),
-        Value::from("cafebabe"),
+        Value::from(previous_digest.clone()),
     );
-    lineage_hint.insert("previous_window_start_sequence".into(), Value::from(1));
-    lineage_hint.insert("previous_window_end_sequence".into(), Value::from(120));
+    lineage_hint.insert("previous_window_start_sequence".into(), Value::from(0));
+    lineage_hint.insert(
+        "previous_window_end_sequence".into(),
+        Value::from(envelope.segment_sequence - 1),
+    );
     lineage_hint.insert("previous_updated_unix".into(), Value::from(1_234_567));
     let lineage_value = Value::Object(lineage_hint.clone());
     let lineage_path = spool_dir.join(format!("taikai-lineage-{base_id}.json"));
@@ -433,6 +810,31 @@ async fn taikai_anchor_processing_generates_payload_and_sentinel() {
     )
     .await
     .expect("write lineage hint");
+    assert!(
+        collect_pending_uploads(&spool_dir)
+            .await
+            .err()
+            .expect("missing slots")
+            .contains("failed to seal Taikai window")
+    );
+    taikai::window::store_segment(dir.path(), &trm.alias_binding, &envelope).unwrap();
+    if committed {
+        let mut guard = taikai_ingest::TrmLineageGuard::new(dir.path(), &trm.alias_binding)
+            .expect("open routing lineage")
+            .expect("lineage enabled");
+        guard
+            .commit(
+                TaikaiSegmentWindow::new(0, envelope.segment_sequence - 1),
+                &previous_digest,
+            )
+            .expect("commit preceding window");
+        guard
+            .commit(
+                trm.segment_window,
+                &hex::encode(blake3_hash(&trm_bytes).as_bytes()),
+            )
+            .expect("commit acknowledged checkpoint");
+    }
     let anchor_cfg = taikai_anchor_config(Some("secret-token"));
     let pending = collect_pending_uploads(&spool_dir)
         .await
@@ -441,8 +843,12 @@ async fn taikai_anchor_processing_generates_payload_and_sentinel() {
     assert_eq!(pending[0].base_id(), base_id);
     let payload: Value = norito::json::from_str(pending[0].body()).expect("payload json");
     assert_eq!(
+        payload.get("base_id").and_then(Value::as_str),
+        Some(base_id)
+    );
+    assert_eq!(
         payload.get("envelope_base64").and_then(Value::as_str),
-        Some(BASE64.encode(b"envelope-bytes")).as_deref()
+        Some(BASE64.encode(&artifacts.envelope_bytes)).as_deref()
     );
     assert_eq!(
         payload.get("ssm_base64").and_then(Value::as_str),
@@ -452,6 +858,12 @@ async fn taikai_anchor_processing_generates_payload_and_sentinel() {
         payload.get("trm_base64").and_then(Value::as_str),
         Some(BASE64.encode(&trm_bytes)).as_deref()
     );
+    let seal = payload.get("window_seal").expect("sealed window");
+    assert_eq!(
+        seal.get("records").and_then(Value::as_array).unwrap().len(),
+        1
+    );
+    assert!(seal.get("root").is_some());
     assert_eq!(payload.get("lineage_hint"), Some(&lineage_value));
     let request_capture = spool_dir.join(format!(
         "{TAIKAI_ANCHOR_REQUEST_PREFIX}{base_id}{TAIKAI_ANCHOR_REQUEST_SUFFIX}"
@@ -482,6 +894,22 @@ async fn taikai_anchor_processing_generates_payload_and_sentinel() {
     assert_eq!(calls[0].0, anchor_cfg.endpoint);
     assert_eq!(calls[0].2.as_deref(), anchor_cfg.api_token.as_deref());
     assert_eq!(calls[0].1, pending[0].body());
+    assert!(!trm_path.exists(), "checkpoint TRM should be retired");
+    assert!(!lineage_path.exists(), "checkpoint hint should be retired");
+    // A per-upload hint alone is not a durable lineage head. Retirement
+    // must preserve the occupied slot until the alias ledger is committed.
+    let mut conflicting = envelope.clone();
+    conflicting.wallclock_unix_ms += 1;
+    let slot = taikai::window::validate_segment(dir.path(), &trm.alias_binding, &conflicting);
+    if committed {
+        slot.expect("a signed checkpoint matching the committed lineage reclaims its slot");
+    } else {
+        assert_eq!(
+            slot.expect_err("the acknowledged media sequence must still be occupied")
+                .kind(),
+            ErrorKind::AlreadyExists
+        );
+    }
     let sentinel = spool_dir.join(format!(
         "{TAIKAI_ANCHOR_SENTINEL_PREFIX}{base_id}{TAIKAI_ANCHOR_SENTINEL_SUFFIX}"
     ));
@@ -1248,7 +1676,7 @@ async fn taikai_anchor_collection_rejects_missing_required_artifacts() {
         spool_dir.join(format!(
             "{TAIKAI_ANCHOR_READY_PREFIX}{base_id}{TAIKAI_ANCHOR_READY_SUFFIX}"
         )),
-        b"ready-v1\n",
+        b"fragment-v1\n",
     )
     .await
     .expect("write readiness marker");

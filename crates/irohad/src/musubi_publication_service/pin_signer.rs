@@ -711,16 +711,17 @@ fn require_combined_pin_funding(
         ManifestStorageClass::Warm => StorageClass::Warm,
         ManifestStorageClass::Cold => StorageClass::Cold,
     };
-    let pin_cost = world
-        .sorafs_pricing()
-        .public_pin_fee(
-            class,
-            manifest.content_length,
-            manifest.pin_policy.min_replicas,
-            submitted_epoch,
-            manifest.pin_policy.retention_epoch,
-        )
-        .map_err(|_| Error::PinFunding)?;
+    let pin_cost = iroha_core::smartcontracts::isi::sorafs::quote_public_pin_fee(
+        world,
+        &iroha_data_model::sorafs::pin_registry::PinPolicy {
+            storage_class: class,
+            min_replicas: manifest.pin_policy.min_replicas,
+            retention_epoch: manifest.pin_policy.retention_epoch,
+        },
+        manifest.content_length,
+        submitted_epoch,
+    )
+    .map_err(|_| Error::PinFunding)?;
     let pin_asset_id = AssetId::new(pin_fee_asset.clone(), authority.clone());
     if world.accounts().get(authority).is_none() {
         return Err(Error::PinFunding);

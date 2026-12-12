@@ -419,6 +419,7 @@ import Iroha.Isi.Governance.SccpMessages
 import Iroha.Isi.Governance.SccpOutbound
 import Iroha.Isi.Governance.SccpPanel
 import Iroha.Isi.Governance.SccpReach
+import Iroha.Isi.Governance.SccpRecovery
 import Iroha.Isi.Governance.SccpRefund
 import Iroha.Isi.Governance.SccpSettle
 import Iroha.Isi.Governance.SccpSettleSpec
@@ -812,6 +813,7 @@ import Iroha.Isi.SorafsMarket.Outcome.Submit
 import Iroha.Isi.SorafsMarket.Pop.Batch
 import Iroha.Isi.SorafsMarket.Pop.Reachable
 import Iroha.Isi.SorafsMarket.Pop.Registry
+import Iroha.Isi.SorafsMarket.Reliability
 import Iroha.Isi.SorafsMarket.Replication.Authority
 import Iroha.Isi.SorafsMarket.Replication.Complete
 import Iroha.Isi.SorafsMarket.Replication.Issue
@@ -885,6 +887,7 @@ import Iroha.Isi.SorafsPin.PromotionInvariant
 import Iroha.Isi.SorafsPin.PromotionOpCatalog
 import Iroha.Isi.SorafsPin.PromotionOps
 import Iroha.Isi.SorafsPin.PromotionReach
+import Iroha.Isi.SorafsPin.Reliability
 import Iroha.Isi.SorafsPin.Repair
 import Iroha.Isi.SorafsPin.RepairAct
 import Iroha.Isi.SorafsPin.RepairAppeal
@@ -1036,6 +1039,7 @@ import Iroha.Isi.Witness.RuntimeUpgrade
 import Iroha.Isi.Witness.Rwa
 import Iroha.Isi.Witness.RwaTransfer
 import Iroha.Isi.Witness.SccpEvidence
+import Iroha.Isi.Witness.SccpRecovery
 import Iroha.Isi.Witness.SccpValue
 import Iroha.Isi.Witness.Settlement
 import Iroha.Isi.Witness.SettlementPair

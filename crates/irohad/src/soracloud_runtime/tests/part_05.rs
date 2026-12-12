@@ -484,21 +484,39 @@ fn portable_vm_loopback_bridge_stop_cancels_stalled_qmp_attestation() -> Result<
     Ok(())
 }
 #[test]
-fn hosted_http_probe_without_healthcheck_requires_a_live_listener() -> Result<()> {
+fn hosted_http_readiness_requires_guest_health_even_with_a_live_listener() -> Result<()> {
     let listener = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
     let base_url = format!("http://{}", listener.local_addr()?);
-    probe_hosted_http_health(&base_url, None)?;
-    drop(listener);
-    assert_eyre_error_contains(
-        &probe_hosted_http_health(&base_url, None)
-            .expect_err("a missing listener must not be reported as healthy"),
-        "connect to hosted-HTTP listener",
-    );
+    for path in [None, Some(""), Some("health")] {
+        assert_eyre_error_contains(
+            &probe_hosted_http_health(&base_url, path)
+                .expect_err("a supervisor listener cannot establish guest readiness"),
+            "requires an absolute healthcheck path",
+        );
+    }
     assert_eyre_error_contains(
         &probe_hosted_http_health(&format!("{base_url}/unexpected"), None)
             .expect_err("listener probes must reject URLs outside the exact origin"),
         "must be an explicit IPv4 loopback HTTP origin",
     );
+    let server = thread::spawn(move || -> io::Result<()> {
+        use std::io::BufRead as _;
+        let (mut stream, _) = listener.accept()?;
+        stream.set_read_timeout(Some(Duration::from_secs(2)))?;
+        let mut reader = io::BufReader::new(&stream);
+        let mut line = String::new();
+        reader.read_line(&mut line)?;
+        assert!(line.starts_with("GET /health "));
+        loop {
+            line.clear();
+            if reader.read_line(&mut line)? == 0 || line == "\r\n" {
+                break;
+            }
+        }
+        stream.write_all(b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n")
+    });
+    probe_hosted_http_health(&format!("{base_url}/"), Some("/health"))?;
+    server.join().expect("health responder")?;
     Ok(())
 }
 #[test]
@@ -2218,7 +2236,7 @@ fn inrou_root_disk_binding_covers_bundle_volume_and_replica_identity() -> Result
 }
 #[cfg(unix)]
 #[test]
-fn inrou_lease_disk_binding_covers_the_admitted_revision_and_volume_contract() -> Result<()> {
+fn inrou_lease_disk_binding_follows_the_placement_and_volume_contract() -> Result<()> {
     let bundle = sample_inrou_test_bundle()?;
     let (temp_dir, replica_plan, _cache_key) = materialize_inrou_replica_plan_for_tests(&bundle)?;
     let volume = replica_plan
@@ -2230,10 +2248,29 @@ fn inrou_lease_disk_binding_covers_the_admitted_revision_and_volume_contract() -
     let original = inrou_lease_disk_binding(&replica_plan, volume, &filesystem_uuid)?;
 
     let mut replacement_plan = replica_plan.clone();
+    replacement_plan.service_version = "new-revision".to_owned();
     replacement_plan.bundle_hash = Hash::new(b"replacement-bundle").to_string();
-    assert_ne!(
+    assert_eq!(
         original,
         inrou_lease_disk_binding(&replacement_plan, volume, &filesystem_uuid)?
+    );
+    assert_eq!(
+        filesystem_uuid,
+        inrou_lease_filesystem_uuid(&replacement_plan, volume)?
+    );
+    let mut replacement_volume = volume.clone();
+    replacement_volume.authoritative_generation += 1;
+    assert_ne!(
+        original,
+        inrou_lease_disk_binding(&replica_plan, &replacement_volume, &filesystem_uuid)?
+    );
+    replacement_volume.lease_started_height += 1;
+    assert!(inrou_lease_filesystem_uuid(&replica_plan, &replacement_volume).is_err());
+    replacement_plan.local_replicas[0].lease_started_height += 1;
+    replacement_volume.authoritative_generation = volume.authoritative_generation;
+    assert_ne!(
+        original,
+        inrou_lease_disk_binding(&replacement_plan, &replacement_volume, &filesystem_uuid)?
     );
 
     let mut replacement_replica_plan = replica_plan.clone();
@@ -2270,6 +2307,25 @@ fn inrou_lease_disk_binding_covers_the_admitted_revision_and_volume_contract() -
         original,
         inrou_lease_disk_binding(&replica_plan, &replacement_volume, &filesystem_uuid)?
     );
+    Ok(())
+}
+#[cfg(unix)]
+#[test]
+fn inrou_lease_storage_refuses_to_shadow_revision_private_disks() -> Result<()> {
+    let temp = canonical_runtime_fixture_tempdir()?;
+    let root = secure_test_inrou_disk_directory(&temp)?;
+    ensure_inrou_lease_storage_layout(root.path())?;
+    let previous = root.path().join("revisions");
+    fs::create_dir(&previous)?;
+    let disk = previous.join("lease.raw");
+    fs::write(&disk, b"retained")?;
+    let error = ensure_inrou_lease_storage_layout(root.path())
+        .expect_err("an existing revision-private tree needs explicit recovery");
+    assert!(error.to_string().contains("operator recovery"));
+    assert_eq!(fs::read(&disk)?, b"retained");
+    fs::rename(&previous, root.path().join("archived"))?;
+    std::os::unix::fs::symlink("missing", &previous)?;
+    assert!(ensure_inrou_lease_storage_layout(root.path()).is_err());
     Ok(())
 }
 #[cfg(unix)]
@@ -2482,6 +2538,27 @@ fn portable_lease_disk_creation_never_exports_a_staging_path_to_qemu_img() -> Re
 }
 #[cfg(unix)]
 #[test]
+fn inrou_worker_reuse_ignores_only_observed_balance_changes() -> Result<()> {
+    let bundle = sample_inrou_test_bundle()?;
+    let (_temp_dir, _plan, launched) = materialize_inrou_replica_plan_for_tests(&bundle)?;
+    let mut desired = launched.clone();
+    let balance = desired
+        .effective_env
+        .get_mut("SORACLOUD_SERVICE_REMAINING_BALANCE")
+        .expect("lease balance projected for guest launch");
+    *balance = if balance.as_str() == "1" { "2" } else { "1" }.to_owned();
+    assert!(launched.can_reuse_for(&desired));
+    desired.process_generation += 1;
+    assert!(!launched.can_reuse_for(&desired));
+    desired.process_generation -= 1;
+    desired
+        .effective_env
+        .insert("APP_ENV".to_owned(), "changed".to_owned());
+    assert!(!launched.can_reuse_for(&desired));
+    Ok(())
+}
+#[cfg(unix)]
+#[test]
 fn ensure_inrou_portable_lease_disks_create_reusable_raw_images() -> Result<()> {
     let bundle = sample_inrou_test_bundle()?;
     let (temp_dir, replica_plan, _cache_key) = materialize_inrou_replica_plan_for_tests(&bundle)?;
@@ -2557,6 +2634,54 @@ fn ensure_inrou_portable_lease_disks_create_reusable_raw_images() -> Result<()> 
         !initialized_disks[0].initialize_filesystem,
         "only a healthy guest may commit initialization and permanently disable formatting"
     );
+    // A fresh revision of the same lease must see the current data. Rolling
+    // back its code must also preserve subsequent writes to that same disk.
+    use std::os::unix::fs::FileExt as _;
+    let state_dir = canonical_test_runtime_state_dir(&temp_dir)?;
+    let mut upgraded_bundle = bundle.clone();
+    upgraded_bundle.service.service_version = "2026.03.0".to_string();
+    upgraded_bundle.container.bundle_hash = Hash::new(b"upgraded-bundle");
+    upgraded_bundle.service.container.manifest_hash = upgraded_bundle.container_manifest_hash();
+    let mut upgraded_plan = replica_plan.clone();
+    upgraded_plan.service_version = upgraded_bundle.service.service_version.clone();
+    upgraded_plan.bundle_hash = upgraded_bundle.container.bundle_hash.to_string();
+    upgraded_plan.lease_volumes = build_lease_volume_plans(
+        &upgraded_bundle,
+        &sample_deployment_state(&upgraded_bundle),
+        &state_dir,
+        &upgraded_plan.service_name,
+        &upgraded_plan.service_version,
+    )?;
+    let upgraded_plan = project_hosted_http_replica_plan(&upgraded_plan, 1)?;
+    let root_path = |plan: &SoracloudRuntimeServicePlan| {
+        plan.lease_volumes
+            .iter()
+            .find(|volume| volume.kind.is_root_volume())
+            .expect("root volume")
+            .local_materialization_dir
+            .clone()
+    };
+    assert_ne!(root_path(&upgraded_plan), root_path(&replica_plan));
+    let file = fs::OpenOptions::new()
+        .write(true)
+        .open(&initialized_disks[0].image_path)?;
+    file.write_all_at(b"before", 0)?;
+    drop(file);
+    let upgraded = ensure_inrou_portable_lease_disks(&qemu_img, &upgraded_plan)?;
+    assert!(!upgraded[0].initialize_filesystem);
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&upgraded[0].image_path)?;
+    let mut bytes = [0; 6];
+    file.read_exact_at(&mut bytes, 0)?;
+    assert_eq!(&bytes, b"before");
+    file.write_all_at(b"latest", 0)?;
+    drop(file);
+    let rollback = ensure_inrou_portable_lease_disks(&qemu_img, &replica_plan)?;
+    assert!(!rollback[0].initialize_filesystem);
+    fs::File::open(&rollback[0].image_path)?.read_exact_at(&mut bytes, 0)?;
+    assert_eq!(&bytes, b"latest");
     fs::write(
         &initialized_disks[0].binding_path,
         Hash::new(b"substituted-lease-binding").to_string(),

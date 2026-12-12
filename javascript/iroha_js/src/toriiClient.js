@@ -74,6 +74,7 @@ import {
   emitDaProofSummaryArtifact,
 } from "./dataAvailability.js";
 import {
+  _admitDirectGatewayOptions,
   _createSorafsGatewayApi,
   normaliseGatewayProvider,
 } from "./sorafs.js";
@@ -442,6 +443,21 @@ const UINT64_MASK = 0xffff_ffff_ffff_ffffn;
 
 const DA_FETCH_ARTIFACT_PREFIX = "artifacts/da/fetch_";
 const DA_PROVE_ARTIFACT_PREFIX = "artifacts/da/prove_availability_";
+// Reject misplaced transport policies before the storage ticket leaves the client.
+const DA_GATEWAY_KEYS = [
+  "storageTicketHex", "storageTicket", "ticketHex", "ticket",
+  "manifestBundle", "chunkerHandle", "gatewayProviders", "fetchOptions",
+  "proofSummary", "signal",
+];
+const DA_GATEWAY_FETCH_KEYS = new Set([
+  ...DA_GATEWAY_KEYS,
+  "providers", "gateway_providers", "manifestIdHex", "manifest_id_hex",
+  "planJson", "chunkPlan", "chunk_plan",
+]);
+const DA_GATEWAY_PROOF_KEYS = new Set([
+  ...DA_GATEWAY_KEYS,
+  "outputDir", "label", "ticketLabel", "ticket_label", "scoreboardPath", "scoreboard_path",
+]);
 const TX_STATUS_POLL_OPTION_KEYS = new Set([
   "signal",
   "intervalMs",
@@ -493,7 +509,6 @@ const FEE_QUOTE_RESPONSE_KEYS = new Set([
   "capacities",
   "decision",
 ]);
-const ISO_NON_TERMINAL_STATUS_VALUES = new Set(["pending", "accepted"]);
 const MULTISIG_PROPOSAL_STATUS_VALUES = new Set([
   "COLLECTING_SIGNATURES",
   "FINALIZED",
@@ -554,12 +569,14 @@ const KAIGI_EVENT_KIND_VALUES = new Set([
   "health",
 ]);
 const KAIGI_RELAY_DIAGNOSTIC_MAX_RELAYS = 500;
+const KAIGI_RELAY_LEASE_MS_V1 = 3_600_000n;
 const KAIGI_CALL_SIGNALS_CURSOR_MAX_BYTES = 1024;
 const KAIGI_RELAY_SUMMARY_REQUIRED_FIELDS = new Set([
   "relay_id",
   "domain",
   "bandwidth_class",
   "hpke_fingerprint_hex",
+  "lease_expires_at_ms",
 ]);
 const KAIGI_RELAY_SUMMARY_FIELDS = new Set([
   ...KAIGI_RELAY_SUMMARY_REQUIRED_FIELDS,
@@ -593,6 +610,7 @@ const KAIGI_RELAY_HEALTH_SNAPSHOT_FIELDS = new Set([
   "failovers_total",
   "domains",
 ]);
+const KAIGI_CALL_STATUS_VALUES = new Set(["active", "ended", "expired"]);
 const KAIGI_CALL_VIEW_REQUIRED_FIELDS = new Set([
   "call_id",
   "domain",
@@ -606,6 +624,7 @@ const KAIGI_CALL_VIEW_REQUIRED_FIELDS = new Set([
   "nullifier_count",
   "usage_commitment_count",
   "status",
+  "expires_at_ms",
   "created_at_ms",
   "total_duration_ms",
   "total_billed_gas",
@@ -939,8 +958,10 @@ const KAIGI_CALL_PARTICIPATION_REQUIRED_FIELDS = new Set([
   "call_id",
   "privacy_mode",
   "status",
+  "expires_at_ms",
   "is_host",
   "active",
+  "admission_granted",
   "original_account_id",
   "roster_root_hex",
   "segments_recorded",
@@ -4479,8 +4500,11 @@ export class ToriiClient {
     });
     const normalized = normalizeDaIngestResponse(payload);
     const hasPinWitness = request.pin_scope_signatures.length !== 0;
-    if ((normalized.status === "pending_pin_authorization" && hasPinWitness) ||
-        (normalized.status === "accepted" && !hasPinWitness && !normalized.duplicate)) {
+    const finalStatus = request.blob_class.class === "TaikaiSegment" ? "published" : "accepted";
+    const validStatus = normalized.status === "pending_pin_authorization"
+      ? !hasPinWitness
+      : normalized.status === finalStatus && (hasPinWitness || normalized.duplicate);
+    if (!validStatus) {
       rejectType("DA acknowledgement status does not match the submitted pin authorization");
     }
     const scope = normalized.pinScope;
@@ -4536,6 +4560,9 @@ export class ToriiClient {
    */
   async fetchDaPayloadViaGateway(options = {}) {
     const record = ensureRecord(options ?? {}, "fetchDaPayloadViaGateway options");
+    assertSupportedOptionKeys(record, DA_GATEWAY_FETCH_KEYS, "fetchDaPayloadViaGateway options");
+    const fetchOptions = record.fetchOptions ?? {};
+    _admitDirectGatewayOptions(fetchOptions);
     const { signal } = normalizeSignalOption(record, "fetchDaPayloadViaGateway");
     const providers = normalizeDaGatewayProviders(
       record.gatewayProviders ?? record.providers ?? record.gateway_providers,
@@ -4600,7 +4627,6 @@ export class ToriiClient {
       "fetchDaPayloadViaGateway.proofSummary",
     );
 
-    const fetchOptions = record.fetchOptions ?? {};
     const gatewayResult = await this._sorafsGatewayFetch(
       manifestIdHex,
       chunkerHandle,
@@ -4670,6 +4696,9 @@ export class ToriiClient {
    */
   async proveDaAvailabilityToDir(options = {}) {
     const record = ensureRecord(options ?? {}, "proveDaAvailabilityToDir options");
+    assertSupportedOptionKeys(record, DA_GATEWAY_PROOF_KEYS, "proveDaAvailabilityToDir options");
+    const fetchOptions = record.fetchOptions ?? {};
+    _admitDirectGatewayOptions(fetchOptions);
     const outputDir = await resolveDaOutputDir(
       record.outputDir,
       DA_PROVE_ARTIFACT_PREFIX,
@@ -4703,8 +4732,6 @@ export class ToriiClient {
       manifest.storage_ticket_hex;
     const manifestPaths = await persistDaManifestBundle(manifest, outputDir, label);
 
-    const fetchOptions =
-      record.fetchOptions ?? {};
     const scoreboardPath =
       normalizeOptionalPathInput(
         record.scoreboardPath ??
@@ -4776,7 +4803,8 @@ export class ToriiClient {
 
   /**
    * Record a PoR proof submitted by a provider (`POST /v1/sorafs/capacity/por-proof`).
-   * @param {{proof?: string | ArrayBuffer | ArrayBufferView | Buffer, proofB64?: string, signal?: AbortSignal}} [input]
+   * Supply canonical CAR witness rows in the signed sample order.
+   * @param {{proof?: string | ArrayBuffer | ArrayBufferView | Buffer, proofB64?: string, witnesses: string | ArrayBuffer | ArrayBufferView | Buffer, signal?: AbortSignal}} input
    * @returns {Promise<SorafsPorSubmissionResponse>}
    */
   async recordSorafsPorProof(input = {}) {
@@ -4791,7 +4819,7 @@ export class ToriiClient {
     const { signal: _ignored, ...record } = normalizedInput;
     assertSupportedOptionKeys(
       record,
-      new Set(["proof", "proof_b64", "proofB64"]),
+      new Set(["proof", "proof_b64", "proofB64", "witnesses"]),
       "recordSorafsPorProof input",
     );
     const payload = {
@@ -4799,9 +4827,17 @@ export class ToriiClient {
         record.proof ?? record.proof_b64 ?? record.proofB64,
         "recordSorafsPorProof.proof",
       ),
+      witnesses_b64: normalizeRequiredExactBase64Payload(
+        record.witnesses ?? "",
+        "recordSorafsPorProof.witnesses",
+      ),
     };
     const response = await this._request("POST", "/v1/sorafs/capacity/por-proof", {
       headers: JSON_REQUEST_HEADERS,
+      operatorSigningContext: requireOperatorSigningContext(
+        this._operatorSigningContext,
+        "recordSorafsPorProof",
+      ),
       body: JSON.stringify(payload),
       signal,
     });
@@ -4841,6 +4877,10 @@ export class ToriiClient {
     };
     const response = await this._request("POST", "/v1/sorafs/capacity/por-verdict", {
       headers: JSON_REQUEST_HEADERS,
+      operatorSigningContext: requireOperatorSigningContext(
+        this._operatorSigningContext,
+        "recordSorafsPorVerdict",
+      ),
       body: JSON.stringify(payload),
       signal,
     });
@@ -9128,7 +9168,11 @@ export class ToriiClient {
     if (!payload) {
       return null;
     }
-    return normalizeIsoStatusResponse(payload, "ISO status response");
+    const status = normalizeIsoStatusResponse(payload, "ISO status response");
+    if (payload.message_id !== normalizedId) {
+      throw new TypeError("ISO status response.message_id must match the requested messageId");
+    }
+    return status;
   }
 
   /**
@@ -9140,11 +9184,13 @@ export class ToriiClient {
    */
   async waitForIsoMessageStatus(messageId, options = {}) {
     const normalizedId = requireNonEmptyString(messageId, "messageId");
-    const optionPath = "waitForIsoMessageStatus.options";
-    const resolvedOptions =
-      options === undefined || options === null
-        ? {}
-        : requireIsoPlainObject(options, optionPath);
+    return this._pollIsoMessageStatus(normalizedId, ToriiClient._normalizeIsoWaitOptions(options));
+  }
+
+  static _normalizeIsoWaitOptions(options, inherited = {}, optionPath = "waitForIsoMessageStatus.options") {
+    const resolvedOptions = { ...requireIsoPlainObject(options ?? {}, optionPath) };
+    if (resolvedOptions.signal === undefined) resolvedOptions.signal = inherited.signal;
+    if (resolvedOptions.retryProfile === undefined) resolvedOptions.retryProfile = inherited.retryProfile;
     const allowedKeys = new Set([
       "pollIntervalMs",
       "maxAttempts",
@@ -9243,6 +9289,11 @@ export class ToriiClient {
       }
       throw error;
     }
+    return { maxAttempts, pollIntervalMs, resolveOnAccepted, signal, retryProfile, onPoll };
+  }
+
+  async _pollIsoMessageStatus(normalizedId, options) {
+    const { maxAttempts, pollIntervalMs, resolveOnAccepted, signal, retryProfile, onPoll } = options;
     let lastStatus = null;
     for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
       throwIfAborted(signal);
@@ -9259,7 +9310,7 @@ export class ToriiClient {
       if (attempt < maxAttempts) {
         throwIfAborted(signal);
         // eslint-disable-next-line no-await-in-loop
-        await delay(pollIntervalMs);
+        await delay(pollIntervalMs, signal);
       }
     }
     throw new IsoMessageTimeoutError(normalizedId, maxAttempts, lastStatus);
@@ -9272,35 +9323,10 @@ export class ToriiClient {
    * @returns {Promise<Record<string, unknown>>}
    */
   async submitIsoPacs008AndWait(message, options = {}) {
-    const record =
-      options === undefined || options === null
-        ? {}
-        : requireIsoPlainObject(options, "submitIsoPacs008AndWait.options");
-    const { wait: waitOptions, ...submitOptions } = record;
-    let normalizedWait =
-      waitOptions === undefined || waitOptions === null
-        ? undefined
-        : requireIsoPlainObject(waitOptions, "submitIsoPacs008AndWait.options.wait");
-    if (normalizedWait) {
-      const needsSignal = normalizedWait.signal === undefined && submitOptions.signal !== undefined;
-      const needsRetryProfile =
-        normalizedWait.retryProfile === undefined && submitOptions.retryProfile !== undefined;
-      if (needsSignal || needsRetryProfile) {
-        normalizedWait = { ...normalizedWait };
-        if (needsSignal) {
-          normalizedWait.signal = submitOptions.signal;
-        }
-        if (needsRetryProfile) {
-          normalizedWait.retryProfile = submitOptions.retryProfile;
-        }
-      }
-    }
-    const submission = await this.submitIsoPacs008(message, submitOptions);
-    const messageId = submission?.message_id;
-    if (!messageId) {
-      rejectError("ISO pacs.008 submission did not return a message_id");
-    }
-    return this.waitForIsoMessageStatus(messageId, normalizedWait);
+    const path = "submitIsoPacs008AndWait.options";
+    const { wait, ...submit } = requireIsoPlainObject(options ?? {}, path);
+    const polling = ToriiClient._normalizeIsoWaitOptions(wait, submit, `${path}.wait`);
+    return this._submitIsoAndWait("pacs.008", message, submit, polling);
   }
 
   /**
@@ -9310,35 +9336,22 @@ export class ToriiClient {
    * @returns {Promise<Record<string, unknown>>}
    */
   async submitIsoPacs009AndWait(message, options = {}) {
-    const record =
-      options === undefined || options === null
-        ? {}
-        : requireIsoPlainObject(options, "submitIsoPacs009AndWait.options");
-    const { wait: waitOptions, ...submitOptions } = record;
-    let normalizedWait =
-      waitOptions === undefined || waitOptions === null
-        ? undefined
-        : requireIsoPlainObject(waitOptions, "submitIsoPacs009AndWait.options.wait");
-    if (normalizedWait) {
-      const needsSignal = normalizedWait.signal === undefined && submitOptions.signal !== undefined;
-      const needsRetryProfile =
-        normalizedWait.retryProfile === undefined && submitOptions.retryProfile !== undefined;
-      if (needsSignal || needsRetryProfile) {
-        normalizedWait = { ...normalizedWait };
-        if (needsSignal) {
-          normalizedWait.signal = submitOptions.signal;
-        }
-        if (needsRetryProfile) {
-          normalizedWait.retryProfile = submitOptions.retryProfile;
-        }
-      }
-    }
-    const submission = await this.submitIsoPacs009(message, submitOptions);
+    const path = "submitIsoPacs009AndWait.options";
+    const { wait, ...submit } = requireIsoPlainObject(options ?? {}, path);
+    const polling = ToriiClient._normalizeIsoWaitOptions(wait, submit, `${path}.wait`);
+    return this._submitIsoAndWait("pacs.009", message, submit, polling);
+  }
+
+  async _submitIsoAndWait(kind, message, submitOptions, polling) {
+    throwIfAborted(polling.signal);
+    const submission = kind === "pacs.009"
+      ? await this.submitIsoPacs009(message, submitOptions)
+      : await this.submitIsoPacs008(message, submitOptions);
     const messageId = submission?.message_id;
     if (!messageId) {
-      rejectError("ISO pacs.009 submission did not return a message_id");
+      rejectError(`ISO ${kind} submission did not return a message_id`);
     }
-    return this.waitForIsoMessageStatus(messageId, normalizedWait);
+    return this._pollIsoMessageStatus(messageId, polling);
   }
 
   /**
@@ -9383,6 +9396,14 @@ export class ToriiClient {
       "submitIsoMessage",
       ["kind", "messageKind", "wait", "retryProfile"],
     );
+    const wait = resolvedOptions.wait;
+    const polling = wait == null
+      ? null
+      : ToriiClient._normalizeIsoWaitOptions(
+          wait,
+          { signal, retryProfile },
+          "submitIsoMessage.options.wait",
+        );
     const normalizedFields =
       fields === undefined || fields === null ? {} : { ...fields };
     const xml =
@@ -9397,24 +9418,8 @@ export class ToriiClient {
       profile,
       retryProfile,
     };
-    let waitOptions = resolvedOptions.wait;
-    if (waitOptions !== undefined && waitOptions !== null) {
-      waitOptions = requireIsoPlainObject(waitOptions, "submitIsoMessage.options.wait");
-      const needsSignal = waitOptions.signal === undefined && submissionOptions.signal;
-      const needsRetryProfile =
-        waitOptions.retryProfile === undefined && submissionOptions.retryProfile;
-      if (needsSignal || needsRetryProfile) {
-        waitOptions = { ...waitOptions };
-        if (needsSignal) {
-          waitOptions.signal = submissionOptions.signal;
-        }
-        if (needsRetryProfile) {
-          waitOptions.retryProfile = submissionOptions.retryProfile;
-        }
-      }
-      return kind === "pacs.009"
-        ? this.submitIsoPacs009AndWait(xml, { ...submissionOptions, wait: waitOptions })
-        : this.submitIsoPacs008AndWait(xml, { ...submissionOptions, wait: waitOptions });
+    if (polling) {
+      return this._submitIsoAndWait(kind, xml, submissionOptions, polling);
     }
     return kind === "pacs.009"
       ? this.submitIsoPacs009(xml, submissionOptions)
@@ -11620,24 +11625,10 @@ export class ToriiClient {
     );
   }
 
-  static _isIsoStatusTerminal(status, resolveOnAcceptedWithoutTransaction) {
-    if (!status) {
-      return false;
-    }
-    if (status.transaction_hash) {
-      return true;
-    }
-    const label = status.status ? String(status.status).toLowerCase() : "";
-    if (!label) {
-      return false;
-    }
-    if (ISO_NON_TERMINAL_STATUS_VALUES.has(label)) {
-      if (label === "accepted" && resolveOnAcceptedWithoutTransaction) {
-        return true;
-      }
-      return false;
-    }
-    return true;
+  static _isIsoStatusTerminal(status, resolveOnAccepted) {
+    // Torii can assign a transaction hash while execution is still pending.
+    return status?.status === "Rejected" ||
+      (status?.status === "Accepted" && (resolveOnAccepted || status.pacs002_code === "ACSC"));
   }
 
   static _encodePaginationParams(options = {}) {
@@ -25199,7 +25190,9 @@ function normalizeDaIngestResponse(payload, context = "da ingest response") {
   const record = ensureRecord(payload ?? {}, context);
   assertSupportedOptionKeys(record, new Set(["status", "duplicate", "receipt", "pin_scope"]), context);
   const status = record.status;
-  if (status !== "accepted" && status !== "pending_pin_authorization") rejectType(`${context} has an invalid status`);
+  if (status !== "accepted" && status !== "published" && status !== "pending_pin_authorization") {
+    rejectType(`${context} has an invalid status`);
+  }
   if (typeof record.duplicate !== "boolean") rejectType(`${context}.duplicate must be a boolean`);
   const receipt = normalizeDaIngestReceipt(record.receipt, `${context}.receipt`);
   const pinScope = normalizeDaPinScope(record.pin_scope);
@@ -25656,6 +25649,13 @@ function normalizeKaigiRelaySummary(payload, context) {
     KAIGI_RELAY_SUMMARY_FIELDS,
     context,
   );
+  const leaseExpiresAtMs = normalizeKaigiU64(
+    record.lease_expires_at_ms,
+    `${context}.lease_expires_at_ms`,
+  );
+  if (BigInt(leaseExpiresAtMs) < KAIGI_RELAY_LEASE_MS_V1) {
+    rejectRange(`${context}.lease_expires_at_ms predates the earliest possible lease`);
+  }
   const relayId = requireExactAccountId(record.relay_id, `${context}.relay_id`);
   const domain = requireExactNonEmptyString(record.domain, `${context}.domain`);
   const bandwidthClass = normalizeKaigiBandwidthClass(
@@ -25692,6 +25692,7 @@ function normalizeKaigiRelaySummary(payload, context) {
     domain,
     bandwidth_class: bandwidthClass,
     hpke_fingerprint_hex: hpkeFingerprint,
+    lease_expires_at_ms: leaseExpiresAtMs,
     status,
     reported_at_ms: reportedAtMs,
   };
@@ -25947,7 +25948,7 @@ function normalizeKaigiCallView(payload, expectedCallId) {
   );
   const status = requireKaigiEnum(
     record.status,
-    new Set(["active", "ended"]),
+    KAIGI_CALL_STATUS_VALUES,
     `${context}.status`,
   );
   const hasHost = objectHasOwn(record, "host_account_id");
@@ -25977,6 +25978,10 @@ function normalizeKaigiCallView(payload, expectedCallId) {
     record.created_at_ms,
     "kaigi call.created_at_ms",
   );
+  const expiresAtMs = normalizeKaigiU64(record.expires_at_ms, `${context}.expires_at_ms`);
+  if (BigInt(expiresAtMs) < BigInt(createdAtMs)) {
+    rejectRange(`${context}.expires_at_ms must not precede created_at_ms`);
+  }
   const endedAtMs = hasEndedAt
     ? normalizeKaigiU64(
           record.ended_at_ms,
@@ -26046,6 +26051,7 @@ function normalizeKaigiCallView(payload, expectedCallId) {
     ),
     status,
     created_at_ms: createdAtMs,
+    expires_at_ms: expiresAtMs,
     ended_at_ms: endedAtMs,
     total_duration_ms: normalizeKaigiU64(
       record.total_duration_ms,
@@ -26193,10 +26199,18 @@ function normalizeKaigiCallParticipation(payload, expectedCallId) {
     new Set(["transparent", "private"]),
     `${context}.privacy_mode`,
   );
+  const status = requireKaigiEnum(record.status, KAIGI_CALL_STATUS_VALUES, `${context}.status`);
   const isHost = record.is_host;
   const active = record.active;
-  if (typeof isHost !== "boolean" || typeof active !== "boolean") {
-    rejectType(`${context}.is_host and active must be booleans`);
+  const admissionGranted = record.admission_granted;
+  if (typeof isHost !== "boolean" || typeof active !== "boolean" || typeof admissionGranted !== "boolean") {
+    rejectType(`${context}.is_host, active and admission_granted must be booleans`);
+  }
+  if (admissionGranted && (isHost || active || status !== "active")) {
+    rejectType(`${context}.admission_granted requires a non-member in an active call`);
+  }
+  if (status !== "active" && (active || objectHasOwn(record, "active_commitment_hex"))) {
+    rejectType(`${context} cannot have an active participation after expiry or end`);
   }
   const hasSequence = objectHasOwn(record, "sequence");
   if (hasSequence !== (privacyMode === "private")) {
@@ -26205,9 +26219,11 @@ function normalizeKaigiCallParticipation(payload, expectedCallId) {
   return {
     call_id: callId,
     privacy_mode: privacyMode,
-    status: requireKaigiEnum(record.status, new Set(["active", "ended"]), `${context}.status`),
+    status,
+    expires_at_ms: normalizeKaigiU64(record.expires_at_ms, `${context}.expires_at_ms`),
     is_host: isHost,
     active,
+    admission_granted: admissionGranted,
     original_account_id: requireExactNonEmptyString(
       record.original_account_id,
       `${context}.original_account_id`,

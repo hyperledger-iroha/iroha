@@ -3013,7 +3013,7 @@ export interface SorafsLocalProxyCarBridgeOptions {
 export interface SorafsLocalProxyKaigiBridgeOptions {
   spoolDir: string;
   extension?: string;
-  roomPolicy?: "public" | "authenticated";
+  roomPolicy: "public";
 }
 
 export interface SorafsLocalProxyOptions {
@@ -3031,7 +3031,9 @@ export interface SorafsLocalProxyOptions {
 }
 
 export interface SorafsGatewayFetchOptions {
+  /** Nonempty canonical standard base64 of the exact council-approval JSON, at most 64 KiB encoded. */
   manifestEnvelopeB64?: string;
+  /** Canonical lowercase hex of the 36-byte CIDv1 dag-cbor/BLAKE3-256 manifest root. */
   manifestCidHex?: string;
   /** Expected cache version advertised by successful gateway responses. */
   cacheVersion?: string;
@@ -5829,6 +5831,8 @@ export interface KaigiRelaySummary {
   domain: string;
   bandwidth_class: number;
   hpke_fingerprint_hex: string;
+  /** Exclusive operator lease cutoff in committed ledger milliseconds since Unix epoch. */
+  lease_expires_at_ms: ToriiU64;
   status?: KaigiRelayHealthStatus | null;
   reported_at_ms?: ToriiU64 | null;
 }
@@ -5935,7 +5939,9 @@ export interface KaigiCallView {
   commitment_count: number;
   nullifier_count: number;
   usage_commitment_count: number;
-  status: "active" | "ended";
+  status: "active" | "ended" | "expired";
+  /** Exclusive call cutoff in committed ledger time, in milliseconds. */
+  expires_at_ms: ToriiU64;
   created_at_ms: ToriiU64;
   ended_at_ms?: ToriiU64 | null;
   total_duration_ms: ToriiU64;
@@ -6025,10 +6031,14 @@ export interface KaigiCallEventsOptions {
 export interface KaigiCallParticipation {
   call_id: string;
   privacy_mode: "transparent" | "private";
-  status: "active" | "ended";
+  status: "active" | "ended" | "expired";
+  /** Exclusive call cutoff in committed ledger time, in milliseconds. */
+  expires_at_ms: ToriiU64;
   is_host: boolean;
   /** Whether the account is the host or currently holds roster membership. */
   active: boolean;
+  /** Whether current room policy permits the signed caller to attempt a join. */
+  admission_granted: boolean;
   /** Retained subject that the next authorization proof must bind. */
   original_account_id: string;
   /** Returned only to the host and to retained participants. */
@@ -6108,22 +6118,25 @@ export interface KaigiAuthorizationProofV1 {
   readonly commitment: Buffer;
   readonly nullifier: Buffer;
   readonly authorization: Buffer;
+  /** Copy this action-specific digest into the instruction's rosterRoot field. */
   readonly preRosterRoot: Buffer;
   readonly proof: Buffer;
 }
 
-export interface KaigiAuthorizationProofOptionsV1 {
+export type KaigiAuthorizationProofOptionsV1 = {
   networkId: NetworkId;
   callId: { domainId: string; callName: string };
   hostId: string;
   /** Retained original participant identity, or original host for host actions. */
   subjectId: string;
   participationSequence: bigint;
-  action: "hostCreate" | "join" | "leave" | "hostEnd";
-  preRosterRoot: Uint8Array;
   /** Mutable canonical nonzero Pasta Fp bytes, consumed and cleared on every call. */
   blinding: Uint8Array;
-}
+} & (
+  | { action: "hostCreate" | "hostEnd"; preRosterRoot: Uint8Array; activeCommitment?: never }
+  | { action: "join"; preRosterRoot?: never; activeCommitment?: never }
+  | { action: "leave"; activeCommitment: Uint8Array; preRosterRoot?: never }
+);
 
 /** Public outputs of the exact final V1 host usage relation. */
 export interface KaigiUsageProofV1 {
@@ -6973,7 +6986,7 @@ export interface FinalizeElectionInstructionInput {
   tallyProof: ProofAttachmentInput;
 }
 
-export type IsoBridgeStatus = "Pending" | "Accepted" | "Rejected" | "Committed";
+export type IsoBridgeStatus = "Pending" | "Accepted" | "Rejected";
 export type Pacs002StatusCode =
   | "ACTC"
   | "ACSP"
@@ -7068,6 +7081,7 @@ export interface IsoMessageWaitOptions {
   pollIntervalMs?: number;
   signal?: AbortSignal;
   retryProfile?: string;
+  /** Return on any Accepted observation, including ACSP before settlement. */
   resolveOnAcceptedWithoutTransaction?: boolean;
   /**
    * Alias for {@link resolveOnAcceptedWithoutTransaction}.
@@ -7743,8 +7757,8 @@ export interface DaGatewayFetchRequestBase {
   chunkPlan?: SorafsChunkFetchPlanV1;
   planJson?: string;
   chunkerHandle?: string;
+  /** Direct gateway transport policy is checked before storage ticket lookup. */
   fetchOptions?: SorafsGatewayFetchOptions;
-  gatewayOptions?: SorafsGatewayFetchOptions;
   proofSummary?: boolean | DaProofSummaryOptions;
   signal?: AbortSignal;
 }
@@ -7912,7 +7926,8 @@ export interface DaIngestArtifactPaths {
 }
 
 export interface DaIngestSubmitResponse {
-  status: "prepared" | "pending_pin_authorization" | "accepted";
+  /** A finalized Taikai pin is published locally. Other DA submissions return accepted. */
+  status: "prepared" | "pending_pin_authorization" | "accepted" | "published";
   duplicate: boolean;
   /** Exact JSON response for independent operator-signature and complete commitment verification. */
   responseBytes: Uint8Array | null;
@@ -11027,6 +11042,8 @@ export declare class ToriiClient {
   recordSorafsPorProof(input: {
     proof?: string | ArrayBuffer | ArrayBufferView | Buffer;
     proofB64?: string;
+    /** Canonical CAR witness rows in the signed sample order, as bytes or padded base64. */
+    witnesses: string | ArrayBuffer | ArrayBufferView | Buffer;
     signal?: AbortSignal;
   }): Promise<SorafsPorSubmissionResponse>;
   recordSorafsPorVerdict(input: {

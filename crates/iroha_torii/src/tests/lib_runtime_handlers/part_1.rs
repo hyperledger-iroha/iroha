@@ -2879,6 +2879,8 @@ fn mk_app_state_for_tests_with_native_scope(
         telemetry,
         soracloud_public_inflight,
         #[cfg(feature = "app_api")]
+        inrou_routes: Default::default(),
+        #[cfg(feature = "app_api")]
         sns_name_cache: Arc::new(sns::SnsNameRecordCache::new()),
         ivm_tooling_inflight,
         ivm_tooling_timeout: Duration::from_millis(defaults::torii::IVM_TOOLING_TIMEOUT_MS),

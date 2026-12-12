@@ -31,6 +31,12 @@ const CURSOR_POOL_BYTES: usize = 8 << 20;
 const SOURCE_POOL_BYTES: usize = 128 << 20;
 const ALERT_LEAD_MS: u64 = 3 * 24 * 60 * 60 * 1000;
 
+/// The default wallet closes sends before the destination freezes. Missing time for a full
+/// nominal transfer means the operator must check the rotation chain immediately.
+fn send_alert_due(now_ms: u64, last_send_ms: Option<u64>) -> bool {
+    last_send_ms.is_none_or(|last| now_ms >= last.saturating_sub(ALERT_LEAD_MS))
+}
+
 #[derive(Clone, Copy, Debug, Default)]
 struct EvmCursor {
     next: Option<u64>,
@@ -290,19 +296,22 @@ impl Lane {
         let index = self.selected;
         self.selected += 1;
         let mut row = self.rows.rows[index];
-        let still_registered = {
+        let registration = {
             let view = host.state.view();
-            store::routes::get(view.world(), &self.network).is_some_and(|route| {
-                route
-                    .revisions
-                    .get(&row.revision)
-                    .is_some_and(|record| record.deployment == row.deployment)
-            })
+            store::routes::get(view.world(), &self.network)
+                .and_then(|route| route.revisions.get(&row.revision))
+                .filter(|record| record.deployment == row.deployment)
+                .map(|record| {
+                    (
+                        record.activation.is_live(),
+                        *store::parameters::get(view.world()),
+                    )
+                })
         };
-        if !still_registered {
+        let Some((live, parameters)) = registration else {
             self.rows.rows.remove(index);
             return Ok(());
-        }
+        };
         let result = match (&self.source, row.deployment) {
             (Source::Evm(client), SccpDeploymentV1::Evm(deployment)) => {
                 self.poll_evm(client, deployment.address, &mut row, host, control)
@@ -313,7 +322,19 @@ impl Lane {
             _ => eyre::bail!("registered deployment family differs"),
         };
         self.rows.rows[index] = row;
-        if wall_clock_ms().saturating_add(ALERT_LEAD_MS) >= row.until_ms {
+        let now_ms = wall_clock_ms();
+        let default_send_until_ms = parameters.and_then(|p| p.default_send_until_ms(row.until_ms));
+        if live && send_alert_due(now_ms, default_send_until_ms) {
+            iroha_logger::warn!(
+                network = self.network.profile_key(),
+                revision = row.revision,
+                until_ms = row.until_ms,
+                ?default_send_until_ms,
+                health = "sccp_destination_send_deadline",
+                "SCCP default wallet send deadline is within three days or unavailable. Check committee-sync (untrusted destination observation)"
+            );
+        }
+        if now_ms.saturating_add(ALERT_LEAD_MS) >= row.until_ms {
             iroha_logger::warn!(
                 network = self.network.profile_key(),
                 revision = row.revision,
@@ -558,6 +579,22 @@ fn inspect(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn watcher_alerts_before_the_default_send_horizon_is_lost() {
+        let mut parameters = iroha_data_model::sccp::params::SccpParametersV1::taira_default();
+        let until = parameters.committee_validity_ms;
+        let last = parameters.default_send_until_ms(until).unwrap();
+        assert!(!send_alert_due(last - ALERT_LEAD_MS - 1, Some(last)));
+        assert!(send_alert_due(last - ALERT_LEAD_MS, Some(last)));
+        assert!(send_alert_due(last + 1, Some(last)));
+        assert!(send_alert_due(0, None));
+        parameters.outbound_ttl_ms += 1;
+        assert!(send_alert_due(
+            last - ALERT_LEAD_MS - 1,
+            parameters.default_send_until_ms(until)
+        ));
+    }
 
     #[test]
     fn refused_watch_pages_rotate_both_endpoint_families() {

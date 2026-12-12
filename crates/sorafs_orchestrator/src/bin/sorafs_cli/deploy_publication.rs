@@ -895,7 +895,9 @@ fn provider_completion_progress(
     let Some(completion) = matching.next() else {
         return Ok(false);
     };
-    if matching.next().is_some() || completion.assignment_revision != expected.assignment_revision {
+    if matching.next().is_some()
+        || !expected.accepts_retained_revision(completion.assignment_revision)
+    {
         return Err("provider completion progress has an invalid revision or duplicate".to_owned());
     }
     Ok(true)

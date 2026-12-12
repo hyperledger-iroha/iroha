@@ -1570,6 +1570,38 @@ fn musubi_local_stored_without_verifier_receipt_is_never_checkpointed() {
     assert!(ingress.events.lock().unwrap().is_empty());
 }
 #[tokio::test]
+async fn supplemental_assignment_uses_completed_peer_after_local_miss() {
+    let mut row = fixture_row(0x35);
+    row.pin.manifest.policy.min_replicas = 2;
+    let mut order = decode_bound_replication_order(&row.order).unwrap();
+    order.target_replicas = 1;
+    order
+        .assignments
+        .retain(|a| a.provider_id == LOCAL_PROVIDER);
+    order.metadata = vec![sorafs_manifest::capacity::CapacityMetadataEntry {
+        key: "sorafs.repair_ticket".into(),
+        value: "REP-LOST-1".into(),
+    }];
+    order.order_id = ReplicationOrderV1::recovery_id(&order.manifest_digest, "REP-LOST-1");
+    row.order.order_id = ReplicationOrderId::new(order.order_id);
+    row.order.canonical_order = norito::encode_canonical(&order).unwrap();
+    for local in [false, true] {
+        let (mut runtime, _, fetch, _) = test_runtime(
+            row.clone(),
+            local,
+            Ok(vec![0xA5]),
+            0,
+            ProviderIngestIngressDispositionV1::Submitted,
+            false,
+        );
+        let outcome = runtime.tick().await.unwrap();
+        assert_eq!(outcome.source_jobs_claimed, 1);
+        assert_eq!(outcome.manifests_stored, 1);
+        assert_eq!(fetch.calls.load(Ordering::SeqCst), usize::from(!local));
+    }
+}
+
+#[tokio::test]
 async fn single_replica_without_remote_sources_releases_source_claim_for_retry() {
     let mut row = fixture_row(0x35);
     let mut order = decode_from_bytes_with_limits::<ReplicationOrderV1>(
@@ -1777,6 +1809,43 @@ async fn slow_fetch_renews_the_source_lease_until_atomic_storage_finishes() {
     assert!(matches!(
         runtime.outbox.status(ingress.job_id).unwrap().state,
         ProviderIngestDeliveryStateV1::LocalStored { .. }
+    ));
+}
+#[tokio::test]
+async fn later_empty_assignment_page_releases_the_old_admission_anchor() {
+    let (mut runtime, ledger, _, ingress) = test_runtime(
+        fixture_row(0x35),
+        true,
+        Ok(vec![0xA5]),
+        0,
+        ProviderIngestIngressDispositionV1::Ambiguous,
+        false,
+    );
+    runtime.tick().await.unwrap();
+    assert_eq!(
+        runtime.outbox.active_admission_cursors().unwrap(),
+        [cursor(8)]
+    );
+    {
+        let mut page = ledger.page.lock().unwrap();
+        page.finalized_cursor = cursor(9);
+        page.finalized_block_time_ms = 9_000;
+        page.rows.clear();
+    }
+    assert_eq!(runtime.tick().await.unwrap().jobs_cancelled, 1);
+    assert!(
+        runtime
+            .outbox
+            .active_admission_cursors()
+            .unwrap()
+            .is_empty()
+    );
+    assert!(matches!(
+        runtime.outbox.status(ingress.job_id).unwrap().state,
+        ProviderIngestDeliveryStateV1::Cancelled {
+            reason: ProviderIngestCancellationReasonV1::AssignmentWithdrawn,
+            ..
+        }
     ));
 }
 #[tokio::test]

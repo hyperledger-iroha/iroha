@@ -178,7 +178,6 @@ pub struct VpnProfileResponseDto {
 #[derive(norito::NoritoSchema)]
 #[norito_schema(name = "iroha_torii::vpn::VpnQuoteCreateRequestDto")]
 #[derive(
-    Debug,
     Clone,
     crate::json_macros::JsonSerialize,
     norito::derive::NoritoSerialize,
@@ -197,7 +196,6 @@ pub struct VpnQuoteCreateRequestDto {
 #[derive(norito::NoritoSchema)]
 #[norito_schema(name = "iroha_torii::vpn::VpnQuoteResponseDto")]
 #[derive(
-    Debug,
     Clone,
     crate::json_macros::JsonSerialize,
     norito::derive::NoritoSerialize,
@@ -241,7 +239,6 @@ pub struct VpnQuoteResponseDto {
 #[derive(norito::NoritoSchema)]
 #[norito_schema(name = "iroha_torii::vpn::VpnSessionCreateRequestDto")]
 #[derive(
-    Debug,
     Clone,
     crate::json_macros::JsonSerialize,
     norito::derive::NoritoSerialize,
@@ -264,7 +261,6 @@ pub struct VpnSessionCreateRequestDto {
 #[derive(norito::NoritoSchema)]
 #[norito_schema(name = "iroha_torii::vpn::VpnSessionResponseDto")]
 #[derive(
-    Debug,
     Clone,
     crate::json_macros::JsonSerialize,
     norito::derive::NoritoSerialize,
@@ -315,7 +311,6 @@ pub struct VpnSessionResponseDto {
 #[derive(norito::NoritoSchema)]
 #[norito_schema(name = "iroha_torii::vpn::VpnReceiptResponseDto")]
 #[derive(
-    Debug,
     Clone,
     crate::json_macros::JsonSerialize,
     norito::derive::NoritoSerialize,
@@ -353,7 +348,6 @@ pub struct VpnReceiptResponseDto {
 #[derive(norito::NoritoSchema)]
 #[norito_schema(name = "iroha_torii::vpn::VpnReceiptSubmitRequestDto")]
 #[derive(
-    Debug,
     Clone,
     crate::json_macros::JsonSerialize,
     norito::derive::NoritoSerialize,
@@ -376,7 +370,6 @@ pub struct VpnReceiptSubmitRequestDto {
 #[derive(norito::NoritoSchema)]
 #[norito_schema(name = "iroha_torii::vpn::VpnTxInstructionDto")]
 #[derive(
-    Debug,
     Clone,
     crate::json_macros::JsonSerialize,
     norito::derive::NoritoSerialize,
@@ -392,7 +385,6 @@ pub struct VpnTxInstructionDto {
 #[derive(norito::NoritoSchema)]
 #[norito_schema(name = "iroha_torii::vpn::VpnReceiptListResponseDto")]
 #[derive(
-    Debug,
     Clone,
     crate::json_macros::JsonSerialize,
     norito::derive::NoritoSerialize,
@@ -406,7 +398,7 @@ pub struct VpnReceiptListResponseDto {
     pub items: Vec<VpnReceiptResponseDto>,
     pub total: u64,
 }
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct VpnSessionRecord {
     pub session_id: String,
     pub lease_id: [u8; 32],
@@ -442,11 +434,10 @@ pub struct VpnSessionRecord {
     pub dns_servers: Vec<String>,
     pub tunnel_addresses: Vec<String>,
     pub mtu_bytes: u64,
-    pub helper_ticket_hex: String,
     pub bytes_in: u64,
     pub bytes_out: u64,
 }
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct VpnReceiptRecord {
     pub session_id: String,
     pub account_id: AccountId,
@@ -471,7 +462,7 @@ pub struct VpnReceiptRecord {
     pub lease_id_hex: String,
     pub settle_lease_instruction: Option<VpnTxInstructionDto>,
 }
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct VpnQuoteRecord {
     pub quote_id: String,
     pub lease_id: [u8; 32],
@@ -513,7 +504,6 @@ pub struct VpnQuoteRecord {
 /// mutation of `vpn_sessions` and `vpn_used_payments`. Keeping the indexes
 /// behind the same lock makes replacement, expiry, and exact removal atomic
 /// without requiring request-time scans of the record maps.
-#[derive(Debug)]
 pub struct VpnRuntimeState {
     session_ids_by_account: HashMap<AccountId, String>,
     session_expirations: BTreeSet<(u64, String)>,
@@ -524,6 +514,41 @@ pub struct VpnRuntimeState {
     #[cfg(test)]
     settlement_reservations: usize,
 }
+// These types contain account identifiers, bearer credentials, or signed
+// artifacts that can be joined to a lease. Even pretty Debug must omit them.
+macro_rules! private_vpn_debug {
+    ($($name:ident),+ $(,)?) => {$(
+        impl std::fmt::Debug for $name {
+            fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str(concat!(stringify!($name), "([REDACTED])"))
+            }
+        }
+    )+};
+}
+private_vpn_debug!(
+    VpnQuoteCreateRequestDto,
+    VpnQuoteResponseDto,
+    VpnSessionCreateRequestDto,
+    VpnSessionResponseDto,
+    VpnReceiptResponseDto,
+    VpnReceiptSubmitRequestDto,
+    VpnTxInstructionDto,
+    VpnReceiptListResponseDto,
+    VpnSessionRecord,
+    VpnReceiptRecord,
+    VpnQuoteRecord,
+    VpnRuntimeState,
+);
+
+fn private_vpn_response(value: impl IntoResponse) -> Response {
+    let mut response = value.into_response();
+    response.headers_mut().insert(
+        axum::http::header::CACHE_CONTROL,
+        axum::http::HeaderValue::from_static("private, no-store"),
+    );
+    response
+}
+
 impl Default for VpnRuntimeState {
     fn default() -> Self {
         Self {
@@ -781,7 +806,7 @@ fn build_helper_ticket_hex(
         session_id,
         quote_id: decode_hex_32(&record.quote_id, "quote_id")?,
         lease_id: record.lease_id,
-        account_hash: account_hash(&record.account_id),
+        account_hash: account_hash(&record.account_id, &session_id),
         relay_id: record.relay_id,
         payment_tx_hash: decode_hex_32(&record.payment_tx_hash, "payment_tx_hash")?,
         metering_public_key: record.metering_public_key.clone(),
@@ -1159,7 +1184,10 @@ fn quote_response_from_record(
         open_lease_instruction,
     })
 }
-fn response_from_record(record: &VpnSessionRecord) -> VpnSessionResponseDto {
+fn response_from_record(
+    record: &VpnSessionRecord,
+    helper_ticket_hex: String,
+) -> VpnSessionResponseDto {
     VpnSessionResponseDto {
         session_id: record.session_id.clone(),
         account_id: record.account_id.to_string(),
@@ -1190,7 +1218,7 @@ fn response_from_record(record: &VpnSessionRecord) -> VpnSessionResponseDto {
         dns_servers: record.dns_servers.clone(),
         tunnel_addresses: record.tunnel_addresses.clone(),
         mtu_bytes: record.mtu_bytes,
-        helper_ticket_hex: record.helper_ticket_hex.clone(),
+        helper_ticket_hex,
         bytes_in: record.bytes_in,
         bytes_out: record.bytes_out,
         status: "active".to_owned(),
@@ -2035,20 +2063,27 @@ fn session_record_from_lease(record: &VpnLeaseRecordV1) -> Result<VpnSessionReco
         dns_servers: policy.dns_servers.clone(),
         tunnel_addresses: policy.tunnel_addresses.clone(),
         mtu_bytes: policy.mtu_bytes,
-        helper_ticket_hex: String::new(),
         bytes_in: 0,
         bytes_out: 0,
     })
 }
-fn active_session_record_from_lease(
+// Only the authenticated owner's response carries the bearer credential.
+// Signing the immutable lease fields yields the same ticket on every read,
+// including cache misses and restarts. The relay spends it exactly once.
+fn session_response_for_owner(
     app: &SharedAppState,
-    lease_record: &VpnLeaseRecordV1,
-) -> Result<VpnSessionRecord, Error> {
-    let mut record = session_record_from_lease(lease_record)?;
+    account_id: &AccountId,
+    record: &VpnSessionRecord,
+) -> Result<VpnSessionResponseDto, Error> {
+    if &record.account_id != account_id {
+        return Err(not_permitted_error(
+            "vpn session belongs to a different account",
+        ));
+    }
     let operator_signer = vpn_operator_ticket_signer(app, &record.operator_account_id)?;
-    record.helper_ticket_hex =
-        build_helper_ticket_hex(&record, record.expires_at_ms, operator_signer.private_key())?;
-    Ok(record)
+    let ticket =
+        build_helper_ticket_hex(record, record.expires_at_ms, operator_signer.private_key())?;
+    Ok(response_from_record(record, ticket))
 }
 fn receipt_record_from_settled_lease(
     record: &VpnLeaseRecordV1,
@@ -2154,7 +2189,7 @@ fn verify_relay_receipt_for_session(
             "vpn receipt payment hash does not match the active session",
         ));
     }
-    let expected_account_hash = account_hash(&record.account_id);
+    let expected_account_hash = account_hash(&record.account_id, &expected_session_id);
     if relay_receipt.account_hash != expected_account_hash {
         return Err(not_permitted_error(
             "vpn receipt account hash does not match the active session",
@@ -2448,7 +2483,10 @@ pub async fn handle_create_vpn_quote(
         relay_trust_valid_until_ms: trust.valid_until_ms,
     };
     let response = quote_response_from_record(&record, &network_id)?;
-    Ok((StatusCode::CREATED, crate::utils::JsonBody(response)).into_response())
+    Ok(private_vpn_response((
+        StatusCode::CREATED,
+        crate::utils::JsonBody(response),
+    )))
 }
 pub async fn handle_create_vpn_session(
     app: SharedAppState,
@@ -2497,16 +2535,19 @@ pub async fn handle_create_vpn_session(
     let admission_ms = now_ms();
     let final_lease =
         revalidate_unchanged_paid_lease(&app, &account_id, quote_id, &lease, &quote, admission_ms)?;
-    let record = active_session_record_from_lease(&app, &final_lease)?;
+    let record = session_record_from_lease(&final_lease)?;
     if record.payment_tx_hash != hex::encode(canonical_payment_tx_hash) {
         return Err(inconsistent_vpn_state(
             "consensus VPN lease payment projection differs from its committed transaction",
         ));
     }
-    let response = response_from_record(&record);
+    let response = session_response_for_owner(&app, &account_id, &record)?;
     let mut vpn_state = lock_vpn_runtime(&app);
     let _cached = insert_session_locked(&app, &mut vpn_state, record, admission_ms)?;
-    Ok((StatusCode::CREATED, crate::utils::JsonBody(response)).into_response())
+    Ok(private_vpn_response((
+        StatusCode::CREATED,
+        crate::utils::JsonBody(response),
+    )))
 }
 #[expect(
     clippy::unused_async,
@@ -2530,29 +2571,30 @@ pub async fn handle_get_vpn_session(
     // runtime-cache lock, then conditionally evict only the candidate observed
     // before that snapshot so a concurrent replacement cannot be removed.
     let active_lease = active_lease_record_from_wsv(&app, session_id_bytes, current_ms)?;
-    let record = match (cached_record.as_ref(), active_lease.as_ref()) {
-        (Some(cached), Some(lease)) if cached.lease_id == lease.lease_id => cached.clone(),
-        (cached, None) => {
-            if let Some(cached) = cached {
-                let mut vpn_state = lock_vpn_runtime(&app);
-                let _ = remove_session_candidate_locked(&app, &mut vpn_state, cached);
-            }
-            return Ok(StatusCode::NOT_FOUND.into_response());
-        }
-        (cached, Some(lease)) => {
-            if let Some(cached) = cached {
-                let mut vpn_state = lock_vpn_runtime(&app);
-                let _ = remove_session_candidate_locked(&app, &mut vpn_state, cached);
-            }
-            active_session_record_from_lease(&app, lease)?
-        }
-    };
-    if record.account_id != account_id {
-        return Err(not_permitted_error(
-            "vpn session belongs to a different account",
-        ));
+    if let Some(cached) = &cached_record
+        && active_lease
+            .as_ref()
+            .is_none_or(|lease| lease.lease_id != cached.lease_id)
+    {
+        let mut vpn_state = lock_vpn_runtime(&app);
+        let _ = remove_session_candidate_locked(&app, &mut vpn_state, cached);
     }
-    Ok(crate::utils::JsonBody(response_from_record(&record)).into_response())
+    let Some(lease) = active_lease else {
+        return Ok(private_vpn_response(StatusCode::NOT_FOUND));
+    };
+    // Never sign cached fields. Only live byte counts may supplement the
+    // authoritative projection, and only for this exact lease and payer.
+    let mut record = session_record_from_lease(&lease)?;
+    if let Some(cached) = &cached_record
+        && cached.lease_id == record.lease_id
+        && cached.account_id == record.account_id
+        && cached.session_id == record.session_id
+    {
+        record.bytes_in = cached.bytes_in;
+        record.bytes_out = cached.bytes_out;
+    }
+    let response = session_response_for_owner(&app, &account_id, &record)?;
+    Ok(private_vpn_response(crate::utils::JsonBody(response)))
 }
 #[expect(
     clippy::unused_async,
@@ -2573,7 +2615,9 @@ pub async fn handle_list_vpn_receipts(
     // mutation critical section has completed.
     let items = list_receipts_for_account(&app, &account_id)?;
     let total = u64::try_from(items.len()).unwrap_or(u64::MAX);
-    Ok(crate::utils::JsonBody(VpnReceiptListResponseDto { items, total }).into_response())
+    Ok(private_vpn_response(crate::utils::JsonBody(
+        VpnReceiptListResponseDto { items, total },
+    )))
 }
 #[expect(
     clippy::unused_async,
@@ -2639,11 +2683,10 @@ pub async fn handle_submit_vpn_receipt(
     // session and receipt projection remain consensus-derived until that
     // instruction commits; reporting "settled" here would create a false
     // local state and permit duplicate provisional receipts.
-    Ok((
+    Ok(private_vpn_response((
         StatusCode::CREATED,
         crate::utils::JsonBody(receipt_response_from_record(&receipt)),
-    )
-        .into_response())
+    )))
 }
 #[cfg(all(test, feature = "app_api"))]
 mod tests {

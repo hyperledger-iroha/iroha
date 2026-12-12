@@ -482,7 +482,7 @@ for (const [field, rejected] of [
   ["committee_heartbeat_ms", [3_599_999]],
   ["forgery_evidence_grace_ms", [86_399_999, 2_592_000_001]],
   ["destination_progress_cap_ms", [2_592_000_001]],
-  ["outbound_ttl_ms", [86_399_999, 7_776_000_001]],
+  ["outbound_ttl_ms", [86_399_999, 2_502_000_001, 7_776_000_000]],
   ["max_exempt_transactions_per_block", [7, 1025]],
   ["fast_pause_panel_seats", [4, 6, 8, 10]],
   ["fast_pause_panel_term_ms", [3_599_999]],
@@ -522,6 +522,7 @@ for (const [field, minimum, maximum] of [
 
 test("SCCP parameter joint bounds include exact equality and reject the adjacent value", () => {
   for (const [updates, field, invalid] of [
+    [{ outbound_ttl_ms: 12 * 86_400_000 }, "outbound_ttl_ms", 12 * 86_400_000 + 1],
     [{ committee_validity_ms: 13 * 86_400_000 }, "committee_validity_ms", 13 * 86_400_000 - 1],
     [{ fast_pause_panel_term_ms: 3_600_001, fast_pause_seat_accept_window_ms: 1_800_000 }, "fast_pause_seat_accept_window_ms", 1_800_001],
     [{ fast_pause_renew_lead_ms: 3_600_000 }, "fast_pause_renew_lead_ms", 3_599_999],
@@ -541,7 +542,8 @@ test("SCCP valid parameter endpoints remain independent of live enactment bounds
   for (const updates of [
     { committee_validity_ms: 2_592_000_000, forgery_evidence_grace_ms: 2_592_000_000 },
     { destination_progress_cap_ms: 0, inbound_self_claim_fee: "0", max_exempt_transactions_per_block: 8 },
-    { destination_progress_cap_ms: 2_592_000_000, outbound_ttl_ms: 7_776_000_000, max_exempt_transactions_per_block: 1024 },
+    { destination_progress_cap_ms: 2_592_000_000, max_exempt_transactions_per_block: 1024 },
+    { committee_validity_ms: 2_592_000_000, committee_heartbeat_ms: 3_600_000, outbound_ttl_ms: 2_502_000_000 },
     { outbound_ttl_ms: 86_400_000, forgery_evidence_grace_ms: 86_400_000 },
     { fast_pause_panel_seats: 5 }, { fast_pause_panel_seats: 7 }, { fast_pause_panel_seats: 9 },
     { committee_heartbeat_ms: 3_600_000, fast_pause_panel_term_ms: 3_600_000, fast_pause_seat_accept_window_ms: 600_000 },

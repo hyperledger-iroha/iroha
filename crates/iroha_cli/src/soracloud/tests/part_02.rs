@@ -1988,12 +1988,13 @@ fn inrou_preseed_requires_exact_active_validator_peer_bindings() {
     };
 
     let active_hosts = mock_active_inrou_hosts();
-    require_active_inrou_qualification_targets(&qualification, &active_hosts)
+    let targets = qualification.placement_targets();
+    require_active_inrou_qualification_targets(&targets, &active_hosts)
         .expect("every exact qualified validator/peer binding is active");
 
     let mut missing = active_hosts.clone();
     missing.pop();
-    let error = require_active_inrou_qualification_targets(&qualification, &missing)
+    let error = require_active_inrou_qualification_targets(&targets, &missing)
         .expect_err("a missing qualified validator must fail closed");
     assert!(
         error
@@ -2003,7 +2004,7 @@ fn inrou_preseed_requires_exact_active_validator_peer_bindings() {
 
     let mut wrong_peer = active_hosts.clone();
     wrong_peer[0].peer_id = wrong_peer[1].peer_id.clone();
-    let error = require_active_inrou_qualification_targets(&qualification, &wrong_peer)
+    let error = require_active_inrou_qualification_targets(&targets, &wrong_peer)
         .expect_err("an active validator bound to another peer must fail closed");
     assert!(
         error
@@ -2013,7 +2014,7 @@ fn inrou_preseed_requires_exact_active_validator_peer_bindings() {
 
     let mut reordered = active_hosts;
     reordered.reverse();
-    let error = require_active_inrou_qualification_targets(&qualification, &reordered)
+    let error = require_active_inrou_qualification_targets(&targets, &reordered)
         .expect_err("noncanonical active capability order must fail closed");
     assert!(
         error
@@ -2602,8 +2603,8 @@ impl MockHttpServer {
     }
 
     fn start_with_mutation_transition(
-        routes: BTreeMap<String, MockHttpResponse>,
-        initial_routes: BTreeMap<String, MockHttpResponse>,
+        mut routes: BTreeMap<String, MockHttpResponse>,
+        mut initial_routes: BTreeMap<String, MockHttpResponse>,
         mutation_route: Option<String>,
     ) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock HTTP server");
@@ -2631,8 +2632,14 @@ impl MockHttpServer {
                             continue;
                         }
                         let path = request.path.clone();
-                        mutation_requested |= request.method == "POST"
-                            && mutation_route.as_deref() == Some(path.as_str());
+                        if request.method == "POST"
+                            && mutation_route.as_deref() == Some(path.as_str())
+                        {
+                            mutation_requested = true;
+                            if path == "/v1/soracloud/apps/deploy" {
+                                mock_commit_app_status(&mut routes, &request.body);
+                            }
+                        }
                         let fee_quote_response = mock_fee_quote_response(&request);
                         let pin_registration = mock_sorafs_pin_registration(&request);
                         let is_pin_registration =
@@ -2647,6 +2654,10 @@ impl MockHttpServer {
                             initial_routes.get(&path).or_else(|| routes.get(&path))
                         }
                         .cloned();
+                        // Read-only polling fixtures can return one stale snapshot per path.
+                        if mutation_route.is_none() {
+                            initial_routes.remove(&path);
+                        }
                         let pin_registration_response = configured_response
                             .as_ref()
                             .filter(|_| is_pin_registration)

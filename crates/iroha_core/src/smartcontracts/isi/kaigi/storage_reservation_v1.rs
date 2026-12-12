@@ -5,7 +5,7 @@
 //! Active membership carries one such reservation in addition to the host's.
 //! Usage, metadata and relay updates must preserve the same reservations.
 
-use super::{Error, KaigiPrivacyMode, KaigiRecord, KaigiStatus, privacy_error};
+use super::{Error, KaigiRecord, KaigiStatus, privacy_error};
 use crate::state::StateTransaction;
 use iroha_data_model::{
     kaigi::KAIGI_RECORD_MAX_JSON_BYTES_V1, parameter::CustomParameterId, prelude::Json,
@@ -13,8 +13,8 @@ use iroha_data_model::{
 
 const ACTION_RESERVATION_BYTES: usize = 256;
 
-fn required_bytes(record_bytes: usize, live: usize, active_private: bool) -> Result<usize, Error> {
-    let reserved = if active_private {
+fn required_bytes(record_bytes: usize, live: usize, active: bool) -> Result<usize, Error> {
+    let reserved = if active {
         live.checked_add(1)
             .and_then(|actions| actions.checked_mul(ACTION_RESERVATION_BYTES))
             .ok_or_else(|| privacy_error("Kaigi terminal-action reservation overflow"))?
@@ -34,7 +34,7 @@ pub(super) fn enforce(
     let required = required_bytes(
         value.as_ref().len(),
         record.roster_commitments.len(),
-        record.privacy_mode == KaigiPrivacyMode::ZkRosterV1 && record.status == KaigiStatus::Active,
+        record.status == KaigiStatus::Active,
     )?;
     let params = state.world.parameters.get();
     let configured = params
@@ -62,7 +62,7 @@ mod tests {
         new_record, sample_commitment, sample_nullifier, with_state_transaction,
     };
     use super::*;
-    use iroha_data_model::kaigi::scalar::KaigiAuthorizationScalarV1;
+    use iroha_data_model::kaigi::{KaigiPrivacyMode, scalar::KaigiAuthorizationScalarV1};
 
     #[test]
     fn reservations_are_checked_exactly_and_release_only_at_departure_or_end() {
@@ -152,14 +152,17 @@ mod tests {
     #[test]
     fn stored_value_must_leave_room_under_the_protocol_limit() {
         with_state_transaction(|state| {
-            let (record, _, _) = new_record(KaigiPrivacyMode::ZkRosterV1);
-            let at_limit = Json::try_new("x".repeat(KAIGI_RECORD_MAX_JSON_BYTES_V1 - 2)).unwrap();
-            assert!(enforce(state, &record, &at_limit).is_err());
-            let at_reserved_limit = Json::try_new(
-                "x".repeat(KAIGI_RECORD_MAX_JSON_BYTES_V1 - ACTION_RESERVATION_BYTES - 2),
-            )
-            .unwrap();
-            assert!(enforce(state, &record, &at_reserved_limit).is_ok());
+            for mode in [KaigiPrivacyMode::Transparent, KaigiPrivacyMode::ZkRosterV1] {
+                let (record, _, _) = new_record(mode);
+                let at_limit =
+                    Json::try_new("x".repeat(KAIGI_RECORD_MAX_JSON_BYTES_V1 - 2)).unwrap();
+                assert!(enforce(state, &record, &at_limit).is_err());
+                let at_reserved_limit = Json::try_new(
+                    "x".repeat(KAIGI_RECORD_MAX_JSON_BYTES_V1 - ACTION_RESERVATION_BYTES - 2),
+                )
+                .unwrap();
+                assert!(enforce(state, &record, &at_reserved_limit).is_ok());
+            }
         });
     }
 }

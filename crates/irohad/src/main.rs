@@ -2544,6 +2544,7 @@ impl Iroha {
             block_count,
             prepared_sumeragi,
             fastpq_replay_seed,
+            provider_replay_seed,
             signed_consensus_mode,
             frozen_startup_lane_manifests,
             frozen_startup_lane_compliance,
@@ -3484,6 +3485,11 @@ impl Iroha {
                         "opened empty daemon-owned finalized provider-ingest archive; genesis capture will establish its first anchor"
                     );
                 }
+                sorafs_provider_ingest_finalized_query::ProviderIngestFinalizedArchiveStartupModeV1::Recovering => {
+                    iroha_logger::warn!(
+                        "provider ingest is suspended while certified archive coverage is restored"
+                    );
+                }
                 sorafs_provider_ingest_finalized_query::ProviderIngestFinalizedArchiveStartupModeV1::Qualified {
                     reconciliation,
                     live_qualification,
@@ -3617,7 +3623,8 @@ impl Iroha {
                 |signer| signer.authority(),
             );
         let soracloud_local_peer_id = config.common.trusted_peers.value().myself.id().to_string();
-        // A failed host prerequisite must not leave newly emitted consensus WAL.
+        // Unproven worker custody must fail before consensus can emit WAL.
+        // A safely fenced host can still validate and submit its withdrawal.
         let prepared_soracloud_runtime = if emergency_fast {
             None
         } else {
@@ -3627,12 +3634,12 @@ impl Iroha {
                         &config.soracloud_runtime,
                     )
                     .with_local_host_identity(
-                        soracloud_local_validator_account_id.clone(),
-                        soracloud_local_peer_id.clone(),
+                        soracloud_local_validator_account_id,
+                        soracloud_local_peer_id,
                     ),
                     Arc::clone(&state),
                 )
-                .preflight_startup()
+                .preflight_startup(&sorafs_storage_config)
                 .map_err(|error| {
                     Report::new(StartError::StartTorii).attach(format!(
                         "failed to qualify Soracloud host prerequisites before consensus: {error:#}"
@@ -3870,35 +3877,6 @@ impl Iroha {
             runtime_deps.sorafs_reserve_transaction_signer.clone();
         let sorafs_orderbook_transaction_signer =
             runtime_deps.sorafs_orderbook_transaction_signer.clone();
-        let soracloud_operator_preseed_store = if !emergency_fast
-            && config.soracloud_runtime.inrou.enabled
-            && !sorafs_storage_config.enabled()
-        {
-            let store = Arc::new(
-                sorafs_node::store::StorageBackend::new(sorafs_storage_config.clone()).map_err(
-                    |error| {
-                        Report::new(StartError::StartTorii).attach(format!(
-                            "failed to open the local operator-preseed SoraFS store for Inrou hydration: {error}"
-                        ))
-                    },
-                )?,
-            );
-            let qualified_manifest_digests =
-                sorafs_node::operator_preseed::validate_operator_preseed_store_receipts(
-                &store,
-                sorafs_storage_config.max_capacity_bytes().0,
-                &soracloud_local_validator_account_id.to_string(),
-                &soracloud_local_peer_id,
-            )
-            .map_err(|error| {
-                Report::new(StartError::StartTorii).attach(format!(
-                    "failed to validate durable local Inrou operator-preseed qualifications: {error}"
-                ))
-            })?;
-            Some((store, qualified_manifest_digests))
-        } else {
-            None
-        };
         let sorafs_moderation_transaction_signer =
             runtime_deps.sorafs_moderation_transaction_signer.clone();
         let sorafs_moderation_settlement_handoff =
@@ -4289,6 +4267,8 @@ impl Iroha {
                             .as_ref()
                             .expect("provider ingest is disabled during emergency Fast startup"),
                     ),
+                    provider_replay_seed.ok_or_else(|| Report::new(StartError::InitKura)
+                        .attach("provider archive requires an original native replay seed"))?,
                     supervisor.shutdown_signal(),
                 );
             supervisor.monitor(retention_worker);
@@ -4586,26 +4566,13 @@ impl Iroha {
             None
         } else {
             let runtime_manager = prepared_soracloud_runtime
-                .expect("normal startup qualified the same manager before consensus")
+                .expect("normal startup checked the same manager before consensus")
                 .with_sorafs_node(sorafs_node::NodeHandle::clone(
                     sorafs_node
                         .as_ref()
                         .expect("Soracloud is disabled during emergency Fast startup"),
                 ))
                 .with_remote_stream_token_operator_from_config(&config);
-            let runtime_manager = if let Some((store, qualified_manifest_digests)) =
-                soracloud_operator_preseed_store
-            {
-                runtime_manager
-                    .with_operator_preseed_store(store, qualified_manifest_digests)
-                    .map_err(|error| {
-                        Report::new(StartError::StartTorii).attach(format!(
-                            "failed to attach qualified Inrou operator-preseed store: {error:#}"
-                        ))
-                    })?
-            } else {
-                runtime_manager
-            };
             let runtime_manager = if let Some(signer) = soracloud_runtime_mutation_signer {
                 let runtime_mutation_sink = QueuedSoracloudRuntimeMutationSink::new(
                     Arc::clone(&queue),

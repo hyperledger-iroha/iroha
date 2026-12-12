@@ -3044,6 +3044,7 @@ fn validate_replication_order_completion_anchors(
     Ok(())
 }
 fn validate_automatic_replication_capacity_state(
+    indexed: bool,
     declarations: &Storage<ProviderId, CapacityDeclarationRecord>,
     provider_owners: &Storage<ProviderId, AccountId>,
     completion_authorities: &Storage<ProviderId, ProviderIngestCompletionAuthorityV1>,
@@ -3060,22 +3061,38 @@ fn validate_automatic_replication_capacity_state(
     let pin_manifests = pin_manifests.view();
     let mut allocations = BTreeMap::<(ProviderId, String), u64>::new();
     for (order_id, order) in replication_orders.view().iter() {
-        if !order_id.is_auto() {
-            continue;
-        }
         let order_label = hex::encode(order_id.as_bytes());
         let pin = pin_manifests.get(&order.manifest_digest).ok_or_else(|| {
             invalid(format!(
-                "automatic replication order {order_label} references a missing pin manifest"
+                "replication order {order_label} references a missing pin manifest"
             ))
         })?;
-        let payload =
+        let recovery =
+            crate::smartcontracts::isi::sorafs::reliability::recovery::payload(pin, order)
+                .map_err(|error| invalid(error.to_string()))?;
+        if !order_id.is_auto() && recovery.is_none() {
+            continue;
+        }
+        if !indexed && recovery.is_some() {
+            return Err(invalid(format!(
+                "manual order {order_label} below its original replica requirement"
+            )));
+        }
+        if !indexed && order.assignment_revision != 1 {
+            return Err(invalid(format!(
+                "unselected automatic reassignment for order {order_label}"
+            )));
+        }
+        let payload = if let Some(payload) = recovery {
+            payload
+        } else {
             crate::smartcontracts::isi::sorafs::validate_stored_automatic_replication_order(
                 pin,
                 order,
                 &order_label,
             )
-            .map_err(|error| invalid(error.to_string()))?;
+            .map_err(|error| invalid(error.to_string()))?
+        };
         if !matches!(pin.status, PinStatus::Approved(_))
             || !matches!(
                 order.status,
@@ -3097,7 +3114,11 @@ fn validate_automatic_replication_capacity_state(
                     declaration,
                     pin,
                     order.issued_epoch,
-                    order.deadline_epoch,
+                    if indexed {
+                        pin.policy.retention_epoch
+                    } else {
+                        order.deadline_epoch
+                    },
                 )
                 .map_err(|error| invalid(error.to_string()))?
             else {
@@ -3127,14 +3148,21 @@ fn validate_automatic_replication_capacity_state(
             let allocated = allocations
                 .entry((provider_id, payload.chunking_profile.clone()))
                 .or_default();
-            *allocated = allocated.checked_add(assignment.slice_gib).ok_or_else(|| {
+            let debit = if indexed {
+                pin.content_length
+            } else {
+                assignment.slice_gib
+            };
+            *allocated = allocated.checked_add(debit).ok_or_else(|| {
                 invalid(format!(
                     "automatic replication allocation overflowed for provider {provider_label}"
                 ))
             })?;
-            if *allocated > profile_capacity {
+            let unit = if indexed { "bytes" } else { "GiB" };
+            let limit = u128::from(profile_capacity) * if indexed { 1_u128 << 30 } else { 1 };
+            if u128::from(*allocated) > limit {
                 return Err(invalid(format!(
-                    "automatic replication allocations oversubscribe provider {provider_label} profile `{}`: allocated {} GiB, committed {profile_capacity} GiB",
+                    "automatic replication allocations oversubscribe provider {provider_label} profile `{}`: allocated {} {unit}, committed {profile_capacity} GiB",
                     payload.chunking_profile, *allocated
                 )));
             }
@@ -3331,7 +3359,8 @@ pub fn validate_musubi_location_reverse_indices(
             || pin.digest != record.manifest_digest
             || pin.root_cid != record.manifest_root_cid
             || canonical_order.chunking_profile != pin.chunker.to_handle()
-            || canonical_order.target_replicas < pin.policy.min_replicas
+            || (canonical_order.target_replicas < pin.policy.min_replicas
+                && canonical_order.recovery_ticket().is_none())
             || record.deadline_epoch >= pin.policy.retention_epoch
         {
             return Err(invalid(

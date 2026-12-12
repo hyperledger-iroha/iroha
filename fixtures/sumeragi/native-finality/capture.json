@@ -2,26 +2,29 @@
   "format": "iroha.native-finality.checkpoint-fixture-capture",
   "version": 1,
   "chain_id": "portable-native-fixture",
-  "network_id": "hash:D160B48E4E9F245C66BD7A0B7BA08E73A25FDBA82BB432333A4227655E25B991#E97F",
+  "network_id": "hash:2953E8DA134D30F41CC9C03EC566FB41885542250A8BA2BB67B3DC2F11E08C9F#FC1C",
   "generator": {
     "path": "crates/iroha_data_model/src/sumeragi_finality/test_fixtures.rs",
-    "source_sha256": "bf38256dd8a00d3965b178d4733a0d17e2e97313927cf7af13a908aa26652e34",
+    "source_sha256": "7a57dfd424401591f7538505bb405fa7bbdcfb9085aaf8fd66e9bd521b247c74",
     "test": "sumeragi_finality::test_fixtures::tests::capture_native_checkpoint_fixtures",
     "command": [
       "cargo",
       "test",
+      "--locked",
       "-p",
       "iroha_data_model",
       "--lib",
-      "--no-run"
+      "--no-run",
+      "-j",
+      "4"
     ],
-    "compiled_harness_path": "target/debug/deps/iroha_data_model-8e90a357b3a6acb9",
-    "compiled_harness_sha256": "82b9bd5941a802d8ae879f4732c785ad551544418dc33e1c0922ea1a4c514aba",
-    "source_commit": "3d7fed2bffdc157f897110cc1eb69b078629eb56",
+    "compiled_harness_path": "target/cargo-fast/merge-reports/debug/deps/iroha_data_model-fd2e72205574be07",
+    "compiled_harness_sha256": "cf87a150929004b27b5d825489251bed91269591af071b2ba2f24ae98a542edc",
+    "source_commit": "152597402da6ec56734ad4f9ea5dc5ae14375162",
     "result_codec_sources": [
       {
         "path": "crates/iroha_data_model/src/sumeragi_finality/commitment.rs",
-        "sha256": "a23a6f4a4572583090d497dfb39fed61e2c8a941d4fd68079a3ccaefcce3e7a7"
+        "sha256": "38906a7488b1c2e1a6859f86ffc0e319e5b20dfb2cb3c400a540a0af200a8c44"
       },
       {
         "path": "crates/iroha_data_model/src/sumeragi_finality/commitment/wire.rs",
@@ -29,7 +32,7 @@
       },
       {
         "path": "crates/iroha_data_model/src/block/consensus.rs",
-        "sha256": "39cfc17e837dc49dba59ba817bf92e614c3f81975775526aa0ca4cf00a308d11"
+        "sha256": "780892bf3b97a1e5fc06cd7cd933d5fcb9b18d5dcc0c38342ae0bd450d76e09a"
       },
       {
         "path": "crates/iroha_data_model/src/block/consensus/root_scope.rs",
@@ -40,19 +43,19 @@
         "sha256": "d8a511b261b4e76aa0ce1384762583147cf5dcbae7af26875fe4ea7adcf51de9"
       }
     ],
-    "source_tree_clean": true,
+    "source_tree_clean": false,
     "checkpoint_codec_source": {
       "path": "crates/iroha_data_model/src/sumeragi_finality/checkpoint.rs",
-      "sha256": "b787cc4c2683d947d1493ec3b2080a834daa2a1e3046be1d99b3586419074143"
+      "sha256": "1aaad250d8c114325d1f1c3edb361faff29da8659094c735ba08f4cf7791fb62"
     },
     "consensus_codec_sources": [
       {
         "path": "crates/iroha_data_model/src/sumeragi_finality.rs",
-        "sha256": "4e26d04d14244c6a5a0ee7dc1c7c2f41e4587b4e623112fbbdb09c6d1ec63935"
+        "sha256": "ba4d5bbdaae93dfcc4200d4935a0dd0cdf2726a37fa9c70a0019eb0fcfd9d444"
       },
       {
         "path": "crates/iroha_sumeragi/src/types.rs",
-        "sha256": "e8d4867f12585f6779b42f59a2ced515af482a717541821ad03e770348eba930"
+        "sha256": "0edda7e647ca4f63b6137b47afd3c9b3af66d7d8cfe33408729a04b4cedd86cc"
       },
       {
         "path": "crates/iroha_sumeragi/src/crypto.rs",
@@ -67,29 +70,29 @@
   "captures": [
     {
       "stdout_lines": "NATIVE_CHECKPOINT_*",
-      "sha256": "b42f9d7bf1eb2b9c0865f895065eeb098469b639dd9f6c2b1f22b0a45f37309b",
+      "sha256": "c562a7c18c592ff3375dff1cff82969ad2ab815a7f2e0630ba06f072cfe60fd7",
       "command": [
-        "target/debug/deps/iroha_data_model-8e90a357b3a6acb9",
+        "target/cargo-fast/merge-reports/debug/deps/iroha_data_model-fd2e72205574be07",
         "sumeragi_finality::test_fixtures::tests::capture_native_checkpoint_fixtures",
         "--exact",
         "--ignored",
         "--nocapture",
         "--test-threads=1"
       ],
-      "result": "1 passed;0failed; explicit native exporter only"
+      "result": "1 passed, 0 failed in the native exporter"
     },
     {
       "stdout_lines": "NATIVE_CHECKPOINT_*",
-      "sha256": "b42f9d7bf1eb2b9c0865f895065eeb098469b639dd9f6c2b1f22b0a45f37309b",
+      "sha256": "c562a7c18c592ff3375dff1cff82969ad2ab815a7f2e0630ba06f072cfe60fd7",
       "command": [
-        "target/debug/deps/iroha_data_model-8e90a357b3a6acb9",
+        "target/cargo-fast/merge-reports/debug/deps/iroha_data_model-fd2e72205574be07",
         "sumeragi_finality::test_fixtures::tests::capture_native_checkpoint_fixtures",
         "--exact",
         "--ignored",
         "--nocapture",
         "--test-threads=1"
       ],
-      "result": "1 passed;0failed; explicit native exporter only"
+      "result": "1 passed, 0 failed in the native exporter"
     }
   ],
   "byte_identical_runs": 2,
@@ -97,16 +100,16 @@
     {
       "path": "fixtures/sumeragi/native-finality/genesis-checkpoint.nrt",
       "height": 1,
-      "bytes": 21724,
-      "sha256": "88a1f1e989b5abe0ff3dc75611a0502a7c2640cd6c173abbad1e0639d5ab35d1"
+      "bytes": 21826,
+      "sha256": "08d5c4e8bdfb0b4b1f47af933f41a8277f2154f214f78e1678c382ffa2298736"
     },
     {
       "path": "fixtures/sumeragi/native-finality/height-2-checkpoint.nrt",
       "height": 2,
-      "bytes": 25159,
-      "sha256": "56c2b4ca83d216f503e2255123232b91c3f7243bf1346645be4e480d98e59f30"
+      "bytes": 25261,
+      "sha256": "02774bf7e4b29083bb2f52f73f65f8ea0331f77e5a64a0daa390785fce7920c8"
     }
   ],
-  "scope": "Deterministic first-release protocol fixtures for the sole CertifiedResultV1 X || body result envelope: exact signed genesis and genuine native three-of-four BLS H2 CommitQC plus signed RS16 availability over synthetic outputs. Consensus QC and availability signatures use the sole SHA-256 allowlisted-preimage/DST_SIG suite; generic genesis signing and proofs of possession retain their distinct protocol roles. Inactive fixed headers bind the original block height and creation time. Canonical roundtrip and contiguous checkpoint page verified by the exporter. This incompatible execution-root layout and consensus suite require fresh genesis; no replay claim for previous history. No World execution, monetary effect, production custody, network liveness or release qualification claim.",
-  "captured_at_utc": "2026-10-31T10:31:22.194651+00:00"
+  "scope": "Deterministic test checkpoints with signed genesis, a native three-of-four BLS height-two CommitQC and signed RS16 availability over synthetic outputs. The native exporter checked canonical round trips and the contiguous checkpoint page. Both frames also match the SoraFS test build. These fixtures provide no production trust anchor or deployment qualification.",
+  "captured_at_utc": "2026-12-12T04:05:06.777997+00:00"
 }

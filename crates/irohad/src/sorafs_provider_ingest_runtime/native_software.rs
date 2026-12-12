@@ -138,21 +138,9 @@ impl NativeResolverV1 {
         world: &impl iroha_core::state::WorldReadOnly,
         expected: &ProviderIngestCompletionAuthorityV1,
     ) -> bool {
-        expected.is_valid()
-            && world.accounts().get(&expected.provider_owner).is_some()
-            && world.accounts().get(&expected.completion_signer).is_some()
-            && expected.completion_signer == self.completion_signer
+        expected.completion_signer == self.completion_signer
             && expected.signer_policy == self.config.completion_signer_policy
-            && world.provider_owners().get(&self.provider) == Some(&expected.provider_owner)
-            && world
-                .provider_ingest_completion_authorities()
-                .get(&self.provider)
-                == Some(expected)
-            && iroha_core::query::provider_ingest_source::has_provider_completion_permission_v1(
-                world,
-                &self.completion_signer,
-                self.provider,
-            )
+            && super::provider_ingest_authority_matches_v1(world, self.provider, expected)
     }
     fn check_context(
         &self,

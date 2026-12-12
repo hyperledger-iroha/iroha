@@ -1655,11 +1655,11 @@ pub struct SoraHttpServiceEconomicsV1 {
     pub schema_version: u16,
     /// Scheduler/quota class resolved by the hosting control plane.
     pub quota_class: String,
-    /// Anti-spam deployment deposit required to admit the service.
+    /// Nominal admission threshold. Admission does not escrow or transfer assets.
     pub deployment_deposit: Quantity,
-    /// Prepaid runtime balance used for fail-closed admission and routing.
+    /// Operator-authorized lifetime quota used for admission and routing.
     pub prepaid_runtime_balance: Quantity,
-    /// Lease duration, measured in canonical block heights.
+    /// Lifetime duration from the original start, measured in canonical blocks.
     pub lease_duration_blocks: NonZeroU64,
     /// Runtime charge applied per active block.
     pub runtime_price_per_block: Quantity,
@@ -1793,7 +1793,7 @@ pub const SORA_SERVICE_LEASE_MAX_EGRESS_REPORTER_CHECKPOINTS_V1: usize = 4_096;
 ///
 /// Live execution and snapshot replay share this consensus bound so a persisted
 /// usage transition is accepted under exactly the same rate limit that admitted
-/// it originally.
+/// it originally. Terminal delivery is additionally limited to one such window.
 pub const SORA_SERVICE_LEASE_MAX_EGRESS_BYTES_PER_REPORTER_BLOCK_V1: u64 = 1024 * 1024 * 1024;
 /// Immutable placement evidence bound to one admitted egress reporter.
 #[derive(
@@ -2072,9 +2072,9 @@ pub struct SoraServiceLeaseStateV1 {
     pub quota_class: String,
     /// Replica count whose private lease disks are reserved and billed.
     pub replica_count: NonZeroU16,
-    /// Anti-spam deployment deposit locked for the service.
+    /// Highest nominal threshold declared for this lease. No custody is implied.
     pub deployment_deposit: Quantity,
-    /// Prepaid runtime balance available to the service.
+    /// Cumulative runtime quota ceiling for this lease, before metered usage.
     pub prepaid_runtime_balance: Quantity,
     /// Runtime charge applied per active block.
     pub runtime_price_per_block: Quantity,
@@ -2100,6 +2100,22 @@ pub struct SoraServiceLeaseStateV1 {
     #[norito(required)]
     pub last_status_reason: Option<String>,
 }
+/// Price the reserved disks for every replica and runtime for the entire term.
+fn hosted_fixed_cost(
+    runtime_price: &Quantity,
+    storage_price: &Quantity,
+    blocks: u64,
+    storage_bytes: u128,
+) -> Result<Quantity, NumericOperationError> {
+    let storage_units = storage_bytes
+        .div_ceil(u128::from(SORA_STORAGE_BYTES_PER_GIB))
+        .checked_mul(u128::from(blocks))
+        .ok_or(NumericOperationError::MantissaOverflow)?;
+    runtime_price
+        .try_mul_decimal(&Numeric::from(blocks))?
+        .checked_add(&storage_price.try_mul_decimal(&Numeric::new(storage_units, 0))?)
+}
+
 impl SoraServiceLeaseStateV1 {
     /// Recompute the deterministic exact aggregate egress total.
     #[must_use]
@@ -2295,6 +2311,135 @@ impl SoraServiceLeaseStateV1 {
             .min(self.lease_expires_height)
             .saturating_sub(self.lease_started_height)
     }
+    /// Quota available for all traffic, including settled traffic. Reserving
+    /// the full term prevents a later block from revoking a host's allocation.
+    ///
+    /// # Errors
+    /// Returns an error if the fixed costs exceed the exact decimal domain or quota.
+    pub fn egress_budget(
+        &self,
+        accounted_storage_bytes: u64,
+    ) -> Result<Quantity, NumericOperationError> {
+        let fixed = hosted_fixed_cost(
+            &self.runtime_price_per_block,
+            &self.storage_price_per_gib_block,
+            self.billed_blocks_at(self.lease_expires_height),
+            accounted_storage_bytes.into(),
+        )?;
+        self.prepaid_runtime_balance.checked_sub(&fixed)
+    }
+
+    // The same epoch share belongs to each slot. If every slot used the
+    // proposed amount, the aggregate (rounded once) must still be affordable.
+    fn covers_epoch_share(&self, budget: &Quantity, bytes: u128) -> bool {
+        let Some(total) = bytes
+            .checked_mul(u128::from(self.replica_count.get()))
+            .and_then(|all| self.settled_egress_bytes.checked_add(all))
+        else {
+            return false;
+        };
+        let units = total.div_ceil(u128::from(SORA_NETWORK_BYTES_PER_MIB));
+        !self.egress_price_per_mib.is_zero()
+            && self
+                .egress_price_per_mib
+                .try_mul_decimal(&Numeric::new(units, 0))
+                .is_ok_and(|cost| &cost <= budget)
+    }
+
+    /// Additional bytes available to this one-based replica slot, bounded by
+    /// `limit`. Every revision in the epoch consumes the same slot allocation.
+    /// Other slots' checkpoint timing cannot increase or decrease this window.
+    ///
+    /// # Errors
+    /// Returns an error if fixed costs or checkpoint arithmetic are invalid.
+    pub fn egress_window_for_slot(
+        &self,
+        replica_slot: u16,
+        accounted_storage_bytes: u64,
+        limit: u64,
+    ) -> Result<u64, NumericOperationError> {
+        if !(1..=self.replica_count.get()).contains(&replica_slot) || limit == 0 {
+            return Ok(0);
+        }
+        let committed = self
+            .egress_reporter_checkpoints
+            .iter()
+            .filter(|c| c.assignment.placement.replica_slot == replica_slot)
+            .try_fold(0_u128, |sum, c| {
+                sum.checked_add(u128::from(c.accounted_egress_bytes))
+            })
+            .ok_or(NumericOperationError::MantissaOverflow)?;
+        let budget = self.egress_budget(accounted_storage_bytes)?;
+        let fits = |additional: u64| {
+            committed
+                .checked_add(u128::from(additional))
+                .is_some_and(|bytes| self.covers_epoch_share(&budget, bytes))
+        };
+        if fits(limit) {
+            return Ok(limit);
+        }
+        let (mut low, mut high) = (0, limit - 1);
+        while low < high {
+            let mid = low + (high - low).div_ceil(2);
+            if fits(mid) {
+                low = mid;
+            } else {
+                high = mid - 1;
+            }
+        }
+        Ok(low)
+    }
+
+    /// Check every slot's fixed allocation, including finalized revisions.
+    /// Used by report admission and replay before publishing a changed lease.
+    ///
+    /// # Errors
+    /// Rejects invalid slots, arithmetic overflow and excessive usage.
+    pub fn validate_egress_allocation(
+        &self,
+        accounted_storage_bytes: u64,
+    ) -> Result<(), SoracloudManifestError> {
+        let invalid = || {
+            invalid_field(
+                "sora service lease state",
+                "egress_reporter_checkpoints",
+                "replica slot exceeds its fixed egress allocation",
+            )
+        };
+        let budget = self
+            .egress_budget(accounted_storage_bytes)
+            .map_err(|_| invalid())?;
+        let mut slots = [0_u128; SORA_HTTP_SERVICE_REPLICA_MAX_V1 as usize];
+        let mut owners = [None; SORA_HTTP_SERVICE_REPLICA_MAX_V1 as usize];
+        for checkpoint in &self.egress_reporter_checkpoints {
+            let index = checkpoint.assignment.placement.replica_slot;
+            if !(1..=self.replica_count.get()).contains(&index) {
+                return Err(invalid());
+            }
+            let slot = slots.get_mut(usize::from(index - 1)).ok_or_else(invalid)?;
+            if !checkpoint.finalize_reporter {
+                let placement = &checkpoint.assignment.placement;
+                if owners[usize::from(index - 1)]
+                    .replace(placement)
+                    .is_some_and(|other| other != placement)
+                {
+                    return Err(invalid_field(
+                        "sora service lease state",
+                        "egress_reporter_checkpoints",
+                        "a different custodian still has an open checkpoint for this slot",
+                    ));
+                }
+            }
+            *slot = slot
+                .checked_add(u128::from(checkpoint.accounted_egress_bytes))
+                .ok_or_else(invalid)?;
+        }
+        if !self.covers_epoch_share(&budget, slots.into_iter().max().unwrap_or(0)) {
+            return Err(invalid());
+        }
+        Ok(())
+    }
+
     /// Estimated remaining nominal prepaid balance at the observed block height.
     ///
     /// # Errors
@@ -2305,26 +2450,19 @@ impl SoraServiceLeaseStateV1 {
         accounted_storage_bytes: u64,
     ) -> Result<Quantity, NumericOperationError> {
         let billed_blocks = self.billed_blocks_at(current_height);
-        let runtime_cost = self
-            .runtime_price_per_block
-            .try_mul_decimal(&Numeric::from(billed_blocks))?;
-        let storage_gib =
-            u128::from(accounted_storage_bytes).div_ceil(u128::from(SORA_STORAGE_BYTES_PER_GIB));
-        let storage_units = u128::from(billed_blocks)
-            .checked_mul(storage_gib)
-            .ok_or(NumericOperationError::MantissaOverflow)?;
-        let storage_cost = self
-            .storage_price_per_gib_block
-            .try_mul_decimal(&Numeric::new(storage_units, 0))?;
+        let fixed = hosted_fixed_cost(
+            &self.runtime_price_per_block,
+            &self.storage_price_per_gib_block,
+            billed_blocks,
+            accounted_storage_bytes.into(),
+        )?;
         let egress_mib = self
             .accounted_egress_bytes
             .div_ceil(u128::from(SORA_NETWORK_BYTES_PER_MIB));
         let egress_cost = self
             .egress_price_per_mib
             .try_mul_decimal(&Numeric::new(egress_mib, 0))?;
-        let total_cost = runtime_cost
-            .checked_add(&storage_cost)?
-            .checked_add(&egress_cost)?;
+        let total_cost = fixed.checked_add(&egress_cost)?;
         if total_cost >= self.prepaid_runtime_balance {
             Ok(Quantity::zero())
         } else {
@@ -2346,9 +2484,22 @@ impl SoraServiceLeaseStateV1 {
         if current_height >= self.lease_expires_height {
             return Ok(SoraServiceLeaseStatusV1::Expired);
         }
-        if self
-            .remaining_balance(current_height, accounted_storage_bytes)?
-            .is_zero()
+        // A validated allocation can serve one more byte iff at least one
+        // slot is below the common ceiling. At most N-1 bytes remain unused.
+        let used = self
+            .accounted_egress_bytes
+            .checked_sub(self.settled_egress_bytes)
+            .ok_or(NumericOperationError::QuantityUnderflow)?;
+        let required = used / u128::from(self.replica_count.get());
+        let budget = match self.egress_budget(accounted_storage_bytes) {
+            Err(NumericOperationError::QuantityUnderflow) => {
+                return Ok(SoraServiceLeaseStatusV1::Exhausted);
+            }
+            other => other?,
+        };
+        if !required
+            .checked_add(1)
+            .is_some_and(|next| self.covers_epoch_share(&budget, next))
         {
             return Ok(SoraServiceLeaseStatusV1::Exhausted);
         }
@@ -2968,7 +3119,7 @@ pub struct SoraServiceManifestV1 {
     pub route: Option<SoraRouteTargetV1>,
     /// Rollout and rollback policy.
     pub rollout: SoraRolloutPolicyV1,
-    /// Hosted-service economics used for prepaid open deployment.
+    /// Operator-authorized hosting quota and unit rates.
     pub economics: SoraHttpServiceEconomicsV1,
     /// State bindings exposed to the service.
     pub state_bindings: Vec<SoraStateBindingV1>,
@@ -3185,7 +3336,7 @@ impl SoraServiceManifestV1 {
                         manifest: "sora service manifest",
                         field: "economics.prepaid_runtime_balance",
                         reason: format!(
-                            "must cover at least one billed runtime+storage block ({minimum_prepaid})"
+                            "must cover the full runtime and storage term plus one MiB of egress ({minimum_prepaid})"
                         ),
                     });
                 }
@@ -3205,18 +3356,13 @@ impl SoraServiceManifestV1 {
         let storage_bytes = per_replica_storage_bytes
             .checked_mul(u128::from(self.replicas.get()))
             .ok_or(NumericOperationError::MantissaOverflow)?;
-        let storage_gib = if storage_bytes == 0 {
-            0
-        } else {
-            storage_bytes.div_ceil(u128::from(SORA_STORAGE_BYTES_PER_GIB))
-        };
-        let storage_cost = self
-            .economics
-            .storage_price_per_gib_block
-            .try_mul_decimal(&Numeric::new(storage_gib, 0))?;
-        self.economics
-            .runtime_price_per_block
-            .checked_add(&storage_cost)
+        hosted_fixed_cost(
+            &self.economics.runtime_price_per_block,
+            &self.economics.storage_price_per_gib_block,
+            self.economics.lease_duration_blocks.get(),
+            storage_bytes,
+        )?
+        .checked_add(&self.economics.egress_price_per_mib)
     }
 }
 /// Upgrade mode for long-lived AI agent apartments.

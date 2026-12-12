@@ -3,15 +3,15 @@
 //! Replay records are security state rather than cache entries. Active records are never evicted to
 //! make room, and every credential-consumption decision or explicit prune durably advances a
 //! monotonic wall-clock high-water mark before it returns. A process-lifetime sidecar lock prevents
-//! concurrent writers from forking ledger history. Snapshots use canonical, checksum-protected
-//! Norito frames.
+//! concurrent writers from forking ledger history. The named lock is rechecked before and
+//! after snapshot publication. Losing custody invalidates the handle until the ledger is reopened.
+//! Snapshots use canonical, checksum-protected Norito frames.
 //! Loading admits only a stable direct regular file under capacity-derived byte and
 //! decoder-allocation limits.
 use super::{
     replay_lock::ExclusiveLedgerLock,
     snapshot_file::{
-        BoundedWriter, create_temporary_direct_regular_file, persist_temporary_snapshot,
-        read_optional_bounded_regular_file,
+        BoundedWriter, create_temporary_direct_regular_file, read_optional_bounded_regular_file,
     },
 };
 #[cfg(test)]
@@ -19,7 +19,7 @@ use norito::encode_canonical;
 use norito::{DecodeLimits, NoritoDeserialize, NoritoSerialize, decode_canonical_with_limits};
 #[cfg(test)]
 use std::fs;
-use std::{collections::HashMap, io, path::PathBuf};
+use std::{collections::HashMap, fmt, io, path::PathBuf};
 use thiserror::Error;
 const SNAPSHOT_VERSION_V1: u8 = 1;
 const NAMESPACE_DOMAIN_V1: &[u8] = b"iroha.soranet.replay-ledger.namespace.v1";
@@ -93,7 +93,8 @@ pub enum ReplayInsertStatus {
     Expired,
     /// The credential lifetime exceeds the ledger policy.
     TtlExceeded,
-    /// Every configured slot contains an active record.
+    /// No slot is available. Preflight also reports zero available slots after
+    /// the handle has lost exclusive custody.
     Capacity,
 }
 /// Errors surfaced by durable replay-ledger operations.
@@ -141,7 +142,7 @@ pub enum ReplayLedgerError {
     #[error("replay ledger encode error: {0}")]
     Encode(String),
 }
-#[derive(Debug, Clone, NoritoSerialize, NoritoDeserialize)]
+#[derive(Clone, NoritoSerialize, NoritoDeserialize)]
 #[norito(decode_from_slice)]
 #[derive(norito::NoritoSchema)]
 #[norito_schema(name = "iroha_crypto::soranet::replay::ReplayLedgerSnapshotV1")]
@@ -151,14 +152,13 @@ struct ReplayLedgerSnapshotV1 {
     high_watermark_ms: u64,
     entries: Vec<ReplayLedgerSnapshotEntryV1>,
 }
-#[derive(Debug, Clone, NoritoSerialize, NoritoDeserialize, norito::NoritoSchema)]
+#[derive(Clone, NoritoSerialize, NoritoDeserialize, norito::NoritoSchema)]
 #[norito_schema(name = "iroha_crypto::soranet::replay::ReplayLedgerSnapshotEntryV1")]
 struct ReplayLedgerSnapshotEntryV1 {
     id: [u8; 32],
     expires_at_ms: u64,
 }
 /// Persistent set of consumed credential identifiers with exact millisecond expiry.
-#[derive(Debug)]
 pub struct PersistentReplayLedger {
     limits: ReplayLedgerLimits,
     namespace_digest: [u8; 32],
@@ -167,6 +167,22 @@ pub struct PersistentReplayLedger {
     dirty: bool,
     ledger_lock: Option<ExclusiveLedgerLock>,
 }
+impl fmt::Debug for PersistentReplayLedger {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("PersistentReplayLedger")
+            .field("capacity", &self.capacity())
+            .field("records", &self.records.len())
+            .finish_non_exhaustive()
+    }
+}
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum OpenMode {
+    CreateNew,
+    Existing,
+    LoadOrCreate,
+}
+
 impl PersistentReplayLedger {
     /// Create an in-memory ledger for tests or non-persistent tooling.
     ///
@@ -202,8 +218,51 @@ impl PersistentReplayLedger {
         limits: ReplayLedgerLimits,
         now_ms: u64,
     ) -> Result<Self, ReplayLedgerError> {
+        Self::open(
+            path.into(),
+            namespace,
+            limits,
+            now_ms,
+            OpenMode::LoadOrCreate,
+        )
+    }
+
+    /// Enroll a fresh ledger, refusing to overwrite an existing snapshot.
+    ///
+    /// # Errors
+    /// Refuses an occupied path and all custody, namespace, resource and
+    /// durability failures described by [`Self::load`].
+    pub fn create_new(
+        path: impl Into<PathBuf>,
+        namespace: &[u8],
+        limits: ReplayLedgerLimits,
+        now_ms: u64,
+    ) -> Result<Self, ReplayLedgerError> {
+        Self::open(path.into(), namespace, limits, now_ms, OpenMode::CreateNew)
+    }
+
+    /// Reopen an enrolled ledger. Check mandatory snapshot presence under
+    /// the same exclusive lock used to validate and retain the ledger.
+    ///
+    /// # Errors
+    /// Refuses missing snapshots and all failures described by [`Self::load`].
+    pub fn open_existing(
+        path: impl Into<PathBuf>,
+        namespace: &[u8],
+        limits: ReplayLedgerLimits,
+        now_ms: u64,
+    ) -> Result<Self, ReplayLedgerError> {
+        Self::open(path.into(), namespace, limits, now_ms, OpenMode::Existing)
+    }
+
+    fn open(
+        path: PathBuf,
+        namespace: &[u8],
+        limits: ReplayLedgerLimits,
+        now_ms: u64,
+        mode: OpenMode,
+    ) -> Result<Self, ReplayLedgerError> {
         let limits = ReplayLedgerLimits::new(limits.max_entries, limits.max_ttl_ms)?;
-        let path = path.into();
         if path.as_os_str().is_empty() {
             return Err(ReplayLedgerError::PathEmpty);
         }
@@ -218,8 +277,14 @@ impl PersistentReplayLedger {
             dirty: true,
             ledger_lock: Some(ledger_lock),
         };
-        ledger.load_from_disk(now_ms)?;
+        ledger.load_from_disk(now_ms, mode)?;
         Ok(ledger)
+    }
+    fn require_owned(&mut self) -> Result<(), ReplayLedgerError> {
+        if let Some(lock) = &mut self.ledger_lock {
+            lock.require_owned().map_err(|error| io_error(&error))?;
+        }
+        Ok(())
     }
     /// Atomically consume `id` until `expires_at_ms`.
     ///
@@ -228,15 +293,16 @@ impl PersistentReplayLedger {
     ///
     /// # Errors
     ///
-    /// Returns [`ReplayLedgerError`] when the durable snapshot cannot be
-    /// updated. The in-memory record remains present after a persistence error,
-    /// so the running process cannot accidentally accept a retry.
+    /// Returns [`ReplayLedgerError`] when custody fails or the durable snapshot
+    /// cannot be updated. An ordinary failed write retains the in-memory record.
+    /// Losing the named lock permanently disables consumption on this handle.
     pub fn insert(
         &mut self,
         id: [u8; 32],
         expires_at_ms: u64,
         now_ms: u64,
     ) -> Result<ReplayInsertStatus, ReplayLedgerError> {
+        self.require_owned()?;
         let effective_now_ms = self.observe_now(now_ms);
         if expires_at_ms <= effective_now_ms {
             if self.dirty {
@@ -280,9 +346,17 @@ impl PersistentReplayLedger {
     ///
     /// This is intended for callers that install their own bounded pending set
     /// before expensive work and later call [`Self::insert`] only at the
-    /// durable commit point. `Accepted` means eligible, not consumed.
+    /// durable commit point. `Accepted` means eligible, not consumed. This check
+    /// performs no I/O. Only [`Self::insert`] revalidates the sidecar on disk.
     #[must_use]
     pub fn preflight(&self, id: &[u8; 32], expires_at_ms: u64, now_ms: u64) -> ReplayInsertStatus {
+        if self
+            .ledger_lock
+            .as_ref()
+            .is_some_and(ExclusiveLedgerLock::is_poisoned)
+        {
+            return ReplayInsertStatus::Capacity;
+        }
         let effective_now_ms = self.effective_now(now_ms);
         if expires_at_ms <= effective_now_ms {
             return ReplayInsertStatus::Expired;
@@ -327,8 +401,9 @@ impl PersistentReplayLedger {
     ///
     /// # Errors
     ///
-    /// Returns [`ReplayLedgerError`] when a changed snapshot cannot be made durable.
+    /// Returns [`ReplayLedgerError`] on lost custody or failed persistence.
     pub fn purge_expired(&mut self, now_ms: u64) -> Result<usize, ReplayLedgerError> {
+        self.require_owned()?;
         let before = self.records.len();
         let effective_now_ms = self.observe_now(now_ms);
         self.prune_expired_in_memory(effective_now_ms);
@@ -338,7 +413,7 @@ impl PersistentReplayLedger {
         }
         Ok(removed)
     }
-    fn load_from_disk(&mut self, now_ms: u64) -> Result<(), ReplayLedgerError> {
+    fn load_from_disk(&mut self, now_ms: u64, mode: OpenMode) -> Result<(), ReplayLedgerError> {
         let ledger_lock = self
             .ledger_lock
             .as_ref()
@@ -351,8 +426,18 @@ impl PersistentReplayLedger {
         )
         .map_err(|error| ReplayLedgerError::Snapshot(error.to_string()))?
         else {
+            if mode == OpenMode::Existing {
+                return Err(ReplayLedgerError::Snapshot(
+                    "required snapshot is missing".to_owned(),
+                ));
+            }
             return self.persist();
         };
+        if mode == OpenMode::CreateNew {
+            return Err(ReplayLedgerError::Snapshot(
+                "ledger already exists".to_owned(),
+            ));
+        }
         if bytes.is_empty() {
             return Err(ReplayLedgerError::Snapshot("snapshot is empty".to_owned()));
         }
@@ -428,7 +513,7 @@ impl PersistentReplayLedger {
         self.high_watermark_ms
     }
     fn persist(&mut self) -> Result<(), ReplayLedgerError> {
-        let Some(ledger_lock) = &self.ledger_lock else {
+        let Some(ledger_lock) = &mut self.ledger_lock else {
             self.dirty = false;
             return Ok(());
         };
@@ -468,12 +553,8 @@ impl PersistentReplayLedger {
             .as_file()
             .sync_all()
             .map_err(|error| io_error(&error))?;
-        persist_temporary_snapshot(temporary, ledger_lock.custody(), "replay ledger snapshot")
-            .map_err(|error| io_error(&error))?;
-        #[cfg(unix)]
         ledger_lock
-            .custody()
-            .sync_parent()
+            .publish(temporary, "replay ledger snapshot")
             .map_err(|error| io_error(&error))?;
         self.dirty = false;
         Ok(())
@@ -632,6 +713,32 @@ mod tests {
             ledger.preflight(&second, 1_101, 100),
             ReplayInsertStatus::TtlExceeded
         );
+    }
+    #[test]
+    fn strict_enrollment_never_resets_missing_or_occupied_ledgers() {
+        let directory = tempdir().unwrap();
+        let path = directory.path().join("read-tickets.norito");
+        let create = || PersistentReplayLedger::create_new(&path, NAMESPACE, limits(4), 10);
+        let resume = || PersistentReplayLedger::open_existing(&path, NAMESPACE, limits(4), 20);
+        assert!(resume().is_err());
+        assert!(!path.exists());
+        let mut ledger = create().unwrap();
+        assert_eq!(
+            ledger.insert([3; 32], 500, 10).unwrap(),
+            ReplayInsertStatus::Accepted
+        );
+        assert!(resume().is_err());
+        drop(ledger);
+        let saved = fs::read(&path).unwrap();
+        assert!(create().is_err());
+        assert_eq!(fs::read(&path).unwrap(), saved);
+        assert_eq!(
+            resume().unwrap().preflight(&[3; 32], 500, 20),
+            ReplayInsertStatus::Duplicate
+        );
+        fs::remove_file(&path).unwrap();
+        assert!(resume().is_err());
+        assert!(!path.exists());
     }
     #[test]
     fn durable_ledger_rejects_replay_after_restart() {
@@ -864,6 +971,65 @@ mod tests {
         drop(first);
         PersistentReplayLedger::load(&path, NAMESPACE, limits(4), 10)
             .expect("lock released on drop");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn replaced_lock_permanently_refuses_consumption_and_pruning() {
+        let directory = tempdir().unwrap();
+        let path = directory.path().join("tickets.nrt");
+        let sidecar = directory.path().join("tickets.nrt.lock");
+        let saved = directory.path().join("saved.lock");
+        let mut stale =
+            PersistentReplayLedger::create_new(&path, NAMESPACE, limits(4), 10).unwrap();
+        fs::rename(&sidecar, &saved).unwrap();
+        let mut current =
+            PersistentReplayLedger::open_existing(&path, NAMESPACE, limits(4), 20).unwrap();
+        assert_eq!(
+            current.insert([7; 32], 500, 20).unwrap(),
+            ReplayInsertStatus::Accepted
+        );
+        let committed = fs::read(&path).unwrap();
+        assert!(matches!(
+            stale.insert([8; 32], 500, 30),
+            Err(ReplayLedgerError::Io(_))
+        ));
+        assert_eq!(fs::read(&path).unwrap(), committed);
+        drop(current);
+        fs::rename(saved, sidecar).unwrap();
+
+        assert_ne!(
+            stale.preflight(&[7; 32], 500, 40),
+            ReplayInsertStatus::Accepted
+        );
+        assert!(stale.insert([7; 32], 500, 40).is_err());
+        assert!(stale.purge_expired(600).is_err());
+        assert_eq!(fs::read(&path).unwrap(), committed);
+        drop(stale);
+        let mut recovered =
+            PersistentReplayLedger::open_existing(&path, NAMESPACE, limits(4), 40).unwrap();
+        assert_eq!(
+            recovered.insert([7; 32], 500, 40).unwrap(),
+            ReplayInsertStatus::Duplicate
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ledger_debug_only_reports_capacity_and_count() {
+        let directory = tempdir().unwrap();
+        let path = directory.path().join("sensitive-operator-path.nrt");
+        let mut ledger =
+            PersistentReplayLedger::create_new(path, NAMESPACE, limits(4), 100).unwrap();
+        ledger.insert([0xAB; 32], 1013, 101).unwrap();
+        assert_eq!(
+            format!("{ledger:?}"),
+            "PersistentReplayLedger { capacity: 4, records: 1, .. }"
+        );
+        let pretty = format!("{ledger:#?}");
+        assert!(!pretty.contains("sensitive-operator-path"));
+        assert!(!pretty.contains("1013"));
+        assert!(!pretty.contains("171"));
     }
 }
 

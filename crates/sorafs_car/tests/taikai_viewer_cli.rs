@@ -1,3 +1,4 @@
+//! End-to-end offline publisher and viewer telemetry fixture.
 #![cfg(feature = "cli")]
 use iroha_data_model::taikai::{
     CEK_ROTATION_RECEIPT_VERSION_V1, CekRotationReceiptV1, TaikaiEventId, TaikaiStreamId,
@@ -90,6 +91,18 @@ fn taikai_viewer_emits_metrics_and_summary() -> Result<(), Box<dyn Error>> {
         String::from_utf8_lossy(&output.stderr)
     );
     let envelope_primary = out_dir.join("sample_segment_0001.norito");
+    let bundle_summary: json::Value = json::from_slice(&fs::read(&summary_path)?)?;
+    let primary = &bundle_summary.as_array().expect("publisher summary array")[0];
+    assert_eq!(
+        primary["ingest"]["da_chunk_size"],
+        json::Value::from(262_144_u64)
+    );
+    assert!(
+        primary["chunk"]["count"]
+            .as_u64()
+            .is_some_and(|count| count > 0)
+    );
+    assert_eq!(primary["track"]["resolution"].as_str(), Some("1920x1080"));
     let car_primary = out_dir.join("sample_segment_0001.car");
     let envelope_ladder = out_dir.join("sample_segment_0001_720p.norito");
     let car_ladder = out_dir.join("sample_segment_0001_720p.car");
@@ -182,6 +195,8 @@ fn taikai_viewer_emits_metrics_and_summary() -> Result<(), Box<dyn Error>> {
     );
     let summary_raw = fs::read(&viewer_summary)?;
     let summary: json::Value = json::from_slice(&summary_raw)?;
+    assert_eq!(summary["verification"].as_str(), Some("offline_fixture"));
+    assert_eq!(summary["timeline_gaps"].as_u64(), Some(0));
     assert_eq!(
         summary["pq_health_percent"],
         json::Value::from(87.5f64),

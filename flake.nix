@@ -243,7 +243,7 @@
             ])
           ];
           buildPhase = ''
-            cargo test -p iroha_crypto --test merkle_shielded_golden -- -q
+            bash scripts/ci_check_shielded_merkle.sh -- -q
           '';
           installPhase = ''
             mkdir -p $out

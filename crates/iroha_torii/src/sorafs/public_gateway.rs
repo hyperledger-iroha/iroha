@@ -23,7 +23,9 @@ use std::{
 };
 use tokio::sync::{Semaphore, SemaphorePermit};
 
-use crate::{JsonBody, SharedAppState, json_entry, json_object};
+use crate::{JsonBody, SharedAppState};
+#[cfg(not(feature = "app_api"))]
+use crate::{json_entry, json_object};
 
 const MAX_PUBLIC_GATEWAY_INFLIGHT: usize = 64;
 #[cfg(not(feature = "app_api"))]
@@ -39,13 +41,24 @@ const CLIENT_STORAGE_TOKEN_HEADERS: [&str; 2] = ["x-sorafs-stream-token", "x-sor
 static PUBLIC_GATEWAY_INFLIGHT: LazyLock<Semaphore> =
     LazyLock::new(|| Semaphore::new(MAX_PUBLIC_GATEWAY_INFLIGHT));
 
+/// An admitted CID is absent locally. A gateway may distinguish this from a
+/// policy refusal or an unavailable compliance controller, even on HTTP 503.
+pub(crate) fn missing_local_content(mut response: Response) -> Response {
+    response.headers_mut().insert(
+        "x-sorafs-origin-availability",
+        HeaderValue::from_static("missing"),
+    );
+    response.headers_mut().insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("private, no-store"),
+    );
+    response
+}
+
 fn json_error(status: StatusCode, code: &'static str, message: impl Into<String>) -> Response {
     (
         status,
-        JsonBody(json_object(vec![
-            json_entry("error", code),
-            json_entry("message", &(message.into())),
-        ])),
+        JsonBody(iroha_torii_shared::ErrorEnvelope::new(code, message)),
     )
         .into_response()
 }
@@ -343,6 +356,9 @@ fn node_storage_error_response(error: NodeStorageError) -> Response {
             "content_not_found",
             "the requested SoraFS content is not locally available",
         ),
+        NodeStorageError::Storage(StorageError::PayloadUnavailable { .. }) => {
+            super::gateway_errors::payload_quarantined()
+        }
         NodeStorageError::Storage(_) | NodeStorageError::Scheduler(_) => json_error(
             StatusCode::SERVICE_UNAVAILABLE,
             "storage_unavailable",
@@ -423,17 +439,28 @@ fn resolve_local_cid(state: &SharedAppState, cid: &str) -> Result<Arc<StoredMani
             "content CID must use its canonical spelling",
         )
     })?;
-    state
+    if let Some(stored) = state
         .sorafs_node
         .manifest_metadata_by_cid(&cid_bytes)
         .map_err(node_storage_error_response)?
-        .ok_or_else(|| {
-            json_error(
-                StatusCode::NOT_FOUND,
-                "content_not_found",
-                "the requested SoraFS content is not locally available",
-            )
-        })
+    {
+        return Ok(stored);
+    }
+    let observed_at_unix = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(|_| compliance_unavailable_response())?
+        .as_secs();
+    enforce_compliance_subject(
+        state,
+        sorafs_manifest::gateway_compliance::GatewayComplianceSubjectKindV1::Cid,
+        cid,
+        observed_at_unix,
+    )?;
+    Err(missing_local_content(json_error(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "content_not_local",
+        "the requested SoraFS content is not locally available",
+    )))
 }
 
 #[cfg(not(feature = "app_api"))]
@@ -661,63 +688,10 @@ fn effective_remote(headers: &HeaderMap) -> Result<SocketAddr, Response> {
 }
 
 #[cfg(not(feature = "app_api"))]
-fn policy_violation_response(violation: super::gateway::PolicyViolation) -> Response {
-    use super::gateway::{PolicyViolation, RateLimitError};
-    match violation {
-        PolicyViolation::ManifestEnvelopeMissing => json_error(
-            StatusCode::PRECONDITION_REQUIRED,
-            "manifest_envelope_required",
-            "manifest envelope validation failed",
-        ),
-        PolicyViolation::MissingProviderId => json_error(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "provider_id_unavailable",
-            "the local provider identity is unavailable",
-        ),
-        PolicyViolation::AdmissionUnavailable => json_error(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "admission_unavailable",
-            "the provider admission registry is unavailable",
-        ),
-        PolicyViolation::ProviderNotAdmitted { .. } => json_error(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "provider_not_admitted",
-            "the local provider is not admitted by governance",
-        ),
-        PolicyViolation::RateLimited(error) => {
-            let retry_after = match error {
-                RateLimitError::Limited { retry_after } => Some(retry_after),
-                RateLimitError::Banned { retry_after } => retry_after,
-            };
-            let mut response = json_error(
-                StatusCode::TOO_MANY_REQUESTS,
-                "rate_limited",
-                "the public SoraFS gateway rate limit was exceeded",
-            );
-            if let Some(retry_after) = retry_after {
-                let seconds = retry_after.as_secs().max(1).to_string();
-                if let Ok(value) = HeaderValue::from_str(&seconds) {
-                    response.headers_mut().insert(header::RETRY_AFTER, value);
-                }
-            }
-            response
-        }
-    }
-}
-
-#[cfg(not(feature = "app_api"))]
-fn compliance_unavailable_response() -> Response {
-    let mut response = json_error(
-        StatusCode::SERVICE_UNAVAILABLE,
-        "gateway_compliance_unavailable",
-        "the governed SoraFS gateway compliance policy is unavailable",
-    );
-    response.headers_mut().insert(
-        header::CACHE_CONTROL,
-        HeaderValue::from_static("private, no-store, max-age=0"),
-    );
-    response
-}
+use super::gateway_errors::{
+    compliance_unavailable as compliance_unavailable_response,
+    policy_violation as policy_violation_response,
+};
 
 #[cfg(not(feature = "app_api"))]
 fn enforce_compliance_subject(
@@ -767,20 +741,7 @@ fn compliance_decision_response(
             let digest = decision
                 .catalog_digest
                 .ok_or_else(compliance_unavailable_response)?;
-            let mut response = (
-                StatusCode::UNAVAILABLE_FOR_LEGAL_REASONS,
-                JsonBody(json_object(vec![
-                    json_entry("error", "gateway_compliance_denied"),
-                    json_entry("source", &(source)),
-                    json_entry("catalog_digest_hex", &(hex::encode(digest))),
-                ])),
-            )
-                .into_response();
-            response.headers_mut().insert(
-                header::CACHE_CONTROL,
-                HeaderValue::from_static("private, no-store, max-age=0"),
-            );
-            Err(response)
+            Err(super::gateway_errors::compliance_denied(source, digest))
         }
         _ => Err(compliance_unavailable_response()),
     }
@@ -996,6 +957,10 @@ async fn handle_get_sorafs_site_path_inner(
         response.headers_mut().insert(
             header::HeaderName::from_static(super::HEADER_SORA_CONTENT_CID),
             value,
+        );
+        response.headers_mut().insert(
+            header::CACHE_CONTROL,
+            HeaderValue::from_static("private, no-store"),
         );
     }
     response
@@ -1381,7 +1346,7 @@ async fn handle_get_sorafs_cid_path_inner(
         }
         response.headers_mut().insert(
             header::CACHE_CONTROL,
-            HeaderValue::from_static("public, max-age=31536000, immutable"),
+            HeaderValue::from_static("private, no-store"),
         );
     }
     response
@@ -1390,6 +1355,22 @@ async fn handle_get_sorafs_cid_path_inner(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn missing_content_signal_is_distinct_from_generic_unavailability() {
+        let busy = json_error(StatusCode::SERVICE_UNAVAILABLE, "gateway_busy", "busy");
+        assert!(!busy.headers().contains_key("x-sorafs-origin-availability"));
+        let missing = missing_local_content(json_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "content_not_local",
+            "missing",
+        ));
+        assert_eq!(missing.headers()["x-sorafs-origin-availability"], "missing");
+        assert_eq!(
+            missing.headers()[header::CACHE_CONTROL],
+            "private, no-store"
+        );
+    }
 
     #[test]
     fn public_gateway_rejects_both_client_storage_token_headers() {
@@ -1583,7 +1564,7 @@ mod tests {
         let response = policy_violation_response(PolicyViolation::ProviderNotAdmitted {
             provider_id: [0xCD; 32],
         });
-        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(response.status(), StatusCode::PRECONDITION_FAILED);
 
         let response = policy_violation_response(PolicyViolation::RateLimited(
             super::super::gateway::RateLimitError::Banned {

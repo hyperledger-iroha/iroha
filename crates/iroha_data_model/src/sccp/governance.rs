@@ -120,16 +120,18 @@ pub enum SccpGovernanceSubjectV1 {
 #[norito(tag = "at", content = "detail")]
 #[norito_schema(name = "iroha_data_model::sccp::governance::SccpDeploymentProgressV1")]
 pub enum SccpDeploymentProgressV1 {
-    /// The deployment reached this genuine retained committee generation.
+    /// A retained generation reviewed as a lower bound. Advancing the floor also
+    /// requires installation at or above it proven by the current light client.
     #[codec(index = 0)]
     #[norito(rename = "generation")]
     Generation {
-        /// Generation reached by the deployment.
+        /// Minimum generation reached by the deployment.
         generation: u64,
         /// Exact root of the retained original generation.
         committee_root: [u8; 32],
     },
-    /// The deployment is permanently frozen at a genuine generation.
+    /// The deployment is permanently frozen. Requires an authenticated frozen void
+    /// for this revision under the current unfrozen client and Parliament's history review.
     #[codec(index = 1)]
     #[norito(rename = "frozen")]
     Frozen,
@@ -435,8 +437,8 @@ pub struct SccpInitializeLightClientActionV1 {
     pub bootstrap: SccpLcBootstrapV1,
 }
 
-/// `InstallTrustedCheckpoint`: write a Parliament checkpoint exempt from the weak-subjectivity
-/// bound.
+/// `InstallTrustedCheckpoint`: permanently pin an exact, authenticated historical checkpoint
+/// of a non-frozen ETH or BSC client. A missing anchor first needs a verified backfill.
 #[derive(
     Debug,
     Clone,

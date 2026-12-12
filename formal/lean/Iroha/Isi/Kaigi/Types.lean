@@ -60,13 +60,24 @@ structure Record where
   participants : List AccountId
   /-- Accounts with participant metadata. -/
   noted : List AccountId
-  /-- Title, description, metadata, gas rate, schedule and room policy. -/
+  /-- Title, description, metadata and schedule. -/
   rest : Nat
+  authenticated : Bool
+  /-- One-use pending invitations for authenticated rooms, bans for public ones. -/
+  admission : List AccountId
+  rate : Nat
   deriving DecidableEq, Repr
 
+/-- An active call can be closed without a host after 24 hours of ledger time. -/
+def callExpiry (r : Record) : Nat := min u64Max (r.createdAt + 86400000)
+
+def relayLeaseMs : Nat := 3600000
+
+/-- The descriptor and its protected operator lease in the same domain. -/
 structure Relay where
   key : Nat
   bandwidth : Nat
+  leaseExpiry : Nat
   deriving DecidableEq, Repr
 
 structure Feedback where
@@ -124,6 +135,8 @@ structure Pure where
   feedbackSize : AccountId → Feedback → Nat
   /-- The HPKE descriptor has a known suite and its exact length. -/
   keyOk : Nat → Bool
+  /-- The subject-local precondition digest, absent for join and live for leave. -/
+  participantRoot : Nat → CallId → AccountId → AccountId → Nat → Option Nat → Nat
   /-- Full verification of an authorization or usage proof against its ledger context. -/
   verifyAuth : ProofBytes → AuthContext → Nat → Nat → Bool
   verifyUsage : ProofBytes → CallId → AccountId → Nat → Nat → Nat → Nat → Nat → Nat → Bool
@@ -152,6 +165,7 @@ def seatsValid (ss : List Seat) : Bool :=
 
 /-- `validate_kaigi_record_v1`. -/
 def Record.valid (p : Pure) (r : Record) : Bool :=
+  decide (r.admission.length ≤ maxParticipants) && decide r.admission.Nodup &&
   r.limit.all (fun n => n != 0 && decide (n ≤ maxParticipants)) &&
   decide (r.participants.length ≤ r.capacity) && ordered r.participants &&
   !r.participants.contains r.host && r.billing.all (· == r.host) &&
@@ -159,9 +173,10 @@ def Record.valid (p : Pure) (r : Record) : Bool :=
   decide (r.nullifiers.length ≤ maxNullifiers) && decide r.nullifiers.Nodup &&
   decide (r.usage.length ≤ maxUsage) && decide r.usage.Nodup &&
   r.root == p.rosterRoot r.roster &&
+  r.manifest.all (fun m => decide (r.createdAt < m.expiry ∧ m.expiry ≤ callExpiry r)) &&
   (match r.ended, r.endedAt with
     | false, none => true
-    | true, some t => decide (r.createdAt ≤ t)
+    | true, some t => decide (r.createdAt ≤ t ∧ t ≤ callExpiry r ∧ r.duration ≤ t - r.createdAt)
     | _, _ => false) &&
   (if r.isPrivate then
     r.hostCommitment.any (fun c => !r.roster.contains c) && !r.nullifiers.isEmpty &&
@@ -174,7 +189,9 @@ def Record.valid (p : Pure) (r : Record) : Bool :=
     r.seats.isEmpty) &&
   decide (r.noted.length ≤ r.capacity + 1) &&
   r.noted.all (fun a => a == r.host || r.participants.contains a) &&
-  (!r.isPrivate || r.segments == r.usage.length)
+  (!r.isPrivate || r.segments == r.usage.length) &&
+  decide (r.duration ≤ 86400000 ∧ r.gas = (r.duration * r.rate + 59999) / 60000 ∧
+    r.segments ≤ r.duration ∧ (r.segments = 0 → r.duration = 0))
 
 /-- `active_call_dependency_accounts`. -/
 def Record.dependents (r : Record) : List AccountId :=

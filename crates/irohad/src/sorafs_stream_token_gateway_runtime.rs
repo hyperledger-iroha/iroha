@@ -288,7 +288,7 @@ mod tests {
         {
             Ok(self.readback.clone())
         }
-        fn pending_for_background(
+        fn pending_for_reconciliation(
             &self,
             max_items: u32,
             deadline: std::time::Instant,

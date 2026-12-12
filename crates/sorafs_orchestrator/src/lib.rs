@@ -4,11 +4,14 @@ use futures::future::join_all;
 use iroha_crypto::Hash;
 use iroha_data_model::soranet::privacy_metrics::{
     SoranetPrivacyEventKindV1, SoranetPrivacyEventV1, SoranetPrivacyHandshakeFailureV1,
-    SoranetPrivacyModeV1, SoranetPrivacyPrioShareV1,
+    SoranetPrivacyModeV1,
 };
 use iroha_telemetry::{
     metrics::global_or_default,
-    privacy::{PrivacyBucketConfig, PrivacyConfigError, SoranetSecureAggregator},
+    privacy::{
+        MAX_PRIVACY_RESPONSE_BYTES, PrivacyBucketConfig, PrivacyConfigError,
+        SoranetSecureAggregator, privacy_payload_shape_is_bounded,
+    },
 };
 use norito::json;
 use rand::{rand_core::TryCryptoRng, rngs::SysRng};
@@ -80,9 +83,6 @@ const HARD_MAX_PROVIDER_METADATA_TEXT_BYTES: usize = 1024;
 const HARD_MAX_PRIVACY_ENDPOINTS: usize = 64;
 const HARD_MAX_PRIVACY_URL_BYTES: usize = 2048;
 const HARD_MAX_PRIVACY_ALIAS_BYTES: usize = 256;
-const HARD_MAX_PRIVACY_RESPONSE_BYTES: usize = 1024 * 1024;
-const HARD_MAX_PRIVACY_PAYLOAD_LINES: usize = 4096;
-const HARD_MAX_PRIVACY_LINE_BYTES: usize = 16 * 1024;
 const HARD_MAX_DNS_ANSWERS: usize = 16;
 const OUTBOUND_DNS_TIMEOUT: Duration = Duration::from_secs(10);
 const MIN_PRIVACY_POLL_INTERVAL: Duration = Duration::from_secs(1);
@@ -301,9 +301,9 @@ use crate::proxy::{
 };
 use compliance::{CompliancePolicy, ComplianceReason};
 use soranet::{
-    CircuitEvent, CircuitId, CircuitInfo, CircuitManager, CircuitManagerConfig,
-    CircuitManagerError, CircuitRotationRecord, GuardCapabilityComponents, GuardRecord, GuardSet,
-    RelayDescriptor, RelayDirectory, RelayDirectoryValidityError, RelayPathHint,
+    CircuitEvent, CircuitId, CircuitManager, CircuitManagerConfig, CircuitManagerError,
+    CircuitRotationRecord, GuardCapabilityComponents, GuardRecord, GuardSet, RelayDescriptor,
+    RelayDirectory, RelayDirectoryValidityError, RelayPathHint, RoutePlan,
 };
 /// Convenient re-exports for downstream callers.
 pub mod prelude {
@@ -329,13 +329,12 @@ pub mod prelude {
             ProxyClientCapabilityHex,
         },
         soranet::{
-            CircuitEvent, CircuitId, CircuitInfo, CircuitLatencySnapshot, CircuitManager,
-            CircuitManagerConfig, CircuitManagerError, CircuitRetirementReason,
-            CircuitRotationRecord, Endpoint, ExitDemotion, ExitDemotionReason,
-            GUARD_CACHE_MAX_BYTES_V1, GUARD_CACHE_MAX_GUARDS_V1, GuardCacheKey, GuardCacheKeyError,
-            GuardRecord, GuardRetention, GuardSelector, GuardSet, PathHintReport, PathMetadata,
-            RelayDescriptor, RelayDirectory, RelayDirectoryValidityError, RelayPathHint,
-            RelayRoles,
+            CircuitEvent, CircuitId, CircuitLatencySnapshot, CircuitManager, CircuitManagerConfig,
+            CircuitManagerError, CircuitRetirementReason, CircuitRotationRecord, Endpoint,
+            ExitDemotion, ExitDemotionReason, GUARD_CACHE_MAX_BYTES_V1, GUARD_CACHE_MAX_GUARDS_V1,
+            GuardCacheKey, GuardCacheKeyError, GuardRecord, GuardRetention, GuardSelector,
+            GuardSet, PathHintReport, PathMetadata, RelayDescriptor, RelayDirectory,
+            RelayDirectoryValidityError, RelayPathHint, RelayRoles, RoutePlan,
         },
         treasury::{
             AdjustmentKind, AdjustmentRequest, DisputeId, DisputeOutcome, DisputeResolution,
@@ -363,10 +362,10 @@ pub mod prelude {
 /// Outcome captured after reconciling the circuit manager with the current SoraNet state.
 #[derive(Debug, Clone, PartialEq)]
 pub struct CircuitRefreshReport {
-    /// Lifecycle events generated while updating circuits.
+    /// Lifecycle events generated while selecting routes.
     pub events: Vec<CircuitEvent>,
-    /// Snapshot of active circuits after reconciliation.
-    pub active: Vec<CircuitInfo>,
+    /// Selected paths after reconciliation. No transport has been established.
+    pub planned: Vec<RoutePlan>,
     /// Rotation records accumulated by the circuit manager.
     pub rotation_history: Vec<CircuitRotationRecord>,
 }
@@ -542,6 +541,12 @@ pub enum OrchestratorError {
     /// Circuit lifecycle manager failed to reconcile SoraNet circuits.
     #[error("failed to refresh soranet circuits: {0}")]
     Circuit(#[source] CircuitManagerError),
+    /// Strict requests require a route established by an authenticated SoraNet transport.
+    #[error("soranet-strict requires an established SoraNet route unavailable to this fetcher")]
+    EstablishedRouteRequired,
+    /// A direct-only compliance rule conflicts with a mandatory SoraNet route.
+    #[error("soranet-strict conflicts with direct-only compliance policy ({0:?})")]
+    TransportComplianceConflict(ComplianceReason),
     /// Sticky guard state was supplied without a current independently authenticated directory.
     #[error("guard state requires a current independently authenticated relay directory")]
     GuardDirectoryRequired,
@@ -690,6 +695,39 @@ pub struct OrchestratorConfig {
     pub privacy_events: Option<PrivacyEventsConfig>,
 }
 impl OrchestratorConfig {
+    /// Whether any configured transport requirement prohibits a direct request.
+    #[must_use]
+    pub fn requires_established_route(&self) -> bool {
+        self.transport_policy
+            .requires_established_route(self.policy_override.transport_policy, self.write_mode)
+    }
+
+    // HTTPS and generic callbacks cannot bind all reads to an authenticated route.
+    // DirectoryChain::fetch_private owns circuit establishment for public pinned reads.
+    fn admit_fetch_transport(
+        &self,
+        plan: &CarBuildPlan,
+    ) -> Result<(TransportPolicy, Option<ComplianceReason>), OrchestratorError> {
+        let reason = self
+            .compliance
+            .decision_for_digest(plan.payload_digest.as_bytes())
+            .reason();
+        if self.requires_established_route() {
+            return Err(match reason {
+                Some(reason) => OrchestratorError::TransportComplianceConflict(reason),
+                None => OrchestratorError::EstablishedRouteRequired,
+            });
+        }
+        let transport = if reason.is_some() {
+            TransportPolicy::DirectOnly
+        } else {
+            self.policy_override
+                .transport_policy
+                .unwrap_or(self.transport_policy)
+        };
+        Ok((transport, reason))
+    }
+
     /// Attach a telemetry region label used when emitting metrics.
     #[must_use]
     pub fn with_telemetry_region(mut self, region: impl Into<String>) -> Self {
@@ -1073,7 +1111,23 @@ pub mod bindings {
         }
         Value::Object(root)
     }
+    fn check_config_fields(
+        object: &Map,
+        section: &str,
+        allowed: &[&str],
+    ) -> Result<(), ConfigJsonError> {
+        if object.keys().any(|key| !allowed.contains(&key.as_str())) {
+            return Err(ConfigJsonError::new(format!(
+                "unsupported field in {section}"
+            )));
+        }
+        Ok(())
+    }
     /// Parse an [`OrchestratorConfig`] from a Norito JSON value.
+    ///
+    /// Transport and write policies belong at the root, with an optional
+    /// `policy_override.transport_policy`. Reject misplaced or misspelled
+    /// options before the default policy can allow direct access.
     pub fn config_from_json(value: &Value) -> Result<OrchestratorConfig, ConfigJsonError> {
         let root = value
             .as_object()
@@ -1083,6 +1137,28 @@ pub mod bindings {
                 "taikai_cache was removed from the V1 orchestrator configuration",
             ));
         }
+        check_config_fields(
+            root,
+            "orchestrator config",
+            &[
+                "scoreboard",
+                "fetch",
+                "telemetry_region",
+                "max_providers",
+                "rollout_phase",
+                "anonymity_policy",
+                "anonymity_policy_override",
+                "transport_policy",
+                "policy_override",
+                "write_mode",
+                "compliance",
+                "relay_path_hints",
+                "privacy_events",
+                "circuit_manager",
+                "local_proxy",
+                "downgrade_remediation",
+            ],
+        )?;
         let mut config = OrchestratorConfig::default();
         if let Some(scoreboard_value) = root.get("scoreboard") {
             let scoreboard = scoreboard_value
@@ -1133,6 +1209,21 @@ pub mod bindings {
             let fetch = fetch_value
                 .as_object()
                 .ok_or_else(|| ConfigJsonError::new("fetch must be a JSON object"))?;
+            check_config_fields(
+                fetch,
+                "fetch",
+                &[
+                    "max_payload_bytes",
+                    "max_metadata_entries",
+                    "max_buffered_bytes",
+                    "session_timeout_secs",
+                    "verify_lengths",
+                    "verify_digests",
+                    "retry_budget",
+                    "provider_failure_threshold",
+                    "global_parallel_limit",
+                ],
+            )?;
             if let Some(value) = fetch.get("max_payload_bytes") {
                 config.fetch.max_payload_bytes =
                     value.as_u64().filter(|value| *value != 0).ok_or_else(|| {
@@ -1406,6 +1497,11 @@ pub mod bindings {
                 let override_obj = override_value.as_object().ok_or_else(|| {
                     ConfigJsonError::new("policy_override must be an object or null")
                 })?;
+                check_config_fields(
+                    override_obj,
+                    "policy_override",
+                    &["transport_policy", "anonymity_policy"],
+                )?;
                 let mut overrides = PolicyOverride::default();
                 if let Some(label) = override_obj.get("transport_policy") {
                     let label = label.as_str().ok_or_else(|| {
@@ -1436,6 +1532,17 @@ pub mod bindings {
             let compliance = compliance_value.as_object().ok_or_else(|| {
                 ConfigJsonError::new("compliance must be a JSON object when present")
             })?;
+            check_config_fields(
+                compliance,
+                "compliance",
+                &[
+                    "operator_jurisdictions",
+                    "jurisdiction_opt_outs",
+                    "blinded_cid_opt_outs",
+                    "audit_contacts",
+                    "attestations",
+                ],
+            )?;
             let mut policy = CompliancePolicy::default();
             if let Some(jurisdictions) = compliance.get("operator_jurisdictions") {
                 let array = jurisdictions.as_array().ok_or_else(|| {
@@ -1894,6 +2001,26 @@ pub mod bindings {
             if proxy_value.is_null() {
                 config.local_proxy = None;
             } else {
+                let proxy = proxy_value
+                    .as_object()
+                    .ok_or_else(|| ConfigJsonError::new("local_proxy must be an object or null"))?;
+                check_config_fields(
+                    proxy,
+                    "local_proxy",
+                    &[
+                        "bind_addr",
+                        "telemetry_label",
+                        "guard_cache_key_hex",
+                        "emit_browser_manifest",
+                        "proxy_mode",
+                        "prewarm_circuits",
+                        "max_streams_per_circuit",
+                        "circuit_ttl_hint_secs",
+                        "norito_bridge",
+                        "car_bridge",
+                        "kaigi_bridge",
+                    ],
+                )?;
                 let proxy_cfg: LocalQuicProxyConfig = norito::json::from_value(proxy_value.clone())
                     .map_err(|err| {
                         ConfigJsonError::new(format!("local_proxy configuration invalid: {err}"))
@@ -2247,7 +2374,11 @@ impl Orchestrator {
             .circuit_manager
             .clone()
             .map(|cfg| Arc::new(Mutex::new(CircuitManager::new(cfg))));
-        let proxy_runtime = match config.local_proxy.clone() {
+        let proxy_runtime = match config
+            .local_proxy
+            .clone()
+            .filter(|_| !config.requires_established_route())
+        {
             Some(proxy_cfg) => {
                 let label = proxy_cfg
                     .telemetry_label
@@ -2369,36 +2500,36 @@ impl Orchestrator {
             .config
             .write_mode
             .apply(self.config.transport_policy, self.config.anonymity_policy);
-        let (events, active, rotation_history) = {
+        let (events, planned, rotation_history) = {
             let mut manager = manager
                 .lock()
                 .expect("soranet circuit manager mutex poisoned");
             let events = manager
                 .refresh(directory, guard_set, now_unix, policy)
                 .map_err(OrchestratorError::Circuit)?;
-            let active = manager.active_circuits();
+            let planned = manager.planned_routes();
             let rotation_history = manager.rotation_history().to_vec();
-            (events, active, rotation_history)
+            (events, planned, rotation_history)
         };
         Ok(Some(CircuitRefreshReport {
             events,
-            active,
+            planned,
             rotation_history,
         }))
     }
-    /// Refreshes circuits using `SystemTime::now()` as the reference timestamp.
+    /// Refreshes route plans using `SystemTime::now()` as the reference timestamp.
     pub fn reconcile_circuits(&self) -> Result<Option<CircuitRefreshReport>, OrchestratorError> {
         self.reconcile_circuits_at(SystemTime::now())
     }
-    /// Returns the currently active SoraNet circuits managed by the orchestrator.
-    pub fn active_circuits(&self) -> Vec<CircuitInfo> {
+    /// Returns selected SoraNet paths. Planning does not open or authenticate a connection.
+    pub fn planned_routes(&self) -> Vec<RoutePlan> {
         self.circuit_manager
             .as_ref()
             .map(|manager| {
                 manager
                     .lock()
                     .expect("soranet circuit manager mutex poisoned")
-                    .active_circuits()
+                    .planned_routes()
             })
             .unwrap_or_default()
     }
@@ -2415,7 +2546,7 @@ impl Orchestrator {
             })
             .unwrap_or_default()
     }
-    /// Records a latency sample for the specified circuit.
+    /// Records a caller-supplied latency sample for the specified route plan.
     pub fn record_circuit_latency(&self, circuit_id: CircuitId, latency: Duration) -> bool {
         let Some(manager) = &self.circuit_manager else {
             return false;
@@ -2425,7 +2556,7 @@ impl Orchestrator {
             .expect("soranet circuit manager mutex poisoned")
             .record_latency(circuit_id, latency)
     }
-    /// Tears down every active circuit, returning rotation records for the retired paths.
+    /// Retires every planned path, returning its rotation record.
     pub fn teardown_circuits(&self, now: SystemTime) -> Option<Vec<CircuitRotationRecord>> {
         let Some(manager) = &self.circuit_manager else {
             return None;
@@ -2441,12 +2572,11 @@ impl Orchestrator {
         Some(records)
     }
     fn refresh_circuits(&self) -> Result<(), OrchestratorError> {
-        if let Some(mut report) = self.reconcile_circuits()?
-            && !report.events.is_empty()
-        {
-            for event in report.events.drain(..) {
-                debug!("soranet circuit event: {:?}", event);
-            }
+        if let Some(report) = self.reconcile_circuits()? {
+            debug!(
+                planned_routes = report.planned.len(),
+                "refreshed SoraNet route plans"
+            );
         }
         Ok(())
     }
@@ -2486,6 +2616,8 @@ impl Orchestrator {
         Fut: std::future::Future<Output = Result<ChunkResponse, E>> + Send + 'static,
         E: std::error::Error + Send + Sync + 'static,
     {
+        // The scoreboard can persist the provider inventory to a caller-supplied path.
+        self.config.admit_fetch_transport(plan)?;
         let scoreboard = self.build_scoreboard(plan, adverts, telemetry)?;
         self.fetch_with_scoreboard(plan, &scoreboard, fetcher).await
     }
@@ -2501,7 +2633,6 @@ impl Orchestrator {
         Fut: std::future::Future<Output = Result<ChunkResponse, E>> + Send + 'static,
         E: std::error::Error + Send + Sync + 'static,
     {
-        self.refresh_circuits()?;
         self.execute_fetch(plan, scoreboard, fetcher).await
     }
     /// Runs the fetch loop using an already constructed scoreboard and a chunk observer.
@@ -2518,9 +2649,32 @@ impl Orchestrator {
         E: std::error::Error + Send + Sync + 'static,
         O: ChunkObserver + 'static,
     {
-        self.refresh_circuits()?;
         self.execute_fetch_with_observer(plan, scoreboard, fetcher, observer)
             .await
+    }
+    fn select_fetch_providers(
+        &self,
+        plan: &CarBuildPlan,
+        scoreboard: &Scoreboard,
+    ) -> Result<SelectionOutcome, OrchestratorError> {
+        let (transport, compliance_reason) = self.config.admit_fetch_transport(plan)?;
+        self.refresh_circuits()?;
+        let mut selection = eligible_providers(
+            scoreboard,
+            self.config.max_providers,
+            transport,
+            self.config
+                .policy_override
+                .anonymity_policy
+                .unwrap_or(self.config.anonymity_policy),
+            self.config.guard_set.as_ref(),
+            self.config.relay_directory.as_ref(),
+            !self.config.policy_override.is_empty(),
+        );
+        if let Some(reason) = compliance_reason {
+            selection.summary.apply_compliance_override(reason.into());
+        }
+        Ok(selection)
     }
     async fn execute_fetch<F, Fut, E>(
         &self,
@@ -2534,41 +2688,8 @@ impl Orchestrator {
         E: std::error::Error + Send + Sync + 'static,
     {
         let fetch_options = bounded_fetch_options(&self.config.fetch)?;
-        let mut base_transport = self.config.transport_policy;
-        let mut base_anonymity = self.config.anonymity_policy;
-        if let Some(policy) = self.config.policy_override.transport_policy {
-            base_transport = policy;
-        }
-        if let Some(policy) = self.config.policy_override.anonymity_policy {
-            base_anonymity = policy;
-        }
-        let (mut transport_policy, anonymity_policy) =
-            self.config.write_mode.apply(base_transport, base_anonymity);
-        let compliance_decision = self
-            .config
-            .compliance
-            .decision_for_digest(plan.payload_digest.as_bytes());
-        let compliance_reason = compliance_decision.reason();
-        if compliance_reason.is_some() {
-            transport_policy = TransportPolicy::DirectOnly;
-        }
-        let skip_policy_fallback = self.config.policy_override.transport_policy.is_some()
-            || self.config.policy_override.anonymity_policy.is_some();
-        let SelectionOutcome {
-            providers,
-            mut summary,
-        } = eligible_providers(
-            scoreboard,
-            self.config.max_providers,
-            transport_policy,
-            anonymity_policy,
-            self.config.guard_set.as_ref(),
-            self.config.relay_directory.as_ref(),
-            skip_policy_fallback,
-        );
-        if let Some(reason) = compliance_reason {
-            summary.apply_compliance_override(reason.into());
-        }
+        let SelectionOutcome { providers, summary } =
+            self.select_fetch_providers(plan, scoreboard)?;
         let region = self
             .config
             .telemetry_region
@@ -2583,10 +2704,7 @@ impl Orchestrator {
             &self.config.scoreboard,
             self.config.write_mode,
         )?;
-        if providers.is_empty()
-            || (self.config.write_mode.enforces_pq_only()
-                && !matches!(summary.status, PolicyStatus::Met))
-        {
+        if providers.is_empty() {
             let error = multi_fetch::MultiSourceError::NoProviders;
             ctx.on_error(&error);
             ctx.finish();
@@ -2657,41 +2775,8 @@ impl Orchestrator {
         O: ChunkObserver + 'static,
     {
         let fetch_options = bounded_fetch_options(&self.config.fetch)?;
-        let mut base_transport = self.config.transport_policy;
-        let mut base_anonymity = self.config.anonymity_policy;
-        if let Some(policy) = self.config.policy_override.transport_policy {
-            base_transport = policy;
-        }
-        if let Some(policy) = self.config.policy_override.anonymity_policy {
-            base_anonymity = policy;
-        }
-        let (mut transport_policy, anonymity_policy) =
-            self.config.write_mode.apply(base_transport, base_anonymity);
-        let compliance_decision = self
-            .config
-            .compliance
-            .decision_for_digest(plan.payload_digest.as_bytes());
-        let compliance_reason = compliance_decision.reason();
-        if compliance_reason.is_some() {
-            transport_policy = TransportPolicy::DirectOnly;
-        }
-        let skip_policy_fallback = self.config.policy_override.transport_policy.is_some()
-            || self.config.policy_override.anonymity_policy.is_some();
-        let SelectionOutcome {
-            providers,
-            mut summary,
-        } = eligible_providers(
-            scoreboard,
-            self.config.max_providers,
-            transport_policy,
-            anonymity_policy,
-            self.config.guard_set.as_ref(),
-            self.config.relay_directory.as_ref(),
-            skip_policy_fallback,
-        );
-        if let Some(reason) = compliance_reason {
-            summary.apply_compliance_override(reason.into());
-        }
+        let SelectionOutcome { providers, summary } =
+            self.select_fetch_providers(plan, scoreboard)?;
         let region = self
             .config
             .telemetry_region
@@ -2706,10 +2791,7 @@ impl Orchestrator {
             &self.config.scoreboard,
             self.config.write_mode,
         )?;
-        if providers.is_empty()
-            || (self.config.write_mode.enforces_pq_only()
-                && !matches!(summary.status, PolicyStatus::Met))
-        {
+        if providers.is_empty() {
             let error = multi_fetch::MultiSourceError::NoProviders;
             ctx.on_error(&error);
             ctx.finish();
@@ -2891,16 +2973,16 @@ struct PqSupport {
     majority: bool,
     strict: bool,
 }
-/// Returns `true` when the provider satisfies PQ requirements for strict anonymity.
+/// Returns `true` for an advertised strict PQ capability. This is a scheduling hint only.
 pub fn provider_supports_pq(provider: &FetchProvider) -> bool {
     PqSupport::from_provider(provider).satisfies(AnonymityPolicy::StrictPq)
 }
-/// Outcome status reported for a staged anonymity policy.
+/// Outcome of the provider capability selection policy. No handshake is observed here.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PolicyStatus {
     /// Policy does not apply because no SoraNet candidates were present.
     NotApplicable,
-    /// Policy requirements were met.
+    /// The selected provider advertisements met the requested stage.
     Met,
     /// Policy fell back to a degraded mode (brownout) due to insufficient PQ supply.
     Brownout,
@@ -2929,7 +3011,10 @@ impl From<ComplianceReason> for PolicyFallback {
         }
     }
 }
-/// Public report describing the applied anonymity policy and selection outcome.
+/// Public report of advertised provider capabilities and selection outcomes.
+///
+/// Counts refer to providers, never to negotiated hops. Even a [`PolicyStatus::Met`]
+/// result cannot attest to the transport, anonymity, or a hybrid key exchange.
 #[derive(Debug, Clone, Copy)]
 pub struct PolicyReport {
     /// Policy requested by the caller.
@@ -2950,17 +3035,17 @@ pub struct PolicyReport {
     pub fallback_reason: Option<PolicyFallback>,
 }
 impl PolicyReport {
-    /// Returns how many selected providers relied on classical handshakes.
+    /// Returns the count of selected SoraNet providers without the requested PQ advertisement.
     #[must_use]
     pub fn selected_classical(&self) -> usize {
         self.selected_soranet_total.saturating_sub(self.selected_pq)
     }
-    /// Indicates whether any classical providers were used.
+    /// Indicates whether any selected SoraNet provider lacked the requested PQ advertisement.
     #[must_use]
     pub fn uses_classical(&self) -> bool {
         self.selected_classical() > 0
     }
-    /// Ratio of PQ-capable providers among the selected SoraNet set.
+    /// Fraction of selected SoraNet providers with the requested PQ advertisement.
     #[must_use]
     pub fn pq_ratio(&self) -> f64 {
         if self.selected_soranet_total == 0 {
@@ -2969,7 +3054,7 @@ impl PolicyReport {
             self.selected_pq as f64 / self.selected_soranet_total as f64
         }
     }
-    /// Ratio of classical providers among the selected SoraNet set.
+    /// Fraction of selected SoraNet providers without the requested PQ advertisement.
     #[must_use]
     pub fn classical_ratio(&self) -> f64 {
         if self.selected_soranet_total == 0 {
@@ -3067,7 +3152,7 @@ impl PolicyReport {
 pub struct FetchSession {
     /// Resulting fetch outcome returned by the scheduler.
     pub outcome: FetchOutcome,
-    /// Applied anonymity policy report covering PQ/classical usage.
+    /// Applied provider policy and advertised PQ capabilities.
     pub policy_report: PolicyReport,
     /// Optional manifest describing the spawned local QUIC proxy.
     pub local_proxy_manifest: Option<BrowserExtensionManifest>,
@@ -3079,7 +3164,7 @@ pub struct FetchSession {
 pub struct StreamFetchSession {
     /// Receipts and bounded-buffer evidence from the consuming scheduler.
     pub outcome: StreamFetchOutcome,
-    /// Applied provider anonymity policy.
+    /// Applied provider policy and advertised PQ capabilities.
     pub policy_report: PolicyReport,
     /// Optional manifest describing the local QUIC proxy.
     pub local_proxy_manifest: Option<BrowserExtensionManifest>,
@@ -3272,38 +3357,14 @@ impl PqSupport {
         let mut support = Self::default();
         if let Some(metadata) = provider.metadata() {
             for name in &metadata.capability_names {
-                let label = name.trim().to_ascii_lowercase();
-                if label.is_empty() {
-                    continue;
+                // Exact labels emitted by the SoraFS provider advert adapter. The
+                // generic capability alone says nothing about a route's PQ coverage.
+                match name.as_str() {
+                    "soranet_pq_guard" => support.guard = true,
+                    "soranet_pq_majority" => support.majority = true,
+                    "soranet_pq_strict" => support.strict = true,
+                    _ => {}
                 }
-                if !(label.contains("soranet") && label.contains("pq")) {
-                    continue;
-                }
-                if label.contains("strict")
-                    || label.contains("full")
-                    || label.contains("only")
-                    || label.contains("exclusive")
-                    || label.contains("all")
-                {
-                    support.strict = true;
-                    continue;
-                }
-                if label.contains("majority")
-                    || label.contains("2of3")
-                    || label.contains("2/3")
-                    || label.contains("two_thirds")
-                    || label.contains("mostly")
-                    || label.contains("hybrid")
-                {
-                    support.majority = true;
-                    continue;
-                }
-                if label.contains("guard") || label.contains("entry") {
-                    support.guard = true;
-                    continue;
-                }
-                // Generic PQ capability indicator.
-                support.majority = true;
             }
         }
         if support.strict {
@@ -4817,11 +4878,11 @@ async fn read_bounded_privacy_response(
     mut response: Response,
 ) -> Result<String, PrivacyResponseError> {
     if let Some(length) = response.content_length()
-        && length > HARD_MAX_PRIVACY_RESPONSE_BYTES as u64
+        && length > MAX_PRIVACY_RESPONSE_BYTES as u64
     {
         return Err(PrivacyResponseError::ContentLength {
             length,
-            maximum: HARD_MAX_PRIVACY_RESPONSE_BYTES,
+            maximum: MAX_PRIVACY_RESPONSE_BYTES,
         });
     }
     let mut body = Vec::with_capacity(
@@ -4829,33 +4890,23 @@ async fn read_bounded_privacy_response(
             .content_length()
             .and_then(|length| usize::try_from(length).ok())
             .unwrap_or(0)
-            .min(HARD_MAX_PRIVACY_RESPONSE_BYTES),
+            .min(MAX_PRIVACY_RESPONSE_BYTES),
     );
     while let Some(chunk) = response.chunk().await? {
         let next_len =
             body.len()
                 .checked_add(chunk.len())
                 .ok_or(PrivacyResponseError::BodyTooLarge(
-                    HARD_MAX_PRIVACY_RESPONSE_BYTES,
+                    MAX_PRIVACY_RESPONSE_BYTES,
                 ))?;
-        if next_len > HARD_MAX_PRIVACY_RESPONSE_BYTES {
+        if next_len > MAX_PRIVACY_RESPONSE_BYTES {
             return Err(PrivacyResponseError::BodyTooLarge(
-                HARD_MAX_PRIVACY_RESPONSE_BYTES,
+                MAX_PRIVACY_RESPONSE_BYTES,
             ));
         }
         body.extend_from_slice(&chunk);
     }
     String::from_utf8(body).map_err(|_| PrivacyResponseError::Utf8)
-}
-fn privacy_payload_shape_is_bounded(payload: &str) -> bool {
-    payload.len() <= HARD_MAX_PRIVACY_RESPONSE_BYTES
-        && payload
-            .lines()
-            .take(HARD_MAX_PRIVACY_PAYLOAD_LINES + 1)
-            .enumerate()
-            .all(|(index, line)| {
-                index < HARD_MAX_PRIVACY_PAYLOAD_LINES && line.len() <= HARD_MAX_PRIVACY_LINE_BYTES
-            })
 }
 fn canonical_proxy_downgrade(event: &SoranetPrivacyEventV1) -> Option<bool> {
     let SoranetPrivacyEventKindV1::HandshakeFailure(failure) = &event.kind else {
@@ -4875,78 +4926,20 @@ fn ingest_privacy_payload(
     payload: &str,
     alias: &str,
 ) -> (usize, usize, bool) {
-    if !privacy_payload_shape_is_bounded(payload) {
+    let result = aggregator.ingest_live_ndjson(payload);
+    if result.errors > 0 {
+        warn!(
+            target: "telemetry::sorafs.privacy",
+            provider = %alias,
+            rejected = result.errors,
+            "rejected privacy response or individual observations"
+        );
         metrics
             .soranet_privacy_poll_errors_total
             .with_label_values(&[alias])
-            .inc();
-        return (0, 0, true);
+            .inc_by(u64::try_from(result.errors).unwrap_or(u64::MAX));
     }
-    let mut events_ingested = 0usize;
-    let mut shares_ingested = 0usize;
-    let mut had_error = false;
-    for (idx, line) in payload.lines().enumerate() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        match json::from_str::<SoranetPrivacyEventV1>(trimmed) {
-            Ok(event) => {
-                if let Err(error) = aggregator.record_event(&event) {
-                    warn!(
-                        target: "telemetry::sorafs.privacy",
-                        provider = %alias,
-                        line = idx + 1,
-                        ?error,
-                        "rejected out-of-window privacy event"
-                    );
-                    had_error = true;
-                    metrics
-                        .soranet_privacy_poll_errors_total
-                        .with_label_values(&[alias])
-                        .inc();
-                } else {
-                    events_ingested = events_ingested.saturating_add(1);
-                }
-            }
-            Err(event_error) => match json::from_str::<SoranetPrivacyPrioShareV1>(trimmed) {
-                Ok(share) => {
-                    if let Err(error) = aggregator.ingest_prio_share(share) {
-                        warn!(
-                            target: "telemetry::sorafs.privacy",
-                            provider = %alias,
-                            line = idx + 1,
-                            ?error,
-                            "failed to ingest privacy share"
-                        );
-                        had_error = true;
-                        metrics
-                            .soranet_privacy_poll_errors_total
-                            .with_label_values(&[alias])
-                            .inc();
-                    } else {
-                        shares_ingested = shares_ingested.saturating_add(1);
-                    }
-                }
-                Err(share_error) => {
-                    warn!(
-                        target: "telemetry::sorafs.privacy",
-                        provider = %alias,
-                        line = idx + 1,
-                        ?event_error,
-                        ?share_error,
-                        "failed to decode relay privacy payload line"
-                    );
-                    had_error = true;
-                    metrics
-                        .soranet_privacy_poll_errors_total
-                        .with_label_values(&[alias])
-                        .inc();
-                }
-            },
-        }
-    }
-    (events_ingested, shares_ingested, had_error)
+    (result.events, result.shares, result.errors > 0)
 }
 #[allow(clippy::too_many_arguments)]
 async fn poll_privacy_endpoint(
@@ -5315,6 +5308,9 @@ impl From<ManifestVerificationError> for GatewayOrchestratorError {
 ///
 /// # Errors
 ///
+/// Strict SoraNet requests fail before gateway access. For public pinned reads
+/// over an admitted stream, use [`soranet::DirectoryChain::fetch_private`].
+///
 /// Returns [`GatewayOrchestratorError::Build`] if provider descriptors are malformed,
 /// [`GatewayOrchestratorError::NoEligibleProviders`] when every provider is filtered out by the
 /// scoreboard, or [`GatewayOrchestratorError::Orchestrator`] when the underlying orchestrator
@@ -5433,6 +5429,10 @@ fn prepare_gateway_fetch_using(
         .fetch
         .validate_plan_limits(plan)
         .map_err(OrchestratorError::from)?;
+    // This shared gate covers eager, streaming and preconstructed gateway contexts.
+    // No provider lookup, manifest request, retry or collector may precede it.
+    config.admit_fetch_transport(plan)?;
+    config.fetch.coalesce_car_ranges = true;
     let context = make_context()?;
     let metadata: Vec<ProviderMetadata> = context
         .providers()
@@ -5527,6 +5527,7 @@ mod tests {
         },
         handshake::HandshakeSuite,
     };
+    use iroha_data_model::soranet::privacy_metrics::SoranetPrivacyPrioShareV1;
     #[cfg(feature = "local-quic-proxy")]
     use iroha_data_model::soranet::privacy_metrics::{
         SoranetPowFailureReasonV1, SoranetPrivacyEventActiveSampleV1,
@@ -5536,6 +5537,7 @@ mod tests {
     };
     use iroha_logger::{telemetry::Channel, test_logger};
     use iroha_telemetry::metrics::global_or_default;
+    use iroha_telemetry::privacy::{MAX_PRIVACY_LINE_BYTES, MAX_PRIVACY_PAYLOAD_LINES};
     use norito::json::{self, Map, Value};
     use rand::rand_core::TryRng;
     use reqwest::Url;
@@ -5634,7 +5636,7 @@ mod tests {
         metadata.capability_names = vec![
             "soranet_pq".into(),
             "soranet_pq_guard".into(),
-            format!("soranet_guard_pq_{id}"),
+            "soranet_pq_majority".into(),
         ];
         metadata.range_capability = Some(multi_fetch::RangeCapability {
             max_chunk_span: 2_097_152,
@@ -5774,7 +5776,7 @@ mod tests {
                 .is_none(),
             "reconciliation should be skipped when the circuit manager is disabled"
         );
-        assert!(orchestrator.active_circuits().is_empty());
+        assert!(orchestrator.planned_routes().is_empty());
         assert!(orchestrator.circuit_rotation_history().is_empty());
         assert!(
             !orchestrator.record_circuit_latency(CircuitId::from_raw(7), Duration::from_millis(5),),
@@ -5833,21 +5835,21 @@ mod tests {
         assert_eq!(
             initial_report.events.len(),
             1,
-            "initial reconciliation should emit a build event"
+            "initial reconciliation should emit a planning event"
         );
         assert!(
-            matches!(initial_report.events[0], CircuitEvent::Built { .. }),
-            "expected a built event after initial reconciliation"
+            matches!(initial_report.events[0], CircuitEvent::Planned { .. }),
+            "expected a planned route after initial reconciliation"
         );
-        assert_eq!(initial_report.active.len(), 1);
+        assert_eq!(initial_report.planned.len(), 1);
         assert!(
             initial_report.rotation_history.is_empty(),
-            "rotation history should be empty after initial build"
+            "rotation history should be empty after initial selection"
         );
-        let active_circuit = &initial_report.active[0];
+        let planned_route = &initial_report.planned[0];
         assert!(
-            orchestrator.record_circuit_latency(active_circuit.id, Duration::from_millis(47)),
-            "latency sample should be recorded for active circuit"
+            orchestrator.record_circuit_latency(planned_route.id, Duration::from_millis(47)),
+            "latency sample should be recorded for the planned route"
         );
         let rotated_report = orchestrator
             .reconcile_circuits_at(UNIX_EPOCH + Duration::from_secs(13))
@@ -5881,8 +5883,8 @@ mod tests {
             "teardown should tag retired circuits with ManualTeardown"
         );
         assert!(
-            orchestrator.active_circuits().is_empty(),
-            "no circuits should remain active after teardown"
+            orchestrator.planned_routes().is_empty(),
+            "no routes should remain planned after teardown"
         );
     }
     fn spawn_privacy_server(
@@ -6110,10 +6112,64 @@ mod tests {
     }
     #[test]
     fn privacy_payload_rejects_excessive_records_and_line_lengths() {
-        let too_many_lines = "{}\n".repeat(HARD_MAX_PRIVACY_PAYLOAD_LINES + 1);
+        let too_many_lines = "{}\n".repeat(MAX_PRIVACY_PAYLOAD_LINES + 1);
         assert!(!privacy_payload_shape_is_bounded(&too_many_lines));
-        let oversized_line = "x".repeat(HARD_MAX_PRIVACY_LINE_BYTES + 1);
+        let oversized_line = "x".repeat(MAX_PRIVACY_LINE_BYTES + 1);
         assert!(!privacy_payload_shape_is_bounded(&oversized_line));
+    }
+    #[test]
+    fn delayed_privacy_poll_keeps_tail_observations_and_counts_invalid_lines() {
+        use iroha_data_model::soranet::privacy_metrics::{
+            SoranetPrivacyEventHandshakeSuccessV1, SoranetPrivacyEventVerifiedBytesV1,
+        };
+        let aggregator =
+            SoranetSecureAggregator::new(PrivacyBucketConfig::default()).expect("config");
+        let metrics = Arc::new(iroha_telemetry::metrics::Metrics::default());
+        let timestamp_unix = (SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("clock")
+            .as_secs()
+            / 60
+            - 1)
+            * 60;
+        let success = SoranetPrivacyEventV1 {
+            timestamp_unix,
+            mode: SoranetPrivacyModeV1::Entry,
+            kind: SoranetPrivacyEventKindV1::HandshakeSuccess(
+                SoranetPrivacyEventHandshakeSuccessV1 {
+                    rtt_ms: None,
+                    active_circuits_after: None,
+                },
+            ),
+        };
+        let bytes = SoranetPrivacyEventV1 {
+            kind: SoranetPrivacyEventKindV1::VerifiedBytes(SoranetPrivacyEventVerifiedBytesV1 {
+                bytes: 1 << 20,
+            }),
+            ..success
+        };
+        let mut payload = format!("{}\n", json::to_json(&success).expect("event")).repeat(12);
+        payload.push_str("{}\n{}\n");
+        payload.push_str(&format!("{}\n", json::to_json(&bytes).expect("bytes")).repeat(12));
+        assert_eq!(
+            ingest_privacy_payload(&aggregator, &metrics, &payload, "relay"),
+            (24, 0, true)
+        );
+        assert_eq!(
+            metrics
+                .soranet_privacy_poll_errors_total
+                .with_label_values(&["relay"])
+                .get(),
+            2
+        );
+        flush_privacy_buckets(&aggregator, &metrics);
+        assert_eq!(
+            metrics
+                .soranet_privacy_verified_bytes_total
+                .with_label_values(&["entry"])
+                .get(),
+            12 << 20
+        );
     }
     #[cfg(feature = "local-quic-proxy")]
     #[test]
@@ -6197,7 +6253,7 @@ mod tests {
     }
     #[tokio::test]
     async fn privacy_response_rejects_oversized_declared_length_before_body() {
-        let declared = HARD_MAX_PRIVACY_RESPONSE_BYTES + 1;
+        let declared = MAX_PRIVACY_RESPONSE_BYTES + 1;
         let (url, handle) = match spawn_single_privacy_response(
             "200 OK",
             format!("Content-Length: {declared}\r\nContent-Type: application/x-ndjson\r\n"),
@@ -6402,7 +6458,7 @@ mod tests {
             .expect("circuit manager")
             .lock()
             .expect("lock circuit manager");
-        assert_eq!(manager.active_circuits().len(), 1);
+        assert_eq!(manager.planned_routes().len(), 1);
     }
     #[test]
     fn policy_parsers_accept_only_exact_v1_labels() {
@@ -6513,6 +6569,47 @@ mod tests {
                 None,
                 "accepted write-mode alias {alias:?}"
             );
+        }
+    }
+    #[test]
+    fn config_json_refuses_misplaced_transport_requirements() {
+        for value in [
+            norito::json!({"transportPolicy": "soranet-strict"}),
+            norito::json!({"transport_policy_override": "soranet-strict"}),
+            norito::json!({"write_mode_hint": "upload-pq-only"}),
+            norito::json!({"fetch": {"transport_policy": "soranet-strict"}}),
+            norito::json!({"policy_override": {"transportPolicy": "soranet-strict"}}),
+            norito::json!({"policy_override": {"write_mode": "upload-pq-only"}}),
+            norito::json!({"compliance": {"transport_policy": "direct-only"}}),
+            norito::json!({"local_proxy": {
+                "bind_addr": "127.0.0.1:0",
+                "transport_policy": "soranet-strict",
+            }}),
+        ] {
+            assert!(bindings::config_from_json(&value).is_err(), "{value:?}");
+        }
+    }
+    #[tokio::test]
+    async fn strict_configuration_never_starts_or_restarts_a_direct_proxy() {
+        for config in [
+            OrchestratorConfig::default().with_transport_policy(TransportPolicy::SoranetStrict),
+            OrchestratorConfig::default().with_policy_override(
+                PolicyOverride::default().with_transport_policy(TransportPolicy::SoranetStrict),
+            ),
+            OrchestratorConfig::default().with_write_mode(WriteModeHint::UploadPqOnly),
+        ] {
+            let mut proxy = LocalQuicProxyConfig::default();
+            proxy.bind_addr = "invalid".into();
+            proxy.prewarm_circuits = true;
+            let mut orchestrator = Orchestrator::new(config.with_local_proxy(Some(proxy)));
+            // Even a failed spawn would retain a runtime for automatic restarts.
+            assert!(orchestrator.proxy_runtime.is_none());
+            assert!(orchestrator.downgrade_remediator.is_none());
+            assert!(orchestrator.local_proxy().await.is_none());
+            assert!(matches!(
+                orchestrator.set_proxy_mode(ProxyMode::Bridge).await,
+                Err(OrchestratorError::ProxyNotConfigured)
+            ));
         }
     }
     #[test]
@@ -7874,9 +7971,126 @@ mod tests {
             .fetch_with_scoreboard(&plan, &scoreboard, fetcher)
             .await
             .expect_err("upload mode must reject classical-only providers");
-        match error {
-            OrchestratorError::MultiSource(multi_fetch::MultiSourceError::NoProviders) => {}
-            other => panic!("expected NoProviders error, got {other:?}"),
+        assert!(matches!(error, OrchestratorError::EstablishedRouteRequired));
+    }
+    #[test]
+    fn pq_hints_require_exact_advertised_stage_labels() {
+        for (label, expected) in [
+            ("soranet_pq_guard", [true, false, false]),
+            ("soranet_pq_majority", [true, true, false]),
+            ("soranet_pq_strict", [true, true, true]),
+            ("soranet_pq", [false; 3]),
+            ("soranet_pq_strict_disabled", [false; 3]),
+            ("SoraNet_PQ_Strict", [false; 3]),
+            (" soranet_pq_strict", [false; 3]),
+            ("soranet_pq_full", [false; 3]),
+            ("soranet_pq_hybrid", [false; 3]),
+        ] {
+            let mut metadata = provider_metadata("untrusted");
+            metadata.capability_names = vec![label.into()];
+            let provider = FetchProvider::new("untrusted").with_metadata(metadata);
+            let hints = PqSupport::from_provider(&provider);
+            assert_eq!(
+                [hints.guard, hints.majority, hints.strict],
+                expected,
+                "{label}"
+            );
+            assert_eq!(provider_supports_pq(&provider), expected[2], "{label}");
+        }
+    }
+    #[tokio::test]
+    async fn strict_transport_rejects_unbound_fetchers_even_with_strict_advertisements() {
+        let plan = CarBuildPlan::single_file(b"strict").unwrap();
+        let mut advert = provider_metadata("relay");
+        advert.capability_names = vec!["soranet_pq_strict".into()];
+        let strict =
+            OrchestratorConfig::default().with_transport_policy(TransportPolicy::SoranetStrict);
+        let non_strict_override =
+            PolicyOverride::default().with_transport_policy(TransportPolicy::DirectOnly);
+        for config in [
+            strict.clone(),
+            strict.with_policy_override(non_strict_override.clone()),
+            OrchestratorConfig::default().with_policy_override(
+                PolicyOverride::default().with_transport_policy(TransportPolicy::SoranetStrict),
+            ),
+            OrchestratorConfig::default()
+                .with_write_mode(WriteModeHint::UploadPqOnly)
+                .with_policy_override(non_strict_override),
+        ] {
+            let orchestrator = Orchestrator::new(config);
+            let scoreboard = orchestrator
+                .build_scoreboard(
+                    &plan,
+                    std::slice::from_ref(&advert),
+                    &TelemetrySnapshot::default(),
+                )
+                .unwrap();
+            let fetcher =
+                |_: FetchRequest| -> futures::future::Ready<Result<ChunkResponse, std::io::Error>> {
+                    panic!("an unbound callback cannot establish a SoraNet circuit")
+                };
+            assert!(matches!(
+                orchestrator
+                    .fetch_plan(
+                        &plan,
+                        std::slice::from_ref(&advert),
+                        &TelemetrySnapshot::default(),
+                        fetcher
+                    )
+                    .await,
+                Err(OrchestratorError::EstablishedRouteRequired)
+            ));
+            assert!(matches!(
+                orchestrator
+                    .fetch_with_scoreboard(&plan, &scoreboard, fetcher)
+                    .await,
+                Err(OrchestratorError::EstablishedRouteRequired)
+            ));
+            assert!(matches!(
+                orchestrator
+                    .fetch_with_scoreboard_and_observer(
+                        &plan,
+                        &scoreboard,
+                        fetcher,
+                        |_: multi_fetch::ChunkDelivery<'_>| Ok(())
+                    )
+                    .await,
+                Err(OrchestratorError::EstablishedRouteRequired)
+            ));
+        }
+    }
+    #[tokio::test]
+    async fn strict_transport_refuses_compliance_conflicts_before_gateway_setup() {
+        let plan = CarBuildPlan::single_file(b"strict").unwrap();
+        let mut jurisdiction = CompliancePolicy::default();
+        jurisdiction.set_operator_jurisdictions(vec!["JP".into()]);
+        jurisdiction.set_jurisdiction_opt_outs(["JP".into()].into());
+        let mut cid = CompliancePolicy::default();
+        cid.set_blinded_cid_opt_outs([*plan.payload_digest.as_bytes()].into());
+        for (policy, expected) in [
+            (jurisdiction, ComplianceReason::JurisdictionOptOut),
+            (cid, ComplianceReason::BlindedCidOptOut),
+        ] {
+            let config = OrchestratorConfig::default().with_compliance_policy(policy);
+            assert_eq!(
+                config.admit_fetch_transport(&plan).unwrap(),
+                (TransportPolicy::DirectOnly, Some(expected))
+            );
+            let error = fetch_via_gateway_using(
+                config.with_transport_policy(TransportPolicy::SoranetStrict),
+                &plan,
+                || panic!("gateway setup must follow strict admission"),
+                None,
+                None,
+            )
+            .await
+            .unwrap_err();
+            assert!(matches!(
+                error,
+                GatewayOrchestratorError::Orchestrator(
+                    OrchestratorError::TransportComplianceConflict(reason)
+                ) if reason == expected
+            ));
         }
     }
     #[test]
@@ -8364,7 +8578,9 @@ mod tests {
     fn pq_ratchet_fire_drill_records_metrics() {
         use futures::executor::block_on;
         fn pq_provider(id: &str) -> ProviderMetadata {
-            provider_metadata(id)
+            let mut metadata = provider_metadata(id);
+            metadata.capability_names.push("soranet_pq_strict".into());
+            metadata
         }
         fn classical_provider(id: &str) -> ProviderMetadata {
             let mut metadata = provider_metadata(id);
@@ -9153,7 +9369,8 @@ mod tests {
             .duration_since(UNIX_EPOCH)
             .expect("current time before unix epoch")
             .as_secs();
-        let bucket_start = ((now_secs.saturating_sub(bucket_secs)) / bucket_secs) * bucket_secs;
+        // Simulate a complete group that crossed a minute boundary in flight.
+        let bucket_start = (now_secs / bucket_secs - 1) * bucket_secs;
         let mode = SoranetPrivacyModeV1::Middle;
         let events = [
             SoranetPrivacyEventV1 {
@@ -9161,41 +9378,41 @@ mod tests {
                 mode,
                 kind: SoranetPrivacyEventKindV1::HandshakeSuccess(
                     SoranetPrivacyEventHandshakeSuccessV1 {
-                        rtt_ms: Some(90),
-                        active_circuits_after: Some(4),
+                        rtt_ms: None,
+                        active_circuits_after: None,
                     },
                 ),
             },
             SoranetPrivacyEventV1 {
-                timestamp_unix: bucket_start + 10,
+                timestamp_unix: bucket_start,
                 mode,
                 kind: SoranetPrivacyEventKindV1::HandshakeFailure(
                     SoranetPrivacyEventHandshakeFailureV1 {
                         reason: SoranetPrivacyHandshakeFailureV1::Pow,
                         pow_reason: Some(SoranetPowFailureReasonV1::InvalidSolution),
-                        rtt_ms: Some(110),
+                        rtt_ms: None,
                     },
                 ),
             },
             SoranetPrivacyEventV1 {
-                timestamp_unix: bucket_start + 20,
+                timestamp_unix: bucket_start,
                 mode,
                 kind: SoranetPrivacyEventKindV1::Throttle(SoranetPrivacyEventThrottleV1 {
                     scope: SoranetPrivacyThrottleScopeV1::RemoteQuota,
                 }),
             },
             SoranetPrivacyEventV1 {
-                timestamp_unix: bucket_start + 30,
+                timestamp_unix: bucket_start,
                 mode,
                 kind: SoranetPrivacyEventKindV1::VerifiedBytes(
-                    SoranetPrivacyEventVerifiedBytesV1 { bytes: 2_048 },
+                    SoranetPrivacyEventVerifiedBytesV1 { bytes: 1 << 20 },
                 ),
             },
             SoranetPrivacyEventV1 {
-                timestamp_unix: bucket_start + 45,
+                timestamp_unix: bucket_start,
                 mode,
                 kind: SoranetPrivacyEventKindV1::ActiveSample(SoranetPrivacyEventActiveSampleV1 {
-                    active_circuits: 6,
+                    active_circuits: 8,
                 }),
             },
         ];
@@ -9205,16 +9422,17 @@ mod tests {
                 let value = json::to_value(event).expect("serialize privacy event");
                 json::to_string(&value).expect("encode privacy event")
             })
+            .flat_map(|line| std::iter::repeat_n(line, 12))
             .collect::<Vec<_>>()
             .join("\n");
         let downgrade_event = SoranetPrivacyEventV1 {
-            timestamp_unix: bucket_start + 55,
+            timestamp_unix: bucket_start,
             mode,
             kind: SoranetPrivacyEventKindV1::HandshakeFailure(
                 SoranetPrivacyEventHandshakeFailureV1 {
                     reason: SoranetPrivacyHandshakeFailureV1::Downgrade,
                     pow_reason: None,
-                    rtt_ms: Some(88),
+                    rtt_ms: None,
                 },
             ),
         };
@@ -9237,9 +9455,9 @@ mod tests {
         let config = PrivacyEventsConfig {
             bucket: PrivacyBucketConfig {
                 bucket_secs,
-                min_contributors: 1,
+                min_contributors: 12,
                 flush_delay_buckets: 1,
-                force_flush_buckets: 2,
+                force_flush_buckets: 6,
                 max_completed_buckets: 8,
                 expected_shares: 1,
                 max_share_lag_buckets: 12,
@@ -9293,11 +9511,13 @@ mod tests {
             1,
             "collector enabled gauge should be 1 while running"
         );
-        tokio::time::sleep(Duration::from_millis(150)).await;
-        {
-            let guard = runtime.lock().await;
-            assert_eq!(guard.mode(), ProxyMode::MetadataOnly);
-        }
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while runtime.lock().await.mode() != ProxyMode::MetadataOnly {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the immediate downgrade feed should trigger remediation");
         collector.shutdown().await;
         server_handle
             .join()
@@ -9311,22 +9531,22 @@ mod tests {
             .soranet_privacy_circuit_events_total
             .with_label_values(&[mode.as_label(), "accepted"])
             .get();
-        assert_eq!(accepted, 1);
+        assert_eq!(accepted, 12);
         let pow_rejected = metrics
             .soranet_privacy_circuit_events_total
             .with_label_values(&[mode.as_label(), "pow_rejected"])
             .get();
-        assert_eq!(pow_rejected, 1);
+        assert_eq!(pow_rejected, 12);
         let throttled = metrics
             .soranet_privacy_throttles_total
             .with_label_values(&[mode.as_label(), "remote_quota"])
             .get();
-        assert_eq!(throttled, 1);
+        assert_eq!(throttled, 12);
         let verified_bytes = metrics
             .soranet_privacy_verified_bytes_total
             .with_label_values(&[mode.as_label()])
             .get();
-        assert_eq!(verified_bytes, 2_048);
+        assert_eq!(verified_bytes, 12 << 20);
         let suppressed = metrics
             .soranet_privacy_bucket_suppressed
             .with_label_values(&[mode.as_label()])
@@ -9336,7 +9556,7 @@ mod tests {
             .soranet_privacy_active_circuits_max
             .with_label_values(&[mode.as_label()])
             .get();
-        assert_eq!(max_active, 6.0);
+        assert_eq!(max_active, 8.0);
         let last_poll = metrics.soranet_privacy_last_poll_unixtime.get();
         assert!(last_poll > 0, "expected last poll timestamp to be recorded");
         let poll_errors = metrics

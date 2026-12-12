@@ -2098,7 +2098,7 @@ def test_sorafs_incentives_service_has_no_missing_budget_override() -> None:
     assert "allow-missing-budget-approval" not in init_args
     assert "allow-missing-budget-approval" not in shadow_args
     assert "allow-missing-budget-approval" not in daemon_args
-    assert "load_state_service(&self.state)" in daemon_run
+    assert "load_state_service(&self.state, &self.approved_budget)" in daemon_run
     assert "require_budget_approval_id" in daemon_run
     assert "incentives_service_init_rejects_missing_budget_id" in cli
     assert "incentives_service_process_rejects_state_without_budget_id" in cli
@@ -2291,7 +2291,7 @@ def test_sorafs_soranet_orchestrator_has_no_masque_bypass_path() -> None:
         "impl RelayPathHint", 1
     )[0]
     circuit = soranet.split("struct Circuit", 1)[1].split("impl Circuit", 1)[0]
-    circuit_info = soranet.split("pub struct CircuitInfo", 1)[1].split(
+    circuit_info = soranet.split("pub struct RoutePlan", 1)[1].split(
         "pub enum CircuitRetirementReason", 1
     )[0]
     manager_config = soranet.split("pub struct CircuitManagerConfig", 1)[1].split(
@@ -25337,7 +25337,10 @@ def test_gateway_compliance_docs_keep_rollout_contract_markers() -> None:
         "including a checker-backed `evidence_contract` map with the schema and required payload fields for each selected evidence kind.",
         "Every non-promotion artifact must carry the same lowercase `catalog_digest_hex` as the single valid `catalog_promotion` artifact.",
         "at least two signed acknowledgements from gateways with distinct `administration_id` values.",
-        "record exact HTTP 451 responses with `error = \"gateway_compliance_denied\"`",
+        'HTTP 451 responses after validating the canonical Torii JSON envelope',
+        '`code="gateway_compliance_denied"`',
+        '`error` records the validated code, `source` records `details.reject_code`',
+        '`catalog_digest_hex` records `details.actual`',
         "Controller and gateway-reload evidence carry both `predecessor_catalog_digest_hex` and `predecessor_catalog_sequence`",
         "Enforcement source coverage is derived from `routes[].source` and must include both recognized denial paths.",
         "Adversarial coverage is derived from `probes[].attack` and must include exactly `stale_catalog`, `wrong_predecessor`, `invalid_signature`, and `split_gateway_catalog`",

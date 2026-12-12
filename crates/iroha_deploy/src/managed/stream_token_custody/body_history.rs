@@ -839,6 +839,92 @@ fn read_observed<T: norito::NoritoSerialize + for<'de> norito::NoritoDeserialize
     let snapshot = RecordSnapshot::from_read(Arc::clone(directory), name, maximum, Some(&bytes));
     Ok((value, snapshot))
 }
+
+/// One parser's root header and exact consumed-byte snapshots; no current-state authority.
+struct RootHeader {
+    names: NamesSnapshot,
+    selection: Selection,
+    selection_snapshot: RecordSnapshot,
+    outer: [u8; 32],
+    anchor: Anchor,
+    anchor_snapshot: RecordSnapshot,
+}
+
+fn read_observed_in_scope<T: norito::NoritoSerialize + for<'de> norito::NoritoDeserialize<'de>>(
+    directory: &Arc<PrivateDirectory>,
+    reader: &mut iroha_fs::PrivateReadScope<'_>,
+    name: &str,
+    maximum: usize,
+) -> Result<(T, RecordSnapshot)> {
+    reader.read(name, maximum, |bytes| {
+        let value = decode(bytes, maximum)?;
+        let snapshot = RecordSnapshot::from_read(Arc::clone(directory), name, maximum, Some(bytes));
+        Ok((value, snapshot))
+    })?
+}
+
+fn read_root_header(
+    owner: &ManagedStreamTokenCustody,
+    purpose: CustodyPurpose,
+    root: &Arc<PrivateDirectory>,
+    plan: &RetainedProviderServicePlan,
+) -> Result<RootHeader> {
+    let grouped = !norito::core::decode_limits_active();
+    #[cfg(test)]
+    let grouped = grouped && !root_header_tests::original_recipe();
+    #[cfg(test)]
+    root_header_tests::begin(grouped);
+    if !grouped {
+        return read_root_header_inner(owner, purpose, root, plan, None);
+    }
+    // The existing root owner brackets this census and its two canonical leaf reads.
+    // Every leaf retains native metadata/extent checks and exactly the old decode/snapshot
+    // order. No network read, publication or caller callback runs inside this scope. Root
+    // custody closes on every ordinary result before later anchor and body inspection.
+    root.read_scope(|reader| read_root_header_inner(owner, purpose, root, plan, Some(reader)))
+}
+
+fn read_root_header_inner(
+    owner: &ManagedStreamTokenCustody,
+    purpose: CustodyPurpose,
+    root: &Arc<PrivateDirectory>,
+    plan: &RetainedProviderServicePlan,
+    mut reader: Option<&mut iroha_fs::PrivateReadScope<'_>>,
+) -> Result<RootHeader> {
+    let names = match reader.as_deref_mut() {
+        Some(reader) => reader.entries(4)?,
+        None => root.entries(4)?,
+    };
+    require_allowed_names(&names, &["original.nrt", "anchor.nrt", "bodies", "epochs"])?;
+    let names = NamesSnapshot::from_read(Arc::clone(root), 4, names);
+    #[cfg(test)]
+    root_header_tests::hit(root, root_header_tests::Point::Inventory)?;
+    let (selection, selection_snapshot): (Selection, _) = match reader.as_deref_mut() {
+        Some(reader) => read_observed_in_scope(root, reader, "original.nrt", MAX_SELECTION_BYTES)?,
+        None => read_observed(root, "original.nrt", MAX_SELECTION_BYTES)?,
+    };
+    // The entry owner authenticated this original profile. Validation and digest calculation
+    // remain between the same two record reads, without lending a currentness verdict.
+    selection.validate(owner, purpose, plan)?;
+    let outer = selection.digest()?;
+    #[cfg(test)]
+    root_header_tests::hit(root, root_header_tests::Point::Original)?;
+    let (anchor, anchor_snapshot): (Anchor, _) = match reader {
+        Some(reader) => read_observed_in_scope(root, reader, "anchor.nrt", MAX_BODY_BYTES)?,
+        None => read_observed(root, "anchor.nrt", MAX_BODY_BYTES)?,
+    };
+    #[cfg(test)]
+    root_header_tests::hit(root, root_header_tests::Point::Anchor)?;
+    Ok(RootHeader {
+        names,
+        selection,
+        selection_snapshot,
+        outer,
+        anchor,
+        anchor_snapshot,
+    })
+}
+
 fn optional_observed<T: norito::NoritoSerialize + for<'de> norito::NoritoDeserialize<'de>>(
     directory: &Arc<PrivateDirectory>,
     name: &str,
@@ -1378,21 +1464,15 @@ impl BodyHistory {
         #[cfg(test)]
         let records_timing = finish_timing::phase(finish_timing::Phase::ReadRecords);
         let (reference, reference_snapshot) = reference;
-        let root_names = checked_names(
-            &root,
-            &["original.nrt", "anchor.nrt", "bodies", "epochs"],
-            4,
-        )?;
         // This inventory fences this parse only: later authorized epochs/body publication is legal.
-        let root_names = NamesSnapshot::from_read(Arc::clone(&root), 4, root_names);
-        let (selection, selection_snapshot): (Selection, _) =
-            read_observed(&root, "original.nrt", MAX_SELECTION_BYTES)?;
-        // The entry owner just authenticated this complete original profile. Share it only
-        // for pure comparisons, never retain it in History or carry it across a callback.
-        selection.validate(owner, purpose, &plan)?;
-        let outer = selection.digest()?;
-        let (anchor, anchor_snapshot): (Anchor, _) =
-            read_observed(&root, "anchor.nrt", MAX_BODY_BYTES)?;
+        let RootHeader {
+            names: root_names,
+            selection,
+            selection_snapshot,
+            outer,
+            anchor,
+            anchor_snapshot,
+        } = read_root_header(owner, purpose, &root, &plan)?;
         #[cfg(test)]
         parser_snapshot_tests::hit(parser_snapshot_tests::Point::AnchorDecoded, root.path())?;
         if anchor.completed == Some([0; 32])
@@ -3052,6 +3132,10 @@ mod deep_history_tests;
 #[cfg(test)]
 #[path = "body_history/profile_plan_tests.rs"]
 mod profile_plan_tests;
+
+#[cfg(test)]
+#[path = "body_history/root_header_tests.rs"]
+mod root_header_tests;
 
 #[cfg(test)]
 #[path = "body_history/parser_snapshot_tests.rs"]

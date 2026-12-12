@@ -691,6 +691,7 @@ sorafs.provider_discovery.read	GET	/v1/sorafs/providers/{provider_id}/discovery/
 sorafs.publication.prepare	POST	/v1/sorafs/publish/prepare	public	canonical_account_signature	authenticated_account	compute	http	feature(app_api)	true	true	false	true
 sorafs.publication.proof	POST	/v1/sorafs/publish/proof	public	canonical_account_signature	authenticated_account	compute	http	feature(app_api)	true	true	false	true
 sorafs.publish_source.stage	POST	/v1/sorafs/publish/source	public	canonical_account_signature	authenticated_account	mutation	http	feature(app_api)	true	true	false	true
+sorafs.repair.plan	POST	/v1/sorafs/repair/plan	public	canonical_account_signature	authenticated_account	compute	http	feature(app_api)	true	true	false	true
 sorafs.repair.source	POST	/v1/sorafs/repair/source	public	canonical_account_signature	authenticated_account	compute	http	feature(app_api)	true	true	false	true
 sorafs.replication_order.list	GET	/v1/sorafs/replication	public	canonical_account_signature	authenticated_account	compute	http	feature(app_api)	true	true	false	true
 sorafs.reputation_event.list	GET	/v1/sorafs/reputation/events	public	canonical_account_signature	authenticated_account	read	http	feature(app_api)	true	true	false	true

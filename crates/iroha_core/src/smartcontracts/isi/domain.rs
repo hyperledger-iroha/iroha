@@ -640,6 +640,7 @@ mod tests {
         let reserved_keys = [
             kaigi_metadata_key(&call_name).expect("call metadata key"),
             kaigi_relay_metadata_key(&authority).expect("relay metadata key"),
+            iroha_data_model::kaigi::kaigi_relay_lease_key(&authority).expect("relay lease key"),
             kaigi_relay_feedback_key(&authority).expect("relay feedback key"),
         ];
 

@@ -13,6 +13,7 @@ pub struct PreparedNative {
     pub(super) stored_genesis_block: Option<iroha_data_model::block::SharedSignedBlock>,
     pub(super) block_count: iroha_core::kura::BlockCount,
     pub(super) fastpq_replay_seed: Option<iroha_core::sumeragi::node::NativeReplaySeed>,
+    pub(super) provider_replay_seed: Option<iroha_core::sumeragi::node::NativeReplaySeed>,
     pub(super) prepared_sumeragi: Option<iroha_core::sumeragi::node::Prepared>,
     pub(super) signed_consensus_mode: iroha_data_model::block::consensus::ConsensusMode,
     pub(super) frozen_startup_lane_manifests: LaneManifestRegistryHandle,
@@ -497,38 +498,53 @@ impl PreparedStartup {
                 startup_trace_started_at,
             );
         }
-        let fastpq_replay_seed = if emergency_fast {
-            None
-        } else if loaded_state_from_snapshot {
-            // The isolated FASTPQ replay starts again from signed genesis, so it takes the
-            // configured pre-genesis lane policy, not the catalogs of the restored height.
-            let (nexus, manifests) = iroha_core::state::pregenesis_lane_policy(
-                config.nexus.clone(),
-                &configured_lane_manifests,
-            )
-            .map_err(|error| Report::new(error).change_context(StartError::InitKura))?;
-            Some(
-                iroha_core::sumeragi::node::NativeReplaySeed::capture_restored(
-                    &state,
-                    config.kura.clone(),
-                    AccountId::new(effective_genesis_public_key.clone()),
-                    signed_consensus_mode,
-                    nexus,
-                    manifests,
-                    frozen_startup_lane_compliance.clone(),
+        let capture_replay_seed = || -> ReportResult<_, StartError> {
+            Ok(if emergency_fast {
+                None
+            } else if loaded_state_from_snapshot {
+                // The isolated FASTPQ replay starts again from signed genesis, so it takes the
+                // configured pre-genesis lane policy, not the catalogs of the restored height.
+                let (nexus, manifests) = iroha_core::state::pregenesis_lane_policy(
+                    config.nexus.clone(),
+                    &configured_lane_manifests,
                 )
-                .map_err(|error| Report::new(error).change_context(StartError::InitKura))?,
-            )
+                .map_err(|error| Report::new(error).change_context(StartError::InitKura))?;
+                Some(
+                    iroha_core::sumeragi::node::NativeReplaySeed::capture_restored(
+                        &state,
+                        config.kura.clone(),
+                        AccountId::new(effective_genesis_public_key.clone()),
+                        signed_consensus_mode,
+                        nexus,
+                        manifests,
+                        frozen_startup_lane_compliance.clone(),
+                    )
+                    .map_err(|error| Report::new(error).change_context(StartError::InitKura))?,
+                )
+            } else {
+                Some(
+                    iroha_core::sumeragi::node::NativeReplaySeed::capture(
+                        &state,
+                        config.kura.clone(),
+                        AccountId::new(effective_genesis_public_key.clone()),
+                        signed_consensus_mode,
+                    )
+                    .map_err(|error| Report::new(error).change_context(StartError::InitKura))?,
+                )
+            })
+        };
+        let fastpq_replay_seed = capture_replay_seed()?;
+        // Each replay owner captures its own pre-genesis inputs. Neither seed can be
+        // cloned or reconstructed from the subsequently published live World.
+        let provider_replay_seed = if config
+            .torii
+            .sorafs_storage
+            .provider_ingest_runtime
+            .is_some()
+        {
+            capture_replay_seed()?
         } else {
-            Some(
-                iroha_core::sumeragi::node::NativeReplaySeed::capture(
-                    &state,
-                    config.kura.clone(),
-                    AccountId::new(effective_genesis_public_key.clone()),
-                    signed_consensus_mode,
-                )
-                .map_err(|error| Report::new(error).change_context(StartError::InitKura))?,
-            )
+            None
         };
         // Delay Arc wrapping until after we tweak state with config
         let events_buffer_capacity = if emergency_fast {
@@ -616,6 +632,7 @@ impl PreparedStartup {
             block_count,
             prepared_sumeragi,
             fastpq_replay_seed,
+            provider_replay_seed,
             signed_consensus_mode,
             frozen_startup_lane_manifests,
             frozen_startup_lane_compliance,

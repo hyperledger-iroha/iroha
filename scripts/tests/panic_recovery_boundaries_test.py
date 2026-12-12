@@ -60,6 +60,37 @@ def test_daemon_recoverable_workers_have_no_bare_blocking(relative: str) -> None
     assert module._bare_blocking_lines(source) == []
 
 
+@pytest.mark.parametrize(
+    "relative",
+    (
+        "crates/iroha_torii/src/lib_pipeline_handlers.rs",
+        "crates/iroha_torii/src/da/taikai.rs",
+    ),
+)
+def test_batch_workers_reject_loss_of_a_recovery_boundary(relative: str) -> None:
+    guard = load_guard_module()
+    source = (guard.ROOT / relative).read_text(encoding="utf-8")
+    assert relative in guard.NO_BARE_BLOCKING
+    assert guard._required_recovery_marker_failures(relative, source) == []
+    for marker in guard.REQUIRED_SNIPPETS[relative]:
+        altered = source.replace(marker, "missing_recovery_step")
+        assert guard._required_recovery_marker_failures(relative, altered) == [
+            f"{relative}: missing audited recovery marker {marker!r}"
+        ]
+
+
+def test_makoto_http_fixture_workers_are_sealed_with_the_torii_tests() -> None:
+    guard = load_guard_module()
+    parent = guard.ROOT / "crates/iroha_torii/src/tests/lib_runtime_handlers"
+    owner = parent / "ledger_state_rows_http.rs"
+    fixture = parent / "makoto_keyed_cut.rs"
+    references, failures = guard._rust_textual_source_references(owner, guard.ROOT)
+    assert failures == []
+    assert fixture in references
+    _, counts = guard._source_inventory(fixture, guard.ROOT)
+    assert counts["task_spawn"] == counts["spawn_blocking"] == 1
+
+
 READ_INDEX_FOLDS = (
     "crates/iroha_torii/src/multisig_approval_landings.rs",
     "crates/iroha_torii/src/routing/asset_movements.rs",

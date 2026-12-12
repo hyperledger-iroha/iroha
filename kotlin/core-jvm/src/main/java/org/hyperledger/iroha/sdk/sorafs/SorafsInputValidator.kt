@@ -48,6 +48,19 @@ internal object SorafsInputValidator {
     }
 
     @JvmStatic
+    fun requireCanonicalManifestRootCidHex(value: String, field: String): String {
+        val canonical = requireCanonicalHexBytes(value, field, 36)
+        // Canonical single-byte varints: CIDv1, dag-cbor, BLAKE3-256, 32-byte digest.
+        require(canonical.startsWith("01711f20")) {
+            "$field must be a CIDv1 dag-cbor/BLAKE3-256 manifest root"
+        }
+        require(canonical.substring(8).any { it != '0' }) {
+            "$field must not contain an all-zero root digest"
+        }
+        return canonical
+    }
+
+    @JvmStatic
     fun requireCanonicalBase64(value: String, field: String): String {
         requireExactNonEmpty(value, field)
         val decoded = try {

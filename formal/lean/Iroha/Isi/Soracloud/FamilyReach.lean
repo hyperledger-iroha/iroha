@@ -70,10 +70,13 @@ theorem Step.good {w w' : W} (hs : Step w w') (h : Good w.fam) :
     exact ⟨h.rest (h.inv.admitted (d := q.row _ d) ⟨e2, e3, e4, e5, e6⟩ (next_le hn) hf)
       (next_le hn) e4 e5 e6, next_le hn⟩
   | rollback h' =>
-    obtain ⟨_, _, d, hd, _, _, cur, _, b, _, _, _, _, p, _, n, hn, l, _, v, _, _, _, rfl⟩ :=
+    obtain ⟨_, _, d, hd, _, _, cur, _, b, _, _, _, _, p, _, n, hn, l, _, v, _, _, _, placed, hs, rfl⟩ :=
       (Rollback.ok ..).1 h'
     have hf : d.fhe = [] := h.inv.fhe.get hd
-    exact service_step h rfl (next_le hn) hf
+    obtain ⟨_, hseq, hsvc, hhf, ha, hm⟩ := Upgrade.place_frame hs
+    have hle : w.fam.seq ≤ placed.seq := by rw [hseq]; exact next_le hn
+    refine ⟨h.rest (Inv.placed ?_ hseq hsvc hhf ha hm) hle hhf ha hm, hle⟩
+    exact h.inv.service (next_le hn) hf
   | rollout h' =>
     obtain ⟨_, _, _, _, _, d, hd, _, _, _, r, _, _, n, hn, q, hq, b, _, _, _, rfl⟩ := (Advance.ok ..).1 h'
     refine service_step h rfl (next_le hn) ?_
@@ -111,7 +114,7 @@ theorem Step.good {w w' : W} (hs : Step w w') (h : Good w.fam) :
       keep keep keep keep keep keep, h.inv.fhe⟩ (next_le hn) rfl rfl rfl, next_le hn⟩
   | advertise h' =>
     obtain ⟨_, _, _, _, _, _, s, hs, rfl⟩ := (InrouHost.Advertise.ok ..).1 h'
-    obtain ⟨_, e2, e3, e4, e5, e6⟩ := reconcile_frame hs
+    obtain ⟨_, e2, e3, e4, e5, e6⟩ := InrouHost.Advertise.frame hs
     exact place_step h rfl e2 e3 e4 e5 e6
   | withdraw h' =>
     obtain ⟨_, _, _, _, s, hs, rfl⟩ := (InrouHost.Withdraw.ok ..).1 h'
@@ -139,9 +142,11 @@ theorem Step.good {w w' : W} (hs : Step w w') (h : Good w.fam) :
       have hc : w' = w := hc
       rw [hc]; exact ⟨h, Nat.le_refl _⟩
     | changed l₁ rolled =>
-      obtain ⟨st, _, l', _, n, hn, _, _, b, _, _, rfl⟩ := hc
+      obtain ⟨st, _, l', _, n, hn, _, _, b, _, _, hosts, _, rfl⟩ := hc
       have hf : d.fhe = [] := h.inv.fhe.get hd
-      exact service_step h rfl (next_le hn) hf
+      have hi := h.inv.service (d := LeaseUsage.row d l')
+        (e := LeaseUsage.event (LeaseUsage.row d l') rolled n w.fam.env.height) (next_le hn) hf
+      exact ⟨h.rest (hi.placed rfl rfl rfl rfl rfl) (next_le hn) rfl rfl rfl, next_le hn⟩
   | setRuntime h' =>
     obtain ⟨_, _, _, d, _, _, b, _, _, rfl⟩ := (Receipts.SetRuntime.ok ..).1 h'
     exact ⟨h.rest (h.inv.quiet rfl rfl rfl rfl rfl rfl rfl rfl rfl) (Nat.le_refl _) rfl rfl rfl,
@@ -168,7 +173,7 @@ theorem Step.good {w w' : W} (hs : Step w w') (h : Good w.fam) :
           (Agent.Request.ok ..).1 h'
         exact ⟨rfl, rfl⟩
       | approve h' =>
-        obtain ⟨_, _, _, n, _, r, _, _, _, q, _, _, _, _, l, _, _, t, _, _, _, rfl⟩ :=
+        obtain ⟨_, _, _, n, _, r, _, _, _, q, _, _, _, _, l, _, _, _, t, _, _, _, rfl⟩ :=
           (Agent.Approve.ok ..).1 h'
         exact ⟨rfl, rfl⟩
       | enqueue h' =>
@@ -210,10 +215,10 @@ theorem Step.good {w w' : W} (hs : Step w w') (h : Good w.fam) :
       obtain ⟨_, _, _, n, _, d, _, _, r, _, _, _, rfl⟩ := (Model.RegisterWeight.ok ..).1 h'
       exact ⟨⟨hi, h.hf, h.agents.frame rfl hle, h.jobs, hc⟩, hle⟩
     | promote h' =>
-      obtain ⟨_, _, _, _, n, _, d, _, g, _, _, v, _, rfl⟩ := (Model.Promote.ok ..).1 h'
+      obtain ⟨_, _, _, _, n, _, d, _, g, _, _, v, _, _, rfl⟩ := (Model.Promote.ok ..).1 h'
       exact ⟨⟨hi, h.hf, h.agents.frame rfl hle, h.jobs, hc⟩, hle⟩
     | rollback h' =>
-      obtain ⟨_, _, _, _, n, _, d, _, g, _, _, _, rfl⟩ := (Model.Rollback.ok ..).1 h'
+      obtain ⟨_, _, _, _, n, _, d, _, g, _, _, v, _, _, _, rfl⟩ := (Model.Rollback.ok ..).1 h'
       exact ⟨⟨hi, h.hf, h.agents.frame rfl hle, h.jobs, hc⟩, hle⟩
     | upload h' =>
       obtain ⟨_, _, _, _, _, _, _, v, hv, rfl⟩ := (Uploaded.Register.ok ..).1 h'

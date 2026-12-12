@@ -1562,14 +1562,16 @@ pub fn vpn_tariff_meter_hash_v1(tariff: &VpnTariffV1) -> [u8; 32] {
     }
     vpn_domain_hash_v1("iroha.soranet.vpn.tariff-meter.v1", &material)
 }
-/// Derive the canonical account commitment carried by VPN tickets and receipts.
+/// Bind a payer to this lease's network- and quote-derived session.
 ///
-/// The commitment uses the domainless account identity's Norito bytes rather
-/// than its I105 display form, which is parameterized by the active chain
-/// discriminant.
+/// The fixed-width prefix prevents a stable tag across sessions. This public
+/// commitment still permits candidate testing and settlement reconciliation.
 #[must_use]
-pub fn vpn_account_hash_v1(account_id: &AccountId) -> [u8; 32] {
-    vpn_domain_hash_v1("iroha.soranet.vpn.account-hash.v1", &account_id.encode())
+pub fn vpn_account_hash_v1(account_id: &AccountId, session_id: &[u8; 16]) -> [u8; 32] {
+    let mut hasher = blake3::Hasher::new_derive_key("iroha.soranet.vpn.account-hash.v1");
+    hasher.update(session_id);
+    hasher.update(&account_id.encode());
+    *hasher.finalize().as_bytes()
 }
 /// Lifecycle status for an on-chain VPN lease escrow.
 #[derive(
@@ -1728,7 +1730,7 @@ impl VpnLeaseRecordV1 {
                 "vpn settlement payment transaction mismatch",
             ));
         }
-        if receipt.account_hash != vpn_account_hash_v1(&self.client_account_id) {
+        if receipt.account_hash != vpn_account_hash_v1(&self.client_account_id, &self.session_id) {
             return Err(VpnSettlementEvidenceError::invalid(
                 "vpn settlement client account mismatch",
             ));
@@ -1874,7 +1876,7 @@ pub struct VpnSessionReceiptV1 {
     /// Hash of the committed XOR escrow payment transaction.
     #[norito(json = "crate::json_helpers::fixed_bytes")]
     pub payment_tx_hash: [u8; 32],
-    /// Hash of the paying canonical account id.
+    /// Session-scoped commitment to the paying account.
     #[norito(json = "crate::json_helpers::fixed_bytes")]
     pub account_hash: [u8; 32],
     /// Relay fingerprint that emitted the receipt.
@@ -2031,7 +2033,7 @@ pub struct VpnHelperTicketV1 {
     pub quote_id: [u8; 32],
     /// Consensus lease identifier authorized for eventual settlement.
     pub lease_id: [u8; 32],
-    /// Hash of the account that paid for the session.
+    /// Session-scoped commitment to the paying account.
     pub account_hash: [u8; 32],
     /// Relay fingerprint allowed to redeem the ticket.
     pub relay_id: RelayId,
@@ -3941,14 +3943,26 @@ mod tests {
         let account_id = AccountId::new(key_pair.public_key().clone());
         let (first_literal, first_hash) = {
             let _guard = crate::account::address::ChainDiscriminantGuard::enter(73);
-            (account_id.to_string(), vpn_account_hash_v1(&account_id))
+            (
+                account_id.to_string(),
+                vpn_account_hash_v1(&account_id, &[1; 16]),
+            )
         };
         let (second_literal, second_hash) = {
             let _guard = crate::account::address::ChainDiscriminantGuard::enter(74);
-            (account_id.to_string(), vpn_account_hash_v1(&account_id))
+            (
+                account_id.to_string(),
+                vpn_account_hash_v1(&account_id, &[1; 16]),
+            )
         };
         assert_ne!(first_literal, second_literal);
         assert_eq!(first_hash, second_hash);
+        assert_ne!(first_hash, vpn_account_hash_v1(&account_id, &[2; 16]));
+        let other = KeyPair::try_from_seed(vec![0xA8; 32], Algorithm::Ed25519).unwrap();
+        assert_ne!(
+            first_hash,
+            vpn_account_hash_v1(&AccountId::new(other.public_key().clone()), &[1; 16])
+        );
     }
     #[test]
     fn tariff_component_bounds_only_the_final_ratio_result() {

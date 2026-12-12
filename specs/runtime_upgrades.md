@@ -136,6 +136,15 @@ World fields after it (design §4, "Add an instruction", "Add storage"):
   delegated account signing keys under the selected authority services.
   [Authority governance](sorafs_authority_governance.md) describes the
   paired term approvals and the outstanding current-governance activation prerequisites.
+  The independent `iroha.sorafs.reliability.v1` successor rebinds the eleven
+  SoraFS interfaces listed in `runtime/catalog/additions.rs` as a group.
+  The [pin contract](sorafs/pin_registry_plan.md#governed-reliability-rules)
+  specifies the activation inventory, derived indexes and retained evidence.
+  Live registered obligations that can reach predecessor SoraFS bindings,
+  including through a nested call, must complete or expire before activation.
+  An active orderbook or open settlement channel prevents the terms from
+  changing beneath a funded order. Each receipt requires the buyer's original
+  signed transaction over the exact provider-signed receipt.
   The independent `iroha.runtime.lifecycle.v1` addition is the kernel's lifecycle State: the
   `world.runtime_obligations`, `world.runtime_migrations` and `world.runtime_boundaries` tables,
   the two `iroha.runtime.obligation.*.v1` instructions and the two `iroha.runtime.boundary.*.v1`

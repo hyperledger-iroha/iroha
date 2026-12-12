@@ -397,7 +397,7 @@ final class SccpGovernanceProposalTests: XCTestCase {
             ("committee_heartbeat_ms", 3_599_999), ("committee_heartbeat_ms", safeMaximum),
             ("forgery_evidence_grace_ms", 86_399_999), ("forgery_evidence_grace_ms", 2_592_000_001),
             ("destination_progress_cap_ms", -1), ("destination_progress_cap_ms", 2_592_000_001),
-            ("outbound_ttl_ms", 86_399_999), ("outbound_ttl_ms", 7_776_000_001 as UInt64),
+            ("outbound_ttl_ms", 86_399_999), ("outbound_ttl_ms", 2_502_000_001 as UInt64),
             ("min_outbound_amount", "0"), ("min_outbound_amount", "1000000000000001"),
             ("inbound_self_claim_fee", "10000000001"), ("max_exempt_transactions_per_block", 7),
             ("max_exempt_transactions_per_block", 1025), ("fast_pause_panel_seats", 6),
@@ -411,6 +411,12 @@ final class SccpGovernanceProposalTests: XCTestCase {
             try rejected(
                 proposal("set_parameters", replacing(payload("set_parameters"), ["next", field], value)), field)
         }
+        var horizon = parameters()
+        horizon["outbound_ttl_ms"] = 12 * 86_400_000
+        try accepted(proposal("set_parameters", ["next": horizon]))
+        horizon["outbound_ttl_ms"] = 12 * 86_400_000 + 1
+        try rejected(proposal("set_parameters", ["next": horizon]))
+
         var boundary = parameters()
         boundary["committee_validity_ms"] = 1_123_200_000
         boundary["min_outbound_amount"] = "1000000000000000"

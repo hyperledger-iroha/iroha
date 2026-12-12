@@ -9,8 +9,8 @@
 //! replace a prefix with a content-addressed virtual base while preserving the exact page and
 //! cursor bytes at the new floor. Queries below an activation or retention floor fail with distinct
 //! typed errors; no current-head fallback or inferred historical coverage exists. A refused
-//! capture holds its committed decision, so an archive at a capacity bound stops its node
-//! committing. A daemon with a sealed retention authority stays below the bounds through
+//! capture at a local capacity bound suspends provider ingest until the exact certified suffix
+//! is restored. A daemon with a sealed retention authority can reclaim history through
 //! [`ProviderIngestFinalizedArchiveV1::reconcile_retention_once`], off the commit path; without
 //! one, retention is manual and the bounds are the operator's to watch. Runtime
 //! credentials, grants, endpoints, private keys, and payload bytes are absent from every public and
@@ -20,6 +20,9 @@
 //! explicit `None` for generic orders. Pre-release archive bytes that lack that field also use a
 //! retired state-root domain and cannot pass canonical decode/validation; operators must reset that
 //! disposable archive namespace rather than migrate it.
+mod recovery;
+pub use recovery::ProviderIngestArchiveRecoveryV1;
+
 /// Borrowed canonical order facts and the providers claiming them.
 type OrderProjection<'a> = (
     &'a PinManifestRecord,
@@ -1652,6 +1655,9 @@ pub struct ProviderIngestFinalizedArchiveV1 {
     authentication: ArchiveAuthentication,
     // Serializes compactions. Taken only by retention, never on the commit path.
     retention: parking_lot::Mutex<ArchiveRetentionProgressV1>,
+    // Zero while live. Otherwise the most recent committed height delegated to
+    // recovery. The durable cursor is the archive tip, never this wake-up hint.
+    recovery_through: std::sync::atomic::AtomicU64,
 }
 struct PreparedProviderRecord {
     entry: ArchiveRecordEntryV1,
@@ -1891,6 +1897,7 @@ impl ProviderIngestFinalizedArchiveV1 {
             index: ArchiveIndexLock::new(index),
             authentication: ArchiveAuthentication::default(),
             retention: parking_lot::Mutex::default(),
+            recovery_through: std::sync::atomic::AtomicU64::new(0),
         };
         archive.verify_storage_boundaries()?;
         Ok((archive, checkpoint_candidates))
@@ -2713,10 +2720,19 @@ impl ProviderIngestFinalizedArchiveV1 {
             .verify_unchanged()
             .map_err(certified_authentication_error)?;
         certified.retain_verified_prefix();
+        self.publish_authenticated_projection(&projection)
+    }
+
+    fn publish_authenticated_projection(
+        &self,
+        projection: &ProviderIngestFinalizedProjectionV1,
+    ) -> Result<ProviderIngestFinalizedArchiveInsertOutcomeV1, ProviderIngestFinalizedArchiveErrorV1>
+    {
+        let key = projection.key;
         let mut index = self.index.try_write().map_err(Self::index_lock_error)?;
         let before = index.content_identity(&key.network_id);
         let outcome = self
-            .prepare_insert_locked(&projection, &index)?
+            .prepare_insert_locked(projection, &index)?
             .persist(self, &mut index)?;
         // Only this capture's authenticated, durably published anchor extends proved coverage.
         self.authentication.note_capture(
@@ -3141,6 +3157,7 @@ impl ProviderIngestFinalizedArchiveV1 {
         cursor: Option<&ProviderIngestFinalizedArchiveCursorV1>,
         limit: usize,
     ) -> Result<ProviderIngestFinalizedArchivePageV1, ProviderIngestFinalizedArchiveErrorV1> {
+        self.require_live_capture()?;
         key.validate()?;
         if provider_id.as_bytes() == &[0; 32] {
             return Err(ProviderIngestFinalizedArchiveErrorV1::InvalidProjection {
@@ -3289,6 +3306,7 @@ impl ProviderIngestFinalizedArchiveV1 {
         ),
         ProviderIngestFinalizedArchiveErrorV1,
     > {
+        self.require_live_capture()?;
         key.validate()?;
         if provider_id.as_bytes() == &[0; 32] {
             return Err(ProviderIngestFinalizedArchiveErrorV1::InvalidProjection {
@@ -3441,6 +3459,25 @@ struct ProviderProjectionBuilderV1 {
     expected_authority: Option<ProviderIngestCompletionAuthorityV1>,
     orders: BTreeMap<ReplicationOrderId, ProviderIngestFinalizedArchivedOrderV1>,
 }
+fn charge_projected_order(
+    used: u64,
+    row_bytes: u64,
+    assignments: usize,
+    bounds: ProviderIngestFinalizedArchiveBoundsV1,
+) -> Result<u64, ProviderIngestFinalizedArchiveErrorV1> {
+    let maximum = bounds.max_record_bytes();
+    let observed = u64::try_from(assignments)
+        .ok()
+        .and_then(|count| count.checked_mul(row_bytes))
+        .and_then(|delta| used.checked_add(delta));
+    match observed {
+        Some(bytes) if bytes <= maximum => Ok(bytes),
+        _ => Err(ProviderIngestFinalizedArchiveErrorV1::RecordTooLarge {
+            observed: observed.unwrap_or(u64::MAX),
+            maximum,
+        }),
+    }
+}
 fn capture_projection(
     state_ro: &impl StateReadOnly,
     key: ProviderIngestFinalizedArchiveKeyV1,
@@ -3486,6 +3523,7 @@ fn capture_projection(
         provider.expected_authority = Some(authority.clone());
     }
     let mut total_orders = 0_usize;
+    let mut projected_bytes = 0_u64;
     for (order_id, order_record) in world.replication_orders().iter() {
         let decoded = validated_replication_order_from_record(order_id, order_record)?;
         let pin = world
@@ -3552,6 +3590,19 @@ fn capture_projection(
             replication_order: order_record.clone(),
             musubi_archive,
         };
+        // Apply the byte ceiling before amplifying a row across all its providers.
+        // The record encoder also checks framing and non-order data before publication.
+        let row_bytes = norito::encode_canonical(&archived).map_err(|_| {
+            ProviderIngestFinalizedArchiveErrorV1::InvalidProjection {
+                reason: "cannot meter the canonical archived order",
+            }
+        })?;
+        projected_bytes = charge_projected_order(
+            projected_bytes,
+            bounded_bytes_len(&row_bytes),
+            decoded.assignments.len(),
+            bounds,
+        )?;
         for assignment in &decoded.assignments {
             let provider_id = ProviderId::new(assignment.provider_id);
             if !providers.contains_key(&provider_id) {
@@ -3817,7 +3868,9 @@ fn validate_archived_order(
             || !completed.insert(completion.provider_id)
             || completion.completion_epoch == 0
             || completion.assignment_revision == 0
-            || completion.assignment_revision != archived.replication_order.assignment_revision
+            || !archived
+                .replication_order
+                .accepts_retained_revision(completion.assignment_revision)
             || !completion.completion_authority.is_valid()
             || completion.completion_authority.completion_signer != completion.completed_by
             || !completion.finalized_anchor.is_valid()
@@ -4299,13 +4352,16 @@ fn validate_order_transition(
             });
         }
     } else {
-        if previous_record
-            .assignment_revision
-            .checked_add(1)
-            .is_none_or(|revision| revision != current_record.assignment_revision)
-            || !previous_record.provider_completions.is_empty()
+        // The archive sees one certified cut per block. Manual compare-and-set
+        // revisions may run more than once between cuts, including A -> B -> A.
+        // Automatic replacements have a separate one-per-block ledger rule.
+        let automatic = previous_record.order_id.is_auto();
+        let one_step = previous_record.assignment_revision.checked_add(1)
+            == Some(current_record.assignment_revision);
+        if (automatic && !one_step)
+            || (!automatic && !previous_record.provider_completions.is_empty())
             || !matches!(previous_record.status, ReplicationOrderStatus::Pending)
-            || current_record.canonical_order == previous_record.canonical_order
+            || (one_step && current_record.canonical_order == previous_record.canonical_order)
         {
             return Err(ProviderIngestFinalizedArchiveErrorV1::AssignmentRollback {
                 order_id: current_record.order_id,
@@ -4315,6 +4371,22 @@ fn validate_order_transition(
             validated_replication_order_from_record(&previous_record.order_id, previous_record)?;
         let mut current_order =
             validated_replication_order_from_record(&current_record.order_id, current_record)?;
+        if automatic {
+            // Both payloads have already passed the exact automatic-order checks.
+            if current_order.assignments == previous_order.assignments {
+                return Err(ProviderIngestFinalizedArchiveErrorV1::OrderSubstitution {
+                    order_id: current_record.order_id,
+                });
+            }
+            current_order.metadata.clone_from(&previous_order.metadata);
+        } else if previous_order.target_replicas < previous.pin_manifest.policy.min_replicas
+            && previous_order.recovery_ticket().is_some()
+        {
+            // A ticket authorizes one specific supplemental spare.
+            return Err(ProviderIngestFinalizedArchiveErrorV1::OrderSubstitution {
+                order_id: current_record.order_id,
+            });
+        }
         current_order
             .assignments
             .clone_from(&previous_order.assignments);
@@ -4369,7 +4441,6 @@ fn pin_manifest_immutable_fields_match(
         && previous.policy == current.policy
         && previous.submitted_by == current.submitted_by
         && previous.submitted_epoch == current.submitted_epoch
-        && previous.alias == current.alias
         && previous.successor_of == current.successor_of
         && previous.metadata == current.metadata
 }
@@ -4457,10 +4528,16 @@ fn validate_pin_manifest_transition(
         (_, PinStatus::Retired(_)) => true,
         (_, PinStatus::Pending | PinStatus::Approved(_)) => current.retirement_reason.is_none(),
     };
+    // BindManifestAlias may replace a binding while approved, including
+    // before a later retirement in the same block. Retirement retains it.
+    let alias_is_valid = previous.alias == current.alias
+        || (matches!(previous.status, PinStatus::Approved(_))
+            && crate::smartcontracts::isi::sorafs::validate_archived_alias_update(current));
     if !status_is_monotonic
         || !approval_is_monotonic
         || !envelope_is_monotonic
         || !retirement_is_monotonic
+        || !alias_is_valid
         || previous.pin_fee_payment != current.pin_fee_payment
     {
         return Err(ProviderIngestFinalizedArchiveErrorV1::OrderSubstitution { order_id });
@@ -7836,7 +7913,7 @@ pub enum ProviderIngestFinalizedArchiveErrorV1 {
         /// Substituted order.
         order_id: ReplicationOrderId,
     },
-    /// A replication assignment revision rolled back or skipped its successor.
+    /// A replication assignment revision rolled back or broke its order's revision rules.
     #[error("finalized provider-ingest assignment rollback for {order_id:?}")]
     AssignmentRollback {
         /// Rolled-back order.

@@ -144,6 +144,7 @@ const DEFAULT_JSON_RESPONSE_MAX_BYTES = 8 * 1024 * 1024;
 const DEFAULT_BINARY_RESPONSE_MAX_BYTES = 64 * 1024 * 1024;
 const KAIGI_JSON_RESPONSE_MAX_BYTES = 64 * 1024 * 1024;
 const KAIGI_RELAY_DIAGNOSTIC_MAX_RELAYS = 500;
+const KAIGI_RELAY_LEASE_MS_V1 = 3_600_000n;
 const MAX_UINT64_BIGINT = (1n << 64n) - 1n;
 const MAX_SAFE_INTEGER_BIGINT = 9_007_199_254_740_991n;
 const KAIGI_HEALTH_STATUS_VALUES = new Set(["healthy", "degraded", "unavailable"]);
@@ -1290,7 +1291,7 @@ function requireBrowserKaigiFingerprint(value, context) {
 function normalizeBrowserKaigiRelaySummary(value, context) {
   const record = requireExactKaigiObject(
     value,
-    ["relay_id", "domain", "bandwidth_class", "hpke_fingerprint_hex"],
+    ["relay_id", "domain", "bandwidth_class", "hpke_fingerprint_hex", "lease_expires_at_ms"],
     ["status", "reported_at_ms"],
     context,
   );
@@ -1301,6 +1302,13 @@ function normalizeBrowserKaigiRelaySummary(value, context) {
     || record.bandwidth_class > 0xff
   ) {
     rejectRange(`${context}.bandwidth_class must be between 1 and 255`);
+  }
+  const leaseExpiresAtMs = normalizeBrowserKaigiU64(
+    record.lease_expires_at_ms,
+    `${context}.lease_expires_at_ms`,
+  );
+  if (BigInt(leaseExpiresAtMs) < KAIGI_RELAY_LEASE_MS_V1) {
+    rejectRange(`${context}.lease_expires_at_ms predates the earliest possible lease`);
   }
   const hasStatus = Object.prototype.hasOwnProperty.call(record, "status");
   const hasReportedAt = Object.prototype.hasOwnProperty.call(record, "reported_at_ms");
@@ -1327,6 +1335,7 @@ function normalizeBrowserKaigiRelaySummary(value, context) {
       record.hpke_fingerprint_hex,
       `${context}.hpke_fingerprint_hex`,
     ),
+    lease_expires_at_ms: leaseExpiresAtMs,
     status,
     reported_at_ms: reportedAtMs,
   };

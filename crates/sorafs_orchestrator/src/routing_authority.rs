@@ -5,7 +5,7 @@
 //! provider adverts can add current connectivity details later, but cannot grant content authority.
 use iroha_data_model::sorafs::pin_registry::{
     ManifestDigest, ManifestRootCid, PinManifestRecord, PinStatus, ReplicationOrderId,
-    ReplicationOrderRecord, ReplicationOrderStatus,
+    ReplicationOrderRecord, ReplicationOrderStatus, derive_sorafs_auto_replication_order_id_v1,
 };
 use norito::{core::DecodeLimits, derive::NoritoSerialize};
 use sorafs_manifest::capacity::{MAX_CAPACITY_METADATA_VALUE_BYTES, ReplicationOrderV1};
@@ -330,6 +330,9 @@ fn increment(counter: &AtomicU64) {
 ///
 /// Input iteration order does not affect the projection or its canonical bytes. Only approved
 /// manifests and valid completed replication orders anchored to `identity` grant authority.
+/// For each supplemental order, `resolve_loss` must authenticate its original
+/// placement and failed ticket against that same immutable view. An ordinary
+/// order's metadata alone cannot identify a lost provider.
 ///
 /// # Errors
 ///
@@ -339,6 +342,10 @@ pub fn build_routing_authority_projection<'a, M, O>(
     identity: FinalizedStateIdentityV1,
     manifests: M,
     orders: O,
+    resolve_loss: impl FnMut(
+        &PinManifestRecord,
+        &ReplicationOrderRecord,
+    ) -> Result<[u8; 32], RoutingAuthorityError>,
 ) -> Result<RoutingAuthorityProjection, RoutingAuthorityError>
 where
     M: IntoIterator<Item = (&'a ManifestDigest, &'a PinManifestRecord)>,
@@ -348,6 +355,7 @@ where
         identity,
         manifests,
         orders,
+        resolve_loss,
         AuthorityJoinLimits::PRODUCTION,
     )
 }
@@ -355,6 +363,10 @@ fn build_routing_authority_projection_with_limits<'a, M, O>(
     identity: FinalizedStateIdentityV1,
     manifests: M,
     orders: O,
+    mut resolve_loss: impl FnMut(
+        &PinManifestRecord,
+        &ReplicationOrderRecord,
+    ) -> Result<[u8; 32], RoutingAuthorityError>,
     limits: AuthorityJoinLimits,
 ) -> Result<RoutingAuthorityProjection, RoutingAuthorityError>
 where
@@ -403,6 +415,13 @@ where
     let mut order_payload_bytes = 0usize;
     let mut provider_refs = 0usize;
     let mut seen_orders = BTreeSet::new();
+    // Keep grants separate by manifest until every replacement has been
+    // resolved. An unrelated pin may independently authorize the same CID.
+    let mut grants = BTreeMap::new();
+    let mut losses = BTreeSet::new();
+    let mut covered = BTreeSet::new();
+    let mut spares = BTreeSet::new();
+    let mut replacements = Vec::new();
     for (order_id, record) in orders {
         order_count = order_count.saturating_add(1);
         if order_count > limits.orders {
@@ -433,7 +452,8 @@ where
         };
         if record.issued_epoch < approved_epoch
             || record.deadline_epoch >= manifest.policy.retention_epoch
-            || payload.target_replicas < manifest.policy.min_replicas
+            || (payload.target_replicas < manifest.policy.min_replicas
+                && payload.recovery_ticket().is_none())
             || record.assignment_revision == 0
         {
             return Err(RoutingAuthorityError::Corrupt);
@@ -474,7 +494,7 @@ where
                 || completion.completion_epoch > record.deadline_epoch
                 || previous_completion_epoch
                     .is_some_and(|previous| completion.completion_epoch < previous)
-                || completion.assignment_revision != record.assignment_revision
+                || !record.accepts_retained_revision(completion.assignment_revision)
                 || !completion.completion_authority.is_valid()
                 || completion.completed_by != completion.completion_authority.completion_signer
                 || !completion.finalized_anchor.is_valid()
@@ -507,6 +527,28 @@ where
         if !lifecycle_is_valid {
             return Err(RoutingAuthorityError::Corrupt);
         }
+        if matches!(manifest.status, PinStatus::Approved(_))
+            && payload.target_replicas < manifest.policy.min_replicas
+        {
+            if order_id.is_auto()
+                || record.assignment_revision != 1
+                || record.musubi_archive.is_some()
+            {
+                return Err(RoutingAuthorityError::Corrupt);
+            }
+            let lost = resolve_loss(manifest, record)?;
+            let spare = payload.assignments[0].provider_id;
+            let key = (record.manifest_digest, lost);
+            if lost == spare
+                || lost == [0; 32]
+                || (!matches!(record.status, ReplicationOrderStatus::Expired(_))
+                    && (!covered.insert(key) || !spares.insert((record.manifest_digest, spare))))
+            {
+                return Err(RoutingAuthorityError::Corrupt);
+            }
+            losses.insert(key);
+            replacements.push((record.manifest_digest, lost, spare));
+        }
         if !matches!(manifest.status, PinStatus::Approved(_))
             || !matches!(record.status, ReplicationOrderStatus::Completed(_))
         {
@@ -521,10 +563,27 @@ where
         if provider_refs > limits.provider_refs {
             return Err(RoutingAuthorityError::CapacityExceeded);
         }
-        let providers = by_content.entry(record.manifest_root_cid).or_default();
-        for provider_id in completed_providers {
-            providers.insert(provider_id);
-            all_providers.insert(provider_id);
+        grants.insert(*order_id, (record, completed_providers));
+    }
+    for (digest, lost, spare) in replacements {
+        let original = derive_sorafs_auto_replication_order_id_v1(&digest);
+        if !grants.get(&original).is_some_and(|(order, providers)| {
+            order.manifest_digest == digest
+                && providers.contains(&lost)
+                && !providers.contains(&spare)
+        }) {
+            return Err(RoutingAuthorityError::Corrupt);
+        }
+    }
+    for (record, providers) in grants.into_values() {
+        for provider_id in providers {
+            if !losses.contains(&(record.manifest_digest, provider_id)) {
+                by_content
+                    .entry(record.manifest_root_cid)
+                    .or_default()
+                    .insert(provider_id);
+                all_providers.insert(provider_id);
+            }
         }
     }
     let routes = by_content
@@ -757,8 +816,11 @@ mod tests {
             identity,
             manifests.iter().map(|(id, record)| (id, record)),
             orders.iter().map(|(id, record)| (id, record)),
+            |_, _| Err(RoutingAuthorityError::Corrupt),
         )
     }
+    include!("routing_authority/recovery_tests.rs");
+
     #[derive(Clone)]
     struct StaticSource {
         identity: FinalizedStateIdentityV1,
@@ -802,6 +864,7 @@ mod tests {
                 identity,
                 std::iter::empty(),
                 std::iter::empty(),
+                |_, _| Err(RoutingAuthorityError::Corrupt),
             )
             .expect("empty projection"),
             builds,
@@ -1197,6 +1260,7 @@ mod tests {
                 identity,
                 manifests.iter().map(|(id, record)| (id, record)),
                 orders.iter().map(|(id, record)| (id, record)),
+                |_, _| Err(RoutingAuthorityError::Corrupt),
                 AuthorityJoinLimits {
                     manifests: 1,
                     ..base_limits
@@ -1209,6 +1273,7 @@ mod tests {
                 identity,
                 manifests[..1].iter().map(|(id, record)| (id, record)),
                 orders.iter().map(|(id, record)| (id, record)),
+                |_, _| Err(RoutingAuthorityError::Corrupt),
                 AuthorityJoinLimits {
                     orders: 0,
                     ..base_limits
@@ -1221,6 +1286,7 @@ mod tests {
                 identity,
                 manifests[..1].iter().map(|(id, record)| (id, record)),
                 orders.iter().map(|(id, record)| (id, record)),
+                |_, _| Err(RoutingAuthorityError::Corrupt),
                 AuthorityJoinLimits {
                     provider_refs: 1,
                     ..base_limits
@@ -1233,6 +1299,7 @@ mod tests {
                 identity,
                 manifests[..1].iter().map(|(id, record)| (id, record)),
                 orders.iter().map(|(id, record)| (id, record)),
+                |_, _| Err(RoutingAuthorityError::Corrupt),
                 AuthorityJoinLimits {
                     order_payload_bytes: order.1.canonical_order.len().saturating_sub(1),
                     ..base_limits
@@ -1245,6 +1312,7 @@ mod tests {
                 identity,
                 manifests[..1].iter().map(|(id, record)| (id, record)),
                 orders.iter().map(|(id, record)| (id, record)),
+                |_, _| Err(RoutingAuthorityError::Corrupt),
                 AuthorityJoinLimits {
                     projection_bytes: 1,
                     ..base_limits

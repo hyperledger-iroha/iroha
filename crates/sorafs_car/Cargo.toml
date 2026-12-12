@@ -10,7 +10,9 @@ description = "Planning utilities for assembling CARv2 archives for SoraFS."
 [features]
 default = []
 dev-tools = []
+da-ipa = ["manifest", "dep:eyre", "dep:iroha_zkp_halo2"]
 manifest = [
+    "dep:iroha_model_base",
     "dep:iroha_primitives",
     "dep:sorafs_manifest",
     "dep:iroha_data_model",
@@ -29,6 +31,7 @@ da_harness = [
     "dep:iroha_crypto",
 ]
 cli = [
+    "da-ipa",
     "dep:iroha_model_base",
     "manifest",
     "sorafs_manifest/pqc",
@@ -40,6 +43,7 @@ cli = [
 ]
 fetch_cli = ["cli"]
 [dependencies]
+iroha_zkp_halo2 = { workspace = true, optional = true }
 rustls = { workspace = true }
 iroha_fs = { workspace = true }
 iroha_model_base = { workspace = true, optional = true }

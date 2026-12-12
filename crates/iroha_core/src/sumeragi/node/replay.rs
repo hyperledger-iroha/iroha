@@ -168,6 +168,32 @@ impl NativeReplaySeed {
         target: &super::super::certified_chain::AuthenticatedExecutionBlock,
         deadline: Instant,
     ) -> Result<IsolatedNativeReplay, IsolatedReplayError> {
+        self.begin_isolated(target, deadline, Some(target.committed().height()))
+    }
+
+    /// Provider catch-up uses the same execution checks and no FASTPQ transport.
+    #[expect(
+        clippy::result_large_err,
+        reason = "Retain the original typed replay refusal."
+    )]
+    pub(crate) fn begin_provider_archive(
+        &self,
+        target: &super::super::certified_chain::AuthenticatedExecutionBlock,
+        deadline: Instant,
+    ) -> Result<IsolatedNativeReplay, IsolatedReplayError> {
+        self.begin_isolated(target, deadline, None)
+    }
+
+    #[expect(
+        clippy::result_large_err,
+        reason = "Retain the original typed replay refusal."
+    )]
+    fn begin_isolated(
+        &self,
+        target: &super::super::certified_chain::AuthenticatedExecutionBlock,
+        deadline: Instant,
+        fastpq_target: Option<u64>,
+    ) -> Result<IsolatedNativeReplay, IsolatedReplayError> {
         check_replay_deadline(deadline)?;
         // This engine reconstructs from genesis. A store's learned boundary
         // applies to isolated replay too; copying into a fresh Kura cannot erase it.
@@ -212,7 +238,7 @@ impl NativeReplaySeed {
             },
             Some(IsolatedSource {
                 lanes: self.source.store_root().join("lanes"),
-                fastpq_target: Some(target.height()),
+                fastpq_target,
             }),
         )?;
         check_replay_deadline(deadline)?;
@@ -247,6 +273,7 @@ impl NativeReplaySeed {
             next: GENESIS_HEIGHT + 1,
             scope,
             target: exact_target,
+            provider_archive: fastpq_target.is_none(),
         })
     }
 
@@ -417,9 +444,41 @@ pub struct IsolatedNativeReplay {
     pending: Option<(AvailableBody, Qc)>,
     next: u64,
     target: ReplayTarget,
+    provider_archive: bool,
     scope: iroha_data_model::block::consensus::SumeragiRootScope,
 }
 impl IsolatedNativeReplay {
+    /// Read the current replay cut. Its archive key must separately authenticate
+    /// against the original live State and Kura before any provider publication.
+    pub(crate) fn provider_archive_view(&self) -> crate::state::StateQueryView<'_> {
+        self.prepared.state.query_view()
+    }
+
+    /// A live provider can receive additional certified blocks during catch-up.
+    /// FASTPQ transport remains bound to its single original target throughout.
+    #[expect(
+        clippy::result_large_err,
+        reason = "Retain the original typed replay refusal."
+    )]
+    pub(crate) fn extend_provider_archive(
+        &mut self,
+        target: &super::super::certified_chain::AuthenticatedExecutionBlock,
+    ) -> Result<(), IsolatedReplayError> {
+        let updated = ReplayTarget::from_native(target);
+        if !self.provider_archive
+            || updated.height <= self.target.height
+            || updated.scope != self.scope
+            || target.committed().commitment().schedule.current.network_id
+                != *self.prepared.state.network_id_ref()
+        {
+            return Err(IsolatedReplayError::Identity(
+                "invalid provider archive replay extension",
+            ));
+        }
+        self.target = updated;
+        Ok(())
+    }
+
     /// Cooperative finite continuation. The caller retains the original target,
     /// deadline and refusal. No intermediate height is a FASTPQ cursor completion.
     #[expect(

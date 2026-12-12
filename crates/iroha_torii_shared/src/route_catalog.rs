@@ -3814,6 +3814,12 @@ pub mod sorafs {
             .with_authentication(AuthenticationPolicy::CanonicalSignedBody)
             .with_effect(RouteEffect::Mutation)
             .with_admission(AdmissionPolicy::AuthenticatedAccount);
+    /// Prepare an unsigned supplemental replication order from a terminal ticket.
+    pub const REPAIR_PLAN: RouteDescriptor =
+        documented_post("sorafs.repair.plan", "/v1/sorafs/repair/plan")
+            .with_authentication(AuthenticationPolicy::CanonicalAccountSignature)
+            .with_effect(RouteEffect::ExpensiveCompute)
+            .with_admission(AdmissionPolicy::AuthenticatedAccount);
     /// Read one chunk under an exact finalized native repair lease.
     pub const REPAIR_SOURCE: RouteDescriptor =
         documented_post("sorafs.repair.source", "/v1/sorafs/repair/source")
@@ -4038,6 +4044,7 @@ pub mod sorafs {
         CID_LOOKUP,
         STORAGE_MANIFEST,
         STORAGE_PLAN,
+        REPAIR_PLAN,
         REPAIR_SOURCE,
         PROVIDER_SOURCE,
         PROVIDER_ATTESTATION,

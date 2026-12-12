@@ -14298,23 +14298,17 @@ impl NodeHandle {
         }
         Ok(authority_update)
     }
-    /// Record a provider PoR proof response bound to its admitted provider key.
-    #[cfg(test)]
-    pub(crate) fn record_por_proof(
-        &self,
-        proof: &PorProofV1,
-        admitted_provider_key: &[u8],
-    ) -> Result<(), PorTrackerError> {
-        self.record_por_proof_with_authority_update(proof, admitted_provider_key)
-            .map(drop)
-            .map_err(PorMutationFailureV1::into_tracker_error)
-    }
-    /// Durably record a proof and return its exact bounded status update.
+    /// Verify every sampled byte against the approved pin supplied by trusted
+    /// ingress before admitting a proof to the durable lifecycle.
     pub fn record_por_proof_with_authority_update(
         &self,
         proof: &PorProofV1,
         admitted_provider_key: &[u8],
+        evidence: &por::witness::ScheduledPorEvidenceV1,
     ) -> Result<PorStatusAuthorityUpdateV1, PorMutationFailureV1> {
+        evidence.verify(proof).map_err(|error| {
+            PorMutationFailureV1::new(error, PorMutationDispositionV1::NoMutation)
+        })?;
         let replay_archive = self
             .por_finalized_replay_archive
             .as_ref()
@@ -14350,6 +14344,11 @@ impl NodeHandle {
         })?;
         self.ensure_durability_healthy()
             .map_err(PorTrackerError::RuntimeCheckpoint)
+            .map_err(|error| {
+                PorMutationFailureV1::new(error, PorMutationDispositionV1::NoMutation)
+            })?;
+        self.por
+            .validate_receipt_time(proof, evidence.received_at)
             .map_err(|error| {
                 PorMutationFailureV1::new(error, PorMutationDispositionV1::NoMutation)
             })?;
@@ -15367,6 +15366,28 @@ impl NodeHandle {
             None => (None, None),
         };
         self.ingest_manifest_with_layout(manifest, plan, reader, stripe_layout, chunk_roles)
+    }
+    /// Ingest verified remote payload bytes with a final live-authority check before publication.
+    ///
+    /// The callback runs after complete integrity verification and metadata preparation, under
+    /// the storage publication lock. It must release external state views before returning and
+    /// must not reenter this storage backend. Refusal leaves no admitted manifest or reservation.
+    pub fn ingest_manifest_guarded<R: Read>(
+        &self,
+        manifest: &ManifestV1,
+        plan: &CarBuildPlan,
+        reader: &mut R,
+        before_publish: &mut impl FnMut(&mut R) -> Result<(), StorageError>,
+    ) -> Result<String, NodeStorageError> {
+        let storage = self.storage_backend()?;
+        let layout = Self::derive_layout_and_roles(plan)
+            .map_or((None, None), |(layout, roles)| (Some(layout), Some(roles)));
+        let result = self.schedulers.try_with_pin(|| {
+            storage.ingest_manifest_guarded(manifest, plan, reader, layout, before_publish)
+        })??;
+        self.schedulers
+            .update_storage_bytes(storage.total_bytes(), self.config.max_capacity_bytes().0);
+        Ok(result)
     }
     /// Admit complete publisher-staged bytes under the native worker's independently finalized
     /// authorization and exact current assignment revision. The authority callback must check

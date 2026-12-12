@@ -322,7 +322,7 @@ const SCCP_PARAMETER_INTEGER_BOUNDS = Object.freeze({
   committee_heartbeat_ms: [3_600_000, Number.MAX_SAFE_INTEGER],
   forgery_evidence_grace_ms: [86_400_000, 2_592_000_000],
   destination_progress_cap_ms: [0, 2_592_000_000],
-  outbound_ttl_ms: [86_400_000, 7_776_000_000],
+  outbound_ttl_ms: [86_400_000, 2_502_000_000],
   max_exempt_transactions_per_block: [8, 1024],
   fast_pause_panel_seats: [5, 9],
   fast_pause_panel_term_ms: [3_600_000, Number.MAX_SAFE_INTEGER],
@@ -605,6 +605,10 @@ function normalizeSccpParameters(value, context) {
   // BigInt keeps sums and doubled values exact even at the JSON-safe input maximum.
   const validityFloor = BigInt(result.fast_pause_hold_ms)
     + 2n * BigInt(result.committee_heartbeat_ms) + 86_400_000n;
+  const sendHorizon = BigInt(result.outbound_ttl_ms) + BigInt(result.committee_heartbeat_ms) + 86_400_000n;
+  if (sendHorizon > BigInt(result.committee_validity_ms)) {
+    throw new TypeError(`${context}.outbound_ttl_ms must leave one heartbeat and the pin margin`);
+  }
   if (BigInt(result.committee_validity_ms) < validityFloor) {
     throw new TypeError(`${context}.committee_validity_ms is below the hold, heartbeat and pin margin`);
   }

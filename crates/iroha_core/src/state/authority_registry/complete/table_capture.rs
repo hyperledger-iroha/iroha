@@ -271,6 +271,12 @@ capture_world_table_once!(
     private_swap_pools,
     "world.private_swap_pools"
 );
+capture_world_table_once!(capture_sccp_risk_once, sccp_risk, "world.sccp_risk");
+capture_world_table_once!(
+    capture_sccp_release_at_once,
+    sccp_release_at,
+    "world.sccp_release_at"
+);
 capture_world_table_once!(
     capture_priced_settlement_bundles_once,
     priced_settlement_bundles,
@@ -1012,6 +1018,8 @@ const TABLE_MATERIALIZERS: &[TableMaterializer] = &[
     capture_account_signing_keys_once::MATERIALIZER,
     capture_account_signing_key_reservations_once::MATERIALIZER,
     capture_private_swap_pools_once::MATERIALIZER,
+    capture_sccp_risk_once::MATERIALIZER,
+    capture_sccp_release_at_once::MATERIALIZER,
     capture_priced_settlement_bundles_once::MATERIALIZER,
     capture_private_swap_head_locks_once::MATERIALIZER,
     capture_private_swap_transitions_once::MATERIALIZER,
@@ -1494,6 +1502,8 @@ mod tests {
             "world.account_signing_keys",
             "world.account_signing_key_reservations",
             "world.private_swap_pools",
+            "world.sccp_risk",
+            "world.sccp_release_at",
             "world.priced_settlement_bundles",
             "world.private_swap_head_locks",
             "world.private_swap_transitions",

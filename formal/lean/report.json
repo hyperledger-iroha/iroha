@@ -14,7 +14,7 @@
   }
  ],
  "totals": {
-  "proved": 3626,
+  "proved": 3641,
   "refuted": 0,
   "unknown": 0,
   "unsupported": 0
@@ -24815,7 +24815,11 @@
     "crates/iroha_core/src/smartcontracts/isi/kaigi.rs::impl ExecuteKaigiAuthorized for CreateKaigi",
     "crates/iroha_core/src/smartcontracts/isi/kaigi.rs::fn ensure_manifest_relays_registered",
     "crates/iroha_core/src/smartcontracts/isi/kaigi.rs::fn store_record_with_previous_dependencies",
-    "crates/iroha_core/src/smartcontracts/isi/kaigi.rs::fn validate_kaigi_record_v1",
+    "crates/iroha_core/src/smartcontracts/isi/kaigi.rs::pub fn validate_kaigi_record_v1",
+    "crates/iroha_core/src/smartcontracts/isi/kaigi/admission.rs::pub(super) fn validate",
+    "crates/iroha_core/src/smartcontracts/isi/kaigi/storage_reservation_v1.rs::fn required_bytes",
+    "crates/iroha_core/src/smartcontracts/isi/kaigi/storage_reservation_v1.rs::pub(super) fn enforce",
+    "crates/iroha_data_model/src/kaigi.rs::pub fn expires_at_ms",
     "crates/iroha_core/src/smartcontracts/isi/kaigi/privacy.rs::pub fn verify_authorization"
    ],
    "obligations": [
@@ -24887,7 +24891,7 @@
      "id": "Iroha.Isi.Witness.Kaigi.create_succeeds",
      "kind": "witness",
      "status": "proved",
-     "title": "(Iroha.Isi.Kaigi.create Iroha.Isi.Witness.Kaigi.ctx Iroha.Isi.Witness.Kaigi.host\n        { id := Iroha.Isi.Witness.Kaigi.newId, host := Iroha.Isi.Witness.Kaigi.host, billing := none, limit := some 8,\n          isPrivate := false, manifest := none, rest := 0, artifacts := Iroha.Isi.Witness.Kaigi.noArtifacts }).succeeds\n    Iroha.Isi.Witness.Kaigi.base =\n  true",
+     "title": "(Iroha.Isi.Kaigi.create Iroha.Isi.Witness.Kaigi.ctx Iroha.Isi.Witness.Kaigi.host\n        { id := Iroha.Isi.Witness.Kaigi.newId, host := Iroha.Isi.Witness.Kaigi.host, billing := none, limit := some 8,\n          isPrivate := false, manifest := none, rest := 0, authenticated := false, rate := 0,\n          artifacts := Iroha.Isi.Witness.Kaigi.noArtifacts }).succeeds\n    Iroha.Isi.Witness.Kaigi.base =\n  true",
      "location": null,
      "axioms": [
       "propext"
@@ -24934,7 +24938,7 @@
      "id": "Iroha.Isi.Kaigi.endCall_authority",
      "kind": "authority",
      "status": "proved",
-     "title": "∀ {ctx : Iroha.Isi.Kaigi.Ctx} {who : Iroha.AccountId} {a : Iroha.Isi.Kaigi.EndArgs}\n  {w w' : Iroha.World Iroha.Isi.Kaigi.State},\n  (Iroha.Isi.Kaigi.endCall ctx who a).run w = Except.ok ((), w') →\n    ∃ r,\n      Iroha.Isi.Kaigi.stored ctx w.fam a.id = some r ∧\n        r.ended = false ∧\n          Iroha.Isi.Kaigi.sharesFresh w.fam.lineage w.ledger who r.host = some true ∧\n            r.createdAt ≤ Iroha.Isi.Kaigi.endTime ctx a ∧\n              Iroha.Isi.Kaigi.endTime ctx a ≤ ctx.now ∧ w'.fam.calls r.id = some (Iroha.Isi.Kaigi.endedRecord ctx r a)",
+     "title": "∀ {ctx : Iroha.Isi.Kaigi.Ctx} {who : Iroha.AccountId} {a : Iroha.Isi.Kaigi.EndArgs}\n  {w w' : Iroha.World Iroha.Isi.Kaigi.State},\n  (Iroha.Isi.Kaigi.endCall ctx who a).run w = Except.ok ((), w') →\n    ∃ r,\n      Iroha.Isi.Kaigi.stored ctx w.fam a.id = some r ∧\n        r.ended = false ∧\n          Iroha.Isi.Kaigi.EndAuthorized ctx w.fam w.ledger r who a ∧\n            w'.fam.calls r.id = some (Iroha.Isi.Kaigi.endedRecord ctx r a)",
      "location": null,
      "axioms": [
       "Quot.sound",
@@ -24964,6 +24968,11 @@
    "rust": [
     "crates/iroha_core/src/smartcontracts/isi/kaigi.rs::impl ExecuteKaigiAuthorized for JoinKaigi",
     "crates/iroha_core/src/smartcontracts/isi/kaigi.rs::fn process_join",
+    "crates/iroha_core/src/smartcontracts/isi/kaigi/admission.rs::fn target",
+    "crates/iroha_core/src/smartcontracts/isi/kaigi/admission.rs::fn decision_key",
+    "crates/iroha_core/src/smartcontracts/isi/kaigi.rs::pub fn kaigi_participation_view_v1",
+    "crates/iroha_core/src/smartcontracts/isi/kaigi/admission.rs::pub(super) fn invite",
+    "crates/iroha_core/src/smartcontracts/isi/kaigi/admission.rs::pub(super) fn accept",
     "crates/iroha_core/src/smartcontracts/isi/kaigi.rs::fn apply_with_record_authorized",
     "crates/iroha_core/src/smartcontracts/isi/kaigi/privacy/authorization_v1.rs::pub fn original_participant_v1",
     "crates/iroha_data_model/src/kaigi/participation.rs::pub fn commit_join"
@@ -25041,6 +25050,7 @@
    "rust": [
     "crates/iroha_core/src/smartcontracts/isi/kaigi.rs::impl Execute for LeaveKaigi",
     "crates/iroha_core/src/smartcontracts/isi/kaigi.rs::fn process_leave",
+    "crates/iroha_core/src/smartcontracts/isi/kaigi/admission.rs::pub(super) fn revoke",
     "crates/iroha_data_model/src/kaigi/participation.rs::pub fn commit_leave"
    ],
    "obligations": [
@@ -25102,6 +25112,9 @@
    "model": "Iroha.Isi.Kaigi.recordUsage",
    "rust": [
     "crates/iroha_core/src/smartcontracts/isi/kaigi.rs::impl Execute for RecordKaigiUsage",
+    "crates/iroha_core/src/smartcontracts/isi/kaigi.rs::fn checked_usage_totals",
+    "crates/iroha_data_model/src/kaigi.rs::pub fn cumulative_usage_gas",
+    "crates/iroha_data_model/src/kaigi.rs::pub fn kaigi_cumulative_gas_v1",
     "crates/iroha_core/src/smartcontracts/isi/kaigi/privacy.rs::pub fn verify_usage_commitment"
    ],
    "obligations": [
@@ -25144,6 +25157,19 @@
      "detail": null
     },
     {
+     "id": "Iroha.Isi.Kaigi.usage_price",
+     "kind": "invariant",
+     "status": "proved",
+     "title": "∀ {ctx : Iroha.Isi.Kaigi.Ctx} {who : Iroha.AccountId} {a : Iroha.Isi.Kaigi.UsageArgs}\n  {w w' : Iroha.World Iroha.Isi.Kaigi.State},\n  (Iroha.Isi.Kaigi.recordUsage ctx who a).run w = Except.ok ((), w') →\n    ∃ r,\n      Iroha.Isi.Kaigi.stored ctx w.fam a.id = some r ∧\n        r.duration + a.duration ≤ ctx.now - r.createdAt ∧\n          r.gas + a.gas = ((r.duration + a.duration) * r.rate + 59999) / 60000",
+     "location": null,
+     "axioms": [
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
      "id": "Iroha.Isi.Witness.Kaigi.usage_succeeds",
      "kind": "witness",
      "status": "proved",
@@ -25164,6 +25190,7 @@
    "rust": [
     "crates/iroha_core/src/smartcontracts/isi/kaigi.rs::impl Execute for RegisterKaigiRelay",
     "crates/iroha_core/src/smartcontracts/isi/kaigi.rs::fn relay_domain_with_graph",
+    "crates/iroha_core/src/smartcontracts/isi/kaigi.rs::fn decode_relay_lease",
     "crates/iroha_core/src/smartcontracts/isi/kaigi/relay_lifecycle_guard_v1.rs::pub(super) fn ensure_no_active_manifest_reference"
    ],
    "obligations": [
@@ -25209,7 +25236,7 @@
      "id": "Iroha.Isi.Witness.Kaigi.register_succeeds",
      "kind": "witness",
      "status": "proved",
-     "title": "(Iroha.Isi.Kaigi.registerRelay Iroha.Isi.Witness.Kaigi.ctx Iroha.Isi.Witness.Kaigi.relay1\n        { relay := Iroha.Isi.Witness.Kaigi.relay1, key := 7, bandwidth := 5 }).succeeds\n    (have __src := Iroha.Isi.Witness.Kaigi.base;\n    { ledger := __src.ledger, authz := __src.authz,\n      fam :=\n        have __src := Iroha.Isi.Witness.Kaigi.kstate;\n        { domains := __src.domains, calls := __src.calls, relays := fun x x_1 ↦ none, feedback := __src.feedback,\n          registry := __src.registry, allow := __src.allow, deps := __src.deps, lineage := __src.lineage,\n          authVerifier := __src.authVerifier, usageVerifier := __src.usageVerifier, proofs := __src.proofs,\n          metadataLimit := __src.metadataLimit } }) =\n  true",
+     "title": "(Iroha.Isi.Kaigi.registerRelay Iroha.Isi.Witness.Kaigi.ctx Iroha.Isi.Witness.Kaigi.relay1\n        { relay := Iroha.Isi.Witness.Kaigi.relay1, key := 7, bandwidth := 5 }).succeeds\n    (have __src := Iroha.Isi.Witness.Kaigi.base;\n    { ledger := __src.ledger, authz := __src.authz,\n      fam :=\n        have __src := Iroha.Isi.Witness.Kaigi.kstate;\n        { domains := __src.domains, calls := __src.calls, relays := fun x x_1 ↦ none, feedback := __src.feedback,\n          registry := [], allow := __src.allow, deps := __src.deps, lineage := __src.lineage,\n          authVerifier := __src.authVerifier, usageVerifier := __src.usageVerifier, proofs := __src.proofs,\n          metadataLimit := __src.metadataLimit } }) =\n  true",
      "location": null,
      "axioms": [
       "propext"
@@ -25258,7 +25285,7 @@
      "id": "Iroha.Isi.Kaigi.reportHealth_authority",
      "kind": "authority",
      "status": "proved",
-     "title": "∀ {ctx : Iroha.Isi.Kaigi.Ctx} {who : Iroha.AccountId} {a : Iroha.Isi.Kaigi.HealthArgs}\n  {w w' : Iroha.World Iroha.Isi.Kaigi.State},\n  (Iroha.Isi.Kaigi.reportHealth ctx who a).run w = Except.ok ((), w') →\n    ∃ r,\n      Iroha.Isi.Kaigi.stored ctx w.fam a.id = some r ∧\n        r.ended = false ∧\n          Iroha.Isi.Kaigi.sharesFresh w.fam.lineage w.ledger who r.host = some true ∧\n            r.createdAt ≤ a.at_ ∧\n              a.at_ ≤ ctx.now ∧\n                (∃ m, r.manifest = some m ∧ ∃ x, x ∈ m.hops ∧ x.relay = a.relay) ∧ w'.fam.calls = w.fam.calls",
+     "title": "∀ {ctx : Iroha.Isi.Kaigi.Ctx} {who : Iroha.AccountId} {a : Iroha.Isi.Kaigi.HealthArgs}\n  {w w' : Iroha.World Iroha.Isi.Kaigi.State},\n  (Iroha.Isi.Kaigi.reportHealth ctx who a).run w = Except.ok ((), w') →\n    ∃ r,\n      Iroha.Isi.Kaigi.stored ctx w.fam a.id = some r ∧\n        r.ended = false ∧\n          Iroha.Isi.Kaigi.sharesFresh w.fam.lineage w.ledger who r.host = some true ∧\n            r.createdAt ≤ a.at_ ∧\n              a.at_ ≤ ctx.now ∧\n                (∃ m,\n                    r.manifest = some m ∧\n                      Iroha.Isi.Kaigi.manifestLive ctx w.fam w.ledger m = true ∧ ∃ x, x ∈ m.hops ∧ x.relay = a.relay) ∧\n                  w'.fam.calls = w.fam.calls",
      "location": null,
      "axioms": [
       "Quot.sound",
@@ -25320,7 +25347,7 @@
      "id": "Iroha.Isi.Kaigi.setManifest_authority",
      "kind": "authority",
      "status": "proved",
-     "title": "∀ {ctx : Iroha.Isi.Kaigi.Ctx} {who : Iroha.AccountId} {id : Iroha.Isi.Kaigi.CallId}\n  {m : Option Iroha.Isi.Kaigi.Manifest} {w w' : Iroha.World Iroha.Isi.Kaigi.State},\n  (Iroha.Isi.Kaigi.setManifest ctx who id m).run w = Except.ok ((), w') →\n    ∃ r,\n      Iroha.Isi.Kaigi.stored ctx w.fam id = some r ∧\n        r.ended = false ∧\n          Iroha.Isi.Kaigi.sharesFresh w.fam.lineage w.ledger who r.host = some true ∧\n            ∀ (x : Iroha.Isi.Kaigi.Manifest),\n              m = some x →\n                Iroha.Isi.Kaigi.Manifest.valid ctx.pure_ x = true ∧\n                  Iroha.Isi.Kaigi.manifestLive ctx w.fam w.ledger x = true",
+     "title": "∀ {ctx : Iroha.Isi.Kaigi.Ctx} {who : Iroha.AccountId} {id : Iroha.Isi.Kaigi.CallId}\n  {m : Option Iroha.Isi.Kaigi.Manifest} {w w' : Iroha.World Iroha.Isi.Kaigi.State},\n  (Iroha.Isi.Kaigi.setManifest ctx who id m).run w = Except.ok ((), w') →\n    ∃ r,\n      Iroha.Isi.Kaigi.stored ctx w.fam id = some r ∧\n        r.ended = false ∧\n          Iroha.Isi.Kaigi.sharesFresh w.fam.lineage w.ledger who r.host = some true ∧\n            ∀ (x : Iroha.Isi.Kaigi.Manifest),\n              m = some x →\n                (Iroha.Isi.Kaigi.Manifest.valid ctx.pure_ x = true ∧\n                    Iroha.Isi.Kaigi.manifestLive ctx w.fam w.ledger x = true) ∧\n                  x.expiry ≤ Iroha.Isi.Kaigi.callExpiry r",
      "location": null,
      "axioms": [
       "Quot.sound",
@@ -35633,6 +35660,12 @@
     "crates/iroha_core/src/executor_initial_permission_authority.rs::fn decode_exact_amx_approval_permission(",
     "crates/iroha_core/src/runtime/state_row_permission.rs::pub(crate) fn guard_account_change(",
     "crates/iroha_core/src/runtime/state_scope_permission.rs::pub(crate) fn guard_account_change(",
+    "crates/iroha_core/src/runtime/soracloud_service_permission.rs::pub(crate) fn guard_account_change(",
+    "crates/iroha_core/src/runtime/soracloud_service_permission.rs::pub fn selected(",
+    "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::pub fn soracloud_management_authority_is_authorized(",
+    "crates/iroha_core/src/runtime/soracloud_service_permission.rs::pub fn active(",
+    "crates/iroha_core/src/runtime/soracloud_service_permission.rs::pub fn token(",
+    "crates/iroha_core/src/runtime/soracloud_service_permission.rs::fn revocable(",
     "crates/iroha_core/src/runtime/state_scope_permission.rs::pub(super) fn revocation_executable(",
     "crates/iroha_core/src/executor_initial_permission_authority.rs::fn authority_can_enroll_dpn_account(",
     "crates/iroha_core/src/sns.rs::pub fn resolve_active_account_alias(",
@@ -35683,6 +35716,20 @@
      "kind": "authority",
      "status": "proved",
      "title": "∀ {who a : Iroha.AccountId} {p : Iroha.Perm} {w w' : Iroha.World Iroha.Isi.Registry.Permissions.State},\n  (Iroha.Isi.Registry.Permissions.GrantPermission.exec who a p).run w = Except.ok ((), w') →\n    w.fam.genesis = true ∨\n      ∃ rule,\n        Iroha.Isi.Registry.Permissions.classify p = some rule ∧\n          Iroha.Isi.Registry.Permissions.delegated w who p rule\n              { mode := Iroha.Isi.Registry.Permissions.exchange true, destination := some a } =\n            Except.ok true",
+     "location": null,
+     "axioms": [
+      "Classical.choice",
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.Registry.Permissions.GrantPermission.service_issuer",
+     "kind": "authority",
+     "status": "proved",
+     "title": "∀ {who a : Iroha.AccountId} {p : Iroha.Perm} {w w' : Iroha.World Iroha.Isi.Registry.Permissions.State},\n  (Iroha.Isi.Registry.Permissions.GrantPermission.exec who a p).run w = Except.ok ((), w') →\n    w.fam.special.serviceScoped p = true →\n      (w.ledger.account who = true ∧\n          w.authz.holds who (Iroha.Isi.Registry.Permissions.unitToken \"CanManageSoracloud\") = true) ∧\n        Iroha.Isi.Registry.Permissions.serviceIssuable w.fam p = true",
      "location": null,
      "axioms": [
       "Classical.choice",
@@ -35773,6 +35820,8 @@
     "crates/iroha_core/src/executor_initial_permission_authority.rs::fn authority_owns_asset_definition(",
     "crates/iroha_core/src/executor_initial_permission_authority.rs::fn validate_initial_permission_or_role_mutation(",
     "crates/iroha_core/src/executor_initial_permission_authority.rs::fn normalize_role_permission_for_initial_executor(",
+    "crates/iroha_core/src/runtime/soracloud_service_permission.rs::pub(crate) fn guard_role_grant(",
+    "crates/iroha_core/src/runtime/soracloud_service_permission.rs::pub fn selected(",
     "crates/iroha_core/src/state.rs::pub(crate) fn invalidate_permission_cache_for_account(",
     "crates/iroha_core/src/state.rs::fn mark_dirty(",
     "crates/iroha_core/src/executor.rs::fn ensure_contract_deployment_permission_mutation_allowed(",
@@ -35940,6 +35989,8 @@
     "crates/iroha_core/src/executor_initial_permission_authority.rs::fn authority_owns_asset_definition(",
     "crates/iroha_core/src/executor_initial_permission_authority.rs::fn validate_initial_permission_or_role_mutation(",
     "crates/iroha_core/src/executor_initial_permission_authority.rs::fn normalize_role_permission_for_initial_executor(",
+    "crates/iroha_core/src/runtime/soracloud_service_permission.rs::pub(crate) fn guard_role_grant(",
+    "crates/iroha_core/src/runtime/soracloud_service_permission.rs::pub fn selected(",
     "crates/iroha_core/src/state.rs::pub(crate) fn accounts_with_role(",
     "crates/iroha_core/src/state.rs::pub(crate) fn invalidate_permission_cache_for<'a,",
     "crates/iroha_data_model/src/role.rs::pub fn add_permission_with_epoch(",
@@ -36033,6 +36084,20 @@
      "kind": "authority",
      "status": "proved",
      "title": "∀ {who : Iroha.AccountId} {r : Iroha.RoleId} {p : Iroha.Perm} {w w' : Iroha.World Iroha.Isi.Registry.Permissions.State},\n  (Iroha.Isi.Registry.Permissions.GrantRolePermission.exec who r p).run w = Except.ok ((), w') →\n    w.fam.genesis = true ∨\n      (r ∈ w.authz.roles who ∨ Iroha.Isi.Registry.Permissions.ownerRevoke w true p = true) ∧\n        ∃ rule,\n          Iroha.Isi.Registry.Permissions.classify (Iroha.Isi.Registry.Permissions.Fee.normalizeRoleToken p) =\n              some rule ∧\n            Iroha.Isi.Registry.Permissions.delegated w who (Iroha.Isi.Registry.Permissions.Fee.normalizeRoleToken p)\n                rule { mode := Iroha.Isi.Registry.Permissions.exchange true } =\n              Except.ok true",
+     "location": null,
+     "axioms": [
+      "Classical.choice",
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.Registry.Permissions.GrantRolePermission.service_excluded",
+     "kind": "authority",
+     "status": "proved",
+     "title": "∀ {who : Iroha.AccountId} {r : Iroha.RoleId} {p : Iroha.Perm} {w w' : Iroha.World Iroha.Isi.Registry.Permissions.State},\n  (Iroha.Isi.Registry.Permissions.GrantRolePermission.exec who r p).run w = Except.ok ((), w') →\n    w.fam.special.serviceScoped p = false",
      "location": null,
      "axioms": [
       "Classical.choice",
@@ -37340,6 +37405,8 @@
     "crates/iroha_core/src/executor_initial_permission_authority.rs::fn authority_owns_domain(",
     "crates/iroha_core/src/executor_initial_permission_authority.rs::fn authority_owns_asset_definition(",
     "crates/iroha_core/src/executor_initial_permission_authority.rs::fn normalize_role_permission_for_initial_executor(",
+    "crates/iroha_core/src/runtime/soracloud_service_permission.rs::pub(crate) fn guard_role_grant(",
+    "crates/iroha_core/src/runtime/soracloud_service_permission.rs::pub fn selected(",
     "crates/iroha_core/src/state.rs::pub(crate) fn invalidate_permission_cache_for_account(",
     "crates/iroha_core/src/smartcontracts/isi/account.rs::impl Execute for Grant<RoleId, Account>",
     "crates/iroha_data_model/src/role.rs::pub fn ensure_permission_epochs(",
@@ -37435,6 +37502,20 @@
      "kind": "authority",
      "status": "proved",
      "title": "∀ {who : Iroha.AccountId} {r : Iroha.RoleId} {a : Iroha.AccountId} {ps : List Iroha.Perm}\n  {w w' : Iroha.World Iroha.Isi.Registry.Permissions.State},\n  (Iroha.Isi.Registry.Permissions.RegisterRole.exec who r a ps).run w = Except.ok ((), w') →\n    w.fam.genesis = true ∨\n      w.authz.holds who (Iroha.Isi.Registry.Permissions.unitToken \"CanManageRoles\") = true ∧\n        ∀ (p : Iroha.Perm),\n          p ∈ ps →\n            ∃ rule,\n              Iroha.Isi.Registry.Permissions.classify (Iroha.Isi.Registry.Permissions.Fee.normalizeRoleToken p) =\n                  some rule ∧\n                Iroha.Isi.Registry.Permissions.delegated w who (Iroha.Isi.Registry.Permissions.Fee.normalizeRoleToken p)\n                    rule { mode := Iroha.Isi.Registry.Permissions.Mutation.register } =\n                  Except.ok true",
+     "location": null,
+     "axioms": [
+      "Classical.choice",
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.Registry.Permissions.RegisterRole.service_excluded",
+     "kind": "authority",
+     "status": "proved",
+     "title": "∀ {who : Iroha.AccountId} {r : Iroha.RoleId} {a : Iroha.AccountId} {ps : List Iroha.Perm}\n  {w w' : Iroha.World Iroha.Isi.Registry.Permissions.State},\n  (Iroha.Isi.Registry.Permissions.RegisterRole.exec who r a ps).run w = Except.ok ((), w') →\n    ∀ (p : Iroha.Perm), p ∈ (w'.authz.rolePerms r).getD [] → w.fam.special.serviceScoped p = false",
      "location": null,
      "axioms": [
       "Classical.choice",
@@ -38142,6 +38223,9 @@
     "crates/iroha_core/src/executor_initial_permission_authority.rs::fn decode_exact_amx_approval_permission(",
     "crates/iroha_core/src/runtime/state_row_permission.rs::pub(crate) fn guard_account_change(",
     "crates/iroha_core/src/runtime/state_scope_permission.rs::pub(crate) fn guard_account_change(",
+    "crates/iroha_core/src/runtime/soracloud_service_permission.rs::pub(crate) fn guard_account_change(",
+    "crates/iroha_core/src/runtime/soracloud_service_permission.rs::pub fn selected(",
+    "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::pub fn soracloud_management_authority_is_authorized(",
     "crates/iroha_core/src/runtime/state_scope_permission.rs::pub(super) fn revocation_executable(",
     "crates/iroha_core/src/validation_fee.rs::pub(crate) fn enacted_validation_fee_payout_runtime_permission_owner(",
     "crates/iroha_core/src/validation_fee.rs::fn validated_policy_registry_in_world<",
@@ -38188,6 +38272,20 @@
      "kind": "authority",
      "status": "proved",
      "title": "∀ {who a : Iroha.AccountId} {p : Iroha.Perm} {w w' : Iroha.World Iroha.Isi.Registry.Permissions.State},\n  (Iroha.Isi.Registry.Permissions.RevokePermission.exec who a p).run w = Except.ok ((), w') →\n    w.fam.genesis = true ∨\n      ∃ rule,\n        Iroha.Isi.Registry.Permissions.classify p = some rule ∧\n          Iroha.Isi.Registry.Permissions.delegated w who p rule\n              { mode := Iroha.Isi.Registry.Permissions.exchange false, destination := some a } =\n            Except.ok true",
+     "location": null,
+     "axioms": [
+      "Classical.choice",
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.Registry.Permissions.RevokePermission.service_revoker",
+     "kind": "authority",
+     "status": "proved",
+     "title": "∀ {who a : Iroha.AccountId} {p : Iroha.Perm} {w w' : Iroha.World Iroha.Isi.Registry.Permissions.State},\n  (Iroha.Isi.Registry.Permissions.RevokePermission.exec who a p).run w = Except.ok ((), w') →\n    w.fam.special.serviceScoped p = true →\n      w.authz.holds who (Iroha.Isi.Registry.Permissions.unitToken \"CanSetParameters\") = true ∨\n        w.ledger.account who = true ∧\n          w.authz.holds who (Iroha.Isi.Registry.Permissions.unitToken \"CanManageSoracloud\") = true",
      "location": null,
      "axioms": [
       "Classical.choice",
@@ -38279,6 +38377,8 @@
     "crates/iroha_core/src/executor_initial_permission_authority.rs::fn validate_initial_permission_or_role_mutation(",
     "crates/iroha_core/src/executor_initial_permission_authority.rs::fn initial_permission_revocation_allowed(",
     "crates/iroha_core/src/executor_initial_permission_authority.rs::fn normalize_role_permission_for_initial_executor(",
+    "crates/iroha_core/src/runtime/soracloud_service_permission.rs::pub(crate) fn guard_role_grant(",
+    "crates/iroha_core/src/runtime/soracloud_service_permission.rs::pub fn selected(",
     "crates/iroha_core/src/state.rs::pub(crate) fn invalidate_permission_cache_for_account(",
     "crates/iroha_core/src/state.rs::fn mark_dirty(",
     "crates/iroha_core/src/executor.rs::fn ensure_contract_deployment_permission_mutation_allowed(",
@@ -38448,6 +38548,8 @@
     "crates/iroha_core/src/executor_initial_permission_authority.rs::fn validate_initial_permission_or_role_mutation(",
     "crates/iroha_core/src/executor_initial_permission_authority.rs::fn initial_permission_revocation_allowed(",
     "crates/iroha_core/src/executor_initial_permission_authority.rs::fn normalize_role_permission_for_initial_executor(",
+    "crates/iroha_core/src/runtime/soracloud_service_permission.rs::pub(crate) fn guard_role_grant(",
+    "crates/iroha_core/src/runtime/soracloud_service_permission.rs::pub fn selected(",
     "crates/iroha_core/src/state.rs::pub(crate) fn accounts_with_role(",
     "crates/iroha_core/src/state.rs::pub(crate) fn invalidate_permission_cache_for<'a,",
     "crates/iroha_data_model/src/role.rs::pub fn add_permission_with_epoch(",
@@ -44100,6 +44202,7 @@
    "model": "Iroha.Isi.Soracloud.Materials.DeleteConfig.exec",
    "rust": [
     "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::impl Execute for isi::DeleteSoracloudServiceConfig {",
+    "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::fn require_service_operation(",
     "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::fn apply_service_config_mutation(",
     "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::fn verify_service_config_delete_provenance(",
     "crates/iroha_data_model/src/soracloud/fhe.rs::pub fn validate_required_service_materials("
@@ -44134,7 +44237,7 @@
      "id": "Iroha.Isi.Soracloud.Materials.DeleteConfig.authority",
      "kind": "authority",
      "status": "proved",
-     "title": "∀ {a : Iroha.AccountId} {x : Iroha.Isi.Soracloud.Materials.Args} {w w' : Iroha.Isi.Soracloud.W},\n  (Iroha.Isi.Soracloud.Materials.DeleteConfig.exec a x).run w = Except.ok ((), w') →\n    w.authz.holds a Iroha.Isi.Soracloud.manage = true ∧ x.signed a = true",
+     "title": "∀ {a : Iroha.AccountId} {x : Iroha.Isi.Soracloud.Materials.Args} {w w' : Iroha.Isi.Soracloud.W},\n  (Iroha.Isi.Soracloud.Materials.DeleteConfig.exec a x).run w = Except.ok ((), w') →\n    Iroha.Isi.Soracloud.serviceOp w a x.service Iroha.Isi.Soracloud.ServiceOperation.config = true ∧ x.signed a = true",
      "location": null,
      "axioms": [
       "Quot.sound",
@@ -44177,6 +44280,7 @@
    "model": "Iroha.Isi.Soracloud.Materials.DeleteSecret.exec",
    "rust": [
     "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::impl Execute for isi::DeleteSoracloudServiceSecret {",
+    "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::fn require_service_operation(",
     "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::fn apply_service_secret_mutation(",
     "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::fn verify_service_secret_delete_provenance("
    ],
@@ -44210,7 +44314,7 @@
      "id": "Iroha.Isi.Soracloud.Materials.DeleteSecret.authority",
      "kind": "authority",
      "status": "proved",
-     "title": "∀ {a : Iroha.AccountId} {x : Iroha.Isi.Soracloud.Materials.Args} {w w' : Iroha.Isi.Soracloud.W},\n  (Iroha.Isi.Soracloud.Materials.DeleteSecret.exec a x).run w = Except.ok ((), w') →\n    w.authz.holds a Iroha.Isi.Soracloud.manage = true ∧ x.signed a = true",
+     "title": "∀ {a : Iroha.AccountId} {x : Iroha.Isi.Soracloud.Materials.Args} {w w' : Iroha.Isi.Soracloud.W},\n  (Iroha.Isi.Soracloud.Materials.DeleteSecret.exec a x).run w = Except.ok ((), w') →\n    Iroha.Isi.Soracloud.serviceOp w a x.service Iroha.Isi.Soracloud.ServiceOperation.secret = true ∧ x.signed a = true",
      "location": null,
      "axioms": [
       "Quot.sound",
@@ -44343,6 +44447,7 @@
    "model": "Iroha.Isi.Soracloud.Materials.SetConfig.exec",
    "rust": [
     "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::impl Execute for isi::SetSoracloudServiceConfig {",
+    "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::fn require_service_operation(",
     "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::fn apply_service_config_mutation(",
     "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::fn next_service_material_generation(",
     "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::fn verify_service_config_set_provenance(",
@@ -44384,7 +44489,7 @@
      "id": "Iroha.Isi.Soracloud.Materials.SetConfig.authority",
      "kind": "authority",
      "status": "proved",
-     "title": "∀ {a : Iroha.AccountId} {x : Iroha.Isi.Soracloud.Materials.Args} {v : Nat} {w w' : Iroha.Isi.Soracloud.W},\n  (Iroha.Isi.Soracloud.Materials.SetConfig.exec a x v).run w = Except.ok ((), w') →\n    w.authz.holds a Iroha.Isi.Soracloud.manage = true ∧ x.signed a = true",
+     "title": "∀ {a : Iroha.AccountId} {x : Iroha.Isi.Soracloud.Materials.Args} {v : Nat} {w w' : Iroha.Isi.Soracloud.W},\n  (Iroha.Isi.Soracloud.Materials.SetConfig.exec a x v).run w = Except.ok ((), w') →\n    Iroha.Isi.Soracloud.serviceOp w a x.service Iroha.Isi.Soracloud.ServiceOperation.config = true ∧ x.signed a = true",
      "location": null,
      "axioms": [
       "Quot.sound",
@@ -44427,6 +44532,7 @@
    "model": "Iroha.Isi.Soracloud.Materials.SetSecret.exec",
    "rust": [
     "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::impl Execute for isi::SetSoracloudServiceSecret {",
+    "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::fn require_service_operation(",
     "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::fn apply_service_secret_mutation(",
     "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::fn verify_service_secret_set_provenance("
    ],
@@ -44460,7 +44566,7 @@
      "id": "Iroha.Isi.Soracloud.Materials.SetSecret.authority",
      "kind": "authority",
      "status": "proved",
-     "title": "∀ {a : Iroha.AccountId} {x : Iroha.Isi.Soracloud.Materials.Args} {v : Nat} {w w' : Iroha.Isi.Soracloud.W},\n  (Iroha.Isi.Soracloud.Materials.SetSecret.exec a x v).run w = Except.ok ((), w') →\n    w.authz.holds a Iroha.Isi.Soracloud.manage = true ∧ x.signed a = true",
+     "title": "∀ {a : Iroha.AccountId} {x : Iroha.Isi.Soracloud.Materials.Args} {v : Nat} {w w' : Iroha.Isi.Soracloud.W},\n  (Iroha.Isi.Soracloud.Materials.SetSecret.exec a x v).run w = Except.ok ((), w') →\n    Iroha.Isi.Soracloud.serviceOp w a x.service Iroha.Isi.Soracloud.ServiceOperation.secret = true ∧ x.signed a = true",
      "location": null,
      "axioms": [
       "Quot.sound",
@@ -44662,7 +44768,10 @@
    "model": "Iroha.Isi.Soracloud.Advance.exec",
    "rust": [
     "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::impl Execute for isi::AdvanceSoracloudRollout {",
+    "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::fn require_service_operation(",
+    "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::fn enforce_service_release_scope(",
     "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::fn verify_rollout_provenance(",
+    "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::pub(crate) fn refresh_hosted_lease_status(",
     "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::fn build_http_service_lease_state(",
     "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::fn next_service_process_generation(",
     "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::fn record_deployment_state(",
@@ -44698,7 +44807,7 @@
      "id": "Iroha.Isi.Soracloud.Advance.authority",
      "kind": "authority",
      "status": "proved",
-     "title": "∀ {a : Iroha.AccountId} {x : Iroha.Isi.Soracloud.Advance.Args} {w w' : Iroha.Isi.Soracloud.W},\n  (Iroha.Isi.Soracloud.Advance.exec a x).run w = Except.ok ((), w') →\n    w.authz.holds a Iroha.Isi.Soracloud.manage = true ∧ x.signed a = true",
+     "title": "∀ {a : Iroha.AccountId} {x : Iroha.Isi.Soracloud.Advance.Args} {w w' : Iroha.Isi.Soracloud.W},\n  (Iroha.Isi.Soracloud.Advance.exec a x).run w = Except.ok ((), w') →\n    Iroha.Isi.Soracloud.serviceOp w a x.service Iroha.Isi.Soracloud.ServiceOperation.release = true ∧ x.signed a = true",
      "location": null,
      "axioms": [
       "Quot.sound",
@@ -44759,6 +44868,7 @@
     "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::fn is_active_public_lane_validator(",
     "crates/iroha_core/src/soracloud_runtime.rs::pub fn soracloud_validator_has_active_peer_binding(",
     "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::fn record_inrou_host_capability(",
+    "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::fn inrou_host_heartbeat_only(",
     "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::fn reconcile_inrou_service_placements(",
     "crates/iroha_data_model/src/soracloud/hosting.rs::impl SoraInrouHostCapabilityRecordV1 {"
    ],
@@ -44806,7 +44916,20 @@
      "id": "Iroha.Isi.Soracloud.InrouHost.Advertise.reconciled",
      "kind": "invariant",
      "status": "proved",
-     "title": "∀ {a : Iroha.AccountId} {x : Iroha.Isi.Soracloud.InrouHost.Advertise.Args} {w w' : Iroha.Isi.Soracloud.W},\n  (Iroha.Isi.Soracloud.InrouHost.Advertise.exec a x).run w = Except.ok ((), w') →\n    Iroha.Isi.Soracloud.PlacementsCurrent w'.fam ∧\n      w'.fam.svc = w.fam.svc ∧\n        w'.fam.seq = w.fam.seq ∧\n          ∀ (y : Iroha.Isi.Soracloud.Host),\n            y ∈ w'.fam.inrou.hosts → w.fam.env.peerBound y.validator y.peer = true ∧ y.canHost w.fam.env.nowMs = true",
+     "title": "∀ {a : Iroha.AccountId} {x : Iroha.Isi.Soracloud.InrouHost.Advertise.Args} {w w' : Iroha.Isi.Soracloud.W},\n  (Iroha.Isi.Soracloud.InrouHost.Advertise.exec a x).run w = Except.ok ((), w') →\n    Iroha.Isi.Soracloud.InrouHost.Advertise.refreshOnly w.fam x.host = false →\n      Iroha.Isi.Soracloud.PlacementsCurrent w'.fam ∧\n        w'.fam.svc = w.fam.svc ∧\n          w'.fam.seq = w.fam.seq ∧\n            ∀ (y : Iroha.Isi.Soracloud.Host),\n              y ∈ w'.fam.inrou.hosts → w.fam.env.peerBound y.validator y.peer = true ∧ y.canHost w.fam.env.nowMs = true",
+     "location": null,
+     "axioms": [
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.Soracloud.InrouHost.Advertise.refresh_keeps",
+     "kind": "invariant",
+     "status": "proved",
+     "title": "∀ {a : Iroha.AccountId} {x : Iroha.Isi.Soracloud.InrouHost.Advertise.Args} {w w' : Iroha.Isi.Soracloud.W},\n  (Iroha.Isi.Soracloud.InrouHost.Advertise.exec a x).run w = Except.ok ((), w') →\n    Iroha.Isi.Soracloud.InrouHost.Advertise.refreshOnly w.fam x.host = true →\n      w'.fam = Iroha.Isi.Soracloud.InrouHost.putHost w.fam x.host ∧\n        (Iroha.Isi.Soracloud.PlacementsCurrent w.fam → Iroha.Isi.Soracloud.PlacementsCurrent w'.fam)",
      "location": null,
      "axioms": [
       "Quot.sound",
@@ -44943,6 +45066,7 @@
     "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::fn record_agent_apartment(",
     "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::fn record_agent_apartment_audit_event(",
     "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::fn agent_spend_limit_for_asset_definition<'a>(",
+    "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::pub(crate) fn wallet_limit_commitment(",
     "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::fn wallet_record_spend("
    ],
    "obligations": [
@@ -45017,6 +45141,19 @@
      "location": null,
      "axioms": [
       "Classical.choice",
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.Soracloud.Agent.Approve.replay_bound",
+     "kind": "invariant",
+     "status": "proved",
+     "title": "∀ {a : Iroha.AccountId} {x : Iroha.Isi.Soracloud.Agent.Approve.Args} {w w' : Iroha.Isi.Soracloud.W},\n  (Iroha.Isi.Soracloud.Agent.Approve.exec a x).run w = Except.ok ((), w') →\n    ∃ r q l e,\n      w.fam.agents.apartments x.apartment = some r ∧\n        List.find? (fun x_1 ↦ x_1.id == x.id) r.pending = some q ∧\n          Iroha.Isi.Soracloud.Agent.limitFor w.fam r q.asset = some l ∧\n            q.amount ≤ l.perTx ∧\n              w'.fam.agents.events.head? = some e ∧\n                e.walletLimit = some l ∧ Iroha.Isi.Soracloud.Agent.spendBound e r (Iroha.Isi.Soracloud.Agent.day w.fam)",
+     "location": null,
+     "axioms": [
       "Quot.sound",
       "propext"
      ],
@@ -45276,7 +45413,10 @@
     "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::fn enforce_service_mutation_precondition(",
     "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::fn verify_bundle_provenance(",
     "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::fn insert_admitted_bundle(",
+    "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::pub(crate) fn refresh_hosted_lease_status(",
     "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::fn build_http_service_lease_state(",
+    "crates/iroha_data_model/src/soracloud/schema.rs::fn minimum_hosted_runtime_prepaid(",
+    "crates/iroha_data_model/src/soracloud/schema.rs::fn validate_execution_plane_requirements(",
     "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::fn build_http_service_lease_volume_states(",
     "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::fn reconcile_inrou_service_placements(",
     "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::fn select_inrou_replica_placement(",
@@ -45530,10 +45670,10 @@
      "detail": null
     },
     {
-     "id": "Iroha.Isi.Soracloud.Uploaded.Finalize.ungated_counterexample",
+     "id": "Iroha.Isi.Soracloud.Uploaded.Finalize.keeps_selection",
      "kind": "property",
      "status": "proved",
-     "title": "∀ {a : Iroha.AccountId} {x : Iroha.Isi.Soracloud.Uploaded.Finalize.Args} {w w' : Iroha.Isi.Soracloud.W},\n  (Iroha.Isi.Soracloud.Uploaded.Finalize.exec a x).run w = Except.ok ((), w') →\n    ∃ g v,\n      w'.fam.models.registries (x.service, x.model) = some g ∧\n        g.current = some x.weight ∧\n          Iroha.Isi.Soracloud.Model.getWeight w'.fam.models.weights (x.service, x.model, x.weight) = some v ∧\n            v.promoted = none",
+     "title": "∀ {a : Iroha.AccountId} {x : Iroha.Isi.Soracloud.Uploaded.Finalize.Args} {w w' : Iroha.Isi.Soracloud.W},\n  (Iroha.Isi.Soracloud.Uploaded.Finalize.exec a x).run w = Except.ok ((), w') →\n    ∃ g v,\n      w'.fam.models.registries (x.service, x.model) = some g ∧\n        g.current = (w.fam.models.registries (x.service, x.model)).bind Iroha.Isi.Soracloud.Registry.current ∧\n          Iroha.Isi.Soracloud.Model.getWeight w'.fam.models.weights (x.service, x.model, x.weight) = some v ∧\n            v.promoted = none",
      "location": null,
      "axioms": [
       "Classical.choice",
@@ -45768,6 +45908,7 @@
    "model": "Iroha.Isi.Soracloud.StateMutation.exec",
    "rust": [
     "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::impl Execute for isi::MutateSoracloudState {",
+    "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::fn require_service_operation(",
     "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::pub(crate) fn apply_soracloud_state_mutation(",
     "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::fn verify_soracloud_fhe_input_admission_proof(",
     "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::fn verify_state_mutation_provenance(",
@@ -45806,7 +45947,7 @@
      "id": "Iroha.Isi.Soracloud.StateMutation.authority",
      "kind": "authority",
      "status": "proved",
-     "title": "∀ {a : Iroha.AccountId} {x : Iroha.Isi.Soracloud.StateMutation.Args} {w w' : Iroha.Isi.Soracloud.W},\n  (Iroha.Isi.Soracloud.StateMutation.exec a x).run w = Except.ok ((), w') →\n    w.authz.holds a Iroha.Isi.Soracloud.manage = true ∧ x.signed a = true",
+     "title": "∀ {a : Iroha.AccountId} {x : Iroha.Isi.Soracloud.StateMutation.Args} {w w' : Iroha.Isi.Soracloud.W},\n  (Iroha.Isi.Soracloud.StateMutation.exec a x).run w = Except.ok ((), w') →\n    Iroha.Isi.Soracloud.serviceOp w a x.service Iroha.Isi.Soracloud.ServiceOperation.state = true ∧ x.signed a = true",
      "location": null,
      "axioms": [
       "Quot.sound",
@@ -45862,6 +46003,9 @@
    "model": "Iroha.Isi.Soracloud.Model.Promote.exec",
    "rust": [
     "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::impl Execute for isi::PromoteSoracloudModelWeight {",
+    "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::fn require_model_weight_selection(",
+    "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::fn require_active_sorafs_uploaded_model_pin(",
+    "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::fn service_allows_uploaded_model_plane(",
     "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::fn verify_model_weight_promote_provenance(",
     "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::fn record_model_weight_version("
    ],
@@ -45870,7 +46014,7 @@
      "id": "Iroha.Isi.Soracloud.Model.Promote.ok",
      "kind": "characterization",
      "status": "proved",
-     "title": "∀ (a : Iroha.AccountId) (x : Iroha.Isi.Soracloud.Model.Promote.Args) (w w' : Iroha.Isi.Soracloud.W),\n  (Iroha.Isi.Soracloud.Model.Promote.exec a x).run w = Except.ok ((), w') ↔\n    w.authz.holds a Iroha.Isi.Soracloud.manage = true ∧\n      x.fmtOk = true ∧\n        x.signed a = true ∧\n          x.gate = true ∧\n            ∃ n,\n              w.fam.next = some n ∧\n                ∃ d,\n                  Iroha.Isi.Soracloud.Training.trainingBundle w.fam x.service = some d ∧\n                    ∃ g,\n                      w.fam.models.registries (x.service, x.model) = some g ∧\n                        (g.current != some x.weight) = true ∧\n                          ∃ v,\n                            Iroha.Isi.Soracloud.Model.getWeight w.fam.models.weights (x.service, x.model, x.weight) =\n                                some v ∧\n                              w' =\n                                { ledger := w.ledger, authz := w.authz,\n                                  fam := Iroha.Isi.Soracloud.Model.Promote.after w.fam x d g v n }",
+     "title": "∀ (a : Iroha.AccountId) (x : Iroha.Isi.Soracloud.Model.Promote.Args) (w w' : Iroha.Isi.Soracloud.W),\n  (Iroha.Isi.Soracloud.Model.Promote.exec a x).run w = Except.ok ((), w') ↔\n    w.authz.holds a Iroha.Isi.Soracloud.manage = true ∧\n      x.fmtOk = true ∧\n        x.signed a = true ∧\n          x.gate = true ∧\n            ∃ n,\n              w.fam.next = some n ∧\n                ∃ d,\n                  w.fam.deployment x.service = some d ∧\n                    ∃ g,\n                      w.fam.models.registries (x.service, x.model) = some g ∧\n                        (g.current != some x.weight) = true ∧\n                          ∃ v,\n                            Iroha.Isi.Soracloud.Model.getWeight w.fam.models.weights (x.service, x.model, x.weight) =\n                                some v ∧\n                              Iroha.Isi.Soracloud.Model.selectionAllowed w.fam d v = true ∧\n                                w' =\n                                  { ledger := w.ledger, authz := w.authz,\n                                    fam := Iroha.Isi.Soracloud.Model.Promote.after w.fam x d g v n }",
      "location": null,
      "axioms": [
       "Quot.sound",
@@ -45934,6 +46078,7 @@
    "model": "Iroha.Isi.Soracloud.InrouHost.Reconcile.exec",
    "rust": [
     "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::impl Execute for isi::ReconcileSoracloudInrouPlacements {",
+    "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::fn record_inrou_service_placement(",
     "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::fn reconcile_inrou_service_placements(",
     "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::fn retain_inrou_replica_placement_for_lease(",
     "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::fn select_inrou_replica_placement(",
@@ -45997,7 +46142,7 @@
      "id": "Iroha.Isi.Soracloud.InrouHost.Reconcile.keeps_hosts",
      "kind": "invariant",
      "status": "proved",
-     "title": "∀ {a : Iroha.AccountId} {w w' : Iroha.Isi.Soracloud.W},\n  (Iroha.Isi.Soracloud.InrouHost.Reconcile.exec a).run w = Except.ok ((), w') →\n    ∃ cs,\n      w.fam.contexts = some cs ∧\n        ∀ (c : Iroha.Isi.Soracloud.Ctx),\n          c ∈ cs →\n            ∀ (slot : Nat) (p : Iroha.Isi.Soracloud.Placement),\n              1 ≤ slot →\n                slot ≤ c.bundle.replicas →\n                  c.previous slot = some p →\n                    ∃ m r m' rec,\n                      w.fam.placeService r m c = some (m', rec) ∧\n                        ∃ q,\n                          q ∈ rec.placements ∧\n                            q.validator = p.validator ∧\n                              q.peer = p.peer ∧ q.incarnation = p.incarnation ∧ q.isa = p.isa ∧ q.slot = p.slot",
+     "title": "∀ {a : Iroha.AccountId} {w w' : Iroha.Isi.Soracloud.W},\n  (Iroha.Isi.Soracloud.InrouHost.Reconcile.exec a).run w = Except.ok ((), w') →\n    ∃ cs reserved,\n      w.fam.contexts = some cs ∧\n        (Iroha.Isi.Soracloud.reserveAll cs fun x ↦ { }) = some reserved ∧\n          (∀ (v : Iroha.AccountId),\n              (reserved v).replicas =\n                (List.filter (fun x ↦ x.validator == v) (List.flatMap Iroha.Isi.Soracloud.Ctx.retained cs)).length) ∧\n            ∀ (c : Iroha.Isi.Soracloud.Ctx),\n              c ∈ cs →\n                ∀ (slot : Nat) (p : Iroha.Isi.Soracloud.Placement),\n                  1 ≤ slot →\n                    slot ≤ c.bundle.replicas →\n                      c.previous slot = some p →\n                        ∃ m m' rec,\n                          w.fam.placeService reserved m c = some (m', rec) ∧\n                            ∃ q,\n                              q ∈ rec.placements ∧\n                                q.validator = p.validator ∧\n                                  q.peer = p.peer ∧\n                                    q.incarnation = p.incarnation ∧\n                                      q.isa = p.isa ∧ q.slot = p.slot ∧ (c.serving = false → q.available = false)",
      "location": null,
      "axioms": [
       "Quot.sound",
@@ -46833,11 +46978,15 @@
    "model": "Iroha.Isi.Soracloud.LeaseUsage.exec",
    "rust": [
     "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::impl Execute for isi::ReportSoracloudServiceLeaseUsage {",
+    "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::pub(crate) fn refresh_hosted_lease_status(",
     "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::pub(crate) fn write_soracloud_service_lease_usage(",
+    "crates/iroha_core/src/soracloud_runtime.rs::fn maximum_reporter_delta(",
     "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::fn active_inrou_service_versions(",
     "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::fn resolve_active_inrou_replica_assignment(",
     "crates/iroha_core/src/soracloud_runtime.rs::pub fn resolve_active_inrou_replica_assignments(",
+    "crates/iroha_core/src/soracloud_runtime.rs::fn resolve_inrou_assignments_with_reservations(",
     "crates/iroha_data_model/src/soracloud/schema.rs::impl SoraServiceLeaseStateV1 {",
+    "crates/iroha_data_model/src/soracloud/schema.rs::fn hosted_fixed_cost(",
     "crates/iroha_data_model/src/soracloud/deployment.rs::pub fn accounted_storage_bytes("
    ],
    "obligations": [
@@ -46881,6 +47030,19 @@
      "detail": null
     },
     {
+     "id": "Iroha.Isi.Soracloud.LeaseUsage.active_open",
+     "kind": "authority",
+     "status": "proved",
+     "title": "∀ {a : Iroha.AccountId} {x : Iroha.Isi.Soracloud.Usage.Report} {w w' : Iroha.Isi.Soracloud.W},\n  (Iroha.Isi.Soracloud.LeaseUsage.exec a x).run w = Except.ok ((), w') →\n    ∀ {p : Iroha.Isi.Soracloud.Placement},\n      w.fam.assignment x.service x.version x.slot = some (some p) →\n        Iroha.Isi.Soracloud.LeaseUsage.isActive a x (some p) = true → x.final = false",
+     "location": null,
+     "axioms": [
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
      "id": "Iroha.Isi.Soracloud.LeaseUsage.accounting",
      "kind": "invariant",
      "status": "proved",
@@ -46888,6 +47050,60 @@
      "location": null,
      "axioms": [
       "Classical.choice",
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.Soracloud.LeaseUsage.shares",
+     "kind": "invariant",
+     "status": "proved",
+     "title": "∀ {a : Iroha.AccountId} {x : Iroha.Isi.Soracloud.Usage.Report} {w w' : Iroha.Isi.Soracloud.W},\n  (Iroha.Isi.Soracloud.LeaseUsage.exec a x).run w = Except.ok ((), w') →\n    w' = w ∨\n      ∃ d st l,\n        w.fam.deployment x.service = some d ∧\n          d.storage = some st ∧\n            w'.fam.deployment d.service = some (Iroha.Isi.Soracloud.LeaseUsage.row d l) ∧ l.allocated st = true",
+     "location": null,
+     "axioms": [
+      "Classical.choice",
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.Soracloud.LeaseUsage.conserved",
+     "kind": "conservation",
+     "status": "proved",
+     "title": "∀ {a : Iroha.AccountId} {x : Iroha.Isi.Soracloud.Usage.Report} {w w' : Iroha.Isi.Soracloud.W},\n  (Iroha.Isi.Soracloud.LeaseUsage.exec a x).run w = Except.ok ((), w') →\n    w' = w ∨\n      ∃ d st l,\n        w.fam.deployment x.service = some d ∧\n          d.storage = some st ∧\n            w'.fam.deployment d.service = some (Iroha.Isi.Soracloud.LeaseUsage.row d l) ∧\n              ∃ budget,\n                l.egressBudget st = some budget ∧\n                  (0 < l.replicas →\n                    have total := l.settled + (List.map l.slotBytes (List.range' 1 l.replicas)).sum;\n                    total ≤ Iroha.Isi.Soracloud.maxU128 ∧\n                      Iroha.Isi.Soracloud.ceilDiv total Iroha.Isi.Soracloud.mib * l.egressPrice ≤ budget)",
+     "location": null,
+     "axioms": [
+      "Classical.choice",
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.Soracloud.LeaseUsage.terminal_charge",
+     "kind": "property",
+     "status": "proved",
+     "title": "∀ {a : Iroha.AccountId} {x : Iroha.Isi.Soracloud.Usage.Report} {w w' : Iroha.Isi.Soracloud.W},\n  (Iroha.Isi.Soracloud.LeaseUsage.exec a x).run w = Except.ok ((), w') →\n    x.final = true →\n      ∀ {d : Iroha.Isi.Soracloud.Deployment} {l : Iroha.Isi.Soracloud.Lease} {c : Iroha.Isi.Soracloud.Checkpoint},\n        w.fam.deployment x.service = some d →\n          d.lease = some l →\n            x.epoch = l.epoch →\n              List.find? (x.owns a) l.checkpoints = some c →\n                x.bytes - c.bytes ≤ min (w.fam.env.height - c.updatedAt) 1 * Iroha.Isi.Soracloud.maxEgressPerBlock",
+     "location": null,
+     "axioms": [
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.Soracloud.LeaseUsage.terminal_health",
+     "kind": "property",
+     "status": "proved",
+     "title": "∀ {a : Iroha.AccountId} {x : Iroha.Isi.Soracloud.Usage.Report} {w w' : Iroha.Isi.Soracloud.W},\n  (Iroha.Isi.Soracloud.LeaseUsage.exec a x).run w = Except.ok ((), w') →\n    x.final = true →\n      w' = w ∨\n        ∀ (r : Iroha.Isi.Soracloud.ReplicaRuntime),\n          w'.fam.inrou.runtime (x.service, x.version, x.slot) = some r →\n            ¬(r.epoch = x.epoch ∧ r.incarnation = x.incarnation ∧ r.validator = a)",
+     "location": null,
+     "axioms": [
       "Quot.sound",
       "propext"
      ],
@@ -46918,6 +47134,7 @@
     "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::fn record_agent_apartment(",
     "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::fn record_agent_apartment_audit_event(",
     "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::fn agent_spend_limit_for_asset_definition<'a>(",
+    "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::pub(crate) fn wallet_limit_commitment(",
     "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::fn resolve_agent_asset_definition_literal(",
     "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::fn wallet_day_spent(",
     "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::fn wallet_record_spend(",
@@ -46995,6 +47212,19 @@
      "location": null,
      "axioms": [
       "Classical.choice",
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.Soracloud.Agent.Request.replay_bound",
+     "kind": "invariant",
+     "status": "proved",
+     "title": "∀ {a : Iroha.AccountId} {x : Iroha.Isi.Soracloud.Agent.Request.Args} {w w' : Iroha.Isi.Soracloud.W},\n  (Iroha.Isi.Soracloud.Agent.Request.exec a x).run w = Except.ok ((), w') →\n    ∃ r e,\n      w.fam.agents.apartments x.apartment = some r ∧\n        w'.fam.agents.events.head? = some e ∧\n          Iroha.Isi.Soracloud.Agent.spendBound e r (Iroha.Isi.Soracloud.Agent.day w.fam)",
+     "location": null,
+     "axioms": [
       "Quot.sound",
       "propext"
      ],
@@ -47341,6 +47571,9 @@
    "model": "Iroha.Isi.Soracloud.Model.Rollback.exec",
    "rust": [
     "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::impl Execute for isi::RollbackSoracloudModelWeight {",
+    "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::fn require_model_weight_selection(",
+    "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::fn require_active_sorafs_uploaded_model_pin(",
+    "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::fn service_allows_uploaded_model_plane(",
     "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::fn verify_model_weight_rollback_provenance(",
     "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::fn validate_model_weight_reason("
    ],
@@ -47349,7 +47582,7 @@
      "id": "Iroha.Isi.Soracloud.Model.Rollback.ok",
      "kind": "characterization",
      "status": "proved",
-     "title": "∀ (a : Iroha.AccountId) (x : Iroha.Isi.Soracloud.Model.Rollback.Args) (w w' : Iroha.Isi.Soracloud.W),\n  (Iroha.Isi.Soracloud.Model.Rollback.exec a x).run w = Except.ok ((), w') ↔\n    w.authz.holds a Iroha.Isi.Soracloud.manage = true ∧\n      x.fmtOk = true ∧\n        x.reasonBytes ≤ 512 ∧\n          x.signed a = true ∧\n            ∃ n,\n              w.fam.next = some n ∧\n                ∃ d,\n                  Iroha.Isi.Soracloud.Training.trainingBundle w.fam x.service = some d ∧\n                    ∃ g,\n                      w.fam.models.registries (x.service, x.model) = some g ∧\n                        (g.current != some x.target) = true ∧\n                          (∃ v,\n                              Iroha.Isi.Soracloud.Model.getWeight w.fam.models.weights (x.service, x.model, x.target) =\n                                some v) ∧\n                            w' =\n                              { ledger := w.ledger, authz := w.authz,\n                                fam := Iroha.Isi.Soracloud.Model.Rollback.after w.fam x d g n }",
+     "title": "∀ (a : Iroha.AccountId) (x : Iroha.Isi.Soracloud.Model.Rollback.Args) (w w' : Iroha.Isi.Soracloud.W),\n  (Iroha.Isi.Soracloud.Model.Rollback.exec a x).run w = Except.ok ((), w') ↔\n    w.authz.holds a Iroha.Isi.Soracloud.manage = true ∧\n      x.fmtOk = true ∧\n        x.reasonBytes ≤ 512 ∧\n          x.signed a = true ∧\n            ∃ n,\n              w.fam.next = some n ∧\n                ∃ d,\n                  w.fam.deployment x.service = some d ∧\n                    ∃ g,\n                      w.fam.models.registries (x.service, x.model) = some g ∧\n                        (g.current != some x.target) = true ∧\n                          ∃ v,\n                            Iroha.Isi.Soracloud.Model.getWeight w.fam.models.weights (x.service, x.model, x.target) =\n                                some v ∧\n                              v.promoted.isSome = true ∧\n                                Iroha.Isi.Soracloud.Model.selectionAllowed w.fam d v = true ∧\n                                  w' =\n                                    { ledger := w.ledger, authz := w.authz,\n                                      fam := Iroha.Isi.Soracloud.Model.Rollback.after w.fam x d g n }",
      "location": null,
      "axioms": [
       "Quot.sound",
@@ -47395,10 +47628,10 @@
      "detail": null
     },
     {
-     "id": "Iroha.Isi.Soracloud.Model.Rollback.ungated_counterexample",
+     "id": "Iroha.Isi.Soracloud.Model.Rollback.prior_promotion",
      "kind": "property",
      "status": "proved",
-     "title": "∀ {a : Iroha.AccountId} {x : Iroha.Isi.Soracloud.Model.Rollback.Args} {w w' : Iroha.Isi.Soracloud.W}\n  {v : Iroha.Isi.Soracloud.Weight},\n  (Iroha.Isi.Soracloud.Model.Rollback.exec a x).run w = Except.ok ((), w') →\n    Iroha.Isi.Soracloud.Model.getWeight w.fam.models.weights (x.service, x.model, x.target) = some v →\n      v.promoted = none →\n        ∃ g,\n          w'.fam.models.registries (x.service, x.model) = some g ∧\n            g.current = some x.target ∧\n              Iroha.Isi.Soracloud.Model.getWeight w'.fam.models.weights (x.service, x.model, x.target) = some v ∧\n                v.promoted = none",
+     "title": "∀ {a : Iroha.AccountId} {x : Iroha.Isi.Soracloud.Model.Rollback.Args} {w w' : Iroha.Isi.Soracloud.W},\n  (Iroha.Isi.Soracloud.Model.Rollback.exec a x).run w = Except.ok ((), w') →\n    ∃ v n,\n      Iroha.Isi.Soracloud.Model.getWeight w.fam.models.weights (x.service, x.model, x.target) = some v ∧\n        v.promoted = some n ∧\n          Iroha.Isi.Soracloud.Model.getWeight w'.fam.models.weights (x.service, x.model, x.target) = some v",
      "location": null,
      "axioms": [
       "Quot.sound",
@@ -47408,10 +47641,10 @@
      "detail": null
     },
     {
-     "id": "Iroha.Isi.Soracloud.Model.Rollback.promoted_irrelevant",
+     "id": "Iroha.Isi.Soracloud.Model.Rollback.rejects_unpromoted",
      "kind": "property",
      "status": "proved",
-     "title": "∀ (a : Iroha.AccountId) (x : Iroha.Isi.Soracloud.Model.Rollback.Args) (w : Iroha.Isi.Soracloud.W)\n  (f : Iroha.Isi.Soracloud.Weight → Option Nat),\n  (∃ w', (Iroha.Isi.Soracloud.Model.Rollback.exec a x).run w = Except.ok ((), w')) ↔\n    ∃ w',\n      (Iroha.Isi.Soracloud.Model.Rollback.exec a x).run\n          { ledger := w.ledger, authz := w.authz,\n            fam :=\n              have __src := w.fam;\n              { env := __src.env, seq := __src.seq, svc := __src.svc, inrou := __src.inrou, hf := __src.hf,\n                agents := __src.agents,\n                models :=\n                  have __src := w.fam.models;\n                  { jobs := __src.jobs, jobEvents := __src.jobEvents, artifacts := __src.artifacts,\n                    artifactEvents := __src.artifactEvents,\n                    weights :=\n                      List.map\n                        (fun v ↦\n                          { service := v.service, version := v.version, model := v.model, weight := v.weight,\n                            parent := v.parent, source := v.source, hashes := v.hashes, registered := v.registered,\n                            promoted := f v })\n                        w.fam.models.weights,\n                    weightEvents := __src.weightEvents, registries := __src.registries, uploads := __src.uploads } } } =\n        Except.ok ((), w')",
+     "title": "∀ {a : Iroha.AccountId} {x : Iroha.Isi.Soracloud.Model.Rollback.Args} {w w' : Iroha.Isi.Soracloud.W}\n  {v : Iroha.Isi.Soracloud.Weight},\n  Iroha.Isi.Soracloud.Model.getWeight w.fam.models.weights (x.service, x.model, x.target) = some v →\n    v.promoted = none → (Iroha.Isi.Soracloud.Model.Rollback.exec a x).run w ≠ Except.ok ((), w')",
      "location": null,
      "axioms": [
       "Quot.sound",
@@ -47438,10 +47671,16 @@
    "model": "Iroha.Isi.Soracloud.Rollback.exec",
    "rust": [
     "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::impl Execute for isi::RollbackSoracloudService {",
+    "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::fn require_service_operation(",
+    "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::fn enforce_service_release_scope(",
     "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::fn verify_rollback_provenance(",
     "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::fn load_admitted_bundle(",
     "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::fn next_service_process_generation(",
+    "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::pub(crate) fn refresh_hosted_lease_status(",
     "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::fn build_http_service_lease_state(",
+    "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::fn record_deployment_state(",
+    "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::fn carry_inrou_placement_across_revision_change(",
+    "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::fn reconcile_inrou_service_placements(",
     "crates/iroha_core/src/soracloud_runtime.rs::pub fn validate_soracloud_service_revision_identity("
    ],
    "obligations": [
@@ -47465,6 +47704,7 @@
      "title": "∀ (a : Iroha.AccountId) (x : Iroha.Isi.Soracloud.Rollback.Args),\n  Iroha.Prog.Within Iroha.Effects.tables (Iroha.Isi.Soracloud.Rollback.exec a x)",
      "location": null,
      "axioms": [
+      "Quot.sound",
       "propext"
      ],
      "counterexample": null,
@@ -47474,7 +47714,7 @@
      "id": "Iroha.Isi.Soracloud.Rollback.authority",
      "kind": "authority",
      "status": "proved",
-     "title": "∀ {a : Iroha.AccountId} {x : Iroha.Isi.Soracloud.Rollback.Args} {w w' : Iroha.Isi.Soracloud.W},\n  (Iroha.Isi.Soracloud.Rollback.exec a x).run w = Except.ok ((), w') →\n    w.authz.holds a Iroha.Isi.Soracloud.manage = true ∧ x.signed a = true",
+     "title": "∀ {a : Iroha.AccountId} {x : Iroha.Isi.Soracloud.Rollback.Args} {w w' : Iroha.Isi.Soracloud.W},\n  (Iroha.Isi.Soracloud.Rollback.exec a x).run w = Except.ok ((), w') →\n    Iroha.Isi.Soracloud.serviceOp w a x.service Iroha.Isi.Soracloud.ServiceOperation.release = true ∧ x.signed a = true",
      "location": null,
      "axioms": [
       "Quot.sound",
@@ -47501,7 +47741,7 @@
      "id": "Iroha.Isi.Soracloud.Rollback.lease_kept",
      "kind": "invariant",
      "status": "proved",
-     "title": "∀ {a : Iroha.AccountId} {x : Iroha.Isi.Soracloud.Rollback.Args} {w w' : Iroha.Isi.Soracloud.W},\n  (Iroha.Isi.Soracloud.Rollback.exec a x).run w = Except.ok ((), w') →\n    ∀ {d : Iroha.Isi.Soracloud.Deployment},\n      w.fam.deployment x.service = some d →\n        ∀ {l : Iroha.Isi.Soracloud.Lease},\n          d.lease = some l →\n            ∀ {b : Iroha.Isi.Soracloud.Bundle},\n              w.fam.svc.revisions d.service x.target = some b →\n                b.plane = Iroha.Isi.Soracloud.Plane.http →\n                  ∃ d' l',\n                    w'.fam.deployment x.service = some d' ∧\n                      d'.lease = some l' ∧\n                        l'.started = l.started ∧\n                          l'.epoch = l.epoch ∧\n                            l'.settled = l.settled ∧\n                              l'.checkpoints = l.checkpoints ∧ l.prepaid ≤ l'.prepaid ∧ l.expires ≤ l'.expires",
+     "title": "∀ {a : Iroha.AccountId} {x : Iroha.Isi.Soracloud.Rollback.Args} {w w' : Iroha.Isi.Soracloud.W},\n  (Iroha.Isi.Soracloud.Rollback.exec a x).run w = Except.ok ((), w') →\n    ∀ {d : Iroha.Isi.Soracloud.Deployment},\n      w.fam.deployment x.service = some d →\n        ∀ {l : Iroha.Isi.Soracloud.Lease},\n          d.lease = some l →\n            ∀ {b : Iroha.Isi.Soracloud.Bundle},\n              w.fam.svc.revisions d.service x.target = some b →\n                b.plane = Iroha.Isi.Soracloud.Plane.http →\n                  ∃ d' l',\n                    w'.fam.deployment x.service = some d' ∧\n                      d'.lease = some l' ∧\n                        l'.started = l.started ∧\n                          l'.epoch = l.epoch ∧\n                            l'.settled = l.settled ∧\n                              l'.checkpoints = l.checkpoints ∧ l'.prepaid = l.prepaid ∧ l'.expires = l.expires",
      "location": null,
      "axioms": [
       "Classical.choice",
@@ -47512,10 +47752,10 @@
      "detail": null
     },
     {
-     "id": "Iroha.Isi.Soracloud.Rollback.stale_placement_counterexample",
+     "id": "Iroha.Isi.Soracloud.Rollback.placements_current",
      "kind": "property",
      "status": "proved",
-     "title": "∀ {a : Iroha.AccountId} {x : Iroha.Isi.Soracloud.Rollback.Args} {w w' : Iroha.Isi.Soracloud.W},\n  (Iroha.Isi.Soracloud.Rollback.exec a x).run w = Except.ok ((), w') →\n    ∀ {d : Iroha.Isi.Soracloud.Deployment},\n      w.fam.deployment x.service = some d →\n        ∀ {r : Iroha.Isi.Soracloud.PlacementRecord},\n          w.fam.inrou.placements (x.service, d.version) = some r → ¬Iroha.Isi.Soracloud.PlacementsCurrent w'.fam",
+     "title": "∀ {a : Iroha.AccountId} {x : Iroha.Isi.Soracloud.Rollback.Args} {w w' : Iroha.Isi.Soracloud.W},\n  (Iroha.Isi.Soracloud.Rollback.exec a x).run w = Except.ok ((), w') →\n    ∀ {b : Iroha.Isi.Soracloud.Bundle},\n      w.fam.svc.revisions x.service x.target = some b →\n        Iroha.Isi.Soracloud.Admit.hosted b = true → Iroha.Isi.Soracloud.PlacementsCurrent w'.fam",
      "location": null,
      "axioms": [
       "Quot.sound",
@@ -47525,10 +47765,10 @@
      "detail": null
     },
     {
-     "id": "Iroha.Isi.Soracloud.Rollback.placement_not_carried",
+     "id": "Iroha.Isi.Soracloud.Rollback.runtime_cleared",
      "kind": "property",
      "status": "proved",
-     "title": "∀ {a : Iroha.AccountId} {x : Iroha.Isi.Soracloud.Rollback.Args} {w w' : Iroha.Isi.Soracloud.W},\n  (Iroha.Isi.Soracloud.Rollback.exec a x).run w = Except.ok ((), w') → w'.fam.inrou = w.fam.inrou",
+     "title": "∀ {a : Iroha.AccountId} {x : Iroha.Isi.Soracloud.Rollback.Args} {w w' : Iroha.Isi.Soracloud.W},\n  (Iroha.Isi.Soracloud.Rollback.exec a x).run w = Except.ok ((), w') → w'.fam.svc.runtime x.service = none",
      "location": null,
      "axioms": [
       "Quot.sound",
@@ -47705,7 +47945,9 @@
     "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::fn resolve_active_inrou_replica_assignment(",
     "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::fn write_soracloud_inrou_replica_runtime_state(",
     "crates/iroha_core/src/soracloud_runtime.rs::pub fn resolve_active_inrou_replica_assignments(",
+    "crates/iroha_core/src/soracloud_runtime.rs::fn resolve_inrou_assignments_with_reservations(",
     "crates/iroha_core/src/soracloud_runtime.rs::pub fn resolve_active_inrou_placement_record(",
+    "crates/iroha_core/src/soracloud_runtime.rs::fn inrou_placement_record_at(",
     "crates/iroha_core/src/soracloud_runtime.rs::fn inrou_replica_assignment_has_active_capability(",
     "crates/iroha_core/src/soracloud_runtime.rs::fn active_inrou_reservation_usage_by_validator("
    ],
@@ -47784,7 +48026,8 @@
     "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::impl Execute for isi::SetSoracloudRuntimeState {",
     "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::pub(crate) fn write_soracloud_runtime_state(",
     "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::fn require_soracloud_service_runtime_authority(",
-    "crates/iroha_core/src/soracloud_runtime.rs::pub fn resolve_active_inrou_replica_assignments("
+    "crates/iroha_core/src/soracloud_runtime.rs::pub fn resolve_active_inrou_replica_assignments(",
+    "crates/iroha_core/src/soracloud_runtime.rs::fn resolve_inrou_assignments_with_reservations("
    ],
    "obligations": [
     {
@@ -47945,13 +48188,20 @@
    "rust": [
     "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::impl Execute for isi::UpgradeSoracloudService {",
     "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::fn admit_bundle(",
+    "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::fn require_service_operation(",
+    "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::fn enforce_service_release_scope(",
+    "crates/iroha_core/src/runtime/soracloud_service_permission.rs::pub fn token(",
+    "crates/iroha_core/src/runtime/soracloud_service_permission.rs::pub fn active(",
+    "crates/iroha_core/src/runtime/soracloud_service_permission.rs::pub fn selected(",
     "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::fn enforce_service_mutation_precondition(",
     "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::fn enforce_service_upgrade_identity(",
     "crates/iroha_core/src/soracloud_runtime.rs::pub fn validate_soracloud_service_revision_identity(",
     "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::fn next_service_process_generation(",
     "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::fn build_rollout_state(",
-    "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::fn carry_inrou_placement_across_atomic_upgrade(",
+    "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::fn record_deployment_state(",
+    "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::fn carry_inrou_placement_across_revision_change(",
     "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::fn reconcile_inrou_service_placements(",
+    "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::pub(crate) fn refresh_hosted_lease_status(",
     "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::fn build_http_service_lease_state("
    ],
    "obligations": [
@@ -47985,7 +48235,20 @@
      "id": "Iroha.Isi.Soracloud.Upgrade.authority",
      "kind": "authority",
      "status": "proved",
-     "title": "∀ {a : Iroha.AccountId} {x : Iroha.Isi.Soracloud.Admit.Args} {w w' : Iroha.Isi.Soracloud.W},\n  (Iroha.Isi.Soracloud.Upgrade.exec a x).run w = Except.ok ((), w') →\n    w.authz.holds a Iroha.Isi.Soracloud.manage = true ∧ x.signed a = true",
+     "title": "∀ {a : Iroha.AccountId} {x : Iroha.Isi.Soracloud.Admit.Args} {w w' : Iroha.Isi.Soracloud.W},\n  (Iroha.Isi.Soracloud.Upgrade.exec a x).run w = Except.ok ((), w') →\n    Iroha.Isi.Soracloud.Admit.authorized true w a x = true ∧ x.signed a = true",
+     "location": null,
+     "axioms": [
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.Soracloud.Upgrade.scoped_terms",
+     "kind": "authority",
+     "status": "proved",
+     "title": "∀ {a : Iroha.AccountId} {x : Iroha.Isi.Soracloud.Admit.Args} {w w' : Iroha.Isi.Soracloud.W},\n  (Iroha.Isi.Soracloud.Upgrade.exec a x).run w = Except.ok ((), w') →\n    w.authz.holds a Iroha.Isi.Soracloud.manage = false →\n      ∃ d cur,\n        w.fam.deployment x.bundle.service = some d ∧\n          w.fam.activeBundle d = some cur ∧\n            cur.economics = x.bundle.economics ∧\n              cur.resourcesId = x.bundle.resourcesId ∧\n                cur.capabilitiesId = x.bundle.capabilitiesId ∧ cur.replicas = x.bundle.replicas",
      "location": null,
      "axioms": [
       "Quot.sound",
@@ -47998,7 +48261,7 @@
      "id": "Iroha.Isi.Soracloud.Upgrade.lease_kept",
      "kind": "conservation",
      "status": "proved",
-     "title": "∀ {a : Iroha.AccountId} {x : Iroha.Isi.Soracloud.Admit.Args} {w w' : Iroha.Isi.Soracloud.W},\n  (Iroha.Isi.Soracloud.Upgrade.exec a x).run w = Except.ok ((), w') →\n    ∀ {d : Iroha.Isi.Soracloud.Deployment},\n      w.fam.deployment x.bundle.service = some d →\n        ∀ {l : Iroha.Isi.Soracloud.Lease},\n          d.lease = some l →\n            x.bundle.plane = Iroha.Isi.Soracloud.Plane.http →\n              w'.ledger = w.ledger ∧\n                ∃ d' l',\n                  w'.fam.deployment x.bundle.service = some d' ∧\n                    d'.lease = some l' ∧\n                      l'.started = l.started ∧\n                        l'.epoch = l.epoch ∧\n                          l'.settled = l.settled ∧\n                            l'.checkpoints = l.checkpoints ∧ l.prepaid ≤ l'.prepaid ∧ l.expires ≤ l'.expires",
+     "title": "∀ {a : Iroha.AccountId} {x : Iroha.Isi.Soracloud.Admit.Args} {w w' : Iroha.Isi.Soracloud.W},\n  (Iroha.Isi.Soracloud.Upgrade.exec a x).run w = Except.ok ((), w') →\n    ∀ {d : Iroha.Isi.Soracloud.Deployment},\n      w.fam.deployment x.bundle.service = some d →\n        ∀ {l : Iroha.Isi.Soracloud.Lease},\n          d.lease = some l →\n            x.bundle.plane = Iroha.Isi.Soracloud.Plane.http →\n              w'.ledger = w.ledger ∧\n                ∃ d' l',\n                  w'.fam.deployment x.bundle.service = some d' ∧\n                    d'.lease = some l' ∧\n                      l'.started = l.started ∧\n                        l'.epoch = l.epoch ∧\n                          l'.settled = l.settled ∧\n                            l'.checkpoints = l.checkpoints ∧\n                              l'.prepaid = max l.prepaid x.bundle.economics.prepaid ∧\n                                l'.expires = max l.expires (l.started + x.bundle.economics.duration)",
      "location": null,
      "axioms": [
       "Classical.choice",
@@ -48016,6 +48279,19 @@
      "location": null,
      "axioms": [
       "Classical.choice",
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.Soracloud.Upgrade.atomic_cutover",
+     "kind": "invariant",
+     "status": "proved",
+     "title": "∀ {a : Iroha.AccountId} {x : Iroha.Isi.Soracloud.Admit.Args} {w w' : Iroha.Isi.Soracloud.W},\n  (Iroha.Isi.Soracloud.Upgrade.exec a x).run w = Except.ok ((), w') →\n    x.bundle.runtime = Iroha.Isi.Soracloud.Runtime.inrou → x.bundle.replicas ≤ x.bundle.maxUnavailable",
+     "location": null,
+     "axioms": [
       "Quot.sound",
       "propext"
      ],

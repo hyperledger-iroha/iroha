@@ -140,7 +140,8 @@ pub struct OrderbookAdmissionPolicyV1 {
     /// Rotation is committed by a predecessor-linked policy revision.
     pub matcher_authority: AccountId,
     /// Exact account bound as release authority for newly created settlement
-    /// channels and authorized to record their provider-signed receipts.
+    /// channels. Under the reliability selection the buyer signs the
+    /// transaction that conveys the provider's receipt.
     ///
     /// Rotation is committed by a predecessor-linked policy revision after
     /// all channels bound to the preceding authority have closed.
@@ -537,10 +538,9 @@ pub struct OrderbookSettlementReceiptRecord {
     pub admitted_policy_digest: [u8; 32],
     /// Block timestamp assigned at admission.
     pub admitted_at_unix: u64,
-    /// Relayer account that submitted the provider-signed receipt.
-    ///
-    /// Relayers are audit provenance only and are not trusted receipt signers
-    /// or native custody release authorities.
+    /// Authority of the transaction that contains the provider-signed receipt.
+    /// The reliability selection requires the channel buyer's direct signature.
+    /// The original selection records the submitting account as audit provenance.
     pub recorded_by: AccountId,
 }
 /// Immutable authoritative trade produced by deterministic matching.

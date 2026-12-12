@@ -194,13 +194,15 @@ fn retirement_refusal(checkpoint: RelayCheckpoint) {
     let mut block = state.block(header());
     let registration_key = kaigi_relay_metadata_key(&relay).unwrap();
     let feedback_key = kaigi_relay_feedback_key(&relay).unwrap();
-    let original = [registration_key.clone(), feedback_key.clone()].map(|key| {
+    let relay_lease_key = kaigi_relay_lease_key(&relay).unwrap();
+    let retained_keys = [&registration_key, &feedback_key, &relay_lease_key];
+    let original = retained_keys.map(|key| {
         block
             .world
             .domain(&domain)
             .unwrap()
             .metadata()
-            .get(&key)
+            .get(key)
             .unwrap()
             .clone()
     });
@@ -249,6 +251,9 @@ fn retirement_refusal(checkpoint: RelayCheckpoint) {
         .with(|| original[0].try_into_any_norito())
         .unwrap();
     assert_eq!(first, registration);
+    row_measurement
+        .with(|| decode_relay_lease(&original[2], Some(0)))
+        .unwrap();
     let row_prefix = usize::try_from(row_measurement.consumed_allocated_bytes()).unwrap();
     assert!(row_prefix > 0);
     let prefix = match checkpoint {
@@ -350,10 +355,7 @@ fn retirement_refusal(checkpoint: RelayCheckpoint) {
     }
     let stored = block.world.domain(&domain).unwrap();
     assert!(stored.metadata().get(&probe).is_none());
-    for (index, key) in [registration_key.clone(), feedback_key.clone()]
-        .iter()
-        .enumerate()
-    {
+    for (index, key) in retained_keys.into_iter().enumerate() {
         let value = stored.metadata().get(key).unwrap();
         assert_eq!(value, &original[index]);
         assert_eq!(value.get().as_ptr(), pointers[index]);
@@ -384,10 +386,7 @@ fn retirement_refusal(checkpoint: RelayCheckpoint) {
     drop(block);
     let mut block = state.block(header());
     let stored = block.world.domain(&domain).unwrap();
-    for (index, key) in [registration_key.clone(), feedback_key.clone()]
-        .iter()
-        .enumerate()
-    {
+    for (index, key) in retained_keys.into_iter().enumerate() {
         let value = stored.metadata().get(key).unwrap();
         assert_eq!(value, &original[index]);
         assert_eq!(value.get().as_ptr(), pointers[index]);
@@ -438,7 +437,7 @@ fn retirement_refusal(checkpoint: RelayCheckpoint) {
             block.world.kaigi_account_dependencies.get(&relay),
             dependencies.as_ref()
         );
-        for (index, key) in [registration_key, feedback_key].iter().enumerate() {
+        for (index, key) in retained_keys.into_iter().enumerate() {
             let value = stored.metadata().get(key).unwrap();
             assert_eq!(value, &original[index]);
             assert_eq!(value.get().as_ptr(), pointers[index]);
@@ -447,6 +446,7 @@ fn retirement_refusal(checkpoint: RelayCheckpoint) {
         assert!(block.world.kaigi_relay_registry.get(&relay).is_none());
         assert!(stored.metadata().get(&registration_key).is_none());
         assert!(stored.metadata().get(&feedback_key).is_none());
+        assert!(stored.metadata().get(&relay_lease_key).is_none());
     }
     assert_eq!(
         block.world.smart_contract_state.get(&lease_key),
@@ -753,13 +753,15 @@ fn live_manifest_dependency_refusal_preserves_original_route_and_retry() {
     let mut block = state.block(header());
     let record_key = metadata_key(&record.id).unwrap();
     let registration_key = kaigi_relay_metadata_key(&relay).unwrap();
-    let original = [record_key.clone(), registration_key.clone()].map(|key| {
+    let relay_lease_key = kaigi_relay_lease_key(&relay).unwrap();
+    let retained_keys = [&record_key, &registration_key, &relay_lease_key];
+    let original = retained_keys.map(|key| {
         block
             .world
             .domain(&domain)
             .unwrap()
             .metadata()
-            .get(&key)
+            .get(key)
             .unwrap()
             .clone()
     });
@@ -788,6 +790,7 @@ fn live_manifest_dependency_refusal_preserves_original_route_and_retry() {
             let parsed =
                 decode_stored_relay_registration(&domain, &registration_key, &original[1]).unwrap();
             assert_eq!(parsed, registration);
+            decode_relay_lease(&original[2], Some(transaction.block_unix_timestamp_ms())).unwrap();
         });
     }
     let prefix = usize::try_from(prefix_context.consumed_allocated_bytes()).unwrap();
@@ -850,10 +853,7 @@ fn live_manifest_dependency_refusal_preserves_original_route_and_retry() {
     assert_eq!(pool.reserved_bytes(), reserved);
     let stored = block.world.domain(&domain).unwrap();
     assert!(stored.metadata().get(&probe).is_none());
-    for (index, key) in [record_key.clone(), registration_key.clone()]
-        .iter()
-        .enumerate()
-    {
+    for (index, key) in retained_keys.into_iter().enumerate() {
         let value = stored.metadata().get(key).unwrap();
         assert_eq!(value, &original[index]);
         assert_eq!(value.get().as_ptr(), pointers[index]);
@@ -870,10 +870,7 @@ fn live_manifest_dependency_refusal_preserves_original_route_and_retry() {
     // carrier borrows the same committed Json/lease owners and original budget.
     drop(block);
     let mut block = state.block(header());
-    for (index, key) in [record_key.clone(), registration_key.clone()]
-        .iter()
-        .enumerate()
-    {
+    for (index, key) in retained_keys.into_iter().enumerate() {
         let value = block
             .world
             .domain(&domain)
@@ -917,7 +914,7 @@ fn live_manifest_dependency_refusal_preserves_original_route_and_retry() {
         context.consumed_allocated_bytes() - before_retry,
         u64::try_from(demand).unwrap()
     );
-    for (index, key) in [record_key, registration_key].iter().enumerate() {
+    for (index, key) in retained_keys.into_iter().enumerate() {
         let value = block
             .world
             .domain(&domain)

@@ -330,6 +330,51 @@ pub(super) fn verify_reporter_usage_and_replays(
     );
     assert_eq!(renewed_lease.lease_started_height, lease_started_height);
     assert_eq!(renewed_lease.accounted_egress_bytes, first_accounted_bytes);
+    assert_eq!(
+        renewed_lease.prepaid_runtime_balance,
+        first_lease.prepaid_runtime_balance
+    );
+    assert_eq!(
+        renewed_lease.lease_expires_height,
+        first_lease.lease_expires_height
+    );
+    let mut larger = next_bundle.clone();
+    let duration = larger.service.economics.lease_duration_blocks.get() + 5;
+    larger.service.economics.lease_duration_blocks = duration.try_into().unwrap();
+    let error = build_http_service_lease_state(&larger, Some(&checkpointed_deployment), 2, true)
+        .expect_err("a longer term cannot borrow another host's outstanding allocation");
+    assert_invalid_parameter_contains(&error, "without reducing the authorized egress budget");
+    larger.service.economics.prepaid_runtime_balance = "9999999999".parse()?;
+    let error = build_http_service_lease_state(
+        &larger,
+        Some(&checkpointed_deployment),
+        first_lease.lease_expires_height,
+        true,
+    )
+    .expect_err("a released assignment cannot be revived on a fresh disk");
+    assert_invalid_parameter_contains(&error, "lapsed");
+    let extended =
+        build_http_service_lease_state(&larger, Some(&checkpointed_deployment), 2, true)?
+            .expect("raised quota");
+    assert_eq!(
+        extended.lease_expires_height,
+        lease_started_height + duration
+    );
+    assert_eq!(
+        extended.prepaid_runtime_balance,
+        larger.service.economics.prepaid_runtime_balance
+    );
+    let rollback =
+        build_http_service_lease_state(&larger, Some(&checkpointed_deployment), 2, false)?
+            .expect("rollback");
+    assert_eq!(
+        rollback.prepaid_runtime_balance,
+        first_lease.prepaid_runtime_balance
+    );
+    assert_eq!(
+        rollback.lease_expires_height,
+        first_lease.lease_expires_height
+    );
     let retained_lease =
         build_http_service_lease_state(&next_bundle, Some(&checkpointed_deployment), 2, false)?
             .expect("retained lease");
@@ -476,6 +521,15 @@ pub(super) fn verify_reporter_finalization_and_reopening(
         replica_accounted_egress_bytes: terminal_alice_bytes,
         finalize_reporter: true,
     };
+    let mut excessive = terminal.clone();
+    excessive.replica_accounted_egress_bytes +=
+        iroha_data_model::soracloud::SORA_SERVICE_LEASE_MAX_EGRESS_BYTES_PER_REPORTER_BLOCK_V1;
+    assert_invalid_parameter_contains(
+        &excessive
+            .execute(&ALICE_ID, &mut stx)
+            .expect_err("waiting cannot increase the bridge's outstanding terminal window"),
+        "egress delta",
+    );
     terminal.clone().execute(&ALICE_ID, &mut stx)?;
     let terminal_deployment = stx
         .world
@@ -1032,7 +1086,7 @@ pub(super) fn verify_reporter_rollover_and_placement_incarnation(
     .execute(&BOB_ID, &mut stx)
     .expect_err("a returned placement must not serve using its predecessor's checkpoint");
     assert_invariant_contains(&(missing_checkpoint), "must open its zero usage checkpoint");
-    isi::ReportSoracloudServiceLeaseUsage {
+    let open_returned = isi::ReportSoracloudServiceLeaseUsage {
         service_name: bundle.service.service_name.clone(),
         lease_started_height: capped_lease_started_height,
         reporting_epoch: reporting_epoch + 1,
@@ -1041,8 +1095,19 @@ pub(super) fn verify_reporter_rollover_and_placement_incarnation(
         placement_incarnation: returned_incarnation,
         replica_accounted_egress_bytes: 0,
         finalize_reporter: false,
-    }
-    .execute(&BOB_ID, &mut stx)?;
+    };
+    let blocked = open_returned
+        .clone()
+        .execute(&BOB_ID, &mut stx)
+        .expect_err("the predecessor still controls the slot's unspent allocation");
+    assert_invalid_parameter_contains(&blocked, "different custodian");
+    let retire_prior = isi::ReportSoracloudServiceLeaseUsage {
+        placement_incarnation: bob_placement_incarnation,
+        finalize_reporter: true,
+        ..open_returned.clone()
+    };
+    retire_prior.clone().execute(&BOB_ID, &mut stx)?;
+    open_returned.execute(&BOB_ID, &mut stx)?;
 
     let returned_runtime_key = inrou_replica_runtime_key(
         &returned_runtime.service_name,
@@ -1061,17 +1126,8 @@ pub(super) fn verify_reporter_rollover_and_placement_incarnation(
         state: returned_runtime.clone(),
     }
     .execute(&BOB_ID, &mut stx)?;
-    isi::ReportSoracloudServiceLeaseUsage {
-        service_name: bundle.service.service_name.clone(),
-        lease_started_height: capped_lease_started_height,
-        reporting_epoch: reporting_epoch + 1,
-        active_service_version: bundle.service.service_version.clone(),
-        replica_slot: 2,
-        placement_incarnation: bob_placement_incarnation,
-        replica_accounted_egress_bytes: 0,
-        finalize_reporter: true,
-    }
-    .execute(&BOB_ID, &mut stx)?;
+    // A retried terminal report cannot invalidate the new custodian.
+    retire_prior.execute(&BOB_ID, &mut stx)?;
     let returned_lease = stx
         .world
         .soracloud_service_deployments

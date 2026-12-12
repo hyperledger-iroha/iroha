@@ -137,7 +137,7 @@ pub async fn stage_source(
     }
 }
 
-fn canonical_response<T: norito::NoritoSerialize + norito::NoritoSchema>(
+pub(super) fn canonical_response<T: norito::NoritoSerialize + norito::NoritoSchema>(
     value: &T,
     maximum: usize,
 ) -> Result<Response, StatusCode> {

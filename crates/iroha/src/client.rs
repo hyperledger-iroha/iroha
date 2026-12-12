@@ -46,6 +46,8 @@ mod reputation_journal;
 mod reserve;
 mod resource_names_state;
 mod sorafs_authority;
+mod sorafs_recovery;
+pub use sorafs_recovery::SorafsRecoveryPlan;
 pub use authority_originals::NativeAuthorityOriginalsReadV1;
 pub use resource_names_state::NativeReadHttpError;
 mod runtime_governance_client_auth;
@@ -5552,7 +5554,7 @@ pub struct SorafsTokenOverrides {
 /// Response returned after submitting a DA ingest request via [`Client::submit_da_blob`].
 #[derive(Debug, Clone)]
 pub struct DaIngestSubmitResult {
-    /// Status string reported by Torii (typically `accepted`).
+    /// Torii reports `published` for paid live custody and `accepted` for generic DA.
     pub status: String,
     /// Whether the submission reused an existing manifest/sequence pair.
     pub duplicate: bool,
@@ -18710,9 +18712,12 @@ impl Client {
         operator: &PublicKey,
     ) -> Result<(DaIngestSubmitResult, Option<DaIngestRequest>)> {
         let prepared_result = self.submit_prepared_da_request_once(request)?;
-        if prepared_result.status == "accepted" {
+        if prepared_result.status == crate::da::publication_status(request.blob_class) {
             let scope = prepared_result.pin_scope.as_ref().ok_or_else(|| {
-                eyre!("Torii returned `accepted` without the durable DA pin scope")
+                eyre!(
+                    "Torii returned `{}` without the durable DA pin scope",
+                    prepared_result.status
+                )
             })?;
             let receipt =
                 Self::validate_da_ingest_scoped_response(request, scope, &prepared_result)?;
@@ -18756,7 +18761,7 @@ impl Client {
         let authorized_request = self.authorize_da_pin_scope(request, scope, receipt, operator)?;
         let result = self.submit_prepared_da_request_once(&authorized_request)?;
         eyre::ensure!(
-            result.status == "accepted",
+            result.status == crate::da::publication_status(request.blob_class),
             "Torii failed to accept the authorized DA pin scope"
         );
         if Self::validate_da_ingest_scoped_response(request, scope, &result)? != receipt {
@@ -18771,7 +18776,9 @@ impl Client {
         expected_scope: &DaPinScopeProposalV1,
         result: &'a DaIngestSubmitResult,
     ) -> Result<&'a DaIngestReceipt> {
-        if result.status != "accepted" && result.status != "pending_pin_authorization" {
+        if result.status != crate::da::publication_status(request.blob_class)
+            && result.status != "pending_pin_authorization"
+        {
             return Err(eyre!(
                 "Torii returned unexpected DA ingest status `{}` for a scoped response",
                 result.status
@@ -31142,6 +31149,7 @@ mod tests {
             super::data_availability::submit_ingest_phase(&endpoint, &request, |url, body| {
                 assert_eq!(url.path(), "/v1/da/ingest/parts");
                 let message: DaUploadRequest = norito::json::from_slice(&body)?;
+                assert!(message.upload.stream_transaction.is_none());
                 assert_eq!(
                     message.upload.wire_hash,
                     BlobDigest::from_hash(blake3::hash(&request.payload))
@@ -31352,6 +31360,138 @@ mod tests {
         );
         assert!(request.pin_scope_signatures.is_empty());
     }
+    #[test]
+    fn taikai_multipart_admission_carries_the_exact_stream_through_finish() {
+        use iroha_data_model::{
+            da::types::{BlobClass, MetadataEntry, MetadataVisibility},
+            taikai::TaikaiStreamBindingV1,
+        };
+        use iroha_torii_shared::da::upload::{
+            DA_UPLOAD_PART_BYTES, DaUploadAction, DaUploadDescriptor, DaUploadRequest,
+        };
+        let stream = TaikaiStreamBindingV1::new(iroha_crypto::HashOf::from_untyped_unchecked(
+            iroha_crypto::Hash::new(b"paid broadcast"),
+        ));
+        let client = client_with_base_url(base_url());
+        let mut request = client
+            .build_da_ingest_request(
+                vec![0x91; DA_UPLOAD_PART_BYTES + 1],
+                &DaIngestParams {
+                    epoch: stream.epoch(),
+                    blob_class: BlobClass::TaikaiSegment,
+                    ..DaIngestParams::default()
+                },
+                ExtraMetadata {
+                    items: vec![MetadataEntry::new(
+                        "taikai.stream_transaction",
+                        stream.transaction_hash.to_string().into_bytes(),
+                        MetadataVisibility::Public,
+                    )],
+                },
+                None,
+            )
+            .unwrap();
+        let endpoint = base_url().join("v1/da/ingest").unwrap();
+        let result =
+            super::data_availability::submit_ingest_phase(&endpoint, &request, |_, bytes| {
+                let part: DaUploadRequest = norito::json::from_slice(&bytes)?;
+                assert_eq!(
+                    part.upload.stream_transaction,
+                    Some(stream.transaction_hash)
+                );
+                match part.action {
+                    DaUploadAction::Begin => Ok((br#"{"next_part":1}"#.to_vec(), ())),
+                    DaUploadAction::Put(_) => Ok((br#"{"next_part":2}"#.to_vec(), ())),
+                    DaUploadAction::Finish(meta) => {
+                        assert_eq!(
+                            DaUploadDescriptor::stream_for_request(&meta),
+                            Ok(part.upload.stream_transaction)
+                        );
+                        Ok((b"published".to_vec(), ()))
+                    }
+                    DaUploadAction::Release => panic!("unexpected release"),
+                }
+            })
+            .unwrap();
+        assert_eq!(result.0, b"published");
+        request.epoch ^= 1;
+        assert!(DaUploadDescriptor::stream_for_request(&request).is_err());
+        request.epoch ^= 1;
+        request
+            .metadata
+            .items
+            .push(request.metadata.items[0].clone());
+        assert!(DaUploadDescriptor::stream_for_request(&request).is_err());
+        request.metadata.items.clear();
+        assert!(DaUploadDescriptor::stream_for_request(&request).is_err());
+    }
+
+    #[test]
+    fn taikai_pin_authorization_rejects_substituted_manifest_and_generic_acceptance() {
+        let client = client_with_base_url(base_url());
+        let manifest = b"signed Taikai manifest".to_vec();
+        let request = client
+            .build_da_ingest_request(
+                vec![0xD1, 0xD2, 0xD3],
+                &DaIngestParams {
+                    blob_class: iroha_data_model::da::types::BlobClass::TaikaiSegment,
+                    ..DaIngestParams::default()
+                },
+                ExtraMetadata::default(),
+                Some(manifest.clone()),
+            )
+            .unwrap();
+        let mut scope = sample_pin_scope(&request);
+        let wrong = sample_ingest_receipt_for_scope(&request, &scope);
+        let operator = sample_da_operator();
+        let error = client
+            .authorize_da_pin_scope(&request, &scope, &wrong, operator.public_key())
+            .unwrap_err();
+        assert!(error.to_string().contains("signed DA manifest"));
+        scope = DaPinScopeProposalV1::new(
+            iroha_data_model::da::ingest::DaPinScopeV1::new(
+                &request.authorization(),
+                scope.storage_ticket,
+                ManifestDigest::new(*blake3::hash(&manifest).as_bytes()),
+                None,
+            ),
+            BlobDigest::default(),
+        );
+        let receipt = sample_ingest_receipt_for_scope(&request, &scope);
+        scope.commitment_digest = receipt.pin_scope_commitment_digest(request.sequence);
+        for status in ["accepted", "published"] {
+            let body = norito::json::to_vec(&DaIngestResponsePayload {
+                status: status.into(),
+                duplicate: true,
+                receipt: Some(receipt.clone()),
+                pin_scope: Some(scope.clone()),
+            })
+            .unwrap();
+            let response = HttpResponse::builder()
+                .status(StatusCode::OK)
+                .header("content-type", APPLICATION_JSON)
+                .body(body)
+                .unwrap();
+            let (result, snapshots) = capture_requests(response, |mock_transport| {
+                client
+                    .clone()
+                    .with_test_http_transport(mock_transport.clone())
+                    .authorize_and_retry_da_ingest(
+                        &request,
+                        &scope,
+                        &receipt,
+                        operator.public_key(),
+                    )
+            });
+            assert_eq!(snapshots.len(), 1);
+            if status == "published" {
+                assert_eq!(result.unwrap().status, status);
+            } else {
+                assert!(result.is_err());
+            }
+        }
+    }
+
     #[test]
     fn authorize_and_retry_da_ingest_submits_one_scoped_request() {
         let client = client_with_base_url(base_url());

@@ -18,10 +18,10 @@ use crate::privacy::{
     PrivateSettlementPolicyValidationErrorV1, PrivateSettlementValidityLimitsV1,
 };
 
-/// Canonical bytes one more signer can add to a signed transaction: its member key in the
-/// multisig authority and again in the authority witness, and its multisig signature entry
-/// (member index and signature), with their framing and length-prefix growth, for the largest
-/// supported signature algorithm (ML-DSA-87).
+/// Maximum canonical signing context per signer, independent of local crypto backends.
+/// ML-DSA-87 sets the bound. The multisig authority uses two bytes per key byte, the
+/// witness carries the raw key, and the indexed bundle uses two bytes per signature byte.
+/// The measured step is `3 × 2,592 + 2 × 4,627 + 52`, plus up to three prefix bytes.
 ///
 /// Derived from actual signed transactions of every supported algorithm and pinned by
 /// `maximal_action_context_constants_are_the_measured_worst_case` in
@@ -29,17 +29,19 @@ use crate::privacy::{
 /// changes the measurement and must change this value.
 pub const MAX_TRANSACTION_SIGNER_BYTES: u64 = 17_085;
 
-/// Canonical bytes of a signed transaction carrying one privacy action, beyond the action
-/// envelope and [`MAX_TRANSACTION_SIGNER_BYTES`] per signer.
+/// Canonical bytes beyond one charged privacy action and [`MAX_TRANSACTION_SIGNER_BYTES`]
+/// per signer in a direct transaction authorized by the transaction authority.
 ///
 /// It covers the Submit instruction and executable framing, the security domain, creation
 /// time, lifetime and nonce, the authority fee intent with its Nexus and `PipelineGas` charge
 /// limits at their largest amounts and an executable gas bound, the `tx_sequence` and
 /// `expires_at_height` metadata that the governed `require_sequence` and `require_height_ttl`
 /// flags make mandatory (both at `u64::MAX`, so the relation holds whatever the flags say),
-/// no attachments, and the signature and authority framing, at the length prefixes of a
-/// transaction within the protocol transport limit. Derived and pinned by the same test.
-pub const MAXIMAL_ACTION_TRANSACTION_FRAMING_BYTES: u64 = 9_852;
+/// and the primary signature and authority framing. Subtracting one signer allowance
+/// from the 26,937-byte inline one-signer context leaves 9,852 bytes. X.509 charges the
+/// request frame and raw proof, leaving up to 317 more bytes of signed attachment and
+/// executable framing outside the action. The same canonical test pins both terms.
+pub const MAXIMAL_ACTION_TRANSACTION_FRAMING_BYTES: u64 = 9_852 + 317;
 
 /// A concrete incompatibility between byte limits selected for the same height.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
@@ -358,10 +360,16 @@ pub fn validate_private_settlement_continuation_context(
     Ok(())
 }
 
+/// Add the same worst-case signer allowance to the measured or bounded carrier frame.
+/// A private continuation already includes its own framing in `base_bytes`.
+pub(crate) fn transaction_bytes_with_signers(base_bytes: u64, signers: u64) -> Option<u64> {
+    base_bytes.checked_add(signers.checked_mul(MAX_TRANSACTION_SIGNER_BYTES)?)
+}
+
 /// Transaction bytes one maximal privacy action needs with `max_signatures` signers.
 ///
-/// The action envelope (at most `max_action_bytes`, which already holds the proof, the whole
-/// statement and the envelope metadata) plus the required context of its signed transaction:
+/// The action charge (inline envelope or X.509 request frame plus raw proof) plus
+/// the required context of its signed transaction:
 /// [`MAXIMAL_ACTION_TRANSACTION_FRAMING_BYTES`] and [`MAX_TRANSACTION_SIGNER_BYTES`] for each
 /// permitted signer. Larger multisig member sets and metadata beyond the two flag-required
 /// entries are not required context. `None` if the sum overflows `u64`.
@@ -370,11 +378,9 @@ pub fn maximal_action_transaction_bytes(
     max_action_bytes: u32,
     max_signatures: NonZeroU64,
 ) -> Option<u64> {
-    max_signatures
-        .get()
-        .checked_mul(MAX_TRANSACTION_SIGNER_BYTES)?
-        .checked_add(MAXIMAL_ACTION_TRANSACTION_FRAMING_BYTES)?
-        .checked_add(u64::from(max_action_bytes))
+    let base_bytes =
+        u64::from(max_action_bytes).checked_add(MAXIMAL_ACTION_TRANSACTION_FRAMING_BYTES)?;
+    transaction_bytes_with_signers(base_bytes, max_signatures.get())
 }
 
 /// Check that one maximal privacy action and its required context fit the transaction cap.
@@ -1250,18 +1256,26 @@ mod tests {
     }
 
     #[test]
+    fn signer_reservation_counts_the_authority_witness_and_checks_both_overflows() {
+        let per_signer = 3 * iroha_crypto::ML_DSA_87_PUBLIC_KEY_BYTES as u64
+            + 2 * iroha_crypto::ML_DSA_87_SIGNATURE_BYTES as u64
+            + 52
+            + 3;
+        assert_eq!(transaction_bytes_with_signers(0, 1), Some(per_signer));
+        let base = u64::MAX - 16 * per_signer;
+        assert_eq!(transaction_bytes_with_signers(base, 16), Some(u64::MAX));
+        assert_eq!(transaction_bytes_with_signers(base + 1, 16), None);
+        assert_eq!(transaction_bytes_with_signers(0, u64::MAX), None);
+    }
+
+    #[test]
     fn privacy_action_context_exact_and_one_over_transaction_cap_and_signatures() {
         let limits = PrivacyConsensusLimitsV1::taira_default();
         let defaults = crate::parameter::Parameters::default();
         let transaction_cap = defaults.transaction().max_tx_bytes();
         let required =
             maximal_action_transaction_bytes(limits.max_action_bytes, signatures()).unwrap();
-        assert_eq!(
-            required,
-            u64::from(limits.max_action_bytes)
-                + MAXIMAL_ACTION_TRANSACTION_FRAMING_BYTES
-                + 16 * MAX_TRANSACTION_SIGNER_BYTES
-        );
+        assert_eq!(required, 9_983_369);
         assert_eq!(
             validate_privacy_action_context(transaction_cap, signatures(), &limits),
             Ok(())

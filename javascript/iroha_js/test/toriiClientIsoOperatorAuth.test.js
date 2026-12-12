@@ -197,7 +197,7 @@ test("each ISO status poll receives a fresh operator nonce", async () => {
       attempts += 1;
       return jsonResponse(200, {
         message_id: "poll-1",
-        status: attempts === 1 ? "Pending" : "Committed",
+        status: attempts === 1 ? "Pending" : "Accepted",
         transaction_hash: attempts === 1 ? null : "tx-1",
         pacs002_code: attempts === 1 ? "PDNG" : "ACSC",
         detail: null,
@@ -213,3 +213,105 @@ test("each ISO status poll receives a fresh operator nonce", async () => {
   assert.equal(nonces.length, 2);
   assert.notEqual(nonces[0], nonces[1]);
 });
+
+test("ISO polling follows the bridge outcome even when a carrier hash arrives first", async () => {
+  const statuses = [
+    { status: "Pending", pacs002_code: "ACSP", transaction_hash: "tx-1" },
+    { status: "Accepted", pacs002_code: "ACSP", transaction_hash: "tx-1" },
+    { status: "accepted", pacs002_code: "acsc", transaction_hash: null },
+  ];
+  const client = new ToriiClient(BASE_URL, {
+    operatorSigningContext: signingContext(),
+    fetchImpl: async () => jsonResponse(200, { message_id: "payment", ...statuses.shift() }),
+  });
+  const result = await client.waitForIsoMessageStatus("payment", { maxAttempts: 3, pollIntervalMs: 0 });
+  assert.equal(statuses.length, 0);
+  assert.equal(result.status, "Accepted");
+  assert.equal(result.pacs002_code, "ACSC");
+  assert.equal(result.transaction_hash, null);
+});
+
+test("ISO polling waits for rejection unless the caller opts into early acceptance", async () => {
+  const statuses = [
+    { status: "Accepted", pacs002_code: "ACSP", transaction_hash: "tx-1" },
+    { status: "Accepted", pacs002_code: "ACSP", transaction_hash: "tx-1" },
+    { status: "Rejected", pacs002_code: "RJCT", transaction_hash: "tx-1" },
+  ];
+  const client = new ToriiClient(BASE_URL, {
+    operatorSigningContext: signingContext(),
+    fetchImpl: async () => jsonResponse(200, { message_id: "payment", ...statuses.shift() }),
+  });
+  const early = await client.waitForIsoMessageStatus("payment", { resolveOnAccepted: true, maxAttempts: 1 });
+  assert.equal(early.pacs002_code, "ACSP");
+  const final = await client.waitForIsoMessageStatus("payment", { maxAttempts: 2, pollIntervalMs: 0 });
+  assert.equal(final.status, "Rejected");
+  assert.equal(final.pacs002_code, "RJCT");
+});
+
+test("ISO status reads reject unrelated message IDs and pipeline-only states", async () => {
+  const replies = [
+    { message_id: "another", status: "Accepted", pacs002_code: "ACSC" },
+    { message_id: " payment ", status: "Accepted", pacs002_code: "ACSC" },
+    { message_id: "payment", status: "Committed", pacs002_code: "ACSC" },
+  ];
+  const client = new ToriiClient(BASE_URL, {
+    operatorSigningContext: signingContext(),
+    fetchImpl: async () => jsonResponse(200, replies.shift()),
+  });
+  await assert.rejects(client.getIsoMessageStatus("payment"), /message_id.*match/u);
+  await assert.rejects(client.waitForIsoMessageStatus("payment", { maxAttempts: 1 }), /message_id.*match/u);
+  await assert.rejects(client.getIsoMessageStatus("payment"), /must be one of Pending, Accepted, Rejected/u);
+});
+
+for (const [kind, method] of [
+  ["pacs.008", "submitIsoPacs008AndWait"],
+  ["pacs.009", "submitIsoPacs009AndWait"],
+]) {
+  test(`${kind} validates wait options before any submission`, async () => {
+    const client = new ToriiClient(BASE_URL, { operatorSigningContext: signingContext() });
+    let requests = 0;
+    client._request = async () => {
+      requests += 1;
+      return jsonResponse(202, { message_id: "payment", status: "Accepted" });
+    };
+    for (const wait of [
+      { extra: true },
+      { maxAttempts: 0 },
+      { pollIntervalMs: 1 },
+      { resolveOnAccepted: "true" },
+      { onPoll: "invalid" },
+      { retryProfile: "" },
+      { signal: {} },
+    ]) {
+      await assert.rejects(client[method]("<Document/>", { wait }), /wait/i);
+      assert.equal(requests, 0);
+      await assert.rejects(client.submitIsoMessage({}, { kind, wait }), /wait/i);
+    }
+    const controller = new AbortController();
+    controller.abort();
+    await assert.rejects(client[method]("<Document/>", { wait: { signal: controller.signal } }), {
+      name: "AbortError",
+    });
+    assert.equal(requests, 0);
+  });
+
+  test(`${kind} propagates signal and retry profile when wait is omitted`, async () => {
+    const client = new ToriiClient(BASE_URL, { operatorSigningContext: signingContext() });
+    const calls = [];
+    const signal = new AbortController().signal;
+    client._request = async (verb, _url, options) => {
+      calls.push({ verb, signal: options.signal, retryProfile: options.retryProfile });
+      return jsonResponse(verb === "POST" ? 202 : 200, {
+        message_id: "payment",
+        status: "Rejected",
+        pacs002_code: "RJCT",
+      });
+    };
+    await client[method]("<Document/>", { signal, retryProfile: "iso" });
+    assert.deepEqual(calls.map(({ verb }) => verb), ["POST", "GET"]);
+    for (const call of calls) {
+      assert.equal(call.signal, signal);
+      assert.equal(call.retryProfile, "iso");
+    }
+  });
+}

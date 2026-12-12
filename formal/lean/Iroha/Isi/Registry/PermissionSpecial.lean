@@ -64,6 +64,8 @@ structure Special where
   active : List Nat
   restrictions : List Nat
   contentDefinition : Nat
+  /-- Definition ID of the single-service SoraCloud operation permission. -/
+  serviceDefinition : Nat
   /-- A contract runtime context is present. Every role mutation is forbidden from it. -/
   contractContext : Option (Nat × AccountId)
   subjectAddresses : AccountId → Option Nat
@@ -75,6 +77,9 @@ def Special.restricted (s : Special) (mode : Mutation) : Bool :=
   ((s.binding mode).bind s.nativeModule) == some "iroha.dataspace.restricted_read_delegation.v1"
 
 def Special.contentSelected (s : Special) := s.active.contains s.contentDefinition
+
+def Special.serviceScoped (s : Special) (p : Perm) : Bool :=
+  p.name == "CanManageSoracloudService" && s.active.contains s.serviceDefinition
 
 def Special.catalog (s : Special) (k : Nat × Nat) : Option Manifest :=
   match s.baseline k, s.c10 k, s.profile k with

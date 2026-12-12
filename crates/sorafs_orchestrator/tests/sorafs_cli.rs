@@ -1168,6 +1168,7 @@ fn manifest_submit_posts_payload() {
         .arg("build")
         .arg(format!("--summary={}", pack_summary_path.display()))
         .arg(format!("--manifest-out={}", manifest_path.display()))
+        .arg("--pin-retention-epoch=4000000000")
         .assert()
         .success();
     let verify_summary_path = tempdir.path().join("verify_summary.json");
@@ -2300,6 +2301,7 @@ fn proof_verify_reports_chunk_digest() {
         .arg("build")
         .arg(format!("--summary={}", pack_summary_path.display()))
         .arg(format!("--manifest-out={}", manifest_path.display()))
+        .arg("--pin-retention-epoch=4000000000")
         .assert()
         .success();
     let verify_summary_path = tempdir.path().join("verify_summary.json");
@@ -2392,6 +2394,7 @@ fn proof_verify_rejects_missing_or_substituted_plan_payload_digest() {
         .arg("build")
         .arg(format!("--summary={}", pack_summary_path.display()))
         .arg(format!("--manifest-out={}", manifest_path.display()))
+        .arg("--pin-retention-epoch=4000000000")
         .assert()
         .success();
     let canonical: Value =
@@ -2978,6 +2981,7 @@ fn proof_verify_accepts_chunk_plan_for_directory_payloads() {
         .arg("build")
         .arg(format!("--summary={}", pack_summary_path.display()))
         .arg(format!("--manifest-out={}", manifest_path.display()))
+        .arg("--pin-retention-epoch=4000000000")
         .assert()
         .success();
     let verify_summary_path = tempdir.path().join("site.verify.summary.json");
@@ -4637,6 +4641,7 @@ fn prepare_manifest_artifacts_for_input(tempdir: &Path, input_path: &Path) -> (P
         .arg("build")
         .arg(format!("--summary={}", summary_path.display()))
         .arg(format!("--manifest-out={}", manifest_path.display()))
+        .arg("--pin-retention-epoch=4000000000")
         .assert()
         .success();
     (manifest_path, plan_path)

@@ -1,6 +1,6 @@
 ---
 title: SoraNet Transport Specification
-summary: Final specification for SNNet-1 covering handshake, salt rotation, capability negotiation, blinded CID, and rollout.
+summary: SoraNet transport contracts, private reads, identity boundaries and activation gates.
 ---
 
 # SoraNet Transport Specification
@@ -9,18 +9,15 @@ summary: Final specification for SNNet-1 covering handshake, salt rotation, capa
 - Define the transport layer for the SoraNet anonymity overlay: handshake, key exchange, transcript binding, salt rotation, and capability negotiation.
 - Provide implementation guidance for relays, clients, gateways, and tooling to ensure deterministic, secure behaviour.
 
-This document satisfies **SNNet-1** (handshake, salt rotation, capability TLVs) and its sub-items SNNet-1a (PQ transcript review) and SNNet-1b (salt rotation & recovery plan).
+## Network model and availability
 
-## Network Model
-- SoraNet uses a three-hop circuit (entry, middle, exit) built on QUIC transport with additional Noise-based handshake layering.
-- Relays operate in roles: `entry`, `middle`, `exit`. Gateways may act as exit for content fetch.
-- Clients maintain guard sets (entry relays) pinned for 30 days to prevent guard enumeration.
-  Directory entries may attach endpoint `tags`; `"norito-stream"` is reserved
-  for the proof-bound exit adapter. V1 does not forward token-bearing
-  filesystem routes until RouteOpen authentication/time proofs and durable
-  revocation are implemented, so clients must not treat this tag as current
-  route availability.
-- Circuits carry fixed-size cells (1024 bytes) with padding/dummy cells to obfuscate traffic.
+The [private read contract](private_reads.md) covers three authenticated hops
+for pinned public SoraFS objects over admitted ordered streams. Guard pins
+default to 30 days while valid. Selection alone establishes no connection.
+The production relay still rejects QUIC startup pending qualification. The
+[constant-rate DATAGRAM profile](constant_rate_profiles.md) is separate and
+also gated. Endpoint tags grant no authority to send tokens or route traffic.
+Paid VPN uses a [distinct, identifiable service](../soranet_vpn.md).
 
 ## Handshake Overview (SNNet-1a)
 - Base transport: QUIC v1 with TLS 1.3 handshake. TLS provides DoS-resistant connection establishment.
@@ -69,19 +66,17 @@ This document satisfies **SNNet-1** (handshake, salt rotation, capability TLVs) 
   schedule; NK3's per-KEM confirmation tags remain transcript-bound checks of
   their respective ML-KEM secrets.
 - Steps:
-  1. **QUIC/TLS**: client connects to relay, completes TLS handshake using Ed25519 certificates signed by governance CA. TLS session used for initial key material.
+  1. **QUIC/TLS**: the connector checks the directory-authorized endpoint, TLS server name and leaf SPKI. The hybrid handshake derives the application session key.
   2. **Hybrid client flight**: the client sends the exact sorted capability
      vector, fresh nonce and ephemeral material required by its preferred
      suite. `NK2` carries the X25519 plus baseline ML-KEM contribution;
      `NK3` additionally binds its forward-secure ML-KEM commitment.
   3. **Authenticated relay flight**: the relay intersects capabilities,
-     returns the selected suite and KEM material, and signs the exact
-     transcript with the Ed25519 identity pinned by the authenticated
-     directory entry. The identity uses the sole V1 key encoding,
-     `algorithm_tag:u8 || public_key_payload` (`0x00 || 32-byte public key` for
-     Ed25519); untagged keys and unknown algorithm tags are rejected. The client
-     verifies that signature and descriptor binding before KEM decapsulation or
-     session-key acceptance. No `ClientFinish` or legacy third flight is emitted.
+     returns the selected suite and KEM material, and authenticates the exact
+     transcript with both Ed25519 and ML-DSA-65 keys pinned by the certified
+     directory. The client verifies both signatures and the descriptor
+     binding before accepting keys. See the [relay authentication
+     contract](../soranet_handshake.md) for the exact preimage.
   4. **Capability TLVs**: the transcript contains the governed
      `snnet.pqkem`, `snnet.pqsig`, `snnet.transcript_commit`,
      `snnet.suite_list`, relay-only `snnet.role`, `snnet.padding`, optional
@@ -110,14 +105,17 @@ This document satisfies **SNNet-1** (handshake, salt rotation, capability TLVs) 
   u64be(len(transcript_hash)) || transcript_hash)`. The relay recomputes and
   compares it in constant time before Argon2id, then reconstructs the challenge
   by hashing the descriptor commitment, relay identifier, required admission
-  transcript binding, exact commitment, and expiry. The transcript binding is
-  carried in the `ClientHello` resume-hash field and must be exactly 32 non-zero
-  bytes. Unbound tickets and client hellos are invalid. The
+  transcript binding, exact commitment, and expiry. The general relay computes
+  `transcript_hash` with `pow::derive_admission_transcript` over the exact
+  serialized client hello including any resume hash. The dedicated
+  [private-read profile](private_reads.md#admission-at-each-hop) further
+  binds this digest to its service and requires a head and role commitment
+  in the resume-hash field. The
   resulting digest must contain at least `difficulty` leading zero bits once the
   client-supplied solution is hashed with `Argon2id(memory_kib, time_cost,
   lanes)`. The first-release default is 6 bits and zero is invalid. Tickets
   must expire within `max_future_skew_secs` of the relay's
-  clock and remain valid for at least `min_ticket_ttl_secs` seconds. A relay
+  clock and remain valid for at least `min_ticket_ttl_secs` seconds. The solver
   mints each Argon2 candidate against a freshly anchored expiry and discards a
   candidate if the clock moves backwards or the completed trial would leave
   less than the required remaining lifetime. A configured mint target must
@@ -151,12 +149,12 @@ This document satisfies **SNNet-1** (handshake, salt rotation, capability TLVs) 
   The token body includes a reserved `flags` byte (must be `0` in v1) and
   requires `issued_at < expires_at` for a non-zero validity window.
 - Transcript binding:
-  - TLS exporter `tls-exporter("soranet handshake", 64)` hashed into Noise prologue.
-  - The 32-byte admission binding in `ClientHello` is mandatory and must equal
-    the binding used to mint a puzzle ticket or admission token.
+  - Relay authentication binds the exact ALPN, TLS server name and authenticated metadata digest. It makes no TLS exporter claim.
+  - Ticket and token admission binds the whole client hello. A caller-provided
+    resume hash alone cannot authorize a different hello.
   - Ticket/token validation and single-use consumption complete before the relay
     validates or encapsulates client ML-KEM material.
-  - Transcript hash logged in handshake logs for downgrade detection.
+  - Downgrades are rejected during handshake verification. Keep per-session transcripts out of shared telemetry.
 - Failure handling: if PQ negotiation fails, connection aborted; no fallback to classical-only allowed (mandated for first release).
 
 ## Capability Negotiation (SNNet-1c)
@@ -173,15 +171,15 @@ This document satisfies **SNNet-1** (handshake, salt rotation, capability TLVs) 
 - Relays publish capability sets in directory microdescriptors; clients verify TLV matches directory info.
 
 ## Salt Rotation & CID Blinding (SNNet-1b)
-- Daily salt rotation to prevent CID correlation.
+- Daily public salts partition cache labels by epoch. Observers can compare labels within an epoch and recompute them for candidate CIDs across epochs.
 - Salt rotation plan:
   - Governance publishes `SaltRotationScheduleV1` containing `epoch_id`, `salt`, `valid_after`, `valid_until`.
   - Relays fetch schedule via directory publisher (see SNNet-3).
   - CID blinding is layered:
     - Canonical cache key used for deterministic storage and audits: `cache_key = BLAKE3("soranet.blinding.canonical.v1" ∥ salt ∥ cid)`.
     - Gateways accept this value via the `Sora-Req-Blinded-CID` header and echo the canonical identifier in `Sora-Content-CID`.
-    - `CircuitBlindingKey::derive(salt, circuit_secret)` prepares the per-circuit/request derivations that will be activated alongside the full SoraNet handshake.
-    - The implementation ships in `iroha_crypto::soranet::blinding`; see `cid_blinding_research.md` for evaluation notes and staged rollout details.
+    - `CircuitBlindingKey::derive(salt, circuit_secret)` is a separate research primitive. Private reads convey the pinned digest only inside the authenticated exit record layer.
+    - The cache implementation ships in `iroha_crypto::soranet::blinding`; see `cid_blinding_research.md` for evaluation notes and staged rollout details.
   - Clients rotate salt at `valid_after`; maintain previous salt for tolerance window (12h) to handle lag.
 - Recovery:
   - If relay misses rotation, it requests latest schedule; if `valid_until` passed, relay halts circuits until updated.
@@ -194,7 +192,7 @@ This document satisfies **SNNet-1** (handshake, salt rotation, capability TLVs) 
     handshake-suite ordering, capabilities, and guard flags. Static relay KEM
     keys are not directory metadata.
   - Salt epoch, blinded CID support, region info.
-- Consensus file (`consensus.car`) includes digest of salts, handshake capabilities, version.
+- The [directory head](private_reads.md#publication-and-route-selection) binds the exact snapshot, topology and bond policy to certified World state. A publisher archive alone cannot authorize a read.
 
 ## Monitoring & Telemetry
 - Metrics:
@@ -207,7 +205,7 @@ This document satisfies **SNNet-1** (handshake, salt rotation, capability TLVs) 
   - Handshake failure spike >5% per 5 minutes.
   - Salt rotation lag > 15 minutes (relay lagging).
   - Capability mismatch observed.
-- Logs: `handshake_event` capturing transcript hash, capability TLVs, negotiated version (no PII).
+- The [relay privacy feed](reports/privacy_metrics_dp.md) suppresses low-volume buckets. Count thresholds do not imply unique users or differential privacy.
 
 ## Rollout Plan
 - Implement handshake in relay/client; run interop tests on staging network.

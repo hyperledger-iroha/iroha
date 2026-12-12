@@ -39,8 +39,6 @@ mod native;
 #[cfg(any(unix, windows))]
 const MAX_PROVENANCE_FILE_BYTES: u64 = 64 * 1024 * 1024;
 #[cfg(any(unix, windows))]
-const MAX_PROVENANCE_STRING_BYTES: usize = 4096;
-#[cfg(any(unix, windows))]
 const MAX_PROVENANCE_SEQUENCE_ELEMENTS: usize = MODERATION_PROVENANCE_MAX_ENTRIES_V1;
 #[cfg(any(unix, windows))]
 const MAX_PROVENANCE_DECODE_DEPTH: usize = 64;
@@ -456,9 +454,11 @@ fn decode_log(
     let allocation_limit = usize::try_from(MAX_PROVENANCE_FILE_BYTES)
         .expect("64 MiB provenance limit fits usize on supported targets");
     let limits = DecodeLimits::new(
-        MAX_PROVENANCE_STRING_BYTES,
-        allocation_limit,
         MAX_PROVENANCE_SEQUENCE_ELEMENTS,
+        allocation_limit,
+        // The entry limit applies to one list. Nested signatures, byte vectors
+        // and fixed arrays also consume the cumulative element budget.
+        allocation_limit,
         allocation_limit,
         MAX_PROVENANCE_DECODE_DEPTH,
     );

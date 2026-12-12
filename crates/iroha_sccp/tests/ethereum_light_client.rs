@@ -950,7 +950,34 @@ fn reinitializing_a_frozen_light_client_discards_forged_sets_and_checkpoints() {
     .expect("a frozen light client is re-initialized");
     assert_eq!(initial.purge, SccpLcPurgeV1::DiscardUnvetted);
     assert_eq!(initial.superseded_sets, []);
+    // Even a replacement cannot add an optional root to a permanent pin.
+    let mut pin = initial.checkpoints[0];
+    assert!(pin.data.state_root.take().is_some());
+    memory.record_checkpoints(ETH, &[pin]);
+    assert_eq!(
+        light_client::initialize_light_client(
+            &memory,
+            ETH,
+            SccpLcInitExpectationV1::Unusable,
+            &params(),
+            &bootstrap,
+            reinit_at,
+        ),
+        Err(SccpLcError::ConflictsWithStoredData(
+            SccpLcConflictV1::Checkpoint {
+                source_height: pin.data.source_height
+            }
+        ))
+    );
+    memory.remove_checkpoint(ETH, pin.data.source_height);
+    let mut existing_pin = initial.checkpoints[0];
+    existing_pin.recorded_at_taira_ms -= 1;
+    memory.record_checkpoints(ETH, &[existing_pin]);
     memory.install(ETH, &initial);
+    assert_eq!(
+        memory.checkpoint(ETH, existing_pin.data.source_height),
+        Some(existing_pin)
+    );
     // Neither the forged checkpoint nor the forged committee survives.
     assert_eq!(
         light_client::verify_proof(&memory, ETH, &fake_burn, reinit_at),
@@ -1011,6 +1038,19 @@ fn reinitializing_an_aged_light_client_keeps_its_checkpoints() {
     assert_eq!(light_client::is_aged(&memory, ETH, deadline), Ok(true));
     let bootstrap = chain.bootstrap_at_unix_ms(deadline);
     let bootstrap_height = chain.slot_at_unix_ms(deadline);
+    let mut changed = params();
+    changed.checkpoint_stride += 1;
+    assert_eq!(
+        light_client::initialize_light_client(
+            &memory,
+            ETH,
+            SccpLcInitExpectationV1::Unusable,
+            &changed,
+            &bootstrap,
+            deadline,
+        ),
+        Err(SccpLcError::CheckpointStrideChangeRequiresFreeze)
+    );
     // A kept record at the bootstrap height that describes another block blocks the action.
     let mut conflicting = memory.checkpoint(ETH, slot(160)).expect("recorded");
     conflicting.data.source_height = bootstrap_height;

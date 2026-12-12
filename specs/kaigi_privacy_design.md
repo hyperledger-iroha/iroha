@@ -7,7 +7,7 @@ gates are recorded in [privacy_first_release_closure.md](privacy_first_release_c
 
 ## Security statement
 
-Private Kaigi actions prove knowledge of a full canonical nonzero Pasta Fp
+Private Kaigi proof-bearing actions prove knowledge of a full canonical nonzero Pasta Fp
 blinding and bind the exact authenticated ledger context. Transaction signers,
 original participation accounts, roster commitments, mutation counts/timing,
 and the submitted duration/gas tuple are ledger-visible. This relation does
@@ -54,17 +54,34 @@ column containing these 25 rows:
 | 12–15 | Complete native original subject identity as four u64 words |
 | 16 | Ledger-owned participation sequence |
 | 17 | Closed action: host create 0, join 1, leave 2, host end 3 |
-| 18–21 | Authenticated pre-roster root as four little-endian u64 words |
+| 18–21 | Action-specific pre-state digest as four little-endian u64 words |
 | 22–24 | Commitment C, action nullifier N, authorization A |
 
 Host actions require subject = original host and sequence zero. Join and leave
 require a different subject and a positive sequence. C binds network, call,
 host, subject, sequence and private blinding. N binds the same identities and sequence to the
 action, without a blinding or caller-selected nullifier seed. A binds the entire context,
-including action and pre-root, to C, N and the same blinding. The framed sponge
+including action and the pre-state digest, to C, N and the same blinding. The framed sponge
 constrains domain, length, terminator, padding and persistent capacity state.
 All integer words are range checked to their complete u64 range. Each native
 digest bit is retained by the injective u64-to-Pasta representation.
+
+Core recomputes rows 18–21 and checks the instruction's `roster_root` against
+that same digest. Host create binds the empty roster and host end binds the full
+current roster. Join and leave bind one original participant's standing. Iroha's
+marked BLAKE2b-256 `Hash::new_from_chunks` hashes this concatenation.
+
+```text
+"iroha:kaigi:participation:v1\0" || network || call || host || subject ||
+u64_le(sequence) || u64_le(action) || presence || active_commitment
+```
+
+The prefix ends in one zero byte. Each identity occupies its exact 32 bytes
+from rows 0–15. Join requires vacancy, encodes a zero presence byte and omits
+the commitment. Leave requires a live entry, encodes a one byte and appends
+the stored C's 32 canonical field bytes. Core checks the participant's lineage,
+sequence, eligibility, nullifier and standing against the current record. The
+same public column and authorization relation bind the recomputed digest.
 
 The usage circuit ID is `pipa-r/pasta/kaigi-usage-v1`, with schema
 `kaigi-usage-v1`, domain size `k = 12`, and one 21-row column: network 0–3, call
@@ -101,8 +118,35 @@ native metadata cannot be overwritten or deleted through generic metadata
 instructions, and the containing domain cannot be unregistered while it retains
 that state. Reusing the call name cannot create a second proof incarnation.
 
+Room admission and proof policy are independent. In an authenticated room (the
+default), the host signs an artifact-free `JoinKaigi` targeting the participant
+to invite them. Only the participant's own signed join can change roster membership.
+A successful join consumes one grant. A failed proof or storage write leaves the
+grant intact. In a public room, an account can join directly unless the host
+has removed it. A host-signed join lifts a public ban. Neither action emits a
+roster update. A grant is a permission to join and reserves no seat.
+
+The host cancels a pending grant or removes a participant with an artifact-free
+`LeaveKaigi` targeting that participant. Removing an active private participant
+advances its sequence and removes its commitment. No participant proof or
+nullifier is attributed to the host. In a public room eviction also blocks the
+lineage until the ban is lifted. The host's participant metadata holds at most
+4,096 decisions. Each key consists of `kaigi_admission_v1_` and the lowercase
+hex canonical account digest, with JSON value `true`. The signer, target and
+decision remain visible on the ledger. For an invitation with no retained
+private seat, a change of account ID requires a fresh invitation.
+
+Every call expires at creation plus 86,400,000 ms, saturating at the protocol
+timestamp ceiling. Scheduled start is descriptive. All time checks use committed
+block time. An early end takes the current block timestamp. At or after the cutoff
+all other mutations stop and any registered signer may submit `EndKaigi` with
+only the call ID. That transaction records the exact cutoff, releases outstanding
+dependencies and cannot produce a host authorization nullifier. Until someone
+submits it, an expired call retains its dependencies. Idle chains create no
+blocks. Torii exposes the cutoff and distinguishes expired from finalized calls.
+
 Private create requires C, N, the empty roster root and a real host-create
-proof. Host end requires the same stored host C and a distinct host-end proof
+proof. Before expiry, host end requires the same stored host C and a distinct host-end proof
 against the current root. A host signature alone does not replace either proof.
 An active canonical rekey successor may exercise the original host's authority
 with that private opening.
@@ -116,8 +160,8 @@ sequence remain after departure. Rejoin uses the next sequence; rekeying or
 alias reassignment cannot reset it. Join at the maximum sequence is rejected
 so leave can always advance without overflow.
 
-Join and leave must be signed by the instruction participant and its unique
-registered active rekey endpoint. Core resolves that component to exactly one
+Voluntary join and leave require the unique registered active endpoint of
+the participant as signer. Core resolves that component to exactly one
 retained original subject and rejects the host component. Leave verifies the
 opening of the exact stored C, then removes it atomically and appends its
 nullifier. The public roster and authoritative ownership map provide membership;
@@ -137,7 +181,8 @@ The ledger owns every public input, so a client reads them before proving.
 `GET /v1/kaigi/calls/{call_id}/participation` is signed by the caller's account and
 reports only that account's standing, from one committed state: the retained
 original subject, the sequence, any live commitment, the roster root and the usage
-segment. It cannot be used to probe another account's membership. It reveals the
+segment. The signed `admission_granted` flag allows the CLI to check the invitation
+or ban before generating a join proof. It never guarantees remaining capacity. It cannot be used to probe another account's membership. It reveals the
 original host only to the host and to retained participants, so a first join takes
 the host from the invitation. A private create binds the deterministic empty roster
 root and sequence zero, so it needs no read.
@@ -149,17 +194,17 @@ secret fail before any proof work or fee. `iroha_core_zk::kaigi_client_v1` owns 
 same construction for other Rust clients. JavaScript exposes
 `generateKaigiBlindingV1`, `KAIGI_EMPTY_ROSTER_ROOT_HEX_V1` and the two proof builders.
 
-A proof binds the exact pre-action roster root, so roster changes serialize per
-call: of several joins proved against one root, only the first to execute succeeds,
-and the rest are rejected with `KAIGI_STALE_ROSTER_ROOT_ERROR_V1`. That rejection
-leaves the call unchanged but is deliberately charged like any failed transaction, at the same fee
-as a success, so losing a race costs money: if N clients all retry at once, N joins can
-cost about N²/2 fees. A client should read its standing again after proving, submit only
-if it has not moved, and wait a random moment before proving again after a loss.
-The public status route carries no rejection reason: the signer reads it through the
-signed transaction-details route, or sees that the standing's root moved. The CLI
-does all of this and stops after three paid attempts. Usage proofs recover the same way from
-`KAIGI_STALE_USAGE_CONTEXT_ERROR_V1`.
+A join or leave proof stays valid across changes to other participants. This lets
+several people prove from one snapshot and submit independently. Each action
+still requires an active call and current admission checks. A changed sequence
+or commitment requires fresh standing and a new proof. The CLI submits each
+member action once. A rejection still costs the full transaction fee.
+
+Host end and usage bind the complete roster. The CLI checks standing again
+before submission and retries stale host proofs with jitter, up to three paid
+attempts. The signer can read `KAIGI_STALE_ROSTER_ROOT_ERROR_V1` or
+`KAIGI_STALE_USAGE_CONTEXT_ERROR_V1` through the signed transaction-details
+route. The public status route omits rejection reasons.
 
 ## Bounds and accounting
 
@@ -173,24 +218,66 @@ or about 200 with ML-DSA accounts, whose literals are far longer. Rejoining and 
 usage lower that further. A join past that point is rejected with "Kaigi call record is
 full". History is never evicted to permit proof replay.
 
-Admission reserves one nullifier for every live departure and one for host end.
-Every active private record also reserves 256 JSON bytes per live departure and
-256 for end. All record updates preserve those reservations; departure or end
+Private admission reserves one nullifier for every live departure and one for
+host end. Every active record reserves 256 JSON bytes for end and an additional
+256 per active private participant. All record updates preserve those reservations; departure or end
 releases its reservation. The budget covers the bounded scalar nullifier,
 sequence growth and end timestamp/status. Usage duration, billed gas and segment
 totals use checked arithmetic. Governance must consider retained active state
-when changing storage limits; price policy and externally attested billing are
-separate qualification requirements.
+when changing storage limits.
 
-Each Kaigi instruction decodes the whole record from domain metadata, validates it and
-encodes it again, so its cost grows with the roster. On an Apple silicon development
-machine (`cargo bench -p iroha_core --features bench --bench kaigi`), a transparent join
-and leave together take about 1.4 ms with 64 participants, 37 ms with 1,024 and 290 ms
-with 4,096. Those figures rely on a per-thread memo of validated Ed25519 keys, which never
-changes a decode result; the first read on each thread still validates every key. What
-remains is mostly JSON decoding and encoding of the record, which only typed state would
-remove. A native authorization proof is 5,306 bytes and takes about 24 ms to verify the
-first time; proving took 250 ms on a quiet machine and about 850 ms on a heavily loaded one.
+Each host report increments cumulative duration by at least one millisecond.
+The total cannot exceed the time from creation to the executing block. The
+current and undo snapshots check elapsed time at their own ledger tips, and
+ended calls retain the earlier end bound. The only accepted total charge is
+`ceil(total_duration_ms × gas_rate_per_minute / 60000)`, computed with a
+128-bit intermediate. The instruction supplies the difference from the previous
+total. A zero rate admits only zero charges. Restored totals obey the same rule.
+Verification gas accounts for the proof and the authorization or usage circuit's
+public rows on create, join, leave, end and usage. Execution fees are separate
+from these host-reported amounts.
+
+The Rust SDK supports [pairwise and group media](soranet/kaigi_over_soranet.md#membership-and-media-keys).
+It derives a private roster's membership epoch from committed participation
+sequences and binds the current signer lineages. Group speakers encrypt each
+frame once. Every participant needs the current authenticated roster and
+committed clock to detect revocation. The roster and timing remain ledger-visible.
+
+The Rust SDK's pairwise `KaigiMediaSession::acknowledge_usage` and `verify_usage_receipt`
+support a separate participant acknowledgment of host-published media. Peers
+supply independently observed durations and their own cumulative limits. The
+signature binds the encrypted channel and peer pair, accepted frame sequence,
+current segment, rate, previous totals, duration and resulting total. Both
+sides require new frames and an advanced ledger segment before accepting
+another receipt. Refresh the trusted snapshot after every accepted report.
+This exchange does not make receipts mandatory on chain. A host claim alone
+cannot establish delivery. No instruction selects a payee, exchanges gas for
+an asset or debits participants. Do not settle on a usage summary alone.
+
+Protected domain metadata holds the authoritative record. A live change still
+decodes and re-encodes the entire record. The dependency check copies the prior
+owners once and borrows the new owners, saving one account clone per new owner
+compared with materializing both sets. A sorted merge checks every affected
+index entry, including unchanged owners, and writes only the differences. A
+private record validation sorts each of the live commitments and roster once.
+Previously it sorted each twice.
+
+The final snapshot validation decodes C call records once each, down from
+2C + F full decodes for C records and F feedback rows. Each separate current
+and undo index reconstruction also reads C calls instead of C + F. During
+each pass the earliest and latest feedback timestamps per reported call
+suffice to check every report against creation, expiry and termination.
+This temporary map holds at most 500 entries, one per registered relay in the
+worst case. The test `restore_decodes_a_call_once_even_with_multiple_reports`
+compares Norito's allocation counter with one checked decode per stored row.
+
+Earlier Apple silicon measurements with `cargo bench -p iroha_core --features
+bench --bench kaigi` put a transparent join and leave together at about 1.4 ms
+with 64 participants, 37 ms with 1,024 and 290 ms with 4,096. These baseline
+figures relied on a per-thread memo of validated Ed25519 keys. The first read
+on each thread still validates every key. A native authorization proof was
+5,306 bytes and took about 24 ms to verify the first time. Proving took
+250 ms on a quiet machine and about 850 ms on a heavily loaded one.
 
 ## Relay scope and remaining qualification
 
@@ -204,13 +291,17 @@ relay fingerprint, which hashes the whole descriptor, also commits to the suite.
 `KAIGI_RELAY_HPKE_PUBLIC_KEY_MAX_BYTES_V1` remains the 4-KiB wire bound that SDKs
 check locally. V1 bounds registry and allowlist membership at 500 identities;
 restoration rejects an over-cap registry. Registration, rotation, health reports
-and removal authenticate the relevant active account lineage. Exact repeated
-descriptors produce no mutation event. A relay's registered HPKE key cannot rotate
+and removal authenticate the relevant active account lineage. Registration
+creates or renews a one-hour lease in protected metadata under
+`kaigi_relay_lease__`. Repeating the same descriptor at the same block time is
+a no-op. A manifest must expire no later than the call and the earliest hop
+lease. A host cannot extend an operator's lease. A relay's registered HPKE key cannot rotate
 or be removed while a live call's unexpired manifest references it. An expired
-manifest cannot route traffic, so it stops pinning the relay; an abandoned call
-therefore cannot hold a compromised key in place. Host-authorized end releases the
-call's live dependencies. Historical manifests remain self-contained after
-retirement; future admission requires live registered descriptors.
+manifest stops pinning the descriptor. The historical relay account remains a
+dependency until the manifest is replaced, cleared or the call is finalized.
+Restore checks route liveness at the authenticated block time for each layer.
+Expired routes can retain historical keys. A retired relay cannot receive new
+health feedback. Future manifest admission requires active registrations.
 
 A host recovers from a failed relay by reporting its health and rotating the call's
 manifest. Both are host-signed, and a replacement manifest is admitted only from

@@ -11,7 +11,7 @@ import requests
 from iroha_torii_client.client import canonical_request_message
 from requests.adapters import HTTPAdapter
 
-from iroha_python import NetworkId, OperatorSigningContext, ToriiClient
+from iroha_python import IsoSubmissionRecord, NetworkId, OperatorSigningContext, ToriiClient
 from iroha_python.crypto import Ed25519KeyPair
 
 NETWORK_BYTES = bytes([0xA5]) * 32
@@ -154,10 +154,12 @@ def test_iso_rejects_retrying_adapter_before_signing_or_dispatch() -> None:
 
 
 def test_iso_status_polls_use_fresh_operator_nonces() -> None:
+    accepted = {"message_id": "poll-1", "status": "Accepted", "transaction_hash": "11" * 32}
     session = RecordingSession(
         [
-            response(200, {"message_id": "poll-1", "status": "Pending"}),
-            response(200, {"message_id": "poll-1", "status": "Committed"}),
+            response(200, {"message_id": "poll-1", "status": "Pending", "pacs002_code": "PDNG"}),
+            response(200, {**accepted, "pacs002_code": "ACSP"}),
+            response(200, {**accepted, "pacs002_code": "ACSC"}),
         ]
     )
     client = ToriiClient(
@@ -170,14 +172,109 @@ def test_iso_status_polls_use_fresh_operator_nonces() -> None:
     result = client.wait_for_iso_message_status(
         "poll-1",
         poll_interval=0.0,
-        max_attempts=2,
+        max_attempts=3,
     )
 
-    assert result.status == "Committed"
-    assert len(session.calls) == 2
+    assert result.status == "Accepted"
+    assert result.pacs002_code == "ACSC"
+    assert len(session.calls) == 3
     nonces = [call["headers"]["x-iroha-operator-nonce"] for call in session.calls]
-    assert nonces[0] != nonces[1]
+    assert len(set(nonces)) == 3
     assert all(call["allow_redirects"] is False for call in session.calls)
+
+
+@pytest.mark.parametrize(
+    ("submit", "status", "code", "resolve_on_accepted"),
+    [
+        (ToriiClient.submit_iso_pacs008_and_wait, "Accepted", "ACSP", True),
+        (ToriiClient.submit_iso_pacs009_and_wait, "Rejected", "RJCT", False),
+    ],
+)
+def test_iso_submit_and_wait_handles_early_acceptance_and_rejection(
+    submit: Any, status: str, code: str, resolve_on_accepted: bool
+) -> None:
+    session = RecordingSession(
+        [
+            response(202, {"message_id": "poll-1", "status": "Pending"}),
+            response(200, {"message_id": "poll-1", "status": status, "pacs002_code": code}),
+        ]
+    )
+    client = ToriiClient(
+        "https://torii.example",
+        session=session,
+        operator_signing_context=context(),
+        chain_discriminant=753,
+    )
+    result = submit(
+        client,
+        b"<Document/>",
+        wait={"max_attempts": 1, "resolve_on_accepted": resolve_on_accepted},
+    )
+    assert result.pacs002_code == code
+    assert [call["method"] for call in session.calls] == ["POST", "GET"]
+
+
+def test_iso_wait_rejects_another_message_before_notifying_the_caller() -> None:
+    session = RecordingSession(
+        [response(200, {"message_id": "other", "status": "Rejected", "pacs002_code": "RJCT"})]
+    )
+    client = ToriiClient(
+        "https://torii.example",
+        session=session,
+        operator_signing_context=context(),
+        chain_discriminant=753,
+    )
+    observed: list[Any] = []
+    with pytest.raises(RuntimeError, match="message_id"):
+        client.wait_for_iso_message_status(
+            "poll-1", max_attempts=1, on_poll=lambda record, _: observed.append(record)
+        )
+    assert observed == []
+    assert len(session.calls) == 1
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("unexpected", True),
+        ("max_attempts", 0),
+        ("max_attempts", True),
+        ("max_attempts", 1.5),
+        ("poll_interval", -1),
+        ("poll_interval", float("nan")),
+        ("resolve_on_accepted", "false"),
+        ("timeout", 0),
+        ("timeout", float("inf")),
+        ("on_poll", 1),
+    ],
+)
+def test_invalid_iso_wait_options_fail_before_any_request(field: str, value: Any) -> None:
+    session = RecordingSession([])
+    client = ToriiClient(
+        "https://torii.example",
+        session=session,
+        operator_signing_context=context(),
+        chain_discriminant=753,
+    )
+    options = {field: value}
+    for submit in (client.submit_iso_pacs008_and_wait, client.submit_iso_pacs009_and_wait):
+        with pytest.raises((TypeError, ValueError), match=field):
+            submit(b"<Document/>", wait=options)
+    with pytest.raises((TypeError, ValueError), match=field):
+        client.wait_for_iso_message_status("poll-1", **options)
+    assert session.calls == []
+
+
+def test_iso_change_reason_codes_are_whole_codes() -> None:
+    status = {"message_id": "changes", "status": "Pending", "pacs002_code": "ACWC"}
+    record = IsoSubmissionRecord.from_payload(
+        {**status, "change_reason_codes": ["AC01", "AC02"]}, context="status"
+    )
+    assert record.change_reason_codes == ("AC01", "AC02")
+    with pytest.raises(TypeError, match="change_reason_codes"):
+        IsoSubmissionRecord.from_payload(
+            {**status, "change_reason_codes": "AC01"}, context="status"
+        )
 
 
 def test_iso_status_exposes_pinned_participant_provenance() -> None:
@@ -223,7 +320,7 @@ def test_iso_status_preserves_schema_v3_replay_settlement_and_plan_fields() -> N
                 200,
                 {
                     "message_id": "schema-v3",
-                    "status": "Committed",
+                    "status": "Accepted",
                     "pacs002_code": "ACSC",
                     "profile_id": "generic-pacs008",
                     "message_type": "pacs.008",
@@ -276,7 +373,7 @@ def test_iso_status_preserves_schema_v3_replay_settlement_and_plan_fields() -> N
     record = client.get_iso_message_status_typed("schema-v3")
 
     assert record is not None
-    assert record.status == "Committed"
+    assert record.status == "Accepted"
     assert record.profile_id == "generic-pacs008"
     assert record.business_message_id == "BIZ-42"
     assert record.embedded_signature_detected is True

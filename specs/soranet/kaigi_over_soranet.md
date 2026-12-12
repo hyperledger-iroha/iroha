@@ -1,11 +1,55 @@
 # Kaigi over SoraNet
 
 The relay rejects every Kaigi exit route before opening a catalog or forwarding
-traffic, and no client implements the sending side. The local proxy has a
-separately tested spool bridge, but it never touches SoraNet: it streams a local
-file, and its `authenticated` room policy is only a label. Authenticated routing
-is an outstanding first-release outcome that needs the decisions listed under
-[Outstanding work](#outstanding-work).
+traffic. The Rust SDK in `crates/iroha/src/kaigi.rs` handles encrypted pairwise
+and group media over application-supplied transport. The application supplies
+the current authenticated record, each original account's active signer and
+committed time. A public summary or a peer's claim cannot establish membership.
+Drop the keys on loss of trusted state. Single-key accounts, including ML-DSA,
+authenticate the handshake. Ephemeral X25519 and ChaCha20-Poly1305 provide
+classical confidentiality. The application still needs a transport and a
+trusted source of membership changes.
+
+## Membership and media keys
+
+For a private call, `KaigiMediaRoster::from_private_record` computes a common
+epoch from the retained participation ledger. Start at one, add twice each
+original seat's sequence minus two, and add one for each occupied seat.
+A join, voluntary departure or host eviction advances the epoch. A departure
+followed by a rejoin advances it twice even when nobody observes the intermediate
+roster. Invitations and usage reports leave the epoch unchanged. Transparent
+rooms discard departed seats, so callers of `from_committed` supply their
+own authenticated membership counter. Both paths also bind the network,
+call, roster, original owners and active signing accounts.
+
+Each pair starts with authenticated Norito key updates. Pairwise media derives
+a fresh content key for each frame from a directional transport secret.
+For group delivery, use one publisher per speaker. The sender performs a
+fresh pairwise handshake with every other active signer, including the host
+when a participant speaks. `KaigiGroupPublisher::start` requires exactly that
+set and consumes all the publisher channels. It returns one recipient-specific
+key packet per listener. Deliver only the corresponding packet to each listener
+and keep those packets for retransmission until acknowledged.
+
+Each packet carries a Norito `ContentKeyUpdate` wrapping the same random
+32-byte group content key under the recipient's dedicated transport key.
+The single-use key ID and first segment are both one. The speaker's account
+certifies the roster digest, speaker key, ephemeral Ed25519 signing key,
+issue time and BLAKE3 digest of the content key. A successful
+`KaigiGroupReceiver::accept` destroys the viewer's pairwise keys. The packet
+can never install a key twice on that channel.
+
+The speaker signs each encrypted frame, binding its channel, sequence and
+ciphertext. Send the same bytes to all listeners. Each listener checks the
+signature before decryption. Knowing the shared decryption key does not confer
+speaker authority. A listener can still copy plaintext. Recipients can be
+linked by their common sender certificate and identical ciphertext.
+
+Pairwise and group receivers tolerate loss and discard reordered or repeated
+frames. Rekey on changed membership, changed signing accounts, 64 MiB of
+payload or five minutes on either clock. Retire prior streams on replacement.
+This profile supplies neither post-quantum confidentiality nor an exit route.
+The optional usage receipts apply to pairwise channels only.
 
 ## Exit relay behaviour
 - Token-bearing Kaigi filesystem routing is disabled in V1. Relay configuration
@@ -29,15 +73,12 @@ is an outstanding first-release outcome that needs the decisions listed under
   multiaddr, and configured exit target for every future admitted open.
 
 ## Local proxy bridge (browser/SDK)
-- `sorafs_cli` exposes Kaigi payloads to browsers/SDKs via
-  `--local-proxy-kaigi-spool <DIR>` and the optional
-  `--local-proxy-kaigi-policy public|authenticated` override. Spool layout
-  mirrors relay catalogs: `DIR/kaigi/<target>.norito` is streamed after a
-  `room-policy=<...>` acknowledgement.
-- Browser manifests advertise Kaigi room policy hints
-  (`kaigi`, `kaigi.room_policy.<label>`) so clients can align with operator
-  expectations; cache tags are attached when a guard cache key is present,
-  matching Norito/CAR behaviour.
+- The optional bridge requires an explicit public spool and policy. Configure
+  `--local-proxy-kaigi-spool=DIR` with `--local-proxy-kaigi-policy=public`.
+  It streams a local file such as `DIR/kaigi/<target>.norito` and acknowledges
+  `room-policy=public`. The proxy client credential does not prove call membership.
+- Missing, unknown and authenticated policies fail configuration. Keep nonpublic
+  files out of every public spool. Bridge mode alone never enables a Kaigi spool.
 
 ## Operator checklist
 - Omit the retired `[streaming.soranet]` node table and relay

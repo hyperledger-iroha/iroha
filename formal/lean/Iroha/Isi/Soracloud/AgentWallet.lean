@@ -55,7 +55,23 @@ def usedBefore (s : State) (apartment id : Nat) : Bool :=
 
 def spendEvent (s : State) (r : Apartment) (action : AgentAction) (n id : Nat) (d : AssetDefId)
     (q : Nat) : AgentEvent :=
-  { event s r action n with requestId := some id, asset := some d, amount := some q }
+  { event s r action n with requestId := some id, asset := some d, amount := some q
+                            walletLimit := limitFor s r d }
+
+/-- Replay checks the committed limit without consulting a later alias mapping.
+Hash equality is modeled by equality of the committed fields. -/
+def spendBound (e : AgentEvent) (r : Apartment) (bucket : Nat) : Prop :=
+  ∃ d q l, e.asset = some d ∧ e.amount = some q ∧ e.walletLimit = some l ∧
+    l ∈ r.manifest.limits ∧ q ≤ l.perTx ∧ spentOn r d bucket + q ≤ l.perDay
+
+theorem spendEvent_bound {s : State} {r : Apartment} {d : AssetDefId} {l : SpendLimit}
+    {q t : Nat} (action : AgentAction) (n id : Nat)
+    (hl : limitFor s r d = some l) (hp : q ≤ l.perTx)
+    (ht : checkedAdd (spentOn r d (day s)) q = some t) (hd : t ≤ l.perDay) :
+    spendBound (spendEvent s r action n id d q) r (day s) := by
+  refine ⟨d, q, l, rfl, rfl, hl, List.mem_of_find?_eq_some hl, hp, ?_⟩
+  rw [← (checkedAdd_eq_some.1 ht).2]
+  exact hd
 
 namespace Request
 structure Args where
@@ -127,6 +143,13 @@ theorem authority {a x} {w w' : W} (h : (exec a x).run w = .ok ((), w')) :
 theorem no_value {a x} {w w' : W} (h : (exec a x).run w = .ok ((), w')) : w'.ledger = w.ledger := by
   obtain ⟨_, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, rfl⟩ := (ok ..).1 h
   rfl
+
+theorem replay_bound {a x} {w w' : W} (h : (exec a x).run w = .ok ((), w')) :
+    ∃ r e, w.fam.agents.apartments x.apartment = some r ∧
+      w'.fam.agents.events.head? = some e ∧ spendBound e r (day w.fam) := by
+  obtain ⟨_, _, _, _, d, _, _, _, _, n, _, r, hr, _, _, _, l, hl, _, hp, t, ht, hd, _, rfl⟩ :=
+    (ok ..).1 h
+  exact ⟨r, ev w.fam r x d n, hr, rfl, spendEvent_bound _ _ _ hl hp ht hd⟩
 
 /-- The accepted amount is inside both limits of the resolved asset, the book of the day stays
 inside the daily limit, and the request id was fresh and is used afterwards. -/

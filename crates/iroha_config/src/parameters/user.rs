@@ -23041,13 +23041,16 @@ impl SorafsProviderIngestFinalizedArchiveConfig {
             );
             valid = false;
         }
-        let estimated_record_bytes = u64::try_from(self.max_total_orders_per_anchor)
+        // The archive meters the actual canonical bytes of every assigned row before
+        // duplicating it into provider projections. The per-request upper estimate
+        // protects page delivery without reserving a maximum-size row for every order.
+        let estimated_page_bytes = u64::try_from(self.max_page_rows)
             .ok()
             .and_then(|rows| rows.checked_mul(MAX_ESTIMATED_ARCHIVE_ROW_BYTES));
-        if estimated_record_bytes.is_none_or(|bytes| bytes > self.max_record_bytes.0) {
+        if estimated_page_bytes.is_none_or(|bytes| bytes > self.max_record_bytes.0) {
             emit(
                 emitter,
-                "sorafs.storage.provider_ingest_runtime.finalized_archive aggregate provider/order capacity must fit max_record_bytes",
+                "sorafs.storage.provider_ingest_runtime.finalized_archive maximum page capacity must fit max_record_bytes",
             );
             valid = false;
         }

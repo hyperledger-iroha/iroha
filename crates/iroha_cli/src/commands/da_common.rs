@@ -9,7 +9,7 @@ use iroha::{
     },
     config::Config,
     crypto::{KeyPair, PublicKey, Signature},
-    da::DA_INGEST_RESPONSE_MAX_BYTES_V1,
+    da::{DA_INGEST_RESPONSE_MAX_BYTES_V1, publication_status},
     http::Method as HttpMethod,
 };
 use iroha_data_model::{
@@ -127,6 +127,16 @@ impl DaPublisher {
     /// request is decoded and rendered as canonical Norito JSON for transport. If Torii
     /// returns a durable pin scope, this method signs that exact scope and retries once.
     pub(super) fn publish(&self, request_bytes: &[u8]) -> Result<DaPublisherReceipt> {
+        self.publish_with_witness(request_bytes, |_| Ok(()))
+    }
+
+    /// Persist a new pin witness before the second HTTP submission so an interrupted
+    /// live publisher can retry the exact witnessed request without signing again.
+    pub(super) fn publish_with_witness(
+        &self,
+        request_bytes: &[u8],
+        before_authorized_send: impl FnOnce(&DaIngestRequest) -> Result<()>,
+    ) -> Result<DaPublisherReceipt> {
         let request: DaIngestRequest = decode_from_bytes(request_bytes)
             .map_err(|err| eyre!("failed to decode DA ingest request: {err}"))?;
         let owner_matches = request.owner == self.account;
@@ -141,7 +151,7 @@ impl DaPublisher {
         let first = self.publish_once(&request)?;
         let (receipt, scope) = validate_da_ingest_response(&request, &first)?;
         let (response, submitted_request) = match first.status.as_str() {
-            "accepted" => {
+            status if status == publication_status(request.blob_class) => {
                 eyre::ensure!(
                     first.duplicate || !request.pin_scope_signatures.is_empty(),
                     "Torii accepted a new DA publication without producer pin authorization"
@@ -164,9 +174,10 @@ impl DaPublisher {
                     &self.account,
                     &self.key_pair,
                 )?;
+                before_authorized_send(&authorized_request)?;
                 let retried = self.publish_once(&authorized_request)?;
                 validate_da_ingest_response(&authorized_request, &retried)?;
-                if retried.status != "accepted" {
+                if retried.status != publication_status(request.blob_class) {
                     return Err(eyre!(
                         "Torii returned unexpected DA ingest status `{}` after pin authorization",
                         retried.status
@@ -347,7 +358,9 @@ fn validate_da_ingest_response<'a>(
     request: &DaIngestRequest,
     response: &'a DaIngestResponse,
 ) -> Result<(&'a DaIngestReceipt, &'a DaPinScopeProposalV1)> {
-    if response.status != "accepted" && response.status != "pending_pin_authorization" {
+    if response.status != publication_status(request.blob_class)
+        && response.status != "pending_pin_authorization"
+    {
         return Err(eyre!(
             "Torii returned unexpected DA ingest status `{}`",
             response.status
@@ -769,6 +782,38 @@ mod tests {
     }
 
     #[test]
+    fn taikai_custody_status_is_distinct_from_generic_da_acceptance() {
+        let (_, mut request) = publisher_request_fixture();
+        let mut response = DaIngestResponse {
+            status: "published".to_owned(),
+            duplicate: false,
+            receipt: None,
+            pin_scope: None,
+            pdp_commitment_header: None,
+        };
+        assert!(
+            validate_da_ingest_response(&request, &response)
+                .unwrap_err()
+                .to_string()
+                .contains("unexpected DA ingest status")
+        );
+        request.blob_class = BlobClass::TaikaiSegment;
+        assert!(
+            validate_da_ingest_response(&request, &response)
+                .unwrap_err()
+                .to_string()
+                .contains("missing its receipt")
+        );
+        response.status = "accepted".to_owned();
+        assert!(
+            validate_da_ingest_response(&request, &response)
+                .unwrap_err()
+                .to_string()
+                .contains("unexpected DA ingest status")
+        );
+    }
+
+    #[test]
     fn publisher_uses_json_and_authorizes_pin_scope_once() {
         let (key_pair, request) = publisher_request_fixture();
         let receipt = receipt_for_request(&request);
@@ -816,8 +861,12 @@ mod tests {
         };
 
         let initial_bytes = to_bytes(&request).expect("encode initial request");
+        let mut saved = None;
         let result = publisher
-            .publish(&initial_bytes)
+            .publish_with_witness(&initial_bytes, |witnessed| {
+                saved = Some(witnessed.clone());
+                Ok(())
+            })
             .expect("authorize and finalize DA pin scope");
         let requests = server.join().expect("mock server thread");
 
@@ -877,6 +926,7 @@ mod tests {
         assert_eq!(result.status, "accepted");
         assert!(result.duplicate);
         assert_eq!(result.pin_scope, Some(scope));
+        assert_eq!(saved.as_ref(), Some(&finalized));
         assert_eq!(result.submitted_request, finalized);
     }
 

@@ -1,7 +1,11 @@
 //! Native construction of the final context-bound Kaigi authorization proof.
 
+use iroha_core_zk::kaigi_client_v1::{
+    KaigiAuthorizationStateV1, kaigi_authorization_commitment_v1, kaigi_authorization_context_v1,
+};
+use iroha_crypto::Hash;
 use iroha_data_model::{
-    kaigi::{KaigiId, authorization::KaigiAuthorizationIdentitiesV1},
+    kaigi::{KaigiId, KaigiRecord, scalar::KaigiAuthorizationScalarV1},
     proof::VerifyingKeyBox,
 };
 use iroha_model_base::domain::DomainId;
@@ -28,7 +32,7 @@ pub struct JsKaigiAuthorizationProofV1 {
     pub nullifier: Buffer,
     /// Canonical raw Pasta Fp authorization binding the action and pre-state.
     pub authorization: Buffer,
-    /// Exact 32-byte pre-state root supplied to the relation.
+    /// Exact pre-state digest for the instruction, derived per subject for membership.
     pub pre_roster_root: Buffer,
     /// Canonical Norito `OpenVerifyEnvelope` for the final V1 circuit.
     pub proof: Buffer,
@@ -44,7 +48,7 @@ pub fn parse_context(
     subject: &str,
     sequence: &BigInt,
     action: &str,
-    pre_root: &[u8],
+    pre_state: &[u8],
 ) -> napi::Result<KaigiAuthorizationContextV1> {
     let network = super::parse_transaction_network_id_bytes(network)?;
     let domain_id = DomainId::parse_fully_qualified(domain).map_err(invalid)?;
@@ -62,39 +66,52 @@ pub fn parse_context(
     let _chain_guard = super::scoped_chain_discriminant_for_literal(host)?;
     let host = super::parse_account_id(host, "Kaigi host")?;
     let subject = super::parse_account_id(subject, "Kaigi subject")?;
-    let identities = KaigiAuthorizationIdentitiesV1::new(
-        network,
-        &KaigiId::new(domain_id, name),
-        &host,
-        &subject,
-    )
-    .map_err(invalid)?;
     let (negative, sequence, lossless) = sequence.get_u64();
     if negative || !lossless {
         return Err(invalid(
             "participationSequence must be an exact unsigned 64-bit bigint",
         ));
     }
-    let action = match action {
-        "hostCreate" => KaigiAuthorizationActionV1::HostCreate,
-        "join" => KaigiAuthorizationActionV1::Join,
-        "leave" => KaigiAuthorizationActionV1::Leave,
-        "hostEnd" => KaigiAuthorizationActionV1::HostEnd,
+    let state = match action {
+        "join" if pre_state.is_empty() => KaigiAuthorizationStateV1::Join,
+        "join" => return Err(invalid("join takes no roster root or live commitment")),
+        "leave" => {
+            let bytes = pre_state
+                .try_into()
+                .map_err(|_| invalid("activeCommitment must contain 32 bytes"))?;
+            KaigiAuthorizationStateV1::Leave(
+                KaigiAuthorizationScalarV1::from_le_bytes(bytes).ok_or_else(|| {
+                    invalid("activeCommitment must contain canonical Pasta Fp bytes")
+                })?,
+            )
+        }
+        "hostCreate" | "hostEnd" => {
+            let root = Hash::from_marked_bytes(
+                pre_state
+                    .try_into()
+                    .map_err(|_| invalid("preRosterRoot must contain exactly 32 bytes"))?,
+            )
+            .ok_or_else(|| invalid("preRosterRoot must be a marked Iroha hash"))?;
+            if action == "hostCreate" {
+                if root != KaigiRecord::compute_roster_root(&[]) {
+                    return Err(invalid("hostCreate requires the empty roster root"));
+                }
+                KaigiAuthorizationStateV1::HostCreate
+            } else {
+                KaigiAuthorizationStateV1::HostEnd(root)
+            }
+        }
         _ => return Err(invalid("unknown Kaigi authorization action")),
     };
-    let context = KaigiAuthorizationContextV1 {
-        network_id: *identities.network_id.as_bytes(),
-        call_id: identities.call_id.words(),
-        host_id: identities.host_id.words(),
-        subject_id: identities.subject_id.words(),
-        participation_sequence: sequence,
-        action,
-        pre_roster_root: pre_root
-            .try_into()
-            .map_err(|_| invalid("preRosterRoot must contain exactly 32 bytes"))?,
-    };
-    context.validate().map_err(invalid)?;
-    Ok(context)
+    kaigi_authorization_context_v1(
+        network,
+        &KaigiId::new(domain_id, name),
+        &host,
+        &subject,
+        sequence,
+        state,
+    )
+    .map_err(invalid)
 }
 
 fn produce(
@@ -137,16 +154,21 @@ pub fn build_kaigi_authorization_proof_v1(
     subject_id: String,
     participation_sequence: BigInt,
     action: String,
-    pre_roster_root: Uint8Array,
+    pre_state: Uint8Array,
     mut blinding: Uint8ArraySlice<'_>,
 ) -> napi::Result<JsKaigiAuthorizationProofV1> {
     // Public byte views may share JS backing storage with the consumed view.
     // Snapshot exact-size values without allocating from an untrusted length.
     let network: Result<[u8; 32], _> = network_id.as_ref().try_into();
-    let root: Result<[u8; 32], _> = pre_roster_root.as_ref().try_into();
+    let state = if pre_state.as_ref().is_empty() {
+        Ok(None)
+    } else {
+        <[u8; 32]>::try_from(pre_state.as_ref()).map(Some)
+    };
     let witness = consume_blinding(env, &mut blinding)?;
     let network = network.map_err(|_| invalid("networkId must contain exactly 32 bytes"))?;
-    let root = root.map_err(|_| invalid("preRosterRoot must contain exactly 32 bytes"))?;
+    let state = state.map_err(|_| invalid("Kaigi pre-state must be empty or exactly 32 bytes"))?;
+    let pre_state = state.as_ref().map_or(&[][..], |value| value.as_slice());
     let context = parse_context(
         &network,
         &domain_id,
@@ -155,8 +177,19 @@ pub fn build_kaigi_authorization_proof_v1(
         &subject_id,
         &participation_sequence,
         &action,
-        &root,
+        pre_state,
     )?;
+    if context.action == KaigiAuthorizationActionV1::Leave
+        && kaigi_authorization_commitment_v1(&context, &witness)
+            .map_err(invalid)?
+            .as_bytes()
+            .as_slice()
+            != pre_state
+    {
+        return Err(invalid(
+            "blinding does not open the stored activeCommitment",
+        ));
+    }
     produce(context, witness).map(|(artifacts, _)| artifacts)
 }
 
@@ -165,7 +198,7 @@ mod tests {
     use super::*;
     use crate::kaigi_proof_v1::{VK_BACKEND, take_witness};
     use iroha_core_zk::hash_vk;
-    use iroha_crypto::{Algorithm, Hash, HashOf, KeyPair};
+    use iroha_crypto::{Algorithm, HashOf, KeyPair};
     use iroha_data_model::{
         NetworkId,
         account::AccountId,
@@ -198,7 +231,7 @@ mod tests {
             &account(2).to_string(),
             &BigInt::from(1_u64),
             "join",
-            &[0x35; 32],
+            &[],
         )
         .unwrap()
     }
@@ -222,7 +255,7 @@ mod tests {
                     subject,
                     &BigInt::from(1_u64),
                     "join",
-                    &[0x35; 32],
+                    &[],
                 )
             };
             let context = parse(&subject).unwrap();
@@ -289,7 +322,7 @@ mod tests {
                 subject,
                 &sequence,
                 action,
-                &[0x35; 32],
+                if action == "join" { &[] } else { &[0x35; 32] },
             )
         };
         assert_eq!(
@@ -327,6 +360,34 @@ mod tests {
         assert_eq!(maximum.participation_sequence, u64::MAX);
         let other = context(BigInt::from(1_u64), "join", &account(4).to_string()).unwrap();
         assert_ne!(other.subject_id, base.subject_id);
+        assert_ne!(other.pre_roster_root, base.pre_roster_root);
+        assert_ne!(maximum.pre_roster_root, base.pre_roster_root);
+        assert!(
+            parse_context(
+                network.as_bytes(),
+                &domain,
+                "native-proof",
+                &host,
+                &subject,
+                &BigInt::from(1_u64),
+                "join",
+                &[0x35; 32]
+            )
+            .is_err()
+        );
+        assert!(
+            parse_context(
+                network.as_bytes(),
+                &domain,
+                "native-proof",
+                &host,
+                &subject,
+                &BigInt::from(1_u64),
+                "leave",
+                &[]
+            )
+            .is_err()
+        );
         let members: Vec<_> = (1..=24)
             .map(|seed| MultisigMember::new(signer_key(seed), 1).unwrap())
             .collect();
@@ -355,7 +416,7 @@ mod tests {
                 &subject,
                 &BigInt::from(1_u64),
                 "join",
-                &[0x35; 32]
+                &[]
             )
             .is_err()
         );

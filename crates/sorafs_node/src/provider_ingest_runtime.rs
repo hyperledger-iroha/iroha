@@ -1003,7 +1003,10 @@ pub trait ProviderIngestFinalizedLedgerV1: ProviderIngestFinalizedAnchorRetainer
     ///
     /// `at_finalized_cursor` is `None` only for the first page of a scan. Every
     /// continuation supplies the exact immutable cursor returned by that first
-    /// page, including continuations resumed in a later runtime tick.
+    /// page, including continuations resumed in a later runtime tick. Return
+    /// every assignment in the covered interval. A successful final page
+    /// certifies absence through the end of the provider projection. A missing
+    /// archive or partial query must return an error, never an empty page.
     fn read_assignment_page<'a>(
         &'a self,
         claim_factory: ProviderIngestFinalizedClaimFactoryV1,
@@ -1308,6 +1311,15 @@ impl ProviderIngestAuthenticatedSourceBindingV1 {
 pub trait ProviderIngestAuthenticatedSourceFetchV1: Send + Sync + 'static {
     /// Verified material passed directly to local storage.
     type Fetched: Send + 'static;
+    /// Discover completed peers for a one-copy recovery using its original
+    /// assignment and failed ticket. A transport lacking current native evidence
+    /// returns no candidates. Every fetch must still authorize both peers.
+    fn recovery_sources(
+        &self,
+        _authorization: FinalizedProviderIngestAuthorizationV1,
+    ) -> ProviderIngestFutureV1<'_, Vec<[u8; 32]>> {
+        Box::pin(async { Vec::new() })
+    }
     /// Fetch and verify exact material from an authenticated governed source.
     fn fetch<'a>(
         &'a self,
@@ -2595,7 +2607,45 @@ where
                 recovered_interrupted_signing = true;
             }
             let finalized_block_time_ms = page.finalized_block_time_ms;
-            for row in page.rows {
+            // Validate the whole leased interval before treating a missing
+            // assignment as withdrawn, including the trailing empty interval.
+            let mut validated = Vec::with_capacity(page.rows.len());
+            let mut present = BTreeMap::new();
+            let mut terminal_rows = 0;
+            for row in &page.rows {
+                let assignment = validate_assignment(
+                    row,
+                    cursor,
+                    self.provider_id,
+                    &self.network_id,
+                    self.policy,
+                )?;
+                present.insert(
+                    assignment.authorization.order_id(),
+                    assignment.authorization.job_id(),
+                );
+                if !matches!(row.order.status, ReplicationOrderStatus::Pending)
+                    || row
+                        .order
+                        .provider_completion(ProviderId::new(self.provider_id))
+                        .is_some()
+                {
+                    terminal_rows += 1;
+                }
+                validated.push(assignment);
+            }
+            outcome.jobs_cancelled =
+                outcome
+                    .jobs_cancelled
+                    .saturating_add(self.outbox.reconcile_assignment_interval(
+                        cursor,
+                        self.provider_id,
+                        after,
+                        page.next_after_order_id,
+                        &present,
+                        terminal_rows,
+                    )?);
+            for (row, assignment) in page.rows.into_iter().zip(validated) {
                 if shutdown_requested
                     .is_some_and(|requested| requested.load(std::sync::atomic::Ordering::Acquire))
                 {
@@ -2603,7 +2653,7 @@ where
                 }
                 outcome.rows_scanned = outcome.rows_scanned.saturating_add(1);
                 self.process_row(
-                    row,
+                    (row, assignment),
                     cursor,
                     finalized_block_time_ms,
                     &mut source_budget,
@@ -2625,7 +2675,7 @@ where
     #[allow(clippy::too_many_lines)]
     async fn process_row(
         &self,
-        row: ProviderIngestFinalizedAssignmentV1,
+        (row, assignment): (ProviderIngestFinalizedAssignmentV1, ValidatedAssignmentV1),
         cursor: ProviderIngestFinalizedCursorV1,
         finalized_block_time_ms: u64,
         source_budget: &mut usize,
@@ -2634,14 +2684,9 @@ where
         let ValidatedAssignmentV1 {
             authorization,
             source_provider_ids,
+            is_recovery,
             musubi_archive,
-        } = validate_assignment(
-            &row,
-            cursor,
-            self.provider_id,
-            &self.network_id,
-            self.policy,
-        )?;
+        } = assignment;
         let job_id = authorization.job_id();
         let provider_id = ProviderId::new(self.provider_id);
         if let Some(completion) = row.order.provider_completion(provider_id) {
@@ -2714,6 +2759,7 @@ where
                     .process_source(
                         authorization.clone(),
                         source_provider_ids,
+                        is_recovery,
                         musubi_archive.clone(),
                         cursor,
                         outcome,
@@ -2783,6 +2829,7 @@ where
         &self,
         authorization: FinalizedProviderIngestAuthorizationV1,
         source_provider_ids: Vec<[u8; 32]>,
+        is_recovery: bool,
         musubi_archive: Option<ProviderIngestFinalizedMusubiArchiveClaimV1>,
         cursor: ProviderIngestFinalizedCursorV1,
         outcome: &mut ProviderIngestTickOutcomeV1,
@@ -2859,6 +2906,23 @@ where
                 return Ok(true);
             }
         }
+        let (claim, source_provider_ids) = if is_recovery && source_provider_ids.is_empty() {
+            let resolve = self.fetch.recovery_sources(authorization.clone());
+            let (claim, result) = self.await_with_lease(claim, cursor, resolve).await?;
+            let sources = match result {
+                LeaseOperationOutcomeV1::Completed(ids)
+                    if ids.len() <= self.policy.max_source_providers =>
+                {
+                    ids
+                }
+                LeaseOperationOutcomeV1::Completed(_) | LeaseOperationOutcomeV1::TimedOut => {
+                    Vec::new()
+                }
+            };
+            (claim, sources)
+        } else {
+            (claim, source_provider_ids)
+        };
         if source_provider_ids.is_empty() {
             // No admitted source exists yet: wait for staging or an assigned provider's
             // completion without consuming the bounded retry budget.
@@ -3875,6 +3939,7 @@ where
 struct ValidatedAssignmentV1 {
     authorization: FinalizedProviderIngestAuthorizationV1,
     source_provider_ids: Vec<[u8; 32]>,
+    is_recovery: bool,
     musubi_archive: Option<ProviderIngestFinalizedMusubiArchiveClaimV1>,
 }
 fn local_stored_matches(
@@ -4109,7 +4174,9 @@ fn validate_assignment_with_source_bound(
             || completion.completion_epoch > row.order.deadline_epoch
             || previous_completion_epoch
                 .is_some_and(|previous| completion.completion_epoch < previous)
-            || completion.assignment_revision != row.order.assignment_revision
+            || !row
+                .order
+                .accepts_retained_revision(completion.assignment_revision)
             || !completion.completion_authority.is_valid()
             || completion.completion_authority.completion_signer != completion.completed_by
             || !completion.finalized_anchor.is_valid()
@@ -4176,6 +4243,10 @@ fn validate_assignment_with_source_bound(
     if !pin_order_lifecycle_is_valid {
         return Err(ProviderIngestRuntimeErrorV1::InvalidFinalizedBinding);
     }
+    let is_recovery = order.target_replicas < row.pin.manifest.policy.min_replicas
+        && row.musubi_archive.is_none()
+        && row.order.assignment_revision == 1
+        && order.recovery_ticket().is_some();
     let authorization = if let Some(claim) = row.musubi_archive.as_ref() {
         FinalizedProviderIngestAuthorizationV1::from_finalized_musubi_state(
             cursor.height,
@@ -4207,6 +4278,7 @@ fn validate_assignment_with_source_bound(
     Ok(ValidatedAssignmentV1 {
         authorization,
         source_provider_ids,
+        is_recovery,
         musubi_archive: row.musubi_archive.clone(),
     })
 }

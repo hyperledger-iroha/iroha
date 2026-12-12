@@ -7,7 +7,7 @@ namespace Iroha.Isi.Soracloud.Deploy
 open Admit
 
 def exec (a : AccountId) (x : Args) : Prog State Unit := do
-  preflight a x
+  preflight false a x
   let w ← view
   require (isAbsent x.precondition) .malformed
   expectNone (w.fam.deployment x.bundle.service) .alreadyExists
@@ -24,7 +24,7 @@ def exec (a : AccountId) (x : Args) : Prog State Unit := do
   setFam (log s (admitEvent (deployRow x n cg sg l v) .deploy none n w.fam.env.height))
 
 def Step (a : AccountId) (x : Args) (w w' : W) : Prop :=
-  Preflight a x w ∧ isAbsent x.precondition = true ∧
+  Preflight false a x w ∧ isAbsent x.precondition = true ∧
   w.fam.deployment x.bundle.service = none ∧
   w.fam.svc.revisions x.bundle.service x.bundle.version = none ∧
   ∃ n, w.fam.next = some n ∧ ∃ cg, nextGen x.configs.isEmpty 0 = some cg ∧
@@ -109,7 +109,10 @@ isi "soracloud::DeploySoracloudService" where
     "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::fn enforce_service_mutation_precondition(",
     "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::fn verify_bundle_provenance(",
     "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::fn insert_admitted_bundle(",
+    "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::pub(crate) fn refresh_hosted_lease_status(",
     "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::fn build_http_service_lease_state(",
+    "crates/iroha_data_model/src/soracloud/schema.rs::fn minimum_hosted_runtime_prepaid(",
+    "crates/iroha_data_model/src/soracloud/schema.rs::fn validate_execution_plane_requirements(",
     "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::fn build_http_service_lease_volume_states(",
     "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::fn reconcile_inrou_service_placements(",
     "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::fn select_inrou_replica_placement(",

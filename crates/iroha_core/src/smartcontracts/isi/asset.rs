@@ -2345,14 +2345,14 @@ pub mod isi {
         }
         Ok(())
     }
-    /// Reject a credit of an SCCP route escrow outside `RecordSccpMessage` (§4.15).
+    /// Reject a credit of an SCCP route escrow outside authorized SCCP locks (§4.15).
     fn ensure_not_sccp_escrow_destination(
         state_transaction: &StateTransaction<'_, '_>,
         destination_id: &AssetId,
     ) -> Result<(), Error> {
         if is_sccp_escrow_account(state_transaction, destination_id.account()) {
             return Err(InstructionExecutionError::InvariantViolation(
-                "SCCP route escrow can only be credited by RecordSccpMessage".into(),
+                "SCCP route escrow requires RecordSccpMessage or FundSccpReconciliationV1".into(),
             ));
         }
         Ok(())
@@ -5251,9 +5251,8 @@ pub mod isi {
         )
     }
     /// Lock `amount` of the submitting authority's `source_id` balance into the SCCP route
-    /// escrow `escrow_id` for the outbound message `message_id` (`specs/sccp.md` §4.15).
-    ///
-    /// Only `RecordSccpMessage` calls this; every other credit of an escrow is rejected.
+    /// escrow `escrow_id` for a signed outbound record or a signed, domain-separated
+    /// reconciliation contribution (`specs/sccp.md` §4.15).
     pub(in crate::smartcontracts::isi) fn execute_sccp_escrow_lock(
         state_transaction: &mut StateTransaction<'_, '_>,
         authority: &AccountId,

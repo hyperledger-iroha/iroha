@@ -8204,6 +8204,51 @@ fn profile_validation_rejects_amount_minor_unit_mismatch() {
     ));
 }
 #[test]
+fn profile_validation_checks_each_securities_and_collateral_cash_amount() {
+    let mut profile = sample_runtime()
+        .default_profile()
+        .message_profile("pacs.008", MessageDirection::Inbound)
+        .unwrap()
+        .clone();
+    for (family, xml, value, field) in [
+        ("sese.023", SESE023_FIXTURE_XML, "1050000", "CashLeg/Amt"),
+        (
+            "sese.023.001.11",
+            SESE023_FIXTURE_XML,
+            "1050000",
+            "CashLeg/Amt",
+        ),
+        ("sese.025", SESE025_FIXTURE_XML, "100000", "SttlmAmt"),
+        (
+            "colr.012",
+            COLR012_FIXTURE_XML,
+            "1000000",
+            "Substitution/OriginalAmt",
+        ),
+        (
+            "colr.012",
+            COLR012_FIXTURE_XML,
+            "1002000",
+            "Substitution/SubstituteAmt",
+        ),
+    ] {
+        profile.message_type = family.to_owned();
+        let payload = xml.replace(&format!("Ccy=\"USD\">{value}<"), "Ccy=\"USD\">5.001<");
+        let parsed = parse_message(family, payload.as_bytes()).expect("currency fixture");
+        profile.amount_minor_units.insert("USD".to_owned(), 2);
+        assert!(
+            matches!(
+                Iso20022BridgeRuntime::validate_amount_minor_units(&profile, &parsed),
+                Err(MsgError::InvalidValue { field: actual, kind: InvalidValueKind::Amount }) if actual == field
+            ),
+            "{family} must enforce {field}"
+        );
+        profile.amount_minor_units.insert("USD".to_owned(), 3);
+        Iso20022BridgeRuntime::validate_amount_minor_units(&profile, &parsed)
+            .expect("custom profile permits three fractional digits");
+    }
+}
+#[test]
 fn profile_idempotency_rejects_replayed_uetr() {
     let runtime = sample_runtime();
     let first = IsoMessageMetadata::inbound(

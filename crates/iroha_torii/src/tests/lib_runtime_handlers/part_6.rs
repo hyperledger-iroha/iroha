@@ -1727,6 +1727,39 @@ fn seed_authoritative_hosted_http_revision(
     placement_record
         .validate()
         .expect("positive hosted HTTP placement must be production-valid");
+    {
+        use iroha_data_model::soracloud::{
+            SORA_SERVICE_LEASE_REPORTER_ASSIGNMENT_VERSION_V1, SoraServiceLeaseEgressCheckpointV1,
+            SoraServiceLeaseReporterAssignmentV1,
+        };
+        let mut deployments = world
+            .soracloud_service_deployments_mut_for_testing()
+            .block();
+        let deployment = deployments
+            .get_mut(&bundle.service.service_name)
+            .expect("hosted deployment");
+        if deployment.current_service_version == bundle.service.service_version
+            && let Some(lease) = deployment.service_lease.as_mut()
+        {
+            lease.egress_reporter_checkpoints = placements
+                .iter()
+                .map(|placement| SoraServiceLeaseEgressCheckpointV1 {
+                    reporting_epoch: lease.reporting_epoch,
+                    assignment: SoraServiceLeaseReporterAssignmentV1 {
+                        schema_version: SORA_SERVICE_LEASE_REPORTER_ASSIGNMENT_VERSION_V1,
+                        service_version: bundle.service.service_version.clone(),
+                        placement: placement.clone(),
+                        placement_reconciled_at_ms: placement_record.reconciled_at_ms,
+                    },
+                    accounted_egress_bytes: 0,
+                    last_updated_height: lease.lease_started_height,
+                    finalize_reporter: false,
+                })
+                .collect();
+            lease.refresh_accounted_egress_bytes().expect("usage sum");
+        }
+        deployments.commit();
+    }
     world
         .soracloud_inrou_service_placements_mut_for_testing()
         .insert(
@@ -2193,6 +2226,9 @@ fn seed_public_hosted_http_current_app_with_replica_plans_and_snapshot_peer_id(
     baseline_bundle.service.execution_plane =
         iroha_data_model::soracloud::SoraServiceExecutionPlaneV1::HttpService;
     baseline_bundle.service.replicas = std::num::NonZeroU16::new(2).expect("replicas");
+    // The fixture's standard lease runs from height 1 up to height 100.
+    baseline_bundle.service.economics.lease_duration_blocks =
+        std::num::NonZeroU64::new(99).expect("nonzero lease term");
     baseline_bundle.service.placement_targets =
         hosted_http_placement_targets(&baseline_assignments);
     baseline_bundle.service.state_bindings.clear();

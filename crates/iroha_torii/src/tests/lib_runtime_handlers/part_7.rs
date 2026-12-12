@@ -39,7 +39,7 @@ async fn hosted_connection_driver_panic_is_contained_to_the_proxy_request() {
 }
 #[tokio::test]
 #[cfg(feature = "app_api")]
-async fn soracloud_public_split_app_routes_hosted_live_and_ordered_vault_updates_on_one_node() {
+async fn soracloud_public_split_app_serves_live_but_rejects_uncommittable_vault_updates() {
     use tower::ServiceExt as _;
     let TravelSplitTopologyFixture {
         world,
@@ -120,38 +120,12 @@ async fn soracloud_public_split_app_routes_hosted_live_and_ordered_vault_updates
         )
         .await
         .expect("vault response");
-    assert_eq!(vault_response.status(), StatusCode::OK);
-    let vault_body = torii_body_bytes(vault_response, "vault body").await;
-    assert_eq!(vault_body.as_ref(), br#"{"status":"queued"}"#);
-    let captured = captured_requests.lock().expect("capture lock");
-    assert_eq!(captured.len(), 1);
+    assert_eq!(vault_response.status(), StatusCode::NOT_IMPLEMENTED);
     assert_eq!(
-        captured[0].deployment.service_name.as_ref(),
-        "travel_ops_vault"
+        torii_response_header(&vault_response, "x-iroha-reject-code"),
+        Some("ordered_mailbox_disabled")
     );
-    assert_eq!(
-        captured[0]
-            .handler
-            .as_ref()
-            .expect("handler")
-            .handler_name
-            .as_ref(),
-        "preferences_put"
-    );
-    assert_eq!(
-        captured[0].handler.as_ref().expect("handler").class,
-        iroha_data_model::soracloud::SoraServiceHandlerClassV1::Update
-    );
-    assert_eq!(
-        captured[0].mailbox_message.payload_bytes.as_slice(),
-        vault_payload
-    );
-    assert_eq!(
-        captured[0].mailbox_message.to_handler.as_ref(),
-        "preferences_put"
-    );
-    assert_eq!(captured[0].authoritative_pending_mailbox_messages, 1);
-
+    assert!(captured_requests.lock().expect("capture lock").is_empty());
     upstream_task.abort();
 }
 #[tokio::test]
@@ -178,7 +152,7 @@ async fn soracloud_public_local_read_route_returns_503_for_unhydrated_runtime() 
 }
 #[tokio::test]
 #[cfg(feature = "app_api")]
-async fn soracloud_public_ordered_mailbox_route_invokes_runtime_with_authoritative_context() {
+async fn soracloud_public_ordered_mailbox_refuses_local_execution_and_receipts() {
     use tower::ServiceExt as _;
     let captured_requests = Arc::new(std::sync::Mutex::new(Vec::new()));
     let runtime = TestMailboxRuntime {
@@ -234,41 +208,19 @@ async fn soracloud_public_ordered_mailbox_route_invokes_runtime_with_authoritati
         )
         .await
         .expect("response");
-    let expected_receipt_id = Hash::new(b"public-mailbox-receipt").to_string();
-    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(response.status(), StatusCode::NOT_IMPLEMENTED);
     assert_eq!(
-        torii_response_header(&response, "content-type"),
-        Some("application/json")
+        torii_response_header(&response, "x-iroha-reject-code"),
+        Some("ordered_mailbox_disabled")
     );
-    assert_eq!(
-        torii_response_header(&response, "x-iroha-soracloud-receipt-id"),
-        Some(expected_receipt_id.as_str())
-    );
-    let body = torii_body_bytes(response, "body").await;
-    assert_eq!(body.as_ref(), br#"{"status":"queued"}"#);
-    let captured = captured_requests.lock().expect("capture lock");
-    assert_eq!(captured.len(), 1);
-    assert_eq!(captured[0].deployment.service_name.as_ref(), "web_portal");
-    assert_eq!(
-        captured[0]
-            .handler
-            .as_ref()
-            .expect("handler")
-            .handler_name
-            .as_ref(),
-        "update"
-    );
-    assert_eq!(
-        captured[0].handler.as_ref().expect("handler").class,
-        iroha_data_model::soracloud::SoraServiceHandlerClassV1::Update
-    );
-    assert_eq!(captured[0].observed_sequence, 1);
-    assert_eq!(
-        captured[0].mailbox_message.payload_bytes.as_slice(),
-        br#"{"origin":"DXB","destination":"HIR"}"#
-    );
-    assert_eq!(captured[0].mailbox_message.to_handler.as_ref(), "update");
-    assert_eq!(captured[0].authoritative_pending_mailbox_messages, 1);
+    for header in [
+        "x-iroha-soracloud-receipt-id",
+        "x-iroha-soracloud-receipt",
+        "x-iroha-soracloud-result-commitment",
+    ] {
+        assert!(!response.headers().contains_key(header));
+    }
+    assert!(captured_requests.lock().expect("capture lock").is_empty());
 }
 #[tokio::test]
 #[cfg(feature = "app_api")]
@@ -1563,13 +1515,10 @@ async fn resolve_hosted_http_runtime_target_fails_closed_when_service_lease_is_e
         error.message
     );
 }
-#[tokio::test]
 #[cfg(feature = "app_api")]
-async fn resolve_hosted_http_runtime_target_balances_across_distinct_healthy_hosts_within_revision()
-{
-    let temp = tempfile::tempdir().expect("tempdir");
-    let app = seed_public_hosted_http_current_app_with_replica_plans(
-        &temp,
+fn hosted_http_two_healthy_hosts(temp: &tempfile::TempDir) -> SharedAppState {
+    seed_public_hosted_http_current_app_with_replica_plans(
+        temp,
         iroha_data_model::soracloud::SoraServiceHealthStatusV1::Healthy,
         iroha_data_model::soracloud::SoraServiceHealthStatusV1::Unavailable,
         vec![
@@ -1595,7 +1544,14 @@ async fn resolve_hosted_http_runtime_target_balances_across_distinct_healthy_hos
             None,
             None,
         )],
-    );
+    )
+}
+#[tokio::test]
+#[cfg(feature = "app_api")]
+async fn resolve_hosted_http_runtime_target_balances_across_distinct_healthy_hosts_within_revision()
+{
+    let temp = tempfile::tempdir().expect("tempdir");
+    let mut app = hosted_http_two_healthy_hosts(&temp);
     let route_match = hosted_http_health_route(&app);
     let method = HttpMethod::GET;
     let uri: axum::http::Uri = "/app/v1/health".parse().expect("uri");
@@ -1620,6 +1576,32 @@ async fn resolve_hosted_http_runtime_target_balances_across_distinct_healthy_hos
         hosted_http_replica_test_ip("web_portal", "2026.02.0", &method, &uri, |bucket| {
             bucket % 2 == 1
         });
+    let fallback = super::resolve_hosted_http_runtime_target(
+        &app,
+        &route_match,
+        Some(second_ip),
+        &method,
+        &uri,
+    )
+    .expect("a disconnected peer must not strand a read");
+    assert_eq!(fallback.assigned_peer_id, first_target.assigned_peer_id);
+    let post = HttpMethod::POST;
+    let post_ip = hosted_http_replica_test_ip("web_portal", "2026.02.0", &post, &uri, |bucket| {
+        bucket % 2 == 1
+    });
+    let pinned =
+        super::resolve_hosted_http_runtime_target(&app, &route_match, Some(post_ip), &post, &uri)
+            .expect("writes must keep their original assignment");
+    assert_ne!(pinned.assigned_peer_id, first_target.assigned_peer_id);
+    let (_, online_rx) = tokio::sync::watch::channel(std::collections::HashSet::from([
+        iroha_model_base::peer::Peer::new(
+            "127.0.0.1:20002".parse().expect("remote address"),
+            pinned.assigned_peer_id.public_key().clone(),
+        ),
+    ]));
+    Arc::get_mut(&mut app)
+        .expect("unique app state")
+        .online_peers = super::OnlinePeersProvider::new(online_rx);
     let second_target = super::resolve_hosted_http_runtime_target(
         &app,
         &route_match,
@@ -1633,6 +1615,101 @@ async fn resolve_hosted_http_runtime_target_balances_across_distinct_healthy_hos
         second_target.assigned_peer_id, first_target.assigned_peer_id,
         "one-host-capacity fixtures must place each active replica on a distinct peer"
     );
+}
+#[cfg(feature = "app_api")]
+fn hosted_http_test_readiness(app: &SharedAppState) -> soracloud::InrouReadiness {
+    let view = app.state.view();
+    let world = view.world();
+    let bundle = world
+        .soracloud_service_revisions()
+        .get(&("web_portal".to_owned(), "2026.02.0".to_owned()))
+        .unwrap();
+    let deployment = world
+        .soracloud_service_deployments()
+        .get(&bundle.service.service_name)
+        .unwrap();
+    soracloud::inrou_readiness(
+        app,
+        &view,
+        deployment,
+        bundle,
+        super::current_public_ingress_ledger_time_ms(app),
+    )
+    .expect("project readiness")
+    .expect("Inrou workload")
+}
+#[tokio::test]
+#[cfg(feature = "app_api")]
+async fn hosted_http_inrou_readiness_excludes_obsolete_reporting_epochs() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let mut app = hosted_http_two_healthy_hosts(&temp);
+    let ready = hosted_http_test_readiness(&app);
+    assert!(ready.ready);
+    assert_eq!(ready.desired_replicas, 2);
+    assert_eq!(ready.healthy_replicas, ready.desired_replicas);
+    let state = Arc::get_mut(&mut Arc::get_mut(&mut app).unwrap().state).unwrap();
+    mutate_authoritative_hosted_http_runtime(
+        &mut state.world,
+        "web_portal",
+        "2026.02.0",
+        1,
+        |runtime| runtime.reporting_epoch += 1,
+    );
+    let pending = hosted_http_test_readiness(&app);
+    assert!(!pending.ready);
+    assert_eq!(pending.healthy_replicas, 1);
+    assert_eq!(pending.service_version, ready.service_version);
+    assert_eq!(pending.process_generation, ready.process_generation);
+}
+#[tokio::test]
+#[cfg(feature = "app_api")]
+async fn hosted_http_routes_and_readiness_require_open_reporters_with_quota() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let mut app = hosted_http_two_healthy_hosts(&temp);
+    let route = hosted_http_health_route(&app);
+    let method = HttpMethod::GET;
+    let uri = "/app/v1/health".parse().expect("uri");
+    let ip = hosted_http_replica_test_ip("web_portal", "2026.02.0", &method, &uri, |bucket| {
+        bucket % 2 == 0
+    });
+    let select = |app: &SharedAppState| {
+        super::resolve_hosted_http_runtime_target(app, &route, Some(ip), &method, &uri)
+            .expect("at least one healthy host")
+            .replica_slot
+    };
+    let exact = |app: &SharedAppState| {
+        super::resolve_exact_hosted_http_runtime_target(app, "web_portal", "2026.02.0", 1)
+    };
+    mutate_hosted_http_deployment(&mut app, |deployment| {
+        let lease = deployment.service_lease.as_mut().unwrap();
+        lease.egress_reporter_checkpoints[0].accounted_egress_bytes = 1;
+        lease.refresh_accounted_egress_bytes().unwrap();
+    });
+    assert!(hosted_http_test_readiness(&app).ready);
+    assert_eq!(select(&app), 1);
+    exact(&app).expect("an accepted increase may precede a new health observation");
+
+    for terminal in [true, false] {
+        mutate_hosted_http_deployment(&mut app, |deployment| {
+            let storage = deployment.accounted_storage_bytes().unwrap();
+            let lease = deployment.service_lease.as_mut().unwrap();
+            let remaining = lease.egress_window_for_slot(1, storage, u64::MAX).unwrap();
+            let checkpoint = &mut lease.egress_reporter_checkpoints[0];
+            checkpoint.finalize_reporter = terminal;
+            if !terminal {
+                checkpoint.accounted_egress_bytes += remaining;
+            }
+            lease.refresh_accounted_egress_bytes().unwrap();
+        });
+        let pending = hosted_http_test_readiness(&app);
+        assert!(!pending.ready);
+        assert_eq!(pending.healthy_replicas, 1);
+        assert_eq!(select(&app), 2);
+        assert_eq!(
+            exact(&app).expect_err("slot one must not serve").kind,
+            SoracloudRuntimeExecutionErrorKind::Unavailable
+        );
+    }
 }
 #[tokio::test]
 #[cfg(feature = "app_api")]

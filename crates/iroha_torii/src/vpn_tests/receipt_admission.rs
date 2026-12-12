@@ -24,7 +24,7 @@ async fn submit_vpn_receipt_allows_expired_session_within_wsv_grace() {
     lease_record.settlement_grace_ms = 60_000;
     resign_lease_quote_projection(&mut lease_record);
     let active_record = session_record_from_lease(&lease_record).expect("expired lease projection");
-    let session = response_from_record(&active_record);
+    let session = response_from_record(&active_record, String::new());
     let mut fixture = receipt_fixture_for_session(&session, &active_record, &user, &metering_keys);
     let mut voucher_body = fixture.voucher.body;
     voucher_body.issued_at_ms = issued_at_ms;
@@ -77,7 +77,7 @@ async fn submit_vpn_receipt_rejects_after_wsv_grace() {
     lease_record.settlement_grace_ms = 1;
     resign_lease_quote_projection(&mut lease_record);
     let active_record = session_record_from_lease(&lease_record).expect("expired lease projection");
-    let session = response_from_record(&active_record);
+    let session = response_from_record(&active_record, String::new());
     let fixture = receipt_fixture_for_session(&session, &active_record, &user, &metering_keys);
     app.state.insert_vpn_lease_for_testing(&(lease_record));
     let method = Method::POST;
@@ -799,7 +799,7 @@ async fn submit_vpn_receipt_requires_operator_and_client_voucher() {
         session_id: relay_session_id,
         quote_id,
         payment_tx_hash: decode_hex_32(&session.payment_tx_hash, "payment").expect("payment"),
-        account_hash: account_hash(&user),
+        account_hash: account_hash(&user, &relay_session_id),
         relay_id,
         ingress_bytes: 1_024,
         egress_bytes: 2_048,

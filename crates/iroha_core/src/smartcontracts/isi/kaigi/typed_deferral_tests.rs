@@ -30,7 +30,10 @@ fn assert_captured_scope(owner: &crate::execution_attempt::ExecutionDeferred) {
 
 fn create_instruction(record: &KaigiRecord, host: &AccountId) -> CreateKaigi {
     CreateKaigi {
-        call: iroha_data_model::kaigi::NewKaigi::with_defaults(record.id.clone(), host.clone()),
+        call: iroha_data_model::kaigi::NewKaigi {
+            room_policy: iroha_data_model::kaigi::KaigiRoomPolicy::Public,
+            ..iroha_data_model::kaigi::NewKaigi::with_defaults(record.id.clone(), host.clone())
+        },
         commitment: None,
         nullifier: None,
         roster_root: None,

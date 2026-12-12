@@ -3209,8 +3209,9 @@ def test_committed_coherence_and_global_packing_guards_cannot_disappear() -> Non
         for site in proposer["enforcement"]
         if site["path"] == "crates/iroha_core/src/sumeragi/payload.rs"
     )
-    # Fourteen committed-policy sites and one global-packing site are mutated below.
-    assert len(cases) == 15
+    # Fifteen committed-policy sites (including both callers of the shared policy
+    # check) and one global-packing site are mutated below.
+    assert len(cases) == 16
     assert len(
         {(owner, site["path"], CHECKER["normalize"](site["contains"])) for owner, site in cases}
     ) == len(cases)

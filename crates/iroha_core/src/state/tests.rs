@@ -21683,7 +21683,7 @@ fn sample_snapshot_inrou_published_artifact()
         content_cid: "bafyr6ibrgeytcmjrgeytcmjrgeytcmjrgeytcmjrgeytcmjrgeytcmjrge".to_owned(),
     }
 }
-fn sample_snapshot_hosted_service_bundle() -> SoraDeploymentBundleV1 {
+pub(super) fn sample_snapshot_hosted_service_bundle() -> SoraDeploymentBundleV1 {
     let mut bundle = sample_snapshot_service_bundle();
     bundle.container.runtime = iroha_data_model::soracloud::SoraContainerRuntimeV1::Inrou;
     bundle.container.entrypoint = "/app/main".to_owned();
@@ -21913,18 +21913,35 @@ fn seed_snapshot_auto_replication_capacity(
         ),
     );
 }
+impl World {
+    /// Complete an approved pin fixture with the replication evidence required at restore.
+    pub(crate) fn seed_snapshot_pin_replication(
+        &mut self,
+        digest: ManifestDigest,
+    ) -> ReplicationOrderId {
+        let pin = self
+            .pin_manifests
+            .view()
+            .get(&digest)
+            .cloned()
+            .expect("approved fixture pin");
+        let order = crate::smartcontracts::isi::sorafs::completed_auto_replication_order_for_test(
+            &pin, &ALICE_ID,
+        )
+        .expect("canonical completed automatic replication order");
+        let id = order.order_id;
+        seed_snapshot_auto_replication_capacity(self, &pin, &order);
+        self.replication_orders.insert(id, order);
+        id
+    }
+}
 fn sample_snapshot_approved_pin_world() -> (World, ManifestDigest, ReplicationOrderId) {
     let digest = ManifestDigest::new([0xD5; 32]);
-    let pin = sample_snapshot_private_pin(digest, 128);
-    let order = crate::smartcontracts::isi::sorafs::completed_auto_replication_order_for_test(
-        &pin, &ALICE_ID,
-    )
-    .expect("canonical completed automatic replication order");
-    let order_id = order.order_id;
     let mut world = World::default();
-    seed_snapshot_auto_replication_capacity(&mut world, &pin, &order);
-    world.pin_manifests.insert(digest, pin);
-    world.replication_orders.insert(order_id, order);
+    world
+        .pin_manifests
+        .insert(digest, sample_snapshot_private_pin(digest, 128));
+    let order_id = world.seed_snapshot_pin_replication(digest);
     (world, digest, order_id)
 }
 fn sample_snapshot_capacity_declaration_world() -> (World, ProviderId, CapacityDeclarationRecord) {
@@ -23496,34 +23513,22 @@ state_test! { sync hosted_service_restore_requires_lease_and_latest_rollover_ope
         .clone()
         .expect("hosted-service fixture lease");
     let mut rollover_history = vec![deploy_event.clone()];
-    let mut historical_assignments =
+    // The manifest admits only Alice. Vary the placement incarnation and keep
+    // the original validator, peer and guest image for every checkpoint.
+    let mut historical_incarnations =
         (0..iroha_data_model::soracloud::SORA_SERVICE_LEASE_MAX_EGRESS_REPORTER_CHECKPOINTS_V1)
             .map(|index| {
-                let seed = Hash::new(
+                Hash::new(
                     u64::try_from(index)
                         .expect("checkpoint index fits u64")
                         .to_le_bytes(),
-                );
-                let reporter_keypair = KeyPair::try_from_seed(
-                    seed.as_ref().to_vec(),
-                    iroha_crypto::Algorithm::Ed25519,
                 )
-                .expect("deterministic historical reporter key");
-                let mut assignment = reporter_assignment.clone();
-                assignment.placement.validator_account_id =
-                    AccountId::new(reporter_keypair.public_key().clone());
-                assignment.placement.peer_id =
-                    PeerId::from(reporter_keypair.public_key().clone()).to_string();
-                (assignment, reporter_keypair.public_key().clone())
             })
             .collect::<Vec<_>>();
-    historical_assignments.sort_by(|left, right| {
-        left.0
-            .placement
-            .validator_account_id
-            .cmp(&right.0.placement.validator_account_id)
-    });
-    for (index, (assignment, signer)) in historical_assignments.into_iter().enumerate() {
+    historical_incarnations.sort_unstable();
+    for (index, incarnation) in historical_incarnations.into_iter().enumerate() {
+        let mut assignment = reporter_assignment.clone();
+        assignment.placement.placement_incarnation = incarnation;
         let index = u64::try_from(index).expect("checkpoint index fits u64");
         let block_height = 2_u64
             .checked_add(index)
@@ -23540,22 +23545,6 @@ state_test! { sync hosted_service_restore_requires_lease_and_latest_rollover_ope
                 finalize_reporter: false,
             },
         );
-        pre_rollover_lease
-            .egress_reporter_checkpoints
-            .sort_by(|left, right| {
-                (
-                    left.reporting_epoch,
-                    left.assignment.service_version.as_str(),
-                    left.assignment.placement.replica_slot,
-                    &left.assignment.placement.validator_account_id,
-                )
-                    .cmp(&(
-                        right.reporting_epoch,
-                        right.assignment.service_version.as_str(),
-                        right.assignment.placement.replica_slot,
-                        &right.assignment.placement.validator_account_id,
-                    ))
-            });
         pre_rollover_lease
             .refresh_accounted_egress_bytes()
             .expect("historical reporter aggregate");
@@ -23581,7 +23570,6 @@ state_test! { sync hosted_service_restore_requires_lease_and_latest_rollover_ope
                 &pre_rollover_lease,
             ),
         );
-        open_event.signer = signer.clone();
         open_event
             .validate()
             .expect("historical reporter opener audit fixture");
@@ -23626,7 +23614,6 @@ state_test! { sync hosted_service_restore_requires_lease_and_latest_rollover_ope
                 &pre_rollover_lease,
             ),
         );
-        terminal_event.signer = signer;
         terminal_event
             .validate()
             .expect("historical reporter terminal audit fixture");
@@ -23746,6 +23733,113 @@ state_test! { sync hosted_service_restore_requires_lease_and_latest_rollover_ope
             && error.to_string().contains("lifecycle history must exactly reconstruct"),
         "unexpected rollover-opener restore error: {error}"
     );
+}
+state_test! { sync inrou_runtime_restore_requires_an_open_reporter_for_serving_health
+    use iroha_data_model::soracloud::{
+        SORA_INROU_HOST_CAPABILITY_RECORD_VERSION_V1, SORA_INROU_HOSTED_REPLICA_CAPACITY_V1,
+        SORA_SERVICE_LEASE_REPORTER_ASSIGNMENT_VERSION_V1,
+        SORA_SERVICE_LEASE_USAGE_AUDIT_VERSION_V1, SoraInrouHostCapabilityRecordV1,
+        SoraServiceLeaseEgressCheckpointV1, SoraServiceLeaseReporterAssignmentV1,
+        SoraServiceLeaseUsageAuditV1, SoraServiceLifecycleActionV1,
+        derive_soracloud_service_lease_commitment_v1,
+    };
+    let bundle = sample_snapshot_hosted_service_bundle();
+    let name = &bundle.service.service_name;
+    let version = &bundle.service.service_version;
+    let snapshot = |terminal: bool, observed_bytes: u64, health| {
+        let mut world = World::default();
+        let mut deployment = sample_snapshot_hosted_service_deployment(&bundle);
+        let lease = deployment.service_lease.as_mut().unwrap();
+        let placements =
+            sample_snapshot_inrou_placement(name.clone(), version.clone(), ALICE_ID.clone());
+        let assignment = SoraServiceLeaseReporterAssignmentV1 {
+            schema_version: SORA_SERVICE_LEASE_REPORTER_ASSIGNMENT_VERSION_V1,
+            service_version: version.clone(),
+            placement: placements.placements[0].clone(),
+            placement_reconciled_at_ms: placements.reconciled_at_ms,
+        };
+        let key = (name.to_string(), version.clone());
+        world
+            .soracloud_service_revisions
+            .insert(key.clone(), bundle.clone());
+        world
+            .soracloud_inrou_service_placements
+            .insert(key.clone(), placements);
+        world.soracloud_inrou_host_capabilities.insert(
+            ALICE_ID.clone(),
+            SoraInrouHostCapabilityRecordV1 {
+                schema_version: SORA_INROU_HOST_CAPABILITY_RECORD_VERSION_V1,
+                validator_account_id: ALICE_ID.clone(),
+                peer_id: assignment.placement.peer_id.clone(),
+                supported_guest_isas: BTreeSet::from([assignment.placement.selected_guest_isa]),
+                trusted_guest_artifact: sample_snapshot_inrou_published_artifact(),
+                max_hosted_replica_capacity: SORA_INROU_HOSTED_REPLICA_CAPACITY_V1,
+                max_cpu_millis: u32::MAX,
+                max_memory_bytes: u64::MAX,
+                max_storage_bytes: u64::MAX,
+                advertised_at_ms: 1,
+                heartbeat_expires_at_ms: u64::MAX,
+            },
+        );
+        let deploy = sample_snapshot_service_audit_event(&bundle, 1);
+        world
+            .soracloud_service_audit_events
+            .insert(1, deploy.clone());
+        for (height, bytes, finalize) in [(2, 0, false), (3, 1, terminal)] {
+            lease.egress_reporter_checkpoints = vec![SoraServiceLeaseEgressCheckpointV1 {
+                reporting_epoch: lease.reporting_epoch,
+                assignment: assignment.clone(),
+                accounted_egress_bytes: bytes,
+                last_updated_height: height,
+                finalize_reporter: finalize,
+            }];
+            lease.refresh_accounted_egress_bytes().unwrap();
+            let mut event = deploy.clone();
+            event.sequence = height;
+            event.block_height = height;
+            event.block_timestamp_ms = height * 1_000;
+            event.action = SoraServiceLifecycleActionV1::LeaseUsage;
+            event.from_version = Some(version.clone());
+            event.lease_usage = Some(SoraServiceLeaseUsageAuditV1 {
+                schema_version: SORA_SERVICE_LEASE_USAGE_AUDIT_VERSION_V1,
+                reporting_epoch: lease.reporting_epoch,
+                assignment: assignment.clone(),
+                replica_accounted_egress_bytes: bytes,
+                finalize_reporter: finalize,
+            });
+            event.service_lease_commitment =
+                Some(derive_soracloud_service_lease_commitment_v1(lease));
+            event.validate().expect("accounted usage audit");
+            world.soracloud_service_audit_events.insert(height, event);
+        }
+        world
+            .soracloud_service_deployments
+            .insert(name.clone(), deployment);
+        let mut runtime = sample_snapshot_inrou_replica_runtime(name.clone());
+        runtime.service_version = version.clone();
+        runtime.materialized_bundle_hash = bundle.container.bundle_hash;
+        runtime.accounted_egress_bytes = observed_bytes;
+        runtime.health_status = health;
+        world
+            .soracloud_inrou_replica_runtime
+            .insert((key.0, key.1, "1".to_owned()), runtime);
+        norito::json::to_value(&snapshot_state_from_world(world)).expect("serialize runtime")
+    };
+    deserialize_state_snapshot_value(snapshot(false, 0, SoraServiceHealthStatusV1::Healthy))
+        .expect("a usage increase may follow a valid health observation");
+    for (terminal, bytes, health) in [
+        (true, 1, SoraServiceHealthStatusV1::Healthy),
+        (true, 1, SoraServiceHealthStatusV1::Degraded),
+        (false, 2, SoraServiceHealthStatusV1::Healthy),
+    ] {
+        let error = deserialize_state_snapshot_value(snapshot(terminal, bytes, health))
+            .err()
+            .expect("serving health cannot outlive its reporter or exceed its accepted bytes");
+        assert!(
+            error.to_string().contains("exact open lease reporter"),
+            "{error}"
+        );
+    }
 }
 state_test! { sync inrou_sticky_unavailable_placement_survives_pruned_capability_restore
     let bundle = sample_snapshot_hosted_service_bundle();
@@ -25471,7 +25565,7 @@ fn indexed_settled_vpn_lease(
     let_row! { voucher_body = VpnUsageVoucherBodyV1 { session_id, quote_id, relay_id: policy.relay_id, sequence: u64::from(ordinal) + 1, ingress_bytes: u64::from(ordinal), egress_bytes: u64::from(ordinal), active_ms, issued_at_ms: settled_at_ms, } };
     let_row! { voucher = VpnUsageVoucherV1::try_sign(voucher_body, operator_key.private_key()) .expect("sign fixture client voucher") };
     let_row! { earned_fee = tariff .fee_for_usage(voucher_body.ingress_bytes, voucher_body.egress_bytes, active_ms) .expect("fixture VPN tariff arithmetic") };
-    let_row! { receipt_body = VpnSessionReceiptV1 { session_id, quote_id, payment_tx_hash: open_tx_hash, account_hash: iroha_data_model::soranet::vpn::vpn_account_hash_v1(client), relay_id: policy.relay_id, ingress_bytes: voucher_body.ingress_bytes, egress_bytes: voucher_body.egress_bytes, cover_bytes: 0, uptime_secs: u32::try_from(active_ms.div_ceil(1_000)).expect("fixture VPN uptime"), started_at_ms: 2_000, ended_at_ms: settled_at_ms, exit_class: policy.exit_class, meter_hash: vpn_tariff_meter_hash_v1(&tariff), earned_fee: earned_fee.clone(), highest_voucher_sequence: voucher_body.sequence, client_voucher_hash: voucher.hash(), } };
+    let_row! { receipt_body = VpnSessionReceiptV1 { session_id, quote_id, payment_tx_hash: open_tx_hash, account_hash: iroha_data_model::soranet::vpn::vpn_account_hash_v1(client, &session_id), relay_id: policy.relay_id, ingress_bytes: voucher_body.ingress_bytes, egress_bytes: voucher_body.egress_bytes, cover_bytes: 0, uptime_secs: u32::try_from(active_ms.div_ceil(1_000)).expect("fixture VPN uptime"), started_at_ms: 2_000, ended_at_ms: settled_at_ms, exit_class: policy.exit_class, meter_hash: vpn_tariff_meter_hash_v1(&tariff), earned_fee: earned_fee.clone(), highest_voucher_sequence: voucher_body.sequence, client_voucher_hash: voucher.hash(), } };
     let_row! { receipt = VpnSignedSessionReceiptV1::try_sign(receipt_body, relay_key.private_key()) .expect("sign fixture relay receipt") };
     let_row! { refunded_fee = tariff .lease_fee .checked_sub(&earned_fee) .expect("fixture VPN fee conservation") };
     let relay_receipt_hash = receipt.hash();
@@ -25573,6 +25667,10 @@ state_test! { sync strict_snapshot_index_finalization_rejects_mis_homed_kaigi_re
         kaigi_relay_metadata_key(&relay_id).expect("relay metadata key"),
         Json::try_new(registration).expect("serialize relay registration"),
     );
+    wrong_domain.metadata_mut().insert(
+        iroha_data_model::kaigi::kaigi_relay_lease_key(&relay_id).unwrap(),
+        iroha_data_model::kaigi::KAIGI_RELAY_LEASE_MS_V1,
+    );
     state.world.domains.insert(wrong.clone(), wrong_domain);
     let (account_id, account_value) = Account::new(relay_id.clone())
         .with_label(Some(alias.clone()))
@@ -25599,6 +25697,50 @@ state_test! { sync strict_snapshot_index_finalization_rejects_mis_homed_kaigi_re
         .finalize_snapshot_derived_state_indexes(true)
         .expect("emergency Fast snapshot restore must defer the Kaigi semantic scan");
 }
+state_test! { sync kaigi_snapshot_finalization_uses_the_authenticated_tip_even_in_emergency_mode
+    use iroha_data_model::kaigi::{
+        KaigiId, KaigiRecord, KaigiRelayHop, KaigiRelayManifest, NewKaigi, kaigi_metadata_key,
+    };
+    let home = DomainId::try_new("kaigi-route", "universal").unwrap();
+    let call = KaigiId::new(home.clone(), "retired".parse().unwrap());
+    let mut template = NewKaigi::with_defaults(call.clone(), ALICE_ID.clone());
+    template.relay_manifest = Some(KaigiRelayManifest {
+        hops: (1..=3).map(|index| KaigiRelayHop {
+            relay_id: gen_account_in("kaigi-route").0,
+            hpke_public_key: crate::smartcontracts::isi::kaigi::test_relay_hpke_key(index),
+            weight: 1,
+        }).collect(),
+        expiry_ms: 100,
+    });
+    for now in [99, 100] {
+        let mut state = blank_test_state();
+        let mut domain = Domain::new(home.clone()).build(&ALICE_ID);
+        domain.metadata_mut().insert(
+            kaigi_metadata_key(&call.call_name).unwrap(),
+            Json::try_new(KaigiRecord::from_new(&template, 0)).unwrap(),
+        );
+        let mut domains = state.world.domains.block();
+        domains.insert(home.clone(), domain);
+        domains.commit();
+        crate::smartcontracts::isi::kaigi::stage_kaigi_snapshot_dependencies(&mut state.world)
+            .expect("snapshot decode defers only the time-dependent check");
+        let header = BlockHeader::new(nonzero!(1_u64), None, None, now, 0);
+        let mut hashes = state.block_hashes.block();
+        hashes.push_for_tests(header.hash());
+        hashes.commit_for_tests();
+        state.update_latest_block_header_cache_for_tests(header);
+        for emergency in [false, true] {
+            let result = state.finalize_snapshot_derived_state_indexes(emergency)
+                .map_err(crate::execution_attempt::expect_completed_rejection);
+            if now == 100 {
+                result.expect("a historical route no longer pins its retired keys");
+            } else {
+                let error = result.expect_err("an unexpired route still requires registered keys");
+                assert!(error.contains("no registered descriptor"), "{error}");
+            }
+        }
+    }
+}
 state_test! { sync derived_state_rebuild_rejects_future_kaigi_relay_feedback
     use iroha_data_model::kaigi::{
         KaigiId, KaigiRelayFeedback, KaigiRelayHealthStatus, KaigiRelayRegistration,
@@ -25621,6 +25763,10 @@ state_test! { sync derived_state_rebuild_rejects_future_kaigi_relay_feedback
             bandwidth_class: 1,
         })
         .expect("serialize relay registration"),
+    );
+    domain.metadata_mut().insert(
+        iroha_data_model::kaigi::kaigi_relay_lease_key(&relay_id).unwrap(),
+        iroha_data_model::kaigi::KAIGI_RELAY_LEASE_MS_V1,
     );
     domain.metadata_mut().insert(
         kaigi_relay_feedback_key(&relay_id).expect("relay feedback key"),

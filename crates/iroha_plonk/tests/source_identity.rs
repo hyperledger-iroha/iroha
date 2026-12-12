@@ -795,3 +795,135 @@ fn target_support_is_separate_and_unknown_or_inconsistent_backends_deny_builtin(
     }
     assert!(!supported_target("wasm32", "unknown", "32", "little"));
 }
+
+#[test]
+fn overlapping_known_roots_keep_unknown_ignored_and_nested_native_inputs() {
+    let workspace = Workspace::new();
+    workspace.write(
+        ".gitignore",
+        b"/target/\n/output/\n/dist/*\n!/dist/.gitkeep\n**/ignored_*\n/crates/unknown/\n",
+    );
+    for owner in ["crates/proof", "crates/proof/nested", "vendor/native"] {
+        workspace.write(
+            &format!("{owner}/Cargo.toml"),
+            b"[package]\nname = \"native\"\nversion = \"0.1.0\"\n",
+        );
+    }
+    for owner in [
+        "crates/proof",
+        "crates/unknown",
+        "crates/proof/nested",
+        "vendor/native",
+    ] {
+        for leaf in ["src/ignored_input.bin", "build_support/ignored_recipe.rs"] {
+            let path = format!("{owner}/{leaf}");
+            let before = workspace.digest();
+            workspace.write(&path, b"first");
+            let added = snapshot(&workspace.0).unwrap();
+            assert_ne!(added.digest, before, "new native input {path}");
+            assert!(added.watched_paths.contains(&workspace.0.join(&path)));
+            workspace.write(&path, b"second");
+            assert_ne!(
+                workspace.digest(),
+                added.digest,
+                "changed native input {path}"
+            );
+            fs::remove_file(workspace.0.join(&path)).unwrap();
+            assert_eq!(workspace.digest(), before, "removed native input {path}");
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn tracked_regular_assets_reject_redirected_ancestors() {
+    use std::os::unix::fs::symlink;
+    for outside in [false, true] {
+        let workspace = Workspace::new();
+        let external = Workspace::new();
+        workspace.write(
+            ".gitignore",
+            b"/target/\n/output/\n/dist/*\n/native-extra/assets\n",
+        );
+        // Tracking an ignored asset keeps it in the census without adding the
+        // replacement parent symlink as an earlier standalone input.
+        workspace.write("native-extra/assets/input.bin", &[1, 2, 3]);
+        workspace.git(&["add", "--force", "native-extra/assets/input.bin"]);
+        assert!(snapshot(&workspace.0).is_ok());
+        let retained = if outside {
+            external.0.join("retained")
+        } else {
+            workspace.0.join("output/retained")
+        };
+        fs::create_dir_all(retained.parent().unwrap()).unwrap();
+        fs::rename(workspace.0.join("native-extra/assets"), &retained).unwrap();
+        symlink(&retained, workspace.0.join("native-extra/assets")).unwrap();
+        assert!(
+            snapshot(&workspace.0).unwrap_err().contains("symlink"),
+            "regular assets must reject redirected ancestors (outside={outside})"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn tracked_links_reject_redirected_ancestors_even_when_target_is_included() {
+    use std::os::unix::fs::symlink;
+    let workspace = Workspace::new();
+    workspace.write(
+        ".gitignore",
+        b"/target/\n/output/\n/dist/*\n/native-extra/links\n",
+    );
+    fs::create_dir_all(workspace.0.join("native-extra/links")).unwrap();
+    symlink(
+        workspace.0.join("crates/proof/src/circuit.rs"),
+        workspace.0.join("native-extra/links/input.bin"),
+    )
+    .unwrap();
+    workspace.git(&["add", "--force", "native-extra/links/input.bin"]);
+    assert!(snapshot(&workspace.0).is_ok());
+    fs::create_dir_all(workspace.0.join("output")).unwrap();
+    fs::rename(
+        workspace.0.join("native-extra/links"),
+        workspace.0.join("output/retained-links"),
+    )
+    .unwrap();
+    symlink(
+        workspace.0.join("output/retained-links"),
+        workspace.0.join("native-extra/links"),
+    )
+    .unwrap();
+    assert_eq!(
+        snapshot(&workspace.0).unwrap_err(),
+        "source parent traverses a symlink"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn excluded_generated_data_still_requires_a_present_regular_canonical_file() {
+    use std::os::unix::fs::symlink;
+    for mutation in ["ancestor", "leaf", "missing"] {
+        let workspace = Workspace::new();
+        assert!(snapshot(&workspace.0).is_ok());
+        let generated = workspace.0.join(GENERATED);
+        let parent = generated.parent().unwrap();
+        workspace.write("output/retained/generated.rs", b"generated data");
+        match mutation {
+            "ancestor" => {
+                fs::remove_dir_all(parent).unwrap();
+                symlink(workspace.0.join("output/retained"), parent).unwrap();
+            }
+            "leaf" => {
+                fs::remove_file(&generated).unwrap();
+                symlink(workspace.0.join("output/retained/generated.rs"), &generated).unwrap();
+            }
+            "missing" => fs::remove_dir_all(parent).unwrap(),
+            _ => unreachable!(),
+        }
+        assert!(
+            snapshot(&workspace.0).is_err(),
+            "excluded generated DATA must retain path validation ({mutation})"
+        );
+    }
+}

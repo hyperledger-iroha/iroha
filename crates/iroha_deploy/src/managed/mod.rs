@@ -43,12 +43,16 @@ mod workspace;
 
 use std::{path::PathBuf, sync::Arc, time::Duration};
 
+/// Default preparation and readiness budget for a managed localnet.
+pub const DEFAULT_LOCALNET_STARTUP_TIMEOUT: Duration = Duration::from_secs(30);
+/// Upper bound for localnet preparation and readiness, enforced by the store and worker.
+pub const MAX_LOCALNET_STARTUP_TIMEOUT: Duration = Duration::from_secs(600);
+
 // Observation may await an already-dispatched task through its original maximum budget.
 // These bounds never extend task execution, signing authority or a retained transaction.
-const WORKER_STARTUP_MAXIMUM: Duration = Duration::from_secs(600);
 const OWNED_PEER_STOP_GRACE: Duration = Duration::from_secs(5);
 const STOP_REPLY_ALLOWANCE: Duration = Duration::from_secs(5);
-const STOP_OBSERVATION_MAXIMUM: Duration = WORKER_STARTUP_MAXIMUM
+const STOP_OBSERVATION_MAXIMUM: Duration = MAX_LOCALNET_STARTUP_TIMEOUT
     .saturating_add(OWNED_PEER_STOP_GRACE)
     .saturating_add(STOP_REPLY_ALLOWANCE);
 
@@ -303,7 +307,7 @@ impl LocalnetRequest {
             name: "local".into(),
             launcher,
             daemon,
-            startup_timeout: Duration::from_secs(30),
+            startup_timeout: DEFAULT_LOCALNET_STARTUP_TIMEOUT,
             installed_programs: None,
         }
     }

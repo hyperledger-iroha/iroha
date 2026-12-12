@@ -3,7 +3,18 @@ use super::{
     da::{normalize_ticket_hex, persist_manifest_bundle},
     da_common::DaManifestFetcher,
 };
+mod fetch_evidence;
 mod hedging_billing_response;
+mod reward_epoch;
+mod reward_exports;
+mod reward_finality;
+use fetch_evidence::{load_manifest_envelope, resolve_manifest_root_cid};
+use reward_epoch::{
+    IncentivesBudgetDigestArgs, IncentivesFinalizeArgs, epoch_filename, read_finalized_epoch,
+    require_submission_authority,
+};
+use reward_exports::{DaemonOutput, PendingEpochExports, lock_state};
+use reward_finality::RewardFinalityArgs;
 /// Local artifact compilation and archive packaging.
 pub mod toolkit;
 use crate::{CliOutputFormat, Run, RunContext, cli_output::print_with_optional_text};
@@ -31,7 +42,7 @@ use iroha::{
 };
 use iroha_config::parameters::defaults;
 use iroha_crypto::{
-    HashOf, HybridSuite,
+    HashOf,
     soranet::{
         blinding::canonical_cache_key,
         directory::{
@@ -106,7 +117,6 @@ use sorafs_manifest::repair::{
 use sorafs_manifest::{
     ManifestV1, StorageClass as ManifestStorageClass,
     hosts::{DirectCarLocator, HostMappingInput, HostMappingSummary},
-    hybrid_envelope::{HYBRID_PAYLOAD_ENVELOPE_VERSION_V1, HybridPayloadEnvelopeV1},
     manifest_capabilities::{
         ChunkProfileSummary, ManifestCapabilitySummary, detect_manifest_capabilities,
     },
@@ -115,7 +125,10 @@ use sorafs_manifest::{
 };
 use sorafs_orchestrator::{
     PolicyOverride,
-    incentives::{RelayRewardEngine, RewardConfig},
+    incentives::{
+        FinalizedRelayEpochV1, RelayEpochPolicyV1, RelayPayoutRouteV1, RelayRewardEngine,
+        RewardConfig,
+    },
     prelude::{
         BrowserExtensionManifest, GUARD_CACHE_MAX_BYTES_V1, GatewayFetchConfig,
         GatewayProviderInput, GuardCacheKey, GuardRetention, GuardSelector, GuardSet,
@@ -531,7 +544,7 @@ pub enum Command {
     /// Moderation queue and quarantine workflow helpers.
     #[command(subcommand)]
     Moderation(ModerationCommand),
-    /// Repair queue helpers (list, claim, close, escalate).
+    /// Inspect repair tasks, plan replacements, claim, close or escalate.
     #[command(subcommand)]
     Repair(RepairCommand),
     /// Authenticated billing statement and reconciliation reads.
@@ -3012,6 +3025,8 @@ impl ModerationQuarantineBridgePlanArgs {
 pub enum RepairCommand {
     /// List finalized chain-authoritative repair tasks.
     List(RepairListArgs),
+    /// Prepare an unsigned replacement for a failed or escalated replica.
+    Plan(RepairPlanArgs),
     /// Claim a queued repair task with a native ledger action.
     Claim(RepairClaimArgs),
     /// Renew the current repair lease with a native ledger action.
@@ -3023,7 +3038,49 @@ pub enum RepairCommand {
     /// Atomically escalate a repair task into a terminal slash proposal.
     Escalate(RepairEscalateArgs),
 }
-impl_run_for_subcommand!(RepairCommand => List, Claim, Renew, Complete, Fail, Escalate);
+impl_run_for_subcommand!(RepairCommand => List, Plan, Claim, Renew, Complete, Fail, Escalate);
+
+/// Prepare a reviewable native instruction without signing or submitting a transaction.
+#[derive(clap::Args, Debug)]
+pub struct RepairPlanArgs {
+    /// Exact terminal ticket.
+    #[arg(long, value_name = "ID")]
+    ticket_id: String,
+    /// Require this lowercase 32-byte manifest digest before writing any order.
+    #[arg(long, value_name = "HEX")]
+    manifest_digest: String,
+    /// New transaction-stdin file for the unsigned IssueReplicationOrder.
+    #[arg(long, value_name = "PATH")]
+    out: std::path::PathBuf,
+}
+
+impl_run_with_client_methods!(RepairPlanArgs, Client::plan_sorafs_recovery);
+impl RepairPlanArgs {
+    fn run_with<C, F>(&self, context: &mut C, plan_recovery: F) -> Result<()>
+    where
+        C: RunContext,
+        F: FnOnce(&Client, &RepairTicketId, [u8; 32]) -> Result<iroha::client::SorafsRecoveryPlan>,
+    {
+        let ticket = parse_repair_ticket_id(&self.ticket_id, "--ticket-id")?;
+        let digest = required_nonzero_lower_hex32(&self.manifest_digest, "--manifest-digest")?;
+        let mut manifest = [0; 32];
+        decode_to_slice(&digest, &mut manifest)?;
+        let plan = plan_recovery(&context.client_from_config()?, &ticket, manifest)?;
+        let order = &plan.instruction;
+        let instruction = InstructionBox::from(order.clone());
+        let bytes = norito::json::to_vec(&vec![STANDARD.encode(norito::to_bytes(&instruction)?)])?;
+        toolkit::bootstrap::write_new(&self.out, &bytes)?;
+        context.print_data(&norito::json!({
+            "ticket_id": (ticket.0),
+            "manifest_digest": (digest),
+            "order_id": (encode(order.order_id.as_bytes())),
+            "replacement_provider": (encode(plan.provider_id)),
+            "issued_epoch": (order.issued_epoch),
+            "deadline_epoch": (order.deadline_epoch),
+            "submitted": false
+        }))
+    }
+}
 #[derive(clap::Args, Debug)]
 pub struct RepairListArgs {
     /// Fetch one canonical repair ticket instead of a page.
@@ -3981,10 +4038,11 @@ pub struct FetchArgs {
     /// Optional client identifier forwarded to the gateway for auditing.
     #[arg(long = "client-id", value_name = "STRING")]
     pub client_id: Option<String>,
-    /// Optional path to a Norito-encoded manifest envelope to satisfy gateway policy checks.
+    /// Exact council-approval JSON whose digest is retained by the pin approval.
+    /// Its original bytes are forwarded; the gateway verifies approval and current policy.
     #[arg(long = "manifest-envelope", value_name = "PATH")]
     pub manifest_envelope: Option<PathBuf>,
-    /// Override the expected manifest CID (defaults to the manifest digest).
+    /// Expected canonical 36-byte CIDv1 in lowercase hex (defaults to the manifest root CID).
     #[arg(long = "manifest-cid", value_name = "HEX")]
     pub manifest_cid: Option<String>,
     /// Canonical blinded CID (base64url, no padding) forwarded via `SoraNet` headers.
@@ -4006,8 +4064,8 @@ pub struct FetchArgs {
     #[arg(long = "retry-budget", value_name = "COUNT")]
     pub retry_budget: Option<usize>,
     /// Override the default `soranet-first` transport policy (`soranet-first`, `soranet-strict`, or
-    /// `direct-only`). Supply `direct-only` only when staging a downgrade or rehearsing the
-    /// compliance drills captured in `roadmap.md`.
+    /// `direct-only`). A strict request fails before any Torii or gateway access because this
+    /// client cannot establish a SoraNet route.
     #[arg(long = "transport-policy", value_name = "POLICY")]
     pub transport_policy: Option<String>,
     /// Override the anonymity policy with an exact V1 label (`anon-guard-pq`,
@@ -4164,6 +4222,21 @@ fn public_local_proxy_manifest_value(manifest: &BrowserExtensionManifest) -> nor
 impl Run for FetchArgs {
     #[allow(clippy::too_many_lines)]
     fn run<C: RunContext>(self, context: &mut C) -> Result<()> {
+        // Manifest resolution can disclose the storage ticket directly to Torii.
+        let transport_policy =
+            parse_transport_policy_flag(self.transport_policy.as_ref(), "--transport-policy")?;
+        let transport_policy_override = parse_transport_policy_flag(
+            self.transport_policy_override.as_ref(),
+            "--transport-policy-override",
+        )?;
+        let write_mode_hint =
+            parse_write_mode_flag(self.write_mode.as_ref(), "--write-mode")?.unwrap_or_default();
+        if transport_policy
+            .unwrap_or_default()
+            .requires_established_route(transport_policy_override, write_mode_hint)
+        {
+            return Err(sorafs_orchestrator::OrchestratorError::EstablishedRouteRequired.into());
+        }
         if let Some(peers) = self.max_peers
             && peers == 0
         {
@@ -4209,11 +4282,7 @@ impl Run for FetchArgs {
         let manifest_digest = manifest
             .digest()
             .wrap_err("failed to compute manifest digest")?;
-        let cid_hex_override = if let Some(cid) = &self.manifest_cid {
-            validate_hex_digest(cid, "--manifest-cid")?
-        } else {
-            hex::encode(manifest_digest.as_bytes())
-        };
+        let cid_hex_override = resolve_manifest_root_cid(&manifest, self.manifest_cid.as_deref())?;
         let plan_bytes = fs::read(&plan_path).wrap_err_with(|| {
             format!("failed to read chunk plan from `{}`", plan_path.display())
         })?;
@@ -4251,15 +4320,8 @@ impl Run for FetchArgs {
         let manifest_id_hex = hex::encode(manifest_id_bytes);
         let payload_digest_hex = hex::encode(plan_payload_digest);
         let payload_digest = blake3::Hash::from_bytes(plan_payload_digest);
-        let transport_policy =
-            parse_transport_policy_flag(self.transport_policy.as_ref(), "--transport-policy")?;
         let anonymity_policy =
             parse_anonymity_policy_flag(self.anonymity_policy.as_ref(), "--anonymity-policy")?;
-        let write_mode = parse_write_mode_flag(self.write_mode.as_ref(), "--write-mode")?;
-        let transport_policy_override = parse_transport_policy_flag(
-            self.transport_policy_override.as_ref(),
-            "--transport-policy-override",
-        )?;
         let anonymity_policy_override = parse_anonymity_policy_flag(
             self.anonymity_policy_override.as_ref(),
             "--anonymity-policy-override",
@@ -4340,7 +4402,7 @@ impl Run for FetchArgs {
             (None, None) => None,
         };
         let manifest_envelope_b64 = match self.manifest_envelope.as_ref() {
-            Some(path) => Some(load_manifest_envelope(path)?),
+            Some(path) => Some(load_manifest_envelope(path, &manifest)?),
             None => None,
         };
         let guard_cache_path = self.guard_cache.clone();
@@ -4444,7 +4506,6 @@ impl Run for FetchArgs {
         let gateway_provider_count = provider_inputs.len();
         let capture_paths =
             scoreboard_capture_paths(self.scoreboard_out.clone(), self.json_out.clone());
-        let write_mode_hint = write_mode.unwrap_or(WriteModeHint::ReadOnly);
         let mut scoreboard_options = SorafsGatewayScoreboardOptions::default();
         if let Some(parent) = capture_paths
             .scoreboard
@@ -5441,7 +5502,11 @@ fn anonymity_policy_label(policy: AnonymityPolicy) -> &'static str {
 impl_run_for_subcommand!(#[allow(clippy::too_many_lines)] Command => Pin, Alias, Replication, Storage, Gateway, Incentives, Handshake, Toolkit, GuardDirectory, Reserve, Appeals, Gar, Transparency, Moderation, Repair, Billing, Hedging, Gc, Fetch);
 #[derive(clap::Subcommand, Debug)]
 pub enum IncentivesCommand {
-    /// Compute a relay reward instruction from metrics and bond state.
+    /// Print a candidate budget commitment for independent review.
+    BudgetDigest(IncentivesBudgetDigestArgs),
+    /// Sign an independent, closed relay epoch with all underlying measurement proofs.
+    Finalize(IncentivesFinalizeArgs),
+    /// Compute a relay reward instruction from a finalized epoch and bond state.
     Compute(IncentivesComputeArgs),
     /// Open a dispute against an existing reward instruction.
     OpenDispute(IncentivesOpenDisputeArgs),
@@ -5451,13 +5516,16 @@ pub enum IncentivesCommand {
     #[command(subcommand)]
     Service(IncentivesServiceCommand),
 }
-impl_run_for_subcommand!(IncentivesCommand => Compute, OpenDispute, Dashboard, Service);
+impl_run_for_subcommand!(IncentivesCommand => BudgetDigest, Finalize, Compute, OpenDispute, Dashboard, Service);
 #[derive(clap::Args, Debug)]
 pub struct IncentivesComputeArgs {
+    /// Independently obtained Parliament approval for the exact reward budget and routes.
+    #[arg(long = "approved-budget", value_name = "HEX")]
+    pub approved_budget: String,
     /// Path to the reward configuration JSON.
     #[arg(long = "config", value_name = "PATH")]
     pub config: PathBuf,
-    /// Norito-encoded relay metrics (`RelayEpochMetricsV1`).
+    /// Canonical auditor-signed epoch (`FinalizedRelayEpochV1`).
     #[arg(long = "metrics", value_name = "PATH")]
     pub metrics: PathBuf,
     /// Norito-encoded bond ledger entry (`RelayBondLedgerEntryV1`).
@@ -5478,12 +5546,13 @@ pub struct IncentivesComputeArgs {
 impl Run for IncentivesComputeArgs {
     fn run<C: RunContext>(self, context: &mut C) -> Result<()> {
         let config = read_reward_config(&self.config)?;
-        let engine = RelayRewardEngine::new(config)
+        let approved = parse_approved_budget(&self.approved_budget)?;
+        let engine = RelayRewardEngine::new(config, approved)
             .map_err(|err| eyre!("invalid reward configuration: {err}"))?;
-        let metrics = read_metrics_file(&self.metrics)?;
+        let report = read_finalized_epoch(&self.metrics)?;
         let bond = read_bond_entry(&self.bond)?;
         let beneficiary = parse_account_id_str(context, &self.beneficiary, "--beneficiary")?;
-        let instruction = engine.compute_reward(&metrics, &bond, beneficiary, Metadata::default());
+        let (instruction, _) = engine.compute_reward(&report, &bond, beneficiary, unix_now())?;
         if let Some(path) = &self.norito_out {
             write_norito_payload(path, &instruction)?;
         }
@@ -5606,16 +5675,19 @@ pub enum IncentivesServiceCommand {
     Dashboard(IncentivesServiceDashboardArgs),
     /// Audit bond/payout governance readiness for relay incentives.
     Audit(IncentivesServiceAuditArgs),
-    /// Run a shadow simulation across relay metrics and summarise fairness.
+    /// Verify closed epochs and summarise simulated payout fairness.
     ShadowRun(IncentivesServiceShadowRunArgs),
     /// Reconcile recorded payouts against XOR ledger exports.
     Reconcile(IncentivesServiceReconcileArgs),
-    /// Run the treasury daemon against a metrics spool.
+    /// Run the treasury daemon against a directory of signed closed epochs.
     Daemon(IncentivesServiceDaemonArgs),
 }
 impl_run_for_subcommand!(IncentivesServiceCommand => Init, Process, Record, Dispute, Dashboard, Audit, ShadowRun, Reconcile, Daemon);
 #[derive(clap::Args, Debug)]
 pub struct IncentivesServiceInitArgs {
+    /// Independently obtained Parliament approval for the exact reward budget and routes.
+    #[arg(long = "approved-budget", value_name = "HEX")]
+    pub approved_budget: String,
     /// Path where the incentives state JSON will be stored.
     #[arg(long = "state", value_name = "PATH")]
     pub state: PathBuf,
@@ -5625,17 +5697,28 @@ pub struct IncentivesServiceInitArgs {
     /// Treasury account debited when materialising payouts.
     #[arg(long = "treasury-account", value_name = "ACCOUNT_ID")]
     pub treasury_account: String,
-    /// Overwrite an existing state file if it already exists.
+    /// Reinitialize an empty state file. Recorded payouts and authorization history are protected.
     #[arg(long = "force", default_value_t = false)]
     pub force: bool,
 }
 impl Run for IncentivesServiceInitArgs {
     fn run<C: RunContext>(self, context: &mut C) -> Result<()> {
-        if self.state.exists() && !self.force {
-            return Err(eyre!(
-                "state file `{}` already exists (pass --force to overwrite)",
-                self.state.display()
-            ));
+        let _state_lock = lock_state(&self.state)?;
+        if self.state.exists() {
+            if !self.force {
+                return Err(eyre!(
+                    "state file `{}` already exists (pass --force to replace empty state)",
+                    self.state.display()
+                ));
+            }
+            let previous = load_incentives_state(&self.state)?;
+            if previous.submission_checkpoint.is_some()
+                || previous.pending_exports.is_some()
+                || !previous.payouts.is_empty()
+                || !previous.disputes.is_empty()
+            {
+                return Err(eyre!("cannot erase relay payout or authorization history"));
+            }
         }
         let config = read_reward_config(&self.config)?;
         if config.budget_approval_id.is_none() {
@@ -5643,8 +5726,16 @@ impl Run for IncentivesServiceInitArgs {
                 "reward_config.budget_approval_id is required for incentives"
             ));
         }
+        config.validate()?;
         let treasury_account =
             parse_account_id_str(context, &self.treasury_account, "--treasury-account")?;
+        if config.treasury_account != treasury_account
+            || config.budget_approval_id != Some(parse_approved_budget(&self.approved_budget)?)
+        {
+            return Err(eyre!(
+                "treasury or approved budget differs from the independent approval"
+            ));
+        }
         let state = IncentivesState::new(&config, treasury_account);
         save_incentives_state(&self.state, &state)?;
         context.println(format_args!(
@@ -5655,10 +5746,16 @@ impl Run for IncentivesServiceInitArgs {
 }
 #[derive(clap::Args, Debug)]
 pub struct IncentivesServiceProcessArgs {
+    /// Independently selected native evidence for transfer submission.
+    #[command(flatten)]
+    pub finality: RewardFinalityArgs,
+    /// Independently obtained Parliament approval for the exact reward budget and routes.
+    #[arg(long = "approved-budget", value_name = "HEX")]
+    pub approved_budget: String,
     /// Path to the persisted incentives state JSON.
     #[arg(long = "state", value_name = "PATH")]
     pub state: PathBuf,
-    /// Norito-encoded relay metrics (`RelayEpochMetricsV1`).
+    /// Canonical auditor-signed epoch (`FinalizedRelayEpochV1`).
     #[arg(long = "metrics", value_name = "PATH", num_args = 1..)]
     pub metrics: Vec<PathBuf>,
     /// Norito-encoded bond ledger entry (`RelayBondLedgerEntryV1`).
@@ -5687,13 +5784,17 @@ impl Run for IncentivesServiceProcessArgs {
         if self.metrics.is_empty() {
             return Err(eyre!("at least one --metrics file must be provided"));
         }
-        let (mut state, mut service) = load_state_service(&self.state)?;
+        let _state_lock = lock_state(&self.state)?;
+        let (mut state, mut service) = load_state_service(&self.state, &self.approved_budget)?;
         let budget_approval_id =
             require_budget_approval_id(state.reward_config.budget_approval_id.as_ref())?;
+        if self.submit_transfer {
+            require_submission_authority(&state, context)?;
+        }
         let metrics: Vec<_> = self
             .metrics
             .iter()
-            .map(|path| read_metrics_file(path.as_path()))
+            .map(|path| read_finalized_epoch(path.as_path()))
             .collect::<Result<_, _>>()?;
         let metrics_count = metrics.len();
         let bonds: Vec<_> = if self.bond.is_empty() {
@@ -5735,20 +5836,28 @@ impl Run for IncentivesServiceProcessArgs {
                 "`--instruction-out` and `--transfer-out` are only supported when processing a single metrics entry"
             ));
         }
+        let now_unix = unix_now();
         let inputs: Vec<_> = metrics
             .iter()
             .zip(bonds.iter())
             .zip(beneficiaries.iter())
-            .map(|((metrics, bond), beneficiary)| PayoutInput {
-                metrics,
+            .map(|((report, bond), beneficiary)| PayoutInput {
+                report,
                 bond_entry: bond,
                 beneficiary: beneficiary.clone(),
-                metadata: Metadata::default(),
+                now_unix,
             })
             .collect();
         let outcomes = service
             .process_batch(inputs)
             .map_err(|err| eyre!("failed to process epoch: {err}"))?;
+        let submission = self
+            .submit_transfer
+            .then(|| {
+                self.finality
+                    .authorize(context, &mut state, &service, &outcomes)
+            })
+            .transpose()?;
         if metrics_count == 1 {
             if let Some(path) = &self.instruction_out {
                 write_norito_payload(path, &outcomes[0].instruction)?;
@@ -5757,22 +5866,16 @@ impl Run for IncentivesServiceProcessArgs {
                 write_norito_payload(path, &outcomes[0].transfer)?;
             }
         }
-        let mut transfers_to_submit = Vec::new();
         let mut summaries = Vec::new();
         for outcome in &outcomes {
             ensure_instruction_budget_approval(&outcome.instruction, &budget_approval_id)?;
-            if self.submit_transfer && !outcome.instruction.is_zero_amount() {
-                transfers_to_submit.push(outcome.transfer.clone());
-            }
             store_payout_instruction(&mut state, &outcome.instruction);
             let snapshot = ServiceLedgerSnapshot::from_snapshot(&outcome.ledger_snapshot);
             summaries.push(ServicePayoutSummary::new(&outcome.instruction, snapshot));
         }
         save_incentives_state(&self.state, &state)?;
-        if self.submit_transfer && !transfers_to_submit.is_empty() {
-            context
-                .finish(transfers_to_submit)
-                .wrap_err("failed to submit payout transfer")?;
+        if let Some(submission) = submission {
+            submission.submit(context)?;
         }
         if summaries.len() == 1 {
             output_summary(context, &summaries[0], self.pretty)
@@ -5783,9 +5886,24 @@ impl Run for IncentivesServiceProcessArgs {
 }
 #[derive(clap::Args, Debug)]
 pub struct IncentivesServiceRecordArgs {
+    /// Independently selected native evidence for transfer submission.
+    #[command(flatten)]
+    pub finality: RewardFinalityArgs,
+    /// Independently obtained Parliament approval for the exact reward budget and routes.
+    #[arg(long = "approved-budget", value_name = "HEX")]
+    pub approved_budget: String,
     /// Path to the persisted incentives state JSON.
     #[arg(long = "state", value_name = "PATH")]
     pub state: PathBuf,
+    /// Canonical auditor-signed epoch used to recompute the external instruction.
+    #[arg(long = "metrics", value_name = "PATH")]
+    pub metrics: PathBuf,
+    /// Bond ledger entry for the same relay.
+    #[arg(long = "bond", value_name = "PATH")]
+    pub bond: PathBuf,
+    /// Approved beneficiary for this relay.
+    #[arg(long = "beneficiary", value_name = "ACCOUNT_ID")]
+    pub beneficiary: String,
     /// Norito-encoded reward instruction to record.
     #[arg(long = "instruction", value_name = "PATH")]
     pub instruction: PathBuf,
@@ -5804,23 +5922,32 @@ pub struct IncentivesServiceRecordArgs {
 impl Run for IncentivesServiceRecordArgs {
     fn run<C: RunContext>(self, context: &mut C) -> Result<()> {
         let instruction = read_reward_instruction(&self.instruction)?;
-        let (mut state, mut service) = load_state_service(&self.state)?;
+        let _state_lock = lock_state(&self.state)?;
+        let (mut state, mut service) = load_state_service(&self.state, &self.approved_budget)?;
         let budget_approval_id =
             require_budget_approval_id(state.reward_config.budget_approval_id.as_ref())?;
         ensure_instruction_budget_approval(&instruction, &budget_approval_id)?;
-        let transfer_instruction = service.payout_ledger().to_transfer(&instruction);
-        if self.submit_transfer
-            && !instruction.is_zero_amount()
-            && let Some(transfer) = transfer_instruction.as_ref()
-        {
-            context
-                .finish(vec![transfer.clone()])
-                .wrap_err("failed to submit payout transfer")?;
+        if self.submit_transfer {
+            require_submission_authority(&state, context)?;
         }
-        service
-            .record_reward(instruction.clone())
-            .map_err(|err| eyre!("failed to record reward instruction: {err}"))?;
-        if let (Some(path), Some(transfer)) = (&self.transfer_out, transfer_instruction.clone()) {
+        let report = read_finalized_epoch(&self.metrics)?;
+        let bond = read_bond_entry(&self.bond)?;
+        let beneficiary = parse_account_id_str(context, &self.beneficiary, "--beneficiary")?;
+        let outcome = service.process_epoch(&report, &bond, beneficiary, unix_now())?;
+        if outcome.instruction != instruction {
+            return Err(eyre!(
+                "reward instruction differs from the verified finalized epoch"
+            ));
+        }
+        let submission = self
+            .submit_transfer
+            .then(|| {
+                self.finality
+                    .authorize(context, &mut state, &service, &[outcome])
+            })
+            .transpose()?;
+        let transfer_instruction = service.payout_ledger().to_transfer(&instruction);
+        if let (Some(path), Some(transfer)) = (&self.transfer_out, transfer_instruction) {
             write_norito_payload(path, &transfer)?;
         }
         let dashboard = service
@@ -5834,6 +5961,9 @@ impl Run for IncentivesServiceRecordArgs {
             .ok_or_else(|| eyre!("recorded relay not present in earnings dashboard"))?;
         store_payout_instruction(&mut state, &instruction);
         save_incentives_state(&self.state, &state)?;
+        if let Some(submission) = submission {
+            submission.submit(context)?;
+        }
         let summary = ServicePayoutSummary::new(&instruction, ledger);
         output_summary(context, &summary, self.pretty)
     }
@@ -5896,7 +6026,8 @@ pub struct IncentivesServiceDisputeFileArgs {
 }
 impl Run for IncentivesServiceDisputeFileArgs {
     fn run<C: RunContext>(self, context: &mut C) -> Result<()> {
-        let (mut state, mut service) = load_state_service(&self.state)?;
+        let _state_lock = lock_state(&self.state)?;
+        let (mut state, mut service) = load_accounting_state(&self.state)?;
         let relay_id = relay_id_from_hex(&self.relay_id)?;
         let submitted_by = parse_account_id_str(context, &self.submitted_by, "--submitted-by")?;
         let requested_amount = parse_quantity_str(&self.requested_amount, "--requested-amount")?;
@@ -5934,6 +6065,9 @@ pub enum IncentivesDisputeResolutionKind {
 }
 #[derive(clap::Args, Debug)]
 pub struct IncentivesServiceDisputeResolveArgs {
+    /// Independently obtained Parliament approval for the exact reward budget and routes.
+    #[arg(long = "approved-budget", value_name = "HEX")]
+    pub approved_budget: String,
     /// Path to the persisted incentives state JSON.
     #[arg(long = "state", value_name = "PATH")]
     pub state: PathBuf,
@@ -5963,7 +6097,8 @@ pub struct IncentivesServiceDisputeResolveArgs {
 }
 impl Run for IncentivesServiceDisputeResolveArgs {
     fn run<C: RunContext>(self, context: &mut C) -> Result<()> {
-        let (mut state, mut service) = load_state_service(&self.state)?;
+        let _state_lock = lock_state(&self.state)?;
+        let (mut state, mut service) = load_state_service(&self.state, &self.approved_budget)?;
         let resolved_at = self.resolved_at.unwrap_or_else(unix_now);
         let resolution = match self.resolution {
             IncentivesDisputeResolutionKind::NoChange => {
@@ -6029,7 +6164,8 @@ pub struct IncentivesServiceDisputeRejectArgs {
 }
 impl Run for IncentivesServiceDisputeRejectArgs {
     fn run<C: RunContext>(self, context: &mut C) -> Result<()> {
-        let (mut state, mut service) = load_state_service(&self.state)?;
+        let _state_lock = lock_state(&self.state)?;
+        let (mut state, mut service) = load_accounting_state(&self.state)?;
         let rejected_at = self.rejected_at.unwrap_or_else(unix_now);
         let dispute = service
             .reject_dispute(self.dispute_id, rejected_at, self.notes.clone())
@@ -6048,7 +6184,7 @@ pub struct IncentivesServiceDashboardArgs {
 }
 impl Run for IncentivesServiceDashboardArgs {
     fn run<C: RunContext>(self, context: &mut C) -> Result<()> {
-        let (_state, service) = load_state_service(&self.state)?;
+        let (_state, service) = load_accounting_state(&self.state)?;
         let dashboard = service
             .earnings_dashboard()
             .map_err(|err| eyre!("failed to build earnings dashboard: {err}"))?;
@@ -6064,6 +6200,9 @@ pub enum IncentiveAuditScope {
 }
 #[derive(clap::Args, Debug)]
 pub struct IncentivesServiceAuditArgs {
+    /// Independently obtained budget approval (required for budget and all scopes).
+    #[arg(long = "approved-budget", value_name = "HEX")]
+    pub approved_budget: Option<String>,
     /// Path to the persisted incentives state JSON.
     #[arg(long = "state", value_name = "PATH")]
     pub state: PathBuf,
@@ -6097,7 +6236,10 @@ impl Run for IncentivesServiceAuditArgs {
             summary.bond = Some(bond_summary);
         }
         if audit_budget_enabled {
-            let budget_summary = audit_budget(&state)?;
+            let budget_summary = audit_budget(
+                &state,
+                require_budget_approval_id(self.approved_budget.as_ref())?,
+            )?;
             summary.budget = Some(budget_summary);
         }
         let failures = summary.failure_count();
@@ -6110,13 +6252,16 @@ impl Run for IncentivesServiceAuditArgs {
 }
 #[derive(clap::Args, Debug)]
 pub struct IncentivesServiceShadowRunArgs {
+    /// Independently obtained Parliament approval for the exact reward budget and routes.
+    #[arg(long = "approved-budget", value_name = "HEX")]
+    pub approved_budget: String,
     /// Path to the persisted incentives state JSON.
     #[arg(long = "state", value_name = "PATH")]
     pub state: PathBuf,
     /// Shadow simulation configuration mapping relays to beneficiaries and bonds.
     #[arg(long = "config", value_name = "PATH")]
     pub config: PathBuf,
-    /// Directory containing Norito-encoded relay metrics snapshots (`relay-<id>-epoch-<n>.to`).
+    /// Directory containing canonical auditor-signed relay epochs (`relay-<id>-epoch-<n>.to`).
     #[arg(long = "metrics-dir", value_name = "PATH")]
     pub metrics_dir: PathBuf,
     /// Optional path to write the shadow simulation report JSON.
@@ -6134,7 +6279,10 @@ impl Run for IncentivesServiceShadowRunArgs {
         let mut state_for_run = state.clone();
         let expected_budget =
             require_budget_approval_id(state.reward_config.budget_approval_id.as_ref())?;
-        let mut service = build_clean_payout_service(&state_for_run)?;
+        let mut service = build_clean_payout_service(
+            &state_for_run,
+            parse_approved_budget(&self.approved_budget)?,
+        )?;
         let config = load_daemon_config(&self.config, &|literal| {
             crate::resolve_account_id(context, literal)
         })?;
@@ -6143,8 +6291,6 @@ impl Run for IncentivesServiceShadowRunArgs {
             &mut service,
             &config,
             &self.metrics_dir,
-            None,
-            None,
             None,
             Some(&expected_budget),
         )?;
@@ -6156,6 +6302,17 @@ impl Run for IncentivesServiceShadowRunArgs {
                 iteration_summary
                     .missing_budget_approval
                     .saturating_add(iteration_summary.mismatched_budget_approval)
+            ));
+        }
+        if !iteration_summary.errors.is_empty() {
+            return Err(eyre!(
+                "invalid shadow-run inputs: {}",
+                iteration_summary.errors.join(", ")
+            ));
+        }
+        if iteration_summary.processed.is_empty() {
+            return Err(eyre!(
+                "shadow run requires at least one verified closed epoch"
             ));
         }
         let report = build_shadow_run_summary(&iteration_summary);
@@ -6185,7 +6342,7 @@ pub struct IncentivesServiceReconcileArgs {
 }
 impl Run for IncentivesServiceReconcileArgs {
     fn run<C: RunContext>(self, context: &mut C) -> Result<()> {
-        let (_, service) = load_state_service(&self.state)?;
+        let (_, service) = load_accounting_state(&self.state)?;
         let export = read_ledger_export(&self.ledger_export)?;
         let report = service.reconcile_ledger(&export.transfers);
         let summary = ReconciliationReportSummary::from_report(&report);
@@ -6194,13 +6351,16 @@ impl Run for IncentivesServiceReconcileArgs {
 }
 #[derive(clap::Args, Debug)]
 pub struct IncentivesServiceDaemonArgs {
+    /// Independently obtained Parliament approval for the exact reward budget and routes.
+    #[arg(long = "approved-budget", value_name = "HEX")]
+    pub approved_budget: String,
     /// Path to the persisted incentives state JSON.
     #[arg(long = "state", value_name = "PATH")]
     pub state: PathBuf,
     /// Daemon configuration describing relay beneficiaries and bond sources.
     #[arg(long = "config", value_name = "PATH")]
     pub config: PathBuf,
-    /// Directory containing Norito-encoded relay metrics snapshots.
+    /// Directory containing canonical auditor-signed relay epochs.
     #[arg(long = "metrics-dir", value_name = "PATH")]
     pub metrics_dir: PathBuf,
     /// Directory where reward instructions will be written.
@@ -6209,13 +6369,13 @@ pub struct IncentivesServiceDaemonArgs {
     /// Directory where transfer instructions will be written.
     #[arg(long = "transfer-out-dir", value_name = "PATH")]
     pub transfer_out_dir: Option<PathBuf>,
-    /// Directory where processed metrics snapshots will be archived.
+    /// Directory where verified reports are archived after durable payout recording.
     #[arg(long = "archive-dir", value_name = "PATH")]
     pub archive_dir: Option<PathBuf>,
     /// Poll interval (seconds) when running continuously.
     #[arg(long = "poll-interval", value_name = "SECONDS", default_value_t = 30)]
     pub poll_interval: u64,
-    /// Process the spool once and exit (do not watch for changes).
+    /// Process the closed epochs once and exit.
     #[arg(long = "once", default_value_t = false)]
     pub once: bool,
     /// Emit JSON summaries instead of plain-text logs.
@@ -6251,24 +6411,32 @@ impl Run for IncentivesServiceDaemonArgs {
             })?;
         }
         let poll_interval = self.poll_interval.max(1);
-        let (mut state, mut service) = load_state_service(&self.state)?;
-        let expected_budget =
-            require_budget_approval_id(state.reward_config.budget_approval_id.as_ref())?;
         loop {
+            let state_lock = lock_state(&self.state)?;
+            let (mut state, mut service) = load_state_service(&self.state, &self.approved_budget)?;
+            let expected_budget =
+                require_budget_approval_id(state.reward_config.budget_approval_id.as_ref())?;
             let summary = process_daemon_iteration(
                 &mut state,
                 &mut service,
                 &config,
                 &self.metrics_dir,
-                self.instruction_out_dir.as_deref(),
-                self.transfer_out_dir.as_deref(),
-                self.archive_dir.as_deref(),
+                Some(DaemonOutput {
+                    state_path: &self.state,
+                    instructions: self.instruction_out_dir.as_deref(),
+                    transfers: self.transfer_out_dir.as_deref(),
+                    archive: self.archive_dir.as_deref(),
+                }),
                 Some(&expected_budget),
             )?;
-            if !summary.processed.is_empty() {
-                save_incentives_state(&self.state, &state)?;
-            }
+            drop(state_lock);
             log_daemon_summary(context, &summary, self.pretty)?;
+            if self.once && !summary.errors.is_empty() {
+                return Err(eyre!(
+                    "daemon rejected {} input or output operation(s)",
+                    summary.errors.len()
+                ));
+            }
             if summary.missing_budget_approval > 0 || summary.mismatched_budget_approval > 0 {
                 return Err(eyre!(
                     "daemon detected {} payout(s) missing or mismatching budget_approval_id",
@@ -6355,46 +6523,6 @@ fn merge_manifest_inputs(
         manifest_id,
     })
 }
-fn validate_manifest_envelope(bytes: &[u8]) -> Result<()> {
-    if bytes.is_empty() {
-        return Err(eyre!("manifest envelope must not be empty"));
-    }
-    let envelope: HybridPayloadEnvelopeV1 =
-        decode_from_bytes(bytes).wrap_err("failed to decode manifest envelope")?;
-    if envelope.version != HYBRID_PAYLOAD_ENVELOPE_VERSION_V1 {
-        return Err(eyre!(
-            "manifest envelope version {} is not supported (expected {})",
-            envelope.version,
-            HYBRID_PAYLOAD_ENVELOPE_VERSION_V1
-        ));
-    }
-    let suite = HybridSuite::from_str(&envelope.suite).map_err(|()| {
-        eyre!(
-            "unsupported hybrid suite `{}` in manifest envelope",
-            envelope.suite
-        )
-    })?;
-    if suite != HybridSuite::X25519MlKem768ChaCha20Poly1305 {
-        return Err(eyre!(
-            "manifest envelope must use the X25519+ML-KEM-768 suite"
-        ));
-    }
-    if envelope.kem.ephemeral_public.is_empty()
-        || envelope.kem.kyber_ciphertext.is_empty()
-        || envelope.ciphertext.is_empty()
-    {
-        return Err(eyre!(
-            "manifest envelope is missing required KEM or ciphertext fields"
-        ));
-    }
-    Ok(())
-}
-fn load_manifest_envelope(path: &Path) -> Result<String> {
-    let bytes = fs::read(path)
-        .wrap_err_with(|| format!("failed to read manifest envelope from `{}`", path.display()))?;
-    validate_manifest_envelope(&bytes)?;
-    Ok(STANDARD.encode(bytes))
-}
 #[cfg(test)]
 mod fetch_args_manifest_tests {
     use super::{DownloadedManifest, merge_manifest_inputs};
@@ -6438,63 +6566,6 @@ mod fetch_args_manifest_tests {
     fn merge_inputs_errors_without_source() {
         let err = merge_manifest_inputs(None, None, None, None).expect_err("expected failure");
         assert_compact! { err.to_string().contains("`--storage-ticket` provides one"); "error message should mention storage ticket fallback" };
-    }
-}
-#[cfg(test)]
-mod manifest_envelope_tests {
-    use super::{HybridSuite, load_manifest_envelope};
-    use base64::{Engine as _, engine::general_purpose::STANDARD};
-    use iroha_crypto::HybridKeyPair;
-    use norito::to_bytes;
-    use rand::{SeedableRng, rngs::StdRng};
-    use sorafs_manifest::hybrid_envelope::{
-        HYBRID_PAYLOAD_ENVELOPE_VERSION_V1, HybridKemBundleV1, HybridPayloadEnvelopeV1,
-        encrypt_payload,
-    };
-    use std::io::Write;
-    use tempfile::NamedTempFile;
-    #[test]
-    fn load_manifest_envelope_rejects_empty_files() {
-        let file = NamedTempFile::new().expect("temp file");
-        let err = load_manifest_envelope(file.path()).expect_err("empty envelope must fail");
-        assert_compact! { err.to_string().contains("must not be empty"); "error should mention empty envelope" };
-    }
-    #[test]
-    fn load_manifest_envelope_encodes_valid_envelope() {
-        let mut rng = StdRng::seed_from_u64(7);
-        let key_pair = HybridKeyPair::generate(&mut rng).expect("generated hybrid keypair");
-        let envelope = encrypt_payload(
-            b"manifest payload",
-            b"sorafs:manifest:test",
-            key_pair.public(),
-            &mut rng,
-        )
-        .expect("envelope encrypts");
-        let mut file = NamedTempFile::new().expect("temp file");
-        let encoded_bytes = to_bytes(&envelope).expect("encode envelope");
-        file.write_all(&encoded_bytes).expect("write envelope");
-        let encoded = load_manifest_envelope(file.path()).expect("manifest envelope should load");
-        let expected = STANDARD.encode(encoded_bytes);
-        assert_eq!(encoded, expected);
-    }
-    #[test]
-    fn load_manifest_envelope_rejects_invalid_contents() {
-        let mut file = NamedTempFile::new().expect("temp file");
-        let envelope = HybridPayloadEnvelopeV1 {
-            version: HYBRID_PAYLOAD_ENVELOPE_VERSION_V1,
-            suite: HybridSuite::X25519MlKem768ChaCha20Poly1305.to_string(),
-            kem: HybridKemBundleV1 {
-                ephemeral_public: Vec::new(),
-                kyber_ciphertext: Vec::new(),
-            },
-            nonce: [0u8; 12],
-            ciphertext: Vec::new(),
-        };
-        let encoded = to_bytes(&envelope).expect("encode envelope");
-        file.write_all(&encoded).expect("write envelope");
-        let err =
-            load_manifest_envelope(file.path()).expect_err("invalid manifest envelope must fail");
-        assert_compact! { err.to_string().contains("manifest envelope is missing required KEM or ciphertext fields"); "error should call out missing fields" };
     }
 }
 #[cfg(test)]
@@ -6705,6 +6776,8 @@ impl BondAuditSummary {
 }
 #[derive(Debug, Default, norito::json::JsonSerialize)]
 struct BudgetAuditSummary {
+    policy_approved: bool,
+    unauthorized_payouts: usize,
     configured_budget_approval_id: Option<String>,
     total_payouts: usize,
     payouts_without_budget: usize,
@@ -6712,8 +6785,8 @@ struct BudgetAuditSummary {
 }
 impl BudgetAuditSummary {
     fn failure_count(&self) -> usize {
-        let missing_config: usize = usize::from(self.configured_budget_approval_id.is_none());
-        missing_config
+        usize::from(!self.policy_approved)
+            .saturating_add(self.unauthorized_payouts)
             .saturating_add(self.payouts_without_budget)
             .saturating_add(self.mismatched_budget_approval)
     }
@@ -6766,11 +6839,6 @@ fn read_reward_config(path: &Path) -> Result<RewardConfig> {
     let state: RewardConfigState =
         norito::json::from_slice(&bytes).wrap_err("failed to parse reward configuration JSON")?;
     RewardConfig::try_from(state)
-}
-fn read_metrics_file(path: &Path) -> Result<RelayEpochMetricsV1> {
-    let bytes = fs::read(path)
-        .wrap_err_with(|| format!("failed to read metrics from `{}`", path.display()))?;
-    norito::decode_from_bytes(&bytes).wrap_err("failed to decode RelayEpochMetricsV1 payload")
 }
 fn read_bond_entry(path: &Path) -> Result<RelayBondLedgerEntryV1> {
     let bytes = fs::read(path)
@@ -6932,19 +7000,26 @@ fn audit_bonds(
     }
     Ok(summary)
 }
-#[allow(clippy::unnecessary_wraps)]
-fn audit_budget(state: &IncentivesState) -> Result<BudgetAuditSummary> {
+fn audit_budget(state: &IncentivesState, expected_budget: [u8; 32]) -> Result<BudgetAuditSummary> {
+    let config = RewardConfig::try_from(state.reward_config.clone())?;
     let mut summary = BudgetAuditSummary {
+        policy_approved: config.validate().is_ok()
+            && config.budget_approval_id == Some(expected_budget)
+            && config.treasury_account == state.treasury_account,
         configured_budget_approval_id: state.reward_config.budget_approval_id.clone(),
         total_payouts: state.payouts.len(),
         ..BudgetAuditSummary::default()
     };
-    let expected_budget =
-        match require_budget_approval_id(state.reward_config.budget_approval_id.as_ref()) {
-            Ok(id) => id,
-            Err(_) => return Ok(summary),
-        };
     for payout in &state.payouts {
+        if !config
+            .payout_route(payout.relay_id, payout.epoch)
+            .is_ok_and(|route| {
+                route.beneficiary == payout.beneficiary
+                    && route.bond.bond_asset_id == payout.payout_asset_id
+            })
+        {
+            summary.unauthorized_payouts = summary.unauthorized_payouts.saturating_add(1);
+        }
         match payout.budget_approval_id {
             Some(value) if value == expected_budget => {}
             Some(_) => {
@@ -6967,17 +7042,22 @@ fn resolve_relative_path(base: &Path, value: &str) -> PathBuf {
     }
 }
 #[allow(clippy::too_many_lines)]
-#[allow(clippy::too_many_arguments)]
 fn process_daemon_iteration(
     state: &mut IncentivesState,
     service: &mut RelayPayoutService,
     config: &DaemonConfig,
     metrics_dir: &Path,
-    instruction_out_dir: Option<&Path>,
-    transfer_out_dir: Option<&Path>,
-    archive_dir: Option<&Path>,
+    output: Option<DaemonOutput<'_>>,
     expected_budget: Option<&[u8; 32]>,
 ) -> Result<DaemonIterationSummary> {
+    if expected_budget != service.reward_engine().config().budget_approval_id.as_ref() {
+        return Err(eyre!("inconsistent budget approval for epoch processing"));
+    }
+    if let Some(output) = output {
+        output.recover(state, service, config, metrics_dir)?;
+    }
+    let first_payout = state.payouts.len();
+    let mut archives = Vec::new();
     let mut summary = DaemonIterationSummary {
         expected_budget_approval: expected_budget.map(hex::encode),
         ..DaemonIterationSummary::default()
@@ -7037,11 +7117,8 @@ fn process_daemon_iteration(
             continue;
         };
         let relay_hex_raw = relay_split.0;
-        let epoch_segment = relay_split.1;
-        let epoch_str = epoch_segment
-            .split(['-', '.'])
-            .next()
-            .unwrap_or(epoch_segment);
+        // Timestamped relay observations have no authority to enter the payout queue.
+        let epoch_str = relay_split.1;
         let epoch = match epoch_str.parse::<u32>() {
             Ok(epoch) => epoch,
             Err(err) => {
@@ -7067,6 +7144,12 @@ fn process_daemon_iteration(
             ));
             continue;
         }
+        if file_name != epoch_filename(relay_id, epoch) {
+            summary
+                .errors
+                .push(format!("noncanonical finalized epoch name `{file_name}`"));
+            continue;
+        }
         candidates.push(MetricsCandidate {
             relay_id,
             relay_hex: normalised,
@@ -7080,6 +7163,7 @@ fn process_daemon_iteration(
             .cmp(&right.epoch)
             .then_with(|| left.relay_hex.cmp(&right.relay_hex))
     });
+    let now_unix = unix_now();
     for candidate in candidates {
         let Some(relay_entry) = config.entry(&candidate.relay_id) else {
             summary.skipped_missing_config = summary.skipped_missing_config.saturating_add(1);
@@ -7101,41 +7185,38 @@ fn process_daemon_iteration(
                 continue;
             }
         };
-        let metrics = match read_metrics_file(&candidate.path) {
-            Ok(metrics) => metrics,
+        let report = match read_finalized_epoch(&candidate.path) {
+            Ok(report) => report,
             Err(err) => {
                 summary.errors.push(format!(
-                    "failed to decode metrics snapshot `{}`: {err}",
+                    "failed to decode finalized epoch `{}`: {err}",
                     candidate.file_name
                 ));
                 continue;
             }
         };
-        if metrics.relay_id != candidate.relay_id {
+        if report.key() != (candidate.relay_id, candidate.epoch) {
             summary.errors.push(format!(
-                "metrics snapshot `{}` relay id mismatch (expected {}, found {})",
-                candidate.file_name,
-                candidate.relay_hex,
-                hex::encode(metrics.relay_id)
-            ));
-            continue;
-        }
-        if metrics.epoch != candidate.epoch {
-            summary.errors.push(format!(
-                "metrics snapshot `{}` epoch mismatch (expected {}, found {})",
-                candidate.file_name, candidate.epoch, metrics.epoch
+                "finalized relay or epoch differs from filename `{}`",
+                candidate.file_name
             ));
             continue;
         }
         let outcome = match service.process_epoch(
-            &metrics,
+            &report,
             &bond_entry,
             relay_entry.beneficiary.clone(),
-            Metadata::default(),
+            now_unix,
         ) {
             Ok(outcome) => outcome,
             Err(PayoutServiceError::Ledger(RewardLedgerError::DuplicateEpoch { .. })) => {
                 summary.skipped_duplicate = summary.skipped_duplicate.saturating_add(1);
+                if output.is_some_and(|out| out.archive.is_some()) {
+                    archives.push((
+                        candidate.file_name,
+                        blake3::hash(&norito::encode_canonical(&report)?),
+                    ));
+                }
                 continue;
             }
             Err(err) => {
@@ -7161,58 +7242,27 @@ fn process_daemon_iteration(
             summary.missing_budget_approval = summary.missing_budget_approval.saturating_add(1);
         }
         store_payout_instruction(state, &outcome.instruction);
-        let metrics_snapshot = extract_payout_metrics(&outcome.instruction, &metrics);
+        let metrics_snapshot = extract_payout_metrics(&outcome.instruction, &outcome.metrics);
         let budget_approval_id = outcome.instruction.budget_approval_id.map(hex::encode);
-        let instruction_path = if let Some(dir) = instruction_out_dir {
-            let file_name = format!(
-                "relay-{}-epoch-{}.reward.to",
-                relay_entry.relay_hex, candidate.epoch
-            );
-            let path = dir.join(&file_name);
-            match write_norito_payload(&path, &outcome.instruction) {
-                Ok(()) => Some(path.to_string_lossy().into_owned()),
-                Err(err) => {
-                    summary.errors.push(format!(
-                        "failed to write reward instruction `{}`: {err}",
-                        path.display()
-                    ));
-                    None
-                }
-            }
-        } else {
-            None
-        };
-        let transfer_path = if let Some(dir) = transfer_out_dir {
-            if outcome.instruction.is_zero_amount() {
-                None
-            } else {
-                let file_name = format!(
-                    "relay-{}-epoch-{}.transfer.to",
-                    relay_entry.relay_hex, candidate.epoch
-                );
-                let path = dir.join(&file_name);
-                match write_norito_payload(&path, &outcome.transfer) {
-                    Ok(()) => Some(path.to_string_lossy().into_owned()),
-                    Err(err) => {
-                        summary.errors.push(format!(
-                            "failed to write transfer instruction `{}`: {err}",
-                            path.display()
-                        ));
-                        None
-                    }
-                }
-            }
-        } else {
-            None
-        };
-        let metrics_archived_to = if let Some(dir) = archive_dir {
-            match archive_metrics_snapshot(&candidate.path, dir, &candidate.file_name) {
-                Ok(archived_path) => Some(archived_path.to_string_lossy().into_owned()),
-                Err(err) => {
-                    summary.errors.push(err.to_string());
-                    None
-                }
-            }
+        let name = format!("relay-{}-epoch-{}", relay_entry.relay_hex, candidate.epoch);
+        let instruction_path = output
+            .and_then(|out| out.instructions)
+            .map(|dir| dir.join(format!("{name}.reward.to")).display().to_string());
+        let transfer_path = output
+            .and_then(|out| out.transfers)
+            .filter(|_| !outcome.instruction.is_zero_amount())
+            .map(|dir| {
+                dir.join(format!("{name}.transfer.to"))
+                    .display()
+                    .to_string()
+            });
+        let metrics_archived_to = if let Some(dir) = output.and_then(|out| out.archive) {
+            let path = dir.join(&candidate.file_name);
+            archives.push((
+                candidate.file_name,
+                blake3::hash(&norito::encode_canonical(&report)?),
+            ));
+            Some(path.display().to_string())
         } else {
             None
         };
@@ -7233,32 +7283,15 @@ fn process_daemon_iteration(
             summary.missing_budget_approval
         ));
     }
-    Ok(summary)
-}
-fn archive_metrics_snapshot(path: &Path, archive_dir: &Path, file_name: &str) -> Result<PathBuf> {
-    let mut attempt = 0_u32;
-    loop {
-        let candidate = if attempt == 0 {
-            archive_dir.join(file_name)
-        } else {
-            archive_dir.join(format!("{file_name}.{attempt}"))
-        };
-        match fs::rename(path, &candidate) {
-            Ok(()) => return Ok(candidate),
-            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
-                attempt = attempt.saturating_add(1);
-            }
-            Err(err) => {
-                return Err(err).wrap_err_with(|| {
-                    format!(
-                        "failed to archive metrics snapshot `{}` to `{}`",
-                        path.display(),
-                        candidate.display()
-                    )
-                });
+    if let Some(output) = output {
+        output.checkpoint(state, first_payout)?;
+        if let Some(dir) = output.archive {
+            for (name, digest) in archives {
+                reward_exports::archive_report(metrics_dir, dir, &name, digest)?;
             }
         }
     }
+    Ok(summary)
 }
 fn log_daemon_summary<C: RunContext>(
     context: &mut C,
@@ -7345,6 +7378,9 @@ fn log_daemon_summary<C: RunContext>(
     norito::json::JsonDeserialize,
 )]
 struct RewardConfigState {
+    treasury_account: AccountId,
+    payout_routes: Vec<RelayPayoutRouteV1>,
+    epoch_policy: RelayEpochPolicyV1,
     policy: RewardPolicyState,
     base_reward: String,
     uptime_weight_per_mille: u16,
@@ -7372,6 +7408,9 @@ struct RewardPolicyState {
 impl From<&RewardConfig> for RewardConfigState {
     fn from(config: &RewardConfig) -> Self {
         Self {
+            treasury_account: config.treasury_account.clone(),
+            payout_routes: config.payout_routes.clone(),
+            epoch_policy: config.epoch_policy.clone(),
             policy: RewardPolicyState::from(&config.policy),
             base_reward: config.base_reward.to_string(),
             uptime_weight_per_mille: config.uptime_weight_per_mille,
@@ -7390,6 +7429,9 @@ impl TryFrom<RewardConfigState> for RewardConfig {
     type Error = eyre::Report;
     fn try_from(value: RewardConfigState) -> Result<Self> {
         let RewardConfigState {
+            treasury_account,
+            payout_routes,
+            epoch_policy,
             policy: policy_state,
             base_reward,
             uptime_weight_per_mille,
@@ -7415,6 +7457,9 @@ impl TryFrom<RewardConfigState> for RewardConfig {
         };
         let metrics_log_path = metrics_log_path.map(PathBuf::from);
         Ok(Self {
+            treasury_account,
+            payout_routes,
+            epoch_policy,
             policy,
             base_reward,
             uptime_weight_per_mille,
@@ -7457,10 +7502,16 @@ fn require_budget_approval_id(budget_hex: Option<&String>) -> Result<[u8; 32]> {
     let budget_hex = budget_hex
         .map(String::as_str)
         .ok_or_else(|| eyre!("reward_config.budget_approval_id is required for incentives"))?;
+    parse_approved_budget(budget_hex)
+}
+fn parse_approved_budget(budget_hex: &str) -> Result<[u8; 32]> {
     let normalised = validate_hex_digest(budget_hex, "reward_config.budget_approval_id")?;
     let mut digest = [0_u8; 32];
     decode_to_slice(normalised, &mut digest)
         .map_err(|err| eyre!("invalid budget_approval_id hex: {err}"))?;
+    if digest == [0; 32] {
+        return Err(eyre!("reward_config.budget_approval_id must be nonzero"));
+    }
     Ok(digest)
 }
 #[derive(Debug, Clone, norito::json::JsonSerialize, norito::json::JsonDeserialize)]
@@ -7468,7 +7519,9 @@ struct IncentivesState {
     version: u16,
     reward_config: RewardConfigState,
     treasury_account: AccountId,
+    submission_checkpoint: Option<sorafs_orchestrator::incentives::RewardBudgetCheckpoint>,
     payouts: Vec<RelayRewardInstructionV1>,
+    pending_exports: Option<PendingEpochExports>,
     disputes: Vec<StoredDisputeRecord>,
 }
 #[derive(
@@ -7506,7 +7559,9 @@ impl IncentivesState {
             version: Self::VERSION,
             reward_config: RewardConfigState::from(reward_config),
             treasury_account,
+            submission_checkpoint: None,
             payouts: Vec::new(),
+            pending_exports: None,
             disputes: Vec::new(),
         }
     }
@@ -7771,7 +7826,7 @@ fn parse_incentives_state_snapshot(bytes: &[u8]) -> Result<IncentivesState> {
     norito::json::from_slice(bytes).wrap_err("failed to parse incentives state JSON")
 }
 fn load_incentives_state(path: &Path) -> Result<IncentivesState> {
-    let bytes = fs::read(path)
+    let bytes = iroha_fs::read_regular(path, usize::MAX)
         .wrap_err_with(|| format!("failed to read incentives state from `{}`", path.display()))?;
     let state = parse_incentives_state_snapshot(&bytes)?;
     state.ensure_current()?;
@@ -7780,25 +7835,33 @@ fn load_incentives_state(path: &Path) -> Result<IncentivesState> {
 fn save_incentives_state(path: &Path, state: &IncentivesState) -> Result<()> {
     let bytes =
         norito::json::to_vec_pretty(state).wrap_err("failed to render incentives state JSON")?;
-    fs::write(path, bytes)
+    reward_exports::save_state(path, &bytes)
         .wrap_err_with(|| format!("failed to write incentives state to `{}`", path.display()))
 }
-fn build_clean_payout_service(state: &IncentivesState) -> Result<RelayPayoutService> {
+fn build_clean_payout_service(
+    state: &IncentivesState,
+    approved_budget: [u8; 32],
+) -> Result<RelayPayoutService> {
     let config = RewardConfig::try_from(state.reward_config.clone())
         .map_err(|err| eyre!("invalid reward configuration in state: {err}"))?;
-    let engine = RelayRewardEngine::new(config)
+    if config.treasury_account != state.treasury_account {
+        return Err(eyre!(
+            "stored treasury account differs from the approved budget"
+        ));
+    }
+    let engine = RelayRewardEngine::new(config, approved_budget)
         .map_err(|err| eyre!("invalid reward configuration in state: {err}"))?;
-    Ok(RelayPayoutService::new(
-        engine,
-        RelayPayoutLedger::new(state.treasury_account.clone()),
-    ))
+    Ok(RelayPayoutService::new(engine))
 }
-fn build_payout_service(state: &IncentivesState) -> Result<RelayPayoutService> {
+fn build_payout_service(
+    state: &IncentivesState,
+    approved_budget: [u8; 32],
+) -> Result<RelayPayoutService> {
     state.ensure_current()?;
-    let mut service = build_clean_payout_service(state)?;
+    let mut service = build_clean_payout_service(state, approved_budget)?;
     for instruction in &state.payouts {
         service
-            .record_reward(instruction.clone())
+            .restore_recorded_reward(instruction.clone())
             .wrap_err_with(|| {
                 format!(
                     "failed to replay reward instruction for relay {} epoch {}",
@@ -7969,9 +8032,20 @@ fn ensure_instruction_budget_approval(
         )),
     }
 }
-fn load_state_service(path: &Path) -> Result<(IncentivesState, RelayPayoutService)> {
+fn load_state_service(
+    path: &Path,
+    approved_budget: &str,
+) -> Result<(IncentivesState, RelayPayoutService)> {
     let state = load_incentives_state(path)?;
-    let service = build_payout_service(&state)?;
+    let pin = parse_approved_budget(approved_budget)?;
+    let service = build_payout_service(&state, pin)?;
+    Ok((state, service))
+}
+// Historical queries, filing a dispute and rejecting it do not issue or export any transfer.
+fn load_accounting_state(path: &Path) -> Result<(IncentivesState, RelayPayoutService)> {
+    let state = load_incentives_state(path)?;
+    let recorded = require_budget_approval_id(state.reward_config.budget_approval_id.as_ref())?;
+    let service = build_payout_service(&state, recorded)?;
     Ok((state, service))
 }
 fn parse_adjustment_flags(

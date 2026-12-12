@@ -176,8 +176,9 @@ pub struct ExecutorContext {
 
 /// Configured `SoraFS` archives captured from the exact committed State before apply completes.
 ///
-/// The executor is their single capture producer. A failed capture keeps the committed decision
-/// pending, so the driver cannot acknowledge it or advance to another height before recovery.
+/// The executor owns live capture. A provider-local capacity or I/O failure transfers
+/// insertion to the certified recovery worker and fences assignment readers. Native
+/// execution, finality and reputation refusals keep their original retry ownership.
 #[derive(Clone, Default)]
 pub struct FinalizedArchives {
     /// Finalized provider assignments and completions.
@@ -199,7 +200,7 @@ impl FinalizedArchives {
         };
         if let Some(archive) = &self.provider_ingest {
             archive
-                .capture_certified_view(view, view.kura())
+                .capture_for_executor(view)
                 .map_err(|error| match error {
                     ProviderError::Deferred(original) => {
                         archive_publication_deferral(original.into())

@@ -415,6 +415,41 @@ receive on the same subscription. Blocking calls reject execution inside an asyn
 runtime. Custom stream connectors implement `StreamTransport` and `StreamSocket`;
 the SDK retains request signing, protocol checks, deadlines and typed decoding.
 
+## Kaigi media
+
+`iroha::kaigi` encrypts pairwise frames over an application-provided transport.
+Use `KaigiMediaRoster::from_committed` with independently authenticated network,
+call, membership change counter and account rekey lineages. Refresh the snapshot
+on every change, including billing updates. A public Torii call summary cannot
+supply these inputs. Pass current committed time via `roster.at(ledger_ms)` for
+every operation. Revoke on loss of trusted state, then perform a fresh handshake
+before resuming.
+
+The publisher sends the bytes from `KaigiMediaOffer::start`. The viewer returns
+the answer from `KaigiMediaSession::accept`. The publisher calls `finish` and
+sends the first frame with `seal`. After `open` authenticates that frame, both
+parties can transmit. Frames may skip sequence numbers, and late or repeated
+frames are rejected. The [loopback tests](src/kaigi/tests.rs) exercise both
+directions, revocation, and rekeying.
+
+Repeat the handshake after every membership or signer change. A pair of
+directional keys carries at most 64 MiB of combined plaintext for at most
+five minutes, measured by both committed time and a local monotonic clock.
+`KaigiMediaError::Rekey` requires a fresh handshake. Derive a separate
+session for each pair of participants.
+
+For a host-published stream, the viewer can call `acknowledge_usage` after
+authenticating new frames. The host calls `verify_usage_receipt` with its own
+measured duration and cumulative spending limit. Refresh committed meter state
+after each report without changing the membership epoch. These signatures show
+agreement on a report. They do not authorize payment or prove media quality.
+
+Account signatures authenticate ephemeral X25519 key exchange. Media uses
+ChaCha20-Poly1305 with a separate key per direction and frame. ML-DSA account
+signatures do not make this encryption post-quantum. Transport addresses,
+timing, frame sizes and ledger-visible membership remain observable. This
+module provides no relay service, group key distribution or media codec.
+
 ## Subscription drafts
 
 Subscription preparation returns a typed `SubscriptionDraft`; its payload variant

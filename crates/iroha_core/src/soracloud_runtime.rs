@@ -39,6 +39,44 @@ use std::{
     path::PathBuf,
     sync::Arc,
 };
+/// A retiring reporter can drain only the single outstanding window reserved
+/// by the bridge. Waiting for later blocks cannot enlarge its final charge.
+pub(crate) fn maximum_reporter_delta(elapsed_blocks: u64, terminal: bool) -> u64 {
+    use iroha_data_model::soracloud::SORA_SERVICE_LEASE_MAX_EGRESS_BYTES_PER_REPORTER_BLOCK_V1;
+    let windows = if terminal {
+        elapsed_blocks.min(1)
+    } else {
+        elapsed_blocks
+    };
+    windows.saturating_mul(SORA_SERVICE_LEASE_MAX_EGRESS_BYTES_PER_REPORTER_BLOCK_V1)
+}
+
+/// Check retained runtime health against the open reporter for this service's lease.
+/// A later usage update can advance the checkpoint while the preceding health
+/// observation is still current. An observation ahead of the ledger is invalid.
+#[must_use]
+pub fn inrou_runtime_has_open_checkpoint(
+    lease: &iroha_data_model::soracloud::SoraServiceLeaseStateV1,
+    runtime: &iroha_data_model::soracloud::SoraInrouReplicaRuntimeStateV1,
+) -> bool {
+    runtime.reporting_epoch == lease.reporting_epoch
+        && lease.egress_reporter_checkpoints.iter().any(|checkpoint| {
+            let placement = &checkpoint.assignment.placement;
+            !checkpoint.finalize_reporter
+                && checkpoint.reporting_epoch == lease.reporting_epoch
+                && checkpoint.assignment.service_version == runtime.service_version
+                && placement.economic_clock == lease.economic_clock
+                && placement.lease_started_height == lease.lease_started_height
+                && placement.replica_slot == runtime.replica_slot
+                && placement.placement_incarnation == runtime.placement_incarnation
+                && placement.validator_account_id == runtime.validator_account_id
+                && placement.peer_id == runtime.peer_id
+                && placement.selected_guest_isa == runtime.selected_guest_isa
+                && placement.host_availability.is_available()
+                && runtime.accounted_egress_bytes <= checkpoint.accounted_egress_bytes
+        })
+}
+
 /// Return the greatest globally allocated Soracloud sequence.
 ///
 /// The persisted transactional watermark makes allocation O(1) and permits independently pruned
@@ -725,6 +763,18 @@ pub fn resolve_active_inrou_placement_record(
     service_version: &str,
     current_height: u64,
 ) -> Result<Option<SoraInrouServicePlacementRecordV1>, String> {
+    inrou_placement_record_at(world, service_name, service_version, current_height, true)
+}
+
+// An exhausted or suspended service cannot serve, but still reserves its
+// exact disks and host through the contractual expiry height.
+fn inrou_placement_record_at(
+    world: &impl WorldReadOnly,
+    service_name: &str,
+    service_version: &str,
+    current_height: u64,
+    require_serving: bool,
+) -> Result<Option<SoraInrouServicePlacementRecordV1>, String> {
     let service_name_id = service_name.parse::<Name>().map_err(|error| {
         format!(
             "Inrou placement storage key contains invalid service name `{service_name}`: {error}"
@@ -803,7 +853,12 @@ pub fn resolve_active_inrou_placement_record(
             "active Inrou placement for service `{service_name}` revision `{service_version}` has noncanonical lease-volume economics: {error}"
         )
     })?;
-    if !deployment
+    if deployment.service_lease.as_ref().is_none_or(|lease| {
+        current_height < lease.lease_started_height || current_height >= lease.lease_expires_height
+    }) {
+        return Ok(None);
+    }
+    if require_serving && !deployment
         .hosted_service_lease_active_at(current_height)
         .map_err(|error| {
             format!(
@@ -861,12 +916,8 @@ fn active_inrou_reservation_usage_by_validator(
     for ((service_name, service_version), _record) in
         world.soracloud_inrou_service_placements().iter()
     {
-        let Some(record) = resolve_active_inrou_placement_record(
-            world,
-            service_name,
-            service_version,
-            current_height,
-        )?
+        let Some(record) =
+            inrou_placement_record_at(world, service_name, service_version, current_height, false)?
         else {
             continue;
         };
@@ -990,6 +1041,70 @@ fn inrou_replica_assignment_has_active_capability(
             lane_is_active_for_authority,
         )
 }
+type InrouReservations = BTreeMap<AccountId, ActiveInrouReservationUsage>;
+
+/// Node-local, one-block reservation index for hosted HTTP routing.
+///
+/// This caches only aggregate resource usage. A route must still verify the
+/// active lease, assignment, peer and live advert on every lookup. Transactions
+/// always resolve reservations directly from their own overlay.
+#[derive(Default)]
+pub struct InrouRoutingCache {
+    reservations: std::sync::Mutex<Option<(Hash, Arc<InrouReservations>)>>,
+}
+
+impl InrouRoutingCache {
+    fn reservations_at(
+        &self,
+        tip: Option<Hash>,
+        build: impl FnOnce() -> Result<InrouReservations, String>,
+    ) -> Result<Arc<InrouReservations>, String> {
+        let Some(tip) = tip else {
+            return build().map(Arc::new);
+        };
+        let mut cached = self
+            .reservations
+            .lock()
+            .map_err(|_| "Inrou reservation cache unavailable")?;
+        if let Some((hash, reservations)) = cached.as_ref()
+            && *hash == tip
+        {
+            return Ok(Arc::clone(reservations));
+        }
+        let reservations = Arc::new(build()?);
+        *cached = Some((tip, Arc::clone(&reservations)));
+        Ok(reservations)
+    }
+
+    /// Resolve eligible placements from a single committed view at ingress time.
+    ///
+    /// # Errors
+    /// Fails closed on inconsistent placement or reservation data.
+    pub fn resolve(
+        &self,
+        view: &crate::state::StateView<'_>,
+        service_name: &str,
+        service_version: &str,
+        now_ms: u64,
+    ) -> Result<Vec<SoraInrouReplicaPlacementV1>, String> {
+        let height = u64::try_from(view.height()).map_err(|_| "Inrou block height overflow")?;
+        let world = view.world();
+        resolve_inrou_assignments_with_reservations(
+            world,
+            service_name,
+            service_version,
+            now_ms,
+            height,
+            |lane_id| view.is_lane_active_for_authority(lane_id),
+            || {
+                self.reservations_at(view.latest_block_hash().map(Hash::from), || {
+                    active_inrou_reservation_usage_by_validator(world, height)
+                })
+            },
+        )
+    }
+}
+
 /// Resolve all exact active replica assignments for an active Inrou placement record.
 ///
 /// This is also the validator ledger-mutation authorization boundary. Returned assignments must
@@ -1008,6 +1123,26 @@ pub fn resolve_active_inrou_replica_assignments(
     current_height: u64,
     lane_is_active_for_authority: impl Fn(LaneId) -> bool,
 ) -> Result<Vec<SoraInrouReplicaPlacementV1>, String> {
+    resolve_inrou_assignments_with_reservations(
+        world,
+        service_name,
+        service_version,
+        now_ms,
+        current_height,
+        lane_is_active_for_authority,
+        || active_inrou_reservation_usage_by_validator(world, current_height).map(Arc::new),
+    )
+}
+
+fn resolve_inrou_assignments_with_reservations(
+    world: &impl WorldReadOnly,
+    service_name: &str,
+    service_version: &str,
+    now_ms: u64,
+    current_height: u64,
+    lane_is_active_for_authority: impl Fn(LaneId) -> bool,
+    reservations: impl FnOnce() -> Result<Arc<InrouReservations>, String>,
+) -> Result<Vec<SoraInrouReplicaPlacementV1>, String> {
     let Some(record) = resolve_active_inrou_placement_record(
         world,
         service_name,
@@ -1025,7 +1160,7 @@ pub fn resolve_active_inrou_replica_assignments(
             "active Inrou placement for service `{service_name}` revision `{service_version}` lost its admitted deployment bundle"
         ));
     };
-    let reserved_usage = active_inrou_reservation_usage_by_validator(world, current_height)?;
+    let reserved_usage = reservations()?;
     Ok(record
         .placements
         .into_iter()
@@ -1180,7 +1315,7 @@ pub struct SoracloudRuntimeServicePlan {
     /// Canonical block height when hosted-service routing/materialization expires.
     #[norito(required)]
     pub lease_expires_height: Option<u64>,
-    /// Remaining prepaid runtime balance estimated at snapshot build time.
+    /// Remaining operator-authorized runtime quota at snapshot build time.
     #[norito(required)]
     pub remaining_runtime_balance: Option<Quantity>,
     /// Number of committed service config entries projected into runtime materialization.
@@ -2076,6 +2211,49 @@ mod tests {
             .insert(validator_account_id.clone(), capability);
         (world, service_name, service_version, validator_account_id)
     }
+    #[test]
+    fn inrou_retired_reporter_allowance_never_accrues_after_one_window() {
+        let window =
+            iroha_data_model::soracloud::SORA_SERVICE_LEASE_MAX_EGRESS_BYTES_PER_REPORTER_BLOCK_V1;
+        assert_eq!(maximum_reporter_delta(0, true), 0);
+        assert_eq!(maximum_reporter_delta(1, true), window);
+        assert_eq!(maximum_reporter_delta(u64::MAX, true), window);
+        assert_eq!(maximum_reporter_delta(2, false), 2 * window);
+    }
+
+    #[test]
+    fn inrou_routing_index_is_scoped_to_the_exact_committed_block() {
+        let cache = InrouRoutingCache::default();
+        let first = Some(Hash::new(b"first"));
+        let replacement = Some(Hash::new(b"replacement"));
+        let a = cache
+            .reservations_at(first, || Ok(BTreeMap::new()))
+            .expect("first index");
+        let b = cache
+            .reservations_at(first, || Err("unexpected rebuild".into()))
+            .expect("reuse");
+        assert!(Arc::ptr_eq(&a, &b));
+        assert!(
+            cache
+                .reservations_at(None, || Err("uncommitted".into()))
+                .is_err()
+        );
+        assert!(
+            cache
+                .reservations_at(replacement, || Err("bad placement".into()))
+                .is_err()
+        );
+        let c = cache
+            .reservations_at(replacement, || Ok(BTreeMap::new()))
+            .expect("retry");
+        assert!(!Arc::ptr_eq(&a, &c));
+        assert!(
+            cache
+                .reservations_at(first, || Err("no stale reuse".into()))
+                .is_err()
+        );
+    }
+
     #[test]
     fn active_inrou_resolver_requires_available_exact_allowlisted_physical_host() {
         let (mut world, service_name, service_version, validator_account_id) =

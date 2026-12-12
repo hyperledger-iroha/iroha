@@ -40,6 +40,7 @@ mod native_game_capture;
 pub(crate) mod parameters;
 pub(crate) mod parliament_runtime_enactment;
 mod retirement;
+pub(crate) mod sccp;
 mod service_addition;
 
 use std::{
@@ -153,6 +154,10 @@ pub struct ReleaseCatalog {
     pub(super) restricted_read_compositions: BTreeMap<DefinitionId, AdditionDefinitions>,
     /// Native bundles that answer `iroha.custom` and their multisig registration successors.
     pub(super) multisig_registration_compositions: BTreeMap<DefinitionId, AdditionDefinitions>,
+    /// Compiled predecessor bundles with all SoraFS reliability entrypoints.
+    pub(super) sorafs_reliability_compositions: BTreeMap<DefinitionId, AdditionDefinitions>,
+    /// Compiled SCCP accounting owners keyed by the exact monetary predecessor bundle.
+    sccp_risk_compositions: BTreeMap<DefinitionId, AdditionDefinitions>,
     /// Reviewed predecessor ledger owner to its unique compiled Spartan composition.
     pub(crate) spartan_predecessors: BTreeMap<DefinitionId, AdditionDefinitions>,
     /// The kernel lifecycle addition composed over each compiled predecessor family, by the
@@ -614,6 +619,8 @@ impl ReleaseCatalog {
             migrations: BTreeMap::new(),
             restricted_read_compositions: BTreeMap::new(),
             multisig_registration_compositions: BTreeMap::new(),
+            sorafs_reliability_compositions: BTreeMap::new(),
+            sccp_risk_compositions: BTreeMap::new(),
             spartan_predecessors: BTreeMap::new(),
             runtime_lifecycle_compositions: BTreeMap::new(),
             deferred_consent_compositions: BTreeMap::new(),
@@ -826,7 +833,9 @@ impl ReleaseCatalog {
                 || addition.module == additions::CHILD_ADMIN.module
                 || addition.module == additions::GENERIC_CARRIER_ARTIFACTS.module
                 || addition.module == additions::MULTISIG_REGISTRATION.module
+                || addition.module == additions::SCCP_RISK.module
                 || addition.module == additions::PRIVATE_SWAP.module
+                || addition.module == additions::SORAFS_RELIABILITY.module
                 || addition.module == additions::CONTRACT_LIFECYCLE.module;
             let (storage_dependencies, interface_dependencies) = if addition.module
                 == additions::NATIVE_GAME_CAPTURE.module
@@ -901,6 +910,8 @@ impl ReleaseCatalog {
         super::restricted_dataspace_read::compile(&mut catalog)?;
         // Before the services additions, which compose every native implementation of a family.
         super::multisig_registration::compile(&mut catalog)?;
+        super::sorafs_reliability::compile(&mut catalog)?;
+        catalog.compile_sccp_risk()?;
         catalog.compile_runtime_lifecycle_compositions()?;
         let mut state_fields = Vec::new();
         flatten(
@@ -922,6 +933,7 @@ impl ReleaseCatalog {
         catalog.publish(super::keyed_state::descriptor())?;
         catalog.publish(super::state_row_permission::descriptor())?;
         catalog.publish(super::state_scope_permission::descriptor())?;
+        catalog.publish(super::soracloud_service_permission::descriptor())?;
         catalog.publish(super::content_publish_permission::descriptor())?;
         catalog.compile_deferred_consent()?;
         catalog.compile_runtime_lifecycle_after_deferred()?;
@@ -947,7 +959,12 @@ impl ReleaseCatalog {
         catalog.compile_generic_carriers()?;
         // Every native bundle of the release now exists.
         super::multisig_registration::compile(&mut catalog)?;
+        super::sorafs_reliability::compile(&mut catalog)?;
+        catalog.compile_sccp_risk()?;
         catalog.publish_migrations(migrations)?;
+        catalog.publish_sccp_profiles(
+            &iroha_sccp::light_client::profile::SccpLcProfileCatalogV1::compiled(),
+        )?;
 
         Ok(catalog)
     }
@@ -1477,6 +1494,11 @@ impl ReleaseCatalog {
             .ok_or_else(|| fail("not an addition of this release".to_owned()))?;
         let addition = if module == additions::KAGEMUSHA_SPARTAN.module {
             self.spartan_for_selection(current)?
+        } else if module == additions::SCCP_RISK.module {
+            self.sccp_risk_for(current)?
+        } else if module == additions::SORAFS_RELIABILITY.module {
+            selected_addition = super::sorafs_reliability::for_selection(self, current)?;
+            &selected_addition
         } else if module == additions::RESTRICTED_DATASPACE_READ.module {
             selected_addition = super::restricted_dataspace_read::for_selection(self, current)?;
             &selected_addition
@@ -1546,6 +1568,10 @@ impl ReleaseCatalog {
 
         let predecessor_wire = if module == additions::RESTRICTED_DATASPACE_READ.module {
             Some("iroha.grant")
+        } else if module == additions::SCCP_RISK.module {
+            Some(additions::SCCP_RISK.rebinds[0])
+        } else if module == additions::SORAFS_RELIABILITY.module {
+            Some(additions::SORAFS_RELIABILITY.rebinds[0])
         } else if module == additions::KAGEMUSHA_SPARTAN.module {
             Some(iroha_data_model::isi::kagemusha_wallet::KagemushaWalletLedgerV1::WIRE_ID)
         } else if module == additions::MULTISIG_REGISTRATION.module {
@@ -1728,6 +1754,27 @@ impl ReleaseCatalog {
             implementation.services_profile = services;
             let id = self.publish(DefinitionDescriptorV1::Implementation(implementation))?;
             replacements.insert(binding.implementation, id);
+        }
+        // The SCCP verifier is an active hook with no instruction binding.
+        for id in self.selected_sccp_verifiers(current) {
+            if current
+                .restrictions
+                .iter()
+                .any(|entry| entry.definition == id)
+            {
+                return Err(CatalogError::UnsupportedServices(id));
+            }
+            let Some(DefinitionDescriptorV1::Implementation(mut hook)) =
+                self.definitions.get(&id).cloned()
+            else {
+                return Err(CatalogError::UnsupportedServices(id));
+            };
+            hook.services_profile = services;
+            let replacement = DefinitionDescriptorV1::Implementation(hook).id()?;
+            if !self.definitions.contains_key(&replacement) {
+                return Err(CatalogError::UnsupportedServices(replacement));
+            }
+            replacements.insert(id, replacement);
         }
         for active in &mut successor.active {
             if let Some(replacement) = replacements.get(active) {

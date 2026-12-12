@@ -85,6 +85,7 @@ class EscrowValue:
         if self.kind == "Quantity":
             if not isinstance(self.value, str) or not self.value:
                 raise TypeError("Quantity escrow value must be a canonical quantity string")
+            _normalize_quantity(self.value)
             return
         raise ValueError("escrow value kind must be Bool, Text, or Quantity")
 
@@ -128,6 +129,7 @@ class OracleCondition:
         elif self.predicate_kind == "QuantityAtMost":
             if not isinstance(self.predicate_value, str) or not self.predicate_value:
                 raise TypeError("QuantityAtMost predicate requires a quantity string")
+            _normalize_quantity(self.predicate_value)
         else:
             raise ValueError("predicate kind must be Equals or QuantityAtMost")
 

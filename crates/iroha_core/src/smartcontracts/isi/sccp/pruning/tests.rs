@@ -252,6 +252,24 @@ fn pruning_sparse_generations_and_anchor_roots_each_stop_after_eight() {
 }
 
 #[test]
+fn pruning_keeps_the_handoff_chunk_of_the_oldest_retained_successor() {
+    // The old generation retires in this pass. Its last result can still prove
+    // installation of generation 3, even when that result closed a full chunk.
+    for (start, keep) in [(4_097, true), (4_098, false)] {
+        let predecessor = ended(2, start - 2);
+        let successor = sample_generation_at(3, start);
+        let state = seeded(&[predecessor, successor], 3, u64::MAX, 2);
+        let mut block = state.block(header(8_195));
+        let mut tx = block.transaction();
+        prune(&mut tx).unwrap();
+        assert!(!store::committee_generations::contains(&*tx.world, &2));
+        assert!(store::committee_generations::contains(&*tx.world, &3));
+        assert_eq!(store::anchor_chunks::contains(&*tx.world, &0), keep);
+        assert!(store::anchor_chunks::contains(&*tx.world, &1));
+    }
+}
+
+#[test]
 fn pruning_anchor_boundary_uses_minimum_retained_start_and_is_strict() {
     let first = ended(7, 12_288);
     let current = sample_generation_at(20, 8_192);

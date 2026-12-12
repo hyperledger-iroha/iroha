@@ -20,6 +20,7 @@ pub(crate) mod evidence_viewer_runtime;
 pub mod gateway;
 #[cfg(feature = "app_api")]
 pub(crate) mod gateway_compliance_api;
+pub(crate) mod gateway_errors;
 pub mod gc;
 #[cfg(feature = "app_api")]
 pub(crate) mod hedging_billing_api;
@@ -301,6 +302,10 @@ impl ForwardedAdmissionFixture {
         }
     }
 }
+
+/// Unsigned plans for supplemental replication from terminal repair evidence.
+#[cfg(feature = "app_api")]
+pub(crate) mod repair_plan;
 
 /// Authenticated chunks for current finalized native repair leases.
 pub(crate) mod repair_source;

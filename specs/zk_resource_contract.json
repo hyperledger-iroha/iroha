@@ -978,12 +978,22 @@
       },
       "inclusive": true,
       "fixed": true,
-      "framing": "The largest step between consecutive signer counts measured over every supported algorithm, at the four-byte outer length prefixes of a transaction within the protocol transport limit; it includes the three-byte prefix growth the steady ML-DSA-87 step (17,082) can add.",
+      "framing": "The ML-DSA-87 multisig authority and raw witness cost 3 times the 2,592-byte key width. The indexed entry costs twice the 4,627-byte signature width, with 52 bytes of framing and up to 3 bytes of prefix growth. Both direct privacy submissions and private-settlement continuation reservations use this signer allowance.",
       "enforcement": [
         {
           "stage": "follower",
           "path": "crates/iroha_data_model/src/parameter/system/resource_coherence.rs",
-          "contains": ".checked_mul(MAX_TRANSACTION_SIGNER_BYTES)?"
+          "contains": "base_bytes.checked_add(signers.checked_mul(MAX_TRANSACTION_SIGNER_BYTES)?)"
+        },
+        {
+          "stage": "follower",
+          "path": "crates/iroha_data_model/src/parameter/system/resource_coherence.rs",
+          "contains": "transaction_bytes_with_signers(base_bytes, max_signatures.get())"
+        },
+        {
+          "stage": "follower",
+          "path": "crates/iroha_data_model/src/nexus/private_settlement/carrier_envelope.rs",
+          "contains": "transaction_bytes_with_signers( bytes, PRIVATE_SETTLEMENT_MAX_CARRIER_SIGNERS_V1 as u64, )"
         }
       ],
       "tests": [
@@ -997,26 +1007,30 @@
         {
           "path": "crates/iroha_data_model/src/parameter/system/resource_coherence.rs",
           "name": "privacy_action_context_exact_and_one_over_transaction_cap_and_signatures"
+        },
+        {
+          "path": "crates/iroha_core/src/private_settlement/carrier.rs",
+          "name": "signed_prepare_registration_binds_barrier_fee_and_complete_transaction"
         }
       ]
     },
     {
       "id": "transaction.maximal_action_framing_bytes",
       "group": "transaction",
-      "what": "Canonical bytes of a signed transaction carrying one privacy action beyond the action envelope and the per-signer bytes: the Submit and executable framing, security domain, creation time, lifetime and nonce, the authority fee intent with its Nexus and PipelineGas charge limits at their largest amounts and a gas bound, the tx_sequence and expires_at_height metadata that the governed require_sequence and require_height_ttl flags make mandatory (both at u64::MAX, so the bound holds whatever the flags say), no attachments, and the signature and authority framing.",
+      "what": "Fixed transaction context beyond one direct privacy action and the per-signer allowance. Covers the executable, security domain, creation time, lifetime, nonce, authority fee intent with maximum Nexus and PipelineGas limits and a gas bound, tx_sequence and expires_at_height at u64::MAX, primary signature, authority framing and the required signed X.509 attachment framing.",
       "unit": "bytes",
-      "value": 9852,
+      "value": 10169,
       "source": "constant",
       "class": "consensus",
       "owner": {
         "path": "crates/iroha_data_model/src/parameter/system/resource_coherence.rs",
         "symbol": "MAXIMAL_ACTION_TRANSACTION_FRAMING_BYTES",
         "kind": "const",
-        "expr": "9_852"
+        "expr": "9_852 + 317"
       },
       "inclusive": true,
       "fixed": true,
-      "framing": "The largest one-signer remainder beyond the envelope (26,937 bytes, ML-DSA-87, with both flag-required metadata entries) less the per-signer bytes, at the four-byte outer length prefixes of a transaction within the protocol transport limit.",
+      "framing": "The largest inline one-signer context (26,937 bytes for ML-DSA-87) less 17,085 bytes gives 9,852. At the widest required prefixes, X.509 adds 317 bytes beyond its charged request frame and raw proof. With sixteen identical ML-DSA-87 signers the measured contexts are 283,493 bytes for X.509 and 283,176 for the inline envelope.",
       "enforcement": [
         {
           "stage": "follower",
@@ -13212,7 +13226,12 @@
         {
           "stage": "follower",
           "path": "crates/iroha_core/src/resource_coherence.rs",
-          "contains": "validate_successor_resource_limits( committed_height, parameters.transaction().max_tx_bytes(), parameters.transaction().max_signatures(), next_cap, after_next_cap, world.privacy_consensus_policy(), parameters .custom() .contains_key(iroha_data_model::privacy::PrivateSettlementPolicyV1::parameter_id()) .then_some(&private_policy), world .private_settlement_staged_locks() .iter() .next() .is_some(), )"
+          "contains": "validate_policy_with_caps(world, committed_height, next_cap, after_next_cap)"
+        },
+        {
+          "stage": "follower",
+          "path": "crates/iroha_core/src/resource_coherence.rs",
+          "contains": "validate_policy_with_caps(world, committed_height, next, after_next)"
         },
         {
           "stage": "follower",
@@ -13293,7 +13312,7 @@
     {
       "id": "privacy_action_context_fits_transaction",
       "expr": "proof.privacy_max_action_bytes + transaction.maximal_action_framing_bytes + transaction.max_signatures * transaction.max_signer_bytes <= transaction.max_tx_bytes",
-      "why": "One maximal privacy action and its required context fit the transaction cap: the action envelope (at most max_action_bytes, which holds the proof, the whole statement and the envelope allowance), the measured transaction framing with the admissible authority fee intent, lifetime and nonce and the tx_sequence and expires_at_height metadata the governed require_sequence and require_height_ttl flags make mandatory (measured at u64::MAX, so the relation holds whatever the flags say), and the measured worst bytes of each permitted signer. Admitted signing algorithms are node-local, so the per-signer term is the largest algorithm's. Pure policy checks and the executed-genesis, governance and restore hooks check every successor height's privacy profile against the committed transaction and signature caps, with exact and one-over tests at each; a rejected candidate changes no parameter. At the defaults it needs 9,983,052 of the 10,485,760 bytes, and the largest signature cap the default transaction cap admits is 45.",
+      "why": "One maximal direct action and its required context must fit the transaction cap at each effective height. The action charge is the inline envelope or the X.509 request frame plus its raw proof. The fixed term covers the larger framing, including the signed attachment with transaction-authority binding. The signer term covers ML-DSA-87 regardless of local backends. Executed genesis, governance and snapshot restore apply the same checked calculation to current and pending limits. At defaults the bound is 9,983,369 of 10,485,760 bytes. The largest signature cap the default transaction cap admits is 45.",
       "expect": {
         "today": "holds",
         "x2_target": "holds"
@@ -13332,6 +13351,10 @@
           "features": [
             "privacy-exact12-conformance"
           ]
+        },
+        {
+          "path": "crates/iroha_core/src/resource_coherence/tests.rs",
+          "name": "final_and_restored_policies_reserve_the_signed_x509_context_at_the_same_height"
         }
       ],
       "enforcement": [
@@ -13348,7 +13371,12 @@
         {
           "stage": "follower",
           "path": "crates/iroha_core/src/resource_coherence.rs",
-          "contains": "validate_successor_resource_limits( committed_height, parameters.transaction().max_tx_bytes(), parameters.transaction().max_signatures(), next_cap, after_next_cap, world.privacy_consensus_policy(), parameters .custom() .contains_key(iroha_data_model::privacy::PrivateSettlementPolicyV1::parameter_id()) .then_some(&private_policy), world .private_settlement_staged_locks() .iter() .next() .is_some(), )"
+          "contains": "validate_policy_with_caps(world, committed_height, next_cap, after_next_cap)"
+        },
+        {
+          "stage": "follower",
+          "path": "crates/iroha_core/src/resource_coherence.rs",
+          "contains": "validate_policy_with_caps(world, committed_height, next, after_next)"
         },
         {
           "stage": "follower",

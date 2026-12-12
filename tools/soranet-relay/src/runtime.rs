@@ -1,5 +1,6 @@
 //! Runtime orchestration for the relay daemon.
 #![allow(unexpected_cfgs)]
+mod preauth;
 use bytes::Bytes;
 use iroha_crypto::{
     Algorithm, KeyPair, PrivateKey, PublicKey,
@@ -8,11 +9,11 @@ use iroha_crypto::{
             RelayCertificateBundleV2, leaf_certificate_spki_sha256, select_vpn_endpoint,
         },
         constant_rate::{
-            CONSTANT_RATE_CELL_BYTES, CONSTANT_RATE_MAX_PAYLOAD_BYTES,
-            CellClass as AuthenticatedCellClass, ConstantRateError, ConstantRateOpener,
-            ConstantRateReceivePacer, ConstantRateSealer,
+            CONSTANT_RATE_CELL_BYTES, CONSTANT_RATE_DELIVERY_WINDOW,
+            CONSTANT_RATE_MAX_PAYLOAD_BYTES, CellClass as AuthenticatedCellClass,
+            ConstantRateError, ConstantRateOpener, ConstantRateReceivePacer, ConstantRateSealer,
             FixedRateScheduler as AuthenticatedFixedRateScheduler, MuxChannel, MuxFlags, MuxFrame,
-            QueueDepths as AuthenticatedQueueDepths, codec as constant_rate_codec,
+            QueueDepths as AuthenticatedQueueDepths, TickKind, codec as constant_rate_codec,
         },
         handshake::{
             ClientHelloMetadata, DEFAULT_TLS_SERVER_NAME, HandshakeSuite,
@@ -301,9 +302,7 @@ const ADMIN_REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 const ADMIN_RESPONSE_TIMEOUT: Duration = Duration::from_secs(5);
 const ADMIN_MAX_HEADER_BYTES_V1: usize = 16 * 1024;
 const ADMIN_MAX_CONCURRENT_CONNECTIONS_V1: usize = 64;
-// A permit is held from validated `Incoming` admission through both the TLS
-// and signed SoraNet application handshakes. This bounds unauthenticated work
-// even when peers stop advancing after address validation.
+// A pending slot spans address validation through circuit registry admission.
 const QUIC_MAX_PENDING_HANDSHAKES_V1: usize = 64;
 // Argon2 and ML-DSA admission verification must never execute on Tokio's
 // reactor threads. Keep this process-wide corridor deliberately smaller than
@@ -320,6 +319,8 @@ const QUIC_TOTAL_INCOMING_BUFFER_BYTES_V1: u64 =
     QUIC_INCOMING_BUFFER_BYTES_V1 * QUIC_MAX_INCOMING_V1 as u64;
 const QUIC_MAX_BIDI_STREAMS_V1: u32 = 32;
 const QUIC_MAX_UNI_STREAMS_V1: u32 = 8;
+// One credential and one ClientHello, including their two length prefixes.
+const QUIC_PREAUTH_RECEIVE_WINDOW_BYTES_V1: u32 = 2 * (MAX_HANDSHAKE_FRAME_LEN as u32 + 2);
 const QUIC_STREAM_RECEIVE_WINDOW_BYTES_V1: u32 = 256 * 1024;
 const QUIC_CONNECTION_RECEIVE_WINDOW_BYTES_V1: u32 = 4 * 1024 * 1024;
 const QUIC_SEND_WINDOW_BYTES_V1: u64 = 4 * 1024 * 1024;
@@ -620,7 +621,7 @@ fn abort_constant_rate_task(task: Option<JoinHandle<()>>) {
 
 const STRICT_CONSTANT_RATE_CLOSE_CODE: u32 = 0x53_4e_01;
 const STRICT_CONSTANT_RATE_RECEIVE_GRACE_TICKS: u32 = 8;
-const QUIC_DEPENDENCY_BLOCK_REASON: &str = "SoraNet relay QUIC is unavailable pending transport requalification of locked quinn-proto 0.11.18; dependency memory and panic fixes alone do not establish authenticated transport, resource, or interoperability qualification";
+const QUIC_DEPENDENCY_BLOCK_REASON: &str = "SoraNet relay QUIC is unavailable pending transport requalification of locked quinn-proto 0.11.19; dependency memory and panic fixes alone do not establish authenticated transport, resource, or interoperability qualification";
 
 fn validate_shipping_quinn_dependency() -> Result<(), RelayError> {
     Err(RelayError::Quic(QUIC_DEPENDENCY_BLOCK_REASON.to_owned()))
@@ -745,7 +746,8 @@ fn spawn_strict_constant_rate_transport(
     let receive_deadline = strict_constant_rate_receive_deadline(tick_duration);
     let queue_capacity = maximum_lanes.saturating_mul(4);
     let (outbound, outbound_rx) = mpsc::channel(queue_capacity);
-    let (inbound_tx, inbound) = mpsc::channel(queue_capacity);
+    // A single successful repair can release a full contiguous window.
+    let (inbound_tx, inbound) = mpsc::channel(queue_capacity + CONSTANT_RATE_DELIVERY_WINDOW);
     let supervisor_connection = connection.clone();
     let task = tokio::spawn(async move {
         let send = run_strict_constant_rate_sender(
@@ -814,12 +816,10 @@ async fn run_strict_constant_rate_sender(
                     return Err(StrictConstantRateRuntimeError::DatagramUnavailable);
                 }
                 let depths = scheduler.queue_depths();
-                let frame = scheduler.next_frame();
-                let is_cover = frame.channel == MuxChannel::Cover;
-                let payload = sealer.seal(&frame)?.encode();
-                connection.send_datagram(Bytes::copy_from_slice(&payload))?;
+                let (cell, kind) = sealer.seal_tick(|| scheduler.next_frame())?;
+                connection.send_datagram(Bytes::copy_from_slice(&cell.encode()))?;
                 total_sent = total_sent.saturating_add(1);
-                if is_cover {
+                if kind == TickKind::Cover {
                     cover_sent = cover_sent.saturating_add(1);
                 }
                 record_authenticated_constant_rate_metrics(
@@ -871,8 +871,9 @@ async fn run_strict_constant_rate_receiver(
     let mut pacing =
         ConstantRateReceivePacer::new(tick_duration).expect("strict profile tick is non-zero");
     let mut first_cell_at = None;
+    let mut expires = TokioInstant::now() + receive_deadline;
     loop {
-        let datagram = timeout(receive_deadline, connection.read_datagram())
+        let datagram = tokio::time::timeout_at(expires, connection.read_datagram())
             .await
             .map_err(|_| StrictConstantRateRuntimeError::ReceiveTickMissing {
                 deadline: receive_deadline,
@@ -882,14 +883,17 @@ async fn run_strict_constant_rate_receiver(
         if !pacing.admit(arrived_at.saturating_duration_since(first_cell_at)) {
             return Err(StrictConstantRateRuntimeError::ReceiveRateExceeded);
         }
-        let frame = opener.open(&datagram)?;
-        lifecycle.accept(&frame)?;
-        if frame.channel == MuxChannel::Cover {
-            continue;
+        let ready = match opener.open(&datagram) {
+            Err(ConstantRateError::Replay) => continue,
+            other => other?,
+        };
+        expires = TokioInstant::now() + receive_deadline;
+        for frame in ready {
+            lifecycle.accept(&frame)?;
+            inbound
+                .try_send(frame)
+                .map_err(|_| StrictConstantRateRuntimeError::IncomingQueueUnavailable)?;
         }
-        inbound
-            .try_send(frame)
-            .map_err(|_| StrictConstantRateRuntimeError::IncomingQueueUnavailable)?;
     }
 }
 fn strict_constant_rate_receive_deadline(tick_duration: Duration) -> Duration {
@@ -3902,18 +3906,16 @@ impl RelayRuntime {
         Ok(())
     }
     async fn accept_loop(&self, endpoint: Endpoint) -> Result<(), RelayError> {
-        let handshake_permits = Arc::new(Semaphore::new(QUIC_MAX_PENDING_HANDSHAKES_V1));
+        let pending = preauth::PendingHandshakes::new(
+            self.config.congestion_config().max_circuits_per_client,
+        );
         while let Some(incoming) = endpoint.accept().await {
             let Some(incoming) = Self::require_validated_quic_address(incoming) else {
                 continue;
             };
-            let Some(handshake_permit) = Self::try_quic_handshake_permit(&handshake_permits) else {
+            let Some(handshake_permit) = pending.acquire(incoming.remote_address()) else {
                 self.metrics.record_capacity_reject();
                 incoming.refuse();
-                warn!(
-                    limit = QUIC_MAX_PENDING_HANDSHAKES_V1,
-                    "refusing QUIC connection: pending-handshake capacity reached"
-                );
                 continue;
             };
             let context = self.circuit_context();
@@ -3933,27 +3935,133 @@ impl RelayRuntime {
         }
         None
     }
-    fn try_quic_handshake_permit(permits: &Arc<Semaphore>) -> Option<OwnedSemaphorePermit> {
-        Arc::clone(permits).try_acquire_owned().ok()
+    // Charge the validated source once, before allocating a TLS connection.
+    // TLS failures and clients that stall before ClientHello still consume quota.
+    fn begin_validated_handshake(
+        context: &CircuitContext,
+        remote: SocketAddr,
+    ) -> Option<crate::dos::AttemptContext> {
+        let metrics = &context.metrics;
+        let privacy = &context.privacy;
+        let privacy_events = &context.privacy_events;
+        let mode = context.mode;
+        let privacy_mode: SoranetPrivacyModeV1 = mode.into();
+        let descriptor_commit =
+            (!context.descriptor_commit.is_empty()).then(|| context.descriptor_commit.as_slice());
+        match context.dos.begin(remote, descriptor_commit) {
+            Ok(attempt) => Some(attempt),
+            Err(throttle) => {
+                metrics.record_throttled();
+                let event_time = SystemTime::now();
+                let throttle_audit = match throttle.reason {
+                    ThrottleReason::RemoteQuota => {
+                        metrics.record_remote_quota_throttle();
+                        privacy.record_throttle(event_time, ThrottleScope::RemoteQuota);
+                        privacy.record_gar_category(event_time, "throttle.remote_quota");
+                        privacy.record_throttle_cooldown(event_time, throttle.cooldown);
+                        privacy_events.record_throttle(
+                            privacy_mode,
+                            event_time,
+                            SoranetPrivacyThrottleScopeV1::from(ThrottleScope::RemoteQuota),
+                        );
+                        privacy_events.record_gar_category(
+                            privacy_mode,
+                            event_time,
+                            "throttle.remote_quota",
+                        );
+                        let limits = context.dos.remote_quota_limits();
+                        Some(ThrottleAudit {
+                            scope: "per_remote",
+                            cooldown: Some(throttle.cooldown),
+                            window: Some(limits.window()),
+                            burst_limit: Some(limits.burst()),
+                            max_entries: Some(limits.max_entries()),
+                            observed_gap: None,
+                        })
+                    }
+                    ThrottleReason::Emergency => {
+                        // DoSControls already counted this emergency refusal.
+                        privacy.record_throttle(event_time, ThrottleScope::Emergency);
+                        privacy.record_gar_category(event_time, "throttle.emergency");
+                        privacy.record_throttle_cooldown(event_time, throttle.cooldown);
+                        privacy_events.record_throttle(
+                            privacy_mode,
+                            event_time,
+                            SoranetPrivacyThrottleScopeV1::from(ThrottleScope::Emergency),
+                        );
+                        privacy_events.record_gar_category(
+                            privacy_mode,
+                            event_time,
+                            "throttle.emergency",
+                        );
+                        Some(ThrottleAudit {
+                            scope: "emergency_consensus",
+                            cooldown: Some(throttle.cooldown),
+                            window: None,
+                            burst_limit: None,
+                            max_entries: None,
+                            observed_gap: None,
+                        })
+                    }
+                };
+                warn!(
+                    mode = mode.as_label(),
+                    reason = %throttle.reason,
+                    cooldown_secs = throttle.cooldown.as_secs_f32(),
+                    "handshake throttled by abuse controls"
+                );
+                let reason = format!(
+                    "dos throttle ({}, cooldown {}s)",
+                    throttle.reason,
+                    throttle.cooldown.as_secs()
+                );
+                if let Some(logger) = context.compliance.as_ref()
+                    && let Err(error) = logger.log_handshake_reject(
+                        remote,
+                        mode,
+                        descriptor_commit,
+                        &reason,
+                        throttle_audit,
+                        None,
+                        &[],
+                    )
+                {
+                    warn!(%error, "failed to write compliance log entry");
+                }
+                None
+            }
+        }
     }
     async fn handle_incoming(
         incoming: Incoming,
         context: CircuitContext,
-        handshake_permit: OwnedSemaphorePermit,
+        handshake_permit: preauth::PendingHandshake,
     ) {
         let metrics = Arc::clone(&context.metrics);
         let privacy = Arc::clone(&context.privacy);
         let privacy_events = Arc::clone(&context.privacy_events);
         let mode = context.mode;
         let privacy_mode: SoranetPrivacyModeV1 = mode.into();
+        let Some(attempt) = Self::begin_validated_handshake(&context, incoming.remote_address())
+        else {
+            incoming.refuse();
+            return;
+        };
         match incoming.accept() {
             Ok(connecting) => match timeout(QUIC_TLS_HANDSHAKE_TIMEOUT, connecting).await {
                 Ok(Ok(connection)) => {
                     let remote = connection.remote_address();
+                    if !handshake_permit.matches(remote) {
+                        metrics.record_failure();
+                        connection.close(0u32.into(), b"address changed");
+                        return;
+                    }
                     info!(mode = mode.as_label(), "accepted SoraNet connection");
-                    Self::establish_circuit(connection, context, remote, handshake_permit).await;
+                    Self::establish_circuit(connection, context, remote, handshake_permit, attempt)
+                        .await;
                 }
                 Ok(Err(error)) => {
+                    context.dos.record_failure(&attempt, attempt.elapsed());
                     metrics.record_failure();
                     let now = SystemTime::now();
                     privacy.record_circuit_rejected(now, RejectReason::Other, None);
@@ -3967,6 +4075,7 @@ impl RelayRuntime {
                     warn!(%error, "QUIC handshake failed");
                 }
                 Err(_) => {
+                    context.dos.record_timeout(&attempt, attempt.elapsed());
                     metrics.record_failure();
                     let now = SystemTime::now();
                     privacy.record_circuit_rejected(now, RejectReason::Other, None);
@@ -4002,7 +4111,8 @@ impl RelayRuntime {
         connection: Connection,
         context: CircuitContext,
         remote: SocketAddr,
-        handshake_permit: OwnedSemaphorePermit,
+        handshake_permit: preauth::PendingHandshake,
+        attempt: crate::dos::AttemptContext,
     ) {
         let metrics = Arc::clone(&context.metrics);
         let privacy = Arc::clone(&context.privacy);
@@ -4185,90 +4295,6 @@ impl RelayRuntime {
             },
             None => None,
         };
-        let attempt = match context.dos.begin(remote, descriptor_commit) {
-            Ok(attempt) => attempt,
-            Err(throttle) => {
-                metrics.record_throttled();
-                let event_time = SystemTime::now();
-                let throttle_audit = match throttle.reason {
-                    ThrottleReason::RemoteQuota => {
-                        metrics.record_remote_quota_throttle();
-                        privacy.record_throttle(event_time, ThrottleScope::RemoteQuota);
-                        privacy.record_gar_category(event_time, "throttle.remote_quota");
-                        privacy.record_throttle_cooldown(event_time, throttle.cooldown);
-                        privacy_events.record_throttle(
-                            privacy_mode,
-                            event_time,
-                            SoranetPrivacyThrottleScopeV1::from(ThrottleScope::RemoteQuota),
-                        );
-                        privacy_events.record_gar_category(
-                            privacy_mode,
-                            event_time,
-                            "throttle.remote_quota",
-                        );
-                        let limits = context.dos.remote_quota_limits();
-                        Some(ThrottleAudit {
-                            scope: "per_remote",
-                            cooldown: Some(throttle.cooldown),
-                            window: Some(limits.window()),
-                            burst_limit: Some(limits.burst()),
-                            max_entries: Some(limits.max_entries()),
-                            observed_gap: None,
-                        })
-                    }
-                    ThrottleReason::Emergency => {
-                        metrics.record_emergency_throttle();
-                        privacy.record_throttle(event_time, ThrottleScope::Emergency);
-                        privacy.record_gar_category(event_time, "throttle.emergency");
-                        privacy.record_throttle_cooldown(event_time, throttle.cooldown);
-                        privacy_events.record_throttle(
-                            privacy_mode,
-                            event_time,
-                            SoranetPrivacyThrottleScopeV1::from(ThrottleScope::Emergency),
-                        );
-                        privacy_events.record_gar_category(
-                            privacy_mode,
-                            event_time,
-                            "throttle.emergency",
-                        );
-                        Some(ThrottleAudit {
-                            scope: "emergency_consensus",
-                            cooldown: Some(throttle.cooldown),
-                            window: None,
-                            burst_limit: None,
-                            max_entries: None,
-                            observed_gap: None,
-                        })
-                    }
-                };
-                warn!(
-                    mode = mode.as_label(),
-                    reason = %throttle.reason,
-                    cooldown_secs = throttle.cooldown.as_secs_f32(),
-                    "handshake throttled by abuse controls"
-                );
-                let reason = format!(
-                    "dos throttle ({}, cooldown {}s)",
-                    throttle.reason,
-                    throttle.cooldown.as_secs()
-                );
-                if let Some(logger) = context.compliance.as_ref()
-                    && let Err(error) = logger.log_handshake_reject(
-                        remote,
-                        mode,
-                        descriptor_commit,
-                        &reason,
-                        throttle_audit,
-                        None,
-                        &[],
-                    )
-                {
-                    warn!(%error, "failed to write compliance log entry");
-                }
-                connection.close(0u32.into(), b"throttled");
-                return;
-            }
-        };
         let handshake_result = match timeout(
             QUIC_APPLICATION_HANDSHAKE_TIMEOUT,
             Self::perform_handshake(&connection, &context, remote),
@@ -4278,9 +4304,6 @@ impl RelayRuntime {
             Ok(result) => result,
             Err(_) => Err(HandshakeError::Timeout("application handshake")),
         };
-        // Established circuits are bounded separately. Release admission
-        // capacity as soon as the authenticated application handshake ends.
-        drop(handshake_permit);
         match handshake_result {
             Ok(HandshakeOutcome {
                 negotiated,
@@ -4314,6 +4337,18 @@ impl RelayRuntime {
                     metrics.record_failure();
                     warn!(%error, "failed to durably consume VPN helper ticket");
                     connection.close(0u32.into(), b"vpn durable admission failed");
+                    return;
+                }
+                // The relay hello write and durable replay commit may both
+                // outlive directory authority. A consumed ticket stays spent.
+                if ensure_transport_trust_current(
+                    context.transport_trust.as_deref(),
+                    unix_time_ms(SystemTime::now()),
+                )
+                .is_err()
+                {
+                    metrics.record_failure();
+                    connection.close(0u32.into(), b"transport trust expired");
                     return;
                 }
                 let record_key_len = session.session_key.payload().len();
@@ -4518,6 +4553,9 @@ impl RelayRuntime {
                     }
                 };
                 let circuit_id = register_outcome.circuit_id;
+                // No gap in accounting while durable admission is outstanding.
+                // The registry owns the circuit before we release its pending slot.
+                drop(handshake_permit);
                 let active_len = registry.active_len() as u64;
                 let accepted_at = SystemTime::now();
                 privacy.record_circuit_accepted(
@@ -4535,6 +4573,9 @@ impl RelayRuntime {
                 let strict_constant_rate = negotiated
                     .constant_rate
                     .is_some_and(|capability| capability.mode == ConstantRateMode::Strict);
+                if !strict_constant_rate {
+                    preauth::grant_application_credit(&connection);
+                }
                 // Strict fixed-rate cells subsume the older independent padding
                 // loop. Running both would make packet timing payload-dependent.
                 let padding_task = if strict_constant_rate {
@@ -6685,6 +6726,13 @@ impl RelayRuntime {
             context.transport_trust.as_deref(),
             unix_time_ms(SystemTime::now()),
         )?;
+        let transport_tls_server_name = context
+            .transport_trust
+            .as_deref()
+            .map_or(DEFAULT_TLS_SERVER_NAME, |trust| {
+                trust.tls_server_name.as_str()
+            });
+        preauth::check_transport(connection, transport_tls_server_name)?;
         let (mut send, mut recv) =
             match timeout(HANDSHAKE_STREAM_TIMEOUT, connection.accept_bi()).await {
                 Ok(Ok(streams)) => streams,
@@ -6696,7 +6744,6 @@ impl RelayRuntime {
             .as_ref()
             .and_then(|overlay| overlay.helper_ticket_issuer_public_key());
         let mut byte_guard = HandshakeByteGuard::new(&context.metrics);
-        let mut puzzle_verify_micros: Option<u64> = None;
         let puzzle_params = context.dos.current_puzzle_parameters();
         let has_token_policy = context.dos.has_token_policy();
         let mut pending_puzzle_ticket: Option<PowTicket> = None;
@@ -6715,10 +6762,6 @@ impl RelayRuntime {
             Ok(Err(error)) => return Err(error),
             Err(_) => return Err(HandshakeError::Timeout("pow token/ticket")),
         };
-        // The first frame is a bearer credential. Give it a zeroizing owner
-        // before classification so malformed credentials are scrubbed on every
-        // early return.
-        let first_frame = SensitiveBytes::from_vec(first_frame);
         byte_guard.add(first_frame.len() + 2);
         if let Some(issuer_public_key) = helper_ticket_issuer_public_key
             && VpnHelperTicketV1::looks_like(&first_frame)
@@ -6791,65 +6834,6 @@ impl RelayRuntime {
             update_suite_list(&relay_caps_bytes, context.handshake_suites.as_slice(), true)
                 .map_err(HandshakeError::Noise)?;
         let relay_caps_bytes = append_grease_tlvs(relay_caps_bytes, &grease_entries)?;
-        let admission = if let (Some(signed_ticket), Some(public_key)) = (
-            pending_signed_puzzle_ticket.take(),
-            context.dos.signed_ticket_public_key(),
-        ) {
-            let verify_start = Instant::now();
-            let descriptor_commit = Arc::clone(&context.descriptor_commit);
-            let relay_id = context.relay_id;
-            let replay_state = Arc::clone(&context.ticket_replays);
-            let result = run_blocking_admission_work(move || {
-                verify_signed_puzzle_ticket_binding(
-                    &signed_ticket,
-                    public_key.as_slice(),
-                    &puzzle_params,
-                    descriptor_commit.as_slice(),
-                    relay_id.as_slice(),
-                    &transcript_binding,
-                    replay_state.as_ref(),
-                )
-            })
-            .await;
-            let elapsed = verify_start.elapsed();
-            context.metrics.record_puzzle_verify(elapsed);
-            let micros = elapsed.as_micros().min(u128::from(u64::MAX)) as u64;
-            puzzle_verify_micros = Some(micros);
-            result
-        } else if let Some(ticket) = pending_puzzle_ticket.take() {
-            let verify_start = Instant::now();
-            let descriptor_commit = Arc::clone(&context.descriptor_commit);
-            let relay_id = context.relay_id;
-            let replay_state = Arc::clone(&context.ticket_replays);
-            let result = run_blocking_admission_work(move || {
-                verify_puzzle_ticket_binding(
-                    &ticket,
-                    &puzzle_params,
-                    descriptor_commit.as_slice(),
-                    relay_id.as_slice(),
-                    &transcript_binding,
-                    replay_state.as_ref(),
-                )
-            })
-            .await;
-            let elapsed = verify_start.elapsed();
-            context.metrics.record_puzzle_verify(elapsed);
-            let micros = elapsed.as_micros().min(u128::from(u64::MAX)) as u64;
-            puzzle_verify_micros = Some(micros);
-            result
-        } else if let Some(token) = admission_token.take() {
-            let dos = Arc::clone(&context.dos);
-            let relay_id = context.relay_id;
-            run_blocking_admission_work(move || {
-                dos.verify_token(&token, &relay_id, &transcript_binding, SystemTime::now())
-                    .map_err(HandshakeError::Token)
-            })
-            .await
-        } else {
-            Ok(())
-        };
-        // Admission must complete before the handshake engine validates or
-        // encapsulates any client ML-KEM material.
         let helper_resume_binding = match vpn_helper_ticket_frame.as_deref() {
             Some(frame) => {
                 let trust = context.transport_trust.as_deref().ok_or_else(|| {
@@ -6867,45 +6851,109 @@ impl RelayRuntime {
             }
             None => None,
         };
-        let transport_tls_server_name = context
-            .transport_trust
-            .as_deref()
-            .map_or(DEFAULT_TLS_SERVER_NAME, |trust| {
-                trust.tls_server_name.as_str()
-            });
-        let (relay_hello, session) = continue_after_admission(admission, || {
-            let mut rng = StdRng::try_from_rng(&mut rand::rngs::SysRng)
-                .expect("OS randomness is unavailable");
-            let runtime_params = NoiseRuntimeParams {
-                descriptor_commit: context.descriptor_commit.as_slice(),
-                client_capabilities: client_hello.client_capabilities(),
-                relay_capabilities: &relay_caps_bytes,
-                kem_id: negotiated.kem.id.code(),
-                sig_id: client_hello.sig_id(),
-                transport_alpn: SORANET_QUIC_ALPN,
-                tls_server_name: transport_tls_server_name,
-                resume_hash: helper_resume_binding.as_ref().map_or_else(
-                    || client_hello.resume_hash(),
-                    |binding| Some(binding.as_slice()),
-                ),
-            };
-            match process_client_hello(
-                &client_frame,
-                &runtime_params,
-                context.relay_authentication_signer.as_ref(),
-                &mut rng,
-            ) {
-                Ok(result) => Ok(result),
-                Err(NoiseHandshakeError::Downgrade {
-                    warnings,
-                    telemetry,
-                }) => Err(HandshakeError::Downgrade {
-                    warnings,
-                    telemetry,
-                }),
-                Err(error) => Err(HandshakeError::Noise(error)),
-            }
-        })?;
+
+        // Keep one physical permit through credential verification, durable
+        // replay checks, ML-KEM and relay signing. A verified credential cannot
+        // lose a second race for worker capacity after it has been consumed.
+        let transport_tls_server_name = transport_tls_server_name.to_owned();
+        let descriptor_commit = Arc::clone(&context.descriptor_commit);
+        let relay_id = context.relay_id;
+        let replay_state = Arc::clone(&context.ticket_replays);
+        let dos = Arc::clone(&context.dos);
+        let metrics = Arc::clone(&context.metrics);
+        let signer = Arc::clone(&context.relay_authentication_signer);
+        let trust = context.transport_trust.clone();
+        let kem_id = negotiated.kem.id.code();
+        let ((relay_hello, session), puzzle_verify_micros) =
+            run_blocking_admission_work(move || {
+                ensure_transport_trust_current(trust.as_deref(), unix_time_ms(SystemTime::now()))?;
+                let puzzle =
+                    pending_signed_puzzle_ticket.is_some() || pending_puzzle_ticket.is_some();
+                let verify_start = Instant::now();
+                let admission = if let Some(signed_ticket) = pending_signed_puzzle_ticket {
+                    let public_key =
+                        dos.signed_ticket_public_key()
+                            .ok_or(HandshakeError::InvalidClient(
+                                "signed ticket verifier unavailable",
+                            ))?;
+                    verify_signed_puzzle_ticket_binding(
+                        &signed_ticket,
+                        public_key.as_slice(),
+                        &puzzle_params,
+                        descriptor_commit.as_slice(),
+                        relay_id.as_slice(),
+                        &transcript_binding,
+                        replay_state.as_ref(),
+                    )
+                } else if let Some(ticket) = pending_puzzle_ticket {
+                    verify_puzzle_ticket_binding(
+                        &ticket,
+                        &puzzle_params,
+                        descriptor_commit.as_slice(),
+                        relay_id.as_slice(),
+                        &transcript_binding,
+                        replay_state.as_ref(),
+                    )
+                } else if let Some(token) = admission_token {
+                    dos.verify_token(&token, &relay_id, &transcript_binding, SystemTime::now())
+                        .map_err(HandshakeError::Token)
+                } else if helper_resume_binding.is_some() {
+                    Ok(())
+                } else {
+                    Err(HandshakeError::InvalidClient(
+                        "missing admission credential",
+                    ))
+                };
+                let puzzle_verify_micros = puzzle.then(|| {
+                    let elapsed = verify_start.elapsed();
+                    metrics.record_puzzle_verify(elapsed);
+                    elapsed.as_micros().min(u128::from(u64::MAX)) as u64
+                });
+                let result = continue_after_admission(admission, || {
+                    ensure_transport_trust_current(
+                        trust.as_deref(),
+                        unix_time_ms(SystemTime::now()),
+                    )?;
+                    let mut rng = StdRng::try_from_rng(&mut rand::rngs::SysRng).map_err(|_| {
+                        HandshakeError::AdmissionWorker("OS randomness unavailable".to_owned())
+                    })?;
+                    let runtime_params = NoiseRuntimeParams {
+                        descriptor_commit: descriptor_commit.as_slice(),
+                        client_capabilities: client_hello.client_capabilities(),
+                        relay_capabilities: &relay_caps_bytes,
+                        kem_id,
+                        sig_id: client_hello.sig_id(),
+                        transport_alpn: SORANET_QUIC_ALPN,
+                        tls_server_name: &transport_tls_server_name,
+                        resume_hash: helper_resume_binding.as_ref().map_or_else(
+                            || client_hello.resume_hash(),
+                            |binding| Some(binding.as_slice()),
+                        ),
+                    };
+                    match process_client_hello(
+                        &client_frame,
+                        &runtime_params,
+                        signer.as_ref(),
+                        &mut rng,
+                    ) {
+                        Ok(result) => Ok(result),
+                        Err(NoiseHandshakeError::Downgrade {
+                            warnings,
+                            telemetry,
+                        }) => Err(HandshakeError::Downgrade {
+                            warnings,
+                            telemetry,
+                        }),
+                        Err(error) => Err(HandshakeError::Noise(error)),
+                    }
+                })?;
+                Ok((result, puzzle_verify_micros))
+            })
+            .await?;
+        ensure_transport_trust_current(
+            context.transport_trust.as_deref(),
+            unix_time_ms(SystemTime::now()),
+        )?;
         match timeout(
             HANDSHAKE_PAYLOAD_TIMEOUT,
             Self::write_handshake_frame(&mut send, &relay_hello),
@@ -6945,7 +6993,7 @@ impl RelayRuntime {
             vpn_helper_ticket_replay,
         })
     }
-    async fn read_handshake_frame(recv: &mut RecvStream) -> Result<Vec<u8>, HandshakeError> {
+    async fn read_handshake_frame(recv: &mut RecvStream) -> Result<SensitiveBytes, HandshakeError> {
         let mut len_buf = [0u8; 2];
         recv.read_exact(&mut len_buf)
             .await
@@ -6954,8 +7002,10 @@ impl RelayRuntime {
         if len > MAX_HANDSHAKE_FRAME_LEN {
             return Err(HandshakeError::FrameTooLarge(len));
         }
-        let mut payload = vec![0u8; len];
-        recv.read_exact(&mut payload)
+        // Own the allocation before the first payload byte arrives. A short
+        // read, timeout or cancelled task may already hold bearer material.
+        let mut payload = SensitiveBytes::from_vec(vec![0u8; len]);
+        recv.read_exact(payload.as_mut_slice())
             .await
             .map_err(HandshakeError::Read)?;
         Ok(payload)
@@ -7519,18 +7569,18 @@ impl RelayRuntime {
     fn quic_transport_config() -> Arc<TransportConfig> {
         let mut transport = TransportConfig::default();
         transport
-            .max_concurrent_bidi_streams(VarInt::from_u32(QUIC_MAX_BIDI_STREAMS_V1))
-            .max_concurrent_uni_streams(VarInt::from_u32(QUIC_MAX_UNI_STREAMS_V1))
+            .max_concurrent_bidi_streams(VarInt::from_u32(1))
+            .max_concurrent_uni_streams(VarInt::from_u32(0))
             .max_idle_timeout(Some(
                 VarInt::from_u32(QUIC_MAX_IDLE_TIMEOUT_MILLIS_V1).into(),
             ))
             .stream_receive_window(VarInt::from_u32(QUIC_STREAM_RECEIVE_WINDOW_BYTES_V1))
-            .receive_window(VarInt::from_u32(QUIC_CONNECTION_RECEIVE_WINDOW_BYTES_V1))
+            .receive_window(VarInt::from_u32(QUIC_PREAUTH_RECEIVE_WINDOW_BYTES_V1))
             .send_window(QUIC_SEND_WINDOW_BYTES_V1)
             .crypto_buffer_size(QUIC_CRYPTO_BUFFER_BYTES_V1)
             // The reachable best-effort path only sends cover DATAGRAMs. Do
             // not advertise unused receive support. Locked Quinn 0.11.12 /
-            // quinn-proto 0.11.18 fixes entry accounting, but shipping QUIC
+            // quinn-proto 0.11.19 fixes entry accounting, but shipping QUIC
             // remains unavailable pending complete transport qualification.
             .datagram_receive_buffer_size(None)
             .datagram_send_buffer_size(QUIC_DATAGRAM_BUFFER_BYTES_V1)
@@ -7649,7 +7699,7 @@ fn ensure_constant_rate_runtime_available(
         .constant_rate
         .is_some_and(|capability| capability.mode == ConstantRateMode::Strict)
     {
-        // Locked Quinn 0.11.12 / quinn-proto 0.11.18 fixes per-entry accounting.
+        // Locked Quinn 0.11.12 / quinn-proto 0.11.19 fixes per-entry accounting.
         // The strict mux must remain unreachable until its scheduling,
         // resource bounds and every payload consumer are qualified end to end.
         return Err(HandshakeError::StrictConstantRateUnavailable);

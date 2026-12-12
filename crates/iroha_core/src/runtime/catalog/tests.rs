@@ -603,7 +603,13 @@ mod addition_tests {
             expected.extend([composition.host, composition.registry]);
             expected.extend(composition.addition.definitions());
         }
-        // Every native bundle that answers `iroha.custom` has one multisig registration successor.
+        // Include each successor compiled against the native bundles in this release.
+        for composition in catalog.sorafs_reliability_compositions.values() {
+            expected.extend(composition.definitions());
+        }
+        for composition in catalog.sccp_risk_compositions.values() {
+            expected.extend(composition.definitions());
+        }
         for composition in catalog.multisig_registration_compositions.values() {
             expected.extend(composition.definitions());
         }
@@ -615,6 +621,7 @@ mod addition_tests {
         }
         // The typed committed parameters are published, never part of a founded selection.
         expected.extend(catalog.parameter_definitions());
+        expected.extend(catalog.sccp_verifiers().map(|(_, _, id)| id));
         // The keyed State profile publishes storage for the State-level owners it adopts, its
         // adoption kernel, its commitment profile and the State-row permission; a governed
         // change set selects them.
@@ -627,6 +634,11 @@ mod addition_tests {
         ] {
             expected.insert(descriptor.id().expect("keyed State identity"));
         }
+        expected.insert(
+            crate::runtime::soracloud_service_permission::descriptor()
+                .id()
+                .expect("Soracloud service permission identity"),
+        );
         // The content-publishing permission is published alone; a governed change set selects it.
         expected.insert(
             crate::runtime::content_publish_permission::descriptor()

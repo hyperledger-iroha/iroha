@@ -87,6 +87,13 @@ exec /bin/bash "$@"
         "separate evidence gates; this local runner does not execute or satisfy them."
     ) in report
     assert "All required Soracloud production readiness gates passed" not in report
+    for gate in (
+        "service grants, quota and restoration",
+        "ordered writes and exact revision ingress",
+        "rolling publication and readiness",
+        "worker custody, lease disks and terminal usage",
+    ):
+        assert gate in report
 
 
 def test_blocked_gate_always_exits_nonzero(tmp_path: Path) -> None:

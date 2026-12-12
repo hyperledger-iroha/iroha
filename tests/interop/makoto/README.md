@@ -312,7 +312,7 @@ Pass `--continuous` to `check_native_peer.py` to restart at a caught-up height, 
 
 The focused Torii test runs the checked-native Makoto peer against the stock signed ledger-block and keyed-row routes. A Rust test chain starts with its keyed State profile installed and certifies a Global height-2 execution with three of four BLS validators. The test exports the signed genesis checkpoint, original availability records and executed block. The native peer reopens the selected deployment bundle under the independent schema pin, compares the complete table directory with Rust, and uses it to authenticate a registered account and proven absence separately and in one 32-row batch. It compares the original stock responses and replays them offline from both genesis and a height-2 checkpoint. The negative cases substitute the bundle pin, change the selected schema, replace or truncate the block, swap or truncate the last batch rows, and request duplicate, reversed or excess positions. A failed batch must emit zero receipts.
 
-Run from the Rust workspace after building the native peer. The optional `MAKOTO_KEYED_PUBLIC_EVIDENCE` points to a new directory for the public evidence. The test keeps its reader seed in the temporary owner-only fixture.
+Run from the Rust workspace on Unix after building the native peer. The [Torii fixture](../../../crates/iroha_torii/src/tests/lib_runtime_handlers/makoto_keyed_cut.rs) creates its temporary reader seed with mode `0600`. Set `MAKOTO_KEYED_PUBLIC_EVIDENCE` to a new directory to retain public evidence.
 
 ```sh
 MAKOTO_KEYED_PEER_BIN="$PWD/../iroha-makoto/bins/iroha3_peer/target/debug/iroha3_peer" \

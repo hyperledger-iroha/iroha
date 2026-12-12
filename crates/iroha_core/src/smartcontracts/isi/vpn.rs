@@ -1039,7 +1039,7 @@ mod tests {
             session_id: voucher.body.session_id,
             quote_id: voucher.body.quote_id,
             payment_tx_hash: [0x44; 32],
-            account_hash: account_hash(&client_account_id),
+            account_hash: account_hash(&client_account_id, &voucher.body.session_id),
             relay_id: voucher.body.relay_id,
             ingress_bytes: voucher.body.ingress_bytes,
             egress_bytes: voucher.body.egress_bytes,

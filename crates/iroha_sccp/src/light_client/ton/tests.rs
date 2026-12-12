@@ -310,6 +310,72 @@ fn proofs_walk_the_shard_chain_to_the_minter_transaction() {
 }
 
 #[test]
+fn ton_rotation_requires_the_installing_checkpoint_in_the_same_minter_transaction() {
+    let chain = SyntheticTonChainV1::new([0x54; 32]);
+    let (memory, _) = installed(&chain);
+    let rotation = |checkpoint| SyntheticTonEventV1::Rotation {
+        generation: 9,
+        committee_root: [0x42; 32],
+        start_height: 101,
+        until_ms: LATER_MS + 2_000,
+        now: T0 + 3,
+        checkpoint,
+    };
+    let pair = Some((MINTER, 100, [0x21; 32]));
+    let frame = chain.signed_event_proof(MINTER, rotation(pair), T0 + 500);
+    let verify_frame = |bytes: &iroha_data_model::sccp::inbound::SccpSourceProofBytesV1| {
+        verify_proof_with_profiles(&profiles(), &memory, NETWORK, bytes, LATER_MS)
+    };
+    let opened = verify_frame(&frame).unwrap();
+    let pool = iroha_allocation::AllocationBudget::new(32 << 20);
+    {
+        let prepared = crate::light_client::prepared::PreparedLcFrameV1::proof(
+            frame.as_bytes(),
+            4 << 20,
+            &pool,
+        )
+        .unwrap();
+        let native = prepared
+            .verify_proof(&profiles(), &memory, NETWORK, LATER_MS)
+            .unwrap();
+        assert_eq!(native.finality_height, 150);
+        assert_eq!(native.event.into_detached(), opened.event);
+    }
+    assert_eq!(pool.reserved_bytes(), 0);
+    assert_eq!(opened.event.emitter(), &SccpSourceEmitterV1::Ton(MINTER));
+    assert_eq!(opened.event.locator().index_in_block, 1);
+    assert!(matches!(opened.event, SccpNormalizedEventV1::Rotation {
+        generation: 9, committee_root, until_ms, start_height: 101, checkpoint_id,
+        source_time_ms, ..
+    } if committee_root == [0x42; 32] && checkpoint_id == [0x21; 32]
+        && until_ms == LATER_MS + 2_000 && source_time_ms == u64::from(T0 + 3) * 1_000));
+
+    for checkpoint in [
+        None,
+        Some(([0x44; 32], 100, [0x21; 32])),
+        Some((MINTER, 99, [0x21; 32])),
+        Some((MINTER, u64::MAX, [0x21; 32])),
+        Some((MINTER, 100, [0; 32])),
+    ] {
+        let bad = chain.signed_event_proof(MINTER, rotation(checkpoint), T0 + 500);
+        assert!(matches!(
+            verify_frame(&bad),
+            Err(SccpLcError::Ton(TonLcError::Native(
+                TonNativeSourceError::InvalidOutboundMessage
+            )))
+        ));
+    }
+    let mut failed = event_proof(&chain, rotation(pair), false);
+    failed.message_index = 1;
+    assert_eq!(
+        verify(&memory, &failed, LATER_MS),
+        Err(TonLcError::Native(TonNativeSourceError::UnsuccessfulTransaction).into())
+    );
+    let checkpoint_only = event_proof(&chain, rotation(pair), true);
+    assert!(verify(&memory, &checkpoint_only, LATER_MS).is_err());
+}
+
+#[test]
 fn failed_transactions_and_void_events_are_classified() {
     let chain = SyntheticTonChainV1::new([5; 32]);
     let (memory, _) = installed(&chain);
@@ -676,7 +742,10 @@ fn original_pool_refusal_preserves_prepared_ton_proof_for_retry_without_source_c
     ));
     drop(blocked);
     assert_eq!(budget.reserved_bytes(), retained);
-    let event = verify_proof_native(&profiles().ton, &view, input, LATER_MS, &memory).unwrap();
+    let (event, master_height) =
+        verify_proof_native(&profiles().ton, &view, input, LATER_MS, &memory).unwrap();
+    assert_eq!(master_height, 150);
+    assert_eq!(event.locator().source_height, 10);
     assert_eq!(input.transaction.as_ptr(), original);
     assert_eq!(event.into_detached(), expected);
     assert_eq!(
@@ -750,6 +819,61 @@ fn admitted_ton_hops_match_detached_bytes_and_keep_output_custody_until_drop() {
     );
     drop(output);
     assert_eq!(budget.reserved_bytes(), 0);
+}
+
+#[test]
+fn parliament_bootstrap_needs_a_current_key_block_and_a_fresh_epoch_through_enactment() {
+    use crate::light_client::prepared::PreparedLcFrameV1;
+    use iroha_allocation::AllocationBudget;
+
+    let source_ms = u64::from(T0) * 1_000;
+    let stale_from = (u64::from(UNTIL0) + u64::from(SYNTHETIC_STAKE_HELD_FOR)) * 1_000
+        - profiles().ton.freshness_margin_ms;
+    let chain = SyntheticTonChainV1::new([0x72; 32]);
+    let bootstrap = chain.bootstrap(100, 0, T0, UNTIL0);
+    let maximum = 1024 * 1024;
+    let pool = AllocationBudget::new(8 * maximum);
+    let prepared = PreparedLcFrameV1::bootstrap(&bootstrap.bytes, maximum, &pool).unwrap();
+    let source_charge = pool.reserved_bytes();
+    let check =
+        |now, through| prepared.verify_ton_bootstrap_through(&profiles(), NETWORK, now, through);
+    check(source_ms, stale_from - 1).expect("fresh through the last permissible millisecond");
+    for (now, through) in [(source_ms, stale_from), (stale_from, source_ms)] {
+        assert!(matches!(
+            check(now, through),
+            Err(SccpLcAttemptErrorV1::Protocol(SccpLcError::StaleSigningSet {
+                set_id: 100, stale_from_ms
+            })) if stale_from_ms == stale_from
+        ));
+    }
+    assert!(matches!(
+        check(source_ms - MAX_SOURCE_FUTURE_MS - 1, stale_from - 1),
+        Err(SccpLcAttemptErrorV1::Protocol(
+            SccpLcError::SourceTimeInFuture { .. }
+        ))
+    ));
+    assert!(matches!(
+        prepared.verify_ton_bootstrap_through(
+            &profiles(),
+            SccpNetworkV1::TonTestnet,
+            source_ms,
+            source_ms
+        ),
+        Err(SccpLcAttemptErrorV1::Protocol(
+            SccpLcError::NetworkMismatch { .. }
+        ))
+    ));
+    assert_eq!(pool.reserved_bytes(), source_charge);
+    let full = pool
+        .try_reserve_bytes(pool.limit_bytes() - source_charge)
+        .unwrap();
+    assert!(matches!(
+        check(source_ms, stale_from - 1),
+        Err(SccpLcAttemptErrorV1::Buffer(_))
+    ));
+    drop(full);
+    check(source_ms, stale_from - 1).expect("original input can be retried");
+    assert_eq!(pool.reserved_bytes(), source_charge);
 }
 
 #[test]

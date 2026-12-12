@@ -1,4 +1,7 @@
-//! Reconciliation status and bounded authenticated forged-mint proof submissions.
+//! Reconciliation status, forged-mint proof submission and unsigned recovery instructions.
+
+mod prepare;
+pub use prepare::{FundArgs, ProveRotationArgs};
 
 use super::*;
 use iroha::data_model::{
@@ -21,6 +24,18 @@ pub enum Command {
     Status(StatusArgs),
     /// Submit an authenticated destination finalization proof within an open window.
     ProveMint(ProveMintArgs),
+    /// Print an unsigned ProveSccpRotationV1. Never sign, submit or lift a hold.
+    ///
+    /// Verify a finalized checkpoint and rotation against one registered deployment and
+    /// the original native handoff. Parliament separately reviews history before release.
+    /// Use --emit-instructions for an unsigned instruction array instead of the typed value.
+    ProveRotation(ProveRotationArgs),
+    /// Print an unsigned FundSccpReconciliationV1. Never sign or submit.
+    ///
+    /// Signing and submitting separately debits the signer's XOR for this quarantine.
+    /// A voluntary contribution creates no repayment or refund right. Core checks the
+    /// current quote and payer at execution. Use --emit-instructions for an unsigned array.
+    Fund(FundArgs),
 }
 
 /// Optional route selection for reconciliation status.
@@ -60,6 +75,8 @@ pub struct ProveMintArgs {
 impl Run for Command {
     fn run<C: RunContext>(self, context: &mut C) -> Result<()> {
         match self {
+            Self::ProveRotation(args) => args.run(context),
+            Self::Fund(args) => args.run(context),
             Self::Status(args) => {
                 let network = args.network.as_deref().map(parse_network).transpose()?;
                 let after = args
@@ -96,6 +113,38 @@ impl Run for Command {
             }
         }
     }
+}
+
+/// Read exactly one candidate row. Callers must authenticate each preimage they use.
+pub(super) fn hold_row(
+    client: &BlockingClient,
+    network: SccpNetworkV1,
+    revision: u32,
+) -> Result<iroha_sccp::api::SccpForgeryHoldRevisionV1> {
+    let view = client
+        .sccp()
+        .forgery_hold(iroha_sccp::api::SccpForgeryHoldQuery {
+            network: Some(network),
+            revision: Some(revision),
+            after: None,
+            limit: 1,
+        })?;
+    select_hold_row(&view, network, revision)
+}
+
+fn select_hold_row(
+    view: &iroha_sccp::api::SccpForgeryHoldViewV1,
+    network: SccpNetworkV1,
+    revision: u32,
+) -> Result<iroha_sccp::api::SccpForgeryHoldRevisionV1> {
+    let [row] = view.revisions.as_slice() else {
+        return Err(eyre::eyre!("expected one hold record"));
+    };
+    eyre::ensure!(
+        row.network == network && row.revision == revision && view.next.is_none(),
+        "hold response differs from the requested revision"
+    );
+    Ok(*row)
 }
 
 fn read_proof(path: &Path) -> Result<SccpForgedMintProofV1> {

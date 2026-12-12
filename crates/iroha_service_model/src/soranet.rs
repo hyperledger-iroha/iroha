@@ -14,6 +14,21 @@ pub enum TransportPolicy {
     DirectOnly,
 }
 impl TransportPolicy {
+    /// Whether all metadata, payload and retry requests must use an established SoraNet route.
+    ///
+    /// A direct transport override cannot relax an explicit strict requirement. An upload
+    /// requiring PQ-only transport imposes the same restriction even on a direct-only client.
+    #[must_use]
+    pub const fn requires_established_route(
+        self,
+        override_policy: Option<Self>,
+        write_mode: WriteModeHint,
+    ) -> bool {
+        matches!(self, Self::SoranetStrict)
+            || matches!(override_policy, Some(Self::SoranetStrict))
+            || write_mode.enforces_pq_only()
+    }
+
     /// Return the canonical policy label.
     #[must_use]
     pub const fn label(self) -> &'static str {
@@ -33,16 +48,20 @@ impl TransportPolicy {
         }
     }
 }
-/// Staged anonymity policy enforced while selecting SoraNet-capable providers.
+/// Staged preferences over advertised PQ capabilities during provider selection.
+///
+/// These labels establish neither anonymity nor a negotiated route. Every usable
+/// SoraNet hop must complete an authenticated hybrid handshake in every stage.
+/// Use [`TransportPolicy::SoranetStrict`] to prohibit direct transport.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 #[allow(clippy::enum_variant_names)]
 pub enum AnonymityPolicy {
-    /// Stage A (default): require that at least one `SoraNet` hop (guard) advertises PQ capability.
+    /// Stage A (default) targets at least one provider advertising guard PQ support.
     #[default]
     GuardPq,
-    /// Stage B: prefer PQ-capable relays for a majority of `SoraNet` hops (≥ two thirds).
+    /// Stage B targets majority PQ support from at least two thirds of selected SoraNet providers.
     MajorityPq,
-    /// Stage C: enforce PQ-only `SoraNet` paths, falling back to direct transports otherwise.
+    /// Stage C targets providers advertising strict PQ support. Transport policy controls fallback.
     StrictPq,
 }
 impl AnonymityPolicy {
@@ -74,15 +93,15 @@ impl AnonymityPolicy {
         }
     }
 }
-/// Rollout phase controlling the default anonymity stage applied to `SoraNet` paths.
+/// Rollout phase controlling the default provider advertisement preference.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum RolloutPhase {
-    /// Canary wave — require at least one PQ-capable guard (Stage A).
+    /// Canary wave uses the guard PQ preference (Stage A).
     #[default]
     Canary,
-    /// Ramp wave — prefer PQ-capable relays for ≥ two thirds of hops (Stage B).
+    /// Ramp wave uses the majority PQ preference (Stage B).
     Ramp,
-    /// Default GA posture — enforce PQ-only `SoraNet` paths (Stage C).
+    /// General availability uses the strict PQ preference (Stage C).
     Default,
 }
 impl RolloutPhase {
@@ -172,6 +191,25 @@ impl std::fmt::Display for AnonymityPolicy {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn strict_transport_requirement_cannot_be_relaxed_by_overrides() {
+        use TransportPolicy::{DirectOnly, SoranetPreferred, SoranetStrict};
+        for base in [DirectOnly, SoranetPreferred, SoranetStrict] {
+            for requested in [
+                None,
+                Some(DirectOnly),
+                Some(SoranetPreferred),
+                Some(SoranetStrict),
+            ] {
+                assert_eq!(
+                    base.requires_established_route(requested, WriteModeHint::ReadOnly),
+                    base == SoranetStrict || requested == Some(SoranetStrict)
+                );
+                assert!(base.requires_established_route(requested, WriteModeHint::UploadPqOnly));
+            }
+        }
+    }
 
     #[test]
     fn canonical_labels_roundtrip_and_display() {

@@ -78,11 +78,11 @@ def shapeOk (x : Args) : Bool :=
   | none => x.declaredSize.isNone
 
 def exec (a : AccountId) (x : Args) : Prog State Unit := do
-  requirePerm a manage
+  let w ← view
+  require (serviceOp w a x.service .state) .unauthorized
   require (shapeOk x) .malformed
   require (x.signed a) .verification
   require (!x.hasProof) .malformed
-  let w ← view
   let n ← expect w.fam.next .policy
   require x.fmtOk .malformed
   let d ← expect (w.fam.deployment x.service) .notFound
@@ -95,7 +95,7 @@ def exec (a : AccountId) (x : Args) : Prog State Unit := do
   setFam (after w.fam es (d.event .stateMutation n w.fam.env.height))
 
 def Step (a : AccountId) (x : Args) (w w' : W) : Prop :=
-  w.authz.holds a manage = true ∧ shapeOk x = true ∧ x.signed a = true ∧ x.hasProof = false ∧
+  serviceOp w a x.service .state = true ∧ shapeOk x = true ∧ x.signed a = true ∧ x.hasProof = false ∧
   ∃ n, w.fam.next = some n ∧ x.fmtOk = true ∧ ∃ d, w.fam.deployment x.service = some d ∧
   ∃ bundle, w.fam.activeBundle d = some bundle ∧
   ∃ b, bundle.bindings.find? (·.name == x.binding) = some b ∧ b.encryption = x.encryption ∧
@@ -107,7 +107,7 @@ theorem ok (a x) (w w' : W) : (exec a x).run w = .ok ((), w') ↔ Step a x w w' 
   isi_ok [exec, Step]
 theorem within (a x) : (exec a x).Within Effects.tables := by unfold exec; effects
 theorem authority {a x} {w w' : W} (h : (exec a x).run w = .ok ((), w')) :
-    w.authz.holds a manage = true ∧ x.signed a = true := ⟨((ok ..).1 h).1, ((ok ..).1 h).2.2.1⟩
+    serviceOp w a x.service .state = true ∧ x.signed a = true := ⟨((ok ..).1 h).1, ((ok ..).1 h).2.2.1⟩
 
 /-- Storage keys are unique. -/
 def KeysUnique (es : List StateEntry) : Prop := (es.map entryKey).Nodup
@@ -219,6 +219,7 @@ theorem no_fhe {a x} {w w' : W} (h : (exec a x).run w = .ok ((), w')) :
 
 isi "soracloud::MutateSoracloudState" where
   rust := ["crates/iroha_core/src/smartcontracts/isi/soracloud.rs::impl Execute for isi::MutateSoracloudState {",
+    "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::fn require_service_operation(",
     "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::pub(crate) fn apply_soracloud_state_mutation(",
     "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::fn verify_soracloud_fhe_input_admission_proof(",
     "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::fn verify_state_mutation_provenance(",

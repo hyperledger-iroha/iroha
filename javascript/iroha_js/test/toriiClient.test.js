@@ -2283,7 +2283,7 @@ test("getIsoMessageStatus rejects unknown ISO status values and pacs002 codes", 
   });
   await assert.rejects(
     () => badStatusClient.getIsoMessageStatus("iso-bad-status"),
-    /must be one of Pending, Accepted, Rejected, Committed/,
+    /must be one of Pending, Accepted, Rejected$/,
   );
 
   const badPacsClient = new ToriiClient(BASE_URL, {
@@ -6556,14 +6556,28 @@ nativeTest("submitDaBlob builds ingest payload and normalizes response", async (
   returnedOwner = AccountAddress.fromI105(SEED_11_OWNER).toI105(369);
   await assert.rejects(client.submitDaBlob(submission), /differs from the original signed request/u);
   returnedOwner = SEED_11_OWNER;
-  returnedStatus = "accepted";
+  returnedStatus = "published";
   await assert.rejects(client.submitDaBlob(submission), /acknowledgement status/u);
   returnedDuplicate = true;
-  assert.equal((await client.submitDaBlob(submission)).status, "accepted");
+  assert.equal((await client.submitDaBlob(submission)).status, "published");
+  returnedDuplicate = false;
   const authorized = { ...submission, pinScopeSignatureHex: "31".repeat(64) };
-  assert.equal((await client.submitDaBlob(authorized)).status, "accepted");
+  assert.equal((await client.submitDaBlob(authorized)).status, "published");
+  returnedOwner = AccountAddress.fromI105(SEED_11_OWNER).toI105(369);
+  await assert.rejects(client.submitDaBlob(authorized), /differs from the original signed request/u);
+  returnedOwner = SEED_11_OWNER;
+  const sidecar = { ...submission, blobClass: "NexusLaneSidecar" };
+  const authorizedSidecar = { ...sidecar, pinScopeSignatureHex: authorized.pinScopeSignatureHex };
+  await assert.rejects(client.submitDaBlob(authorizedSidecar), /acknowledgement status/u);
+  returnedStatus = "accepted";
+  await assert.rejects(client.submitDaBlob(authorized), /acknowledgement status/u);
+  await assert.rejects(client.submitDaBlob(sidecar), /acknowledgement status/u);
+  assert.equal((await client.submitDaBlob(authorizedSidecar)).status, "accepted");
+  returnedDuplicate = true;
+  assert.equal((await client.submitDaBlob(sidecar)).status, "accepted");
   returnedStatus = "pending_pin_authorization";
   await assert.rejects(client.submitDaBlob(authorized), /acknowledgement status/u);
+  await assert.rejects(client.submitDaBlob(authorizedSidecar), /acknowledgement status/u);
 });
 
 nativeTest("submitDaBlob writes artefacts when artifactDir is set", async () => {
@@ -7440,6 +7454,7 @@ test("submitIsoMessage supports pacs.009 wait flow and reuses signals", async ()
         jsonData: createIsoStatusPayload({
           message_id: "flow-009",
           status: "Accepted",
+          pacs002_code: "ACSC",
           transaction_hash: "h-1",
         }),
         headers: { "content-type": "application/json" },
@@ -7556,6 +7571,7 @@ test("submitIsoPacs008AndWait reuses signal and retryProfile for polling", async
         jsonData: createIsoStatusPayload({
           message_id: "reuse-008",
           status: "Accepted",
+          pacs002_code: "ACSC",
           transaction_hash: "0xiso008",
         }),
         headers: { "content-type": "application/json" },
@@ -7606,7 +7622,8 @@ test("getIsoMessageStatus fetches status payload", async () => {
 test("getIsoMessageStatus preserves schema-V3 settlement and plan provenance", async () => {
   const payload = createIsoStatusPayload({
     message_id: "msg-v3",
-    status: "Committed",
+    status: "Accepted",
+    pacs002_code: "ACSC",
     settlement_amount: "1250.00",
     settlement_currency: "USD",
     settlement_date: "2026-09-02",
@@ -7652,7 +7669,8 @@ test("getIsoMessageStatus forwards retryProfile to _request", async () => {
       status: 200,
       jsonData: createIsoStatusPayload({
         message_id: "rp",
-        status: "Committed",
+        status: "Accepted",
+        pacs002_code: "ACSC",
         transaction_hash: "0xabc",
       }),
       headers: { "content-type": "application/json" },
@@ -7686,13 +7704,14 @@ test("getIsoMessageStatus rejects invalid retryProfile overrides", async () => {
   );
 });
 
-test("waitForIsoMessageStatus polls until a transaction hash arrives", async () => {
+test("waitForIsoMessageStatus polls until Torii reports settlement", async () => {
   const responses = [
     createIsoStatusPayload({ message_id: "msg-2", status: "Pending", transaction_hash: null }),
-    createIsoStatusPayload({ message_id: "msg-2", status: "Accepted", transaction_hash: null }),
+    createIsoStatusPayload({ message_id: "msg-2", status: "Accepted", transaction_hash: "HASH-1" }),
     createIsoStatusPayload({
       message_id: "msg-2",
       status: "Accepted",
+      pacs002_code: "ACSC",
       transaction_hash: "HASH-1",
       detail: "settled",
     }),
@@ -7808,7 +7827,8 @@ test("waitForIsoMessageStatus forwards retryProfile to status polls", async () =
           })
         : createIsoStatusPayload({
             message_id: "msg-retry",
-            status: "Committed",
+            status: "Accepted",
+            pacs002_code: "ACSC",
             transaction_hash: "HASH-2",
           });
     return createResponse({
@@ -7822,7 +7842,8 @@ test("waitForIsoMessageStatus forwards retryProfile to status polls", async () =
     maxAttempts: 2,
     retryProfile: "iso-wait",
   });
-  assert.equal(status.status, "Committed");
+  assert.equal(status.status, "Accepted");
+  assert.equal(status.pacs002_code, "ACSC");
   assert.deepEqual(retryProfiles, ["iso-wait", "iso-wait"]);
 });
 
@@ -7974,6 +7995,7 @@ test("waitForIsoMessageStatus forwards AbortSignal to status fetches", async () 
       jsonData: createIsoStatusPayload({
         message_id: "msg-forward",
         status: "Accepted",
+        pacs002_code: "ACSC",
         transaction_hash: "tx-1",
       }),
       headers: { "content-type": "application/json" },
@@ -8007,6 +8029,7 @@ test("submitIsoPacs008AndWait submits payload then waits for completion", async 
         jsonData: {
           message_id: "msg-submit",
           status: "Accepted",
+          pacs002_code: "ACSC",
           transaction_hash: "hash-final",
         },
         headers: { "content-type": "application/json" },
@@ -8103,8 +8126,9 @@ test("submitIsoPacs009AndWait submits payload then waits for completion", async 
         jsonData: {
           message_id: "msg-pacs009",
           status: "Accepted",
+          pacs002_code: "ACSC",
           transaction_hash: "hash-009",
-          detail: "queued",
+          detail: "settled",
         },
         headers: { "content-type": "application/json" },
       });
@@ -13978,6 +14002,7 @@ test("getKaigiCall returns null on 404 and normalizes call views", async () => {
         usage_commitment_count: 0,
         status: "active",
         created_at_ms: 1699999999000,
+        expires_at_ms: 1700000002000,
         total_duration_ms: 0,
         total_billed_gas: 0,
         segments_recorded: 0,
@@ -13990,6 +14015,7 @@ test("getKaigiCall returns null on 404 and normalizes call views", async () => {
   assert.equal(requested, `${BASE_URL}/v1/kaigi/calls/${encodeURIComponent(callId)}`);
   assert.equal(call?.call_id, callId);
   assert.equal(call?.privacy_mode, "private");
+  assert.equal(call?.expires_at_ms, 1700000002000);
   assert.equal(call?.participant_count, undefined);
   assert.equal(call?.host_account_id, undefined);
   assert.equal(call?.relay_manifest?.expiryMs, 1700000001000);
@@ -14223,8 +14249,10 @@ test("getKaigiCallParticipation signs its request and returns one state's provin
           call_id: callId,
           privacy_mode: "private",
           status: "active",
+          expires_at_ms: 1700000002000,
           is_host: false,
           active: true,
+          admission_granted: false,
           original_account_id: FIXTURE_ALICE_ID,
           host_account_id: FIXTURE_ALICE_ID,
           sequence: 3,
@@ -14244,6 +14272,8 @@ test("getKaigiCallParticipation signs its request and returns one state's provin
   assert.ok(requestInit?.headers?.["X-Iroha-Signature"]);
   assert.equal(standing?.sequence, 3);
   assert.equal(standing?.active, true);
+  assert.equal(standing?.admission_granted, false);
+  assert.equal(standing?.expires_at_ms, 1700000002000);
   assert.equal(standing?.original_account_id, FIXTURE_ALICE_ID);
   assert.equal(standing?.active_commitment_hex, "11".repeat(32));
   assert.equal(standing?.segments_recorded, 2);
@@ -14262,8 +14292,10 @@ test("getKaigiCallParticipation rejects inconsistent responses and missing signe
     call_id: callId,
     privacy_mode: "private",
     status: "active",
+    expires_at_ms: 1700000002000,
     is_host: false,
     active: false,
+    admission_granted: false,
     original_account_id: FIXTURE_ALICE_ID,
     sequence: 1,
     roster_root_hex: KAIGI_HPKE_FINGERPRINT_HEX,
@@ -14276,8 +14308,17 @@ test("getKaigiCallParticipation rejects inconsistent responses and missing signe
       headers: { "content-type": "application/json" },
     }),
   });
+  const expired = await respondWith({ ...valid, status: "expired" }).getKaigiCallParticipation(callId);
+  assert.equal(expired.status, "expired");
+  assert.equal(expired.active, false);
+  assert.equal(expired.expires_at_ms, valid.expires_at_ms);
+  const { expires_at_ms: _expires, ...withoutExpiry } = valid;
   const { sequence: _sequence, ...withoutSequence } = valid;
   for (const [jsonData, message] of [
+    [withoutExpiry, /fields are not canonical/u],
+    [{ ...valid, status: "expired", active: true }, /after expiry/u],
+    [{ ...valid, status: "ended", active: true }, /after expiry or end/u],
+    [{ ...valid, status: "expired", active_commitment_hex: "11".repeat(32) }, /after expiry/u],
     [withoutSequence, /sequence must be present exactly for a private call/u],
     [{ ...valid, privacy_mode: "transparent" }, /sequence must be present exactly/u],
     [{ ...valid, call_id: "kaigi.universal:other" }, /must match the requested call/u],
@@ -14389,6 +14430,7 @@ test("listKaigiRelays normalizes summary payloads", async () => {
             domain: "kaigi",
             bandwidth_class: 255,
             hpke_fingerprint_hex: KAIGI_HPKE_FINGERPRINT_HEX,
+            lease_expires_at_ms: 3_600_042,
             status: "healthy",
             reported_at_ms: 42,
           },
@@ -14413,6 +14455,7 @@ test("listKaigiRelays rejects invalid bandwidth classes", async () => {
       relay_id: FIXTURE_ALICE_ID,
       domain: "kaigi",
       hpke_fingerprint_hex: KAIGI_HPKE_FINGERPRINT_HEX,
+      lease_expires_at_ms: 3_600_042,
     };
     if (bandwidthClass !== undefined) {
       relay.bandwidth_class = bandwidthClass;
@@ -14445,6 +14488,7 @@ test("listKaigiRelays rejects non-string health status", async () => {
               domain: "kaigi",
               bandwidth_class: 1,
               hpke_fingerprint_hex: KAIGI_HPKE_FINGERPRINT_HEX,
+              lease_expires_at_ms: 3_600_042,
               status: ["healthy"],
               reported_at_ms: 1,
             },
@@ -14465,6 +14509,7 @@ test("listKaigiRelays rejects malformed and oversized envelopes", async () => {
     domain: "kaigi",
     bandwidth_class: 1,
     hpke_fingerprint_hex: KAIGI_HPKE_FINGERPRINT_HEX,
+    lease_expires_at_ms: 3_600_042,
   };
   for (const payload of [
     { total: 0, items: false },
@@ -14524,6 +14569,7 @@ test("getKaigiRelay returns null on 404 and normalizes detail response", async (
           domain: "kaigi",
           bandwidth_class: 7,
           hpke_fingerprint_hex: KAIGI_HPKE_FINGERPRINT_HEX,
+          lease_expires_at_ms: 3_600_042,
           status: "degraded",
           reported_at_ms: 99,
         },
@@ -14573,6 +14619,7 @@ test("getKaigiRelay rejects non-string health notes", async () => {
             domain: "kaigi",
             bandwidth_class: 1,
             hpke_fingerprint_hex: KAIGI_HPKE_FINGERPRINT_HEX,
+            lease_expires_at_ms: 3_600_042,
             status: "healthy",
             reported_at_ms: 1,
           },
@@ -14599,6 +14646,7 @@ test("getKaigiRelay rejects non-string health notes", async () => {
             domain: "kaigi",
             bandwidth_class: 1,
             hpke_fingerprint_hex: KAIGI_HPKE_FINGERPRINT_HEX,
+            lease_expires_at_ms: 3_600_042,
           },
           hpke_public_key_b64: "not-base64",
         },
@@ -14625,6 +14673,7 @@ test("getKaigiRelay forwards AbortSignal", async () => {
           domain: "kaigi",
           bandwidth_class: 1,
           hpke_fingerprint_hex: KAIGI_HPKE_FINGERPRINT_HEX,
+          lease_expires_at_ms: 3_600_042,
         },
         hpke_public_key_b64: KAIGI_HPKE_PUBLIC_KEY_B64,
       },
@@ -14838,7 +14887,7 @@ test("Kaigi JSON endpoints preserve literal u64 max values", async () => {
   const responses = [
     createResponse({
       status: 200,
-      textBody: `{"call_id":"${callId}","domain":"kaigi","call_name":"full-u64","gas_rate_per_minute":${u64Max},"metadata":{},"scheduled_start_ms":${u64Max},"privacy_mode":"private","room_policy":"authenticated","relay_manifest":{"expiry_ms":${u64Max}},"roster_root_hex":"${KAIGI_HPKE_FINGERPRINT_HEX}","commitment_count":0,"nullifier_count":0,"usage_commitment_count":0,"status":"active","created_at_ms":${u64Max},"total_duration_ms":${u64Max},"total_billed_gas":${u64Max},"segments_recorded":0}`,
+      textBody: `{"call_id":"${callId}","domain":"kaigi","call_name":"full-u64","gas_rate_per_minute":${u64Max},"metadata":{},"scheduled_start_ms":${u64Max},"privacy_mode":"private","room_policy":"authenticated","relay_manifest":{"expiry_ms":${u64Max}},"roster_root_hex":"${KAIGI_HPKE_FINGERPRINT_HEX}","commitment_count":0,"nullifier_count":0,"usage_commitment_count":0,"status":"expired","created_at_ms":${u64Max},"expires_at_ms":${u64Max},"total_duration_ms":${u64Max},"total_billed_gas":${u64Max},"segments_recorded":0}`,
       headers: { "content-type": "application/json" },
     }),
     createResponse({
@@ -14848,12 +14897,12 @@ test("Kaigi JSON endpoints preserve literal u64 max values", async () => {
     }),
     createResponse({
       status: 200,
-      textBody: `{"total":1,"items":[{"relay_id":"${FIXTURE_ALICE_ID}","domain":"kaigi","bandwidth_class":1,"hpke_fingerprint_hex":"${KAIGI_HPKE_FINGERPRINT_HEX}","status":"healthy","reported_at_ms":${u64Max}}]}`,
+      textBody: `{"total":1,"items":[{"relay_id":"${FIXTURE_ALICE_ID}","domain":"kaigi","bandwidth_class":1,"lease_expires_at_ms":${u64Max},"hpke_fingerprint_hex":"${KAIGI_HPKE_FINGERPRINT_HEX}","status":"healthy","reported_at_ms":${u64Max}}]}`,
       headers: { "content-type": "application/json" },
     }),
     createResponse({
       status: 200,
-      textBody: `{"relay":{"relay_id":"${FIXTURE_ALICE_ID}","domain":"kaigi","bandwidth_class":1,"hpke_fingerprint_hex":"${KAIGI_HPKE_FINGERPRINT_HEX}"},"hpke_public_key_b64":"${KAIGI_HPKE_PUBLIC_KEY_B64}","metrics":{"domain":"kaigi","registrations_total":${u64Max},"manifest_updates_total":${u64Max},"failovers_total":${u64Max},"health_reports_total":${u64Max}}}`,
+      textBody: `{"relay":{"relay_id":"${FIXTURE_ALICE_ID}","domain":"kaigi","bandwidth_class":1,"lease_expires_at_ms":${u64Max},"hpke_fingerprint_hex":"${KAIGI_HPKE_FINGERPRINT_HEX}"},"hpke_public_key_b64":"${KAIGI_HPKE_PUBLIC_KEY_B64}","metrics":{"domain":"kaigi","registrations_total":${u64Max},"manifest_updates_total":${u64Max},"failovers_total":${u64Max},"health_reports_total":${u64Max}}}`,
       headers: { "content-type": "application/json" },
     }),
     createResponse({
@@ -14869,15 +14918,19 @@ test("Kaigi JSON endpoints preserve literal u64 max values", async () => {
 
   const call = await client.getKaigiCall(callId);
   assert.equal(call.gas_rate_per_minute, expected);
+  assert.equal(call.expires_at_ms, expected);
+  assert.equal(call.status, "expired");
   assert.equal(call.relay_manifest.expiry_ms, expected);
   const signals = await client.listKaigiCallSignals(callId);
   assert.equal(signals.has_more, false);
   assert.equal(signals.items[0].created_at_ms, expected);
   const relays = await client.listKaigiRelays();
   assert.equal(relays.items[0].reported_at_ms, expected);
+  assert.equal(relays.items[0].lease_expires_at_ms, expected);
   const detail = await client.getKaigiRelay(FIXTURE_ALICE_ID);
   assert.equal(detail.metrics.registrations_total, expected);
   assert.equal(detail.relay.hpke_fingerprint_hex, KAIGI_HPKE_FINGERPRINT_HEX);
+  assert.equal(detail.relay.lease_expires_at_ms, relays.items[0].lease_expires_at_ms);
   const health = await client.getKaigiRelaysHealth();
   assert.equal(health.reports_total, expected);
   assert.equal(health.domains[0].health_reports_total, expected);
@@ -14925,6 +14978,7 @@ test("Kaigi call views enforce exact variants, privacy fields, and requested ide
     usage_commitment_count: 0,
     status: "active",
     created_at_ms: 1,
+    expires_at_ms: 100,
     total_duration_ms: 0,
     total_billed_gas: 0,
     segments_recorded: 0,
@@ -14935,6 +14989,8 @@ test("Kaigi call views enforce exact variants, privacy fields, and requested ide
     [{ ...base, privacy_mode: "Private" }, /supported exact lowercase/u],
     [{ ...base, room_policy: "Authenticated" }, /supported exact lowercase/u],
     [{ ...base, status: "Active" }, /supported exact lowercase/u],
+    [{ ...base, expires_at_ms: 0 }, /must not precede created_at_ms/u],
+    [{ ...base, status: "expired", ended_at_ms: 2 }, /present exactly when status is ended/u],
     [{ ...base, ended_at_ms: 2 }, /present exactly when status is ended/u],
     [{ ...base, status: "ended" }, /present exactly when status is ended/u],
     [{ ...base, max_participants: 0 }, /max_participants must be between 1/u],
@@ -15153,6 +15209,7 @@ test("Kaigi relay lists reject noncanonical status, pairs, totals, IDs, and dupl
     domain: "kaigi",
     bandwidth_class: 1,
     hpke_fingerprint_hex: KAIGI_HPKE_FINGERPRINT_HEX,
+    lease_expires_at_ms: 3_600_042,
   };
   const cases = [
     [{ total: 1, items: [{ ...relay, status: "Healthy", reported_at_ms: 1 }] }, /exact lowercase/u],
@@ -15184,6 +15241,7 @@ test("Kaigi relay details bind the marked Blake2b-32 HPKE fingerprint and feedba
     domain: "kaigi",
     bandwidth_class: 1,
     hpke_fingerprint_hex: KAIGI_HPKE_FINGERPRINT_HEX,
+    lease_expires_at_ms: 3_600_042,
   };
   const base = {
     relay,

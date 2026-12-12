@@ -40,8 +40,14 @@ pub const SCCP_MAX_FORGERY_EVIDENCE_GRACE_MS_V1: u64 = 2_592_000_000;
 pub const SCCP_MAX_DESTINATION_PROGRESS_CAP_MS_V1: u64 = 2_592_000_000;
 /// Smallest admitted `outbound_ttl_ms` (1 d).
 pub const SCCP_MIN_OUTBOUND_TTL_MS_V1: u64 = 86_400_000;
-/// Largest admitted `outbound_ttl_ms` (90 d).
-pub const SCCP_MAX_OUTBOUND_TTL_MS_V1: u64 = 7_776_000_000;
+/// Largest possible outbound TTL, with maximum validity and the shortest heartbeat.
+pub const SCCP_MAX_OUTBOUND_TTL_MS_V1: u64 =
+    SCCP_MAX_VALIDITY_MS_V1 - SCCP_MIN_HEARTBEAT_MS_V1 - SCCP_PIN_MARGIN_MS_V1;
+/// Default wallet inclusion allowance used by send preflight and destination alerts (§7.1).
+pub const SCCP_DEFAULT_INCLUSION_MARGIN_MS_V1: u64 = 60_000;
+/// Time reserved for the maximum difference between certified and wallet time (§4.3).
+pub const SCCP_RECORD_DRIFT_MARGIN_MS_V1: u64 =
+    2 * crate::parameter::system::MAX_CLOCK_DRIFT_BOUND_MS;
 /// Largest admitted `min_outbound_amount` in Taira units (1 000 000 XOR).
 pub const SCCP_MAX_MIN_OUTBOUND_AMOUNT_V1: u128 = 1_000_000_000_000_000;
 /// Largest admitted `inbound_self_claim_fee` in Taira units (10 XOR).
@@ -108,7 +114,8 @@ pub struct SccpParametersV1 {
     pub forgery_evidence_grace_ms: u64,
     /// Longest time the destination-progress gate keeps an ended generation liable (§4.8 L5).
     pub destination_progress_cap_ms: u64,
-    /// Outbound deadline offset from the record block's creation time.
+    /// Outbound deadline offset from the record block's creation time. One heartbeat and
+    /// the pin margin must still fit in the generation's validity window.
     pub outbound_ttl_ms: u64,
     /// Floor per outbound message, in Taira units (a decimal string in JSON).
     #[norito(json = "crate::json_helpers::u128_string")]
@@ -176,8 +183,10 @@ pub enum SccpParametersError {
     /// `destination_progress_cap_ms` exceeds [`SCCP_MAX_DESTINATION_PROGRESS_CAP_MS_V1`].
     #[error("destination_progress_cap_ms must not exceed 2 592 000 000 ms")]
     DestinationProgressCapTooLong,
-    /// `outbound_ttl_ms` is outside 1 d..=90 d.
-    #[error("outbound_ttl_ms must be within 86 400 000..=7 776 000 000 ms")]
+    /// `outbound_ttl_ms` is below one day or exceeds the generation's send horizon.
+    #[error(
+        "outbound_ttl_ms must be at least 86 400 000 ms and leave one committee_heartbeat_ms plus 86 400 000 ms within committee_validity_ms"
+    )]
     OutboundTtlOutOfRange,
     /// `min_outbound_amount` is outside `1..=10^15`.
     #[error("min_outbound_amount must be within 1..=10^15 Taira units")]
@@ -245,6 +254,17 @@ impl SccpParametersV1 {
     #[must_use]
     pub const fn fast_pause_panel_quorum(&self) -> u32 {
         crate::governance::types::parliament_quorum_seats_v1(self.fast_pause_panel_seats)
+    }
+
+    /// Last inclusive time at which the default wallet's transfer fits under a destination
+    /// deadline (§7.1). A deadline shorter than the required interval admits no such send.
+    /// This is an operational alert threshold. A wallet checks its actual margin and every
+    /// intermediate generation independently before signing.
+    #[must_use]
+    pub fn default_send_until_ms(&self, until_ms: u64) -> Option<u64> {
+        until_ms
+            .checked_sub(self.outbound_ttl_ms)?
+            .checked_sub(SCCP_DEFAULT_INCLUSION_MARGIN_MS_V1 + SCCP_RECORD_DRIFT_MARGIN_MS_V1)
     }
 
     /// Check every rule of the §4.1 table that reads only this value, including the joint rules.
@@ -366,6 +386,13 @@ impl SccpParametersV1 {
             if liable_ms.is_none_or(|liable| liable > context.unbonding_delay_ms) {
                 return Err(SccpParametersError::UnbondingDelayTooShort);
             }
+        }
+        let transfer_horizon = self
+            .outbound_ttl_ms
+            .checked_add(self.committee_heartbeat_ms)
+            .and_then(|value| value.checked_add(SCCP_PIN_MARGIN_MS_V1));
+        if transfer_horizon.is_none_or(|floor| floor > self.committee_validity_ms) {
+            return Err(SccpParametersError::OutboundTtlOutOfRange);
         }
         if self.fast_pause_seat_accept_window_ms > self.fast_pause_panel_term_ms / 2 {
             return Err(SccpParametersError::FastPauseSeatAcceptWindowOutOfRange);

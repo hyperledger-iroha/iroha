@@ -118,6 +118,7 @@ fn activation(
 /// predicted; an attempt that meets one and changes nothing fails.
 #[must_use]
 pub fn inbound_settlement_may_progress(
+    message_id: &[u8; 32],
     world: &(impl WorldReadOnly + ?Sized),
     record: &SccpInboundRecordV1,
     amount: u128,
@@ -126,6 +127,7 @@ pub fn inbound_settlement_may_progress(
     super::eligibility::inbound_may_progress(
         &super::eligibility::Current(world),
         record,
+        message_id,
         amount,
         committed_time_ms,
     )
@@ -137,6 +139,21 @@ fn set_inbound_status(
     mut record: SccpInboundRecordV1,
     status: SccpInboundStatusV1,
 ) -> Result<(), Error> {
+    if !status.is_pending() {
+        let face = super::inbound::decode_inbound_payload(
+            record.network,
+            record.revision,
+            &record.payload,
+        )?
+        .amount;
+        super::risk::discharged(state_transaction, message_id)?;
+        reconciliation::adjust_face(
+            state_transaction,
+            (record.network, record.revision),
+            face,
+            false,
+        )?;
+    }
     record.status = status;
     store::inbound_messages::insert(state_transaction, message_id, record)?;
     Ok(())
@@ -255,6 +272,15 @@ pub fn settle_inbound(
             false,
         );
     }
+    if !super::risk::release_allowed(state_transaction, &record, amount, message_id)? {
+        return hold_inbound(
+            state_transaction,
+            message_id,
+            record,
+            SccpPendingReasonV1::Held,
+            false,
+        );
+    }
     let changed = match recipients::classify_recipient(state_transaction, &payload.recipient.bytes)?
     {
         SccpRecipientClassV1::Creditable {
@@ -284,10 +310,12 @@ pub fn settle_inbound(
             SccpBounceReasonV1::UndecodableRecipient,
         ),
     }?;
-    if cfg!(all(test, sumeragi_core_mutation = "HC290"))
-        || store::inbound_messages::get(&*state_transaction.world, &message_id)
-            .is_some_and(|record| !record.status.is_pending())
-    {
+    let discharged = store::inbound_messages::get(&*state_transaction.world, &message_id)
+        .is_some_and(|record| !record.status.is_pending());
+    if discharged {
+        super::risk::record_release(state_transaction, network, revision, amount)?;
+    }
+    if cfg!(all(test, sumeragi_core_mutation = "HC290")) || discharged {
         reconciliation::claim_settled(
             state_transaction,
             network,
@@ -447,13 +475,23 @@ fn bounce_inbound(
             false,
         );
     }
-    let bounce_revision = bounce_target(
+    let candidate = bounce_target(
         &*state_transaction.world,
         network,
         revision,
         amount,
         state_transaction.block_unix_timestamp_ms(),
     );
+    // Moving coverage to another deployment creates exposure on that revision.
+    let bounce_revision = if candidate != revision {
+        match super::risk::check_new_exposure(state_transaction, network, candidate) {
+            Ok(()) => candidate,
+            Err(error) if state_transaction.is_execution_deferred() => return Err(error),
+            Err(_) => revision,
+        }
+    } else {
+        candidate
+    };
     if store::routes::get(&*state_transaction.world, &network)
         .and_then(|route| route.revisions.get(&bounce_revision))
         .is_some_and(|target| target.quarantine.is_some())
@@ -707,8 +745,19 @@ pub(super) fn refund(
     if let Some(reason) = hold {
         return hold_refund(state_transaction, message_id, record, reason, false);
     }
-    // Refunds always retain full face value. A later void may exceed the liability
-    // still available after reconciliation, in which case it remains pending.
+    // Registered refunds have priority. When even that pool is insolvent, all
+    // registered refunds use the same immutable rate, including on retries.
+    let face = amount;
+    let amount = match super::risk::get(world, (network, revision))
+        .proof_window
+        .and_then(|window| window.refund_shortfall)
+    {
+        Some(rate) => {
+            iroha_sccp::v1::reconciliation::payout(rate.backing, rate.denominator, face, liability)
+                .ok_or_else(|| refuse("invalid refund reserve"))?
+        }
+        None => face,
+    };
     if liability < amount {
         return hold_refund(
             state_transaction,
@@ -718,7 +767,7 @@ pub(super) fn refund(
             false,
         );
     }
-    let target = if escrow::is_escrow(world, &record.sender) {
+    let target = if amount == 0 || escrow::is_escrow(world, &record.sender) {
         None
     } else {
         match recipients::classify_account(state_transaction, record.sender.clone())? {
@@ -798,7 +847,8 @@ pub(super) fn refund(
     };
     debit_liability(state_transaction, network, revision, amount)?;
     adjust_pending(state_transaction, (network, revision), 0, -1)?;
-    reconciliation_store::sub_pending_refund(state_transaction, (network, revision), amount)?;
+    reconciliation_store::sub_pending_refund(state_transaction, (network, revision), face)?;
+    reconciliation::reserve_residual(state_transaction, (network, revision))?;
     store::outbound_messages::insert(state_transaction, message_id, record)?;
     Ok(outcome)
 }

@@ -777,12 +777,14 @@ fn resolve_manifest_uses_provided_rent_policy() {
         .resolve(1_701_001_000)
         .expect("resolve manifest with custom rent policy");
     let request = &fixture.request;
-    let (gib, months) = rent_usage_from_request(request.total_size, &request.retention_policy)
-        .expect("rent usage should fit test inputs");
     let expected_quote = fixture
         .rent_policy
-        .quote(gib, months)
-        .expect("rent quote should compute for test inputs");
+        .quote_media(
+            request.total_size,
+            request.retention_policy.cold_retention_secs,
+        )
+        .unwrap();
+    assert!(expected_quote.base_rent < fixture.rent_policy.quote(1, 1).unwrap().base_rent);
     assert_eq!(artifacts.manifest.rent_quote, expected_quote);
 }
 #[test]

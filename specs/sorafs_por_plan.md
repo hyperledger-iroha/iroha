@@ -139,56 +139,37 @@ canaries.
 - Scheduler tracks per-manifest sample state to avoid duplicates within an epoch; if RNG produces a previously sampled index, draw again until a fresh value appears or 8 attempts fail (after which duplicates are allowed but flagged in telemetry).
 
 ## Norito Payloads
-The canonical schema lives in `sorafs_manifest::por`:
+The canonical schemas live in `sorafs_manifest::por`. A scheduler-issued
+`PorChallengeV1` commits the provider, manifest, deadline, randomness and
+ordered flat leaf indices. The signed `PorProofV1` carries the challenge,
+manifest and provider identities, submission time, authentication path and
+an ordered `PorProofSampleV1` for each index. Each signed sample commits the
+flat leaf index, chunk offset, chunk size, chunk digest and leaf digest.
 
-```norito
-struct PorChallengeV1 {
-    manifest_digest: Digest32,
-    provider_id: ProviderId,
-    epoch_id: U64,
-    drand_round: U64,
-    drand_signature: Vec<u8>,
-    seed: Digest32,
-    sample_tier: PorSampleTier,
-    samples: Vec<PorSampleV1>,
-    response_deadline_unix: U64,
-}
+`POST /v1/sorafs/capacity/por-proof` requires two padded standard-base64
+strings in the operator-signed JSON body.
 
-struct PorSampleV1 {
-    leaf_kind: PorLeafKind,          // small | large
-    leaf_index: U64,
-    chunk_offset: U32,               // byte offset within leaf (0 for 64 KiB)
-    chunk_length: U32,
-    blake3_digest: Digest32,
-}
+- `proof_b64` contains the canonical header-bearing Norito `PorProofV1`.
+- `witnesses_b64` contains one compact Norito JSON CAR proof per signed
+  sample in order, separated by one LF byte with no trailing LF. Each row
+  is the exact output of `norito::json::to_vec` on
+  `sorafs_car::por_json::proof_to_value` and is limited to 18 KiB. The
+  maximum bundle is 500 rows plus 499 separators. Providers call
+  `sorafs_node::por::witness::prepare_scheduled_por_witnesses_v1` before
+  signing. It fills the sample commitments and the first chunk's branch
+  followed by the common PoR root in `auth_path`. Every witness also carries
+  its own complete path, including when multiple samples share a chunk.
 
-struct PorProofV1 {
-    manifest_digest: Digest32,
-    provider_id: ProviderId,
-    epoch_id: U64,
-    challenge_seed: Digest32,
-    samples: Vec<PorSampleProofV1>,
-    signature: Signature,
-}
+The operator signature binds the entire body to the admitted provider.
+Trusted auditors submit signed verdicts at
+`/v1/sorafs/capacity/por-verdict`.
 
-struct PorSampleProofV1 {
-    leaf_kind: PorLeafKind,
-    leaf_index: U64,
-    chunk_offset: U32,
-    payload: Vec<u8>,                // actual chunk bytes
-    merkle_path: Vec<ProofNodeV1>,
-}
-```
-
-All payloads carry Norito headers for canonical decoding. Torii accepts
-authenticated provider proofs at `/v1/sorafs/capacity/por-proof` and
-trusted-threshold auditor verdicts at `/v1/sorafs/capacity/por-verdict`.
 V1 validators perform an exact whole-payload sizing preflight before nested
 work and fail closed when an exact size is unavailable. Canonical ceilings are
 64 KiB for a challenge, 128 KiB for a challenge publication, 16 MiB for a
 proof, 256 KiB for an audit verdict, 16 KiB for one status, 32 MiB for a weekly
 report, and 4 KiB for one provider VRF submission. Proofs are limited to 500
-samples with at most 64 authentication-path nodes per sample; Ed25519 public
+samples with at most 64 authentication-path nodes per signed envelope. Ed25519 public
 keys and signatures have exact 32- and 64-byte lengths. Torii bounds the proof
 and verdict JSON wrappers to the exact padded-base64 ceiling plus their fixed
 field overhead before base64 decoding, and then uses the typed bounded
@@ -228,7 +209,7 @@ publisher are ready. Coordinator status surfaces are under
      JSON publisher is an authority.
    - Response deadline = `epoch_start + 15 minutes`.
 4. **Proof handling**
-   - Providers submit `PorProofV1` through authenticated `POST /v1/sorafs/capacity/por-proof`.
+   - Providers submit `PorProofV1` with the required CAR witnesses through authenticated `POST /v1/sorafs/capacity/por-proof`.
    - Coordinator verifies proof (Merkle paths, digests, manifest alignment).
    - Trusted auditors submit signed `AuditVerdictV1` decisions through authenticated `POST /v1/sorafs/capacity/por-verdict`.
    - A failed verdict finalises only after the durable native repair transaction forwarder accepts its canonical task; successful and repaired verdicts create no repair task.
@@ -288,16 +269,32 @@ an immutable storage backend, or deployment evidence. Those remain operator
 qualification and rollout requirements.
 
 ## Proof Verification
-- `sorafs_manifest::reference::validate_por_challenge_proof_bytes` validates
-  canonical Norito decoding, `PorChallengeV1` and `PorProofV1` structural
-  policy, challenge/proof binding, deadline policy, and exact sample-index
-  coverage.
-- Torii records challenges, proofs, and auditor verdicts through the capacity
-  PoR submission routes and exposes the resulting history through the
-  coordinator status/export/report endpoints.
-- Full live auditor verification against external drand/VRF feeds plus genuine
-  qualification of the deployment-owned immutable replay archive and external software
-  signer remain rollout evidence items.
+
+Torii resolves the current finalized `FindSorafsPinManifest` record and
+requires an approved, nonempty pin. The node verifies the exact number and
+order of witnesses, every signed sample field, the pinned content length
+and the signed authentication path. Each `sorafs_car::PorProof::verify`
+recomputes the leaf from its bytes and reconstructs the segment, chunk and
+upper tree through the pinned root. The tracker then checks challenge
+coverage, provider signature, and both the claimed and server-observed
+first response times against the challenge window. Exact retries reuse the
+original response. Success and repaired verdicts require a recorded proof
+and a matching digest.
+
+The local PoR checkpoint requires the byte-bearing admission marker.
+A node must fail closed on a checkpoint predating witnessed intake.
+The authenticated replay archive and local checkpoint retain the accepted
+commitments and outcome. The per-request leaf bytes are transient.
+The admission check establishes possession of the requested samples at
+response time. It cannot establish continuous or independent custody.
+Deployment qualification still requires the external drand and VRF feeds,
+trusted auditors, immutable archive and software signer.
+
+`sorafs_manifest::reference::validate_por_challenge_proof_bytes` checks
+metadata and signature conformance. The offline `sorafs-node ingest por`
+command reports `metadata_valid` and optional `claimed_verdict` statistics
+in isolation. It cannot write a proof, repair or reputation update to
+live node state.
 
 ## Telemetry & Alerts
 - Implemented Torii runtime metrics (Prometheus):
@@ -371,7 +368,7 @@ CREATE TABLE sorafs_vrf_history (
 ```
 
 - Retention: 180 days hot; nightly compactor exports Parquet to `s3://sorafs-audit/por/YYYY/MM/DD`.
-- `proof_digest` stores SHA-256 of `PorProofV1` saved in object storage for later audits.
+- `proof_digest` is the domain-separated BLAKE3 digest computed by `PorProofV1::proof_digest`.
 - `gov_event_cid` references the DAG entry containing the public verdict.
 
 ## Operational integration (runtime readiness)
@@ -442,7 +439,7 @@ operator.
 - Slash proposals reference the original `PorChallengeV1` and `PorProofV1`.
 
 ## Fixtures & QA
-- Deterministic fixtures live in `fixtures/sorafs_manifest/por/epoch_<id>/`.
+- Deterministic signed metadata fixtures live in `fixtures/sorafs_manifest/por/`.
 - Generator CLI requires exactly one explicit mode:
   `cargo run -p sorafs_manifest --features dev-tools --bin generate_por_fixtures -- --write`
   publishes the complete managed fixture set, while replacing `--write` with
@@ -452,6 +449,14 @@ operator.
   - Sampling reproducibility across platforms (x86_64, aarch64).
   - Fixture replay verifying `PorProofV1`.
 - Trybuild UI tests ensure compile-time errors for malformed Norito payloads.
+
+Run the scheduled PoR transport checks from the repository root with
+`python -m pytest -q python/iroha_python/tests/client_sorafs_por_wire_contract_test.py`.
+They check that both requests send the exact body passed to the operator
+signer, disable redirects and retries, and reject missing witness rows.
+The suite uses a recording signer and HTTP transport. Run
+`client_sorafs_por_surface_test.py` with the matching native wheel for
+package-level coverage.
 
 The rollout evidence scripts have focused Python coverage in:
 

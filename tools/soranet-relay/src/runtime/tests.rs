@@ -2672,11 +2672,11 @@ mod tests {
             .expect("build relay QUIC configuration");
         let rendered = format!("{config:?}");
         for expected in [
-            "max_concurrent_bidi_streams: 32",
-            "max_concurrent_uni_streams: 8",
+            "max_concurrent_bidi_streams: 1",
+            "max_concurrent_uni_streams: 0",
             "max_idle_timeout: Some(30000)",
             "stream_receive_window: 262144",
-            "receive_window: 4194304",
+            "receive_window: 131074",
             "send_window: 4194304",
             "crypto_buffer_size: 65536",
             "allow_spin: false",
@@ -2702,9 +2702,8 @@ mod tests {
             PrivateKeyDer::try_from(signing_key.serialize_der()).expect("encode test private key");
         let mut server_config = RelayRuntime::server_config(vec![cert.der().clone()], key)
             .expect("build relay QUIC configuration");
-        // Strict production negotiation is gated while Quinn lacks per-entry
-        // accounting. This loopback-only direct transport test explicitly
-        // enables receive DATAGRAMs to qualify the dormant mux behavior.
+        // Enable DATAGRAM receive on this loopback fixture only. The production
+        // QUIC and strict negotiation gates remain independent of these tests.
         let mut strict_transport = TransportConfig::default();
         strict_transport
             .datagram_receive_buffer_size(Some(QUIC_DATAGRAM_BUFFER_BYTES_V1))
@@ -2798,7 +2797,11 @@ mod tests {
             b"one tick".to_vec(),
         )
         .expect("first frame");
-        let encoded = client_sealer.seal(&first).expect("seal first").encode();
+        let encoded = client_sealer
+            .seal_tick(|| first.clone())
+            .expect("seal first")
+            .0
+            .encode();
         client_connection
             .send_datagram(encoded.to_vec().into())
             .expect("send first tick");
@@ -2848,8 +2851,9 @@ mod tests {
             constant_rate_codec(&client_records).expect("client strict codec");
         for _ in 0..4 {
             let encoded = client_sealer
-                .seal(&MuxFrame::cover())
+                .seal_tick(MuxFrame::cover)
                 .expect("seal cover cell")
+                .0
                 .encode();
             client_connection
                 .send_datagram(encoded.to_vec().into())
@@ -2886,7 +2890,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn strict_datagram_mux_carries_payload_cover_and_fails_closed_on_loss() {
+    async fn strict_datagram_mux_tolerates_lost_cover_and_reorders_authenticated_data() {
         let (server, client, server_connection, client_connection) = strict_test_quic_pair().await;
         let session_key = vec![0x5c; 32];
         let relay_records =
@@ -2913,8 +2917,9 @@ mod tests {
         )
         .expect("application frame");
         let encoded = client_sealer
-            .seal(&application)
+            .seal_tick(|| application.clone())
             .expect("seal application")
+            .0
             .encode();
         assert_eq!(encoded.len(), CONSTANT_RATE_CELL_BYTES);
         client_connection
@@ -2947,8 +2952,9 @@ mod tests {
                     .await
                     .expect("receive strict cell");
                 assert_eq!(datagram.len(), CONSTANT_RATE_CELL_BYTES);
-                let frame = client_opener.open(&datagram).expect("open strict cell");
-                if frame.channel != MuxChannel::Cover {
+                let mut ready = client_opener.open(&datagram).expect("open strict cell");
+                if let Some(frame) = ready.pop() {
+                    assert!(ready.is_empty());
                     break frame;
                 }
             }
@@ -2958,18 +2964,248 @@ mod tests {
         assert_eq!(received, exit);
 
         let _lost = client_sealer
-            .seal(&MuxFrame::cover())
-            .expect("seal deliberately lost tick");
-        let after_loss = client_sealer
-            .seal(&MuxFrame::cover())
-            .expect("seal post-loss tick")
+            .seal_tick(MuxFrame::cover)
+            .expect("seal deliberately lost cover tick");
+        let first = client_sealer
+            .seal_tick(|| application.clone())
+            .expect("seal post-loss application")
+            .0
+            .encode();
+        let later = client_sealer
+            .seal_tick(|| exit.clone())
+            .expect("seal reordered exit")
+            .0
             .encode();
         client_connection
-            .send_datagram(after_loss.to_vec().into())
-            .expect("send post-loss cell");
-        timeout(Duration::from_secs(2), client_connection.closed())
-            .await
-            .expect("strict loss must close the circuit");
+            .send_datagram(later.to_vec().into())
+            .expect("send later cell");
+        client_connection
+            .send_datagram(first.to_vec().into())
+            .expect("send earlier cell");
+        for expected in [application, exit] {
+            let actual = timeout(Duration::from_secs(2), strict.inbound.recv())
+                .await
+                .expect("reorder timeout")
+                .expect("ordered payload");
+            assert_eq!(actual, expected);
+        }
+        assert!(server_connection.close_reason().is_none());
+
+        task.abort();
+        server.close(0u32.into(), b"test complete");
+        client.close(0u32.into(), b"test complete");
+        tokio::join!(server.wait_idle(), client.wait_idle());
+    }
+
+    #[test]
+    fn strict_scheduler_drains_two_windows_after_burst_and_repair_loss() {
+        // All gaps stay shorter than the eight-tick runtime silence deadline.
+        // Use logical slots here so a busy test runner cannot hide a lost repair.
+        let count = CONSTANT_RATE_DELIVERY_WINDOW * 2;
+        let expected: Vec<_> = (0..count)
+            .map(|i| {
+                let flags = if i == 0 {
+                    MuxFlags::OPEN
+                } else if i + 1 == count {
+                    MuxFlags::FIN
+                } else {
+                    0
+                };
+                MuxFrame::new(
+                    MuxChannel::Application,
+                    AuthenticatedCellClass::Bulk,
+                    9,
+                    MuxFlags::new(flags).unwrap(),
+                    (i as u64).to_be_bytes().to_vec(),
+                )
+                .unwrap()
+            })
+            .collect();
+        for burst in 1..(STRICT_CONSTANT_RATE_RECEIVE_GRACE_TICKS - 1) as usize {
+            let key = vec![burst as u8; 32];
+            let client =
+                RecordLayer::new(SessionKey::new(key.clone()), RecordEndpoint::Client).unwrap();
+            let relay = RecordLayer::new(SessionKey::new(key), RecordEndpoint::Relay).unwrap();
+            let (mut tx, mut back) = constant_rate_codec(&client).unwrap();
+            let (mut reply, mut rx) = constant_rate_codec(&relay).unwrap();
+            let mut scheduler = AuthenticatedFixedRateScheduler::new(count, 1);
+            for frame in &expected {
+                scheduler.enqueue(frame.clone()).unwrap();
+            }
+            let mut delivered = Vec::new();
+            let mut repairs = 0;
+            for slot in 0..320_u64 {
+                let (cell, kind) = tx.seal_tick(|| scheduler.next_frame()).unwrap();
+                let wire = cell.encode();
+                assert_eq!(&wire[8..16], &slot.to_be_bytes());
+                if kind == TickKind::Repair {
+                    repairs += 1;
+                }
+                // Lose consecutive data, then the first repair of the oldest
+                // gap. Only the second repair can release the queued suffix.
+                if !(3..3 + burst as u64).contains(&slot) && slot != 51 {
+                    delivered.extend(rx.open(&wire).unwrap());
+                }
+                if slot < 99 {
+                    assert_eq!(delivered.len(), (slot + 1).min(3) as usize);
+                }
+                if slot == 51 || slot == 99 {
+                    assert_eq!(kind, TickKind::Repair);
+                }
+                let (ack, reverse_kind) = reply.seal_tick(MuxFrame::cover).unwrap();
+                assert_eq!(reverse_kind, TickKind::Cover);
+                // Drop the first positive ACKs as a second independent burst.
+                if !(99..99 + burst as u64).contains(&slot) {
+                    assert!(back.open(&ack.encode()).unwrap().is_empty());
+                }
+                if slot >= 280 {
+                    assert_eq!(kind, TickKind::Cover);
+                }
+            }
+            assert_eq!(repairs, burst + 1);
+            assert_eq!(delivered, expected);
+        }
+    }
+
+    #[tokio::test]
+    async fn strict_datagram_mux_repairs_lost_payload_and_repeats_lost_ack_on_cover() {
+        use iroha_crypto::soranet::constant_rate::WireCell;
+
+        // Exercise the specified v1 interval independently of the sender's timer.
+        const REPAIR_TICKS: u64 = 48;
+        let (server, client, server_connection, client_connection) = strict_test_quic_pair().await;
+        let session_key = vec![0x5d; 32];
+        let relay_records =
+            RecordLayer::new(SessionKey::new(session_key.clone()), RecordEndpoint::Relay)
+                .expect("relay record layer");
+        let client_records = RecordLayer::new(SessionKey::new(session_key), RecordEndpoint::Client)
+            .expect("client record layer");
+        // This checks the slot protocol over a real socket. Give a busy test
+        // runner enough time to schedule each tick without weakening the
+        // production missed-tick or cumulative receive guards.
+        let profile = ConstantRateProfileSpec {
+            tick_millis: 150.0,
+            ..constant_rate::profile_by_name("null").expect("null profile")
+        };
+        let (task, mut strict) = spawn_strict_constant_rate_transport(
+            server_connection.clone(),
+            profile,
+            Arc::new(Metrics::new()),
+            &relay_records,
+        )
+        .expect("start strict transport");
+        let (mut client_sealer, mut client_opener) =
+            constant_rate_codec(&client_records).expect("client strict codec");
+        let measurement = |flags, bytes: &[u8]| {
+            MuxFrame::new(
+                MuxChannel::Measurement,
+                AuthenticatedCellClass::Control,
+                51,
+                MuxFlags::new(flags).expect("measurement flags"),
+                bytes.to_vec(),
+            )
+            .expect("measurement frame")
+        };
+        let open = measurement(MuxFlags::OPEN, b"part one");
+        let fin = measurement(MuxFlags::FIN, b"part two");
+        strict.outbound.try_send(open.clone()).expect("queue OPEN");
+        strict.outbound.try_send(fin.clone()).expect("queue FIN");
+        let upstream = MuxFrame::new(
+            MuxChannel::Application,
+            AuthenticatedCellClass::Bulk,
+            91,
+            MuxFlags::new(MuxFlags::OPEN | MuxFlags::FIN).expect("flags"),
+            b"client progress".to_vec(),
+        )
+        .expect("application frame");
+
+        // Inject faults by logical slot at the client boundary, without sleeps or
+        // a production fault switch. The sender may tick once before dequeueing.
+        timeout(Duration::from_secs(30), async {
+            let mut missing = None;
+            let mut replay = None;
+            for slot in 0_u64.. {
+                let datagram = client_connection.read_datagram().await.expect("relay tick");
+                assert_eq!(datagram.len(), CONSTANT_RATE_CELL_BYTES);
+                assert_eq!(&datagram[4..8], b"SNR1");
+                assert_eq!(&datagram[8..16], &slot.to_be_bytes());
+                let class = WireCell::decode(&datagram).expect("wire cell").class();
+                if class == AuthenticatedCellClass::Control && missing.is_none() {
+                    missing = Some((slot, datagram.clone()));
+                }
+                let offset = missing.as_ref().map(|(start, _)| slot - *start);
+                let expected_class = match offset {
+                    Some(0 | 1 | REPAIR_TICKS) => AuthenticatedCellClass::Control,
+                    _ => AuthenticatedCellClass::Bulk,
+                };
+                assert_eq!(class, expected_class, "unexpected class at slot {slot}");
+                match offset {
+                    Some(0) => {} // Withhold OPEN. FIN must wait for repair.
+                    Some(REPAIR_TICKS) => {
+                        let ready = client_opener.open(&datagram).expect("scheduled repair");
+                        assert_eq!(ready, [open.clone(), fin.clone()]);
+                        let (_, original) = missing.as_ref().expect("withheld OPEN");
+                        assert_ne!(original[8..16], datagram[8..16]);
+                        assert!(client_opener.open(original).expect("late OPEN").is_empty());
+                        assert_eq!(
+                            client_opener.open(&datagram),
+                            Err(ConstantRateError::Replay)
+                        );
+                    }
+                    _ => assert!(
+                        client_opener
+                            .open(&datagram)
+                            .expect("relay cell")
+                            .is_empty()
+                    ),
+                }
+
+                // Send at most one DATAGRAM per received slot. Substitute an
+                // exact replay for a cover and lose the first ACK after repair.
+                let (response, kind) = client_sealer
+                    .seal_tick(|| {
+                        if offset == Some(4) {
+                            upstream.clone()
+                        } else {
+                            MuxFrame::cover()
+                        }
+                    })
+                    .expect("client tick");
+                let mut bytes = Bytes::copy_from_slice(&response.encode());
+                if offset == Some(4) {
+                    assert_eq!(kind, TickKind::Data);
+                    replay = Some(bytes.clone());
+                } else {
+                    assert_eq!(kind, TickKind::Cover);
+                    if offset == Some(5) {
+                        bytes = replay.take().expect("saved upstream datagram");
+                    }
+                }
+                if offset != Some(REPAIR_TICKS) {
+                    client_connection
+                        .send_datagram(bytes)
+                        .expect("client datagram");
+                }
+                // A repeated cumulative ACK on the next cover must retire
+                // both frames before the next repair interval.
+                if offset == Some(2 * REPAIR_TICKS + 1) {
+                    break;
+                }
+            }
+            assert_eq!(
+                strict.inbound.recv().await.expect("upstream data"),
+                upstream
+            );
+            assert!(matches!(
+                strict.inbound.try_recv(),
+                Err(mpsc::error::TryRecvError::Empty)
+            ));
+        })
+        .await
+        .expect("strict repair timeout");
+        assert!(server_connection.close_reason().is_none());
+        assert_eq!(server_connection.stats().frame_tx.stream, 0);
+        assert_eq!(client_connection.stats().frame_tx.stream, 0);
 
         task.abort();
         server.close(0u32.into(), b"test complete");
@@ -3032,6 +3268,10 @@ mod tests {
         let retried = RelayRuntime::require_validated_quic_address(retried)
             .expect("retry token must validate the peer address");
         assert!(retried.remote_address_validated());
+        let pending = preauth::PendingHandshakes::new(1);
+        let slot = pending
+            .acquire(retried.remote_address())
+            .expect("pending TLS slot");
         let server_connecting = retried.accept().expect("accept validated connection");
         let (server_connection, client_connection) = timeout(Duration::from_secs(2), async {
             let (server_result, client_result) = tokio::join!(server_connecting, client_task);
@@ -3044,9 +3284,102 @@ mod tests {
         })
         .await
         .expect("validated QUIC handshake timed out");
+        assert!(slot.matches(server_connection.remote_address()));
+        assert!(
+            pending
+                .acquire(server_connection.remote_address())
+                .is_none()
+        );
+        preauth::check_transport(&server_connection, "relay.test").expect("bound SNI and ALPN");
+        assert!(preauth::check_transport(&server_connection, "other.test").is_err());
+
+        // Deliberately leave both maximum-size frames unread at the server.
+        // QUIC flow control must block further bytes and parallel streams.
+        timeout(Duration::from_secs(10), async {
+            let (mut send, _recv) = client_connection.open_bi().await.unwrap();
+            let frame = vec![0x51; MAX_HANDSHAKE_FRAME_LEN];
+            for _ in 0..2 {
+                RelayRuntime::write_handshake_frame(&mut send, &frame).await.unwrap();
+            }
+            tokio::select! {
+                biased;
+                result = client_connection.open_bi() => panic!("pre-auth second stream: {result:?}"),
+                result = client_connection.open_uni() => panic!("pre-auth unidirectional stream: {result:?}"),
+                result = send.write(&[1]) => panic!("excess pre-auth receive credit: {result:?}"),
+                () = std::future::ready(()) => {}
+            }
+            // Exercise only the credit transition here. No application
+            // authentication is asserted by this transport-level fixture.
+            drop(slot);
+            preauth::grant_application_credit(&server_connection);
+            let mut uni = client_connection.open_uni().await.unwrap();
+            uni.write_all(&[1]).await.unwrap();
+            let (_new_send, _new_recv) = client_connection.open_bi().await.unwrap();
+            let (_response, mut input) = server_connection.accept_bi().await.unwrap();
+            for _ in 0..2 {
+                let received = RelayRuntime::read_handshake_frame(&mut input).await.unwrap();
+                assert_eq!(received.as_ref(), frame.as_slice());
+            }
+            // A truncated credential must fail without exposing partial bytes.
+            send.write_all(&[0, 4, 0xff]).await.unwrap();
+            send.finish().unwrap();
+            assert!(matches!(
+                RelayRuntime::read_handshake_frame(&mut input).await,
+                Err(HandshakeError::Read(_))
+            ));
+        })
+        .await
+        .expect("staged QUIC stream credit");
         server_connection.close(0u32.into(), b"test complete");
         client_connection.close(0u32.into(), b"test complete");
     }
+    #[tokio::test]
+    async fn validated_nat_quota_refuses_the_second_quic_attempt_before_tls() {
+        let fixture = CertificateTestFixture::new();
+        let mut cfg = load_config(&format!(
+            r#"{{"mode":"Entry","listen":"127.0.0.1:0","handshake":{}}}"#,
+            fixture.handshake_config_json(fixture.manifest_file.path())
+        ));
+        cfg.config.pow.as_mut().unwrap().quotas.per_remote_burst = 1;
+        let runtime = RelayRuntime::new_for_test(cfg.config).expect("relay fixture");
+        let context = runtime.circuit_context();
+        let pending = preauth::PendingHandshakes::new(1);
+        let (server, client, first_server, first_client) = strict_test_quic_pair().await;
+        let first = first_server.remote_address();
+        let other_port = SocketAddr::new(first.ip(), first.port().wrapping_add(1));
+        let attempt = RelayRuntime::begin_validated_handshake(&context, other_port)
+            .expect("first attempt from this NAT");
+        context.dos.record_failure(&attempt, Duration::ZERO);
+
+        timeout(Duration::from_secs(10), async {
+            let dial = client
+                .connect(server.local_addr().unwrap(), "relay.test")
+                .unwrap();
+            let accept = async {
+                let validated = loop {
+                    let incoming = server.accept().await.unwrap();
+                    if let Some(validated) = RelayRuntime::require_validated_quic_address(incoming)
+                    {
+                        break validated;
+                    }
+                };
+                let slot = pending.acquire(validated.remote_address()).unwrap();
+                assert!(slot.matches(other_port));
+                RelayRuntime::handle_incoming(validated, context, slot).await;
+            };
+            let (result, ()) = tokio::join!(dial, accept);
+            assert!(result.is_err(), "a throttled attempt must not complete TLS");
+        })
+        .await
+        .expect("refused pre-auth connection");
+        assert_eq!(runtime.metrics.snapshot().throttled_remote_quota, 1);
+        assert!(pending.acquire(first).is_some());
+        drop((first_server, first_client));
+        client.close(0u32.into(), b"test complete");
+        server.close(0u32.into(), b"test complete");
+        tokio::join!(client.wait_idle(), server.wait_idle());
+    }
+
     #[tokio::test]
     async fn finished_quic_stream_delivers_final_protected_vpn_record() {
         let rcgen::CertifiedKey { cert, signing_key } =
@@ -4088,7 +4421,7 @@ mod tests {
         let (_spool, incentive_logger) = incentive_logger_for(proof.verifier_id.clone());
         let encoded = proof.encode();
         let config = PrivacyConfig {
-            min_handshakes: 0,
+            min_handshakes: 12,
             flush_delay_buckets: 1,
             force_flush_buckets: 1,
             ..PrivacyConfig::default()
@@ -4142,8 +4475,8 @@ mod tests {
             SystemTime::now() + Duration::from_secs(600),
         );
         assert!(
-            rendered.contains("soranet_privacy_verified_bytes_total"),
-            "privacy metrics missing bandwidth line: {rendered}"
+            !rendered.contains("soranet_privacy_verified_bytes_total"),
+            "a single proof must not disclose its exact bandwidth: {rendered}"
         );
     }
     #[tokio::test]
@@ -4152,7 +4485,7 @@ mod tests {
         let trusted = sample_bandwidth_proof(7, 0x34, 1_024);
         let (_spool, incentive_logger) = incentive_logger_for(trusted.verifier_id.clone());
         let config = PrivacyConfig {
-            min_handshakes: 0,
+            min_handshakes: 12,
             flush_delay_buckets: 1,
             force_flush_buckets: 1,
             ..PrivacyConfig::default()
@@ -4406,17 +4739,8 @@ mod tests {
         drop(permit);
         assert!(RelayRuntime::try_admin_connection_permit(&permits).is_some());
     }
-    #[test]
-    fn quic_handshake_permits_enforce_capacity() {
-        let permits = Arc::new(Semaphore::new(1));
-        let permit = RelayRuntime::try_quic_handshake_permit(&permits)
-            .expect("first pending handshake should be admitted");
-        assert!(RelayRuntime::try_quic_handshake_permit(&permits).is_none());
-        drop(permit);
-        assert!(RelayRuntime::try_quic_handshake_permit(&permits).is_some());
-    }
     #[tokio::test]
-    async fn admin_endpoint_serves_privacy_events() {
+    async fn admin_endpoint_suppresses_sparse_events_and_serves_proxy_alerts() {
         const ADMIN_TOKEN: &str = "soranet-test-admin-token-00000001";
         let metrics = Arc::new(Metrics::new());
         let privacy = Arc::new(PrivacyAggregator::new(PrivacyConfig::default()));
@@ -4436,7 +4760,9 @@ mod tests {
         let listener = match StdTcpListener::bind("127.0.0.1:0") {
             Ok(listener) => listener,
             Err(error) if error.kind() == ErrorKind::PermissionDenied => {
-                eprintln!("skipping admin_endpoint_serves_privacy_events: {error}");
+                eprintln!(
+                    "skipping admin_endpoint_suppresses_sparse_events_and_serves_proxy_alerts: {error}"
+                );
                 return;
             }
             Err(error) => panic!("failed to bind test listener: {error}"),
@@ -4531,14 +4857,7 @@ mod tests {
             "missing NDJSON content-type: {text}"
         );
         let body = text.split("\r\n\r\n").nth(1).unwrap_or_default();
-        assert!(
-            body.contains("HandshakeSuccess"),
-            "handshake event missing from body: {body}"
-        );
-        assert!(
-            body.contains("Throttle"),
-            "throttle event missing from body: {body}"
-        );
+        assert!(body.is_empty(), "a sparse cohort must stay private: {body}");
         assert!(
             privacy_events.drain_ndjson().is_empty(),
             "buffer should drain after serving HTTP response"
@@ -4594,18 +4913,20 @@ mod tests {
     async fn privacy_events_endpoint_drains_buffer() {
         let metrics = Metrics::new();
         let privacy = PrivacyAggregator::new(PrivacyConfig::default());
-        let privacy_events = PrivacyEventBuffer::new(8);
+        let privacy_events = PrivacyEventBuffer::new(32);
         let proxy_policy_events = ProxyPolicyEventBuffer::new(8);
         let performance = Mutex::new(RelayPerformanceAccumulator::new(TEST_RELAY_ID));
         let mode = RelayMode::Entry;
         let privacy_mode: SoranetPrivacyModeV1 = mode.into();
         let sample_time = SystemTime::now();
-        privacy_events.record_handshake_success(privacy_mode, sample_time, Some(42), Some(7));
-        privacy_events.record_throttle(
-            privacy_mode,
-            sample_time,
-            SoranetPrivacyThrottleScopeV1::Congestion,
-        );
+        for _ in 0..12 {
+            privacy_events.record_handshake_success(privacy_mode, sample_time, Some(42), Some(7));
+            privacy_events.record_throttle(
+                privacy_mode,
+                sample_time,
+                SoranetPrivacyThrottleScopeV1::Congestion,
+            );
+        }
         let context = AdminRenderContext {
             metrics: &metrics,
             privacy: &privacy,
@@ -4624,10 +4945,19 @@ mod tests {
             headers.contains(NDJSON_CONTENT_TYPE),
             "response should advertize ndjson content-type: {headers}"
         );
-        assert!(
-            !body.trim().is_empty(),
-            "expected privacy events body to contain entries"
-        );
+        let minute = |when: SystemTime| {
+            when.duration_since(UNIX_EPOCH)
+                .expect("test time")
+                .as_secs()
+                / 60
+        };
+        if !body.is_empty() || minute(SystemTime::now()) == minute(sample_time) {
+            assert_eq!(body.lines().count(), 24);
+            assert!(body.contains("HandshakeSuccess") && body.contains("Throttle"));
+            assert!(
+                !body.contains("\"rtt_ms\":42") && !body.contains("\"active_circuits_after\":7")
+            );
+        }
         let expected_length = format!("content-length: {}", body.len());
         assert!(
             headers.to_ascii_lowercase().contains(&expected_length),
@@ -4709,7 +5039,7 @@ mod tests {
         let RelayError::Quic(reason) = error else {
             panic!("unexpected error: {error:?}");
         };
-        assert!(reason.contains("quinn-proto 0.11.18"));
+        assert!(reason.contains("quinn-proto 0.11.19"));
         assert!(reason.contains("transport requalification"));
         assert!(reason.contains("requalification"));
     }

@@ -329,10 +329,9 @@ Both source and executable remain unchanged during execution. Evidence is in
 `core-retry-14/retained-kats-result.json` and
 `core-retry-15/compact-metal-result.json` under the recovery evidence directory.
 
-The new [Kaigi lifecycle gate](kaigi_four_validator_lifecycle_v1.md) submits real
-governed-key, authorization and usage instructions to four validators and checks
-typed rejection, retained participation and two cold restarts. It is implemented
-but the network harness and ordinary daemon still await a successful composed
-build and execution. The retained Core fixture test passes with both governed
-keys, all five generated authorization/usage proofs, and the malformed-envelope
-control. This is local verifier evidence, not a deployment result.
+The [Kaigi lifecycle gate](kaigi_four_validator_lifecycle_v1.md) covers real
+governed-key, authorization and usage instructions on four validators, typed
+rejection, retained participation and cold restarts. A local debug run passed
+subject-specific concurrent joins, authenticated admission, eviction, SDK group
+delivery and two validator restarts. Call expiry and relay leases still need
+four-peer coverage. Release evidence requires the final signed candidate.

@@ -590,6 +590,60 @@ To restore default gateway settings, emit the rollback snippet:
 iroha app sorafs gateway direct-mode rollback
 ```
 
+### Taikai publication
+
+Any account can open a stream by paying the network fee. The CLI signs one
+`Log` transaction with the event, stream, DA lane and quoted fee limit. After
+confirmation, use the returned transaction hash with the same publisher, event,
+stream and lane. Each fragment gets its own signed envelope commitment and
+producer-approved pin scope.
+
+```bash
+iroha --fee-payer authority app taikai open-stream \
+  --event-id concert --stream-id stage --da-lane 0
+
+iroha app taikai ingest watch --source-dir ./cmaf/main \
+  --event-id concert --stream-id stage --da-lane 0 \
+  --rendition-id main --ladder-preset fhd-1080p-av1 \
+  --stream-transaction-hash "$STREAM_TRANSACTION" \
+  --publish-da --operator-public-key "$TORII_RECEIPT_KEY" \
+  --checkpoint-segments 10 --da-journal-dir ./state/concert \
+  --output-root ./artifacts/concert --summary-out ./artifacts/concert/segments.ndjson
+```
+
+Publish closed, immutable files under increasing names such as `000001.m4s`.
+Start one watcher per rendition. Give them the same durable journal, transaction
+and Torii endpoint. The journal assigns one DA sequence across all renditions
+and tracks media sequence and timestamps separately for each. On interruption,
+restart with the same arguments to retry the saved signed request and continue
+after the last completed filename. A pending rendition must finish first.
+The private `cursor.norito` holds the original fragment and any pin signature
+until all outputs are durable. If Torii's final response was lost, the watcher
+resends the exact witnessed bytes. Once it records that response, it can
+rebuild missing output files locally even if the encoder removed the source.
+Files removed before their first capture consume no sequence number.
+
+Keep one summary file per stream. The watcher reserves its append position
+before publication. It can finish a partially written entry on restart.
+Replacing or truncating this file while a fragment is pending stops recovery.
+Keep the original file, output root and journal together until recovery ends.
+
+For a multi-rendition checkpoint, add the same list such as
+`--checkpoint-renditions main,low` to all watchers. Each waits at its boundary
+until the last rendition signs the complete routing manifest. Checkpoints begin
+at media sequence zero and cover 1 to 120 segments per rendition. Omit
+`--checkpoint-segments` to publish individual segments without routing windows.
+
+The summary links to each CAR, envelope, DA manifest, signed segment manifest
+(`ssm`), optional routing manifest (`trm`), request and receipt. The signed
+request binds the exact binary `da_manifest` bytes. The watcher also derives
+`da_manifest_json` from that manifest for inspection and capacity planning.
+It regenerates this JSON on retry and never uses it to authorize publication.
+A `published` response confirms local Torii custody. Use `--da-rent-policy` and
+the DA retention flags when the endpoint uses custom settings. Omit
+`--publish-da` for local packaging. Without a stream transaction this creates
+an offline draft with no segment signature.
+
 ### Kaigi calls
 
 `iroha app kaigi` creates and runs ledger-backed calls. A private call needs no

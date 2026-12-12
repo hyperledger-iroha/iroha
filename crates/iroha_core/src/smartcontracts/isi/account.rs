@@ -882,6 +882,12 @@ pub mod isi {
                 self.object(),
                 false,
             )?;
+            crate::runtime::soracloud_service_permission::guard_account_change(
+                &state_transaction.world,
+                authority,
+                self.object(),
+                false,
+            )?;
             let account_id = self.destination().clone();
             let permission = self.object().clone();
             if !crate::alias::asset_definition_alias_permission_targets_active_binding(
@@ -962,6 +968,12 @@ pub mod isi {
                 true,
             )?;
             crate::runtime::state_scope_permission::guard_account_change(
+                &state_transaction.world,
+                authority,
+                self.object(),
+                true,
+            )?;
+            crate::runtime::soracloud_service_permission::guard_account_change(
                 &state_transaction.world,
                 authority,
                 self.object(),

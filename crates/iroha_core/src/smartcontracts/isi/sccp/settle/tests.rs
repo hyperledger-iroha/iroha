@@ -71,6 +71,7 @@ fn install(stx: &mut StateTransaction<'_, '_>) {
         SccpRouteActivationV1::Bidirectional,
         100_000 * ONE_XOR,
     );
+    crate::smartcontracts::isi::sccp::test_support::install_exposure_fixture(stx, ETH);
     assert_escrow_invariant(&*stx.world, "install");
 }
 
@@ -1191,6 +1192,7 @@ fn a_bounce_uses_the_bidirectional_revision_only_while_its_cap_has_room() {
         SccpRouteActivationV1::Bidirectional,
         10 * ONE_XOR,
     );
+    crate::smartcontracts::isi::sccp::test_support::install_exposure_fixture(&mut stx, ETH);
     fund(&mut stx, ETH, 1, 5 * ONE_XOR);
     fund(&mut stx, ETH, 2, 9 * ONE_XOR);
     let escrow = escrow_of(&stx, ETH);
@@ -2106,7 +2108,7 @@ fn close_reconciliation(stx: &mut StateTransaction<'_, '_>, forged: u128) {
         record.forged_supply = forged;
     }
     reconciliation_store::put(stx, (ETH, 1), record).unwrap();
-    assert!(reconciliation::end_one(stx, ETH, 1).unwrap());
+    reconciliation::tests::close_with_source(stx);
 }
 
 fn quarantine_for_reconciliation(stx: &mut StateTransaction<'_, '_>) {
@@ -2123,7 +2125,7 @@ fn quarantine_for_reconciliation(stx: &mut StateTransaction<'_, '_>) {
 #[test]
 fn reconciliation_reserves_refunds_and_later_claims_exhaust_only_priced_backing() {
     let state = state();
-    let mut block = state.block(header(5));
+    let mut block = state.block(header(500_000));
     let mut stx = block.transaction_for_fastpq_testing(Hash::new(b"reconciliation-reserve"));
     install(&mut stx);
     fund(&mut stx, ETH, 1, 100);
@@ -2141,26 +2143,28 @@ fn reconciliation_reserves_refunds_and_later_claims_exhaust_only_priced_backing(
         inbound_status(&stx, &first),
         pending(SccpPendingReasonV1::Held)
     );
+    let second = prove(&mut stx, 1, 100, address_bytes(&recipient), 0);
     close_reconciliation(&mut stx, 100);
+    assert_eq!(
+        reconciliation_store::get(&*stx.world, &(ETH, 1))
+            .unwrap()
+            .rho
+            .unwrap()
+            .backing,
+        100,
+        "reconciled claim must preserve pending refund backing"
+    );
     assert!(settle_inbound(&mut stx, first).unwrap());
     assert_eq!(xor_balance(&*stx.world, &recipient), 50);
     assert_eq!(liability(&stx, ETH, 1), 70);
-    let second = prove(&mut stx, 1, 100, address_bytes(&recipient), 0);
+    assert!(settle_inbound(&mut stx, second).unwrap());
     assert!(matches!(
         inbound_status(&stx, &second),
         SccpInboundStatusV1::Released(SccpInboundSettledV1 { payout: 50, .. })
     ));
     assert_eq!(xor_balance(&*stx.world, &recipient), 100);
     assert_eq!(liability(&stx, ETH, 1), 20);
-    // Zero payout needs neither a valid recipient nor a fee sink and creates no bounce.
-    let third = prove(&mut stx, 2, 200, vec![0xFF], 100);
-    assert!(
-        matches!(
-            inbound_status(&stx, &third),
-            SccpInboundStatusV1::Released(SccpInboundSettledV1 { payout: 0, .. })
-        ),
-        "reconciled claim must preserve pending refund backing"
-    );
+    assert!(reconciliation::check_open(&*stx.world, (ETH, 1)).is_err());
     assert_eq!(liability(&stx, ETH, 1), 20);
     assert_eq!(
         attempt_refund(&mut stx, refund).unwrap(),
@@ -2175,7 +2179,7 @@ fn reconciliation_reserves_refunds_and_later_claims_exhaust_only_priced_backing(
         reconciliation_store::get(&*stx.world, &(ETH, 1))
             .unwrap()
             .settled_face,
-        400
+        200
     );
     assert_escrow_invariant(&*stx.world, "pro-rata reserve");
     assert_pending_counts(&stx, "pro-rata reserve");
@@ -2184,14 +2188,18 @@ fn reconciliation_reserves_refunds_and_later_claims_exhaust_only_priced_backing(
 #[test]
 fn reconciliation_pending_credit_retry_recomputes_rounding_without_spending_face() {
     let state = state();
-    let mut block = state.block(header(5));
+    let mut block = state.block(header(500_000));
     let mut stx = block.transaction_for_fastpq_testing(Hash::new(b"reconciliation-retry"));
     install(&mut stx);
     fund(&mut stx, ETH, 1, 7);
     let refusing = refusing_account(&mut stx, 72);
     quarantine_for_reconciliation(&mut stx);
-    close_reconciliation(&mut stx, 3);
     let held = prove(&mut stx, 0, 3, address_bytes(&refusing), 0);
+    let other = authority(73);
+    let second = prove(&mut stx, 1, 3, address_bytes(&other), 0);
+    let third = prove(&mut stx, 2, 4, address_bytes(&other), 0);
+    close_reconciliation(&mut stx, 3);
+    assert!(settle_inbound(&mut stx, held).unwrap());
     assert_eq!(
         inbound_status(&stx, &held),
         pending(SccpPendingReasonV1::CreditRefused)
@@ -2204,8 +2212,7 @@ fn reconciliation_pending_credit_retry_recomputes_rounding_without_spending_face
         "refused reconciled credit must not advance settled face"
     );
     assert_eq!(liability(&stx, ETH, 1), 7);
-    let other = authority(73);
-    prove(&mut stx, 1, 3, address_bytes(&other), 0);
+    assert!(settle_inbound(&mut stx, second).unwrap());
     assert_eq!(xor_balance(&*stx.world, &other), 2);
     assert!(!settle_inbound(&mut stx, held).unwrap());
     assert_eq!(
@@ -2217,8 +2224,9 @@ fn reconciliation_pending_credit_retry_recomputes_rounding_without_spending_face
     set_holding_limit(&mut stx, &refusing, None);
     settle_inbound(&mut stx, held).unwrap();
     assert_eq!(xor_balance(&*stx.world, &refusing), 2);
-    prove(&mut stx, 2, 4, address_bytes(&other), 0);
-    assert_eq!(xor_balance(&*stx.world, &other), 5);
+    assert!(settle_inbound(&mut stx, third).unwrap());
+    assert_eq!(xor_balance(&*stx.world, &other), 4);
+    assert_eq!(stranded(&stx, ETH), 1, "no last-settler windfall");
     assert_eq!(liability(&stx, ETH, 1), 0);
     assert_eq!(
         reconciliation_store::get(&*stx.world, &(ETH, 1))
@@ -2232,13 +2240,14 @@ fn reconciliation_pending_credit_retry_recomputes_rounding_without_spending_face
 #[test]
 fn reconciliation_quarantined_bounce_strands_payout_and_never_records_outbound() {
     let state = state();
-    let mut block = state.block(header(5));
+    let mut block = state.block(header(500_000));
     let mut stx = block.transaction_for_fastpq_testing(Hash::new(b"reconciliation-strand"));
     install(&mut stx);
     fund(&mut stx, ETH, 1, 50);
     quarantine_for_reconciliation(&mut stx);
-    close_reconciliation(&mut stx, 50);
     let id = prove(&mut stx, 0, 100, vec![0xFF], 0);
+    close_reconciliation(&mut stx, 50);
+    assert!(settle_inbound(&mut stx, id).unwrap());
     assert!(matches!(
         inbound_status(&stx, &id),
         SccpInboundStatusV1::Stranded(SccpInboundSettledV1 { payout: 50, .. })
@@ -2257,31 +2266,262 @@ fn reconciliation_quarantined_bounce_strands_payout_and_never_records_outbound()
 }
 
 #[test]
-fn late_void_keeps_full_refund_pending_when_reconciled_claims_spent_liability() {
+fn late_void_and_retired_revision_have_terminal_refusals() {
     let state = state();
-    let mut block = state.block(header(5));
+    let mut block = state.block(header(500_000));
     let mut stx = block.transaction_for_fastpq_testing(Hash::new(b"reconciliation-late-void"));
     install(&mut stx);
     let outbound = seed_outbound(&mut stx, ETH, 0, &holder(), 100);
     quarantine_for_reconciliation(&mut stx);
-    close_reconciliation(&mut stx, 100);
-    prove(&mut stx, 0, 200, address_bytes(&authority(74)), 0);
+    close_reconciliation(&mut stx, 0);
+    assert_eq!(stranded(&stx, ETH), 100);
     assert_eq!(liability(&stx, ETH, 1), 0);
+    for activation in [
+        SccpRouteActivationV1::InboundOnly,
+        SccpRouteActivationV1::Retired,
+    ] {
+        set_activation(&mut stx, ETH, 1, activation);
+        let error = void_expired(&mut stx, ETH, 0).unwrap_err();
+        assert!(error.to_string().contains("SccpClaimsClosed"));
+        assert!(outbound_status(&stx, &outbound).is_recorded());
+        assert_eq!(
+            reconciliation_store::pending_refunds(&*stx.world, &(ETH, 1)),
+            0
+        );
+        assert!(reconciliation::check_open(&*stx.world, (ETH, 1)).is_err());
+        assert_pending_counts(&stx, "no late pending rows");
+    }
+    assert_escrow_invariant(&*stx.world, "late void after reconciliation");
+}
+
+#[test]
+fn priority_shortfall_is_shared_across_refunds_and_zero_payout_retires_a_burn() {
+    let state = state();
+    let mut block = state.block(header(500_000));
+    let mut stx = block.transaction_for_fastpq_testing(Hash::new(b"priority-shortfall"));
+    install(&mut stx);
+    fund(&mut stx, ETH, 1, 5);
+    let one = seed_unfunded(&mut stx, ETH, 0, &holder(), 4);
+    let two = seed_unfunded(&mut stx, ETH, 1, &holder(), 6);
+    quarantine_for_reconciliation(&mut stx);
+    let burn = prove(&mut stx, 1, 1, vec![0xFF], 0);
     void_expired(&mut stx, ETH, 0).unwrap();
-    assert!(outbound_status(&stx, &outbound).is_refund_pending());
+    void_expired(&mut stx, ETH, 1).unwrap();
+    close_reconciliation(&mut stx, 0);
+    assert!(settle_inbound(&mut stx, burn).unwrap());
     assert!(matches!(
-        outbound_status(&stx, &outbound),
-        SccpOutboundStatusV1::Voided(SccpVoidStatusV1 {
-            refund_pending: Some(SccpPendingReasonV1::LiabilityShortfall),
-            ..
-        })
+        inbound_status(&stx, &burn),
+        SccpInboundStatusV1::Released(SccpInboundSettledV1 { payout: 0, .. })
     ));
     assert_eq!(
-        reconciliation_store::pending_refunds(&*stx.world, &(ETH, 1)),
-        100
+        attempt_refund(&mut stx, two).unwrap(),
+        SccpRefundOutcomeV1::Refunded
     );
-    assert!(attempt_refund(&mut stx, outbound).unwrap().is_held());
-    assert_escrow_invariant(&*stx.world, "late void after reconciliation");
+    assert_eq!(liability(&stx, ETH, 1), 2);
+    assert_eq!(
+        attempt_refund(&mut stx, one).unwrap(),
+        SccpRefundOutcomeV1::Refunded
+    );
+    assert_eq!(liability(&stx, ETH, 1), 0);
+    assert_pending_counts(&stx, "refund shortfall");
+    assert_escrow_invariant(&*stx.world, "refund shortfall");
+}
+
+#[test]
+fn funded_reconciliation_reserves_refunds_first_without_issuing_an_outbound_claim() {
+    use iroha_data_model::isi::sccp::FundSccpReconciliationV1;
+    let state = state();
+    let mut block = state.block(header(500_000));
+    let mut stx = block.transaction_for_fastpq_testing(Hash::new(b"fund-quarantine"));
+    install(&mut stx);
+    fund(&mut stx, ETH, 1, 6);
+    let refund_receiver = authority(71);
+    let refund = seed_unfunded(&mut stx, ETH, 0, &refund_receiver, 10);
+    quarantine_for_reconciliation(&mut stx);
+    void_expired(&mut stx, ETH, 0).unwrap();
+    let receiver = authority(72);
+    let one = prove(&mut stx, 0, 4, address_bytes(&receiver), 0);
+    let two = prove(&mut stx, 1, 4, address_bytes(&receiver), 0);
+    let contribution = FundSccpReconciliationV1 {
+        network: ETH,
+        revision: 1,
+        quarantine_certificate_id: [0xFA; 32],
+        opened_at_ms: stx.block_unix_timestamp_ms(),
+        expected_liability: 6,
+        amount: Numeric::new(8_u64, 9),
+    };
+    let before = xor_balance(&*stx.world, &holder());
+    let escrow = escrow_of(&stx, ETH);
+    assert!(
+        contribution.clone().execute(&holder(), &mut stx).is_err(),
+        "not open"
+    );
+    reconciliation::open(&mut stx, ETH, 1, 1).unwrap();
+    contribution.clone().execute(&holder(), &mut stx).unwrap();
+    assert_eq!(liability(&stx, ETH, 1), 14);
+    assert_eq!(xor_balance(&*stx.world, &holder()), before - 8);
+    assert_eq!(xor_balance(&*stx.world, &escrow), 14);
+    assert_eq!(store::outbound_messages::iter(&*stx.world).count(), 1);
+    assert_eq!(
+        store::routes::get(&*stx.world, &ETH).unwrap().revisions[&1].next_outbound_nonce,
+        1
+    );
+    assert_eq!(store::pending_count(&*stx.world, &(ETH, 1)), (2, 1));
+    assert_eq!(
+        reconciliation_store::pending_refunds(&*stx.world, &(ETH, 1)),
+        10
+    );
+    assert_escrow_invariant(&*stx.world, "voluntary contribution");
+    assert!(
+        contribution
+            .clone()
+            .execute(&holder(), &mut stx)
+            .unwrap_err()
+            .to_string()
+            .contains("stale contribution liability")
+    );
+    reconciliation::tests::close_with_source(&mut stx);
+    assert!(
+        FundSccpReconciliationV1 {
+            expected_liability: 14,
+            amount: Numeric::new(1_u64, 9),
+            ..contribution
+        }
+        .execute(&holder(), &mut stx)
+        .is_err(),
+        "rate already fixed"
+    );
+    assert!(settle_inbound(&mut stx, two).unwrap());
+    assert!(settle_inbound(&mut stx, one).unwrap());
+    assert_eq!(xor_balance(&*stx.world, &receiver), 4);
+    assert_eq!(liability(&stx, ETH, 1), 10);
+    assert_eq!(
+        attempt_refund(&mut stx, refund).unwrap(),
+        SccpRefundOutcomeV1::Refunded
+    );
+    assert_eq!(xor_balance(&*stx.world, &refund_receiver), 10);
+    assert_eq!(xor_balance(&*stx.world, &holder()), before - 8);
+    assert_eq!(liability(&stx, ETH, 1), 0);
+    assert_eq!(stranded(&stx, ETH), 0);
+    assert_pending_counts(&stx, "funded reconciliation");
+    assert_escrow_invariant(&*stx.world, "funded reconciliation");
+}
+
+#[test]
+fn funding_rejects_overcoverage_wrong_window_and_ineligible_payers_without_debits() {
+    use iroha_data_model::isi::sccp::FundSccpReconciliationV1;
+    let state = state();
+    let mut block = state.block(header(500_000));
+    let mut stx = block.transaction_for_fastpq_testing(Hash::new(b"fund-quarantine-refusals"));
+    install_value_route(&mut stx, ETH, 1, SccpRouteActivationV1::InboundOnly, 7);
+    quarantine_for_reconciliation(&mut stx);
+    reconciliation::open(&mut stx, ETH, 1, 1).unwrap();
+    let contribution = FundSccpReconciliationV1 {
+        network: ETH,
+        revision: 1,
+        quarantine_certificate_id: [0xFA; 32],
+        opened_at_ms: stx.block_unix_timestamp_ms(),
+        expected_liability: 0,
+        amount: Numeric::new(4_u64, 9),
+    };
+    let before = xor_balance(&*stx.world, &holder());
+    assert!(
+        contribution.clone().execute(&holder(), &mut stx).is_err(),
+        "no claims"
+    );
+    let receiver = authority(71);
+    prove(&mut stx, 0, 4, address_bytes(&receiver), 0);
+    for wrong in [
+        FundSccpReconciliationV1 {
+            amount: Numeric::new(5_u64, 9),
+            ..contribution.clone()
+        },
+        FundSccpReconciliationV1 {
+            amount: Numeric::new(1_u64, 10),
+            ..contribution.clone()
+        },
+        FundSccpReconciliationV1 {
+            amount: Numeric::new(0_u64, 0),
+            ..contribution.clone()
+        },
+        FundSccpReconciliationV1 {
+            opened_at_ms: 1,
+            ..contribution.clone()
+        },
+        FundSccpReconciliationV1 {
+            quarantine_certificate_id: [9; 32],
+            ..contribution.clone()
+        },
+        FundSccpReconciliationV1 {
+            revision: 2,
+            ..contribution.clone()
+        },
+    ] {
+        assert!(wrong.execute(&holder(), &mut stx).is_err());
+    }
+    prove(&mut stx, 1, 4, address_bytes(&receiver), 0);
+    assert!(
+        FundSccpReconciliationV1 {
+            amount: Numeric::new(8_u64, 9),
+            ..contribution.clone()
+        }
+        .execute(&holder(), &mut stx)
+        .is_err(),
+        "revision cap"
+    );
+    let escrow = escrow_of(&stx, ETH);
+    assert!(contribution.clone().execute(&escrow, &mut stx).is_err());
+    assert!(
+        contribution.clone().execute(&receiver, &mut stx).is_err(),
+        "unfunded payer"
+    );
+    set_enabled(&mut stx, false);
+    assert!(contribution.clone().execute(&holder(), &mut stx).is_err());
+    set_enabled(&mut stx, true);
+    set_activation(&mut stx, ETH, 1, SccpRouteActivationV1::Paused);
+    assert!(contribution.clone().execute(&holder(), &mut stx).is_err());
+    assert_eq!(xor_balance(&*stx.world, &holder()), before);
+    assert_eq!(liability(&stx, ETH, 1), 0);
+    assert_escrow_invariant(&*stx.world, "funding refusals");
+    set_activation(&mut stx, ETH, 1, SccpRouteActivationV1::InboundOnly);
+    contribution.execute(&holder(), &mut stx).unwrap();
+    assert_eq!(xor_balance(&*stx.world, &holder()), before - 4);
+    assert_eq!(liability(&stx, ETH, 1), 4);
+    assert_escrow_invariant(&*stx.world, "eligible contributor only");
+}
+
+#[test]
+fn large_inbound_release_waits_for_original_grace_and_discharges_once() {
+    use mv::storage::StorageReadOnly as _;
+    let state = state();
+    let mut block = state.block(header(5));
+    let mut stx = block.transaction_for_fastpq_testing(Hash::new(b"delayed-release"));
+    install(&mut stx);
+    let amount = 101 * ONE_XOR;
+    fund(&mut stx, ETH, 1, amount);
+    let recipient = authority(74);
+    let id = prove(&mut stx, 1, amount, address_bytes(&recipient), 0);
+    assert_eq!(
+        inbound_status(&stx, &id),
+        pending(SccpPendingReasonV1::Held)
+    );
+    let key = hex::encode(id);
+    let unlock = *stx.world.sccp_release_at.get(&key).unwrap();
+    let grace = store::parameters::get(&*stx.world)
+        .as_ref()
+        .unwrap()
+        .forgery_evidence_grace_ms;
+    assert_eq!(unlock, *store::liability_clock::get(&*stx.world) + grace);
+    store::liability_clock::set(&mut stx, unlock - 1);
+    assert!(!settle_inbound(&mut stx, id).unwrap());
+    assert_eq!(liability(&stx, ETH, 1), amount);
+    store::liability_clock::set(&mut stx, unlock);
+    assert!(settle_inbound(&mut stx, id).unwrap());
+    assert!(stx.world.sccp_release_at.get(&key).is_none());
+    assert!(settle_inbound(&mut stx, id).is_err());
+    assert_eq!(xor_balance(&*stx.world, &recipient), amount);
+    assert_pending_counts(&stx, "large release");
+    assert_escrow_invariant(&*stx.world, "large release");
 }
 
 mod sorafs;

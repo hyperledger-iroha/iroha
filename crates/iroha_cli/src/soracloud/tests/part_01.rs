@@ -1267,6 +1267,53 @@ fn service_mutation_preflight_binds_state_and_rejects_identity_drift() {
     );
 }
 #[test]
+fn generated_inrou_terms_cover_all_replicas_without_raising_operator_quota() {
+    let (dir, _) = service_fixture("inrou_quota", InitTemplate::HttpService);
+    let http = UnpublishedDeploymentBundleV1 {
+        container: load_json(&dir.join("container_manifest.json")).unwrap(),
+        service: load_json(&dir.join("service_manifest.json")).unwrap(),
+    };
+    let split = build_split_app_live_service_bundle("travel_ops", "travel.sora", "1.0.0").unwrap();
+    // Runtime for 86,400 blocks plus the aggregate disk allocation rounded up
+    // to 9, 10 and 7 GiB respectively. Admission also reserves one MiB of egress.
+    for (mut source, replicas, fixed) in [
+        (http, 1, "41.04"),
+        (split, 1, "43.2"),
+        (canonical_taira_inrou_source_fixture(), 4, "36.72"),
+    ] {
+        assert_eq!(source.service.replicas.get(), replicas);
+        assert_eq!(source.service.rollout.max_unavailable_replicas, replicas);
+        let terms = &source.service.economics;
+        assert_eq!(
+            terms.prepaid_runtime_balance,
+            "50".parse::<Quantity>().unwrap()
+        );
+        validate_unpublished_deployment_source(&source).unwrap();
+        let fixed = fixed.parse::<Quantity>().unwrap();
+        source.service.economics.prepaid_runtime_balance = fixed.clone();
+        let error = validate_unpublished_deployment_source(&source).unwrap_err();
+        assert!(format!("{error:#}").contains("prepaid_runtime_balance"));
+        assert_eq!(source.service.economics.prepaid_runtime_balance, fixed);
+        source.service.economics.prepaid_runtime_balance = fixed
+            .checked_add(&source.service.economics.egress_price_per_mib)
+            .unwrap();
+        validate_unpublished_deployment_source(&source).unwrap();
+    }
+}
+#[test]
+fn inrou_upgrade_budget_rejects_full_restart_only_on_upgrade() {
+    let mut source = canonical_taira_inrou_source_fixture();
+    assert_eq!(source.service.rollout.max_unavailable_replicas, 4);
+    validate_inrou_upgrade_budget(MutationMode::Upgrade, &source).unwrap();
+    source.service.rollout.max_unavailable_replicas = 3;
+    validate_inrou_upgrade_budget(MutationMode::Deploy, &source).unwrap();
+    let error = validate_inrou_upgrade_budget(MutationMode::Upgrade, &source)
+        .expect_err("all four replicas can stop during atomic replacement");
+    assert!(error.to_string().contains("max_unavailable_replicas"));
+    source.container.runtime = SoraContainerRuntimeV1::Ivm;
+    validate_inrou_upgrade_budget(MutationMode::Upgrade, &source).unwrap();
+}
+#[test]
 fn taira_inrou_canary_validator_rejects_non_atomic_rollout() {
     for canary_percent in [0, 1, 99] {
         let mut bundle = canonical_taira_inrou_bundle_fixture();
@@ -1275,6 +1322,9 @@ fn taira_inrou_canary_validator_rejects_non_atomic_rollout() {
         // requires 100. Assert the policy field, not which validator runs first.
         assert_taira_canary_validation_error(&bundle, "canary_percent");
     }
+    let mut bundle = canonical_taira_inrou_bundle_fixture();
+    bundle.service.rollout.max_unavailable_replicas = 3;
+    assert_taira_canary_validation_error(&bundle, "max_unavailable_replicas");
 }
 #[test]
 fn taira_inrou_canary_validator_accepts_published_v1_bundle() {
@@ -2403,6 +2453,7 @@ fn qualify_test_inrou_service(
         bundle_file: bundle_file.to_path_buf(),
         sorafs_retention_epoch: test_sorafs_retention_epoch(),
         inrou_preseed_targets: test_inrou_preseed_targets(root),
+        inrou_preseed_placements: Vec::new(),
         inrou_preseed_max_capacity_bytes: test_inrou_preseed_capacity(),
         inrou_preseed_helper,
         inrou_preseed_helper_sha256,
@@ -2439,6 +2490,7 @@ fn qualify_test_inrou_app(root: &Path, key_pair: &KeyPair, label: &str) -> PathB
         manifest: root.join("app_manifest.json"),
         sorafs_retention_epoch: test_sorafs_retention_epoch(),
         inrou_preseed_targets: test_inrou_preseed_targets(root),
+        inrou_preseed_placements: Vec::new(),
         inrou_preseed_max_capacity_bytes: test_inrou_preseed_capacity(),
         inrou_preseed_helper,
         inrou_preseed_helper_sha256,
