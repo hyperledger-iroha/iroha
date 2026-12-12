@@ -898,14 +898,13 @@ pub const SIGNATURE_LIMIT_REASON_PREFIX: &str = "Too many signatures in payload"
 pub(crate) enum SignatureCheck {
     /// Verify it.
     Verify,
-    /// An Ed25519 batch or the exact-envelope cache verified it; honoured only for a bound
-    /// single Ed25519 key.
-    PrecheckedSingleEd25519,
+    /// A block verifier established step S for the exact signed envelope.
+    Verified(crate::block::valid::VerifiedSignature),
     /// Core's batch established this equation; honoured only if it is the transaction's own
     /// ([`Ed25519EquationReceipt`]).
     Ed25519Receipt(Ed25519EquationReceipt),
-    /// A batch decided it for exactly this transaction.
-    Override(Result<(), TransactionSignatureError>),
+    /// The original failure of this transaction's own signature check.
+    Failed(TransactionSignatureError),
 }
 #[cfg(feature = "telemetry")]
 #[allow(clippy::module_name_repetitions)]
@@ -1179,6 +1178,20 @@ impl<'a> PreSignatureChecked<'a> {
     /// references.
     pub(crate) fn keys(&self) -> &iroha_data_model::transaction::AuthorizingKeys<'a> {
         &self.keys
+    }
+    /// The equation a checked transaction contributes to an ingress batch.
+    pub(crate) fn batch_input(&self, now: Duration) -> Option<Ed25519BatchInput<'a>> {
+        let public_key = self.single_ed25519_key()?;
+        let identities = self.identities()?;
+        Some(Ed25519BatchInput {
+            message: identities.payload_hash.as_ref().as_slice(),
+            signature: self.tx.signature().payload().payload(),
+            public_key,
+            ticket: Ed25519BatchTicket {
+                envelope: identities.stateless_cache_key,
+                now,
+            },
+        })
     }
     /// Whether the transaction takes the single-Ed25519 fast paths: a bound single Ed25519
     /// key and an Ed25519-length signature.
@@ -2373,17 +2386,7 @@ impl DecodedVersionedSignedTransaction {
             at.now,
         )
         .ok()?;
-        let public_key = checked.single_ed25519_key()?;
-        let identities = checked.identities()?;
-        Some(Ed25519BatchInput {
-            message: identities.payload_hash.as_ref().as_slice(),
-            signature: self.tx.signature().payload().payload(),
-            public_key,
-            ticket: Ed25519BatchTicket {
-                envelope: identities.stateless_cache_key,
-                now: at.now,
-            },
-        })
+        checked.batch_input(at.now)
     }
     /// Validate and accept the decoded signed transaction on its own, at an instant captured
     /// now, verifying its signature. An input of a Torii batch is admitted by
@@ -2434,9 +2437,8 @@ impl DecodedVersionedSignedTransaction {
         at: AdmissionTime,
         verdict: Ed25519BatchVerdict,
     ) -> Result<AcceptedTransaction<'static>, AcceptTransactionFail> {
-        let refused = |detail: String| {
-            SignatureCheck::Override(Err(TransactionSignatureError::CryptoError(detail)))
-        };
+        let refused =
+            |detail: String| SignatureCheck::Failed(TransactionSignatureError::CryptoError(detail));
         let signature_check = match verdict {
             Ed25519BatchVerdict::NotInBatch => SignatureCheck::Verify,
             // Step S compares the receipt's equation with this transaction's own.
@@ -2471,9 +2473,10 @@ impl DecodedVersionedSignedTransaction {
 pub const ED25519_BATCH_TICKET_MISMATCH: &str =
     "the Ed25519 batch verdict was made for another transaction, key or admission instant";
 /// One input of a deterministic Ed25519 batch, made only by
-/// [`DecodedVersionedSignedTransaction::single_ed25519_batch_parts`] after every check before
-/// step S passed at the batch's instant: the message, signature and decoded key the batch
-/// verifies ([`verify_ed25519_batch`]).
+/// [`DecodedVersionedSignedTransaction::single_ed25519_batch_parts`] (Torii) or by
+/// `PreSignatureChecked::batch_input` (gossip), after every check before step S passed at the
+/// batch's instant: the message, signature and decoded key the batch verifies
+/// ([`verify_ed25519_batch`]).
 #[derive(Clone, Copy, Debug)]
 pub struct Ed25519BatchInput<'a> {
     message: &'a [u8],
@@ -2584,8 +2587,9 @@ impl Ed25519EquationReceipt {
         }
     }
 }
-/// A Torii Ed25519 batch's verdict for one transaction ([`verify_ed25519_batch`]), consumed by
-/// [`DecodedVersionedSignedTransaction::into_accepted_at`].
+/// An ingress Ed25519 batch's verdict for one transaction ([`verify_ed25519_batch`]). Torii
+/// consumes it through [`DecodedVersionedSignedTransaction::into_accepted_at`]; gossip turns it
+/// into the step S input of that transaction's own admission.
 #[derive(Debug)]
 pub enum Ed25519BatchVerdict {
     /// No batch verified it: it had no batch input (refused at the batch's instant, no single
@@ -2619,10 +2623,9 @@ struct Ed25519Equation {
     signature: [u8; ED25519_SIGNATURE_LENGTH],
     public_key: [u8; 32],
 }
-/// Verify one Torii batch: `inputs[i]` is input `i`'s
-/// [`DecodedVersionedSignedTransaction::single_ed25519_batch_parts`] at the batch's
-/// [`AdmissionTime`], or `None` if it has no batch input. Returns one verdict per input, in
-/// order, for [`DecodedVersionedSignedTransaction::into_accepted_at`] at that instant.
+/// Verify one ingress batch, from Torii or gossip: `inputs[i]` is input `i`'s
+/// [`Ed25519BatchInput`] at the batch's instant, or `None` if it has no batch input. Returns
+/// one verdict per input, in order, for that input's admission at the same instant.
 ///
 /// Each distinct equation occupies one position in its deterministic chunk of `batch_cap`
 /// positions; a repeated equation before that chunk fills shares its verdict. A chunk whose
@@ -2631,7 +2634,8 @@ struct Ed25519Equation {
 /// [`Ed25519BatchVerdict::NotInBatch`]. A chunk that fails without an established failing
 /// equation (a local refusal) gives every input [`Ed25519BatchVerdict::NotInBatch`]. With `state`, chunks run on the node's pipeline pool.
 /// `issue` takes an input index and may return an independently established equation
-/// ([`DecodedVersionedSignedTransaction::record_verified_ed25519`]).
+/// ([`DecodedVersionedSignedTransaction::record_verified_ed25519`] for Torii,
+/// `PreSignatureChecked::record_verified_gossip_ed25519` for gossip).
 #[must_use]
 pub fn verify_ed25519_batch(
     state: Option<&crate::state::State>,
@@ -3252,8 +3256,8 @@ impl<'tx> AcceptedTransaction<'tx> {
     /// Steps W1 to W4 of `specs/account_id_commitment.md` section 5.3 and, for a multisig
     /// authority, the bundle checks of section 5.4, through the data model's checked accessors.
     ///
-    /// Every admission path runs this before step A, before any prechecked, overridden or
-    /// fast-path signature verdict and before any key is read. The returned keys are the only
+    /// Every admission path runs this before step A, before any signature receipt or
+    /// verdict is consumed and before any key is read. The returned keys are the only
     /// keys core reads from a transaction's witness, and they are the authority's own.
     pub(crate) fn bound_authorizing_keys(
         tx: &SignedTransaction,
@@ -3527,9 +3531,9 @@ impl<'tx> AcceptedTransaction<'tx> {
             .is_ok_and(|keys| Self::is_single_ed25519(tx, &keys))
     }
     /// Step S. `keys` is what [`Self::bound_authorizing_keys`] returned for `tx`, so steps W1
-    /// to W4 and the bundle checks have run (and, outside genesis, step A): no prechecked,
-    /// overridden or fast-path verdict below can accept a witness that does not bind the
-    /// authority, or a bundle on a single-key authority (step W2b).
+    /// to W4 and the bundle checks have run (and, outside genesis, step A). No receipt
+    /// can accept a witness that does not bind the authority, or a bundle on a single-key
+    /// authority (step W2b).
     fn verify_signature_for_check(
         checked: &PreSignatureChecked<'_>,
         signature_check: SignatureCheck,
@@ -3537,11 +3541,27 @@ impl<'tx> AcceptedTransaction<'tx> {
         let tx = checked.tx;
         let single_ed25519 = checked.is_single_ed25519();
         match signature_check {
-            SignatureCheck::Override(result) => {
-                return result.map_err(|error| Self::signature_admission_failure(tx, &error));
+            SignatureCheck::Failed(error) => {
+                return Err(Self::signature_admission_failure(tx, &error));
             }
-            SignatureCheck::PrecheckedSingleEd25519 if single_ed25519 => {
-                return Ok(());
+            SignatureCheck::Verified(receipt) => {
+                // For bare Network input bind the envelope after L, W and A,
+                // preserving a local encoding refusal for the execution owner.
+                let envelope = match checked.identities() {
+                    Some(identities) => identities.stateless_cache_key,
+                    None => StatelessValidationCacheKey(HashOf::try_new(tx).map_err(|error| {
+                        Self::signature_admission_failure(
+                            tx,
+                            &TransactionSignatureError::MessageUnencoded(EncodeRefusal::classify(
+                                &error,
+                            )),
+                        )
+                    })?),
+                };
+                if receipt.envelope() == envelope {
+                    return Ok(());
+                }
+                // An unrelated receipt says nothing about this signature. Verify it below.
             }
             SignatureCheck::Ed25519Receipt(receipt) => {
                 return if single_ed25519 && receipt.proves(checked) {
@@ -3555,7 +3575,7 @@ impl<'tx> AcceptedTransaction<'tx> {
                     ))
                 };
             }
-            SignatureCheck::Verify | SignatureCheck::PrecheckedSingleEd25519 => {}
+            SignatureCheck::Verify => {}
         }
         #[cfg(any(test, feature = "iroha-core-tests"))]
         admission_work::note(tx, |work| work.signature_checks += 1);
@@ -3849,6 +3869,7 @@ impl<'tx> AcceptedTransaction<'tx> {
             SignatureCheck::Verify,
         )
     }
+    #[cfg(test)]
     /// Validate a candidate whose owner prepared its metadata once.
     ///
     /// # Errors
@@ -3872,60 +3893,9 @@ impl<'tx> AcceptedTransaction<'tx> {
             SignatureCheck::Verify,
         )
     }
-    /// Validate a candidate whose owner prepared its metadata once, with a precomputed
-    /// signature result that step S honours only after every earlier check.
-    ///
-    /// # Errors
-    ///
-    /// See [`AcceptTransactionFail`].
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn validate_with_now_with_signature_result_and_prepared_metadata(
-        candidate: Candidate<'_>,
-        expected_network_id: &NetworkId,
-        max_clock_drift: Duration,
-        limits: TransactionParameters,
-        admission_policy: &iroha_data_model::crypto_admission_policy::CryptoAdmissionPolicyV1,
-        now: Duration,
-        prechecked_signature_result: Option<Result<(), TransactionSignatureError>>,
-    ) -> Result<(), AcceptTransactionFail> {
-        let signature_check =
-            prechecked_signature_result.map_or(SignatureCheck::Verify, SignatureCheck::Override);
-        Self::validate_with_now_and_signature_check(
-            candidate,
-            expected_network_id,
-            max_clock_drift,
-            limits,
-            admission_policy,
-            now,
-            signature_check,
-        )
-    }
-    /// Validate a candidate after a successful single-Ed25519 precheck of its own owner's
-    /// metadata.
-    ///
-    /// # Errors
-    ///
-    /// See [`AcceptTransactionFail`].
-    pub(crate) fn validate_with_now_after_single_ed25519_precheck_and_prepared_metadata(
-        candidate: Candidate<'_>,
-        expected_network_id: &NetworkId,
-        max_clock_drift: Duration,
-        limits: TransactionParameters,
-        admission_policy: &iroha_data_model::crypto_admission_policy::CryptoAdmissionPolicyV1,
-        now: Duration,
-    ) -> Result<(), AcceptTransactionFail> {
-        Self::validate_with_now_and_signature_check(
-            candidate,
-            expected_network_id,
-            max_clock_drift,
-            limits,
-            admission_policy,
-            now,
-            SignatureCheck::PrecheckedSingleEd25519,
-        )
-    }
+    /// Validate at the batch instant. Only step S consumes a receipt.
     #[allow(clippy::too_many_lines)]
-    fn validate_with_now_and_signature_check(
+    pub(crate) fn validate_with_now_and_signature_check(
         candidate: Candidate<'_>,
         expected_network_id: &NetworkId,
         max_clock_drift: Duration,
@@ -3936,8 +3906,8 @@ impl<'tx> AcceptedTransaction<'tx> {
     ) -> Result<(), AcceptTransactionFail> {
         let tx = candidate.tx;
         // The order of `specs/account_id_commitment.md` section 5.3 on every path: every check
-        // before step S, then step S, which honours a prechecked or overridden verdict only
-        // now. A batch precheck ran the same checks at the same instant before batching.
+        // before step S runs before a receipt or failure is consumed. A batch precheck ran
+        // the same checks at the same instant before batching.
         let checked = Self::pre_signature_checks(
             candidate,
             expected_network_id,
@@ -4386,10 +4356,11 @@ impl<'tx> AcceptedTransaction<'tx> {
     /// Borrow a source after the same explicit-time envelope/signature admission.
     /// The applying owner separately authenticates any historical time authority.
     ///
-    /// `signature_prechecked` is set only when static validation of the same block
-    /// already verified this input's signature. It skips that cryptographic check
-    /// alone; algorithm, limit, network and expiry admission still run here,
-    /// because block-start effects may change the parameters they read.
+    /// `signature_prechecked` is the receipt static validation of the same block left for
+    /// this input, if it verified the input's signature. Only a receipt for this exact signed
+    /// envelope skips the cryptographic check, and only that check: any other receipt leaves
+    /// the signature to be verified here. Algorithm, limit, network and expiry admission
+    /// still run here, because block-start effects may change the parameters they read.
     pub(crate) fn accept_borrowed_entrypoint_at_time(
         tx: &'tx TransactionEntrypoint,
         expected_network_id: &NetworkId,
@@ -4397,7 +4368,7 @@ impl<'tx> AcceptedTransaction<'tx> {
         limits: TransactionParameters,
         admission_policy: &iroha_data_model::crypto_admission_policy::CryptoAdmissionPolicyV1,
         validation_time: Duration,
-        signature_prechecked: bool,
+        signature_prechecked: Option<crate::block::valid::VerifiedSignature>,
     ) -> Result<Self, AcceptTransactionFail> {
         AcceptedTransaction::<'static>::validate_entrypoint_with_signature_check(
             tx,
@@ -4427,7 +4398,7 @@ impl AcceptedTransaction<'static> {
             limits,
             admission_policy,
             now,
-            false,
+            None,
         )
     }
     fn validate_entrypoint_with_signature_check(
@@ -4437,15 +4408,10 @@ impl AcceptedTransaction<'static> {
         limits: TransactionParameters,
         admission_policy: &iroha_data_model::crypto_admission_policy::CryptoAdmissionPolicyV1,
         now: Duration,
-        signature_prechecked: bool,
+        signature_prechecked: Option<crate::block::valid::VerifiedSignature>,
     ) -> Result<(), AcceptTransactionFail> {
-        let signature_check = || {
-            if signature_prechecked {
-                SignatureCheck::Override(Ok(()))
-            } else {
-                SignatureCheck::Verify
-            }
-        };
+        let signature_check =
+            || signature_prechecked.map_or(SignatureCheck::Verify, SignatureCheck::Verified);
         match tx {
             // A signerless ballot has no stateless verdict but its wire bound `E_wire`. Its
             // framing, network, scope, stamp and proof are decided against its scope's board:
@@ -7553,6 +7519,19 @@ pub mod tests {
         ])
         .expect("this stateless transaction fixture explicitly selects its two algorithms")
     }
+    use crate::block::valid::VerifiedSignature;
+    /// An unrelated real receipt for exercising checks that precede step S.
+    pub(crate) fn independent_receipt() -> VerifiedSignature {
+        let (authority, keys) = gen_ed25519_account();
+        let signed = TransactionBuilder::new(
+            test_network_id(),
+            authority,
+            FeePaymentIntent::authority(Vec::new(), None),
+        )
+        .with_instructions([Log::new(Level::INFO, "receipt".into())])
+        .sign(keys.private_key());
+        VerifiedSignature::verify_for_test(&signed)
+    }
     /// Core's verdict for one batch input verified on its own ([`verify_ed25519_batch`]).
     fn verified_alone(input: Option<Ed25519BatchInput<'_>>) -> Ed25519BatchVerdict {
         verify_ed25519_batch(
@@ -10584,27 +10563,28 @@ pub mod tests {
             }
         };
         assert_rejected(
-            AcceptedTransaction::validate_with_now_with_signature_result_and_prepared_metadata(
+            AcceptedTransaction::validate_with_now_and_signature_check(
                 Candidate::owned(&signed, &prepared),
                 &test_network_id(),
                 Duration::ZERO,
                 TransactionParameters::default(),
                 &crypto,
                 now,
-                Some(Ok(())),
+                SignatureCheck::Verified(independent_receipt()),
             ),
-            "batch signature override",
+            "another envelope's block receipt",
         );
         assert_rejected(
-            AcceptedTransaction::validate_with_now_after_single_ed25519_precheck_and_prepared_metadata(
+            AcceptedTransaction::validate_with_now_and_signature_check(
                 Candidate::owned(&signed, &prepared),
                 &test_network_id(),
                 Duration::ZERO,
                 TransactionParameters::default(),
                 &crypto,
                 now,
+                SignatureCheck::Verified(VerifiedSignature::claiming_for_test(&signed)),
             ),
-            "single Ed25519 precheck",
+            "honoured block receipt",
         );
         assert_rejected(
             AcceptedTransaction::validate_with_now_and_prepared_metadata(
@@ -10670,25 +10650,26 @@ pub mod tests {
         let validate = |tx: &SignedTransaction, path: &str| {
             let prepared = AcceptedTransaction::prepare_signed_metadata(tx);
             match path {
-                "batch signature override" => {
-                    AcceptedTransaction::validate_with_now_with_signature_result_and_prepared_metadata(
+                "block signature receipt" => {
+                    AcceptedTransaction::validate_with_now_and_signature_check(
                         Candidate::owned(tx, &prepared),
                         &network,
                         Duration::ZERO,
                         limits,
                         &crypto,
                         now,
-                        Some(Ok(())),
+                        SignatureCheck::Verified(VerifiedSignature::verify_for_test(&honest)),
                     )
                 }
-                "single Ed25519 precheck" => {
-                    AcceptedTransaction::validate_with_now_after_single_ed25519_precheck_and_prepared_metadata(
+                "honoured block receipt" => {
+                    AcceptedTransaction::validate_with_now_and_signature_check(
                         Candidate::owned(tx, &prepared),
                         &network,
                         Duration::ZERO,
                         limits,
                         &crypto,
                         now,
+                        SignatureCheck::Verified(VerifiedSignature::claiming_for_test(tx)),
                     )
                 }
                 "prepared verification" => {
@@ -10713,8 +10694,8 @@ pub mod tests {
             }
         };
         for path in [
-            "batch signature override",
-            "single Ed25519 precheck",
+            "block signature receipt",
+            "honoured block receipt",
             "prepared verification",
             "unprepared verification",
         ] {
@@ -10782,7 +10763,8 @@ pub mod tests {
     /// transaction and a malformed fee intent, each with a bad signature, and a bundle on a
     /// single-key authority and a multisig authority without its bundle, under a policy that
     /// denies their keys, are each refused identically whether the signature is verified,
-    /// overridden either way by a batch, prechecked or decided by a Torii batch, and no batch
+    /// accompanied by a block failure, another envelope's block receipt or a receipt that
+    /// step S would honour for this envelope, or decided by a Torii batch, and no batch
     /// admits them.
     #[test]
     #[allow(clippy::too_many_lines)]
@@ -10824,15 +10806,15 @@ pub mod tests {
                     .single_ed25519_batch_parts(&network, Duration::ZERO, limits, policy, &at)
                     .is_none()
             );
-            let overridden = |verdict: Result<(), TransactionSignatureError>| {
-                AcceptedTransaction::validate_with_now_with_signature_result_and_prepared_metadata(
+            let prechecked = |check| {
+                AcceptedTransaction::validate_with_now_and_signature_check(
                     Candidate::owned(tx, &prepared),
                     &network,
                     Duration::ZERO,
                     limits,
                     policy,
                     now,
-                    Some(verdict),
+                    check,
                 )
             };
             // A Torii input admitted at the batch's instant. No batch input exists for a refused
@@ -10877,21 +10859,19 @@ pub mod tests {
                 ),
                 (
                     "failed batch",
-                    overridden(Err(TransactionSignatureError::CryptoError(
-                        "forced batch failure".to_owned(),
-                    ))),
+                    prechecked(SignatureCheck::Failed(
+                        TransactionSignatureError::CryptoError("forced batch failure".to_owned()),
+                    )),
                 ),
-                ("passed batch", overridden(Ok(()))),
                 (
-                    "single Ed25519 precheck",
-                    AcceptedTransaction::validate_with_now_after_single_ed25519_precheck_and_prepared_metadata(
-                        Candidate::owned(tx, &prepared),
-                        &network,
-                        Duration::ZERO,
-                        limits,
-                        policy,
-                        now,
-                    ),
+                    "another envelope's block receipt",
+                    prechecked(SignatureCheck::Verified(independent_receipt())),
+                ),
+                (
+                    "honoured block receipt",
+                    prechecked(SignatureCheck::Verified(
+                        VerifiedSignature::claiming_for_test(tx),
+                    )),
                 ),
                 (
                     "Torii input outside the batch",
@@ -10958,6 +10938,21 @@ pub mod tests {
             ),
             Err(AcceptTransactionFail::SignatureVerification(_))
         ));
+        // A receipt bound to this exact envelope is honoured: step S accepts the bad signature
+        // when nothing before it refuses.
+        AcceptedTransaction::validate_with_now_and_signature_check(
+            Candidate::owned(
+                &fresh,
+                &AcceptedTransaction::prepare_signed_metadata(&fresh),
+            ),
+            &network,
+            Duration::ZERO,
+            limits,
+            &admitting,
+            now,
+            SignatureCheck::Verified(VerifiedSignature::claiming_for_test(&fresh)),
+        )
+        .expect("step S honours a receipt for the exact envelope");
         let expired_at =
             now + fresh.time_to_live().expect("builder binds a TTL") + Duration::from_millis(1);
         assert_all(
@@ -12771,27 +12766,26 @@ pub mod tests {
         let validate = |tx: &SignedTransaction, path: &str| {
             let prepared = AcceptedTransaction::prepare_signed_metadata(tx);
             match path {
-                // `SignatureCheck::Override` from a block precheck verdict.
-                "batch signature override" => {
-                    AcceptedTransaction::validate_with_now_with_signature_result_and_prepared_metadata(
+                "block signature receipt" => {
+                    AcceptedTransaction::validate_with_now_and_signature_check(
                         Candidate::owned(tx, &prepared),
                         &network,
                         Duration::ZERO,
                         limits,
                         &crypto,
                         now,
-                        Some(Ok(())),
+                        SignatureCheck::Verified(VerifiedSignature::verify_for_test(&honest)),
                     )
                 }
-                // `SignatureCheck::PrecheckedSingleEd25519` (gossip, block and Torii batches).
-                "single Ed25519 precheck" => {
-                    AcceptedTransaction::validate_with_now_after_single_ed25519_precheck_and_prepared_metadata(
+                "honoured block receipt" => {
+                    AcceptedTransaction::validate_with_now_and_signature_check(
                         Candidate::owned(tx, &prepared),
                         &network,
                         Duration::ZERO,
                         limits,
                         &crypto,
                         now,
+                        SignatureCheck::Verified(VerifiedSignature::claiming_for_test(tx)),
                     )
                 }
                 // The prepared-key path of `verify_signature_for_check`.
@@ -12817,8 +12811,8 @@ pub mod tests {
             }
         };
         for path in [
-            "batch signature override",
-            "single Ed25519 precheck",
+            "block signature receipt",
+            "honoured block receipt",
             "prepared verification",
             "unprepared verification",
         ] {
@@ -12863,9 +12857,14 @@ pub mod tests {
             .map(drop),
             "batch admission checks",
         );
-        // A borrowed entrypoint with an attested signature precheck (`Override(Ok(()))`).
+        // Neither the honest receipt nor one step S would honour for the forged envelope can
+        // pre-empt the substituted witness failure.
         let entrypoint = TransactionEntrypoint::External(forged.clone());
-        for signature_prechecked in [false, true] {
+        for signature_prechecked in [
+            None,
+            Some(VerifiedSignature::verify_for_test(&honest)),
+            Some(VerifiedSignature::claiming_for_test(&forged)),
+        ] {
             assert_witness_mismatch(
                 AcceptedTransaction::accept_borrowed_entrypoint_at_time(
                     &entrypoint,
@@ -13364,27 +13363,29 @@ pub mod tests {
             ))
         };
         let (honest_reveal, forged_reveal) = (reveal(&honest), reveal(&forged));
-        let accept = |entrypoint: &TransactionEntrypoint, signature_prechecked: bool| {
-            AcceptedTransaction::accept_borrowed_entrypoint_at_time(
-                entrypoint,
-                &network,
-                Duration::ZERO,
-                TransactionParameters::default(),
-                &crypto,
-                now,
-                signature_prechecked,
-            )
-            .map(drop)
-        };
-        for signature_prechecked in [false, true] {
+        let accept =
+            |entrypoint: &TransactionEntrypoint,
+             signature_prechecked: Option<crate::block::valid::VerifiedSignature>| {
+                AcceptedTransaction::accept_borrowed_entrypoint_at_time(
+                    entrypoint,
+                    &network,
+                    Duration::ZERO,
+                    TransactionParameters::default(),
+                    &crypto,
+                    now,
+                    signature_prechecked,
+                )
+                .map(drop)
+            };
+        for signature_prechecked in [None, Some(VerifiedSignature::verify_for_test(&honest))] {
             accept(&honest_reveal, signature_prechecked).expect("the honest reveal is admitted");
             match accept(&forged_reveal, signature_prechecked) {
                 Err(AcceptTransactionFail::SignatureVerification(failure)) => assert_eq!(
                     failure.code(),
                     SignatureRejectionCode::AuthorityWitnessMismatch,
-                    "prechecked: {signature_prechecked}"
+                    "prechecked: {signature_prechecked:?}"
                 ),
-                other => panic!("prechecked {signature_prechecked}: {other:?}"),
+                other => panic!("prechecked {signature_prechecked:?}: {other:?}"),
             }
         }
     }
@@ -13458,7 +13459,12 @@ pub mod tests {
         }
         let now = honest_reveal.signed_transaction().creation_time();
         let entrypoint = TransactionEntrypoint::SealedReveal(substituted_reveal);
-        for signature_prechecked in [false, true] {
+        for signature_prechecked in [
+            None,
+            Some(VerifiedSignature::verify_for_test(
+                honest_reveal.signed_transaction(),
+            )),
+        ] {
             match AcceptedTransaction::accept_borrowed_entrypoint_at_time(
                 &entrypoint,
                 &network,
@@ -13471,9 +13477,9 @@ pub mod tests {
                 Err(AcceptTransactionFail::SignatureVerification(failure)) => assert_eq!(
                     failure.code(),
                     SignatureRejectionCode::AuthorityWitnessMismatch,
-                    "prechecked: {signature_prechecked}"
+                    "prechecked: {signature_prechecked:?}"
                 ),
-                other => panic!("prechecked {signature_prechecked}: {other:?}"),
+                other => panic!("prechecked {signature_prechecked:?}: {other:?}"),
             }
         }
     }
@@ -14191,7 +14197,101 @@ pub mod tests {
         }
     }
     #[test]
-    fn borrowed_entrypoint_signature_precheck_skips_only_the_signature() {
+    fn prepared_admission_rejects_a_receipt_for_another_signature() {
+        let (authority, keypair) = gen_ed25519_account();
+        let impostor = checked_random_tx_keypair();
+        let valid = TransactionBuilder::new(
+            test_network_id(),
+            authority,
+            iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
+        )
+        .with_instructions([Log::new(Level::INFO, "prechecked".into())])
+        .sign(keypair.private_key());
+        let mut changed = valid.clone();
+        changed.set_signature(TransactionSignature(checked_signature_of(
+            impostor.private_key(),
+            changed.payload(),
+        )));
+        let policy = transaction_fixture_policy();
+        let network = test_network_id();
+        let limits = TransactionParameters::default();
+        let now = valid.creation_time();
+        let prepared = AcceptedTransaction::prepare_signed_metadata(&changed);
+        let ordinary = AcceptedTransaction::validate_with_now_and_prepared_metadata(
+            Candidate::owned(&changed, &prepared),
+            &network,
+            Duration::ZERO,
+            limits,
+            &policy,
+            now,
+        );
+        assert!(matches!(
+            ordinary,
+            Err(AcceptTransactionFail::SignatureVerification(_))
+        ));
+        let receipt = VerifiedSignature::verify_for_test(&valid);
+        let check = |tx, metadata| {
+            AcceptedTransaction::validate_with_now_and_signature_check(
+                Candidate::owned(tx, metadata),
+                &network,
+                Duration::ZERO,
+                limits,
+                &policy,
+                now,
+                SignatureCheck::Verified(receipt),
+            )
+        };
+        let mut different = TransactionBuilder::new(
+            network,
+            valid.authority().clone(),
+            FeePaymentIntent::authority(Vec::new(), None),
+        )
+        .with_instructions([Log::new(Level::INFO, "different message".into())]);
+        different.set_creation_time(now);
+        let mut different = different.sign(keypair.private_key());
+        different.set_signature(valid.signature().clone());
+        let valid_metadata = AcceptedTransaction::prepare_signed_metadata(&valid);
+        let different_metadata = AcceptedTransaction::prepare_signed_metadata(&different);
+        let watch = admission_work::Watch::new(valid.authority());
+        check(&valid, &valid_metadata).unwrap();
+        assert_eq!(watch.work().signature_checks, 0);
+        assert_eq!(check(&changed, &prepared), ordinary);
+        assert!(matches!(
+            check(&different, &different_metadata),
+            Err(AcceptTransactionFail::SignatureVerification(_))
+        ));
+        assert_eq!(watch.work().signature_checks, 2);
+
+        // Bare Network admission has to establish its own envelope at S.
+        let checked = AcceptedTransaction::pre_signature_checks(
+            Candidate::bare(&valid),
+            &network,
+            Duration::ZERO,
+            limits,
+            &policy,
+            now,
+        )
+        .unwrap();
+        let refused = under_an_encode_allowance(0, || {
+            AcceptedTransaction::verify_signature_for_check(
+                &checked,
+                SignatureCheck::Verified(receipt),
+            )
+        })
+        .unwrap_err();
+        assert_eq!(
+            refused.into_execution_deferred().unwrap().reason(),
+            ivm::error::ExecutionDeferral::ActiveMemoryCapacity
+        );
+        AcceptedTransaction::verify_signature_for_check(
+            &checked,
+            SignatureCheck::Verified(receipt),
+        )
+        .unwrap();
+        assert_eq!(watch.work().signature_checks, 2);
+    }
+    #[test]
+    fn borrowed_entrypoint_rejects_a_receipt_for_another_signature() {
         let (authority, keypair) = gen_ed25519_account();
         let (impostor_id, impostor) = gen_ed25519_account();
         let build = |signer_id: &AccountId, signer: &KeyPair| {
@@ -14220,7 +14320,9 @@ pub mod tests {
             build(&impostor_id, &impostor).with_authority(authority.clone()),
         );
         let admission_policy = transaction_fixture_policy();
-        let accept = |entrypoint: &TransactionEntrypoint, prechecked: bool, now: Duration| {
+        let accept = |entrypoint: &TransactionEntrypoint,
+                      prechecked: Option<VerifiedSignature>,
+                      now: Duration| {
             AcceptedTransaction::accept_borrowed_entrypoint_at_time(
                 entrypoint,
                 &test_network_id(),
@@ -14236,9 +14338,10 @@ pub mod tests {
             unreachable!()
         };
         let now = signed.creation_time();
-        assert!(accept(&genuine, false, now).is_ok());
-        assert!(accept(&genuine, true, now).is_ok());
-        let unverified = accept(&forged, false, now);
+        let receipt = Some(VerifiedSignature::verify_for_test(signed));
+        assert!(accept(&genuine, None, now).is_ok());
+        assert!(accept(&genuine, receipt, now).is_ok());
+        let unverified = accept(&forged, None, now);
         assert!(
             matches!(
                 unverified,
@@ -14246,12 +14349,12 @@ pub mod tests {
             ),
             "a forged signature must fail verification: {unverified:?}"
         );
-        let prechecked = accept(&forged, true, now);
-        assert!(
-            prechecked.is_ok(),
-            "an attested precheck replaces only the signature verification: {prechecked:?}"
+        let prechecked = accept(&forged, receipt, now);
+        assert_eq!(
+            prechecked, unverified,
+            "only the verified envelope may skip step S"
         );
-        for prechecked in [false, true] {
+        for prechecked in [None, receipt] {
             assert!(
                 matches!(
                     accept(&reattributed, prechecked, now),
@@ -14264,7 +14367,7 @@ pub mod tests {
         let expired =
             now + signed.time_to_live().expect("builder binds a TTL") + Duration::from_millis(1);
         assert!(matches!(
-            accept(&genuine, true, expired),
+            accept(&genuine, receipt, expired),
             Err(AcceptTransactionFail::TransactionExpired { .. })
         ));
     }
@@ -17655,7 +17758,10 @@ pub mod tests {
                 TransactionParameters::default(),
                 policy,
                 signed.creation_time(),
-                SignatureCheck::Override(result),
+                match result {
+                    Ok(()) => SignatureCheck::Verified(VerifiedSignature::verify_for_test(&signed)),
+                    Err(error) => SignatureCheck::Failed(error),
+                },
             )
         };
         assert!(
@@ -17705,10 +17811,11 @@ pub mod tests {
         signed.verify_signature().unwrap();
         let now = signed.creation_time();
         let wire = signed.encode_wire_v1().unwrap();
+        let receipt = Some(VerifiedSignature::verify_for_test(&signed));
         let entrypoint = TransactionEntrypoint::External(signed);
         let denied = CryptoAdmissionPolicyV1::new(vec![Algorithm::Ed25519]).unwrap();
         let allowed = transaction_fixture_policy();
-        for prechecked in [false, true] {
+        for prechecked in [None, receipt] {
             let accept = |policy: &CryptoAdmissionPolicyV1, network: &NetworkId| {
                 AcceptedTransaction::accept_borrowed_entrypoint_at_time(
                     &entrypoint,

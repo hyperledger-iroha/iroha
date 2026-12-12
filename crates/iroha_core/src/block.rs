@@ -3337,6 +3337,32 @@ mod new {
     }
 }
 pub(crate) mod valid {
+    /// Step S succeeded for this complete signed envelope. Only the block verifier
+    /// creates these, after its own batch or ordinary admission has succeeded.
+    /// The envelope commits the payload, witness, signature and any signature bundle.
+    #[derive(Clone, Copy, Debug)]
+    pub(crate) struct VerifiedSignature(crate::tx::StatelessValidationCacheKey);
+
+    impl VerifiedSignature {
+        /// Exact signed envelope whose signature was verified.
+        pub(crate) fn envelope(self) -> crate::tx::StatelessValidationCacheKey {
+            self.0
+        }
+
+        #[cfg(test)]
+        pub(crate) fn verify_for_test(tx: &SignedTransaction) -> Self {
+            tx.verify_signature().expect("verified fixture");
+            Self(crate::tx::StatelessValidationCacheKey::new(tx))
+        }
+
+        /// A receipt for exactly `tx`'s envelope without verifying it: the strongest receipt
+        /// a faulty block caller could pass. Step S honours it for that envelope.
+        #[cfg(test)]
+        pub(crate) fn claiming_for_test(tx: &SignedTransaction) -> Self {
+            Self(crate::tx::StatelessValidationCacheKey::new(tx))
+        }
+    }
+
     #[cfg(test)]
     #[path = "admission_batching.rs"]
     mod admission_batching_tests;
@@ -5307,7 +5333,11 @@ pub(crate) mod valid {
                         .creation_time()
                         .as_millis()
                         .saturating_sub(max_clock_drift_ms);
-                    cache.insert_ok(identities.stateless_cache_key, expires_at_ms, not_before_ms);
+                    cache.insert_verified(
+                        VerifiedSignature(identities.stateless_cache_key),
+                        expires_at_ms,
+                        not_before_ms,
+                    );
                 }
             }
             if let Some(timings) = timings.as_deref_mut() {
@@ -5373,7 +5403,17 @@ pub(crate) mod valid {
             // the signature of every Network input of this exact block and rejects
             // the block on any failure, so its execution need not verify them again.
             if !block.header().is_genesis() {
-                state_block.mark_network_signatures_prechecked();
+                // Retention only saves work. If it cannot be funded execution verifies
+                // each signature by the ordinary path.
+                let mut receipts = Vec::new();
+                if receipts.try_reserve_exact(prepared_txs.len()).is_ok() {
+                    receipts.extend(prepared_txs.iter().filter_map(|prepared| {
+                        let signed = prepared.signed.as_ref()?;
+                        let identities = signed.block_input_identities(&inputs_checked)?;
+                        Some(VerifiedSignature(identities.stateless_cache_key))
+                    }));
+                    state_block.retain_network_signatures(receipts);
+                }
             }
             if let Err(error) = Self::validate_staged_execution_controls(&block) {
                 drop(state_block);
@@ -6693,9 +6733,7 @@ pub(crate) mod valid {
             signed_txs: &[&SignedTransaction],
             prepared_txs: &[PreparedBlockTransaction<'_>],
             cap: usize,
-            prechecked_signature_results: &mut [Option<
-                Result<(), iroha_data_model::transaction::signed::TransactionSignatureError>,
-            >],
+            prechecked_signature_results: &mut [Option<crate::tx::SignatureCheck>],
             metrics: MetricsRef<'_>,
             lane_id: LaneId,
             gate: &crate::tx::BatchGate<'_>,
@@ -6703,6 +6741,7 @@ pub(crate) mod valid {
             #[derive(Clone)]
             struct BlsItem {
                 idx: usize,
+                envelope: crate::tx::StatelessValidationCacheKey,
                 pk: iroha_crypto::PublicKey,
                 pk_bytes: Vec<u8>,
                 pop: Option<Vec<u8>>,
@@ -6823,6 +6862,7 @@ pub(crate) mod valid {
                 crate::tx::admission_work::note(tx, |work| work.signature_checks += 1);
                 let item = BlsItem {
                     idx,
+                    envelope: identities.stateless_cache_key,
                     pk: signatory,
                     pk_bytes: pk_bytes.to_vec(),
                     pop,
@@ -6848,6 +6888,24 @@ pub(crate) mod valid {
                 }
             };
             let mut verify_set = |items: &[BlsItem], small: bool| {
+                let mut record =
+                    |members: &[&BlsItem], aggregate: Result<(), iroha_crypto::Error>| {
+                        for item in members {
+                            let verdict = if aggregate.is_ok() {
+                                Ok(())
+                            } else {
+                                crate::tx::AcceptedTransaction::signature_verification_result(
+                                    signed_txs[item.idx],
+                                )
+                            };
+                            prechecked_signature_results[item.idx] = Some(match verdict {
+                                Ok(()) => crate::tx::SignatureCheck::Verified(VerifiedSignature(
+                                    item.envelope,
+                                )),
+                                Err(error) => crate::tx::SignatureCheck::Failed(error),
+                            });
+                        }
+                    };
                 if items.is_empty() {
                     return;
                 }
@@ -6872,35 +6930,21 @@ pub(crate) mod valid {
                     let sigs: Vec<&[u8]> = group.iter().map(|item| item.sig.as_slice()).collect();
                     let pks: Vec<&iroha_crypto::PublicKey> =
                         group.iter().map(|item| &item.pk).collect();
-                    let ok = if small {
+                    let aggregate = if small {
                         iroha_crypto::bls_small_verify_aggregate_same_message(
                             msg, &sigs, &pks, &pops,
                         )
-                        .is_ok()
                     } else {
                         iroha_crypto::bls_normal_verify_aggregate_same_message(
                             msg, &sigs, &pks, &pops,
                         )
-                        .is_ok()
                     };
                     #[cfg(feature = "telemetry")]
                     {
                         same_msg_agg = same_msg_agg.saturating_add(1);
-                        record_result(true, ok);
+                        record_result(true, aggregate.is_ok());
                     }
-                    if ok {
-                        for item in group {
-                            prechecked_signature_results[item.idx] = Some(Ok(()));
-                        }
-                    } else {
-                        for item in group {
-                            prechecked_signature_results[item.idx] = Some(
-                                crate::tx::AcceptedTransaction::signature_verification_result(
-                                    signed_txs[item.idx],
-                                ),
-                            );
-                        }
-                    }
+                    record(group, aggregate);
                 }
                 if !singletons.is_empty() {
                     let msgs: Vec<&[u8]> =
@@ -6911,31 +6955,17 @@ pub(crate) mod valid {
                         .iter()
                         .map(|item| item.pk_bytes.as_slice())
                         .collect();
-                    let ok = if small {
+                    let aggregate = if small {
                         iroha_crypto::bls_small_verify_aggregate_multi_message(&msgs, &sigs, &pks)
-                            .is_ok()
                     } else {
                         iroha_crypto::bls_normal_verify_aggregate_multi_message(&msgs, &sigs, &pks)
-                            .is_ok()
                     };
                     #[cfg(feature = "telemetry")]
                     {
                         multi_msg_agg = multi_msg_agg.saturating_add(1);
-                        record_result(false, ok);
+                        record_result(false, aggregate.is_ok());
                     }
-                    if ok {
-                        for item in singletons {
-                            prechecked_signature_results[item.idx] = Some(Ok(()));
-                        }
-                    } else {
-                        for item in singletons {
-                            prechecked_signature_results[item.idx] = Some(
-                                crate::tx::AcceptedTransaction::signature_verification_result(
-                                    signed_txs[item.idx],
-                                ),
-                            );
-                        }
-                    }
+                    record(&singletons, aggregate);
                 }
             };
             if all_normal_have_pop {
@@ -7039,11 +7069,7 @@ pub(crate) mod valid {
                 ));
             }
             let is_genesis_block = block.header().is_genesis();
-            let mut prechecked_signature_results: Vec<
-                Option<
-                    Result<(), iroha_data_model::transaction::signed::TransactionSignatureError>,
-                >,
-            > = vec![None; prepared_txs.len()];
+            let mut prechecked_signature_results = vec![None; prepared_txs.len()];
             // Every check before step S runs, at the block's creation time that each
             // transaction's own validation below uses, before a transaction joins a batch
             // (`specs/account_id_commitment.md` section 5.3, "Batch prechecks"). Without a
@@ -7180,7 +7206,7 @@ pub(crate) mod valid {
                 "signed entrypoint preparation must align with external entries",
             );
             let ed25519_batch_cap = pipeline_cfg.signature_batch_max_ed25519;
-            let ed25519_prechecked = if !is_genesis_block && ed25519_batch_cap > 0 {
+            if !is_genesis_block && ed25519_batch_cap > 0 {
                 Self::verify_ed25519_groups(
                     &signed_txs,
                     prepared_txs,
@@ -7188,10 +7214,8 @@ pub(crate) mod valid {
                     static_data.pipeline_parallelism.pool().as_deref(),
                     &batch_gate,
                     &mut prechecked_signature_results,
-                )
-            } else {
-                vec![false; prepared_txs.len()]
-            };
+                );
+            }
             /// One input's admission verdict at the block's creation time.
             enum InputVerdict {
                 Admitted,
@@ -7219,58 +7243,27 @@ pub(crate) mod valid {
                 if let Some(observer) = account_profile_observer.as_ref() {
                     observer.observe(idx, inherited_account_profile, chain_discriminant());
                 }
-                let prechecked_signature_result = prechecked_signature_results
-                    .get(idx)
-                    .and_then(std::clone::Clone::clone);
-                let validation_time = block_creation_time;
                 let refusal = if is_genesis_block {
-                    if let Some(Err(fail)) = prechecked_signature_result {
-                        Some(BlockValidationError::from(
-                            AcceptedTransaction::signature_admission_failure(tx, &fail),
-                        ))
-                    } else {
-                        AcceptedTransaction::validate_genesis_with_now(
-                            tx,
-                            max_clock_drift,
-                            genesis_account,
-                            block_creation_time,
-                        )
-                        .err()
-                        .map(BlockValidationError::from)
-                    }
+                    AcceptedTransaction::validate_genesis_with_now(
+                        tx,
+                        max_clock_drift,
+                        genesis_account,
+                        block_creation_time,
+                    )
+                    .err()
+                    .map(BlockValidationError::from)
                 } else if let Some(crypto_policy) = static_data.crypto_policy {
-                    let candidate = signed.candidate();
-                    let stateless = if let Some(prechecked_signature_result) =
-                        prechecked_signature_result
-                    {
-                        AcceptedTransaction::validate_with_now_with_signature_result_and_prepared_metadata(
-                            candidate,
-                            network_id,
-                            max_clock_drift,
-                            tx_params,
-                            crypto_policy,
-                            validation_time,
-                            Some(prechecked_signature_result),
-                        )
-                    } else if ed25519_prechecked[idx] {
-                        AcceptedTransaction::validate_with_now_after_single_ed25519_precheck_and_prepared_metadata(
-                            candidate,
-                            network_id,
-                            max_clock_drift,
-                            tx_params,
-                            crypto_policy,
-                            validation_time,
-                        )
-                    } else {
-                        AcceptedTransaction::validate_with_now_and_prepared_metadata(
-                            candidate,
-                            network_id,
-                            max_clock_drift,
-                            tx_params,
-                            crypto_policy,
-                            validation_time,
-                        )
-                    };
+                    let stateless = AcceptedTransaction::validate_with_now_and_signature_check(
+                        signed.candidate(),
+                        network_id,
+                        max_clock_drift,
+                        tx_params,
+                        crypto_policy,
+                        block_creation_time,
+                        prechecked_signature_results[idx]
+                            .clone()
+                            .unwrap_or(crate::tx::SignatureCheck::Verify),
+                    );
                     stateless.err().map(BlockValidationError::from)
                 } else {
                     Some(Self::execution_context_error(
@@ -7351,7 +7344,7 @@ pub(crate) mod valid {
         }
 
         /// Verify every eligible single-Ed25519 input in its original ordered groups of
-        /// `batch_cap` and return which inputs were checked, or the original first refusal.
+        /// `batch_cap` and record verified envelopes or the original first refusal.
         /// With a worker pool, missing strict equations of a multi-group block are first
         /// established independently on the workers. A group whose every member then holds
         /// matching evidence skips the arithmetic its original batch necessarily accepts;
@@ -7362,14 +7355,12 @@ pub(crate) mod valid {
             ed25519_batch_cap: usize,
             pool: Option<&rayon::ThreadPool>,
             gate: &crate::tx::BatchGate<'_>,
-            verdicts: &mut [Option<
-                Result<(), iroha_data_model::transaction::signed::TransactionSignatureError>,
-            >],
-        ) -> Vec<bool> {
+            verdicts: &mut [Option<crate::tx::SignatureCheck>],
+        ) {
             use rayon::prelude::*;
-            let mut ed25519_prechecked = vec![false; prepared_txs.len()];
             struct Ed25519BatchItem {
                 idx: usize,
+                envelope: crate::tx::StatelessValidationCacheKey,
             }
             let mut items = Vec::with_capacity(prepared_txs.len());
             let mut equations = Vec::with_capacity(prepared_txs.len());
@@ -7406,7 +7397,10 @@ pub(crate) mod valid {
                 let signature = tx.signature().payload().payload();
                 #[cfg(any(test, feature = "iroha-core-tests"))]
                 crate::tx::admission_work::note(tx, |work| work.signature_checks += 1);
-                items.push(Ed25519BatchItem { idx });
+                items.push(Ed25519BatchItem {
+                    idx,
+                    envelope: identities.stateless_cache_key,
+                });
                 equations.push(prepared.equation);
                 messages.push(identities.payload_hash.as_ref().as_slice());
                 signatures.push(signature);
@@ -7481,7 +7475,7 @@ pub(crate) mod valid {
                         continue;
                     };
                     let idx = items[range_start + relative_idx].idx;
-                    verdicts[idx] = Some(Err(
+                    verdicts[idx] = Some(crate::tx::SignatureCheck::Failed(
                         iroha_data_model::transaction::signed::TransactionSignatureError::CryptoError(
                             detail,
                         ),
@@ -7489,11 +7483,11 @@ pub(crate) mod valid {
                     continue;
                 }
                 for item in &items[range_start..range_end] {
-                    ed25519_prechecked[item.idx] = true;
+                    verdicts[item.idx] = Some(crate::tx::SignatureCheck::Verified(
+                        VerifiedSignature(item.envelope),
+                    ));
                 }
             }
-
-            ed25519_prechecked
         }
 
         #[expect(

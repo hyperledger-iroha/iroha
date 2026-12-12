@@ -65,8 +65,8 @@ impl<'source> ExecutionOutputProducer<'_, '_, 'source> {
             {
                 return Err("Network execution is repeated or has already started".into());
             }
-            let signatures_prechecked = self.state.take_network_signatures_prechecked();
-            let sources = self.freeze_network_sources(genesis, signatures_prechecked)?;
+            let receipts = self.state.take_network_signatures();
+            let sources = self.freeze_network_sources(genesis, receipts)?;
             if !self.source_entries.is_empty()
                 || !self.source_routes.is_empty()
                 || sources.sources.len() > self.source_entries.capacity()
@@ -142,9 +142,10 @@ impl<'source> ExecutionOutputProducer<'_, '_, 'source> {
     fn freeze_network_sources(
         &self,
         genesis: Option<&crate::block::AuthenticatedGenesisOutputSource>,
-        signatures_prechecked: bool,
+        receipts: Vec<crate::block::valid::VerifiedSignature>,
     ) -> Result<FrozenNetworkSources<'source>, ExecutionAttemptError<String>> {
         let source = self.source.0;
+        let mut receipts = receipts.into_iter();
         let genesis_account = match (source.header().is_genesis(), genesis) {
             (true, Some(genesis)) if self.state.block_hashes.is_empty() => {
                 Some(genesis.account_for(source)?)
@@ -171,9 +172,9 @@ impl<'source> ExecutionOutputProducer<'_, '_, 'source> {
             let (routing, policy_route) = policy_routes.get(source, index)?;
             // Lane admission does not preserve TTL. Expansion filters invalid
             // merged inputs at this same global time before they enter Network,
-            // and execution repeats normal network/expiry validation. It repeats
-            // the signature verification too, unless static validation of this
-            // exact block already verified every input signature.
+            // and execution repeats normal network/expiry validation. It verifies
+            // each input's signature again unless static validation of this block
+            // left a receipt for that input's exact signed envelope.
             let validation_time = now;
             let admission = if let Some(account) = genesis_account {
                 let TransactionEntrypoint::External(signed) = input else {
@@ -199,7 +200,7 @@ impl<'source> ExecutionOutputProducer<'_, '_, 'source> {
                         )
                     })?,
                     validation_time,
-                    signatures_prechecked,
+                    signed_source(input).and_then(|_| receipts.next()),
                 )
                 .map_err(execution_attempt_from_admission_failure)
             };

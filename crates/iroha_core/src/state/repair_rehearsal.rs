@@ -248,7 +248,7 @@ fn authenticate<'a>(
             .crypto_admission_policy()
             .map_err(|error| error.to_string())?,
         block._curr_block.creation_time(),
-        false,
+        None,
     )
     .map_err(crate::tx::execution_attempt_from_admission_failure)
     .map_err(|error| error.to_string())?;

@@ -737,7 +737,7 @@ fn frozen_fraud_local_refusal_leaves_no_network_admission() {
             parameters.transaction(),
             block.crypto_admission_policy().unwrap(),
             source.header().creation_time(),
-            false,
+            None,
         )
         .expect("first admission completes");
         usize::MAX

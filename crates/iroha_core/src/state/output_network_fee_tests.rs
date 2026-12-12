@@ -467,7 +467,7 @@ fn actual_failed_execution_fee_authority_is_once_only_and_bound_to_its_source_co
                 .crypto_admission_policy()
                 .expect("original block fixture policy"),
             source.header().creation_time(),
-            false,
+            None,
         )
         .unwrap();
         let mut cache = IvmCache::with_prepared_contract_cache(

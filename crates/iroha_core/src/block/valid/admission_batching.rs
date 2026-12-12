@@ -176,6 +176,7 @@ fn execution_rechecks_ivm_metadata_without_recording_local_limits_as_verdicts() 
     for program in [&valid[..], &truncated, &[0]] {
         for signed in ivm_metadata_inputs(network, &authority, &keys, program) {
             let now = signed.creation_time();
+            let receipt = super::VerifiedSignature::verify_for_test(&signed);
             let input = TransactionEntrypoint::External(signed);
             let check = || {
                 AcceptedTransaction::accept_borrowed_entrypoint_at_time(
@@ -185,7 +186,7 @@ fn execution_rechecks_ivm_metadata_without_recording_local_limits_as_verdicts() 
                     parameters.transaction(),
                     parameters.require_crypto_policy().unwrap(),
                     now,
-                    true,
+                    Some(receipt),
                 )
                 .map(|_| ())
                 .map_err(execution_attempt_from_admission_failure)
@@ -1566,7 +1567,7 @@ fn block_batches_spend_no_key_or_signature_work_on_refused_inputs() {
     for (limits, policy, over_limit, case) in ed_cases {
         let watch = Watch::new(&ed_authority);
         let mut verdicts = vec![None; 1];
-        let prechecked = ValidBlock::verify_ed25519_groups(
+        ValidBlock::verify_ed25519_groups(
             &[&ed_tx],
             &rows(&ed_tx),
             16,
@@ -1580,14 +1581,16 @@ fn block_batches_spend_no_key_or_signature_work_on_refused_inputs() {
             },
             &mut verdicts,
         );
-        assert!(verdicts[0].is_none(), "{case}");
         if case == "Ed25519 admitted" {
             // The probe counts: the admitted input joins, decoded once and verified once.
-            assert_eq!(prechecked, vec![true]);
+            assert!(
+                matches!(verdicts[0], Some(crate::tx::SignatureCheck::Verified(receipt))
+                if receipt.envelope() == crate::tx::StatelessValidationCacheKey::new(&ed_tx))
+            );
             let work = watch.work();
             assert_eq!((work.key_parses, work.signature_checks), (1, 1));
         } else {
-            assert_eq!(prechecked, vec![false], "{case}");
+            assert!(verdicts[0].is_none(), "{case}");
             assert_refused_work(&watch, over_limit, case);
         }
     }
@@ -1599,7 +1602,7 @@ fn block_batches_spend_no_key_or_signature_work_on_refused_inputs() {
         let forged = crate::unit_test_support::forged_witness_transaction(&ed_tx, &attacker);
         let watch = Watch::new(&ed_authority);
         let mut verdicts = vec![None; 1];
-        let prechecked = ValidBlock::verify_ed25519_groups(
+        ValidBlock::verify_ed25519_groups(
             &[&forged],
             &rows(&forged),
             16,
@@ -1614,7 +1617,6 @@ fn block_batches_spend_no_key_or_signature_work_on_refused_inputs() {
             &mut verdicts,
         );
         assert!(verdicts[0].is_none(), "Ed25519 forged witness");
-        assert_eq!(prechecked, vec![false], "Ed25519 forged witness");
         assert!(
             watch.work().witness_walks > 0,
             "step W4 refuses the forged witness"
@@ -1777,7 +1779,11 @@ fn bls_batches_refuse_a_forged_witness_with_the_attackers_pop_before_key_work() 
                     );
                     assert_eq!(key_work(&victim_watch), (0, 0, 0, 0), "{case}");
                     if batch.len() == 2 {
-                        assert!(matches!(verdicts[1], Some(Ok(()))), "{case}");
+                        assert!(
+                            matches!(verdicts[1], Some(crate::tx::SignatureCheck::Verified(receipt))
+                            if receipt.envelope() == crate::tx::StatelessValidationCacheKey::new(&own)),
+                            "{case}"
+                        );
                         assert_eq!(key_work(&attacker_watch), (0, 1, 1, 1), "{case}");
                     }
                 }

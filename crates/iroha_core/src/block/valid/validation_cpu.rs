@@ -277,6 +277,7 @@ fn measure_snapshot(
             std::thread::scope(|scope| {
                 scope
                     .spawn(|| {
+                        let mut verdicts = vec![None; prepared.len()];
                         ValidBlock::verify_ed25519_groups(
                             &signed,
                             &prepared,
@@ -289,14 +290,19 @@ fn measure_snapshot(
                                 admission_policy: Some(policy),
                                 now: block.header().creation_time(),
                             },
-                            &mut vec![None; prepared.len()],
-                        )
+                            &mut verdicts,
+                        );
+                        verdicts
                     })
                     .join()
                     .unwrap()
             })
         });
-        assert!(checked.iter().all(|checked| *checked));
+        assert!(
+            checked
+                .iter()
+                .all(|verdict| matches!(verdict, Some(crate::tx::SignatureCheck::Verified(_))))
+        );
         let (committed, carriers) = sample(round, shape, mode, "replay", || {
             let transactions = state.transactions.view();
             ValidBlock::committed_transaction_heights(

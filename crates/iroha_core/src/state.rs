@@ -12612,6 +12612,7 @@ impl StatelessValidationContext {
 }
 #[derive(Debug)]
 struct StatelessValidationCacheEntry {
+    receipt: Option<crate::block::valid::VerifiedSignature>,
     order: u64,
     expires_at_ms: Option<u128>,
     not_before_ms: u128,
@@ -12682,12 +12683,16 @@ impl StatelessValidationCache {
             self.next_order = 0;
         }
     }
-    pub(crate) fn get_ok(
+    #[cfg(test)]
+    fn get_ok(&self, key: &crate::tx::StatelessValidationCacheKey, now_ms: u128) -> bool {
+        self.current_entry(key, now_ms).is_some()
+    }
+    fn current_entry(
         &self,
         key: &crate::tx::StatelessValidationCacheKey,
         now_ms: u128,
-    ) -> bool {
-        self.entries.get(key).is_some_and(|entry| {
+    ) -> Option<&StatelessValidationCacheEntry> {
+        self.entries.get(key).filter(|entry| {
             now_ms >= entry.not_before_ms
                 && entry
                     .expires_at_ms
@@ -12698,9 +12703,41 @@ impl StatelessValidationCache {
     pub(crate) fn contains_key(&self, key: &crate::tx::StatelessValidationCacheKey) -> bool {
         self.entries.contains_key(key)
     }
+    /// Only a retained verifier result can authorize reuse at step S.
+    pub(crate) fn verified_signature(
+        &self,
+        key: &crate::tx::StatelessValidationCacheKey,
+        now_ms: u128,
+    ) -> Option<crate::block::valid::VerifiedSignature> {
+        self.current_entry(key, now_ms)?.receipt
+    }
+    /// Save the receipt under its own exact envelope, never a caller-selected identity.
+    pub(crate) fn insert_verified(
+        &mut self,
+        receipt: crate::block::valid::VerifiedSignature,
+        expires_at_ms: Option<u128>,
+        not_before_ms: u128,
+    ) {
+        self.insert(
+            receipt.envelope(),
+            Some(receipt),
+            expires_at_ms,
+            not_before_ms,
+        );
+    }
+    #[cfg(test)]
     pub(crate) fn insert_ok(
         &mut self,
         key: crate::tx::StatelessValidationCacheKey,
+        expires_at_ms: Option<u128>,
+        not_before_ms: u128,
+    ) {
+        self.insert(key, None, expires_at_ms, not_before_ms);
+    }
+    fn insert(
+        &mut self,
+        key: crate::tx::StatelessValidationCacheKey,
+        receipt: Option<crate::block::valid::VerifiedSignature>,
         expires_at_ms: Option<u128>,
         not_before_ms: u128,
     ) {
@@ -12715,6 +12752,7 @@ impl StatelessValidationCache {
         self.entries.insert(
             key,
             StatelessValidationCacheEntry {
+                receipt,
                 order,
                 expires_at_ms,
                 not_before_ms,
@@ -13845,9 +13883,8 @@ pub struct StateBlockFields<'state> {
         Option<carrier_source_admission::PrepaidOrdinaryCarrierMembership>,
     /// Original physical policy routes captured before any carrier prefix effect.
     network_policy_routes: Option<network_policy_routes::CapturedNetworkPolicyRoutes>,
-    /// Set once static validation of the block this scope executes verified every
-    /// signature of its Network inputs; execution then skips only that verify.
-    network_signatures_prechecked: bool,
+    /// Receipts for signed Network inputs, consumed once in signed source order.
+    network_signatures: Vec<crate::block::valid::VerifiedSignature>,
     /// Topology used to commit latest block
     pub commit_topology: block_field::CellField<'state, Vec<PeerId>>,
     /// Topology used to commit previous block
@@ -14108,16 +14145,18 @@ impl<'state> StateBlock<'state> {
             publication: None,
         }
     }
-    /// Record that static validation of the exact block this scope will execute
-    /// verified the signature of every one of its Network inputs.
-    ///
-    /// Only the caller that ran that validation on this block may set this.
-    pub(crate) fn mark_network_signatures_prechecked(&mut self) {
-        self.network_signatures_prechecked = true;
+    /// Retain the ordinary block verifier's results until execution.
+    pub(crate) fn retain_network_signatures(
+        &mut self,
+        receipts: Vec<crate::block::valid::VerifiedSignature>,
+    ) {
+        self.network_signatures = receipts;
     }
-    /// Consume the static-validation signature attestation for one execution.
-    pub(crate) fn take_network_signatures_prechecked(&mut self) -> bool {
-        core::mem::take(&mut self.network_signatures_prechecked)
+    /// Consume the retained results for one execution.
+    pub(crate) fn take_network_signatures(
+        &mut self,
+    ) -> Vec<crate::block::valid::VerifiedSignature> {
+        core::mem::take(&mut self.network_signatures)
     }
 }
 

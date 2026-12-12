@@ -1891,40 +1891,30 @@ impl TransactionGossiper {
                     let Some(identities) = checked.and_then(|checked| checked.identities()) else {
                         continue;
                     };
-                    if cache.get_ok(&identities.stateless_cache_key, cache_now_ms) {
-                        signature_checks[idx] = crate::tx::SignatureCheck::PrecheckedSingleEd25519;
+                    if let Some(receipt) =
+                        cache.verified_signature(&identities.stateless_cache_key, cache_now_ms)
+                    {
+                        signature_checks[idx] = crate::tx::SignatureCheck::Verified(receipt);
                     }
                 }
             }
             if let Some(batch_cap) = NonZeroUsize::new(ed25519_batch_cap) {
-                let mut batch_items = Vec::new();
-                let mut messages = Vec::new();
-                let mut signatures = Vec::new();
-                let mut public_keys = Vec::new();
-                for (idx, checked) in checked.iter().enumerate() {
-                    if !matches!(signature_checks[idx], crate::tx::SignatureCheck::Verify) {
-                        continue;
-                    }
-                    let Some(checked) = *checked else {
-                        continue;
-                    };
-                    let signed = checked.tx();
-                    // The key is decoded here, after the checks, and only for a candidate that
-                    // joins the batch.
-                    let Some(public_key) = checked.single_ed25519_key() else {
-                        continue;
-                    };
-                    let Some(identities) = checked.identities() else {
-                        continue;
-                    };
-                    #[cfg(any(test, feature = "iroha-core-tests"))]
-                    crate::tx::admission_work::note(signed, |work| work.signature_checks += 1);
-                    let message: &[u8] = identities.payload_hash.as_ref();
-                    batch_items.push(idx);
-                    messages.push(message);
-                    signatures.push(signed.signature().payload().payload());
-                    public_keys.push(public_key);
-                }
+                let inputs = checked
+                    .iter()
+                    .enumerate()
+                    .map(|(idx, checked)| {
+                        if !matches!(signature_checks[idx], crate::tx::SignatureCheck::Verify) {
+                            return None;
+                        }
+                        let checked = (*checked)?;
+                        let input = checked.batch_input(at.now())?;
+                        #[cfg(any(test, feature = "iroha-core-tests"))]
+                        crate::tx::admission_work::note(checked.tx(), |work| {
+                            work.signature_checks += 1
+                        });
+                        Some(input)
+                    })
+                    .collect();
                 // For each eligible input the gossip evidence issuer (`issue` below) can
                 // serialize/hash the envelope and perform up to one strict individual equation
                 // before subsequent admission. Partial or invalid chunks can also pay for batch
@@ -1933,40 +1923,27 @@ impl TransactionGossiper {
                 // verification can contend on the pipeline pool. The 65,536-record limit applies to
                 // retained evidence. Temporary serialization and scheduling have separate costs.
                 let gossip_state = &self.state;
-                let issue = |position: usize| {
-                    let idx = batch_items[position];
-                    checked[idx]
-                        .as_ref()?
-                        .record_verified_gossip_ed25519(gossip_state, crypto_policy)
+                let issue = |idx: usize| {
+                    checked[idx]?.record_verified_gossip_ed25519(gossip_state, crypto_policy)
                 };
-                let results = verify_ingress_ed25519_batches(
+                let results = crate::tx::verify_ed25519_batch(
                     Some(&self.state),
-                    &messages,
-                    &signatures,
-                    &public_keys,
+                    inputs,
                     batch_cap,
                     Some(&issue),
                 );
-                for (indices, result) in batch_items.chunks(batch_cap.get()).zip(results) {
+                for (check, result) in signature_checks.iter_mut().zip(results) {
+                    use crate::tx::{Ed25519BatchVerdict, SignatureCheck};
                     match result {
-                        ChunkVerdict::Verified => {
-                            for &idx in indices {
-                                signature_checks[idx] =
-                                    crate::tx::SignatureCheck::PrecheckedSingleEd25519;
-                            }
+                        Ed25519BatchVerdict::Verified(receipt) => {
+                            *check = SignatureCheck::Ed25519Receipt(receipt);
                         }
-                        // No failing equation was established: every member keeps
-                        // `SignatureCheck::Verify` (review round 3A, A1).
-                        ChunkVerdict::Unverified => {}
-                        // The failed equation is this candidate's step S verdict. Its other
-                        // checks still run first, so an earlier refusal keeps precedence.
-                        ChunkVerdict::Failed(relative_idx, detail) => {
-                            signature_checks[indices[relative_idx]] =
-                                crate::tx::SignatureCheck::Override(Err(
-                                    iroha_data_model::transaction::signed::TransactionSignatureError::CryptoError(
-                                        detail,
-                                    ),
-                                ));
+                        // No equation established. Keep ordinary verification or the cache receipt.
+                        Ed25519BatchVerdict::NotInBatch => {}
+                        Ed25519BatchVerdict::Failed(_, detail) => {
+                            *check = SignatureCheck::Failed(
+                                iroha_data_model::transaction::signed::TransactionSignatureError::CryptoError(detail),
+                            );
                         }
                     }
                 }
@@ -5688,6 +5665,16 @@ deferred_send_ttl: Duration::from_millis(defaults::network::DEFERRED_SEND_TTL_MS
             valid_key,
             crate::tx::StatelessValidationCacheKey::new(&invalid)
         );
+        // A cached identity alone carries no verifier result.
+        gossiper
+            .state
+            .stateless_validation_cache()
+            .lock()
+            .insert_ok(
+                crate::tx::StatelessValidationCacheKey::new(&invalid),
+                None,
+                0,
+            );
         gossiper.handle_transaction_gossip(Arc::new(TransactionGossip {
             txs: vec![invalid.into()],
             routes: vec![GossipRoute {
@@ -5702,6 +5689,15 @@ deferred_send_ttl: Duration::from_millis(defaults::network::DEFERRED_SEND_TTL_MS
             0,
             "an invalid signature cannot reuse the valid envelope's precheck"
         );
+        {
+            let receipt = crate::block::valid::VerifiedSignature::verify_for_test(&valid);
+            let mut cache = gossiper.state.stateless_validation_cache().lock();
+            cache.insert_verified(receipt, None, 0);
+            assert_eq!(
+                cache.verified_signature(&valid_key, 1).unwrap().envelope(),
+                valid_key
+            );
+        }
         gossiper.handle_transaction_gossip(Arc::new(TransactionGossip {
             txs: vec![valid.into()],
             routes: vec![GossipRoute {
