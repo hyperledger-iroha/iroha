@@ -2767,6 +2767,11 @@ CORE_MUTATIONS = [
       causes=(ExpectedFailure("completed publication refuses a changed original configured baseline",
           "crates/iroha_core/src/state/geometry_completion_tests.rs"),)),
 
+    m("HC989", "FI assertion: install the replicated decode ceiling as a caller scope outside the observer",
+      ["smartcontracts::isi::asset_fi_context::bounds_tests::fi_assertion_ceiling_refusal_is_a_verdict_and_a_caller_scope_still_defers"],
+      causes=(ExpectedFailure("the replicated FI ceiling deferred",
+          "crates/iroha_core/src/smartcontracts/isi/asset_fi_context.rs"),)),
+
 ]
 
 
@@ -3106,6 +3111,8 @@ NORITO_MUTATIONS = [
           "crates/norito/src/json_cleanup_stack_tests.rs"),
           ExpectedFailure("original JSON cleanup must not overflow the default-stack child",
           "crates/norito/src/json_cleanup_stack_tests.rs"))),
+    m("NC16", "Nested decode: return an input-derived limit without its own retired observer",
+      ["core::decode_attempt::tests::nested_input_limit_is_never_adopted_by_a_coincident_caller_ceiling"]),
 
 ]
 

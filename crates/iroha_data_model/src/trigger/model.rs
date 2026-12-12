@@ -265,8 +265,10 @@ impl JsonDeserialize for Trigger {
             .decode(encoded.as_str())
             .map_err(|err| json::Error::Message(err.to_string()))?;
         // A resource refusal stays typed, so a caller can tell a local refusal (it retries)
-        // from bytes that are not a trigger. Other errors stay messages.
-        norito::decode_canonical::<Trigger>(&bytes).map_err(json::Error::from_decode_resource)
+        // from bytes that are not a trigger; a refusal by the frame's own limits is a verdict.
+        // Other errors stay messages.
+        norito::core::decode_nested_attempt(|| norito::decode_canonical::<Trigger>(&bytes))
+            .map_err(json::Error::from_decode_resource)
     }
 }
 pub mod action {
@@ -579,6 +581,131 @@ pub mod action {
                 max_retries: core::num::NonZeroU32::new(3).unwrap(),
                 retry_after_ms: core::num::NonZeroU64::new(1_000).unwrap(),
             });
+        }
+        /// Forge one byte of `value`'s canonical frame so that the frame breaks a limit set
+        /// from its own length. Returns the base64 JSON literal and that limit.
+        fn self_limited_literal<T>(value: &T) -> (String, norito::core::DecodeResourceError)
+        where
+            T: norito::NoritoSerialize + for<'de> norito::NoritoDeserialize<'de>,
+        {
+            use base64::Engine as _;
+            use norito::core::DecodeResourceError as Resource;
+            let frame = norito::encode_canonical(value).expect("canonical frame");
+            // Header: magic 4, major 1, minor 1, schema 16, compression 1, length 8,
+            // checksum 8, flags 1.
+            let length = u64::from_le_bytes(frame[23..31].try_into().unwrap());
+            let start = frame.len() - usize::try_from(length).unwrap();
+            for position in start..frame.len() {
+                for byte in [0xff_u8, 0x7f] {
+                    if frame[position] == byte {
+                        continue;
+                    }
+                    let mut forged = frame.clone();
+                    forged[position] = byte;
+                    let checksum = norito::core::hardware_crc64(&forged[start..]);
+                    forged[31..39].copy_from_slice(&checksum.to_le_bytes());
+                    let Err(error) = norito::decode_canonical::<T>(&forged) else {
+                        continue;
+                    };
+                    let own = norito::canonical_decode_limits(forged.len());
+                    let ceiling = |limit: usize| u64::try_from(limit).unwrap_or(u64::MAX);
+                    let frame_derived = match error.decode_resource_error() {
+                        Some(Resource::SequenceLengthExceeded { limit, .. }) => {
+                            limit == ceiling(own.max_sequence_elements())
+                        }
+                        Some(Resource::FieldLengthExceeded { limit, .. }) => {
+                            limit == ceiling(own.max_field_bytes())
+                        }
+                        Some(Resource::TotalElementsExceeded { limit, .. }) => {
+                            limit == ceiling(own.max_total_elements())
+                        }
+                        Some(Resource::TotalAllocationExceeded { limit, .. }) => {
+                            limit == ceiling(own.max_total_allocated_bytes())
+                        }
+                        _ => false,
+                    };
+                    if frame_derived {
+                        let literal = format!(
+                            "\"{}\"",
+                            base64::engine::general_purpose::STANDARD.encode(&forged)
+                        );
+                        return (literal, error.decode_resource_error().unwrap());
+                    }
+                }
+            }
+            panic!("no single forged byte breaks the frame's own decode limits");
+        }
+        /// Parse the forged literal and check that no caller ceiling equal to the nested
+        /// limit can adopt the refusal as a local one.
+        fn assert_frame_limit_is_a_verdict<T>(value: &T)
+        where
+            T: norito::NoritoSerialize
+                + for<'de> norito::NoritoDeserialize<'de>
+                + json::JsonDeserialize
+                + core::fmt::Debug,
+        {
+            use norito::core::DecodeResourceError as Resource;
+            let (literal, resource) = self_limited_literal(value);
+            let error = json::from_str::<T>(&literal).unwrap_err();
+            // Before B13 this was the plain `DecodeResource`, which any live layer with the
+            // same ceiling claims as its own refusal.
+            assert!(
+                matches!(&error, json::Error::ScopedDecodeResource(_)),
+                "{}: {error:?}",
+                core::any::type_name::<T>()
+            );
+            let error = error.into_core_error();
+            assert_eq!(error.decode_resource_error(), Some(resource));
+            let at = |limit: u64| usize::try_from(limit).unwrap();
+            let max = usize::MAX;
+            let coincident = match resource {
+                Resource::SequenceLengthExceeded { limit, .. } => {
+                    norito::core::DecodeLimits::new(at(limit), max, max, max, 64)
+                }
+                Resource::FieldLengthExceeded { limit, .. } => {
+                    norito::core::DecodeLimits::new(max, at(limit), max, max, 64)
+                }
+                Resource::TotalElementsExceeded { limit, .. } => {
+                    norito::core::DecodeLimits::new(max, max, at(limit), max, 64)
+                }
+                Resource::TotalAllocationExceeded { limit, .. } => {
+                    norito::core::DecodeLimits::new(max, max, max, at(limit), 64)
+                }
+                other => panic!("not a frame-derived limit: {other:?}"),
+            };
+            norito::core::with_decode_limits_scope(coincident, || {
+                assert!(
+                    !norito::core::decode_error_matches_active_limits(&error),
+                    "{}: a coincident caller ceiling adopted {error:?}",
+                    core::any::type_name::<T>()
+                );
+            });
+        }
+        // B13: a base64 form whose nested frame breaks its own limits is the same verdict on
+        // every node, whatever ceilings the caller has live.
+        #[test]
+        fn base64_json_forms_return_a_frame_limit_as_a_verdict() {
+            use crate::isi::{InstructionBox, Log};
+            let key = KeyPair::try_from_seed(vec![0xB1; 32], iroha_crypto::Algorithm::Ed25519)
+                .expect("seeded fixture keypair");
+            let authority = AccountId::new(key.public_key().clone());
+            let trigger_id: TriggerId = "frame_limit".parse().unwrap();
+            let filter = ExecuteTriggerEventFilter::new().for_trigger(trigger_id.clone());
+            let action = Action::new(
+                Executable::Ivm(IvmBytecode::from_compiled(vec![7; 256])),
+                Repeats::Exactly(1),
+                authority,
+                filter.clone(),
+            )
+            .expect("execute-trigger fixture has a matching authority");
+            assert_frame_limit_is_a_verdict(&InstructionBox::from(Log::new(
+                crate::Level::INFO,
+                "a".repeat(48),
+            )));
+            assert_frame_limit_is_a_verdict(&action);
+            assert_frame_limit_is_a_verdict(&Trigger::new(trigger_id, action));
+            assert_frame_limit_is_a_verdict(&crate::events::EventFilterBox::ExecuteTrigger(filter));
+            // `TimeTriggerRetryPolicy` has no length its frame could break.
         }
         #[test]
         fn bind_execute_trigger_filter_authority() {
@@ -1031,7 +1158,8 @@ pub mod action {
             let bytes = STANDARD
                 .decode(encoded.as_str())
                 .map_err(|err| json::Error::Message(err.to_string()))?;
-            norito::decode_canonical::<Action>(&bytes).map_err(json::Error::from_decode_resource)
+            norito::core::decode_nested_attempt(|| norito::decode_canonical::<Action>(&bytes))
+                .map_err(json::Error::from_decode_resource)
         }
     }
 
@@ -1053,8 +1181,10 @@ pub mod action {
             let bytes = STANDARD
                 .decode(encoded.as_str())
                 .map_err(|err| json::Error::Message(err.to_string()))?;
-            norito::decode_canonical::<TimeTriggerRetryPolicy>(&bytes)
-                .map_err(json::Error::from_decode_resource)
+            norito::core::decode_nested_attempt(|| {
+                norito::decode_canonical::<TimeTriggerRetryPolicy>(&bytes)
+            })
+            .map_err(json::Error::from_decode_resource)
         }
     }
     mod candidate {

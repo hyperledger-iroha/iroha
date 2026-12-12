@@ -238,17 +238,22 @@ fn json_limit_of_a_retired_nested_decode_is_a_verdict_not_a_deferral() {
     let (literal, resource) = super::forged_instruction::self_limited_instruction_json();
     let parse = || norito::json::from_str::<InstructionBox>(&literal).unwrap_err();
     // Outside every scope the error is the frame's own limit. The rule this replaces deferred
-    // it, so every node would retry the block that carries it forever.
+    // it, so every node would retry the block that carries it forever. B13: the nested decoder
+    // ran under its own observer, so the limit keeps that retired scope.
     let error = parse();
     assert!(
-        matches!(&error, norito::json::Error::DecodeResource(found) if *found == resource),
+        matches!(&error, norito::json::Error::ScopedDecodeResource(_)),
         "{error:?}"
     );
-    assert!(matches!(
-        super::json_decode_attempt_error(error, std::convert::identity),
-        ExecutionAttemptError::Rejected(norito::json::Error::DecodeResource(found))
-            if found == resource
-    ));
+    let ExecutionAttemptError::Rejected(rejected) =
+        super::json_decode_attempt_error(error, std::convert::identity)
+    else {
+        panic!("a retired nested limit was deferred");
+    };
+    assert_eq!(
+        rejected.into_core_error().decode_resource_error(),
+        Some(resource)
+    );
     // Under an observer the nested limit is a protocol layer of the attempt: still a verdict.
     let observed = norito::core::classify_decode_attempt(|| {
         Ok::<_, norito::Error>(super::json_decode_attempt_error(
@@ -275,6 +280,37 @@ fn json_limit_of_a_retired_nested_decode_is_a_verdict_not_a_deferral() {
     };
     assert_eq!(
         enclosed.into_core_error().decode_resource_error(),
+        Some(resource)
+    );
+    // B13: nor does a live caller scope whose ceiling equals the nested limit. Before B13 the
+    // nested refusal came back plain and any layer with the same ceiling claimed it, so a node
+    // whose local scope happened to match deferred while the others rejected.
+    let at = |limit: u64| usize::try_from(limit).unwrap();
+    let max = usize::MAX;
+    let coincident = match resource {
+        norito::core::DecodeResourceError::SequenceLengthExceeded { limit, .. } => {
+            norito::DecodeLimits::new(at(limit), max, max, max, 64)
+        }
+        norito::core::DecodeResourceError::FieldLengthExceeded { limit, .. } => {
+            norito::DecodeLimits::new(max, at(limit), max, max, 64)
+        }
+        norito::core::DecodeResourceError::TotalElementsExceeded { limit, .. } => {
+            norito::DecodeLimits::new(max, max, at(limit), max, 64)
+        }
+        norito::core::DecodeResourceError::TotalAllocationExceeded { limit, .. } => {
+            norito::DecodeLimits::new(max, max, max, at(limit), 64)
+        }
+        other => panic!("not a frame-derived limit: {other:?}"),
+    };
+    let error = parse();
+    let coincided = norito::with_decode_limits_scope(coincident, || {
+        super::json_decode_attempt_error(error, std::convert::identity)
+    });
+    let ExecutionAttemptError::Rejected(coincided) = coincided else {
+        panic!("a coincident caller ceiling adopted a completed refusal: {coincided:?}");
+    };
+    assert_eq!(
+        coincided.into_core_error().decode_resource_error(),
         Some(resource)
     );
     // A limit without recorded fields (checked overflow) is completed as well.

@@ -5985,7 +5985,7 @@ def test_norito_owner_refuses_cross_owner_and_incomplete_qualification(monkeypat
 
 def test_norito_registry_matches_actual_owner_switches_and_original_controls():
     indexed = gate.index_mutations(gate.NORITO_MUTATIONS)
-    assert set(indexed) == {"NC1", "NC2", "NC3", "NC4", "NC5", "NC6", "NC7", "NC8", "NC9", "NC10", "NC11", "NC12", "NC13", "NC14", "NC15"}
+    assert set(indexed) == {"NC1", "NC2", "NC3", "NC4", "NC5", "NC6", "NC7", "NC8", "NC9", "NC10", "NC11", "NC12", "NC13", "NC14", "NC15", "NC16"}
     assert indexed["NC1"].tests == ("core::decode_attempt::tests::direct_json_refusal_keeps_original_context_and_retry",)
     assert indexed["NC2"].tests == (
         "core::decode_attempt::tests::direct_attempt_replay_under_same_counter_owner_is_invalid",
@@ -6009,6 +6009,7 @@ def test_norito_registry_matches_actual_owner_switches_and_original_controls():
     assert indexed["NC13"].tests == ('json_from_value_fast::resource_budget::hash_map_conversion_enforces_sequence_total_and_storage_budgets',)
     assert indexed["NC14"].tests == ('json_parse_string_allocations::field_budget::owned_strings_check_decoded_field_before_allocation', 'json_parse_string_allocations::field_budget::parser_reference_fields_refuse_before_escape_scratch', 'json_parse_string_allocations::field_budget::tape_reference_fields_refuse_before_escape_scratch', 'json_parse_string_allocations::field_budget::native_string_copies_and_hex_fields_use_decoded_utf8_length', 'json_parse_string_allocations::field_budget::borrowed_and_buffered_keys_preserve_field_admission_and_colon_progress', 'json_parse_string_allocations::field_budget::key_hash_fields_preserve_hash_last_key_and_tape_cursor', 'json_parse_string_allocations::field_budget::direct_numeric_map_keys_cannot_bypass_field_limit', 'json_parse_string_allocations::field_budget::field_refusal_preserves_scope_identity_retry_and_cumulative_charge')
     assert indexed["NC15"].tests == ('json_cleanup_stack_tests::array_comb_cleanup_survives_default_stack_child', 'json_cleanup_stack_tests::object_comb_cleanup_survives_default_stack_child')
+    assert indexed["NC16"].tests == ("core::decode_attempt::tests::nested_input_limit_is_never_adopted_by_a_coincident_caller_ceiling",)
     source = ROOT / "crates/norito"
     texts = "\n".join(path.read_text() for path in (source / "src").rglob("*.rs"))
     assert set(re.findall(r'sumeragi_norito_mutation\s*=\s*"([^"]+)"', texts)) == set(indexed)

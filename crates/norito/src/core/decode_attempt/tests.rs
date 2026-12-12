@@ -823,3 +823,79 @@ fn nested_protocol_origin_survives_json_and_equal_budget_replay() {
         assert_eq!(Some(&returned), saved.as_ref());
     });
 }
+
+// B13: a nested decoder whose limits come from its own input refuses with a retired scope, so a
+// caller ceiling that happens to equal the nested limit cannot adopt the refusal as local.
+#[test]
+fn nested_input_limit_is_never_adopted_by_a_coincident_caller_ceiling() {
+    let nested_limits = DecodeLimits::new(8, usize::MAX, usize::MAX, usize::MAX, usize::MAX);
+    let own_limit = Some(DecodeResourceError::SequenceLengthExceeded {
+        length: 9,
+        limit: 8,
+    });
+    let nested = |length| {
+        decode_nested_attempt(|| {
+            with_decode_limits_scope(nested_limits, || {
+                super::super::check_decode_sequence_length(length)
+            })
+        })
+    };
+    with_decode_limits_scope(nested_limits, || {
+        // Control: without the observer the plain refusal names the caller's equal ceiling.
+        let plain = with_decode_limits_scope(nested_limits, || {
+            super::super::check_decode_sequence_length(9)
+        })
+        .unwrap_err();
+        assert_eq!(plain.decode_resource_error(), own_limit);
+        assert!(super::super::decode_error_matches_active_limits(&plain));
+        // The nested decoder's own limit is checked first and keeps its retired scope.
+        let error = nested(9).unwrap_err();
+        assert!(matches!(error, Error::ScopedDecodeResource(_)), "{error:?}");
+        assert_eq!(error.decode_resource_error(), own_limit);
+        assert!(!super::super::decode_error_matches_active_limits(&error));
+        // A later observer of the caller does not adopt it either.
+        let replay = classify_decode_attempt(|| Err::<(), _>(error)).unwrap_err();
+        assert_eq!(replay.kind(), DecodeAttemptErrorKind::Invalid);
+    });
+    // Under an enclosing observer the nested limit stays a protocol layer of that attempt.
+    let observed =
+        with_decode_limits_scope(nested_limits, || classify_decode_attempt(|| nested(9)))
+            .unwrap_err();
+    assert_eq!(observed.kind(), DecodeAttemptErrorKind::Invalid);
+    assert_eq!(observed.into_error().decode_resource_error(), own_limit);
+    // A narrower live caller scope refuses first and keeps its local classification.
+    let narrow = DecodeLimits::new(4, usize::MAX, usize::MAX, usize::MAX, usize::MAX);
+    let caller_limit = Some(DecodeResourceError::SequenceLengthExceeded {
+        length: 5,
+        limit: 4,
+    });
+    with_decode_limits_scope(narrow, || {
+        let error = nested(5).unwrap_err();
+        assert!(
+            matches!(
+                error,
+                Error::SequenceLengthExceeded {
+                    length: 5,
+                    limit: 4
+                }
+            ),
+            "{error:?}"
+        );
+        assert!(super::super::decode_error_matches_active_limits(&error));
+    });
+    let enclosing =
+        with_decode_limits_scope(narrow, || classify_decode_attempt(|| nested(5))).unwrap_err();
+    assert_eq!(enclosing.kind(), DecodeAttemptErrorKind::EnclosingLimit);
+    assert_eq!(enclosing.into_error().decode_resource_error(), caller_limit);
+    // Allocator reports and other errors pass through unchanged.
+    assert!(matches!(
+        decode_nested_attempt(|| Err::<(), _>(Error::AllocationFailed { bytes: 7 })),
+        Err(Error::AllocationFailed { bytes: 7 })
+    ));
+    assert!(matches!(
+        decode_nested_attempt(|| Err::<(), _>(Error::InvalidUtf8)),
+        Err(Error::InvalidUtf8)
+    ));
+    // Within its own limit the same nested decode completes.
+    assert!(nested(8).is_ok());
+}

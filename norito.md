@@ -672,6 +672,15 @@ category, never a substitute for an actual recorded decoder refusal. Non-resourc
 errors remain terminal JSON diagnostics and cannot become allocator refusals. JSON body,
 intrinsic nesting, and arithmetic-overflow bounds remain protocol failures.
 
+`decode_nested_attempt` runs a decoder that installs limits derived from its own input,
+such as a canonical frame carried in a base64 JSON string, under a fresh observer. A
+refusal by those limits returns scoped to that observer after it retires, so no live
+caller ceiling, equal or not, can adopt it as a local refusal: the same input is the same
+verdict on every node. A refusal by a caller scope that was live before the call keeps the
+form it has without the observer (scoped under an enclosing observer, plain otherwise);
+allocator failures and other errors pass through unchanged. Every base64 JSON form that
+keeps a nested decoder refusal typed decodes through it.
+
 `DecodeAttemptError::into_local_refusal` moves a captured local cause into
 `DecodeLocalRefusal`; `local_refusal` retains the same cause for a borrowed caller.
 The opaque owner stores either the original allocator byte demand or the original

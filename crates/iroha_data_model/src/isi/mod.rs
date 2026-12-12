@@ -1319,12 +1319,15 @@ fn instruction_box_from_base64_literal(
         .decode_slice(encoded.as_bytes(), &mut bytes)
         .map_err(|error| norito::json::Error::Message(error.to_string()))?;
     bytes.truncate(used);
-    norito::decode_canonical::<InstructionBox>(&bytes).map_err(|error| {
-        if cfg!(all(test, sumeragi_model_mutation = "DM30")) && error.is_decode_resource_limit() {
-            return norito::json::Error::Message(error.to_string());
-        }
-        norito::json::Error::from_decode_resource(error)
-    })
+    // The frame sets its own decode limits: a refusal by them is a verdict on every node.
+    norito::core::decode_nested_attempt(|| norito::decode_canonical::<InstructionBox>(&bytes))
+        .map_err(|error| {
+            if cfg!(all(test, sumeragi_model_mutation = "DM30")) && error.is_decode_resource_limit()
+            {
+                return norito::json::Error::Message(error.to_string());
+            }
+            norito::json::Error::from_decode_resource(error)
+        })
 }
 
 fn json_required_string(map: &norito::json::Map, key: &str) -> Result<String, norito::json::Error> {

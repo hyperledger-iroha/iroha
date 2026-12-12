@@ -85,11 +85,11 @@ pub use prepared_sequence::{
 };
 pub use prepared_string::{StringDestinationError, borrow_canonical_string, decode_string_into};
 mod decode_attempt;
-pub use decode_attempt::classify_decode_attempt;
 pub use decode_attempt::{
     DecodeAttemptError, DecodeAttemptErrorKind, DecodeLocalRefusal, DecodeLocalRefusalKind,
     ScopedDecodeResourceError,
 };
+pub use decode_attempt::{classify_decode_attempt, decode_nested_attempt};
 mod byte_sequence;
 #[doc(hidden)]
 pub use byte_sequence::{decode_byte_element_sequence_into, visit_binary_sequence_with_count};

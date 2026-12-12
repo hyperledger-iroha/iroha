@@ -472,6 +472,39 @@ pub fn classify_decode_attempt<T>(
     observe(|| decode().map_err(capture))
 }
 
+/// Run a decoder that installs limits derived from its own input under a fresh observer.
+///
+/// Use this where one value carries another canonical frame, such as a base64 JSON string,
+/// and the nested decoder sets its limits from the carried bytes. A refusal by those limits
+/// is a property of the input: it returns scoped to this call's observer, which has retired,
+/// so no live caller ceiling, equal or not, can adopt it as a local refusal. A refusal by a
+/// caller scope that was live before this call keeps the form it would have had without this
+/// observer: scoped under an enclosing observer, plain otherwise. Allocator failures and every
+/// other error pass through unchanged.
+///
+/// # Errors
+/// Returns the nested decoder's error, attributed as described above.
+pub fn decode_nested_attempt<T>(decode: impl FnOnce() -> Result<T, Error>) -> Result<T, Error> {
+    if cfg!(all(test, sumeragi_norito_mutation = "NC16")) {
+        return decode();
+    }
+    let enclosed = OBSERVER.with(|slot| slot.borrow().is_some());
+    observe(|| {
+        decode().map_err(|error| {
+            let attempt = capture(error);
+            match (attempt.kind, attempt.error) {
+                // Without an enclosing observer a caller refusal is plain, as it was before.
+                (DecodeAttemptErrorKind::EnclosingLimit, Error::ScopedDecodeResource(origin))
+                    if !enclosed =>
+                {
+                    Error::from(origin.resource())
+                }
+                (_, error) => error,
+            }
+        })
+    })
+}
+
 pub(super) fn observe<R>(body: impl FnOnce() -> R) -> R {
     let _scope = Scope::enter();
     body()
