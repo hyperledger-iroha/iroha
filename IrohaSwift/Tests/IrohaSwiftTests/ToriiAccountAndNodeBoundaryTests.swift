@@ -100,7 +100,7 @@ final class ToriiAccountAndNodeBoundaryTests: XCTestCase {
     @available(iOS 15.0, macOS 12.0, *)
     func testGetUaidPortfolioPreservesExactLiteral() async throws {
         let uaidHex = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
-        let accountId = "sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV"
+        let accountId = "soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ"
         let assetId = "62Fk4FPcMuLvW5QjDGNF2a4jAmjM#\(accountId)#dataspace:0"
         let payload = """
         {
@@ -173,7 +173,7 @@ final class ToriiAccountAndNodeBoundaryTests: XCTestCase {
     @available(iOS 15.0, macOS 12.0, *)
     func testGetUaidPortfolioIncludesAssetIdQuery() async throws {
         let uaidHex = "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543211"
-        let assetId = "62Fk4FPcMuLvW5QjDGNF2a4jAmjM#sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV#dataspace:0"
+        let assetId = "62Fk4FPcMuLvW5QjDGNF2a4jAmjM#soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ#dataspace:0"
         let payload = """
         {
           "uaid":"uaid:\(uaidHex)",
@@ -2134,7 +2134,7 @@ final class ToriiAccountAndNodeBoundaryTests: XCTestCase {
         {
           "uaid":"uaid:\(uaidHex)",
           "dataspaces":[
-            {"dataspace_id":0,"dataspace_alias":"universal","accounts":["sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV"]},
+            {"dataspace_id":0,"dataspace_alias":"universal","accounts":["soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ"]},
             {"dataspace_id":11,"dataspace_alias":"cbdc","accounts":[]}
           ]
         }
@@ -2156,7 +2156,7 @@ final class ToriiAccountAndNodeBoundaryTests: XCTestCase {
             query: ToriiUaidBindingsQuery()
         )
         XCTAssertEqual(response.dataspaces.count, 2)
-        XCTAssertEqual(response.dataspaces.first?.accounts.first, "sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV")
+        XCTAssertEqual(response.dataspaces.first?.accounts.first, "soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ")
     }
 
     @available(iOS 15.0, macOS 12.0, *)
@@ -2173,7 +2173,7 @@ final class ToriiAccountAndNodeBoundaryTests: XCTestCase {
               "manifest_hash":"00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff",
               "status":"Active",
               "lifecycle":{"activated_epoch":4096,"expired_epoch":null,"revocation":null},
-              "accounts":["sorauﾛ1PaQｽGh1ｴ6pAﾜnqｸfJuｿMﾑVqﾏvQﾐﾚｼｾﾋaﾈｳﾊc1ｺﾊ1GGM2D"],
+              "accounts":["soraQﾌbﾏUｴﾙNﾆcNｶ3a4ヱ7ｺuｳMpRﾃBﾑﾈｼｻGxｵﾄEG9pXi7ﾂﾓｱｸUUﾙJﾛKyFﾛヰjWKNﾋ8N74X8"],
               "manifest":{
                 "version":1,
                 "uaid":"uaid:\(uaidHex)",
@@ -2209,7 +2209,7 @@ final class ToriiAccountAndNodeBoundaryTests: XCTestCase {
         XCTAssertEqual(response.items.first?.status, .active)
         XCTAssertEqual(response.items.first?.manifest.version, 1)
         XCTAssertEqual(response.items.first?.manifest.issuedMs, 100)
-        XCTAssertEqual(response.items.first?.accounts.first, "sorauﾛ1PaQｽGh1ｴ6pAﾜnqｸfJuｿMﾑVqﾏvQﾐﾚｼｾﾋaﾈｳﾊc1ｺﾊ1GGM2D")
+        XCTAssertEqual(response.items.first?.accounts.first, "soraQﾌbﾏUｴﾙNﾆcNｶ3a4ヱ7ｺuｳMpRﾃBﾑﾈｼｻGxｵﾄEG9pXi7ﾂﾓｱｸUUﾙJﾛKyFﾛヰjWKNﾋ8N74X8")
     }
 
     func testUaidManifestModelsRequireExactFirstReleaseWireShape() throws {
@@ -2260,8 +2260,8 @@ final class ToriiAccountAndNodeBoundaryTests: XCTestCase {
 
     func testUaidPortfolioAndBindingsEnforceUniversalAccountInvariantsWithoutTrimmingLabels() throws {
         let uaid = "uaid:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
-        let account = "sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV"
-        let otherAccount = "sorauﾛ1NfｷgﾉﾓﾉBｦKﾌﾘﾒoﾇﾂﾛrG81ﾋjWﾎﾕVncwﾌSｱ3pﾘﾋﾉhUS9Q76"
+        let account = "soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ"
+        let otherAccount = "soraQﾌaHｲﾇｷﾀZQMｻDA6aﾔｸ7ｹｾBCBwL87ﾂﾋyﾙ8vDﾚAmrbXP4QﾙｻSｹｦﾗxﾅS56rVb7KCP25P"
         let portfolio = """
         {
           "uaid":"\(uaid)",
@@ -2304,8 +2304,8 @@ final class ToriiAccountAndNodeBoundaryTests: XCTestCase {
     }
 
     func testUaidPortfolioRejectsLegacyOrMismatchedAssetIdentifiers() throws {
-        let account = "sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV"
-        let otherAccount = "sorauﾛ1NfｷgﾉﾓﾉBｦKﾌﾘﾒoﾇﾂﾛrG81ﾋjWﾎﾕVncwﾌSｱ3pﾘﾋﾉhUS9Q76"
+        let account = "soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ"
+        let otherAccount = "soraQﾌaHｲﾇｷﾀZQMｻDA6aﾔｸ7ｹｾBCBwL87ﾂﾋyﾙ8vDﾚAmrbXP4QﾙｻSｹｦﾗxﾅS56rVb7KCP25P"
         let definition = "62Fk4FPcMuLvW5QjDGNF2a4jAmjM"
         let assetId = "\(definition)#\(account)#dataspace:7"
         let valid = """
@@ -2405,7 +2405,7 @@ final class ToriiAccountAndNodeBoundaryTests: XCTestCase {
     @available(iOS 15.0, macOS 12.0, *)
     func testGetPipelineRecoveryAsync() async throws {
         let payload = """
-        {"format":"pipeline.recovery.v1","height":42,"dag":{"fingerprint":"abcdef","key_count":1},"txs":[{"hash":"0x01","reads":["account/sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV"],"writes":["asset/62Fk4FPcMuLvW5QjDGNF2a4jAmjM"]}]}
+        {"format":"pipeline.recovery.v1","height":42,"dag":{"fingerprint":"abcdef","key_count":1},"txs":[{"hash":"0x01","reads":["account/soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ"],"writes":["asset/62Fk4FPcMuLvW5QjDGNF2a4jAmjM"]}]}
         """.data(using: .utf8)!
 
         StubURLProtocol.handler = { request in
@@ -2488,7 +2488,7 @@ final class ToriiAccountAndNodeBoundaryTests: XCTestCase {
     }
 
     func testPipelinePreflightFeesRejectAliasShapedAccountIds() throws {
-        let canonicalAccountId = "sorauﾛ1NｲﾘｳdPBeｼRoｸQ2ﾔgｼQqeｶﾍｽﾁhRW2ｺｿZ9ﾕｦUﾅRX5NJYH53"
+        let canonicalAccountId = "soraQｹPﾁEﾁGﾁojﾖEzｲnNﾚqYnR5ﾘ1ﾘWVｺ4ヰkｶｲﾙﾎﾁWdｷﾕaﾇﾂZHｿｿｵbﾎaspﾓヰhaﾑdGV6P6E"
         let cases: [(String, Any)] = [
             ("fee_sink_account_id", "fees@system"),
             ("sponsor_vault_custody_account_id", "vault@system"),

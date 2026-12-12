@@ -714,7 +714,7 @@ function signedTransactionPayload(bytes, context) {
 
 function makeSourceFixture(name = "alpha") {
   const common = {
-    authority: "sorauﾛ1NｲﾘｳdPBeｼRoｸQ2ﾔgｼQqeｶﾍｽﾁhRW2ｺｿZ9ﾕｦUﾅRX5NJYH53",
+    authority: "soraQｹPﾁEﾁGﾁojﾖEzｲnNﾚqYnR5ﾘ1ﾘWVｺ4ヰkｶｲﾙﾎﾁWdｷﾕaﾇﾂZHｿｿｵbﾎaspﾓヰhaﾑdGV6P6E",
     creation_time_ms: 1,
     network_id: fixtureNetworkId,
     nonce: null,
@@ -741,7 +741,7 @@ function makeSourceFixture(name = "alpha") {
 
 function makeManifestFixture(name = "alpha") {
   return {
-    authority: "sorauﾛ1NｲﾘｳdPBeｼRoｸQ2ﾔgｼQqeｶﾍｽﾁhRW2ｺｿZ9ﾕｦUﾅRX5NJYH53",
+    authority: "soraQｹPﾁEﾁGﾁojﾖEzｲnNﾚqYnR5ﾘ1ﾘWVｺ4ヰkｶｲﾙﾎﾁWdｷﾕaﾇﾂZHｿｿｵbﾎaspﾓヰhaﾑdGV6P6E",
     creation_time_ms: 1,
     encoded_file: `${name}.norito`,
     encoded_len: 1,

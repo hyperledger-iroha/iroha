@@ -4,8 +4,8 @@ import XCTest
 final class AccountReadPermissionMultisigV1Tests: XCTestCase {
     private let networkLiteral =
         "hash:32C903E5B3497E34C2B844EBFE8A39C19E6CF8F95D44C1FFB8BA9DCB42F91149#A2F0"
-    private let source = "sorauﾛ1NｲﾘｳdPBeｼRoｸQ2ﾔgｼQqeｶﾍｽﾁhRW2ｺｿZ9ﾕｦUﾅRX5NJYH53"
-    private let reporter = "testuﾛ1PｵEmｷjMZZﾑﾙeｱﾁﾎﾅﾂﾊmECepdbﾎｳ2uWﾃｸﾊﾘvｵi2ｦP1Y18A"
+    private let source = "soraQｹPﾁEﾁGﾁojﾖEzｲnNﾚqYnR5ﾘ1ﾘWVｺ4ヰkｶｲﾙﾎﾁWdｷﾕaﾇﾂZHｿｿｵbﾎaspﾓヰhaﾑdGV6P6E"
+    private let reporter = "testQﾌTﾕﾈﾋpM2bﾗLY7ﾅﾓ6ｱBｼcヱGﾃ9Aﾌrﾛw6bﾑﾘﾘQｼﾕﾊqｦ4ﾄｼﾄHｽAVXﾖYDoﾐScgﾃT7WF6F"
 
     func testDraftBindsExactApprovedFeeJSONAndRejectsAlteration() throws {
         let fee = FeePaymentIntent.authority(chargeLimits: [

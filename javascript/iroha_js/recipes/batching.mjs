@@ -26,7 +26,7 @@ const authority = AccountAddress.fromAccount({
   algorithm: "ed25519", publicKey: Buffer.from(ed25519.getPublicKey(privateKey)),
 }).toI105();
 const recipient =
-  "sorauﾛ1Prﾇuﾉﾉ4ﾒdﾛﾑｲﾄn5tﾆﾒrsR9ﾋ2Gｷ7gWeFzyﾁﾋﾁAHﾌTJQQ4L";
+  "soraQｹｷMﾏﾁhｼｲnvｵﾐ8QhZeﾆｵ9ﾖuﾅYsNﾀﾙﾋP2TdScﾚqｽｻbｻｳﾂMpyvJｶﾉqﾃxyｷｺi45PLNQ5";
 const assetDefinitionId = "62Fk4FPcMuLvW5QjDGNF2a4jAmjM";
 const assetId = `${assetDefinitionId}#${authority}`;
 // Local encoding-only intent. Live submissions must replace the empty maxima

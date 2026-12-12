@@ -53,7 +53,7 @@ final class CommittedTransactionInclusionV1Tests: XCTestCase {
     func testQueryFinalizationRequiresThe32ByteWalletKeyBeforeNativeDispatch() throws {
         let query = try CommittedTransactionQueryV1(
             networkId: NetworkId(bytes: Data(repeating: 1, count: 32)),
-            walletAccountId: "sorauﾛ1PｸCｶrﾑhyﾜｴﾄhｳﾔSqP2GFGﾗヱﾐｹﾇﾏzﾍｵﾐMﾇﾖﾄksJヱRRJXVB",
+            walletAccountId: "soraQｺ6cﾌn8ﾋjagKｼヱﾄｸEﾒﾍCaｳ4ﾕiX9dﾆhiﾗcﾏn4CxKcnP7ﾋ8ﾚｻ9ｵtｿﾅｸYﾏtK1ｼEDA664",
             transactionHash: Data(repeating: 1, count: 32),
             creationTimeMs: 1,
             nonce: Data(repeating: 7, count: 32)

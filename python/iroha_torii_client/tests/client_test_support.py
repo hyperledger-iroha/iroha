@@ -7,7 +7,7 @@ import hashlib
 from typing import Any, Dict, Optional
 from urllib.parse import quote
 
-CANONICAL_OWNER = "sorauﾛ1PｺfMﾇﾘｾﾄoﾂﾊﾔH7ZdﾘhﾚmAｸdnｳu1ｱﾄ1ｺﾋuSﾑﾀﾇﾐuHEB5DP"
+CANONICAL_OWNER = "soraQｺK1ｽevヰhﾄヰKｱCﾀpFﾊsｾW3mヱSPJﾚqｦﾖｾB2ﾉｿWeﾔﾊhpﾒfQqﾓｷScｺｽｶdﾜﾖｽﾇﾂYQFBX1"
 CANONICAL_OWNER_HEADER = (
     "0x02000120"
     "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a"

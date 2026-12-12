@@ -4,13 +4,13 @@ import XCTest
 
 final class ToriiGovernanceDecodingTests: XCTestCase {
     private static let governanceOwner =
-        "sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV"
+        "soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ"
     private static let payoutAccounts = [
-        "sorauﾛ1PaQｽGh1ｴ6pAﾜnqｸfJuｿMﾑVqﾏvQﾐﾚｼｾﾋaﾈｳﾊc1ｺﾊ1GGM2D",
-        "sorauﾛ1PULｦnUPﾀZ7ﾘﾕｻ2oｿSTfKｷﾋﾌﾀnTwEZヱVﾏｱﾐLZﾒZｾNVE5DS",
-        "sorauﾛ1Prﾇuﾉﾉ4ﾒdﾛﾑｲﾄn5tﾆﾒrsR9ﾋ2Gｷ7gWeFzyﾁﾋﾁAHﾌTJQQ4L",
-        "sorauﾛ1PﾜKNﾗ7ｼｺa2WｸｼﾒﾐQﾎbｺﾄocﾆﾁヰJaｱbg6sｾgｲﾖPfX7WAWRY",
-        "sorauﾛ1PﾜdﾎｼﾋﾉNｸdﾁﾑkiﾇ3ｵﾓaPBQDTｲKqｼqｵrﾗｶwSQ1ﾌﾅQU61Y7",
+        "soraQﾌbﾏUｴﾙNﾆcNｶ3a4ヱ7ｺuｳMpRﾃBﾑﾈｼｻGxｵﾄEG9pXi7ﾂﾓｱｸUUﾙJﾛKyFﾛヰjWKNﾋ8N74X8",
+        "soraQｹCPzﾔgBBoﾎBﾎKﾓdｴjHkpﾊ6ﾉeK6ﾛｹZxｽｶdnｿyｻﾛHﾓｺkｼﾘﾔv5yﾘZｻ6s3ceヰCX6UJ3P",
+        "soraQｹｷMﾏﾁhｼｲnvｵﾐ8QhZeﾆｵ9ﾖuﾅYsNﾀﾙﾋP2TdScﾚqｽｻbｻｳﾂMpyvJｶﾉqﾃxyｷｺi45PLNQ5",
+        "soraQﾌ2aGｿHEﾍHﾒﾀｵ3QxUFﾐEkｹVmbb5ﾎﾆﾜﾎｦﾜaｵaﾁヰヰﾃ7ﾕh8ﾁﾘﾂﾗorrCｻCﾓﾍｿﾖxCHL9G4",
+        "soraQﾏｽkVmvTHﾂﾇwｱ4ヱﾌﾌFFﾒHkﾂnﾏWﾆﾍsG9fiﾑﾒmﾑuﾇ82ｴSetxhﾜjﾑeXｵcSjﾁLU8K1YRT",
     ]
     private static let contractAddress =
         "irohac1qyqqqqqqqqqqqqputuv64zhf0a0a4hhlqdj2lhnwuzq4xjq3qexfh"

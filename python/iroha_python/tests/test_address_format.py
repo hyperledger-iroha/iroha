@@ -466,7 +466,7 @@ def test_build_and_submit_transaction_exposes_no_wait_scope_or_success_override(
     network_id = NetworkId.from_bytes(b"\xA5" * 32)
     envelope_out, result = client.build_and_submit_transaction(
         network_id,
-        "testuﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV",
+        "testQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ",
         b"\x11" * 32,
         fee_payment={
             "payer": "authority",

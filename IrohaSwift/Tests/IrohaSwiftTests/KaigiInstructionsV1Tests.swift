@@ -132,7 +132,7 @@ final class KaigiInstructionsV1Tests: XCTestCase {
   }
 
   func testRelayHealthBarePayloadMatchesRustOwnedEncoding() throws {
-    let relayID = "sorauﾛ1NｲﾘｳdPBeｼRoｸQ2ﾔgｼQqeｶﾍｽﾁhRW2ｺｿZ9ﾕｦUﾅRX5NJYH53"
+    let relayID = "soraQｹPﾁEﾁGﾁojﾖEzｲnNﾚqYnR5ﾘ1ﾘWVｺ4ヰkｶｲﾙﾎﾁWdｷﾕaﾇﾂZHｿｿｵbﾎaspﾓヰhaﾑdGV6P6E"
     let report = try ReportKaigiRelayHealthInstructionV1(
       callID: KaigiIdV1(domainID: "meetings.universal", callName: "limits"),
       relayID: relayID,

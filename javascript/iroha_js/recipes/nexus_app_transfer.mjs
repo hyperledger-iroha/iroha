@@ -14,8 +14,8 @@ import {
 } from "@iroha/iroha-js/transaction-codec";
 
 const accountChainDiscriminant = 369;
-const accountId = "testuﾛ1PﾀR2LBﾃﾋQ8ﾅﾚHｱﾍmtX5Aﾉｽ2ｽヱﾙVｳﾁoJXWpﾄﾖFｸｼ8RC99U";
-const destinationAccountId = "testuﾛ1Nﾛ5ﾃPefCWUﾆﾔaxCRﾈﾅｶubGPﾘｼX9hﾀ8vHGVﾗsﾒJｼF7HF5W";
+const accountId = "testQﾌﾆﾋｽﾊｼNｴmﾓｲbRDﾇﾜｲﾖｦimﾅMｸﾒRﾚVﾚCsQﾇｳobe614mﾈEｶCxﾘqVｳfﾄｱｴｲﾘﾓﾘYEQ51U";
+const destinationAccountId = "testQﾌ8gdGﾜ1ﾛﾚﾇ2ﾅeｷMﾎｸEggeJv3ﾇｼmﾐﾏzrJｾiMqﾋbﾛﾐﾕｷﾃﾋﾗヱXekﾁ2E4ｲﾜmJｸX661YE";
 const sourceAssetId = `53SSUt68Qn5PdKMMrViDK57X6DG2#${accountId}`;
 const networkId = NetworkId.parse(
   "hash:32C903E5B3497E34C2B844EBFE8A39C19E6CF8F95D44C1FFB8BA9DCB42F91149#A2F0",

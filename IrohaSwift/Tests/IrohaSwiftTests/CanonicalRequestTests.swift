@@ -39,7 +39,7 @@ final class CanonicalRequestTests: XCTestCase {
         let signingKey = try SigningKey.ed25519(privateKey: seed)
         let timestampMs: UInt64 = 1_717_171_717_000
         let nonce = "swift-canonical-nonce"
-        let accountId = "sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV"
+        let accountId = "soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ"
         let encodedAccountId = try XCTUnwrap(
             accountId.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed)
         )

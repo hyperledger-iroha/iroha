@@ -550,7 +550,7 @@ def sccp_evidence_payload() -> dict[str, Any]:
                 "rule": {"rule": "E4", "detail": None}, "generation": 7, "start_height": 23,
                 "offenders": [{
                     "signer": 0, "lane_id": 1,
-                    "validator": "sorauﾛ1PｺfMﾇﾘｾﾄoﾂﾊﾔH7ZdﾘhﾚmAｸdnｳu1ｱﾄ1ｺﾋuSﾑﾀﾇﾐuHEB5DP",
+                    "validator": "soraQｺK1ｽevヰhﾄヰKｱCﾀpFﾊsｾW3mヱSPJﾚqｦﾖｾB2ﾉｿWeﾔﾊhpﾒfQqﾓｷScｺｽｶdﾜﾖｽﾇﾂYQFBX1",
                     "activation_height": 19,
                 }],
             },

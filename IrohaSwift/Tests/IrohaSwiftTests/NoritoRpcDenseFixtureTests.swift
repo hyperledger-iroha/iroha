@@ -451,7 +451,7 @@ final class NoritoRpcDenseFixtureTests: XCTestCase {
         ]
         if NoritoNativeBridge.shared.isAccountAddressCodecAvailable {
             // The sponsor account literal is validated by the native address codec.
-            let sponsor = "sorauﾛ1NｲﾘｳdPBeｼRoｸQ2ﾔgｼQqeｶﾍｽﾁhRW2ｺｿZ9ﾕｦUﾅRX5NJYH53"
+            let sponsor = "soraQｹPﾁEﾁGﾁojﾖEzｲnNﾚqYnR5ﾘ1ﾘWVｺ4ヰkｶｲﾙﾎﾁWdｷﾕaﾇﾂZHｿｿｵbﾎaspﾓヰhaﾑdGV6P6E"
             intents.append(
                 .sponsor(
                     programId: try FeeSponsorProgramId(sponsor: sponsor, name: "wallet_fx"),

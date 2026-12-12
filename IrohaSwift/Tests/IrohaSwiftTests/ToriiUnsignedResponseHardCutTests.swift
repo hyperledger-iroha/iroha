@@ -5,8 +5,8 @@ import XCTest
 
 final class ToriiUnsignedResponseHardCutTests: XCTestCase {
   func testMultisigResponseHardCutRejectsAliasesAndPhaseSubstitutions() throws {
-    let account = "sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV"
-    let otherAccount = "sorauﾛ1PaQｽGh1ｴ6pAﾜnqｸfJuｿMﾑVqﾏvQﾐﾚｼｾﾋaﾈｳﾊc1ｺﾊ1GGM2D"
+    let account = "soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ"
+    let otherAccount = "soraQﾌbﾏUｴﾙNﾆcNｶ3a4ヱ7ｺuｳMpRﾃBﾑﾈｼｻGxｵﾄEG9pXi7ﾂﾓｱｸUUﾙJﾛKyFﾛヰjWKNﾋ8N74X8"
     let hash = String(repeating: "a", count: 64)
     let payload = try CanonicalUnsignedTransactionTestSupport.genericPayload(
       authority: account
@@ -89,8 +89,8 @@ final class ToriiUnsignedResponseHardCutTests: XCTestCase {
   }
 
   func testMultisigDraftBindsTheSignerRatherThanTheResolvedMultisigAccount() throws {
-    let multisigAccount = "sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV"
-    let signerAccount = "sorauﾛ1PaQｽGh1ｴ6pAﾜnqｸfJuｿMﾑVqﾏvQﾐﾚｼｾﾋaﾈｳﾊc1ｺﾊ1GGM2D"
+    let multisigAccount = "soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ"
+    let signerAccount = "soraQﾌbﾏUｴﾙNﾆcNｶ3a4ヱ7ｺuｳMpRﾃBﾑﾈｼｻGxｵﾄEG9pXi7ﾂﾓｱｸUUﾙJﾛKyFﾛヰjWKNﾋ8N74X8"
     let hash = String(repeating: "a", count: 64)
     let executable = CanonicalUnsignedTransactionTestSupport.instructionExecutable([Data([1])])
     let payload = try CanonicalUnsignedTransactionTestSupport.transactionPayload(
@@ -146,8 +146,8 @@ final class ToriiUnsignedResponseHardCutTests: XCTestCase {
   }
 
   func testMultisigDraftRejectsRehashedIntentSubstitutions() throws {
-    let multisigAccount = "sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV"
-    let signerAccount = "sorauﾛ1PaQｽGh1ｴ6pAﾜnqｸfJuｿMﾑVqﾏvQﾐﾚｼｾﾋaﾈｳﾊc1ｺﾊ1GGM2D"
+    let multisigAccount = "soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ"
+    let signerAccount = "soraQﾌbﾏUｴﾙNﾆcNｶ3a4ヱ7ｺuｳMpRﾃBﾑﾈｼｻGxｵﾄEG9pXi7ﾂﾓｱｸUUﾙJﾛKyFﾛヰjWKNﾋ8N74X8"
     let hash = String(repeating: "b", count: 64)
     let executable = CanonicalUnsignedTransactionTestSupport.instructionExecutable([Data([1])])
     let metadata = ["memo": ToriiJSONValue.string("approved intent")]
@@ -281,7 +281,7 @@ final class ToriiUnsignedResponseHardCutTests: XCTestCase {
   }
 
   func testMultisigResponsesRejectNonExactResolvedAccountIds() {
-    let accountId = "sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV"
+    let accountId = "soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ"
     let paddedAccountId = "\(accountId) "
     let proposalId = String(repeating: "f", count: 64)
     func data(_ body: String) -> Data {

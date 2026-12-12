@@ -23,7 +23,7 @@ grammar for collections, event streams and the `iroha` CLI
 import { ListQueryError, ToriiClient, ToriiHttpError, field } from "@iroha/iroha-js";
 
 const torii = new ToriiClient("https://torii.example");
-const accountId = "sorauﾛ1PｸCｶrﾑhyﾜｴﾄhｳﾔSqP2GFGﾗヱﾐｹﾇﾏzﾍｵﾐMﾇﾖﾄksJヱRRJXVB";
+const accountId = "soraQｺ6cﾌn8ﾋjagKｼヱﾄｸEﾒﾍCaｳ4ﾕiX9dﾆhiﾗcﾏn4CxKcnP7ﾋ8ﾚｻ9ｵtｿﾅｸYﾏtK1ｼEDA664";
 
 // One page, filtered and sorted (`-field` sorts descending).
 const page = await torii.assetDefinitions.list({
@@ -1814,26 +1814,26 @@ const usagePlan = {
 };
 
 await torii.createSubscriptionPlan({
-  authority: "sorauﾛ1PｸCｶrﾑhyﾜｴﾄhｳﾔSqP2GFGﾗヱﾐｹﾇﾏzﾍｵﾐMﾇﾖﾄksJヱRRJXVB",
+  authority: "soraQｺ6cﾌn8ﾋjagKｼヱﾄｸEﾒﾍCaｳ4ﾕiX9dﾆhiﾗcﾏn4CxKcnP7ﾋ8ﾚｻ9ｵtｿﾅｸYﾏtK1ｼEDA664",
   plan_id: "aws_compute#commerce",
   plan: usagePlan,
 });
 
 await torii.createSubscription({
-  authority: "sorauﾛ1Ni1A1mYｲzｳﾚﾊGﾆｲgｵ4ﾜｾﾒﾔzｺﾍz6ﾀFoVDﾇXzｹCkﾙ4CQVXL",
+  authority: "soraQｹｿfﾄﾓｼﾈDｸEﾕoｱｹｲｳyfｸﾘrAnb2ﾙﾍyA4ｺYwﾔﾅDRﾕqﾓｺmjNWｾGﾒJpaﾑﾌｴｻuVｷ9J8F8U",
   private_key: "subscriber-private-key-hex",
   subscription_id: "sub-001",
   plan_id: "aws_compute#commerce",
 });
 
 await torii.recordSubscriptionUsage("sub-001", {
-  authority: "sorauﾛ1PｸCｶrﾑhyﾜｴﾄhｳﾔSqP2GFGﾗヱﾐｹﾇﾏzﾍｵﾐMﾇﾖﾄksJヱRRJXVB",
+  authority: "soraQｺ6cﾌn8ﾋjagKｼヱﾄｸEﾒﾍCaｳ4ﾕiX9dﾆhiﾗcﾏn4CxKcnP7ﾋ8ﾚｻ9ｵtｿﾅｸYﾏtK1ｼEDA664",
   unit_key: "compute_ms",
   delta: "3600000",
 });
 
 await torii.chargeSubscriptionNow("sub-001", {
-  authority: "sorauﾛ1PｸCｶrﾑhyﾜｴﾄhｳﾔSqP2GFGﾗヱﾐｹﾇﾏzﾍｵﾐMﾇﾖﾄksJヱRRJXVB",
+  authority: "soraQｺ6cﾌn8ﾋjagKｼヱﾄｸEﾒﾍCaｳ4ﾕiX9dﾆhiﾗcﾏn4CxKcnP7ﾋ8ﾚｻ9ｵtｿﾅｸYﾏtK1ｼEDA664",
   private_key: "provider-private-key-hex",
 });
 ```
@@ -1858,7 +1858,7 @@ console.log(preview.effectiveTtlMs, preview.expiresAtMs, preview.wasCapped);
 // Build a multisig proposal while enforcing the policy TTL cap client-side
 const propose = buildProposeMultisigInstruction({
   proposalNonce: retainedProposalNonce, // generated once and durably retained before this request
-  accountId: "sorauﾛ1Ni1A1mYｲzｳﾚﾊGﾆｲgｵ4ﾜｾﾒﾔzｺﾍz6ﾀFoVDﾇXzｹCkﾙ4CQVXL",
+  accountId: "soraQｹｿfﾄﾓｼﾈDｸEﾕoｱｹｲｳyfｸﾘrAnb2ﾙﾍyA4ｺYwﾔﾅDRﾕqﾓｺmjNWｾGﾒJpaﾑﾌｴｻuVｷ9J8F8U",
   spec,
   instructions: [{ Log: { Level: "INFO", message: "hello" } }],
   transactionTtlMs: 45_000, // throws if above spec.transaction_ttl_ms
@@ -1869,7 +1869,7 @@ const multisigAccountId = spec.accountAddress().toI105(); // the policy's commit
 const register = buildRegisterMultisigTransaction({
   networkId,
   feePayment,
-  authority: "sorauﾛ1PｸCｶrﾑhyﾜｴﾄhｳﾔSqP2GFGﾗヱﾐｹﾇﾏzﾍｵﾐMﾇﾖﾄksJヱRRJXVB",
+  authority: "soraQｺ6cﾌn8ﾋjagKｼヱﾄｸEﾒﾍCaｳ4ﾕiX9dﾆhiﾗcﾏn4CxKcnP7ﾋ8ﾚｻ9ｵtｿﾅｸYﾏtK1ｼEDA664",
   accountId: multisigAccountId, // any other account is refused
   spec,
   privateKey: authorityPrivateKey,
@@ -1904,7 +1904,7 @@ const args = buildMultisigTriggerArgs("lifecycle", {
   action: "create",
   requestId: "mr1",
   fiId: "banka",
-  toAccountId: "sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV",
+  toAccountId: "soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ",
   amountI64: 10,
   createdAtMs: Date.now(),
   expiresAtMs: Date.now() + 60_000,
@@ -1916,11 +1916,11 @@ const directNorito = buildExecuteTriggerNorito("staged_mint_request_hbl", args);
 // Wrap the same trigger call into a multisig proposal instruction.
 const proposalInstruction = buildProposeMultisigExecuteTriggerInstruction({
   proposalNonce: retainedProposalNonce, // generated once and durably retained before this request
-  accountId: "sorauﾛ1Ni1A1mYｲzｳﾚﾊGﾆｲgｵ4ﾜｾﾒﾔzｺﾍz6ﾀFoVDﾇXzｹCkﾙ4CQVXL",
+  accountId: "soraQｹｿfﾄﾓｼﾈDｸEﾕoｱｹｲｳyfｸﾘrAnb2ﾙﾍyA4ｺYwﾔﾅDRﾕqﾓｺmjNWｾGﾒJpaﾑﾌｴｻuVｷ9J8F8U",
   trigger: "staged_mint_request_hbl",
   args,
   spec,
-  signerAccountId: "sorauﾛ1PｸCｶrﾑhyﾜｴﾄhｳﾔSqP2GFGﾗヱﾐｹﾇﾏzﾍｵﾐMﾇﾖﾄksJヱRRJXVB",
+  signerAccountId: "soraQｺ6cﾌn8ﾋjagKｼヱﾄｸEﾒﾍCaｳ4ﾕiX9dﾆhiﾗcﾏn4CxKcnP7ﾋ8ﾚｻ9ｵtｿﾅｸYﾏtK1ｼEDA664",
   strictSignerCheck: true,
   transactionTtlMs: 45_000,
 });
@@ -1929,7 +1929,7 @@ const proposalInstruction = buildProposeMultisigExecuteTriggerInstruction({
 const request = buildMultisigContractCallProposeRequest({
   proposalNonce: retainedProposalNonce, // generated once and durably retained before this request
   multisigAccountAlias: "mintops@banka",
-  signerAccountId: "sorauﾛ1PｸCｶrﾑhyﾜｴﾄhｳﾔSqP2GFGﾗヱﾐｹﾇﾏzﾍｵﾐMﾇﾖﾄksJヱRRJXVB",
+  signerAccountId: "soraQｺ6cﾌn8ﾋjagKｼヱﾄｸEﾒﾍCaｳ4ﾕiX9dﾆhiﾗcﾏn4CxKcnP7ﾋ8ﾚｻ9ｵtｿﾅｸYﾏtK1ｼEDA664",
   contractAddress: "irohac1qyqqqqqqqqqqqq95fes93ygegsv5enq9mqsz6x4lv4vp9gg4yxgjw",
   entrypoint: "execute",
   trigger: "staged_mint_request_hbl",
@@ -1986,9 +1986,9 @@ import {
 
 const { publicKey, privateKey } = generateKeyPair({ algorithm: "ed25519" });
 const authorityInput =
-  "sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV";
+  "soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ";
 const newAccountIdInput =
-  "sorauﾛ1PﾜKNﾗ7ｼｺa2WｸｼﾒﾐQﾎbｺﾄocﾆﾁヰJaｱbg6sｾgｲﾖPfX7WAWRY";
+  "soraQﾌ2aGｿHEﾍHﾒﾀｵ3QxUFﾐEkｹVmbb5ﾎﾆﾜﾎｦﾜaｵaﾁヰヰﾃ7ﾕh8ﾁﾘﾂﾗorrCｻCﾓﾍｿﾖxCHL9G4";
 const authority = normalizeAccountId(authorityInput);
 const newAccountId = normalizeAccountId(newAccountIdInput);
 const roseAssetId = normalizeAssetId("<base58-asset-definition-id>");
@@ -2141,7 +2141,7 @@ for await (const lot of torii.explorerRwas.iterate({
   console.log(`${lot.id} => ${lot.quantity}`);
 }
 
-for await (const holding of torii.accountAssets("sorauﾛ1PｸCｶrﾑhyﾜｴﾄhｳﾔSqP2GFGﾗヱﾐｹﾇﾏzﾍｵﾐMﾇﾖﾄksJヱRRJXVB").iterate({
+for await (const holding of torii.accountAssets("soraQｺ6cﾌn8ﾋjagKｼヱﾄｸEﾒﾍCaｳ4ﾕiX9dﾆhiﾗcﾏn4CxKcnP7ﾋ8ﾚｻ9ｵtｿﾅｸYﾏtK1ｼEDA664").iterate({
   filter: field("quantity").gte(1),
   sort: "-quantity",
   limit: 2,
@@ -2207,17 +2207,17 @@ const registerDomain = noritoEncodeInstruction(
   buildRegisterDomainInstruction({ domainId: "wonderland" }), networkPrefix,
 );
 const registerAccount = buildRegisterAccountInstruction({
-  accountId: "sorauﾛ1PｸCｶrﾑhyﾜｴﾄhｳﾔSqP2GFGﾗヱﾐｹﾇﾏzﾍｵﾐMﾇﾖﾄksJヱRRJXVB",
+  accountId: "soraQｺ6cﾌn8ﾋjagKｼヱﾄｸEﾒﾍCaｳ4ﾕiX9dﾆhiﾗcﾏn4CxKcnP7ﾋ8ﾚｻ9ｵtｿﾅｸYﾏtK1ｼEDA664",
 });
 const transfer = buildTransferAssetInstruction({
   sourceAssetHoldingId: "<base58-asset-definition-id>#<i105-account-id>",
-  destinationAccountId: "sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV",
+  destinationAccountId: "soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ",
   quantity: "5",
 });
 
 const transferTx = buildTransaction({
   networkId,
-  authority: "sorauﾛ1PｸCｶrﾑhyﾜｴﾄhｳﾔSqP2GFGﾗヱﾐｹﾇﾏzﾍｵﾐMﾇﾖﾄksJヱRRJXVB",
+  authority: "soraQｺ6cﾌn8ﾋjagKｼヱﾄｸEﾒﾍCaｳ4ﾕiX9dﾆhiﾗcﾏn4CxKcnP7ﾋ8ﾚｻ9ｵtｿﾅｸYﾏtK1ｼEDA664",
   instructions: [transfer],
   feePayment,
   privateKey,
@@ -3412,7 +3412,7 @@ const uaidLiteral = "uaid:0f4d86b20839a8ddbe8a1a3d21cf1c502d49f3f79f0fa1cd88d5f2
 
 const portfolio = await torii.getUaidPortfolio(uaidLiteral);
 // Optionally filter positions by a specific asset-holding id.
-// const portfolio = await torii.getUaidPortfolio(uaidLiteral, { assetId: "62Fk4FPcMuLvW5QjDGNF2a4jAmjM#sorauﾛ1PaQｽGh1ｴ6pAﾜnqｸfJuｿMﾑVqﾏvQﾐﾚｼｾﾋaﾈｳﾊc1ｺﾊ1GGM2D" });
+// const portfolio = await torii.getUaidPortfolio(uaidLiteral, { assetId: "62Fk4FPcMuLvW5QjDGNF2a4jAmjM#soraQﾌbﾏUｴﾙNﾆcNｶ3a4ヱ7ｺuｳMpRﾃBﾑﾈｼｻGxｵﾄEG9pXi7ﾂﾓｱｸUUﾙJﾛKyFﾛヰjWKNﾋ8N74X8" });
 for (const ds of portfolio.dataspaces) {
   console.log(`dataspace ${ds.dataspace_alias ?? ds.dataspace_id} accounts=${ds.accounts.length}`);
   ds.accounts.forEach((account) => {
@@ -3510,7 +3510,7 @@ import { promises as fs } from "node:fs";
 import { LocalSigningContext, NetworkId, ToriiClient } from "@iroha/iroha-js";
 import { contractPayloadDigestHex } from "@iroha/iroha-js/contract-payload";
 
-const authority = "sorauﾛ1PｸCｶrﾑhyﾜｴﾄhｳﾔSqP2GFGﾗヱﾐｹﾇﾏzﾍｵﾐMﾇﾖﾄksJヱRRJXVB";
+const authority = "soraQｺ6cﾌn8ﾋjagKｼヱﾄｸEﾒﾍCaｳ4ﾕiX9dﾆhiﾗcﾏn4CxKcnP7ﾋ8ﾚｻ9ｵtｿﾅｸYﾏtK1ｼEDA664";
 const canonicalAuth = { accountId: authority, privateKey: runtimePrivateKey };
 const torii = new ToriiClient(toriiUrl, {
   localSigningContext: new LocalSigningContext(NetworkId.parse(exactNetworkId), networkPrefix),
@@ -3650,7 +3650,7 @@ relays.items.forEach((relay) => {
   console.log(`${relay.relay_id} (${relay.domain}) status=${relay.status ?? "unknown"}`);
 });
 
-const detail = await torii.getKaigiRelay(relays.items[0]?.relay_id ?? "sorauﾛ1NﾗhBUd2BﾂｦﾄiﾔﾆﾂﾇKSﾃaﾘﾒﾓQﾗrﾒoﾘﾅnｳﾘbQｳQJﾆLJ5HSE");
+const detail = await torii.getKaigiRelay(relays.items[0]?.relay_id ?? "soraQﾌﾛﾇ5ﾊ1r8LﾋNyZﾎtヰEﾈﾀﾜヰﾍﾚﾜｹｸ3kDNBﾏﾊ3wﾘﾘpﾄﾈﾆBAﾜEbtﾔﾐDTﾗpnｳ3ｴDSWJ6B3");
 if (detail?.metrics) {
   console.log(`${detail.metrics.domain} registrations=${detail.metrics.registrations_total}`);
 }
@@ -4272,7 +4272,7 @@ const proposalTx = buildProposeDeployContractTransaction({
   privateKey,
 });
 
-const zkOwner = "sorauﾛ1Ni1A1mYｲzｳﾚﾊGﾆｲgｵ4ﾜｾﾒﾔzｺﾍz6ﾀFoVDﾇXzｹCkﾙ4CQVXL"; // canonical I105 account id for ZK public inputs
+const zkOwner = "soraQｹｿfﾄﾓｼﾈDｸEﾕoｱｹｲｳyfｸﾘrAnb2ﾙﾍyA4ｺYwﾔﾅDRﾕqﾓｺmjNWｾGﾒJpaﾑﾌｴｻuVｷ9J8F8U"; // canonical I105 account id for ZK public inputs
 
 const zkBallotTx = buildCastZkBallotTransaction({
   networkId,
@@ -4450,7 +4450,7 @@ const detail = await torii.getVerifyingKey("halo2/ipa", "vk_main");
 console.log(detail.record.status); // "Active"
 
 const draft = await torii.registerVerifyingKey({
-  authority: "sorauﾛ1PｸCｶrﾑhyﾜｴﾄhｳﾔSqP2GFGﾗヱﾐｹﾇﾏzﾍｵﾐMﾇﾖﾄksJヱRRJXVB",
+  authority: "soraQｺ6cﾌn8ﾋjagKｼヱﾄｸEﾒﾍCaｳ4ﾕiX9dﾆhiﾗcﾏn4CxKcnP7ﾋ8ﾚｻ9ｵtｿﾅｸYﾏtK1ｼEDA664",
   backend: "halo2/ipa",
   name: "vk_main",
   version: 1,
@@ -5179,7 +5179,7 @@ const named = Filter.parse("metadata.`display-name` is not null");
 // Grouped metrics (POST only): items are aggregate rows. Torii executes the query
 // once over the caller-visible global state, so supported totals and aggregates
 // count visible rows exactly once across dataspace routes.
-const supply = await torii.accountAssets("sorauﾛ1PｸCｶrﾑhyﾜｴﾄhｳﾔSqP2GFGﾗヱﾐｹﾇﾏzﾍｵﾐMﾇﾖﾄksJヱRRJXVB").list({
+const supply = await torii.accountAssets("soraQｺ6cﾌn8ﾋjagKｼヱﾄｸEﾒﾍCaｳ4ﾕiX9dﾆhiﾗcﾏn4CxKcnP7ﾋ8ﾚｻ9ｵtｿﾅｸYﾏtK1ｼEDA664").list({
   filter: "quantity > 0",
   aggregate: {
     groupBy: ["asset"],
@@ -5226,7 +5226,7 @@ element matches, `!=` and `not in` rows where none does; they cannot be sorted
 or range-compared.
 
 ```js
-for await (const tx of torii.accountTransactions("sorauﾛ1PｸCｶrﾑhyﾜｴﾄhｳﾔSqP2GFGﾗヱﾐｹﾇﾏzﾍｵﾐMﾇﾖﾄksJヱRRJXVB").iterate({
+for await (const tx of torii.accountTransactions("soraQｺ6cﾌn8ﾋjagKｼヱﾄｸEﾒﾍCaｳ4ﾕiX9dﾆhiﾗcﾏn4CxKcnP7ﾋ8ﾚｻ9ｵtｿﾅｸYﾏtK1ｼEDA664").iterate({
   filter: field("asset_definition_ids").eq(assetDefinitionId),
   limit: 100,
 })) {
@@ -5258,10 +5258,10 @@ for example `"1"` is valid while `" 1"`, `"01"`, `"+1"`, and `"1.0"` are not.
 Account permissions use the shared collection cursor:
 
 ```js
-const perms = await torii.accountPermissions("sorauﾛ1PｸCｶrﾑhyﾜｴﾄhｳﾔSqP2GFGﾗヱﾐｹﾇﾏzﾍｵﾐMﾇﾖﾄksJヱRRJXVB").list({ limit: 5 });
+const perms = await torii.accountPermissions("soraQｺ6cﾌn8ﾋjagKｼヱﾄｸEﾒﾍCaｳ4ﾕiX9dﾆhiﾗcﾏn4CxKcnP7ﾋ8ﾚｻ9ｵtｿﾅｸYﾏtK1ｼEDA664").list({ limit: 5 });
 console.log("effective permissions", perms.items.map((item) => item.name));
 // The endpoint includes both direct grants and grants inherited from assigned roles.
-for await (const perm of torii.accountPermissions("sorauﾛ1PｸCｶrﾑhyﾜｴﾄhｳﾔSqP2GFGﾗヱﾐｹﾇﾏzﾍｵﾐMﾇﾖﾄksJヱRRJXVB").iterate({ limit: 2 })) {
+for await (const perm of torii.accountPermissions("soraQｺ6cﾌn8ﾋjagKｼヱﾄｸEﾒﾍCaｳ4ﾕiX9dﾆhiﾗcﾏn4CxKcnP7ﾋ8ﾚｻ9ｵtｿﾅｸYﾏtK1ｼEDA664").iterate({ limit: 2 })) {
   console.log("paged permission", perm.name);
 }
 ```
@@ -5363,7 +5363,7 @@ if (explorerMetrics) {
   console.log("explorer metrics disabled on this node");
 }
 
-const qr = await torii.getExplorerAccountQr("sorauﾛ1PｸCｶrﾑhyﾜｴﾄhｳﾔSqP2GFGﾗヱﾐｹﾇﾏzﾍｵﾐMﾇﾖﾄksJヱRRJXVB");
+const qr = await torii.getExplorerAccountQr("soraQｺ6cﾌn8ﾋjagKｼヱﾄｸEﾒﾍCaｳ4ﾕiX9dﾆhiﾗcﾏn4CxKcnP7ﾋ8ﾚｻ9ｵtｿﾅｸYﾏtK1ｼEDA664");
 console.log(qr.literal); // i105 literal embedded in the QR SVG
 console.log(qr.svg); // inline SVG (192x192) ready to drop into your UI
 
@@ -5388,7 +5388,7 @@ for (const entry of recentBlocks.items) {
 
 // Collections follow next_cursor for you; see "Collection queries".
 const holdings = [];
-for await (const holding of torii.accountAssets("sorauﾛ1PｸCｶrﾑhyﾜｴﾄhｳﾔSqP2GFGﾗヱﾐｹﾇﾏzﾍｵﾐMﾇﾖﾄksJヱRRJXVB").iterate({
+for await (const holding of torii.accountAssets("soraQｺ6cﾌn8ﾋjagKｼヱﾄｸEﾒﾍCaｳ4ﾕiX9dﾆhiﾗcﾏn4CxKcnP7ﾋ8ﾚｻ9ｵtｿﾅｸYﾏtK1ｼEDA664").iterate({
   sort: "-quantity",
   limit: 2,
 })) {
@@ -5399,7 +5399,7 @@ console.log("largest holdings", holdings);
 
 const ownedNfts = [];
 for await (const nft of torii.explorerNfts.iterate({
-  filter: field("owned_by").eq("sorauﾛ1PｸCｶrﾑhyﾜｴﾄhｳﾔSqP2GFGﾗヱﾐｹﾇﾏzﾍｵﾐMﾇﾖﾄksJヱRRJXVB").and(field("domain").eq("wonderland")),
+  filter: field("owned_by").eq("soraQｺ6cﾌn8ﾋjagKｼヱﾄｸEﾒﾍCaｳ4ﾕiX9dﾆhiﾗcﾏn4CxKcnP7ﾋ8ﾚｻ9ｵtｿﾅｸYﾏtK1ｼEDA664").and(field("domain").eq("wonderland")),
   limit: 10,
 })) {
   ownedNfts.push(nft.id);
@@ -5489,7 +5489,7 @@ const ballot = await torii.governanceSubmitPlainBallot({
 }, { canonicalAuth: governanceCanonicalAuth, signal: writeController.signal });
 console.log("ballot draft instructions", ballot.tx_instructions.length);
 
-const zkOwner = "sorauﾛ1Ni1A1mYｲzｳﾚﾊGﾆｲgｵ4ﾜｾﾒﾔzｺﾍz6ﾀFoVDﾇXzｹCkﾙ4CQVXL"; // canonical I105 account id for ZK public inputs
+const zkOwner = "soraQｹｿfﾄﾓｼﾈDｸEﾕoｱｹｲｳyfｸﾘrAnb2ﾙﾍyA4ｺYwﾔﾅDRﾕqﾓｺmjNWｾGﾒJpaﾑﾌｴｻuVｷ9J8F8U"; // canonical I105 account id for ZK public inputs
 await torii.governanceSubmitZkBallotV1({
   authority,
   networkId,

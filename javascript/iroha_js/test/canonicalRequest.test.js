@@ -24,7 +24,7 @@ import { AccountAddress } from "../src/address.js";
 
 const TEST_NETWORK_ID = NetworkId.fromBytes(Buffer.alloc(32, 0xa5));
 const SHARED_I105_ACCOUNT =
-  "sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV";
+  "soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ";
 const SHARED_CANONICAL_ACCOUNT_HEX =
   "0x02000120ce7fa46c9dce7ea4b125e2e36bdb63ea33073e7590ac92816ae1e861b7048b03";
 

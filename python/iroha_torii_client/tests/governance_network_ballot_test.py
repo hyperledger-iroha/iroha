@@ -20,7 +20,7 @@ from iroha_torii_client import (  # noqa: E402
     canonical_network_request_signature_message,
 )
 
-CANONICAL_OWNER = "sorauﾛ1PｺfMﾇﾘｾﾄoﾂﾊﾔH7ZdﾘhﾚmAｸdnｳu1ｱﾄ1ｺﾋuSﾑﾀﾇﾐuHEB5DP"
+CANONICAL_OWNER = "soraQｺK1ｽevヰhﾄヰKｱCﾀpFﾊsｾW3mヱSPJﾚqｦﾖｾB2ﾉｿWeﾔﾊhpﾒfQqﾓｷScｺｽｶdﾜﾖｽﾇﾂYQFBX1"
 CANONICAL_OWNER_HEADER = (
     "0x02000120"
     "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a"
@@ -190,7 +190,7 @@ def test_governance_ballot_rejects_retired_key_and_principal_mismatch_before_tra
         )
     mismatched = ToriiCanonicalRequestAuth(
         network_id=GOVERNANCE_NETWORK_ID,
-        account_id="sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV",
+        account_id="soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ",
         signer=lambda _message: b"\x55" * 64,
         public_key=bytes(32),
     )

@@ -9,7 +9,7 @@ import pytest
 import requests
 from iroha_torii_client.client import ToriiCanonicalRequestAuth, ToriiClient
 
-ACCOUNT = "sorauﾛ1PｺfMﾇﾘｾﾄoﾂﾊﾔH7ZdﾘhﾚmAｸdnｳu1ｱﾄ1ｺﾋuSﾑﾀﾇﾐuHEB5DP"
+ACCOUNT = "soraQｺK1ｽevヰhﾄヰKｱCﾀpFﾊsｾW3mヱSPJﾚqｦﾖｾB2ﾉｿWeﾔﾊhpﾒfQqﾓｷScｺｽｶdﾜﾖｽﾇﾂYQFBX1"
 
 
 def _network(seed: int) -> str:

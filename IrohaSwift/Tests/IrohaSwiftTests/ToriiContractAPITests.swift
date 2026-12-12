@@ -16,7 +16,7 @@ final class ToriiContractAPITests: XCTestCase {
     private func detachedSignatureB64() throws -> String {
         try signingKeypair.sign(IrohaHash.hash(contractTransactionPayload)).base64EncodedString()
     }
-    private let merchantAccount = "sorauﾛ1PaQｽGh1ｴ6pAﾜnqｸfJuｿMﾑVqﾏvQﾐﾚｼｾﾋaﾈｳﾊc1ｺﾊ1GGM2D"
+    private let merchantAccount = "soraQﾌbﾏUｴﾙNﾆcNｶ3a4ヱ7ｺuｳMpRﾃBﾑﾈｼｻGxｵﾄEG9pXi7ﾂﾓｱｸUUﾙJﾛKyFﾛヰjWKNﾋ8N74X8"
     private let contractAlias = "bisp::hbl.sbp"
     private let contractAddress = "irohac1qyqqqqqqqqqqqqz6putm9wv6wkf4r22v02ktg4af7n3n7egd607g2"
     private let assetId = "62Fk4FPcMuLvW5QjDGNF2a4jAmjM"

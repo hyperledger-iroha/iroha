@@ -7,7 +7,7 @@ final class ToriiParliamentAPIV1Tests: XCTestCase {
     private static let contractAddress =
         "irohac1qyqqqqqqqqqqqqputuv64zhf0a0a4hhlqdj2lhnwuzq4xjq3qexfh"
     private static let proposalOperator =
-        "sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV"
+        "soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ"
     private let attemptID = String(repeating: "ab", count: 32)
     private let proposalID = String(repeating: "cd", count: 32)
     private let root = [UInt8](repeating: 0x55, count: 32)

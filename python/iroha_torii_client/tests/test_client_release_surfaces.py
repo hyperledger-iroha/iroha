@@ -25,7 +25,7 @@ from iroha_torii_client import (  # noqa: E402
 from iroha_torii_client.mock import ToriiMockServer  # noqa: E402
 from sumeragi_exact_json_test_support import RecordingSession, StubResponse  # noqa: E402
 
-CANONICAL_OWNER = "sorauﾛ1PｺfMﾇﾘｾﾄoﾂﾊﾔH7ZdﾘhﾚmAｸdnｳu1ｱﾄ1ｺﾋuSﾑﾀﾇﾐuHEB5DP"
+CANONICAL_OWNER = "soraQｺK1ｽevヰhﾄヰKｱCﾀpFﾊsｾW3mヱSPJﾚqｦﾖｾB2ﾉｿWeﾔﾊhpﾒfQqﾓｷScｺｽｶdﾜﾖｽﾇﾂYQFBX1"
 GOVERNANCE_NETWORK_ID = canonical_hash(0xA5)
 CANONICAL_LARGE_FRACTION = "18446744073709551616.25"
 
@@ -316,7 +316,7 @@ def test_submit_zk_ballot_v1_rejects_invalid_hex_hints() -> None:
 
 def test_subscription_plans_use_the_collection_contract() -> None:
     session = RecordingSession()
-    provider = "sorauﾛ1NcMBm2dﾌBokヱDﾑﾅekAbｶﾍﾜﾇﾐMFｽヱﾋZﾘ2u4WGUMMS63EY6"
+    provider = "soraQｹﾔｹﾕｱｲﾙS1ﾂｶﾆﾁﾆｳrSX7ｾｿﾖAmSjﾉﾇDCﾇﾁﾉﾃｺyvﾋmﾕﾙ5TyﾘRBﾜﾎﾁﾁkt46RUEUMVMBD"
     session.queue(StubResponse(payload={
         "items": [{"id": "plan#subs", "provider": provider, "billing": {}, "pricing": {"kind": "fixed"}}],
         "next_cursor": "next-plan", "total": 1,
@@ -352,7 +352,7 @@ def test_create_subscription_plan_posts_payload() -> None:
         authority=CANONICAL_OWNER,
         canonical_auth=_canonical_auth(),
         plan_id="plan#subs",
-        plan={"provider": "sorauﾛ1NcMBm2dﾌBokヱDﾑﾅekAbｶﾍﾜﾇﾐMFｽヱﾋZﾘ2u4WGUMMS63EY6"},
+        plan={"provider": "soraQｹﾔｹﾕｱｲﾙS1ﾂｶﾆﾁﾆｳrSX7ｾｿﾖAmSjﾉﾇDCﾇﾁﾉﾃｺyvﾋmﾕﾙ5TyﾘRBﾜﾎﾁﾁkt46RUEUMVMBD"},
     )
 
     assert result.submitted is False
@@ -361,7 +361,7 @@ def test_create_subscription_plan_posts_payload() -> None:
     assert payload["authority"] == CANONICAL_OWNER
     assert "private_key" not in payload
     assert payload["plan_id"] == "plan#subs"
-    assert payload["plan"]["provider"] == "sorauﾛ1NcMBm2dﾌBokヱDﾑﾅekAbｶﾍﾜﾇﾐMFｽヱﾋZﾘ2u4WGUMMS63EY6"
+    assert payload["plan"]["provider"] == "soraQｹﾔｹﾕｱｲﾙS1ﾂｶﾆﾁﾆｳrSX7ｾｿﾖAmSjﾉﾇDCﾇﾁﾉﾃｺyvﾋmﾕﾙ5TyﾘRBﾜﾎﾁﾁkt46RUEUMVMBD"
 
 
 def test_subscriptions_use_flat_collection_rows_and_cursor_paging() -> None:
@@ -441,7 +441,7 @@ def test_get_subscription_encodes_path_and_parses_response() -> None:
             payload={
                 "subscription_id": "sub-1$subscriptions",
                 "subscription": {"status": "active"},
-                "plan": {"provider": "sorauﾛ1NcMBm2dﾌBokヱDﾑﾅekAbｶﾍﾜﾇﾐMFｽヱﾋZﾘ2u4WGUMMS63EY6"},
+                "plan": {"provider": "soraQｹﾔｹﾕｱｲﾙS1ﾂｶﾆﾁﾆｳrSX7ｾｿﾖAmSjﾉﾇDCﾇﾁﾉﾃｺyvﾋmﾕﾙ5TyﾘRBﾜﾎﾁﾁkt46RUEUMVMBD"},
             }
         )
     )

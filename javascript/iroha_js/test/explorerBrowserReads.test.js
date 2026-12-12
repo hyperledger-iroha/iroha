@@ -3,7 +3,7 @@ import test from "node:test";
 import { ToriiBrowserClient, ToriiHttpError } from "@iroha/iroha-js/torii-browser";
 import { NetworkId } from "../dist/networkId.js";
 
-const account = "sorauﾛ1PｸCｶrﾑhyﾜｴﾄhｳﾔSqP2GFGﾗヱﾐｹﾇﾏzﾍｵﾐMﾇﾖﾄksJヱRRJXVB";
+const account = "soraQｺ6cﾌn8ﾋjagKｼヱﾄｸEﾒﾍCaｳ4ﾕiX9dﾆhiﾗcﾏn4CxKcnP7ﾋ8ﾚｻ9ｵtｿﾅｸYﾏtK1ｼEDA664";
 const qr = {
   canonical_id: account, literal: account, network_prefix: 753,
   error_correction: "M", modules: 192, qr_version: 5, svg: "<svg />",
