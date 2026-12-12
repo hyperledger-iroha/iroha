@@ -5456,7 +5456,9 @@ mod tests {
     #[test]
     fn verify_rejects_malformed_multisig_witness_signature_r_before_backend() {
         let _guard = test_guard(CanonicalRequestAuthConfig::default());
-        let signer_one = checked_app_auth_key_fixture();
+        // The malformed R values below are specific to Ed25519.
+        let signer_one = KeyPair::try_from_seed(vec![0x25; 32], Algorithm::Ed25519)
+            .expect("Ed25519 witness fixture");
         let policy = MultisigPolicy::new(
             1,
             vec![MultisigMember::new(signer_one.public_key().clone(), 1).expect("member")],

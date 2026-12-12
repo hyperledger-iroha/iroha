@@ -17,6 +17,11 @@ pub(super) struct Committees {
     certificates: BTreeMap<(Hash, usize), PrivateSettlementPhaseCertificateV1>,
     // Each member's durable Commit QC of a leg: (payload digest, member).
     commits: BTreeMap<(Hash, usize), PrivateSettlementPhaseCertificateV1>,
+    // Members holding a promoted leg: (payload digest, member). These responders audit at
+    // promotion, so a promoted leg is `Audited` until a QC arrives. A real member refuses a
+    // Prepare vote before `Audited`, and the SDK asks for none before three members of every
+    // pending committee report it.
+    promoted: BTreeSet<(Hash, usize)>,
     // Requests that never arrive: (stage, leg ordinal, member).
     pub(super) cut: BTreeSet<(&'static str, u8, usize)>,
     // Routes whose window has passed for one leg: every member rejects (stage, leg ordinal).
@@ -71,6 +76,19 @@ impl Committees {
             )));
         }
         self.closed.contains(&(stage, leg)).then(rejected)
+    }
+
+    /// Lifecycle of a member's leg that holds no QC: `Audited` once promoted, else `Collecting`.
+    fn uncertified_lifecycle(
+        &self,
+        digest: Hash,
+        member: usize,
+    ) -> PrivateSettlementLifecycleDtoV1 {
+        if self.promoted.contains(&(digest, member)) {
+            PrivateSettlementLifecycleDtoV1::Audited
+        } else {
+            PrivateSettlementLifecycleDtoV1::Collecting
+        }
     }
 
     /// Requests sent to members of leg `leg` from request number `first` on.
@@ -189,12 +207,14 @@ impl Committees {
             if let Some(refused) = self.admit("promotion", ordinal, index) {
                 return refused;
             }
+            let payload_digest = request.payload.availability.body.payload_digest;
+            self.promoted.insert((payload_digest, index));
             return json(&PrivateSettlementLegUploadResponseV1 {
                 bundle_id: request.manifest.bundle_id,
-                payload_digest: request.payload.availability.body.payload_digest,
+                payload_digest,
                 leg_ordinal: request.payload.statement.leg_ordinal,
                 disposition: PrivateSettlementLegUploadDispositionV1::Stored,
-                lifecycle: PrivateSettlementLifecycleDtoV1::Collecting,
+                lifecycle: self.uncertified_lifecycle(payload_digest, index),
             });
         }
         if path.ends_with("/prepare-votes") {
@@ -303,7 +323,7 @@ impl Committees {
             } else if certificate.is_some() {
                 PrivateSettlementLifecycleDtoV1::Prepared
             } else {
-                PrivateSettlementLifecycleDtoV1::Collecting
+                self.uncertified_lifecycle(digest, index)
             },
             prepare_certificate: certificate,
             commit_certificate: commit,

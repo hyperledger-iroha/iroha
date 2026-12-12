@@ -106,6 +106,7 @@ pub(crate) mod fixtures {
             })
             .collect();
         PrivateSettlementDeltaV1 {
+            account_batch_digest: None,
             version: ATOMIC_PRIVATE_SETTLEMENT_VERSION_V1,
             bundle_id,
             leg_ordinal: leg.ordinal,
@@ -910,23 +911,23 @@ const PRICED_IDENTITY_VECTORS: [(&str, &str); 15] = [
     ),
     (
         "base_in_01.M",
-        "65a639ddd758e81c9c654fa3411f150add0351826a8e3bd92680ee4041140951",
+        "3fcb8af0eccc1e4ced63878e6476591e6674f8a7c3cd17b31539f774546bcdb1",
     ),
     (
         "base_in_01.D",
-        "fb201e850d4981fd28e7e2c218b895e08170adb44a2a2732fd62d5a8788769f3",
+        "195216d24ff2494469852e7f06b1dd09b4eaa5c30afeca6bf1e8b57a7e9ee4b3",
     ),
     (
         "base_in_01.R",
-        "caf77c9905651c15e33152bb2e02ab8a2976c515f3284d8045ab5c11806ad909",
+        "99f0c4d713a2618e810007c77622bfc1e390f4fedf14984f59a8af30b8a0f2d5",
     ),
     (
         "base_in_01.commit1.body_digest",
-        "3f4d4360a952993e60d2a7ed6a48d437cdb15c738c4e5ea41cdbeefb489edca1",
+        "e6e2380f884a8c5e069c9822c974bef453d8c6d1c17c514b6683a8baa6d72057",
     ),
     (
         "base_in_01.commit1.signature_preimage_sha256",
-        "b056e74e41c352d706a7545ba2c3993c3e6f58c66627761ded53f756c4fdfb94",
+        "9ca21e4965b94d85d895e661c058b96784825ea3306abb85f90346ebd526e8d9",
     ),
 ];
 
@@ -1938,6 +1939,22 @@ fn barrier_validation_accepts_every_role_layout() {
         );
         let bytes = fixture.barrier.canonical_bytes_len().expect("frame length");
         assert!(bytes <= PRICED_SETTLEMENT_MAX_RECORD_BYTES_V1);
+    }
+}
+
+#[test]
+fn priced_barrier_rejects_account_funding_even_when_resealed() {
+    for index in 0..2 {
+        let mut barrier = fixture(BASE_IN, [0, 1]).barrier;
+        barrier.deltas[index].account_batch_digest = Some(Hash::new(b"public payout plan"));
+        barrier.deltas[index]
+            .validate_public_shape()
+            .expect("a well-formed account delta");
+        reseal_intent(&mut barrier);
+        assert_eq!(
+            barrier.validate_shape(),
+            Err(PrivateSwapValidationErrorV1::InvalidPrepareBarrier)
+        );
     }
 }
 

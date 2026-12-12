@@ -2,7 +2,12 @@
 //!
 //! The carrier contains only the public manifest, opaque deltas, and committee
 //! certificates. Proof bytes, audit capsules, plaintext parties, assets,
-//! amounts, and memos never cross this instruction boundary.
+//! amounts, and memos of the private legs never cross this instruction boundary.
+//! An account-bridge bundle also carries its public ordinary-account plan in both
+//! Register and Finalize: every payer, recipient, asset and amount. The funding
+//! locks publish only the payer side (payer, asset, amount); the recipients and
+//! credit amounts become public at Register, even if the bundle later aborts or
+//! expires.
 
 use super::*;
 
@@ -435,9 +440,14 @@ isi! {
     /// compact authority catalog, and Prepare QCs. Execution reserves every
     /// referenced pool head, nullifier, output commitment, and one-time
     /// recipient until exact finalization, abort, or expiry reconciliation.
+    /// An account-bridge bundle carries the exact ordinary-account plan that its
+    /// Finalize will carry, so the reservation for that Finalize covers it.
     #[derive (DeriveJsonSerialize , DeriveJsonDeserialize)]
     #[norito_schema(name = "iroha_data_model::isi::private_settlement::RegisterAtomicPrivateSettlementPrepareV1")]
     pub struct RegisterAtomicPrivateSettlementPrepareV1 {
+        /// Independently ordered normal-account endpoints for a bridge bundle.
+        #[norito(required)]
+        pub account_batch: Option<crate::nexus::account_bridge::PrivateSettlementAccountBatchV1>,
         /// Complete cryptographically certified all-Prepare barrier.
         pub barrier: PrivateSettlementPrepareBarrierV1,
     }
@@ -452,8 +462,75 @@ impl RegisterAtomicPrivateSettlementPrepareV1 {
     /// Construct one complete-bundle control-lock carrier.
     #[must_use]
     pub const fn new(barrier: PrivateSettlementPrepareBarrierV1) -> Self {
-        Self { barrier }
+        Self {
+            barrier,
+            account_batch: None,
+        }
     }
+
+    /// Construct the registration only if every prepared leg authorizes the
+    /// same ordinary-account endpoints on this network.
+    ///
+    /// # Errors
+    /// Returns a redacted error for a missing, unbalanced or substituted account batch.
+    pub fn for_accounts(
+        barrier: PrivateSettlementPrepareBarrierV1,
+        account_batch: crate::nexus::account_bridge::PrivateSettlementAccountBatchV1,
+    ) -> Result<Self, crate::nexus::account_bridge::PrivateSettlementAccountTicketErrorV1> {
+        let carrier = Self {
+            barrier,
+            account_batch: Some(account_batch),
+        };
+        carrier.account_authorization()?;
+        Ok(carrier)
+    }
+
+    /// Verify the public endpoint plan against every prepared delta.
+    ///
+    /// A bridge bundle must carry its plan and any other bundle must carry none.
+    ///
+    /// # Errors
+    /// Rejects a substituted network, plan or prepared digest.
+    pub fn account_authorization(
+        &self,
+    ) -> Result<Option<[u8; 32]>, crate::nexus::account_bridge::PrivateSettlementAccountTicketErrorV1>
+    {
+        private_settlement_account_authorization_v1(
+            &self.barrier.manifest,
+            &self.barrier.deltas,
+            self.account_batch.as_ref(),
+        )
+    }
+}
+
+/// Check an optional ordinary-account plan against a bundle's manifest and the
+/// ordered deltas of all its legs; return the plan's authorization digest.
+///
+/// Every delta must carry the digest of exactly this plan, or none when no plan
+/// is given.
+fn private_settlement_account_authorization_v1<'a>(
+    manifest: &AtomicPrivateSettlementV1,
+    deltas: impl IntoIterator<Item = &'a crate::nexus::PrivateSettlementDeltaV1> + Clone,
+    account_batch: Option<&crate::nexus::account_bridge::PrivateSettlementAccountBatchV1>,
+) -> Result<Option<[u8; 32]>, crate::nexus::account_bridge::PrivateSettlementAccountTicketErrorV1> {
+    use crate::nexus::account_bridge::PrivateSettlementAccountTicketErrorV1 as Invalid;
+    let digest = account_batch
+        .map(|batch| {
+            if batch.network_id != manifest.network_id
+                || deltas.clone().into_iter().count() != manifest.legs.len()
+            {
+                return Err(Invalid);
+            }
+            batch.authorization_for_pools(manifest.legs.iter().map(|leg| (leg.route, leg.pool_id)))
+        })
+        .transpose()?;
+    if deltas
+        .into_iter()
+        .any(|delta| delta.account_batch_digest != digest.map(iroha_crypto::Hash::new))
+    {
+        return Err(Invalid);
+    }
+    Ok(digest)
 }
 
 isi! {
@@ -498,6 +575,9 @@ isi! {
     #[derive (DeriveJsonSerialize , DeriveJsonDeserialize)]
     #[norito_schema(name = "iroha_data_model::isi::private_settlement::FinalizeAtomicPrivateSettlementV1")]
     pub struct FinalizeAtomicPrivateSettlementV1 {
+        /// Independently ordered normal-account endpoints for a bridge receipt.
+        #[norito(required)]
+        pub account_batch: Option<crate::nexus::account_bridge::PrivateSettlementAccountBatchV1>,
         /// Complete compact certified bundle for every canonical participant leg.
         pub commit_bundle: PrivateSettlementCommitBundleV1,
     }
@@ -512,7 +592,43 @@ impl FinalizeAtomicPrivateSettlementV1 {
     /// Construct a global finalization carrier.
     #[must_use]
     pub const fn new(commit_bundle: PrivateSettlementCommitBundleV1) -> Self {
-        Self { commit_bundle }
+        Self {
+            commit_bundle,
+            account_batch: None,
+        }
+    }
+
+    /// Construct the final instruction only if every certified leg authorizes
+    /// the same ordinary-account endpoints on this network.
+    ///
+    /// # Errors
+    /// Returns a redacted error for a missing, unbalanced or substituted account batch.
+    pub fn for_accounts(
+        commit_bundle: PrivateSettlementCommitBundleV1,
+        account_batch: crate::nexus::account_bridge::PrivateSettlementAccountBatchV1,
+    ) -> Result<Self, crate::nexus::account_bridge::PrivateSettlementAccountTicketErrorV1> {
+        let carrier = Self {
+            commit_bundle,
+            account_batch: Some(account_batch),
+        };
+        carrier.account_authorization()?;
+        Ok(carrier)
+    }
+
+    /// Verify the public endpoint plan against every leg in the signed bundle.
+    ///
+    /// # Errors
+    /// Rejects a substituted network, plan or certified digest.
+    pub fn account_authorization(
+        &self,
+    ) -> Result<Option<[u8; 32]>, crate::nexus::account_bridge::PrivateSettlementAccountTicketErrorV1>
+    {
+        let bundle = &self.commit_bundle;
+        private_settlement_account_authorization_v1(
+            &bundle.manifest,
+            bundle.legs.iter().map(|leg| &leg.delta),
+            self.account_batch.as_ref(),
+        )
     }
 }
 
@@ -666,6 +782,95 @@ mod tests {
         assert_eq!(
             registry.wire_id(core::any::type_name::<AbortAtomicPrivateSettlementV1>()),
             Some(AbortAtomicPrivateSettlementV1::WIRE_ID)
+        );
+    }
+
+    #[test]
+    fn register_and_finalize_carrying_a_plan_roundtrip_as_instruction_boxes() {
+        use crate::{
+            asset::{AssetDefinitionId, AssetId},
+            nexus::{
+                PrivateSettlementCommitBundleV1,
+                account_bridge::{PrivateSettlementAccountBatchV1, PrivateSettlementAccountRowV1},
+                measured_private_settlement_receipt,
+            },
+        };
+        use iroha_primitives::numeric::Quantity;
+
+        let receipt = measured_private_settlement_receipt(2);
+        let barrier = PrivateSettlementPrepareBarrierV1 {
+            version: receipt.version,
+            manifest: receipt.manifest.clone(),
+            authority_catalog: receipt.authority_catalog.clone(),
+            deltas: receipt.legs.iter().map(|leg| leg.delta.clone()).collect(),
+            prepare_certificates: receipt.legs.iter().map(|leg| leg.prepare.clone()).collect(),
+            prepared_bundle_digest: iroha_crypto::Hash::new(b"plan-roundtrip"),
+        };
+        let bundle = PrivateSettlementCommitBundleV1 {
+            version: receipt.version,
+            manifest: receipt.manifest.clone(),
+            authority_catalog: receipt.authority_catalog.clone(),
+            legs: receipt.legs.clone(),
+        };
+        let asset = |name: &str| {
+            AssetDefinitionId::derive_from_components(
+                iroha_model_base::domain::DomainId::try_new("bank", "universal").unwrap(),
+                name.parse().unwrap(),
+            )
+        };
+        let party = receipt.manifest.sponsor.clone();
+        let row = |ticket: u8, name: &str, amount: u32| PrivateSettlementAccountRowV1 {
+            ticket: [ticket; 32],
+            bucket: AssetId::new(asset(name), party.clone()),
+            atomic_scale: 2,
+            quantity: Quantity::from(amount),
+        };
+        let plan = PrivateSettlementAccountBatchV1 {
+            network_id: receipt.manifest.network_id,
+            debits: vec![row(1, "usd", 700), row(4, "jpy", 800)],
+            credits: vec![row(2, "jpy", 800), row(3, "usd", 700)],
+        };
+        plan.authorization(2).expect("balanced two-leg plan");
+
+        fn roundtrip<T>(carrier: T) -> (T, Vec<u8>)
+        where
+            T: Clone + PartialEq + core::fmt::Debug + 'static,
+            InstructionBox: From<T>,
+        {
+            let bytes = norito::encode_canonical(&InstructionBox::from(carrier.clone()))
+                .expect("encode plan-carrying carrier");
+            let decoded: InstructionBox =
+                norito::decode_canonical(&bytes).expect("decode plan-carrying carrier");
+            let decoded = decoded
+                .as_any()
+                .downcast_ref::<T>()
+                .cloned()
+                .expect("the wire id selects the same carrier type");
+            assert_eq!(decoded, carrier);
+            (decoded, bytes)
+        }
+        let register = RegisterAtomicPrivateSettlementPrepareV1 {
+            account_batch: Some(plan.clone()),
+            barrier: barrier.clone(),
+        };
+        let (decoded, with_plan) = roundtrip(register);
+        assert_eq!(decoded.account_batch.as_ref(), Some(&plan));
+        let (_, without_plan) = roundtrip(RegisterAtomicPrivateSettlementPrepareV1::new(barrier));
+        assert!(
+            with_plan.len() > without_plan.len(),
+            "Register carries the plan"
+        );
+
+        let finalize = FinalizeAtomicPrivateSettlementV1 {
+            account_batch: Some(plan.clone()),
+            commit_bundle: bundle.clone(),
+        };
+        let (decoded, with_plan) = roundtrip(finalize);
+        assert_eq!(decoded.account_batch.as_ref(), Some(&plan));
+        let (_, without_plan) = roundtrip(FinalizeAtomicPrivateSettlementV1::new(bundle));
+        assert!(
+            with_plan.len() > without_plan.len(),
+            "Finalize carries the plan"
         );
     }
 }

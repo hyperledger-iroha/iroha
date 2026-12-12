@@ -195,7 +195,13 @@ impl PrivateSettlementProofStatementV1 {
                 actual: self.version,
             });
         }
-        if self.proof_profile_digest != self.profile.digest()
+        if self.account_funding.is_some_and(|f| {
+            hash_is_zero(&f.batch_digest)
+                || f.commitment.is_zero()
+                || f.retirement_nonce == [0; 32]
+                || f.root.is_zero()
+                || f.root == self.old_root
+        }) || self.proof_profile_digest != self.profile.digest()
             || hash_is_zero(&self.bundle_id)
             || hash_is_zero(&self.route.lane_incarnation)
             || self.pool_id.is_zero()
@@ -415,6 +421,10 @@ impl PrivateSettlementDeltaV1 {
             || self.nullifiers != statement.nullifiers
             || self.output_commitments != statement.output_commitments
             || self.encrypted_outputs != statement.encrypted_outputs
+            || self.account_batch_digest
+                != statement
+                    .account_funding
+                    .map(|funding| funding.batch_digest)
             || self.capsule_digest != statement.audit_capsule_digest
             || self.audit_policy_digest != statement.audit_policy_digest
             || self.audit_key_epoch != statement.audit_key_epoch

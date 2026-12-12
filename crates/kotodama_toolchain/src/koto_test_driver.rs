@@ -2567,14 +2567,25 @@ fn apply_fixture_action(
             Ok(())
         }
         "grant_seiyaku_transfer_effect_permission" => {
-            expect_arg_count(action, 3)?;
+            if !(2..=3).contains(&action.args.len()) {
+                return Err(format!(
+                    "fixture action `{}` expects 2 or 3 arguments, got {}",
+                    action.name,
+                    action.args.len()
+                ));
+            }
             let source = eval_fixture_account_or_actor(&action.args[0], host)?;
             let asset_definition = eval_asset_definition_expr(&action.args[1])?;
-            let dataspace = DataSpaceId::new(eval_u64_expr(&action.args[2], environment)?);
+            let scope = match action.args.get(2) {
+                None => AssetBalanceScope::Global,
+                Some(id) => {
+                    AssetBalanceScope::Dataspace(DataSpaceId::new(eval_u64_expr(id, environment)?))
+                }
+            };
             let permission = PermissionToken::TransferAssetBucket(AssetId::with_scope(
                 asset_definition,
                 source,
-                AssetBalanceScope::Dataspace(dataspace),
+                scope,
             ));
             let contract_subject = host.contract_subject();
             host.inner_mut()

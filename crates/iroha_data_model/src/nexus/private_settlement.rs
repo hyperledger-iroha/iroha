@@ -9,6 +9,8 @@
 //! redacted debug output and must never be embedded in blocks, public receipts,
 //! logs, events, metrics, or errors.
 
+/// Restricted account funding and redemption ticket bindings.
+pub mod account_bridge;
 mod carrier_envelope;
 pub use carrier_envelope::private_settlement_required_continuation_bytes_v1;
 mod confidential_encoding;
@@ -506,6 +508,10 @@ pub enum PrivateSettlementProofProfileV1 {
     name = "iroha_data_model::nexus::private_settlement::PrivateSettlementProofStatementV1"
 )]
 pub struct PrivateSettlementProofStatementV1 {
+    /// Temporary funded membership root and its single appended commitment.
+    /// The canonical state transition still uses `old_root` and `new_root`.
+    #[norito(required)]
+    pub account_funding: Option<account_bridge::PrivateSettlementFundingRootV1>,
     /// Statement wire version.
     pub version: u8,
     /// Closed proof profile.
@@ -583,6 +589,9 @@ pub struct PrivateSettlementProofStatementV1 {
 #[derive(norito::NoritoSchema)]
 #[norito_schema(name = "iroha_data_model::nexus::private_settlement::PrivateSettlementDeltaV1")]
 pub struct PrivateSettlementDeltaV1 {
+    /// Shared authorization for an account-funded settlement, when selected.
+    #[norito(required)]
+    pub account_batch_digest: Option<Hash>,
     /// Delta wire version.
     pub version: u8,
     /// Stable settlement bundle identifier.
@@ -1577,6 +1586,9 @@ impl Drop for PrivateSettlementAuditOutputV1 {
     name = "iroha_data_model::nexus::private_settlement::PrivateSettlementAuditPlaintextV1"
 )]
 pub struct PrivateSettlementAuditPlaintextV1 {
+    /// Shared authorization for an account-funded settlement, when selected.
+    #[norito(required)]
+    pub account_batch: Option<account_bridge::PrivateSettlementAccountBatchV1>,
     /// Plaintext wire version.
     pub version: u8,
     /// Genesis-derived network identity.
@@ -1611,6 +1623,10 @@ pub struct PrivateSettlementAuditPlaintextV1 {
     /// Global settlement expiry bound into reimbursement terms.
     pub settlement_expiry_height: u64,
     /// Random opening salt for the private reimbursement-terms commitment.
+    ///
+    /// It must be 32 secret, uniformly random bytes and never derived from public values: the
+    /// public commitment covers the route, asset and amount, so a salt an observer can recompute
+    /// lets them test each cohort asset against it and learn one pool-to-asset pair.
     #[norito(json = "crate::json_helpers::fixed_bytes")]
     pub reimbursement_terms_salt: [u8; 32],
     /// Exact business memo, bounded before encryption.
@@ -1643,6 +1659,7 @@ struct PrivateSettlementAuditOutputCommitmentMaterialV1 {
     name = "iroha_data_model::nexus::private_settlement::PrivateSettlementAuditCommitmentMaterialV1"
 )]
 struct PrivateSettlementAuditCommitmentMaterialV1 {
+    account_batch: Option<account_bridge::PrivateSettlementAccountBatchV1>,
     version: u8,
     network_id: NetworkId,
     bundle_id: Hash,
@@ -1688,6 +1705,12 @@ struct PrivateSettlementReimbursementTermsMaterialV1 {
 /// This reuses the sole canonical reimbursement projection. The successful carrier count is
 /// the protocol constant, and the bundle identifier is excluded to avoid circular commitments.
 /// No authorization, proof or plaintext placeholder is required or constructed.
+///
+/// The result is public in the manifest and hides the reimbursement leg's route, asset and
+/// amount only through `reimbursement_terms_salt`. The caller must draw that salt as 32 secret,
+/// uniformly random bytes and must never derive it from public values: with a recomputable salt,
+/// anyone can try each asset of the cohort against the commitment and learn which route holds it.
+/// Only an all-zero salt is refused here; secrecy cannot be checked.
 /// # Errors
 /// Canonical encoding failure; this computation alone grants no payment authority.
 #[allow(clippy::too_many_arguments)]
@@ -1894,6 +1917,7 @@ impl PrivateSettlementAuditPlaintextV1 {
 
     fn commitment_material(&self) -> PrivateSettlementAuditCommitmentMaterialV1 {
         PrivateSettlementAuditCommitmentMaterialV1 {
+            account_batch: self.account_batch.clone(),
             version: self.version,
             network_id: self.network_id,
             bundle_id: self.bundle_id,

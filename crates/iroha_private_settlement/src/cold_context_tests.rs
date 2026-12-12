@@ -2315,6 +2315,110 @@ fn ironwood_onecall_schema_policy_is_explicit_and_bound_before_sharing() {
 }
 
 #[test]
+fn onecall_account_batch_binds_the_complete_plan_once_before_sharing() {
+    use iroha_data_model::{
+        asset::{AssetDefinitionId, AssetId},
+        nexus::account_bridge::{
+            PrivateSettlementAccountBatchV1, PrivateSettlementAccountRowV1,
+            private_settlement_account_pools_v1,
+        },
+        prelude::Quantity,
+    };
+    let client = client_with_base_url(&"http://context.invalid/".parse().unwrap());
+    let (proof, original) = context(&client);
+    let asset = |seed: u8| {
+        let mut bytes = [seed; 16];
+        bytes[6] = 0x40 | (seed & 0x0f);
+        bytes[8] = 0x80 | (seed & 0x3f);
+        AssetDefinitionId::from_uuid_bytes(bytes).unwrap()
+    };
+    let assets = [asset(0x11), asset(0x22)];
+    // The plan names the account cohort pools, so the intent's legs must use them.
+    let mut intent = original.clone();
+    let routes = intent.legs.iter().map(|leg| leg.route).collect::<Vec<_>>();
+    let pools = private_settlement_account_pools_v1(intent.network_id, &routes, &assets).unwrap();
+    for (leg, pool) in intent.material.legs.iter_mut().zip(pools) {
+        leg.pool_id = pool;
+    }
+    let party = client.account().clone();
+    let row = |ticket: u8, asset: &AssetDefinitionId, amount: u32| PrivateSettlementAccountRowV1 {
+        ticket: [ticket; 32],
+        bucket: AssetId::new(asset.clone(), party.clone()),
+        atomic_scale: 0,
+        quantity: Quantity::from(amount),
+    };
+    let plan = PrivateSettlementAccountBatchV1 {
+        network_id: intent.network_id,
+        debits: vec![row(1, &assets[0], 700), row(2, &assets[1], 800)],
+        credits: vec![row(3, &assets[1], 800), row(4, &assets[0], 700)],
+    };
+
+    let plain = request(&client, &proof, &intent);
+    let bound = request(&client, &proof, &intent)
+        .with_account_batch(plan.clone())
+        .expect("a balanced plan over the cohort pools");
+    assert_eq!(bound.0.account_batch.as_ref(), Some(&plan));
+    assert_ne!(bound.0.exact_schema_digest, plain.0.exact_schema_digest);
+    assert_ne!(bound.0.digest, plain.0.digest);
+    assert_eq!(
+        bound.0.schemas, plain.0.schemas,
+        "the schema family is kept"
+    );
+    assert_eq!(bound.plan().request_context_digest, bound.0.digest);
+    assert_eq!(
+        request(&client, &proof, &intent)
+            .with_account_batch(plan.clone())
+            .unwrap()
+            .0
+            .digest,
+        bound.0.digest,
+        "the binding is deterministic"
+    );
+    let mut other_amounts = plan.clone();
+    other_amounts.debits[0].quantity = Quantity::from(701_u32);
+    other_amounts.credits[1].quantity = Quantity::from(701_u32);
+    assert_ne!(
+        request(&client, &proof, &intent)
+            .with_account_batch(other_amounts)
+            .unwrap()
+            .0
+            .digest,
+        bound.0.digest,
+        "every amount is bound"
+    );
+
+    let refused = |plan: PrivateSettlementAccountBatchV1| {
+        request(&client, &proof, &intent)
+            .with_account_batch(plan)
+            .is_err()
+    };
+    let mut foreign = plan.clone();
+    foreign.network_id = iroha_data_model::NetworkId::from_genesis_hash(
+        iroha_crypto::HashOf::from_untyped_unchecked(Hash::new(b"another settlement network")),
+    );
+    assert!(refused(foreign), "another network");
+    let mut unbalanced = plan.clone();
+    unbalanced.credits[0].quantity = Quantity::from(801_u32);
+    assert!(refused(unbalanced), "an unbalanced plan");
+    assert!(
+        request(&client, &proof, &original)
+            .with_account_batch(plan.clone())
+            .is_err(),
+        "pools outside the plan's cohort"
+    );
+    let shared = request(&client, &proof, &intent);
+    let _holder = shared.clone();
+    assert!(
+        shared.with_account_batch(plan.clone()).is_err(),
+        "a shared request"
+    );
+    assert!(
+        bound.with_account_batch(plan).is_err(),
+        "a second plan on the same request"
+    );
+}
+
+#[test]
 fn ironwood_exact_schema_resumes_original_digest_independently_of_policy_setter_order() {
     let client = client_with_base_url(&"http://context.invalid/".parse().unwrap());
     let (proof, intent) = context(&client);

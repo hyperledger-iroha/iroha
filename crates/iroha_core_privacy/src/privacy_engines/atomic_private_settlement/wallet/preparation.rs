@@ -185,9 +185,52 @@ pub fn prepare_atomic_private_settlement_authorization_inputs_v1(
     [PrivacyNullifierV1; PRIVATE_SETTLEMENT_INPUT_SLOTS_V1],
     AtomicPrivateSettlementPreparationErrorV1,
 > {
+    prepare_authorization_inputs_v1(
+        LegIntentV1::Ordinary(intent),
+        ordinal,
+        openings,
+        spending_secrets,
+    )
+}
+
+/// Derive input openings and stable nullifiers for signatures on a priced leg.
+/// Inactive covers take the priced bundle identifier in their memo domain.
+///
+/// # Errors
+/// An invalid priced intent, foreign leg, wrong shape, bad secret or duplicate nullifier.
+pub fn prepare_priced_private_settlement_authorization_inputs_v1(
+    intent: &PricedSettlementIntentV1,
+    ordinal: u8,
+    openings: &mut [PrivateSettlementAuditNoteOpeningV1],
+    spending_secrets: &[[u8; 32]; PRIVATE_SETTLEMENT_INPUT_SLOTS_V1],
+) -> Result<
+    [PrivacyNullifierV1; PRIVATE_SETTLEMENT_INPUT_SLOTS_V1],
+    AtomicPrivateSettlementPreparationErrorV1,
+> {
+    prepare_authorization_inputs_v1(
+        LegIntentV1::Priced(intent),
+        ordinal,
+        openings,
+        spending_secrets,
+    )
+}
+
+fn prepare_authorization_inputs_v1(
+    intent: LegIntentV1<'_>,
+    ordinal: u8,
+    openings: &mut [PrivateSettlementAuditNoteOpeningV1],
+    spending_secrets: &[[u8; 32]; PRIVATE_SETTLEMENT_INPUT_SLOTS_V1],
+) -> Result<
+    [PrivacyNullifierV1; PRIVATE_SETTLEMENT_INPUT_SLOTS_V1],
+    AtomicPrivateSettlementPreparationErrorV1,
+> {
     use AtomicPrivateSettlementPreparationErrorV1 as E;
     intent.validate().map_err(|_| E::Binding)?;
-    let leg = intent.legs.get(usize::from(ordinal)).ok_or(E::Binding)?;
+    let leg = intent
+        .material()
+        .legs
+        .get(usize::from(ordinal))
+        .ok_or(E::Binding)?;
     if openings.len() != PRIVATE_SETTLEMENT_INPUT_SLOTS_V1 {
         return Err(E::Binding);
     }
@@ -280,7 +323,7 @@ pub fn prepare_atomic_private_settlement_leg_v1(
     )?;
     let AtomicPrivateSettlementAuthorizedWalletLegV1 {
         mut plaintext,
-        inputs,
+        mut inputs,
     } = wallet;
     if plaintext.leg_ordinal != ordinal
         || plaintext.asset_definition_id != governance.body.asset_definition_id
@@ -291,7 +334,45 @@ pub fn prepare_atomic_private_settlement_leg_v1(
     let profile = PrivateSettlementProofProfileV1::IvmPrivateNoteFixed2In3OutMaskedQuotient;
     // Private construction state only. The fully bound public statement is validated below
     // after its real nullifiers, encrypted outputs, successor root and capsule exist.
+    let account_funding = if let Some(batch) = &plaintext.account_batch {
+        let opening = plaintext.inputs.first().ok_or(E::Binding)?;
+        let temporary =
+            crate::privacy_engines::proof_managed_accumulator::private_settlement_funding_path_v1(
+                namespace,
+                pool.tree_size,
+                pool.leaf,
+                &pool.ommers,
+                pool.root,
+                opening.commitment,
+            )?;
+        if inputs[0].leaf_position != temporary.position
+            || inputs[0].authentication_path != temporary.path
+        {
+            return Err(E::Binding);
+        }
+        if plaintext.inputs.get(1).is_some_and(|note| note.active) {
+            temporary
+                .update_prior_path(inputs[1].leaf_position, &mut inputs[1].authentication_path)?;
+        }
+        Some(
+            iroha_data_model::nexus::account_bridge::PrivateSettlementFundingRootV1 {
+                batch_digest: Hash::new(
+                    batch
+                        .authorization_for_pools(manifest.legs.iter().map(|leg|(leg.route,leg.pool_id)))
+                        .map_err(|_| E::Binding)?,
+                ),
+                commitment: opening.commitment,
+                retirement_nonce: iroha_data_model::nexus::account_bridge::PrivateSettlementAccountTicketSecretV1::new(
+                    zeroize::Zeroizing::new(plaintext.outputs.first().ok_or(E::Binding)?.note.blinding)
+                ).map_err(|_|E::Binding)?.retirement_nonce(plaintext.network_id),
+                root: temporary.root,
+            },
+        )
+    } else {
+        None
+    };
     let mut statement = PrivateSettlementProofStatementV1 {
+        account_funding,
         version: ATOMIC_PRIVATE_SETTLEMENT_VERSION_V1,
         profile,
         proof_profile_digest: profile.digest(),
@@ -319,7 +400,7 @@ pub fn prepare_atomic_private_settlement_leg_v1(
         reimbursement_leg_ordinal: manifest.reimbursement_leg_ordinal,
         expiry_height: manifest.expiry_height,
     };
-    prepare_input_openings_from_bound_context_v1(manifest, ordinal, &mut plaintext.inputs)?;
+    prepare_input_openings_from_bound_context_v1(manifest.into(), ordinal, &mut plaintext.inputs)?;
     for (opening, secret) in plaintext.inputs.iter().zip(&inputs) {
         if derive_note_authority_v1(&secret.spending_secret).map_err(|_| E::Binding)?
             != opening.spending_authority

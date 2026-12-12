@@ -734,6 +734,7 @@ pub fn validate_private_settlement_and_swap_persisted_state_v1(
             PrivateSettlementStagedLockRecordV1::Bundle {
                 barrier,
                 registered_at_height,
+                pinned_locks,
             },
         ) = (key, record)
         else {
@@ -769,7 +770,7 @@ pub fn validate_private_settlement_and_swap_persisted_state_v1(
             }
         }
         for (record_key, record) in
-            private_settlement_staged_lock_records_v1(barrier, *registered_at_height)?
+            private_settlement_staged_lock_records_v1(barrier, *registered_at_height, pinned_locks)?
         {
             if expected_staged_locks.insert(record_key, record).is_some() {
                 return Err(PrivateSwapRecoveryErrorV1::Locks);

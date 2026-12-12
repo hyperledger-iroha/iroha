@@ -1588,6 +1588,16 @@ export interface ToriiAccountHistoryItem {
   expires_at_ms?: number;
   finalized_at_ms?: number;
   requesting_fi_id?: string;
+  /** A settled account debit, reported once per transaction. */
+  nexus_fee_receipt?: {
+    version: 2;
+    /** 64 uppercase hexadecimal digits identifying the committed input. */
+    source_id: string;
+    block_height: number;
+    debit_source: { kind: "account"; value: string };
+    fee_asset_id: string;
+    fee_amount: string;
+  };
 }
 
 export interface ToriiContractActivityItem {

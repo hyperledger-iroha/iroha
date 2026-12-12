@@ -194,6 +194,13 @@ pub fn signed_private_settlement_carrier_binding_v1(
             .barrier
             .validate_shape()
             .map_err(|_| not_permitted())?;
+        // A foreign network or a plan the prepared deltas do not authorize is the caller's
+        // error. Refuse it here, so that the reservation sizing below fails only internally.
+        if transaction.network_id() != Some(&carrier.barrier.manifest.network_id)
+            || carrier.account_authorization().is_err()
+        {
+            return Err(not_permitted());
+        }
         let instruction_digest = private_settlement_prepare_lock_carrier_instruction_digest_v1(
             carrier,
         )
@@ -257,7 +264,7 @@ pub fn signed_private_settlement_carrier_binding_v1(
         binding.required_continuation_bytes =
             iroha_data_model::nexus::private_settlement_required_continuation_bytes_v1(
                 transaction,
-                &carrier.barrier,
+                carrier,
             )
             .map_err(|error| {
                 ValidationFail::InternalError(format!(
@@ -611,6 +618,69 @@ mod tests {
             binding.consume(barrier.prepared_bundle_digest, instruction_digest, required,),
             Ok(())
         );
+    }
+
+    #[test]
+    fn signed_registration_refuses_an_unauthorized_plan_as_not_permitted() {
+        use iroha_data_model::{
+            asset::{AssetDefinitionId, AssetId},
+            nexus::{
+                PrivateSettlementPrepareBarrierV1,
+                account_bridge::{PrivateSettlementAccountBatchV1, PrivateSettlementAccountRowV1},
+            },
+        };
+        use iroha_primitives::numeric::Quantity;
+
+        let (bundle, sponsor_key) = certified_commit_bundle_fixture();
+        let barrier = PrivateSettlementPrepareBarrierV1 {
+            version: bundle.version,
+            manifest: bundle.manifest.clone(),
+            authority_catalog: bundle.authority_catalog.clone(),
+            deltas: bundle.legs.iter().map(|leg| leg.delta.clone()).collect(),
+            prepare_certificates: bundle.legs.iter().map(|leg| leg.prepare.clone()).collect(),
+            prepared_bundle_digest: bundle.legs[0].commit.body.prepared_bundle_digest,
+        };
+        let sign = |carrier: RegisterAtomicPrivateSettlementPrepareV1| {
+            TransactionBuilder::new(
+                barrier.manifest.network_id,
+                barrier.manifest.sponsor.clone(),
+                barrier.manifest.public_fee_intent.clone(),
+            )
+            .with_instructions([carrier])
+            .sign(sponsor_key.private_key())
+        };
+        assert!(
+            signed_private_settlement_carrier_binding_v1(&sign(
+                RegisterAtomicPrivateSettlementPrepareV1::new(barrier.clone())
+            ))
+            .is_ok(),
+            "control: the plan-free registration binds"
+        );
+        // The fixture's deltas authorize no plan, so a balanced, well-formed plan is the
+        // caller's error and must not be reported as an internal failure.
+        let definition = AssetDefinitionId::derive_from_components(
+            iroha_model_base::domain::DomainId::try_new("bank", "universal").unwrap(),
+            "coin".parse().unwrap(),
+        );
+        let row = |ticket: u8| PrivateSettlementAccountRowV1 {
+            ticket: [ticket; 32],
+            bucket: AssetId::new(definition.clone(), barrier.manifest.sponsor.clone()),
+            atomic_scale: 0,
+            quantity: Quantity::from(1_u32),
+        };
+        let plan = PrivateSettlementAccountBatchV1 {
+            network_id: barrier.manifest.network_id,
+            debits: vec![row(1)],
+            credits: vec![row(2)],
+        };
+        let unauthorized = RegisterAtomicPrivateSettlementPrepareV1 {
+            account_batch: Some(plan),
+            barrier: barrier.clone(),
+        };
+        assert!(matches!(
+            signed_private_settlement_carrier_binding_v1(&sign(unauthorized)),
+            Err(ValidationFail::NotPermitted(_))
+        ));
     }
 
     #[test]

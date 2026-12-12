@@ -527,6 +527,7 @@ pub trait PrivateSettlementWallet: Send + Sync {
 #[derive(Clone)]
 pub struct OneCallPrivateSettlementRequest(Arc<Request>);
 struct Request {
+    account_batch: Option<iroha_data_model::nexus::account_bridge::PrivateSettlementAccountBatchV1>,
     intent: PrivateSettlementProofIntentV1,
     terms: Vec<PrivateSettlementBusinessTerms>,
     schema: Hash,
@@ -621,6 +622,7 @@ impl OneCallPrivateSettlementRequest {
             &[&encoded],
         );
         Self(Arc::new(Request {
+            account_batch: None,
             intent,
             terms,
             schema,
@@ -637,6 +639,36 @@ impl OneCallPrivateSettlementRequest {
         .with_world_schemas(
             iroha_data_model::sumeragi_finality::native_world_schemas_for_anchor_v1(schema),
         )
+    }
+    /// Attach the independently ordered ordinary-account debits and credits before preparing the payment.
+    /// The request and the durable workflow bind the complete signed plan.
+    ///
+    /// # Errors
+    /// Rejects a repeated selection, a shared request, a different network or an invalid plan.
+    pub fn with_account_batch(
+        mut self,
+        batch: iroha_data_model::nexus::account_bridge::PrivateSettlementAccountBatchV1,
+    ) -> std::result::Result<Self, OneCallPrivateSettlementError> {
+        let request = Arc::get_mut(&mut self.0).ok_or(OneCallPrivateSettlementError::Binding)?;
+        if request.account_batch.is_some() || batch.network_id != request.intent.network_id {
+            return Err(OneCallPrivateSettlementError::Binding);
+        }
+        let authorized = batch
+            .authorization_for_pools(
+                request
+                    .intent
+                    .legs
+                    .iter()
+                    .map(|leg| (leg.route, leg.pool_id)),
+            )
+            .map_err(|_| OneCallPrivateSettlementError::Binding)?;
+        request.exact_schema_digest = domain_digest(
+            b"iroha:private-settlement:one-call-account-request:v1\0",
+            &[&request.exact_schema_digest, &authorized],
+        );
+        let schemas = std::mem::take(&mut request.schemas);
+        request.account_batch = Some(batch);
+        self.with_world_schemas(schemas)
     }
     /// Bind an independently qualified schema family before sharing the request.
     /// The constructor expands known native anchors by default; pass `vec![anchor]` here
@@ -911,7 +943,9 @@ impl OneCallPrivateSettlementOperation {
     /// # Errors
     /// A held proof lease, no matching journaled round, an unavailable or unverifiable selected
     /// context, a present or unreadable prepared artifact, unavailable finality evidence, or the
-    /// wallet's refusal. Nothing is released on any error.
+    /// wallet's refusal. A failed eligibility check preserves custody. If publication or its
+    /// acknowledgement is uncertain, reopen the same wallet and retry this invocation to
+    /// establish its disposition.
     pub async fn withdraw_refused(
         &self,
         options: &PrivateSettlementRunOptions,

@@ -20,7 +20,90 @@ use std::{
 fn original_barrier(sponsor: AccountId, legs: usize) -> PrivateSettlementPrepareBarrierV1 {
     // Reuse the existing maximum-shape fixture. Its proof/certificate bytes are synthetic;
     // this test measures transport and genuinely signs the complete sponsor transactions.
+    prepared_barrier(sponsor, measured_receipt(legs))
+}
+
+/// The measured fixture turned into an account-bridge bundle: cohort pools, one distinct
+/// global asset per leg and every delta bound to the returned ordinary-account plan.
+fn account_receipt(
+    legs: usize,
+) -> (
+    PrivateSettlementReceiptV1,
+    super::super::account_bridge::PrivateSettlementAccountBatchV1,
+) {
+    use super::super::account_bridge::{
+        PrivateSettlementAccountBatchV1, PrivateSettlementAccountRowV1,
+        private_settlement_account_pools_v1,
+    };
     let mut receipt = measured_receipt(legs);
+    let network_id = receipt.manifest.network_id;
+    let domain = iroha_model_base::domain::DomainId::try_new("bank", "universal").unwrap();
+    let assets: Vec<_> = (0..legs)
+        .map(|index| {
+            crate::asset::AssetDefinitionId::derive_from_components(
+                domain.clone(),
+                format!("asset{index}").parse().unwrap(),
+            )
+        })
+        .collect();
+    let account = |seed: u8| {
+        AccountId::new(
+            KeyPair::from_seed(vec![seed; 32], Algorithm::Ed25519)
+                .public_key()
+                .clone(),
+        )
+    };
+    let (payer, recipient) = (account(0x61), account(0x62));
+    let row = |ticket: usize, asset: &crate::asset::AssetDefinitionId, owner: &AccountId| {
+        let mut tag = [0; 32];
+        tag[..8].copy_from_slice(&(ticket as u64).to_be_bytes());
+        PrivateSettlementAccountRowV1 {
+            ticket: tag,
+            bucket: crate::asset::AssetId::new(asset.clone(), owner.clone()),
+            atomic_scale: 0,
+            quantity: iroha_primitives::numeric::Quantity::from(1_000_u32),
+        }
+    };
+    let batch = PrivateSettlementAccountBatchV1 {
+        network_id,
+        debits: (0..legs)
+            .map(|i| row(2 * i + 1, &assets[i], &payer))
+            .collect(),
+        credits: (0..legs)
+            .map(|i| row(2 * i + 2, &assets[i], &recipient))
+            .collect(),
+    };
+    let routes: Vec<_> = receipt.manifest.legs.iter().map(|leg| leg.route).collect();
+    let pools = private_settlement_account_pools_v1(network_id, &routes, &assets).unwrap();
+    for ((commitment, leg), pool) in receipt
+        .manifest
+        .legs
+        .iter_mut()
+        .zip(&mut receipt.legs)
+        .zip(pools)
+    {
+        commitment.pool_id = pool;
+        leg.delta.pool_id = pool;
+    }
+    let digest = batch
+        .authorization_for_pools(
+            receipt
+                .manifest
+                .legs
+                .iter()
+                .map(|leg| (leg.route, leg.pool_id)),
+        )
+        .unwrap();
+    for leg in &mut receipt.legs {
+        leg.delta.account_batch_digest = Some(Hash::new(digest));
+    }
+    (receipt, batch)
+}
+
+fn prepared_barrier(
+    sponsor: AccountId,
+    mut receipt: PrivateSettlementReceiptV1,
+) -> PrivateSettlementPrepareBarrierV1 {
     receipt.manifest.sponsor = sponsor;
     let asset = crate::asset::AssetDefinitionId::from_uuid_bytes([
         0x51, 0x51, 0x51, 0x51, 0x51, 0x51, 0x41, 0x51, 0x81, 0x51, 0x51, 0x51, 0x51, 0x51, 0x51,
@@ -93,6 +176,20 @@ fn builder(barrier: &PrivateSettlementPrepareBarrierV1, abort: bool) -> Transact
     builder.set_creation_time(Duration::from_millis(u64::MAX - 1_000));
     builder.set_ttl(Duration::from_millis(1_000));
     builder
+}
+
+fn signed(
+    barrier: &PrivateSettlementPrepareBarrierV1,
+    instruction: impl Into<crate::isi::InstructionBox>,
+    key: &KeyPair,
+) -> SignedTransaction {
+    TransactionBuilder::new(
+        barrier.manifest.network_id,
+        barrier.manifest.sponsor.clone(),
+        barrier.manifest.public_fee_intent.clone(),
+    )
+    .with_instructions([instruction.into()])
+    .sign(key.private_key())
 }
 
 fn bytes(transaction: &SignedTransaction) -> usize {
@@ -199,4 +296,153 @@ fn original_large_roster_cleanup_fits_the_complete_admitted_carrier_envelope() {
         bytes(&abort),
         measured(fitting + 1),
     );
+}
+
+#[test]
+fn account_bridge_register_reserves_the_finalize_with_its_exact_account_plan() {
+    use crate::isi::private_settlement::FinalizeAtomicPrivateSettlementV1;
+    let key = KeyPair::from_seed(vec![0x5a; 32], Algorithm::Ed25519);
+    let sponsor = AccountId::new(key.public_key().clone());
+    let legs = 3;
+    let (receipt, batch) = account_receipt(legs);
+    let barrier = prepared_barrier(sponsor.clone(), receipt);
+    let register =
+        RegisterAtomicPrivateSettlementPrepareV1::for_accounts(barrier.clone(), batch.clone())
+            .unwrap();
+    let reserved = private_settlement_required_continuation_bytes_v1(
+        &signed(&barrier, register.clone(), &key),
+        &register,
+    )
+    .unwrap();
+
+    // The same bundle without a plan reserves for a Finalize that carries none.
+    let mut plain = barrier.clone();
+    for delta in &mut plain.deltas {
+        delta.account_batch_digest = None;
+    }
+    let plain_register = RegisterAtomicPrivateSettlementPrepareV1::new(plain.clone());
+    let plain_reserved = private_settlement_required_continuation_bytes_v1(
+        &signed(&plain, plain_register.clone(), &key),
+        &plain_register,
+    )
+    .unwrap();
+    let plan_bytes = norito::encode_canonical(&batch).unwrap().len() as u64;
+    assert!(
+        reserved >= plain_reserved + plan_bytes,
+        "the reservation covers the account plan: {reserved} < {plain_reserved} + {plan_bytes}"
+    );
+
+    // The real Finalize of this bundle fits what Register reserved.
+    let bundle = PrivateSettlementCommitBundleV1 {
+        version: barrier.version,
+        manifest: barrier.manifest.clone(),
+        authority_catalog: barrier.authority_catalog.clone(),
+        legs: barrier
+            .deltas
+            .iter()
+            .zip(&barrier.prepare_certificates)
+            .map(|(delta, prepare)| {
+                let mut commit = prepare.clone();
+                commit.body.phase = PrivateSettlementPhaseV1::Commit;
+                commit.body.prepared_bundle_digest = barrier.prepared_bundle_digest;
+                PrivateSettlementLegReceiptV1 {
+                    delta: delta.clone(),
+                    prepare: prepare.clone(),
+                    commit,
+                }
+            })
+            .collect(),
+    };
+    let finalize = FinalizeAtomicPrivateSettlementV1::for_accounts(bundle, batch.clone()).unwrap();
+    assert!(bytes(&signed(&barrier, finalize, &key)) as u64 <= reserved);
+
+    // A bridge Register must carry exactly the plan its deltas authorize.
+    let bare = RegisterAtomicPrivateSettlementPrepareV1::new(barrier.clone());
+    assert!(bare.account_authorization().is_err());
+    assert!(
+        private_settlement_required_continuation_bytes_v1(
+            &signed(&barrier, bare.clone(), &key),
+            &bare
+        )
+        .is_err()
+    );
+    let mut substituted = batch.clone();
+    substituted.credits[0].quantity = iroha_primitives::numeric::Quantity::from(999_u32);
+    substituted.debits[0].quantity = iroha_primitives::numeric::Quantity::from(999_u32);
+    assert!(
+        RegisterAtomicPrivateSettlementPrepareV1::for_accounts(barrier.clone(), substituted)
+            .is_err()
+    );
+    let mut foreign = batch.clone();
+    foreign.network_id = network(0x77);
+    assert!(
+        RegisterAtomicPrivateSettlementPrepareV1::for_accounts(barrier.clone(), foreign).is_err()
+    );
+    assert!(
+        RegisterAtomicPrivateSettlementPrepareV1::for_accounts(plain, batch.clone()).is_err(),
+        "a plan cannot ride on a bundle whose deltas authorize none"
+    );
+    let mut truncated = barrier;
+    truncated.deltas.pop();
+    assert!(RegisterAtomicPrivateSettlementPrepareV1::for_accounts(truncated, batch).is_err());
+}
+
+#[test]
+fn account_bridge_finalize_requires_the_plan_its_certified_deltas_authorize() {
+    use crate::isi::private_settlement::FinalizeAtomicPrivateSettlementV1;
+    let (receipt, batch) = account_receipt(3);
+    let bundle = PrivateSettlementCommitBundleV1 {
+        version: receipt.version,
+        manifest: receipt.manifest.clone(),
+        authority_catalog: receipt.authority_catalog.clone(),
+        legs: receipt.legs.clone(),
+    };
+    let expected = batch
+        .authorization_for_pools(
+            bundle
+                .manifest
+                .legs
+                .iter()
+                .map(|leg| (leg.route, leg.pool_id)),
+        )
+        .unwrap();
+    let finalize =
+        FinalizeAtomicPrivateSettlementV1::for_accounts(bundle.clone(), batch.clone()).unwrap();
+    assert_eq!(finalize.account_authorization(), Ok(Some(expected)));
+
+    assert!(
+        FinalizeAtomicPrivateSettlementV1::new(bundle.clone())
+            .account_authorization()
+            .is_err(),
+        "an account bundle cannot finalize without its plan"
+    );
+    let mut foreign = batch.clone();
+    foreign.network_id = network(0x77);
+    assert!(FinalizeAtomicPrivateSettlementV1::for_accounts(bundle.clone(), foreign).is_err());
+    let mut other_cohort = bundle.clone();
+    other_cohort.manifest.legs[0].pool_id = crate::privacy::PrivacyPoolIdV1::new([0x55; 32]);
+    assert!(
+        FinalizeAtomicPrivateSettlementV1::for_accounts(other_cohort, batch.clone()).is_err(),
+        "the pools must be the cohort of exactly these routes and assets"
+    );
+    let mut substituted_delta = bundle.clone();
+    substituted_delta.legs[1].delta.account_batch_digest = Some(Hash::new([0x56]));
+    assert!(
+        FinalizeAtomicPrivateSettlementV1::for_accounts(substituted_delta, batch.clone()).is_err()
+    );
+    let mut plain = bundle.clone();
+    for leg in &mut plain.legs {
+        leg.delta.account_batch_digest = None;
+    }
+    assert_eq!(
+        FinalizeAtomicPrivateSettlementV1::new(plain.clone()).account_authorization(),
+        Ok(None)
+    );
+    assert!(
+        FinalizeAtomicPrivateSettlementV1::for_accounts(plain, batch.clone()).is_err(),
+        "a plan cannot ride on a bundle whose deltas authorize none"
+    );
+    let mut short = bundle;
+    short.legs.pop();
+    assert!(FinalizeAtomicPrivateSettlementV1::for_accounts(short, batch).is_err());
 }

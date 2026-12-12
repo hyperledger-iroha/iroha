@@ -53,7 +53,8 @@ theorem mutate_ok {a c id m w v} :
 theorem claim_ok {s l a c id m p} : claim s l a c id m = some p ↔
     controller c s l a id m = some p.waterfall ∧ positiveInput m = true ∧
       s.escrow.tables.rows id = some p.row ∧ p.row.kind = .lock ∧
-        s.orderMarker id = none ∧ s.channelMarker id = none ∧ p.row.status = .locked ∧
+        s.orderMarker id = none ∧ s.channelMarker id = none ∧ s.pinned id = false ∧
+        p.row.status = .locked ∧
         mayMutate p.row c a m = true ∧ destination l s.escrow.context.now p.row m = some p.party ∧
         p.amount = debit p.row m := by
   cases p
@@ -79,7 +80,7 @@ theorem mutate_authority {a c id m w v} (h : (mutate a c id m).run w = .ok ((),v
         ∃ t f, existing (lw w).fam id = some t ∧ authenticate (lw w).fam.contract w.ledger a t = some f ∧
           f.subject = a ∧ f.address = t.controller := by
   obtain ⟨p,hp,_⟩ := mutate_ok.mp h
-  obtain ⟨hr,_,ht,_,_,_,hs,ha,_⟩ := claim_ok.mp hp
+  obtain ⟨hr,_,ht,_,_,_,_,hs,ha,_⟩ := claim_ok.mp hp
   refine ⟨p,ht,hs,ha,?_⟩
   rintro pins rfl
   exact controller_authority hr

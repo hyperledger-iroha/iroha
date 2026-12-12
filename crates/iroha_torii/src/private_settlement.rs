@@ -3347,7 +3347,7 @@ pub async fn handler_bundle_submit(
             let reserved =
                 iroha_data_model::nexus::private_settlement_required_continuation_bytes_v1(
                     &transaction,
-                    &register.barrier,
+                    register,
                 )
                 .map_err(|_| invalid())?;
             if reserved > config.max_carrier_bytes {

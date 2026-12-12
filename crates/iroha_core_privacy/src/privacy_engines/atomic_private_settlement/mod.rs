@@ -20,17 +20,18 @@ mod wallet;
 pub use facade::{
     AtomicPrivateSettlementProofErrorV1, prove_atomic_private_settlement_intent_v1,
     prove_atomic_private_settlement_intent_v1_with_rng, prove_atomic_private_settlement_v1,
-    prove_atomic_private_settlement_v1_with_rng, verify_atomic_private_settlement_intent_v1,
-    verify_atomic_private_settlement_v1,
+    prove_atomic_private_settlement_v1_with_rng, prove_priced_private_settlement_intent_v1,
+    prove_priced_private_settlement_intent_v1_with_rng, verify_atomic_private_settlement_intent_v1,
+    verify_atomic_private_settlement_v1, verify_priced_private_settlement_intent_v1,
 };
-#[doc(hidden)]
-pub use relation::validate_audit_openings_v1;
 pub use relation::{
     AtomicPrivateSettlementInputWitnessV1, AtomicPrivateSettlementProverWitnessV1,
     AtomicPrivateSettlementRelationErrorV1, atomic_private_settlement_audit_input_commitment_v1,
     atomic_private_settlement_dummy_input_memo_digest_v1,
     atomic_private_settlement_output_memo_digests_v1, atomic_private_settlement_program_id_v1,
 };
+#[doc(hidden)]
+pub use relation::{validate_audit_openings_v1, validate_priced_audit_openings_v1};
 #[cfg(test)]
 pub use wallet::AtomicPrivateSettlementBootstrapPlanV1;
 #[cfg(test)]
@@ -56,6 +57,8 @@ pub use wallet::{
     prepare_atomic_private_settlement_funding_note_v1,
     prepare_atomic_private_settlement_input_openings_v1, prepare_atomic_private_settlement_leg_v1,
     prepare_atomic_private_settlement_outputs_v1,
+    prepare_priced_private_settlement_authorization_inputs_v1,
+    prepare_priced_private_settlement_outputs_v1,
 };
 #[cfg(any(test, feature = "test-utils"))]
 pub use wallet::{
@@ -82,3 +85,6 @@ pub fn validate_atomic_private_settlement_profile_v1()
 
 #[cfg(any(test, feature = "test-utils"))]
 pub use wallet::encode_atomic_private_settlement_wallet_bundle_v1;
+
+#[cfg(test)]
+mod priced_tests;

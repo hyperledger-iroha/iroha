@@ -456,6 +456,7 @@ impl MaskChainV1 {
         };
         let profile = PrivateSettlementProofProfileV1::IvmPrivateNoteFixed2In3OutMaskedQuotient;
         let statement = PrivateSettlementProofStatementV1 {
+            account_funding: None,
             version: ATOMIC_PRIVATE_SETTLEMENT_VERSION_V1,
             profile,
             proof_profile_digest: profile.digest(),

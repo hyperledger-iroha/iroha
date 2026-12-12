@@ -1597,7 +1597,7 @@ actor whose key is known (a derived actor, or one declared with a seed).
 | `grant_seiyaku_permission(account, permission)` | Grant one declared instance-scoped role of this seiyaku. |
 | `grant_seiyaku_lifecycle_permission(account, hook)` | Grant `CanInvokeContractEntrypoint` for one declared runtime lifecycle hook of this seiyaku. |
 | `grant_seiyaku_effect_permission(permission)` | Grant a permission to the seiyaku's own account. |
-| `grant_seiyaku_transfer_effect_permission(account, asset_definition, dataspace)` | Let the seiyaku transfer `account`'s balance of `asset_definition`. |
+| `grant_seiyaku_transfer_effect_permission(account, asset_definition[, dataspace])` | Grant the seiyaku one exact source balance. Omit the dataspace for a global balance. An explicit ID, including zero, selects only the corresponding dataspace balance. |
 | `state_set(path, value)` | Seed one durable-state value directly. |
 | `upgrade_from("previous.to")` | Capture an admitted prior artifact, validate seeded old state and stage replacement by the current target at the same address. Initialize old scalar state with `state_set` before this action; invoke the current `kaizen` to complete migration. |
 | `vrf_epoch_seed(epoch, seed)` | Seed one exact unsigned 64-bit epoch with a 32-byte literal or hex string in this diagnostic fixture. Missing epochs remain `Option::none()`; no latest-epoch fallback. |
