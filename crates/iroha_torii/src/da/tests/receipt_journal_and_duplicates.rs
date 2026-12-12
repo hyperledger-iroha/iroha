@@ -1294,20 +1294,26 @@ fn duplicate_retry_finalizes_only_after_exact_pin_scope_signature() {
         ssm,
         MetadataVisibility::Public,
     ));
-    let cursor_store = Arc::new(ReplayCursorStore::in_memory());
-    let log = open_receipt_log(temp_dir.path(), &cursor_store, &operator).unwrap();
-    taikai_ingest::publish_segment(
-        temp_dir.path(),
-        iroha_data_model::taikai::TaikaiStreamBindingV1::new(
-            iroha_crypto::HashOf::from_untyped_unchecked(Hash::new(b"stream")),
-        ),
-        finalized_artifacts.pin_intent.as_ref().unwrap(),
-        &commitment_digest,
-        &media_metadata,
-        (&crate::routing::MaybeTelemetry::disabled(), "test"),
-    )
-    .unwrap();
-    assert!(taikai_ready_path(temp_dir.path(), &request, &manifest).exists());
+    let stream = iroha_data_model::taikai::TaikaiStreamBindingV1::new(
+        iroha_crypto::HashOf::from_untyped_unchecked(Hash::new(b"stream")),
+    );
+    let publish = || {
+        taikai_ingest::publish_segment(
+            temp_dir.path(),
+            stream,
+            finalized_artifacts.pin_intent.as_ref().unwrap(),
+            &commitment_digest,
+            &media_metadata,
+            (&crate::routing::MaybeTelemetry::disabled(), "test"),
+        )
+    };
+    publish().unwrap();
+    let ready = taikai_ready_path(temp_dir.path(), &request, &manifest);
+    assert!(ready.exists());
+    // A retry after anchor cleanup must not create a second delivery.
+    fs::remove_file(&ready).unwrap();
+    publish().unwrap();
+    assert!(!ready.exists());
     persistence::load_da_pin_intent(
         temp_dir.path(),
         request.lane_id,
@@ -1488,6 +1494,15 @@ fn persist_completed_duplicate_fixture(
 
 #[test]
 fn taikai_pin_recovery_requires_the_exact_signed_intent_and_spooled_media() {
+    check_taikai_pin_recovery(false);
+}
+
+#[test]
+fn taikai_checkpoint_pin_recovery_preserves_the_committed_predecessor() {
+    check_taikai_pin_recovery(true);
+}
+
+fn check_taikai_pin_recovery(checkpoint: bool) {
     use iroha_data_model::taikai::TaikaiStreamBindingV1;
     let dir = tempdir().unwrap();
     let root = dir.path();
@@ -1501,6 +1516,13 @@ fn taikai_pin_recovery_requires_the_exact_signed_intent_and_spooled_media() {
     request.epoch = stream.epoch();
     request.sequence = 0;
     request.metadata = taikai_metadata();
+    request
+        .metadata
+        .items
+        .iter_mut()
+        .find(|entry| entry.key == taikai::META_TAIKAI_SEGMENT_SEQUENCE)
+        .unwrap()
+        .value = b"0".to_vec();
     request.metadata.items.push(MetadataEntry::new(
         "taikai.stream_transaction",
         stream.transaction_hash.to_string().into_bytes(),
@@ -1544,6 +1566,30 @@ fn taikai_pin_recovery_requires_the_exact_signed_intent_and_spooled_media() {
         ssm.clone(),
         MetadataVisibility::Public,
     ));
+    if checkpoint {
+        let envelope = &media.envelope;
+        let window = TaikaiSegmentWindow::new(0, 0);
+        let trm = TaikaiRoutingManifestV1 {
+            version: TaikaiRoutingManifestV1::VERSION,
+            event_id: envelope.event_id.clone(),
+            stream_id: envelope.stream_id.clone(),
+            segment_window: window,
+            renditions: vec![TaikaiRenditionRouteV1 {
+                rendition_id: envelope.rendition_id.clone(),
+                latest_manifest_hash: manifest.manifest_hash,
+                latest_car: envelope.ingest.car.clone(),
+                availability_class: TaikaiAvailabilityClass::Hot,
+                ssm_range: window,
+            }],
+            alias_binding: stream.alias_binding(),
+        };
+        trm.validate().unwrap();
+        request.metadata.items.push(MetadataEntry::new(
+            taikai::META_TAIKAI_TRM,
+            to_bytes(&trm).unwrap(),
+            MetadataVisibility::Public,
+        ));
+    }
     resign_sample_request(&mut request);
     let assignment = persistence::DaIngestServerAssignmentV1::try_new(
         &request,
@@ -1585,6 +1631,27 @@ fn taikai_pin_recovery_requires_the_exact_signed_intent_and_spooled_media() {
     .unwrap()
     .unwrap();
     let spool = root.join(TAIKAI_SPOOL_SUBDIR);
+    let expected_ready: &[u8] = if checkpoint {
+        let trm = request
+            .metadata
+            .items
+            .iter()
+            .find(|entry| entry.key == taikai::META_TAIKAI_TRM)
+            .unwrap();
+        taikai_ingest::persist_trm(
+            root,
+            request.lane_id,
+            request.epoch,
+            0,
+            &manifest.storage_ticket,
+            &manifest.fingerprint,
+            &trm.value,
+        )
+        .unwrap();
+        b"window-v1\n"
+    } else {
+        b"fragment-v1\n"
+    };
     let ticket = hex::encode(manifest.storage_ticket.as_bytes());
     let base = format!(
         "{:08x}-{:016x}-{:016x}-{ticket}-{ticket}",
@@ -1647,18 +1714,34 @@ fn taikai_pin_recovery_requires_the_exact_signed_intent_and_spooled_media() {
     );
     fs::write(&ssm_path, ssm).unwrap();
     recover().unwrap();
+    assert_eq!(
+        fs::read(spool.join(format!("taikai-indexes-{base}.json"))).unwrap(),
+        media.indexes_json
+    );
     let confirmed = fs::read(&marker).unwrap();
     assert_eq!(confirmed.len(), 32);
-    assert_eq!(fs::read(&ready).unwrap(), b"fragment-v1\n");
+    assert_eq!(fs::read(&ready).unwrap(), expected_ready);
     assert!(pending.entries(1).unwrap().is_empty());
 
     // Crash after confirmation but before publishing the final ready file.
     fs::remove_file(&ready).unwrap();
     stage();
-    taikai_ingest::recover_pin(root, stream, &log).unwrap();
+    if checkpoint {
+        // A committed head cannot stand in for its own predecessor.
+        let path = spool.join(format!("taikai-lineage-{base}.json"));
+        let hint = fs::read(&path).unwrap();
+        fs::remove_file(&path).unwrap();
+        assert!(recover().is_err());
+        assert!(!ready.exists() && !path.exists());
+        fs::write(&path, &hint).unwrap();
+        taikai_ingest::recover_pin(root, stream, &log).unwrap();
+        assert_eq!(fs::read(path).unwrap(), hint);
+    } else {
+        taikai_ingest::recover_pin(root, stream, &log).unwrap();
+    }
     recover().unwrap();
     assert_eq!(fs::read(&marker).unwrap(), confirmed);
-    assert_eq!(fs::read(&ready).unwrap(), b"fragment-v1\n");
+    assert_eq!(fs::read(&ready).unwrap(), expected_ready);
     assert!(pending.entries(1).unwrap().is_empty());
 
     // Finality can retire a source while the delivery marker is outstanding.
@@ -1688,8 +1771,17 @@ fn taikai_pin_recovery_requires_the_exact_signed_intent_and_spooled_media() {
     .unwrap();
     let source = persistence::ticket_artifact_dir(root, &manifest.storage_ticket).join("source");
     assert!(!source.exists() && !marker.exists());
+    let envelope = spool.join(format!("taikai-envelope-{base}.norito"));
+    fs::remove_file(&envelope).unwrap();
+    assert!(recover().is_err(), "retirement only releases the source");
+    assert!(!ready.exists() && !marker.exists());
+    assert_eq!(
+        pending.read(&name, 256).unwrap().as_slice(),
+        base.as_bytes()
+    );
+    fs::write(&envelope, &media.envelope_bytes).unwrap();
     recover().unwrap();
-    assert_eq!(fs::read(&ready).unwrap(), b"fragment-v1\n");
+    assert_eq!(fs::read(&ready).unwrap(), expected_ready);
     assert!(!source.exists() && !marker.exists());
     let error = crate::da::source::verify_completion(
         root,

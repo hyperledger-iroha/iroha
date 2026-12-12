@@ -20,9 +20,6 @@ pub fn fse_encode(
     max_symbol: usize,
     table_log: u8,
 ) -> Result<Vec<u8>, fse::FseError> {
-    if normalized.len() <= max_symbol {
-        return Err(fse::FseError::InvalidTable);
-    }
     let (table, _) = fse::build_tables(normalized, max_symbol, table_log)?;
     fse::encode_symbols(symbols, &table)
 }
@@ -35,9 +32,6 @@ pub fn fse_decode(
     max_symbol: usize,
     table_log: u8,
 ) -> Result<Vec<u16>, fse::FseError> {
-    if normalized.len() <= max_symbol {
-        return Err(fse::FseError::InvalidTable);
-    }
     let (_, table) = fse::build_tables(normalized, max_symbol, table_log)?;
     fse::decode_symbols(encoded, output_len, &table)
 }

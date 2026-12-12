@@ -33,6 +33,11 @@ import { readAccountCapabilitiesResponseV1 } from "./accountCapabilities.js";
 import {
   SCCP_CAPABILITIES_MAX_BYTES, normalizeSccpCapabilitiesV1,
 } from "./sccpRead.js";
+import {
+  assertPipelineTransactionStatusMiss,
+  PIPELINE_STATUS_MISS_MAX_BYTES,
+  pollPipelineTransactionStatus,
+} from "./pipelineTransactionStatus.js";
 import { isExactJsonMediaType } from "./toriiBoundedResponse.js";
 import { inspectToriiAccountIdentityViaNativeTransport, requireToriiNativeIdentity } from "./nativeAccountInspection.js";
 import {
@@ -157,7 +162,6 @@ const PIPELINE_STATUS_VALUES = new Set([
   "Rejected",
   "Expired",
 ]);
-const PIPELINE_FAILURE_STATUSES = new Set(["Rejected", "Expired"]);
 const PIPELINE_STATUS_RESOLUTION_VALUES = new Set(["queue", "cache", "state"]);
 const TRANSACTION_ADMISSION_SUCCESS_STATUSES = Object.freeze([202]);
 const TORII_BROWSER_CLIENT_OPTION_KEYS = new Set([
@@ -308,6 +312,23 @@ function normalizeTransactionStatusScope(value, context) {
     rejectType(`${context} must be local or global`);
   }
   return scope;
+}
+
+function normalizeTransactionPollOptions(opts) {
+  const intervalMs = normalizeOffset(opts.intervalMs, "waitForTransactionStatus.intervalMs", 250);
+  const timeoutMs = normalizePositiveInteger(opts.timeoutMs, "waitForTransactionStatus.timeoutMs", 60_000);
+  const maxAttempts = normalizePositiveInteger(
+    opts.maxAttempts,
+    "waitForTransactionStatus.maxAttempts",
+    Math.max(1, Math.ceil(timeoutMs / Math.max(1, intervalMs))),
+  );
+  return {
+    intervalMs,
+    timeoutMs,
+    maxAttempts,
+    signal: signalFrom(opts),
+    headers: opts.headers === undefined ? undefined : { ...opts.headers },
+  };
 }
 
 function rejectRemovedWaitScope(options, context) {
@@ -606,7 +627,7 @@ function classifyGlobalPipelineStatusEnvelope(value, requestedHash, context) {
   }
   return {
     kind,
-    authoritative: value.resolved_from === "state",
+    resolvedFrom: value.resolved_from,
   };
 }
 
@@ -621,23 +642,6 @@ function abortError() {
 
 function throwIfAborted(signal) {
   if (signal?.aborted) throw signal.reason ?? abortError();
-}
-
-function delayWithSignal(milliseconds, signal) {
-  throwIfAborted(signal);
-  if (milliseconds === 0) return Promise.resolve();
-  return new Promise((resolve, reject) => {
-    const timeout = setTimeout(() => {
-      signal?.removeEventListener("abort", onAbort);
-      resolve();
-    }, milliseconds);
-    const onAbort = () => {
-      clearTimeout(timeout);
-      signal?.removeEventListener("abort", onAbort);
-      reject(signal.reason ?? abortError());
-    };
-    signal?.addEventListener("abort", onAbort, { once: true });
-  });
 }
 
 function requireCanonicalQuantity(value, context) {
@@ -2129,6 +2133,9 @@ export class ToriiBrowserClient {
         }
         normalizedOptions.responseObserver(response);
       }
+      if (status === 404 && normalizedOptions.readNotFound !== undefined) {
+        return await normalizedOptions.readNotFound(response, signal);
+      }
       if (normalizedOptions.nullStatuses?.includes(status)) {
         // Absence changes the result, not the response-size or abort contract.
         await readBoundedResponseBytes(
@@ -2381,25 +2388,36 @@ export class ToriiBrowserClient {
       opts.scope,
       "getTransactionStatus options.scope",
     );
-    try {
-      const payload = await this._json("GET", "/v1/pipeline/transactions/status", {
-        params: {
-          hash,
-          scope,
-        },
-        headers: opts.headers,
-        signal: signalFrom(opts),
-      });
-      return normalizePublicPipelineStatusEnvelope(
-        payload,
-        "pipeline transaction status",
-      );
-    } catch (error) {
-      if (error instanceof ToriiHttpError && error.status === 404) {
+    const context = "pipeline transaction status";
+    return this._json("GET", "/v1/pipeline/transactions/status", {
+      params: { hash, scope },
+      headers: opts.headers,
+      signal: signalFrom(opts),
+      successStatuses: [200, 404],
+      readNotFound: async (response, signal) => {
+        const text = await readBoundedResponseText(
+          response,
+          PIPELINE_STATUS_MISS_MAX_BYTES,
+          `${context} HTTP 404`,
+          signal,
+        );
+        assertPipelineTransactionStatusMiss(text, response.headers.get("content-type"), hash, scope);
         return null;
-      }
-      throw error;
-    }
+      },
+      jsonParser: (text) => {
+        const payload = normalizePublicPipelineStatusEnvelope(
+          parseStrictLosslessIntegerJson(text, context),
+          context,
+        );
+        if (payload.hash !== hash) {
+          rejectError(`${context}.hash${TEXT_DOES_NOT_MATCH_THE}requested transaction`);
+        }
+        if (payload.scope !== scope) {
+          rejectError(`${context}.scope must be ${scope}`);
+        }
+        return payload;
+      },
+    });
   }
 
   /** Poll until global chain state proves the exact transaction was applied. */
@@ -2409,70 +2427,37 @@ export class ToriiBrowserClient {
     const hash = requireExactHashHex(hashHex, "waitForTransactionStatus hashHex");
     rejectRemovedWaitScope(opts, context);
     requireSupportedOptions(opts, context, TRANSACTION_STATUS_POLL_OPTION_KEYS);
-    const intervalMs = normalizeOffset(
-      opts.intervalMs,
-      "waitForTransactionStatus.intervalMs",
-      250,
-    );
-    const timeoutMs = normalizePositiveInteger(
-      opts.timeoutMs,
-      "waitForTransactionStatus.timeoutMs",
-      60_000,
-    );
-    const maxAttempts = normalizePositiveInteger(
-      opts.maxAttempts,
-      "waitForTransactionStatus.maxAttempts",
-      Math.max(1, Math.ceil(timeoutMs / Math.max(1, intervalMs))),
-    );
-    const signal = signalFrom(opts);
-    const deadline = Date.now() + timeoutMs;
-    let lastStatus = null;
-    for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
-      throwIfAborted(signal);
-      lastStatus = await this.getTransactionStatus(hash, {
-        signal,
-        scope: "global",
-        headers: opts.headers,
-      });
-      if (lastStatus === null) {
-        if (attempt >= maxAttempts || Date.now() >= deadline) break;
-        await delayWithSignal(
-          Math.min(intervalMs, Math.max(0, deadline - Date.now())),
-          signal,
-        );
-        continue;
-      }
-      const classified = classifyGlobalPipelineStatusEnvelope(
-        lastStatus,
-        hash,
-        "pipeline transaction status",
-      );
-      if (
-        classified.kind === PIPELINE_SUCCESS_STATUS &&
-        classified.authoritative
-      ) {
-        return lastStatus;
-      }
-      if (PIPELINE_FAILURE_STATUSES.has(classified.kind)) {
-        const error = new Error(
-          `Transaction ${hash} reached fixed failure status ${classified.kind}`,
-        );
+    const { headers, ...pollOptions } = normalizeTransactionPollOptions(opts);
+    return pollPipelineTransactionStatus({
+      ...pollOptions,
+      subscribeAbort: (signal, interrupt) => {
+        throwIfAborted(signal);
+        const abort = () => interrupt(abortReasonOf(signal));
+        signal.addEventListener("abort", abort, { once: true });
+        return () => signal.removeEventListener("abort", abort);
+      },
+      read: (signal) => this.getTransactionStatus(hash, { signal, scope: "global", headers }),
+      classify: (payload) => classifyGlobalPipelineStatusEnvelope(
+        payload, hash, "pipeline transaction status",
+      ),
+      statusError: (kind, payload) => {
+        const error = new Error(`Transaction ${hash} reached fixed failure status ${kind}`);
         error.name = "ToriiBrowserTransactionStatusError";
         error.hashHex = hash;
-        error.status = classified.kind;
-        error.payload = lastStatus;
-        throw error;
-      }
-      if (attempt >= maxAttempts || Date.now() >= deadline) break;
-      await delayWithSignal(Math.min(intervalMs, Math.max(0, deadline - Date.now())), signal);
-    }
-    const error = new Error(
-      `Transaction ${hash} did not reach global state-resolved Applied finality within ${timeoutMs}ms`,
-    );
-    error.name = "ToriiBrowserTransactionTimeoutError";
-    error.hashHex = hash;
-    error.payload = lastStatus;
-    throw error;
+        error.status = kind;
+        error.payload = payload;
+        return error;
+      },
+      timeoutError: (_attempts, payload) => {
+        const error = new Error(
+          `Transaction ${hash} did not reach global state-resolved Applied finality within ${pollOptions.timeoutMs}ms`,
+        );
+        error.name = "ToriiBrowserTransactionTimeoutError";
+        error.hashHex = hash;
+        error.payload = payload;
+        return error;
+      },
+    });
   }
 
   /**
@@ -2485,6 +2470,8 @@ export class ToriiBrowserClient {
     const opts = requireObject(options, context);
     rejectRemovedWaitScope(opts, context);
     requireSupportedOptions(opts, context, SUBMIT_TRANSACTION_AND_WAIT_OPTION_KEYS);
+    const pollOptions = normalizeTransactionPollOptions(opts);
+    throwIfAborted(pollOptions.signal);
     const body = requireTransactionBytes(
       signedTransaction,
       (TEXT_SUBMIT_TRANSACTION_AND_WAIT + "signedTransaction"),
@@ -2501,8 +2488,8 @@ export class ToriiBrowserClient {
     }
     try {
       await this.submitTransaction(body, {
-        signal: signalFrom(opts),
-        headers: opts.headers,
+        signal: pollOptions.signal,
+        headers: pollOptions.headers,
       });
     } catch (error) {
       // The hash is derived from the exact signed bytes, so a node that already
@@ -2511,13 +2498,7 @@ export class ToriiBrowserClient {
         throw error;
       }
     }
-    return this.waitForTransactionStatus(hashHex, {
-      signal: opts.signal,
-      headers: opts.headers,
-      intervalMs: opts.intervalMs,
-      timeoutMs: opts.timeoutMs,
-      maxAttempts: opts.maxAttempts,
-    });
+    return this.waitForTransactionStatus(hashHex, pollOptions);
   }
 
   /**

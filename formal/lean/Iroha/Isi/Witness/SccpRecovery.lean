@@ -11,7 +11,9 @@ def quarantine : State Unit :=
     routes := [(1, ⟨escrow, 0, [(0, { rev0 with activation := .inboundOnly, quarantine := true })]⟩)]
     recon := fun k => if k = (1, 0) then some ⟨2000, 0, none, 0⟩ else none
     inbound := fun i => if i = 77 then some ⟨1, 0, 25, 31, 32, 0, .pending .held⟩ else none
-    pendingIn := fun k => if k = (1, 0) then 1 else 0 }
+    pendingIn := fun k => if k = (1, 0) then 1 else 0
+    pendingFace := fun k => if k = (1, 0) then 25 else 0
+    unlock := fun i => if i = 77 then some 1060 else none }
 
 def cut : Fund.Cut :=
   ⟨true, fun k => if k = (1, 0) then some 12 else none,

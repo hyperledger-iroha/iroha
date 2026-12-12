@@ -886,10 +886,15 @@ NetworkId or authority differs from the session or the payload has more than
 through `sanitizeReviewText`, which escapes control, format (bidirectional) and
 line-separator characters as `\u{...}` and bounds the length.
 
-`ToriiClient.submitTransactionAndWait` treats an HTTP 409 `already_committed`
-or `already_enqueued` rejection of the same signed bytes as success of the
-submission step and continues with the finality wait, so resubmission is
-idempotent. Rejected outcomes throw `TransactionStatusError` with the authoritative
+`ToriiClient.submitTransactionAndWait` and its browser counterpart validate
+polling options before submission. An HTTP 409 envelope naming `already_committed`
+or `already_enqueued` lets the client continue polling the locally derived hash.
+Any supplied rejection codes must agree with the envelope. The
+`submitSignedTransaction` helper follows the same rule with `waitForCommit: true`
+and returns `submission: null` when the duplicate response supplied no new receipt.
+Without a wait, the helper propagates the HTTP error.
+
+In Node, state-resolved rejections throw `TransactionStatusError` with the authoritative
 status payload and `blockHeight`. Use `{ captureRejection: true }` to establish
 an event subscription before submission and attach `rejectionCode` and
 `rejectionReason` to that error. Once state reports rejection, the helper also
@@ -1360,9 +1365,9 @@ retry an `unknown` or `submitted` outcome. This cancellation behavior is scoped
 to status-waiting submissions; `wait: false` must omit `signal` and every other
 status-only polling option. See `recipes/nexus_app_transfer.mjs` for an offline,
 canonical end-to-end example.
-Finality policy is fixed; success, failure, and terminal status iterables are
-not accepted. Only global, state-resolved `Applied` succeeds; `Rejected` and
-`Expired` fail, while all other status observations remain pending.
+Only global state can settle a wait. A state-resolved `Applied` succeeds and
+a state-resolved `Rejected` or `Expired` fails. Queue and cache observations
+remain pending. Callers cannot override these outcomes.
 
 When supplying a custom `transactionCodec` to `NexusAppClient`, payload hash
 aliases must be exact lowercase 64-character hex and must match the returned
@@ -1480,6 +1485,8 @@ derivation inside `deploySmartContractBrowser(...)`. Human-readable `chainId`
 is not accepted as a contract-address security domain. `chainDiscriminant`
 remains required only for strict I105 authority decoding. Every canonical V1
 contract address uses the fixed lowercase `irohac` Bech32m prefix.
+Each deployment receipt retains its own validated transaction hash and block
+height, even if the wallet reuses a status object between steps.
 The first release accepts only `provenance: null`; signed provenance remains
 disabled until its exact message and public-key algorithm can be verified.
 The native binding and service receive the same canonical JSON-shaped request,
@@ -2061,21 +2068,19 @@ console.log(status?.status.kind); // e.g. "Applied"
 // `submitTransactionAndWait(signedTransaction, options)` submits and waits for
 // global Applied finality in one call. It derives the transaction hash from the
 // signed bytes; an optional `hashHex` is only checked against that hash.
-// Note: raw `getTransactionStatus` requires an exact lowercase 64-hex hash
-// whose final nibble is odd (the canonical Iroha hash marker);
-// its options support only { signal, scope }, where scope is the explicit read
-// choice "local" or "global" and defaults to "global". An "auto" mode and
-// cross-endpoint status fallback lists are not part of the API.
-// Polling helper options support only { signal, intervalMs, timeoutMs, maxAttempts,
-// onStatus }. Finality policy is not caller-selectable: every wait is global-only,
-// exact state-resolved Applied succeeds, and Rejected or Expired always fails.
-// Queued, Approved, Committed, and queue/cache Applied observations remain pending.
-// Status HTTP responses are closed too: only `200` with the exact typed payload
-// or `404` (not found yet) are valid. Empty `200`, `202`, `204`, and every other
-// status fail rather than selecting a retired pending representation.
-// intervalMs/timeoutMs must be non-negative integers (use timeoutMs: null to disable
-// the deadline), maxAttempts must be a positive integer when provided, and onStatus
-// must be a function.
+// getTransactionStatus requires a lowercase 64-hex hash with an odd final nibble.
+// A raw read accepts { signal, scope }. Scope defaults to "global" and may be "local".
+// A 200 response must match the requested hash and scope. A 404 returns null
+// only for an application/json envelope of at most 4096 bytes with code
+// pipeline_transaction_status_not_found and the same hash and scope in
+// details.pipeline_transaction_status_not_found. Other 404s throw.
+//
+// Waits always read global status. State-resolved Applied succeeds and
+// state-resolved Rejected or Expired fails. Queue and cache hints stay pending.
+// A single polling deadline covers reads, onStatus callbacks and delays.
+// Node accepts non-negative integer intervalMs and timeoutMs, a positive integer
+// maxAttempts, an onStatus function and a signal. Use timeoutMs: null to disable
+// the deadline.
 const statusAbort = new AbortController();
 try {
   await torii.waitForTransactionStatus(sampleHashHex, {

@@ -172,6 +172,7 @@ fn empty_eligible_service_preserves_validator_gross_and_signed_claim() {
             captured.exposure,
             vec![
                 iroha_data_model::validation_fee_rewards::ValidationFeeRewardExposure {
+                    commission_bps: 0,
                     service_blocks: 1,
                     stakes: BTreeMap::from([(validator.clone(), Quantity::one())]),
                 }

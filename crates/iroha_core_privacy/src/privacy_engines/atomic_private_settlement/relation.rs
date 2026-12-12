@@ -17,8 +17,9 @@ use iroha_data_model::{
     block::BlockHeader,
     nexus::{
         PRIVATE_SETTLEMENT_INPUT_SLOTS_V1, PRIVATE_SETTLEMENT_OUTPUT_SLOTS_V1,
-        PRIVATE_SETTLEMENT_PROOF_PROFILE_DESCRIPTOR_V1, PrivateSettlementAuditNoteOpeningV1,
-        PrivateSettlementAuditPlaintextV1, PrivateSettlementProofIntentV1,
+        PRIVATE_SETTLEMENT_PROOF_PROFILE_DESCRIPTOR_V1, PricedSettlementIntentV1,
+        PrivateSettlementAuditNoteOpeningV1, PrivateSettlementAuditPlaintextV1,
+        PrivateSettlementBundleIdMaterialV1, PrivateSettlementProofIntentV1,
         PrivateSettlementProofStatementV1,
     },
     privacy::{
@@ -48,6 +49,17 @@ const SETTLEMENT_DUMMY_INPUT_MEMO_DOMAIN_V1: &[u8] =
 
 /// Semantic descriptor for the settlement-only IVM relation binding.
 pub const ATOMIC_PRIVATE_SETTLEMENT_RELATION_DESCRIPTOR_V1: &[u8] = b"iroha-atomic-private-settlement-relation-v1:separate-from-transparent-amx:ivm-private-note-fixed-2-input-3-output:balanced-only:positive-input-membership-only:zero-valued-virtual-dummies-with-nonzero-authority-rho-blinding-and-path:input-openings=public-air-sha256-binding-of-exact-ordered-value-authority-rho-blinding-memo:payer=purpose-separated-fixed-input-controller-authorization:output-memos=auditor-plaintext-commitment+payer-change-role+sponsor-reimbursement-terms:reimbursement-success-fee-carriers=2:asset=salted-auditor-approved-pool-binding:public=canonical-manifest-intent-proof-binding+statement+genesis:post-proof-artifacts=manifest+committee-qc+carrier:successor=proof-statement-bound-root+epoch:successor-correctness=validator-derived-frontier";
+
+/// Semantic descriptor for the account-bridge variant of the settlement relation.
+///
+/// A leg whose statement carries `account_funding` is proved against the funding root,
+/// with its first input fixed to the funded commitment and its first output retiring
+/// that input's entire value to a verifier-derived authority. This descriptor replaces
+/// [`ATOMIC_PRIVATE_SETTLEMENT_RELATION_DESCRIPTOR_V1`] in that leg's parameter and
+/// verifier digests; the proof-profile, schema and engine digests are shared. The
+/// statement content selects the relation deterministically: `account_funding` is a
+/// required field of every statement and binds the transaction intent.
+pub const ATOMIC_PRIVATE_SETTLEMENT_ACCOUNT_RELATION_DESCRIPTOR_V1: &[u8] = b"iroha.atomic-private-settlement.account-cohort.v1:fixed-unordered-global-assets:temporary-funded-input-sha256:full-128-bit-principal-copy:retirement-authority-sha256";
 
 /// Public, redacted failure at the settlement proof relation boundary.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Error)]
@@ -217,33 +229,92 @@ fn synthetic_asset_v1() -> Result<AssetDefinitionId, AtomicPrivateSettlementRela
     Ok(AssetDefinitionId::derive_from_components(domain, name))
 }
 
-pub fn validate_public_binding_v1(
-    manifest: &PrivateSettlementProofIntentV1,
+/// Closed set of pre-proof intents. Both the internal action and the outer
+/// transcript derive their binding from the same typed object. A caller cannot
+/// supply a digest, a projected ordinary identifier or post-proof artifacts.
+#[derive(Clone, Copy)]
+pub(super) enum LegIntentV1<'a> {
+    Ordinary(&'a PrivateSettlementProofIntentV1),
+    Priced(&'a PricedSettlementIntentV1),
+}
+
+impl<'a> From<&'a PrivateSettlementProofIntentV1> for LegIntentV1<'a> {
+    fn from(intent: &'a PrivateSettlementProofIntentV1) -> Self {
+        Self::Ordinary(intent)
+    }
+}
+
+impl<'a> LegIntentV1<'a> {
+    pub(super) fn validate(self) -> Result<(), AtomicPrivateSettlementRelationErrorV1> {
+        let invalid = AtomicPrivateSettlementRelationErrorV1::InvalidManifest;
+        match self {
+            Self::Ordinary(intent) => intent.validate().map_err(|_| invalid),
+            Self::Priced(intent) => intent.validate().map_err(|_| invalid),
+        }
+    }
+
+    pub(super) fn material(self) -> &'a PrivateSettlementBundleIdMaterialV1 {
+        match self {
+            Self::Ordinary(intent) => &intent.material,
+            Self::Priced(intent) => &intent.material,
+        }
+    }
+
+    fn bundle_id(self) -> Hash {
+        match self {
+            Self::Ordinary(intent) => intent.bundle_id,
+            Self::Priced(intent) => intent.bundle_id.0,
+        }
+    }
+
+    pub(super) fn proof_binding_digest(self) -> Result<Hash, norito::Error> {
+        match self {
+            Self::Ordinary(intent) => intent.proof_binding_digest(),
+            Self::Priced(intent) => intent.proof_binding_digest(),
+        }
+    }
+}
+
+pub(super) fn validate_public_binding_v1<'a>(
+    manifest: impl Into<LegIntentV1<'a>>,
     statement: &PrivateSettlementProofStatementV1,
     canonical_genesis_hash: [u8; 32],
     current_height: u64,
 ) -> Result<(), AtomicPrivateSettlementRelationErrorV1> {
-    manifest
-        .validate()
-        .map_err(|_| AtomicPrivateSettlementRelationErrorV1::InvalidManifest)?;
+    let manifest = manifest.into();
+    manifest.validate()?;
     statement
         .validate()
         .map_err(|_| AtomicPrivateSettlementRelationErrorV1::InvalidStatement)?;
     if canonical_genesis_hash.iter().all(|byte| *byte == 0)
-        || network_from_genesis_v1(canonical_genesis_hash) != manifest.network_id
-        || statement.network_id != manifest.network_id
+        || network_from_genesis_v1(canonical_genesis_hash) != manifest.material().network_id
+        || statement.network_id != manifest.material().network_id
     {
         return Err(AtomicPrivateSettlementRelationErrorV1::InvalidNetworkBinding);
     }
-    if current_height < manifest.authority_context_height || current_height > manifest.expiry_height
+    if current_height < manifest.material().authority_context_height
+        || current_height > manifest.material().expiry_height
     {
         return Err(AtomicPrivateSettlementRelationErrorV1::NotLive);
     }
+    validate_leg_terms_v1(manifest, statement)
+}
+
+/// The exact public terms shared by preparation and final verification.
+/// Preparation has no outputs, capsule or successor yet. Verification also
+/// requires an independently valid statement and a live, trusted network.
+pub(super) fn validate_leg_terms_v1(
+    intent: LegIntentV1<'_>,
+    statement: &PrivateSettlementProofStatementV1,
+) -> Result<(), AtomicPrivateSettlementRelationErrorV1> {
+    let manifest = intent.material();
     let leg = manifest
         .legs
         .get(usize::from(statement.leg_ordinal))
         .ok_or(AtomicPrivateSettlementRelationErrorV1::InvalidStatement)?;
-    if statement.bundle_id != manifest.bundle_id
+    if (matches!(intent, LegIntentV1::Priced(_)) && statement.account_funding.is_some())
+        || statement.network_id != manifest.network_id
+        || statement.bundle_id != intent.bundle_id()
         || statement.route != leg.route
         || statement.authority_context_height != manifest.authority_context_height
         || statement.pool_id != leg.pool_id
@@ -265,13 +336,11 @@ pub fn validate_public_binding_v1(
 /// payer-change role to the exact leg, and slot two binds the private sponsor
 /// reimbursement terms selected by the public bundle.
 pub(super) fn atomic_private_settlement_output_memo_digests_v1_for_intent(
-    manifest: &PrivateSettlementProofIntentV1,
+    manifest: LegIntentV1<'_>,
     statement: &PrivateSettlementProofStatementV1,
 ) -> Result<[[u8; 32]; PRIVATE_SETTLEMENT_OUTPUT_SLOTS_V1], AtomicPrivateSettlementRelationErrorV1>
 {
-    manifest
-        .validate()
-        .map_err(|_| AtomicPrivateSettlementRelationErrorV1::InvalidManifest)?;
+    manifest.validate()?;
     statement
         .validate()
         .map_err(|_| AtomicPrivateSettlementRelationErrorV1::InvalidStatement)?;
@@ -283,7 +352,7 @@ pub(super) fn atomic_private_settlement_output_memo_digests_v1_for_intent(
 /// The digest commits the bundle, leg, fixed slot index, and auditor-visible
 /// nonzero dummy domain without exposing that domain on the public plane.
 pub(super) fn atomic_private_settlement_dummy_input_memo_digest_v1_for_intent(
-    manifest: &PrivateSettlementProofIntentV1,
+    manifest: LegIntentV1<'_>,
     statement: &PrivateSettlementProofStatementV1,
     input_index: usize,
     dummy_domain: Hash,
@@ -292,7 +361,7 @@ pub(super) fn atomic_private_settlement_dummy_input_memo_digest_v1_for_intent(
 }
 
 pub(super) fn dummy_input_memo_from_bound_leg_v1(
-    manifest: &PrivateSettlementProofIntentV1,
+    manifest: LegIntentV1<'_>,
     leg_ordinal: u8,
     input_index: usize,
     dummy_domain: Hash,
@@ -300,7 +369,7 @@ pub(super) fn dummy_input_memo_from_bound_leg_v1(
     framed_digest_v1(
         SETTLEMENT_DUMMY_INPUT_MEMO_DOMAIN_V1,
         &[
-            manifest.bundle_id.as_ref(),
+            manifest.bundle_id().as_ref(),
             &[leg_ordinal],
             &u64::try_from(input_index)
                 .map_err(|_| AtomicPrivateSettlementRelationErrorV1::Invariant)?
@@ -321,10 +390,11 @@ fn context_digest_v1(
     Ok(digest)
 }
 
-pub fn internal_statement_v1(
-    manifest: &PrivateSettlementProofIntentV1,
+pub(super) fn internal_statement_v1<'a>(
+    manifest: impl Into<LegIntentV1<'a>>,
     statement: &PrivateSettlementProofStatementV1,
 ) -> Result<IrohaIvmPrivateNoteStarkStatementV1, AtomicPrivateSettlementRelationErrorV1> {
+    let manifest = manifest.into();
     let proof_binding_digest = manifest
         .proof_binding_digest()
         .map_err(|_| AtomicPrivateSettlementRelationErrorV1::CanonicalEncoding)?;
@@ -338,17 +408,19 @@ pub fn internal_statement_v1(
         SETTLEMENT_PARAMETER_ID_DOMAIN_V1,
         &[PRIVATE_SETTLEMENT_PROOF_PROFILE_DESCRIPTOR_V1],
     )?;
+    let relation_descriptor = if statement.account_funding.is_some() {
+        ATOMIC_PRIVATE_SETTLEMENT_ACCOUNT_RELATION_DESCRIPTOR_V1
+    } else {
+        ATOMIC_PRIVATE_SETTLEMENT_RELATION_DESCRIPTOR_V1
+    };
     let parameter_digest = context_digest_v1(
         SETTLEMENT_PARAMETER_DOMAIN_V1,
         &[
             PRIVATE_SETTLEMENT_PROOF_PROFILE_DESCRIPTOR_V1,
-            ATOMIC_PRIVATE_SETTLEMENT_RELATION_DESCRIPTOR_V1,
+            relation_descriptor,
         ],
     )?;
-    let verifier_digest = context_digest_v1(
-        SETTLEMENT_VERIFIER_DOMAIN_V1,
-        &[ATOMIC_PRIVATE_SETTLEMENT_RELATION_DESCRIPTOR_V1],
-    )?;
+    let verifier_digest = context_digest_v1(SETTLEMENT_VERIFIER_DOMAIN_V1, &[relation_descriptor])?;
     let schema_digest = context_digest_v1(
         SETTLEMENT_SCHEMA_DOMAIN_V1,
         &[PRIVATE_SETTLEMENT_PROOF_PROFILE_DESCRIPTOR_V1],
@@ -373,7 +445,9 @@ pub fn internal_statement_v1(
         pool_id: statement.pool_id,
         program_id: atomic_private_settlement_program_id_v1()?,
         action_digest: PrivacyActionDigestV1::new([0; 32]),
-        state_root: statement.old_root,
+        state_root: statement
+            .account_funding
+            .map_or(statement.old_root, |funding| funding.root),
         root_epoch: statement.old_epoch,
         nullifiers: statement.nullifiers.clone(),
         output_commitments: statement.output_commitments.clone(),
@@ -387,14 +461,28 @@ pub fn internal_statement_v1(
     Ok(internal)
 }
 
-pub fn relation_profile_v1(
-    manifest: &PrivateSettlementProofIntentV1,
+pub(super) fn relation_profile_v1<'a>(
+    manifest: impl Into<LegIntentV1<'a>>,
     statement: &PrivateSettlementProofStatementV1,
 ) -> Result<PrivateNoteRelationProfileV1, AtomicPrivateSettlementRelationErrorV1> {
-    Ok(PrivateNoteRelationProfileV1::exact_three_output_balanced(
+    let manifest = manifest.into();
+    let profile = PrivateNoteRelationProfileV1::exact_three_output_balanced(
         atomic_private_settlement_output_memo_digests_v1_for_intent(manifest, statement)?,
         statement.audit_input_commitment,
-    ))
+    );
+    match statement.account_funding {
+        None => Ok(profile),
+        // The three-output profile always binds a principal; a refusal is a broken invariant.
+        Some(funding) => profile
+            .for_account_principal(
+                *funding.commitment.as_bytes(),
+                iroha_data_model::nexus::account_bridge::private_settlement_retired_authority_v1(
+                    statement.network_id,
+                    funding.retirement_nonce,
+                ),
+            )
+            .ok_or(AtomicPrivateSettlementRelationErrorV1::Invariant),
+    }
 }
 
 /// Commit the exact two auditor-visible input openings used by the proof.
@@ -455,14 +543,53 @@ pub fn atomic_private_settlement_audit_input_commitment_v1(
         .map_err(|_| AtomicPrivateSettlementRelationErrorV1::InvalidAuditMaterial)
 }
 
-fn validate_audit_plaintext_against_statement_v1(
-    manifest: &PrivateSettlementProofIntentV1,
+pub(super) fn validate_audit_plaintext_against_statement_v1<'a>(
+    manifest: impl Into<LegIntentV1<'a>>,
     statement: &PrivateSettlementProofStatementV1,
     plaintext: &PrivateSettlementAuditPlaintextV1,
 ) -> Result<(), AtomicPrivateSettlementRelationErrorV1> {
-    plaintext
-        .validate_against_proof_intent(manifest)
+    let manifest = manifest.into();
+    match manifest {
+        LegIntentV1::Ordinary(intent) => plaintext.validate_against_proof_intent(intent),
+        LegIntentV1::Priced(intent) => {
+            // The priced identifier cannot be projected onto an ordinary intent.
+            // Bind the entire public statement to the validated priced terms,
+            // then use the same opening, authorization, asset, fee and
+            // reimbursement checks below. Only the sponsor is absent from the
+            // statement and must be compared directly with the intent.
+            manifest.validate()?;
+            validate_leg_terms_v1(manifest, statement)?;
+            if plaintext.account_batch.is_some()
+                || plaintext.network_id != statement.network_id
+                || plaintext.bundle_id != statement.bundle_id
+                || plaintext.sponsor != intent.material.sponsor
+            {
+                return Err(AtomicPrivateSettlementRelationErrorV1::InvalidAuditMaterial);
+            }
+            plaintext.validate()
+        }
+    }
+    .map_err(|_| AtomicPrivateSettlementRelationErrorV1::InvalidAuditMaterial)?;
+    let account_batch = plaintext
+        .account_batch
+        .as_ref()
+        .map(|batch| {
+            batch
+                .verify_principal(plaintext, manifest.material().legs.len())
+                .map(iroha_crypto::Hash::new)
+        })
+        .transpose()
         .map_err(|_| AtomicPrivateSettlementRelationErrorV1::InvalidAuditMaterial)?;
+    if account_batch
+        != statement
+            .account_funding
+            .map(|funding| funding.batch_digest)
+        || statement.account_funding.is_some_and(|funding| {
+            plaintext.inputs.first().map(|note| note.commitment) != Some(funding.commitment)
+        })
+    {
+        return Err(AtomicPrivateSettlementRelationErrorV1::InvalidAuditMaterial);
+    }
     let commitment = plaintext
         .commitment()
         .map_err(|_| AtomicPrivateSettlementRelationErrorV1::CanonicalEncoding)?;
@@ -637,7 +764,7 @@ pub(super) fn validate_wallet_authorizations_v1(
 /// without revealing a spending secret to ordinary committee validators.
 #[doc(hidden)]
 pub(super) fn validate_audit_openings_v1_for_intent(
-    manifest: &PrivateSettlementProofIntentV1,
+    manifest: LegIntentV1<'_>,
     statement: &PrivateSettlementProofStatementV1,
     plaintext: &PrivateSettlementAuditPlaintextV1,
 ) -> Result<(), AtomicPrivateSettlementRelationErrorV1> {
@@ -727,11 +854,12 @@ pub struct CompiledAtomicPrivateSettlementRelationV1 {
     pub(crate) profile: PrivateNoteRelationProfileV1,
 }
 
-pub fn compile_witness_v1(
-    manifest: &PrivateSettlementProofIntentV1,
+pub(super) fn compile_witness_v1<'a>(
+    manifest: impl Into<LegIntentV1<'a>>,
     statement: &PrivateSettlementProofStatementV1,
     witness: &AtomicPrivateSettlementProverWitnessV1,
 ) -> Result<CompiledAtomicPrivateSettlementRelationV1, AtomicPrivateSettlementRelationErrorV1> {
+    let manifest = manifest.into();
     validate_audit_openings_v1_for_intent(manifest, statement, &witness.audit_plaintext)?;
     let internal_statement = internal_statement_v1(manifest, statement)?;
     let profile = relation_profile_v1(manifest, statement)?;
@@ -862,8 +990,27 @@ pub fn validate_audit_openings_v1(
     manifest
         .validate()
         .map_err(|_| AtomicPrivateSettlementRelationErrorV1::InvalidManifest)?;
-    validate_audit_openings_v1_for_intent(&manifest.proof_intent(), statement, plaintext)
+    validate_audit_openings_v1_for_intent((&manifest.proof_intent()).into(), statement, plaintext)
 }
+
+/// Verify the auditor's note openings, authorizations and ciphertexts for a priced leg.
+///
+/// The caller checks the complete manifest, governance and authority. The same priced
+/// intent used by the APZ1 prover binds the opened notes to the swap and its terms.
+///
+/// # Errors
+/// Rejects malformed statement slots, account funding, or any mismatched opening.
+pub fn validate_priced_audit_openings_v1(
+    intent: &PricedSettlementIntentV1,
+    statement: &PrivateSettlementProofStatementV1,
+    plaintext: &PrivateSettlementAuditPlaintextV1,
+) -> Result<(), AtomicPrivateSettlementRelationErrorV1> {
+    statement
+        .validate()
+        .map_err(|_| AtomicPrivateSettlementRelationErrorV1::InvalidStatement)?;
+    validate_audit_openings_v1_for_intent(LegIntentV1::Priced(intent), statement, plaintext)
+}
+
 /// Derive fixed output memos from a fully validated complete manifest.
 /// # Errors
 /// Invalid manifest or statement.
@@ -875,7 +1022,10 @@ pub fn atomic_private_settlement_output_memo_digests_v1(
     manifest
         .validate()
         .map_err(|_| AtomicPrivateSettlementRelationErrorV1::InvalidManifest)?;
-    atomic_private_settlement_output_memo_digests_v1_for_intent(&manifest.proof_intent(), statement)
+    atomic_private_settlement_output_memo_digests_v1_for_intent(
+        (&manifest.proof_intent()).into(),
+        statement,
+    )
 }
 /// Derive an input cover memo from a fully validated complete manifest.
 /// # Errors
@@ -890,7 +1040,7 @@ pub fn atomic_private_settlement_dummy_input_memo_digest_v1(
         .validate()
         .map_err(|_| AtomicPrivateSettlementRelationErrorV1::InvalidManifest)?;
     atomic_private_settlement_dummy_input_memo_digest_v1_for_intent(
-        &manifest.proof_intent(),
+        (&manifest.proof_intent()).into(),
         statement,
         input_index,
         dummy_domain,
@@ -1049,6 +1199,94 @@ mod tests {
         });
         assert_eq!(position, 0);
         (nodes[0], path)
+    }
+
+    #[test]
+    fn account_relation_descriptor_selects_its_own_parameter_and_verifier_digests() {
+        let fixture = sidecar_fixture();
+        let intent = fixture.sidecar.manifest.proof_intent();
+        let plain = fixture.sidecar.payload.statement;
+        let mut account = plain.clone();
+        account.account_funding = Some(
+            iroha_data_model::nexus::account_bridge::PrivateSettlementFundingRootV1 {
+                batch_digest: iroha_crypto::Hash::new([0x41]),
+                commitment: PrivacyCommitmentV1::new([0x42; 32]),
+                retirement_nonce: [0x43; 32],
+                root: PrivacyRootV1::new([0x44; 32]),
+            },
+        );
+        let plain_internal = internal_statement_v1(&intent, &plain).expect("plain statement");
+        let account_internal = internal_statement_v1(&intent, &account).expect("account statement");
+        let known = |hex_digest: &str| -> [u8; 32] {
+            hex::decode(hex_digest)
+                .expect("hex")
+                .try_into()
+                .expect("32 bytes")
+        };
+        // Known answers: SHA-256 over the domain, the field count and each length-prefixed
+        // descriptor, recomputed outside Rust from the source constants.
+        assert_eq!(
+            <Sha256 as sha2::Digest>::digest(
+                ATOMIC_PRIVATE_SETTLEMENT_ACCOUNT_RELATION_DESCRIPTOR_V1
+            )
+            .as_slice(),
+            known("1d2a278fd5af43d1d23cc515655ba35aabea2fef2aa926d7a49082917fc940a5"),
+        );
+        for (internal, parameter, verifier) in [
+            (
+                &plain_internal,
+                "eaf9459439d80c2758232765cb82f6badbc6f3292e6fdaefa3000531a6799743",
+                "a5a216af314cc09391d5adb3b57f147aad68a19a9cd4ffa04d1d454557dcd2cf",
+            ),
+            (
+                &account_internal,
+                "9be0241098ea1601e5bdaa5bbb01b6dc10e95eaa642eb0a51f60ee688a8978eb",
+                "e9609845cb4b20568880197d234d2c1cdc73891661417e53753d6a5e25467b14",
+            ),
+        ] {
+            assert_eq!(
+                internal.context.parameter_digest,
+                PrivacyParameterDigestV1::new(known(parameter))
+            );
+            assert_eq!(
+                internal.context.verifier_digest,
+                PrivacyVerifierDigestV1::new(known(verifier))
+            );
+        }
+        // Only the relation-specific digests and the membership root differ.
+        assert_eq!(
+            plain_internal.context.parameter_id,
+            account_internal.context.parameter_id
+        );
+        assert_eq!(
+            plain_internal.context.statement_schema_digest,
+            account_internal.context.statement_schema_digest
+        );
+        assert_eq!(
+            plain_internal.context.engine_manifest_digest,
+            account_internal.context.engine_manifest_digest
+        );
+        assert_ne!(
+            plain_internal.context.transaction_intent_digest,
+            account_internal.context.transaction_intent_digest,
+            "the funding root is part of the statement bytes"
+        );
+        assert_eq!(plain_internal.state_root, plain.old_root);
+        assert_eq!(account_internal.state_root, PrivacyRootV1::new([0x44; 32]));
+        let profile = relation_profile_v1(&intent, &account).expect("account profile");
+        assert_eq!(
+            profile,
+            relation_profile_v1(&intent, &plain)
+                .expect("plain profile")
+                .for_account_principal(
+                    [0x42; 32],
+                    iroha_data_model::nexus::account_bridge::private_settlement_retired_authority_v1(
+                        account.network_id,
+                        [0x43; 32],
+                    ),
+                )
+                .expect("the three-output profile binds a principal")
+        );
     }
 
     #[test]
@@ -1345,6 +1583,42 @@ mod tests {
             validate_audit_openings_v1(&fixture.sidecar.manifest, &statement, &plaintext),
             Err(AtomicPrivateSettlementRelationErrorV1::InvalidAuditMaterial),
             "the auditor must match the capsule openings to the AIR input binding"
+        );
+    }
+
+    #[test]
+    fn audit_plaintext_and_statement_must_agree_on_the_account_plan() {
+        let fixture = sidecar_fixture();
+        let intent = fixture.sidecar.manifest.proof_intent();
+        let statement = fixture.sidecar.payload.statement;
+        validate_audit_plaintext_against_statement_v1(&intent, &statement, &fixture.plaintext)
+            .expect("note-funded fixture: no plan on either side");
+        // A funded statement whose capsule carries no ordinary-account plan.
+        let mut funded = statement.clone();
+        funded.account_funding = Some(
+            iroha_data_model::nexus::account_bridge::PrivateSettlementFundingRootV1 {
+                batch_digest: iroha_crypto::Hash::new([0x41]),
+                commitment: fixture.plaintext.inputs[0].commitment,
+                retirement_nonce: [0x43; 32],
+                root: PrivacyRootV1::new([0x44; 32]),
+            },
+        );
+        assert_eq!(
+            validate_audit_plaintext_against_statement_v1(&intent, &funded, &fixture.plaintext),
+            Err(AtomicPrivateSettlementRelationErrorV1::InvalidAuditMaterial)
+        );
+        // A capsule plan that the note-funded statement does not carry.
+        let mut planned = fixture.plaintext.clone();
+        planned.account_batch = Some(
+            iroha_data_model::nexus::account_bridge::PrivateSettlementAccountBatchV1 {
+                network_id: planned.network_id,
+                debits: Vec::new(),
+                credits: Vec::new(),
+            },
+        );
+        assert_eq!(
+            validate_audit_plaintext_against_statement_v1(&intent, &statement, &planned),
+            Err(AtomicPrivateSettlementRelationErrorV1::InvalidAuditMaterial)
         );
     }
 

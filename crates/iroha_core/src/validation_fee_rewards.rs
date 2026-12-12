@@ -175,6 +175,14 @@ fn pending_key(
 ) -> Result<StatePath, Error> {
     state_key(binding, &format!("Pending/{period:020}"))
 }
+/// A closed calendar month without recorded service has no authorized payees.
+/// Its original proceeds remain reserved, outside the ordered conversion queue.
+fn unserved_key(
+    binding: &ValidationFeeTreasuryPayoutBindingV1,
+    period: u64,
+) -> Result<StatePath, Error> {
+    state_key(binding, &format!("Unserved/{period:020}"))
+}
 fn service_key(
     binding: &ValidationFeeTreasuryPayoutBindingV1,
     period: u64,
@@ -233,6 +241,9 @@ fn first_pending(
         .ok_or_else(|| fail("malformed pending key"))?
         .parse::<u64>()
         .map_err(|_| fail("malformed pending period"))?;
+    if *key != pending_key(binding, period)? {
+        return Err(fail("noncanonical pending reward key"));
+    }
     let amount: u64 = norito::decode_canonical(bytes)
         .map_err(|error| norito_decode_attempt_error(error, |error| fail(error.to_string())))
         .map_err(|error| stx.world.attempt_error_to_instruction_error(error))?;
@@ -240,6 +251,32 @@ fn first_pending(
         return Err(fail("zero pending credit must be pruned"));
     }
     Ok(Some((period, amount)))
+}
+
+/// Move at most one month per block, after the complete parent service capture.
+/// A later month can then convert without reading any older unserved records.
+fn retain_unserved_month(
+    stx: &mut StateTransaction<'_, '_>,
+    binding: &ValidationFeeTreasuryPayoutBindingV1,
+) -> Result<(), Error> {
+    let Some((period, amount)) = first_pending(stx, binding)? else {
+        return Ok(());
+    };
+    if period >= earning_month(stx.block_unix_timestamp_ms())?
+        || read_state(stx, binding)?.service_height != stx.block_height().saturating_sub(1)
+        || !service_weights(stx, binding, period)?.is_empty()
+    {
+        return Ok(());
+    }
+    let key = unserved_key(binding, period)?;
+    if earning_month(period)? != period || stx.world.smart_contract_state.get(&key).is_some() {
+        return Err(fail("unserved reward month is noncanonical or duplicated"));
+    }
+    write(stx, key, &amount)?;
+    stx.world
+        .smart_contract_state
+        .remove(pending_key(binding, period)?);
+    Ok(())
 }
 fn active_bindings_at_height(
     stx: &StateTransaction<'_, '_>,
@@ -697,7 +734,14 @@ pub(crate) fn credit_collected_fee(
     let binding = &binding;
     let result = (|| {
         let mut state = read_state(stx, binding)?;
-        let key = pending_key(binding, earning_period_start_ms)?;
+        // Idle-wallet catch-up can add more credits after a month has been
+        // classified. Keep the entire original month in one custody row.
+        let unserved = unserved_key(binding, earning_period_start_ms)?;
+        let key = if stx.world.smart_contract_state.get(&unserved).is_some() {
+            unserved
+        } else {
+            pending_key(binding, earning_period_start_ms)?
+        };
         let credit = read::<u64>(stx, &key)?
             .unwrap_or(0)
             .checked_add(collected_minor)
@@ -1113,12 +1157,60 @@ pub(crate) fn ensure_reward_custody_debit(
     )
     .map_err(|error| stx.world.attempt_error_to_instruction_error(error))
 }
+/// Replay protection follows the original beneficiary through account recovery.
+/// Only the compacted count survives in the absence of hot claim receipts.
+#[derive(Debug, Clone, norito::Encode, norito::Decode, norito::NoritoSchema)]
+#[norito_schema(name = "iroha_core::validation_fee_rewards::BeneficiaryClaimSequence")]
+struct BeneficiaryClaimSequence {
+    beneficiary_id: AccountId,
+    next: u64,
+    compacted: u64,
+}
+
+fn claim_sequence_key(
+    binding: &ValidationFeeTreasuryPayoutBindingV1,
+    original: &AccountId,
+) -> Result<StatePath, Error> {
+    state_key(
+        binding,
+        &format!(
+            "ClaimSequence/{}",
+            hex::encode(Hash::new(original.to_string().as_bytes()).as_ref())
+        ),
+    )
+}
+
+fn claim_sequence(
+    world: &impl WorldReadOnly,
+    binding: &ValidationFeeTreasuryPayoutBindingV1,
+    original: &AccountId,
+) -> Result<BeneficiaryClaimSequence, ExecutionAttemptError<Error>> {
+    let key = claim_sequence_key(binding, original)?;
+    match read_from_world::<BeneficiaryClaimSequence>(world, &key)? {
+        None => Ok(BeneficiaryClaimSequence {
+            beneficiary_id: original.clone(),
+            next: 0,
+            compacted: 0,
+        }),
+        Some(sequence)
+            if sequence.beneficiary_id == *original
+                && sequence.next > 0
+                && sequence.compacted <= sequence.next =>
+        {
+            Ok(sequence)
+        }
+        Some(_) => Err(fail("noncanonical beneficiary claim sequence").into()),
+    }
+}
+
 /// One exact fee payment preflighted before any reward claim mutation.
 pub(crate) struct PreparedFeeRewardClaim {
     binding: ValidationFeeTreasuryPayoutBindingV1,
     plan: PublicLaneFeeRewardClaimV1,
     credit_key: StatePath,
     receipt_key: StatePath,
+    receipt_sequence: u64,
+    beneficiary_after: BeneficiaryClaimSequence,
     state_after: ValidationFeeRewardsState,
     amount_minor: u128,
 }
@@ -1180,6 +1272,7 @@ fn observed_fee_reward_claim(
         &source_asset,
         &quantity(balance, 9)?,
     )?;
+    let mut beneficiary_after = claim_sequence(world, &binding, &original)?;
     let plan = PublicLaneFeeRewardClaimV1 {
         lifecycle_seal: binding
             .lifecycle_seal()
@@ -1189,12 +1282,13 @@ fn observed_fee_reward_claim(
         source_asset,
         destination_asset: AssetId::new(binding.xor_asset_id.clone(), account.clone()),
         amount: quantity(amount_minor, 9)?,
-        expected_claim_sequence: state_after.next_claim,
+        expected_claim_sequence: beneficiary_after.next,
     };
     if !plan.has_canonical_shape(account) {
         return Err(fail("fee reward claim does not name canonical custody assets").into());
     }
-    let receipt_key = state_key(&binding, &format!("Claim/{}", state_after.next_claim))?;
+    let receipt_sequence = state_after.next_claim;
+    let receipt_key = state_key(&binding, &format!("Claim/{receipt_sequence}"))?;
     if world.smart_contract_state().get(&receipt_key).is_some() {
         return Err(fail("duplicate reward claim receipt").into());
     }
@@ -1206,11 +1300,17 @@ fn observed_fee_reward_claim(
         .next_claim
         .checked_add(1)
         .ok_or_else(|| fail("claim sequence exhausted"))?;
+    beneficiary_after.next = beneficiary_after
+        .next
+        .checked_add(1)
+        .ok_or_else(|| fail("beneficiary claim sequence exhausted"))?;
     Ok(Some(PreparedFeeRewardClaim {
         binding,
         plan,
         credit_key,
         receipt_key,
+        receipt_sequence,
+        beneficiary_after,
         state_after,
         amount_minor,
     }))
@@ -1244,13 +1344,15 @@ pub(crate) fn claim_fee_rewards(
         plan,
         credit_key,
         receipt_key,
+        receipt_sequence,
+        beneficiary_after,
         state_after,
         amount_minor,
     } = claim;
     let receipt = ValidationFeeRewardClaim {
         beneficiary_id: plan.beneficiary_id,
         beneficiary_revision: plan.beneficiary_revision,
-        sequence: plan.expected_claim_sequence,
+        sequence: receipt_sequence,
         account_id: plan.destination_asset.account().clone(),
         xor_minor: amount_minor,
         claimed_at_height: stx.block_height(),
@@ -1259,7 +1361,9 @@ pub(crate) fn claim_fee_rewards(
     };
     // All credit, sequence, custody and owner checks completed before the public
     // claim's first mutation. Failure here rejects the whole enclosing transaction.
+    let sequence_key = claim_sequence_key(&binding, &beneficiary_after.beneficiary_id)?;
     write(stx, receipt_key, &receipt)?;
+    write(stx, sequence_key, &beneficiary_after)?;
     stx.world.smart_contract_state.remove(credit_key);
     save_state(stx, &binding, &state_after)?;
     Transfer::<Asset, Quantity, iroha_data_model::account::Account>::asset_quantity(
@@ -1329,6 +1433,27 @@ pub(crate) fn process_finalized_service(
             "validation fee reward exposure capture failed: {error}"
         ))
     })?;
+    // Use the same parent cut as the stake weights. Later exits, account
+    // recovery and new tenures cannot reprice already authenticated service.
+    let mut commissions = BTreeMap::new();
+    for (lane, accounts) in &serviced_validators {
+        for account in accounts {
+            let key = (*lane, account.clone());
+            let record = block
+                .world
+                .public_lane_validators
+                .get_before_block(&key)
+                .ok_or_else(|| {
+                    crate::state::ExecutionOutputAttemptError::Owner(
+                        "missing serviced validator".into(),
+                    )
+                })?;
+            let terms = iroha_data_model::nexus::DelegationTerms::read(&record.metadata).map_err(
+                |reason| crate::state::ExecutionOutputAttemptError::Owner(reason.into()),
+            )?;
+            commissions.insert(key, terms.map_or(0, |terms| terms.commission_bps));
+        }
+    }
     let mut stx = block.try_transaction()?;
     let result = (|| -> Result<(), Error> {
         let period = earning_month(parent.timestamp_ms())?;
@@ -1354,12 +1479,18 @@ pub(crate) fn process_finalized_service(
             let accounts = serviced_validators.get(&owner_lane).into_iter().flatten();
             let mut snapshot = service_snapshot(&stx, &binding, period)?;
             for account in accounts {
-                let stakes = prior_stakes
+                let mut stakes = prior_stakes
                     .get(&(owner_lane, account.clone()))
                     .cloned()
                     .unwrap_or_default();
                 let original = beneficiary::root(&stx, &binding, account)?;
-                exposure::record_service(&mut stx, &binding, period, &original, stakes)?;
+                exposure::operator_stake_identity(&mut stakes, account, &original)?;
+                let rate = commissions
+                    .get(&(owner_lane, account.clone()))
+                    .ok_or_else(|| fail("missing authenticated validator commission"))?;
+                exposure::record_priced_service(
+                    &mut stx, &binding, period, &original, stakes, *rate,
+                )?;
                 let count = snapshot.service_blocks.entry(original).or_default();
                 *count = count
                     .checked_add(1)

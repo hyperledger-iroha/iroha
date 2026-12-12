@@ -8,6 +8,9 @@ use iroha_primitives::numeric::Quantity;
 use iroha_schema::IntoSchema;
 use norito::codec::{Decode, Encode};
 use std::collections::BTreeMap;
+mod delegation;
+mod lots;
+pub use delegation::DelegationTerms;
 /// Signature scope for exact staking effects, including network-independent genesis templates.
 #[derive(
     Debug,
@@ -267,7 +270,7 @@ pub struct PublicLaneFeeRewardClaimV1 {
     pub destination_asset: AssetId,
     /// Complete positive reserved credit observed before signing.
     pub amount: Quantity,
-    /// Exact next receipt sequence observed before signing.
+    /// Number of prior successful claims by this original beneficiary, across owner revisions.
     pub expected_claim_sequence: u64,
 }
 
@@ -348,8 +351,8 @@ pub struct PublicLaneValidatorRecord {
     pub total_stake: Quantity,
     /// Portion of stake supplied by the validator.
     pub self_stake: Quantity,
-    /// Descriptive metadata such as endpoints and jurisdiction flags.
-    /// Commission is zero; metadata cannot change reward allocation.
+    /// Immutable signed nomination terms (see [`DelegationTerms`]) and descriptive metadata.
+    /// Without both reserved fields the validator accepts only self-stake.
     pub metadata: Metadata,
     /// Current lifecycle state of the validator.
     pub status: PublicLaneValidatorStatus,
@@ -388,6 +391,10 @@ pub enum PublicLaneValidatorStatus {
     Exited,
     /// Validator was slashed; slash ids help correlate telemetry/audits.
     Slashed(Hash),
+    /// A credentialed global preparation lacked this seat's proof at the cutoff.
+    /// Its target epoch identifies the certified cancellation. The peer must renew
+    /// consent for later draws. Any current voting and liability duties continue.
+    AwaitingReadiness(u64),
 }
 /// Per-staker bonded stake record.
 #[derive(Debug, Clone, PartialEq, Eq, Encode, Decode, IntoSchema, norito::NoritoSchema)]
@@ -401,9 +408,11 @@ pub struct PublicLaneStakeShare {
     pub staker: AccountId,
     /// Amount of stake currently bonded.
     pub bonded: Quantity,
+    /// Outstanding principal by inclusive first liable root height.
+    pub lots: BTreeMap<u64, Quantity>,
     /// Pending unbonding requests keyed by client-supplied identifier.
     pub pending_unbonds: BTreeMap<Hash, PublicLaneUnbonding>,
-    /// Optional metadata for dashboards or wallet hints.
+    /// Third-party positions retain the exact signed registration terms and any wallet hints.
     pub metadata: Metadata,
 }
 /// Pending unbond request tracked on-ledger.
@@ -414,6 +423,8 @@ pub struct PublicLaneUnbonding {
     pub request_id: Hash,
     /// Amount scheduled for release.
     pub amount: Quantity,
+    /// Principal retains its original liability starts through unbonding and slashes.
+    pub lots: BTreeMap<u64, Quantity>,
     /// Unix timestamp (ms) when the withdrawal can be finalised.
     pub release_at_ms: u64,
     /// Inclusive final offence height underwritten by this retained custody.
@@ -441,7 +452,7 @@ pub struct PublicLanePendingReward {
     pub beneficiary_id: AccountId,
     /// Authenticated recovery revision of the current owner.
     pub beneficiary_revision: u64,
-    /// Exact next claim receipt sequence.
+    /// Next claim sequence for this original beneficiary, independent of other payees.
     pub expected_claim_sequence: u64,
     /// Commitment to the governed funding and custody lifecycle.
     pub lifecycle_seal: [u8; 32],
@@ -459,6 +470,7 @@ mod tests {
         validator: AccountId,
         staker: AccountId,
         bonded: Numeric,
+        lots: BTreeMap<u64, Quantity>,
         pending_unbonds: BTreeMap<Hash, PublicLaneUnbonding>,
         metadata: Metadata,
     }
@@ -474,6 +486,7 @@ mod tests {
             validator: account(0x41),
             staker: account(0x42),
             bonded: Numeric::new(-1_i32, 0),
+            lots: BTreeMap::new(),
             pending_unbonds: BTreeMap::new(),
             metadata: Metadata::default(),
         };

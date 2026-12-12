@@ -6,6 +6,7 @@ import {
   normalizeCryptoAlgorithm,
 } from "./crypto.js";
 import { ToriiClient } from "./toriiClient.js";
+import { isIdempotentSubmissionRejection } from "./toriiErrors.js";
 import {
   _createNoritoInstructionApi,
   exactFinalizeElectionTallyJson,
@@ -3807,7 +3808,8 @@ export function buildRemoveSmartContractBytesTransaction(input, options = {}) {
 
 /**
  * Submit an exact canonical VersionedSignedTransaction V1 wire and optionally
- * wait for authoritative Applied finality.
+ * wait for authoritative Applied finality. When waiting, a duplicate HTTP 409
+ * for the same transaction supplies no receipt and returns `submission: null`.
  * @param {ToriiClient} client
  * @param {ArrayBufferView | ArrayBuffer | Buffer} signedTransaction
  * @param {{ waitForCommit?: boolean, pollIntervalMs?: number, timeoutMs?: number, networkId?: import("./networkId.js").NetworkId, privateKey?: ArrayBufferView | ArrayBuffer | Buffer }} [options]
@@ -3821,6 +3823,7 @@ export async function submitSignedTransaction(
   if (!(client instanceof ToriiClient)) {
     throw new TypeError("client must be an instance of ToriiClient");
   }
+  ToriiClient._requirePlainObject(options, "submitSignedTransaction options");
   rejectRetiredTransactionFinalityFields(options, "options");
   for (const field of RETIRED_TRANSACTION_DOMAIN_FIELDS) {
     if (Object.prototype.hasOwnProperty.call(options, field)) {
@@ -3829,6 +3832,15 @@ export async function submitSignedTransaction(
       );
     }
   }
+  // Validate and retain the wait policy before signing or sending any bytes.
+  const { waitForCommit = false, pollIntervalMs, timeoutMs } = options;
+  if (typeof waitForCommit !== "boolean") {
+    throw new TypeError("submitSignedTransaction options.waitForCommit must be boolean");
+  }
+  const pollOptions = ToriiClient._normalizeTransactionStatusPollOptions(
+    { intervalMs: pollIntervalMs ?? 500, timeoutMs: timeoutMs ?? 30_000 },
+    "submitSignedTransaction options",
+  );
   let txBuffer = toBuffer(signedTransaction);
   if (Object.prototype.hasOwnProperty.call(options, "privateKey")) {
     txBuffer = resignSignedTransaction.call(
@@ -3839,22 +3851,19 @@ export async function submitSignedTransaction(
     );
   }
   const hashHex = hashSignedTransaction.call(this, txBuffer);
-  const submission = await client.submitTransaction(txBuffer);
+  let submission = null;
+  try {
+    submission = await client.submitTransaction(txBuffer);
+  } catch (error) {
+    if (!waitForCommit || !isIdempotentSubmissionRejection(error)) throw error;
+  }
 
-  if (!options.waitForCommit) {
+  if (!waitForCommit) {
     return { hash: hashHex, submission };
   }
 
-  const status = await waitForAuthoritativeApplied(client, hashHex, options);
+  const status = await client.waitForTransactionStatus(hashHex, pollOptions);
   return { hash: hashHex, submission, status };
-}
-
-async function waitForAuthoritativeApplied(client, hashHex, options) {
-  const pollOptions = {
-    intervalMs: options.pollIntervalMs ?? 500,
-    timeoutMs: options.timeoutMs ?? 30_000,
-  };
-  return client.waitForTransactionStatus(hashHex, pollOptions);
 }
 
 /** @internal Source-level test facade; intentionally absent from package exports. */

@@ -334,5 +334,7 @@ The [Kaigi lifecycle gate](kaigi_four_validator_lifecycle_v1.md) covers real
 governed-key, authorization and usage instructions on four validators, typed
 rejection, retained participation and cold restarts. A local debug run passed
 subject-specific concurrent joins, authenticated admission, eviction, SDK group
-delivery and two validator restarts. Call expiry and relay leases still need
-four-peer coverage. Release evidence requires the final signed candidate.
+delivery, call expiry, relay lease renewal and expiry, key rotation, retirement
+and two validator restarts. The SDK verified private roster proofs separately
+with simulated HTTP delivery. Live keyed State reads and SoraNet media transport
+remain open. Release evidence requires the final signed candidate.

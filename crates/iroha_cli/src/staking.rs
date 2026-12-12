@@ -45,7 +45,7 @@ pub enum Command {
     Register(RegisterArgs),
     /// Admit a consented validator on a stake-elected lane; fresh global admission requires an epoch key transition
     RegisterCandidate(RegisterCandidateArgs),
-    /// Rebind an existing validator to a replacement consensus peer
+    /// Rebind a pending validator or renew a missed readiness proof for a future draw
     Rebind(RebindArgs),
     /// Activate a pending validator once its scheduled activation height is reached
     Activate(ActivateArgs),
@@ -111,7 +111,7 @@ pub struct RegisterArgs {
     /// Exact initial self-bond quantity.
     #[arg(long, value_name = "QUANTITY")]
     pub initial_stake: iroha_primitives::numeric::Quantity,
-    /// Optional metadata JSON (Norito JSON object)
+    /// Metadata JSON. To accept nominations include delegation_limit_xor_minor and operator_commission_bps.
     #[arg(long, value_name = "PATH")]
     pub metadata: Option<PathBuf>,
     /// Norito JSON `PublicLaneMonetaryPlanV1` with exact signed custody and transfer bindings
@@ -153,6 +153,8 @@ impl RegisterArgs {
             "--monetary-plan must bind the registration source account, initial stake and registration precondition"
         );
         let metadata = load_metadata(self.metadata.as_ref())?;
+        iroha_data_model::nexus::DelegationTerms::read(&metadata)
+            .map_err(|reason| eyre::eyre!("{reason}"))?;
         Ok(RegisterPublicLaneValidator {
             lane_id,
             validator,
@@ -242,6 +244,9 @@ pub struct RebindArgs {
     /// Stored current peer binding being replaced
     #[arg(long, value_name = "PEER_ID")]
     pub previous_peer_id: PeerId,
+    /// Certified cancellation block hash to renew an AwaitingReadiness global peer
+    #[arg(long, value_name = "BLOCK_HASH")]
+    pub readiness_cutoff_hash: Option<iroha_crypto::HashOf<iroha::data_model::block::BlockHeader>>,
 }
 impl Run for RebindArgs {
     fn run<C: RunContext>(self, context: &mut C) -> Result<()> {
@@ -261,14 +266,28 @@ impl Run for RebindArgs {
             peer_id.public_key() == key_pair.public_key(),
             "--peer-id does not match --peer-private-key-file"
         );
-        let authorization = PublicLanePeerBindingAuthorization::new(
-            self.network_id,
-            lane_id,
-            validator.clone(),
-            peer_id.clone(),
-            self.activation_height,
-            self.previous_peer_id,
-        );
+        let authorization = if let Some(cutoff) = self.readiness_cutoff_hash {
+            eyre::ensure!(
+                lane_id == LaneId::SINGLE && self.previous_peer_id == peer_id,
+                "--readiness-cutoff-hash requires the same global peer and previous peer"
+            );
+            PublicLanePeerBindingAuthorization::renew_readiness(
+                self.network_id,
+                validator.clone(),
+                peer_id.clone(),
+                self.activation_height,
+                cutoff,
+            )
+        } else {
+            PublicLanePeerBindingAuthorization::new(
+                self.network_id,
+                lane_id,
+                validator.clone(),
+                peer_id.clone(),
+                self.activation_height,
+                self.previous_peer_id,
+            )
+        };
         let signature = SignatureOf::try_new(key_pair.private_key(), &authorization)
             .wrap_err("failed to sign validator binding with the replacement peer key")?;
         let instruction =
@@ -332,7 +351,7 @@ pub struct BondArgs {
     /// Exact positive stake quantity to lock
     #[arg(long, value_name = "QUANTITY")]
     pub amount: iroha_primitives::numeric::Quantity,
-    /// Optional stake-share metadata JSON (Norito JSON object)
+    /// For nominations sign the exact delegation_limit_xor_minor and operator_commission_bps from registration.
     #[arg(long, value_name = "PATH")]
     pub metadata: Option<PathBuf>,
     /// Norito JSON `PublicLaneMonetaryPlanV1` with exact signed custody and transfer bindings
@@ -357,6 +376,14 @@ impl Run for BondArgs {
             "--monetary-plan must bind the staker source account, amount and bond precondition"
         );
         let metadata = load_metadata(self.metadata.as_ref())?;
+        if staker != validator {
+            let terms = iroha_data_model::nexus::DelegationTerms::read(&metadata)
+                .map_err(|reason| eyre::eyre!("{reason}"))?;
+            eyre::ensure!(
+                terms.is_some(),
+                "nomination requires the validator's signed delegation terms in --metadata"
+            );
+        }
         let instruction: InstructionBox = BondPublicLaneStake {
             lane_id: LaneId::new(self.lane_id),
             validator,
@@ -700,6 +727,7 @@ mod tests {
     fn unbond_plan(staker: AccountId, request_id: Hash) -> PublicLaneMonetaryPlanV1 {
         let request = iroha::data_model::nexus::PublicLaneUnbonding {
             request_id,
+            lots: [(1, 1_u64.into())].into(),
             amount: 1_u64.into(),
             release_at_ms: 1000,
             slashable_through_height: 1,
@@ -920,7 +948,7 @@ mod tests {
             "--lane-id",
             "0",
             "--validator",
-            &alice_literal(),
+            &crate::fallback_config().account.canonical_i105().unwrap(),
             "--amount",
             "9007199254740993.000000001",
         ])
@@ -928,7 +956,7 @@ mod tests {
         let mut context = TestContext::new();
         let expected: InstructionBox = BondPublicLaneStake {
             lane_id: LaneId::SINGLE,
-            validator: ALICE_ID.clone(),
+            validator: context.cfg.account.clone(),
             staker: context.cfg.account.clone(),
             monetary_plan: plan,
             amount: "9007199254740993.000000001".parse().expect("exact amount"),
@@ -939,10 +967,34 @@ mod tests {
         assert_eq!(context.submitted, Some(vec![expected]));
     }
     #[test]
+    fn nomination_without_operator_terms_never_reaches_submission() {
+        let plan = bond_plan(BOB_ID.clone(), "1");
+        let file = plan_file(&plan);
+        let command = parse_command(&[
+            "bond",
+            "--monetary-plan",
+            file.path().to_str().unwrap(),
+            "--lane-id",
+            "7",
+            "--validator",
+            &alice_literal(),
+            "--staker",
+            &BOB_ID.canonical_i105().unwrap(),
+            "--amount",
+            "1",
+        ])
+        .unwrap();
+        let mut context = TestContext::new();
+        let error = command.run(&mut context).unwrap_err();
+        assert!(error.to_string().contains("delegation terms"));
+        assert!(context.submitted.is_none());
+    }
+
+    #[test]
     fn bond_preserves_explicit_staker_and_metadata() {
         let delegator = BOB_ID.canonical_i105().expect("canonical delegator I105");
         let metadata_file = tempfile::NamedTempFile::new().expect("metadata file");
-        fs::write(metadata_file.path(), r#"{"purpose":"delegation"}"#).expect("write metadata");
+        fs::write(metadata_file.path(), r#"{"purpose":"delegation","delegation_limit_xor_minor":1000000000,"operator_commission_bps":500}"#).expect("write metadata");
         let plan = bond_plan(BOB_ID.clone(), "0.125");
         let file = plan_file(&plan);
         let command = parse_command(&[
@@ -968,7 +1020,7 @@ mod tests {
             staker: BOB_ID.clone(),
             monetary_plan: plan,
             amount: "0.125".parse().expect("exact amount"),
-            metadata: norito::json::from_str(r#"{"purpose":"delegation"}"#)
+            metadata: norito::json::from_str(r#"{"purpose":"delegation","delegation_limit_xor_minor":1000000000,"operator_commission_bps":500}"#)
                 .expect("expected metadata"),
         }
         .into();
@@ -1213,6 +1265,58 @@ mod tests {
     }
     #[cfg(unix)]
     #[test]
+    fn rebind_renews_the_same_peer_for_the_certified_cutoff() {
+        let key = KeyPair::try_from_seed(vec![0x95; 32], Algorithm::BlsNormal).unwrap();
+        let file = tempfile::NamedTempFile::new().unwrap();
+        fs::write(
+            file.path(),
+            iroha_crypto::ExposedPrivateKey(key.private_key().clone()).to_string(),
+        )
+        .unwrap();
+        let peer = PeerId::new(key.public_key().clone());
+        let mut context = TestContext::new();
+        let network = context.cfg.network_id;
+        let hash = Hash::new(b"cancelled target");
+        let command = parse_command(&[
+            "rebind",
+            "--lane-id",
+            "0",
+            "--validator",
+            &alice_literal(),
+            "--peer-id",
+            &peer.to_string(),
+            "--previous-peer-id",
+            &peer.to_string(),
+            "--activation-height",
+            "1",
+            "--network-id",
+            &network.to_string(),
+            "--readiness-cutoff-hash",
+            &hash.to_string(),
+            "--peer-private-key-file",
+            file.path().to_str().unwrap(),
+        ])
+        .unwrap();
+        command.run(&mut context).unwrap();
+        let submitted = context.submitted.unwrap();
+        let instruction = submitted[0]
+            .as_any()
+            .downcast_ref::<RebindPublicLaneValidatorPeer>()
+            .unwrap();
+        let expected = PublicLanePeerBindingAuthorization::renew_readiness(
+            network,
+            ALICE_ID.clone(),
+            peer,
+            1,
+            iroha_crypto::HashOf::from_untyped_unchecked(hash),
+        );
+        instruction
+            .peer_signature
+            .verify(key.public_key(), &expected)
+            .unwrap();
+    }
+    #[cfg(unix)]
+    #[test]
     fn rebind_signs_replacement_peer_consent() {
         let key_pair = KeyPair::try_from_seed(vec![0x94; 32], Algorithm::BlsNormal)
             .expect("replacement peer key");
@@ -1388,6 +1492,7 @@ mod tests {
             peer_private_key_file: PathBuf::from("/unused/peer.key"),
             activation_height: 1,
             previous_peer_id: valid_peer_id_literal().parse().expect("previous peer"),
+            readiness_cutoff_hash: None,
         };
         let mut context = TestContext::new();
         let err = args
@@ -1411,6 +1516,7 @@ mod tests {
             peer_private_key_file: PathBuf::from("/unused/peer.key"),
             activation_height: 1,
             previous_peer_id: valid_peer_id_literal().parse().expect("previous peer"),
+            readiness_cutoff_hash: None,
         };
         let mut context = TestContext::new();
         let error = args.run(&mut context).expect_err("wrong network must fail");

@@ -3347,7 +3347,7 @@ pub async fn handler_bundle_submit(
             let reserved =
                 iroha_data_model::nexus::private_settlement_required_continuation_bytes_v1(
                     &transaction,
-                    &register.barrier,
+                    register,
                 )
                 .map_err(|_| invalid())?;
             if reserved > config.max_carrier_bytes {
@@ -3875,17 +3875,16 @@ mod tests {
             certificates,
         )
         .unwrap();
+        let register = RegisterAtomicPrivateSettlementPrepareV1::new(barrier);
         let transaction = TransactionBuilder::new(
-            barrier.manifest.network_id,
+            register.barrier.manifest.network_id,
             sponsor.clone(),
-            barrier.manifest.public_fee_intent.clone(),
+            register.barrier.manifest.public_fee_intent.clone(),
         )
-        .with_instructions([RegisterAtomicPrivateSettlementPrepareV1::new(
-            barrier.clone(),
-        )])
+        .with_instructions([register.clone()])
         .sign(key.private_key());
         let reserved =
-            private_settlement_required_continuation_bytes_v1(&transaction, &barrier).unwrap();
+            private_settlement_required_continuation_bytes_v1(&transaction, &register).unwrap();
         assert!(u64::try_from(transaction.canonical_frame_len().unwrap()).unwrap() < reserved);
 
         let pool = app.state.view().execution_budget();

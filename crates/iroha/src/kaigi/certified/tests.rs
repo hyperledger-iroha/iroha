@@ -235,7 +235,7 @@ async fn certified_signers_allow_media_and_any_failed_refresh_revokes_the_view()
     gateway.push(&forged_domain);
     assert!(matches!(
         reader.refresh(&first, &schema).await,
-        Err(CertifiedRosterError::Proof)
+        Err(CertifiedRosterError::Proof(_))
     ));
     gateway.push(&domain);
     gateway.push(&accounts);
@@ -254,7 +254,7 @@ async fn certified_signers_allow_media_and_any_failed_refresh_revokes_the_view()
     gateway.push(&forged);
     assert!(matches!(
         reader.refresh(&first, &schema).await,
-        Err(CertifiedRosterError::Proof)
+        Err(CertifiedRosterError::Proof(_))
     ));
     assert!(matches!(
         reader.view(),

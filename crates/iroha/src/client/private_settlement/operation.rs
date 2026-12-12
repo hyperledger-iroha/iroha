@@ -52,6 +52,7 @@ const MAX_COMMIT_COLLECTION_REPEATS: u32 = 64;
 #[derive(Clone)]
 pub struct PrivateSettlementRequest(Arc<Prepared>);
 struct Prepared {
+    account_batch: Option<iroha_data_model::nexus::account_bridge::PrivateSettlementAccountBatchV1>,
     materials: Vec<PrivateSettlementProvisionalLegMaterialV1>,
     endpoints: Vec<Vec<Url>>,
     /// The caller's local allowance for any signed carrier's canonical frame.
@@ -106,7 +107,69 @@ impl PrivateSettlementRequest {
         max_carrier_bytes: u64,
         max_register_carrier_bytes: u64,
     ) -> std::result::Result<Self, PrivateSettlementError> {
+        Self::with_register_limit_and_account_batch(
+            materials,
+            endpoints,
+            max_carrier_bytes,
+            max_register_carrier_bytes,
+            None,
+        )
+    }
+
+    /// Bind the exact ordinary-account payout plan to all proved legs, including on resume.
+    ///
+    /// Every carrier, Register included, is held to `max_carrier_bytes`, as for [`Self::new`].
+    /// # Errors
+    /// Fails when the plan is absent for a funded leg or differs from any proved digest.
+    pub fn with_account_batch(
+        materials: Vec<PrivateSettlementProvisionalLegMaterialV1>,
+        endpoints: Vec<Vec<Url>>,
+        max_carrier_bytes: u64,
+        account_batch: Option<
+            iroha_data_model::nexus::account_bridge::PrivateSettlementAccountBatchV1,
+        >,
+    ) -> std::result::Result<Self, PrivateSettlementError> {
+        Self::with_register_limit_and_account_batch(
+            materials,
+            endpoints,
+            max_carrier_bytes,
+            max_carrier_bytes,
+            account_batch,
+        )
+    }
+
+    /// [`Self::with_register_limit`] and [`Self::with_account_batch`] together: a separate
+    /// governed Register limit and the exact ordinary-account payout plan.
+    /// # Errors
+    /// As [`Self::with_register_limit`] and [`Self::with_account_batch`].
+    pub fn with_register_limit_and_account_batch(
+        materials: Vec<PrivateSettlementProvisionalLegMaterialV1>,
+        endpoints: Vec<Vec<Url>>,
+        max_carrier_bytes: u64,
+        max_register_carrier_bytes: u64,
+        account_batch: Option<
+            iroha_data_model::nexus::account_bridge::PrivateSettlementAccountBatchV1,
+        >,
+    ) -> std::result::Result<Self, PrivateSettlementError> {
         let first = materials.first().ok_or(PrivateSettlementError::Binding)?;
+        let batch_digest = account_batch
+            .as_ref()
+            .map(|batch| {
+                if batch.network_id != first.manifest.network_id {
+                    return Err(PrivateSettlementError::Binding);
+                }
+                batch
+                    .authorization_for_pools(
+                        first
+                            .manifest
+                            .legs
+                            .iter()
+                            .map(|leg| (leg.route, leg.pool_id)),
+                    )
+                    .map(iroha_crypto::Hash::new)
+                    .map_err(|_| PrivateSettlementError::Binding)
+            })
+            .transpose()?;
         first
             .manifest
             .validate_provisional()
@@ -131,7 +194,8 @@ impl PrivateSettlementRequest {
                 .map_err(|_| PrivateSettlementError::Binding)?;
             validate_private_settlement_committee_endpoints_v1(endpoints)
                 .map_err(|_| PrivateSettlementError::Binding)?;
-            if material.manifest != first.manifest
+            if material.delta.account_batch_digest != batch_digest
+                || material.manifest != first.manifest
                 || usize::from(material.statement.leg_ordinal) != index
             {
                 return Err(PrivateSettlementError::Binding);
@@ -141,6 +205,7 @@ impl PrivateSettlementRequest {
         let bytes = norito::encode_canonical(&(first.manifest.clone(), bindings))?;
         let digest = domain_digest(b"iroha:private-settlement:prepared-request:v1\0", &[&bytes]);
         Ok(Self(Arc::new(Prepared {
+            account_batch,
             materials,
             endpoints,
             max_carrier_bytes,
@@ -281,7 +346,34 @@ pub struct PrivateSettlementRunOptions {
     /// [`PrivateSettlementPhaseQuorumError`], unless it independently verifies a terminal outcome.
     /// A collection that fails otherwise ends the wait with its own error. Either way the failed
     /// collection journals nothing and sends no Abort, and a later call resumes the Commit round.
+    ///
+    /// The same `observation_timeout` bounds the wait for a pending independent Prepare audit.
+    /// Prepare asks for no vote until three counted members of every pending leg's committee report
+    /// the audit threshold (`Audited` or later); a member is counted when it acknowledged this
+    /// journal's promotion for the current Prepare round in this process, has not since refused it
+    /// with 409 `private_settlement_conflict`, and in the pass acknowledged it or reports a
+    /// non-terminal status row. A waiting pass reads the pending legs' status. A leg with fewer
+    /// than three counted members is promoted to its whole committee, at most twice in one call; a
+    /// leg with three sends one upload per call to each member that is neither bound nor conflicted
+    /// in the current round, in the first pass of a resuming call or in the pass that finds every
+    /// pending leg at the threshold. In that first pass of a resuming call, a leg with three
+    /// counted members but fewer than three of them at the threshold instead challenges once, with
+    /// the journaled certificate, each member that is not counted in the pass, a conflicted member
+    /// included, with at most one rehydration when the upload fails other than by 409
+    /// `private_settlement_conflict` or an admission refusal; a matching acknowledgement restores
+    /// that member's binding. Otherwise the pass uploads nothing. Three members of a pending
+    /// committee reporting `Aborted` or `Expired` end the call with a
+    /// [`PrivateSettlementError::Protocol`] error before any upload or Prepare vote request,
+    /// whatever the other legs answer, and the round stays as it was journaled. After the first
+    /// Prepare pass returns pending, `observation_timeout` limits when another pass may start.
+    /// Between passes the call sleeps, on the operation's workflow clock, for the lesser of
+    /// [`Self::prepare_audit_poll_interval`] and the remaining window. A pass already in progress
+    /// can finish later. If Prepare is still pending when the call observes expiry, it returns the
+    /// round's `RoundPending` error with the round available to resume.
     pub workflow: WorkflowRunOptions,
+    /// Interval between the passes of the wait for a pending independent Prepare audit;
+    /// `None` uses `workflow.poll_interval`. It paces nothing else.
+    pub prepare_audit_poll_interval: Option<std::time::Duration>,
     /// Maximum new finality HTTP reads, including authenticated-prefix catch-up.
     /// Zero permits authenticated cached recovery without acquiring another proof.
     pub max_finality_proof_reads: u16,
@@ -290,8 +382,18 @@ impl Default for PrivateSettlementRunOptions {
     fn default() -> Self {
         Self {
             workflow: WorkflowRunOptions::default(),
+            prepare_audit_poll_interval: None,
             max_finality_proof_reads: 64,
         }
+    }
+}
+impl PrivateSettlementRunOptions {
+    /// The interval of the Prepare audit wait: [`Self::prepare_audit_poll_interval`] when set,
+    /// else `workflow.poll_interval`.
+    #[must_use]
+    pub fn prepare_audit_interval(&self) -> std::time::Duration {
+        self.prepare_audit_poll_interval
+            .unwrap_or(self.workflow.poll_interval)
     }
 }
 /// Verified terminal outcome of the original payment and this coordinator's carrier progress.
@@ -442,6 +544,9 @@ pub struct PrivateSettlementOperation {
     action_lease: WorkflowId,
     driver: Arc<SettlementDriver>,
     ledger: Arc<SettlementLedger>,
+    // The leg evidence its phase owner keeps; each `run` or `abort` call starts its per-call
+    // audit-wait counts afresh.
+    evidence: PrivateSettlementLegEvidence,
     call: tokio::sync::Mutex<()>,
 }
 impl std::fmt::Debug for PrivateSettlementOperation {
@@ -568,6 +673,7 @@ impl AccountClient {
             handle: engine.workflow(plan)?,
             driver,
             ledger,
+            evidence: evidence.clone(),
             call: tokio::sync::Mutex::new(()),
         })
     }
@@ -623,6 +729,8 @@ impl PrivateSettlementOperation {
             .map_err(PrivateSettlementError::Custody)?;
         self.ledger
             .begin_call(usize::from(options.max_finality_proof_reads))?;
+        // The Prepare audit wait's per-call upload counts start here.
+        self.evidence.begin_call()?;
         *lock(&self.driver.wait)? = Some(options.workflow);
         let active = self.active_abort()?;
         let selected = if let Some(journal) = self.load()? {
@@ -659,7 +767,43 @@ impl PrivateSettlementOperation {
                     )
                     .await
             }
-            None => handle.run(self.driver.as_ref(), &options.workflow).await,
+            None => {
+                // An independent auditor may approve after promotion. Keep the original journal
+                // and phase identity while the caller's observation window for the waiting
+                // Prepare round is open, timed and paced on the operation's workflow clock. A
+                // Commit round does not wait here: the driver repeats a refused Commit
+                // collection itself (`SettlementDriver::collect`).
+                let clock = &self.driver.clock;
+                let timeout = u64::try_from(options.workflow.observation_timeout.as_millis())
+                    .unwrap_or(u64::MAX);
+                let interval = options.prepare_audit_interval();
+                let mut waiting: Option<(u32, u64)> = None;
+                loop {
+                    let result = handle.run(self.driver.as_ref(), &options.workflow).await;
+                    let Some(step) = pending_waiting_round(&result) else {
+                        break result;
+                    };
+                    let began = match waiting {
+                        Some((waiting_step, began)) if waiting_step == step => began,
+                        _ => {
+                            let began = clock.now_unix_ms();
+                            waiting = Some((step, began));
+                            began
+                        }
+                    };
+                    let remaining =
+                        timeout.saturating_sub(clock.now_unix_ms().saturating_sub(began));
+                    if remaining == 0 {
+                        break result;
+                    }
+                    clock
+                        .sleep(interval.min(std::time::Duration::from_millis(remaining)))
+                        .await;
+                    if clock.now_unix_ms().saturating_sub(began) >= timeout {
+                        break result;
+                    }
+                }
+            }
         };
         let original_error = self.ledger.take_error()?;
         let journal = self.load()?;
@@ -986,7 +1130,15 @@ impl WorkflowDriver for SettlementDriver {
                     {
                         return Err(failure(&PrivateSettlementError::Unresolved));
                     }
-                    RegisterAtomicPrivateSettlementPrepareV1::new(barrier.clone()).into()
+                    match &self.request.0.account_batch {
+                        Some(batch) => RegisterAtomicPrivateSettlementPrepareV1::for_accounts(
+                            barrier.clone(),
+                            batch.clone(),
+                        )
+                        .map_err(|_| failure(&PrivateSettlementError::Binding))?,
+                        None => RegisterAtomicPrivateSettlementPrepareV1::new(barrier.clone()),
+                    }
+                    .into()
                 }
                 FINALIZE => {
                     self.ledger
@@ -998,10 +1150,15 @@ impl WorkflowDriver for SettlementDriver {
                         COMMIT,
                     )
                     .map_err(|error| failure(&error))?;
-                    FinalizeAtomicPrivateSettlementV1::new(
-                        build_private_settlement_commit_bundle_v1(&barrier, &commits)
-                            .map_err(|error| failure(&PrivateSettlementError::Protocol(error)))?,
-                    )
+                    let bundle = build_private_settlement_commit_bundle_v1(&barrier, &commits)
+                        .map_err(|error| failure(&PrivateSettlementError::Protocol(error)))?;
+                    match &self.request.0.account_batch {
+                        Some(batch) => {
+                            FinalizeAtomicPrivateSettlementV1::for_accounts(bundle, batch.clone())
+                                .map_err(|_| failure(&PrivateSettlementError::Binding))?
+                        }
+                        None => FinalizeAtomicPrivateSettlementV1::new(bundle),
+                    }
                     .into()
                 }
                 _ => return Err(failure(&PrivateSettlementError::Binding)),
@@ -1037,6 +1194,21 @@ impl SettlementDriver {
     }
 }
 
+/// The step of a round left waiting that the caller's observation window may ask again.
+///
+/// Only the Prepare round (pending independent audit) waits. A Commit collection that falls
+/// short on refused votes is repeated by the driver (`SettlementDriver::collect`), never left
+/// waiting; every other step and every other error returns to the caller at once.
+fn pending_waiting_round<T>(result: &std::result::Result<T, WorkflowError>) -> Option<u32> {
+    let Err(error) = result else {
+        return None;
+    };
+    let step = error.step_index?;
+    (error.code == WorkflowErrorCode::RoundPending
+        && usize::try_from(step).is_ok_and(|index| index == PREPARE))
+    .then_some(step)
+}
+
 fn check_payload(
     request: &PrivateSettlementRequest,
     context: Option<&PublicContext>,
@@ -1056,7 +1228,10 @@ fn check_payload(
         .downcast_ref::<RegisterAtomicPrivateSettlementPrepareV1>()
     {
         validate_prepare_barrier_v1(&register.barrier).map_err(PrivateSettlementError::Protocol)?;
-        if !register.barrier.quorum_equivalent_to(context.barrier()?) {
+        if !register.barrier.quorum_equivalent_to(context.barrier()?)
+            || register.account_batch != request.0.account_batch
+            || register.account_authorization().is_err()
+        {
             return Err(PrivateSettlementError::Binding);
         }
         REGISTER
@@ -1074,7 +1249,10 @@ fn check_payload(
             .map_err(PrivateSettlementError::Protocol)?;
         // Exact checkpoint bytes are used for newly authorized effects. Original successful
         // recovery separately permits valid quorum-equivalent Prepare certificates.
-        if finalize.commit_bundle != expected {
+        if finalize.commit_bundle != expected
+            || finalize.account_batch != request.0.account_batch
+            || finalize.account_authorization().is_err()
+        {
             return Err(PrivateSettlementError::Binding);
         }
         FINALIZE

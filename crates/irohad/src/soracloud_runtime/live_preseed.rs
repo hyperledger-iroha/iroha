@@ -355,7 +355,11 @@ mod tests {
         )?;
         bound.await.expect("bound local listener");
         let mut rejected = UnixStream::connect(&path)?;
+        rejected.set_read_timeout(Some(Duration::from_secs(5)))?;
         std::io::Write::write_all(&mut rejected, b"x")?;
+        // The accept queue deliberately holds only one pending connection.
+        // Observe the first rejection before testing that the next one runs.
+        assert_eq!(rejected.read(&mut [0])?, 0);
         let _idle = UnixStream::connect(&path)?;
         for _ in 0..2 {
             assert_eq!(

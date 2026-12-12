@@ -15,8 +15,13 @@ import {
   finalizeBrowserSignedTransaction,
   validateBrowserTransferSignable,
 } from "./transactionCodec.js";
+import { parseStrictLosslessIntegerJson } from "./strictLosslessJson.js";
 import { networkIdBytes } from "./networkId.js";
 import { requireToriiNativeIdentity } from "./nativeAccountInspection.js";
+import {
+  PIPELINE_STATUS_MISS_MAX_BYTES,
+  assertPipelineTransactionStatusMiss,
+} from "./pipelineTransactionStatus.js";
 import {
   KotodamaQuantity,
   NumericV1,
@@ -1256,16 +1261,21 @@ async function cancelResponseBody(response, signal = null) {
   }
 }
 
-async function readBoundedResponseText(response, context, signal = null) {
+async function readBoundedResponseText(
+  response,
+  context,
+  signal = null,
+  maxBytes = MAX_TORII_RESPONSE_BYTES,
+) {
   const declaredLength = responseHeader(response, "content-length");
   if (declaredLength !== null && declaredLength !== undefined) {
     if (!/^(?:0|[1-9]\d*)$/u.test(declaredLength)) {
       await cancelResponseBody(response, signal);
       throw new Error(`${context} returned an invalid Content-Length`);
     }
-    if (BigInt(declaredLength) > BigInt(MAX_TORII_RESPONSE_BYTES)) {
+    if (BigInt(declaredLength) > BigInt(maxBytes)) {
       await cancelResponseBody(response, signal);
-      throw new Error(`${context} exceeds ${MAX_TORII_RESPONSE_BYTES} response bytes`);
+      throw new Error(`${context} exceeds ${maxBytes} response bytes`);
     }
   }
   if (response?.body && typeof response.body.getReader === "function") {
@@ -1283,8 +1293,8 @@ async function readBoundedResponseText(response, context, signal = null) {
           throw new Error(`${context} returned an invalid response stream`);
         }
         total += value.byteLength;
-        if (total > MAX_TORII_RESPONSE_BYTES) {
-          throw new Error(`${context} exceeds ${MAX_TORII_RESPONSE_BYTES} response bytes`);
+        if (total > maxBytes) {
+          throw new Error(`${context} exceeds ${maxBytes} response bytes`);
         }
         chunks.push(value);
       }
@@ -1318,8 +1328,8 @@ async function readBoundedResponseText(response, context, signal = null) {
         timeoutMs: null,
       }),
     );
-    if (bytes.byteLength > MAX_TORII_RESPONSE_BYTES) {
-      throw new Error(`${context} exceeds ${MAX_TORII_RESPONSE_BYTES} response bytes`);
+    if (bytes.byteLength > maxBytes) {
+      throw new Error(`${context} exceeds ${maxBytes} response bytes`);
     }
     try {
       return new TextDecoder("utf-8", { fatal: true }).decode(bytes);
@@ -1332,8 +1342,8 @@ async function readBoundedResponseText(response, context, signal = null) {
       signal,
       timeoutMs: null,
     });
-    if (Buffer.byteLength(text, "utf8") > MAX_TORII_RESPONSE_BYTES) {
-      throw new Error(`${context} exceeds ${MAX_TORII_RESPONSE_BYTES} response bytes`);
+    if (Buffer.byteLength(text, "utf8") > maxBytes) {
+      throw new Error(`${context} exceeds ${maxBytes} response bytes`);
     }
     return text;
   }
@@ -1420,16 +1430,20 @@ function normalizePublicPipelineStatus(payload, context) {
   });
 }
 
+function requirePipelineStatusIdentity(payload, expectedHash, expectedScope, context) {
+  if (payload.hash !== expectedHash) {
+    throw new TypeError(`${context}.hash must match the requested transaction`);
+  }
+  if (payload.scope !== expectedScope) {
+    throw new TypeError(`${context}.scope must be ${expectedScope}`);
+  }
+}
+
 function classifyPipelineStatus(payload, expectedHash, context) {
   if (payload === null || typeof payload !== "object" || Array.isArray(payload)) {
     throw new TypeError(`${context} must be an object`);
   }
-  if (payload.hash !== expectedHash) {
-    throw new TypeError(`${context}.hash must match the requested transaction`);
-  }
-  if (payload.scope !== "global") {
-    throw new TypeError(`${context}.scope must be global`);
-  }
+  requirePipelineStatusIdentity(payload, expectedHash, "global", context);
   if (
     payload.status === null ||
     typeof payload.status !== "object" ||
@@ -1458,8 +1472,10 @@ function classifyPipelineStatus(payload, expectedHash, context) {
 }
 
 function requireAuthoritativeAppliedStatus(payload, expectedHash, context) {
+  // Delegated waiters can reuse their response objects after returning.
+  const snapshot = structuredClone(payload);
   const { kind, resolvedFrom } = classifyPipelineStatus(
-    payload,
+    snapshot,
     expectedHash,
     context,
   );
@@ -1468,7 +1484,8 @@ function requireAuthoritativeAppliedStatus(payload, expectedHash, context) {
       `${context} must be state-resolved Applied finality`,
     );
   }
-  return payload;
+  Object.freeze(snapshot.status);
+  return Object.freeze(snapshot);
 }
 
 function delayWithSignal(milliseconds, signal) {
@@ -1777,8 +1794,19 @@ class BrowserToriiPipelineClient {
     try {
       const { response, signal } = request;
       if (response.status === 404) {
-        await cancelResponseBody(response, signal);
+        const text = await readBoundedResponseText(
+          response,
+          "Torii transaction status",
+          signal,
+          PIPELINE_STATUS_MISS_MAX_BYTES,
+        );
         throwIfAbortSignalAborted(signal);
+        assertPipelineTransactionStatusMiss(
+          text,
+          responseHeader(response, "content-type"),
+          hash,
+          scope,
+        );
         return null;
       }
       if (response.status !== 200) {
@@ -1791,10 +1819,12 @@ class BrowserToriiPipelineClient {
         "Torii transaction status",
         signal,
       );
-      return normalizePublicPipelineStatus(
-        parseJsonResponse(text, "Torii transaction status"),
+      const payload = normalizePublicPipelineStatus(
+        text === "" ? null : parseStrictLosslessIntegerJson(text, "Torii transaction status"),
         "Torii transaction status",
       );
+      requirePipelineStatusIdentity(payload, hash, scope, "Torii transaction status");
+      return payload;
     } finally {
       request.close();
     }
@@ -1912,12 +1942,11 @@ class BrowserToriiPipelineClient {
         }
         throwIfAbortSignalAborted(controller.signal);
         throwIfDeadlineReached();
-        if (status === "Applied" && resolution.resolvedFrom === "state") {
-          return lastPayload;
-        }
-        const isFixedFailure = status === "Rejected" || status === "Expired";
-        if (isFixedFailure) {
-          throw new BrowserTransactionRejectedError(status, lastPayload);
+        if (resolution?.resolvedFrom === "state") {
+          if (status === "Applied") return lastPayload;
+          if (status === "Rejected" || status === "Expired") {
+            throw new BrowserTransactionRejectedError(status, lastPayload);
+          }
         }
         if (normalized.maxAttempts !== null && attempts >= normalized.maxAttempts) {
           throw new BrowserTransactionStatusTimeoutError(
@@ -2611,7 +2640,10 @@ export class NexusAppClient {
     let statusOptions = null;
     if (shouldWait) {
       try {
-        statusOptions = normalizeTransactionStatusOptions(options);
+        const waitOptions = Object.fromEntries(
+          STATUS_WAIT_OPTION_FIELDS.map((field) => [field, options[field]]),
+        );
+        statusOptions = normalizeTransactionStatusOptions(waitOptions);
       } catch (error) {
         throw new NexusAppError(
           "invalid_finalize_options",
@@ -2824,7 +2856,7 @@ export class NexusAppClient {
     let submission;
     try {
       submission = await Reflect.apply(submitTransaction, toriiClient, [
-        finalized.signedTransaction,
+        Buffer.from(finalized.signedTransaction),
       ]);
     } catch (error) {
       throw new NexusAppError(
@@ -2912,7 +2944,7 @@ export class NexusAppClient {
         );
       }
       try {
-        requireAuthoritativeAppliedStatus(
+        status = requireAuthoritativeAppliedStatus(
           status,
           finalized.hashHex,
           "Torii status waiter response",

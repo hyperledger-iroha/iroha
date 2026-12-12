@@ -111,6 +111,9 @@ REWARD_ACCOUNTING_SOURCE_TESTS = {
         'automatic_accrual_late_owner_failure_rolls_back_and_retries_exactly_once',
         'partial_validator_accrual_claim_and_recovery_preserve_repeated_funding',
     )),
+    'validation_fee_rewards/signed_claim_tests.rs': ('validation_fee_rewards::tests::', (
+        'beneficiary_sequence_rejects_same_amount_replay_after_new_funding',
+    )),
     'validation_fee_rewards.rs': ('validation_fee_rewards::tests::', (
         'conversion_reserves_once_preserves_earning_month_and_obeys_caps',
         'pending_sbd_and_reserved_xor_are_protected_but_unrelated_funds_are_spendable',
@@ -166,6 +169,7 @@ REWARD_ACCOUNTING_SOURCE_TESTS = {
     )),
     'validation_fee_rewards/settlement.rs': ('validation_fee_rewards::settlement::tests::', (
         'historical_pruning_round_robin_passes_blocked_month_and_preserves_cursor_on_rollback',
+        'late_idle_credits_stay_in_their_unserved_month_after_parent_capture',
         'historical_pruning_cursor_bounds_work_across_many_independent_months',
         'pruning_keeps_up_with_maximum_month_arrivals_behind_pending_funding',
     )),
@@ -187,7 +191,8 @@ REWARD_ACCOUNTING_SOURCE_TESTS = {
     'validation_fee/runtime_rewards_tests.rs': ('validation_fee::tests::runtime_wrapper_tests::reward_tests::', (
         'scheduled_production_conversion_automatically_funds_nominator_signed_claims',
         'scheduled_funded_pool_conversion_automatically_funds_nominator_signed_claims',
-        'signed_nominator_claim_batch_rolls_back_and_stale_parallel_quotes_cannot_pay',
+        'signed_nominator_claims_are_independent_and_failed_batches_roll_back',
+        'unserved_months_remain_reserved_across_replay_and_later_conversion',
         'scheduled_conversion_final_custody_transfer_failure_rolls_back_and_retries',
     )),
     'validation_fee/runtime_reward_crash_tests.rs': ('validation_fee::tests::runtime_wrapper_tests::reward_tests::crash_tests::', (
@@ -707,8 +712,8 @@ class BeaconGateTests(unittest.TestCase):
     def test_reward_accounting_repairs_are_required_once_in_both_scopes(self):
         required = [prefix + name for prefix, names in REWARD_ACCOUNTING_SOURCE_TESTS.values()
                     for name in names]
-        self.assertEqual(len(required), 63)
-        self.assertEqual(len(set(required)), 63)
+        self.assertEqual(len(required), 66)
+        self.assertEqual(len(set(required)), 66)
         for platform in ("darwin", "linux"):
             spec = importlib.util.spec_from_file_location("reward_accounting_gate", gate.__file__)
             selected_gate = importlib.util.module_from_spec(spec)
@@ -745,6 +750,7 @@ class BeaconGateTests(unittest.TestCase):
         self.assertRegex(staking, r'#\[cfg\(test\)\]\s*pub\(crate\) mod tests\s*\{')
         rewards = (root / "validation_fee_rewards.rs").read_text()
         self.assertIn('include!("validation_fee_rewards/automatic_tests.rs");', rewards)
+        self.assertIn('include!("validation_fee_rewards/signed_claim_tests.rs");', rewards)
         for child in ("beneficiary", "exposure", "history", "reconciliation"):
             self.assertIn('mod ' + child + ';', rewards)
         self.assertIn('#[cfg(test)]\nmod exposure_lifecycle_tests;', rewards)

@@ -1863,6 +1863,9 @@ fn the_lock_set_is_two_heads_four_nullifiers_six_outputs_and_six_recipients() {
     for (key, record) in &records {
         let leg = match key {
             PrivateSettlementStagedLockKeyV1::Bundle(_) => panic!("a priced bundle has no row"),
+            PrivateSettlementStagedLockKeyV1::AccountLock(_) => {
+                panic!("a priced bundle pins no funding lock")
+            }
             PrivateSettlementStagedLockKeyV1::PoolHead { pool, epoch, root } => {
                 kinds[0] += 1;
                 barrier

@@ -194,7 +194,7 @@ fn prepare_scheduled_reward_fixture(
                     stake_account: validator.clone(),
                     total_stake: Quantity::from(100_u32),
                     self_stake: stakes[validator].clone(),
-                    metadata: iroha_model_base::metadata::Metadata::default(),
+                    metadata: crate::smartcontracts::isi::staking::tests::delegation_fixture_terms(),
                     status: PublicLaneValidatorStatus::Active,
                     activation_height: 1,
                     election_exit_height: None,
@@ -208,9 +208,10 @@ fn prepare_scheduled_reward_fixture(
                         lane_id: LaneId::SINGLE,
                         validator: validator.clone(),
                         staker: staker.clone(),
+                        lots: [(1, bonded.clone())].into(),
                         bonded: bonded.clone(),
                         pending_unbonds: BTreeMap::new(),
-                        metadata: iroha_model_base::metadata::Metadata::default(),
+                        metadata: crate::smartcontracts::isi::staking::tests::delegation_fixture_terms(),
                     },
                 );
             }
@@ -260,6 +261,7 @@ fn prepare_scheduled_reward_fixture(
             assert_eq!(
                 page.exposure,
                 vec![ValidationFeeRewardExposure {
+                    commission_bps: 0,
                     service_blocks: 1,
                     stakes: stakes.clone(),
                 }]
@@ -668,7 +670,91 @@ fn scheduled_conversion_final_custody_transfer_failure_rolls_back_and_retries() 
 }
 
 #[test]
-fn signed_nominator_claim_batch_rolls_back_and_stale_parallel_quotes_cannot_pay() {
+fn unserved_months_remain_reserved_across_replay_and_later_conversion() {
+    // Split the same backed credit across two skipped months and the actual
+    // service month. Rebuild this component prefix independently for replay.
+    let prepare = || {
+        let fixture = prepare_scheduled_reward_fixture(false, false);
+        let second = crate::validation_fee_rewards::earning_month(fixture.period - 1).unwrap();
+        let first = crate::validation_fee_rewards::earning_month(second - 1).unwrap();
+        fixture.chain.setup_world_at(CONVERSION_TIME, |stx| {
+            for (period, amount) in [(first, 40_u64), (second, 60), (fixture.period, 900)] {
+                let key = validation_fee_reward_state_key(
+                    &fixture.binding,
+                    &format!("Pending/{period:020}"),
+                )
+                .unwrap();
+                stx.world
+                    .smart_contract_state
+                    .insert(key, norito::to_bytes(&amount).unwrap());
+            }
+        });
+        (fixture, first, second)
+    };
+    let (mut source, first, second) = prepare();
+    let key = |leaf: &str| validation_fee_reward_state_key(&source.binding, leaf).unwrap();
+    source.chain.commit_at(CONVERSION_TIME + 2, Vec::new());
+    {
+        let view = source.chain.state().view();
+        let read = |leaf: &str| {
+            view.world
+                .smart_contract_state
+                .get(&key(leaf))
+                .map(|bytes| norito::decode_from_bytes::<u64>(bytes).unwrap())
+        };
+        assert_eq!(read(&format!("Unserved/{first:020}")), Some(40));
+        assert_eq!(read(&format!("Pending/{first:020}")), None);
+        assert_eq!(read(&format!("Pending/{second:020}")), Some(60));
+        assert_eq!(read(&format!("Pending/{:020}", source.period)), Some(900));
+        assert!(
+            view.world
+                .smart_contract_state
+                .get(&key("Allocation/0"))
+                .is_none()
+        );
+        crate::state::validate_public_lane_stake_reserves_for_restore(&view.world).unwrap();
+    }
+    let (mut restored, _, _) = prepare();
+    restored.chain.replay_from(&source.chain).unwrap();
+    assert_eq!(
+        crate::snapshot::canonical_state_snapshot_hash(restored.chain.state()).unwrap(),
+        crate::snapshot::canonical_state_snapshot_hash(source.chain.state()).unwrap()
+    );
+    restored
+        .chain
+        .commit_at(CONVERSION_TIME + 1_002, Vec::new());
+    let view = restored.chain.state().view();
+    let rows = &view.world.smart_contract_state;
+    for (period, amount) in [(first, 40_u64), (second, 60)] {
+        assert!(rows.get(&key(&format!("Pending/{period:020}"))).is_none());
+        assert_eq!(
+            norito::decode_from_bytes::<u64>(
+                rows.get(&key(&format!("Unserved/{period:020}"))).unwrap()
+            )
+            .unwrap(),
+            amount
+        );
+    }
+    let allocation: ValidationFeeRewardAllocation =
+        norito::decode_from_bytes(rows.get(&key("Allocation/0")).unwrap()).unwrap();
+    assert_eq!(allocation.earning_period_start_ms, source.period);
+    assert_eq!(allocation.sbd_minor, 900);
+    let state: ValidationFeeRewardsState =
+        norito::decode_from_bytes(rows.get(&key("State")).unwrap()).unwrap();
+    assert_eq!(state.pending_sbd_total, 100);
+    assert_eq!(
+        view.world
+            .assets
+            .get(&restored.pool.treasury_sbd)
+            .unwrap()
+            .as_ref(),
+        &Quantity::one()
+    );
+    crate::state::validate_public_lane_stake_reserves_for_restore(&view.world).unwrap();
+}
+
+#[test]
+fn signed_nominator_claims_are_independent_and_failed_batches_roll_back() {
     let mut fixture = prepare_scheduled_reward_fixture(false, false);
     fixture.chain.commit_at(CONVERSION_TIME + 2, Vec::new());
     fixture.chain.commit_at(CONVERSION_TIME + 1_002, Vec::new());
@@ -784,72 +870,39 @@ fn signed_nominator_claim_batch_rolls_back_and_stale_parallel_quotes_cannot_pay(
     );
 
     let timestamp = CONVERSION_TIME + (fixture.chain.height() + 1) * 1_000;
-    let signed = fixture
+    // Independent quotes were prepared from the same custody snapshot. Execution
+    // assigns consecutive receipt numbers without changing either signed quote.
+    let first_signed = fixture
         .chain
         .sign(&key_pair(3), [first.clone().into()], timestamp);
-    assert_eq!(fixture.chain.commit_at(timestamp, vec![signed]), vec![true]);
-    let paid = observe(&fixture);
-    assert_eq!(paid.0, 14_000_000_000);
-    assert_eq!(paid.1, 1);
-    assert_eq!(
-        paid.2,
-        [
-            Quantity::from(14_u32),
-            Quantity::from(6_u32),
-            Quantity::zero()
-        ]
-    );
-    assert!(paid.3[0].is_none());
-    assert_eq!(paid.3[1].as_ref().unwrap().expected_claim_sequence, 1);
-
-    // Two independently signed nominator quotes share the global sequence. A
-    // successful first claim invalidates the other quote without losing its credit.
-    let timestamp = CONVERSION_TIME + (fixture.chain.height() + 1) * 1_000;
-    let signed = fixture
+    let parallel_signed = fixture
         .chain
         .sign(&key_pair(4), [parallel.into()], timestamp);
     assert_eq!(
-        fixture.chain.commit_at(timestamp, vec![signed]),
-        vec![false]
-    );
-    assert_eq!(observe(&fixture), paid);
-    let output = format!(
-        "{:?}",
         fixture
             .chain
-            .committed(fixture.chain.height())
-            .block()
-            .network_output_at(0)
+            .commit_at(timestamp, vec![first_signed, parallel_signed]),
+        vec![true, true]
     );
-    assert!(
-        output.contains("exact current signed monetary plan"),
-        "{output}"
-    );
-    let timestamp = CONVERSION_TIME + (fixture.chain.height() + 1) * 1_000;
-    let signed = fixture.chain.sign(&key_pair(3), [first.into()], timestamp);
-    assert_eq!(
-        fixture.chain.commit_at(timestamp, vec![signed]),
-        vec![false]
-    );
-    assert_eq!(
-        observe(&fixture),
-        paid,
-        "a newly signed replay cannot pay twice"
-    );
-    let refreshed = ClaimPublicLaneRewards {
-        lane_id: LaneId::SINGLE,
-        account: account(4),
-        claim_plan: PublicLaneRewardClaimPlanV1 {
-            network_scope: PublicLaneMonetaryScopeV1::Network(fixture.chain.network_id()),
-            valid_until_height: deadline,
-            fee_claim: paid.3[1].clone().unwrap(),
-        },
-    };
-    let timestamp = CONVERSION_TIME + (fixture.chain.height() + 1) * 1_000;
-    let signed = fixture
-        .chain
-        .sign(&key_pair(4), [refreshed.into()], timestamp);
-    assert_eq!(fixture.chain.commit_at(timestamp, vec![signed]), vec![true]);
+    {
+        let view = fixture.chain.state().view();
+        let mut beneficiaries = std::collections::BTreeSet::new();
+        for sequence in 0..2 {
+            let key =
+                validation_fee_reward_state_key(&fixture.binding, &format!("Claim/{sequence}"))
+                    .unwrap();
+            let claim: iroha_data_model::validation_fee_rewards::ValidationFeeRewardClaim =
+                norito::decode_from_bytes(view.world.smart_contract_state.get(&key).unwrap())
+                    .unwrap();
+            assert_eq!(claim.sequence, sequence);
+            beneficiaries.insert(claim.beneficiary_id);
+        }
+        assert_eq!(
+            beneficiaries,
+            std::collections::BTreeSet::from([account(3), account(4)])
+        );
+        crate::state::validate_public_lane_stake_reserves_for_restore(&view.world).unwrap();
+    }
     let after = observe(&fixture);
     assert_eq!(
         after.0, 4_000_000_000,
@@ -865,6 +918,17 @@ fn signed_nominator_claim_batch_rolls_back_and_stale_parallel_quotes_cannot_pay(
         ]
     );
     assert!(after.3.iter().all(Option::is_none));
+    let timestamp = CONVERSION_TIME + (fixture.chain.height() + 1) * 1_000;
+    let signed = fixture.chain.sign(&key_pair(3), [first.into()], timestamp);
+    assert_eq!(
+        fixture.chain.commit_at(timestamp, vec![signed]),
+        vec![false]
+    );
+    assert_eq!(
+        observe(&fixture),
+        after,
+        "a newly signed replay cannot pay twice"
+    );
     fixture = replay_scheduled_reward_fixture(&fixture);
     assert_eq!(observe(&fixture), after);
     crate::state::validate_public_lane_stake_reserves_for_restore(

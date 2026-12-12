@@ -2330,6 +2330,23 @@ async fn run_custody_or_activation_scenario(
                 && transition.outcome.as_ref() == Some(decision),
             "certified retention must name exactly the missing target custody seat"
         );
+        let next = snapshot
+            .preparation
+            .as_ref()
+            .ok_or_else(|| eyre!("remaining eligible pool must support the next draw"))?;
+        let available = pool
+            .iter()
+            .filter(|peer| *peer != &withheld)
+            .cloned()
+            .collect::<BTreeSet<_>>();
+        ensure!(
+            next.committee
+                .iter()
+                .map(|seat| seat.validator.clone())
+                .collect::<BTreeSet<_>>()
+                == ranked_target(next, &available, scenario.selected_seats()),
+            "a missing seat must skip the next draw without weakening the retained committee"
+        );
         return prove_retained_successor_after_restart(
             network,
             admin,

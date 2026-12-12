@@ -103,7 +103,7 @@ def kenv : Env := ⟨fun p => some p, fun _ _ => true, fun _ _ => true⟩
 
 def kstate : State :=
   ⟨10, some (1, 100), fun i => if i = 7 then some ⟨1, [10, 11], none, [], false⟩ else none,
-    [⟨true, ⟨1⟩, 10, 5⟩], fun s => if s = 3 then some false else none⟩
+    [⟨true, 0, ⟨1⟩, 10, 5⟩], fun s => if s = 3 then some false else none⟩
 
 def kworld : World State := ⟨ledger, authz, kstate⟩
 
@@ -113,6 +113,10 @@ witness "iroha.set_parameter" / "Custom.ValidatorCommittee.PrepareCredentials" :
 
 theorem seat_succeeds : (admitSeat kenv ⟨1⟩ ⟨7, 1⟩ 0 9).succeeds kworld = true := by decide +kernel
 witness "iroha.set_parameter" / "Custom.ValidatorCommittee.AdmitSeat" := seat_succeeds
+
+theorem seat_requires_positive_global_custody :
+    owns {kstate with validators := [⟨true,1,⟨1⟩,10,5⟩,⟨true,0,⟨1⟩,10,0⟩]} ⟨1⟩ 10 = false := by
+  decide +kernel
 
 end CommitteeCommands
 

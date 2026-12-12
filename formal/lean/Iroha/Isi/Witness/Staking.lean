@@ -2,9 +2,9 @@ import Iroha.Isi.Witness.StakingBase
 import Iroha.Isi.Finance.StakingExit
 import Iroha.Isi.Finance.StakingSlash
 
-/-! Success witnesses of eight public-lane staking instructions on the fixture of `StakingBase`:
+/-! Success witnesses of nine public-lane staking instructions on the fixture of `StakingBase`:
 activation, exit, peer rebinding, bonding, unbond scheduling and finalization, validator registration
-(direct and with candidate admission) and slashing. The fee-funded reward claim is not witnessed. -/
+(direct and with candidate admission) and slashing. The fee-funded reward claim has a separate witness. -/
 
 namespace Iroha.Isi.Witness.Staking
 open Iroha.Isi.Finance.Staking
@@ -28,7 +28,7 @@ witness "iroha.staking.rebind_public_lane_validator_peer" := rebind_succeeds
 
 def bondPlan : Plan := ⟨some 1, 25, ⟨⟨7⟩, ⟨1⟩, .global⟩, ⟨⟨90⟩, ⟨1⟩, .global⟩, 10 * Q, .bond 10 77⟩
 
-theorem bond_succeeds : (bond ⟨7⟩ ⟨shareKey, 10 * Q, 0, bondPlan⟩).succeeds w0 = true := by
+theorem bond_succeeds : (bond ⟨7⟩ ⟨shareKey, 10 * Q, 1, bondPlan⟩).succeeds w0 = true := by
   decide +kernel
 witness "iroha.instruction.v1::staking::BondPublicLaneStake" := bond_succeeds
 
@@ -66,5 +66,37 @@ def slashPlan : Plan := ⟨some 1, 25, stakeAsset, ⟨⟨91⟩, ⟨1⟩, .global
 theorem slash_succeeds : (slash ⟨5⟩ ⟨(1, ⟨5⟩), 1, 15, 10 * Q, slashPlan⟩).succeeds w0 = true := by
   decide +kernel
 witness "iroha.instruction.v1::staking::SlashPublicLaneValidator" := slash_succeeds
+
+/-- The same principal and monetary plan cannot substitute for the signed terms. -/
+theorem missing_terms_refused : (bond ⟨7⟩ ⟨shareKey, 10 * Q, 0, bondPlan⟩).succeeds w0 = false := by
+  decide +kernel
+
+/-- Only the surviving lots liable at the original height can absorb a debit. -/
+theorem slash_ignores_later_deposits :
+    debitLots 10 (4 * Q) [(10, 2 * Q),(11, 7 * Q)] = ([(11,7 * Q)], 2 * Q) := by
+  decide +kernel
+
+/-- Splitting five minor units across three equal positions must conserve the remainder. -/
+theorem cumulative_rounding :
+    (cumulativeLoss (5*Q) Q (3*Q), cumulativeLoss (5*Q) (2*Q) (3*Q),
+     cumulativeLoss (5*Q) (3*Q) (3*Q)) = (Q,3*Q,5*Q) := by
+  decide +kernel
+
+theorem renewal_binds_cutoff :
+    let v := {validator5 with key := (0,⟨5⟩), status := .awaitingReadiness 2}
+    let s := {state0 with
+      cancellations := fun e => if e == 2 then some (20,99,[77]) else none
+      verifyRenewal := fun _ _ _ _ hash sig => hash == sig}
+    consent s ⟨v.key,77,99⟩ v = true ∧ consent s ⟨v.key,77,98⟩ v = false := by
+  decide +kernel
+
+/-- At height 30, the native window protects height 19 onward. The earlier
+participant assignment at height 10 also keeps that exact amount distinct. -/
+theorem compaction_keeps_protected_starts :
+    let c : LaneCustody := ⟨1,1,100,10,4,[⟨0,1,42,10⟩],10,1,none⟩
+    let s := {state0 with height := 30, obligations := [c], accountHash := fun _ => some 42}
+    (compactLots s validator5 [(10,Q),(11,Q),(15,Q),(19,Q)]).toOption =
+      some [(10,Q),(15,2*Q),(19,Q)] := by
+  decide +kernel
 
 end Iroha.Isi.Witness.Staking

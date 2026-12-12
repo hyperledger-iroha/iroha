@@ -209,6 +209,11 @@ import {
   isIdempotentSubmissionRejection,
   toriiErrorEnvelopeFields,
 } from "./toriiErrors.js";
+import {
+  assertPipelineTransactionStatusMiss,
+  PIPELINE_STATUS_MISS_MAX_BYTES,
+  pollPipelineTransactionStatus,
+} from "./pipelineTransactionStatus.js";
 import { createToriiCollections } from "./query/collections.js";
 import { decodeAssetMovementRow } from "./query/assetMovements.js";
 import { decodePage, decodePageText, stringifyRequestJson } from "./query/page.js";
@@ -5386,22 +5391,31 @@ export class ToriiClient {
       },
     );
     if (response.status === 404) {
-      cancelResponseBodyBestEffort(
+      const { bytes } = await this._readBoundedResponseBytes(
         response,
-        "discarding transaction status not-found response body",
+        PIPELINE_STATUS_MISS_MAX_BYTES,
+        "pipeline transaction status HTTP 404",
+        { signal },
+      );
+      assertPipelineTransactionStatusMiss(
+        new TextDecoder("utf-8", { fatal: true }).decode(bytes),
+        this._getHeader(response, "content-type"),
+        normalizedHash,
+        scope,
       );
       return null;
     }
     await this._expectStatus(response, [200], { signal });
-    const payload = await this._maybeBoundedJson(
+    const payload = await this._readBoundedLosslessIntegerJson(
       response,
       PIPELINE_STATUS_JSON_MAX_BYTES,
-      "transaction status response",
+      "pipeline transaction status response",
       { signal },
     );
-    return assertPipelineTransactionStatusMatchesHash(
+    return assertPipelineTransactionStatusIdentity(
       normalizePipelineTransactionStatus(payload),
       normalizedHash,
+      scope,
       "transaction status response",
     );
   }
@@ -5417,7 +5431,7 @@ export class ToriiClient {
    *   onStatus?: (status: string | null, payload: any, attempt: number) => (void | Promise<void>)
    * }} [options]
   * @returns {Promise<any>}
-  * @throws {TransactionStatusError} when the transaction reports Rejected or Expired.
+  * @throws {TransactionStatusError} when global state reports Rejected or Expired.
   * @throws {TransactionTimeoutError} when timeout or max attempts elapse.
   */
   async waitForTransactionStatus(hashHex, options = {}) {
@@ -5425,84 +5439,37 @@ export class ToriiClient {
       hashHex,
       "waitForTransactionStatus.hashHex",
     );
-    const {
-      intervalMs,
-      timeoutMs,
-      maxAttempts,
-      signal,
-      onStatus,
-    } = ToriiClient._normalizeTransactionStatusPollOptions(
+    const pollOptions = ToriiClient._normalizeTransactionStatusPollOptions(
       options,
       "waitForTransactionStatus options",
     );
-
-    const hasTimeout = timeoutMs !== null;
-    const timeoutBudgetMs = hasTimeout ? timeoutMs : Number.POSITIVE_INFINITY;
-    const deadline = hasTimeout ? Date.now() + timeoutBudgetMs : Number.POSITIVE_INFINITY;
-
-    let attempts = 0;
-    let lastPayload = null;
-    // eslint-disable-next-line no-constant-condition
-    while (true) {
-      throwIfAborted(signal);
-      attempts += 1;
-      lastPayload = await this.getTransactionStatus(normalizedHash, {
-        signal,
-        scope: "global",
-      });
-      let statusResolution = null;
-      if (lastPayload !== null) {
-        assertPipelineTransactionStatusMatchesHash(
-          lastPayload,
-          normalizedHash,
-          "waitForTransactionStatus response",
-        );
-        statusResolution = classifyPipelineTransactionStatusResolution(
-          lastPayload,
-          normalizedHash,
-          "waitForTransactionStatus response",
-        );
-      }
-      const status = extractPipelineStatusKind(lastPayload);
-      if (onStatus) {
-        await onStatus(status, lastPayload, attempts);
-      }
-      throwIfAborted(signal);
-      if (status !== null) {
-        if (
-          status === "Applied" &&
-          statusResolution?.resolvedFrom === "state"
-        ) {
-          return lastPayload;
-        }
-        const isFixedFailure = status === "Rejected" || status === "Expired";
-        if (isFixedFailure) {
-          throw new TransactionStatusError(normalizedHash, status, lastPayload);
-        }
-      }
-
-      if (maxAttempts !== null && attempts >= maxAttempts) {
-        throw new TransactionTimeoutError(
-          `Transaction ${normalizedHash} did not reach state-resolved Applied finality after ${attempts} attempts`,
+    return pollPipelineTransactionStatus({
+      ...pollOptions,
+      subscribeAbort: (signal, interrupt) => {
+        throwIfAborted(signal);
+        const abort = () => interrupt(signalAbortReason(signal) ?? createAbortError());
+        addSignalAbortListener(signal, abort);
+        return () => removeSignalAbortListener(signal, abort);
+      },
+      read: (signal) => this.getTransactionStatus(normalizedHash, { signal, scope: "global" }),
+      classify: (payload) => classifyPipelineTransactionStatusResolution(
+        payload,
+        normalizedHash,
+        "waitForTransactionStatus response",
+      ),
+      statusError: (kind, payload) => new TransactionStatusError(normalizedHash, kind, payload),
+      timeoutError: (attempts, payload, attemptsExhausted) => {
+        const limit = attemptsExhausted
+          ? `after ${attempts} attempts`
+          : `within ${pollOptions.timeoutMs}ms`;
+        return new TransactionTimeoutError(
+          `Transaction ${normalizedHash} did not reach state-resolved Applied finality ${limit}`,
           normalizedHash,
           attempts,
-          lastPayload,
+          payload,
         );
-      }
-
-      if (hasTimeout && Date.now() >= deadline) {
-        throw new TransactionTimeoutError(
-          `Transaction ${normalizedHash} did not reach state-resolved Applied finality within ${timeoutBudgetMs}ms`,
-          normalizedHash,
-          attempts,
-          lastPayload,
-        );
-      }
-
-      if (intervalMs > 0) {
-        await delay(intervalMs, signal);
-      }
-    }
+      },
+    });
   }
 
   /**
@@ -5510,7 +5477,7 @@ export class ToriiClient {
    * The transaction hash is derived from the signed bytes; an optional
    * `hashHex` is checked against it before anything is sent. Resubmission is
    * idempotent: HTTP 409 `already_committed` and `already_enqueued` rejections
-   * of the same bytes continue with the finality wait. Rejected and Expired outcomes
+   * of the same bytes continue with the finality wait. State-resolved Rejected and Expired outcomes
    * throw `TransactionStatusError`. With `captureRejection: true`, an SSE
    * subscription is established before submission and supplies rejectionCode,
    * rejectionReason and blockHeight when the rejection event is observed. A
@@ -5546,7 +5513,10 @@ export class ToriiClient {
       hashHex === undefined
         ? undefined
         : requireCanonicalTransactionHashString(hashHex, "options.hashHex");
-    const transactionHash = this.#signedTransactionHashHex(payload);
+    // Opening the rejection stream yields to the caller before submission.
+    // Hash and submit the same snapshot even if the caller reuses the buffer.
+    const signedBytes = captureRejection ? Buffer.from(toBuffer(payload)) : payload;
+    const transactionHash = this.#signedTransactionHashHex(signedBytes);
     if (asserted !== undefined) {
       if (asserted !== transactionHash) {
         throw createValidationError(
@@ -5569,7 +5539,7 @@ export class ToriiClient {
       : null;
     try {
       try {
-        await this.submitTransaction(payload, { signal: pollOptions.signal });
+        await this.submitTransaction(signedBytes, { signal: pollOptions.signal });
       } catch (error) {
         // The exact signed bytes may already be queued or committed.
         if (!isIdempotentSubmissionRejection(error)) throw error;
@@ -24117,7 +24087,7 @@ function normalizePipelineTransactionStatus(
   });
 }
 
-function assertPipelineTransactionStatusMatchesHash(payload, expectedHash, context) {
+function assertPipelineTransactionStatusIdentity(payload, expectedHash, scope, context) {
   const record = ensureRecord(payload, context);
   const observedHash = requireCanonicalTransactionHashString(
     record.hash,
@@ -24130,7 +24100,14 @@ function assertPipelineTransactionStatusMatchesHash(payload, expectedHash, conte
       `${context}.hash`,
     );
   }
-  return payload;
+  if (record.scope !== scope) {
+    throw createValidationError(
+      ValidationErrorCode.INVALID_OBJECT,
+      `${context}.scope must be ${scope}`,
+      `${context}.scope`,
+    );
+  }
+  return record;
 }
 
 function classifyPipelineTransactionStatusResolution(
@@ -24138,25 +24115,7 @@ function classifyPipelineTransactionStatusResolution(
   expectedHash,
   context,
 ) {
-  const record = ensureRecord(payload, context);
-  const observedHash = requireCanonicalTransactionHashString(
-    record.hash,
-    `${context}.hash`,
-  );
-  if (observedHash !== expectedHash) {
-    throw createValidationError(
-      ValidationErrorCode.INVALID_HEX,
-      `${context}.hash does not match requested transaction ${expectedHash}`,
-      `${context}.hash`,
-    );
-  }
-  if (record.scope !== "global") {
-    throw createValidationError(
-      ValidationErrorCode.INVALID_OBJECT,
-      `${context}.scope must be global`,
-      `${context}.scope`,
-    );
-  }
+  const record = assertPipelineTransactionStatusIdentity(payload, expectedHash, "global", context);
   const status = ensureRecord(record.status, `${context}.status`);
   const kind = status.kind;
   if (

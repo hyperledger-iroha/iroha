@@ -455,9 +455,18 @@ fn ensure_roster_bound(roster: &BTreeSet<AccountId>) -> Result<(), Error> {
 
 /// Append in chronological order; only adjacent identical snapshots coalesce.
 /// Returning false requests a fresh page and leaves the previous page untouched.
+#[cfg(test)]
 fn append(
     page: &mut ValidationFeeExposurePage,
     stakes: &BTreeMap<AccountId, Quantity>,
+) -> Result<bool, Error> {
+    append_service(page, stakes, 0)
+}
+
+fn append_service(
+    page: &mut ValidationFeeExposurePage,
+    stakes: &BTreeMap<AccountId, Quantity>,
+    commission_bps: u16,
 ) -> Result<bool, Error> {
     if stakes.is_empty()
         || stakes.values().any(Quantity::is_zero)
@@ -472,6 +481,7 @@ fn append(
     }
     if let Some(last) = page.exposure.last_mut()
         && last.stakes == *stakes
+        && last.commission_bps == commission_bps
     {
         last.service_blocks = last
             .service_blocks
@@ -486,12 +496,18 @@ fn append(
             count.checked_add(cohort.stakes.len())
         })
         .ok_or_else(|| fail("reward exposure entry count overflow"))?;
-    let recipients: BTreeSet<_> = page
+    let mut recipients: BTreeSet<_> = page
         .exposure
         .iter()
         .flat_map(|cohort| cohort.stakes.keys())
         .chain(stakes.keys())
         .collect();
+    if commission_bps >= 10_000 {
+        return Err(fail("invalid operator commission"));
+    }
+    if commission_bps > 0 || page.exposure.iter().any(|c| c.commission_bps > 0) {
+        recipients.insert(&page.validator);
+    }
     if page.exposure.len() >= MAX_REWARD_EXPOSURE_COHORTS
         || entries > MAX_REWARD_EXPOSURE_ENTRIES
         || recipients.len() > MAX_REWARD_RECIPIENTS
@@ -499,6 +515,7 @@ fn append(
         return Ok(false);
     }
     page.exposure.push(ValidationFeeRewardExposure {
+        commission_bps,
         service_blocks: 1,
         stakes: stakes.clone(),
     });
@@ -514,12 +531,42 @@ fn append(
 
 /// Persist one service's exact distribution. Full pages roll over so mandatory
 /// penalties and committee retention never depend on an optional mutation budget.
+#[cfg(test)]
 pub(super) fn record_service(
     stx: &mut StateTransaction<'_, '_>,
     binding: &ValidationFeeTreasuryPayoutBindingV1,
     period: u64,
     validator: &AccountId,
+    stakes: BTreeMap<AccountId, Quantity>,
+) -> Result<(), Error> {
+    record_priced_service(stx, binding, period, validator, stakes, 0)
+}
+
+/// Recovery moves the live self position, while the archive and operator
+/// commission use the original beneficiary. Count that beneficiary only once.
+pub(super) fn operator_stake_identity(
+    stakes: &mut BTreeMap<AccountId, Quantity>,
+    current: &AccountId,
+    original: &AccountId,
+) -> Result<(), Error> {
+    if current != original
+        && let Some(amount) = stakes.remove(current)
+    {
+        if stakes.insert(original.clone(), amount).is_some() {
+            return Err(fail("duplicate operator identity in stake exposure"));
+        }
+    }
+    Ok(())
+}
+
+/// Retain the exact signed operator rate alongside each historical cohort.
+pub(super) fn record_priced_service(
+    stx: &mut StateTransaction<'_, '_>,
+    binding: &ValidationFeeTreasuryPayoutBindingV1,
+    period: u64,
+    validator: &AccountId,
     mut stakes: BTreeMap<AccountId, Quantity>,
+    commission_bps: u16,
 ) -> Result<(), Error> {
     ensure_reward_identity(validator)?;
     // A retained committee member can still supply service after every bonded
@@ -538,7 +585,7 @@ pub(super) fn record_service(
         {
             return Err(fail("reward exposure head differs from its current tail"));
         }
-        if append(&mut archive.page, &stakes)? {
+        if append_service(&mut archive.page, &stakes, commission_bps)? {
             return persist_tail(stx, binding, &(archive), head.latest.service_start);
         }
         // The previous block already archived the exact sealed predecessor. There
@@ -554,7 +601,7 @@ pub(super) fn record_service(
             page_index: head.page_count,
             exposure: Vec::new(),
         };
-        if !append(&mut page, &stakes)? {
+        if !append_service(&mut page, &stakes, commission_bps)? {
             return Err(fail("single reward exposure exceeds page capacity"));
         }
         let old_page = page_key(binding, period, validator, head.latest.page_index)?;
@@ -578,7 +625,7 @@ pub(super) fn record_service(
         page_index: 0,
         exposure: Vec::new(),
     };
-    if !append(&mut page, &stakes)? {
+    if !append_service(&mut page, &stakes, commission_bps)? {
         return Err(fail("single reward exposure exceeds page capacity"));
     }
     persist_tail(
@@ -607,6 +654,7 @@ pub(super) fn seed_page_for_testing(
         validator: validator.clone(),
         page_index: 0,
         exposure: vec![ValidationFeeRewardExposure {
+            commission_bps: 0,
             service_blocks,
             stakes,
         }],
@@ -742,6 +790,7 @@ mod tests {
                     validator: ALICE_ID.clone(),
                     page_index: 1,
                     exposure: vec![ValidationFeeRewardExposure {
+                        commission_bps: 0,
                         service_blocks: 1,
                         stakes: BTreeMap::from([(ALICE_ID.clone(), Quantity::one())]),
                     }],
@@ -782,6 +831,7 @@ mod tests {
                     lane_id: lane,
                     validator: ALICE_ID.clone(),
                     staker: oversized,
+                    lots: [(1, Quantity::one())].into(),
                     bonded: Quantity::one(),
                     pending_unbonds: BTreeMap::new(),
                     metadata: iroha_model_base::metadata::Metadata::default(),
@@ -948,6 +998,7 @@ mod tests {
             lane_id: lane,
             validator: ALICE_ID.clone(),
             staker,
+            lots: [(1, Quantity::from(amount))].into(),
             bonded: Quantity::from(amount),
             pending_unbonds: BTreeMap::new(),
             metadata: iroha_model_base::metadata::Metadata::default(),
@@ -958,6 +1009,7 @@ mod tests {
             request_id,
             PublicLaneUnbonding {
                 request_id,
+                lots: [(1, Quantity::from(80u32))].into(),
                 amount: Quantity::from(80u32),
                 release_at_ms: 50,
                 slashable_through_height: 100,
@@ -1069,6 +1121,7 @@ mod tests {
         {
             let mut stx = block.transaction();
             validator.bonded = Quantity::from(1u32);
+            validator.lots = [(1, validator.bonded.clone())].into();
             stx.world
                 .public_lane_stake_shares
                 .insert(self_key, validator);
@@ -1082,4 +1135,48 @@ mod tests {
         }
         assert_eq!(before_block(&block, &selected).unwrap(), expected);
     }
+}
+
+#[cfg(test)]
+#[test]
+fn historical_operator_payment_changes_start_a_new_cohort() {
+    let operator = super::tests::account(2);
+    let stakes = BTreeMap::from([(super::tests::account(3), Quantity::one())]);
+    let mut page = ValidationFeeExposurePage {
+        earning_period_start_ms: 0,
+        validator: operator.clone(),
+        page_index: 0,
+        exposure: vec![],
+    };
+    for rate in [500, 500, 1_000] {
+        assert!(append_service(&mut page, &stakes, rate).unwrap());
+    }
+    assert_eq!(page.exposure.len(), 2);
+    assert_eq!(page.exposure[0].service_blocks, 2);
+    let credits =
+        iroha_data_model::validation_fee_rewards::allocate_page(300, 3, 0, &page).unwrap();
+    assert_eq!(credits[&operator], 20);
+    assert_eq!(credits.values().sum::<u128>(), 300);
+}
+
+#[cfg(test)]
+#[test]
+fn recovered_operator_and_commission_share_one_beneficiary() {
+    let original = super::tests::account(0);
+    let current = super::tests::account(1);
+    let mut stakes = (1..=u8::MAX)
+        .map(|i| (super::tests::account(i), Quantity::one()))
+        .collect::<BTreeMap<_, _>>();
+    operator_stake_identity(&mut stakes, &current, &original).unwrap();
+    assert!(!stakes.contains_key(&current));
+    assert_eq!(stakes.get(&original), Some(&Quantity::one()));
+    let mut page = ValidationFeeExposurePage {
+        earning_period_start_ms: 0,
+        validator: original.clone(),
+        page_index: 0,
+        exposure: vec![],
+    };
+    assert!(append_service(&mut page, &stakes, 500).unwrap());
+    stakes.insert(current.clone(), Quantity::one());
+    assert!(operator_stake_identity(&mut stakes, &current, &original).is_err());
 }

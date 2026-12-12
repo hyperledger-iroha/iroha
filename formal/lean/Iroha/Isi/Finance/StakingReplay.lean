@@ -63,7 +63,7 @@ theorem withdrawal_removes_id (s : State) (l : Ledger) (x : FinalizeRequest) (u 
 
 theorem finalize_consumes (a x) {w v : World State} (h : (finalizeUnbond a x).run w = .ok ((),v)) :
     AbsentRequest v.fam x := by
-  obtain ⟨_,_,s,u,m,out,_,hu,_,hp,rfl⟩ := (finalize_ok ..).mp h
+  obtain ⟨_,s,_,_,u,m,out,hu,_,hp,rfl⟩ := (finalize_ok ..).mp h
   unfold AbsentRequest
   rw [prune_keeps_shares _ _ hp]
   exact stored_removed _ _ _ (withdrawal_removes_id _ _ _ _ hu)
@@ -72,7 +72,7 @@ theorem finalize_no_replay (a b x) {w v z : World State}
     (h : (finalizeUnbond a x).run w = .ok ((),v)) :
     (finalizeUnbond b x).run v ≠ .ok ((),z) := by
   intro replay
-  obtain ⟨_,_,s,u,_,_,hs,hu,_⟩ := (finalize_ok ..).mp replay
+  obtain ⟨_,s,hs,_,u,_,_,hu,_⟩ := (finalize_ok ..).mp replay
   apply withdrawal_needs_request _ _ _ _ hu
   unfold AbsentRequest
   rw [lifecycle_keeps_shares _ _ hs]
@@ -81,12 +81,21 @@ theorem finalize_no_replay (a b x) {w v z : World State}
 theorem observed_inputs (s : State) (l : Ledger) (x : ClaimRequest) (c : ObservedClaim)
     (h : observedClaim s l x = .ok c) :
     s.rewards.active s.height = .ok (some c.binding) ∧
-    s.rewards.receipts (c.binding.coordinates,c.plan.seq) = none := by
+    s.rewards.receipts (c.binding.coordinates,c.receipt.sequence) = none ∧
+    s.rewards.claimSequence (c.binding.coordinates,c.plan.original) = .ok (c.plan.seq,c.compacted) := by
   simp only [observedClaim,bindOK,getOK,Pure.pure,Except.pure,Except.ok.injEq] at h
-  obtain ⟨_,_,o,ho,b,hb,⟨p,r,n⟩,_,_,hr,_,_,_,_,rfl⟩ := h
+  obtain ⟨_,_,o,ho,b,hb,⟨r,n⟩,_,⟨seq,arch⟩,hs,_,_,_,hr,_,_,_,_,_,_,rfl⟩ := h
   cases hb
-  refine ⟨ho,?_⟩
-  cases he : s.rewards.receipts (b.coordinates,p.seq) <;> simp_all [check]
+  refine ⟨ho,?_,hs⟩
+  cases he : s.rewards.receipts (b.coordinates,r.sequence) <;> simp_all [check]
+
+/-- Even after further funding of exactly the signed amount, the old counter cannot match. -/
+theorem consumed_sequence (c : ObservedClaim) (r : Rewards)
+    (stored : r.sequences (c.binding.coordinates,c.plan.original) =
+      .ok (some ⟨c.plan.original,c.plan.seq+1,c.compacted⟩)) (archived : Nat) :
+    r.claimSequence (c.binding.coordinates,c.plan.original) ≠ .ok (c.plan.seq,archived) := by
+  simp [Rewards.claimSequence,stored,Bind.bind,Except.bind,check,Pure.pure,Except.pure]
+  split <;> simp
 
 theorem claim_no_replay (a b x) {w v z : World State} (h : (claim a x).run w = .ok ((),v)) :
     (claim b x).run v ≠ .ok ((),z) := by
@@ -106,9 +115,9 @@ theorem claim_no_replay (a b x) {w v z : World State} (h : (claim a x).run w = .
       rfl
     rw [same,pre.1] at post
     exact (Option.some.inj (Except.ok.inj post.1)).symm
-  have empty := post.2
-  rw [binding, ← hp',hp,held] at empty
-  simp [saveClaim,Iroha.Isi.Asset.replace] at empty
+  have seq := post.2.2
+  rw [binding, ← hp',hp] at seq
+  exact consumed_sequence c v.fam.rewards (by rw [held]; simp [saveClaim,Iroha.Isi.Asset.replace]) _ seq
 
 /-- A previous administrative slash id does not contribute to the handler's tenure test. -/
 theorem slash_status_identity_counterexample (v : Validator) (a b height : Nat) :

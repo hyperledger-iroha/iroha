@@ -524,6 +524,7 @@ pub static ACCOUNT_HISTORY: CollectionSpec = CollectionSpec {
         number("expires_at_ms"),
         number("finalized_at_ms"),
         text("requesting_fi_id"),
+        json("nexus_fee_receipt"),
     ],
     metadata: false,
     default_sort: &[],

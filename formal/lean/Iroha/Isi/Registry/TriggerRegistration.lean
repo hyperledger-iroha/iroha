@@ -62,7 +62,7 @@ def guards (w : World State) (a : AccountId) (r : Action) : Guards :=
   let s := w.fam
   let iw := ironwood s.ironwoodGroups s.consentContext.executing.installed
   [(!r.body.items.needsIronwood || iw,.policy)] ++ outputGuards s r ++
-    [(r.repeats != some 0,.policy), (!r.body.items.outbound iw 65,.policy)] ++
+    [(r.repeats != some 0,.policy), (!r.body.items.signedDebit iw 65,.policy)] ++
     r.body.policy r.metadata.toList s.fuel s.cycleBound ++ scopeGuards w a r ++
     [(authority w a r.owner,.unauthorized)] ++ actionGuards s r ++
     [((s.c10 r.id).isNone,.alreadyExists), ((prepare s r).isSome,.policy)] ++ storeGuards s a r
@@ -156,7 +156,7 @@ theorem registered_consent_checked {w w' : World State} {a r record}
         | none => simp [prepare,hen,hr,hed] at captured
         | some identity =>
           cases hc : DeferredCapture.prepare w.fam.consentContext r.body.items.wires r.body.opaqueConsent with
-          | none => simp [prepare,hen,hr,hed,hc] at captured
+          | none => simp [prepare,hen,hr,hc] at captured
           | some opt =>
             cases opt with
             | none => simp [prepare,hen,hr,hed,hc] at captured
@@ -222,7 +222,9 @@ isi "iroha.register" / "Trigger" where
     "crates/iroha_core/src/runtime/ironwood/admission.rs::pub(crate) fn instruction_requires_ironwood(",
     "crates/iroha_core/src/runtime/deferred_consent.rs::pub(crate) fn prepare_trigger_action(",
     "crates/iroha_core/src/state.rs::fn ensure_permission_summary(",
-    "crates/iroha_core/src/executor_initial_permission_authority.rs::fn validate_initial_native_instruction_authority("]
+    "crates/iroha_core/src/executor_initial_permission_authority.rs::fn validate_initial_native_instruction_authority(",
+    "crates/iroha_core/src/deferred_authority.rs::fn is_sccp_signed_debit(",
+    "crates/iroha_core/src/deferred_authority.rs::fn registered_trigger_executable("]
   model := register
   characterization := [register_ok]
   effects := [register_within]

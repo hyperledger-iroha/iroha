@@ -629,7 +629,7 @@ object ValidatorStakingNoritoV1 {
         }
     }
 
-    /** Independently accrued fee reward payment bound to its custody and receipt sequence.
+    /** Fee reward payment bound to its custody and the original beneficiary's claim sequence.
      * Native execution authenticates beneficiary ownership and the signing recipient.
      */
     class FeeRewardClaim private constructor(payload: ByteArray) : Record(payload, 7) {

@@ -49,13 +49,13 @@ fn block_start_expiry_releases_both_equal_deadlines_and_preserves_later_registra
     let mut registrations = Vec::new();
     for barrier in [&first, &second, &third] {
         assert_eq!(
-            tx.apply_private_settlement_prepare_locks_v1(barrier),
+            tx.apply_private_settlement_prepare_locks_v1(barrier, &[]),
             Ok(PrivateSettlementGlobalStateOutcomeV1::Applied)
         );
         registrations.push((
             barrier.manifest.bundle_id,
             barrier.manifest.expiry_height,
-            private_settlement_staged_lock_records_v1(barrier, registered_at).unwrap(),
+            private_settlement_staged_lock_records_v1(barrier, registered_at, &[]).unwrap(),
         ));
         assert_registered_rows(
             &tx.world.private_settlement_staged_locks,

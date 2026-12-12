@@ -402,3 +402,186 @@ test("ToriiClient.streamEvents yields the terminal stream_error frame unchanged"
   assert.deepEqual(gap.data, { code: "stream_lagged", message: "lost events", dropped_messages: 4, replay_available: false });
   await events.return();
 });
+
+for (const Client of [ToriiClient, ToriiBrowserClient]) {
+  test(`${Client.name} binds raw pipeline status to the requested hash and scope`, async () => {
+    for (const scope of ["local", "global"]) {
+      const expected = {
+        hash: TRANSACTION_HASH,
+        scope,
+        resolved_from: "state",
+        status: { kind: "Applied", block_height: 5 },
+      };
+      let reply = expected;
+      const client = new Client("https://node.example", {
+        fetchImpl: async () => jsonResponse(reply),
+      });
+      const read = () => client.getTransactionStatus(TRANSACTION_HASH, { scope });
+      assert.deepEqual(await read(), expected);
+      reply = { ...expected, scope: scope === "local" ? "global" : "local" };
+      await assert.rejects(read(), /scope/u);
+      reply = { ...expected, hash: "cd".repeat(32) };
+      await assert.rejects(read(), /hash/u);
+    }
+  });
+
+  test(`${Client.name} rejects ambiguous successful status replies`, async () => {
+    const text = `{"hash":"${"cd".repeat(32)}","hash":"${TRANSACTION_HASH}",`
+      + '"scope":"global","status":{"kind":"Queued"},"resolved_from":"queue"}';
+    const client = new Client("https://node.example", {
+      fetchImpl: async () => new Response(text, { headers: { "content-type": "application/json" } }),
+    });
+    await assert.rejects(client.getTransactionStatus(TRANSACTION_HASH), /duplicate/u);
+  });
+
+  test(`${Client.name} requires a bounded, exact pipeline status absence envelope`, async () => {
+    const code = "pipeline_transaction_status_not_found";
+    const identity = { hash: TRANSACTION_HASH, scope: "local" };
+    const envelope = (lookup) => ({
+      code, message: "No status", details: { [code]: lookup },
+    });
+    const exact = JSON.stringify(envelope(identity));
+    let reply;
+    const client = new Client("https://node.example", { fetchImpl: async () => reply });
+    const read = (body, type = "application/json") => {
+      reply = new Response(body, { status: 404, headers: { "content-type": type } });
+      return client.getTransactionStatus(TRANSACTION_HASH, { scope: "local" });
+    };
+    assert.equal(await read(exact.padEnd(4096), "application/json; charset=utf-8"), null);
+    for (const invalid of [
+      "", "{}", JSON.stringify({ ...envelope(identity), code: "route_unavailable" }),
+      JSON.stringify(envelope({ ...identity, hash: "cd".repeat(32) })),
+      JSON.stringify(envelope({ ...identity, scope: "global" })),
+      JSON.stringify(envelope({ ...identity, alias: "retired" })),
+      JSON.stringify({ ...envelope(identity), details: { [code]: identity, extra: "bad" } }),
+      exact.replace('"scope":', '"scope":"global","scope":'),
+      exact.padEnd(4097),
+    ]) {
+      await assert.rejects(read(invalid));
+    }
+    await assert.rejects(read(exact, "text/plain"));
+  });
+
+  test(`${Client.name} continues after non-state failure hints`, async () => {
+    const client = new Client("https://node.example", {
+      fetchImpl: async () => jsonResponse(observations.shift()),
+    });
+    const status = (kind, source) => ({
+      hash: TRANSACTION_HASH,
+      scope: "global",
+      resolved_from: source,
+      status: kind === "Applied" ? { kind, block_height: 7 } : { kind },
+    });
+    const applied = status("Applied", "state");
+    const observations = [status("Rejected", "cache"), status("Expired", "queue"), applied];
+    assert.deepEqual(
+      await client.waitForTransactionStatus(TRANSACTION_HASH, { intervalMs: 0, maxAttempts: 3 }),
+      applied,
+    );
+    assert.equal(observations.length, 0);
+  });
+}
+
+test("rejection capture submits the signed bytes used to start the observer", async () => {
+  const payload = Uint8Array.of(0, ...SIGNED_TRANSACTION, 0).subarray(1, 4);
+  let posted;
+  const client = new ToriiClient("https://node.example", {
+    [TORII_TEST_NATIVE_BINDING]: transactionNative(),
+    fetchImpl: async (url, init) => {
+      if (String(url).endsWith("/capabilities")) return jsonResponse(capabilities());
+      if (init.method === "POST") {
+        posted = Array.from(init.body);
+        return new Response(null, { status: 204 });
+      }
+      return jsonResponse({
+        hash: TRANSACTION_HASH, scope: "global", resolved_from: "state",
+        status: { kind: "Applied", block_height: 5 },
+      });
+    },
+  });
+  client._streamSse = (_route, { onOpen }) => {
+    onOpen();
+    return [];
+  };
+  const pending = client.submitTransactionAndWait(payload, { captureRejection: true });
+  payload[1] ^= 1;
+  await pending;
+  assert.deepEqual(posted, Array.from(SIGNED_TRANSACTION));
+});
+
+for (const Client of [ToriiClient, ToriiBrowserClient]) {
+  const timeoutName = Client === ToriiClient
+    ? "TransactionTimeoutError"
+    : "ToriiBrowserTransactionTimeoutError";
+
+  test(`${Client.name} rejects a late Applied result and starts no post-deadline reads`, async (t) => {
+    let now = 0;
+    t.mock.method(Date, "now", () => now);
+    const client = new Client("https://node.example", { fetchImpl: async () => assert.fail() });
+    let calls = 0;
+    client.getTransactionStatus = async () => {
+      calls += 1;
+      now += 100;
+      return {
+        hash: TRANSACTION_HASH, scope: "global", resolved_from: "state",
+        status: { kind: "Applied", block_height: 7 },
+      };
+    };
+    await assert.rejects(
+      client.waitForTransactionStatus(TRANSACTION_HASH, { timeoutMs: 100, maxAttempts: 2 }),
+      { name: timeoutName },
+    );
+    assert.equal(calls, 1);
+  });
+
+  test(`${Client.name} propagates caller cancellation through a stalled status read`, async () => {
+    const controller = new AbortController();
+    const reason = new Error("cancel status wait");
+    const client = new Client("https://node.example", { fetchImpl: async () => assert.fail() });
+    let calls = 0;
+    client.getTransactionStatus = async (_hash, { signal }) => {
+      calls += 1;
+      controller.abort(reason);
+      assert.equal(signal.reason, reason);
+      return new Promise(() => {});
+    };
+    const wait = () => client.waitForTransactionStatus(TRANSACTION_HASH, {
+      signal: controller.signal, timeoutMs: 1000,
+    });
+    await assert.rejects(wait(), (error) => error === reason);
+    await assert.rejects(wait(), (error) => error === reason);
+    assert.equal(calls, 1);
+  });
+
+  test(`${Client.name} bounds a stalled read and aborts its signal`, { timeout: 2000 }, async () => {
+    const client = new Client("https://node.example", { fetchImpl: async () => assert.fail() });
+    let readSignal;
+    client.getTransactionStatus = async (_hash, { signal }) => {
+      readSignal = signal;
+      return new Promise(() => {});
+    };
+    await assert.rejects(
+      client.waitForTransactionStatus(TRANSACTION_HASH, { timeoutMs: 25 }),
+      { name: timeoutName },
+    );
+    assert.equal(readSignal.aborted, true);
+  });
+}
+
+test("ToriiClient bounds asynchronous status observers and preserves the last observation", {
+  timeout: 2000,
+}, async () => {
+  const client = new ToriiClient("https://node.example", { fetchImpl: async () => assert.fail() });
+  const pending = {
+    hash: TRANSACTION_HASH, scope: "global", resolved_from: "queue", status: { kind: "Queued" },
+  };
+  client.getTransactionStatus = async () => pending;
+  await assert.rejects(
+    client.waitForTransactionStatus(TRANSACTION_HASH, {
+      timeoutMs: 25,
+      onStatus: () => new Promise(() => {}),
+    }),
+    (error) => error.name === "TransactionTimeoutError" &&
+      error.attempts === 1 && error.payload === pending,
+  );
+});

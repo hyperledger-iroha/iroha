@@ -3489,7 +3489,7 @@ fn public_lane_staking_invariant_fixture() -> PublicLaneStakingInvariantFixture 
             stake_account: validator.clone(),
             total_stake: Quantity::from(30_u32),
             self_stake: Quantity::from(20_u32),
-            metadata: Metadata::default(),
+            metadata: crate::smartcontracts::isi::staking::tests::delegation_fixture_terms(),
             status: PublicLaneValidatorStatus::Active,
             activation_height: 1,
             election_exit_height: None,
@@ -3502,6 +3502,7 @@ fn public_lane_staking_invariant_fixture() -> PublicLaneStakingInvariantFixture 
             lane_id,
             validator: validator.clone(),
             staker: validator.clone(),
+            lots: [(1, Quantity::from(20_u32))].into(),
             bonded: Quantity::from(20_u32),
             pending_unbonds: BTreeMap::new(),
             metadata: Metadata::default(),
@@ -3513,18 +3514,20 @@ fn public_lane_staking_invariant_fixture() -> PublicLaneStakingInvariantFixture 
             lane_id,
             validator: validator.clone(),
             staker: nominator.clone(),
+            lots: [(1, Quantity::from(10_u32))].into(),
             bonded: Quantity::from(10_u32),
             pending_unbonds: BTreeMap::from([(
                 request_id,
                 PublicLaneUnbonding {
                     request_id,
+                    lots: [(1, Quantity::from(4_u32))].into(),
                     amount: Quantity::from(4_u32),
                     release_at_ms: 100,
                     slashable_through_height: 3,
                     liability_release_height: 7,
                 },
             )]),
-            metadata: Metadata::default(),
+            metadata: crate::smartcontracts::isi::staking::tests::delegation_fixture_terms(),
         },
     );
     world.public_lane_stake_custody.insert(
@@ -3693,15 +3696,17 @@ state_test! { sync public_lane_staking_quantity_invariant_rejects_malformed_pend
             .get_mut(&share_key)
             .expect("nominator share fixture")
             .pending_unbonds;
-        pending_unbonds
+        let pending = pending_unbonds
             .get_mut(&fixture.request_id)
-            .expect("pending unbond fixture")
-            .amount = maximum_staking_quantity();
+            .expect("pending unbond fixture");
+        pending.amount = maximum_staking_quantity();
+        pending.lots = [(1, pending.amount.clone())].into();
         let second_request = Hash::new("staking-invariant-overflow");
         pending_unbonds.insert(
             second_request,
             PublicLaneUnbonding {
                 request_id: second_request,
+                lots: [(1, Quantity::from(1_u32))].into(),
                 amount: Quantity::from(1_u32),
                 release_at_ms: 101,
                 slashable_through_height: 4,
@@ -3721,10 +3726,11 @@ state_test! { sync public_lane_staking_quantity_invariant_rejects_exposure_and_a
     );
     {
         let mut stake_shares = fixture.world.public_lane_stake_shares.block();
-        stake_shares
+        let share = stake_shares
             .get_mut(&nominator_key)
-            .expect("nominator share fixture")
-            .bonded = maximum_staking_quantity();
+            .expect("nominator share fixture");
+        share.bonded = maximum_staking_quantity();
+        share.lots = [(1, share.bonded.clone())].into();
         stake_shares.commit();
     }
     assert_public_lane_staking_invariant_error(
@@ -3740,10 +3746,11 @@ state_test! { sync public_lane_staking_quantity_invariant_rejects_exposure_and_a
     );
     {
         let mut stake_shares = fixture.world.public_lane_stake_shares.block();
-        stake_shares
+        let share = stake_shares
             .get_mut(&validator_share_key)
-            .expect("validator self-share fixture")
-            .bonded = maximum_staking_quantity();
+            .expect("validator self-share fixture");
+        share.bonded = maximum_staking_quantity();
+        share.lots = [(1, share.bonded.clone())].into();
         stake_shares.commit();
     }
     assert_public_lane_staking_invariant_error(&fixture.world, "bonded stake total overflowed");
@@ -4908,7 +4915,7 @@ state_test! { sync public_lane_staking_roundtrip_through_state_json
             stake_account: validator.clone(),
             total_stake: iroha_primitives::numeric::Quantity::from(1_300_u32),
             self_stake: iroha_primitives::numeric::Quantity::from(400_u32),
-            metadata: Metadata::default(),
+            metadata: crate::smartcontracts::isi::staking::tests::delegation_fixture_terms(),
             status: PublicLaneValidatorStatus::Active,
             activation_height: 1,
             election_exit_height: None,
@@ -4921,18 +4928,20 @@ state_test! { sync public_lane_staking_roundtrip_through_state_json
             lane_id: LaneId::SINGLE,
             validator: validator.clone(),
             staker: staker.clone(),
+            lots: [(1, iroha_primitives::numeric::Quantity::from(900_u32))].into(),
             bonded: iroha_primitives::numeric::Quantity::from(900_u32),
             pending_unbonds: BTreeMap::from([(
                 request_id,
                 PublicLaneUnbonding {
                     request_id,
+                    lots: [(1, iroha_primitives::numeric::Quantity::from(100_u32))].into(),
                     amount: iroha_primitives::numeric::Quantity::from(100_u32),
                     release_at_ms: 12_345,
                     slashable_through_height: 7,
                     liability_release_height: 17,
                 },
             )]),
-            metadata: Metadata::default(),
+            metadata: crate::smartcontracts::isi::staking::tests::delegation_fixture_terms(),
         },
     );
     world.public_lane_stake_shares.insert(
@@ -4941,6 +4950,7 @@ state_test! { sync public_lane_staking_roundtrip_through_state_json
             lane_id: LaneId::SINGLE,
             validator: validator.clone(),
             staker: validator.clone(),
+            lots: [(1, iroha_primitives::numeric::Quantity::from(400_u32))].into(),
             bonded: iroha_primitives::numeric::Quantity::from(400_u32),
             pending_unbonds: BTreeMap::new(),
             metadata: Metadata::default(),
@@ -8861,7 +8871,7 @@ state_test! { sync public_lane_economic_cleanup_keys_treat_key_or_record_lane_as
     let key_owned_staker = AccountId::new(crate::state::checked_keypair().public_key().clone());
     let record_owned_staker = AccountId::new(crate::state::checked_keypair().public_key().clone());
     let retained_staker = AccountId::new(crate::state::checked_keypair().public_key().clone());
-    let_row! { stake_record_for = |lane_id: LaneId, staker: AccountId| PublicLaneStakeShare { lane_id, validator: validator.clone(), staker, bonded: iroha_primitives::numeric::Quantity::from(100_u32), pending_unbonds: BTreeMap::new(), metadata: Metadata::default(), } };
+    let_row! { stake_record_for = |lane_id: LaneId, staker: AccountId| PublicLaneStakeShare { lane_id, validator: validator.clone(), staker, lots: [(1, iroha_primitives::numeric::Quantity::from(100_u32))].into(), bonded: iroha_primitives::numeric::Quantity::from(100_u32), pending_unbonds: BTreeMap::new(), metadata: Metadata::default(), } };
     let stake_key_owned = (reset_lane, validator.clone(), key_owned_staker.clone());
     let_row! { stake_record_owned = ( retained_lane, validator.clone(), record_owned_staker.clone(), ) };
     let stake_retained = (retained_lane, validator.clone(), retained_staker.clone());
@@ -8945,7 +8955,9 @@ fn seed_public_lane_validator_with_key_and_record_lanes_for_lifecycle_test(
         PublicLaneValidatorStatus::Exiting(_)
         | PublicLaneValidatorStatus::Exited
         | PublicLaneValidatorStatus::Slashed(_) => Some(activation_height.saturating_add(1)),
-        PublicLaneValidatorStatus::PendingActivation(_) | PublicLaneValidatorStatus::Active => None,
+        PublicLaneValidatorStatus::PendingActivation(_)
+        | PublicLaneValidatorStatus::AwaitingReadiness(_)
+        | PublicLaneValidatorStatus::Active => None,
     };
     let_row! { record = PublicLaneValidatorRecord { lane_id: record_lane_id, validator: validator.clone(), peer_id: peer_id.clone(), stake_account: validator.clone(), total_stake: iroha_primitives::numeric::Quantity::from(1_000_u32), self_stake: iroha_primitives::numeric::Quantity::from(1_000_u32), metadata: Metadata::default(), status, activation_height, election_exit_height: deactivation_height, deactivation_height, } };
     let mut block = state.world.block();
@@ -8959,6 +8971,7 @@ fn seed_public_lane_validator_with_key_and_record_lanes_for_lifecycle_test(
                 lane_id: record_lane_id,
                 validator: validator.clone(),
                 staker: validator.clone(),
+                lots: [(1, iroha_primitives::numeric::Quantity::from(1_000_u32))].into(),
                 bonded: iroha_primitives::numeric::Quantity::from(1_000_u32),
                 pending_unbonds: BTreeMap::new(),
                 metadata: Metadata::default(),
@@ -8998,7 +9011,7 @@ fn seed_public_lane_economic_state_with_key_and_record_lanes_for_lifecycle_test(
                 stake_account: validator.clone(),
                 total_stake: iroha_primitives::numeric::Quantity::from(1_000_u32),
                 self_stake: iroha_primitives::numeric::Quantity::zero(),
-                metadata: Metadata::default(),
+                metadata: crate::smartcontracts::isi::staking::tests::delegation_fixture_terms(),
                 status: PublicLaneValidatorStatus::Exited,
                 activation_height: 1,
                 election_exit_height: Some(2),
@@ -9012,9 +9025,10 @@ fn seed_public_lane_economic_state_with_key_and_record_lanes_for_lifecycle_test(
             lane_id: record_lane_id,
             validator: validator.clone(),
             staker,
+            lots: [(1, iroha_primitives::numeric::Quantity::from(1_000_u32))].into(),
             bonded: iroha_primitives::numeric::Quantity::from(1_000_u32),
             pending_unbonds: BTreeMap::new(),
-            metadata: Metadata::default(),
+            metadata: crate::smartcontracts::isi::staking::tests::delegation_fixture_terms(),
         },
     );
     block.commit();
@@ -11394,11 +11408,13 @@ state_test! { sync emergency_fast_restored_config_preserves_staking_owner_and_cu
                     .get_mut(&(LaneId::SINGLE, validator.clone(), validator.clone()))
                     .unwrap();
                 share.bonded = Quantity::zero();
+                share.lots.clear();
                 let request_id = Hash::new(b"retained emergency pending unbond");
                 share.pending_unbonds.insert(
                     request_id,
                     PublicLaneUnbonding {
                         request_id,
+                        lots: [(1, Quantity::from(100_u64))].into(),
                         amount: Quantity::from(100_u64),
                         release_at_ms: 1000,
                         slashable_through_height: 1,
@@ -13675,6 +13691,7 @@ fn insert_active_public_lane_validator_for_test(
             lane_id,
             validator: validator.clone(),
             staker: validator.clone(),
+            lots: [(1, Quantity::from(stake_quantity))].into(),
             bonded: Quantity::from(stake_quantity),
             pending_unbonds: BTreeMap::new(),
             metadata: Metadata::default(),
@@ -14419,11 +14436,13 @@ state_test! { sync lifecycle_rejects_full_dataspace_retirement_with_exited_pendi
                 lane_id,
                 validator: validator.clone(),
                 staker: validator.clone(),
+                lots: Default::default(),
                 bonded: Quantity::zero(),
                 pending_unbonds: BTreeMap::from([(
                     request_id,
                     PublicLaneUnbonding {
                         request_id,
+                        lots: [(1, Quantity::from(1_000_000_u64))].into(),
                         amount: Quantity::from(1_000_000_u64),
                         release_at_ms: 100,
                         slashable_through_height: 2,
@@ -24732,6 +24751,7 @@ state_test! { large_stack mailbox_and_receipt_restore_validates_consensus_execut
                 lane_id: LaneId::SINGLE,
                 validator: ALICE_ID.clone(),
                 staker: ALICE_ID.clone(),
+                lots: [(1, Quantity::from(1_u64))].into(),
                 bonded: Quantity::from(1_u64),
                 pending_unbonds: BTreeMap::new(),
                 metadata: Metadata::default(),

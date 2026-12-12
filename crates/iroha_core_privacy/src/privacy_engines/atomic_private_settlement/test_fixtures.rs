@@ -444,6 +444,7 @@ pub fn aps_sidecar_material_fixture_with_accounts_v1(
     let output_view_keys = output_view_secrets
         .map(|secret| ivm_private_recipient_public_key_v1(&secret).expect("recipient view key"));
     let mut plaintext = PrivateSettlementAuditPlaintextV1 {
+        account_batch: None,
         version: ATOMIC_PRIVATE_SETTLEMENT_VERSION_V1,
         network_id: manifest.network_id,
         bundle_id: manifest.bundle_id,
@@ -498,6 +499,7 @@ pub fn aps_sidecar_material_fixture_with_accounts_v1(
     let profile = PrivateSettlementProofProfileV1::IvmPrivateNoteFixed2In3OutMaskedQuotient;
     let mut encrypted_outputs = encrypted_outputs();
     let mut statement = PrivateSettlementProofStatementV1 {
+        account_funding: None,
         version: ATOMIC_PRIVATE_SETTLEMENT_VERSION_V1,
         profile,
         proof_profile_digest: profile.digest(),
@@ -654,6 +656,7 @@ pub fn aps_sidecar_material_fixture_with_accounts_v1(
         statement: statement.clone(),
         proof,
         delta: PrivateSettlementDeltaV1 {
+            account_batch_digest: None,
             version: ATOMIC_PRIVATE_SETTLEMENT_VERSION_V1,
             bundle_id: statement.bundle_id,
             leg_ordinal: statement.leg_ordinal,

@@ -1077,9 +1077,13 @@ separate evaluations of four consecutive coefficient blocks. Trace blinding and
 a mask on the batched FRI polynomial supplied no independent randomness for
 these individual answers. The new settlement profile commits to a stride of
 18,294 and adds three independent degree-<138 quartic-field boundary masks.
-The sampled-row and DEEP recompositions cancel those masks exactly. The single-proof
-classical programmable-oracle analysis of adaptive challenges and unsalted
-Merkle frontiers, its assumptions and its limits are detailed in the [private-note proof profile](private_settlement.md#private-note-proof-profile).
+The sampled-row and DEEP recompositions cancel those masks exactly. The candidate
+single-proof bound in a classical programmable oracle, its assumptions and its
+limits are detailed in the [private-note proof profile](private_settlement.md#private-note-proof-profile).
+Joint real/simulated transcript indistinguishability, including adaptive oracle
+queries, unopened Merkle frontiers and the reconstructed FRI terminal, has not
+been established. Fixed-opening agreement and verifier acceptance do not
+establish end-to-end zero knowledge.
 The prior profile's performance and qualification evidence does not qualify the
 new profile.
 

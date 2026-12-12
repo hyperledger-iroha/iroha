@@ -376,6 +376,7 @@ fn vectors(binding: &ValidationFeeTreasuryPayoutBindingV1) -> Vec<Vec<FeeEvidenc
         validator: account(1),
         page_index: 0,
         exposure: vec![ValidationFeeRewardExposure {
+            commission_bps: 0,
             service_blocks: 1,
             stakes: BTreeMap::from([
                 (account(1), Quantity::from(20u32)),

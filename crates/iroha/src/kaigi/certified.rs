@@ -50,7 +50,7 @@ pub enum CertifiedRosterError {
     Schema,
     /// A row did not verify against the exact requested position and certified root.
     #[error("invalid Kaigi State proof")]
-    Proof,
+    Proof(#[from] iroha_data_model::sumeragi_finality::FinalityError),
     /// The domain or call was missing, malformed, or bound to a different identifier.
     #[error("invalid Kaigi call record")]
     Record,
@@ -144,9 +144,7 @@ impl CertifiedKaigiMediaRoster {
             .state_rows(block.height(), &keys)
             .await
             .map_err(|error| CertifiedRosterError::Read(Box::new(error)))?;
-        domain
-            .verify(block, schema, &keys)
-            .map_err(|_| CertifiedRosterError::Proof)?;
+        domain.verify(block, schema, &keys)?;
         let record = decode_call(
             &self.call,
             domain.rows[0]
@@ -176,8 +174,7 @@ impl CertifiedKaigiMediaRoster {
                 .state_rows(block.height(), keys)
                 .await
                 .map_err(|error| CertifiedRosterError::Read(Box::new(error)))?;
-            rows.verify(block, schema, keys)
-                .map_err(|_| CertifiedRosterError::Proof)?;
+            rows.verify(block, schema, keys)?;
             for row in rows.rows {
                 let bytes = row.value.as_deref().ok_or(CertifiedRosterError::Signer)?;
                 // AccountValue omits the controller. Its exact table key above

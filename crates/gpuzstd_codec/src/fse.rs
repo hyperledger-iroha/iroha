@@ -22,18 +22,50 @@ const MAX_SYMBOLS: usize = 256;
 const MAX_TABLE_LOG: u8 = 12;
 pub(crate) struct FseCTable {
     pub(crate) table_log: u8,
-    pub(crate) state_table: Vec<u16>,
-    pub(crate) symbol_tt: Vec<SymbolTransform>,
+    state_table: Vec<u16>,
+    symbol_tt: Vec<SymbolTransform>,
 }
 #[derive(Clone, Copy)]
-pub(crate) struct SymbolTransform {
-    pub(crate) delta_find_state: i32,
-    pub(crate) delta_nb_bits: u32,
+struct SymbolTransform {
+    delta_find_state: i32,
+    delta_nb_bits: u32,
 }
+
+impl FseCTable {
+    /// Seed a Zstd stream with the last symbol, without emitting any bits.
+    pub(crate) fn initial_state(&self, symbol: usize) -> u32 {
+        let tt = self.symbol_tt[symbol];
+        let bits = (tt.delta_nb_bits + (1 << 15)) >> 16;
+        let value = (bits << 16).wrapping_sub(tt.delta_nb_bits);
+        let index = ((value >> bits) as i32 + tt.delta_find_state) as usize;
+        self.state_table[index] as u32
+    }
+
+    /// Return the next state and the number of low bits to emit from the old state.
+    pub(crate) fn transition(&self, state: u32, symbol: usize) -> Result<(u32, u32), FseError> {
+        let tt = self.symbol_tt.get(symbol).ok_or(FseError::InvalidSymbol)?;
+        let bits = (state + tt.delta_nb_bits) >> 16;
+        let index = (state >> bits) as i32 + tt.delta_find_state;
+        let next = self
+            .state_table
+            .get(index as usize)
+            .ok_or(FseError::InvalidTable)?;
+        Ok((u32::from(*next), bits))
+    }
+}
+
 pub(crate) struct FseDTable {
     pub(crate) table_log: u8,
-    pub(crate) decode: Vec<DecodeEntry>,
+    decode: Vec<DecodeEntry>,
 }
+
+impl FseDTable {
+    /// Decoding states are zero-based table indices.
+    pub(crate) fn entry(&self, state: u32) -> Option<DecodeEntry> {
+        self.decode.get(state as usize).copied()
+    }
+}
+
 #[derive(Clone, Copy)]
 pub(crate) struct DecodeEntry {
     pub(crate) symbol: u16,
@@ -45,7 +77,7 @@ pub(crate) fn normalize_counts(counts: &[u32], table_log: u8) -> Result<Vec<i16>
     if table_log > MAX_TABLE_LOG {
         return Err(FseError::InvalidTable);
     }
-    let table_size = 1u32 << table_log;
+    let table_size = 1u64 << table_log;
     let total: u64 = counts.iter().map(|&v| v as u64).sum();
     if total == 0 {
         return Err(FseError::InvalidTable);
@@ -55,51 +87,27 @@ pub(crate) fn normalize_counts(counts: &[u32], table_log: u8) -> Result<Vec<i16>
     let mut sum_norm: u64 = 0;
     for (i, &count) in counts.iter().enumerate() {
         if count == 0 {
-            norm[i] = 0;
-            residuals[i] = 0;
             continue;
         }
-        let scaled = (count as u64 * table_size as u64) / total;
-        let n = scaled.max(1);
+        let scaled = u64::from(count) * table_size;
+        let n = (scaled / total).max(1);
         norm[i] = n as i16;
         sum_norm += n;
-        residuals[i] = (count as u64 * table_size as u64) % total;
+        residuals[i] = scaled % total;
     }
-    while sum_norm < table_size as u64 {
-        let mut best = None;
-        for (i, &res) in residuals.iter().enumerate() {
-            if norm[i] <= 0 {
-                continue;
-            }
-            match best {
-                None => best = Some((i, res)),
-                Some((best_i, best_res)) => {
-                    if res > best_res || (res == best_res && i < best_i) {
-                        best = Some((i, res));
-                    }
-                }
-            }
-        }
-        let (idx, _) = best.ok_or(FseError::InvalidTable)?;
-        norm[idx] += 1;
-        sum_norm += 1;
+    // Residuals are fixed. Ties go to the lowest symbol in both directions.
+    if sum_norm < table_size {
+        let idx = (0..norm.len())
+            .filter(|&i| norm[i] > 0)
+            .min_by_key(|&i| std::cmp::Reverse(residuals[i]))
+            .ok_or(FseError::InvalidTable)?;
+        norm[idx] += (table_size - sum_norm) as i16;
     }
-    while sum_norm > table_size as u64 {
-        let mut best = None;
-        for (i, &res) in residuals.iter().enumerate() {
-            if norm[i] <= 1 {
-                continue;
-            }
-            match best {
-                None => best = Some((i, res)),
-                Some((best_i, best_res)) => {
-                    if res < best_res || (res == best_res && i < best_i) {
-                        best = Some((i, res));
-                    }
-                }
-            }
-        }
-        let (idx, _) = best.ok_or(FseError::InvalidTable)?;
+    while sum_norm > table_size {
+        let idx = (0..norm.len())
+            .filter(|&i| norm[i] > 1)
+            .min_by_key(|&i| residuals[i])
+            .ok_or(FseError::InvalidTable)?;
         norm[idx] -= 1;
         sum_norm -= 1;
     }
@@ -110,7 +118,7 @@ pub(crate) fn build_tables(
     max_symbol: usize,
     table_log: u8,
 ) -> Result<(FseCTable, FseDTable), FseError> {
-    if max_symbol >= MAX_SYMBOLS || table_log > MAX_TABLE_LOG {
+    if max_symbol >= MAX_SYMBOLS || max_symbol >= normalized.len() || table_log > MAX_TABLE_LOG {
         return Err(FseError::InvalidTable);
     }
     let table_size = 1u32 << table_log;
@@ -119,7 +127,6 @@ pub(crate) fn build_tables(
     let mut table_symbol = vec![0u16; table_size as usize];
     let mut high_threshold = table_size - 1;
     let mut cumul = vec![0u32; max_symbol + 2];
-    cumul[0] = 0;
     for symbol in 0..=max_symbol {
         let norm = normalized[symbol];
         if norm == -1 {
@@ -154,12 +161,11 @@ pub(crate) fn build_tables(
         return Err(FseError::InvalidTable);
     }
     let mut state_table = vec![0u16; table_size as usize];
-    let mut cumul_pos = cumul.clone();
-    for (u, &symbol) in table_symbol.iter().enumerate().take(table_size as usize) {
+    for (u, &symbol) in table_symbol.iter().enumerate() {
         let symbol = symbol as usize;
-        let pos = cumul_pos[symbol] as usize;
+        let pos = cumul[symbol] as usize;
         state_table[pos] = (table_size as u16).wrapping_add(u as u16);
-        cumul_pos[symbol] += 1;
+        cumul[symbol] += 1;
     }
     let mut symbol_tt = vec![
         SymbolTransform {
@@ -235,21 +241,12 @@ pub(crate) fn encode_symbols(symbols: &[u16], ct: &FseCTable) -> Result<Vec<u8>,
     let mut total_bits: u32 = 0;
     let mut state = 1u32 << ct.table_log;
     for &symbol in symbols.iter().rev() {
-        let sym = symbol as usize;
-        if sym >= ct.symbol_tt.len() {
-            return Err(FseError::InvalidSymbol);
-        }
-        let tt = ct.symbol_tt[sym];
-        let nb_bits_out = ((state as u64 + tt.delta_nb_bits as u64) >> 16) as u32;
+        let (next, nb_bits_out) = ct.transition(state, symbol.into())?;
         total_bits = total_bits
             .checked_add(nb_bits_out)
             .ok_or(FseError::InvalidTable)?;
         writer.write_low_bits(state.into(), nb_bits_out)?;
-        let next = (state >> nb_bits_out) as i32 + tt.delta_find_state;
-        if next < 0 || next as usize >= ct.state_table.len() {
-            return Err(FseError::InvalidTable);
-        }
-        state = ct.state_table[next as usize] as u32;
+        state = next;
     }
     let flush_bits = ct.table_log as u32;
     total_bits = total_bits
@@ -281,17 +278,13 @@ pub(crate) fn decode_symbols(
         return Err(FseError::InvalidTable);
     }
     let mut reader = ReverseBitReader::new(payload, bit_len);
-    let table_size = 1u32 << dt.table_log;
-    let mut state = reader.read_bits(dt.table_log as u32)? as u32 + table_size;
+    let mut state = reader.read_bits(dt.table_log as u32)? as u32;
     let mut output = Vec::with_capacity(out_len);
     for _ in 0..out_len {
-        let idx = state
-            .checked_sub(table_size)
-            .ok_or(FseError::InvalidTable)? as usize;
-        let entry = dt.decode.get(idx).ok_or(FseError::InvalidTable)?;
+        let entry = dt.entry(state).ok_or(FseError::InvalidTable)?;
         output.push(entry.symbol);
         let bits = reader.read_bits(entry.nb_bits as u32)? as u32;
-        state = entry.new_state + bits + table_size;
+        state = entry.new_state + bits;
     }
     Ok(output)
 }
@@ -301,6 +294,33 @@ fn highbit(value: u32) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn normalization_adjusts_the_lowest_tied_symbol() {
+        assert_eq!(normalize_counts(&[0, 1, 1, 1], 5).unwrap(), [0, 12, 10, 10]);
+        assert_eq!(
+            normalize_counts(&[10, 10, 1, 1, 1], 3).unwrap(),
+            [2, 3, 1, 1, 1]
+        );
+        assert_eq!(normalize_counts(&[1, 1, 1], 1), Err(FseError::InvalidTable));
+    }
+
+    #[test]
+    fn initial_states_decode_to_their_symbols() {
+        let (ct, dt) = build_tables(&[15, 10, 6, -1], 3, 5).unwrap();
+        for symbol in 0..4 {
+            let state = ct.initial_state(symbol);
+            let index = state - (1 << ct.table_log);
+            assert_eq!(dt.entry(index).unwrap().symbol as usize, symbol);
+        }
+        assert_eq!(ct.transition(32, 4), Err(FseError::InvalidSymbol));
+        assert!(dt.entry(32).is_none());
+        assert!(matches!(
+            build_tables(&[32], 1, 5),
+            Err(FseError::InvalidTable)
+        ));
+    }
+
     #[test]
     fn fse_roundtrip() {
         let symbols = vec![0u16, 1, 2, 3, 2, 1, 0, 3, 3, 2, 1];

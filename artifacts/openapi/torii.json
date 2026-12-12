@@ -37437,7 +37437,7 @@
       },
       "PublicLaneFeeRewardClaimV1": {
         "additionalProperties": false,
-        "description": "Exact consent to one reserved network-XOR fee reward claim. Execution authenticates the lifecycle, current beneficiary revision, global custody assets, complete positive credit and next receipt sequence.",
+        "description": "Exact consent to one reserved network-XOR fee reward claim. Execution authenticates the lifecycle, current beneficiary revision, global custody assets, complete positive credit and next claim sequence for the original beneficiary.",
         "properties": {
           "amount": {
             "$ref": "#/components/schemas/Quantity"
@@ -37455,6 +37455,7 @@
             "type": "string"
           },
           "expected_claim_sequence": {
+            "description": "Number of successful claims by this original beneficiary across owner revisions. Other beneficiaries do not advance it.",
             "format": "uint64",
             "maximum": 18446744073709551615,
             "minimum": 0,
@@ -37752,6 +37753,7 @@
             "type": "boolean"
           },
           "expected_claim_sequence": {
+            "description": "Number of successful claims by this original beneficiary across owner revisions. Other beneficiaries do not advance it.",
             "format": "uint64",
             "maximum": 18446744073709551615,
             "minimum": 0,
@@ -38462,6 +38464,25 @@
             },
             "required": [
               "type"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "missed_target_epoch": {
+                "description": "Cancelled target epoch whose certified cutoff hash binds a same-peer readiness renewal.",
+                "format": "uint64",
+                "type": "integer"
+              },
+              "type": {
+                "const": "AwaitingReadiness",
+                "type": "string"
+              }
+            },
+            "required": [
+              "type",
+              "missed_target_epoch"
             ],
             "type": "object"
           },

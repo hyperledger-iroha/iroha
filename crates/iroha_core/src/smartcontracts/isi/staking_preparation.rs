@@ -120,14 +120,16 @@ pub fn prepare_public_lane_plan(
     };
     let plan = match &request.operation {
         PublicLanePreparationOperationV1::Registration(intent) => {
-            let context = stake_context(
-                world,
-                world
-                    .parameters()
-                    .require_staking_policy()
-                    .map_err(|error| invalid(&error.to_string()))?,
-                &intent.validator,
+            let policy = world
+                .parameters()
+                .require_staking_policy()
+                .map_err(|error| invalid(&error.to_string()))?;
+            ensure_registration_minimum(
+                &intent.amount,
+                &policy.min_validator_stake,
+                (lane == LaneId::SINGLE).then_some(&parameters.min_self_bond),
             )?;
+            let context = stake_context(world, policy, &intent.validator)?;
             check_deposit(world, lane, &intent.validator, &context, &intent.amount)?;
             let lead =
                 if intent.candidate && !world.peers().iter().any(|peer| peer == &intent.peer_id) {

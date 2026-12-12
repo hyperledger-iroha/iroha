@@ -13,7 +13,7 @@ use iroha_allocation::AllocationBudget;
 use iroha_crypto::Hash;
 use iroha_data_model::{
     block::consensus::{EvidencePenaltyStatus, EvidenceScope, RecordedEvidenceV1},
-    nexus::PublicLaneValidatorRecord,
+    nexus::{PublicLaneUnbonding, PublicLaneValidatorRecord},
 };
 use mv::storage::StorageReadOnly as _;
 
@@ -30,7 +30,8 @@ pub enum ReleaseBlocker {
 ///
 /// `parent` supplies generation membership/current generation/destination clearance.
 /// `current` supplies the block-start liability clock and pending penalty disposition.
-/// A replacement or pruning passes `None`; an unbond passes its exact liability height.
+/// A registration-wide check passes `None`. For an unbond only generations backed
+/// by the remaining lots can hold it, including while a penalty awaits application.
 /// The original caller pool funds each temporary canonical query key before any account
 /// graph copy. No permanent evidence-history scan or present-day peer-key lookup occurs.
 ///
@@ -41,8 +42,45 @@ pub fn release_blocker<'a>(
     parent: impl OriginalRead<'a> + 'a,
     current: &(impl WorldReadOnly + ?Sized),
     validator: &PublicLaneValidatorRecord,
-    slashable_through_height: Option<u64>,
+    pending: Option<&PublicLaneUnbonding>,
     budget: &AllocationBudget,
+) -> Result<Option<ReleaseBlocker>, ForgeryStorageError> {
+    // All lots in a request share one inclusive end. When a prior slash consumes
+    // its oldest lot, the next surviving start becomes the request's lower bound.
+    let window = if let Some(pending) = pending {
+        pending
+            .validate_lots()
+            .map_err(|_| ForgeryStorageError::Invalid)?;
+        let (&first, _) = pending
+            .lots
+            .first_key_value()
+            .ok_or(ForgeryStorageError::Invalid)?;
+        if first < validator.activation_height
+            || pending.slashable_through_height == 0
+            || pending.liability_release_height < pending.slashable_through_height
+        {
+            return Err(ForgeryStorageError::Invalid);
+        }
+        first..=pending.slashable_through_height
+    } else {
+        0..=u64::MAX
+    };
+    scan_stake_cuts(parent, current, validator, window, budget, |_| true)
+}
+
+/// Visit only the original, still-liable or pending generation starts that
+/// intersect the requested heights. A withdrawal stops at the first blocker.
+/// Compaction can retain earlier starts and continue until no pair remains.
+///
+/// # Errors
+/// Propagates any original allocation refusal or inconsistent offence record.
+pub(crate) fn scan_stake_cuts<'a>(
+    parent: impl OriginalRead<'a> + 'a,
+    current: &(impl WorldReadOnly + ?Sized),
+    validator: &PublicLaneValidatorRecord,
+    window: std::ops::RangeInclusive<u64>,
+    budget: &AllocationBudget,
+    mut stop_at: impl FnMut(u64) -> bool,
 ) -> Result<Option<ReleaseBlocker>, ForgeryStorageError> {
     let current_generation = parent.committee_current();
     let clock = *store::liability_clock::get(current);
@@ -57,13 +95,14 @@ pub fn release_blocker<'a>(
         if *generation != record.generation || !record.is_well_formed() {
             return Err(ForgeryStorageError::Invalid);
         }
-        if !cfg!(all(test, sumeragi_core_mutation = "HC320"))
-            && slashable_through_height.is_none_or(|height| record.start_height <= height)
+        if !window.contains(&record.start_height) {
+            continue;
+        }
+        let blocker = if !cfg!(all(test, sumeragi_core_mutation = "HC320"))
             && record.is_liable(current_generation, clock)
         {
-            return Ok(Some(ReleaseBlocker::LiabilityActive));
-        }
-        if !cfg!(all(test, sumeragi_core_mutation = "HC321"))
+            ReleaseBlocker::LiabilityActive
+        } else if !cfg!(all(test, sumeragi_core_mutation = "HC321"))
             && member_has_pending_penalty(
                 current,
                 record,
@@ -73,7 +112,12 @@ pub fn release_blocker<'a>(
                 budget,
             )?
         {
-            return Ok(Some(ReleaseBlocker::PenaltyPending));
+            ReleaseBlocker::PenaltyPending
+        } else {
+            continue;
+        };
+        if stop_at(record.start_height) {
+            return Ok(Some(blocker));
         }
     }
     Ok(None)

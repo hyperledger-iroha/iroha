@@ -141,6 +141,7 @@ fn archived_tail_fixture() -> (
                     lane_id: LaneId::SINGLE,
                     validator: validator.clone(),
                     staker,
+                    lots: [(1, bonded.clone())].into(),
                     bonded,
                     pending_unbonds: BTreeMap::new(),
                     metadata: iroha_model_base::metadata::Metadata::default(),

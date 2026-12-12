@@ -52,7 +52,7 @@ escrow and scope until discharged. Node configuration cannot supply monetary ter
 | `stake_account: AccountId` | Canonical self-bond account; it must equal `validator`. |
 | `total_stake: Quantity` | Self stake + approved delegations. |
 | `self_stake: Quantity` | Stake provided by the validator. |
-| `metadata: Metadata` | Descriptive telemetry ids, jurisdiction flags and contact info; metadata cannot impose commission. |
+| `metadata: Metadata` | Signed nomination terms and descriptive information. Omit both reserved keys for self-only staking. |
 | `status: PublicLaneValidatorStatus` | Lifecycle (pending/active/exiting/exited/slashed). The `PendingActivation` payload encodes the exact activation height. |
 | `activation_height: u64` | Inclusive first height at which the validator may be elected; it is fixed when activation is scheduled. |
 | `deactivation_height: Option<u64>` | Exclusive first height no longer covered by the validator binding; `None` denotes an open tenure. |
@@ -65,6 +65,7 @@ Stake and signed monetary amounts use `Quantity`, the canonical nominal non-nega
   inclusive `activation_height` carried by the tuple payload.
 - `Active` — participates in consensus during its exact-height tenure and can
   collect rewards.
+- `AwaitingReadiness(epoch)` — excluded from fresh elections until the owner and same peer sign a renewal bound to the certified cancellation cutoff.
 - `Exiting { releases_at_ms }` — unbonding; prior entitlements remain payable and
   any retained authenticated service uses its contemporaneous eligible exposure.
 - `Exited` — the release timestamp has passed; the retained tenure and custody
@@ -93,9 +94,15 @@ Delegators (and validators topping up their own bond) are modelled via
 `PublicLaneStakeShare`:
 
 - `bonded: Quantity` — live bonded amount.
+- `lots: BTreeMap<u64, Quantity>` records inclusive first liable root heights.
+  Registration starts at activation. A top-up starts at the later of the next
+  root height and activation, with initial genesis deposits effective at genesis.
+  The oldest lots move into each withdrawal. Each position and each withdrawal
+  retains at most 64 starts. Coalescing requires expired liability and no
+  outstanding lane or SCCP fence that could distinguish the starts.
 - `pending_unbonds: BTreeMap<Hash, PublicLaneUnbonding>` — pending withdrawals keyed by a
   client-supplied `request_id`.
-- `metadata` stores UX/back-office hints (e.g., custody desk reference numbers).
+- `metadata` includes the nominator’s acceptance of the registered terms.
 
 Consensus work is explicitly bounded: one validator may retain at most
 `PublicLaneStakingPolicy.max_stake_shares_per_validator` stake-share rows, and one share
@@ -105,7 +112,7 @@ it would exceed the corresponding bound. The explicit default genesis recipe
 authors 256 shares and 8 pending requests per share, bounding one validator to
 2,048 pending requests; execution requires the committed values.
 
-`PublicLaneUnbonding` holds the deterministic withdrawal schedule (`amount`,
+`PublicLaneUnbonding` holds the deterministic withdrawal schedule (`amount`, `lots`,
 `release_at_ms`, `slashable_through_height`, and `liability_release_height`). Torii
 now exposes the live shares and pending withdrawals via
 `GET /v1/nexus/public-lanes/{lane}/stake` so wallets can show timers without
@@ -120,21 +127,24 @@ Snapshot restore rejects a stored liability height below this signed formula.
 Consensus effects run before ordinary transactions. Withdrawal at the liability
 release height therefore follows that height's effects; it still requires the
 scheduled timestamp and authenticated committee-obligation release.
-Consensus evidence places no lien on stake: evidence is logged and reported to
-telemetry only, and evidence-driven penalties are future work.
+Certified retention extends pending operator liability for accepted service.
+A nominator’s cutoff is fixed at scheduling, through already frozen service.
+Later elections and later lane or SCCP assignments cannot extend it. Original
+lane and SCCP obligations and unresolved evidence still protect affected lots.
+Authenticated consensus penalties debit liable principal before release.
 
 Lifecycle hooks (runtime enforced):
 
 - `PendingActivation(height)` entries automatically flip to `Active` once the
   current block reaches the exact `activation_height`. Explicit
   `ActivatePublicLaneValidator` calls before that height are rejected.
-- `Exiting(releases_at_ms)` entries transition to `Exited` when the block
-  timestamp passes `releases_at_ms`. Exit or slash schedules an exclusive
-  `deactivation_height` at the next unfrozen election height; the timestamp
-  transition does not shorten the exact-height consensus tenure. The `Exited`
-  record continues to reserve validator capacity and its peer until that height
-  is reached and while bonded or pending-unbond custody remains. Only canonical
-  pruning after all gates clear frees those reservations.
+- Scheduling the last self-bond for withdrawal requests election exit automatically.
+  For global seats the actual tenure ends only after certified release of current
+  and frozen duties. The exit timestamp, tenure and custody checks all apply.
+  Pruning frees the peer and registry slot after all retained positions settle.
+  Once exited or deactivated by slashing, the validator may schedule a complete
+  refund of an abandoned nomination and finalize matured requests. The signed
+  transfer always credits the retained stake owner.
 - Reward entitlement follows authenticated service and historical exposure.
   Later lifecycle labels cannot revoke an already earned entitlement.
 
@@ -149,19 +159,20 @@ Validators and treasury operators do not supply nominator payout lists.
 
 For every authenticated service height `H`, exposure is the eligible bonded stake
 in the committed state at the end of `H`, sampled from the pre-block state of
-`H + 1`. Consecutive equal stake maps coalesce into chronological cohorts with
+`H + 1`. Consecutive equal stake maps and rates coalesce into chronological cohorts with
 service counts, held in bounded historical pages. Capture seeks the serviced
 validator prefixes in both current and undo storage; unrelated staking positions
 do not increase the number of rows visited. A validator's gross reward
 `G` and total service `T` assign a cohort spanning prior cumulative service `P`
 through cumulative service `C` exactly `floor(G*C/T) - floor(G*P/T)` XOR minor
-units. Within that cohort, self-stake and nominations use complete exact
+units. Pay the validator `floor(cohort_units * operator_commission_bps / 10000)`
+first. Split the balance between self-stake and nominations using complete exact
 `Quantity` values: floor each exact ratio, then assign remaining minor units by
 largest fractional remainder, with canonical account order breaking ties.
 Beneficiary amounts are merged across cohorts and validators. Constant eligible
 stakes of 20 / 30 / 50 receive
-20 / 30 / 50 from a gross reward of 100 XOR. Commission is zero; descriptive
-metadata cannot change the split. A service cohort with zero eligible stake
+20 / 30 / 50 from 100 XOR at a zero rate. At 1,000 bps the operator with 20%
+self-stake earns 28 XOR and the nominators earn 27 and 45 XOR. A service cohort with zero eligible stake
 assigns its entire reward to the validator that earned that service.
 
 A pending unbond does not earn for its scheduling block or later blocks,
@@ -173,6 +184,11 @@ and beneficiary recovery preserve captured exposure and historical beneficiary
 identities. Funded rewards remain separate from staking principal and never
 implicitly mint XOR. Replayed finalized service and conversion allocations do
 not create a second credit.
+
+After complete parent service capture, settlement moves at most one closed
+month without authenticated service per binding per block out of the conversion
+queue. Its SBD remains reserved under that earning month, including late
+credits. It cannot fund other months or prevent them from converting.
 
 Conversion reserves its entire funded XOR output and enqueues one durable
 allocation cursor. Before customer instructions, each committed block advances
@@ -345,9 +361,14 @@ Validation rules:
 
 Bonds additional stake (validator self-bond or delegator contribution).
 
-Key fields: `staker`, `amount`, optional metadata for statements. Runtime
-enforces lane-specific stake limits. Commission is zero; descriptive metadata
-is not an enforced commission policy.
+Registration and every third-party bond must sign the same two metadata
+integers. `delegation_limit_xor_minor` is a positive u64 ceiling in 10⁻⁹ XOR
+on all nominated principal, including pending unbonds. `operator_commission_bps`
+ranges from 0 through 9,999. Omission of both at registration permits self-bonds
+only. Partial terms, quoted numbers and mismatched terms fail. The contract
+stays fixed for that registration. Every nonzero nomination after a voluntary
+bond or withdrawal must meet `min_nomination_bond`. A full exit remains possible
+after a penalty or a floor increase.
 New stake is accepted only for `PendingActivation` and `Active` validators;
 terminal or exiting records cannot reacquire custody.
 
@@ -355,7 +376,9 @@ terminal or exiting records cannot reacquire custody.
 
 Starts the unbonding timer. Submitters provide a deterministic `request_id`
 (recommendation: `blake2b(invoice)`), `amount`, and `release_at_ms`. Runtime verifies the amount ≤ bonded stake and enforces the configured
-unbonding period.
+unbonding period. For nominations the timestamp can exceed the minimum delay
+by at most one nominal epoch, bounding the time an abandoned request can pin
+a registration.
 
 ### 2.5 `FinalizePublicLaneUnbond`
 
@@ -370,28 +393,34 @@ Governance uses this instruction to debit stake and eject validators.
 
 - `offence_height` is the exact non-zero consensus height whose custody remains
   liable; it cannot be in the future or outside the validator's retained tenure.
-  Pending unbonds whose `slashable_through_height` is earlier are excluded.
+  A manual debit must occur no later than the offence plus the signed evidence
+  horizon and slashing delay. Pending unbonds whose `slashable_through_height`
+  is earlier are excluded.
 - `slash_id` ties the event to telemetry + incident docs.
 - `reason_code` is a stable enum string (e.g., `double_sign`, `downtime`,
   `safety_violation`).
 - `metadata` stores hashes of evidence bundles, runbook pointers, or regulator IDs.
 
-Slashes apply through the retained stake-share and pending-unbond custody
-paths; reward entitlements do not authorize slashing.
+Use only principal liable at the authenticated root offence height, original
+lane creation or SCCP generation start. The operator absorbs losses first.
+Allocate excess losses proportionally among liable nominators in 10⁻⁹ XOR
+units by differencing cumulative floors in canonical staker order. Subsequent deposits
+cannot absorb older losses. Reward entitlements never authorize slashing.
 
 ### 2.7 `ClaimPublicLaneRewards`
 
 The recipient signs a required `PublicLaneRewardClaimPlanV1` containing network
 scope, expiry and one mandatory `fee_claim`. The exact global XOR payment binds
 the lifecycle seal, beneficiary identity and revision, source and recipient
-assets, complete positive claimable credit and next receipt sequence. Missing,
+assets, complete positive claimable credit and the beneficiary’s next claim sequence. Missing,
 null, stale and no-op claims reject before funds move. Neither validators nor
 operators choose recipients or amounts for accrual.
 
 Each claim performs bounded point reads and pays one authenticated entitlement.
 Amounts below the enacted fee policy's payment threshold remain reserved and
 accumulate automatically; they are never forfeited. A failed payment restores
-its reserve, claimable balance and receipt sequence. Pending queries report the
+its reserve, claimable balance and sequence. Global receipt order is assigned
+at execution, so a different beneficiary’s payment cannot stale a signed plan. Pending queries report the
 current recovered owner, exact funded amount and whether the payment threshold
 has been reached.
 
@@ -530,7 +559,7 @@ account migration and entity deletion preserve these obligations.
   stake, and slash counters under the
   `nexus_public_lane_*` family. Wire dashboards to the same data set used by
   NX-9 acceptance tests so validator deltas and reward/slash evidence remain
-  auditable. Slashing instructions remain governance-only; automatic reward
+  auditable. Manual slashing remains governed. Native evidence has a distinct penalty path. Automatic reward
   allocation retains authenticated funding and historical exposure evidence.
 
 ## 4. Roadmap alignment

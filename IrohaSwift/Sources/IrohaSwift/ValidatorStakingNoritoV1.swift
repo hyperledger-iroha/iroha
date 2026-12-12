@@ -733,7 +733,7 @@ public enum ValidatorStakingNoritoV1 {
         public var noritoPayload: Data { record.encode() }
     }
 
-    /// Independently accrued fee reward payment, bound to its custody and receipt sequence.
+    /// Fee reward payment bound to its custody and the original beneficiary’s claim sequence.
     /// Authenticated beneficiary ownership and the signing recipient are verified by native execution.
     public struct FeeRewardClaim: Sendable {
         private let record: Record

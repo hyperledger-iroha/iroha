@@ -19,7 +19,7 @@ use iroha_core::{
         ValidSingularQuery,
         isi::sorafs::{plan_automatic_replication_recovery, routing_loss},
     },
-    state::{State, StateReadOnly, StateView, WorldReadOnly},
+    state::{State, StateView, WorldReadOnly},
     sumeragi::certified_chain::CertifiedChain,
     tx::AcceptedTransaction,
 };
@@ -306,17 +306,13 @@ impl Worker {
         ensure!(page.finalized_cursor == tip, "repair task page moved");
         // Advance before any fallible custody or planning work. One blocked ticket
         // must never starve a later loss, including another ticket on this pair.
-        let selected = page
-            .tasks
-            .into_iter()
-            .find(|task| matches_loss(&self.policy, task));
-        self.cursor = selected.as_ref().map(|task| task.task_id).or_else(|| {
-            if page.has_more {
-                page.next_after_task_id
-            } else {
-                None
-            }
-        });
+        let mut tasks = page.tasks.into_iter();
+        let selected = tasks.find(|task| matches_loss(&self.policy, task));
+        self.cursor = match &selected {
+            Some(task) if tasks.len() != 0 => Some(task.task_id),
+            _ if page.has_more => page.next_after_task_id,
+            _ => None,
+        };
         Ok(selected)
     }
 

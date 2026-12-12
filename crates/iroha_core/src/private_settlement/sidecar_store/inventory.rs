@@ -20,6 +20,19 @@ pub(super) enum SidecarInventorySlotV1 {
     Vacant,
     Creating(Hash),
     Held(Hash),
+    // The leg key and the digest of its exact canonical payment file.
+    Priced(Hash, Hash, PricedInventoryV1),
+}
+
+/// A write intent pins both sides of the single atomic APQ1 rename. Only a
+/// deletion authorized after expiry may lose a previously acknowledged file.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Encode, Decode, norito::NoritoSchema)]
+#[norito_schema(name = "iroha_core::private_settlement::sidecar_store::PricedInventoryV1")]
+pub(super) enum PricedInventoryV1 {
+    Creating,
+    Held(Option<Hash>),
+    Writing(Option<Hash>, Hash),
+    Deleting(Option<Hash>),
 }
 
 #[derive(Default, Debug)]
@@ -27,6 +40,7 @@ pub(super) struct InventoryIndex {
     size: u32,
     free: Vec<u32>,
     held: IndexMap<Hash, u32>,
+    priced: IndexMap<Hash, u32>,
 }
 
 fn publish<T: norito::NoritoSerialize>(
@@ -135,9 +149,10 @@ impl InventoryIndex {
         directory: &PrivateDirectory,
         staging: &PrivateDirectory,
         size: u32,
-        state: &SidecarStoreStateV1,
+        state: &mut SidecarStoreStateV1,
     ) -> Result<Self, Error> {
-        use SidecarInventorySlotV1::{Creating, Held, Vacant};
+        use PricedInventoryV1 as Phase;
+        use SidecarInventorySlotV1::{Creating, Held, Priced, Vacant};
         let limit = size as usize;
         let names = directory.entries(limit + 1).map_err(|_| Error::Corrupt)?;
         // One additional Vacant slot can precede the durable size increase.
@@ -154,11 +169,38 @@ impl InventoryIndex {
             ..Self::default()
         };
         let mut seen = IndexSet::new();
+        let mut priced_seen = IndexSet::new();
+        let mut payments = state.priced.inventory_pins()?;
         let mut repair = None;
         for slot in 0..size {
             let current = read_slot(directory, slot)?;
             let next = match current {
                 Vacant => Vacant,
+                Priced(key, payment, phase) => {
+                    if !priced_seen.insert(key) {
+                        return Err(Error::Corrupt);
+                    }
+                    let actual = payments.remove(&key);
+                    let held = |stage| Priced(key, payment, Phase::Held(stage));
+                    match (phase, actual) {
+                        (Phase::Creating | Phase::Deleting(_), None) => Vacant,
+                        (_, Some((digest, _))) if digest != payment => return Err(Error::Corrupt),
+                        (Phase::Creating, Some((_, None))) => held(None),
+                        (Phase::Held(expected), Some((_, stage))) if expected == stage => current,
+                        (Phase::Writing(old, new), Some((_, stage)))
+                            if stage == old || stage == Some(new) =>
+                        {
+                            held(stage)
+                        }
+                        // Deletion removes the stage before its payment.
+                        (Phase::Deleting(expected), Some((_, stage)))
+                            if stage.is_none() || stage == expected =>
+                        {
+                            Vacant
+                        }
+                        _ => return Err(Error::Corrupt),
+                    }
+                }
                 Creating(digest) | Held(digest) => {
                     if !seen.insert(digest) {
                         return Err(Error::Corrupt);
@@ -177,16 +219,21 @@ impl InventoryIndex {
             if current != next && (orphan || repair.replace((slot, current, next)).is_some()) {
                 return Err(Error::Corrupt);
             }
-            if let Held(digest) = next {
-                index.held.insert(digest, slot);
-            } else {
-                index.free.push(slot);
+            match next {
+                Held(digest) => {
+                    index.held.insert(digest, slot);
+                }
+                Priced(key, _, Phase::Held(_)) => {
+                    index.priced.insert(key, slot);
+                }
+                Vacant => index.free.push(slot),
+                _ => return Err(Error::Corrupt),
             }
         }
-        if state
-            .index
-            .iter()
-            .any(|(digest, row)| !row.lifecycle.is_terminal() && !index.held.contains_key(digest))
+        if !payments.is_empty()
+            || state.index.iter().any(|(digest, row)| {
+                !row.lifecycle.is_terminal() && !index.held.contains_key(digest)
+            })
         {
             return Err(Error::Corrupt);
         }
@@ -194,6 +241,13 @@ impl InventoryIndex {
         // operator recovery. Clean staging before using it to complete a prefix.
         reconcile_sidecar_staging_v1(root, staging)?;
         if let Some((slot, current, next)) = repair {
+            if let Priced(key, _, Phase::Deleting(_)) = current {
+                // The opener still holds the exclusive lease. Finish only
+                // after validating all slots and syncing the observed files.
+                state
+                    .priced
+                    .finish_deletion(&mut state.accounting, key, || Ok(()))?;
+            }
             replace_slot(directory, staging, slot, current, next)?;
         }
         if orphan
@@ -218,6 +272,19 @@ impl InventoryIndex {
         if self.held.contains_key(&digest) {
             return Err(Error::Corrupt);
         }
+        let slot = self.allocate(root, directory, staging)?;
+        replace_slot(directory, staging, slot, Vacant, Creating(digest))?;
+        Ok(slot)
+    }
+
+    fn allocate(
+        &mut self,
+        root: &PrivateDirectory,
+        directory: &PrivateDirectory,
+        staging: &PrivateDirectory,
+    ) -> Result<u32, Error> {
+        use SidecarInventorySlotV1::Vacant;
+        self.ensure_slot_available()?;
         let slot = if let Some(slot) = self.free.pop() {
             slot
         } else {
@@ -242,8 +309,56 @@ impl InventoryIndex {
             )?;
             slot
         };
-        replace_slot(directory, staging, slot, Vacant, Creating(digest))?;
         Ok(slot)
+    }
+
+    /// The caller holds the poisoned store mutex until both the record and
+    /// its inventory acknowledgement are durable. A failure requires reopen.
+    pub(super) fn change_priced(
+        &mut self,
+        store: &super::PrivateSettlementFileSidecarStoreV1,
+        key: Hash,
+        payment: Hash,
+        phase: PricedInventoryV1,
+        write: impl FnOnce() -> Result<(), Error>,
+    ) -> Result<(), Error> {
+        use PricedInventoryV1 as Phase;
+        use SidecarInventorySlotV1::{Priced, Vacant};
+        let directory = &store.inventory_directory;
+        let staging = &store.staging;
+        let held = |stage| Priced(key, payment, Phase::Held(stage));
+        super::validate_sidecar_writer_v1(staging, &store.writer_lock)?;
+        let (slot, before, after) = match phase {
+            Phase::Creating if !self.priced.contains_key(&key) => (
+                self.allocate(&store.root, directory, staging)?,
+                Vacant,
+                held(None),
+            ),
+            Phase::Writing(old, next) => (
+                *self.priced.get(&key).ok_or(Error::Corrupt)?,
+                held(old),
+                held(Some(next)),
+            ),
+            Phase::Deleting(old) => (
+                *self.priced.get(&key).ok_or(Error::Corrupt)?,
+                held(old),
+                Vacant,
+            ),
+            _ => return Err(Error::Corrupt),
+        };
+        let intent = Priced(key, payment, phase);
+        replace_slot(directory, staging, slot, before, intent)?;
+        write()?;
+        super::validate_sidecar_writer_v1(staging, &store.writer_lock)?;
+        replace_slot(directory, staging, slot, intent, after)?;
+        super::validate_sidecar_writer_v1(staging, &store.writer_lock)?;
+        if after == Vacant {
+            self.priced.swap_remove(&key);
+            self.free.push(slot);
+        } else {
+            self.priced.insert(key, slot);
+        }
+        Ok(())
     }
 
     pub(super) fn acknowledge(
@@ -284,6 +399,35 @@ mod tests {
             tests::{provisional_material_fixture, sidecar_fixture},
         },
     };
+
+    #[test]
+    fn priced_inventory_slots_round_trip_within_the_shared_read_bound() {
+        let payment = Hash::new(b"payment");
+        let key = Hash::new(b"leg");
+        let old = Hash::new(b"stage");
+        let new = Hash::new(b"registered");
+        use PricedInventoryV1::{Creating, Deleting, Held, Writing};
+        for phase in [
+            Creating,
+            Held(None),
+            Held(Some(old)),
+            Writing(None, old),
+            Writing(Some(old), new),
+            Deleting(None),
+            Deleting(Some(new)),
+        ] {
+            let slot = SidecarInventorySlotV1::Priced(key, payment, phase);
+            let bytes = norito::encode_canonical(&slot).unwrap();
+            assert!(
+                (bytes.len() as u64) <= MAX_FRAME_BYTES,
+                "{phase:?} exceeds the read limit"
+            );
+            assert_eq!(
+                norito::decode_canonical::<SidecarInventorySlotV1>(&bytes).unwrap(),
+                slot
+            );
+        }
+    }
 
     #[test]
     fn full_inventory_refuses_before_publication_or_signing_and_keeps_store_healthy() {

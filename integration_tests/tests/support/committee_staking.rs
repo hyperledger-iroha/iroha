@@ -476,6 +476,12 @@ impl WithdrawalLifecycle {
             &slashed,
         )?;
         self.pending.amount = self.pending.amount.checked_sub(&slashed)?;
+        *self
+            .pending
+            .lots
+            .values_mut()
+            .next()
+            .expect("single registration lot") = self.pending.amount.clone();
         self.retained_stake = self.retained_stake.checked_sub(&slashed)?;
         committee_slashing::assert_no_reward_entitlement(admin, &self.owner.account).await?;
         // The node itself now prepares the withdrawal of exactly the slashed remainder
@@ -1046,6 +1052,11 @@ pub async fn schedule_retained_withdrawal(
             b"iroha:real-xor-withdrawal:v1",
             &norito::encode_canonical(&owner.account)?,
         ]),
+        lots: [(
+            if genesis_validator { 1 } else { TARGET_FIRST },
+            bonded.into(),
+        )]
+        .into(),
         amount: bonded.into(),
         release_at_ms: finite_release_deadline()?,
         slashable_through_height: return_preparation.last_height,

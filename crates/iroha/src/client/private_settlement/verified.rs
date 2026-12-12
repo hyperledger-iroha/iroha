@@ -102,6 +102,9 @@ impl VerifiedPrivateSettlementReceipt {
             .as_any()
             .downcast_ref::<FinalizeAtomicPrivateSettlementV1>()
             .ok_or(Error::BindingMismatch)?;
+        instruction
+            .account_authorization()
+            .map_err(|_| Error::BindingMismatch)?;
         let actual = &instruction.commit_bundle;
         let commits = actual
             .legs

@@ -52,6 +52,37 @@ structure Key where
   activation : Nat
   expiry : Option Nat
 
+/-- One row of an ordinary-account plan: its ticket (a debit's ticket names its funding lock),
+the exact balance bucket and the quantity. -/
+structure AccountRow where
+  ticket : Nat
+  bucket : AssetKey
+  quantity : Nat
+  deriving DecidableEq
+
+/-- `PrivateSettlementAccountBatchV1`: the public ordinary-account debits and credits of a bridge
+bundle. -/
+structure AccountPlan where
+  network : Nat
+  debits : List AccountRow
+  credits : List AccountRow
+  deriving DecidableEq
+
+/-- The fields of a native escrow row (`AssetEscrowRecord`) that account redemption reads and
+writes. `locked` is `kind = Lock ∧ status = Locked`; `payer` is the seller. -/
+structure AccountLock where
+  payer : AccountId
+  asset : AssetDefId
+  custody : AccountId
+  amount : Nat
+  remaining : Nat
+  buyer : Option AccountId
+  release : Option AccountId
+  expires : Option Nat
+  evidence : List Nat
+  locked : Bool
+  deriving DecidableEq
+
 structure CarrierState extends State where
   network : Nat
   parameter : Option (String × List UInt8)
@@ -69,17 +100,44 @@ structure CarrierState extends State where
   keyRows : Bool × Nat → Option Key
   /-- Decoded controller for the account id, giving threshold and members' weights. -/
   multisig : AccountId → Option (Nat × List Nat)
+  /-- Native escrow rows by escrow id, as account redemption reads and closes them. -/
+  escrows : Nat → Option AccountLock
+  /-- `block_unix_timestamp_ms`. -/
+  nowMs : Nat
 
 structure Material extends Wire where
   hashes : Crypto
   codec : Closure.Codec
   abortHash : Manifest → Reason → Option Nat
-  prepareHash : Barrier → Option Nat
+  /-- Register's instruction digest, which covers its account plan. -/
+  prepareHash : Barrier → Option AccountPlan → Option Nat
   commitPayloadHash : Commit → Option Nat
-  commitInstructionHash : Commit → Option Nat
+  /-- Finalize's instruction digest, which covers its account plan. -/
+  commitInstructionHash : Commit → Option AccountPlan → Option Nat
   receiptHash : Receipt → Option Nat
   receiptLength : Receipt → Option Nat
   referenceEncoding : Ref → Nat
+  /-- `authorization_for_pools`: the digest of a canonical, bounded plan, balanced per asset,
+  whose cohort pools for its routes and assets are exactly these. -/
+  planDigest : AccountPlan → List PoolKey → Option Nat
+  /-- `private_settlement_account_funding_lock_id_v1(network, ticket)`. -/
+  lockId : Nat → Nat → Nat
+  /-- `private_settlement_account_batch_authorization_v1(network, digest)`: a lock's evidence. -/
+  lockEvidence : Nat → Nat → Nat
+  /-- `escrow_custody_account_id(network, escrow, asset)`. -/
+  custodyAccount : Nat → Nat → AssetDefId → AccountId
+
+/-- `private_settlement_account_authorization_v1`. A plan is on the manifest's network, covers
+every leg, and every delta binds its digest over exactly the manifest's pools. Without a plan,
+no delta binds one. The result is the plan's digest, if any. -/
+def accountAuthorization (c : Material) (m : Manifest) (ds : List Delta) :
+    Option AccountPlan → Option (Option Nat)
+  | none => if ds.all (·.account == none) then some none else none
+  | some p => do
+    guard (p.network == m.network && ds.length == m.legs.length)
+    let d ← c.planDigest p (m.legs.map Leg.key)
+    guard (ds.all (·.account == some d))
+    return some d
 
 def readPolicy (c : Material) (s : CarrierState) : Option Closure.Extension := do
   let row := (s.policy .ivm).getD (.initial .ivm)
@@ -120,7 +178,7 @@ def abortKeys (c : Material) (s : CarrierState) (r : AbortReceipt) : Option (Lis
   if (s.receipts r.bundle).isSome || (s.aborts r.bundle).isSome then none else
   match lookupLock s.staged (.bundle r.bundle) with
   | none => if s.staged.any (owned r.bundle) then none else some []
-  | some (.barrier b _) =>
+  | some (.barrier b _ _) =>
     if c.manifestHash b.manifest == some r.digest then exactLocks c.toWire s.staged b else none
   | _ => none
 

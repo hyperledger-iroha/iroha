@@ -127,7 +127,7 @@ fn register(
     let mut tx = block.transaction();
     assert_cut(&tx, barrier, Cut::Open);
     assert_eq!(
-        tx.apply_private_settlement_prepare_locks_v1(barrier),
+        tx.apply_private_settlement_prepare_locks_v1(barrier, &[]),
         Ok(PrivateSettlementGlobalStateOutcomeV1::Applied)
     );
     assert_cut(&tx, barrier, Cut::Registered);

@@ -15,6 +15,7 @@ fn stake_index_demand_row(
             lane_id,
             validator: validator.clone(),
             staker: staker.clone(),
+            lots: [(1, Quantity::from(1_u64))].into(),
             bonded: Quantity::from(1_u64),
             pending_unbonds: BTreeMap::new(),
             metadata: Metadata::default(),
@@ -242,6 +243,7 @@ fn stake_index_demand_refuses_noncanonical_and_over_capacity_rows() {
         request_id,
         PublicLaneUnbonding {
             request_id,
+            lots: [(1, Quantity::from(1_u64))].into(),
             amount: Quantity::from(1_u64),
             release_at_ms: 1,
             slashable_through_height: 1,
@@ -497,11 +499,13 @@ fn stake_index_quantity_state(
     let state = setup_state();
     let (key, mut share) = stake_index_demand_row(LaneId::SINGLE, validator, validator);
     share.bonded = bonded.clone();
+    share.lots = [(1, share.bonded.clone())].into();
     let request = Hash::new(b"original index pending custody");
     share.pending_unbonds.insert(
         request,
         PublicLaneUnbonding {
             request_id: request,
+            lots: [(1, pending.clone())].into(),
             amount: pending,
             release_at_ms: 1,
             slashable_through_height: 1,
@@ -606,15 +610,18 @@ fn stake_index_exposure_preserves_bonded_and_complete_pending_grouping() {
     .unwrap();
     let bonded = max.checked_sub(&Quantity::one()).unwrap();
     let mut first = stake_index_demand_row(LaneId::SINGLE, &validator, &validator);
+    first.1.lots = [(1, bonded.clone())].into();
     first.1.bonded = bonded;
     let mut second = stake_index_demand_row(LaneId::SINGLE, &validator, &delegator);
     second.1.bonded = Quantity::zero();
+    second.1.lots.clear();
     for (ordinal, row) in [&mut first, &mut second].into_iter().enumerate() {
         let request = Hash::new(ordinal.to_le_bytes());
         row.1.pending_unbonds.insert(
             request,
             PublicLaneUnbonding {
                 request_id: request,
+                lots: [(1, "0.5".parse().unwrap())].into(),
                 amount: "0.5".parse().unwrap(),
                 release_at_ms: 1,
                 slashable_through_height: 1,
@@ -637,6 +644,28 @@ fn stake_index_exposure_preserves_bonded_and_complete_pending_grouping() {
             .unwrap()
             .try_into_quantity()
             .unwrap(),
+        max
+    );
+    let record = PublicLaneValidatorRecord {
+        lane_id: LaneId::SINGLE,
+        validator: validator.clone(),
+        peer_id: validator_peer_id(&validator),
+        stake_account: validator,
+        total_stake: max.checked_sub(&Quantity::one()).unwrap(),
+        self_stake: max.checked_sub(&Quantity::one()).unwrap(),
+        metadata: Metadata::default(),
+        status: PublicLaneValidatorStatus::Active,
+        activation_height: 1,
+        election_exit_height: None,
+        deactivation_height: None,
+    };
+    assert_eq!(
+        slashable_exposure_from_shares(
+            &record,
+            rows.iter().map(|(key, share)| Ok((key, share))),
+            Some(1)
+        )
+        .unwrap(),
         max
     );
     assert!(

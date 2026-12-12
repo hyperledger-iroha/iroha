@@ -4737,7 +4737,10 @@ pub mod isi {
                 pending.amount == amount
                     && pending.release_at_ms <= state_transaction.block_unix_timestamp_ms()
             });
-        if authority != staker
+        if (authority != staker
+            && !crate::smartcontracts::isi::staking::delegation::operator_refund(
+                state_transaction, lane_id, validator, staker, authority,
+            ))
             || !crate::smartcontracts::isi::staking::is_retained_staking_unbond_movement(
                 state_transaction,
                 lane_id,
@@ -6062,6 +6065,7 @@ pub mod isi {
         let (purpose, source_id, destination_id, amount) = authorization.into_parts();
         match &purpose {
             VerifiedNativeEscrowPurpose::Retained { escrow_id }
+            | VerifiedNativeEscrowPurpose::AccountSettlement { escrow_id, .. }
             | VerifiedNativeEscrowPurpose::CustodyPartition {
                 parent_id: escrow_id,
                 ..
@@ -6153,6 +6157,44 @@ pub mod isi {
                         NumericAssetTransferControlPolicy::RetainedPayerReturn;
                 }
                 selected
+            }
+            VerifiedNativeEscrowPurpose::AccountSettlement {
+                escrow_id,
+                evidence,
+            } => {
+                let invalid = || {
+                    InstructionExecutionError::InvariantViolation(
+                        "private settlement custody capability mismatch".into(),
+                    )
+                };
+                let record = state_transaction
+                    .world
+                    .asset_escrows
+                    .get(&escrow_id)
+                    .ok_or_else(invalid)?;
+                if record.kind != iroha_data_model::escrow::AssetEscrowKind::Lock
+                    || record.status != iroha_data_model::escrow::AssetEscrowStatus::Locked
+                    || record.evidence_hashes.as_slice() != [evidence]
+                    || amount.is_zero()
+                    || amount > record.remaining_amount
+                    || source_id
+                        != AssetId::new(record.asset_definition.clone(), record.custody.clone())
+                    || destination_id.definition() != &record.asset_definition
+                {
+                    return Err(invalid());
+                }
+                let binding = canonical_numeric_movement_binding(&(
+                    evidence,
+                    escrow_id,
+                    source_id.clone(),
+                    destination_id.clone(),
+                    amount.clone(),
+                    record.remaining_amount.clone(),
+                ))?;
+                NumericAssetMovementAuthorization::retained(
+                    &record.seller,
+                    RetainedNumericAssetMovementPurpose::NativeEscrow(binding),
+                )
             }
             VerifiedNativeEscrowPurpose::CustodyPartition {
                 parent_id,

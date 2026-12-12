@@ -355,7 +355,8 @@ fn check_collateral(world: &(impl WorldReadOnly + ?Sized), candidate: Key) -> Re
     // Storage admission and snapshot restoration validate generation structure, including
     // subgroup membership. Ordinary locks must not re-run BLS verification for every
     // retained key. A heartbeat with the same bindings also shares this invocation's
-    // stake read until the earliest registration exit.
+    // stake read until the earliest registration exit. With identical bindings,
+    // later starts can only add eligible lots to the original self-bonded floor.
     let mut covered: Option<(
         &super::generation_record::RetainedSccpGeneration,
         Option<u64>,
@@ -425,9 +426,12 @@ fn check_collateral(world: &(impl WorldReadOnly + ?Sized), candidate: Key) -> Re
             {
                 return Err(unavailable());
             }
-            losses[i] = QuantityAccumulator::from_quantity(&share.bonded);
+            share.validate_lots().map_err(|_| unavailable())?;
+            for (_, lot) in share.lots.range(..=generation.start_height) {
+                losses[i].try_add(lot).map_err(|_| unavailable())?;
+            }
             losses[i]
-                .try_scale_basis_points(policy.max_slash_bps)
+                .try_scale_xor_basis_points(policy.max_slash_bps)
                 .map_err(|_| unavailable())?;
         }
         losses[..count].sort_unstable_by(QuantityAccumulator::cmp_value);
@@ -527,6 +531,29 @@ mod tests {
         store::committee_current::set(&mut stx, 2);
         let key = (LaneId::SINGLE, authority(50));
         check_collateral(&*stx.world, (network, 1)).expect("two tenures covered");
+        for id in [50, 51] {
+            let share = stx
+                .world
+                .public_lane_stake_shares
+                .get_mut(&(LaneId::SINGLE, authority(id), authority(id)))
+                .unwrap();
+            let later = share
+                .bonded
+                .checked_sub(&iroha_primitives::numeric::Quantity::one())
+                .unwrap();
+            share.lots = [(1, iroha_primitives::numeric::Quantity::one()), (2, later)].into();
+        }
+        check_collateral(&*stx.world, (network, 1))
+            .expect_err("post-generation top-ups cannot secure a still-liable older generation");
+        for id in [50, 51] {
+            let share = stx
+                .world
+                .public_lane_stake_shares
+                .get_mut(&(LaneId::SINGLE, authority(id), authority(id)))
+                .unwrap();
+            share.lots = [(1, share.bonded.clone())].into();
+        }
+        check_collateral(&*stx.world, (network, 1)).expect("original collateral restored");
         stx.world
             .public_lane_validators
             .get_mut(&key)

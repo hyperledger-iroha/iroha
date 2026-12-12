@@ -753,6 +753,8 @@ fn recovery_issuer_is_an_explicit_independent_role_on_a_non_provider() {
     let copy = format!("{}/{}", "ab".repeat(32), "cd".repeat(32));
     let source = format!(
         r#"chain_discriminant = 369
+[sorafs.discovery]
+discovery_enabled = false
 [sorafs.repair.recovery]
 authority = "{literal}"
 credential = "{root}/issuer.key"
@@ -765,6 +767,10 @@ fee_payment_json = '{}'
         norito::json::to_json(&fees).unwrap(),
     );
     let config = parse_overlay(&source).expect("standalone recovery issuer");
+    assert!(config.uses_sorafs_features());
+    assert!(config.uses_sora_features());
+    assert!(!config.torii.sorafs_discovery.discovery_enabled);
+    assert!(!config.torii.sorafs_gc.enabled);
     assert!(!config.torii.sorafs_repair.enabled);
     assert!(config.torii.sorafs_repair.source.is_none());
     assert!(!config.torii.sorafs_storage.enabled);

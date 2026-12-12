@@ -13,6 +13,16 @@ candidate; all outstanding gates must run against this source.
 The selected design replaces retired layouts and paths; backward-compatible
 decoders, aliases, shims and parallel implementations are prohibited.
 
+The staking candidate changes the pinned stake-share and validator-status
+layouts, historical reward cohorts and claim accounting. A running root needs
+a governed successor and an authenticated cutover. Reconstruct deposit heights,
+pending liability, historical commission, reserved months and beneficiary
+counters from authenticated history, including compacted claims. Existing
+delegations require recorded consent or settlement before the switch. Aggregate
+balances alone cannot establish those facts. If the history is unavailable,
+settle the affected obligations before switching. Verify current and predecessor
+restoration and escrow conservation before adoption.
+
 | Milestone | Completion gate | Current state |
 | --- | --- | --- |
 | Custody and lifecycle | All focused staking, reserve, snapshot and restoration controls pass | Focused Core staking custody, rollback, reward, penalty and lane-evidence controls pass on current source; the shared beacon custody API and typed restoration errors still await their own runtime checks, followed by unchanged-candidate network qualification |
@@ -184,12 +194,14 @@ readers must retain actual release owners, with callbacks outside enclosing fenc
   validation. The integrated pristine boundary producer freezes the exact E+2
   target for a complete E+1 preparation interval; its BLS-authenticated control and
   network gates remain open. Requested election exit and actual end of service are distinct fields;
-  retention extends pending-unbond slashing and release heights.
+  retention extends operator liability. Nominations leaving the pool keep the
+  duties frozen at scheduling. Historical lots exclude later deposits from an
+  earlier loss. Losses beyond operator principal are proportional at XOR precision.
 - CLI candidate registration, signed rebinding, bond/delegation, scheduled and
   finalized unbond and authenticated reward claiming. Runtime peer signing inputs
   use the existing owner-private file loader and remain outside the repository.
 - Automatic funded validator/nominator rewards use authenticated service and
-  historical eligible exposure, with zero commission. Chronological exposure
+  historical eligible exposure with the signed operator commission. Chronological exposure
   pages are bounded to 128 KiB, 256 recipients, 1,024 cohorts and
   4,096 stake entries. Each earning month admits at most 4,096 distinct validator
   beneficiary roots. Capture creates at most one new page per serviced validator
@@ -400,7 +412,7 @@ node's own certificates (certificates are per node, `specs/sumeragi.md` §12.7):
 | Prepared beacon transition | The signed encrypted all-edge DKG model and reducer bind the frozen exact roster and fail closed before finalization if an edge or acceptance is absent. The deterministic Core fixture still constructs secrets centrally; daemon per-seat custody, authenticated exchange, genesis orchestration, current/pending session restart and atomic activation need qualification. Parliament creates no pulse demand: its sortition waits governance-locally for the consensus-native epoch-end pulse ([ballot design](parliament_private_ballot_design.md) section 9). Do not bypass finalized pulse or certificate checks. | Beacon, Parliament, Sumeragi and daemon |
 | Staking under the enacted validation-fee policy | `RetailMonthlyAllowance` is the canonical policy: calendar maintenance, included retail payments and overage, with an institutional per-payment fee and separate immutable reward custody. Native assessment checks qualifying payments of the enacted fee asset. TODO: complete and qualify staking integration, distinct fee-asset accounting, bounded claims, multisig/proved overlays and signed payer bounds through original execution. Staking principal cannot satisfy a fee obligation. | Core/native execution and fees |
 | Production liveness | Complete the original Validate-to-Apply owner, admitted resources, durable publication and autonomous lane runner together. TODO: qualify silent authors, saturation, final-transaction progress and retirement/restart cuts, with named deterministic regressions and mutation controls. | Core/Sumeragi, Queue, Kura and formal owners |
-| Reward allocation | Funded canonical-XOR conversion preserves validator service-count gross rewards and automatically divides them using historical eligible stake cohorts, with zero commission. TODO: qualify monthly funding, multiple nominator claims and restart together on an authentically aged real network; the reward gate below rules out a fresh disposable network. | Core finalized service, fee conversion and staking custody |
+| Reward allocation | Funded canonical-XOR conversion preserves validator service-count gross rewards and automatically divides them using historical eligible stake and commission cohorts. TODO: qualify monthly funding, multiple nominator claims and restart together on an authentically aged real network; the reward gate below rules out a fresh disposable network. | Core finalized service, fee conversion and staking custody |
 | Network qualification | Admission, prepared 4→7→4 rotation, Parliament sortition consuming the boundary pulse after rotation, all-seat restart, replay rejection, the real-peer double-sign slash and withdrawal of the slashed remainder, with no claimable reward, pass on one frozen working-tree candidate, together with the missing-target-signer, withheld-incumbent and five- and eleven-candidate retention scenarios. TODO: all of them on the committed release candidate, the maintained fault/DA/formal gates and complete workspace checks. Funded rewards are the separate aged-network gate. | Integration, release and subsystem owners |
 
 The current fee owners are `iroha_data_model::validation_fee`,
@@ -459,8 +471,9 @@ signed validator and nominator claims on an authentically aged network; this is
 the one staking gate a disposable run cannot close.
 
 The canonical reward plan requires one positive `fee_claim` with exact lifecycle,
-beneficiary revision, global XOR source and destination, amount and next claim
-sequence. Network scope and expiry are authenticated. Absent or null claims and
+beneficiary revision, global XOR source and destination, amount and next beneficiary
+claim sequence. Global receipt order is independent. Closed months with no
+service retain their SBD backing outside the conversion queue. Network scope and expiry are authenticated. Absent or null claims and
 stale signed state reject before payment. One bounded claim consumes only its
 funded entitlement; additive custody preserves all remaining fee and stake
 obligations. Current execution, restoration, client and fixture qualification
@@ -501,6 +514,19 @@ candidates uniformly using network, selection epoch, target epoch, authenticated
 seed and canonical peer identity, then freezes the largest allowed exact `3f+1`
 committee. Stake gates eligibility and does not multiply votes. Target BLS
 credentials and beacon shares are prepared during E+1.
+
+If credentials were available, a target missing its proof at certified cancellation
+must renew with the same peer and the certified cutoff hash. If no credentials
+were produced, skip nonincumbent targets for one draw without attributing blame.
+Current voting authority and every required readiness proof remain unchanged.
+
+Fresh global registrations require the greater of the registration and self-bond
+floors. Review a proposed floor against independently estimated operator control
+with `python3 scripts/validator_staking_concentration.py --committee-size 4 --eligible-identities 8 --operator-identities 2 --registration-floor 1 --self-bond-floor 1.000000001`.
+In this example two identities cost at least 2.000000002 XOR in fresh principal
+and exceed one seat with probability 3/14 on one uniform draw. The pool includes
+those two identities after eligibility and deferral. Peer keys alone cannot
+establish independence. This calculation does not change governed network policy.
 
 The unimplemented concentration, seat-band and entity-correlation settings have
 been removed from canonical parameters, profiles and genesis templates. Their

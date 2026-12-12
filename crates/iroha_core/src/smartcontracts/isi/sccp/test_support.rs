@@ -1060,6 +1060,7 @@ pub fn install_exposure_with_bond(
                 lane_id: LaneId::SINGLE,
                 validator: validator.clone(),
                 staker: validator,
+                lots: [(1, amount.clone())].into(),
                 bonded: amount.clone(),
                 pending_unbonds: std::collections::BTreeMap::default(),
                 metadata: iroha_model_base::metadata::Metadata::default(),

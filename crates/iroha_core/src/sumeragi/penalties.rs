@@ -1428,6 +1428,7 @@ pub fn seed_penalty_validator_for_tests(
                     lane_id,
                     validator: validator.clone(),
                     staker: validator.clone(),
+                    lots: [(1, stake_quantity.clone())].into(),
                     bonded: stake_quantity,
                     pending_unbonds: BTreeMap::new(),
                     metadata: Metadata::default(),
@@ -1971,10 +1972,12 @@ mod tests {
             let mut block = state.world.public_lane_stake_shares.block();
             let mut share = block.get(&key).cloned().expect("first self-share exists");
             share.bonded = Quantity::from(9_000_u64);
+            share.lots = [(1, share.bonded.clone())].into();
             share.pending_unbonds.insert(
                 pending_id,
                 PublicLaneUnbonding {
                     request_id: pending_id,
+                    lots: [(1, Quantity::from(1_000_u64))].into(),
                     amount: Quantity::from(1_000_u64),
                     release_at_ms: 10_000,
                     slashable_through_height: 1,
@@ -1988,6 +1991,7 @@ mod tests {
                     lane_id: LaneId::SINGLE,
                     validator: first.clone(),
                     staker: delegator,
+                    lots: [(1, Quantity::from(3_000_u64))].into(),
                     bonded: Quantity::from(3_000_u64),
                     pending_unbonds: BTreeMap::new(),
                     metadata: Metadata::default(),
@@ -2200,6 +2204,7 @@ mod tests {
             lane_id: LaneId::new(1),
             validator: validator.clone(),
             staker: staker.clone(),
+            lots: [(1, Quantity::from(1_u64))].into(),
             bonded: Quantity::from(1_u64),
             pending_unbonds: BTreeMap::new(),
             metadata: Metadata::default(),
@@ -2243,6 +2248,7 @@ mod tests {
             lane_id: LaneId::SINGLE,
             validator: validator.clone(),
             staker: validator.clone(),
+            lots: [(1, Quantity::from(1_u64))].into(),
             bonded: Quantity::from(1_u64),
             pending_unbonds: BTreeMap::new(),
             metadata: Metadata::default(),
@@ -2307,6 +2313,7 @@ mod tests {
             lane_id: LaneId::SINGLE,
             validator: validator.clone(),
             staker: delegator.clone(),
+            lots: [(1, Quantity::from(1_u64))].into(),
             bonded: Quantity::from(1_u64),
             pending_unbonds: BTreeMap::new(),
             metadata: Metadata::default(),
@@ -2344,6 +2351,7 @@ mod tests {
                 request_id,
                 PublicLaneUnbonding {
                     request_id,
+                    lots: [(1, Quantity::from(1_u64))].into(),
                     amount: Quantity::from(1_u64),
                     release_at_ms: 10_000,
                     slashable_through_height: 1,
@@ -2412,6 +2420,7 @@ mod tests {
             map_key,
             PublicLaneUnbonding {
                 request_id: payload_id,
+                lots: [(1, Quantity::from(1_u64))].into(),
                 amount: Quantity::from(1_u64),
                 release_at_ms: 10_000,
                 slashable_through_height: 1,
@@ -4287,6 +4296,24 @@ mod tests {
                 .is_err(),
             "the exact retained peer is part of the original escrow binding"
         );
+    }
+
+    #[test]
+    fn lane_penalty_excludes_principal_added_after_original_root_creation() {
+        let (state, _, owner) = lane_penalty_fixture(true);
+        let mut shares = state.world.public_lane_stake_shares.block();
+        let share = shares
+            .get_mut(&(LaneId::new(42), owner.clone(), owner))
+            .unwrap();
+        share.lots = [(1, 4_000u64.into()), (2, 6_000u64.into())].into();
+        share.validate_lots().unwrap();
+        shares.commit();
+        let (actions, _) = PenaltyApplier::new(&state, None)
+            .derive_npos_penalty_actions(&penalty_header(22))
+            .unwrap();
+        assert!(actions.iter().any(|action| matches!(
+            action, NposPenaltyAction::ConsensusSlash(slash) if slash.amount == Quantity::from(400u64)
+        )));
     }
 
     #[test]

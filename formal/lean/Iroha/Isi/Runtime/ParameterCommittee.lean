@@ -25,9 +25,11 @@ structure Transition where
 structure Validator where
   /-- The row is stored under its own lane and account. -/
   keyed : Bool
+  lane : Nat
   owner : AccountId
   peer : Nat
-  stake : Nat
+  /-- Positive custody includes locked pending principal. A missing row projects to zero. -/
+  held : Nat
 
 structure State where
   height : Nat
@@ -50,7 +52,7 @@ structure Command where
   transition : Nat
 
 def owns (s : State) (a : AccountId) (peer : Nat) : Bool :=
-  s.validators.any fun v => v.keyed && v.owner == a && v.peer == peer && v.stake != 0
+  s.validators.any fun v => v.keyed && v.lane == 0 && v.owner == a && v.peer == peer && v.held != 0
 
 /-- `pending_committee_transition`. -/
 def pending (e : Env) (c : Command) (s : State) : Guards :=
@@ -113,16 +115,16 @@ theorem pending_found {e c} {s : State} (h : ∀ g ∈ pending e c s, g.1 = true
     exact ⟨t, rfl, h4.2, h4.1⟩
 
 theorem owns_spec {s : State} {a : AccountId} {p : Nat} (h : owns s a p = true) :
-    ∃ v ∈ s.validators, v.owner = a ∧ v.peer = p ∧ v.stake ≠ 0 := by
+    ∃ v ∈ s.validators, v.lane = 0 ∧ v.owner = a ∧ v.peer = p ∧ v.held ≠ 0 := by
   simp only [owns, List.any_eq_true, Bool.and_eq_true, beq_iff_eq, bne_iff_ne, ne_eq] at h
-  obtain ⟨v, hv, ⟨⟨⟨_, h1⟩, h2⟩, h3⟩⟩ := h
-  exact ⟨v, hv, h1, h2, h3⟩
+  obtain ⟨v, hv, ⟨⟨⟨⟨_, h0⟩, h1⟩, h2⟩, h3⟩⟩ := h
+  exact ⟨v, hv, h0, h1, h2, h3⟩
 
 /-- The credentials come from a staked owner of some target validator. -/
 theorem prepareCredentials_authority {e a c k} {w w' : World State}
     (h : (prepareCredentials e a c k).run w = .ok ((), w')) :
     ∃ t p, w.fam.transitions c.target = some t ∧ p ∈ t.committee ∧
-      ∃ v ∈ w.fam.validators, v.owner = a ∧ v.peer = p ∧ v.stake ≠ 0 := by
+      ∃ v ∈ w.fam.validators, v.lane = 0 ∧ v.owner = a ∧ v.peer = p ∧ v.held ≠ 0 := by
   obtain ⟨g, _⟩ := (prepareCredentials_ok ..).1 h
   simp only [prepareGuards, List.forall_mem_append, List.forall_mem_cons] at g
   obtain ⟨t, ht, _, _⟩ := pending_found g.1
@@ -135,7 +137,7 @@ theorem prepareCredentials_authority {e a c k} {w w' : World State}
 theorem admitSeat_authority {e a c seat proof} {w w' : World State}
     (h : (admitSeat e a c seat proof).run w = .ok ((), w')) :
     ∃ t p, w.fam.transitions c.target = some t ∧ t.committee[seat]? = some p ∧
-      ∃ v ∈ w.fam.validators, v.owner = a ∧ v.peer = p ∧ v.stake ≠ 0 := by
+      ∃ v ∈ w.fam.validators, v.lane = 0 ∧ v.owner = a ∧ v.peer = p ∧ v.held ≠ 0 := by
   obtain ⟨g, _⟩ := (admitSeat_ok ..).1 h
   simp only [seatGuards, List.forall_mem_append, List.forall_mem_cons] at g
   obtain ⟨t, ht, _, _⟩ := pending_found g.1

@@ -867,6 +867,10 @@ fn validator_status_label(status: Option<&Value>) -> String {
             }
         }
         "Active" => "Active".to_string(),
+        "AwaitingReadiness" => map
+            .get("missed_target_epoch")
+            .and_then(Value::as_u64)
+            .map_or_else(|| kind.to_string(), |epoch| format!("Renew(epoch {epoch})")),
         "Exiting" => map
             .get("releases_at_ms")
             .and_then(Value::as_u64)
@@ -1107,6 +1111,11 @@ mod tests {
     }
     #[test]
     fn validator_summary_formats_activation_and_status() {
+        let waiting = Value::Object(Map::from_iter([
+            ("type".into(), Value::from("AwaitingReadiness")),
+            ("missed_target_epoch".into(), Value::from(12_u64)),
+        ]));
+        assert_eq!(validator_status_label(Some(&waiting)), "Renew(epoch 12)");
         let validator = fixture_account_i105(0x11);
         let record = Map::from_iter([
             ("lane_id".into(), Value::from(0u64)),

@@ -5307,6 +5307,7 @@ mod tests {
                         lane_id: LaneId::new(1),
                         validator: account_id.clone(),
                         staker: authority.clone(),
+                        lots: [(1, Quantity::from(1_u32))].into(),
                         bonded: Quantity::from(1_u32),
                         pending_unbonds: std::collections::BTreeMap::new(),
                         metadata: Metadata::default(),

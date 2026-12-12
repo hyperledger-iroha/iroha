@@ -42,11 +42,12 @@ differs.
    - Build canonical tables with deterministic tie-breaking that matches CPU
      zstd output.
 5. FSE tables (LL/ML/OF)
-   - Normalize frequency counts.
-   - Build FSE decoding/encoding tables deterministically.
+   - Build each pair of encoding and decoding tables once from the default
+     normalized frequencies. Share the immutable tables across blocks.
 6. Bitstream writer
-   - Pack bits little-endian (LSB-first).
-   - Flush on byte boundaries; pad with zeros only.
+   - Pack literal and sequence codes LSB-first with the same writer.
+   - End each Zstd bitstream with a set bit and zero padding to the next byte
+     boundary. The FSE parity fixture uses an explicit bit count instead.
    - Mask values to declared bit widths and enforce capacity checks.
 7. Block and frame assembly
    - Emit block headers (type, size, last-block flag).
@@ -58,7 +59,8 @@ differs.
 1. Frame parse
    - Validate magic bytes, window settings, and frame header fields.
 2. Bitstream reader
-   - Read LSB-first bit sequences with strict bounds checks.
+   - Read Huffman codes forward and FSE fields in reverse order. Preserve
+     LSB-first bit order within each field and check input bounds.
 3. Literal decode
    - Decode literal blocks (raw, RLE, or Huffman) into the literal buffer.
 4. Sequence decode

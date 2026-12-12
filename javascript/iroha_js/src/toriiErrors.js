@@ -164,12 +164,9 @@ export class ToriiHttpError extends ToriiError {
   }
 }
 
-// Torii queue rejections for signed bytes it already holds: HTTP 409 with the
-// envelope code `already_committed`/`already_enqueued` and the matching reject code.
-const IDEMPOTENT_SUBMISSION_CODES = new Set(["already_committed", "already_enqueued"]);
-const IDEMPOTENT_SUBMISSION_REJECT_CODES = new Set([
-  "PRTRY:ALREADY_COMMITTED",
-  "PRTRY:ALREADY_ENQUEUED",
+const IDEMPOTENT_SUBMISSION_CODES = new Map([
+  ["already_committed", "PRTRY:ALREADY_COMMITTED"],
+  ["already_enqueued", "PRTRY:ALREADY_ENQUEUED"],
 ]);
 
 /**
@@ -177,11 +174,16 @@ const IDEMPOTENT_SUBMISSION_REJECT_CODES = new Set([
  * signed transaction, so a caller can continue with the finality wait.
  */
 export function isIdempotentSubmissionRejection(error) {
+  if (!(error instanceof ToriiHttpError) || error.status !== 409) return false;
+  const expected = IDEMPOTENT_SUBMISSION_CODES.get(error.envelopeCode);
+  if (!expected) return false;
+  // A proxy can omit the reject code. When present, the header takes precedence
+  // in rejectCode, so also check the body for a conflicting admission result.
   return (
-    error instanceof ToriiHttpError &&
-    error.status === 409 &&
-    (IDEMPOTENT_SUBMISSION_REJECT_CODES.has(error.rejectCode) ||
-      IDEMPOTENT_SUBMISSION_CODES.has(error.envelopeCode))
+    (error.code === null || error.code === error.envelopeCode || error.code === expected) &&
+    (error.rejectCode === null || error.rejectCode === expected) &&
+    (error.details?.reject_code == null || error.details.reject_code === expected) &&
+    (error.details?.axt?.code == null || error.details.axt.code === expected)
   );
 }
 

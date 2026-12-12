@@ -779,6 +779,7 @@ fn soracloud_hosted_http_topology_section_excludes_inactive_validator() {
                     lane_id: iroha_model_base::topology::LaneId::SINGLE,
                     validator: validator_account_id.clone(),
                     staker: validator_account_id.clone(),
+                    lots: [(1, Quantity::from(1_u64))].into(),
                     bonded: Quantity::from(1_u64),
                     pending_unbonds: BTreeMap::new(),
                     metadata: iroha_model_base::metadata::Metadata::default(),

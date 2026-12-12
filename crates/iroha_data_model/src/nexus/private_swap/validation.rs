@@ -314,7 +314,7 @@ impl PricedPrepareBarrierV1 {
     /// Validate the complete barrier before any signature or state check.
     ///
     /// The manifest is valid; the catalog is canonical for the two routes;
-    /// each delta is a well-formed public delta of its manifest leg, owned by
+    /// each delta is a note-only public delta of its manifest leg, owned by
     /// the priced bundle identifier and aligned with the manifest's delta and
     /// statement digests; recipients are unique across both legs; the swap
     /// statement's slots are the slot-zero outputs of the role legs; each
@@ -350,7 +350,9 @@ impl PricedPrepareBarrierV1 {
             let authority = self.authority_for_leg(index)?;
             authority.validate().map_err(|_| invalid)?;
             let delta_digest = delta.digest().map_err(encoding)?;
-            if delta.validate_public_shape().is_err()
+            // Priced registration has no account plan or funding-lock pins.
+            if delta.account_batch_digest.is_some()
+                || delta.validate_public_shape().is_err()
                 || delta.bundle_id != bundle_id.0
                 || delta.leg_ordinal != leg.ordinal
                 || delta.route != leg.route

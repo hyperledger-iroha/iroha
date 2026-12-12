@@ -2313,10 +2313,10 @@ fn fixture_feature_actions_use_seiyaku_and_kotoage_names_only() {
         );
     }
     for (branded, arity) in [
-        ("grant_seiyaku_permission", 2),
-        ("grant_seiyaku_lifecycle_permission", 2),
-        ("grant_seiyaku_effect_permission", 1),
-        ("grant_seiyaku_transfer_effect_permission", 3),
+        ("grant_seiyaku_permission", "2"),
+        ("grant_seiyaku_lifecycle_permission", "2"),
+        ("grant_seiyaku_effect_permission", "1"),
+        ("grant_seiyaku_transfer_effect_permission", "2 or 3"),
     ] {
         let error = apply_fixture_action(
             &FixtureAction {
@@ -2343,6 +2343,54 @@ fn fixture_feature_actions_use_seiyaku_and_kotoage_names_only() {
         "English feature expression must not remain compatible"
     );
 }
+#[test]
+fn fixture_transfer_grants_distinguish_global_from_dataspace_zero() {
+    let definition = "62Fk4FPcMuLvW5QjDGNF2a4jAmjM";
+    let global = AssetBalanceScope::Global;
+    let scoped = AssetBalanceScope::Dataspace(DataSpaceId::UNIVERSAL);
+    for (expected, excluded) in [(global, scoped), (scoped, global)] {
+        let caller = default_caller_account().expect("caller");
+        let mut host = KotoTestHost::new(
+            WsvHost::new_with_subject(MockWorldStateView::default(), caller.clone()),
+            None,
+            HashMap::new(),
+            Arc::new(SourceContext::empty("FixtureDemo")),
+        );
+        host.register_actor("owner".to_owned(), caller.clone())
+            .expect("actor");
+        let mut args = vec![
+            Expr::String("owner".into()),
+            Expr::String(definition.into()),
+        ];
+        if expected == scoped {
+            args.push(Expr::IntLiteral(0_i64.into()));
+        }
+        apply_fixture_action(
+            &FixtureAction {
+                name: "grant_seiyaku_transfer_effect_permission".into(),
+                args,
+            },
+            &mut host,
+            &mut BTreeMap::new(),
+            &fixture_environment(),
+        )
+        .expect("grant one balance bucket");
+        let granted = |scope| {
+            let bucket = AssetId::with_scope(
+                AssetDefinitionId::parse_address_literal(definition).expect("asset"),
+                caller.clone(),
+                scope,
+            );
+            host.inner.wsv.has_permission(
+                &host.contract_subject(),
+                &PermissionToken::TransferAssetBucket(bucket),
+            )
+        };
+        assert!(granted(expected));
+        assert!(!granted(excluded));
+    }
+}
+
 #[test]
 fn fixture_account_metadata_uses_current_action_and_permission_names() {
     let caller = parse_account_literal(DEFAULT_CALLER).expect("caller");

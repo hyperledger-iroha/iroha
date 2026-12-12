@@ -2384,6 +2384,10 @@ fn public_lane_staking_schema_closes_status_variants_and_unbond_cutoff() {
         .expect("closed public-lane validator status variants");
     let expected = BTreeMap::from([
         ("Active", BTreeSet::from(["type"])),
+        (
+            "AwaitingReadiness",
+            BTreeSet::from(["missed_target_epoch", "type"]),
+        ),
         ("Exited", BTreeSet::from(["type"])),
         ("Exiting", BTreeSet::from(["releases_at_ms", "type"])),
         (

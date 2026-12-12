@@ -181,6 +181,7 @@ fn staking_values() -> Vec<Value> {
         };
     let pending = PublicLaneUnbonding {
         request_id,
+        lots: [(1, 7_u64.into())].into(),
         amount: 7_u64.into(),
         release_at_ms: 1_234_567,
         slashable_through_height: 18,

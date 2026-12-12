@@ -1447,6 +1447,8 @@ CORE_MUTATIONS = [
       ["sumeragi::epoch_election::tests::prepared_boundary_readiness_requires_every_frozen_seat_custody"]),
     m("HC103", "retention: demand fresh incumbent BLS publications for the retained authority generation",
       ["sumeragi::epoch_election::tests::frozen_boundary_refusal_returns_original_pool_and_does_not_need_fresh_incumbent_keys"]),
+    m("HC839", "election: immediately redraw every unavailable seat in a cancelled preparation",
+      ["sumeragi::epoch_election::tests::cancelled_preparation_defers_only_its_unavailable_seats"]),
     m("HC104", "DKG checkpoint: allow a foreign native clock to supply generation source authority",
       ["beacon::dkg_local_seat::checkpoint_authority::tests::signed_genesis_authority_keeps_original_wider_cutoff_and_authenticates_no_h1_result"]),
     m("HC108", "DKG checkpoint: extend the original signed genesis cutoff",

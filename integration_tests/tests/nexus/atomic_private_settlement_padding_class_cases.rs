@@ -5976,6 +5976,7 @@ fn continuation_wallet_leg(
         });
     }
     let plaintext = PrivateSettlementAuditPlaintextV1 {
+        account_batch: None,
         version: ATOMIC_PRIVATE_SETTLEMENT_VERSION_V1,
         network_id: intent.network_id,
         bundle_id: intent.bundle_id,
@@ -6661,6 +6662,7 @@ fn fixture_sidecar(
     };
     let profile = PrivateSettlementProofProfileV1::IvmPrivateNoteFixed2In3OutMaskedQuotient;
     let statement = PrivateSettlementProofStatementV1 {
+        account_funding: None,
         version: ATOMIC_PRIVATE_SETTLEMENT_VERSION_V1,
         profile,
         proof_profile_digest: profile.digest(),

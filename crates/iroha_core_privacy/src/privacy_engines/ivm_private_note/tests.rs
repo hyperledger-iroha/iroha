@@ -584,3 +584,26 @@ fn relation_rejects_duplicate_and_reused_note_material() {
         Err(IvmPrivateNoteRelationErrorV1::Duplicate)
     );
 }
+
+#[test]
+fn only_the_three_output_profile_binds_an_account_principal() {
+    use super::relation::PrivateNoteRelationProfileV1;
+    assert_eq!(
+        PrivateNoteRelationProfileV1::IVM_PRIVATE_NOTE.for_account_principal([1; 32], [2; 32]),
+        None,
+        "the IVM private-note profile refuses an account principal"
+    );
+    let plain = PrivateNoteRelationProfileV1::exact_three_output_balanced([[3; 32]; 3], [4; 32]);
+    let bound = plain
+        .for_account_principal([1; 32], [2; 32])
+        .expect("the three-output profile binds a principal");
+    assert_eq!(bound.account_principal(), Some(([1; 32], [2; 32])));
+    assert_eq!(plain.account_principal(), None);
+    assert_eq!(
+        bound
+            .for_account_principal([5; 32], [6; 32])
+            .map(|profile| profile.account_principal()),
+        Some(Some(([5; 32], [6; 32]))),
+        "rebinding replaces the principal"
+    );
+}

@@ -115,6 +115,11 @@ fn prepare_staking_obligations(
                 .iter()
                 .filter(|(share_key, _)| share_key.0 == key.0 && share_key.1 == key.1)
             {
+                // Only the operator underwrites renewed service. A nomination
+                // already exiting is pinned to the last duty frozen at its request.
+                if share_key.2 != key.1 {
+                    continue;
+                }
                 let mut retained = share.clone();
                 for pending in retained.pending_unbonds.values_mut() {
                     pending.slashable_through_height =
@@ -194,7 +199,7 @@ fn validate_retained_staking_obligations(
             .filter(|(share_key, _)| share_key.0 == key.0 && share_key.1 == key.1)
         {
             if share.pending_unbonds.values().any(|pending| {
-                pending.slashable_through_height < through
+                (share.staker == record.validator && pending.slashable_through_height < through)
                     || pending.liability_release_height < pending.slashable_through_height
             }) {
                 return Err("snapshot shortens pending stake liability below authenticated committee service".to_owned());
@@ -207,6 +212,67 @@ fn validate_retained_staking_obligations(
     Ok(())
 }
 
+/// Stage missed individual proofs with the same atomic publication as the cancellation.
+/// No credentials means no individual challenge was possible. Exit and slash processing
+/// always take precedence, including when they happened in the cutoff block itself.
+fn stage_missed_readiness(
+    world: &impl WorldReadOnly,
+    transition: &ValidatorCommitteeTransitionV1,
+    updates: &mut StakingBoundaryUpdates,
+) {
+    use iroha_data_model::nexus::PublicLaneValidatorStatus as Status;
+    if transition.credentials.is_none()
+        || !transition
+            .outcome
+            .is_some_and(|outcome| outcome.decision == ValidatorEpochDecisionV1::RetainAndCancel)
+    {
+        return;
+    }
+    for (key, record) in world.public_lane_validators().iter() {
+        if key.0 == LaneId::SINGLE
+            && matches!(record.status, Status::Active | Status::PendingActivation(_))
+            && record.election_exit_height.is_none()
+            && record.deactivation_height.is_none()
+            && crate::sumeragi::epoch_election::missed_readiness(transition, &record.peer_id)
+        {
+            let mut suspended = record.clone();
+            suspended.status = Status::AwaitingReadiness(transition.preparation.target_epoch);
+            updates.validators.push((key.clone(), suspended));
+        }
+    }
+}
+
+/// Identify the certified cancellation block for a pending same-peer renewal.
+/// The retained transition has been verified at publication or restore. Its
+/// immutable outcome must still name the same seat, tenure and missed challenge.
+pub(crate) fn readiness_cutoff_height(
+    world: &impl WorldReadOnly,
+    record: &iroha_data_model::nexus::PublicLaneValidatorRecord,
+    epoch: u64,
+) -> Result<u64, String> {
+    let transition = world
+        .validator_committee_transitions()
+        .get(&epoch)
+        .ok_or("missing cancelled readiness preparation")?;
+    if record.lane_id != LaneId::SINGLE
+        || record.election_exit_height.is_some()
+        || record.deactivation_height.is_some()
+        || record.activation_height > transition.preparation.first_height
+        || transition.preparation.target_epoch != epoch
+        || !transition
+            .outcome
+            .is_some_and(|outcome| outcome.decision == ValidatorEpochDecisionV1::RetainAndCancel)
+        || !crate::sumeragi::epoch_election::missed_readiness(transition, &record.peer_id)
+    {
+        return Err("validator did not miss this cancelled readiness challenge".to_owned());
+    }
+    transition
+        .preparation
+        .first_height
+        .checked_sub(1)
+        .ok_or_else(|| "invalid readiness cancellation cutoff".to_owned())
+}
+
 /// Check every persisted preparation, including exact storage identities.
 pub fn validate_persisted_progress(world: &impl WorldReadOnly) -> Result<(), String> {
     for (epoch, transition) in world.validator_committee_transitions().iter() {
@@ -214,6 +280,13 @@ pub fn validate_persisted_progress(world: &impl WorldReadOnly) -> Result<(), Str
             return Err("committee snapshot key differs from its exact target epoch".to_owned());
         }
         verify_progress(world, transition)?;
+    }
+    for (_, record) in world.public_lane_validators().iter() {
+        if let iroha_data_model::nexus::PublicLaneValidatorStatus::AwaitingReadiness(epoch) =
+            record.status
+        {
+            readiness_cutoff_height(world, record, epoch)?;
+        }
     }
     Ok(())
 }
@@ -950,7 +1023,10 @@ impl StateBlock<'_> {
                 },
             )
             .transpose()?;
-        let staking = prepare_staking_obligations(&self.world, boundary)?;
+        let mut staking = prepare_staking_obligations(&self.world, boundary)?;
+        if let Some(transition) = &completed {
+            stage_missed_readiness(&self.world, transition, &mut staking);
+        }
         // All checks precede these writes; the carrier publishes membership, the generation
         // authorization, the beacon pointer and this same World journal only after exact
         // incumbent finality.
@@ -986,10 +1062,16 @@ impl StateBlock<'_> {
 
 fn owns_validator(world: &impl WorldReadOnly, owner: &AccountId, peer: &PeerId) -> bool {
     world.public_lane_validators().iter().any(|(key, record)| {
-        public_lane_validator_record_matches_key(key, record)
+        key.0 == LaneId::SINGLE
+            && public_lane_validator_record_matches_key(key, record)
             && &record.validator == owner
             && &record.peer_id == peer
-            && !record.total_stake.is_zero()
+            // A frozen seat can still owe a proof after all stake moved to pending.
+            // The boundary checks its actual self lots against the frozen floor.
+            && world
+                .public_lane_stake_custody()
+                .get(key)
+                .is_some_and(|(_, held)| !held.is_zero())
     })
 }
 

@@ -108,8 +108,9 @@ pub(super) fn floor(
     if records[..count].iter().any(Option::is_none) {
         return Err(unavailable());
     }
-    // Bonded, self-bonded, and generation-height-eligible pending amounts.
-    let mut sums = [[QuantityAccumulator::zero(); 3]; MAX];
+    // Current bonded and self-bonded totals for reconciliation, then the original
+    // generation's exposure across both bonded and pending principal.
+    let mut sums = [[QuantityAccumulator::zero(); 4]; MAX];
     for (key, share) in world.public_lane_stake_shares().iter() {
         super::native::deadline_check(control)?;
         let Some(index) = records[..count].iter().position(|record| {
@@ -120,15 +121,21 @@ pub(super) fn floor(
         if !public_lane_stake_share_matches_key(key, share) {
             return Err(unavailable());
         }
+        share.validate_lots().map_err(|_| unavailable())?;
         add(&mut sums[index][0], &share.bonded)?;
         if key.2 == records[index].ok_or_else(unavailable)?.stake_account {
             add(&mut sums[index][1], &share.bonded)?;
+        }
+        for (_, lot) in share.lots.range(..=generation.start_height) {
+            add(&mut sums[index][2], lot)?;
         }
         for (request, pending) in &share.pending_unbonds {
             super::native::deadline_check(control)?;
             ensure_canonical_pending_unbond(request, pending).map_err(|_| unavailable())?;
             if pending.slashable_through_height >= generation.start_height {
-                add(&mut sums[index][2], &pending.amount)?;
+                for (_, lot) in pending.lots.range(..=generation.start_height) {
+                    add(&mut sums[index][3], lot)?;
+                }
             }
         }
     }
@@ -157,12 +164,12 @@ pub(super) fn floor(
         if consumed[index] {
             continue;
         }
-        let mut exposure = sums[index][0];
+        let mut exposure = sums[index][2];
         exposure
-            .try_add_accumulator(&sums[index][2])
+            .try_add_accumulator(&sums[index][3])
             .map_err(|_| unavailable())?;
         exposure
-            .try_scale_basis_points(max_slash_bps)
+            .try_scale_xor_basis_points(max_slash_bps)
             .map_err(|_| unavailable())?;
         seizable[index] = exposure;
     }
@@ -393,6 +400,11 @@ mod tests {
                     lane_id: LaneId::SINGLE,
                     validator: validator.clone(),
                     staker: validator,
+                    lots: if amount.is_zero() {
+                        Default::default()
+                    } else {
+                        [(1, amount.clone())].into()
+                    },
                     bonded: amount,
                     pending_unbonds: std::collections::BTreeMap::default(),
                     metadata: iroha_model_base::metadata::Metadata::default(),
@@ -422,13 +434,15 @@ mod tests {
         seed(&mut stx, ["1", "1", "10", "10"], 5_000);
         assert_eq!(
             value(&stx),
-            Quantity::zero(),
-            "two 1-unit penalties round to zero individually"
+            Quantity::one(),
+            "two exact half-XOR penalties must retain fractional principal"
         );
+        seed(&mut stx, ["0.000000001", "0.000000001", "10", "10"], 5_000);
+        assert_eq!(value(&stx), Quantity::zero());
         seed(&mut stx, ["9", "8.9", "8.8", "100"], 5_000);
         assert_eq!(
             value(&stx),
-            "8.4".parse().unwrap(),
+            "8.85".parse().unwrap(),
             "sort actual rounded penalties, not raw exposure"
         );
         seed(&mut stx, ["0", "3.2", "40", "100"], 10_000);
@@ -456,6 +470,7 @@ mod tests {
             lane_id: LaneId::SINGLE,
             validator: validator.clone(),
             staker: staker.clone(),
+            lots: [(1, Quantity::from(16_u32)), (3, Quantity::from(4_u32))].into(),
             bonded: Quantity::from(20_u32),
             pending_unbonds: std::collections::BTreeMap::default(),
             metadata: iroha_model_base::metadata::Metadata::default(),
@@ -466,6 +481,7 @@ mod tests {
                 request_id,
                 PublicLaneUnbonding {
                     request_id,
+                    lots: [(if id == 3 { 3 } else { 1 }, Quantity::from(amount))].into(),
                     amount: Quantity::from(amount),
                     release_at_ms: 0,
                     slashable_through_height: through,
@@ -476,7 +492,9 @@ mod tests {
         stx.world
             .public_lane_stake_shares
             .insert((LaneId::SINGLE, validator, staker), share);
-        assert_eq!(value(&stx), Quantity::from(145_u32));
+        // Generation 2 retains 10 self, 16 delegated and 7 pending. The first
+        // pending claim expired before generation 2 and later deposits are exempt.
+        assert_eq!(value(&stx), Quantity::from(133_u32));
     }
     #[test]
     fn malformed_original_registration_or_custody_is_unavailable() {
@@ -587,11 +605,13 @@ mod tests {
         record.total_stake = Quantity::from(5_u32);
         record.self_stake = Quantity::from(5_u32);
         record.status = PublicLaneValidatorStatus::Slashed(Hash::new([8]));
-        stx.world
+        let share = stx
+            .world
             .public_lane_stake_shares
             .get_mut(&(LaneId::SINGLE, validator.clone(), validator))
-            .unwrap()
-            .bonded = Quantity::from(5_u32);
+            .unwrap();
+        share.bonded = Quantity::from(5_u32);
+        share.lots = [(1, share.bonded.clone())].into();
         assert_eq!(
             value(&stx),
             Quantity::from(10_u32),

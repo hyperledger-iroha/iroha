@@ -69,6 +69,39 @@ fn lane_obligation_never_moves_to_a_later_registration_sharing_key_and_account()
     assert!(!retains_registration(&world, &original, 12).unwrap());
 }
 #[test]
+fn stake_compaction_uses_last_retained_cut_of_original_registration() {
+    let owner = World::default();
+    let mut world = owner.block();
+    let mut original = record();
+    let policy = iroha_data_model::parameter::system::SumeragiNposParameters::default();
+    let first = obligation(&original, 1);
+    let mut second = obligation(&original, 2);
+    second.created_at = 20;
+    world.sumeragi_lanes.get_mut().custody = vec![first, second];
+    assert_eq!(
+        last_retained_stake_cut(&world, &original, 30, &policy, 1..21),
+        Some(20)
+    );
+    assert_eq!(
+        last_retained_stake_cut(&world, &original, 30, &policy, 10..20),
+        Some(10)
+    );
+    assert_eq!(
+        last_retained_stake_cut(&world, &original, 30, &policy, 11..20),
+        None
+    );
+    world.sumeragi_lanes.get_mut().custody[1].retired_at = Some(21);
+    assert_eq!(
+        last_retained_stake_cut(&world, &original, u64::MAX, &policy, 1..21),
+        Some(10)
+    );
+    original.activation_height = 2;
+    assert_eq!(
+        last_retained_stake_cut(&world, &original, 30, &policy, 1..21),
+        None
+    );
+}
+#[test]
 fn every_original_incarnation_must_finish_its_delay_before_custody_releases() {
     let original_world = World::default();
     let mut world = original_world.block();

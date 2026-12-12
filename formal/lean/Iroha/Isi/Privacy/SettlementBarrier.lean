@@ -61,6 +61,9 @@ structure Delta where
   capsule : Nat
   audit : Nat
   auditEpoch : Nat
+  /-- `account_batch_digest`: the ordinary-account plan this leg was proved against, if any.
+  The delta digest covers it. -/
+  account : Option Nat
   deriving DecidableEq
 
 structure Roster where
@@ -214,22 +217,36 @@ inductive Resource where
   | nullifier (key : PoolKey) (n : Nat)
   | output (key : PoolKey) (v : Nat)
   | recipient (id : Nat)
+  /-- `AccountLock`: an ordinary-account funding lock, by escrow id, pinned by a bridge bundle. -/
+  | accountLock (id : Nat)
   deriving DecidableEq
 
 inductive Lock where
-  | barrier (original : Barrier) (registered : Nat)
+  /-- The bundle row: the registered barrier, its height and the escrow ids of the funding locks
+  its plan pins, in debit order (`pinned_locks`). -/
+  | barrier (original : Barrier) (registered : Nat) (pins : List Nat)
+  /-- An owned row; a pin row's ordinal is its debit's position in the plan. -/
   | resource (bundle prepared ordinal : Nat)
   deriving DecidableEq
 
-def Barrier.resourceRows (b : Barrier) (h : Nat) : List (Resource × Lock) :=
-  (.bundle b.manifest.bundle, .barrier b h) :: b.deltas.zipIdx.flatMap fun (d,i) =>
+/-- Some delta binds an ordinary-account plan. -/
+def Barrier.bridged (b : Barrier) : Bool := b.deltas.any (·.account.isSome)
+
+/-- `private_settlement_staged_lock_records_v1`: the bundle row, each leg's resource rows and one
+row per pinned funding lock, all derived from the stored bundle row alone. -/
+def Barrier.resourceRows (b : Barrier) (h : Nat) (pins : List Nat) : List (Resource × Lock) :=
+  (.bundle b.manifest.bundle, .barrier b h pins) :: ((b.deltas.zipIdx.flatMap fun (d,i) =>
     let owner := Lock.resource b.manifest.bundle b.prepared i
     ((Resource.poolHead d.key d.oldEpoch d.oldRoot :: d.nullifiers.map (.nullifier d.key)) ++
-      d.outputs.map (Resource.output d.key) ++ d.encrypted.map (fun o => Resource.recipient o.recipient)).map (·,owner)
+      d.outputs.map (Resource.output d.key) ++ d.encrypted.map (fun o => Resource.recipient o.recipient)).map (·,owner)) ++
+    pins.zipIdx.map fun (id,i) => (Resource.accountLock id, Lock.resource b.manifest.bundle b.prepared i))
 
-def Barrier.lockable (c : Wire) (b : Barrier) (h : Nat) : Bool :=
+/-- A bridge bundle pins exactly one lock per leg (the plan has one debit per leg); any other
+bundle pins none. -/
+def Barrier.lockable (c : Wire) (b : Barrier) (h : Nat) (pins : List Nat) : Bool :=
   b.valid c && h != 0 && decide (b.manifest.context ≤ h ∧ h < b.manifest.expiry) &&
-  decide ((b.resourceRows h).map Prod.fst).Nodup
+  pins.length == (if b.bridged then b.deltas.length else 0) &&
+  decide ((b.resourceRows h pins).map Prod.fst).Nodup
 
 def lookupLock (rows : List (Resource × Lock)) (k : Resource) : Option Lock :=
   (rows.find? (fun e => e.1 == k)).map Prod.snd
@@ -243,19 +260,20 @@ table directly. Its refinement hypothesis is that the index equals `ownedCount` 
 reachable World generation. An index entry for `b` then exists exactly when some row is owned by
 `b`. -/
 def owned (b : Nat) (row : Resource × Lock) : Bool :=
-  match row.2 with | .barrier old _ => old.manifest.bundle == b | .resource id .. => id == b
+  match row.2 with | .barrier old _ _ => old.manifest.bundle == b | .resource id .. => id == b
 
 /-- The number of rows owned by `b`: the value of the node's derived count index. -/
 def ownedCount (rows : List (Resource × Lock)) (b : Nat) : Nat :=
   (rows.filter (owned b)).length
 
-/-- Every expected row must be present with its exact value, and the bundle must own exactly as
-many rows as it expects. The expected keys are distinct and every expected row is owned by the
-bundle, so the count rules out any extra owned row, including a barrier row stored elsewhere. -/
+/-- `exact_staged_lock_keys_v1`: every row derived from the stored bundle row, the pinned funding
+locks included, must be present with its exact value, and the bundle must own exactly as many rows
+as it expects. The expected keys are distinct and every expected row is owned by the bundle, so the
+count rules out any extra owned row, including a barrier row stored elsewhere. -/
 def exactLocks (c : Wire) (rows : List (Resource × Lock)) (b : Barrier) : Option (List Resource) := do
-  let .barrier old h ← lookupLock rows (.bundle b.manifest.bundle) | none
-  if !old.equivalent b || !old.lockable c h then none else
-  let expected := old.resourceRows h
+  let .barrier old h pins ← lookupLock rows (.bundle b.manifest.bundle) | none
+  if !old.equivalent b || !old.lockable c h pins then none else
+  let expected := old.resourceRows h pins
   if ownedCount rows b.manifest.bundle != expected.length ||
       !expected.all (fun (k,v) => lookupLock rows k == some v) then
     none else some (expected.map Prod.fst)
@@ -332,12 +350,14 @@ theorem ownedCount_eq_length_iff {rows expected : List (Resource × Lock)} {b : 
     omega
 
 
-/-- Every row of a registration is owned by its bundle. -/
-theorem resourceRows_owned (old : Barrier) (h : Nat) :
-    ∀ r ∈ old.resourceRows h, owned old.manifest.bundle r = true := by
+/-- Every row of a registration, each pin row included, is owned by its bundle. -/
+theorem resourceRows_owned (old : Barrier) (h : Nat) (pins : List Nat) :
+    ∀ r ∈ old.resourceRows h pins, owned old.manifest.bundle r = true := by
   intro r hr
-  simp only [Barrier.resourceRows, List.mem_cons, List.mem_flatMap, List.mem_map] at hr
-  rcases hr with rfl | ⟨_, _, k, _, rfl⟩
+  simp only [Barrier.resourceRows, List.mem_cons, List.mem_append, List.mem_flatMap,
+    List.mem_map] at hr
+  rcases hr with rfl | ⟨_, _, k, _, rfl⟩ | ⟨_, _, rfl⟩
+  · simp [owned]
   · simp [owned]
   · simp [owned]
 
@@ -346,9 +366,9 @@ the bundle lies outside its expected keys". -/
 theorem exactLocks_scan (c : Wire) (rows : List (Resource × Lock)) (b : Barrier)
     (keys : (rows.map Prod.fst).Nodup) :
     exactLocks c rows b = (do
-      let .barrier old h ← lookupLock rows (.bundle b.manifest.bundle) | none
-      if !old.equivalent b || !old.lockable c h then none else
-      let expected := old.resourceRows h
+      let .barrier old h pins ← lookupLock rows (.bundle b.manifest.bundle) | none
+      if !old.equivalent b || !old.lockable c h pins then none else
+      let expected := old.resourceRows h pins
       if !expected.all (fun (k,v) => lookupLock rows k == some v) ||
           rows.any (fun r => owned b.manifest.bundle r && !(expected.map Prod.fst).contains r.1) then
         none else some (expected.map Prod.fst)) := by
@@ -358,9 +378,9 @@ theorem exactLocks_scan (c : Wire) (rows : List (Resource × Lock)) (b : Barrier
   | some l =>
     cases l with
     | resource => rfl
-    | barrier old h =>
+    | barrier old h pins =>
       simp only [Option.bind_eq_bind, Option.bind_some]
-      by_cases g : (!old.equivalent b || !old.lockable c h) = true
+      by_cases g : (!old.equivalent b || !old.lockable c h pins) = true
       · simp only [g, if_true]
       · simp only [g, Bool.false_eq_true, if_false]
         simp only [Bool.or_eq_true, Bool.not_eq_true', not_or, Bool.not_eq_false] at g
@@ -368,11 +388,11 @@ theorem exactLocks_scan (c : Wire) (rows : List (Resource × Lock)) (b : Barrier
         have same : old.manifest = b.manifest := by
           simp only [Barrier.equivalent, Bool.and_eq_true, beq_iff_eq] at eqv
           exact eqv.1.1.1.1.2
-        have nd : ((old.resourceRows h).map Prod.fst).Nodup := by
+        have nd : ((old.resourceRows h pins).map Prod.fst).Nodup := by
           simp only [Barrier.lockable, Bool.and_eq_true, decide_eq_true_eq] at lock
           exact lock.2
-        by_cases all : (old.resourceRows h).all (fun (k,v) => lookupLock rows k == some v) = true
-        · have present : ∀ r ∈ old.resourceRows h, r ∈ rows := by
+        by_cases all : (old.resourceRows h pins).all (fun (k,v) => lookupLock rows k == some v) = true
+        · have present : ∀ r ∈ old.resourceRows h pins, r ∈ rows := by
             intro r hr
             have := List.all_eq_true.1 all r hr
             simp only [beq_iff_eq, lookupLock, Option.map_eq_some_iff] at this
@@ -381,15 +401,15 @@ theorem exactLocks_scan (c : Wire) (rows : List (Resource × Lock)) (b : Barrier
             have k := List.find?_some he
             simp only [beq_iff_eq] at k
             exact (Prod.ext k hv) ▸ mem
-          have own : ∀ r ∈ old.resourceRows h, owned b.manifest.bundle r = true :=
-            same ▸ resourceRows_owned old h
+          have own : ∀ r ∈ old.resourceRows h pins, owned b.manifest.bundle r = true :=
+            same ▸ resourceRows_owned old h pins
           have iff := ownedCount_eq_length_iff keys nd present own
-          have all' : (old.resourceRows h).all (fun x => lookupLock rows x.fst == some x.snd) = true :=
+          have all' : (old.resourceRows h pins).all (fun x => lookupLock rows x.fst == some x.snd) = true :=
             all
           have hany : (rows.any fun r => owned b.manifest.bundle r &&
-                !((old.resourceRows h).map Prod.fst).contains r.1) =
-              (ownedCount rows b.manifest.bundle != (old.resourceRows h).length) := by
-            by_cases cnt : ownedCount rows b.manifest.bundle = (old.resourceRows h).length
+                !((old.resourceRows h pins).map Prod.fst).contains r.1) =
+              (ownedCount rows b.manifest.bundle != (old.resourceRows h pins).length) := by
+            by_cases cnt : ownedCount rows b.manifest.bundle = (old.resourceRows h pins).length
             · rw [cnt, bne_self_eq_false, List.any_eq_false]
               intro r hr
               cases ho : owned b.manifest.bundle r
@@ -403,7 +423,17 @@ theorem exactLocks_scan (c : Wire) (rows : List (Resource × Lock)) (b : Barrier
                 decide_eq_true_eq] at this
               exact this
           rw [all', hany]
-          cases (ownedCount rows b.manifest.bundle != (old.resourceRows h).length) <;> rfl
+          cases (ownedCount rows b.manifest.bundle != (old.resourceRows h pins).length) <;> rfl
         · simp [all]
+
+/-- The funding locks the bundle row under `bundle` pins. -/
+def pinsOf (rows : List (Resource × Lock)) (bundle : Nat) : List Nat :=
+  match lookupLock rows (.bundle bundle) with
+  | some (.barrier _ _ pins) => pins
+  | _ => []
+
+/-- `private_settlement_lock_pinned_v1`: a registered bundle pins this escrow. -/
+def pinned (rows : List (Resource × Lock)) (id : Nat) : Bool :=
+  (lookupLock rows (.accountLock id)).isSome
 
 end Iroha.Isi.Privacy.Settlement

@@ -73,6 +73,7 @@ theorem scan_ok {c : Preflight.Codec} {w : World Preflight.State} {old new home}
   simp only [Preflight.scan] at h
   obtain ⟨⟨⟩,hb,h⟩ := bind_ok h
   obtain ⟨_,_,h⟩ := bind_ok h
+  obtain ⟨_,_,h⟩ := bind_ok h
   obtain ⟨_,hr,h⟩ := bind_ok h
   obtain ⟨_,_,h⟩ := bind_ok h
   have done : plan.assets = Preflight.held w.fam w.ledger old := by

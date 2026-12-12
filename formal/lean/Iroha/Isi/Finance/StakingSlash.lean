@@ -17,49 +17,82 @@ def inTenure (v : Validator) (height : Nat) : Bool :=
   (match v.status with | .pending h => v.activation == h | _ => true) &&
   v.activation <= height && v.deactivation.all (height < ·)
 
+def sumLots (h : Nat) (z : Nat) (lots : Lots) : Except Err Nat :=
+  (lots.takeWhile (·.1 <= h)).foldlM (init := z) fun n (_,q) => addQuantity n q
+
 def sumPending (h : Nat) (z : Nat) (sh : Share) : Except Err Nat :=
   sh.pending.foldlM (init := z) fun n (id,u) => do
     check (canonicalPending id u)
-    if h <= u.slashThrough then addQuantity n u.amount else pure n
+    if h <= u.slashThrough then sumLots h n u.lots else pure n
+
+def shareExposure (h : Nat) (sh : Share) : Except Err Nat := do
+  addQuantity (← sumLots h 0 sh.lots) (← sumPending h 0 sh)
 
 def exposure (s : State) (v : Validator) (h : Nat) : Except Err (List (ShareKey × Share) × Nat) := do
   let rows := s.shares.filter fun (k,_) => validatorKey k == v.key
   check (rows.all fun (k,sh) => k == sh.key)
   check (v.stakeAccount == v.key.2)
-  let (b,own,p) ← rows.foldlM (init := (0,0,0)) fun (b,own,p) (k,sh) => do
+  let (b,own,eligible,p) ← rows.foldlM (init := (0,0,0,0)) fun (b,own,eligible,p) (k,sh) => do
+    check (validLots sh.lots sh.bonded)
     let b ← addQuantity b sh.bonded
     let own ← if k.2.2 == v.stakeAccount then addQuantity own sh.bonded else pure own
-    pure (b,own,← sumPending h p sh)
+    pure (b,own,← sumLots h eligible sh.lots,← sumPending h p sh)
   check (b == v.totalStake && own == v.selfStake)
-  return (rows,← addQuantity b p)
+  return (rows,← addQuantity eligible p)
+
+/-- At an offence height the eligible lots form a prefix in the canonical height order. -/
+def debitLots (h loss : Nat) (lots : Lots) : Lots × Nat :=
+  let liable := ((lots.takeWhile (·.1 <= h)).map Prod.snd).sum
+  let part := min liable loss
+  ((takeLots lots part).2, loss - part)
 
 def debitPending (h : Nat) (rs : List (Nat × Unbond)) (remaining : Nat) :
-    Except Err (List (Nat × Unbond) × Nat) := do
+    Except Err (List (Nat × Unbond)) := do
   let (rev,n) ← rs.foldlM (init := ([],remaining)) fun (acc,n) (id,u) => do
-    if n == 0 then pure ((id,u)::acc,n) else
-      check (canonicalPending id u)
-      if h > u.slashThrough then pure ((id,u)::acc,n) else
-        let part := min u.amount n
-        let amount ← subQuantity u.amount part
-        let n ← subQuantity n part
-        pure (if amount == 0 then acc else (id,{u with amount})::acc,n)
-  return (rev.reverse,n)
-
-def debitGroup (rows : List (ShareKey × Share)) (v : Validator) (own pending : Bool)
-    (h amount : Nat) : Except Err (List (ShareKey × Share)) := do
-  let (rev,n) ← rows.foldlM (init := ([],amount)) fun (acc,n) (k,sh) => do
-    if n == 0 || ((k.2.2 == v.key.2 || k.2.2 == v.stakeAccount) != own) then pure ((k,sh)::acc,n)
-    else if pending then
-      let (us,n) ← debitPending h sh.pending n
-      pure ((k,{sh with pending := us})::acc,n)
-    else if sh.bonded == 0 then pure ((k,sh)::acc,n)
-    else
-      let part := min sh.bonded n
-      let b ← subQuantity sh.bonded part
-      let n ← subQuantity n part
-      pure ((k,{sh with bonded := b})::acc,n)
+    if n == 0 || h > u.slashThrough then pure ((id,u)::acc,n) else
+      let (lots,left) := debitLots h n u.lots
+      let amount ← subQuantity u.amount (n-left)
+      pure (if amount == 0 then acc else (id,{u with amount, lots})::acc,left)
   check (n == 0)
   return rev.reverse
+
+/-- Floor cumulative losses in nano-XOR, using the same canonical order as the share map. -/
+def cumulativeLoss (loss cumulative total : Nat) : Nat :=
+  loss * cumulative / (total * nanoXor) * nanoXor
+
+structure Debits where
+  rows : List (ShareKey × Share) := []
+  cumulative : Nat := 0
+  allocated : Nat := 0
+  bonded : Nat := 0
+  ownBonded : Nat := 0
+
+def debitShares (rows : List (ShareKey × Share)) (v : Validator) (h amount exposed : Nat) :
+    Except Err Debits := do
+  let own ← match rows.lookup (v.key.1,v.key.2,v.key.2) with
+    | none => pure 0
+    | some sh => shareExposure h sh
+  let ownLoss := min own amount
+  let loss ← subQuantity amount ownLoss
+  let total ← subQuantity exposed own
+  let d ← rows.foldlM (init := ({} : Debits)) fun d (k,sh) => do
+    let self := k.2.2 == v.key.2
+    let (part,d) ← if self then pure (ownLoss,d) else if loss == 0 then pure (0,d) else do
+      let cumulative ← addQuantity d.cumulative (← shareExposure h sh)
+      check (total > 0) .arithmetic
+      let allocated := cumulativeLoss loss cumulative total
+      let part ← subQuantity allocated d.allocated
+      pure (part,{d with cumulative, allocated})
+    let (lots,left) := debitLots h part sh.lots
+    let delta ← subQuantity part left
+    let bonded ← subQuantity sh.bonded delta
+    let pending ← debitPending h sh.pending left
+    check (validLots lots bonded && pending.all fun (id,u) => canonicalPending id u)
+    let sum ← addQuantity d.bonded delta
+    let row := (k,{sh with bonded, lots, pending})
+    pure {d with rows := row :: d.rows, bonded := sum, ownBonded := if self then delta else d.ownBonded}
+  check (d.allocated == loss)
+  return {d with rows := d.rows.reverse}
 
 structure SlashPlan where
   validator : Validator
@@ -71,6 +104,8 @@ structure SlashPlan where
 
 def inspectSlash (s : State) (l : Ledger) (x : SlashRequest) :
     Except Err (Nat × MoneyPolicy × Validator × AssetKey × AssetKey × List (ShareKey × Share) × Nat) := do
+  let p ← admissionPolicy s
+  check (s.height - x.offence <= sat64 (p.horizon + p.delay))
   check (owner s x.key.1)
   let boundary ← eligibleHeight s x.key.1 s.height
   let m ← s.monetary.read
@@ -86,26 +121,11 @@ def inspectSlash (s : State) (l : Ledger) (x : SlashRequest) :
 def slashChanges (s : State) (x : SlashRequest) (boundary : Nat) (m : MoneyPolicy)
     (v : Validator) (src dst : AssetKey) (rows : List (ShareKey × Share)) (exposed : Nat) : Except Err SlashPlan := do
   verifyPlan s x.plan src dst x.amount (.slash v.activation exposed)
-  let ownRows := rows.filter fun (k,_) => k.2.2 == v.key.2 || k.2.2 == v.stakeAccount
-  let ownPending ← ownRows.foldlM (init := 0) fun z (_,sh) => sumPending x.offence z sh
-  let ownExposure ← addQuantity v.selfStake ownPending
-  let own := min ownExposure x.amount
-  let ownBonded := min v.selfStake own
-  let ownPending ← subQuantity own ownBonded
-  let other ← subQuantity x.amount own
-  let otherBonded ← subQuantity v.totalStake v.selfStake
-  let otherBonded := min otherBonded other
-  let otherPending ← subQuantity other otherBonded
-  let bonded ← addQuantity ownBonded otherBonded
-  let _ ← addQuantity ownPending otherPending
-  let totalStake ← subQuantity v.totalStake bonded
-  let selfStake ← subQuantity v.selfStake ownBonded
+  let d ← debitShares rows v x.offence x.amount exposed
+  let totalStake ← subQuantity v.totalStake d.bonded
+  let selfStake ← subQuantity v.selfStake d.ownBonded
   let v' ← deactivate {v with totalStake, selfStake} boundary (v.key.1 == 0)
-  let rows ← debitGroup rows v true false x.offence ownBonded
-  let rows ← debitGroup rows v true true x.offence ownPending
-  let rows ← debitGroup rows v false false x.offence otherBonded
-  let rows ← debitGroup rows v false true x.offence otherPending
-  return ⟨{v' with status := .slashed x.id},rows,src,dst,exposed,m.bps⟩
+  return ⟨{v' with status := .slashed x.id},d.rows,src,dst,exposed,m.bps⟩
 
 def publishSlash (s : State) (key : VKey) (p : SlashPlan) : State :=
   p.rows.foldl (init := setValidator s key p.validator) (fun acc (k,sh) => storeShare acc k sh)

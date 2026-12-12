@@ -30,7 +30,11 @@ def checks (v : Wire) (n r bytes proof : Nat) (w : World (State P)) : List (Bool
   let x := rev s n r
   let p := v.decode n r bytes
   [(s.params.isSome, .notFound), (x.any (fun x => x.activation != .staged), .policy), (p.isSome, .malformed),
+   (admitsProof s n r proof, .policy),
    (p.all (fun p => (s.inbound p.id).isNone), .alreadyExists),
+   (p.all (fun p => (s.unlock p.id).isNone), .alreadyExists),
+   (p.all (fun p => decide (s.pendingFace (n, r) + p.amount ≤ u128Max ∧
+     s.clock + s.grace ≤ u64Max)), .arithmetic),
    (p.all (fun p => s.event n proof == some (.transfer ((x.map Rev.deployment).getD 0) p.id)), .verification),
    (decide (s.pendingIn (n, r) + 1 ≤ u64Max), .arithmetic)]
 
@@ -40,6 +44,8 @@ def proven (v : Wire) (a : AccountId) (n r proof : Nat) (p : Payload) (s : State
   let m : InRec := ⟨n, r, p.amount, p.recipient, p.sender, fee, .pending .disabled⟩
   { learn n proof s with
            inbound := put s.inbound p.id (some m)
+           unlock := put s.unlock p.id (some (s.clock + s.grace))
+           pendingFace := put s.pendingFace (n, r) (s.pendingFace (n, r) + p.amount)
            pendingIn := put s.pendingIn (n, r) (s.pendingIn (n, r) + 1) }
 
 def body (e : Env P) (v : Wire) (a : AccountId) (n r bytes proof : Nat) : Prog (State P) Unit := do
@@ -113,7 +119,13 @@ theorem conserved {e : Env P} {v a n r bytes proof w w'}
   (within e v a n r bytes proof).supply_eq rfl rfl rfl h
 
 isi "iroha.instruction.v1::sccp::SubmitSccpInboundMessageV1" where
-  rust := ["crates/iroha_core/src/smartcontracts/isi/sccp/mod.rs::    SubmitSccpInboundMessageV1 => inbound::execute_submit_inbound,", "crates/iroha_core/src/smartcontracts/isi/sccp/inbound.rs::pub fn execute_submit_inbound(", "crates/iroha_core/src/smartcontracts/isi/sccp/inbound.rs::pub fn record_proven(", "crates/iroha_core/src/smartcontracts/isi/sccp/settle.rs::pub fn settle_inbound(", "crates/iroha_core/src/smartcontracts/isi/sccp/settle.rs::fn release_inbound(", "crates/iroha_core/src/smartcontracts/isi/sccp/settle.rs::fn bounce_inbound(", "crates/iroha_core/src/smartcontracts/isi/sccp/conservation.rs::    pub fn verify(self, world: &(impl WorldReadOnly + ?Sized)) -> Result<(), Error> {"]
+  rust := ["crates/iroha_core/src/smartcontracts/isi/sccp/mod.rs::    SubmitSccpInboundMessageV1 => inbound::execute_submit_inbound,", "crates/iroha_core/src/smartcontracts/isi/sccp/inbound.rs::pub fn execute_submit_inbound(", "crates/iroha_core/src/smartcontracts/isi/sccp/inbound.rs::pub fn record_proven(", "crates/iroha_core/src/smartcontracts/isi/sccp/settle.rs::pub fn settle_inbound(", "crates/iroha_core/src/smartcontracts/isi/sccp/settle.rs::fn release_inbound(", "crates/iroha_core/src/smartcontracts/isi/sccp/settle.rs::fn bounce_inbound(", "crates/iroha_core/src/smartcontracts/isi/sccp/conservation.rs::    pub fn verify(self, world: &(impl WorldReadOnly + ?Sized)) -> Result<(), Error> {",
+    "crates/iroha_core/src/smartcontracts/isi/sccp/reconciliation.rs::pub(super) fn claims_closed(",
+    "crates/iroha_core/src/smartcontracts/isi/sccp/reconciliation.rs::pub(super) fn check_open(",
+    "crates/iroha_core/src/smartcontracts/isi/sccp/reconciliation.rs::pub(super) fn check_cutoff(",
+    "crates/iroha_core/src/smartcontracts/isi/sccp/reconciliation.rs::pub(super) fn accept_proof(",
+    "crates/iroha_core/src/smartcontracts/isi/sccp/risk.rs::pub(super) fn enroll(",
+    "crates/iroha_core/src/smartcontracts/isi/sccp/reconciliation.rs::pub(super) fn adjust_face("]
   model := exec
   characterization := [ok_iff]
   effects := [within]

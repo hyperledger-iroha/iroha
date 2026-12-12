@@ -82,6 +82,14 @@ function authoritativeAppliedStatus(hash = HASH_HEX, blockHeight = 1) {
   });
 }
 
+function statusMiss(hash = HASH_HEX, scope = "global") {
+  return {
+    code: "pipeline_transaction_status_not_found",
+    message: "No transaction status is available for the exact requested hash and scope.",
+    details: { pipeline_transaction_status_not_found: { hash, scope } },
+  };
+}
+
 test("browser Nexus runtime does not depend on a global Buffer shim", async () => {
   const originalBuffer = globalThis.Buffer;
   let digest;
@@ -509,7 +517,7 @@ test("browser Nexus cancels rejected Torii response streams", async () => {
     toriiBaseUrl: "https://torii.example",
     async fetchImpl() {
       return {
-        ...mockResponse(404),
+        ...mockResponse(404, "", { "content-length": "4097" }),
         body: {
           async cancel() {
             statusCancelled += 1;
@@ -518,9 +526,9 @@ test("browser Nexus cancels rejected Torii response streams", async () => {
       };
     },
   });
-  assert.equal(
-    await statusClient.toriiClient.getTransactionStatus(HASH_HEX),
-    null,
+  await assert.rejects(
+    statusClient.toriiClient.getTransactionStatus(HASH_HEX),
+    /exceeds 4096 response bytes/u,
   );
   assert.equal(statusCancelled, 1);
 });
@@ -532,7 +540,11 @@ test("browser Nexus raw status reads allow only explicit diagnostic scopes", asy
     toriiBaseUrl: "https://torii.example",
     async fetchImpl(url) {
       urls.push(url);
-      return mockResponse(404);
+      return mockResponse(
+        404,
+        JSON.stringify(statusMiss(HASH_HEX, new URL(url).searchParams.get("scope"))),
+        { "content-type": "application/json" },
+      );
     },
   });
 
@@ -605,6 +617,39 @@ test("browser Nexus raw status reads allow only explicit diagnostic scopes", asy
   );
 });
 
+test("browser Nexus raw status binds success and absence to the requested hash and scope", async () => {
+  const json = { "content-type": "application/json" };
+  const otherHash = "cd".repeat(32);
+  const local = pipelineStatus("Queued", { scope: "local" });
+  const read = (response, scope = "global") => {
+    const { toriiClient } = new NexusAppClient({
+      chainDiscriminant: fixtureChainDiscriminant,
+      toriiBaseUrl: "https://torii.example",
+      fetchImpl: async () => response,
+    });
+    return toriiClient.getTransactionStatus(HASH_HEX, { scope });
+  };
+  const success = (payload) => mockResponse(200, JSON.stringify(payload), json);
+  assert.deepEqual(await read(success(local), "local"), local);
+  const duplicate = JSON.stringify(local).replace('"hash":', `"hash":"${otherHash}","hash":`);
+  await assert.rejects(read(mockResponse(200, duplicate, json), "local"), /duplicate/u);
+  await assert.rejects(read(success(authoritativeAppliedStatus(otherHash))), /hash must match/u);
+  await assert.rejects(read(success(local)), /scope must be global/u);
+  await assert.rejects(
+    read(success(authoritativeAppliedStatus()), "local"),
+    /scope must be local/u,
+  );
+  for (const response of [
+    mockResponse(404),
+    mockResponse(404, JSON.stringify(statusMiss()), { "content-type": "text/plain" }),
+    mockResponse(404, JSON.stringify({ code: "not_found" }), json),
+    mockResponse(404, JSON.stringify(statusMiss(otherHash)), json),
+    mockResponse(404, JSON.stringify(statusMiss(HASH_HEX, "local")), json),
+  ]) {
+    await assert.rejects(read(response), /HTTP 404/u);
+  }
+});
+
 test("browser Nexus Torii polling keeps queue and cache Applied pending", async () => {
   const responses = [
     pipelineStatus("Queued"),
@@ -652,30 +697,41 @@ test("browser Nexus Torii polling keeps queue and cache Applied pending", async 
   }
 });
 
-test("browser Nexus Torii polling treats Rejected as a fixed failure", async () => {
+test("browser Nexus Torii polling waits through typed misses and non-state failures", async () => {
   const observed = [];
+  const responses = [
+    mockResponse(404, JSON.stringify(statusMiss()), { "content-type": "application/json" }),
+    ...["Rejected", "Expired"].flatMap((kind) =>
+      ["queue", "cache"].map((resolvedFrom) =>
+        mockResponse(200, JSON.stringify(pipelineStatus(kind, { resolvedFrom }))),
+      ),
+    ),
+    mockResponse(200, JSON.stringify(authoritativeAppliedStatus())),
+  ];
   const client = new NexusAppClient({
     chainDiscriminant: fixtureChainDiscriminant,
     toriiBaseUrl: "https://torii.example",
     async fetchImpl() {
-      return mockResponse(
-        200,
-        JSON.stringify(pipelineStatus("Rejected", { resolvedFrom: "cache" })),
-      );
+      return responses.shift();
     },
   });
 
-  await assert.rejects(
-    client.toriiClient.waitForTransactionStatus(HASH_HEX, {
-      intervalMs: 0,
-      maxAttempts: 2,
-      onStatus(status, _payload, attempt) {
-        observed.push([status, attempt]);
-      },
-    }),
-    /failure status Rejected/u,
-  );
-  assert.deepEqual(observed, [["Rejected", 1]]);
+  const result = await client.toriiClient.waitForTransactionStatus(HASH_HEX, {
+    intervalMs: 0,
+    maxAttempts: responses.length,
+    onStatus(status, _payload, attempt) {
+      observed.push([status, attempt]);
+    },
+  });
+  assert.deepEqual(result, authoritativeAppliedStatus());
+  assert.deepEqual(observed, [
+    [null, 1],
+    ["Rejected", 2],
+    ["Rejected", 3],
+    ["Expired", 4],
+    ["Expired", 5],
+    ["Applied", 6],
+  ]);
 });
 
 test("browser Nexus Torii polling fails closed on malformed finality envelopes", async () => {
@@ -730,23 +786,27 @@ test("browser Nexus Torii polling fails closed on malformed finality envelopes",
 });
 
 test("browser Nexus Torii polling uses fixed failure and finality policy", async () => {
+  const failures = ["Rejected", "Expired"];
+  let reads = 0;
   const client = new NexusAppClient({
     chainDiscriminant: fixtureChainDiscriminant,
     toriiBaseUrl: "https://torii.example",
     async fetchImpl() {
       return mockResponse(
         200,
-        JSON.stringify(pipelineStatus("Rejected", { resolvedFrom: "state" })),
+        JSON.stringify(pipelineStatus(failures[reads++], { resolvedFrom: "state" })),
       );
     },
   });
-  await assert.rejects(
-    client.toriiClient.waitForTransactionStatus(HASH_HEX, {
-      intervalMs: 0,
-      maxAttempts: 1,
-    }),
-    /failure status Rejected/u,
-  );
+  for (const failure of failures) {
+    await assert.rejects(
+      client.toriiClient.waitForTransactionStatus(HASH_HEX, {
+        intervalMs: 0,
+        maxAttempts: 1,
+      }),
+      new RegExp(`failure status ${failure}`, "u"),
+    );
+  }
   for (const field of ["successStatuses", "failureStatuses", "terminalStatuses"]) {
     await assert.rejects(
       client.toriiClient.waitForTransactionStatus(HASH_HEX, {
@@ -947,7 +1007,7 @@ test("browser Nexus hard-bounds stalled bodies, cancellation, and callbacks", { 
         }
         if (scenario === "cancel") {
           return {
-            ...mockResponse(404),
+            ...mockResponse(500),
             body: { cancel: stall },
           };
         }

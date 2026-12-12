@@ -5,7 +5,11 @@ import Iroha.Isi.Governance.Movement
 
 Amounts are Taira units; one unit is `unit` ledger units of XOR (`SCCP_XOR_SCALE`). Proof
 verification against the light clients is the opaque `event` of the state: the normalized event a
-source proof authenticates now, or nothing.
+source proof authenticates now, or nothing. The model assumes consistent materialized
+pending counts and face totals, monotone liability time, selected risk accounting and
+valid stored counters. At the transaction boundary the caller supplies the current
+source cutoff, collateral and verifier support, and the release counters rotated to
+the liability day. Unavailable execution prerequisites defer before a committed step.
 -/
 
 namespace Iroha.Isi.Governance.Sccp
@@ -123,6 +127,22 @@ structure State (P : Type) where
   pendingOut : Nat × Nat → Nat
   /-- Pending refund amount per revision. -/
   refunds : Nat × Nat → Nat
+  /-- Immutable backing and denominator when even the priority refund pool is short. -/
+  refundShortfall : Nat × Nat → Option (Nat × Nat)
+  /-- Admissible source height from the finalized cut or the two-clock catch-up check. -/
+  cutoff : Nat × Nat → Option Nat
+  proofHeight : (network proof : Nat) → Nat
+  /-- `risk::check_new_exposure` includes verifier support through the horizon and collateral. -/
+  exposure : Nat × Nat → Bool
+  latestDeadline : Nat × Nat → Nat
+  /-- Liability clock, grace, enrollment and total released over this day and the last. -/
+  clock : Nat
+  grace : Nat
+  unlock : Nat → Option Nat
+  released : Nat × Nat → Nat
+  pendingFace : Nat × Nat → Nat
+  clientRevision : Nat → Nat
+  frozenAt : Nat × Nat → Nat
   recon : Nat × Nat → Option Recon
   forgedMints : Nat × Nat × Nat → Bool
   /-- Leaves of the executing block. -/
@@ -178,6 +198,12 @@ def Rev.heldByForgery (r : Rev) : Bool := r.forged || r.quarantine
 
 def reconciled (s : State P) (n r : Nat) : Bool := (s.recon (n, r)).any (·.rate.isSome)
 
+/-- Claims close on retirement or a fixed rate. Until closure the source height
+determines admissibility, even after the earliest local closing time. -/
+def admitsProof (s : State P) (n r proof : Nat) : Bool :=
+  !reconciled s n r && (rev s n r).any (fun x => x.activation != .retired) &&
+  (s.cutoff (n, r)).all (fun h => decide (s.proofHeight n proof ≤ h))
+
 /-- `hold::taira`. -/
 def tairaHold (s : State P) (n r : Nat) : Bool :=
   (rev s n r).any (fun x => !reconciled s n r && x.heldByForgery) || !enabled s ||
@@ -205,6 +231,14 @@ def strand (s : State P) (n q : Nat) : State P :=
 
 def debit (s : State P) (n r q : Nat) : State P := setRev s n r fun x => { x with liability := x.liability - q }
 def credit (s : State P) (n r q : Nat) : State P := setRev s n r fun x => { x with liability := x.liability + q }
+
+/-- Once both populations drain, move the rounding remainder to the stranded reserve.
+Only route balances change. The value guard checks the aggregate bound. -/
+def reserveResidual (s : State P) (n r : Nat) : State P :=
+  let k := (n, r)
+  let q := if reconciled s n r && s.pendingIn k == 0 && s.pendingOut k == 0 &&
+      s.pendingFace k == 0 && s.refunds k == 0 then ((rev s n r).map Rev.liability).getD 0 else 0
+  { s with routes := if q == 0 then s.routes else (debit (strand s n q) n r q).routes }
 
 /-! ## Escrow positions and the value guard -/
 

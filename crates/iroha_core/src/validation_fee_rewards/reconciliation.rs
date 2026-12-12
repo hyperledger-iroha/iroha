@@ -81,12 +81,15 @@ pub(super) fn validate(
     let mut paid = checkpoint.paid.clone();
     let mut allocations = BTreeMap::<u64, ValidationFeeRewardAllocation>::new();
     let mut claims = BTreeMap::<u64, ValidationFeeRewardClaim>::new();
+    let mut compacted_claims = 0_u64;
+    let mut hot_claim_counts = BTreeMap::<AccountId, u64>::new();
     let mut entitlements = Vec::<(StatePath, ValidationFeeRewardEntitlement)>::new();
     let mut services = BTreeMap::<u64, ValidationFeeServiceSnapshot>::new();
     let mut heads = BTreeMap::<StatePath, ValidationFeeExposureHead>::new();
     let mut hot_pages = BTreeMap::new();
     let mut hot_archives = BTreeMap::new();
     let mut pending_periods = BTreeSet::new();
+    let mut unserved_periods = BTreeSet::new();
     let mut pending_total = 0u128;
     let mut outstanding = BTreeMap::<AccountId, BigInt>::new();
     let mut checkpoint_balance_total = 0u128;
@@ -163,17 +166,44 @@ pub(super) fn validate(
             {
                 return Err(fail("noncanonical uncheckpointed reward claim").into());
             }
-        } else if leaf.starts_with("Pending/") {
+        } else if leaf.starts_with("ClaimSequence/") {
+            let sequence: BeneficiaryClaimSequence = read_from_world(world, key)?
+                .ok_or_else(|| fail("beneficiary claim sequence disappeared"))?;
+            let original = &sequence.beneficiary_id;
+            ensure_reward_identity(original)?;
+            if *key != claim_sequence_key(binding, original)?
+                || sequence.next == 0
+                || sequence.compacted > sequence.next
+                || beneficiary::root_in_world(world, binding, original)? != *original
+                || beneficiary::owner_in_world(world, binding, original)?.is_none()
+            {
+                return Err(fail("noncanonical beneficiary claim sequence").into());
+            }
+            compacted_claims = compacted_claims
+                .checked_add(sequence.compacted)
+                .ok_or_else(|| fail("compacted beneficiary claim count overflow"))?;
+            if sequence.next > sequence.compacted {
+                hot_claim_counts
+                    .insert(sequence.beneficiary_id, sequence.next - sequence.compacted);
+            }
+        } else if leaf.starts_with("Pending/") || leaf.starts_with("Unserved/") {
             let period = leaf
                 .strip_prefix("Pending/")
+                .or_else(|| leaf.strip_prefix("Unserved/"))
                 .and_then(|value| value.parse::<u64>().ok())
                 .ok_or_else(|| fail("invalid pending reward month"))?;
             let amount: u64 =
                 read_from_world(world, key)?.ok_or_else(|| fail("pending reward disappeared"))?;
-            if amount == 0
-                || *key != pending_key(binding, period)?
-                || !pending_periods.insert(period)
-            {
+            let canonical = if leaf.starts_with("Unserved/") {
+                if earning_month(period)? != period {
+                    return Err(fail("noncanonical unserved reward month").into());
+                }
+                unserved_periods.insert(period);
+                unserved_key(binding, period)?
+            } else {
+                pending_key(binding, period)?
+            };
+            if amount == 0 || *key != canonical || !pending_periods.insert(period) {
                 return Err(fail("noncanonical pending reward credit").into());
             }
             pending_total = add(pending_total, u128::from(amount))?;
@@ -300,6 +330,12 @@ pub(super) fn validate(
         }
     }
     if checkpoint_balance_total != checkpoint_claimable
+        || compacted_claims != checkpoint.next_claim
+        || unserved_periods.iter().any(|period| {
+            services
+                .get(period)
+                .is_some_and(|service| !service.service_blocks.is_empty())
+        })
         || allocations.len() > 2
         || pending_total != state.pending_sbd_total
         || allocations
@@ -489,6 +525,12 @@ pub(super) fn validate(
         }
     }
     for claim in claims.values() {
+        let count = hot_claim_counts
+            .get_mut(&claim.beneficiary_id)
+            .ok_or_else(|| fail("claim has no matching beneficiary sequence"))?;
+        *count = count
+            .checked_sub(1)
+            .ok_or_else(|| fail("claims exceed the beneficiary sequence"))?;
         let revision_key = validation_fee_beneficiary_revision_key(
             binding,
             &claim.beneficiary_id,
@@ -519,6 +561,9 @@ pub(super) fn validate(
             .checked_sub(&BigInt::from(claim.xor_minor))
             .map_err(|error| fail(error.to_string()))?;
         history::add(&mut paid, claim.xor_minor)?;
+    }
+    if hot_claim_counts.values().any(|count| *count != 0) {
+        return Err(fail("beneficiary sequence exceeds recorded claims").into());
     }
     let unmaterialized = difference(&funded, &credited)?;
     if let Some(cursor) = &cursor {

@@ -56,6 +56,8 @@ const ZSTD_WINDOWLOG_ABSOLUTEMIN: u8 = 10;
 const MAX_LL: usize = 35;
 const MAX_ML: usize = 52;
 const DEFAULT_MAX_OFF: usize = 28;
+// Explicit offsets store offset + 3 using the code's leading bit and its extra bits.
+const MAX_OFFSET: u32 = ((1 << (DEFAULT_MAX_OFF + 1)) - 1) - 3;
 const LONGNBSEQ: usize = 0x7F00;
 const MIN_MATCH: u32 = 3;
 const LL_BITS: [u8; MAX_LL + 1] = [
@@ -623,17 +625,20 @@ fn decode_sequences_bitstream(
     let bit_len = bitstream_end_mark_len(bitstream)?;
     let mut reader = ReverseBitReader::new(bitstream, bit_len);
     let [ll_table, ml_table, of_table] = &default_tables()?.decode;
-    let mut state_ll =
-        read_sequence_bits(&mut reader, ll_table.table_log)? + (1 << ll_table.table_log);
-    let mut state_of =
-        read_sequence_bits(&mut reader, of_table.table_log)? + (1 << of_table.table_log);
-    let mut state_ml =
-        read_sequence_bits(&mut reader, ml_table.table_log)? + (1 << ml_table.table_log);
+    let mut state_ll = read_sequence_bits(&mut reader, ll_table.table_log)?;
+    let mut state_of = read_sequence_bits(&mut reader, of_table.table_log)?;
+    let mut state_ml = read_sequence_bits(&mut reader, ml_table.table_log)?;
     let mut out = Vec::with_capacity(nb_seq);
     for idx in 0..nb_seq {
-        let ll_entry = fse_decode_entry(ll_table, state_ll)?;
-        let ml_entry = fse_decode_entry(ml_table, state_ml)?;
-        let of_entry = fse_decode_entry(of_table, state_of)?;
+        let ll_entry = ll_table
+            .entry(state_ll)
+            .ok_or(ZstdDecodeError::InvalidInput)?;
+        let ml_entry = ml_table
+            .entry(state_ml)
+            .ok_or(ZstdDecodeError::InvalidInput)?;
+        let of_entry = of_table
+            .entry(state_of)
+            .ok_or(ZstdDecodeError::InvalidInput)?;
         let ll_symbol = ll_entry.symbol;
         let ml_symbol = ml_entry.symbol;
         let of_symbol = of_entry.symbol;
@@ -662,9 +667,9 @@ fn decode_sequences_bitstream(
             offset,
         });
         if idx + 1 != nb_seq {
-            fse_update_state(ll_table, &mut reader, &mut state_ll, ll_entry)?;
-            fse_update_state(ml_table, &mut reader, &mut state_ml, ml_entry)?;
-            fse_update_state(of_table, &mut reader, &mut state_of, of_entry)?;
+            state_ll = ll_entry.new_state + read_sequence_bits(&mut reader, ll_entry.nb_bits)?;
+            state_ml = ml_entry.new_state + read_sequence_bits(&mut reader, ml_entry.nb_bits)?;
+            state_of = of_entry.new_state + read_sequence_bits(&mut reader, of_entry.nb_bits)?;
         }
     }
     Ok(out)
@@ -686,24 +691,20 @@ fn encode_block(input: &[u8], sequences: &[GpuZstdSequence]) -> Result<Block, Zs
         });
     }
     let (literals, seqs) = collect_literals_and_seqs(input, sequences)?;
-    let literal_section = build_literal_section(&literals)?;
-    let sequence_section = build_sequence_section(&seqs)?;
-    let mut compressed = Vec::with_capacity(literal_section.len() + sequence_section.len());
-    compressed.extend_from_slice(&literal_section);
-    compressed.extend_from_slice(&sequence_section);
+    let mut compressed = build_literal_section(&literals)?;
+    write_sequence_section(&mut compressed, seqs)?;
     if compressed.len() >= input.len() {
         return Ok(Block::Raw(input.to_vec()));
     }
     Ok(Block::Compressed(compressed))
 }
-fn collect_literals_and_seqs(
+fn collect_literals_and_seqs<'a>(
     input: &[u8],
-    sequences: &[GpuZstdSequence],
-) -> Result<(Vec<u8>, Vec<SeqDef>), ZstdEncodeError> {
+    sequences: &'a [GpuZstdSequence],
+) -> Result<(Vec<u8>, &'a [GpuZstdSequence]), ZstdEncodeError> {
     let mut literals = Vec::new();
-    let mut seqs = Vec::new();
     let mut pos = 0usize;
-    for seq in sequences {
+    for (index, seq) in sequences.iter().enumerate() {
         let lit_len = seq.lit_len as usize;
         if pos + lit_len > input.len() {
             return Err(ZstdEncodeError::InvalidInput);
@@ -714,23 +715,19 @@ fn collect_literals_and_seqs(
             if pos != input.len() {
                 return Err(ZstdEncodeError::InvalidInput);
             }
-            break;
+            // The literal-only tail has no entry in the sequence stream.
+            return Ok((literals, &sequences[..index]));
         }
         let match_len = seq.match_len as usize;
         if pos + match_len > input.len() {
             return Err(ZstdEncodeError::InvalidInput);
         }
-        seqs.push(SeqDef {
-            lit_len: seq.lit_len,
-            match_len: seq.match_len,
-            offset: seq.offset,
-        });
         pos += match_len;
     }
     if pos != input.len() {
         return Err(ZstdEncodeError::InvalidInput);
     }
-    Ok((literals, seqs))
+    Ok((literals, sequences))
 }
 fn build_literal_section(literals: &[u8]) -> Result<Vec<u8>, ZstdEncodeError> {
     if literals.is_empty() {
@@ -918,8 +915,10 @@ fn encode_huffman_4x(literals: &[u8], table: &HuffmanTable) -> Result<Vec<u8>, Z
     }
     Ok(out)
 }
-fn build_sequence_section(seqs: &[SeqDef]) -> Result<Vec<u8>, ZstdEncodeError> {
-    let mut out = Vec::new();
+fn write_sequence_section(
+    out: &mut Vec<u8>,
+    seqs: &[GpuZstdSequence],
+) -> Result<(), ZstdEncodeError> {
     let nb_seq = seqs.len();
     if nb_seq < 128 {
         out.push(nb_seq as u8);
@@ -931,36 +930,30 @@ fn build_sequence_section(seqs: &[SeqDef]) -> Result<Vec<u8>, ZstdEncodeError> {
         let adj = (nb_seq - LONGNBSEQ) as u16;
         out.extend_from_slice(&adj.to_le_bytes());
     }
-    if nb_seq == 0 {
-        return Ok(out);
+    if nb_seq != 0 {
+        out.push(0);
+        out.extend_from_slice(&encode_sequences_bitstream(seqs)?);
     }
-    out.push(0);
-    let bitstream = encode_sequences_bitstream(seqs)?;
-    out.extend_from_slice(&bitstream);
-    Ok(out)
+    Ok(())
 }
-fn encode_sequences_bitstream(seqs: &[SeqDef]) -> Result<Vec<u8>, ZstdEncodeError> {
+fn encode_sequences_bitstream(seqs: &[GpuZstdSequence]) -> Result<Vec<u8>, ZstdEncodeError> {
+    // Invalid matches take precedence over capacity errors during reverse emission.
+    if seqs
+        .iter()
+        .any(|seq| seq.match_len < MIN_MATCH || seq.offset > MAX_OFFSET)
+    {
+        return Err(ZstdEncodeError::InvalidInput);
+    }
     let [ll_table, ml_table, of_table] = &default_tables()?.encode;
     let mut writer = BitWriter::with_capacity(seqs.len().saturating_mul(8).saturating_add(8));
     let mut states = None;
     for seq in seqs.iter().rev() {
-        let match_base = seq
-            .match_len
-            .checked_sub(MIN_MATCH)
-            .ok_or(ZstdEncodeError::InvalidInput)?;
-        let offset_base = seq
-            .offset
-            .checked_add(3)
-            .ok_or(ZstdEncodeError::InvalidInput)?;
+        let match_base = seq.match_len - MIN_MATCH;
+        let offset_base = seq.offset + 3;
         let ll = ll_code(seq.lit_len) as usize;
         let ml = ml_code(match_base) as usize;
         let of = offset_base.ilog2() as usize;
-        if ll > MAX_LL
-            || ml > MAX_ML
-            || of > DEFAULT_MAX_OFF
-            || seq.lit_len < LL_BASE[ll]
-            || match_base < ML_BASE[ml]
-        {
+        if ll > MAX_LL || ml > MAX_ML || seq.lit_len < LL_BASE[ll] || match_base < ML_BASE[ml] {
             return Err(ZstdEncodeError::InvalidInput);
         }
 
@@ -972,9 +965,9 @@ fn encode_sequences_bitstream(seqs: &[SeqDef]) -> Result<Vec<u8>, ZstdEncodeErro
             fse_encode_symbol(&mut writer, ll_table, state_ll, ll)?;
         } else {
             states = Some((
-                fse_init_state2(ll_table, ll),
-                fse_init_state2(ml_table, ml),
-                fse_init_state2(of_table, of),
+                ll_table.initial_state(ll),
+                ml_table.initial_state(ml),
+                of_table.initial_state(of),
             ));
         }
         writer
@@ -1065,26 +1058,17 @@ fn read_sequence_bits(reader: &mut ReverseBitReader<'_>, bits: u8) -> Result<u32
         .map_err(|_| ZstdDecodeError::InvalidInput)
 }
 
-fn fse_init_state2(ct: &FseCTable, symbol: usize) -> u32 {
-    let tt = ct.symbol_tt[symbol];
-    let nb_bits_out = (tt.delta_nb_bits + (1 << 15)) >> 16;
-    let value = (nb_bits_out << 16).wrapping_sub(tt.delta_nb_bits);
-    let idx = ((value >> nb_bits_out) as i32 + tt.delta_find_state) as usize;
-    ct.state_table[idx] as u32
-}
 fn fse_encode_symbol(
     writer: &mut BitWriter,
     ct: &FseCTable,
     state: &mut u32,
     symbol: usize,
 ) -> Result<(), ZstdEncodeError> {
-    let tt = ct.symbol_tt[symbol];
-    let nb_bits_out = (*state + tt.delta_nb_bits) >> 16;
+    let (next, nb_bits_out) = ct.transition(*state, symbol)?;
     writer
         .write_low_bits((*state).into(), nb_bits_out)
         .map_err(sequence_write_error)?;
-    let next = ((*state >> nb_bits_out) as i32 + tt.delta_find_state) as usize;
-    *state = ct.state_table[next] as u32;
+    *state = next;
     Ok(())
 }
 fn fse_flush_state(
@@ -1095,29 +1079,6 @@ fn fse_flush_state(
     writer
         .write_low_bits(state.into(), ct.table_log.into())
         .map_err(sequence_write_error)
-}
-fn fse_decode_entry(table: &FseDTable, state: u32) -> Result<fse::DecodeEntry, ZstdDecodeError> {
-    let table_size = 1u32 << table.table_log;
-    if state < table_size {
-        return Err(ZstdDecodeError::InvalidInput);
-    }
-    let idx = (state - table_size) as usize;
-    table
-        .decode
-        .get(idx)
-        .copied()
-        .ok_or(ZstdDecodeError::InvalidInput)
-}
-fn fse_update_state(
-    table: &FseDTable,
-    reader: &mut ReverseBitReader<'_>,
-    state: &mut u32,
-    entry: fse::DecodeEntry,
-) -> Result<(), ZstdDecodeError> {
-    let bits = read_sequence_bits(reader, entry.nb_bits)?;
-    let table_size = 1u32 << table.table_log;
-    *state = entry.new_state + bits + table_size;
-    Ok(())
 }
 fn bitstream_end_mark_len(data: &[u8]) -> Result<u32, ZstdDecodeError> {
     let (&last, preceding) = data.split_last().ok_or(ZstdDecodeError::InvalidInput)?;
@@ -1405,16 +1366,19 @@ mod tests {
         assert!(std::ptr::eq(tables, default_tables().unwrap()));
         for (encode, decode) in tables.encode.iter().zip(&tables.decode) {
             assert_eq!(encode.table_log, decode.table_log);
-            assert_eq!(encode.state_table.len(), decode.decode.len());
+            let size = 1 << encode.table_log;
+            assert!(decode.entry(size - 1).is_some());
+            assert!(decode.entry(size).is_none());
         }
     }
 
     #[test]
     fn sequence_stream_preserves_extra_bits_and_state_order() {
-        let seq = SeqDef {
+        let seq = GpuZstdSequence {
             lit_len: 3,
             match_len: 29,
             offset: 3,
+            reserved: 0,
         };
         let golden = [0xde, 0x6e, 0x08];
         assert_eq!(encode_sequences_bitstream(&[seq]).unwrap(), golden);
@@ -1427,6 +1391,50 @@ mod tests {
                 assert_eq!((item.lit_len, item.match_len, item.offset), (3, 29, 3));
             }
         }
+    }
+
+    #[test]
+    fn literal_tail_is_excluded_from_the_borrowed_match_slice() {
+        let seqs = [
+            GpuZstdSequence {
+                lit_len: 3,
+                match_len: 3,
+                offset: 3,
+                reserved: 0,
+            },
+            GpuZstdSequence {
+                lit_len: 1,
+                ..Default::default()
+            },
+        ];
+        let (literals, matches) = collect_literals_and_seqs(b"abcabc!", &seqs).unwrap();
+        assert_eq!(literals, b"abc!");
+        assert!(std::ptr::eq(matches, &seqs[..1]));
+        let mut block = vec![0x10, b'a', b'b'];
+        write_sequence_section(&mut block, &[]).unwrap();
+        assert_eq!(block, [0x10, b'a', b'b', 0]);
+    }
+
+    #[test]
+    fn compressed_frame_matches_golden_bytes_and_decodes_with_zstd() {
+        // All three fields have extra bits, so the frame checks their on-wire order.
+        let payload: Vec<_> = (0..53).map(|i| 200 + i % 3).collect();
+        let seq = GpuZstdSequence {
+            lit_len: 17,
+            match_len: 36,
+            offset: 3,
+            reserved: 0,
+        };
+        let frame = encode_frame(&payload, 1024, &[1], &[0], &[seq], false).unwrap();
+        assert_eq!(
+            frame,
+            [
+                0x28, 0xb5, 0x2f, 0xfd, 0x20, 0x35, 0xbd, 0, 0, 0x88, 0xc8, 0xc9, 0xca, 0xc8, 0xc9,
+                0xca, 0xc8, 0xc9, 0xca, 0xc8, 0xc9, 0xca, 0xc8, 0xc9, 0xca, 0xc8, 0xc9, 1, 0, 0x4b,
+                0xba, 0x25,
+            ]
+        );
+        assert_eq!(zstd::decode_all(frame.as_slice()).unwrap(), payload);
     }
 
     #[test]
@@ -1453,14 +1461,34 @@ mod tests {
             (0, 3 + (1 << 17), 1),
         ] {
             assert_eq!(
-                encode_sequences_bitstream(&[SeqDef {
+                encode_sequences_bitstream(&[GpuZstdSequence {
                     lit_len,
                     match_len,
-                    offset
+                    offset,
+                    reserved: 0,
                 }]),
                 Err(ZstdEncodeError::InvalidInput)
             );
         }
+    }
+
+    #[test]
+    fn invalid_match_precedes_reverse_writer_capacity_error() {
+        let mut seqs = [GpuZstdSequence {
+            lit_len: 65536,
+            match_len: 65539,
+            offset: 1 << 28,
+            reserved: 0,
+        }; 13];
+        assert_eq!(
+            encode_sequences_bitstream(&seqs),
+            Err(ZstdEncodeError::Capacity)
+        );
+        seqs[0].match_len = 2;
+        assert_eq!(
+            encode_sequences_bitstream(&seqs),
+            Err(ZstdEncodeError::InvalidInput)
+        );
     }
 
     #[test]

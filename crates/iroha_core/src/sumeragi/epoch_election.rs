@@ -32,11 +32,16 @@ use iroha_data_model::{
     NetworkId,
     asset::{AssetBalancePolicy, AssetBalanceScope, AssetId},
     consensus::{ConsensusKeyRecord, ConsensusKeyRole, GlobalThresholdBeaconChainAnchorV1},
-    nexus::{PublicLaneValidatorRecord, ValidatorElectionPolicyV1},
-    sumeragi::epoch::{MAX_VALIDATORS, ValidatorEpochContextV1, validator_seat_rank},
+    nexus::{
+        PublicLaneStakeShare, PublicLaneValidatorRecord, ValidatorCommitteeTransitionV1,
+        ValidatorElectionPolicyV1,
+    },
+    sumeragi::epoch::{
+        MAX_VALIDATORS, ValidatorCommitteeMemberV1, ValidatorEpochContextV1, validator_seat_rank,
+    },
 };
 use iroha_model_base::{peer::PeerId, topology::LaneId};
-use iroha_primitives::numeric::Quantity;
+use iroha_primitives::numeric::{Quantity, QuantityAccumulator};
 use mv::storage::StorageReadOnly;
 
 use crate::{
@@ -56,6 +61,45 @@ use crate::{
     },
 };
 
+/// A verified preparation which this boundary is cancelling. Only the fresh draw
+/// consults it. The old roster and the retained incumbent keep their original authority.
+pub(super) struct CancelledPreparation<'a> {
+    pub(super) attempt: &'a ValidatorCommitteeTransitionV1,
+    pub(super) incumbents: &'a [ValidatorCommitteeMemberV1],
+}
+
+impl CancelledPreparation<'_> {
+    fn defer_candidate(&self, peer: &PeerId) -> bool {
+        if self.attempt.credentials.is_some() {
+            return missed_readiness(self.attempt, peer);
+        }
+        // The DKG never gave individual seats a chance to prove possession. Attribute
+        // no fault. Give other candidates one draw and preserve incumbent availability.
+        self.attempt
+            .preparation
+            .committee
+            .iter()
+            .any(|seat| &seat.validator == peer)
+            && !self.incumbents.iter().any(|seat| &seat.validator == peer)
+    }
+}
+
+/// Whether a verified, credentialed preparation lacks this specific target's proof.
+/// Selection, publication and restore each use the same authenticated seat index.
+pub(crate) fn missed_readiness(attempt: &ValidatorCommitteeTransitionV1, peer: &PeerId) -> bool {
+    attempt.credentials.is_some()
+        && attempt
+            .preparation
+            .committee
+            .binary_search_by(|seat| seat.validator.cmp(peer))
+            .is_ok_and(|index| {
+                attempt
+                    .readiness
+                    .binary_search_by_key(&index, |ready| ready.validator_index as usize)
+                    .is_err()
+            })
+}
+
 /// Immutable, once-reconciled custody source for selection or all-seat readiness.
 ///
 /// The funded reference index rejects duplicate primary-lane peer bindings and never copies
@@ -69,6 +113,7 @@ pub(super) struct CheckedElectionView<'a> {
 struct CheckedSeat<'a> {
     record: &'a PublicLaneValidatorRecord,
     custody: Option<&'a (AssetId, Quantity)>,
+    self_share: Option<&'a PublicLaneStakeShare>,
 }
 
 impl<'a> CheckedElectionView<'a> {
@@ -117,6 +162,11 @@ impl<'a> CheckedElectionView<'a> {
             .count();
         let mut primary = ChargedBuffer::new(count, budget).map_err(BoundaryCaptureError::from)?;
         let mut custody = world.public_lane_stake_custody().iter().peekable();
+        let mut self_shares = world
+            .public_lane_stake_shares()
+            .iter()
+            .filter(|(key, _)| key.0 == LaneId::SINGLE && key.1 == key.2)
+            .peekable();
         for (key, record) in world
             .public_lane_validators()
             .iter()
@@ -129,10 +179,18 @@ impl<'a> CheckedElectionView<'a> {
                 .peek()
                 .filter(|(held_key, _)| *held_key == key)
                 .map(|(_, value)| *value);
+            while self_shares.peek().is_some_and(|(id, _)| id.1 < key.1) {
+                self_shares.next();
+            }
+            let self_share = self_shares
+                .peek()
+                .filter(|(id, _)| id.1 == key.1)
+                .map(|(_, share)| *share);
             primary
                 .try_push(CheckedSeat {
                     record,
                     custody: held,
+                    self_share,
                 })
                 .map_err(|_| "election source changed during capture")?;
         }
@@ -201,19 +259,7 @@ impl<'a> CheckedElectionView<'a> {
         first: u64,
         last: u64,
     ) -> Option<&'a PublicLaneValidatorRecord> {
-        let index = self
-            .primary
-            .as_slice()
-            .binary_search_by(|seat| seat.record.peer_id.cmp(peer))
-            .ok()?;
-        let seat = &self.primary.as_slice()[index];
-        let record = seat.record;
-        (first > 0
-            && last >= first
-            && validator_tenure_contains_height(record, first).is_ok_and(|contains| contains)
-            && validator_tenure_contains_height(record, last).is_ok_and(|contains| contains)
-            && self.has_custody(seat))
-        .then_some(record)
+        self.ready_under(self.policy, peer, first, last)
     }
 
     /// Apply an existing attempt's immutable eligibility floors to the same reconciled source.
@@ -239,7 +285,7 @@ impl<'a> CheckedElectionView<'a> {
             && last >= first
             && validator_tenure_contains_height(seat.record, first).is_ok_and(|contains| contains)
             && validator_tenure_contains_height(seat.record, last).is_ok_and(|contains| contains)
-            && Self::has_custody_under(seat, policy))
+            && Self::has_custody_under(seat, policy, first, Some(last)))
         .then_some(seat.record)
     }
 
@@ -252,28 +298,50 @@ impl<'a> CheckedElectionView<'a> {
         {
             return false;
         }
-        self.has_custody(seat)
+        Self::has_custody_under(seat, self.policy, first, None)
     }
 
-    fn has_custody(&self, seat: &CheckedSeat<'_>) -> bool {
-        Self::has_custody_under(seat, self.policy)
-    }
-
-    fn has_custody_under(seat: &CheckedSeat<'_>, policy: &ValidatorElectionPolicyV1) -> bool {
-        if seat.record.self_stake < policy.min_self_bond
-            || seat.record.total_stake.is_zero()
-            || seat.record.self_stake.scale() > policy.asset_scale
+    fn has_custody_under(
+        seat: &CheckedSeat<'_>,
+        policy: &ValidatorElectionPolicyV1,
+        first: u64,
+        frozen_last: Option<u64>,
+    ) -> bool {
+        if seat.record.self_stake.scale() > policy.asset_scale
             || seat.record.total_stake.scale() > policy.asset_scale
         {
             return false;
         }
         // new() already reconciled shares, aggregate reserve and additive reward backing.
-        let Some((asset, held)) = seat.custody else {
+        let (Some((asset, held)), Some(share)) = (seat.custody, seat.self_share) else {
             return false;
         };
-        asset.definition() == &policy.xor_asset_definition_id
-            && asset.scope() == &AssetBalanceScope::Global
-            && !held.is_zero()
+        if asset.definition() != &policy.xor_asset_definition_id
+            || asset.scope() != &AssetBalanceScope::Global
+            || held < &policy.min_self_bond
+        {
+            return false;
+        }
+        // A withdrawal cannot veto an already frozen target if its self principal
+        // remains liable for every duty. Pending principal never buys a future seat.
+        let mut backing = QuantityAccumulator::zero();
+        for (_, amount) in share.lots.range(..=first) {
+            if backing.try_add(amount).is_err() {
+                return false;
+            }
+        }
+        if let Some(last) = frozen_last {
+            for request in share.pending_unbonds.values() {
+                if request.slashable_through_height >= last {
+                    for (_, amount) in request.lots.range(..=first) {
+                        if backing.try_add(amount).is_err() {
+                            return false;
+                        }
+                    }
+                }
+            }
+        }
+        !backing.cmp_quantity(&policy.min_self_bond).is_lt()
     }
 
     /// Rank every custody-eligible candidate without allocating a pool-sized ranking buffer.
@@ -286,6 +354,7 @@ impl<'a> CheckedElectionView<'a> {
         election_seed: [u8; 32],
         first: u64,
         last: u64,
+        cancelled: Option<CancelledPreparation<'_>>,
     ) -> Result<SelectedCommittee<'a>, String> {
         if last
             .checked_sub(first)
@@ -312,6 +381,13 @@ impl<'a> CheckedElectionView<'a> {
             else {
                 continue;
             };
+            if !cfg!(all(test, sumeragi_core_mutation = "HC839"))
+                && cancelled
+                    .as_ref()
+                    .is_some_and(|previous| previous.defer_candidate(&record.peer_id))
+            {
+                continue;
+            }
             let rank = validator_seat_rank(
                 network,
                 selection_epoch,

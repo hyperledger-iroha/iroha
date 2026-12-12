@@ -649,7 +649,7 @@ fn every_changed_bond_plan_rolls_back_an_earlier_successful_bond() {
             validator_peer_id(&validator),
             validator.clone(),
             Quantity::from(1_000_u64),
-            Metadata::default(),
+            delegation_fixture_terms(),
             fixture_registration_plan(&stx, lane, &validator, Quantity::from(1_000_u64)),
         )
         .execute(&validator, &mut stx)
@@ -671,7 +671,7 @@ fn every_changed_bond_plan_rolls_back_an_earlier_successful_bond() {
             validator: validator.clone(),
             staker: delegator.clone(),
             amount: amount.clone(),
-            metadata: Metadata::default(),
+            metadata: delegation_fixture_terms(),
             monetary_plan: fixture_bond_plan(&stx, lane, &validator, &delegator, amount),
         };
         assert!(stx.world.public_lane_stake_shares.get(&share_key).is_none());
@@ -705,7 +705,7 @@ fn every_changed_bond_plan_rolls_back_an_earlier_successful_bond() {
             validator: validator.clone(),
             staker: delegator.clone(),
             amount: Quantity::one(),
-            metadata: Metadata::default(),
+            metadata: delegation_fixture_terms(),
             monetary_plan: fixture_bond_plan(&stx, lane, &validator, &delegator, Quantity::one()),
         }
         .execute(&delegator, &mut stx)

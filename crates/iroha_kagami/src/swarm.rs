@@ -580,16 +580,8 @@ fn remove_toml_key(
     current.remove(key);
     Ok(())
 }
-fn config_requires_sora_profile(config: &actual::Root) -> bool {
-    config.torii.sorafs_storage.enabled
-        || config.torii.sorafs_discovery.discovery_enabled
-        || config.torii.sorafs_repair.enabled
-        || config.torii.sorafs_gc.enabled
-        || config.nexus.uses_multilane_catalogs()
-        || config.nexus.has_lane_overrides()
-}
 fn effective_runtime_config(mut config: actual::Root, table: &toml::Table) -> (actual::Root, bool) {
-    let requires_sora_profile = config_requires_sora_profile(&config);
+    let requires_sora_profile = config.uses_sora_features();
     if requires_sora_profile {
         iroha_config::sora_profile::SoraProfileSelection::from_table(table).apply(&mut config);
     }

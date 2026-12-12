@@ -30842,6 +30842,7 @@ seiyaku GovernanceLifecycle { permission CanEnactGovernance;
                 lane_id: LaneId::SINGLE,
                 validator: validator.clone(),
                 staker: validator.clone(),
+                lots: [(1, iroha_primitives::numeric::Quantity::from(5_u32))].into(),
                 bonded: iroha_primitives::numeric::Quantity::from(5_u32),
                 pending_unbonds: BTreeMap::new(),
                 metadata: Metadata::default(),
@@ -30850,11 +30851,13 @@ seiyaku GovernanceLifecycle { permission CanEnactGovernance;
                 lane_id: LaneId::SINGLE,
                 validator: validator.clone(),
                 staker: delegator.clone(),
+                lots: [(1, iroha_primitives::numeric::Quantity::from(4_u32))].into(),
                 bonded: iroha_primitives::numeric::Quantity::from(4_u32),
                 pending_unbonds: BTreeMap::from([(
                     request_id,
                     iroha_data_model::nexus::PublicLaneUnbonding {
                         request_id,
+                        lots: [(1, iroha_primitives::numeric::Quantity::from(3_u32))].into(),
                         amount: iroha_primitives::numeric::Quantity::from(3_u32),
                         release_at_ms: 10,
                         slashable_through_height: 2,

@@ -426,16 +426,69 @@ pub fn retains_registration_with_parameters(
     height: u64,
     parameters: Option<&iroha_data_model::parameter::system::SumeragiNposParameters>,
 ) -> bool {
+    world
+        .sumeragi_lanes()
+        .custody
+        .iter()
+        .any(|obligation| retains_stake(world, record, obligation, height, parameters))
+}
+
+fn retains_stake(
+    world: &impl WorldReadOnly,
+    record: &PublicLaneValidatorRecord,
+    obligation: &SumeragiLaneCustody,
+    height: u64,
+    parameters: Option<&iroha_data_model::parameter::system::SumeragiNposParameters>,
+) -> bool {
+    (effective_retains_at(obligation, parameters, height)
+        || has_pending_evidence(world, obligation))
+        && obligation.signers.as_slice().iter().any(|entry| {
+            entry.binding.activation_height == record.activation_height
+                && entry
+                    .binding
+                    .names_account(record.lane_id, &record.validator)
+                    .unwrap_or(true)
+        })
+}
+
+/// Last original lane creation that can still distinguish two candidate stake lots.
+/// A cut at the newest start already holds every proposed lot equally.
+pub(crate) fn last_retained_stake_cut(
+    world: &impl WorldReadOnly,
+    record: &PublicLaneValidatorRecord,
+    height: u64,
+    parameters: &iroha_data_model::parameter::system::SumeragiNposParameters,
+    cuts: std::ops::Range<u64>,
+) -> Option<u64> {
+    world
+        .sumeragi_lanes()
+        .custody
+        .iter()
+        .filter(|obligation| {
+            cuts.contains(&obligation.created_at)
+                && retains_stake(world, record, obligation, height, Some(parameters))
+        })
+        .map(|obligation| obligation.created_at)
+        .max()
+}
+
+/// A later incarnation cannot renew a nominator's frozen liability. Earlier
+/// matching signers retain their exact retirement and pending-evidence fences.
+pub(crate) fn retains_nomination(
+    world: &impl WorldReadOnly,
+    record: &PublicLaneValidatorRecord,
+    pending: &iroha_data_model::nexus::PublicLaneUnbonding,
+    height: u64,
+    parameters: Option<&iroha_data_model::parameter::system::SumeragiNposParameters>,
+) -> bool {
     world.sumeragi_lanes().custody.iter().any(|obligation| {
-        (effective_retains_at(obligation, parameters, height)
-            || has_pending_evidence(world, obligation))
-            && obligation.signers.as_slice().iter().any(|entry| {
-                let binding = &entry.binding;
-                binding.activation_height == record.activation_height
-                    && binding
-                        .names_account(record.lane_id, &record.validator)
-                        .unwrap_or(true)
-            })
+        obligation.created_at <= pending.slashable_through_height
+            && pending
+                .lots
+                .range(..=obligation.created_at)
+                .next()
+                .is_some()
+            && retains_stake(world, record, obligation, height, parameters)
     })
 }
 

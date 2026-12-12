@@ -525,7 +525,7 @@ pub(super) fn compact(
             add(&mut checkpoint.credited, *amount)?;
         }
     }
-    for (sequence, claim) in claims {
+    for (&sequence, claim) in &claims {
         if sequence != checkpoint.next_claim {
             return Err(fail("compacted reward claim sequence has a gap"));
         }
@@ -534,6 +534,20 @@ pub(super) fn compact(
             .ok_or_else(|| fail("reward claim sequence exhausted"))?;
         change(&claim.beneficiary_id, claim.xor_minor, true)?;
         add(&mut checkpoint.paid, claim.xor_minor)?;
+    }
+    for claim in claims.values() {
+        let mut beneficiary = claim_sequence(&stx.world, binding, &claim.beneficiary_id)
+            .map_err(|error| stx.world.attempt_error_to_instruction_error(error))?;
+        beneficiary.compacted = beneficiary
+            .compacted
+            .checked_add(1)
+            .filter(|count| *count <= beneficiary.next)
+            .ok_or_else(|| fail("archived claims exceed the beneficiary claim sequence"))?;
+        write(
+            stx,
+            claim_sequence_key(binding, &claim.beneficiary_id)?,
+            &beneficiary,
+        )?;
     }
     for (beneficiary, value) in balances {
         let amount = value

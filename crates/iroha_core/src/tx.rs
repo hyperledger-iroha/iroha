@@ -12477,6 +12477,7 @@ pub mod tests {
         )));
         let pending_unbond = iroha_data_model::nexus::PublicLaneUnbonding {
             request_id,
+            lots: [(1, Quantity::one())].into(),
             amount: Quantity::one(),
             release_at_ms: 1_700_000_000_000,
             slashable_through_height: 1,

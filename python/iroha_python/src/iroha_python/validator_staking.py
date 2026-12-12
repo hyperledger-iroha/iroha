@@ -128,7 +128,7 @@ class StakingMonetaryPlanV1(_Value):
 
 @dataclass(frozen=True)
 class StakingFeeRewardClaimV1(_Value):
-    """Complete reserved fee credit and the exact beneficiary/lifecycle sequence."""
+    """Full reserved fee credit and the original beneficiary's claim count across owner revisions."""
 
     lifecycle_seal: bytes
     beneficiary_id: str

@@ -540,7 +540,9 @@ async fn taikai_restart_recovers_a_paid_pin_before_a_competing_checkpoint() -> R
     // storage, receipt signer, ports and committed stream opening on restart.
     let peer = &network.peers()[0];
     let spool = peer.kura_store_dir().join("da_manifests");
-    let pending = spool.join("taikai/pending-pins").join(stream.alias_binding().name);
+    let pending = spool
+        .join("taikai/pending-pins")
+        .join(stream.alias_binding().name);
     let [intent, published, ready] = live_pin_paths(&spool, &scope);
     assert!(!intent.try_exists()?);
     // Only final slot publication opens this directory. Obstruct it after
@@ -565,8 +567,13 @@ async fn taikai_restart_recovers_a_paid_pin_before_a_competing_checkpoint() -> R
 
     peer.shutdown().await;
     fs::remove_file(&blocker)?;
-    peer.start(network.config_layers_for_peer(peer), None)
-        .await?;
+    // Kura already contains the opening block. Its height alone cannot tell
+    // us whether Torii has reopened the spool and finished startup recovery.
+    tokio::time::timeout(
+        network.peer_startup_timeout(),
+        peer.start_checked(network.config_layers_for_peer(peer), None),
+    )
+    .await??;
     network.ensure_blocks(opening_height).await?;
     // Recovery must finish before Torii accepts new work. No client retry
     // or checkpoint request may be necessary to install either marker.

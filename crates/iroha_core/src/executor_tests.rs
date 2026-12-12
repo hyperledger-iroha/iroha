@@ -4393,6 +4393,7 @@ fn initial_executor_routes_self_authorized_public_lane_user_actions_to_core() {
         PublicLaneMonetaryScopeV1::Network(executor_test_network_id(b"public lane user dispatch"));
     let request = PublicLaneUnbonding {
         request_id,
+        lots: [(1, Quantity::one())].into(),
         amount: Quantity::one(),
         release_at_ms: 1,
         slashable_through_height: 1,

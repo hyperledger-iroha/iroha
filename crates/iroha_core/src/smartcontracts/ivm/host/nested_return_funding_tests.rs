@@ -426,6 +426,7 @@ fn fund_imported_return_fixture(fixture: &ImportedReturnFixture) {
                 lane_id: LaneId::SINGLE,
                 validator: authority.clone(),
                 staker: authority.clone(),
+                lots: [(1, held.clone())].into(),
                 bonded: held,
                 pending_unbonds: BTreeMap::new(),
                 metadata: Metadata::default(),

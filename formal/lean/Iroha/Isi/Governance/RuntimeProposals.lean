@@ -455,7 +455,8 @@ isi "iroha.instruction.v1::governance::ProposeSccpRouteGovernance" where
     "crates/iroha_core/src/smartcontracts/isi/sccp/governance.rs::fn apply_action(",
     "crates/iroha_core/src/smartcontracts/isi/sccp/governance.rs::fn register_route(",
     "crates/iroha_core/src/smartcontracts/isi/sccp/governance.rs::fn release_stranded(",
-    "crates/iroha_data_model/src/sccp/governance.rs::pub fn validate_static(&self, live: &NetworkId)"]
+    "crates/iroha_data_model/src/sccp/governance.rs::pub fn validate_static(&self, live: &NetworkId)",
+    "crates/iroha_core/src/smartcontracts/isi/sccp/governance.rs::fn shared_rejection_in("]
   model := exec
   characterization := [ok_iff]
   authority := [authority]

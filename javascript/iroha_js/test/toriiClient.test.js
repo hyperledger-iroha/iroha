@@ -9506,13 +9506,21 @@ test("getTransactionStatus preserves Torii status provenance", async () => {
   assert.equal(payload?.resolved_from, "cache");
 });
 
+function missingPipelineStatus(hash, scope = "global") {
+  const code = "pipeline_transaction_status_not_found";
+  return createResponse({
+    status: 404,
+    jsonData: { code, message: "No status", details: { [code]: { hash, scope } } },
+  });
+}
+
 test("getTransactionStatus supports raw local reads", async () => {
   const hashHex = "01".repeat(32);
   const seenUrls = [];
   const fetchImpl = async (url) => {
     seenUrls.push(url);
     if (url === `${BASE_URL}/v1/pipeline/transactions/status?hash=${hashHex}&scope=local`) {
-      return createResponse({ status: 404 });
+      return missingPipelineStatus(hashHex, "local");
     }
     throw new Error(`Unexpected URL ${url}`);
   };
@@ -9530,7 +9538,7 @@ test("getTransactionStatus forwards signal to fetch", async () => {
   let capturedSignal = null;
   const fetchImpl = async (_url, init = {}) => {
     capturedSignal = init.signal ?? null;
-    return createResponse({ status: 404 });
+    return missingPipelineStatus(hashHex);
   };
   const client = new ToriiClient(BASE_URL, { fetchImpl });
   await client.getTransactionStatus(hashHex, { signal: controller.signal });
@@ -9639,14 +9647,14 @@ test("getTransactionStatus rejects an empty HTTP 200 payload", async () => {
   );
 });
 
-test("getTransactionStatus returns null when Torii responds with 404", async () => {
+test("getTransactionStatus returns null for a matching scoped 404", async () => {
   const hashHex = "ab".repeat(32);
   const fetchImpl = async (url) => {
     assert.equal(
       url,
       `${BASE_URL}/v1/pipeline/transactions/status?hash=${hashHex}&scope=global`,
     );
-    return createResponse({ status: 404 });
+    return missingPipelineStatus(hashHex);
   };
   const client = new ToriiClient(BASE_URL, { fetchImpl });
   const result = await client.getTransactionStatus(hashHex);
@@ -10412,7 +10420,7 @@ test("waitForTransactionStatus retains cached Applied as timeout context", async
   );
 });
 
-test("waitForTransactionStatus treats Rejected and Expired as fixed failures", async () => {
+test("waitForTransactionStatus requires state resolution for Rejected and Expired", async () => {
   for (const failureKind of ["Rejected", "Expired"]) {
     const requestHash = failureKind === "Rejected" ? "d9".repeat(32) : "d7".repeat(32);
     const cachedFailure = authoritativePipelineStatus(requestHash, failureKind, {
@@ -10422,7 +10430,9 @@ test("waitForTransactionStatus treats Rejected and Expired as fixed failures", a
     const client = new ToriiClient(BASE_URL, {
       fetchImpl: async () => createResponse({ status: 200 }),
     });
-    client.getTransactionStatus = async () => cachedFailure;
+    client.getTransactionStatus = async () => observed.length === 0
+      ? cachedFailure
+      : authoritativePipelineStatus(requestHash, failureKind);
 
     await assert.rejects(
       () => client.waitForTransactionStatus(requestHash, {
@@ -10442,6 +10452,7 @@ test("waitForTransactionStatus treats Rejected and Expired as fixed failures", a
       })),
       [
         { status: failureKind, resolvedFrom: "cache", attempt: 1 },
+        { status: failureKind, resolvedFrom: "state", attempt: 2 },
       ],
     );
   }
@@ -10521,7 +10532,7 @@ test("getTransactionStatus uses a fresh header bag on each retry", async () => {
       if (attempts < 3) {
         throw new TypeError("fetch failed");
       }
-      return createResponse({ status: 404 });
+      return missingPipelineStatus("ab".repeat(32));
     },
   });
 

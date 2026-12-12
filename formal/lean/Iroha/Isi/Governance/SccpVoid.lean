@@ -48,10 +48,13 @@ def loop (e : Env P) (c : Limits) (n r : Nat) (msg : Option Nat) : List Nat → 
 
 /-- `apply_frozen_void`: the destination froze, so the live revision only drains from now on. -/
 def freeze (n r : Nat) (s : State P) : State P :=
-  setRev s n r fun x => { x with
+  let current := s.clientRevision n
+  let t := { s with frozenAt := put s.frozenAt (n, r) (max (s.frozenAt (n, r)) current) }
+  setRev t n r fun x => { x with
     destinationFrozen := true, activation := if x.activation.live then .inboundOnly else x.activation }
 
 def freezes (s : State P) (n r : Nat) : Bool :=
+  decide (s.frozenAt (n, r) < s.clientRevision n) ||
   (rev s n r).any fun x => !(x.destinationFrozen && !x.activation.live)
 
 /-- A void event of this deployment over an admitted range (`check_void_range`). -/
@@ -64,6 +67,7 @@ def checks (c : Limits) (n r proof : Nat) (w : World (State P)) : List (Bool × 
   let s := w.fam
   let x := rev s n r
   [(s.params.isSome, .notFound), (x.any (fun x => x.activation != .staged), .policy),
+   (admitsProof s n r proof, .policy),
    (eventOk c n ((x.map Rev.deployment).getD 0) (s.event n proof), .verification)]
 
 def body (e : Env P) (c : Limits) (n r proof : Nat) : Prog (State P) Unit := do

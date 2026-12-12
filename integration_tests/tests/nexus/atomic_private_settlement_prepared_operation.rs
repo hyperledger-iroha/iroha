@@ -8,8 +8,9 @@ use iroha::{
         PrivateSettlementResult, PrivateSettlementRunOptions,
     },
     workflow::{
-        Digest32, FileWorkflowStorage, WorkflowId, WorkflowJournalV1, WorkflowRunnerLease,
-        WorkflowStorage, WorkflowStorageDurability, WorkflowStorageError, WorkflowStorageErrorKind,
+        Digest32, FileWorkflowStorage, WorkflowErrorCode, WorkflowId, WorkflowJournalV1,
+        WorkflowRunnerLease, WorkflowStorage, WorkflowStorageDurability, WorkflowStorageError,
+        WorkflowStorageErrorKind,
     },
 };
 use iroha_data_model::{
@@ -27,6 +28,24 @@ use std::{
         atomic::{AtomicBool, Ordering},
     },
 };
+
+/// How long a call made before any audit approval waits for the audit threshold before it
+/// returns the Prepare round pending.
+pub(super) const UNAUDITED_WINDOW: Duration = Duration::from_secs(2);
+
+/// Whether a call ended with its waiting Prepare round pending: its wait for the independent
+/// audit threshold reached the end of the call's observation window. The SDK reports no cause
+/// and journals nothing for it.
+pub(super) fn prepare_round_pending(error: &iroha::client::PrivateSettlementError) -> bool {
+    // The journal's second step, after availability.
+    const PREPARE_STEP: u32 = 1;
+    matches!(
+        error,
+        iroha::client::PrivateSettlementError::Workflow(error)
+            if error.code == WorkflowErrorCode::RoundPending
+                && error.step_index == Some(PREPARE_STEP)
+    )
+}
 
 /// The journal an unaudited original leaves: availability complete, a Prepare round whose
 /// intent is durable but which has neither completed nor failed, and a Register that was
@@ -248,23 +267,20 @@ impl PreparedSdkFlow {
     }
     pub(super) fn await_independent_audit(&self, runtime: &tokio::runtime::Runtime) -> Result<()> {
         let operation = self.open()?;
-        let outcome = runtime.block_on(operation.run(&Self::options()));
-        // The SDK returns its typed phase quorum error without journaling it. It reports too
-        // few votes, not their cause; the journal below fixes the step.
+        // No approval arrives within the call's short window: the SDK asks for no Prepare vote
+        // and returns the Prepare round pending. The journal below fixes the step.
+        let mut options = Self::options();
+        options.workflow.observation_timeout = UNAUDITED_WINDOW;
+        let outcome = runtime.block_on(operation.run(&options));
         ensure!(
-            matches!(
-                &outcome,
-                Err(iroha::client::PrivateSettlementError::Protocol(error)) if error
-                    .downcast_ref::<iroha::client::PrivateSettlementPhaseQuorumError>()
-                    .is_some()
-            ),
+            outcome.as_ref().err().is_some_and(prepare_round_pending),
             "unaudited operation must stop specifically at Prepare: {outcome:?}"
         );
         check_unaudited_prepare_checkpoint(&self.journal()?)?;
         // The caller next obtains a roster-pinned, BLS-authenticated quorum auditor
-        // view of the exact Collecting material. This generic, deliberately redacted
-        // phase error alone does not establish the missing-audit cause. Only approvals
-        // change before this exact request/journal resumes to a verified Prepare QC.
+        // view of the exact Collecting material. This pending outcome alone does not
+        // establish the missing-audit cause. Only approvals change before this exact
+        // request/journal resumes to a verified Prepare QC.
         Ok(())
     }
     pub(super) fn round<T>(&self, step: usize) -> Result<T>

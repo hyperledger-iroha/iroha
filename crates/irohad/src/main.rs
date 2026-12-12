@@ -6159,12 +6159,7 @@ fn prepare_config_key_files(
 /// A profile node file is exempt: its compiled profile owns these settings.
 fn sora_features_requiring_flag(config: &Config) -> Vec<&'static str> {
     let mut features = Vec::new();
-    if config.torii.sorafs_storage.enabled
-        || config.torii.sorafs_discovery.discovery_enabled
-        || config.torii.sorafs_repair.enabled
-        || config.torii.sorafs_repair.recovery.is_some()
-        || config.torii.sorafs_gc.enabled
-    {
+    if config.uses_sorafs_features() {
         features.push("SoraFS");
     }
     if nexus_topology_is_custom(&config.nexus) {

@@ -101,6 +101,7 @@ fn custody_pool(count: usize) -> (World, ValidatorElectionPolicyV1, Vec<KeyPair>
                 lane_id: LaneId::SINGLE,
                 validator: owner.clone(),
                 staker: owner,
+                lots: [(1, Quantity::from(10_u64))].into(),
                 bonded: Quantity::from(10_u64),
                 pending_unbonds: BTreeMap::new(),
                 metadata: Metadata::default(),
@@ -145,7 +146,7 @@ fn genuine_candidate_pools_choose_largest_equal_vote_committee() {
         let view = world.view();
         let budget = AllocationBudget::new(1 << 20);
         let source = CheckedElectionView::new(&view, &policy, &budget).unwrap();
-        let picked = source.select(network(), 1, [7; 32], 21, 30).unwrap();
+        let picked = source.select(network(), 1, [7; 32], 21, 30, None).unwrap();
         let actual = picked
             .seats()
             .map(|seat| seat.record.peer_id.clone())
@@ -173,6 +174,131 @@ fn genuine_candidate_pools_choose_largest_equal_vote_committee() {
         assert!(budget.reserved_bytes() > 0);
         drop(source);
         assert_eq!(budget.reserved_bytes(), 0);
+    }
+}
+
+#[test]
+fn cancelled_preparation_defers_only_its_unavailable_seats() {
+    let fixture = crate::state::validator_committee::tests::fixture(7);
+    let mut attempt = fixture.transition;
+    let (world, policy, _, _) = custody_pool(8);
+    let view = world.view();
+    let budget = AllocationBudget::new(1 << 20);
+    let source = CheckedElectionView::new(&view, &policy, &budget).unwrap();
+    let incumbents: Vec<_> = attempt
+        .preparation
+        .committee
+        .iter()
+        .filter(|seat| fixture.incumbent.validators.contains(&seat.validator))
+        .cloned()
+        .collect();
+    assert_eq!(incumbents.len(), 4);
+    let select = |attempt: &ValidatorCommitteeTransitionV1| {
+        let cancelled = CancelledPreparation {
+            attempt,
+            incumbents: &incumbents,
+        };
+        source
+            .select(
+                fixture.incumbent.network_id,
+                1,
+                [7; 32],
+                31,
+                40,
+                Some(cancelled),
+            )
+            .unwrap()
+            .seats()
+            .map(|seat| seat.record.peer_id.clone())
+            .collect::<Vec<_>>()
+    };
+    for index in 0..attempt.preparation.committee.len() {
+        let ready = attempt.readiness.remove(index);
+        crate::state::validator_committee::verify_progress(&fixture.world.view(), &attempt)
+            .unwrap();
+        let missing = &attempt.preparation.committee[index].validator;
+        let selected = select(&attempt);
+        assert_eq!(selected.len(), 7);
+        assert!(
+            !selected.contains(missing),
+            "a proved absence must skip this draw"
+        );
+        for proof in &attempt.readiness {
+            assert!(selected.contains(
+                &attempt.preparation.committee[proof.validator_index as usize].validator
+            ));
+        }
+        attempt.readiness.insert(index, ready);
+    }
+    attempt.credentials = None;
+    attempt.readiness.clear();
+    crate::state::validator_committee::verify_progress(&fixture.world.view(), &attempt).unwrap();
+    let selected = select(&attempt);
+    assert_eq!(selected.len(), 4);
+    for seat in &attempt.preparation.committee {
+        assert!(!missed_readiness(&attempt, &seat.validator));
+        if !incumbents.contains(seat) {
+            assert!(!selected.contains(&seat.validator));
+        }
+    }
+    assert_eq!(
+        source
+            .select(fixture.incumbent.network_id, 2, [8; 32], 41, 50, None)
+            .unwrap()
+            .seats()
+            .len(),
+        7,
+        "an unassigned DKG failure carries no continuing charge against any seat"
+    );
+}
+
+#[test]
+fn frozen_self_unbond_counts_only_while_liable_for_every_target_height() {
+    use iroha_data_model::nexus::PublicLaneUnbonding;
+
+    let (mut world, policy, pairs, _) = custody_pool(4);
+    let peer = PeerId::new(pairs[0].public_key().clone());
+    let owner = AccountId::new(peer.public_key().clone());
+    let key = (LaneId::SINGLE, owner.clone());
+    let share_key = (key.0, owner.clone(), owner);
+    let mut record = world
+        .public_lane_validators
+        .view()
+        .get(&key)
+        .unwrap()
+        .clone();
+    let mut share = world
+        .public_lane_stake_shares
+        .view()
+        .get(&share_key)
+        .unwrap()
+        .clone();
+    record.self_stake = Quantity::zero();
+    record.total_stake = Quantity::zero();
+    world.public_lane_validators.insert(key, record);
+    share.bonded = Quantity::zero();
+    share.lots.clear();
+    let request_id = Hash::new(b"frozen self bond");
+    for (start, end, ready) in [(21, 30, true), (21, 29, false), (22, 30, false)] {
+        share.pending_unbonds.insert(
+            request_id,
+            PublicLaneUnbonding {
+                request_id,
+                amount: 10_u64.into(),
+                lots: [(start, 10_u64.into())].into(),
+                release_at_ms: 1,
+                slashable_through_height: end,
+                liability_release_height: end + 2,
+            },
+        );
+        world
+            .public_lane_stake_shares
+            .insert(share_key.clone(), share.clone());
+        let view = world.view();
+        let budget = AllocationBudget::new(1 << 20);
+        let source = CheckedElectionView::new(&view, &policy, &budget).unwrap();
+        assert_eq!(source.ready(&peer, 21, 30).is_some(), ready);
+        assert!(source.eligible(&peer, 21, 30).is_none());
     }
 }
 
@@ -219,7 +345,7 @@ fn frozen_floors_and_exit_obligations_do_not_follow_mutable_configuration() {
     );
     assert_eq!(
         source
-            .select(network(), 1, [7; 32], 21, 30)
+            .select(network(), 1, [7; 32], 21, 30, None)
             .unwrap()
             .seats()
             .len(),
@@ -251,7 +377,7 @@ fn source_rejects_false_backing_bad_pops_and_unfunded_reference_index() {
     let view = world.view();
     let source = CheckedElectionView::new(&view, &policy, &budget).unwrap();
     assert!(
-        source.select(network(), 1, [7; 32], 21, 30).is_err(),
+        source.select(network(), 1, [7; 32], 21, 30, None).is_err(),
         "corrupt proof must not silently reroll selection"
     );
 }
@@ -826,6 +952,7 @@ fn prepared_boundary_readiness_requires_every_frozen_seat_custody() {
             .unwrap()
             .clone();
         share.bonded = Quantity::from(1_000_u64);
+        share.lots = [(1, share.bonded.clone())].into();
         world.public_lane_stake_shares.insert(share_key, share);
         world
             .public_lane_stake_custody
@@ -881,6 +1008,7 @@ fn prepared_boundary_readiness_requires_every_frozen_seat_custody() {
         world.public_lane_validators.insert(key.clone(), validator);
         let mut share = original_share.clone();
         share.bonded = Quantity::from(999_u64);
+        share.lots = [(1, share.bonded.clone())].into();
         world
             .public_lane_stake_shares
             .insert(share_key.clone(), share);

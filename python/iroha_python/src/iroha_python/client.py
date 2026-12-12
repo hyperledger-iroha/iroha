@@ -11506,6 +11506,9 @@ __all__ = [
 _PIPELINE_STATUS_KINDS = frozenset(
     {"Queued", "Approved", "Committed", "Applied", "Rejected", "Expired"}
 )
+_PIPELINE_STATUS_NOT_FOUND_CODE = "pipeline_transaction_status_not_found"
+_PIPELINE_STATUS_NOT_FOUND_MAX_BYTES = 4096
+_PIPELINE_STATUS_MAX_BYTES = 64 * 1024
 _DEFAULT_RETRY_STATUSES = frozenset({429, 502, 503, 504})
 _DEFAULT_RETRY_METHODS = frozenset({"GET", "HEAD", "OPTIONS"})
 _HTTP_METHODS = frozenset({"DELETE", "GET", "HEAD", "OPTIONS", "PATCH", "POST", "PUT"})
@@ -12167,6 +12170,9 @@ class ToriiClient(
     def submit_transaction(self, payload: bytes) -> Optional[Any]:
         """Submit a Norito-encoded transaction payload to `/v1/pipeline/transactions`.
 
+        Dispatch once even when POST retries are configured. If the response is
+        lost, check the signed transaction's status by hash.
+
         Raises :class:`DataModelMismatchError` when the node data model version mismatches.
         A failure carrying Torii's canonical error envelope raises a ``ToriiError``
         whose ``code`` and ``message`` are the envelope's.
@@ -12181,6 +12187,7 @@ class ToriiClient(
                 "Content-Type": "application/x-norito",
                 "Accept": "application/x-norito, application/json",
             },
+            allow_retry=False,
         )
         self._expect_status(
             response,
@@ -16000,7 +16007,7 @@ class ToriiClient(
         scope: str = "global",
         timeout: Optional[float] = None,
     ) -> Optional[Any]:
-        """Fetch only non-sensitive public pipeline metadata for one transaction."""
+        """Fetch public metadata or return None for an exact hash- and scope-bound absence."""
 
         normalized_hash = _require_exact_pipeline_transaction_hash(
             hash_hex,
@@ -16011,15 +16018,34 @@ class ToriiClient(
             "GET",
             "/v1/pipeline/transactions/status",
             params={"hash": normalized_hash, "scope": scope},
+            headers={"Accept": "application/json"},
             timeout=timeout,
+            stream=True,
         )
+        self._expect_status(response, {200, 404})
         if response.status_code == 404:
+            envelope = self._bounded_strict_json_object_response(
+                response, _PIPELINE_STATUS_NOT_FOUND_MAX_BYTES, "transaction status absence"
+            )
+            code = _PIPELINE_STATUS_NOT_FOUND_CODE
+            if (
+                envelope is None
+                or set(envelope) != {"code", "message", "details"}
+                or envelope["code"] != code
+                or not isinstance(envelope["message"], str)
+                or envelope["details"] != {code: {"hash": normalized_hash, "scope": scope}}
+            ):
+                raise ValueError(
+                    "transaction status absence must match the requested hash and scope"
+                )
             return None
-        self._expect_status(response, {200})
-        return _normalize_public_pipeline_status(
-            self._maybe_json(response),
-            normalized_hash,
+        payload = self._bounded_strict_json_object_response(
+            response, _PIPELINE_STATUS_MAX_BYTES, "transaction status response"
         )
+        status = _normalize_public_pipeline_status(payload, normalized_hash)
+        if status["scope"] != scope:
+            raise ValueError("transaction status response.scope does not match the requested scope")
+        return status
 
     def get_pipeline_transaction_details(
         self,
@@ -16127,6 +16153,7 @@ class ToriiClient(
 
         State-resolved ``Rejected`` and ``Expired`` are the only failures.
         Queue/cache observations and every other status remain progress only.
+        Both status reads and observer callbacks must finish before the deadline.
         """
 
         normalized_hash = _require_exact_pipeline_transaction_hash(
@@ -16144,18 +16171,21 @@ class ToriiClient(
             None if timeout_seconds is None else time.monotonic() + timeout_seconds
         )
 
-        while True:
-            request_timeout = None
-            if deadline is not None:
-                remaining = deadline - time.monotonic()
-                if remaining <= 0.0:
-                    raise TimeoutError(
-                        f"transaction {normalized_hash} did not reach a terminal status "
-                        f"within {timeout_seconds} seconds"
-                    )
-                request_timeout = (
-                    remaining if self._timeout is None else min(self._timeout, remaining)
+        def remaining_seconds() -> Optional[float]:
+            if deadline is None:
+                return None
+            remaining = deadline - time.monotonic()
+            if remaining <= 0.0:
+                raise TimeoutError(
+                    f"transaction {normalized_hash} did not reach a terminal status "
+                    f"within {timeout_seconds} seconds"
                 )
+            return remaining
+
+        while True:
+            request_timeout = remaining_seconds()
+            if request_timeout is not None and self._timeout is not None:
+                request_timeout = min(self._timeout, request_timeout)
             attempts += 1
             payload = self.get_transaction_status(
                 normalized_hash,
@@ -16163,10 +16193,12 @@ class ToriiClient(
                 timeout=request_timeout,
             )
             status = _extract_pipeline_status_kind(payload)
+            remaining_seconds()
 
             if on_status is not None:
                 # Keep observer edits separate from the evidence used for finality.
                 on_status(status, copy.deepcopy(payload), attempts)
+                remaining_seconds()
 
             if payload is not None:
                 if payload["scope"] != "global":
@@ -16189,12 +16221,6 @@ class ToriiClient(
                 raise TimeoutError(
                     f"transaction {normalized_hash} did not reach a terminal status "
                     f"after {attempts} attempts"
-                )
-
-            if deadline is not None and time.monotonic() >= deadline:
-                raise TimeoutError(
-                    f"transaction {normalized_hash} did not reach a terminal status "
-                    f"within {timeout_seconds} seconds"
                 )
 
             if interval_seconds > 0.0:

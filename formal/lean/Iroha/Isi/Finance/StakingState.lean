@@ -102,6 +102,7 @@ inductive Status where
   | exiting (atMs : Nat)
   | exited
   | slashed (slashId : Nat)
+  | awaitingReadiness (targetEpoch : Nat)
   deriving DecidableEq, Inhabited
 
 structure Validator where
@@ -117,12 +118,22 @@ structure Validator where
   deactivation : Option Nat
   deriving DecidableEq, Inhabited
 
+/-- Ordered first-liable carrier heights and exact amounts in ledger units. -/
+abbrev Lots := List (Nat × Nat)
+def nanoXor : Nat := 10 ^ 19
+
+def validLots (lots : Lots) (amount : Nat) :=
+  lots.length <= 64 && decide ((lots.map Prod.fst).Pairwise (· < ·)) &&
+  lots.all (fun (h,q) => h != 0 && q != 0 && q % nanoXor == 0) &&
+  (lots.map Prod.snd).sum == amount
+
 structure Unbond where
   id : Nat
   amount : Nat
   releaseAt : Nat
   slashThrough : Nat
   liabilityRelease : Nat
+  lots : Lots
   deriving DecidableEq, Inhabited
 
 structure Share where
@@ -130,6 +141,7 @@ structure Share where
   bonded : Nat
   pending : List (Nat × Unbond)
   metadata : Nat
+  lots : Lots
   deriving DecidableEq, Inhabited
 
 abbrev KeyId := Nat × Nat
@@ -158,6 +170,11 @@ structure State where
   monetary : MonetarySource
   /-- Absent or canonical-decoded original NPoS parameter. A decoder error is malformed. -/
   npos : Except Err (Option Npos)
+  /-- Original committed parameters before any same-block change. -/
+  parentNpos : Except Err (Option Npos)
+  cadenceMs : Nat
+  /-- Canonical metadata projection. A missing pair is closed to nominations. -/
+  terms : Nat → Except Err (Option (Nat × Nat))
   validators : List (VKey × Validator)
   shares : List (ShareKey × Share)
   custody : VKey → Option (AssetKey × Nat)
@@ -195,11 +212,25 @@ structure State where
   accountHash : AccountId → Option Nat
   /-- Cryptographic verification of network/lane/validator/new-peer/height/old-peer consent. -/
   verifyRebind : Nat → Lane → AccountId → Nat → Nat → Nat → Nat → Bool
+  /-- Authenticated cancelled attempts, keyed by target epoch. Fields are first height,
+  committed cutoff block hash and the ordered peers missing credentialed proofs. -/
+  cancellations : Nat → Option (Nat × Nat × List Nat)
+  verifyRenewal : Nat → AccountId → Nat → Nat → Nat → Nat → Bool
 
 def policy (s : State) : Except Err (Option Npos) := do
   let result ← s.npos
   check (result.all Npos.valid) .malformed
   return result
+
+def admissionPolicy (s : State) : Except Err Npos := do
+  let p ← get (← if s.genesis && s.emptyBlockHashes then s.npos else s.parentNpos)
+  check p.valid .malformed
+  return p
+
+def delegationTerms (s : State) (metadata : Nat) : Except Err (Option (Nat × Nat)) := do
+  let terms ← s.terms metadata
+  check (terms.all fun (limit,rate) => limit > 0 && limit <= u64max && rate < 10000)
+  return terms
 
 def laneAllowed (s : State) (l : Lane) : Bool :=
   (s.catalogs.row l).any fun r => s.catalogs.active s.height r && s.catalogs.elected r
@@ -245,7 +276,7 @@ def setValidator (s : State) (key : VKey) (v : Validator) :=
 def prune (s : State) : Except Err State := do
   let p ← policy s
   let rows ← s.validators.filterM fun (k,v) => do
-    if k != v.key || v.status != .exited ||
+    if k != v.key || !(v.status matches .exited | .slashed _) || globalHold s v ||
         !(v.deactivation.any (fun d => v.activation <= d && d <= s.height)) ||
         laneHold s p v || v.totalStake != 0 || v.selfStake != 0 ||
         s.shares.any (fun (sk,_) => sk.1 == k.1 && sk.2.1 == k.2) then

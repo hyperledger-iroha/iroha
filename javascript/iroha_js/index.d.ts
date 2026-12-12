@@ -1598,6 +1598,16 @@ export interface ToriiAccountHistoryItem {
   expires_at_ms?: number;
   finalized_at_ms?: number;
   requesting_fi_id?: string;
+  /** A settled account debit, reported once per transaction. */
+  nexus_fee_receipt?: {
+    version: 2;
+    /** 64 uppercase hexadecimal digits identifying the committed input. */
+    source_id: string;
+    block_height: number;
+    debit_source: { kind: "account"; value: string };
+    fee_asset_id: string;
+    fee_amount: string;
+  };
 }
 
 export interface ToriiContractActivityItem {
@@ -15005,7 +15015,9 @@ export interface StakingMonetaryPlanV1 {
 export interface StakingFeeRewardClaimV1 {
   lifecycle_seal: Uint8Array; beneficiary_id: string; beneficiary_revision: StakingUnsignedV1;
   source_asset: StakingAssetIdV1; destination_asset: StakingAssetIdV1;
-  amount: string; expected_claim_sequence: StakingUnsignedV1;
+  amount: string;
+  /** Number of successful claims by this original beneficiary across owner revisions. */
+  expected_claim_sequence: StakingUnsignedV1;
 }
 export interface StakingRewardClaimPlanV1 {
   network_scope: StakingScopeV1; valid_until_height: StakingUnsignedV1;

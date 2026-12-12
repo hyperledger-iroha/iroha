@@ -1096,16 +1096,22 @@ impl<G> Root<G> {
             lifecycle,
         }
     }
-    /// Check whether the configuration already enables Sora/Nexus-only features.
-    #[cfg(test)]
+    /// Whether any local SoraFS service requires the Sora profile, including a
+    /// recovery issuer hosted separately from the affected storage provider.
     #[must_use]
-    pub fn uses_sora_features(&self) -> bool {
-        let sorafs = self.torii.sorafs_storage.enabled
+    pub fn uses_sorafs_features(&self) -> bool {
+        self.torii.sorafs_storage.enabled
             || self.torii.sorafs_discovery.discovery_enabled
             || self.torii.sorafs_repair.enabled
-            || self.torii.sorafs_gc.enabled;
-        let nexus = self.uses_multilane_catalogs() || self.nexus.has_lane_overrides();
-        sorafs || nexus
+            || self.torii.sorafs_repair.recovery.is_some()
+            || self.torii.sorafs_gc.enabled
+    }
+    /// Check whether the configuration already enables Sora/Nexus-only features.
+    #[must_use]
+    pub fn uses_sora_features(&self) -> bool {
+        self.uses_sorafs_features()
+            || self.uses_multilane_catalogs()
+            || self.nexus.has_lane_overrides()
     }
     /// Detect whether the configuration declares multiple lanes/dataspaces or non-default routing.
     #[must_use]

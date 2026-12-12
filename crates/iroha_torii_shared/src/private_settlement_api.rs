@@ -1579,6 +1579,7 @@ mod tests {
         ];
         let profile = PrivateSettlementProofProfileV1::IvmPrivateNoteFixed2In3OutMaskedQuotient;
         let statement = PrivateSettlementProofStatementV1 {
+            account_funding: None,
             version: ATOMIC_PRIVATE_SETTLEMENT_VERSION_V1,
             profile,
             proof_profile_digest: profile.digest(),
@@ -1616,6 +1617,7 @@ mod tests {
         let proof = vec![0xB1; 128];
         let proof_digest = private_settlement_proof_digest_v1(&proof);
         let delta = PrivateSettlementDeltaV1 {
+            account_batch_digest: None,
             version: ATOMIC_PRIVATE_SETTLEMENT_VERSION_V1,
             bundle_id: statement.bundle_id,
             leg_ordinal: statement.leg_ordinal,

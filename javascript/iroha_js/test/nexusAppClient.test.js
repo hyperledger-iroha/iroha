@@ -2687,6 +2687,68 @@ test("NexusAppClient prevalidates all wait options before Torii side effects", a
   assert.equal(observedOptions.intervalMs, 0);
 });
 
+test("NexusAppClient keeps finalize overrides separate from delegated wait options", async () => {
+  const client = new NexusAppClient({ chainDiscriminant: fixtureChainDiscriminant });
+  const calls = [];
+  const toriiClient = {
+    async submitTransaction(bytes) {
+      assert.deepEqual(bytes, fixtureSignedTransaction);
+      calls.push("submit");
+      return { hashHex: fixtureSignedTransactionHashHex };
+    },
+    async waitForTransactionStatus(hash, options) {
+      assert.equal(hash, fixtureSignedTransactionHashHex);
+      assert.deepEqual(options, {
+        intervalMs: 0,
+        timeoutMs: null,
+        maxAttempts: 2,
+        onStatus: null,
+        signal: null,
+      });
+      calls.push("wait");
+      return authoritativeAppliedStatus();
+    },
+  };
+  const receipt = await client.finalizeAndSubmit(
+    fixtureSignable({ signingPublicKey: undefined }),
+    fixtureWalletSignature,
+    {
+      wait: true,
+      toriiClient,
+      signingPublicKey: fixturePublicKey,
+      intervalMs: 0,
+      timeoutMs: null,
+      maxAttempts: 2,
+    },
+  );
+  assert.deepEqual(calls, ["submit", "wait"]);
+  assert.equal(receipt.status.hash, fixtureSignedTransactionHashHex);
+});
+
+test("NexusAppClient isolates receipt bytes and status from delegated Torii callbacks", async () => {
+  const status = authoritativeAppliedStatus();
+  const client = new NexusAppClient({
+    chainDiscriminant: fixtureChainDiscriminant,
+    toriiClient: {
+      async submitTransaction(bytes) {
+        assert.deepEqual(bytes, fixtureSignedTransaction);
+        bytes.fill(0);
+        return { hashHex: fixtureSignedTransactionHashHex };
+      },
+      async waitForTransactionStatus() {
+        return status;
+      },
+    },
+  });
+  const receipt = await client.finalizeAndSubmit(fixtureSignable(), fixtureWalletSignature);
+  status.hash = "cd".repeat(32);
+  status.status.kind = "Rejected";
+  status.status.block_height = 99;
+  assert.deepEqual(receipt.signedTransaction, fixtureSignedTransaction);
+  assert.equal(receipt.signedTransactionHashHex, fixtureSignedTransactionHashHex);
+  assert.deepEqual(receipt.status, authoritativeAppliedStatus());
+});
+
 test("NexusAppClient rejects a delegated waiter that returns before Applied", async () => {
   const client = new NexusAppClient({
     chainDiscriminant: fixtureChainDiscriminant,

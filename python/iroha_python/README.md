@@ -1505,6 +1505,9 @@ if isinstance(receipt, dict):
     print("Submitted tx:", receipt.get("payload", {}).get("tx_hash"))
 ```
 
+The client sends each signed transaction POST once, even when the retry policy includes
+POST. If the response is lost, check the signed transaction hash before submitting again.
+
 Public pipeline status is metadata-only. `get_transaction_status(...)` returns exactly the
 canonical hash, closed status kind, optional committed height, scope, and resolution source;
 retired rejection, diagnostic, trigger, and batch fields are rejected. Raw reads may explicitly
@@ -1514,11 +1517,16 @@ and `Expired` always fail, while queue/cache and pre-Applied lifecycle observati
 progress. Wait APIs expose no scope or configurable success-status override. Signed transaction
 hashes must match `[0-9a-f]{63}[13579bdf]` (the canonical Iroha `HashOf` marker) and are never
 trimmed, case-folded, prefix-stripped, or loosely rebound from embedded contract response aliases.
-Status reads accept only an exact HTTP `200` envelope or `404` not-found response; `202` and `204`
-are protocol errors. Polling intervals and timeouts must be finite and non-negative, and
+Status reads require an HTTP `200` JSON envelope of at most 64 KiB matching the requested
+hash and scope. They return `None` only for an HTTP `404` `application/json` error of at
+most 4096 bytes with code `pipeline_transaction_status_not_found` and the same hash and
+scope in `details.pipeline_transaction_status_not_found`. Other responses, including
+unrelated `404` errors, `202`, and `204`, raise an error.
+Polling intervals and timeouts must be finite and non-negative, and
 `max_attempts` must be a positive integer. Submit-and-wait helpers check these options
-before dispatch. Each `on_status` callback receives a separate copy of the response so
-its edits cannot affect finality or the result returned to the caller.
+before dispatch. The wait times out if a status read or callback finishes at or after
+the deadline, even for `Applied`. Each `on_status` callback receives a separate copy of
+the response so its edits cannot affect finality or the result returned to the caller.
 Nexus submission-and-wait bindings accept only the finalizer's exact `signed_transaction` and
 `hash_hex` fields and the canonical receipt fields `payload.entrypoint_hash` and
 `payload.signed_transaction_hash`; camel-case and alternate hash aliases are rejected.

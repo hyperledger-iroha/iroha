@@ -317,12 +317,14 @@ fn sccp_penalty_root_start_filters_pending_unbonds_inclusively() {
     let mut shares = state.world.public_lane_stake_shares.block();
     let share = shares.get_mut(&share_key).unwrap();
     share.bonded = Quantity::from(4_000_u64);
+    share.lots = [(1, 3_000u64.into()), (6, 1_000u64.into())].into();
     for (seed, end) in [(0u8, 4), (1, 5)] {
         let id = Hash::new([seed]);
         share.pending_unbonds.insert(
             id,
             PublicLaneUnbonding {
                 request_id: id,
+                lots: [(1, Quantity::from(3_000_u64))].into(),
                 amount: Quantity::from(3_000_u64),
                 release_at_ms: 10_000,
                 slashable_through_height: end,
@@ -336,7 +338,7 @@ fn sccp_penalty_root_start_filters_pending_unbonds_inclusively() {
         .unwrap();
     assert!(
         matches!(&actions[0], NposPenaltyAction::ConsensusSlash(slash)
-        if slash.evidence_key == key && slash.amount == Quantity::from(7_000_u64))
+        if slash.evidence_key == key && slash.amount == Quantity::from(6_000_u64))
     );
 }
 

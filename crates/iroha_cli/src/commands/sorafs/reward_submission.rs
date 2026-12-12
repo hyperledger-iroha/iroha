@@ -10,6 +10,7 @@ use std::time::Instant;
 #[derive(
     Debug, Clone, Copy, PartialEq, Eq, norito::json::JsonSerialize, norito::json::JsonDeserialize,
 )]
+#[norito(tag = "kind", content = "details")]
 enum DispatchOutcome {
     Unresolved,
     NotDispatched,
@@ -327,6 +328,21 @@ mod tests {
             expires_at_ms: now_ms().unwrap() + 60_000,
             outcome: DispatchOutcome::Unresolved,
         }
+    }
+
+    #[test]
+    fn incentives_offline_publication_never_creates_a_submission_or_receipt() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("ledger.json");
+        let mut state = incentives_submission_fixture();
+        state.submission_checkpoint = None;
+        let mut context = TestContext::new();
+        publish(&mut context, &path, &mut state, None).unwrap();
+        let restored = load_incentives_state(&path).unwrap();
+        assert_eq!(restored.payouts, state.payouts);
+        assert!(restored.submission_checkpoint.is_none());
+        assert!(restored.submissions.is_empty());
+        assert!(context.outputs().is_empty());
     }
 
     #[test]

@@ -325,6 +325,18 @@ expiry, elapsed rent collection, and hardware signing remain separate coverage.
   privacy proof, retaining every native proof and committee check. The ordinary
   `atomic-private-settlement-release` feature supports the explicit CPU fault,
   leakage and benchmark workloads without compiling the smoke entrypoint.
+- To measure ordinary-account principal, build `iroha3d` from the same checkout
+  with `--release --features test-network-private-settlement-route-control`.
+  Set `TEST_NETWORK_BIN_IROHAD_PRIVATE_SETTLEMENT_ROUTES` to the absolute daemon
+  path, `IROHA_TEST_REQUIRE_NETWORK=1`, `IROHA_TEST_SKIP_BUILD=1` and
+  `IROHA_TEST_NETWORK_KEEP_DIRS=1`. Set `IROHA_ACCOUNT_SETTLEMENT_RESULT` to a
+  new file in an existing private directory, then run
+  `cargo test --locked --release -p integration_tests --test nexus_and_streaming --features atomic-private-settlement-smoke settlement_from_actual_debit_to_final_credit_on_sixteen_validators -- --ignored --nocapture --test-threads=1`.
+  The test starts four global validators and twelve committee validators on one
+  host. It queries the six ordinary endpoint balances at a global validator and
+  checks the signed funding, finalization and local State publication on all
+  sixteen peers. It also checks the public block bytes. Replay the publication clocks with
+  `python3 scripts/private_settlement_account_timing.py "$IROHA_ACCOUNT_SETTLEMENT_RESULT"`.
 - The retained benchmark session harness owns one warmed network per
   profile/topology/seed. Its control-channel, economic-vector and measurement
   boundary tests are ordinary tests under

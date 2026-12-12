@@ -341,8 +341,8 @@ fn certified_failure_requires_separate_grant_then_dispatches_and_reconciles_once
     assert_eq!(worker.queue.queued_len(), 0);
 
     grant(&mut chain, &scope, true);
-    // The scan reaches its end then revisits the ticket after the new grant.
-    assert_eq!(worker.tick().unwrap(), Outcome::Idle);
+    // The single-item page wraps immediately. Revisit the ticket on the next tick.
+    assert!(worker.cursor.is_none());
     assert_eq!(worker.tick().unwrap(), Outcome::Submitted);
     let attempt = {
         let slot = Slot::open_under(&worker.root, &scope).unwrap();

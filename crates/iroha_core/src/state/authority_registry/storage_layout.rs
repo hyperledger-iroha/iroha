@@ -42,6 +42,20 @@ struct ChangedSincePin {
 /// changes a baseline layout adds its type here; a re-pin of `PINNED` empties the list.
 const CHANGED_SINCE_PIN: &[ChangedSincePin] = &[
     ChangedSincePin {
+        // Validator staking candidate. Historical liability starts survive unbonding.
+        name: "iroha_data_model::nexus::staking::PublicLaneStakeShare",
+        reached_by: iroha_schema::MetaMap::contains_key::<
+            iroha_data_model::nexus::PublicLaneStakeShare,
+        >,
+    },
+    ChangedSincePin {
+        // Validator staking candidate. Missing proof of custody suspends future selection.
+        name: "iroha_data_model::nexus::staking::PublicLaneValidatorStatus",
+        reached_by: iroha_schema::MetaMap::contains_key::<
+            iroha_data_model::nexus::PublicLaneValidatorStatus,
+        >,
+    },
+    ChangedSincePin {
         // Variants MlDsa87 (c4fcdb2710) and AigisSig2Sm3 (0c4b976d5e).
         name: "iroha_crypto::algorithm::Algorithm",
         reached_by: iroha_schema::MetaMap::contains_key::<iroha_crypto::Algorithm>,

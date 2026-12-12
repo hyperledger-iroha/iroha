@@ -13,7 +13,24 @@ pub(super) fn authorize_wallet_leg(
     data: &PrivateSettlementLegPrivateData,
     funding: PrivateSettlementFunding,
 ) -> Result<AtomicPrivateSettlementAuthorizedWalletLegV1> {
+    authorize_with_account_leg(intent, ordinal, governance, data, funding, None)
+}
+
+pub(super) fn authorize_with_account_leg(
+    intent: &PrivateSettlementProofIntentV1,
+    ordinal: usize,
+    governance: &PrivateSettlementPoolGovernanceV1,
+    data: &PrivateSettlementLegPrivateData,
+    funding: PrivateSettlementFunding,
+    account: Option<(
+        &account_payment::Leg,
+        &iroha_data_model::nexus::account_bridge::PrivateSettlementAccountBatchV1,
+    )>,
+) -> Result<AtomicPrivateSettlementAuthorizedWalletLegV1> {
     let material = |index, purpose: &[u8]| {
+        if let Some((leg, _)) = account {
+            return leg.material(index, purpose);
+        }
         private_settlement_leg_private_material_for_bundle(
             intent.bundle_id,
             governance,
@@ -39,7 +56,9 @@ pub(super) fn authorize_wallet_leg(
     };
     let spending_secrets = [
         funding.spending_secret,
-        material(1, b"input-spending-secret"),
+        account
+            .and_then(|(leg, _)| leg.fee.as_ref().map(|fee| fee.1))
+            .unwrap_or_else(|| material(1, b"input-spending-secret")),
     ];
     let mut input_openings = vec![
         funding.opening,
@@ -51,6 +70,11 @@ pub(super) fn authorize_wallet_leg(
             derive_note_authority_v1(&spending_secrets[1])?,
         ),
     ];
+    if let Some((leg, _)) = account
+        && let Some((opening, _)) = &leg.fee
+    {
+        input_openings[1] = opening.clone();
+    }
     let nullifiers = prepare_atomic_private_settlement_authorization_inputs_v1(
         intent,
         ordinal as u8,
@@ -58,7 +82,10 @@ pub(super) fn authorize_wallet_leg(
         &spending_secrets,
     )?;
     ensure!(
-        input_openings[0].commitment == funding.input_commitments[0],
+        account.map_or(
+            input_openings[0].commitment == funding.input_commitments[0],
+            |(leg, _)| input_openings[0].commitment == leg.principal.commitment
+        ),
         "cold wallet replaced the already funded positive note"
     );
     let payer = AccountId::new(data.payer.public_key().clone());
@@ -95,8 +122,8 @@ pub(super) fn authorize_wallet_leg(
         ),
         (
             &data.payer,
-            true,
-            7,
+            account.is_none(),
+            if account.is_some() { 0 } else { 7 },
             PrivateSettlementAuditOutputRoleV1::PayerChange,
         ),
         (
@@ -109,13 +136,19 @@ pub(super) fn authorize_wallet_leg(
     .into_iter()
     .enumerate()
     {
-        let opening = note(
+        let mut opening = note(
             b"output-note",
             index,
             active,
             amount,
             derive_note_authority_v1(&material(index, b"output-spending-secret"))?,
         );
+        if index == 0
+            && let Some((leg, _)) = account
+        {
+            opening.blinding = leg.redeem_blinding;
+            opening.spending_authority = leg.retirement_authority(intent.network_id)?;
+        }
         let view = ivm_private_recipient_public_key_v1(&material(index, b"output-view-secret"))?;
         let body = PrivateSettlementAuditViewKeyAuthorizationBodyV1::from_output(
             intent.network_id,
@@ -147,6 +180,7 @@ pub(super) fn authorize_wallet_leg(
         });
     }
     let plaintext = PrivateSettlementAuditPlaintextV1 {
+        account_batch: account.map(|(_, batch)| batch.clone()),
         version: ATOMIC_PRIVATE_SETTLEMENT_VERSION_V1,
         network_id: intent.network_id,
         bundle_id: intent.bundle_id,
@@ -175,11 +209,47 @@ pub(super) fn authorize_wallet_leg(
         inputs: input_openings,
         outputs,
     };
-    let inputs = plan_atomic_private_settlement_initial_inputs_v1(
+    let mut inputs = plan_atomic_private_settlement_initial_inputs_v1(
         governance.body.pool_id,
         funding.input_commitments,
         spending_secrets,
     )?;
+    if account.is_some() {
+        use iroha_core_privacy::privacy_engines::{
+            atomic_private_settlement::{
+                AtomicPrivateSettlementInputSecretV1, atomic_private_settlement_program_id_v1,
+            },
+            proof_managed_accumulator::{
+                build_proof_managed_frontier_v1, private_settlement_funding_path_v1,
+            },
+        };
+        use iroha_data_model::privacy::{
+            PrivacyNamespaceScopeV1, PrivacyPoolProgramNamespaceV1, PrivacyRuntimeNamespaceV1,
+        };
+        let ns = PrivacyRuntimeNamespaceV1::new(
+            PrivacyRuntimeProtocolIdV1::IrohaIvmPrivateNoteStarkV1,
+            PrivacyNamespaceScopeV1::PoolProgram(PrivacyPoolProgramNamespaceV1 {
+                pool_id: governance.body.pool_id,
+                program_id: atomic_private_settlement_program_id_v1()?,
+            }),
+        );
+        let mut origin = funding.input_commitments;
+        origin.sort_unstable();
+        let cut = build_proof_managed_frontier_v1(ns, &origin)?;
+        let path = private_settlement_funding_path_v1(
+            ns,
+            cut.tree_size,
+            cut.leaf,
+            &cut.ommers,
+            cut.root,
+            plaintext.inputs[0].commitment,
+        )?;
+        inputs[0] = AtomicPrivateSettlementInputSecretV1::new(
+            spending_secrets[0],
+            path.position,
+            &path.path,
+        )?;
+    }
     Ok(AtomicPrivateSettlementAuthorizedWalletLegV1::new(
         plaintext, inputs,
     ))

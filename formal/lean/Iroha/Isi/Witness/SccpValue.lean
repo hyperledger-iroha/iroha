@@ -50,6 +50,18 @@ def s0 : State Unit where
   pendingIn := fun _ => 0
   pendingOut := fun _ => 0
   refunds := fun _ => 0
+  refundShortfall := fun _ => none
+  cutoff := fun _ => none
+  proofHeight := fun _ _ => 50
+  exposure := fun _ => true
+  latestDeadline := fun _ => 0
+  clock := 1000
+  grace := 60
+  unlock := fun _ => none
+  released := fun _ => 0
+  pendingFace := fun _ => 0
+  clientRevision := fun _ => 1
+  frozenAt := fun _ => 0
   recon := fun _ => none
   forgedMints := fun _ => false
   leaves := 0
@@ -90,7 +102,9 @@ witness "iroha.instruction.v1::sccp::SubmitSccpInboundMessageV1" := inbound_succ
 /-- A pending record of message 77, to be settled by anybody. -/
 def pending : State Unit :=
   { s0 with inbound := fun i => if i = 77 then some ⟨1, 0, 5, 31, 32, 0, .pending .disabled⟩ else none
-            pendingIn := fun k => if k = (1, 0) then 1 else 0 }
+            pendingIn := fun k => if k = (1, 0) then 1 else 0
+            pendingFace := fun k => if k = (1, 0) then 5 else 0
+            unlock := fun i => if i = 77 then some 1060 else none }
 
 theorem settle_succeeds : (Settle.exec e wire alice (.inbound 77)).succeeds (w pending) = true := by
   decide +kernel
@@ -103,5 +117,42 @@ theorem void_succeeds :
     (Void.exec e limits 1 0 5).succeeds (go (Record.exec e alice 1 0 5 31) (w s0)) = true := by
   decide +kernel
 witness "iroha.instruction.v1::sccp::SubmitSccpOutboundVoidV1" := void_succeeds
+
+/-! Policy boundaries on the same route and proof as the success witnesses above. -/
+
+example : (Record.exec e alice 1 0 5 31).succeeds
+    (w { s0 with exposure := fun _ => false }) = false := by decide +kernel
+
+example : decideInbound e { pending with released := fun _ => 96 } ledger 77 =
+    .hold .held none := by decide +kernel
+
+example : (SubmitInbound.exec e wire alice 1 0 0 4).succeeds
+    (w { s0 with cutoff := fun _ => some 49 }) = false := by decide +kernel
+
+/-- Two discharges must not transfer a rounding remainder from one claimant to the next. -/
+example : reconPayout { s0 with recon := fun _ => some ⟨1, 0, some (1, 2), 1⟩ }
+    1 0 1 1 = some (some 0) := by decide +kernel
+
+private def shortRefund : OutRec :=
+  ⟨1, 0, 0, 5, alice, 31, 1010, .voided (some .refundDeferred)⟩
+
+private def shortPool : State Unit :=
+  { s0 with
+    routes := [(1, ⟨escrow, 0, [(0, { rev0 with liability := 3 })]⟩)]
+    outbound := fun _ => some shortRefund
+    pendingOut := fun _ => 1
+    refunds := fun _ => 5
+    recon := fun _ => some ⟨1, 0, some (0, 1), 0⟩
+    refundShortfall := fun _ => some (3, 5) }
+
+example : decideRefund e shortPool ledger 1 true = .release alice none 3 ∧
+    (closeRefund shortPool shortRefund 3).refunds (1, 0) = 0 := by decide +kernel
+
+example : decideRefund e { shortPool with refundShortfall := fun _ => some (0, 5) }
+    ledger 1 true = .strand 0 := by decide +kernel
+
+example : Void.freezes { s0 with
+    routes := [(1, ⟨escrow, 0, [(0, { rev0 with activation := .inboundOnly, destinationFrozen := true })]⟩)] }
+    1 0 = true := by decide +kernel
 
 end Iroha.Isi.Witness.SccpValue

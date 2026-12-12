@@ -93,6 +93,7 @@ fn cohort(
     stakes: impl IntoIterator<Item = (AccountId, Quantity)>,
 ) -> ValidationFeeRewardExposure {
     ValidationFeeRewardExposure {
+        commission_bps: 0,
         service_blocks,
         stakes: stakes.into_iter().collect(),
     }

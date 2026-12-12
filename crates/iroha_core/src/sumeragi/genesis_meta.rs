@@ -135,6 +135,7 @@ pub(crate) mod tests {
                         lane_id: *lane,
                         validator: validator.clone(),
                         staker: validator,
+                        lots: [(1, Quantity::from(*stake))].into(),
                         bonded: Quantity::from(*stake),
                         pending_unbonds: std::collections::BTreeMap::default(),
                         metadata: Metadata::default(),

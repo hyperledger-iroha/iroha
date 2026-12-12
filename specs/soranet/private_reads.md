@@ -96,8 +96,13 @@ Provider PQ preferences influence scheduling only. The private read protocol
 always requires hybrid authentication and has no direct retry.
 
 Ordinary fetches ignore private guard pins when ranking, weighting and
-limiting providers. They still require a current directory when a guard set
-is configured. Direct polling of advertised HTTPS privacy feeds is opt-in.
+limiting providers. Public directory weights apply only to matching
+provider IDs. Profile aliases cannot claim another relay's rank. Capacity
+and reputation bonuses come from that directory. The base score counts
+once, even when the directory has no matching entry. The
+strongest eligible candidates are selected before the provider limit is
+applied. A configured guard set still requires a current directory.
+Direct polling of advertised HTTPS privacy feeds is opt-in.
 Omitting `privacy_events` or setting it to `null` disables polling. An object
 enables it, exposing the client's address and timing to feed operators.
 Private reads never start this collector.

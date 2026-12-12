@@ -311,7 +311,7 @@ fn run_historical_reward_lifecycle() {
         validator: validator.clone(),
         stake_account: validator.clone(),
         initial_stake: Quantity::from(1_000_u32),
-        metadata: Metadata::default(),
+        metadata: crate::smartcontracts::isi::staking::tests::delegation_fixture_terms(),
     }
     .execute(&validator, &mut stx)
     .unwrap();
@@ -327,7 +327,7 @@ fn run_historical_reward_lifecycle() {
         validator: validator.clone(),
         staker: nominator.clone(),
         amount: Quantity::from(500_u32),
-        metadata: Metadata::default(),
+        metadata: crate::smartcontracts::isi::staking::tests::delegation_fixture_terms(),
     }
     .execute(&nominator, &mut stx)
     .unwrap();
@@ -556,7 +556,7 @@ fn run_historical_reward_lifecycle() {
         validator: validator.clone(),
         stake_account: validator.clone(),
         initial_stake: Quantity::from(1_000_u32),
-        metadata: Metadata::default(),
+        metadata: crate::smartcontracts::isi::staking::tests::delegation_fixture_terms(),
     }
     .execute(&validator, &mut stx)
     .unwrap();
@@ -572,7 +572,7 @@ fn run_historical_reward_lifecycle() {
         validator: validator.clone(),
         staker: late_nominator.clone(),
         amount: Quantity::from(1_000_u32),
-        metadata: Metadata::default(),
+        metadata: crate::smartcontracts::isi::staking::tests::delegation_fixture_terms(),
     }
     .execute(&late_nominator, &mut stx)
     .unwrap();

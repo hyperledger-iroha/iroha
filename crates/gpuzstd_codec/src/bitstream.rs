@@ -40,21 +40,17 @@ impl BitWriter {
         }
     }
 
-    /// FSE states include high bits that are deliberately omitted on the wire.
-    pub(crate) fn write_low_bits(&mut self, value: u64, bits: u32) -> Result<(), BitstreamError> {
-        let mask = bit_mask(bits)?;
-        self.write_bits(value & mask, bits)
-    }
-
     /// Write an exact value, rejecting high bits in a nonempty field.
     fn write_bits(&mut self, value: u64, bits: u32) -> Result<(), BitstreamError> {
-        if bits == 0 {
-            return Ok(());
-        }
-        if value > bit_mask(bits)? {
+        if (1..=MAX_BITS).contains(&bits) && value >> bits != 0 {
             return Err(BitstreamError::ValueOverflow);
         }
-        self.buffer |= value << self.bit_count;
+        self.write_low_bits(value, bits)
+    }
+
+    /// FSE states include high bits that are deliberately omitted on the wire.
+    pub(crate) fn write_low_bits(&mut self, value: u64, bits: u32) -> Result<(), BitstreamError> {
+        self.buffer |= (value & bit_mask(bits)?) << self.bit_count;
         self.bit_count += bits;
         while self.bit_count >= 8 {
             self.push_byte()?;

@@ -1472,9 +1472,9 @@ whatever their order.
 | # | Rule |
 |---|---|
 | L1 | **Delay and slash rate.** While SCCP exists, `PublicLaneStakingPolicy.unbonding_delay_ms ≥ committee_validity_ms + forgery_evidence_grace_ms` for the current parameters and for every retained generation's `validity_ms + grace_ms`, and `PublicLaneStakingPolicy.max_slash_bps ≥ 1`. Both values belong to the mandatory committed `public_lane_staking_v1` parameter. `InitializeSccpV1` checks the authenticated original genesis policy; daemon startup checks the committed State owner. Parliament `SetParameters` and authorized staking-policy changes must each validate the proposed combination against current parameters and all retained generations before publication. Kagami's SCCP-enabled genesis recipes explicitly author `unbonding_delay_ms = 1 814 400 000` (21 d) and `max_slash_bps = 10 000`; recipes for chains without SCCP may author a delay of 0. |
-| L2 | **Liability anchor.** A forgery against generation `g` is a root-consensus offence at offence height `start_height(g)`: the penalty uses `ConsensusSlashLiability::Root(start_height(g))`. The liable exposure is bonded stake plus every pending unbond whose `slashable_through_height ≥ start_height(g)`, which is exactly the stake that backed `g`. |
-| L3 | **Release gate.** `FinalizePublicLaneUnbond` of a pending unbond of validator `v` with `slashable_through_height = H` is refused with `SccpLiabilityActive` while some retained `g` with `v ∈ members(g)` and `start_height(g) ≤ H` is `liable(g)`, and with `SccpPenaltyPending` while a `Pending` SCCP forgery record names `v`, until its penalty is `Applied`. The same two conditions refuse the pruning of an exited zero-custody validator and a `RegisterPublicLaneValidator` that replaces `v`'s exited record (a re-registration would otherwise give `v` a registration that G6 never named). The gate adds to the existing `unbond_liability_release_height` check and scans at most the retained generations. |
-| L4 | **Exit is never blocked.** `ExitPublicLaneValidator` is unchanged. A validator leaves the committee at the next election; only the release of its stake waits. |
+| L2 | **Liability anchor.** A forgery against generation `g` uses `ConsensusSlashLiability::Root(start_height(g))`. A retained lot counts only if its liability began by `start_height(g)`. A lot moved to a pending request also requires `slashable_through_height ≥ start_height(g)`. Later top-ups cannot back an earlier generation. |
+| L3 | **Release gate.** For a pending unbond of validator `v`, let `F` be the earliest start among its surviving lots and `H` its inclusive `slashable_through_height`. For every retained generation that names the original registration and satisfies `F ≤ start_height(g) ≤ H`, `FinalizePublicLaneUnbond` is refused with `SccpLiabilityActive` while `liable(g)`, or with `SccpPenaltyPending` while that generation's recorded forgery penalty for `v` awaits application. Pruning an exited zero-custody validator and replacing that registration require both checks across **all** its retained generations. This gate supplements the `unbond_liability_release_height` check. |
+| L4 | **Exit and release.** SCCP liability does not prevent `ExitPublicLaneValidator`. A serving validator remains responsible until an election actually releases its current and already scheduled seats. L3 may retain the stake beyond that boundary. |
 | L5 | **Destination-progress gate.** In the post-execution hook, after pruning, Core visits at most 64 retained, ended generations with `dest_cleared_lc = None`, in ascending order through the committed pending-generation index (so previously cleared history is not traversed), and sets `dest_cleared_lc = lc(h)` iff, for every network that has a non-`Retired` route revision, the network's active inbound light client has a finalized checkpoint with `source_time_ms > deadline_ms(g)`; it then emits `SccpGenerationDestinationCleared { generation, lc }`. A network with such a revision but no active light client blocks the clearance. With no such network, as before launch, clearance is immediate. |
 
 The index is derived from generation records, updated in the same transaction when a generation ends or clears, and rebuilt from both current and exact predecessor records on snapshot restore. It has no independent authority. Its keyed insertions and deletions are bound by the canonical SCCP write set and the merge execution witness.
@@ -1499,9 +1499,9 @@ halts or nobody advances its light client.
 **Guarantee: the exit delay keeps every signer bonded.** Let `v` be a member of
 `g`, and consider the stake that backed `g`. It is either still bonded, or a
 pending unbond with `slashable_through_height ≥ start_height(g)` (the
-validator's next scheduled deactivation height minus one, so stake keeps
-backing every generation that starts before that boundary, heartbeat
-generations of the same epoch included). L3 keeps such an unbond in custody
+scheduled boundary at the time of the unbond minus one, so stake keeps
+backing every generation that starts before that boundary, including heartbeat
+generations of the same epoch). L3 keeps such an unbond in custody
 while `g` is liable, and E0 admits evidence against `g` exactly while `g` is
 liable. Once evidence is recorded, L3 holds the stake until the penalty
 applies, and the record carries everything the penalty needs (§4.9). So
@@ -1510,9 +1510,21 @@ has not left custody. L1 makes the ordinary unbonding wait cover the time leg,
 so L3 binds only in edge cases (stake unbonding mid-epoch that still backs a
 later heartbeat generation, parameter changes, halts in which `lc` lags `t`,
 slow destination progress); L3 is what makes the guarantee unconditional.
-Liability follows the registration that G6 resolved at generation creation, not
-the key: a key cannot be rebound after activation, and L3 refuses a replacing
-re-registration while liability lasts.
+Liability follows the registration that G6 resolved at generation creation.
+A key cannot be rebound after activation. L3 also blocks replacement registration
+and changes to the validator's controller-derived account ID until liability
+ends and all pending penalties have applied. A nominator's authorized controller
+replacement carries the original lots to the new account.
+
+At the 64-start limit, a new deposit can combine mature bonded lots only
+when doing so preserves the principal liable at each retained assignment.
+Among starts past the native evidence and penalty window, let `M` be the
+newest. For this registration, retain every start at or before the last
+live or penalty-pending lane creation or SCCP generation start below `M`.
+Combine only the remaining mature starts at `M`. An assignment at or after
+`M` already covers them all. If fewer than two such starts remain, the
+deposit cannot add another distinct start. Pending withdrawals keep their
+original lots throughout.
 
 **Residual assumptions** (§9.1): relay, watch and Taira inclusion latency
 together stay below `grace_ms` (7 d by default); a destination chain's
@@ -6173,24 +6185,25 @@ effect.
   destination rotates, only a forged handoff that installed its current
   generation still authorizes mints there (§5.1.2 property 4).
 - **The slashable floor.** Torii publishes `coalition_slashable_floor(g)` for
-  the current generation: calculate each original member's currently seizable
-  amount from bonded and generation-height-eligible pending-unbond custody,
-  multiply by `max_slash_bps / 10 000` and round toward zero at that exposure's
-  canonical decimal scale, exactly as the native penalty does; then sum the
-  `f + 1` smallest rounded amounts. Rounding occurs before summing: two integer
-  exposures of one unit at 50 % contribute zero, not one. Missing or inconsistent
-  original member provenance makes the read unavailable; a known zero exposure
+  the current generation. For each original member, multiply the remaining
+  exposure from L2 by `max_slash_bps / 10 000` and round down to the nearest
+  0.000000001 XOR, exactly as the native penalty does. Sum the `f + 1` smallest
+  rounded amounts. At 50 %, two exposures of 1 XOR contribute 1 XOR in total.
+  Two exposures of 0.000000001 XOR each round down to zero. Missing or inconsistent
+  original member provenance makes the read unavailable. A known zero exposure
   contributes zero. Before initialization the field is null. The cheapest forging coalition
   has `f + 1` members, because up to `f` honest stray Commit votes can complete
   a certificate (§9.12). The floor is **seizable collateral**, not a guaranteed
   attacker loss: exposure includes nominators' delegated stake, so operators
-  may lose less and nominators bear part of it. Slashed stake goes to
+  lose eligible self-stake first. Nominators share the remaining loss in
+  proportion to their eligible principal. Slashed stake goes to
   `slash_sink_account_id`; it does not compensate holders of a captured
   deployment, whom reconciliation (§4.10) pays from that revision's escrow.
   Each `(g, validator)` is penalized once: its permanent recorded offence makes
   that member contribute zero further seizable amount for `g`, including while
-  the already-recorded penalty awaits application. A 100 % slash leaves nothing
-  for a later generation that reuses the key. `max_slash_bps ≥ 1` while SCCP exists
+  the already-recorded penalty awaits application. A 100 % slash consumes
+  the entire eligible exposure. Later deposits can still back later generations.
+  `max_slash_bps ≥ 1` while SCCP exists
   (L1), and the Kagami profiles use 10 000.
 - **Exposure admission.** At activation, switching, deposits and transfers
   of coverage to another revision, add the immutable caps of all live
@@ -6199,8 +6212,9 @@ effect.
   from the minimum deployment floor through the current generation,
   require the sum of its cheapest `f + 1` individually rounded self-bond
   penalties to cover that total. Validate each original registration, key,
-  stake account, tenure and bonded share directly. Exclude delegation and
-  pending exits. Missing custody, unpriced prior offences, wrong currency
+  stake account, tenure and bonded share directly. Exclude delegation, pending
+  exits and self-bond lots first liable after the generation began.
+  Missing custody, unpriced prior offences, wrong currency
   or overflow stops new exposure. Stake can later change. This admission
   test neither reserves stake for redemption nor turns penalties into
   insurance. Only actual authorized contributions to open reconciliations

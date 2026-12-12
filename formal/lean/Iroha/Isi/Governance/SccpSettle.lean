@@ -25,10 +25,9 @@ inductive Decision where
 
 /-- `claim_payout`: `none` is an invalid stored rate. -/
 def reconPayout (s : State P) (n r face liability : Nat) : Option (Option Nat) :=
-  match (s.recon (n, r)).bind (fun c => c.rate.map (c.settled, ·)) with
+  match (s.recon (n, r)).bind Recon.rate with
   | none => some none
-  | some (settled, b, d) =>
-    if d = 0 ∨ d < b then none else some (some (min (payout b d settled face) (liability - s.refunds (n, r))))
+  | some (b, d) => (payout b d face (liability - s.refunds (n, r))).map some
 
 /-- `bounce_target`. -/
 def bounceTarget (s : State P) (n r q : Nat) : Nat :=
@@ -60,11 +59,17 @@ def decideRelease (e : Env P) (s : State P) (l : Ledger) (m : InRec) (t : Route)
 
 /-- The bounce branch: leaf capacity, quarantined fallback, or a new outbound message. -/
 def decideBounce (e : Env P) (s : State P) (n r q : Nat) : Decision :=
-  let t := bounceTarget s n r q
+  let candidate := bounceTarget s n r q
+  let t := if candidate != r && !s.exposure (n, candidate) then r else candidate
   if e.maxLeaves ≤ s.leaves then .hold .leavesFull none
   else if (rev s n t).any Rev.quarantine then .strand q
   else if (rev s n t).any Rev.forged then .refuse .policy
   else .bounce t q
+
+/-- The first tenth of the cap is available before the liability-clock grace expires. -/
+def releaseAllowed (s : State P) (i n r cap q : Nat) : Bool :=
+  (s.unlock i).any fun unlock =>
+    decide (s.released (n, r) + q ≤ if unlock ≤ s.clock then cap else cap / 10)
 
 /-- `settle_inbound` up to its effect. -/
 def decideInbound (e : Env P) (s : State P) (l : Ledger) (i : Nat) : Decision :=
@@ -83,6 +88,7 @@ def decideInbound (e : Env P) (s : State P) (l : Ledger) (i : Nat) : Decision :=
           let q := p.getD m.amount
           if p = some 0 then .zero
           else if x.liability < q then .hold .shortfall none
+          else if !releaseAllowed s i m.network m.revision x.cap q then .hold .held none
           else match e.classify s.pol l m.recipient with
             | none => .refuse .policy
             | some (.creditable a reg) => decideRelease e s l m t q a reg
@@ -92,7 +98,14 @@ def decideInbound (e : Env P) (s : State P) (l : Ledger) (i : Nat) : Decision :=
 /-! ## Effects -/
 
 def setIn (s : State P) (i : Nat) (m : InRec) (st : InStatus) : State P :=
-  { s with inbound := put s.inbound i (some { m with status := st }) }
+  let k := (m.network, m.revision)
+  let q := match st with
+    | .released q | .bounced _ q | .stranded q => q
+    | .pending _ => 0
+  { s with inbound := put s.inbound i (some { m with status := st })
+           unlock := if st.isPending then s.unlock else put s.unlock i none
+           pendingFace := if st.isPending then s.pendingFace else put s.pendingFace k (s.pendingFace k - m.amount)
+           released := put s.released k (s.released k + q) }
 
 def decPending (s : State P) (n r : Nat) : State P :=
   { s with pendingIn := put s.pendingIn (n, r) (s.pendingIn (n, r) - 1) }
@@ -101,8 +114,8 @@ def decPending (s : State P) (n r : Nat) : State P :=
 def claim (s : State P) (n r face : Nat) : State P :=
   match s.recon (n, r) with
   | some c => if c.rate.isSome then
-      let c' := { c with settled := min (c.settled + face) u128Max }
-      { s with recon := put s.recon (n, r) (some c') } else s
+      let c' := { c with settled := c.settled + face }
+      reserveResidual { s with recon := put s.recon (n, r) (some c') } n r else s
   | none => s
 
 def payAll (e : Env P) (esc : AccountId) : List (AccountId × Nat) → Prog (State P) Unit
@@ -130,6 +143,7 @@ def writeOutbound (e : Env P) (n r q : Nat) (sender : AccountId) (recipient : Na
   let s := setRev s n r fun x => { x with nonce := x.nonce + 1 }
   { s with
     leaves := s.leaves + 1
+    latestDeadline := put s.latestDeadline (n, r) (max (s.latestDeadline (n, r)) o.deadline)
     byNonce := put s.byNonce (n, r, nonce) (some i)
     outbound := put s.outbound i (some o) }
 

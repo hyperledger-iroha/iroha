@@ -16000,6 +16000,11 @@
         "matching": "(?:^|_)(?:MAX|MAXIMUM)(?:_|$)|LIMIT|BUDGET|CEILING|OVERHEAD|RESERVE|(?:^|_)CAP(?:ACITY)?(?:_|$)|^SHARED_PREFIXES_(?:PER_CHAIN|TOTAL)$",
         "comparisons": true,
         "why": "Scan the usual limit names and both local cursor capacities. The process-wide capacity is tested with equality before eviction, so a relational-comparison scan alone cannot pin its value."
+      },
+      {
+        "path": "crates/sorafs_car/src/da_commitments.rs",
+        "kind": "const",
+        "why": "Pin every shared DA erasure limit at its SoraFS CAR owner, including the workspace ceiling enforced inside the helper. Torii imports only the limits it also checks directly."
       }
     ],
     "excluded": [
@@ -22323,6 +22328,7 @@
               "MAX_ROW_PARITY_STRIPES",
               "MAX_ROW_PARITY_SOURCE_STRIPES",
               "MAX_ERASURE_GENERATED_BYTES",
+              "MAX_ERASURE_WORKSPACE_BYTES",
               "MAX_MANIFEST_CHUNK_COMMITMENTS"
             ],
             "exprs": {
@@ -22331,6 +22337,7 @@
               "MAX_ROW_PARITY_STRIPES": "64",
               "MAX_ROW_PARITY_SOURCE_STRIPES": "64",
               "MAX_ERASURE_GENERATED_BYTES": "128 * 1024 * 1024",
+              "MAX_ERASURE_WORKSPACE_BYTES": "128 * 1024 * 1024",
               "MAX_MANIFEST_CHUNK_COMMITMENTS": "16 * 1024"
             }
           },
@@ -27663,7 +27670,7 @@
         ]
       },
       {
-        "reason": "The private-settlement sidecar root can contain the hard record ceiling, one extra record during promotion, the staging, inventory and priced directories, and the inventory size frame. Staging holds the retained exclusive writer lock and at most one interrupted native temporary. The inventory admits at most the hard record ceiling in numbered slots. Its size and slot frames each have a 256-byte local read limit. Startup validates committed files one at a time and retains the original staging files during cleanup. The priced directory holds at most one shared evidence object and one staged priced leg per record the store can hold; a staged priced leg (one phase body, three digests, two nullifiers, three commitments) is read up to 64 KiB, and a shared evidence object is held to the admitted-record size. All are local custody limits of a committee member: a refusal never meets a transaction.",
+        "reason": "The private-settlement sidecar root can contain the hard record ceiling, one extra record during promotion, the staging, inventory and priced directories, and the inventory size frame. Staging holds the retained exclusive writer lock and at most one interrupted native temporary. The inventory admits at most the hard record ceiling in numbered slots. Its size and slot frames each have a 256-byte local read limit. Startup validates committed files one at a time and retains the original staging files during cleanup. The priced directory shares the hard record ceiling with ordinary custody. Each new payment reserves a local file and one staged file of up to 64 KiB. The local and shared files each fit the admitted-record envelope. Each leg pays its full sponsor quota for both files even when the shared file is deduplicated. All are local custody limits of a committee member: a refusal never meets a transaction.",
         "files": [
           {
             "path": "crates/iroha_core/src/private_settlement/sidecar_store.rs",
@@ -27692,7 +27699,7 @@
               "PRICED_STAGED_PREPARE_MAX_BYTES_V1"
             ],
             "exprs": {
-              "PRICED_MAX_NAMES_V1": "2 * PRIVATE_SETTLEMENT_SIDECAR_HARD_MAX_RECORDS_V1",
+              "PRICED_MAX_NAMES_V1": "PRIVATE_SETTLEMENT_SIDECAR_HARD_MAX_RECORDS_V1",
               "PRICED_STAGED_PREPARE_MAX_BYTES_V1": "64 * 1024"
             }
           }
@@ -29021,9 +29028,7 @@
             {
               "path": "crates/iroha_torii/src/routing.rs",
               "sites": {
-                "policy.threshold() < 2": 1,
-                "values.len() >= 2": 1,
-                "values.len() >= 5": 1
+                "policy.threshold() < 2": 1
               }
             },
             {

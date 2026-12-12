@@ -73,11 +73,32 @@ fn check(
     validator: &PublicLaneValidatorRecord,
     through: Option<u64>,
 ) -> Result<Option<ReleaseBlocker>, ForgeryStorageError> {
+    let pending = through.map(|end| request(validator.activation_height, end));
+    check_request(parent, current, validator, pending.as_ref())
+}
+
+fn request(first: u64, end: u64) -> PublicLaneUnbonding {
+    PublicLaneUnbonding {
+        request_id: Hash::new(b"retained SCCP liability"),
+        amount: Quantity::one(),
+        lots: [(first, Quantity::one())].into(),
+        release_at_ms: 0,
+        slashable_through_height: end,
+        liability_release_height: end + 10,
+    }
+}
+
+fn check_request(
+    parent: &World,
+    current: &World,
+    validator: &PublicLaneValidatorRecord,
+    pending: Option<&PublicLaneUnbonding>,
+) -> Result<Option<ReleaseBlocker>, ForgeryStorageError> {
     release_blocker(
         crate::smartcontracts::isi::sccp::eligibility::Current(&parent.view()),
         &current.view(),
         validator,
-        through,
+        pending,
         current.sccp_forgery_offences.allocation_budget(),
     )
 }
@@ -201,7 +222,7 @@ fn pending_exact_offence_survives_liability_expiry_and_only_applied_releases_it(
     let pool = current.sccp_forgery_offences.allocation_budget().clone();
     let retained = pool.reserved_bytes();
     assert_eq!(
-        check(&parent, &current, &v, Some(0)).unwrap(),
+        check(&parent, &current, &v, Some(g.start_height)).unwrap(),
         Some(ReleaseBlocker::PenaltyPending),
         "SC15 must retain an unbond while its exact recorded SCCP penalty is pending"
     );
@@ -215,6 +236,57 @@ fn pending_exact_offence_survives_liability_expiry_and_only_applied_releases_it(
     current.consensus_evidence.insert(id, record);
     assert_eq!(check(&parent, &current, &v, None).unwrap(), None);
     assert_eq!(pool.reserved_bytes(), retained);
+}
+
+#[test]
+fn only_original_remaining_lots_wait_for_a_live_generation_or_its_pending_penalty() {
+    let v = validator();
+    let g = generation(&v);
+    let (parent, mut current) = worlds(&g);
+    let first = g.start_height;
+    let later = request(first + 1, first + 3);
+    let mut mixed = later.clone();
+    mixed.lots.insert(first, Quantity::one());
+    mixed.amount = Quantity::from(2_u32);
+    for blocker in [
+        ReleaseBlocker::LiabilityActive,
+        ReleaseBlocker::PenaltyPending,
+    ] {
+        if blocker == ReleaseBlocker::PenaltyPending {
+            set_cell(&current.sccp_liability_clock, u64::MAX);
+            insert_pending_claim(&mut current, &v, &g);
+        }
+        let mut last = None;
+        let scan = scan_stake_cuts(
+            crate::smartcontracts::isi::sccp::eligibility::Current(&parent.view()),
+            &current.view(),
+            &v,
+            first..=first,
+            current.sccp_forgery_offences.allocation_budget(),
+            |cut| {
+                last = Some(cut);
+                false
+            },
+        )
+        .unwrap();
+        assert_eq!(scan, None);
+        assert_eq!(last, Some(first));
+        assert_eq!(check(&parent, &current, &v, None).unwrap(), Some(blocker));
+        assert_eq!(
+            check_request(&parent, &current, &v, Some(&mixed)).unwrap(),
+            Some(blocker)
+        );
+        assert_eq!(
+            check_request(&parent, &current, &v, Some(&later)).unwrap(),
+            None
+        );
+        assert_eq!(check(&parent, &current, &v, Some(first - 1)).unwrap(), None);
+    }
+    mixed.lots.clear();
+    assert_eq!(
+        check_request(&parent, &current, &v, Some(&mixed)),
+        Err(ForgeryStorageError::Invalid)
+    );
 }
 
 #[test]

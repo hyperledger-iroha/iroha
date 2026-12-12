@@ -1154,7 +1154,7 @@ mod tests {
             norito::encode_canonical(&canonical_fixture.plaintext)
                 .expect("canonical Ed25519 leg")
                 .len(),
-            4_312
+            4_314
         );
         let canonical_capsule = &canonical_fixture.sidecar.payload.audit_capsule;
         assert_eq!(canonical_capsule.padding, KiB16);
@@ -1305,12 +1305,12 @@ mod tests {
         assert_eq!(
             rows,
             [
-                ([Ed25519, Ed25519, Ed25519], 4_312, KiB16, 18_025),
-                ([MlDsa, MlDsa, MlDsa], 72_531, KiB256, 263_785),
-                ([MlDsa87, MlDsa87, MlDsa87], 97_162, KiB256, 263_785),
-                ([MlDsa, Ed25519, Ed25519], 36_501, KiB64, 67_177),
-                ([Ed25519, MlDsa, Ed25519], 22_328, KiB64, 67_177),
-                ([Ed25519, Ed25519, MlDsa], 22_328, KiB64, 67_177),
+                ([Ed25519, Ed25519, Ed25519], 4_314, KiB16, 18_025),
+                ([MlDsa, MlDsa, MlDsa], 72_533, KiB256, 263_785),
+                ([MlDsa87, MlDsa87, MlDsa87], 97_164, KiB256, 263_785),
+                ([MlDsa, Ed25519, Ed25519], 36_503, KiB64, 67_177),
+                ([Ed25519, MlDsa, Ed25519], 22_330, KiB64, 67_177),
+                ([Ed25519, Ed25519, MlDsa], 22_330, KiB64, 67_177),
             ]
         );
     }

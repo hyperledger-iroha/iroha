@@ -3388,26 +3388,15 @@ struct SoranetCandidate {
     has_pq_handshake: bool,
     bandwidth_bytes_per_sec: u64,
     reputation_weight: u32,
-    identifier: String,
 }
 impl SoranetCandidate {
     fn new(provider: FetchProvider, pq: PqSupport, descriptor: Option<&RelayDescriptor>) -> Self {
         let guard_weight = descriptor.map_or(0, |desc| desc.guard_weight);
         let has_pq_handshake = descriptor.is_some_and(RelayDescriptor::is_pq_capable);
-        let provider_bandwidth = provider
-            .metadata()
-            .and_then(|meta| meta.stream_budget.as_ref())
-            .map(|budget| budget.max_bytes_per_sec)
-            .unwrap_or(0);
-        let bandwidth_bytes_per_sec = descriptor
-            .map(|desc| desc.bandwidth_bytes_per_sec)
-            .filter(|&bandwidth| bandwidth > 0)
-            .unwrap_or(provider_bandwidth);
-        let reputation_weight = descriptor
-            .map(|desc| desc.reputation_weight)
-            .filter(|&reputation| reputation > 0)
-            .unwrap_or_else(|| provider.weight().get());
-        let identifier = canonical_provider_label(&provider);
+        // The scoreboard already contributes its base weight once. Only the
+        // directory can add reputation or capacity bonuses to that score.
+        let bandwidth_bytes_per_sec = descriptor.map_or(0, |desc| desc.bandwidth_bytes_per_sec);
+        let reputation_weight = descriptor.map_or(0, |desc| desc.reputation_weight);
         Self {
             provider,
             pq,
@@ -3415,7 +3404,6 @@ impl SoranetCandidate {
             has_pq_handshake,
             bandwidth_bytes_per_sec,
             reputation_weight,
-            identifier,
         }
     }
     fn capability_components(&self) -> GuardCapabilityComponents {
@@ -3464,65 +3452,6 @@ impl SoranetCandidate {
         self.provider.with_weight(weighted)
     }
 }
-fn canonical_provider_label(provider: &FetchProvider) -> String {
-    fn is_hex_identifier(value: &str) -> bool {
-        value.len() == 64 && value.chars().all(|c| c.is_ascii_hexdigit())
-    }
-    if let Some(metadata) = provider.metadata() {
-        if let Some(hex_id) = metadata
-            .provider_id
-            .as_deref()
-            .filter(|value| is_hex_identifier(value))
-        {
-            return hex_id.to_ascii_lowercase();
-        }
-        if let Some(alias) = metadata
-            .profile_aliases
-            .iter()
-            .find(|alias| is_hex_identifier(alias))
-        {
-            return alias.to_ascii_lowercase();
-        }
-        if let Some(identifier) = &metadata.provider_id {
-            return identifier.clone();
-        }
-    }
-    provider.id().as_str().to_string()
-}
-fn guard_descriptor_for_provider<'a>(
-    provider: &FetchProvider,
-    catalog: &'a HashMap<[u8; 32], &'a RelayDescriptor>,
-) -> Option<&'a RelayDescriptor> {
-    if let Some(metadata) = provider.metadata() {
-        if let Some(identifier) = metadata.provider_id.as_deref()
-            && let Some(descriptor) = lookup_descriptor(identifier, catalog)
-        {
-            return Some(descriptor);
-        }
-        for alias in &metadata.profile_aliases {
-            if let Some(descriptor) = lookup_descriptor(alias, catalog) {
-                return Some(descriptor);
-            }
-        }
-    }
-    lookup_descriptor(provider.id().as_str(), catalog)
-}
-fn decode_relay_id(value: &str) -> Option<[u8; 32]> {
-    let trimmed = value.trim();
-    if trimmed.len() != 64 || !trimmed.chars().all(|c| c.is_ascii_hexdigit()) {
-        return None;
-    }
-    let mut relay_id = [0u8; 32];
-    hex::decode_to_slice(trimmed, &mut relay_id).ok()?;
-    Some(relay_id)
-}
-fn lookup_descriptor<'a>(
-    value: &str,
-    catalog: &'a HashMap<[u8; 32], &'a RelayDescriptor>,
-) -> Option<&'a RelayDescriptor> {
-    let relay_id = decode_relay_id(value)?;
-    catalog.get(&relay_id).copied()
-}
 fn compare_soranet_candidates(left: &SoranetCandidate, right: &SoranetCandidate) -> CmpOrdering {
     let left_capability = left.capability_components();
     let right_capability = right.capability_components();
@@ -3535,7 +3464,12 @@ fn compare_soranet_candidates(left: &SoranetCandidate, right: &SoranetCandidate)
                 .get()
                 .cmp(&left.provider.weight().get())
         })
-        .then_with(|| left.identifier.cmp(&right.identifier))
+        .then_with(|| {
+            left.provider
+                .id()
+                .as_str()
+                .cmp(right.provider.id().as_str())
+        })
 }
 #[derive(Debug, Clone, Copy)]
 struct PolicySummary {
@@ -3854,10 +3788,19 @@ fn eligible_providers(
         let support = TransportSupport::from_provider(&provider);
         let pq_support = PqSupport::from_provider(&provider);
         let provider_id = provider.id().as_str().to_string();
-        let descriptor = guard_descriptor_index
-            .as_ref()
-            .and_then(|catalog| guard_descriptor_for_provider(&provider, catalog));
         if support.has_soranet() {
+            // Profile aliases are discovery labels. A different provider may
+            // advertise the same label, so it cannot confer a relay's rank.
+            let descriptor = guard_descriptor_index.as_ref().and_then(|catalog| {
+                // The scoreboard can use the first alias as its scheduling
+                // key when the advertisement omits its primary identity.
+                if provider.metadata()?.provider_id.as_deref()? != provider_id {
+                    return None;
+                }
+                let mut id = [0; 32];
+                hex::decode_to_slice(&provider_id, &mut id).ok()?;
+                catalog.get(&id).copied()
+            });
             soranet_catalog.insert(provider_id, pq_support);
             soranet_candidates.push(SoranetCandidate::new(provider, pq_support, descriptor));
         } else if support.has_quic {
@@ -6974,6 +6917,58 @@ mod tests {
                 }
             }
         }
+    }
+    #[test]
+    fn provider_alias_cannot_borrow_another_relays_public_weight() {
+        let plan = CarBuildPlan::single_file(&[0xa1; 1024]).unwrap();
+        let relay = hex::encode(relay_id(3));
+        let mut descriptor = entry_descriptor(3, 500, vec![Endpoint::new("soranet://relay", 0)]);
+        descriptor.reputation_weight = 300;
+        let orchestrator = Orchestrator::new(
+            OrchestratorConfig::default()
+                .with_transport_policy(TransportPolicy::SoranetPreferred)
+                .with_relay_directory(RelayDirectory::new(vec![descriptor])),
+        );
+        let schedule = |advert| {
+            let adverts = [advert, provider_metadata(&relay)];
+            let scoreboard = orchestrator
+                .build_scoreboard(&plan, &adverts, &TelemetrySnapshot::default())
+                .unwrap();
+            orchestrator
+                .select_fetch_providers(&plan, &scoreboard)
+                .unwrap()
+                .providers
+                .into_iter()
+                .map(|p| (p.id().to_string(), p.weight()))
+                .collect::<Vec<_>>()
+        };
+        for id in ["alias".to_string(), hex::encode(relay_id(1))] {
+            let mut advert = provider_metadata(&id);
+            let expected = schedule(advert.clone());
+            assert_eq!(expected.len(), 2);
+            assert_eq!(expected[0].0, relay);
+            assert!(expected[0].1 > expected[1].1);
+            advert.profile_aliases.push(relay.clone());
+            assert_eq!(schedule(advert.clone()), expected);
+            advert.stream_budget.as_mut().unwrap().max_bytes_per_sec = u64::MAX;
+            assert_eq!(schedule(advert), expected);
+        }
+        let mut alias_only = provider_metadata(&relay);
+        alias_only.provider_id = None;
+        alias_only.profile_aliases = vec![relay.clone()];
+        let scoreboard = orchestrator
+            .build_scoreboard(&plan, &[alias_only], &TelemetrySnapshot::default())
+            .unwrap();
+        let weights = |client: &Orchestrator| {
+            let selection = client.select_fetch_providers(&plan, &scoreboard).unwrap();
+            assert_eq!(selection.providers.len(), 1);
+            assert_eq!(selection.providers[0].id().as_str(), relay);
+            selection.providers[0].weight()
+        };
+        let plain = Orchestrator::new(
+            OrchestratorConfig::default().with_transport_policy(TransportPolicy::SoranetPreferred),
+        );
+        assert_eq!(weights(&orchestrator), weights(&plain));
     }
     #[test]
     fn ordinary_selection_still_requires_current_directory_for_guard_state() {
