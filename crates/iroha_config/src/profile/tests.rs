@@ -605,15 +605,16 @@ fn digests_are_pinned() {
     // The signed staking recipe binds 21-day unbonding and 10000-bps maximum slashing.
     // The root fee policy is part of the signed genesis recipe (`[genesis_recipe.root_fees]`),
     // with sponsor-vault custody and an explicit, empty fee-exemption set.
+    // The profile binds the account commitments for custody and keyless roles.
     assert_eq!(
         profile.consensus_digest(4).unwrap().to_string(),
-        "83ac8c1633eac71099af70e34acef54a2d9dd63458fd9fea2771978c9c29a14b"
+        "5ba024889d92a78dfd783393d51cbd5d77fc76c34e83e5bb5e6f9295a481f107"
     );
     // The retired Torii KAGEMUSHA command policy is absent from this canonical input.
     // Native proof-backend selection above does not change this separate policy input.
     assert_eq!(
         profile.policy_digest().unwrap().to_string(),
-        "cd24824ed35812f798b8c01ed965b23fdfd535795a4c402de87d0d4fd41e47a7"
+        "601147efec980ac4a4b48ddad0c068ad3c6007350e5dc99904e45a0c6ae296f3"
     );
 }
 

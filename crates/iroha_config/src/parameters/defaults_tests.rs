@@ -21,15 +21,13 @@ fn sponsor_vault_custody_account_is_canonical_and_dedicated() {
     assert_eq!(parsed, fees::sponsor_vault_custody_account_id());
     assert_ne!(parsed.to_string(), pipeline::GAS_TECH_ACCOUNT_ID);
 }
-/// The account defaults built from their keys are the retired-layout literals
-/// the defaults carried before.
-///
-/// TODO(account-id cutover): the literals regenerate with the pinned values of
-/// `specs/account_id_commitment.md` section 9.1.
+/// Keep the default literals bound to the commitments derived from the configured keys.
 #[test]
-fn account_defaults_built_from_keys_are_the_retired_literals() {
-    const GAS_TECH: &str = "sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV";
-    const SPONSOR_VAULT_CUSTODY: &str = "sorauﾛ1NｱｻｸYSafﾇｷヰc5ﾇﾄVxﾏ9jLZヱﾋzsKqurﾊﾘ9ｸ3eｴAｶD54TDT";
+fn account_defaults_match_the_pinned_commitments() {
+    const GAS_TECH: &str =
+        "soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ";
+    const SPONSOR_VAULT_CUSTODY: &str =
+        "soraQﾌcｴSYLｳaPﾊRﾑT1JｸJﾊCAFdﾖpヰCdHkﾋh7ovﾔ4HｼvDPqﾋNﾃｶﾅﾈｾﾚｶPiｴｻsGｻVJSYGK";
     assert_eq!(pipeline::gas_tech_account(), GAS_TECH);
     assert_eq!(pipeline::GAS_TECH_ACCOUNT_ID, GAS_TECH);
     assert_eq!(fees::fee_sink_account(), GAS_TECH);
@@ -127,24 +125,27 @@ fn oracle_custody_defaults_are_public_only_and_not_legacy_seeded() {
 
 #[test]
 fn genesis_fee_defaults_do_not_consume_input_decode_quota() {
-    let chain = iroha_data_model::account::address::ChainDiscriminantGuard::enter(
+    let _chain = iroha_data_model::account::address::ChainDiscriminantGuard::enter(
         super::common::chain_discriminant(),
     );
     let expected_fee_sink = AccountId::parse_encoded(fees::FEE_SINK_ACCOUNT_ID).unwrap();
     let expected_sponsor =
         AccountId::parse_encoded(fees::SPONSOR_VAULT_CUSTODY_ACCOUNT_ID).unwrap();
-    drop(chain);
     let quota = norito::DecodeLimits::new(0, 0, 0, 0, 0);
-    let policy = norito::with_decode_limits_scope(quota, fees::genesis_policy);
-    assert!(policy.successful_claim_fee_exempt_authorities.is_empty());
-    assert_eq!(policy.fee_sink_account_id, expected_fee_sink);
-    assert_eq!(policy.sponsor_vault_custody_account_id, expected_sponsor);
-    // Runtime input parsing must still enforce the same caller-owned limit.
     norito::with_decode_limits_scope(quota, || {
-        assert!(
-            AccountId::parse_encoded(fees::FEE_SINK_ACCOUNT_ID)
-                .unwrap_err()
-                .is_decode_resource_limit()
+        let policy = fees::genesis_policy();
+        assert!(policy.successful_claim_fee_exempt_authorities.is_empty());
+        assert_eq!(policy.fee_sink_account_id, expected_fee_sink);
+        assert_eq!(policy.sponsor_vault_custody_account_id, expected_sponsor);
+        // The fixed-width I105 parser uses inline storage. Check the caller's
+        // quota is still in force with an actual allocation request.
+        assert_eq!(
+            AccountId::parse_encoded(fees::FEE_SINK_ACCOUNT_ID).unwrap(),
+            expected_fee_sink
         );
+        assert!(matches!(
+            norito::core::reserve_decode_allocation(1),
+            Err(norito::Error::TotalAllocationExceeded { limit: 0, .. })
+        ));
     });
 }

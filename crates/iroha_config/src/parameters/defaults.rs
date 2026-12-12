@@ -3795,25 +3795,16 @@ pub mod nexus {
     pub mod fees {
         use iroha_data_model::account::AccountId;
         use iroha_primitives::numeric::Quantity;
-        /// Account that receives collected fees (string form).
-        ///
-        /// TODO(account-id cutover): the retired-layout literal of
-        /// [`fee_sink_account`]; only tests read it, and it goes with the
-        /// pinned literals of `specs/account_id_commitment.md` section 9.1.
+        /// Default fee sink commitment under the default chain discriminant.
         pub const FEE_SINK_ACCOUNT_ID: &str = super::pipeline::GAS_TECH_ACCOUNT_ID;
         /// Account that receives collected fees (string form): the gas
         /// technical account, built from its key.
         pub fn fee_sink_account() -> String {
             super::pipeline::gas_tech_account()
         }
-        /// Protocol account that physically custodies isolated sponsor-program vault assets.
-        ///
-        /// TODO(account-id cutover): the retired-layout literal of
-        /// [`sponsor_vault_custody_account_id`], which every default uses; only
-        /// tests read it, and it goes with the pinned literals of
-        /// `specs/account_id_commitment.md` section 9.1.
+        /// Single-key commitment of the default sponsor vault custody account.
         pub const SPONSOR_VAULT_CUSTODY_ACCOUNT_ID: &str =
-            "sorauﾛ1NｱｻｸYSafﾇｷヰc5ﾇﾄVxﾏ9jLZヱﾋzsKqurﾊﾘ9ｸ3eｴAｶD54TDT";
+            "soraQﾌcｴSYLｳaPﾊRﾑT1JｸJﾊCAFdﾖpヰCdHkﾋh7ovﾔ4HｼvDPqﾋNﾃｶﾅﾈｾﾚｶPiｴｻsGｻVJSYGK";
         /// Base fee charged per transaction.
         pub fn base_fee() -> Quantity {
             Quantity::zero()
@@ -3836,8 +3827,7 @@ pub mod nexus {
             iroha_data_model::block::consensus::RootFeePolicy {
                 fee_asset_id: fee_asset_id().parse().expect("canonical default fee asset"),
                 // Known protocol identities are constructed from their public keys.
-                // Decoding an address here would consume the caller's input quota
-                // and could panic while constructing an otherwise fallible World.
+                // This keeps genesis independent of the caller's chain context.
                 fee_sink_account_id: super::super::governance::bond_escrow_account_id(),
                 sponsor_vault_custody_account_id: sponsor_vault_custody_account_id(),
                 successful_claim_fee_exempt_authorities:
@@ -4106,14 +4096,9 @@ pub mod pipeline {
     pub const SIGNATURE_BATCH_MAX_PQC: usize = 8;
     /// BLS-specific batch size (0 disables batching).
     pub const SIGNATURE_BATCH_MAX_BLS: usize = 16;
-    /// Default gas-collection technical account identifier (encoded-only literal).
-    ///
-    /// TODO(account-id cutover): a retired-layout literal, equal to
-    /// [`gas_tech_account`] today. It stays for its readers in other crates
-    /// (`iroha_core`: `kiso.rs`, `state.rs`, `state/deserialize_world.rs`,
-    /// `pipeline/overlay.rs`, `pipeline_gas_policy/gas_admission.rs`) until
-    /// they read [`gas_tech_account`], and then goes.
-    pub const GAS_TECH_ACCOUNT_ID: &str = "sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV";
+    /// Default gas-collection account commitment under the default chain discriminant.
+    pub const GAS_TECH_ACCOUNT_ID: &str =
+        "soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ";
     /// Default gas-collection technical account: the I105 literal, under the
     /// default chain discriminant, of the single-key account of
     /// [`super::governance::BOND_ESCROW_PUBLIC_KEY`] (the published sample key

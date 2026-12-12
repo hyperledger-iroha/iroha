@@ -5340,7 +5340,7 @@ identity_private_key = "8026208F4C15E5D664DA3F13778801D23D4E89B76E94C1B94B389544
                 "governance": "parliament",
                 "version": 1,
                 "validators": [{
-                    "validator": "testﾜヰ8ｽuimdh9FﾂｦUｸﾈbﾕﾆヱMUYｴGｷﾙｹﾐRヱbﾐｷwﾄ6ﾃdDLPQﾋW496uﾙﾜFpﾈtHd4Hﾙﾎ45M1L5",
+                    "validator": "testQﾃﾕ7ﾛｴrﾉx6DXc9ﾔﾇ9ﾓｵｶsﾁ1bｶfﾓｼKﾜZTﾓwｳ2uﾘﾇﾗｿdpS3nu9ｱyXｺQLdｶzjBUXP47C",
                     "peer_id": "ea0130999C999F728B0829387F4E93732EE0479F911DE0CE1E9409C8CEA66CF99376F57DB2E709892648F222D9F4E90DB29B84"
                 }],
                 "quorum": 1
