@@ -1,7 +1,7 @@
 //! Canonical public signer roles, purpose bindings and deterministic framing.
 
 use iroha_crypto::Algorithm;
-use iroha_primitives::production_identity::is_production_identity_v1;
+use iroha_primitives::{const_vec::ConstVec, production_identity::is_production_identity_v1};
 use norito::codec::{Decode, Encode};
 use std::{fmt, str::FromStr};
 /// Maximum public signer/deployment identity length, checked before native allocation.
@@ -215,6 +215,49 @@ impl fmt::Display for SignerRoleV1 {
         formatter.write_str(self.as_str())
     }
 }
+/// An immutable Norito controller frame carried beside its account in a Musubi purpose.
+///
+/// The signer protocol carries a raw byte string. Use `ConstVec` only for storage,
+/// since its own sequence codec frames individual bytes in the compact layout.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MusubiControllerFrameV1(ConstVec<u8>);
+
+impl From<Vec<u8>> for MusubiControllerFrameV1 {
+    fn from(bytes: Vec<u8>) -> Self {
+        Self(bytes.into())
+    }
+}
+
+impl AsRef<[u8]> for MusubiControllerFrameV1 {
+    fn as_ref(&self) -> &[u8] {
+        self.0.as_ref()
+    }
+}
+
+impl norito::SerializePayload for MusubiControllerFrameV1 {
+    fn serialize(&self, writer: &mut norito::core::Encoder<'_>) -> Result<(), norito::Error> {
+        self.as_ref().serialize(writer)
+    }
+
+    fn encoded_len_hint(&self) -> Option<usize> {
+        self.as_ref().encoded_len_hint()
+    }
+
+    fn encoded_len_exact(&self) -> Option<usize> {
+        self.as_ref().encoded_len_exact()
+    }
+}
+
+impl<'a> norito::DeserializePayload<'a> for MusubiControllerFrameV1 {
+    fn deserialize(archived: &'a norito::core::Archived<Self>) -> Self {
+        Vec::<u8>::deserialize(archived.cast()).into()
+    }
+
+    fn try_deserialize(archived: &'a norito::core::Archived<Self>) -> Result<Self, norito::Error> {
+        Vec::<u8>::try_deserialize(archived.cast()).map(Self::from)
+    }
+}
+
 /// Public role-specific authority pinned into independently qualified custody.
 ///
 /// The signer service validates this value itself, so an authenticated client
@@ -296,13 +339,13 @@ pub enum SignerPurposeBindingV1 {
         provider_owner_account_id: Vec<u8>,
         /// Canonical Norito `AccountController` of the provider owner, which
         /// must control `provider_owner_account_id`.
-        provider_owner_controller: Vec<u8>,
+        provider_owner_controller: MusubiControllerFrameV1,
         /// Canonical completion-signing account identity.
         completion_signer_account_id: Vec<u8>,
         /// Canonical Norito `AccountController` of the completion signer,
         /// which must control `completion_signer_account_id`; its keys, member
         /// weights and threshold are the approval quorum.
-        completion_signer_controller: Vec<u8>,
+        completion_signer_controller: MusubiControllerFrameV1,
         /// Stable governed signing-policy identity.
         policy_id: [u8; 32],
         /// Monotonic governed policy revision.
@@ -359,9 +402,9 @@ impl SignerPurposeBindingV1 {
                 network_id[31] & 1 == 1
                     && *provider_id != [0; 32]
                     && bounded(provider_owner_account_id)
-                    && bounded(provider_owner_controller)
+                    && bounded(provider_owner_controller.as_ref())
                     && bounded(completion_signer_account_id)
-                    && bounded(completion_signer_controller)
+                    && bounded(completion_signer_controller.as_ref())
                     && *policy_id != [0; 32]
                     && *policy_digest != [0; 32]
                     && predecessor_valid
@@ -929,9 +972,9 @@ mod musubi_purpose_tests {
             network_id: [1; 32],
             provider_id: [2; 32],
             provider_owner_account_id: vec![3; 32],
-            provider_owner_controller: vec![8; 40],
+            provider_owner_controller: vec![8; 40].into(),
             completion_signer_account_id: vec![7; 32],
-            completion_signer_controller: vec![9; 40],
+            completion_signer_controller: vec![9; 40].into(),
             policy_id: [4; 32],
             policy_revision: 2,
             predecessor_digest: Some([5; 32]),
@@ -972,10 +1015,10 @@ mod musubi_purpose_tests {
                 7 => completion_signer_account_id.clear(),
                 8 => *completion_signer_account_id = vec![7; 8 * 1024 + 1],
                 9 => *provider_owner_account_id = vec![3; 8 * 1024 + 1],
-                10 => provider_owner_controller.clear(),
-                11 => *provider_owner_controller = vec![8; 8 * 1024 + 1],
-                12 => completion_signer_controller.clear(),
-                _ => *completion_signer_controller = vec![9; 8 * 1024 + 1],
+                10 => *provider_owner_controller = Vec::new().into(),
+                11 => *provider_owner_controller = vec![8; 8 * 1024 + 1].into(),
+                12 => *completion_signer_controller = Vec::new().into(),
+                _ => *completion_signer_controller = vec![9; 8 * 1024 + 1].into(),
             }
             assert!(!altered.validates_role(role));
         }
@@ -983,22 +1026,11 @@ mod musubi_purpose_tests {
 
     #[test]
     fn musubi_purpose_carries_each_controller_after_its_account() {
-        // The same variant order as `SignerPurposeBindingV1`: the Musubi variant is the twelfth,
-        // and each controller follows its account.
+        // Pin the twelfth variant independently of the production declaration
+        // and retain Vec<u8> as the wire oracle for both controller fields.
         #[derive(Encode)]
-        #[allow(dead_code)]
         enum ExpectedLayout {
-            NativeOrPromotion,
-            ReleaseManifest,
-            GovernanceDag,
-            PotrGateway,
-            PotrProvider,
-            BillingStatement,
-            EvidenceViewer,
-            StreamToken,
-            PopCredentials,
-            FinalPromotionProvenance,
-            FinalPromotionAccountTransaction,
+            #[codec(index = 11)]
             MusubiProviderAttestation {
                 network_id: [u8; 32],
                 provider_id: [u8; 32],
@@ -1016,9 +1048,9 @@ mod musubi_purpose_tests {
             network_id: [1; 32],
             provider_id: [2; 32],
             provider_owner_account_id: vec![3; 32],
-            provider_owner_controller: vec![8; 40],
+            provider_owner_controller: vec![8; 40].into(),
             completion_signer_account_id: vec![7; 32],
-            completion_signer_controller: vec![9; 40],
+            completion_signer_controller: vec![9; 40].into(),
             policy_id: [4; 32],
             policy_revision: 1,
             predecessor_digest: None,
@@ -1037,6 +1069,7 @@ mod musubi_purpose_tests {
             policy_digest: [6; 32],
         };
         assert_eq!(binding.encode(), expected.encode());
+        crate::canonical_test_support::assert_same_payload(&binding, &expected);
         // The controllers are part of the canonical binding, so any custody binding,
         // enrollment or policy digest over it covers them.
         let mut other = binding.clone();
@@ -1047,7 +1080,9 @@ mod musubi_purpose_tests {
         else {
             unreachable!()
         };
-        completion_signer_controller[0] ^= 1;
+        let mut changed = completion_signer_controller.as_ref().to_vec();
+        changed[0] ^= 1;
+        *completion_signer_controller = changed.into();
         assert_ne!(
             norito::encode_canonical(&other).unwrap(),
             norito::encode_canonical(&binding).unwrap()

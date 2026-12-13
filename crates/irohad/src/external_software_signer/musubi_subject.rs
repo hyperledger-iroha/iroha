@@ -49,9 +49,9 @@ pub(super) fn subject(binding: &SignerPurposeBindingV1) -> Result<MusubiSubjectV
         return Err(());
     }
     let owner = decode_account(provider_owner_account_id)?;
-    bind_controller(provider_owner_controller, &owner)?;
+    bind_controller(provider_owner_controller.as_ref(), &owner)?;
     let signer = decode_account(completion_signer_account_id)?;
-    let signer_controller = bind_controller(completion_signer_controller, &signer)?;
+    let signer_controller = bind_controller(completion_signer_controller.as_ref(), &signer)?;
     Ok(MusubiSubjectV1 {
         owner,
         signer,
@@ -160,6 +160,7 @@ mod tests {
     use super::*;
     use iroha_crypto::{Algorithm, KeyPair};
     use iroha_data_model::account::{MultisigMember, MultisigPolicy};
+    use sorafs_manifest::signer::protocol::MusubiControllerFrameV1;
 
     fn single(seed: u8) -> (KeyPair, AccountController) {
         let key = KeyPair::from_seed(vec![seed; 32], Algorithm::Ed25519);
@@ -187,12 +188,12 @@ mod tests {
                 &owner.account_id().expect("fixture controller commits"),
             )
             .unwrap(),
-            provider_owner_controller: norito::encode_canonical(owner).unwrap(),
+            provider_owner_controller: norito::encode_canonical(owner).unwrap().into(),
             completion_signer_account_id: norito::encode_canonical(
                 &signer.account_id().expect("fixture controller commits"),
             )
             .unwrap(),
-            completion_signer_controller: norito::encode_canonical(signer).unwrap(),
+            completion_signer_controller: norito::encode_canonical(signer).unwrap().into(),
             policy_id: [3; 32],
             policy_revision: 1,
             predecessor_digest: None,
@@ -216,7 +217,14 @@ mod tests {
         }
         unreachable!("a policy of 65,536 members is longer than the bound")
     }
-    fn controllers(binding: &mut SignerPurposeBindingV1) -> (&mut Vec<u8>, &mut Vec<u8>) {
+    fn append_byte(frame: &mut MusubiControllerFrameV1) {
+        let mut bytes = frame.as_ref().to_vec();
+        bytes.push(0);
+        *frame = bytes.into();
+    }
+    fn controllers(
+        binding: &mut SignerPurposeBindingV1,
+    ) -> (&mut MusubiControllerFrameV1, &mut MusubiControllerFrameV1) {
         let SignerPurposeBindingV1::MusubiProviderAttestation {
             provider_owner_controller,
             completion_signer_controller,
@@ -262,9 +270,9 @@ mod tests {
             };
             match which {
                 0 => provider_owner_account_id.push(0),
-                1 => provider_owner_controller.push(0),
+                1 => append_byte(provider_owner_controller),
                 2 => completion_signer_account_id.push(0),
-                _ => completion_signer_controller.push(0),
+                _ => append_byte(completion_signer_controller),
             }
             assert!(subject(&changed).is_err());
             assert!(validate_key_subject(&changed, signer_key.public_key()).is_err());
@@ -281,17 +289,17 @@ mod tests {
         let forged = multisig(1, &[(&signer_key, 1)]);
         assert_eq!(member_weight(&forged, signer_key.public_key()), Some(1));
         let mut changed = binding(&owner, &signer);
-        *controllers(&mut changed).1 = norito::encode_canonical(&forged).unwrap();
+        *controllers(&mut changed).1 = norito::encode_canonical(&forged).unwrap().into();
         assert!(subject(&changed).is_err());
         assert!(validate_key_subject(&changed, signer_key.public_key()).is_err());
         // Another account's controller, well-formed and canonical, does not control the signer.
         let mut changed = binding(&owner, &signer);
-        *controllers(&mut changed).1 = norito::encode_canonical(&other).unwrap();
+        *controllers(&mut changed).1 = norito::encode_canonical(&other).unwrap().into();
         assert!(subject(&changed).is_err());
         assert!(validate_key_subject(&changed, other_key.public_key()).is_err());
         // The owner's controller is bound too, although the owner never approves.
         let mut changed = binding(&owner, &signer);
-        *controllers(&mut changed).0 = norito::encode_canonical(&other).unwrap();
+        *controllers(&mut changed).0 = norito::encode_canonical(&other).unwrap().into();
         assert!(subject(&changed).is_err());
         assert!(validate_key_subject(&changed, signer_key.public_key()).is_err());
         // Swapping the two controllers binds neither account.

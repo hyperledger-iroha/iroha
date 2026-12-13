@@ -58,12 +58,14 @@ fn purpose(signer: &AccountController) -> SignerPurposeBindingV1 {
         network_id: *network().as_bytes(),
         provider_id: [7; 32],
         provider_owner_account_id: norito::encode_canonical(&provider_owner()).unwrap(),
-        provider_owner_controller: norito::encode_canonical(&provider_owner_controller()).unwrap(),
+        provider_owner_controller: norito::encode_canonical(&provider_owner_controller())
+            .unwrap()
+            .into(),
         completion_signer_account_id: norito::encode_canonical(
             &signer.account_id().expect("fixture controller commits"),
         )
         .unwrap(),
-        completion_signer_controller: norito::encode_canonical(signer).unwrap(),
+        completion_signer_controller: norito::encode_canonical(signer).unwrap().into(),
         policy_id: policy().policy_id,
         policy_revision: policy().revision,
         predecessor_digest: policy().predecessor_digest,
@@ -625,8 +627,8 @@ fn musubi_software_forged_controller_is_refused_before_key_import() {
         else {
             unreachable!()
         };
-        *owner_bytes = norito::encode_canonical(&owner_controller).unwrap();
-        *signer_bytes = norito::encode_canonical(&signer_controller).unwrap();
+        *owner_bytes = norito::encode_canonical(&owner_controller).unwrap().into();
+        *signer_bytes = norito::encode_canonical(&signer_controller).unwrap().into();
         let directory = parent.path().join(format!("forged-{index}"));
         let provisioning = SoftwareSignerProvisioningV1 {
             handle: format!("software://sorafs/musubi-provider-attestation/forged-{index}"),
@@ -718,8 +720,8 @@ fn musubi_forged_controller_is_refused_by_binding_validation_custody_digest_and_
         else {
             unreachable!()
         };
-        *owner_bytes = norito::encode_canonical(&owner_controller).unwrap();
-        *signer_bytes = norito::encode_canonical(&signer_controller).unwrap();
+        *owner_bytes = norito::encode_canonical(&owner_controller).unwrap().into();
+        *signer_bytes = norito::encode_canonical(&signer_controller).unwrap().into();
         assert!(forged.validate().is_err(), "forgery {index}");
         assert!(
             matches!(
