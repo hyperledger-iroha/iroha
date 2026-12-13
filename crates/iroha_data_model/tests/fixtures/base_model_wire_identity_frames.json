@@ -427,139 +427,15 @@
     "serialize_hash": "e7750716598180caf47f54f5c5de401a"
   },
   {
-    "bare_hex": "000000004a2100000000000000010001c1016801290120012601fb014301c10147011001b101d10196014f017501b4014d01d3015c01db01ef010f018601540198015b01ad01a7017801fc01bc01e8",
+    "bare_hex": "3200000000000000040186953f6ab14b6714d902594f6a164e1c6b5805d00267127a5eb5d79a2ef75beac55de698f4d3f7e01e85930cdf51f6fa",
     "case": "account/single",
     "deserialize_hash": "60e81473aed0a1276f1c5776d0f69c38",
-    "frame_hex": "4e525430000060e81473aed0a1276f1c5776d0f69c38004f00000000000000ca62eb8bc185dd4a02000000004a2100000000000000010001c1016801290120012601fb014301c10147011001b101d10196014f017501b4014d01d3015c01db01ef010f018601540198015b01ad01a7017801fc01bc01e8",
-    "json": "\"testuﾛ1Pﾚ5Sg5ﾁﾘELWUfd58ﾂQjcKVﾙﾈ9vM9L2EKﾓﾘﾍ2ﾂｴﾗH71S3C\"",
+    "frame_hex": "4e525430000060e81473aed0a1276f1c5776d0f69c38003a00000000000000fb2a8c7175b7a2ee003200000000000000040186953f6ab14b6714d902594f6a164e1c6b5805d00267127a5eb5d79a2ef75beac55de698f4d3f7e01e85930cdf51f6fa",
+    "json": "\"testQﾌRxｿcqｾﾓTﾙ1yjﾌﾈｽﾀjHﾔﾃﾌﾆｸﾂuﾛ1kbWｹjｹ76ﾒｱ9PZqﾑQmﾚ2qﾅhｻvﾛ27ﾎAVW2VX5T\"",
     "nominal": "iroha_data_model::account::model::AccountId",
     "schema": {
-      "AccountController": {
-        "Enum": [
-          {
-            "discriminant": 0,
-            "tag": "Single",
-            "type": "PublicKey"
-          },
-          {
-            "discriminant": 1,
-            "tag": "Multisig",
-            "type": "MultisigPolicy"
-          }
-        ]
-      },
       "AccountId": {
-        "Struct": [
-          {
-            "name": "controller",
-            "type": "AccountController"
-          }
-        ]
-      },
-      "Algorithm": {
-        "Enum": [
-          {
-            "discriminant": 0,
-            "tag": "Ed25519"
-          },
-          {
-            "discriminant": 1,
-            "tag": "Secp256k1"
-          },
-          {
-            "discriminant": 2,
-            "tag": "BlsNormal"
-          },
-          {
-            "discriminant": 3,
-            "tag": "BlsSmall"
-          },
-          {
-            "discriminant": 4,
-            "tag": "MlDsa"
-          },
-          {
-            "discriminant": 5,
-            "tag": "Gost3410_2012_256ParamSetA"
-          },
-          {
-            "discriminant": 6,
-            "tag": "Gost3410_2012_256ParamSetB"
-          },
-          {
-            "discriminant": 7,
-            "tag": "Gost3410_2012_256ParamSetC"
-          },
-          {
-            "discriminant": 8,
-            "tag": "Gost3410_2012_512ParamSetA"
-          },
-          {
-            "discriminant": 9,
-            "tag": "Gost3410_2012_512ParamSetB"
-          },
-          {
-            "discriminant": 10,
-            "tag": "Sm2"
-          },
-          {
-            "discriminant": 11,
-            "tag": "MlDsa87"
-          },
-          {
-            "discriminant": 12,
-            "tag": "AigisSig2Sm3"
-          }
-        ]
-      },
-      "MultisigMember": {
-        "Struct": [
-          {
-            "name": "public_key",
-            "type": "PublicKey"
-          },
-          {
-            "name": "weight",
-            "type": "u16"
-          }
-        ]
-      },
-      "MultisigPolicy": {
-        "Struct": [
-          {
-            "name": "version",
-            "type": "u8"
-          },
-          {
-            "name": "threshold",
-            "type": "u16"
-          },
-          {
-            "name": "members",
-            "type": "Vec<MultisigMember>"
-          }
-        ]
-      },
-      "PublicKey": {
-        "Struct": [
-          {
-            "name": "algorithm",
-            "type": "Algorithm"
-          },
-          {
-            "name": "payload",
-            "type": "Vec<u8>"
-          }
-        ]
-      },
-      "Vec<MultisigMember>": {
-        "Vec": "MultisigMember"
-      },
-      "Vec<u8>": {
         "Vec": "u8"
-      },
-      "u16": {
-        "Int": "FixedWidth"
       },
       "u8": {
         "Int": "FixedWidth"
@@ -567,40 +443,8 @@
     },
     "schema_identifiers": [
       {
-        "id": "AccountController",
-        "name": "AccountController"
-      },
-      {
         "id": "AccountId",
         "name": "AccountId"
-      },
-      {
-        "id": "Algorithm",
-        "name": "Algorithm"
-      },
-      {
-        "id": "ConstVec<u8>",
-        "name": "Vec<u8>"
-      },
-      {
-        "id": "MultisigMember",
-        "name": "MultisigMember"
-      },
-      {
-        "id": "MultisigPolicy",
-        "name": "MultisigPolicy"
-      },
-      {
-        "id": "PublicKey",
-        "name": "PublicKey"
-      },
-      {
-        "id": "Vec<MultisigMember>",
-        "name": "Vec<MultisigMember>"
-      },
-      {
-        "id": "u16",
-        "name": "u16"
       },
       {
         "id": "u8",
@@ -610,7 +454,7 @@
     "schema_type_id": "AccountId",
     "schema_type_name": "AccountId",
     "serialize_hash": "60e81473aed0a1276f1c5776d0f69c38",
-    "storage_key_json": "\"testuﾛ1Pﾚ5Sg5ﾁﾘELWUfd58ﾂQjcKVﾙﾈ9vM9L2EKﾓﾘﾍ2ﾂｴﾗH71S3C\""
+    "storage_key_json": "\"testQﾌRxｿcqｾﾓTﾙ1yjﾌﾈｽﾀjHﾔﾃﾌﾆｸﾂuﾛ1kbWｹjｹ76ﾒｱ9PZqﾑQmﾚ2qﾅhｻvﾛ27ﾎAVW2VX5T\""
   },
   {
     "bare_hex": "00",
@@ -621,10 +465,10 @@
     "serialize_hash": "a316a0433cccf8646ec0015d0b2d17a7"
   },
   {
-    "bare_hex": "014f000000004a2100000000000000010001c1016801290120012601fb014301c10147011001b101d10196014f017501b4014d01d3015c01db01ef010f018601540198015b01ad01a7017801fc01bc01e8",
+    "bare_hex": "013a3200000000000000040186953f6ab14b6714d902594f6a164e1c6b5805d00267127a5eb5d79a2ef75beac55de698f4d3f7e01e85930cdf51f6fa",
     "case": "account/single/option-some",
     "deserialize_hash": "a316a0433cccf8646ec0015d0b2d17a7",
-    "frame_hex": "4e5254300000a316a0433cccf8646ec0015d0b2d17a7005100000000000000f1209cb630af4cc302014f000000004a2100000000000000010001c1016801290120012601fb014301c10147011001b101d10196014f017501b4014d01d3015c01db01ef010f018601540198015b01ad01a7017801fc01bc01e8",
+    "frame_hex": "4e5254300000a316a0433cccf8646ec0015d0b2d17a7003c000000000000005b01bc27af6a6fa802013a3200000000000000040186953f6ab14b6714d902594f6a164e1c6b5805d00267127a5eb5d79a2ef75beac55de698f4d3f7e01e85930cdf51f6fa",
     "nominal": "core::option::Option<iroha_data_model::account::model::AccountId>",
     "serialize_hash": "a316a0433cccf8646ec0015d0b2d17a7"
   },
@@ -637,163 +481,39 @@
     "serialize_hash": "33676b8e5ec849d12fa83cc716d26a72"
   },
   {
-    "bare_hex": "01000000000000004f000000004a2100000000000000010001c1016801290120012601fb014301c10147011001b101d10196014f017501b4014d01d3015c01db01ef010f018601540198015b01ad01a7017801fc01bc01e8",
+    "bare_hex": "01000000000000003a3200000000000000040186953f6ab14b6714d902594f6a164e1c6b5805d00267127a5eb5d79a2ef75beac55de698f4d3f7e01e85930cdf51f6fa",
     "case": "account/single/vec-one",
     "deserialize_hash": "33676b8e5ec849d12fa83cc716d26a72",
-    "frame_hex": "4e525430000033676b8e5ec849d12fa83cc716d26a7200580000000000000018267d8feb2d439b0201000000000000004f000000004a2100000000000000010001c1016801290120012601fb014301c10147011001b101d10196014f017501b4014d01d3015c01db01ef010f018601540198015b01ad01a7017801fc01bc01e8",
+    "frame_hex": "4e525430000033676b8e5ec849d12fa83cc716d26a72004300000000000000a5a3d3816a1ec1960201000000000000003a3200000000000000040186953f6ab14b6714d902594f6a164e1c6b5805d00267127a5eb5d79a2ef75beac55de698f4d3f7e01e85930cdf51f6fa",
     "nominal": "alloc::vec::Vec<iroha_data_model::account::model::AccountId>",
     "serialize_hash": "33676b8e5ec849d12fa83cc716d26a72"
   },
   {
-    "bare_hex": "769c3bc3c6060baa30c25e40e3de8d2fa04502f32e2a14507f389a64f294df85",
+    "bare_hex": "8ae80843a069818ec18e7adeaf9eb245a6f2aa2826b79326a9d2d03317d77455",
     "case": "account/single/hash-of",
     "deserialize_hash": "5ab04c2863b1c6a49774b11fec856738",
-    "frame_hex": "4e52543000005ab04c2863b1c6a49774b11fec856738002000000000000000d5cc56100138c9e800769c3bc3c6060baa30c25e40e3de8d2fa04502f32e2a14507f389a64f294df85",
+    "frame_hex": "4e52543000005ab04c2863b1c6a49774b11fec85673800200000000000000042e95053ea82d88c008ae80843a069818ec18e7adeaf9eb245a6f2aa2826b79326a9d2d03317d77455",
     "nominal": "iroha_crypto::hash::HashOf<iroha_data_model::account::model::AccountId>",
     "serialize_hash": "5ab04c2863b1c6a49774b11fec856738"
   },
   {
-    "bare_hex": "40000000000000000174016b01850121013d01b6016901ee014101fb018c01550158019201c4013201c50168018f01dd0153018e010d01db0196018b01d801bf0131013701ff012701f4014701e1013701fe012701ea01f4016401d601b7018401100158012701f7010b016501a601d801fc01d901ef01b101780187018f01d10190012301a30106",
+    "bare_hex": "4000000000000000017b01a70113011901b0015b01da011001ed017401fd0157018e01d1018601fd019a01e501a301f5019801f901b501d5017f017e01120193012d013601ff012001dc0108019401e2016e016101e2018601c001d7010001c5019301b501ac01fa01080107014a010301d201bc01480144018501f2013001c401ac01d4014e0100",
     "case": "account/single/signature-of",
     "deserialize_hash": "34f11016c495707663d7f5d0f71b86a0",
-    "frame_hex": "4e525430000034f11016c495707663d7f5d0f71b86a000880000000000000039747f37d8f0171e0240000000000000000174016b01850121013d01b6016901ee014101fb018c01550158019201c4013201c50168018f01dd0153018e010d01db0196018b01d801bf0131013701ff012701f4014701e1013701fe012701ea01f4016401d601b7018401100158012701f7010b016501a601d801fc01d901ef01b101780187018f01d10190012301a30106",
+    "frame_hex": "4e525430000034f11016c495707663d7f5d0f71b86a0008800000000000000bd2e0676a8b6bc78024000000000000000017b01a70113011901b0015b01da011001ed017401fd0157018e01d1018601fd019a01e501a301f5019801f901b501d5017f017e01120193012d013601ff012001dc0108019401e2016e016101e2018601c001d7010001c5019301b501ac01fa01080107014a010301d201bc01480144018501f2013001c401ac01d4014e0100",
     "nominal": "iroha_crypto::signature::SignatureOf<iroha_data_model::account::model::AccountId>",
     "serialize_hash": "34f11016c495707663d7f5d0f71b86a0"
   },
   {
-    "bare_hex": "01000000ad010101020200a60102000000000000004e4a2100000000000000010001b301a10121010901420118019101f80150019d010b011901f001a701e9010b01ed0130015201d10134012701ba01cd015b01dc0123017301cf01ce018001dc0201004e4a2100000000000000010001c1016801290120012601fb014301c10147011001b101d10196014f017501b4014d01d3015c01db01ef010f018601540198015b01ad01a7017801fc01bc01e8020200",
+    "bare_hex": "32000000000000000c0055cf91f58afd172ac16c76649749dcf8ea9dd43c0e00f1757d74aa98815116bfcdbb107e2a64f1f203fbefbbd754d592",
     "case": "account/multisig",
     "deserialize_hash": "60e81473aed0a1276f1c5776d0f69c38",
-    "frame_hex": "4e525430000060e81473aed0a1276f1c5776d0f69c3800b300000000000000106c552b0a032edc0201000000ad010101020200a60102000000000000004e4a2100000000000000010001b301a10121010901420118019101f80150019d010b011901f001a701e9010b01ed0130015201d10134012701ba01cd015b01dc0123017301cf01ce018001dc0201004e4a2100000000000000010001c1016801290120012601fb014301c10147011001b101d10196014f017501b4014d01d3015c01db01ef010f018601540198015b01ad01a7017801fc01bc01e8020200",
-    "json": "\"testmYXkｿuDｦMﾆHJﾚｻbｻｸ7b5wnﾒｷﾏﾅｾﾈEｷPｿ4ｼyNｾｻ3ﾘrﾗxﾚaﾏyｵNTｾｱﾄtｻdﾚkHｽEｸRｴｶCｿ1ｲhﾄEqﾐ3xXHﾋsBk5ﾔﾋｿﾍwfKﾇﾃﾇﾉJｾA3D32A\"",
+    "frame_hex": "4e525430000060e81473aed0a1276f1c5776d0f69c38003a000000000000007cb341ca5e1522af0032000000000000000c0055cf91f58afd172ac16c76649749dcf8ea9dd43c0e00f1757d74aa98815116bfcdbb107e2a64f1f203fbefbbd754d592",
+    "json": "\"testｶpcヱﾎﾁF4ﾜﾜZｦﾄQgｶkWpﾏﾄUsiｺNv9sMﾖﾔﾖCizﾌnkqﾋ7ﾕｹzﾗtｼﾔzyｲ7BQﾖｺﾚR8PXNAL\"",
     "nominal": "iroha_data_model::account::model::AccountId",
     "schema": {
-      "AccountController": {
-        "Enum": [
-          {
-            "discriminant": 0,
-            "tag": "Single",
-            "type": "PublicKey"
-          },
-          {
-            "discriminant": 1,
-            "tag": "Multisig",
-            "type": "MultisigPolicy"
-          }
-        ]
-      },
       "AccountId": {
-        "Struct": [
-          {
-            "name": "controller",
-            "type": "AccountController"
-          }
-        ]
-      },
-      "Algorithm": {
-        "Enum": [
-          {
-            "discriminant": 0,
-            "tag": "Ed25519"
-          },
-          {
-            "discriminant": 1,
-            "tag": "Secp256k1"
-          },
-          {
-            "discriminant": 2,
-            "tag": "BlsNormal"
-          },
-          {
-            "discriminant": 3,
-            "tag": "BlsSmall"
-          },
-          {
-            "discriminant": 4,
-            "tag": "MlDsa"
-          },
-          {
-            "discriminant": 5,
-            "tag": "Gost3410_2012_256ParamSetA"
-          },
-          {
-            "discriminant": 6,
-            "tag": "Gost3410_2012_256ParamSetB"
-          },
-          {
-            "discriminant": 7,
-            "tag": "Gost3410_2012_256ParamSetC"
-          },
-          {
-            "discriminant": 8,
-            "tag": "Gost3410_2012_512ParamSetA"
-          },
-          {
-            "discriminant": 9,
-            "tag": "Gost3410_2012_512ParamSetB"
-          },
-          {
-            "discriminant": 10,
-            "tag": "Sm2"
-          },
-          {
-            "discriminant": 11,
-            "tag": "MlDsa87"
-          },
-          {
-            "discriminant": 12,
-            "tag": "AigisSig2Sm3"
-          }
-        ]
-      },
-      "MultisigMember": {
-        "Struct": [
-          {
-            "name": "public_key",
-            "type": "PublicKey"
-          },
-          {
-            "name": "weight",
-            "type": "u16"
-          }
-        ]
-      },
-      "MultisigPolicy": {
-        "Struct": [
-          {
-            "name": "version",
-            "type": "u8"
-          },
-          {
-            "name": "threshold",
-            "type": "u16"
-          },
-          {
-            "name": "members",
-            "type": "Vec<MultisigMember>"
-          }
-        ]
-      },
-      "PublicKey": {
-        "Struct": [
-          {
-            "name": "algorithm",
-            "type": "Algorithm"
-          },
-          {
-            "name": "payload",
-            "type": "Vec<u8>"
-          }
-        ]
-      },
-      "Vec<MultisigMember>": {
-        "Vec": "MultisigMember"
-      },
-      "Vec<u8>": {
         "Vec": "u8"
-      },
-      "u16": {
-        "Int": "FixedWidth"
       },
       "u8": {
         "Int": "FixedWidth"
@@ -801,40 +521,8 @@
     },
     "schema_identifiers": [
       {
-        "id": "AccountController",
-        "name": "AccountController"
-      },
-      {
         "id": "AccountId",
         "name": "AccountId"
-      },
-      {
-        "id": "Algorithm",
-        "name": "Algorithm"
-      },
-      {
-        "id": "ConstVec<u8>",
-        "name": "Vec<u8>"
-      },
-      {
-        "id": "MultisigMember",
-        "name": "MultisigMember"
-      },
-      {
-        "id": "MultisigPolicy",
-        "name": "MultisigPolicy"
-      },
-      {
-        "id": "PublicKey",
-        "name": "PublicKey"
-      },
-      {
-        "id": "Vec<MultisigMember>",
-        "name": "Vec<MultisigMember>"
-      },
-      {
-        "id": "u16",
-        "name": "u16"
       },
       {
         "id": "u8",
@@ -844,7 +532,7 @@
     "schema_type_id": "AccountId",
     "schema_type_name": "AccountId",
     "serialize_hash": "60e81473aed0a1276f1c5776d0f69c38",
-    "storage_key_json": "\"testmYXkｿuDｦMﾆHJﾚｻbｻｸ7b5wnﾒｷﾏﾅｾﾈEｷPｿ4ｼyNｾｻ3ﾘrﾗxﾚaﾏyｵNTｾｱﾄtｻdﾚkHｽEｸRｴｶCｿ1ｲhﾄEqﾐ3xXHﾋsBk5ﾔﾋｿﾍwfKﾇﾃﾇﾉJｾA3D32A\""
+    "storage_key_json": "\"testｶpcヱﾎﾁF4ﾜﾜZｦﾄQgｶkWpﾏﾄUsiｺNv9sMﾖﾔﾖCizﾌnkqﾋ7ﾕｹzﾗtｼﾔzyｲ7BQﾖｺﾚR8PXNAL\""
   },
   {
     "bare_hex": "00",
@@ -855,10 +543,10 @@
     "serialize_hash": "a316a0433cccf8646ec0015d0b2d17a7"
   },
   {
-    "bare_hex": "01b30101000000ad010101020200a60102000000000000004e4a2100000000000000010001b301a10121010901420118019101f80150019d010b011901f001a701e9010b01ed0130015201d10134012701ba01cd015b01dc0123017301cf01ce018001dc0201004e4a2100000000000000010001c1016801290120012601fb014301c10147011001b101d10196014f017501b4014d01d3015c01db01ef010f018601540198015b01ad01a7017801fc01bc01e8020200",
+    "bare_hex": "013a32000000000000000c0055cf91f58afd172ac16c76649749dcf8ea9dd43c0e00f1757d74aa98815116bfcdbb107e2a64f1f203fbefbbd754d592",
     "case": "account/multisig/option-some",
     "deserialize_hash": "a316a0433cccf8646ec0015d0b2d17a7",
-    "frame_hex": "4e5254300000a316a0433cccf8646ec0015d0b2d17a700b600000000000000824ae9ec83664d640201b30101000000ad010101020200a60102000000000000004e4a2100000000000000010001b301a10121010901420118019101f80150019d010b011901f001a701e9010b01ed0130015201d10134012701ba01cd015b01dc0123017301cf01ce018001dc0201004e4a2100000000000000010001c1016801290120012601fb014301c10147011001b101d10196014f017501b4014d01d3015c01db01ef010f018601540198015b01ad01a7017801fc01bc01e8020200",
+    "frame_hex": "4e5254300000a316a0433cccf8646ec0015d0b2d17a7003c00000000000000dc98719c84c8efe902013a32000000000000000c0055cf91f58afd172ac16c76649749dcf8ea9dd43c0e00f1757d74aa98815116bfcdbb107e2a64f1f203fbefbbd754d592",
     "nominal": "core::option::Option<iroha_data_model::account::model::AccountId>",
     "serialize_hash": "a316a0433cccf8646ec0015d0b2d17a7"
   },
@@ -871,26 +559,26 @@
     "serialize_hash": "33676b8e5ec849d12fa83cc716d26a72"
   },
   {
-    "bare_hex": "0100000000000000b30101000000ad010101020200a60102000000000000004e4a2100000000000000010001b301a10121010901420118019101f80150019d010b011901f001a701e9010b01ed0130015201d10134012701ba01cd015b01dc0123017301cf01ce018001dc0201004e4a2100000000000000010001c1016801290120012601fb014301c10147011001b101d10196014f017501b4014d01d3015c01db01ef010f018601540198015b01ad01a7017801fc01bc01e8020200",
+    "bare_hex": "01000000000000003a32000000000000000c0055cf91f58afd172ac16c76649749dcf8ea9dd43c0e00f1757d74aa98815116bfcdbb107e2a64f1f203fbefbbd754d592",
     "case": "account/multisig/vec-one",
     "deserialize_hash": "33676b8e5ec849d12fa83cc716d26a72",
-    "frame_hex": "4e525430000033676b8e5ec849d12fa83cc716d26a7200bd000000000000004aa88d729a035686020100000000000000b30101000000ad010101020200a60102000000000000004e4a2100000000000000010001b301a10121010901420118019101f80150019d010b011901f001a701e9010b01ed0130015201d10134012701ba01cd015b01dc0123017301cf01ce018001dc0201004e4a2100000000000000010001c1016801290120012601fb014301c10147011001b101d10196014f017501b4014d01d3015c01db01ef010f018601540198015b01ad01a7017801fc01bc01e8020200",
+    "frame_hex": "4e525430000033676b8e5ec849d12fa83cc716d26a72004300000000000000223a1e3a41bc41d70201000000000000003a32000000000000000c0055cf91f58afd172ac16c76649749dcf8ea9dd43c0e00f1757d74aa98815116bfcdbb107e2a64f1f203fbefbbd754d592",
     "nominal": "alloc::vec::Vec<iroha_data_model::account::model::AccountId>",
     "serialize_hash": "33676b8e5ec849d12fa83cc716d26a72"
   },
   {
-    "bare_hex": "1a97a37b0d4de2d7e123a8d4f32094e487083cce3fc6ca1aa447393b36726c47",
+    "bare_hex": "81056307a8ec5283aadefd62f50f9312c23792f1734fc545930bebf28d07c40b",
     "case": "account/multisig/hash-of",
     "deserialize_hash": "5ab04c2863b1c6a49774b11fec856738",
-    "frame_hex": "4e52543000005ab04c2863b1c6a49774b11fec8567380020000000000000002e915eab9a51a0b4001a97a37b0d4de2d7e123a8d4f32094e487083cce3fc6ca1aa447393b36726c47",
+    "frame_hex": "4e52543000005ab04c2863b1c6a49774b11fec856738002000000000000000291587eedc47c5d70081056307a8ec5283aadefd62f50f9312c23792f1734fc545930bebf28d07c40b",
     "nominal": "iroha_crypto::hash::HashOf<iroha_data_model::account::model::AccountId>",
     "serialize_hash": "5ab04c2863b1c6a49774b11fec856738"
   },
   {
-    "bare_hex": "400000000000000001780171014c01650174012e014401d80121018e015e0166011401ab015601c501fe0186012a0100018c01ba015d0106016d0112017401fc01ff016301fa01c801d901eb018a01ac01830122013101da0126010601f101f6014a010001ba011a01f4012d012d0154011a019301150186011d01d6018101eb01e9017801ba0106",
+    "bare_hex": "4000000000000000013001e201f501170133013f011b01a40172011a01b3016501e1019301f401e7019c01da01de01f701780175015901ad014f019101f70135019e01e201260192018e0185010a01630111018c0114012001150141014d015f011701110178014a014201ff014201e4011c011301d70135016f01470116012601d401420135010f",
     "case": "account/multisig/signature-of",
     "deserialize_hash": "34f11016c495707663d7f5d0f71b86a0",
-    "frame_hex": "4e525430000034f11016c495707663d7f5d0f71b86a0008800000000000000e549d3be5c4c3a3502400000000000000001780171014c01650174012e014401d80121018e015e0166011401ab015601c501fe0186012a0100018c01ba015d0106016d0112017401fc01ff016301fa01c801d901eb018a01ac01830122013101da0126010601f101f6014a010001ba011a01f4012d012d0154011a019301150186011d01d6018101eb01e9017801ba0106",
+    "frame_hex": "4e525430000034f11016c495707663d7f5d0f71b86a0008800000000000000ce06189441c34d21024000000000000000013001e201f501170133013f011b01a40172011a01b3016501e1019301f401e7019c01da01de01f701780175015901ad014f019101f70135019e01e201260192018e0185010a01630111018c0114012001150141014d015f011701110178014a014201ff014201e4011c011301d70135016f01470116012601d401420135010f",
     "nominal": "iroha_crypto::signature::SignatureOf<iroha_data_model::account::model::AccountId>",
     "serialize_hash": "34f11016c495707663d7f5d0f71b86a0"
   },
@@ -1716,11 +1404,11 @@
     "serialize_hash": "47dfabed74eaa1b6df6991bc17604e0c"
   },
   {
-    "bare_hex": "240000000000000002000120c168292026fb43c14710b1d1964f75b44dd35cdbef0f8654985bada778fcbce8",
+    "bare_hex": "3200000000000000040186953f6ab14b6714d902594f6a164e1c6b5805d00267127a5eb5d79a2ef75beac55de698f4d3f7e01e85930cdf51f6fa",
     "case": "address/single",
     "deserialize_hash": "4f8dab7e89b01a7acf0d3f29bf070524",
-    "frame_hex": "4e52543000004f8dab7e89b01a7acf0d3f29bf070524002c000000000000004aa4cfcd28b6aadc00240000000000000002000120c168292026fb43c14710b1d1964f75b44dd35cdbef0f8654985bada778fcbce8",
-    "json": "\"0x02000120c168292026fb43c14710b1d1964f75b44dd35cdbef0f8654985bada778fcbce8\"",
+    "frame_hex": "4e52543000004f8dab7e89b01a7acf0d3f29bf070524003a00000000000000fb2a8c7175b7a2ee003200000000000000040186953f6ab14b6714d902594f6a164e1c6b5805d00267127a5eb5d79a2ef75beac55de698f4d3f7e01e85930cdf51f6fa",
+    "json": "\"0x040186953f6ab14b6714d902594f6a164e1c6b5805d00267127a5eb5d79a2ef75beac55de698f4d3f7e01e85930cdf51f6fa\"",
     "nominal": "iroha_data_model::account::address::AccountAddress",
     "schema": {
       "AccountAddress": {
@@ -1753,10 +1441,10 @@
     "serialize_hash": "20f8cba1d61b8b25d828f7b2ca131bdf"
   },
   {
-    "bare_hex": "012c240000000000000002000120c168292026fb43c14710b1d1964f75b44dd35cdbef0f8654985bada778fcbce8",
+    "bare_hex": "013a3200000000000000040186953f6ab14b6714d902594f6a164e1c6b5805d00267127a5eb5d79a2ef75beac55de698f4d3f7e01e85930cdf51f6fa",
     "case": "address/single/option-some",
     "deserialize_hash": "20f8cba1d61b8b25d828f7b2ca131bdf",
-    "frame_hex": "4e525430000020f8cba1d61b8b25d828f7b2ca131bdf002e0000000000000043c953bfe8ff858702012c240000000000000002000120c168292026fb43c14710b1d1964f75b44dd35cdbef0f8654985bada778fcbce8",
+    "frame_hex": "4e525430000020f8cba1d61b8b25d828f7b2ca131bdf003c000000000000005b01bc27af6a6fa802013a3200000000000000040186953f6ab14b6714d902594f6a164e1c6b5805d00267127a5eb5d79a2ef75beac55de698f4d3f7e01e85930cdf51f6fa",
     "nominal": "core::option::Option<iroha_data_model::account::address::AccountAddress>",
     "serialize_hash": "20f8cba1d61b8b25d828f7b2ca131bdf"
   },
@@ -1769,35 +1457,35 @@
     "serialize_hash": "64ddbb7489d53be64f5b13cf6845a221"
   },
   {
-    "bare_hex": "01000000000000002c240000000000000002000120c168292026fb43c14710b1d1964f75b44dd35cdbef0f8654985bada778fcbce8",
+    "bare_hex": "01000000000000003a3200000000000000040186953f6ab14b6714d902594f6a164e1c6b5805d00267127a5eb5d79a2ef75beac55de698f4d3f7e01e85930cdf51f6fa",
     "case": "address/single/vec-one",
     "deserialize_hash": "64ddbb7489d53be64f5b13cf6845a221",
-    "frame_hex": "4e525430000064ddbb7489d53be64f5b13cf6845a221003500000000000000cb1370842a86b4f30201000000000000002c240000000000000002000120c168292026fb43c14710b1d1964f75b44dd35cdbef0f8654985bada778fcbce8",
+    "frame_hex": "4e525430000064ddbb7489d53be64f5b13cf6845a221004300000000000000a5a3d3816a1ec1960201000000000000003a3200000000000000040186953f6ab14b6714d902594f6a164e1c6b5805d00267127a5eb5d79a2ef75beac55de698f4d3f7e01e85930cdf51f6fa",
     "nominal": "alloc::vec::Vec<iroha_data_model::account::address::AccountAddress>",
     "serialize_hash": "64ddbb7489d53be64f5b13cf6845a221"
   },
   {
-    "bare_hex": "18fce870d3e21119e06685e07e72ab967cac92da1457a84cbebdbd9b49d79da3",
+    "bare_hex": "8ae80843a069818ec18e7adeaf9eb245a6f2aa2826b79326a9d2d03317d77455",
     "case": "address/single/hash-of",
     "deserialize_hash": "63b5354f50bfe5de86c2cb60895dbb38",
-    "frame_hex": "4e525430000063b5354f50bfe5de86c2cb60895dbb380020000000000000009a39d46f726acfc00018fce870d3e21119e06685e07e72ab967cac92da1457a84cbebdbd9b49d79da3",
+    "frame_hex": "4e525430000063b5354f50bfe5de86c2cb60895dbb3800200000000000000042e95053ea82d88c008ae80843a069818ec18e7adeaf9eb245a6f2aa2826b79326a9d2d03317d77455",
     "nominal": "iroha_crypto::hash::HashOf<iroha_data_model::account::address::AccountAddress>",
     "serialize_hash": "63b5354f50bfe5de86c2cb60895dbb38"
   },
   {
-    "bare_hex": "400000000000000001aa01c6018b0150018a01df01840187018b01c8014e01b8019f0182018b019c01fa01bc012f01dd01e70133018a01a00161011601cb01c6015a010201e7013f01ef011601a801e00101014001360140016b01df011701aa017101d301fe01a301f0012101f8014e01ee0103011101fd01ac01b301ee013a01ab01b7017c0107",
+    "bare_hex": "4000000000000000017b01a70113011901b0015b01da011001ed017401fd0157018e01d1018601fd019a01e501a301f5019801f901b501d5017f017e01120193012d013601ff012001dc0108019401e2016e016101e2018601c001d7010001c5019301b501ac01fa01080107014a010301d201bc01480144018501f2013001c401ac01d4014e0100",
     "case": "address/single/signature-of",
     "deserialize_hash": "fd31b45ab9341095c05e6445eb9100a6",
-    "frame_hex": "4e5254300000fd31b45ab9341095c05e6445eb9100a6008800000000000000401636b853434b3702400000000000000001aa01c6018b0150018a01df01840187018b01c8014e01b8019f0182018b019c01fa01bc012f01dd01e70133018a01a00161011601cb01c6015a010201e7013f01ef011601a801e00101014001360140016b01df011701aa017101d301fe01a301f0012101f8014e01ee0103011101fd01ac01b301ee013a01ab01b7017c0107",
+    "frame_hex": "4e5254300000fd31b45ab9341095c05e6445eb9100a6008800000000000000bd2e0676a8b6bc78024000000000000000017b01a70113011901b0015b01da011001ed017401fd0157018e01d1018601fd019a01e501a301f5019801f901b501d5017f017e01120193012d013601ff012001dc0108019401e2016e016101e2018601c001d7010001c5019301b501ac01fa01080107014a010301d201bc01480144018501f2013001c401ac01d4014e0100",
     "nominal": "iroha_crypto::signature::SignatureOf<iroha_data_model::account::address::AccountAddress>",
     "serialize_hash": "fd31b45ab9341095c05e6445eb9100a6"
   },
   {
-    "bare_hex": "51000000000000000a0101000200020100010020b3a12109421891f8509d0b19f0a7e90bed3052d13427bacd5bdc2373cfce80dc0100020020c168292026fb43c14710b1d1964f75b44dd35cdbef0f8654985bada778fcbce8",
+    "bare_hex": "32000000000000000c0055cf91f58afd172ac16c76649749dcf8ea9dd43c0e00f1757d74aa98815116bfcdbb107e2a64f1f203fbefbbd754d592",
     "case": "address/multisig",
     "deserialize_hash": "4f8dab7e89b01a7acf0d3f29bf070524",
-    "frame_hex": "4e52543000004f8dab7e89b01a7acf0d3f29bf07052400590000000000000057dd430990e174560051000000000000000a0101000200020100010020b3a12109421891f8509d0b19f0a7e90bed3052d13427bacd5bdc2373cfce80dc0100020020c168292026fb43c14710b1d1964f75b44dd35cdbef0f8654985bada778fcbce8",
-    "json": "\"0x0a0101000200020100010020b3a12109421891f8509d0b19f0a7e90bed3052d13427bacd5bdc2373cfce80dc0100020020c168292026fb43c14710b1d1964f75b44dd35cdbef0f8654985bada778fcbce8\"",
+    "frame_hex": "4e52543000004f8dab7e89b01a7acf0d3f29bf070524003a000000000000007cb341ca5e1522af0032000000000000000c0055cf91f58afd172ac16c76649749dcf8ea9dd43c0e00f1757d74aa98815116bfcdbb107e2a64f1f203fbefbbd754d592",
+    "json": "\"0x0c0055cf91f58afd172ac16c76649749dcf8ea9dd43c0e00f1757d74aa98815116bfcdbb107e2a64f1f203fbefbbd754d592\"",
     "nominal": "iroha_data_model::account::address::AccountAddress",
     "schema": {
       "AccountAddress": {
@@ -1830,10 +1518,10 @@
     "serialize_hash": "20f8cba1d61b8b25d828f7b2ca131bdf"
   },
   {
-    "bare_hex": "015951000000000000000a0101000200020100010020b3a12109421891f8509d0b19f0a7e90bed3052d13427bacd5bdc2373cfce80dc0100020020c168292026fb43c14710b1d1964f75b44dd35cdbef0f8654985bada778fcbce8",
+    "bare_hex": "013a32000000000000000c0055cf91f58afd172ac16c76649749dcf8ea9dd43c0e00f1757d74aa98815116bfcdbb107e2a64f1f203fbefbbd754d592",
     "case": "address/multisig/option-some",
     "deserialize_hash": "20f8cba1d61b8b25d828f7b2ca131bdf",
-    "frame_hex": "4e525430000020f8cba1d61b8b25d828f7b2ca131bdf005b000000000000003eb88baa5f241cc702015951000000000000000a0101000200020100010020b3a12109421891f8509d0b19f0a7e90bed3052d13427bacd5bdc2373cfce80dc0100020020c168292026fb43c14710b1d1964f75b44dd35cdbef0f8654985bada778fcbce8",
+    "frame_hex": "4e525430000020f8cba1d61b8b25d828f7b2ca131bdf003c00000000000000dc98719c84c8efe902013a32000000000000000c0055cf91f58afd172ac16c76649749dcf8ea9dd43c0e00f1757d74aa98815116bfcdbb107e2a64f1f203fbefbbd754d592",
     "nominal": "core::option::Option<iroha_data_model::account::address::AccountAddress>",
     "serialize_hash": "20f8cba1d61b8b25d828f7b2ca131bdf"
   },
@@ -1846,26 +1534,26 @@
     "serialize_hash": "64ddbb7489d53be64f5b13cf6845a221"
   },
   {
-    "bare_hex": "01000000000000005951000000000000000a0101000200020100010020b3a12109421891f8509d0b19f0a7e90bed3052d13427bacd5bdc2373cfce80dc0100020020c168292026fb43c14710b1d1964f75b44dd35cdbef0f8654985bada778fcbce8",
+    "bare_hex": "01000000000000003a32000000000000000c0055cf91f58afd172ac16c76649749dcf8ea9dd43c0e00f1757d74aa98815116bfcdbb107e2a64f1f203fbefbbd754d592",
     "case": "address/multisig/vec-one",
     "deserialize_hash": "64ddbb7489d53be64f5b13cf6845a221",
-    "frame_hex": "4e525430000064ddbb7489d53be64f5b13cf6845a2210062000000000000009a4d14cf4233644b0201000000000000005951000000000000000a0101000200020100010020b3a12109421891f8509d0b19f0a7e90bed3052d13427bacd5bdc2373cfce80dc0100020020c168292026fb43c14710b1d1964f75b44dd35cdbef0f8654985bada778fcbce8",
+    "frame_hex": "4e525430000064ddbb7489d53be64f5b13cf6845a221004300000000000000223a1e3a41bc41d70201000000000000003a32000000000000000c0055cf91f58afd172ac16c76649749dcf8ea9dd43c0e00f1757d74aa98815116bfcdbb107e2a64f1f203fbefbbd754d592",
     "nominal": "alloc::vec::Vec<iroha_data_model::account::address::AccountAddress>",
     "serialize_hash": "64ddbb7489d53be64f5b13cf6845a221"
   },
   {
-    "bare_hex": "0e4ac55d53c7d18314b2177286e49b2751fec44592f9838ffbdae893a3c1bc17",
+    "bare_hex": "81056307a8ec5283aadefd62f50f9312c23792f1734fc545930bebf28d07c40b",
     "case": "address/multisig/hash-of",
     "deserialize_hash": "63b5354f50bfe5de86c2cb60895dbb38",
-    "frame_hex": "4e525430000063b5354f50bfe5de86c2cb60895dbb38002000000000000000d47cdeae28f2a6fb000e4ac55d53c7d18314b2177286e49b2751fec44592f9838ffbdae893a3c1bc17",
+    "frame_hex": "4e525430000063b5354f50bfe5de86c2cb60895dbb38002000000000000000291587eedc47c5d70081056307a8ec5283aadefd62f50f9312c23792f1734fc545930bebf28d07c40b",
     "nominal": "iroha_crypto::hash::HashOf<iroha_data_model::account::address::AccountAddress>",
     "serialize_hash": "63b5354f50bfe5de86c2cb60895dbb38"
   },
   {
-    "bare_hex": "400000000000000001be019e01b00160012d010b010c019001ec010e0182016801c201cf01ef0132012501e4011e010301240100010a010c019b019301ac01720114017101d001c901e00155015c01c401e2017201ec01760191013d01930174013f013e0185010301c40154012501c2011b01f701d001720121017f01c801f201a501d901da0108",
+    "bare_hex": "4000000000000000013001e201f501170133013f011b01a40172011a01b3016501e1019301f401e7019c01da01de01f701780175015901ad014f019101f70135019e01e201260192018e0185010a01630111018c0114012001150141014d015f011701110178014a014201ff014201e4011c011301d70135016f01470116012601d401420135010f",
     "case": "address/multisig/signature-of",
     "deserialize_hash": "fd31b45ab9341095c05e6445eb9100a6",
-    "frame_hex": "4e5254300000fd31b45ab9341095c05e6445eb9100a6008800000000000000f022fd512d7f53e102400000000000000001be019e01b00160012d010b010c019001ec010e0182016801c201cf01ef0132012501e4011e010301240100010a010c019b019301ac01720114017101d001c901e00155015c01c401e2017201ec01760191013d01930174013f013e0185010301c40154012501c2011b01f701d001720121017f01c801f201a501d901da0108",
+    "frame_hex": "4e5254300000fd31b45ab9341095c05e6445eb9100a6008800000000000000ce06189441c34d21024000000000000000013001e201f501170133013f011b01a40172011a01b3016501e1019301f401e7019c01da01de01f701780175015901ad014f019101f70135019e01e201260192018e0185010a01630111018c0114012001150141014d015f011701110178014a014201ff014201e4011c011301d70135016f01470116012601d401420135010f",
     "nominal": "iroha_crypto::signature::SignatureOf<iroha_data_model::account::address::AccountAddress>",
     "serialize_hash": "fd31b45ab9341095c05e6445eb9100a6"
   },
@@ -2241,90 +1929,15 @@
     "serialize_hash": "ac687ad7364d7d35a72f5fc6af6ddcd7"
   },
   {
-    "bare_hex": "4f000000004a2100000000000000010001c1016801290120012601fb014301c10147011001b101d10196014f017501b4014d01d3015c01db01ef010f018601540198015b01ad01a7017801fc01bc01e8200136013c01bd01e701f401ae014d01f4019f01c801020182011e01a2019301e10400000000",
+    "bare_hex": "3a3200000000000000040186953f6ab14b6714d902594f6a164e1c6b5805d00267127a5eb5d79a2ef75beac55de698f4d3f7e01e85930cdf51f6fa200136013c01bd01e701f401ae014d01f4019f01c801020182011e01a2019301e10400000000",
     "case": "asset/global",
     "deserialize_hash": "b9de622a568f518ac1422d7912703900",
-    "frame_hex": "4e5254300000b9de622a568f518ac1422d79127039000076000000000000007a606724396d3600024f000000004a2100000000000000010001c1016801290120012601fb014301c10147011001b101d10196014f017501b4014d01d3015c01db01ef010f018601540198015b01ad01a7017801fc01bc01e8200136013c01bd01e701f401ae014d01f4019f01c801020182011e01a2019301e10400000000",
-    "json": "\"5KgdmwFZKnsbF7SwCLEBNtmYU7o8#testuﾛ1Pﾚ5Sg5ﾁﾘELWUfd58ﾂQjcKVﾙﾈ9vM9L2EKﾓﾘﾍ2ﾂｴﾗH71S3C\"",
+    "frame_hex": "4e5254300000b9de622a568f518ac1422d79127039000061000000000000006e8991711d541120023a3200000000000000040186953f6ab14b6714d902594f6a164e1c6b5805d00267127a5eb5d79a2ef75beac55de698f4d3f7e01e85930cdf51f6fa200136013c01bd01e701f401ae014d01f4019f01c801020182011e01a2019301e10400000000",
+    "json": "\"5KgdmwFZKnsbF7SwCLEBNtmYU7o8#testQﾌRxｿcqｾﾓTﾙ1yjﾌﾈｽﾀjHﾔﾃﾌﾆｸﾂuﾛ1kbWｹjｹ76ﾒｱ9PZqﾑQmﾚ2qﾅhｻvﾛ27ﾎAVW2VX5T\"",
     "nominal": "iroha_data_model::asset::id::model::AssetId",
     "schema": {
-      "AccountController": {
-        "Enum": [
-          {
-            "discriminant": 0,
-            "tag": "Single",
-            "type": "PublicKey"
-          },
-          {
-            "discriminant": 1,
-            "tag": "Multisig",
-            "type": "MultisigPolicy"
-          }
-        ]
-      },
       "AccountId": {
-        "Struct": [
-          {
-            "name": "controller",
-            "type": "AccountController"
-          }
-        ]
-      },
-      "Algorithm": {
-        "Enum": [
-          {
-            "discriminant": 0,
-            "tag": "Ed25519"
-          },
-          {
-            "discriminant": 1,
-            "tag": "Secp256k1"
-          },
-          {
-            "discriminant": 2,
-            "tag": "BlsNormal"
-          },
-          {
-            "discriminant": 3,
-            "tag": "BlsSmall"
-          },
-          {
-            "discriminant": 4,
-            "tag": "MlDsa"
-          },
-          {
-            "discriminant": 5,
-            "tag": "Gost3410_2012_256ParamSetA"
-          },
-          {
-            "discriminant": 6,
-            "tag": "Gost3410_2012_256ParamSetB"
-          },
-          {
-            "discriminant": 7,
-            "tag": "Gost3410_2012_256ParamSetC"
-          },
-          {
-            "discriminant": 8,
-            "tag": "Gost3410_2012_512ParamSetA"
-          },
-          {
-            "discriminant": 9,
-            "tag": "Gost3410_2012_512ParamSetB"
-          },
-          {
-            "discriminant": 10,
-            "tag": "Sm2"
-          },
-          {
-            "discriminant": 11,
-            "tag": "MlDsa87"
-          },
-          {
-            "discriminant": 12,
-            "tag": "AigisSig2Sm3"
-          }
-        ]
+        "Vec": "u8"
       },
       "Array<u8, 16>": {
         "Array": {
@@ -2370,55 +1983,6 @@
         ]
       },
       "DataSpaceId": "u64",
-      "MultisigMember": {
-        "Struct": [
-          {
-            "name": "public_key",
-            "type": "PublicKey"
-          },
-          {
-            "name": "weight",
-            "type": "u16"
-          }
-        ]
-      },
-      "MultisigPolicy": {
-        "Struct": [
-          {
-            "name": "version",
-            "type": "u8"
-          },
-          {
-            "name": "threshold",
-            "type": "u16"
-          },
-          {
-            "name": "members",
-            "type": "Vec<MultisigMember>"
-          }
-        ]
-      },
-      "PublicKey": {
-        "Struct": [
-          {
-            "name": "algorithm",
-            "type": "Algorithm"
-          },
-          {
-            "name": "payload",
-            "type": "Vec<u8>"
-          }
-        ]
-      },
-      "Vec<MultisigMember>": {
-        "Vec": "MultisigMember"
-      },
-      "Vec<u8>": {
-        "Vec": "u8"
-      },
-      "u16": {
-        "Int": "FixedWidth"
-      },
       "u64": {
         "Int": "FixedWidth"
       },
@@ -2428,16 +1992,8 @@
     },
     "schema_identifiers": [
       {
-        "id": "AccountController",
-        "name": "AccountController"
-      },
-      {
         "id": "AccountId",
         "name": "AccountId"
-      },
-      {
-        "id": "Algorithm",
-        "name": "Algorithm"
       },
       {
         "id": "Array<u8, 16>",
@@ -2456,32 +2012,8 @@
         "name": "AssetId"
       },
       {
-        "id": "ConstVec<u8>",
-        "name": "Vec<u8>"
-      },
-      {
         "id": "DataSpaceId",
         "name": "DataSpaceId"
-      },
-      {
-        "id": "MultisigMember",
-        "name": "MultisigMember"
-      },
-      {
-        "id": "MultisigPolicy",
-        "name": "MultisigPolicy"
-      },
-      {
-        "id": "PublicKey",
-        "name": "PublicKey"
-      },
-      {
-        "id": "Vec<MultisigMember>",
-        "name": "Vec<MultisigMember>"
-      },
-      {
-        "id": "u16",
-        "name": "u16"
       },
       {
         "id": "u64",
@@ -2495,7 +2027,7 @@
     "schema_type_id": "AssetId",
     "schema_type_name": "AssetId",
     "serialize_hash": "b9de622a568f518ac1422d7912703900",
-    "storage_key_json": "\"5KgdmwFZKnsbF7SwCLEBNtmYU7o8#testuﾛ1Pﾚ5Sg5ﾁﾘELWUfd58ﾂQjcKVﾙﾈ9vM9L2EKﾓﾘﾍ2ﾂｴﾗH71S3C\""
+    "storage_key_json": "\"5KgdmwFZKnsbF7SwCLEBNtmYU7o8#testQﾌRxｿcqｾﾓTﾙ1yjﾌﾈｽﾀjHﾔﾃﾌﾆｸﾂuﾛ1kbWｹjｹ76ﾒｱ9PZqﾑQmﾚ2qﾅhｻvﾛ27ﾎAVW2VX5T\""
   },
   {
     "bare_hex": "00",
@@ -2506,10 +2038,10 @@
     "serialize_hash": "d6937eed24361b42e8ea6e54f05fa36d"
   },
   {
-    "bare_hex": "01764f000000004a2100000000000000010001c1016801290120012601fb014301c10147011001b101d10196014f017501b4014d01d3015c01db01ef010f018601540198015b01ad01a7017801fc01bc01e8200136013c01bd01e701f401ae014d01f4019f01c801020182011e01a2019301e10400000000",
+    "bare_hex": "01613a3200000000000000040186953f6ab14b6714d902594f6a164e1c6b5805d00267127a5eb5d79a2ef75beac55de698f4d3f7e01e85930cdf51f6fa200136013c01bd01e701f401ae014d01f4019f01c801020182011e01a2019301e10400000000",
     "case": "asset/global/option-some",
     "deserialize_hash": "d6937eed24361b42e8ea6e54f05fa36d",
-    "frame_hex": "4e5254300000d6937eed24361b42e8ea6e54f05fa36d00780000000000000035e0dd1e9dd9c47a0201764f000000004a2100000000000000010001c1016801290120012601fb014301c10147011001b101d10196014f017501b4014d01d3015c01db01ef010f018601540198015b01ad01a7017801fc01bc01e8200136013c01bd01e701f401ae014d01f4019f01c801020182011e01a2019301e10400000000",
+    "frame_hex": "4e5254300000d6937eed24361b42e8ea6e54f05fa36d006300000000000000eba503412985b1680201613a3200000000000000040186953f6ab14b6714d902594f6a164e1c6b5805d00267127a5eb5d79a2ef75beac55de698f4d3f7e01e85930cdf51f6fa200136013c01bd01e701f401ae014d01f4019f01c801020182011e01a2019301e10400000000",
     "nominal": "core::option::Option<iroha_data_model::asset::id::model::AssetId>",
     "serialize_hash": "d6937eed24361b42e8ea6e54f05fa36d"
   },
@@ -2522,114 +2054,39 @@
     "serialize_hash": "f9e4bbecdc105f229910ec969a2899cf"
   },
   {
-    "bare_hex": "0100000000000000764f000000004a2100000000000000010001c1016801290120012601fb014301c10147011001b101d10196014f017501b4014d01d3015c01db01ef010f018601540198015b01ad01a7017801fc01bc01e8200136013c01bd01e701f401ae014d01f4019f01c801020182011e01a2019301e10400000000",
+    "bare_hex": "0100000000000000613a3200000000000000040186953f6ab14b6714d902594f6a164e1c6b5805d00267127a5eb5d79a2ef75beac55de698f4d3f7e01e85930cdf51f6fa200136013c01bd01e701f401ae014d01f4019f01c801020182011e01a2019301e10400000000",
     "case": "asset/global/vec-one",
     "deserialize_hash": "f9e4bbecdc105f229910ec969a2899cf",
-    "frame_hex": "4e5254300000f9e4bbecdc105f229910ec969a2899cf007f000000000000001a4504de2d39c9e4020100000000000000764f000000004a2100000000000000010001c1016801290120012601fb014301c10147011001b101d10196014f017501b4014d01d3015c01db01ef010f018601540198015b01ad01a7017801fc01bc01e8200136013c01bd01e701f401ae014d01f4019f01c801020182011e01a2019301e10400000000",
+    "frame_hex": "4e5254300000f9e4bbecdc105f229910ec969a2899cf006a000000000000005395a2a59f179f0f020100000000000000613a3200000000000000040186953f6ab14b6714d902594f6a164e1c6b5805d00267127a5eb5d79a2ef75beac55de698f4d3f7e01e85930cdf51f6fa200136013c01bd01e701f401ae014d01f4019f01c801020182011e01a2019301e10400000000",
     "nominal": "alloc::vec::Vec<iroha_data_model::asset::id::model::AssetId>",
     "serialize_hash": "f9e4bbecdc105f229910ec969a2899cf"
   },
   {
-    "bare_hex": "844832076b777953333fa92f7b6578a661c741aaa168e1315a3edd8ceaf8df97",
+    "bare_hex": "a9da99886db9ff9e9641a2272e8258852be46952e9186993d83d4ebca1468039",
     "case": "asset/global/hash-of",
     "deserialize_hash": "731797df7fdc6279353bf75169839e42",
-    "frame_hex": "4e5254300000731797df7fdc6279353bf75169839e42002000000000000000328ffd7d7778532f00844832076b777953333fa92f7b6578a661c741aaa168e1315a3edd8ceaf8df97",
+    "frame_hex": "4e5254300000731797df7fdc6279353bf75169839e42002000000000000000a5d6299dda8def8c00a9da99886db9ff9e9641a2272e8258852be46952e9186993d83d4ebca1468039",
     "nominal": "iroha_crypto::hash::HashOf<iroha_data_model::asset::id::model::AssetId>",
     "serialize_hash": "731797df7fdc6279353bf75169839e42"
   },
   {
-    "bare_hex": "40000000000000000169015a0188011701eb0188010f01030172014f01e40124018901fc013c0190010701ee0168010c011d0115010a019d01a10130011a01b00175018d014e0121016c012c01af01f201c6018c012b011f016d015401fe019f013e01950105012101b00134013501ab016001b0017b0198010d01f401c2016401ad011901d10109",
+    "bare_hex": "4000000000000000017501f4013f016e010f016a01ec011d01770186019e01300109019c01c401d00145010701cf01a1017201b901ad016601b5019d010201fe013e011701df011201d301600138015701be017e01f101c801fb019801b3015801170176015e019e01af011901be015c018801de01fb01e401af013b013e016901eb01ed010b0105",
     "case": "asset/global/signature-of",
     "deserialize_hash": "2e3fc7139cbdc8adce1498505984444e",
-    "frame_hex": "4e52543000002e3fc7139cbdc8adce1498505984444e00880000000000000082d9ae84d1ef15fc0240000000000000000169015a0188011701eb0188010f01030172014f01e40124018901fc013c0190010701ee0168010c011d0115010a019d01a10130011a01b00175018d014e0121016c012c01af01f201c6018c012b011f016d015401fe019f013e01950105012101b00134013501ab016001b0017b0198010d01f401c2016401ad011901d10109",
+    "frame_hex": "4e52543000002e3fc7139cbdc8adce1498505984444e0088000000000000001778459914e8e0fd024000000000000000017501f4013f016e010f016a01ec011d01770186019e01300109019c01c401d00145010701cf01a1017201b901ad016601b5019d010201fe013e011701df011201d301600138015701be017e01f101c801fb019801b3015801170176015e019e01af011901be015c018801de01fb01e401af013b013e016901eb01ed010b0105",
     "nominal": "iroha_crypto::signature::SignatureOf<iroha_data_model::asset::id::model::AssetId>",
     "serialize_hash": "2e3fc7139cbdc8adce1498505984444e"
   },
   {
-    "bare_hex": "b30101000000ad010101020200a60102000000000000004e4a2100000000000000010001b301a10121010901420118019101f80150019d010b011901f001a701e9010b01ed0130015201d10134012701ba01cd015b01dc0123017301cf01ce018001dc0201004e4a2100000000000000010001c1016801290120012601fb014301c10147011001b101d10196014f017501b4014d01d3015c01db01ef010f018601540198015b01ad01a7017801fc01bc01e8020200200136013c01bd01e701f401ae014d01f4019f01c801020182011e01a2019301e10e0100000009080700000000000000",
+    "bare_hex": "3a32000000000000000c0055cf91f58afd172ac16c76649749dcf8ea9dd43c0e00f1757d74aa98815116bfcdbb107e2a64f1f203fbefbbd754d592200136013c01bd01e701f401ae014d01f4019f01c801020182011e01a2019301e10e0100000009080700000000000000",
     "case": "asset/dataspace",
     "deserialize_hash": "b9de622a568f518ac1422d7912703900",
-    "frame_hex": "4e5254300000b9de622a568f518ac1422d791270390000e500000000000000422791ee66b4504e02b30101000000ad010101020200a60102000000000000004e4a2100000000000000010001b301a10121010901420118019101f80150019d010b011901f001a701e9010b01ed0130015201d10134012701ba01cd015b01dc0123017301cf01ce018001dc0201004e4a2100000000000000010001c1016801290120012601fb014301c10147011001b101d10196014f017501b4014d01d3015c01db01ef010f018601540198015b01ad01a7017801fc01bc01e8020200200136013c01bd01e701f401ae014d01f4019f01c801020182011e01a2019301e10e0100000009080700000000000000",
-    "json": "\"5KgdmwFZKnsbF7SwCLEBNtmYU7o8#testmYXkｿuDｦMﾆHJﾚｻbｻｸ7b5wnﾒｷﾏﾅｾﾈEｷPｿ4ｼyNｾｻ3ﾘrﾗxﾚaﾏyｵNTｾｱﾄtｻdﾚkHｽEｸRｴｶCｿ1ｲhﾄEqﾐ3xXHﾋsBk5ﾔﾋｿﾍwfKﾇﾃﾇﾉJｾA3D32A#dataspace:7\"",
+    "frame_hex": "4e5254300000b9de622a568f518ac1422d7912703900006b00000000000000c5118e4f70eb20a9023a32000000000000000c0055cf91f58afd172ac16c76649749dcf8ea9dd43c0e00f1757d74aa98815116bfcdbb107e2a64f1f203fbefbbd754d592200136013c01bd01e701f401ae014d01f4019f01c801020182011e01a2019301e10e0100000009080700000000000000",
+    "json": "\"5KgdmwFZKnsbF7SwCLEBNtmYU7o8#testｶpcヱﾎﾁF4ﾜﾜZｦﾄQgｶkWpﾏﾄUsiｺNv9sMﾖﾔﾖCizﾌnkqﾋ7ﾕｹzﾗtｼﾔzyｲ7BQﾖｺﾚR8PXNAL#dataspace:7\"",
     "nominal": "iroha_data_model::asset::id::model::AssetId",
     "schema": {
-      "AccountController": {
-        "Enum": [
-          {
-            "discriminant": 0,
-            "tag": "Single",
-            "type": "PublicKey"
-          },
-          {
-            "discriminant": 1,
-            "tag": "Multisig",
-            "type": "MultisigPolicy"
-          }
-        ]
-      },
       "AccountId": {
-        "Struct": [
-          {
-            "name": "controller",
-            "type": "AccountController"
-          }
-        ]
-      },
-      "Algorithm": {
-        "Enum": [
-          {
-            "discriminant": 0,
-            "tag": "Ed25519"
-          },
-          {
-            "discriminant": 1,
-            "tag": "Secp256k1"
-          },
-          {
-            "discriminant": 2,
-            "tag": "BlsNormal"
-          },
-          {
-            "discriminant": 3,
-            "tag": "BlsSmall"
-          },
-          {
-            "discriminant": 4,
-            "tag": "MlDsa"
-          },
-          {
-            "discriminant": 5,
-            "tag": "Gost3410_2012_256ParamSetA"
-          },
-          {
-            "discriminant": 6,
-            "tag": "Gost3410_2012_256ParamSetB"
-          },
-          {
-            "discriminant": 7,
-            "tag": "Gost3410_2012_256ParamSetC"
-          },
-          {
-            "discriminant": 8,
-            "tag": "Gost3410_2012_512ParamSetA"
-          },
-          {
-            "discriminant": 9,
-            "tag": "Gost3410_2012_512ParamSetB"
-          },
-          {
-            "discriminant": 10,
-            "tag": "Sm2"
-          },
-          {
-            "discriminant": 11,
-            "tag": "MlDsa87"
-          },
-          {
-            "discriminant": 12,
-            "tag": "AigisSig2Sm3"
-          }
-        ]
+        "Vec": "u8"
       },
       "Array<u8, 16>": {
         "Array": {
@@ -2675,55 +2132,6 @@
         ]
       },
       "DataSpaceId": "u64",
-      "MultisigMember": {
-        "Struct": [
-          {
-            "name": "public_key",
-            "type": "PublicKey"
-          },
-          {
-            "name": "weight",
-            "type": "u16"
-          }
-        ]
-      },
-      "MultisigPolicy": {
-        "Struct": [
-          {
-            "name": "version",
-            "type": "u8"
-          },
-          {
-            "name": "threshold",
-            "type": "u16"
-          },
-          {
-            "name": "members",
-            "type": "Vec<MultisigMember>"
-          }
-        ]
-      },
-      "PublicKey": {
-        "Struct": [
-          {
-            "name": "algorithm",
-            "type": "Algorithm"
-          },
-          {
-            "name": "payload",
-            "type": "Vec<u8>"
-          }
-        ]
-      },
-      "Vec<MultisigMember>": {
-        "Vec": "MultisigMember"
-      },
-      "Vec<u8>": {
-        "Vec": "u8"
-      },
-      "u16": {
-        "Int": "FixedWidth"
-      },
       "u64": {
         "Int": "FixedWidth"
       },
@@ -2733,16 +2141,8 @@
     },
     "schema_identifiers": [
       {
-        "id": "AccountController",
-        "name": "AccountController"
-      },
-      {
         "id": "AccountId",
         "name": "AccountId"
-      },
-      {
-        "id": "Algorithm",
-        "name": "Algorithm"
       },
       {
         "id": "Array<u8, 16>",
@@ -2761,32 +2161,8 @@
         "name": "AssetId"
       },
       {
-        "id": "ConstVec<u8>",
-        "name": "Vec<u8>"
-      },
-      {
         "id": "DataSpaceId",
         "name": "DataSpaceId"
-      },
-      {
-        "id": "MultisigMember",
-        "name": "MultisigMember"
-      },
-      {
-        "id": "MultisigPolicy",
-        "name": "MultisigPolicy"
-      },
-      {
-        "id": "PublicKey",
-        "name": "PublicKey"
-      },
-      {
-        "id": "Vec<MultisigMember>",
-        "name": "Vec<MultisigMember>"
-      },
-      {
-        "id": "u16",
-        "name": "u16"
       },
       {
         "id": "u64",
@@ -2800,7 +2176,7 @@
     "schema_type_id": "AssetId",
     "schema_type_name": "AssetId",
     "serialize_hash": "b9de622a568f518ac1422d7912703900",
-    "storage_key_json": "\"5KgdmwFZKnsbF7SwCLEBNtmYU7o8#testmYXkｿuDｦMﾆHJﾚｻbｻｸ7b5wnﾒｷﾏﾅｾﾈEｷPｿ4ｼyNｾｻ3ﾘrﾗxﾚaﾏyｵNTｾｱﾄtｻdﾚkHｽEｸRｴｶCｿ1ｲhﾄEqﾐ3xXHﾋsBk5ﾔﾋｿﾍwfKﾇﾃﾇﾉJｾA3D32A#dataspace:7\""
+    "storage_key_json": "\"5KgdmwFZKnsbF7SwCLEBNtmYU7o8#testｶpcヱﾎﾁF4ﾜﾜZｦﾄQgｶkWpﾏﾄUsiｺNv9sMﾖﾔﾖCizﾌnkqﾋ7ﾕｹzﾗtｼﾔzyｲ7BQﾖｺﾚR8PXNAL#dataspace:7\""
   },
   {
     "bare_hex": "00",
@@ -2811,10 +2187,10 @@
     "serialize_hash": "d6937eed24361b42e8ea6e54f05fa36d"
   },
   {
-    "bare_hex": "01e501b30101000000ad010101020200a60102000000000000004e4a2100000000000000010001b301a10121010901420118019101f80150019d010b011901f001a701e9010b01ed0130015201d10134012701ba01cd015b01dc0123017301cf01ce018001dc0201004e4a2100000000000000010001c1016801290120012601fb014301c10147011001b101d10196014f017501b4014d01d3015c01db01ef010f018601540198015b01ad01a7017801fc01bc01e8020200200136013c01bd01e701f401ae014d01f4019f01c801020182011e01a2019301e10e0100000009080700000000000000",
+    "bare_hex": "016b3a32000000000000000c0055cf91f58afd172ac16c76649749dcf8ea9dd43c0e00f1757d74aa98815116bfcdbb107e2a64f1f203fbefbbd754d592200136013c01bd01e701f401ae014d01f4019f01c801020182011e01a2019301e10e0100000009080700000000000000",
     "case": "asset/dataspace/option-some",
     "deserialize_hash": "d6937eed24361b42e8ea6e54f05fa36d",
-    "frame_hex": "4e5254300000d6937eed24361b42e8ea6e54f05fa36d00e8000000000000008acadc55ec5bbd770201e501b30101000000ad010101020200a60102000000000000004e4a2100000000000000010001b301a10121010901420118019101f80150019d010b011901f001a701e9010b01ed0130015201d10134012701ba01cd015b01dc0123017301cf01ce018001dc0201004e4a2100000000000000010001c1016801290120012601fb014301c10147011001b101d10196014f017501b4014d01d3015c01db01ef010f018601540198015b01ad01a7017801fc01bc01e8020200200136013c01bd01e701f401ae014d01f4019f01c801020182011e01a2019301e10e0100000009080700000000000000",
+    "frame_hex": "4e5254300000d6937eed24361b42e8ea6e54f05fa36d006d00000000000000c20eeb24cbe9406002016b3a32000000000000000c0055cf91f58afd172ac16c76649749dcf8ea9dd43c0e00f1757d74aa98815116bfcdbb107e2a64f1f203fbefbbd754d592200136013c01bd01e701f401ae014d01f4019f01c801020182011e01a2019301e10e0100000009080700000000000000",
     "nominal": "core::option::Option<iroha_data_model::asset::id::model::AssetId>",
     "serialize_hash": "d6937eed24361b42e8ea6e54f05fa36d"
   },
@@ -2827,26 +2203,26 @@
     "serialize_hash": "f9e4bbecdc105f229910ec969a2899cf"
   },
   {
-    "bare_hex": "0100000000000000e501b30101000000ad010101020200a60102000000000000004e4a2100000000000000010001b301a10121010901420118019101f80150019d010b011901f001a701e9010b01ed0130015201d10134012701ba01cd015b01dc0123017301cf01ce018001dc0201004e4a2100000000000000010001c1016801290120012601fb014301c10147011001b101d10196014f017501b4014d01d3015c01db01ef010f018601540198015b01ad01a7017801fc01bc01e8020200200136013c01bd01e701f401ae014d01f4019f01c801020182011e01a2019301e10e0100000009080700000000000000",
+    "bare_hex": "01000000000000006b3a32000000000000000c0055cf91f58afd172ac16c76649749dcf8ea9dd43c0e00f1757d74aa98815116bfcdbb107e2a64f1f203fbefbbd754d592200136013c01bd01e701f401ae014d01f4019f01c801020182011e01a2019301e10e0100000009080700000000000000",
     "case": "asset/dataspace/vec-one",
     "deserialize_hash": "f9e4bbecdc105f229910ec969a2899cf",
-    "frame_hex": "4e5254300000f9e4bbecdc105f229910ec969a2899cf00ef00000000000000f7acf95486c4d2aa020100000000000000e501b30101000000ad010101020200a60102000000000000004e4a2100000000000000010001b301a10121010901420118019101f80150019d010b011901f001a701e9010b01ed0130015201d10134012701ba01cd015b01dc0123017301cf01ce018001dc0201004e4a2100000000000000010001c1016801290120012601fb014301c10147011001b101d10196014f017501b4014d01d3015c01db01ef010f018601540198015b01ad01a7017801fc01bc01e8020200200136013c01bd01e701f401ae014d01f4019f01c801020182011e01a2019301e10e0100000009080700000000000000",
+    "frame_hex": "4e5254300000f9e4bbecdc105f229910ec969a2899cf007400000000000000c00f3af1f57845890201000000000000006b3a32000000000000000c0055cf91f58afd172ac16c76649749dcf8ea9dd43c0e00f1757d74aa98815116bfcdbb107e2a64f1f203fbefbbd754d592200136013c01bd01e701f401ae014d01f4019f01c801020182011e01a2019301e10e0100000009080700000000000000",
     "nominal": "alloc::vec::Vec<iroha_data_model::asset::id::model::AssetId>",
     "serialize_hash": "f9e4bbecdc105f229910ec969a2899cf"
   },
   {
-    "bare_hex": "454b479dbdb4bc6e373eac930714616ba28ae7590f21241b86baeccb0af4cc03",
+    "bare_hex": "4032dbadf4f8f419cb07f4692e0eab428c4fb790602ae90d828f151f1ece431b",
     "case": "asset/dataspace/hash-of",
     "deserialize_hash": "731797df7fdc6279353bf75169839e42",
-    "frame_hex": "4e5254300000731797df7fdc6279353bf75169839e42002000000000000000a81a3932c52bfc7300454b479dbdb4bc6e373eac930714616ba28ae7590f21241b86baeccb0af4cc03",
+    "frame_hex": "4e5254300000731797df7fdc6279353bf75169839e42002000000000000000d0b6c376317b3b0b004032dbadf4f8f419cb07f4692e0eab428c4fb790602ae90d828f151f1ece431b",
     "nominal": "iroha_crypto::hash::HashOf<iroha_data_model::asset::id::model::AssetId>",
     "serialize_hash": "731797df7fdc6279353bf75169839e42"
   },
   {
-    "bare_hex": "4000000000000000019e014a01e1019601d801c1010f018a010d01d001f801a2012a0178015601ff016201ea01c5016201290165013001f901ab01e0013001090183017b01e00122014401d00110019d018101f0016501a301e1015901e0010d0104019101c801f4014901660165016901bc01a1019801a2016601d4019001ea019701de01650107",
+    "bare_hex": "400000000000000001160110018e017d019201cb01df0129015201330130011b016c0118014601d701a40119018501bd014b01ec013f01e1018601f40194013901bc01b1010501150111012201ff019e01d501d201cc018b014f015301f701ec015301d7016c015301cc01400113018a0104019b019f010f019801dc01a8013d01b501f0011f0106",
     "case": "asset/dataspace/signature-of",
     "deserialize_hash": "2e3fc7139cbdc8adce1498505984444e",
-    "frame_hex": "4e52543000002e3fc7139cbdc8adce1498505984444e0088000000000000009170a9a78e81340d024000000000000000019e014a01e1019601d801c1010f018a010d01d001f801a2012a0178015601ff016201ea01c5016201290165013001f901ab01e0013001090183017b01e00122014401d00110019d018101f0016501a301e1015901e0010d0104019101c801f4014901660165016901bc01a1019801a2016601d4019001ea019701de01650107",
+    "frame_hex": "4e52543000002e3fc7139cbdc8adce1498505984444e008800000000000000453b2f44c6d724c802400000000000000001160110018e017d019201cb01df0129015201330130011b016c0118014601d701a40119018501bd014b01ec013f01e1018601f40194013901bc01b1010501150111012201ff019e01d501d201cc018b014f015301f701ec015301d7016c015301cc01400113018a0104019b019f010f019801dc01a8013d01b501f0011f0106",
     "nominal": "iroha_crypto::signature::SignatureOf<iroha_data_model::asset::id::model::AssetId>",
     "serialize_hash": "2e3fc7139cbdc8adce1498505984444e"
   },
@@ -3335,10 +2711,10 @@
     "serialize_hash": "acf1656b68c859ccea5134bd8a758dd4"
   },
   {
-    "bare_hex": "4f000000004a2100000000000000010001c1016801290120012601fb014301c10147011001b101d10196014f017501b4014d01d3015c01db01ef010f018601540198015b01ad01a7017801fc01bc01e8bd010100000000000000b30101000000ad010101020200a60102000000000000004e4a2100000000000000010001b301a10121010901420118019101f80150019d010b011901f001a701e9010b01ed0130015201d10134012701ba01cd015b01dc0123017301cf01ce018001dc0201004e4a2100000000000000010001c1016801290120012601fb014301c10147011001b101d10196014f017501b4014d01d3015c01db01ef010f018601540198015b01ad01a7017801fc01bc01e80202001301111073746f72652f30303131323261616262",
+    "bare_hex": "3a3200000000000000040186953f6ab14b6714d902594f6a164e1c6b5805d00267127a5eb5d79a2ef75beac55de698f4d3f7e01e85930cdf51f6fa4301000000000000003a32000000000000000c0055cf91f58afd172ac16c76649749dcf8ea9dd43c0e00f1757d74aa98815116bfcdbb107e2a64f1f203fbefbbd754d5921301111073746f72652f30303131323261616262",
     "case": "mixed-identities",
     "deserialize_hash": "db221b2125341b0a624f9cb37931d084",
-    "frame_hex": "4e5254300000db221b2125341b0a624f9cb37931d084002301000000000000f8dfe32475862b0e024f000000004a2100000000000000010001c1016801290120012601fb014301c10147011001b101d10196014f017501b4014d01d3015c01db01ef010f018601540198015b01ad01a7017801fc01bc01e8bd010100000000000000b30101000000ad010101020200a60102000000000000004e4a2100000000000000010001b301a10121010901420118019101f80150019d010b011901f001a701e9010b01ed0130015201d10134012701ba01cd015b01dc0123017301cf01ce018001dc0201004e4a2100000000000000010001c1016801290120012601fb014301c10147011001b101d10196014f017501b4014d01d3015c01db01ef010f018601540198015b01ad01a7017801fc01bc01e80202001301111073746f72652f30303131323261616262",
+    "frame_hex": "4e5254300000db221b2125341b0a624f9cb37931d08400930000000000000071e90fdb332ee084023a3200000000000000040186953f6ab14b6714d902594f6a164e1c6b5805d00267127a5eb5d79a2ef75beac55de698f4d3f7e01e85930cdf51f6fa4301000000000000003a32000000000000000c0055cf91f58afd172ac16c76649749dcf8ea9dd43c0e00f1757d74aa98815116bfcdbb107e2a64f1f203fbefbbd754d5921301111073746f72652f30303131323261616262",
     "nominal": "(iroha_data_model::account::model::AccountId, alloc::vec::Vec<iroha_data_model::account::model::AccountId>, core::option::Option<iroha_data_model::state_path::model::StatePath>)",
     "serialize_hash": "db221b2125341b0a624f9cb37931d084"
   },
@@ -3351,10 +2727,10 @@
     "serialize_hash": "9edb9418011d69cd3914570d0b536a69"
   },
   {
-    "bare_hex": "01a3024f000000004a2100000000000000010001c1016801290120012601fb014301c10147011001b101d10196014f017501b4014d01d3015c01db01ef010f018601540198015b01ad01a7017801fc01bc01e8bd010100000000000000b30101000000ad010101020200a60102000000000000004e4a2100000000000000010001b301a10121010901420118019101f80150019d010b011901f001a701e9010b01ed0130015201d10134012701ba01cd015b01dc0123017301cf01ce018001dc0201004e4a2100000000000000010001c1016801290120012601fb014301c10147011001b101d10196014f017501b4014d01d3015c01db01ef010f018601540198015b01ad01a7017801fc01bc01e80202001301111073746f72652f30303131323261616262",
+    "bare_hex": "0193013a3200000000000000040186953f6ab14b6714d902594f6a164e1c6b5805d00267127a5eb5d79a2ef75beac55de698f4d3f7e01e85930cdf51f6fa4301000000000000003a32000000000000000c0055cf91f58afd172ac16c76649749dcf8ea9dd43c0e00f1757d74aa98815116bfcdbb107e2a64f1f203fbefbbd754d5921301111073746f72652f30303131323261616262",
     "case": "mixed-identities/option-some",
     "deserialize_hash": "9edb9418011d69cd3914570d0b536a69",
-    "frame_hex": "4e52543000009edb9418011d69cd3914570d0b536a69002601000000000000c6ec5a4c2bcaf1400201a3024f000000004a2100000000000000010001c1016801290120012601fb014301c10147011001b101d10196014f017501b4014d01d3015c01db01ef010f018601540198015b01ad01a7017801fc01bc01e8bd010100000000000000b30101000000ad010101020200a60102000000000000004e4a2100000000000000010001b301a10121010901420118019101f80150019d010b011901f001a701e9010b01ed0130015201d10134012701ba01cd015b01dc0123017301cf01ce018001dc0201004e4a2100000000000000010001c1016801290120012601fb014301c10147011001b101d10196014f017501b4014d01d3015c01db01ef010f018601540198015b01ad01a7017801fc01bc01e80202001301111073746f72652f30303131323261616262",
+    "frame_hex": "4e52543000009edb9418011d69cd3914570d0b536a690096000000000000000565f8d755b69ee9020193013a3200000000000000040186953f6ab14b6714d902594f6a164e1c6b5805d00267127a5eb5d79a2ef75beac55de698f4d3f7e01e85930cdf51f6fa4301000000000000003a32000000000000000c0055cf91f58afd172ac16c76649749dcf8ea9dd43c0e00f1757d74aa98815116bfcdbb107e2a64f1f203fbefbbd754d5921301111073746f72652f30303131323261616262",
     "nominal": "core::option::Option<(iroha_data_model::account::model::AccountId, alloc::vec::Vec<iroha_data_model::account::model::AccountId>, core::option::Option<iroha_data_model::state_path::model::StatePath>)>",
     "serialize_hash": "9edb9418011d69cd3914570d0b536a69"
   },
@@ -3367,26 +2743,26 @@
     "serialize_hash": "a5b0274e76b7fdef64fef9eac4aec3c0"
   },
   {
-    "bare_hex": "0100000000000000a3024f000000004a2100000000000000010001c1016801290120012601fb014301c10147011001b101d10196014f017501b4014d01d3015c01db01ef010f018601540198015b01ad01a7017801fc01bc01e8bd010100000000000000b30101000000ad010101020200a60102000000000000004e4a2100000000000000010001b301a10121010901420118019101f80150019d010b011901f001a701e9010b01ed0130015201d10134012701ba01cd015b01dc0123017301cf01ce018001dc0201004e4a2100000000000000010001c1016801290120012601fb014301c10147011001b101d10196014f017501b4014d01d3015c01db01ef010f018601540198015b01ad01a7017801fc01bc01e80202001301111073746f72652f30303131323261616262",
+    "bare_hex": "010000000000000093013a3200000000000000040186953f6ab14b6714d902594f6a164e1c6b5805d00267127a5eb5d79a2ef75beac55de698f4d3f7e01e85930cdf51f6fa4301000000000000003a32000000000000000c0055cf91f58afd172ac16c76649749dcf8ea9dd43c0e00f1757d74aa98815116bfcdbb107e2a64f1f203fbefbbd754d5921301111073746f72652f30303131323261616262",
     "case": "mixed-identities/vec-one",
     "deserialize_hash": "a5b0274e76b7fdef64fef9eac4aec3c0",
-    "frame_hex": "4e5254300000a5b0274e76b7fdef64fef9eac4aec3c0002d01000000000000b64c73bd9b39708f020100000000000000a3024f000000004a2100000000000000010001c1016801290120012601fb014301c10147011001b101d10196014f017501b4014d01d3015c01db01ef010f018601540198015b01ad01a7017801fc01bc01e8bd010100000000000000b30101000000ad010101020200a60102000000000000004e4a2100000000000000010001b301a10121010901420118019101f80150019d010b011901f001a701e9010b01ed0130015201d10134012701ba01cd015b01dc0123017301cf01ce018001dc0201004e4a2100000000000000010001c1016801290120012601fb014301c10147011001b101d10196014f017501b4014d01d3015c01db01ef010f018601540198015b01ad01a7017801fc01bc01e80202001301111073746f72652f30303131323261616262",
+    "frame_hex": "4e5254300000a5b0274e76b7fdef64fef9eac4aec3c0009d000000000000005b0d13fe3ad3f4dd02010000000000000093013a3200000000000000040186953f6ab14b6714d902594f6a164e1c6b5805d00267127a5eb5d79a2ef75beac55de698f4d3f7e01e85930cdf51f6fa4301000000000000003a32000000000000000c0055cf91f58afd172ac16c76649749dcf8ea9dd43c0e00f1757d74aa98815116bfcdbb107e2a64f1f203fbefbbd754d5921301111073746f72652f30303131323261616262",
     "nominal": "alloc::vec::Vec<(iroha_data_model::account::model::AccountId, alloc::vec::Vec<iroha_data_model::account::model::AccountId>, core::option::Option<iroha_data_model::state_path::model::StatePath>)>",
     "serialize_hash": "a5b0274e76b7fdef64fef9eac4aec3c0"
   },
   {
-    "bare_hex": "90619f16190c92c9780773ea7268a0a5cee3c084757e4e833fe8f6ef1286e969",
+    "bare_hex": "5af58d8b4b647310ec1aaa8d05b22c33020c05413c5ec562d002ae3309430c51",
     "case": "mixed-identities/hash-of",
     "deserialize_hash": "021754bac56ea5f70cf6724aea477f4d",
-    "frame_hex": "4e5254300000021754bac56ea5f70cf6724aea477f4d0020000000000000004d73e99dd5c125d50090619f16190c92c9780773ea7268a0a5cee3c084757e4e833fe8f6ef1286e969",
+    "frame_hex": "4e5254300000021754bac56ea5f70cf6724aea477f4d002000000000000000198f67c41b7945fc005af58d8b4b647310ec1aaa8d05b22c33020c05413c5ec562d002ae3309430c51",
     "nominal": "iroha_crypto::hash::HashOf<(iroha_data_model::account::model::AccountId, alloc::vec::Vec<iroha_data_model::account::model::AccountId>, core::option::Option<iroha_data_model::state_path::model::StatePath>)>",
     "serialize_hash": "021754bac56ea5f70cf6724aea477f4d"
   },
   {
-    "bare_hex": "400000000000000001c1019001b301c401bd0114011101c30195013d01be01440117015e0158019801e501540172014a01530101015a0181017c01d50141017201f101c6013d01ba016201ad015e0122015b01d501dc01fe01ea019e0144014201e80140011d01f30144018e01ef01c001be017c019801a5010e01cb014101ef012a01b101230105",
+    "bare_hex": "400000000000000001e2017801e2014d0132012e014901c2017901ae01be01cd01bf01c101f301a301810109015c01d50102010a0138018501580114019b01d9014601a10191013d01f3018601600131013f014d01af012f0177015f018f01a301b101c0017201090146016b01eb012201df01e3012701650177014f0165015f01f3019f01c90100",
     "case": "mixed-identities/signature-of",
     "deserialize_hash": "57969e4e24e68f323217392f8ddea9e3",
-    "frame_hex": "4e525430000057969e4e24e68f323217392f8ddea9e30088000000000000007b39880cca8b479b02400000000000000001c1019001b301c401bd0114011101c30195013d01be01440117015e0158019801e501540172014a01530101015a0181017c01d50141017201f101c6013d01ba016201ad015e0122015b01d501dc01fe01ea019e0144014201e80140011d01f30144018e01ef01c001be017c019801a5010e01cb014101ef012a01b101230105",
+    "frame_hex": "4e525430000057969e4e24e68f323217392f8ddea9e30088000000000000008a49b1aa08734dcd02400000000000000001e2017801e2014d0132012e014901c2017901ae01be01cd01bf01c101f301a301810109015c01d50102010a0138018501580114019b01d9014601a10191013d01f3018601600131013f014d01af012f0177015f018f01a301b101c0017201090146016b01eb012201df01e3012701650177014f0165015f01f3019f01c90100",
     "nominal": "iroha_crypto::signature::SignatureOf<(iroha_data_model::account::model::AccountId, alloc::vec::Vec<iroha_data_model::account::model::AccountId>, core::option::Option<iroha_data_model::state_path::model::StatePath>)>",
     "serialize_hash": "57969e4e24e68f323217392f8ddea9e3"
   },
