@@ -6149,7 +6149,9 @@ def test_account_parser_carries_its_refusal_without_a_mutation_hook():
     assert 'Self::parse_encoded(input)?' in canonicalize
     assert '.map_err(AccountIdParseError::Address)' in canonicalize
     json_reader = named_rust_function(source, "account_id_from_json_str")
-    assert json_reader.index("reserve_account_literal_json_decode(value.len())?") < json_reader.index("AccountId::parse_encoded(value)")
+    assert json_reader.index("reserve_account_literal_json_decode(value)?") < json_reader.index("AccountId::parse_encoded(value)")
+    reserve = named_rust_function(source, "reserve_account_literal_json_decode")
+    assert reserve.index("i105_decode_scratch(literal)") < reserve.index("reserve_decode_allocation(bytes)")
     assert "DM22" not in gate.index_mutations(gate.MODEL_MUTATIONS)
 
 
@@ -12185,7 +12187,11 @@ def test_semantic_parent_qc_custody_controls_have_unique_sources_and_exact_cause
         body = named_rust_function(source, name)
         assert "decode_canonical" not in body
     worker = execution_attempt()
-    assert worker.index("prepare_proposal_qc") < worker.index("validate_sumeragi_block")
+    assert (
+        worker.index("ValidBlock::gate_inputs_before_validation(")
+        < worker.index("attempt.parent_service.prepare_original_proposal_qc(")
+        < worker.index("ValidBlock::validate_sumeragi_block(")
+    )
 
 
 def test_qc_constructor_physical_mutation_owns_the_real_allocator_control():
@@ -12245,7 +12251,11 @@ def test_parent_service_signer_rules_bind_original_custody_and_exact_native_caus
         assert "verify_parent_service_relation" in body
         assert "decode_canonical" not in body
     worker = execution_attempt()
-    assert worker.index("prepare_proposal_qc") < worker.index("validate_sumeragi_block")
+    assert (
+        worker.index("ValidBlock::gate_inputs_before_validation(")
+        < worker.index("attempt.parent_service.prepare_original_proposal_qc(")
+        < worker.index("ValidBlock::validate_sumeragi_block(")
+    )
 
 
 def test_producer_parent_qc_mutations_pin_actual_source_and_original_charge_controls():
