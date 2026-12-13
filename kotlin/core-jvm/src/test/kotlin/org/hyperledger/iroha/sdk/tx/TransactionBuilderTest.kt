@@ -121,13 +121,16 @@ class TransactionBuilderTest {
                 "ML-DSA-65",
                 ED25519_KEY,
             ),
-            "no key" to CapturingSigner(publicKey = byteArrayOf()),
         )
         for ((name, signer) in refusals) {
             val error = assertFailsWith<SigningException>(name) { builder.encodeAndSign(payload, signer) }
             assertEquals("Signer key does not bind the transaction authority", error.message, name)
             assertContentEquals(byteArrayOf(), signer.lastMessage, "$name: nothing is signed")
         }
+        val missingKey = CapturingSigner(publicKey = byteArrayOf())
+        val missingKeyError = assertFailsWith<SigningException> { builder.encodeAndSign(payload, missingKey) }
+        assertEquals("Signer returned no public key", missingKeyError.message)
+        assertContentEquals(byteArrayOf(), missingKey.lastMessage, "no key: nothing is signed")
         val multisigAuthority = AccountAddress.fromMultisigPolicy(
             MultisigPolicyPayload.of(1, 1, listOf(MultisigMemberPayload(0x01, 1, ED25519_KEY))),
         ).toI105(AccountAddress.DEFAULT_I105_DISCRIMINANT)

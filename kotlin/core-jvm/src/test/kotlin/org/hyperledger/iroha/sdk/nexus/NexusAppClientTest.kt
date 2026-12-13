@@ -481,8 +481,7 @@ class NexusAppClientTest {
         val config = NexusAppConfig(networkId = TEST_NETWORK_ID, chainId = "test-chain", chainDiscriminant = 753)
         for (entry in accounts.filter { it["policy"] == null }) {
             val account = string(entry, "i105")
-            val canonical = hexToBytes(string(entry, "canonical_address_hex"))
-            val key = canonical.copyOfRange(if (canonical[1].toInt() == 2) 5 else 4, canonical.size)
+            val key = hexToBytes(string(entry, "public_key_hex"))
             fun client(keyBytes: ByteArray) = NexusAppClient(config, ApprovalConnect(NexusApprovedAccount(account, keyBytes)))
             assertContentEquals(key, client(key).awaitApproval(session).signingPublicKey, string(entry, "name"))
             if (entry["name"] == "ml-dsa") {

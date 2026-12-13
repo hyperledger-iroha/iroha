@@ -77,7 +77,6 @@ public final class GradleHarnessTests {
         "org.hyperledger.iroha.android.governance.GovernanceInstructionBuilderTests",
         "org.hyperledger.iroha.android.model.JsonValueTests",
         "org.hyperledger.iroha.android.model.instructions.AccountLiteralHardCutTests",
-        "org.hyperledger.iroha.android.model.instructions.BilateralSettlementInstructionsTests",
         "org.hyperledger.iroha.android.model.instructions.TransferWirePayloadEncoderTests",
         "org.hyperledger.iroha.android.model.instructions.ClaimIdentifierWirePayloadEncoderTests",
         "org.hyperledger.iroha.android.model.instructions.KaigiInstructionValidationTests",

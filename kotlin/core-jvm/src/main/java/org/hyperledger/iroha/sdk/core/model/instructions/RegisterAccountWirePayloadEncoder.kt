@@ -44,7 +44,7 @@ object RegisterAccountWirePayloadEncoder {
 
     /** Decodes a Norito-framed `RegisterBox::Account` payload. */
     @JvmStatic
-    internal fun decodeRegisterAccountPayload(
+    fun decodeRegisterAccountPayload(
         wirePayload: ByteArray,
         chainDiscriminant: Int,
     ): String =
@@ -88,31 +88,16 @@ object RegisterAccountWirePayloadEncoder {
             encoder.writeBytes(objectPayload)
         }
 
-        /**
-         * NewAccount struct (5 fields):
-         * 1. id: AccountId (the 50 ID bytes as a `Vec<u8>`, `AccountIdCodec`)
-         * 2. metadata: Metadata — empty
-         * 3. label: Option<AccountAlias> — None
-         * 4. uaid: Option<UniversalAccountId> — None
-         * 5. opaque_ids: Vec<OpaqueAccountId> — empty
-         */
+        /** Self-registration carries the ID and defers single-key controller disclosure. */
         private fun encodeNewAccount(encoder: NoritoEncoder, accountId: String) {
-            // Field 1: id — reuse AccountId encoding from TransferWirePayloadEncoder
-            val accountIdBytes = TransferWirePayloadEncoder.encodeAccountIdPayload(accountId)
-            writeFieldWithLength(encoder, accountIdBytes)
-
-            // Field 2: metadata (empty Metadata/BTreeMap) — count = 0
-            writeFieldWithLength(encoder, encodeEmptySequence())
-
-            // Field 3: label (None)
-            val noneBytes = encodeNone()
-            writeFieldWithLength(encoder, noneBytes)
-
-            // Field 4: uaid (None)
-            writeFieldWithLength(encoder, noneBytes)
-
-            // Field 5: opaque_ids (empty Vec)
-            writeFieldWithLength(encoder, encodeEmptySequence())
+            val none = encodeNone()
+            val empty = encodeEmptySequence()
+            writeFieldWithLength(encoder, TransferWirePayloadEncoder.encodeAccountIdPayload(accountId))
+            writeFieldWithLength(encoder, none) // controller
+            writeFieldWithLength(encoder, empty) // metadata
+            writeFieldWithLength(encoder, none) // label
+            writeFieldWithLength(encoder, none) // uaid
+            writeFieldWithLength(encoder, empty) // opaque_ids
         }
 
         private fun writeFieldWithLength(encoder: NoritoEncoder, payload: ByteArray) {
@@ -172,6 +157,7 @@ object RegisterAccountWirePayloadEncoder {
                 chainDiscriminant,
                 decoder.flags,
             )
+            requireNone(decodeSizedRawField(decoder, "NewAccount.controller"), "NewAccount.controller")
             requireEmptySequence(decodeSizedRawField(decoder, "NewAccount.metadata"), "NewAccount.metadata")
             requireNone(decodeSizedRawField(decoder, "NewAccount.label"), "NewAccount.label")
             requireNone(decodeSizedRawField(decoder, "NewAccount.uaid"), "NewAccount.uaid")

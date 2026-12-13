@@ -13,10 +13,11 @@ import org.hyperledger.iroha.android.model.InstructionBox;
 import org.hyperledger.iroha.android.model.JsonValue;
 import org.hyperledger.iroha.android.model.NetworkId;
 import org.hyperledger.iroha.android.model.TransactionPayload;
-import org.hyperledger.iroha.android.model.instructions.RegisterAccountWirePayloadEncoder;
 import org.hyperledger.iroha.android.model.instructions.TransferWirePayloadEncoder;
 import org.hyperledger.iroha.android.norito.NoritoException;
 import org.hyperledger.iroha.android.norito.NoritoJavaCodecAdapter;
+import org.hyperledger.iroha.sdk.core.model.WirePayload;
+import org.hyperledger.iroha.sdk.core.model.instructions.RegisterAccountWirePayloadEncoder;
 import org.hyperledger.iroha.sdk.tx.SignedTransaction;
 import org.hyperledger.iroha.sdk.tx.SignedTransactionHasher;
 import org.hyperledger.iroha.sdk.tx.norito.SignedTransactionEncoder;
@@ -186,8 +187,11 @@ public final class AccountFaucetPreparedVerifier {
             claim.accountId());
     final List<InstructionBox> instructions = executable.instructions();
     final boolean exactTransfer = instructions.size() == 1 && instructions.get(0).equals(transfer);
+    final WirePayload registerPayload =
+        (WirePayload)
+            RegisterAccountWirePayloadEncoder.encodeRegisterAccount(claim.accountId()).getPayload();
     final InstructionBox registration =
-        RegisterAccountWirePayloadEncoder.encodeRegisterAccount(claim.accountId());
+        InstructionBox.fromWirePayload(registerPayload.getWireName(), registerPayload.getPayloadBytes());
     final boolean exactRegisterThenTransfer =
         instructions.size() == 2
             && instructions.get(0).equals(registration)
