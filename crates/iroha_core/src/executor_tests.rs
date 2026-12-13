@@ -8758,8 +8758,13 @@ fn sponsor_resolution_predicts_scheduled_revision_only_after_old_leases_drain() 
 }
 #[test]
 fn overlay_fee_uses_pre_effect_gas_policy_snapshot() {
-    let (state, keypair, authority, initial_tech, updated_tech, gas_asset, alternate_asset) =
-        pipeline_fee_state_fixture(state_after_genesis);
+    let (mut world, keypair, authority, initial_tech, updated_tech, gas_asset, alternate_asset) =
+        pipeline_fee_world_fixture();
+    // The signed limit covers only the parameter updates at the original rate.
+    world.record_account_controllers_for_tests([
+        iroha_data_model::account::AccountController::single(keypair.public_key().clone()),
+    ]);
+    let state = state_after_genesis(world);
     let gas_asset_address = gas_asset.canonical_address();
     let alternate_asset_address = alternate_asset.canonical_address();
     let governed_rates = Json::from_str_norito(&format!(
@@ -9176,7 +9181,12 @@ fn assert_direct_fee_exempt_draft(
 /// gas schedule, so a proof that fails verification is paid for.
 #[test]
 fn fee_sponsor_vault_allocation_is_charged_like_any_transaction() {
-    let (world, nexus, pipeline, mut payload) = multi_component_fee_quote_fixture();
+    let (mut world, nexus, pipeline, mut payload) = multi_component_fee_quote_fixture();
+    // Isolate the proof charge from a first-use controller write.
+    let key = iroha_test_samples::sample_account_key(&payload.authority).expect("fixture key");
+    world.record_account_controllers_for_tests([
+        iroha_data_model::account::AccountController::single(key),
+    ]);
     let allocation = InstructionBox::from(
         iroha_data_model::isi::nexus::RegisterVerifiedFeeSponsorVaultAllocation {
             program_id: FeeSponsorProgramId::new(
