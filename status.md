@@ -366,10 +366,12 @@ existing history.
 Minamoto requires a committed checkpoint approval and all adopting validators’
 statements. The isolated [XOR import](crates/iroha_adoption_import/src/xor_checkpoint.rs)
 checks exact scoped balances, supply, the proposed definition, controllers,
-custody references and paid, held and unpaid SORA 2 claims. The issuer journal
-binds retries to the same signed payment. Release still requires authenticated
-exports, verified signing and escrow access, reconciliation with the deployed
-claim database and a governed rehearsal against the restored State.
+custody references and paid, held and unpaid SORA 2 claims. The approval
+binds the successor crypto policy and issuer. Issuance requires a current
+certified access check and an atomic reservation of the exact payment.
+Release still requires authenticated exports, verified signing and escrow
+access, reconciliation with the deployed claim database and a governed
+rehearsal against the restored State.
 
 Its World held 122,025 entries at height 12563. Complete-World reads and proofs carry every
 entry, so `MAX_WORLD_STATE_SNAPSHOT_ENTRIES_V1` is now 262,144. Nodes and readers built before

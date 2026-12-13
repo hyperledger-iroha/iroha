@@ -123,6 +123,7 @@ impl Drop for Fixture {
 struct SharedStore {
     approval: Option<[u8; 32]>,
     pending: BTreeMap<([u8; 32], Sora2TxHash), Vec<u8>>,
+    access_checks: Vec<(AssetId, XorQuantity)>,
     writes: usize,
     fail_before: bool,
     fail_after: bool,
@@ -137,6 +138,7 @@ struct Certified {
     subsequent_burns: Vec<BurnRemark>,
     receipts: Vec<MintReceipt>,
     reservation: Reservation,
+    access: Option<IssuanceAccess>,
     store: Arc<Mutex<SharedStore>>,
 }
 
@@ -152,6 +154,10 @@ impl Default for Certified {
             subsequent_burns: vec![],
             receipts: vec![],
             reservation: Reservation::Free,
+            access: Some(IssuanceAccess {
+                crypto: CryptoAdmissionPolicyV1::new(vec![Algorithm::Ed25519]).unwrap(),
+                registered_multisig: None,
+            }),
             store: Arc::default(),
         }
     }
@@ -178,6 +184,23 @@ impl CertifiedHistory for Certified {
                 .get(&(anchor.network, burn))
                 .cloned(),
         })
+    }
+
+    fn verify_issuance(
+        &self,
+        heads: FinalizedHeads,
+        authority: &AccountId,
+        destination: &AssetId,
+        amount: &XorQuantity,
+    ) -> Result<IssuanceAccess, ServiceError> {
+        assert_eq!(heads, self.heads);
+        assert_eq!(authority, &issuer());
+        self.store
+            .lock()
+            .unwrap()
+            .access_checks
+            .push((destination.clone(), amount.clone()));
+        self.access.clone().ok_or(ServiceError::Evidence)
     }
 
     fn reserve_submission(&self, request: SubmissionRequest<'_>) -> Result<Vec<u8>, ServiceError> {
@@ -380,6 +403,7 @@ fn cutoff_exclusions_and_current_burn_history_precede_signing() {
             expected
         );
     }
+    assert!(view.store.lock().unwrap().access_checks.is_empty());
     let key = hash(4).to_hex();
     let recipient = current_recipient();
     view.subsequent_burns.push(BurnRemark {
@@ -865,6 +889,123 @@ fn rejected_receipts_still_require_identity_network_authorization_and_finalized_
 }
 
 #[test]
+fn every_member_needs_admission_even_when_one_key_can_reach_quorum() {
+    let second = KeyPair::try_from_seed(vec![77; 32], Algorithm::Secp256k1).unwrap();
+    let policy = MultisigPolicy::new(
+        1,
+        [keys(), second]
+            .into_iter()
+            .map(|signer| MultisigMember::new(signer.public_key().clone(), 1).unwrap())
+            .collect(),
+    )
+    .unwrap();
+    let multisig = AccountId::new_multisig(policy.clone());
+    let one = CryptoAdmissionPolicyV1::new(vec![Algorithm::Ed25519]).unwrap();
+    let both =
+        CryptoAdmissionPolicyV1::new(vec![Algorithm::Ed25519, Algorithm::Secp256k1]).unwrap();
+    validate_signing_account(&both, &multisig, Some(&policy)).unwrap();
+    validate_signing_account(&one, &issuer(), None).unwrap();
+    assert!(validate_signing_account(&one, &multisig, Some(&policy)).is_err());
+    assert!(validate_signing_account(&both, &issuer(), Some(&policy)).is_err());
+}
+
+#[test]
+fn mint_access_and_both_algorithms_are_rechecked_before_submission_only() {
+    let fixture = Fixture::new();
+    let key = hash(4).to_hex();
+    let req = request(&key);
+    let recipient = AccountId::new(
+        KeyPair::try_from_seed(vec![55; 32], Algorithm::Secp256k1)
+            .unwrap()
+            .public_key()
+            .clone(),
+    );
+    let mut view = Certified {
+        subsequent_burns: vec![BurnRemark {
+            sora2_tx_hash: hash(4),
+            burn_index: 0,
+            sora2_block: CUT + 1,
+            amount: "1.000000007".parse().unwrap(),
+            version: 2,
+            recipient: recipient
+                .id_bytes()
+                .to_i105(CLAIM_CHAIN_DISCRIMINANT)
+                .into(),
+        }],
+        ..Certified::default()
+    };
+    let access = |algorithms| {
+        Some(IssuanceAccess {
+            crypto: CryptoAdmissionPolicyV1::new(algorithms).unwrap(),
+            registered_multisig: None,
+        })
+    };
+    let advance = |view: &mut Certified| {
+        view.heads.minamoto += 1;
+        view.heads.minamoto_hash[0] += 1;
+    };
+    // Denied mint permission, prohibited destination, prohibited issuer.
+    for denied in [
+        None,
+        access(vec![Algorithm::Ed25519]),
+        access(vec![Algorithm::Secp256k1]),
+    ] {
+        view.access = denied;
+        assert!(matches!(
+            fixture.service().process(req, &view, no_sign),
+            Err(ServiceError::Evidence)
+        ));
+        assert_eq!(fixture.service().pending().unwrap(), [hash(4)]);
+        advance(&mut view);
+    }
+    {
+        let store = view.store.lock().unwrap();
+        assert_eq!(store.writes, 0);
+        let exact = (
+            AssetId::new(definition(), recipient),
+            "1.000000007".parse().unwrap(),
+        );
+        assert_eq!(store.access_checks, vec![exact; 3]);
+    }
+    let allowed = access(vec![Algorithm::Ed25519, Algorithm::Secp256k1]);
+    view.access.clone_from(&allowed);
+    let Outcome::Submit(signed) = fixture
+        .service()
+        .process(req, &view, |p| sign(p, 1))
+        .unwrap()
+    else {
+        panic!("restoring access must preserve the claim");
+    };
+    advance(&mut view);
+    view.access = None;
+    assert!(matches!(
+        fixture.service().process(req, &view, no_sign),
+        Err(ServiceError::Evidence)
+    ));
+    assert_eq!(view.store.lock().unwrap().writes, 1);
+    advance(&mut view);
+    view.access = allowed;
+    assert_eq!(
+        fixture.service().process(req, &view, no_sign).unwrap(),
+        Outcome::Submit(signed.clone())
+    );
+    // A later policy change cannot undo a certified payment.
+    advance(&mut view);
+    view.access = access(vec![Algorithm::Secp256k1]);
+    view.receipts.push(executed(
+        norito::decode_canonical(&signed).unwrap(),
+        view.heads.minamoto,
+        true,
+    ));
+    assert_eq!(
+        fixture.service().process(req, &view, no_sign).unwrap(),
+        Outcome::Paid
+    );
+    assert!(fixture.service().pending().unwrap().is_empty());
+    assert_eq!(view.store.lock().unwrap().access_checks.len(), 6);
+}
+
+#[test]
 fn ordinary_mint_issuer_requires_an_assigned_single_key_but_recipients_can_be_multisig() {
     let fixture = Fixture::new();
     let key = keys();
@@ -877,7 +1018,7 @@ fn ordinary_mint_issuer_requires_an_assigned_single_key_but_recipients_can_be_mu
             .collect(),
     )
     .unwrap();
-    let multisig = AccountId::new_multisig(policy);
+    let multisig = AccountId::new_multisig(policy.clone());
     let mut unassigned = issuer().id_bytes().to_array();
     unassigned[1] = 0x06;
     let mut protocol = unassigned;
@@ -889,6 +1030,8 @@ fn ordinary_mint_issuer_requires_an_assigned_single_key_but_recipients_can_be_mu
         AccountId::from_id_bytes(AccountIdBytes::parse(&unassigned).unwrap()),
         AccountId::from_id_bytes(AccountIdBytes::parse(&protocol).unwrap()),
     ] {
+        let crypto = CryptoAdmissionPolicyV1::new(vec![Algorithm::Ed25519]).unwrap();
+        assert!(validate_signing_account(&crypto, &authority, None).is_err());
         assert!(matches!(
             ClaimService::initialize(
                 &path,
@@ -906,7 +1049,7 @@ fn ordinary_mint_issuer_requires_an_assigned_single_key_but_recipients_can_be_mu
         ));
     }
 
-    let view = Certified {
+    let mut view = Certified {
         subsequent_burns: vec![BurnRemark {
             sora2_tx_hash: hash(4),
             burn_index: 0,
@@ -917,6 +1060,18 @@ fn ordinary_mint_issuer_requires_an_assigned_single_key_but_recipients_can_be_mu
         }],
         ..Certified::default()
     };
+    let other = MultisigPolicy::new(2, policy.members().to_vec()).unwrap();
+    for unavailable in [None, Some(other)] {
+        view.access.as_mut().unwrap().registered_multisig = unavailable;
+        assert!(matches!(
+            fixture
+                .service()
+                .process(request(&hash(4).to_hex()), &view, no_sign),
+            Err(ServiceError::Evidence)
+        ));
+    }
+    assert_eq!(view.store.lock().unwrap().writes, 0);
+    view.access.as_mut().unwrap().registered_multisig = Some(policy);
     let result = fixture
         .service()
         .process(request(&hash(4).to_hex()), &view, |payment| {

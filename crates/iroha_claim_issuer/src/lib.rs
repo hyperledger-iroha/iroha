@@ -6,14 +6,19 @@
 //! never a new reading of a retired literal.
 //!
 //! Every issuer uses the same [`CertifiedHistory`] authority for both chains
-//! and atomic payment reservations. Each local journal needs an operator-owned
+//! and atomic payment reservations. Every submission, including a retry, requires
+//! verified mint and recipient access at the same certified heads as the reservation.
+//! Each local journal needs an operator-owned
 //! directory with exclusive locks, atomic rename and durable file and directory
 //! sync. The signer only signs locally. The caller may broadcast only the
 //! exact envelope returned by [`Outcome::Submit`].
 
 use std::collections::BTreeMap;
 
-use iroha_data_model::account::{AccountId, MultisigPolicy};
+use iroha_data_model::{
+    account::{AccountId, MultisigPolicy, curve::CurveId},
+    crypto_admission_policy::CryptoAdmissionPolicyV1,
+};
 use iroha_primitives::numeric::{Numeric, Quantity, XorQuantity};
 use norito::{Decode, Encode};
 use sha2::{Digest as _, Sha256};
@@ -57,7 +62,7 @@ pub enum ServiceError {
     /// The source table or its independently authenticated digest disagrees.
     #[error("unapproved or inconsistent frozen claim table")]
     Freeze,
-    /// A finalized source, exclusion or receipt could not be verified.
+    /// A finalized source, exclusion, receipt or current mint access could not be verified.
     #[error("missing, stale or contradictory certified claim history")]
     Evidence,
     /// The supplied signature, mint, recipient, network or authority differs.
@@ -72,6 +77,59 @@ pub enum ServiceError {
     /// Refuse undecodable or unencodable records.
     #[error(transparent)]
     Wire(#[from] norito::Error),
+}
+
+/// Current signing access authenticated by [`CertifiedHistory::verify_issuance`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct IssuanceAccess {
+    /// Ordinary crypto admission policy committed at the certified Minamoto head.
+    pub crypto: CryptoAdmissionPolicyV1,
+    /// Exact registered controller policy of a live multisig destination.
+    /// Single-key destinations carry no multisig policy.
+    pub registered_multisig: Option<MultisigPolicy>,
+}
+
+/// Check a signing account against the committed policy at adoption or issuance.
+/// A single-key commitment exposes its algorithm. A multisig needs its exact
+/// canonical policy and every member must retain signing access, even when a
+/// subset could still reach quorum.
+///
+/// # Errors
+/// Returns [`ServiceError::Evidence`] for an invalid or disallowed key or policy,
+/// an unassigned curve, a protocol account or a missing or mismatched controller.
+pub fn validate_signing_account(
+    crypto: &CryptoAdmissionPolicyV1,
+    account: &AccountId,
+    multisig: Option<&MultisigPolicy>,
+) -> Result<(), ServiceError> {
+    crypto.validate().map_err(|_| ServiceError::Evidence)?;
+    // The borrowed binding checks class, presence, size, canonical member
+    // order, weights, threshold and the commitment without copying the policy.
+    let Some(policy) = account
+        .bind_signer_policy(multisig)
+        .map_err(|_| ServiceError::Evidence)?
+    else {
+        let algorithm = account
+            .single_key_algorithm()
+            .map_err(|_| ServiceError::Evidence)?;
+        return crypto
+            .allows(algorithm)
+            .then_some(())
+            .ok_or(ServiceError::Evidence);
+    };
+    for member in policy.members() {
+        let (algorithm, bytes) = member
+            .public_key()
+            .try_to_bytes()
+            .map_err(|_| ServiceError::Evidence)?;
+        if !crypto.allows(algorithm) {
+            return Err(ServiceError::Evidence);
+        }
+        CurveId::from_algorithm(algorithm)
+            .admit_public_key(bytes)
+            .map_err(|_| ServiceError::Evidence)?;
+    }
+    Ok(())
 }
 
 #[derive(Clone, Debug, Encode, Decode, norito::NoritoSchema)]

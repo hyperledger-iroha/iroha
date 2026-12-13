@@ -5,10 +5,23 @@ use crate::{
     sora2_claim::{ClaimDecision, ClaimRefusal, decide_claims},
     tests::{bytes, list, nested, rekey_with_derived, vectors},
 };
-use iroha_claim_issuer::{BurnRemark, ClaimRequest, RESERVATION_START_BLOCK, Sora2TxHash};
+use iroha_claim_issuer::{
+    BurnRemark, ClaimRequest, IssuanceAccess, RESERVATION_START_BLOCK, Sora2TxHash,
+};
 use iroha_data_model::{Registrable, account::AccountId};
 
 use iroha_primitives::numeric::NumericSpec;
+
+fn signing_policy() -> publication::SigningPolicy {
+    use iroha_crypto::{Algorithm, KeyPair};
+    use iroha_data_model::crypto_admission_policy::CryptoAdmissionPolicyV1;
+
+    let key = KeyPair::from_seed(vec![1; 32], Algorithm::Ed25519);
+    publication::SigningPolicy {
+        crypto: CryptoAdmissionPolicyV1::new(Algorithm::ALL.to_vec()).unwrap(),
+        issuer: AccountId::new(key.public_key().clone()),
+    }
+}
 
 fn target_definition(id: &AssetDefinitionId, total: &Quantity) -> AssetDefinition {
     target_definition_with_owner(id, total, 0)
@@ -615,7 +628,15 @@ fn signed_checkpoint_publication_restarts_without_double_issuance_or_balance_dri
             mints: &mints,
             ..source
         };
-        let export = Export::encode_source(anchor, [2; 32], source, definition, proofs).unwrap();
+        let export = Export::encode_source(
+            anchor,
+            [2; 32],
+            source,
+            definition,
+            signing_policy(),
+            proofs,
+        )
+        .unwrap();
         let pin = ExportPin::of(&export);
         let mut damaged = export.clone();
         damaged[5] ^= 1;
@@ -651,6 +672,17 @@ fn signed_checkpoint_publication_restarts_without_double_issuance_or_balance_dri
         restored.rejected.clear();
         assert!(reconcile(&restored).is_err());
         restored.rejected.push(rejected);
+        let original = restored.signing.clone();
+        restored.signing.issuer = AccountId::new(keys[1].public_key().clone());
+        assert!(reconcile(&restored).is_err());
+        restored.signing = original.clone();
+        restored.signing.crypto =
+            iroha_data_model::crypto_admission_policy::CryptoAdmissionPolicyV1::new(vec![
+                Algorithm::Ed25519,
+            ])
+            .unwrap();
+        assert!(reconcile(&restored).is_err());
+        restored.signing = original;
         let record = reconcile(&restored).unwrap();
         let approved = record.approval_parameter().unwrap();
         let statements = keys
@@ -683,14 +715,50 @@ fn signed_checkpoint_publication_restarts_without_double_issuance_or_balance_dri
             Lookup::Consumed
         ));
         let definition = verified.target().definition.id().clone();
+        let root = vectors();
+        let original = &list(&root, "positive")[2];
+        let owner = AccountId::from_id_bytes(
+            AccountIdBytes::parse(&bytes(original, "new_id_hex")).unwrap(),
+        );
+        let (_, AccountController::Multisig(policy)) = verified
+            .target()
+            .controllers
+            .iter()
+            .find(|(account, _)| account == &owner)
+            .expect("the approved image must retain the unpaid beneficiary")
+        else {
+            panic!("the approved controller must be multisig")
+        };
+        let mint = ApprovedMint {
+            issuer: verified.target().signing.issuer.clone(),
+            destination: AssetId::new(definition.clone(), owner),
+            heads: FinalizedHeads {
+                minamoto: anchor.checkpoint,
+                minamoto_hash: anchor.checkpoint_hash,
+                sora2: anchor.cutoff,
+                sora2_hash: anchor.cutoff_hash,
+            },
+            access: IssuanceAccess {
+                crypto: verified.target().signing.crypto.clone(),
+                registered_multisig: Some(policy.clone()),
+            },
+        };
         let issuer = AccountId::new(keys[0].public_key().clone());
         let directory = path.join("issuer");
-        let service = verified
-            .initialize_issuer(&directory, issuer.clone())
-            .unwrap();
+        let service = verified.initialize_issuer(&directory).unwrap();
         assert!(service.pending().unwrap().is_empty());
-        struct Paused;
-        impl CertifiedHistory for Paused {
+        struct Paused<'a>(&'a ApprovedMint);
+        impl CertifiedHistory for Paused<'_> {
+            fn verify_issuance(
+                &self,
+                heads: FinalizedHeads,
+                issuer: &AccountId,
+                destination: &AssetId,
+                amount: &XorQuantity,
+            ) -> Result<IssuanceAccess, ServiceError> {
+                Ok(self.0.verify(heads, issuer, destination, amount))
+            }
+
             fn reserve_submission(
                 &self,
                 _: iroha_claim_issuer::SubmissionRequest<'_>,
@@ -718,20 +786,19 @@ fn signed_checkpoint_publication_restarts_without_double_issuance_or_balance_dri
                 sora2_tx_hash: &format!("{hash:02x}").repeat(32),
                 stated_recipient: None,
             };
-            service.process(request, &Paused, |_| Err(ServiceError::Transaction))
+            service.process(request, &Paused(&mint), |_| Err(ServiceError::Transaction))
         };
         assert_eq!(check(&service, 1).unwrap(), Outcome::Paid);
         assert_eq!(check(&service, 2).unwrap(), Outcome::Held);
         // A historical burn remains payable without accepting its original
         // spelling on a new request. Only the commitment reaches the signer.
-        let root = vectors();
-        let original = &list(&root, "positive")[2];
         for field in ["retired_i105", "new_i105"] {
             let request = ClaimRequest {
                 sora2_tx_hash: &"03".repeat(32),
                 stated_recipient: Some(nested(original, field, "sora")),
             };
-            let result = service.process(request, &Paused, |_| Err(ServiceError::Transaction));
+            let result =
+                service.process(request, &Paused(&mint), |_| Err(ServiceError::Transaction));
             if field == "retired_i105" {
                 assert_eq!(result.unwrap(), Outcome::Review);
             } else {
@@ -754,6 +821,9 @@ fn signed_checkpoint_publication_restarts_without_double_issuance_or_balance_dri
         assert_eq!(check(&service, 1).unwrap(), Outcome::Paid);
         assert_eq!(check(&service, 2).unwrap(), Outcome::Held);
         drop(service);
+        settle_imported_multisig_claim(mint, approved_digest, anchor, network, &keys[0], || {
+            reopen(approved_digest).unwrap()
+        });
         #[cfg(unix)]
         {
             use std::os::unix::fs::{PermissionsExt as _, symlink};
@@ -830,6 +900,194 @@ fn signed_checkpoint_publication_restarts_without_double_issuance_or_balance_dri
     });
 }
 
+struct ApprovedMint {
+    issuer: AccountId,
+    destination: AssetId,
+    heads: iroha_claim_issuer::FinalizedHeads,
+    access: IssuanceAccess,
+}
+
+impl ApprovedMint {
+    fn verify(
+        &self,
+        heads: iroha_claim_issuer::FinalizedHeads,
+        issuer: &AccountId,
+        destination: &AssetId,
+        amount: &XorQuantity,
+    ) -> IssuanceAccess {
+        assert_eq!(heads, self.heads);
+        assert_eq!(issuer, &self.issuer);
+        assert_eq!(destination, &self.destination);
+        assert_eq!(amount, &"5".parse::<XorQuantity>().unwrap());
+        IssuanceAccess {
+            crypto: self.access.crypto.clone(),
+            registered_multisig: self.access.registered_multisig.clone(),
+        }
+    }
+}
+
+// Exercise the approved issuer directory after the paused signer recovers.
+// Only the test's history adapter supplies the certified execution outcome.
+fn settle_imported_multisig_claim(
+    mint: ApprovedMint,
+    approval: [u8; 32],
+    anchor: iroha_claim_issuer::FreezeAnchor,
+    network: iroha_data_model::NetworkId,
+    signer: &iroha_crypto::KeyPair,
+    reopen: impl Fn() -> iroha_claim_issuer::ClaimService,
+) {
+    use std::cell::OnceCell;
+
+    use iroha_claim_issuer::{
+        CertifiedHistory, ClaimRecipient, FinalizedHeads, FreezeAnchor, HistoryView, MintReceipt,
+        Outcome, Reservation, ServiceError, SubmissionRequest,
+    };
+    use iroha_data_model::{
+        isi::mint_burn::Mint,
+        transaction::{FeePaymentIntent, SignedTransaction, TransactionBuilder},
+    };
+
+    struct PaymentHistory {
+        mint: ApprovedMint,
+        anchor: FreezeAnchor,
+        approval: [u8; 32],
+        burn: Sora2TxHash,
+        heads: FinalizedHeads,
+        reserved: OnceCell<Vec<u8>>,
+        receipts: Vec<MintReceipt>,
+    }
+
+    impl CertifiedHistory for PaymentHistory {
+        fn verify_issuance(
+            &self,
+            heads: FinalizedHeads,
+            issuer: &AccountId,
+            destination: &AssetId,
+            amount: &XorQuantity,
+        ) -> Result<IssuanceAccess, ServiceError> {
+            assert!(self.receipts.is_empty());
+            Ok(self.mint.verify(heads, issuer, destination, amount))
+        }
+
+        fn verify_extension(
+            &self,
+            anchor: FreezeAnchor,
+            previous: FinalizedHeads,
+            burn: Sora2TxHash,
+        ) -> Result<HistoryView, ServiceError> {
+            assert_eq!(anchor, self.anchor);
+            assert_eq!(burn, self.burn);
+            assert!(previous.minamoto <= self.heads.minamoto);
+            Ok(HistoryView {
+                heads: self.heads,
+                subsequent_burns: vec![],
+                receipts: self.receipts.clone(),
+                reservation: Reservation::Free,
+                pending_submission: self.reserved.get().cloned(),
+            })
+        }
+
+        fn reserve_submission(
+            &self,
+            request: SubmissionRequest<'_>,
+        ) -> Result<Vec<u8>, ServiceError> {
+            assert_eq!(request.anchor, self.anchor);
+            assert_eq!(request.approval, self.approval);
+            assert_eq!(request.burn, self.burn);
+            assert_eq!(request.heads, self.heads);
+            assert_eq!(request.reservation, Reservation::Free);
+            assert!(self.receipts.is_empty());
+            assert!(request.supersession.is_none());
+            assert_eq!(request.expected, self.reserved.get().map(Vec::as_slice));
+            let reserved = self.reserved.get_or_init(|| request.signed.to_vec());
+            assert_eq!(reserved.as_slice(), request.signed);
+            Ok(reserved.clone())
+        }
+    }
+
+    let mut history = PaymentHistory {
+        heads: mint.heads,
+        mint,
+        anchor,
+        approval,
+        burn: Sora2TxHash::from_bytes([3; 32]),
+        reserved: OnceCell::new(),
+        receipts: vec![],
+    };
+    let root = vectors();
+    let vector = &list(&root, "positive")[2];
+    let recipient = nested(vector, "new_i105", "sora");
+    let id = AccountIdBytes::parse(&bytes(vector, "new_id_hex")).unwrap();
+    let hash = history.burn.to_hex();
+    let request = ClaimRequest {
+        sora2_tx_hash: &hash,
+        stated_recipient: Some(recipient),
+    };
+    let mut signed = Vec::new();
+    let submitted = reopen()
+        .process(request, &history, |payment| {
+            assert_eq!(payment.hash, history.burn);
+            assert_eq!(payment.recipient.id(), id);
+            assert_eq!(payment.amount, "5".parse::<XorQuantity>().unwrap());
+            let ClaimRecipient::Multisig {
+                policy: Some(policy),
+                ..
+            } = &payment.recipient
+            else {
+                panic!("the historical recipient must retain its multisig policy")
+            };
+            assert_eq!(
+                history.mint.access.registered_multisig.as_ref(),
+                Some(policy)
+            );
+            let metadata = norito::json::from_value(norito::json!({
+                "expires_at_height": (anchor.checkpoint + 10),
+                "sora_v2_claim_tx_hash": (hash.as_str()),
+                "sora_nexus_claim_recipient": (recipient)
+            }))
+            .unwrap();
+            let tx = TransactionBuilder::new(
+                network,
+                AccountId::new(signer.public_key().clone()),
+                FeePaymentIntent::authority(vec![], None),
+            )
+            .with_instructions([Mint::asset_quantity(
+                payment.amount.as_quantity().clone(),
+                history.mint.destination.clone(),
+            )])
+            .with_metadata(metadata)
+            .sign(signer.private_key());
+            signed = norito::encode_canonical(&tx).unwrap();
+            Ok(tx)
+        })
+        .unwrap();
+    assert_eq!(history.reserved.get(), Some(&signed));
+    assert_eq!(submitted, Outcome::Submit(signed.clone()));
+    let recover = |history: &PaymentHistory| {
+        reopen().process(request, history, |_| panic!("must not sign twice"))
+    };
+    assert_eq!(recover(&history).unwrap(), submitted);
+
+    let transaction: SignedTransaction = norito::decode_canonical(&signed).unwrap();
+    history.heads.minamoto += 1;
+    history.heads.minamoto_hash = [10; 32];
+    history.receipts.push(MintReceipt {
+        height: history.heads.minamoto,
+        transaction_id: *transaction.hash_as_entrypoint().as_ref(),
+        transaction,
+        applied: true,
+    });
+    assert_eq!(recover(&history).unwrap(), Outcome::Paid);
+    // Only the unrelated predecessor hold remains pending across restarts.
+    assert_eq!(
+        reopen().pending().unwrap(),
+        vec![Sora2TxHash::from_bytes([2; 32])]
+    );
+    assert_eq!(recover(&history).unwrap(), Outcome::Paid);
+    history.receipts.clear();
+    assert!(matches!(recover(&history), Err(ServiceError::Evidence)));
+}
+
 #[test]
 fn no_publication_without_exact_holder_proof_coverage() {
     use super::publication::{Access, Export, ExportPin};
@@ -844,7 +1102,15 @@ fn no_publication_without_exact_holder_proof_coverage() {
     exercise(|source, _| {
         let definition = target_definition(source.definition, source.total.as_quantity());
         assert!(
-            Export::encode_source(anchor, [8; 32], source, definition, BTreeMap::new()).is_err()
+            Export::encode_source(
+                anchor,
+                [8; 32],
+                source,
+                definition,
+                signing_policy(),
+                BTreeMap::new()
+            )
+            .is_err()
         );
     });
     for proof in [
@@ -863,8 +1129,101 @@ fn no_publication_without_exact_holder_proof_coverage() {
                 proof,
             )]);
             let definition = target_definition(source.definition, source.total.as_quantity());
-            let bytes = Export::encode_source(anchor, [8; 32], source, definition, access).unwrap();
+            let bytes = Export::encode_source(
+                anchor,
+                [8; 32],
+                source,
+                definition,
+                signing_policy(),
+                access,
+            )
+            .unwrap();
             assert!(Export::read(bytes.as_slice(), ExportPin::of(&bytes), rekey).is_err());
+        });
+    }
+}
+
+#[test]
+fn approved_policy_must_admit_the_issuer_holders_and_outstanding_burns() {
+    use super::publication::{Access, ExchangeError, Export, ExportPin};
+    use iroha_claim_issuer::FreezeAnchor;
+    use iroha_crypto::Algorithm;
+    use iroha_data_model::crypto_admission_policy::CryptoAdmissionPolicyV1;
+
+    let root = vectors();
+    // R7 is an assigned secp256k1 commitment. The rest of this fixture
+    // (including the pending R3 multisig) is controlled by Ed25519.
+    let secp = &list(&root, "positive")[6];
+    let retired = bytes(secp, "retired_id_hex");
+    let id = AccountIdBytes::parse(&bytes(secp, "new_id_hex")).unwrap();
+    assert_eq!(id.single_key_algorithm().unwrap(), Algorithm::Secp256k1);
+    let anchor = FreezeAnchor {
+        network: [5; 32],
+        checkpoint: 100,
+        checkpoint_hash: [6; 32],
+        cutoff: RESERVATION_START_BLOCK + 3,
+        cutoff_hash: [7; 32],
+    };
+    let check = |source: XorSource<'_>, rekey: &AdoptionRekey, issuer: AccountId| {
+        let definition = target_definition(source.definition, source.total.as_quantity());
+        let access = BTreeMap::from([(
+            (source.holdings[0].retired.clone(), source.holdings[0].scope),
+            Access {
+                control: [5; 32],
+                release: None,
+            },
+        )]);
+        let signing = publication::SigningPolicy {
+            crypto: CryptoAdmissionPolicyV1::new(vec![Algorithm::Ed25519]).unwrap(),
+            issuer,
+        };
+        let bytes = Export::encode_source(anchor, [8; 32], source, definition, signing, access)?;
+        Export::read(bytes.as_slice(), ExportPin::of(&bytes), rekey)
+    };
+    exercise(|source, rekey| {
+        assert!(check(source, rekey, signing_policy().issuer).is_ok());
+    });
+    exercise(|source, rekey| {
+        assert!(matches!(
+            check(source, rekey, AccountId::from_id_bytes(id)),
+            Err(ExchangeError::Evidence("ineligible XOR claim issuer"))
+        ));
+    });
+    exercise(|mut source, rekey| {
+        source.holdings[0].retired.clone_from(&retired);
+        assert!(matches!(
+            check(source, rekey, signing_policy().issuer),
+            Err(ExchangeError::Evidence("ineligible mapped XOR controller"))
+        ));
+    });
+    for (version, field, error) in [
+        (1, "retired_i105", "ineligible mapped XOR controller"),
+        (2, "new_i105", "ineligible XOR claim recipient"),
+    ] {
+        exercise(|source, rekey| {
+            let mut rows = source
+                .burns
+                .in_table_order()
+                .into_iter()
+                .cloned()
+                .collect::<Vec<_>>();
+            rows.push(BurnRemark {
+                sora2_tx_hash: Sora2TxHash::from_bytes([4; 32]),
+                burn_index: 0,
+                sora2_block: anchor.cutoff,
+                amount: 1_u32.into(),
+                version,
+                recipient: nested(secp, field, "sora").into(),
+            });
+            let burns = VerifiedBurns::new(&rows).unwrap();
+            let source = XorSource {
+                burns: &burns,
+                ..source
+            };
+            assert!(matches!(
+                check(source, rekey, signing_policy().issuer),
+                Err(ExchangeError::Evidence(reason)) if reason == error
+            ));
         });
     }
 }

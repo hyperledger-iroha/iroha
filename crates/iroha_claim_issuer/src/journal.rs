@@ -13,13 +13,15 @@ use iroha_data_model::{
     isi::mint_burn::MintBox,
     transaction::{Executable, signed::SignedTransaction},
 };
+use iroha_primitives::numeric::XorQuantity;
 use norito::{Decode, Encode};
 use sha2::{Digest as _, Sha256};
 
 use super::custody;
 use super::{
-    BurnRemark, CLAIM_CHAIN_DISCRIMINANT, ClaimRequest, Entitlement, FreezeAnchor,
-    FrozenRecipients, Lookup, Row, ServiceError, Sora2TxHash, Table,
+    BurnRemark, CLAIM_CHAIN_DISCRIMINANT, ClaimRecipient, ClaimRequest, Entitlement, FreezeAnchor,
+    FrozenRecipients, IssuanceAccess, Lookup, Row, ServiceError, Sora2TxHash, Table,
+    validate_signing_account,
 };
 type Digest = [u8; 32];
 
@@ -205,6 +207,29 @@ pub trait CertifiedHistory {
         previous: FinalizedHeads,
         burn: Sora2TxHash,
     ) -> Result<HistoryView, ServiceError>;
+
+    /// Authenticate this exact mint at the certified heads from [`Self::verify_extension`].
+    /// Verify the live issuer's authority and mint permission, the global network
+    /// XOR definition and the recipient's ability to receive and use the exact
+    /// resulting balance. Include admission, applicable limits, usage rules and
+    /// rekey history. An unregistered single-key recipient must qualify for
+    /// implicit creation. A multisig must already be registered at these heads.
+    /// A retained record of a retired account cannot establish current access.
+    ///
+    /// Return the committed crypto policy and, for a multisig, the actual live
+    /// controller policy from that same State. Never substitute a remark, a
+    /// frozen policy, node configuration or a later view.
+    ///
+    /// # Errors
+    /// Return [`ServiceError::Evidence`] for denied access, missing proof,
+    /// inconsistent or stale heads, or an incomplete State read.
+    fn verify_issuance(
+        &self,
+        heads: FinalizedHeads,
+        issuer: &AccountId,
+        destination: &AssetId,
+        amount: &XorQuantity,
+    ) -> Result<IssuanceAccess, ServiceError>;
 
     /// Atomically compare the active approval, lineage, certified tips,
     /// payment exclusions (including the hold generation and release proof)
@@ -476,7 +501,7 @@ impl ClaimService {
     /// A wall-clock timeout or an unavailable endpoint never unlocks a hash.
     ///
     /// # Errors
-    /// Refuses invalid history, conflicting mints, invalid signatures,
+    /// Refuses invalid history, unverified issuance access, conflicting mints, invalid signatures,
     /// inconsistent journal state and I/O failures without issuing a payment.
     pub fn process(
         &self,
@@ -596,6 +621,21 @@ impl ClaimService {
         }
         let mut bytes = entry.signed.clone();
         self.persist(&state)?;
+        // Keep the reconciled hold history and any live envelope even when
+        // current access prevents submission. Retry only after fresh proof.
+        let access =
+            history.verify_issuance(view.heads, &self.issuer, &destination, &payment.amount)?;
+        validate_signing_account(&access.crypto, &self.issuer, None)?;
+        let registered = access.registered_multisig.as_ref();
+        validate_signing_account(&access.crypto, destination.account(), registered)?;
+        if let ClaimRecipient::Multisig {
+            policy: Some(approved),
+            ..
+        } = &payment.recipient
+            && registered != Some(approved)
+        {
+            return Err(ServiceError::Evidence);
+        }
         if bytes.is_empty() {
             let tx = sign(&payment)?;
             let (identity, expiry) = self.check_tx(&tx, &payment, &destination)?;

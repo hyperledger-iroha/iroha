@@ -16,13 +16,15 @@ use std::{
 };
 
 use iroha_claim_issuer::{
-    BurnRemark, ClaimService, FreezeAnchor, FrozenRecipients, ServiceError, Sora2TxHash, custody,
+    BurnRemark, ClaimService, FreezeAnchor, FrozenRecipients, Lookup, ServiceError, Sora2TxHash,
+    custody, validate_signing_account,
 };
 use iroha_crypto::PublicKey;
 use iroha_data_model::{
     Identifiable, NetworkId,
     account::{AccountController, AccountId, commitment::AccountClass},
     asset::{AssetBalanceScope, AssetDefinition, AssetDefinitionId, AssetId},
+    crypto_admission_policy::CryptoAdmissionPolicyV1,
     parameter::CustomParameter,
     runtime::{
         adoption::{SignedAdoptionAttestationV1, verify_all_adoption_attestations},
@@ -82,6 +84,52 @@ struct SourceBurn {
     recipient: String,
 }
 
+/// Successor signing rules and the operator's approved ordinary mint authority.
+/// Obtain both from independently reviewed adoption inputs. Read them back
+/// from the restored State and the stopped issuer before requesting approval.
+#[derive(Clone, Debug, PartialEq, Eq, Encode, Decode, norito::NoritoSchema)]
+#[norito_schema(name = "iroha::minamoto::SigningPolicyV1")]
+pub struct SigningPolicy {
+    /// Exact successor `crypto_admission_policy_v1` parameter.
+    pub crypto: CryptoAdmissionPolicyV1,
+    /// Authorized single-key Minamoto account for XOR claims.
+    pub issuer: AccountId,
+}
+
+impl SigningPolicy {
+    fn check_issuer(&self) -> Result<(), ExchangeError> {
+        validate_signing_account(&self.crypto, &self.issuer, None)
+            .map_err(|_| Evidence("ineligible XOR claim issuer"))
+    }
+
+    fn check_accounts(
+        &self,
+        checkpoint: &XorCheckpoint,
+        frozen: &FrozenRecipients,
+    ) -> Result<(), ExchangeError> {
+        self.check_issuer()?;
+        // The exact controller records include funded owners and historical
+        // claim recipients, including holds. Protocol custody uses Access.
+        for (id, controller) in checkpoint.controllers() {
+            let account = AccountId::from_id_bytes(*id);
+            validate_signing_account(&self.crypto, &account, controller.multisig_policy())
+                .map_err(|_| Evidence("ineligible mapped XOR controller"))?;
+        }
+        // Version 2 single-key burns can lack both a holding and a mapped
+        // controller. A version 2 multisig reveals no members. Its registered
+        // opening is mandatory at issuance, even if it has no balance here.
+        for burn in frozen.rows().filter(|burn| burn.version == 2) {
+            if let Lookup::Resolved(payment) = frozen.lookup(burn.hash)
+                && let iroha_claim_issuer::ClaimRecipient::SingleKey(id) = payment.recipient
+            {
+                validate_signing_account(&self.crypto, &AccountId::from_id_bytes(id), None)
+                    .map_err(|_| Evidence("ineligible XOR claim recipient"))?;
+            }
+        }
+        Ok(())
+    }
+}
+
 /// Authenticated inputs from both chains and the stopped issuer. The archived
 /// verifier owns extraction and completeness, including the selected definition,
 /// stored supply and the ledger height of every holding.
@@ -95,6 +143,7 @@ pub struct Export {
     // Independent proposed definition after re-keying, including ownership,
     // mintability, precision and the scope policy. Never infer it from read-back.
     target_definition: AssetDefinition,
+    signing: SigningPolicy,
     holdings: Vec<SourceHolding>,
     derived_count: u64,
     derived_digest: Digest,
@@ -158,7 +207,8 @@ impl ExportPin {
 
 impl Export {
     /// Package verified source rows with the independently reviewed
-    /// post-rekey XOR definition. The pin binds its complete canonical bytes.
+    /// post-rekey XOR definition, successor crypto policy and issuer. The pin
+    /// binds all of their canonical bytes.
     ///
     /// # Errors
     /// Refuses a different checkpoint, definition ID or supply and any
@@ -168,6 +218,7 @@ impl Export {
         predecessor_world_root: Digest,
         source: XorSource<'_>,
         target_definition: AssetDefinition,
+        signing: SigningPolicy,
         mut access: BTreeMap<(Vec<u8>, AssetBalanceScope), Access>,
     ) -> Result<Vec<u8>, ExchangeError> {
         if anchor.checkpoint < 2
@@ -187,6 +238,7 @@ impl Export {
             anchor.checkpoint,
             source.holdings.iter().map(|row| row.scope),
         )?;
+        signing.check_issuer()?;
         let mut holdings = Vec::new();
         for row in source.holdings {
             if row.definition != *source.definition {
@@ -230,6 +282,7 @@ impl Export {
             definition: source.definition.clone(),
             supply: source.total.clone(),
             target_definition,
+            signing,
             holdings,
             derived_count: source.derived.count,
             derived_digest: source.derived.sha256,
@@ -336,6 +389,7 @@ impl Export {
         let mapping = ClaimRekey::attested(rekey, &derived, anchor.checkpoint)
             .map_err(XorCheckpointError::Inventory)?;
         let frozen = freeze(anchor, &burns, &checkpoint.claims().exclusions, &mapping)?;
+        export.signing.check_accounts(&checkpoint, &frozen)?;
         let rows = checkpoint
             .accounts()
             .rows()
@@ -351,6 +405,7 @@ impl Export {
             checkpoint,
             frozen,
             target_definition: export.target_definition,
+            signing: export.signing,
             source: expected.digest,
             mapping_digest,
             predecessor_world_root: export.predecessor_world_root,
@@ -366,6 +421,8 @@ impl Export {
 pub struct Target {
     /// Independently stored asset definition and supply.
     pub definition: AssetDefinition,
+    /// Successor crypto admission and authorized issuer from independent read-back.
+    pub signing: SigningPolicy,
     /// Actual imported balances, ordered by complete State key.
     pub balances: Vec<(AssetId, Quantity)>,
     /// Signing accounts only, including mapped unpaid recipients.
@@ -401,23 +458,19 @@ impl ApprovedTarget {
     }
 
     /// Provision the single issuer at adoption, pinning the ratified claim
-    /// inventory and XOR definition. Supply the independently authorized issuer
-    /// from committed policy. Later restarts use [`ClaimService::open`].
+    /// inventory, XOR definition and authorized issuer. Later restarts use
+    /// [`ClaimService::open`] with the same approved identity.
     ///
     /// # Errors
     /// Refuses an existing directory or an incomplete durable publication.
-    pub fn initialize_issuer(
-        self,
-        directory: &Path,
-        issuer: AccountId,
-    ) -> Result<ClaimService, ServiceError> {
+    pub fn initialize_issuer(self, directory: &Path) -> Result<ClaimService, ServiceError> {
         let digest = self.frozen.digest();
         ClaimService::initialize(
             directory,
             self.frozen,
             digest,
             self.target.definition.id().clone(),
-            issuer,
+            self.target.signing.issuer,
         )
     }
 }
@@ -427,6 +480,7 @@ pub struct PreparedImport {
     checkpoint: XorCheckpoint,
     frozen: FrozenRecipients,
     target_definition: AssetDefinition,
+    signing: SigningPolicy,
     source: Digest,
     mapping_digest: Digest,
     predecessor_world_root: Digest,
@@ -455,6 +509,7 @@ impl PreparedImport {
         )?;
         Ok(Target {
             definition,
+            signing: self.signing.clone(),
             balances,
             controllers: snapshot
                 .controllers()
@@ -487,6 +542,9 @@ impl PreparedImport {
         let anchor = self.frozen.anchor();
         if *network.as_bytes() != anchor.network || imported_state_root == [0; 32] {
             return Err(Evidence("target network or root"));
+        }
+        if readback.signing != self.signing {
+            return Err(Evidence("successor signing policy or issuer"));
         }
         let controllers: BTreeMap<_, _> = readback
             .controllers

@@ -3289,16 +3289,23 @@ digest and its binding to the governance authorization.
   claim mints without a finite operation budget. Require transparent
   balances and mints at adoption and after any scheduled transition.
   Reject malformed rules, mandatory subject bindings and restrictions
-  on the domains or data spaces that owners may use. Check ownership,
-  account admission and the issuer's mint authorization independently.
-  The importer cannot change scope, relax a policy or grant permissions.
+  on the domains or data spaces that owners may use. Independently verify
+  ownership, account access and the issuer's mint authorization. The importer
+  cannot change scope, relax a policy or grant permissions.
 - **Conservation.** Use checked addition. Reject a foreign definition,
   duplicate key, overflow or mismatch with the independent supply. Compare
   every key and amount on read-back, including missing or extra holdings.
   An equal aggregate can hide a transfer between holders or scopes.
 - **I6. Signing access.** Write and verify the controller record for each
   mapped single-key or multisig account. Preserve the keys, weights and
-  quorum. Reject a mapped policy above `MULTISIG_POLICY_MAX_ENCODED_BYTES_V1`
+  quorum. Bind the successor's explicit `crypto_admission_policy_v1` and
+  authorized single-key claim issuer to the export, target and approval.
+  Check exact equality on read-back. Require the policy to admit that issuer,
+  every mapped signing controller, every member of each mapped multisig and
+  the assigned curves of outstanding version 2 single-key claim recipients.
+  A version 2 multisig commitment alone reveals no members. The claim remains
+  outstanding until its registered policy can be verified at issuance.
+  Reject a mapped policy above `MULTISIG_POLICY_MAX_ENCODED_BYTES_V1`
   (262,144 bytes, section 7.1). An unresolved burn stays in the review
   inventory under section 9.3.5.
 - **I10. Custody.** For derived accounts, prove the authority, release
@@ -3336,7 +3343,13 @@ These checks require an authenticated source and an independently verified
 target. The offline crate never accesses a live ledger. The application adapter
 must verify finality before calling the issuer. Every issuer instance uses
 the same durable reservation row keyed by network and normalized burn
-hash. Before returning any signed bytes, including a retry, compare and
+hash. Before signing or retransmitting, `CertifiedHistory::verify_issuance`
+must authenticate mint permission and access for this issuer, asset,
+destination and quantity at the same certified heads. Check the current
+crypto policy and any registered multisig opening against the recipient.
+Keep a blocked entitlement outstanding. A policy change cannot erase a
+certified payment or release a hold.
+Before returning any signed bytes, including a retry, compare and
 reserve the exact envelope atomically against the approved inventory,
 certified tips, payment history and previous reservation. Recover that
 envelope after restart. A competing update requires a fresh read. Local
