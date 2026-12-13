@@ -42,7 +42,7 @@ fn original_signed_intent_is_available_at_h1_without_current_execution_authority
     let (mut chain, initialize) = chain();
     let budget = AllocationBudget::new(2 * 1024 * 1024 * 1024);
     let expected: ProviderAdmissionGenesisMaterialV1 =
-        decode_frame(&initialize.providers[0].material).unwrap();
+        native::decode_frame(&initialize.providers[0].material).unwrap();
     let provider =
         iroha_data_model::sorafs::capacity::ProviderId::new(expected.proposal.provider_id);
     assert!(
@@ -75,47 +75,34 @@ fn original_signed_intent_is_available_at_h1_without_current_execution_authority
 fn original_intent_bounds_and_pool_refusal_never_enter_the_callback() {
     let (chain, _) = chain();
     let called = Cell::new(false);
+    let read = |view: &crate::state::StateView<'_>, maximum, bytes| {
+        with_genesis_provider_admission_originals_v1(
+            view,
+            maximum,
+            &AllocationBudget::new(bytes),
+            |_| {
+                called.set(true);
+                Ok(())
+            },
+        )
+    };
+    let capacity = 2 * 1024 * 1024 * 1024;
+    let view = chain.state().view();
     for maximum in [0, PROVIDER_ADMISSION_GENESIS_MAX_PROVIDERS_V1 + 1] {
-        assert!(
-            with_genesis_provider_admission_originals_v1(
-                &chain.state().view(),
-                maximum,
-                &AllocationBudget::new(2 * 1024 * 1024 * 1024),
-                |_| {
-                    called.set(true);
-                    Ok(())
-                }
-            )
-            .is_err()
+        assert_eq!(
+            read(&view, maximum, capacity),
+            Err(ProviderAdmissionErrorV1::Rejected)
         );
     }
-    assert!(
-        with_genesis_provider_admission_originals_v1(
-            &chain.state().view(),
-            3,
-            &AllocationBudget::new(0),
-            |_| {
-                called.set(true);
-                Ok(())
-            }
-        )
-        .is_err()
-    );
-    assert!(!called.get());
+    assert_eq!(read(&view, 3, 0), Err(ProviderAdmissionErrorV1::Deferred));
     let absent = CertifiedTestChain::start(TestChainConfig::new(World::new(), NOW * 1000)).unwrap();
-    assert!(
-        with_genesis_provider_admission_originals_v1(
-            &absent.state().view(),
-            3,
-            &AllocationBudget::new(2 * 1024 * 1024 * 1024),
-            |_| {
-                called.set(true);
-                Ok(())
-            }
-        )
-        .is_err()
+    assert_eq!(
+        read(&absent.state().view(), 3, capacity),
+        Err(ProviderAdmissionErrorV1::Rejected)
     );
     assert!(!called.get());
+    assert_eq!(read(&view, 3, capacity), Ok(()));
+    assert!(called.get());
 }
 
 #[test]
@@ -141,7 +128,8 @@ fn genesis_originals_report_only_one_matching_inflight_append() {
                 Err::<(), _>(GenesisProviderOriginalsReadErrorV1::StateBehind(2))
             );
         }
-        let rejected = || GenesisProviderOriginalsReadErrorV1::Rejected(ProviderAdmissionErrorV1);
+        let rejected =
+            || GenesisProviderOriginalsReadErrorV1::Admission(ProviderAdmissionErrorV1::Rejected);
         assert_eq!(original_frontier(&captured, 0, true), Err(rejected()));
         let metered = norito::core::with_decode_limits_scope(
             norito::DecodeLimits::new(1 << 24, 1 << 24, 1 << 24, 1 << 25, 64),
@@ -173,10 +161,86 @@ fn genesis_originals_report_only_one_matching_inflight_append() {
             &state.view(),
             3,
             &budget,
-            |_| Err::<(), _>(ProviderAdmissionErrorV1)
+            |_| Err::<(), _>(ProviderAdmissionErrorV1::Rejected)
         ),
-        Err(GenesisProviderOriginalsReadErrorV1::Rejected(
-            ProviderAdmissionErrorV1
+        Err(GenesisProviderOriginalsReadErrorV1::Admission(
+            ProviderAdmissionErrorV1::Rejected
         ))
     );
+}
+
+#[test]
+fn provider_genesis_signature_needs_local_encoding_before_a_verdict() {
+    let (chain, _) = chain();
+    let signed = chain.genesis().external_transactions().find(|tx| {
+        matches!(tx.instructions(), Executable::Instructions(instructions)
+            if instructions.iter().any(|instruction| instruction.as_any().is::<InitializeSorafsProviderAdmissionV1>()))
+    }).unwrap();
+    let allowance = norito::core::EncodeWorkLimits {
+        max_frame_bytes: usize::MAX,
+        max_byte_visits: usize::MAX,
+        max_operations: 0,
+        max_depth: usize::MAX,
+    };
+    let mut observed = None;
+    let _ = norito::core::with_bounded_encode_work(allowance, || {
+        observed = Some(verify_genesis_signature(signed));
+        Ok(())
+    });
+    assert_eq!(observed, Some(Err(ProviderAdmissionErrorV1::Deferred)));
+    assert_eq!(verify_genesis_signature(signed), Ok(()));
+    let mut changed = signed.clone();
+    changed.set_signature(iroha_data_model::transaction::TransactionSignature(
+        iroha_crypto::SignatureOf::try_new(key(2).private_key(), signed.payload()).unwrap(),
+    ));
+    assert_eq!(
+        verify_genesis_signature(&changed),
+        Err(ProviderAdmissionErrorV1::Rejected)
+    );
+}
+
+#[test]
+fn provider_admission_retains_only_local_decoder_and_writer_refusals() {
+    use native::ProviderAdmissionErrorV1::{Deferred, Rejected};
+    let fixture = Fixture::new();
+    let frame = norito::encode_canonical(&fixture.policy).unwrap();
+    let decode =
+        |bytes: &[u8]| native::decode_frame::<native::ProviderAdmissionCouncilPolicyV1>(bytes);
+    let tiny = norito::DecodeLimits::new(1 << 24, 1 << 24, 1 << 24, 0, 128);
+    assert_eq!(
+        norito::with_decode_limits_scope(tiny, || decode(&frame)),
+        Err(Deferred)
+    );
+    assert_eq!(decode(&frame).unwrap(), fixture.policy);
+    assert_eq!(decode(&frame[..frame.len() - 1]), Err(Rejected));
+    assert_eq!(
+        native::encoding_error(norito::Error::NonCanonicalEncoding),
+        Rejected
+    );
+    assert_eq!(
+        native::encoding_error(norito::Error::AllocationFailed { bytes: 9 }),
+        Deferred
+    );
+    assert_eq!(
+        native::envelope_error(native::ProviderAdmissionEnvelopeError::Serialization {
+            context: sorafs_manifest::provider_admission::ProviderAdmissionSerializationContext::RetainedEnvelope,
+            source: norito::Error::AllocationFailed { bytes: 9 },
+        }),
+        Deferred
+    );
+    assert_eq!(
+        native::policy_error(native::ProviderAdmissionCouncilPolicyValidationErrorV1::Expired),
+        Rejected
+    );
+    assert_eq!(
+        native::policy_error(
+            native::ProviderAdmissionCouncilPolicyValidationErrorV1::CanonicalEncoding
+        ),
+        Deferred
+    );
+    assert_eq!(
+        Rejected.to_string(),
+        "native provider admission unavailable"
+    );
+    assert_eq!(Deferred.to_string(), Rejected.to_string());
 }

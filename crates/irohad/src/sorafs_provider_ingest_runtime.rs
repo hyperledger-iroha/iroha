@@ -1283,6 +1283,33 @@ fn staged_publisher_authority_rejected_v1() -> StorageError {
         "publisher staging current native authority unavailable",
     ))
 }
+fn publisher_source_failure(
+    error: iroha_core::query::provider_ingest_source::ProviderSourceAuthorizationErrorV1,
+) -> StorageError {
+    use iroha_core::query::provider_ingest_source::ProviderSourceAuthorizationErrorV1;
+    match error {
+        ProviderSourceAuthorizationErrorV1::Rejected => staged_publisher_authority_rejected_v1(),
+        ProviderSourceAuthorizationErrorV1::Deferred => {
+            StorageError::Io(io::Error::new(io::ErrorKind::WouldBlock, error))
+        }
+    }
+}
+
+#[test]
+fn publisher_authority_preserves_a_local_refusal_at_the_storage_boundary() {
+    use iroha_core::query::provider_ingest_source::ProviderSourceAuthorizationErrorV1::{
+        Deferred, Rejected,
+    };
+    for (cause, expected) in [
+        (Rejected, io::ErrorKind::PermissionDenied),
+        (Deferred, io::ErrorKind::WouldBlock),
+    ] {
+        assert!(
+            matches!(publisher_source_failure(cause), StorageError::Io(error) if error.kind() == expected)
+        );
+    }
+}
+
 fn staged_publisher_unix_now_v1() -> std::result::Result<u64, StorageError> {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -1375,7 +1402,7 @@ fn current_staged_publisher_assignment_in_view_v1(
         },
         now,
     )
-    .map_err(|_| rejected())?;
+    .map_err(publisher_source_failure)?;
     Ok(order.assignment_revision)
 }
 struct DeadlineBoundedReaderV1 {

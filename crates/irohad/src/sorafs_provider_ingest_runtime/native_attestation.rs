@@ -181,9 +181,8 @@ impl NativeApprovalV1 {
             self.resolver.provider,
             now,
         )
-        // This existing query facade intentionally hides source diagnostics. Refusal does not
-        // establish that the provider was rejected; only an authenticated None does.
-        .map_err(|_| MusubiProviderAttestationSignerErrorV1::Unavailable)?
+        .map_err(super::native_software::admission_signer_error)
+        .map_err(map_signer_error)?
         .is_none()
         {
             return Err(rejected);

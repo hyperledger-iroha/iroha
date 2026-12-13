@@ -27858,14 +27858,18 @@ async fn handler_post_sorafs_por_vrf(
         )
             .into_response();
     }
-    let Some(admission) = app.sorafs_admission.as_ref() else {
+    let Some(Ok(record)) = app
+        .sorafs_admission
+        .as_ref()
+        .map(|admission| admission.entry(&submission.provider_id))
+    else {
         return (
             StatusCode::SERVICE_UNAVAILABLE,
             JsonBody(norito::json!({"error": "sorafs_por_admission_unavailable"})),
         )
             .into_response();
     };
-    let Some(record) = admission.entry(&submission.provider_id) else {
+    let Some(record) = record else {
         return (
             StatusCode::FORBIDDEN,
             JsonBody(norito::json!({"error": "sorafs_por_provider_not_admitted"})),
@@ -27931,6 +27935,13 @@ async fn handler_post_sorafs_por_vrf(
                 | sorafs::VrfError::Replay { .. }
                 | sorafs::VrfError::Equivocation => StatusCode::CONFLICT,
                 sorafs::VrfError::Limit { .. } => StatusCode::TOO_MANY_REQUESTS,
+                sorafs::VrfError::AdmissionUnavailable(_) => {
+                    return (
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        JsonBody(norito::json!({"error": "sorafs_por_admission_unavailable"})),
+                    )
+                        .into_response();
+                }
                 sorafs::VrfError::Persistence(_) => StatusCode::SERVICE_UNAVAILABLE,
                 sorafs::VrfError::UnadmittedProvider => StatusCode::FORBIDDEN,
                 sorafs::VrfError::InvalidSignature(_) => StatusCode::UNAUTHORIZED,
