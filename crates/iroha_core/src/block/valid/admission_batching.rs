@@ -686,16 +686,28 @@ fn metered_block_validation_parses_metadata_depths_on_the_callers_thread() {
             || validate(workers),
         )
     };
-    let parallel = scoped(4);
-    let serial = scoped(1);
-    assert_eq!(format!("{parallel:?}"), format!("{serial:?}"));
-    assert!(
-        matches!(
-            &serial,
-            Err(BlockValidationError::ExecutionDeferred(reason)) if reason.decode_refusal().is_some()
-        ),
-        "{serial:?}"
-    );
+    // Each attempt has a fresh observer identity. Compare the exact resource refused
+    // by the caller's live scope in both configurations.
+    for workers in [4, 1] {
+        let result = scoped(workers);
+        let Err(BlockValidationError::ExecutionDeferred(reason)) = &result else {
+            panic!("{workers} workers: {result:?}");
+        };
+        let refusal = reason.decode_refusal().expect("original decoder refusal");
+        assert_eq!(
+            refusal.kind(),
+            norito::core::DecodeLocalRefusalKind::EnclosingLimit
+        );
+        assert_eq!(
+            refusal.resource_error(),
+            norito::core::DecodeResourceError::NestingDepthExceeded {
+                depth: 3,
+                limit: 2,
+                context: "decode budget",
+            },
+            "{workers} workers"
+        );
+    }
 }
 #[cfg(feature = "sm")]
 #[test]
