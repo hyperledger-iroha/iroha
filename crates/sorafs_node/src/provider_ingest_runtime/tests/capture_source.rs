@@ -1441,7 +1441,7 @@ fn authenticated_source_pool_is_ready_when_one_qualified_source_is_available() {
     assert_eq!(pool.check_readiness(), Ok(()));
 }
 #[tokio::test]
-async fn authenticated_source_pool_fails_over_in_canonical_provider_order() {
+async fn authenticated_source_pool_fails_over_and_rotates_without_changing_grants() {
     let calls = Arc::new(Mutex::new(Vec::new()));
     let source_a = test_provider_source(
         [0x22; 32],
@@ -1470,6 +1470,12 @@ async fn authenticated_source_pool_fails_over_in_canonical_provider_order() {
         Ok(vec![0xA5])
     );
     assert_eq!(*calls.lock().unwrap(), vec![[0x22; 32], [0x33; 32]]);
+    calls.lock().unwrap().clear();
+    let mut retry = test_source_request(vec![[0x22; 32], [0x33; 32]]);
+    retry.schedule_sources(pool.max_sources_per_fetch(), 2);
+    assert_eq!(retry.source_provider_ids(), pool.source_provider_ids());
+    assert_eq!(pool.fetch(retry).await, Ok(vec![0xA5]));
+    assert_eq!(*calls.lock().unwrap(), vec![[0x33; 32]]);
 }
 #[tokio::test]
 async fn authenticated_source_pool_preserves_exact_musubi_fetch_binding() {

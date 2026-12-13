@@ -20365,10 +20365,10 @@ fn lease_volume_mutation_fails_before_revision_admission() -> Result<(), eyre::R
     );
     Ok(())
 }
-#[path = "soracloud_service_lease_usage_tests.rs"]
-mod service_lease_usage_tests;
 #[path = "soracloud_service_lease_rollover_tests.rs"]
 mod service_lease_rollover_tests;
+#[path = "soracloud_service_lease_usage_tests.rs"]
+mod service_lease_usage_tests;
 #[test]
 fn service_lease_usage_is_reporter_scoped_exact_and_replay_safe() -> Result<(), eyre::Report> {
     let fixture = service_lease_usage_tests::prepare_service_lease_usage()?;
@@ -20888,10 +20888,20 @@ fn inrou_revision_reporter_capacity_handles_partial_rollbacks_and_epoch_exhausti
     permissioned_soracloud_transaction!(kura, state, state_block, stx);
     let name = "inrou_reporter_capacity";
     let (bundle, _) = seed_active_inrou_replica_runtime_fixture(&mut stx, name, "1.0.0")?;
-    let mut lease = stx.world.soracloud_service_deployments
-        .get(&bundle.service.service_name).unwrap().service_lease.clone().unwrap();
-    let mut record = stx.world.soracloud_inrou_service_placements
-        .get(&(name.to_owned(), "1.0.0".to_owned())).unwrap().clone();
+    let mut lease = stx
+        .world
+        .soracloud_service_deployments
+        .get(&bundle.service.service_name)
+        .unwrap()
+        .service_lease
+        .clone()
+        .unwrap();
+    let mut record = stx
+        .world
+        .soracloud_inrou_service_placements
+        .get(&(name.to_owned(), "1.0.0".to_owned()))
+        .unwrap()
+        .clone();
     let mut second = record.placements[0].clone();
     second.replica_slot = 2;
     second.validator_account_id = BOB_ID.clone();
@@ -20905,13 +20915,18 @@ fn inrou_revision_reporter_capacity_handles_partial_rollbacks_and_epoch_exhausti
     let limit = SORA_SERVICE_LEASE_MAX_EGRESS_REPORTER_CHECKPOINTS_V1;
     let mut first = lease.egress_reporter_checkpoints[0].clone();
     first.finalize_reporter = true;
-    lease.egress_reporter_checkpoints = (0..limit).map(|index| {
-        let mut old = first.clone();
-        old.assignment.service_version = format!("history-{index:04}");
-        old
-    }).collect();
+    lease.egress_reporter_checkpoints = (0..limit)
+        .map(|index| {
+            let mut old = first.clone();
+            old.assignment.service_version = format!("history-{index:04}");
+            old
+        })
+        .collect();
     lease.egress_reporter_checkpoints[0] = first.clone();
-    assert!(check(&lease, "1.0.0", &record).is_err(), "partial return cannot strand slot two");
+    assert!(
+        check(&lease, "1.0.0", &record).is_err(),
+        "partial return cannot strand slot two"
+    );
     lease.egress_reporter_checkpoints.pop();
     check(&lease, "1.0.0", &record).expect("one reusable counter and one free entry");
     check(&lease, "2.0.0", &record).expect("fresh revision can roll over after settlement");
@@ -20919,7 +20934,10 @@ fn inrou_revision_reporter_capacity_handles_partial_rollbacks_and_epoch_exhausti
     lease.egress_reporter_checkpoints.push(first);
     check(&lease, "1.0.0", &record).expect("both counters can reopen in a full epoch");
     lease.reporting_epoch = u64::MAX;
-    assert!(check(&lease, "2.0.0", &record).is_err(), "no successor epoch exists");
+    assert!(
+        check(&lease, "2.0.0", &record).is_err(),
+        "no successor epoch exists"
+    );
     Ok(())
 }
 
@@ -20966,7 +20984,8 @@ fn atomic_inrou_upgrade_refuses_insufficient_capacity_before_admission() -> Resu
         Some((prior.service_lease.as_ref().unwrap(), storage)),
         stx.block_height(),
         true,
-    )?.unwrap();
+    )?
+    .unwrap();
     assert_eq!(
         Some(depleted.clone()),
         build_http_service_lease_state(&candidate, Some(&prior), stx.block_height(), true)?

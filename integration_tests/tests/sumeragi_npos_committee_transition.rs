@@ -2593,6 +2593,16 @@ async fn run_custody_or_activation_scenario(
         "complete seven-seat custody must activate as one certified boundary effect"
     );
     advance_to_height(network, &first.target, TARGET_FIRST).await?;
+    // Progress waits for the current voters. The original admin ingress
+    // may now be an observer. Read through a voter on both paid rosters.
+    let survivor = survivors
+        .as_ref()
+        .and_then(BTreeSet::first)
+        .ok_or_else(|| eyre!("missing return voter for history reads"))?;
+    let ingress = exact_process_roster(network, std::slice::from_ref(survivor))?[0];
+    let admin = &rebind_blocking_client(admin, |builder| {
+        builder.torii_url = ingress.client().client().endpoint().clone();
+    });
     let (_, activated_chain) = read_on_dedicated_thread({
         let admin = admin.clone();
         let network_id = network.network_id();
@@ -2692,7 +2702,7 @@ async fn run_custody_or_activation_scenario(
         .difference(&seven_set)
         .next()
         .ok_or_else(|| eyre!("candidate pool has no unseated process"))?;
-    lifecycle
+    let offence = lifecycle
         .double_sign_while_unbonding(network, admin, &first.target, unseated, SLASHING_DELAY)
         .await?;
     let seven_current = prepared_current_custody(&first.prepared)?;
@@ -2832,8 +2842,14 @@ async fn run_custody_or_activation_scenario(
             == 2,
         "4→7→4 did not complete the second authenticated signing generation"
     );
-    Box::pin(lifecycle.complete_withdrawal(network, &second.target, &return_target, nomination))
-        .await?;
+    Box::pin(lifecycle.complete_withdrawal(
+        network,
+        &second.target,
+        &return_target,
+        nomination,
+        &offence,
+    ))
+    .await?;
     Ok(())
 }
 

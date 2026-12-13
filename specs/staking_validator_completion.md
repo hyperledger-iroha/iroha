@@ -313,9 +313,13 @@ readers must retain actual release owners, with callbacks outside enclosing fenc
   the frozen seat context. Restore rejects service attributed to a pending or
   cancelled attempt, including a record with an invented retirement height.
 - The selection digest streams the bare V1 preparation into its original hash
-  domain. Proposal clones share the planner's original penalty array, nested
-  charges and funded control until the last owner drops. The evidence list,
-  mutable World storage and slash application scratch still need independent
+  domain. Proposal clones share the original penalty array, evidence frames,
+  nested charges and funded controls until the last owner drops. Validation
+  checks the decoded evidence owner on lend and return. Canonical pair comparison
+  charges both exact Norito frames to the active pool during observation,
+  admission, prepared block decoding and restoration. Lane restoration reads
+  the same retained bytes it later authenticates. Mutable World storage,
+  semantic proof decoding and slash application scratch still need independent
   original-pool coverage.
 - Authority fee admission and debit apply the same reserve floor to each exact
   asset and scope. Bonded and pending stake, unpaid rewards and retained fee
@@ -334,6 +338,8 @@ readers must retain actual release owners, with callbacks outside enclosing fenc
   to a returning validator under matching signed capacity and commission terms.
   The nomination must survive the owner's own slash and restart intact. An
   expired plan must fail before the fresh plan pays the same retained request.
+  A newly signed replay of the consumed nomination cannot pay it again. The
+  final post-restart history must contain exactly one offence and one penalty.
   Each finalized monetary interval checks the signed fee limit, actual burn,
   balances, reserves and supply.
   The history reader joins each disposition to its preceding selection. It checks
@@ -498,7 +504,9 @@ accrual, claims, replay and recovery are covered by the deterministic Core
 suites (`validation_fee/runtime_rewards_tests.rs`,
 `runtime_reward_history_tests.rs`, `runtime_reward_crash_tests.rs`,
 `validation_fee_rewards/automatic_tests.rs`, `signed_claim_tests.rs`,
-`exposure_lifecycle_tests.rs`), which seed the registry and a historical clock
+`exposure_lifecycle_tests.rs`). The production pool fixture also exercises two
+validators and two nominators through certified recovery and signed claims.
+These tests seed the registry and historical inputs
 and are component evidence only. TODO: qualify a positive funded conversion and
 signed validator and nominator claims on an authentically aged network; this is
 the one staking gate a disposable run cannot close.

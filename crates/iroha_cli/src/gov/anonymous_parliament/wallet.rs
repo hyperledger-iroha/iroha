@@ -265,9 +265,10 @@ mod tests {
             env!("CARGO_MANIFEST_DIR"),
             "/../../fixtures/governance/anonymous_ballot_http_v1/attempt.nrt"
         )))?;
-        let client = Client::new(iroha::config::Config::load_file(
+        let config = iroha::config::Config::load_file(
             Path::new(env!("CARGO_MANIFEST_DIR")).join("../../defaults/client.toml"),
-        )?)?;
+        )?;
+        let client = Client::builder(config).build()?;
         let temp = tempfile::tempdir()?;
         let dir = temp.path().join("wallet");
         let election = BodyElectionAttemptId::new([0; 32]);

@@ -2364,6 +2364,31 @@ fn public_lane_reward_claim_schema_requires_exact_fee_consent() {
 }
 
 #[test]
+fn registration_metadata_requires_the_complete_delegation_contract() {
+    use iroha_data_model::nexus::DelegationTerms;
+
+    let document = canonical_document();
+    let schemas = component_schemas(&document);
+    let metadata = &schemas["PublicLaneValidatorRecord"]["properties"]["metadata"];
+    assert!(
+        metadata.get("required").is_none(),
+        "self-staking is allowed"
+    );
+    let cap = DelegationTerms::LIMIT;
+    let rate = DelegationTerms::COMMISSION;
+    for (key, other, min, max) in [(cap, rate, 1, u64::MAX), (rate, cap, 0, 9_999)] {
+        let field = &metadata["properties"][key];
+        assert_eq!(field["type"].as_str(), Some("integer"));
+        assert_eq!(field["minimum"].as_u64(), Some(min));
+        assert_eq!(field["maximum"].as_u64(), Some(max));
+        assert_eq!(
+            metadata["dependentRequired"][key],
+            Value::Array(vec![Value::from(other)])
+        );
+    }
+}
+
+#[test]
 fn public_lane_staking_schema_closes_status_variants_and_unbond_cutoff() {
     let document = canonical_document();
     let schemas = component_schemas(&document);

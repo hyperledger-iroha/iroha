@@ -71,7 +71,7 @@ function fixtureFeePayment() {
   };
 }
 
-function mockResponse(status, body = "", headers = {}) {
+function mockResponse(status, body = "", headers = { "content-type": "application/json" }) {
   const encoded = new TextEncoder().encode(body);
   const normalizedHeaders = new Map(
     Object.entries(headers).map(([key, value]) => [key.toLowerCase(), String(value)]),
@@ -245,6 +245,34 @@ test("browser Nexus distinguishes empty acknowledgements from nonempty and trunc
   await assert.rejects(submit(), /receipt/iu);
   for (let i = 0; i < 3; i += 1) await assert.rejects(submit(), /Content-Length/u);
   assert.equal(await submit(), null);
+});
+
+test("browser Nexus snapshots transaction receipt chunks and releases the reader", async () => {
+  const bytes = new TextEncoder().encode(JSON.stringify(signedReceipt));
+  const scratch = new Uint8Array(64);
+  let offset = 0;
+  let released = false;
+  const reader = {
+    async read() {
+      if (offset >= bytes.length) return { done: true };
+      const chunk = bytes.subarray(offset, offset + scratch.length);
+      offset += chunk.length;
+      scratch.set(chunk);
+      return { done: false, value: scratch.subarray(0, chunk.length) };
+    },
+    releaseLock() { released = true; },
+  };
+  const client = new NexusAppClient({
+    chainDiscriminant: fixtureChainDiscriminant,
+    toriiBaseUrl: "https://torii.example",
+    fetchImpl: async () => ({
+      status: 202,
+      headers: new Headers({ ...receiptHeaders, "content-type": "application/json" }),
+      body: { getReader: () => reader },
+    }),
+  });
+  assert.deepEqual(await client.toriiClient.submitTransaction(fixtureSignedTransaction()), signedReceipt);
+  assert.equal(released, true);
 });
 
 test("browser Nexus defaults build, finalize, and submit the shared canonical transfer", async () => {
@@ -763,6 +791,14 @@ test("browser Nexus raw status binds success and absence to the requested hash a
   };
   const success = (payload) => mockResponse(200, JSON.stringify(payload), json);
   assert.deepEqual(await read(success(local), "local"), local);
+  for (const headers of [{}, { "content-type": "text/plain" }]) {
+    await assert.rejects(read(mockResponse(200, JSON.stringify(authoritativeAppliedStatus()), headers)), /application\/json/u);
+  }
+  await assert.rejects(read({ ...success(authoritativeAppliedStatus()), redirected: true }), /redirect/u);
+  await assert.rejects(
+    read({ ...success(authoritativeAppliedStatus()), url: "https://another.example/status" }),
+    /status URL/u,
+  );
   const duplicate = JSON.stringify(local).replace('"hash":', `"hash":"${otherHash}","hash":`);
   await assert.rejects(read(mockResponse(200, duplicate, json), "local"), /duplicate/u);
   await assert.rejects(read(success(authoritativeAppliedStatus(otherHash))), /hash must match/u);

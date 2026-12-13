@@ -718,9 +718,18 @@ def test_explicit_development_metadata_has_no_release_marker(tmp_path: Path) -> 
 
 @pytest.mark.parametrize("exit_code", [0, 17])
 def test_cargo_timing_keeps_actual_result_and_arguments(tmp_path: Path, exit_code: int) -> None:
+    # A compiler SDK's Python launcher can add native search paths, as on macOS.
+    # The fake Cargo itself is a Python script, so model the extra launcher only
+    # when invoked as an inline timer.
+    launcher = f"""#!/bin/sh
+if [ "$1" = -c ]; then export CPATH=/timer/include SDKROOT=/timer/sdk; fi
+exec "{sys.executable}" "$@"
+"""
     result, environment, arguments = _run_wrapper(
         tmp_path, "--no-sccache", "--stable-local-metadata", "--", "check", "--lib",
-        extra_env={"CARGO_FAST_TIMINGS": "1", "CARGO_FAST_TEST_COMMAND_EXIT": str(exit_code)},
+        extra_env={"CARGO_FAST_TIMINGS": "1", "CARGO_FAST_TEST_COMMAND_EXIT": str(exit_code),
+                   "CPATH": "/caller/include", "SDKROOT": "/caller/sdk"},
+        binaries={"python3": launcher},
     )
     assert result.returncode == exit_code, result.stderr
     records = [json.loads(line.removeprefix("[cargo-fast-timings] "))
@@ -728,6 +737,19 @@ def test_cargo_timing_keeps_actual_result_and_arguments(tmp_path: Path, exit_cod
     assert len(records) == 1 and records[0]["cargo_seconds"] >= 0
     assert arguments == ["check", "--lib"]
     assert environment["VERGEN_GIT_SHA"] == "local-fast-build"
+    assert environment["CPATH"] == "/caller/include"
+    assert environment["SDKROOT"] == "/caller/sdk"
+
+
+def test_timed_build_uses_path_executable_even_with_a_shell_function(tmp_path: Path) -> None:
+    startup = tmp_path / "startup.sh"
+    startup.write_text("cargo() { return 72; }\n", encoding="utf-8")
+    result, _, arguments = _run_wrapper(
+        tmp_path, "--no-sccache", "--", "check", "--lib",
+        extra_env={"CARGO_FAST_TIMINGS": "1", "BASH_ENV": str(startup)},
+    )
+    assert result.returncode == 0, result.stderr
+    assert arguments == ["check", "--lib"]
 
 
 @pytest.mark.parametrize("sealed", ["a" * 40, "", "local-fast-build"])

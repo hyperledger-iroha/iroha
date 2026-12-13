@@ -245,7 +245,17 @@ impl RestoreFrame {
             Err(error) if error.kind() == io::ErrorKind::NotFound => None,
             Err(error) => return Err(error),
         };
-        let read = ReadRecord::open(path, budget)?;
+        let read = if let Some((directory, _)) = &history {
+            let name = path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .ok_or_else(|| invalid("invalid lane frame name"))?;
+            ReadRecord::open_owned(directory, name, budget)?
+        } else {
+            // Preserve initial absence. A target found without frame one cannot
+            // become a historical reader, even if the first append just raced us.
+            ReadRecord::open(path, budget)?
+        };
         // Read-only source inspection has not certified this path as committed.
         // Initial absence must be retried after publication, never retained as a
         // corrupt committed-history job. Exclusive recovery keeps its own rule.

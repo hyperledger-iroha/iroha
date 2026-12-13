@@ -12,6 +12,8 @@ import tempfile
 ROOT = Path(__file__).resolve().parents[2]
 MEASUREMENT = ROOT / "docs/validation/sumeragi_rs16_daemon/optimized_measurement.json"
 LAST_ROW = "rs16_last_row::observer_recovers_on_the_last_required_signed_row"
+LARGE_HOLD = "rs16_last_row::production_committee_recovers_on_the_last_required_signed_row"
+COMMITTEES = range(4, 32, 3)
 WORKLOAD = "rs16_repair_profile::eight_paid_blocks_meet_observer_repair_limits"
 ADMIT = "sumeragi payload row admitted"
 CUSTODY = "sumeragi payload custody verified"
@@ -128,15 +130,16 @@ def observed(original, held, expected, lines, recovered):
     return geometry(expected, prefix, released[0], accepted)
 
 
-def transcript(text):
+def transcript(text, *, committee=None):
     """Accept one exact libtest success with the phases of each paid block in order."""
     lines = text.splitlines()
-    selectors = [s for s in (LAST_ROW, WORKLOAD) if lines.count("    " + s) == 1]
+    selectors = [s for s in (LAST_ROW, LARGE_HOLD, WORKLOAD) if lines.count("    " + s) == 1]
     require(len(selectors) == 1 and lines.count("---- " + selectors[0] + " stdout ----") == 1
             and len([line for line in lines if line.startswith("test result:")]) == 1
             and any(line.startswith("test result: ok. 1 passed; 0 failed; 0 ignored;") for line in lines),
             "expected one successful daemon test with --show-output")
-    single = selectors[0] == LAST_ROW
+    single = selectors[0] != WORKLOAD
+    require(single or committee is None, "workload cannot replace a committee hold")
     originals, result = [], []
     observers, acquisitions = set(), set()
     held = expected = None
@@ -167,17 +170,31 @@ def transcript(text):
             and len(observers) == 1 and len(acquisitions) == len(heights)
             and [number(o["height"]) for o in originals] == heights
             and len({o["block"] for o in originals}) == len(heights), "missing or repeated target")
+    if single:
+        n = number(originals[0].get("committee"))
+        require(n in COMMITTEES and (n == 4) == (selectors[0] == LAST_ROW)
+                and (committee is None or committee == n), "unexpected committee")
+        exits = [line for line in lines if line.startswith("RS16_TRANSPORT_HOLD_CLEAN_EXITS")]
+        require(exits == [f"RS16_TRANSPORT_HOLD_CLEAN_EXITS {n + 2}"], "wrong observer boot count")
     return result
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     mode = parser.add_mutually_exclusive_group()
-    mode.add_argument("--transcript", type=Path, help="one passing exact libtest run with --show-output")
+    mode.add_argument("--transcript", type=Path, nargs="+",
+                      help="one exact passing run or all ten holds in increasing committee order")
     mode.add_argument("--measurement", type=Path, help="retained optimized measurement JSON")
     args = parser.parse_args()
-    captures = (transcript(args.transcript.read_text()) if args.transcript else
-                archived(json.loads((args.measurement or MEASUREMENT).read_text())))
+    if not args.transcript:
+        captures = archived(json.loads((args.measurement or MEASUREMENT).read_text()))
+    elif len(args.transcript) == 1:
+        captures = transcript(args.transcript[0].read_text())
+    else:
+        require(len(args.transcript) == len(COMMITTEES), "incomplete committee matrix")
+        captures = []
+        for n, path in zip(COMMITTEES, args.transcript, strict=True):
+            captures.extend(transcript(path.read_text(), committee=n))
     lean = ROOT / "formal/lean"
     with tempfile.TemporaryDirectory(prefix="sumeragi-daemon-replay-") as tmp:
         path = Path(tmp) / "rows.json"

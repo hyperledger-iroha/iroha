@@ -188,9 +188,15 @@ async fn exercise_private_fetch(fault: Fault) {
                 entry.dial(&substituted, d)
             });
             let reject_peer = async {
-                if let Ok(connection) = entry.socket.accept().await.unwrap().await {
-                    assert!(connection.accept_bi().await.is_err());
-                }
+                let error = match entry.socket.accept().await.unwrap().await {
+                    Ok(connection) => connection.accept_bi().await.unwrap_err(),
+                    Err(error) => error,
+                };
+                assert!(matches!(
+                    error,
+                    quinn::ConnectionError::ApplicationClosed(close)
+                        if close.error_code == 1_u32.into() && close.reason.is_empty()
+                ));
             };
             let (result, ()) = tokio::join!(rejected, reject_peer);
             assert_eq!(result.unwrap_err().kind(), io::ErrorKind::PermissionDenied);

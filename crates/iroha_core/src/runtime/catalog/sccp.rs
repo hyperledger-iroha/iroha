@@ -207,20 +207,40 @@ pub(crate) fn retains_profiles(
     world: &impl crate::state::WorldReadOnly,
     successor: &RootSelectionV1,
 ) -> bool {
+    // At block start all activations from the previous block have taken effect.
+    retains_profiles_at(world, successor, u64::MAX)
+}
+
+/// Containment can run after a governance action scheduled a profile for the
+/// next height. Preserve both the promised verifier and the one still executing
+/// at this height. Only the committed activation rows determine their identities.
+pub(crate) fn retains_profiles_at(
+    world: &impl crate::state::WorldReadOnly,
+    successor: &RootSelectionV1,
+    height: u64,
+) -> bool {
     use crate::smartcontracts::isi::sccp::store;
     SCCP_LC_PROFILE_NETWORKS_V1.into_iter().all(|network| {
-        store::light_client_profiles::range(world, (network, 0)..=(network, u32::MAX))
-            .next_back()
-            .is_none_or(|((_, version), activation)| {
-                selected(
-                    successor,
-                    network,
-                    SccpLcProfileRefV1 {
-                        version: *version,
-                        profile_hash: activation.profile_hash,
-                    },
-                )
-            })
+        let mut records =
+            store::light_client_profiles::range(world, (network, 0)..=(network, u32::MAX)).rev();
+        let Some(((_, version), newest)) = records.next() else {
+            return true;
+        };
+        let retains = |version, profile_hash| {
+            selected(
+                successor,
+                network,
+                SccpLcProfileRefV1 {
+                    version,
+                    profile_hash,
+                },
+            )
+        };
+        retains(*version, newest.profile_hash)
+            && (newest.activation_height <= height
+                || records
+                    .find(|(_, activation)| activation.activation_height <= height)
+                    .is_none_or(|((_, version), active)| retains(*version, active.profile_hash)))
     })
 }
 

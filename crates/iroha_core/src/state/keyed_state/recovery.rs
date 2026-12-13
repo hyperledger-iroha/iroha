@@ -701,10 +701,12 @@ mod tests {
         pending.publish(Signers::Quorum).unwrap();
         drop(pending);
         assert_eq!(queue.queued_len(), 0);
-        assert_single_effect(chain.state(), &original);
+        assert_single_effect(chain.state(), &original, 2);
         let snapshot = CapturedStateSnapshot::capture(chain.state()).unwrap();
         let paid = chain.state().verify_replayed_state_commitment().unwrap();
-        chain.commit(Vec::new());
+        let restored: Arc<State> = Arc::from(
+            crate::snapshot::tests::reopen_paid_snapshot_at_write_cuts(&mut chain),
+        );
         assert_eq!(
             chain
                 .committed(3)
@@ -713,15 +715,17 @@ mod tests {
                 .parent_world_state_root,
             paid
         );
-        let restored: Arc<State> = Arc::from(decode(&chain, snapshot.as_json()).unwrap());
         assert!(restored.authenticate_restored_keyed_state().unwrap());
-        assert_single_effect(&restored, &original);
-        let _prepared = replay_successors(&chain, &restored);
-        assert_eq!(restored.committed_height(), 3);
         assert_eq!(
-            restored.committed_entrypoint_height(&original.hash_as_entrypoint()),
-            std::num::NonZeroUsize::new(2),
+            CapturedStateSnapshot::capture(&restored).unwrap().as_json(),
+            snapshot.as_json()
         );
+        assert_single_effect(&restored, &original, 2);
+        let _prepared = replay_successors(&chain, &restored);
+        // The signed clock input advances history. Neither forward execution nor
+        // promotion of H2 membership during replay may debit the payment again.
+        assert_single_effect(chain.state(), &original, 3);
+        assert_single_effect(&restored, &original, 3);
         assert_eq!(
             restored.verify_replayed_state_commitment().unwrap(),
             chain.state().verify_replayed_state_commitment().unwrap()

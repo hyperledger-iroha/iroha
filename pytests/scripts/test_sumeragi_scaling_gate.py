@@ -421,12 +421,18 @@ def test_global_blocks_are_counted_on_the_slowest_validator():
     assert gate.committed_blocks({}, after) is None
 
 
-def lanes_snapshot(heights, rescued=0, halted=False, instance="ab" * 32):
+def lanes_snapshot(heights, rescued=0, halted=False):
     return {
         f"peer{peer}": [
             {
-                "record": {"lane": lane, "merged": {"height": height}, "rescued": rescued},
-                "instance": None if halted else {"instance": instance, "halted": None},
+                "record": {
+                    "lane": lane, "dataspace": 0, "closing": None, "incarnation": [lane] * 32,
+                    "committee": [{"peer": f"key{i}"} for i in range(4)],
+                    "merged": {"height": height}, "rescued": rescued,
+                },
+                "instance": None if halted else {
+                    "instance": f"{lane:02x}" * 32, "halted": None, "signer": f"key{peer}",
+                },
             }
             for lane, height in heights.items()
         ]
@@ -475,6 +481,27 @@ def test_lane_instances_run_only_when_every_validator_runs_every_fixed_lane():
     unanswered["peer1"] = None
     assert gate.lane_instances_running(unanswered, 4) is False
     assert gate.lane_instances_running({}, 4) is False
+
+
+def test_matching_four_endpoints_requires_distinct_instances_and_all_original_signers():
+    before = lanes_snapshot({1: 0, 2: 0, 3: 0})
+    for change in ("duplicate_instance", "duplicate_signer", "incarnation", "scope", "closing", "committee"):
+        after = lanes_snapshot({1: 3, 2: 2, 3: 4})
+        for peer, rows in after.items():
+            if change == "duplicate_instance":
+                rows[1]["instance"]["instance"] = rows[0]["instance"]["instance"]
+            elif change == "duplicate_signer" and peer == "peer2":
+                for row in rows:
+                    row["instance"]["signer"] = "key1"
+            elif change == "incarnation":
+                rows[0]["record"]["incarnation"] = [9] * 32
+            elif change == "scope":
+                rows[0]["record"]["dataspace"] = 42
+            elif change == "closing":
+                rows[0]["record"]["closing"] = 42
+            elif change == "committee":
+                rows[0]["record"]["committee"][0]["peer"] = "foreign"
+        assert not gate.lanes_used("four_lane", before, after, {"1": 4, "2": 4, "3": 4})[0], change
 
 
 def test_lane_activation_commits_pings_until_the_instances_run(monkeypatch):
@@ -588,9 +615,53 @@ def test_run_does_not_hide_startup_retries_or_publish_timed_out_arguments(tmp_pa
         raise gate.subprocess.TimeoutExpired(["kagami", "--seed-hex", "sensitive-marker"], timeout_s)
 
     monkeypatch.setattr(gate.soak, "wait_for_torii", wait)
-    record = gate.run_one(tmp_path, plan, {}, tmp_path / "iroha3d", "0" * 64, ledger, 0, 1, "one_lane")
+    record = gate.run_one(tmp_path, plan, {}, tmp_path / "iroha3d", "0" * 64, ledger, 0, 1, "one_lane", "fixture")
     assert record["status"] == "failed" and "TimeoutExpired" in record["failure"]
     assert "sensitive-marker" not in (gate.run_directory(tmp_path, 1, "one_lane") / "run.json").read_text()
+
+
+@pytest.mark.parametrize("keep_state", [False, True])
+def test_gate_separates_private_pair_material_from_workload_and_evidence(tmp_path, monkeypatch, keep_state):
+    out = tmp_path / "evidence"
+    scratch = tmp_path / "private"
+    scratch.mkdir()
+    monkeypatch.setattr(gate.tempfile, "tempdir", str(scratch))
+    monkeypatch.setattr(gate.soak, "port_free", lambda _: True)
+    stub = tmp_path / "executable"
+    stub.write_bytes(b"test file only")
+    monkeypatch.setattr(gate.soak, "resolve_bins", lambda _: {"iroha3d": stub})
+    seeds = []
+    roots = []
+
+    def generate(net):
+        seeds.append(net.seed)
+        roots.append(net.run_dir)
+        assert net.run_dir.parent == scratch.resolve()
+        assert net.run_dir.stat().st_mode & 0o777 == 0o700
+        gate.write_private(net.net_dir / "credential", "credential-marker")
+        gate.write_private(net.state_dir(0) / "block", "retained-state")
+        raise RuntimeError(f"raw child error with credential-marker {net.seed}")
+
+    monkeypatch.setattr(gate.GateNetwork, "generate", generate)
+    args = ["--out", str(out), "--pairs", "2", "--seed-namespace", "public"]
+    assert gate.main(args + (["--keep-state"] if keep_state else [])) == gate.EXIT_FAIL
+    assert len(seeds) == 4 and seeds[0] == seeds[1] != seeds[2] == seeds[3]
+    assert len(set(roots)) == 4 and not any(root.exists() for root in roots)
+    assert len(list(scratch.iterdir())) == (4 if keep_state else 0)
+    for pair, variant in gate.run_order(2):
+        run = json.loads((gate.run_directory(out, pair, variant) / "run.json").read_text())
+        assert run["seed"] == gate.pair_seed("public", pair)
+        assert run["status"] == "failed"
+        if keep_state:
+            state = Path(run["state_directory"])
+            assert state.parent == scratch.resolve()
+            assert state.stat().st_mode & 0o777 == 0o700
+            assert (state / "peer0" / "block").read_text() == "retained-state"
+        else:
+            assert "state_directory" not in run
+    report = b"".join(path.read_bytes() for path in out.rglob("*") if path.is_file())
+    assert b"credential-marker" not in report and b"retained-state" not in report
+    assert all(seed.encode() not in report for seed in seeds)
 
 
 def test_lane_readiness_rejects_malformed_record():

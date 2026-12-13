@@ -1135,6 +1135,33 @@ final class ToriiAssetTransferTests: XCTestCase {
     }
 
     @available(iOS 15.0, macOS 12.0, *)
+    func testUnexpectedSuccessAndRedirectPreserveUncertainEvidence() async throws {
+        let fixture = try await makeDraftFixture()
+        let evidence = try fixture.client.finalizeDetachedAssetTransfer(
+            fixture.draft, signingKey: fixture.signingKey
+        )
+        for code in [201, 202, 204, 307] {
+            AssetTransferStubURLProtocol.handler = { request in
+                XCTAssertEqual(request.httpMethod, "POST")
+                return (
+                    HTTPURLResponse(url: request.url!, statusCode: code, httpVersion: nil, headerFields: nil)!,
+                    Data()
+                )
+            }
+            do {
+                _ = try await fixture.client.submitFinalizedDetachedAssetTransfer(evidence)
+                XCTFail("HTTP \(code) cannot establish a trustworthy submit receipt")
+            } catch let error as ToriiDetachedAssetTransferSubmissionUncertainError {
+                XCTAssertEqual(error.evidence, evidence)
+                guard case let .api(apiError) = error.cause else {
+                    return XCTFail("unexpected cause \(error.cause)")
+                }
+                XCTAssertEqual(apiError.status, code)
+            }
+        }
+    }
+
+    @available(iOS 15.0, macOS 12.0, *)
     func testDefiniteBadRequestIsNotWrappedAsUncertainSubmission() async throws {
         let fixture = try await makeDraftFixture()
         let evidence = try fixture.client.finalizeDetachedAssetTransfer(
@@ -1237,15 +1264,7 @@ final class ToriiAssetTransferTests: XCTestCase {
             case "/v1/pipeline/transactions/status":
                 statusCalls += 1
                 if statusCalls == 1 {
-                    return (
-                        HTTPURLResponse(
-                            url: request.url!,
-                            statusCode: 404,
-                            httpVersion: nil,
-                            headerFields: nil
-                        )!,
-                        nil
-                    )
+                    return pipelineStatusAbsenceResponse(for: request, hash: evidence.transactionHashHex)
                 }
                 return (
                     HTTPURLResponse(
@@ -1332,15 +1351,7 @@ final class ToriiAssetTransferTests: XCTestCase {
             case "/v1/pipeline/transactions/status":
                 statusCalls += 1
                 if statusCalls == 1 {
-                    return (
-                        HTTPURLResponse(
-                            url: request.url!,
-                            statusCode: 404,
-                            httpVersion: nil,
-                            headerFields: nil
-                        )!,
-                        nil
-                    )
+                    return pipelineStatusAbsenceResponse(for: request, hash: evidence.transactionHashHex)
                 }
                 return (
                     HTTPURLResponse(
@@ -1424,6 +1435,59 @@ final class ToriiAssetTransferTests: XCTestCase {
     }
 
     @available(iOS 15.0, macOS 12.0, *)
+    func testRecoveryPollsThroughCachedTerminalHintsWithoutReplaying() async throws {
+        let fixture = try await makeDraftFixture()
+        let evidence = try fixture.client.finalizeDetachedAssetTransfer(
+            fixture.draft, signingKey: fixture.signingKey
+        )
+        for kind in ["Applied", "Rejected", "Expired"] {
+            var calls = 0
+            AssetTransferStubURLProtocol.handler = { request in
+                calls += 1
+                XCTAssertEqual(request.url?.path, "/v1/pipeline/transactions/status")
+                var payload = self.pipelineStatusObject(hash: evidence.transactionHashHex)
+                if calls == 1 {
+                    payload["status"] = ["kind": kind, "block_height": 44]
+                    payload["resolved_from"] = "cache"
+                }
+                let response = HTTPURLResponse(
+                    url: request.url!, statusCode: 200, httpVersion: nil,
+                    headerFields: ["Content-Type": "application/json"]
+                )!
+                return (response, try JSONSerialization.data(withJSONObject: payload))
+            }
+            let status = try await fixture.client.recoverDetachedAssetTransferSubmission(
+                evidence, pollOptions: .init(pollInterval: 0, timeout: 1, maxAttempts: 1)
+            )
+            XCTAssertTrue(status.isApplied, kind)
+            XCTAssertEqual(calls, 2, kind)
+        }
+    }
+
+    @available(iOS 15.0, macOS 12.0, *)
+    func testRecoveryRejectsInvalidOptionsAndRouteMissBeforeReplay() async throws {
+        let fixture = try await makeDraftFixture()
+        let evidence = try fixture.client.finalizeDetachedAssetTransfer(
+            fixture.draft, signingKey: fixture.signingKey
+        )
+        var paths = [String]()
+        AssetTransferStubURLProtocol.handler = { request in
+            paths.append(request.url!.path)
+            return (HTTPURLResponse(url: request.url!, statusCode: 404, httpVersion: nil, headerFields: nil)!, nil)
+        }
+        for attempts in [0, 1] {
+            do {
+                _ = try await fixture.client.recoverDetachedAssetTransferSubmission(
+                    evidence, pollOptions: .init(pollInterval: 0, timeout: 1, maxAttempts: attempts)
+                )
+                XCTFail("Recovery must reject invalid options and unbound HTTP 404 responses")
+            } catch ToriiClientError.invalidPayload {
+                XCTAssertEqual(paths, attempts == 0 ? [] : ["/v1/pipeline/transactions/status"])
+            }
+        }
+    }
+
+    @available(iOS 15.0, macOS 12.0, *)
     func testRecoveryAcceptsIdempotentAppliedReplayAfterStatusRace() async throws {
         let fixture = try await makeDraftFixture()
         let evidence = try fixture.client.finalizeDetachedAssetTransfer(
@@ -1437,15 +1501,7 @@ final class ToriiAssetTransferTests: XCTestCase {
             case "/v1/pipeline/transactions/status":
                 statusCalls += 1
                 if statusCalls == 1 {
-                    return (
-                        HTTPURLResponse(
-                            url: request.url!,
-                            statusCode: 404,
-                            httpVersion: nil,
-                            headerFields: nil
-                        )!,
-                        nil
-                    )
+                    return pipelineStatusAbsenceResponse(for: request, hash: evidence.transactionHashHex)
                 }
                 return (
                     HTTPURLResponse(
@@ -1511,15 +1567,7 @@ final class ToriiAssetTransferTests: XCTestCase {
             case "/v1/pipeline/transactions/status":
                 statusCalls += 1
                 if statusCalls == 1 {
-                    return (
-                        HTTPURLResponse(
-                            url: request.url!,
-                            statusCode: 404,
-                            httpVersion: nil,
-                            headerFields: nil
-                        )!,
-                        nil
-                    )
+                    return pipelineStatusAbsenceResponse(for: request, hash: evidence.transactionHashHex)
                 }
                 return (
                     HTTPURLResponse(
@@ -1581,15 +1629,7 @@ final class ToriiAssetTransferTests: XCTestCase {
             switch request.url?.path {
             case "/v1/pipeline/transactions/status":
                 statusCalls += 1
-                return (
-                    HTTPURLResponse(
-                        url: request.url!,
-                        statusCode: 404,
-                        httpVersion: nil,
-                        headerFields: nil
-                    )!,
-                    nil
-                )
+                return pipelineStatusAbsenceResponse(for: request, hash: evidence.transactionHashHex)
             case "/v1/time/now":
                 return try self.timeNowResponse(
                     request: request,
@@ -1630,6 +1670,156 @@ final class ToriiAssetTransferTests: XCTestCase {
     }
 
     @available(iOS 15.0, macOS 12.0, *)
+    func testPersistedEvidenceRejectsDifferentConfiguredNetworkBeforeIO() async throws {
+        let fixture = try await makeDraftFixture()
+        let evidence = try fixture.client.finalizeDetachedAssetTransfer(
+            fixture.draft, signingKey: fixture.signingKey
+        )
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [AssetTransferStubURLProtocol.self]
+        let other = ToriiClient(
+            baseURL: URL(string: "https://other-network.example")!,
+            session: URLSession(configuration: configuration),
+            localSigningContext: ToriiLocalSigningContext(networkId: TestNetworkIds.other),
+            currentTimeMilliseconds: { evidence.submittedRequest.creationTimeMs }
+        )
+        AssetTransferStubURLProtocol.handler = { _ in
+            XCTFail("the wrong network must never receive the hash or signed request")
+            throw URLError(.dataNotAllowed)
+        }
+        let operations: [() async throws -> Void] = [
+            { _ = try await other.submitFinalizedDetachedAssetTransfer(evidence) },
+            { _ = try await other.reconcileDetachedAssetTransferSubmission(evidence) },
+            { _ = try await other.recoverDetachedAssetTransferSubmission(evidence) },
+        ]
+        for operation in operations {
+            do {
+                try await operation()
+                XCTFail("evidence must match the configured network")
+            } catch let ToriiClientError.invalidPayload(message) {
+                XCTAssertTrue(message.contains("different network"))
+            }
+        }
+    }
+
+    @available(iOS 15.0, macOS 12.0, *)
+    func testRecoveryFindsTransferAppliedBetweenInitialAbsenceAndExpiry() async throws {
+        let fixture = try await makeDraftFixture()
+        let evidence = try fixture.client.finalizeDetachedAssetTransfer(
+            fixture.draft, signingKey: fixture.signingKey
+        )
+        var calls = [String]()
+        AssetTransferStubURLProtocol.handler = { request in
+            let path = try XCTUnwrap(request.url?.path)
+            calls.append(path)
+            XCTAssertEqual(request.cachePolicy, .reloadIgnoringLocalCacheData)
+            XCTAssertEqual(request.value(forHTTPHeaderField: "Cache-Control"), "no-cache, no-store")
+            switch path {
+            case "/v1/pipeline/transactions/status":
+                if calls.count == 1 {
+                    return pipelineStatusAbsenceResponse(for: request, hash: evidence.transactionHashHex)
+                }
+                return (
+                    HTTPURLResponse(
+                        url: request.url!, statusCode: 200, httpVersion: nil,
+                        headerFields: ["Content-Type": "application/json"]
+                    )!,
+                    try JSONSerialization.data(withJSONObject: self.pipelineStatusObject(
+                        hash: evidence.transactionHashHex
+                    ))
+                )
+            case "/v1/time/now":
+                return try self.timeNowResponse(request: request, now: evidence.expiresAtMs + 2)
+            default:
+                throw URLError(.unsupportedURL)
+            }
+        }
+        let status = try await fixture.client.recoverDetachedAssetTransferSubmission(
+            evidence, pollOptions: .init(pollInterval: 0, timeout: 1, maxAttempts: 1)
+        )
+        XCTAssertEqual(status.state, .applied)
+        XCTAssertEqual(calls, [
+            "/v1/pipeline/transactions/status", "/v1/time/now", "/v1/pipeline/transactions/status",
+        ])
+    }
+
+    @available(iOS 15.0, macOS 12.0, *)
+    func testRecoveryPollsWithoutPostingWhileClockConfidenceTouchesExpiry() async throws {
+        let fixture = try await makeDraftFixture()
+        let evidence = try fixture.client.finalizeDetachedAssetTransfer(
+            fixture.draft, signingKey: fixture.signingKey
+        )
+        for now in [evidence.expiresAtMs - 1, evidence.expiresAtMs, evidence.expiresAtMs + 1] {
+            var statusCalls = 0
+            AssetTransferStubURLProtocol.handler = { request in
+                switch request.url?.path {
+                case "/v1/pipeline/transactions/status":
+                    statusCalls += 1
+                    return pipelineStatusAbsenceResponse(for: request, hash: evidence.transactionHashHex)
+                case "/v1/time/now":
+                    return try self.timeNowResponse(request: request, now: now)
+                default:
+                    XCTFail("uncertain expiry must never trigger a POST")
+                    throw URLError(.unsupportedURL)
+                }
+            }
+            do {
+                _ = try await fixture.client.recoverDetachedAssetTransferSubmission(
+                    evidence, pollOptions: .init(pollInterval: 0, timeout: 1, maxAttempts: 1)
+                )
+                XCTFail("absence within clock uncertainty cannot establish finality")
+            } catch PipelineStatusError.timeout(let hash, let attempts) {
+                XCTAssertEqual(hash, evidence.transactionHashHex)
+                XCTAssertEqual(attempts, 1)
+            }
+            XCTAssertEqual(statusCalls, 2)
+        }
+    }
+
+    @available(iOS 15.0, macOS 12.0, *)
+    func testRecoveryRejectsAmbiguousAndPartialClockBeforeExpiryOrReplay() async throws {
+        let fixture = try await makeDraftFixture()
+        let evidence = try fixture.client.finalizeDetachedAssetTransfer(
+            fixture.draft, signingKey: fixture.signingKey
+        )
+        for code in [200, 206] {
+            AssetTransferStubURLProtocol.handler = { request in
+                switch request.url?.path {
+                case "/v1/pipeline/transactions/status":
+                    return pipelineStatusAbsenceResponse(for: request, hash: evidence.transactionHashHex)
+                case "/v1/time/now":
+                    let (_, data) = try self.timeNowResponse(request: request, now: evidence.expiresAtMs + 2)
+                    var body = try XCTUnwrap(data)
+                    if code == 200 {
+                        body.insert(contentsOf: #""now":42,"#.utf8, at: 1)
+                    }
+                    return (
+                        HTTPURLResponse(
+                            url: request.url!, statusCode: code, httpVersion: nil,
+                            headerFields: ["Content-Type": "application/json"]
+                        )!,
+                        body
+                    )
+                default:
+                    XCTFail("an invalid clock must never trigger a POST")
+                    throw URLError(.unsupportedURL)
+                }
+            }
+            do {
+                _ = try await fixture.client.recoverDetachedAssetTransferSubmission(
+                    evidence, pollOptions: .init(pollInterval: 0, timeout: 1, maxAttempts: 1)
+                )
+                XCTFail("an invalid clock must stop recovery")
+            } catch ToriiClientError.invalidPayload {
+                XCTAssertEqual(code, 200)
+            } catch let ToriiClientError.api(error) {
+                XCTAssertEqual(code, 206)
+                XCTAssertEqual(error.status, 206)
+            }
+        }
+    }
+
+    @available(iOS 15.0, macOS 12.0, *)
     func testRecoveryExpiresAbsentEvidenceWithoutPosting() async throws {
         let fixture = try await makeDraftFixture()
         let evidence = try fixture.client.finalizeDetachedAssetTransfer(
@@ -1637,20 +1827,14 @@ final class ToriiAssetTransferTests: XCTestCase {
             signingKey: fixture.signingKey
         )
         var postCalls = 0
+        var statusCalls = 0
         AssetTransferStubURLProtocol.handler = { request in
             switch request.url?.path {
             case "/v1/pipeline/transactions/status":
-                return (
-                    HTTPURLResponse(
-                        url: request.url!,
-                        statusCode: 404,
-                        httpVersion: nil,
-                        headerFields: nil
-                    )!,
-                    nil
-                )
+                statusCalls += 1
+                return pipelineStatusAbsenceResponse(for: request, hash: evidence.transactionHashHex)
             case "/v1/time/now":
-                return try self.timeNowResponse(request: request, now: evidence.expiresAtMs)
+                return try self.timeNowResponse(request: request, now: evidence.expiresAtMs + 2)
             case "/v1/assets/transfer":
                 postCalls += 1
                 throw URLError(.dataNotAllowed)
@@ -1667,6 +1851,7 @@ final class ToriiAssetTransferTests: XCTestCase {
         } catch let error as ToriiDetachedAssetTransferRecoveryExpiredError {
             XCTAssertEqual(error.evidence, evidence)
         }
+        XCTAssertEqual(statusCalls, 2)
         XCTAssertEqual(postCalls, 0)
     }
 

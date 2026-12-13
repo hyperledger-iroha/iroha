@@ -7,7 +7,7 @@ use iroha::{
         canonical_request_public_key_header_value, canonical_request_signature_header_value,
         canonical_request_timestamp_header_value,
     },
-    config::Config,
+    config::{BasicAuth, Config},
     crypto::{KeyPair, PublicKey, Signature},
     da::{DA_INGEST_RESPONSE_MAX_BYTES_V1, publication_status},
     http::Method as HttpMethod,
@@ -41,6 +41,7 @@ use std::{
 };
 use url::Url;
 const HEADER_SORA_PDP_COMMITMENT: &str = "sora-pdp-commitment";
+const HEADER_API_TOKEN: &str = "x-api-token";
 const HEADER_IROHA_ACCOUNT: &str = "x-iroha-account";
 const HEADER_IROHA_SIGNATURE: &str = "x-iroha-signature";
 const HEADER_IROHA_TIMESTAMP_MS: &str = "x-iroha-timestamp-ms";
@@ -54,7 +55,8 @@ mod manifest_tests;
 pub(super) struct DaPublisher {
     client: HttpClient,
     endpoint: Url,
-    basic_auth: Option<(String, String)>,
+    basic_auth: Option<BasicAuth>,
+    api_token: Option<HeaderValue>,
     operator: PublicKey,
     network_id: NetworkId,
     account: AccountId,
@@ -84,14 +86,14 @@ pub(super) struct DaManifestFetcher {
     client: iroha::blocking::Client,
 }
 impl DaPublisher {
-    /// Build a publisher using CLI config (Torii URL + basic auth).
+    /// Keep listener credentials local to the configured Torii origin.
     pub(super) fn new(
         config: &Config,
         endpoint_override: Option<&str>,
         operator: &PublicKey,
     ) -> Result<Self> {
         let endpoint = if let Some(url) = endpoint_override {
-            Url::parse(url).map_err(|err| eyre!("invalid DA endpoint `{url}`: {err}"))?
+            Url::parse(url).wrap_err("invalid DA endpoint")?
         } else {
             config
                 .torii_api_url
@@ -105,16 +107,26 @@ impl DaPublisher {
         let client = client_builder
             .build()
             .wrap_err("failed to build HTTP client for DA ingest")?;
-        let basic_auth = config.basic_auth.as_ref().map(|auth| {
-            (
-                auth.web_login.as_str().to_owned(),
-                auth.password.expose_secret().to_owned(),
-            )
-        });
+        let (basic_auth, api_token) = if endpoint.origin() == config.torii_api_url.origin() {
+            let api_token = config
+                .api_token
+                .as_ref()
+                .map(|token| {
+                    let mut header = HeaderValue::from_str(token.expose_secret())
+                        .wrap_err("invalid Torii API token header")?;
+                    header.set_sensitive(true);
+                    Ok::<_, eyre::Report>(header)
+                })
+                .transpose()?;
+            (config.basic_auth.clone(), api_token)
+        } else {
+            (None, None)
+        };
         Ok(Self {
             client,
             endpoint,
             basic_auth,
+            api_token,
             operator: operator.clone(),
             network_id: config.network_id,
             account: config.account.clone(),
@@ -240,6 +252,11 @@ impl DaPublisher {
         endpoint: &Url,
         request_json: Vec<u8>,
     ) -> Result<(Vec<u8>, Option<String>)> {
+        // The multipart transport can change the path, never the origin.
+        eyre::ensure!(
+            endpoint.origin() == self.endpoint.origin(),
+            "DA upload changed the selected Torii origin"
+        );
         let auth = self.canonical_auth_headers(endpoint, &request_json)?;
         let mut request = self
             .client
@@ -254,8 +271,12 @@ impl DaPublisher {
         if let Some(public_key) = auth.public_key {
             request = request.header(HEADER_IROHA_PUBLIC_KEY, public_key);
         }
-        if let Some((ref login, ref password)) = self.basic_auth {
-            request = request.basic_auth(login, Some(password));
+        if let Some(auth) = &self.basic_auth {
+            request =
+                request.basic_auth(auth.web_login.as_str(), Some(auth.password.expose_secret()));
+        }
+        if let Some(token) = &self.api_token {
+            request = request.header(HEADER_API_TOKEN, token.clone());
         }
         let response = request
             .send()
@@ -570,6 +591,7 @@ mod tests {
     use iroha::{
         crypto::{Algorithm, Hash, HashOf, Signature},
         da::{DaIngestParams, build_da_request},
+        secrecy::SecretString,
     };
     use iroha_data_model::{
         NetworkId,
@@ -814,6 +836,65 @@ mod tests {
     }
 
     #[test]
+    fn publisher_scopes_listener_credentials_to_the_configured_origin() -> Result<()> {
+        let (primary, primary_server) = spawn_ingest_server(vec![vec![], vec![]]);
+        let (mirror, mirror_server) = spawn_ingest_server(vec![vec![], vec![]]);
+        let mut config = crate::fallback_config();
+        config.torii_api_url = primary.join("/")?;
+        config.basic_auth = Some(BasicAuth {
+            web_login: "alice".parse()?,
+            password: SecretString::new("secret".to_owned()),
+        });
+        config.api_token = Some(SecretString::new("listener-test-token".to_owned()));
+        let operator = config.key_pair.public_key();
+        for (url, server, local) in [
+            (primary, primary_server, true),
+            (mirror, mirror_server, false),
+        ] {
+            let publisher = DaPublisher::new(&config, Some(url.as_str()), operator)?;
+            assert_eq!(
+                publisher
+                    .api_token
+                    .as_ref()
+                    .is_some_and(HeaderValue::is_sensitive),
+                local
+            );
+            for path in ["/v1/da/ingest", "/v1/da/ingest/parts"] {
+                publisher.post_ingest(&url.join(path)?, b"{}".to_vec())?;
+            }
+            for raw in server.join().expect("mock listener thread") {
+                assert!(!request_header(&raw, HEADER_IROHA_SIGNATURE).is_empty());
+                if local {
+                    assert_eq!(
+                        request_header(&raw, HEADER_API_TOKEN),
+                        "listener-test-token"
+                    );
+                    assert_eq!(
+                        request_header(&raw, "authorization"),
+                        "Basic YWxpY2U6c2VjcmV0"
+                    );
+                } else {
+                    let headers = String::from_utf8_lossy(&raw).to_ascii_lowercase();
+                    assert!(!headers.contains("authorization:"));
+                    assert!(!headers.contains("x-api-token:"));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn publisher_rejects_invalid_token_without_disclosing_it() {
+        let mut config = crate::fallback_config();
+        config.api_token = Some(SecretString::new("private-value\r\nX-Bad: yes".to_owned()));
+        let err = DaPublisher::new(&config, None, config.key_pair.public_key())
+            .err()
+            .expect("header injection must fail during setup");
+        assert!(err.to_string().contains("invalid Torii API token"));
+        assert!(!format!("{err:?}").contains("private-value"));
+    }
+
+    #[test]
     fn publisher_uses_json_and_authorizes_pin_scope_once() {
         let (key_pair, request) = publisher_request_fixture();
         let receipt = receipt_for_request(&request);
@@ -854,7 +935,11 @@ mod tests {
                 .build()
                 .expect("build mock HTTP client"),
             endpoint,
-            basic_auth: Some(("alice".to_owned(), "secret".to_owned())),
+            basic_auth: Some(BasicAuth {
+                web_login: "alice".parse().expect("test login"),
+                password: SecretString::new("secret".to_owned()),
+            }),
+            api_token: None,
             network_id,
             account: account.clone(),
             key_pair,
@@ -957,6 +1042,7 @@ mod tests {
                 .expect("build mock HTTP client"),
             endpoint,
             basic_auth: None,
+            api_token: None,
             network_id: request.network_id,
             account: request.owner.clone(),
             key_pair,

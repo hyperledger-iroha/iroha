@@ -22,7 +22,10 @@ use iroha_fs::{OwnerDirectory, PrivateDirectory, PublishMode};
 use iroha_torii_shared::da::upload::{DA_UPLOAD_MAX_BYTES, DA_UPLOAD_REQUEST_MAX_BYTES};
 use norito::codec::{Decode, Encode};
 use sorafs_car::{
-    taikai::{IngestMetadataParams, build_ingest_metadata, bundle_segment_with_envelope},
+    taikai::{
+        IngestMetadataParams, build_ingest_metadata, bundle_segment_with_envelope,
+        encode_segment_envelope,
+    },
     taikai_publication::prepare_publication,
 };
 use std::collections::BTreeMap;
@@ -390,8 +393,11 @@ impl<'a> PublicationOptions<'a> {
             "prepared Taikai manifest differs from the envelope"
         );
         request.norito_manifest = Some(encoded);
+        // Keep drafts and signed media playable. A permanent size refusal after
+        // reservation would strand every rendition behind the same sequence.
+        let envelope_bytes = encode_segment_envelope(&envelope)?;
         if let Some(hash) = self.args.stream_transaction_hash {
-            let envelope_hash = BlobDigest::from_hash(blake3::hash(&norito::to_bytes(&envelope)?));
+            let envelope_hash = BlobDigest::from_hash(blake3::hash(&envelope_bytes));
             let body = TaikaiSegmentSigningBodyV1::new(
                 envelope_hash,
                 envelope.ingest.manifest_hash,
@@ -459,6 +465,19 @@ impl PublisherJournal {
             Some(endpoint) => Url::parse(endpoint)?,
             None => config.torii_api_url.join("v1/da/ingest")?,
         };
+        // A target is part of the journal identity. Reject unusable URLs
+        // before the first signed request would bind the stream to one.
+        let valid_endpoint = |url: &Url| {
+            matches!(url.scheme(), "http" | "https")
+                && url.has_host()
+                && url.username().is_empty()
+                && url.password().is_none()
+                && url.fragment().is_none()
+        };
+        eyre::ensure!(
+            valid_endpoint(&endpoint),
+            "Taikai DA endpoint requires an HTTP(S) URL without credentials or fragment"
+        );
         let mut targets = vec![(primary, endpoint)];
         for arg in &args.mirror {
             let (key, origin) = arg
@@ -467,13 +486,7 @@ impl PublisherJournal {
             let key = key.parse::<PublicKey>()?;
             let origin = Url::parse(origin)?;
             eyre::ensure!(
-                matches!(origin.scheme(), "http" | "https")
-                    && origin.has_host()
-                    && origin.username().is_empty()
-                    && origin.password().is_none()
-                    && origin.path() == "/"
-                    && origin.query().is_none()
-                    && origin.fragment().is_none(),
+                valid_endpoint(&origin) && origin.path() == "/" && origin.query().is_none(),
                 "--mirror requires an HTTP(S) origin without credentials, path, query or fragment"
             );
             eyre::ensure!(
@@ -488,20 +501,9 @@ impl PublisherJournal {
     }
 
     pub(super) fn publishers(&self, config: &Config) -> Result<Vec<DaPublisher>> {
-        let mut remote = config.clone();
-        remote.basic_auth = None;
-        remote.api_token = None;
         self.targets
             .iter()
-            .map(|(operator, endpoint)| {
-                // Never forward listener credentials to another origin.
-                let credentials = if endpoint.origin() == config.torii_api_url.origin() {
-                    config
-                } else {
-                    &remote
-                };
-                DaPublisher::new(credentials, Some(endpoint.as_str()), operator)
-            })
+            .map(|(operator, endpoint)| DaPublisher::new(config, Some(endpoint.as_str()), operator))
             .collect()
     }
 
@@ -785,7 +787,14 @@ impl PublisherJournal {
             "Taikai publisher mode mismatch"
         );
         let previous = cursor.heads.get(&args.rendition_id);
-        if previous.is_some_and(|head| filename <= head.source.as_str()) {
+        // A sibling may have lost a response since this batch was scanned.
+        // Let its watcher resume the durable request. The caller refreshes
+        // its own pending filename and polls again without advancing either head.
+        if previous.is_some_and(|head| filename <= head.source.as_str())
+            || cursor.pending.as_ref().is_some_and(|pending| {
+                pending.rendition != args.rendition_id || pending.source != filename
+            })
+        {
             return Ok(None);
         }
         let sequence = previous.map_or(args.sequence_start, |head| head.sequence);
@@ -806,12 +815,6 @@ impl PublisherJournal {
             .checked_add(1)
             .ok_or_else(|| eyre!("media sequence exhausted"))?;
         let (manifest, envelope) = if let Some(pending) = &cursor.pending {
-            eyre::ensure!(
-                pending.source == filename && pending.rendition == args.rendition_id,
-                "resume pending rendition `{}` file `{}` before assigning another DA sequence",
-                pending.rendition,
-                pending.source
-            );
             eyre::ensure!(
                 Path::new(&pending.artifact_root) == layout.root.canonicalize()?,
                 "resume the pending publication with its original output root"

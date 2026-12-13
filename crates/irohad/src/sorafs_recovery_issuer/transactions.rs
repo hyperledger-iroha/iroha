@@ -358,9 +358,11 @@ impl Worker {
                     return Err(eyre!("missing spare completion"));
                 };
                 let anchor = &receipt.finalized_anchor;
+                // Core accepts a signed completion against any committed
+                // prefix. The separately checked application receipt binds
+                // issuance and need not predate the provider's chosen anchor.
                 ensure!(
-                    anchor.height >= application.height
-                        && anchor.height < tip.height
+                    anchor.height < tip.height
                         && has_anchor(&view, anchor.height, anchor.block_hash),
                     "unbound spare completion"
                 );

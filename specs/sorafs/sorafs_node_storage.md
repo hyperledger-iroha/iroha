@@ -940,7 +940,10 @@ An origin alone grants no access. If no eligible peer is configured, ingestion
 continues to wait for local staging. A recovery worker validates the complete
 bounded list before applying the per-fetch limit. If the list spans multiple
 pages, the durable claim generation rotates through them across deferrals and
-restarts. Each request divides the remaining transfer time among the untried
+restarts. Each visit to a page rotates the first metadata peer. This also
+applies to a single page and to ordinary assignments. The canonical identities
+in the authorization stay sorted. The transfer deadline includes time waiting
+for a blocking worker. Each request divides the remaining time among untried
 peers. An invalid or busy response leaves the other peers eligible, and the
 next chunk starts with the last successful peer.
 
@@ -954,8 +957,18 @@ checks each chunk against the retained ordinal, length and digest, buffers one
 verified chunk and rechecks authority before and after every read, including EOF.
 Each check covers the metadata provider and every peer that contributed a verified
 chunk on a single certified view. Failed attempts add no contributor. Loss of
-authority, timeout or a failed read permanently closes that stream. Final admission
-still rebuilds the complete CAR, PoR and PDP commitments.
+authority, timeout or a failed read permanently closes that stream. After the
+CAR, PoR and PDP checks and staging sync, the receiver rechecks contributors
+before publication without reading the transport again. Malformed metadata and
+a wrong whole-payload digest consume bounded retries if no alternative succeeds.
+
+The local probe may commit a complete publisher upload. Both that operation and
+a remote write keep renewing the claim past a soft storage timeout until the
+writer returns. Cancellation joins the writer before releasing the operation.
+A slow probe that finds an incomplete upload can still fetch from peers. A
+concurrent writer with no verified copy yet is retryable. If the lease expires,
+the worker discards the result and continues scanning within its tick budget.
+The next claim charges the expiry and rechecks local storage before signing.
 
 The native checkpoint adapter retains a process lock and serializes exact
 predecessor CAS under an owner-only directory, bounded canonical records,
@@ -982,7 +995,9 @@ The journal records dispatch before queue submission. With an intact journal
 the issuer dispatches at most once per network, issuer, manifest digest and
 original provider, even across ticket changes. It marks the operation applied
 only after verifying the exact native transaction result and the current
-order record on certified state. Reconcile ambiguous submissions, rejections
+order record on certified state. A restart after pin retirement can still
+verify the historical loss and record issuance. This does not revive a
+route or a storage assignment. Reconcile ambiguous submissions, rejections
 and expired prepared transactions manually. Independent issuers can submit
 duplicates. After journal rollback or loss of the journal root, stop issuance
 and reconcile against the ledger. Software custody cannot reconstruct the
@@ -991,7 +1006,9 @@ dispatch history or safely authorize a retry.
 The issuer continues to check applied orders when their tickets recur in the scan.
 A missing completion after the inclusive deadline on either clock triggers a warning.
 A separate notice requires a certified completion for the spare with its finalized
-anchor on the current chain. These notifications identify the order, can repeat after
+anchor on the current chain. As in Core, the signed anchor may name any committed
+prefix before completion. The issuer verifies order execution separately.
+These notifications identify the order, can repeat after
 restart and never trigger another submission. A completion alone does not establish
 that the provider is currently reachable.
 

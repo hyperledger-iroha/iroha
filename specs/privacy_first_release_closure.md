@@ -335,6 +335,10 @@ governed-key, authorization and usage instructions on four validators, typed
 rejection, retained participation and cold restarts. A local debug run passed
 subject-specific concurrent joins, authenticated admission, eviction, SDK group
 delivery, call expiry, relay lease renewal and expiry, key rotation, retirement
-and two validator restarts. The SDK verified private roster proofs separately
-with simulated HTTP delivery. Live keyed State reads and SoraNet media transport
-remain open. Release evidence requires the final signed candidate.
+and two validator restarts. A separate [Torii loopback test](../crates/iroha_torii/src/tests/lib_runtime_handlers/kaigi_membership_http.rs)
+used a fixture with an initial private roster and keyed State. Three SDK readers
+signed HTTP requests and verified the returned row proofs against certified
+Global blocks. The test covered missing and revoked grants, stale height, access restoration
+and exclusion from the new encrypted stream after eviction. Four-daemon reads
+after governed keyed State activation and SoraNet transport remain open.
+Release evidence requires the final signed candidate.

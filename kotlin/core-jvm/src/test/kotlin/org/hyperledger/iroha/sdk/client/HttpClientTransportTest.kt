@@ -4544,14 +4544,10 @@ class HttpClientTransportTest {
     }
 
     @Test
-    fun submitTransactionPrefersAuthoritativeReceiptHashHeaderForPolling() {
+    fun submitTransactionPollsTheLocallySignedHashAfterMatchingAcknowledgement() {
         val transaction = sampleTransaction(0x11)
         val localHash = SignedTransactionHasher.hashHex(transaction)
-        val authoritativeHash = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
-        val executor = TrackingExecutor(
-            expectedHash = authoritativeHash,
-            submitHeaderHash = authoritativeHash,
-        )
+        val executor = TrackingExecutor(localHash, localHash)
         val transport = HttpClientTransport(
             executor = executor,
             config = ClientConfig.builder()
@@ -4561,8 +4557,7 @@ class HttpClientTransportTest {
 
         val response = transport.submitTransaction(transaction).join()
 
-        assertFalse(localHash == response.hashHex())
-        assertEquals(authoritativeHash, response.hashHex())
+        assertEquals(localHash, response.hashHex())
 
         val payload = transport
             .waitForTransactionStatus(response.hashHex()!!, PipelineStatusOptions(intervalMillis = 0L))
@@ -4571,6 +4566,29 @@ class HttpClientTransportTest {
         assertEquals("Applied", PipelineStatusExtractor.extractStatusKind(payload).orElse(null))
         assertTrue(executor.observedExpectedHash)
         assertTrue(executor.observedCommittedAsPending)
+    }
+
+    @Test
+    fun submitTransactionReconcilesOnlyTheLocalHashAfterAnUnrelatedAcknowledgement() {
+        val transaction = sampleTransaction(0x11)
+        val localHash = SignedTransactionHasher.hashHex(transaction)
+        val unrelated = "0123456789abcdef".repeat(4)
+        assertNotEquals(localHash, unrelated)
+        val executor = TrackingExecutor(localHash, unrelated, unrelated)
+        val transport = HttpClientTransport(
+            executor = executor,
+            config = ClientConfig.builder().setBaseUri(URI.create("https://torii.example/api")).build(),
+        )
+
+        val error = assertFailsWith<CompletionException> { transport.submitTransaction(transaction).join() }
+        val uncertain = assertIs<AmbiguousTransactionSubmissionException>(error.cause)
+        assertEquals(202, uncertain.statusCode)
+        assertEquals(localHash, uncertain.hashHex)
+        assertFalse(executor.observedExpectedHash)
+        val payload = uncertain.reconcileWith(transport, PipelineStatusOptions(intervalMillis = 0L)).join()
+        assertEquals("Applied", PipelineStatusExtractor.extractStatusKind(payload).orElse(null))
+        assertTrue(executor.observedExpectedHash)
+        assertEquals(1, executor.submissions)
     }
 
     @Test
@@ -4597,7 +4615,9 @@ class HttpClientTransportTest {
             val error = assertFailsWith<CompletionException>(header) {
                 transport.submitTransaction(transaction).join()
             }
-            assertIs<IllegalStateException>(error.cause)
+            val uncertain = assertIs<AmbiguousTransactionSubmissionException>(error.cause)
+            assertEquals(localHash, uncertain.hashHex)
+            assertIs<IllegalStateException>(uncertain.cause)
         }
     }
 
@@ -4708,6 +4728,48 @@ class HttpClientTransportTest {
             }
             assertIs<TransactionStatusHttpException>(error.cause)
             assertEquals(statusCode, (error.cause as TransactionStatusHttpException).status)
+        }
+    }
+
+    @Test
+    fun waitForTransactionStatusReconcilesPastQueueAndCacheWithoutResubmitting() {
+        val hash = "ab".repeat(32)
+        fun applied(source: String) =
+            """{"hash":"$hash","status":{"kind":"Applied","block_height":7},"scope":"global","resolved_from":"$source"}"""
+        val backend = QueueResponseExecutor(listOf(
+            200 to """{"hash":"$hash","status":{"kind":"Queued"},"scope":"global","resolved_from":"queue"}""",
+            200 to applied("cache"),
+            200 to applied("state"),
+        ))
+        val ambiguous = AmbiguousTransactionSubmissionException(hash, 202, null, null, null)
+        HttpClientTransport(backend, ClientConfig.builder().build()).use { client ->
+            val options = PipelineStatusOptions(intervalMillis = 1, maxAttempts = 3)
+            val result = ambiguous.reconcileWith(client, options).get(5, TimeUnit.SECONDS)
+            TransactionFinality.requireApplied(result, hash)
+            assertEquals(3, backend.requests.size)
+            assertTrue(backend.requests.all { it.method == "GET" && it.uri.query == "hash=$hash&scope=global" })
+        }
+    }
+
+    @Test
+    fun publicPipelineStatusRequiresExactPositiveU64BlockHeights() {
+        val hash = "ab".repeat(32)
+        fun observe(height: String): Map<String, Any> {
+            val body = """{"hash":"$hash","status":{"kind":"Applied","block_height":$height},"scope":"global","resolved_from":"state"}"""
+            val backend = StubResponseExecutor(statusCode = 200, body = body.toByteArray())
+            return HttpClientTransport(backend, ClientConfig.builder().build()).use { client ->
+                client.waitForTransactionStatus(hash, PipelineStatusOptions(maxAttempts = 1)).join()
+            }
+        }
+
+        for (height in listOf("1", "18446744073709551615")) {
+            val payload = observe(height)
+            TransactionFinality.requireApplied(payload, hash)
+            assertEquals(height, (payload["status"] as Map<*, *>)["block_height"].toString())
+        }
+        for (height in listOf("0", "-1", "1.0", "1e2", "1.0000000000000001", "18446744073709551616")) {
+            val error = assertFailsWith<CompletionException>(height) { observe(height) }
+            assertIs<IllegalStateException>(error.cause)
         }
     }
 
@@ -6207,8 +6269,11 @@ class HttpClientTransportTest {
 
     private class TrackingExecutor(
         private val expectedHash: String,
-        private val submitHeaderHash: String?,
+        private val submitHeaderHash: String,
+        private val signedHeaderHash: String = expectedHash,
     ) : HttpTransportExecutor {
+        var submissions = 0
+            private set
         var observedExpectedHash = false
             private set
         var observedCommittedAsPending = false
@@ -6220,12 +6285,12 @@ class HttpClientTransportTest {
                 return CompletableFuture.completedFuture(compatibleCapabilitiesResponse())
             }
             if (request.method == "POST") {
+                submissions++
                 val builder = TransportResponse.builder()
                     .setStatusCode(202)
                     .setBody(byteArrayOf())
-                if (submitHeaderHash != null) {
-                    builder.addHeader("x-iroha-entrypoint-hash", submitHeaderHash)
-                }
+                    .addHeader("x-iroha-entrypoint-hash", submitHeaderHash)
+                    .addHeader("x-iroha-signed-transaction-hash", signedHeaderHash)
                 return CompletableFuture.completedFuture(builder.build())
             }
             if (request.method == "GET") {

@@ -122,7 +122,9 @@ continues to track absolute magnitudes for latency bucketing.
   provided for SDKs as part of the mandatory aggregate protocol model but must not be used for on-wire
   payloads.
 - Persisted and on-wire envelopes use the canonical `norito::to_bytes` framing,
-  including the Norito header that advertises decode flags. Bare
+  including the Norito header that advertises decode flags. The complete
+  framed envelope must fit in 256 KiB. The publisher checks this bound
+  before reserving a shared DA sequence or replacing a bundle. Bare
   `Encode::encode` payload bytes are not a Taikai envelope artefact.
 - `SegmentTimestamp` and `SegmentDuration` are microseconds. Tooling must avoid
   floating-point conversions to preserve determinism.
@@ -673,6 +675,12 @@ metadata only.
 publisher key and stream transaction hash. It verifies each manifest,
 envelope, signature and CAR, including any supplied replacement CAR, before
 publishing HLS output. Callers separately pin the init segments.
+With `shards=DIR`, a missing or invalid CAR triggers recovery from a private
+Torii source copy. The 32-byte `manifest.blake3` marker must equal the
+authenticated manifest digest. The viewer reads only bounded shard names
+from that inventory. It verifies or reconstructs the data against the chunk
+commitments, payload hash and PoR root, then checks the rebuilt CAR against
+the signed envelope. Recovery never modifies the source or the primary CAR.
 The offline verifier cannot establish payment, finality or independent
 replication. A live presentation may resume at an aligned discontinuity.
 Archive verification requires contiguous coverage. Every pinned segment must

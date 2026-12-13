@@ -1350,7 +1350,7 @@
         {
           "stage": "proposer",
           "path": "crates/iroha_core/src/sumeragi/payload.rs",
-          "contains": "if selected.len() >= max_transactions {"
+          "contains": "if selected >= max_transactions {"
         },
         {
           "stage": "follower",
@@ -16002,6 +16002,11 @@
         "why": "Scan the usual limit names and both local cursor capacities. The process-wide capacity is tested with equality before eviction, so a relational-comparison scan alone cannot pin its value."
       },
       {
+        "path": "crates/sorafs_car/src/taikai_publication.rs",
+        "kind": "const",
+        "why": "Pin the shared envelope ceiling where Taikai publishers and the Torii anchor spool obtain it."
+      },
+      {
         "path": "crates/sorafs_car/src/da_commitments.rs",
         "kind": "const",
         "why": "Pin every shared DA erasure limit at its SoraFS CAR owner, including the workspace ceiling enforced inside the helper. Torii imports only the limits it also checks directly."
@@ -22342,13 +22347,21 @@
             }
           },
           {
+            "path": "crates/sorafs_car/src/taikai_publication.rs",
+            "symbols": [
+              "TAIKAI_ANCHOR_ENVELOPE_MAX_BYTES"
+            ],
+            "exprs": {
+              "TAIKAI_ANCHOR_ENVELOPE_MAX_BYTES": "256 * 1024"
+            }
+          },
+          {
             "path": "crates/iroha_torii/src/da/taikai.rs",
             "symbols": [
               "TAIKAI_ANCHOR_BATCH_MAX",
               "TAIKAI_ANCHOR_ACK_RETENTION_MAX",
               "TAIKAI_ANCHOR_SENTINEL_MAX_BYTES",
               "TAIKAI_ANCHOR_RESPONSE_MAX_BYTES",
-              "TAIKAI_ANCHOR_ENVELOPE_MAX_BYTES",
               "TAIKAI_ANCHOR_INDEXES_MAX_BYTES",
               "TAIKAI_ANCHOR_SSM_MAX_BYTES",
               "TAIKAI_ANCHOR_TRM_MAX_BYTES",
@@ -22361,7 +22374,6 @@
               "TAIKAI_ANCHOR_ACK_RETENTION_MAX": "4 * TAIKAI_ANCHOR_BATCH_MAX",
               "TAIKAI_ANCHOR_SENTINEL_MAX_BYTES": "8 * 1024",
               "TAIKAI_ANCHOR_RESPONSE_MAX_BYTES": "TAIKAI_ANCHOR_SENTINEL_MAX_BYTES",
-              "TAIKAI_ANCHOR_ENVELOPE_MAX_BYTES": "256 * 1024",
               "TAIKAI_ANCHOR_INDEXES_MAX_BYTES": "256 * 1024",
               "TAIKAI_ANCHOR_SSM_MAX_BYTES": "4 * 1024 * 1024",
               "TAIKAI_ANCHOR_TRM_MAX_BYTES": "4 * 1024 * 1024",
@@ -23884,15 +23896,6 @@
             ],
             "exprs": {
               "APP_API_TRANSACTION_TTL_SECS": "300"
-            }
-          },
-          {
-            "path": "crates/iroha_torii/src/sorafs/delegated_routing.rs",
-            "symbols": [
-              "POSITIVE_CACHE_TTL_SECS"
-            ],
-            "exprs": {
-              "POSITIVE_CACHE_TTL_SECS": "300"
             }
           },
           {
@@ -28301,6 +28304,76 @@
         "exprs": {
           "STREAMS": "2 * SCCP_LC_PROFILE_NETWORKS_V1.len()"
         }
+      },
+      {
+        "reason": "Milliseconds per day for economic windows, daily limits and offline test vectors. This unit conversion does not constrain proof or carrier size.",
+        "files": [
+          {
+            "path": "crates/iroha_core/src/smartcontracts/isi/sccp/risk.rs",
+            "symbols": [
+              "DAY_MS"
+            ],
+            "exprs": {
+              "DAY_MS": "86_400_000"
+            }
+          },
+          {
+            "path": "crates/iroha_core/src/smartcontracts/isi/social.rs",
+            "symbols": [
+              "DAY_MS"
+            ],
+            "exprs": {
+              "DAY_MS": "86_400_000"
+            }
+          },
+          {
+            "path": "crates/iroha_core/src/state/retail_daily_limit_state.rs",
+            "symbols": [
+              "DAY_MS"
+            ],
+            "exprs": {
+              "DAY_MS": "86_400_000"
+            }
+          },
+          {
+            "path": "crates/iroha_core/src/validation_fee_rewards.rs",
+            "symbols": [
+              "DAY_MS"
+            ],
+            "exprs": {
+              "DAY_MS": "24 * 60 * 60 * 1000"
+            }
+          },
+          {
+            "path": "crates/iroha_kagemusha_proof/src/vectors.rs",
+            "symbols": [
+              "DAY_MS"
+            ],
+            "exprs": {
+              "DAY_MS": "86_400_000"
+            }
+          }
+        ]
+      },
+      {
+        "reason": "One compact Kaigi moderation entry has a fixed key, digest and boolean value. This measures room metadata within the ordinary transaction limits.",
+        "path": "crates/iroha_core/src/smartcontracts/isi/kaigi/admission.rs",
+        "symbols": [
+          "BAN_JSON_BYTES"
+        ],
+        "exprs": {
+          "BAN_JSON_BYTES": "PREFIX.len() + 64 + r#\",\"\":true\"#.len()"
+        }
+      },
+      {
+        "reason": "SoraFS limits the number of provider assignments in one replication order. An order in a transaction also has to fit the signed transaction cap.",
+        "path": "crates/sorafs_manifest/src/capacity.rs",
+        "symbols": [
+          "MAX_REPLICATION_ORDER_ASSIGNMENTS"
+        ],
+        "exprs": {
+          "MAX_REPLICATION_ORDER_ASSIGNMENTS": "1024"
+        }
       }
     ],
     "literals": {
@@ -28883,6 +28956,17 @@
               "sites": {
                 "pin.generation < 2": 1,
                 "pin.start_height < 2": 1
+              }
+            }
+          ]
+        },
+        {
+          "reason": "SCCP snapshot restoration checks early payouts against one tenth of the route's maximum wrapped supply. This is an economic allowance in asset units.",
+          "files": [
+            {
+              "path": "crates/iroha_core/src/state/sccp_snapshot_state.rs",
+              "sites": {
+                "used > cap / 10": 1
               }
             }
           ]
@@ -31676,6 +31760,25 @@
                 "outcome.finalized_at_unix_ms / 1000 > order.issued_at": 1,
                 "ReplicationOrderStatus::Completed(at) if at <= outcome.finalized_at_unix_ms / 1000": 1
               }
+            },
+            {
+              "path": "crates/iroha_core/src/query/provider_admission.rs",
+              "sites": {
+                "admission_time_secs.max(ledger_ms / 1_000)": 1
+              }
+            },
+            {
+              "path": "crates/iroha_core/src/smartcontracts/isi/sorafs/reliability/recovery/planning.rs",
+              "sites": {
+                "target.submitted_at_unix_ms / 1_000 <= receipt.completion_epoch": 1,
+                "report.submitted_at_unix > target.submitted_at_unix_ms / 1_000": 1
+              }
+            },
+            {
+              "path": "crates/iroha_torii/src/sorafs/delegated_routing.rs",
+              "sites": {
+                "now.max(ledger_ms / 1_000)": 1
+              }
             }
           ]
         },
@@ -32556,6 +32659,17 @@
               "sites": {
                 "row.charge < 2 * BLOCK": 1,
                 "attempted.len() < 4": 1
+              }
+            }
+          ]
+        },
+        {
+          "reason": "The local Sumeragi receive loop keeps at least three turns per cycle for control, proposal and bulk traffic. This schedules queues independently of message size or block validity.",
+          "files": [
+            {
+              "path": "crates/iroha_core/src/sumeragi/net.rs",
+              "sites": {
+                ".bulk_every .max(3)": 1
               }
             }
           ]

@@ -282,8 +282,18 @@ fn matured_nomination_returns_while_signed_incumbent_self_stake_remains_held() {
             };
         let request = withdrawal(&tx, &staker);
         if height < release {
-            assert!(request.execute(&staker, &mut tx).is_err());
+            let err = request.execute(&staker, &mut tx).unwrap_err();
+            assert_eq!(
+                err,
+                Error::InvariantViolation(
+                    format!("unbond request remains slashable through the pre-transaction effects at block height {release}").into()
+                )
+            );
             assert_eq!(pending(&tx, &staker), original);
+            assert_eq!(
+                tx.world.public_lane_stake_reserves.get(&escrow),
+                Some(&Quantity::from(10_100_u64))
+            );
             continue;
         }
         let err = withdrawal(&tx, &owner)
@@ -293,6 +303,14 @@ fn matured_nomination_returns_while_signed_incumbent_self_stake_remains_held() {
         request.clone().execute(&staker, &mut tx).unwrap();
         assert!(request.execute(&staker, &mut tx).is_err());
         assert_eq!(tx.world.assets.get(&source).unwrap().as_ref(), &amount);
+        assert_eq!(
+            tx.world.assets.get(&escrow).unwrap().as_ref(),
+            &Quantity::from(10_000_u64)
+        );
+        assert_eq!(
+            tx.world.public_lane_stake_custody.get(&key),
+            Some(&(escrow.clone(), Quantity::from(10_000_u64)))
+        );
         assert_eq!(
             tx.world.public_lane_stake_reserves.get(&escrow),
             Some(&Quantity::from(10_000_u64))

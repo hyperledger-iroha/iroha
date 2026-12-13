@@ -1997,7 +1997,8 @@ impl RawGenesisTransaction {
     }
     /// Revert to builder to add modifications.
     ///
-    /// Preserve the original fee declaration unless the author explicitly replaces it.
+    /// Preserve the manifest's account context and its original fee declaration
+    /// unless the author explicitly replaces the latter.
     /// Opening an incomplete manifest never supplies a new network's default policy.
     pub fn into_builder(mut self) -> GenesisBuilder {
         let block_cadence_ms = self
@@ -2034,7 +2035,11 @@ impl RawGenesisTransaction {
             })
             .collect();
         GenesisBuilder {
-            fee_source: GenesisFeeSource::Manifest(fees),
+            fee_source: GenesisFeeSource::Manifest {
+                chain_discriminant: self.chain_discriminant,
+                root_scope: self.sumeragi_context.root_scope,
+                fees,
+            },
             chain: self.chain,
             executor: self.executor,
             ivm_dir: self.ivm_dir.0,
@@ -2460,7 +2465,11 @@ pub struct GenesisDomainBuilder {
 // Fresh recipes author defaults. An imported snapshot already owns its declaration.
 enum GenesisFeeSource {
     Recipe,
-    Manifest(Option<CustomParameter>),
+    Manifest {
+        chain_discriminant: u16,
+        root_scope: iroha_data_model::block::consensus::SumeragiRootScope,
+        fees: Option<CustomParameter>,
+    },
 }
 #[derive(Default)]
 struct GenesisTxBuilder {
@@ -2690,22 +2699,35 @@ impl GenesisBuilder {
     /// Fails unless the signed Sumeragi context and one valid explicit staking
     /// policy have been supplied. Repeated staking or fee assignments are invalid.
     /// Fresh recipes author a default fee declaration if no override was provided.
-    /// Imported parameter snapshots must already contain a fee declaration.
+    /// Imported parameter snapshots must contain a valid declaration under
+    /// their original network and root scope, even when replacing it.
     pub fn build_raw(self) -> Result<RawGenesisTransaction> {
+        use iroha_data_model::{
+            account::address::{ChainDiscriminantGuard, chain_discriminant},
+            block::consensus::RootFeePolicy,
+        };
+
         self.crypto_admission_policy.validate()?;
         let mut parameter_snapshot = Parameters::default();
         let mut source_transactions = self.transactions;
         let mut staking_policy_seen = false;
-        let inherited_fees = match self.fee_source {
-            GenesisFeeSource::Recipe => None,
-            GenesisFeeSource::Manifest(Some(original)) => Some(original),
-            GenesisFeeSource::Manifest(None) => {
-                return Err(eyre!(
-                    "genesis manifest requires exactly one root_fees_v1 declaration"
-                ));
+        let (discriminant, inherited_fees) = match self.fee_source {
+            GenesisFeeSource::Recipe => (chain_discriminant(), None),
+            GenesisFeeSource::Manifest {
+                chain_discriminant,
+                root_scope,
+                fees,
+            } => {
+                let original = fees.ok_or_else(|| {
+                    eyre!("genesis manifest requires exactly one root_fees_v1 declaration")
+                })?;
+                (chain_discriminant, Some((root_scope, original)))
             }
         };
-        let fee_id = iroha_data_model::block::consensus::RootFeePolicy::parameter_id();
+        // Both staking and fees contain lazily decoded account literals. A caller
+        // editing another network's manifest cannot reinterpret either policy.
+        let _chain = ChainDiscriminantGuard::enter(discriminant);
+        let fee_id = RootFeePolicy::parameter_id();
         for tx in &mut source_transactions {
             for parameter in std::mem::take(&mut tx.parameters) {
                 if matches!(&parameter, Parameter::Custom(custom) if custom.id() == &CryptoAdmissionPolicyV1::parameter_id())
@@ -2735,8 +2757,17 @@ impl GenesisBuilder {
         iroha_data_model::block::consensus::PublicLaneStakingPolicy::from_parameters(
             &parameter_snapshot,
         )?;
-        if let Some(original) = inherited_fees {
-            if !parameter_snapshot.custom().contains_key(&fee_id) {
+        let sumeragi_context = self.sumeragi_context.ok_or_else(|| {
+            eyre!("genesis builder requires explicit signed Sumeragi context parameters")
+        })?;
+        if let Some((original_scope, original)) = inherited_fees {
+            let inherited = RootFeePolicy::from_custom_parameter(&original)?;
+            inherited.validate_for_scope(&original_scope)?;
+            if let Some(replacement) = parameter_snapshot.custom().get(&fee_id) {
+                RootFeePolicy::from_custom_parameter(replacement)?
+                    .validate_for_scope(&sumeragi_context.root_scope)?;
+            } else {
+                inherited.validate_for_scope(&sumeragi_context.root_scope)?;
                 parameter_snapshot.set_parameter(Parameter::Custom(original));
             }
         } else if !parameter_snapshot.custom().contains_key(&fee_id) {
@@ -2766,12 +2797,9 @@ impl GenesisBuilder {
             .first_mut()
             .expect("genesis builder always contains at least one transaction");
         first.parameters = Some(parameter_snapshot);
-        let sumeragi_context = self.sumeragi_context.ok_or_else(|| {
-            eyre!("genesis builder requires explicit signed Sumeragi context parameters")
-        })?;
         Ok(RawGenesisTransaction {
             chain: self.chain,
-            chain_discriminant: iroha_data_model::account::address::chain_discriminant(),
+            chain_discriminant: discriminant,
             executor: self.executor,
             ivm_dir: self.ivm_dir.into(),
             transactions,

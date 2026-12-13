@@ -390,6 +390,66 @@ fn assert_original_admission_after_pressure(
     }
 }
 
+#[tokio::test(flavor = "current_thread")]
+async fn restricted_gossip_preserves_original_on_authority_refusal_and_rechecks_membership() {
+    use crate::gossiper::{
+        GossipTransaction,
+        tests::{build_transaction, payload_for, restricted_gossip_fixture},
+    };
+    use crate::queue::{RoutingDecision, RoutingPlan};
+
+    for replace in [false, true] {
+        let (mut gossiper, route) = restricted_gossip_fixture();
+        let (signed, _) = build_transaction(&format!("restricted retry {replace}"));
+        let hash = signed.hash_as_entrypoint();
+        let frame = payload_for(&signed);
+        let plan = RoutingPlan::single(RoutingDecision::new(route.lane_id, route.dataspace_id));
+        let (message, credit) = RetainedGossip::with_count_for_test(Arc::new(TransactionGossip {
+            txs: vec![GossipTransaction::undecoded_frame(Arc::clone(&frame))],
+            routes: vec![route],
+            plans: vec![plan.clone()],
+            plane: GossipPlane::Restricted,
+        }));
+        let source = Arc::downgrade(message.payload());
+        let limits = norito::DecodeLimits::new(usize::MAX, usize::MAX, usize::MAX, 0, 64);
+        let PendingIncoming { message, original } =
+            norito::with_decode_limits_scope(limits, || attempt(message, &mut gossiper))
+                .expect("restricted root read refusal must retain the inbound owner");
+        assert_eq!(
+            original.decode_refusal().unwrap().kind(),
+            norito::core::DecodeLocalRefusalKind::EnclosingLimit
+        );
+        assert_eq!(credit.available_permits(), 0);
+        assert!(Arc::ptr_eq(message.payload(), &source.upgrade().unwrap()));
+        assert_eq!(gossiper.queue.queued_len(), 0);
+        if replace {
+            let world = &gossiper.state.world;
+            let replacements = crate::gossiper::restricted::tests::install_members(world, 41, true);
+            let mut block = world.block();
+            let record = block
+                .sumeragi_lanes
+                .get_mut()
+                .lane_mut(route.lane_id)
+                .unwrap();
+            record.incarnation = [42; 32];
+            record.committee = replacements;
+            block.commit();
+        }
+        drop(original);
+        assert!(attempt(message, &mut gossiper).is_none());
+        assert_eq!(credit.available_permits(), 1);
+        assert!(source.upgrade().is_none());
+        assert_eq!(gossiper.queue.queued_len(), usize::from(!replace));
+        if !replace {
+            let batch = gossiper.queue.gossip_batch_with_state(1, &gossiper.state);
+            assert_eq!(batch.len(), 1);
+            assert_eq!(batch[0].hash, hash);
+            assert_eq!(batch[0].routing_plan, plan);
+            assert!(Arc::ptr_eq(&batch[0].payload, &frame));
+        }
+    }
+}
+
 #[test]
 fn actual_gossip_reader_refusal_retains_frame_credit_and_original_until_retry() {
     for (with_attachment, lazy) in [(true, false), (true, true), (false, true)] {

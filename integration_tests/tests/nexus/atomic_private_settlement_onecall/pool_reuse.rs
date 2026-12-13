@@ -421,6 +421,16 @@ struct Store {
     key: Zeroizing<[u8; 32]>,
 }
 
+// The system temp parent can use an OS alias (e.g. /var on macOS). Resolve it
+// before creating custody, so every backup can use strict, no-follow opens.
+fn wallet_directory(parent: &std::path::Path) -> Result<tempfile::TempDir> {
+    let directory = tempfile::Builder::new()
+        .permissions(std::fs::Permissions::from_mode(0o700))
+        .tempdir_in(parent.canonicalize()?)?;
+    PrivateDirectory::open_exact(directory.path())?;
+    Ok(directory)
+}
+
 impl Store {
     fn new(path: PathBuf) -> Self {
         Self {
@@ -739,9 +749,7 @@ pub(in super::super) fn run() -> Result<()> {
                 )
                 .ok_or_else(|| eyre!("wallet deadline overflow"))?,
         };
-        let directory = tempfile::Builder::new()
-            .permissions(std::fs::Permissions::from_mode(0o700))
-            .tempdir_in(network.env_dir())?;
+        let directory = wallet_directory(network.env_dir())?;
         let a = Store::new(directory.path().join("a"));
         let b = Store::new(directory.path().join("b"));
         let reimbursement = Store::new(directory.path().join("sponsor"));
@@ -774,13 +782,27 @@ pub(in super::super) fn run() -> Result<()> {
 }
 
 #[test]
+fn pool_reuse_resolves_the_temp_parent_before_creating_private_custody() -> Result<()> {
+    let parent = tempfile::tempdir()?;
+    let alias = parent.path().join("temp-parent");
+    std::os::unix::fs::symlink(".", &alias)?;
+    let directory = wallet_directory(&alias)?;
+    ensure!(directory.path().parent() == Some(parent.path().canonicalize()?.as_path()));
+    ensure!(directory.path().metadata()?.permissions().mode() & 0o777 == 0o700);
+    let link = directory.path().join("linked-store");
+    std::os::unix::fs::symlink(".", &link)?;
+    ensure!(PrivateDirectory::open_exact(link).is_err());
+    Ok(())
+}
+
+#[test]
 fn pool_reuse_authorizations_bind_distinct_roles_and_conserve_inputs() -> Result<()> {
     use iroha_core_privacy::privacy_engines::atomic_private_settlement::inspect_atomic_private_settlement_authorized_leg_v1;
     use iroha_private_settlement::PrivateSettlementWallet as _;
 
     let (manifest, governed) = component_fixture_v1(16)?;
     let intent = manifest.proof_intent();
-    let root = tempfile::tempdir()?;
+    let root = wallet_directory(&std::env::temp_dir())?;
     let store = Store::new(root.path().join("original"));
     let wallet = store.reopen()?;
     for (i, leg) in governed.iter().enumerate() {

@@ -3,61 +3,135 @@
 use std::sync::Arc;
 
 use iroha_core::{
-    state::WorldReadOnly,
+    state::{State, WorldReadOnly},
     sumeragi::{
+        block_store::KuraBlockStore,
+        certified_chain::committed_block,
         crypto::{BlsCrypto, KeyPairSigner},
         driver::{
             DriverConfig, Kernel, KernelStart, assemble_init,
             ingress::{Ingress, IngressLimits},
             serve,
+            traits::{LogEntry, RecordStore},
         },
-        test_chain::{CertifiedTestChain, fixture_keys},
+        records::{FileRecordStore, FreshKeyAssertion, install},
+        test_chain::{CertifiedTestChain, fixture_keys, fixture_validators},
     },
 };
+use iroha_data_model::sumeragi_finality::{authenticated_genesis, core_epoch};
 use iroha_sumeragi::{
     api::{Event, LocalParams},
     availability::AvailableBody,
     crypto::{Signer, Verifier},
     message::{Qc, Vote, VoteKind, WireMessage},
     preimage::vote_preimage,
-    safety::{RecordState, SafetyRecord},
+    safety::RecordState,
     topology::Topology,
     types::Hash32,
 };
 use parking_lot::Mutex;
+
+fn committee_crypto() -> BlsCrypto {
+    let crypto = BlsCrypto::new();
+    crypto
+        .admit_committee(
+            fixture_validators()
+                .iter()
+                .map(|(peer, pop)| (peer.public_key(), pop.as_slice())),
+        )
+        .unwrap();
+    crypto
+}
+
+/// Both boots derive their parent, schedule and committed tip from the supplied
+/// State and Kura. No live proposal, applied feedback or synthetic tip is an input.
+pub(super) fn open_kernel(
+    state: &State,
+    blocks: &KuraBlockStore,
+    instance: Hash32,
+    local: &Arc<KeyPairSigner>,
+    records: &FileRecordStore,
+    fresh: Option<FreshKeyAssertion>,
+    nonce: u64,
+) -> Kernel {
+    let view = state.view();
+    let genesis = committed_block(&view, 1).unwrap();
+    let slots = view.world().consensus_schedule().init_configs(1).unwrap();
+    let window = view.world().parameters().sumeragi().demotion_window.get();
+    drop(view);
+    // The schedule can retire the genesis slot. On both boots derive the
+    // installation epoch from the signed genesis retained by this Kura.
+    let (epoch, _) = authenticated_genesis(genesis.block()).unwrap().into_parts();
+    let crypto = committee_crypto();
+    let key = local.public_key();
+    if fresh.is_some() {
+        assert!(records.log().unwrap().is_empty());
+        assert_eq!(records.load(&instance, key).unwrap(), RecordState::Absent);
+    }
+    let installed = install(
+        records,
+        &crypto,
+        &instance,
+        core_epoch(&epoch).unwrap().id,
+        &[(key.clone(), false)],
+        genesis.height(),
+        fresh.as_ref(),
+    )
+    .unwrap();
+    assert!(
+        matches!(installed.as_slice(), [(owner, RecordState::Present(_), false)] if owner == key)
+    );
+    let log = records.log().unwrap();
+    assert!(matches!(log.as_slice(), [
+        LogEntry::Key { key: imported, generated: false, .. },
+        LogEntry::Instance { instance: id, key: installed, .. }
+    ] if imported == key && installed == key && *id == instance));
+    assert_eq!(
+        records.store_id().unwrap(),
+        log.last().map(LogEntry::store_id)
+    );
+    let init = assemble_init(
+        blocks,
+        instance,
+        1,
+        (genesis.core_hash(), genesis.result()),
+        window,
+        installed,
+        slots,
+        nonce,
+    )
+    .unwrap();
+    Kernel::start(KernelStart {
+        allocation_budget: state.ivm_execution_budget(),
+        local: LocalParams::default(),
+        init,
+        signers: vec![local.clone()],
+        crypto: Box::new(crypto),
+        hasher: Box::new(BlsCrypto::new()),
+        now: 0,
+        ingress: Arc::new(Mutex::new(Ingress::new(IngressLimits::default()))),
+        config: DriverConfig::default(),
+    })
+    .unwrap()
+    .0
+}
 
 pub(super) fn form(
     chain: &CertifiedTestChain,
     body: &AvailableBody,
     result: Hash32,
     trace: &mut Vec<String>,
-) -> (Kernel, Qc) {
+    records: &FileRecordStore,
+) -> (Kernel, Qc, Arc<KeyPairSigner>) {
     let h = body.header();
     let state = chain.state();
     let genesis = chain.height();
     assert_eq!(genesis, chain.genesis().header().height().get());
     let cfg = body.source().config();
-    let crypto = || {
-        let crypto = BlsCrypto::new();
-        crypto
-            .admit_committee(
-                chain
-                    .validators()
-                    .iter()
-                    .map(|(peer, pop)| (peer.public_key(), pop.as_slice())),
-            )
-            .unwrap();
-        crypto
-    };
-    let crypto_votes = crypto();
+    let crypto_votes = committee_crypto();
     let committee = &cfg.committee;
     let view = state.view();
     let window = view.world().parameters().sumeragi().demotion_window.get();
-    let slots = view
-        .world()
-        .consensus_schedule()
-        .init_configs(genesis)
-        .unwrap();
     drop(view);
     let proxy = Topology::compute(
         &crypto_votes,
@@ -79,41 +153,15 @@ pub(super) fn form(
         .iter()
         .find(|signer| Some(signer.public_key()) == committee.get(proxy))
         .unwrap();
-    let record = SafetyRecord::fresh(
-        h.instance,
-        h.epoch,
-        local.public_key().clone(),
-        genesis,
-        None,
-    );
-    let init = assemble_init(
+    let mut kernel = open_kernel(
+        state,
         chain.replay_block_store(),
         h.instance,
-        genesis,
-        (h.parent_hash, h.parent_result),
-        window,
-        vec![(
-            local.public_key().clone(),
-            RecordState::Present(record.encode(&crypto_votes).unwrap()),
-            false,
-        )],
-        slots,
+        local,
+        records,
+        FreshKeyAssertion::from_operator_flag(true),
         1,
-    )
-    .unwrap();
-    let mut kernel = Kernel::start(KernelStart {
-        allocation_budget: state.ivm_execution_budget(),
-        local: LocalParams::default(),
-        init,
-        signers: vec![local.clone()],
-        crypto: Box::new(crypto()),
-        hasher: Box::new(BlsCrypto::new()),
-        now: 0,
-        ingress: Arc::new(Mutex::new(Ingress::new(IngressLimits::default()))),
-        config: DriverConfig::default(),
-    })
-    .unwrap()
-    .0;
+    );
     assert_eq!(
         kernel.core().status().proxy_tail.as_ref(),
         Some(local.public_key())
@@ -225,5 +273,5 @@ pub(super) fn form(
         })
         .collect();
     assert_eq!(jobs, vec![(body, &qc)]);
-    (kernel, qc)
+    (kernel, qc, Arc::clone(local))
 }

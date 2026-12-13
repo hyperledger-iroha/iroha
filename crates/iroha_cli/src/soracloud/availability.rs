@@ -266,6 +266,19 @@ fn retained_slots<'a>(
             "Inrou upgrade `{name}` cannot change replica count, lease volumes or state bindings"
         ));
     }
+    // Compare the five route coordinates projected by Torii. Derived discovery URLs
+    // can change independently and are not part of the admitted route identity.
+    let route = candidate.route.as_ref();
+    if revision.route_host.as_deref() != route.map(|r| r.host.as_str())
+        || revision.route_path_prefix.as_deref() != route.map(|r| r.path_prefix.as_str())
+        || revision.route_service_port != route.map(|r| r.service_port.get())
+        || revision.route_visibility != route.map(|r| format!("{:?}", r.visibility))
+        || revision.route_tls_mode != route.map(|r| format!("{:?}", r.tls_mode))
+    {
+        return Err(eyre!(
+            "Inrou upgrade `{name}` cannot change the service route during this lease"
+        ));
+    }
     let requirements = status.inrou_requirements.as_ref().ok_or_else(|| {
         eyre!("Inrou upgrade `{name}` is missing current scheduling requirements")
     })?;

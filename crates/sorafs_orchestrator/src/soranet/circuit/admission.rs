@@ -61,10 +61,13 @@ fn admission_transcript(hello: &[u8]) -> [u8; 32] {
 
 /// One relay identity and its exclusive durable ticket ledger. Keep this
 /// handle alive across streams. Each process also limits concurrent Argon2 jobs.
+/// The ledger's maximum TTL must cover the current directory's entire
+/// private-read ticket window, including after a directory rotation.
 pub struct ReadRelay<'a> {
     pub(super) signer: &'a RelayAuthenticationSignerV1,
     pub(super) id: RelayId,
     pub(super) streams: Semaphore,
+    pub(super) ledger_ttl: Duration,
     ledger: Arc<Mutex<PersistentReplayLedger>>,
 }
 
@@ -122,6 +125,7 @@ impl<'a> ReadRelay<'a> {
         Ok(Self {
             signer,
             id,
+            ledger_ttl: Duration::from_millis(limits.max_ttl_ms),
             ledger: Arc::new(Mutex::new(ledger)),
             streams: Semaphore::new(streams.get()),
         })

@@ -8259,13 +8259,8 @@ test("submitTransaction posts norito payload and decodes receipt response", asyn
   assert.deepEqual(result, JSON.parse(receiptJson));
 });
 
-nativeTest("native submission binds the Rust receipt to the shared ML-DSA transfer", async () => {
-  const { expected } = JSON.parse(readFileSync(
-    new URL("../../../fixtures/sdk/nexus_connect_transfer_ml_dsa_v1.json", import.meta.url),
-    "utf8",
-  ));
-  const signed = Buffer.from(expected.signed_transaction_versioned_hex, "hex");
-  assert.equal(expected.signed_transaction_hash_hex, submissionVector.signed_transaction_hash_hex);
+nativeTest("native submission binds the Rust receipt to its witnessed transaction", async () => {
+  const signed = Buffer.from(submissionVector.signed_transaction_versioned_hex, "hex");
   const client = new SourceToriiClient(BASE_URL, {
     fetchImpl: async (url, init) => {
       if (url === `${BASE_URL}/v1/node/capabilities`) return createBatchCapabilitiesResponse();
@@ -9391,6 +9386,33 @@ test("pipeline status APIs require exact lowercase full transaction hashes", asy
     );
   }
   assert.equal(fetchCalls, 0);
+});
+
+test("getTransactionStatus binds finality to the requested pipeline URL", async () => {
+  const hash = "59".repeat(32);
+  const payload = {
+    hash,
+    status: { kind: "Applied", block_height: 1 },
+    scope: "global",
+    resolved_from: "state",
+  };
+  for (const [metadata, expected] of [
+    [{ redirected: true }, /redirected/u],
+    [{ url: `${BASE_URL}/different` }, /status URL/u],
+    [{}, null],
+  ]) {
+    let redirect;
+    const client = new ToriiClient(`${BASE_URL}/gateway`, {
+      fetchImpl: async (url, init) => {
+        redirect = init.redirect;
+        return { ...createResponse({ status: 200, jsonData: payload }), url, ...metadata };
+      },
+    });
+    const result = client.waitForTransactionStatus(hash, { maxAttempts: 1 });
+    if (expected) await assert.rejects(result, expected);
+    else assert.deepEqual(await result, payload);
+    assert.equal(redirect, "error");
+  }
 });
 
 test("getTransactionStatus rejects a noncanonical response hash", async () => {

@@ -734,12 +734,14 @@ class SmokeEvidenceTests(unittest.TestCase):
         before = M.state_identity(observation(0, False), 0, "before")
         after = M.state_identity(observation(0, True), 0, "after")
         self.assertEqual(M.validate_continuous(continuous(0, bundle, reconciling=True),
-                                             0, bundle, before, after), 4)
+                                             0, bundle, before, after, registered=hash_literal(14),
+                                             finalized_height=306), 4)
         for reconciling in (False, True):
             with self.assertRaises(M.release_runner.RunnerError):
                 M.validate_continuous(continuous(0, bundle, reconciling=reconciling,
                                                 terminal_staged=True),
-                                      0, bundle, before, after)
+                                      0, bundle, before, after, registered=hash_literal(14),
+                                      finalized_height=306)
         pending = M.state_identity(observation(0, True, staged=True, local_only=True), 0, "pending")
         local = M.release_runner._validate_finalized_local_reconciliation(pending, after, None)
         self.assertEqual(local[0], 6)
@@ -861,6 +863,33 @@ class SmokeEvidenceTests(unittest.TestCase):
         with self.assertRaisesRegex(M.CampaignError, "predates finality|restart changed"):
             self.validate()
 
+    def test_prepared_replay_and_every_restart_keep_the_exact_finalize_tip(self) -> None:
+        for phase in ("finalized", "replay", "restarted-15"):
+            with self.subTest(phase=phase):
+                self.evidence, self.result = evidence_fixture(0, self.sha)
+                self.evidence[f"state-{phase}.json"]["validators"][15] = observation(
+                    15, True, finalized_height=self.result["finalized_height"] + 1)
+                with self.assertRaisesRegex(M.CampaignError, "advanced beyond"):
+                    self.validate()
+
+    def test_rehashed_continuous_stream_binds_its_actual_endpoints_and_registration(self) -> None:
+        for phase in ("before", "replay", "registered"):
+            with self.subTest(phase=phase):
+                self.evidence, self.result = evidence_fixture(0, self.sha)
+                # Preserve a coherent financial state and valid response chains. Change
+                # only the separate snapshot the live evidence must agree with.
+                names = ("registered", "commit-certified") if phase == "registered" else (phase,)
+                for name in names:
+                    for row in self.evidence[f"state-{name}.json"]["validators"]:
+                        raw = M.release_runner.strict_json_loads(
+                            bytes.fromhex(row["response_hex"]).decode(), "state")
+                        field = "replicated_staged_lock_commitment" if phase == "registered" else "commitment"
+                        row[field] = raw[field] = hash_literal(91)
+                        encoded = M.canonical(raw)
+                        row.update(response_hex=encoded.hex(), response_sha256=M.sha(encoded))
+                with self.assertRaisesRegex(M.release_runner.RunnerError, "continuous .*endpoint|replicated Prepare"):
+                    self.validate()
+
     def test_registered_map_must_reach_every_peer_and_persist_through_commit(self) -> None:
         # The fourth participant need not have local Prepare custody. All peers
         # must nevertheless agree on the sponsor's exact replicated reservation.
@@ -916,6 +945,21 @@ class SmokeEvidenceTests(unittest.TestCase):
             mutate(self.evidence["continuous-00.json"])
             with self.assertRaises(M.release_runner.RunnerError):
                 self.validate()
+
+    def test_live_preflight_and_receipt_height_are_mandatory(self) -> None:
+        bundle = bytes(32)
+        before = M.state_identity(observation(0, False), 0, "before")
+        after = M.state_identity(observation(0, True), 0, "after")
+        for case in ("preflight", "regression", "premature", "advanced"):
+            with self.subTest(case=case):
+                stream = continuous(0, bundle, finalized_height={"premature": 305, "advanced": 307}.get(case, 306))
+                if case == "preflight":
+                    stream["summary"]["phase_coverage"][0]["successful_observations"] = 1
+                if case == "regression":
+                    stream["observations"][1] = observation(0, False, baseline_height=301)
+                with self.assertRaisesRegex(M.CampaignError, "live preflight|height regressed|predates"):
+                    M.validate_continuous(stream, 0, bundle, before, after,
+                                          registered=hash_literal(14), finalized_height=306)
 
     def test_finality_wire_pop_height_roster_and_consistency(self) -> None:
         mutations = (

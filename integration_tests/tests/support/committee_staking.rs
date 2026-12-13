@@ -438,8 +438,12 @@ impl WithdrawalLifecycle {
                 && plan.destination_asset == self.destination
                 && plan.amount == pending.amount
                 && matches!(&plan.precondition, PublicLaneMonetaryPreconditionV1::Unbond(binding)
-                    if binding.request_hash == public_lane_unbonding_commitment(pending)?
-                    && (validator == &self.owner.account || binding.activation_height == TARGET_FIRST)),
+                if binding.request_hash == public_lane_unbonding_commitment(pending)?
+                && binding.activation_height == if validator == &self.owner.account {
+                    *pending.lots.keys().next().ok_or_else(|| eyre!("missing original self-bond lot"))?
+                } else {
+                    TARGET_FIRST
+                }),
             "withdrawal lost its exact asset, quantity or retained slashing-liability commitment"
         );
         Ok(FinalizePublicLaneUnbond {
@@ -631,7 +635,7 @@ impl WithdrawalLifecycle {
             &fresh.monetary_plan == plan,
             "restart or slash changed unrelated nominated principal"
         );
-        let paid = submit_signed(&self.owner.client, fresh.into(), true).await?;
+        let paid = submit_signed(&self.owner.client, fresh.clone().into(), true).await?;
         let after = self.observe(self.unbond_intent()).await?;
         let fee = actual_fee(&held, &after, &paid, true, None, self.escrow.definition())?;
         assert_effects(
@@ -645,7 +649,34 @@ impl WithdrawalLifecycle {
             &self.owner.account,
             &fee,
         )?;
-        Ok(after)
+        // The surviving validator still holds its own principal, but the
+        // withdrawn nomination must no longer have a retained stake position.
+        let replay = submit_signed(&self.owner.client, fresh.into(), false).await?;
+        ensure!(
+            paid.hash() != replay.hash(),
+            "nomination replay reused the paid transaction"
+        );
+        let consumed = self.observe(self.unbond_intent()).await?;
+        let fee = actual_fee(
+            &after,
+            &consumed,
+            &replay,
+            false,
+            Some("stake position not found"),
+            self.escrow.definition(),
+        )?;
+        assert_effects(
+            &after,
+            &consumed,
+            &self.escrow,
+            &self.destination,
+            &Quantity::zero(),
+            &Quantity::zero(),
+            &Quantity::zero(),
+            &self.owner.account,
+            &fee,
+        )?;
+        Ok(consumed)
     }
 
     /// The owner's operator double-signs while the owner still votes and its whole bond is
@@ -664,7 +695,12 @@ impl WithdrawalLifecycle {
         voters: &[PeerId],
         carrier: &PeerId,
         slashing_delay_blocks: u64,
-    ) -> Result<()> {
+    ) -> Result<
+        Box<(
+            committee_equivocation::DoubleSign,
+            committee_equivocation::AppliedPenalty,
+        )>,
+    > {
         let policy = committee_slashing::signed_policy(self.escrow.definition());
         // Read through the owner's ingress: a retained return-committee seat that is a
         // current voter and can never be the stopped transport process.
@@ -754,7 +790,7 @@ impl WithdrawalLifecycle {
             "authenticated release of current and frozen committee obligations",
         )
         .await?;
-        Ok(())
+        Ok(Box::new((sign, penalty)))
     }
 
     /// All processes were restarted while the owner was still a seven-seat voter.
@@ -812,6 +848,10 @@ impl WithdrawalLifecycle {
         voters: &[PeerId],
         expected: &BTreeSet<PeerId>,
         nomination: FinalizePublicLaneUnbond,
+        offence: &(
+            committee_equivocation::DoubleSign,
+            committee_equivocation::AppliedPenalty,
+        ),
     ) -> Result<()> {
         let after_replacement = self.observe(self.unbond_intent()).await?;
         ensure!(
@@ -994,6 +1034,21 @@ impl WithdrawalLifecycle {
             &self.owner.account,
             &fee,
         )?;
+        // Audit the whole retained prefix again after pruning, replay and
+        // restart. A second admission, slash or applied marker is a failure.
+        let slashed = offence.1.verify_history(
+            &after_successor.chain,
+            &offence.0,
+            &self.owner.account,
+            &committee_slashing::signed_policy(self.escrow.definition()),
+            self.bonded,
+        )?;
+        ensure!(
+            self.pending.amount.checked_add(&slashed)? == Quantity::from(self.bonded),
+            "withdrawal and original slash do not reconcile to the entire self-bond"
+        );
+        committee_slashing::assert_no_reward_entitlement(&self.owner.client, &self.owner.account)
+            .await?;
         for block in after_successor
             .chain
             .iter()

@@ -1,4 +1,4 @@
-//! Read the isolated observer's balance by authenticated replay of its original store.
+//! Authenticate a stopped test peer's original store by replaying an isolated Strict copy.
 use std::{collections::BTreeSet, num::NonZeroUsize, path::Path, sync::Arc};
 
 use eyre::{Result, ensure, eyre};
@@ -13,7 +13,7 @@ use iroha_core::{
     governance::manifest::LaneManifestRegistry,
     kura::Kura,
     query::store::LiveQueryStore,
-    state::{State, World, WorldReadOnly as _},
+    state::{State, World},
     sumeragi::node::replay_check::{
         ReplayCheckInputs, ReplayCheckOutcome, ReplayCheckReport, ReplayCheckStart, check_replay,
         copy_store,
@@ -23,19 +23,18 @@ use iroha_data_model::prelude::*;
 use iroha_genesis::GenesisBlock;
 use iroha_model_base::{chain::ChainId, peer::PeerId};
 
-/// Reconstruct this small, snapshot-disabled permissioned fixture using the
+/// Reconstruct a small, snapshot-disabled permissioned fixture using the
 /// actual run configuration and independently retained signed genesis. The
 /// source is locked and read-only; only the temporary Strict copy is executed.
 #[allow(clippy::too_many_lines)]
-pub(super) fn replay_asset(
+pub(super) fn replay(
     config_path: &Path,
     store: &Path,
     genesis: &GenesisBlock,
     chain: &ChainId,
     voters: &BTreeSet<PeerId>,
-    asset: &AssetId,
     expected_height: u64,
-) -> Result<Quantity> {
+) -> Result<Arc<State>> {
     ensure!(
         (1..=16).contains(&expected_height),
         "unexpected fixture replay height"
@@ -43,23 +42,22 @@ pub(super) fn replay_asset(
     // This fixture uses ordinary permissioned startup, without --sora or
     // environment policy overrides. Read the exact saved source graph, rather
     // than reconstructing defaults or importing a later World snapshot.
+    // Run configuration contains local signing keys. Do not include its content
+    // or any parser diagnostic containing source lines in test output.
     let reader = ConfigReader::new()
         .with_env(MockEnv::default())
         .read_toml_with_extends(config_path)
-        .map_err(|error| eyre!("read observer run config: {error:?}"))?;
+        .map_err(|_| eyre!("read peer run config"))?;
     let mut config = reader
         .read_and_complete::<user::Root>()
-        .map_err(|error| eyre!("complete observer run config: {error:?}"))?
+        .map_err(|_| eyre!("complete peer run config"))?
         .parse()
-        .map_err(|error| eyre!("parse observer run config: {error:?}"))?;
+        .map_err(|_| eyre!("parse peer run config"))?;
     config.apply_storage_budget();
-    ensure!(
-        config.common.chain == *chain,
-        "observer chain label changed"
-    );
+    ensure!(config.common.chain == *chain, "peer chain label changed");
     ensure!(
         config.kura.store_dir.resolve_relative_path() == store,
-        "observer store changed"
+        "peer store changed"
     );
     ensure!(
         matches!(config.snapshot.mode, Mode::Disabled),
@@ -70,7 +68,7 @@ pub(super) fn replay_asset(
             .snapshot
             .upgrade_checkpoint
             .checkpoint()
-            .map_err(|error| eyre!("invalid observer upgrade checkpoint: {error}"))?
+            .map_err(|_| eyre!("invalid peer upgrade checkpoint"))?
             .is_none(),
         "unexpected upgrade checkpoint"
     );
@@ -80,7 +78,7 @@ pub(super) fn replay_asset(
     );
     ensure!(
         config.genesis.expected_hash == genesis.0.hash(),
-        "observer genesis pin changed"
+        "peer genesis pin changed"
     );
     let authority = AccountId::new(config.genesis.public_key.clone());
     iroha_core::validate_genesis_block(&genesis.0, &authority)?;
@@ -110,11 +108,11 @@ pub(super) fn replay_asset(
     )?;
     ensure!(
         u64::try_from(source.exact_durable_blocks_count()?)? == expected_height,
-        "isolated observer retained a different durable prefix"
+        "peer retained a different durable prefix"
     );
     let stored = source
         .get_block(NonZeroUsize::MIN, &budget)?
-        .ok_or_else(|| eyre!("observer store omitted signed genesis"))?;
+        .ok_or_else(|| eyre!("peer store omitted signed genesis"))?;
     ensure!(
         stored.canonical_resultless_proposal()?.encode_wire()?
             == genesis.0.canonical_resultless_proposal()?.encode_wire()?,
@@ -214,8 +212,7 @@ pub(super) fn replay_asset(
         u64::try_from(state.committed_height())?,
         expected_height,
     )?;
-    let view = state.try_view_once()?;
-    Ok(view.world().asset(asset)?.value().as_ref().clone())
+    Ok(state)
 }
 
 fn require_complete_replay(report: &ReplayCheckReport, applied: u64, expected: u64) -> Result<()> {
@@ -224,7 +221,7 @@ fn require_complete_replay(report: &ReplayCheckReport, applied: u64, expected: u
             && report.outcome == ReplayCheckOutcome::Matched
             && report.replayed_to == expected
             && applied == expected,
-        "observer original replay did not match its complete certified prefix: {report:?}"
+        "peer replay did not match its complete certified prefix: {report:?}"
     );
     Ok(())
 }

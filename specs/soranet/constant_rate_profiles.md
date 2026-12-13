@@ -163,6 +163,13 @@ a DATAGRAM dequeued at or beyond the deadline even if the socket read is
 already ready. With the core profile, the first fresh cell and each subsequent
 fresh cell must arrive within 40 ms. This includes delays in local scheduling.
 
+The first arrival sets the receive clock. The receiver initially permits
+the current cell and two early cells. Unused capacity expires after seven
+preceding ticks, so even a long sequence of sparse arrivals allows at most
+ten cells together. After exhausting that allowance the next cell requires
+one full tick, including when the burst arrived between tick boundaries.
+Replays count toward the same limit.
+
 The sole strict V1 cell encoding is
 `type=1:u8 || class:u8 || record_len:u16be || SNR1_record || zero_fill`.
 The record authenticates the following mux plaintext, with no trailing bytes.
@@ -202,6 +209,18 @@ lane_id:u64be || payload_len:u16be || delivery:u64be || ack:u64be || payload
   channels. Transport qualification must measure this delay, timer jitter
   and throughput under burst loss and reordering before enabling strict mode.
 
+The relay reserves one worker per open mux lane through completion of
+the handler and both directions of its byte stream. Each lane queues up
+to 64 input frames, enough for one full repair window, and uses a 1,024-byte
+duplex buffer in each direction. Dispatch never waits for a slow reader.
+Exhausting a queue closes the circuit. FIN drains the request and allows
+the handler to finish its response. An empty response uses OPEN and FIN
+in a single frame. RESET cancels the worker even with a full input queue.
+The relay sends a reverse RESET only if it already opened the response.
+A reset or handler error never generates a success FIN. The relay reaps
+workers even during cover-only traffic. A lane identifier remains reserved
+until its worker has been reaped.
+
 The [duplex regressions](../../tools/soranet-relay/src/runtime/strict_datagram_tests.rs)
 use logical 5 ms slots and the relay's receiver. Each side schedules 144
 maximum-size transitions across three traffic classes. The link reverses
@@ -229,11 +248,25 @@ supervisor closes the peer with the strict error code at repair exhaustion
 and when sealing overruns its slot. They check the DATAGRAM counts and
 absence of QUIC stream frames.
 
+The [UDP loss regression](../../tools/soranet-relay/src/runtime/strict_datagram_tests/quic/loss.rs)
+discards encrypted loopback packets at the receiving socket before Quinn
+sees them. It loses three consecutive data packets and the first repair.
+It checks the sender's loss counter, exact DATAGRAM counts in both directions
+and ordered, duplicate-free delivery. Path MTU probing and segmentation
+offload are disabled for this fixture to isolate one cell per packet.
+
+The [mux regression](../../tools/soranet-relay/src/runtime/strict_datagram_tests/quic/mux.rs)
+feeds authenticated DATAGRAMs to the relay's circuit monitor. A measurement
+request stops halfway through its length prefix. The test drops its RESET
+after QUIC receipt and verifies that repair releases a second request and
+allows reuse of the original lane. Only the two complete requests receive
+responses.
+
 A [wall-clock loopback regression](../../tools/soranet-relay/src/runtime/tests.rs)
 uses the normal timer loop at a 150 ms test tick. These local checks leave
-real 5 ms pacing, loss inside QUIC, network jitter, sustained throughput,
-vendor interoperability and production admission unqualified. Production
-QUIC and strict negotiation remain disabled.
+real 5 ms pacing, path MTU changes, field loss and jitter, sustained
+throughput, vendor interoperability and production admission unqualified.
+Production QUIC and strict negotiation remain disabled.
 
 ## MTU and padding guidance
 

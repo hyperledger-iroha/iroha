@@ -134,6 +134,15 @@ fn refuse_while_busy(
 
 #[test]
 fn prepared_frame_survives_refused_append_disk_retry_and_state_publication() {
+    drive_payment(false);
+}
+
+#[test]
+fn published_payment_restarts_core_without_consuming_the_pending_acknowledgement() {
+    drive_payment(true);
+}
+
+fn drive_payment(crash_before_ack: bool) {
     use iroha_core::sumeragi::{
         bodies::{BodyLimits, FileBodyStore},
         driver::persist,
@@ -146,12 +155,21 @@ fn prepared_frame_survives_refused_append_disk_retry_and_state_publication() {
         queue,
         original,
         body,
-        admission: _admission,
+        admission,
     } = queued_payment();
     let state = Arc::clone(chain.state());
     let kura = Arc::clone(chain.kura());
     let height = usize::try_from(body.header().height).unwrap();
     let block_hash = body.hash(&BlsCrypto::new());
+    let request = iroha_sumeragi::testing::proposal_signing_request(
+        &body,
+        block_hash,
+        0,
+        iroha_sumeragi::types::Hash32::ZERO,
+        false,
+    );
+    assert_eq!(admission.check(&request), Ok(()));
+    drop(request);
     let ExecDone::Executed(Ok(Some(ExecOutcome::Valid { result, .. }))) =
         chain.replay_worker(ExecOp::Execute {
             block: Arc::new(body.clone()),
@@ -162,16 +180,16 @@ fn prepared_frame_survives_refused_append_disk_retry_and_state_publication() {
         panic!("original proposal must execute before signing")
     };
     let mut joined = Vec::new();
-    let (mut kernel, qc) = super::joined::form(&chain, &body, result, &mut joined);
+    let dir = tempfile::tempdir().unwrap();
+    let records =
+        FileRecordStore::open(dir.path().join("records"), dir.path().join("log")).unwrap();
+    let (mut kernel, qc, local) = super::joined::form(&chain, &body, result, &mut joined, &records);
     assert_eq!(
         (qc.block_hash, qc.result, qc.height),
         (block_hash, result, body.header().height)
     );
     let staging = chain.replay_block_store().staging().clone();
     assert!(staging.get(&block_hash).is_none());
-    let dir = tempfile::tempdir().unwrap();
-    let records =
-        FileRecordStore::open(dir.path().join("records"), dir.path().join("log")).unwrap();
     let bodies = FileBodyStore::open(
         &dir.path().join("bodies"),
         &body.header().instance,
@@ -322,8 +340,37 @@ fn prepared_frame_survives_refused_append_disk_retry_and_state_publication() {
     assert_eq!(kernel.exec().applied(), qc.height);
     assert_eq!(kernel.core().status().applied_height, qc.height - 1);
     assert_eq!(queue.queued_len(), 0);
-    drop((staging, state, queue, _admission));
-    assert_single_payment_replay(chain, &original);
+    if crash_before_ack {
+        use iroha_core::sumeragi::driver::traits::RecordStore;
+        use iroha_sumeragi::crypto::Signer;
+
+        // Keep these observations solely to compare the files after restart.
+        let log = records.log().unwrap();
+        let record = records.load(&qc.instance, local.public_key()).unwrap();
+        // Lose the entire feedback queue. The new driver gets only the re-opened
+        // safety record, local signer and independently replayed State and store.
+        drop((
+            kernel, body, bodies, records, kura, staging, state, queue, admission,
+        ));
+        let node = assert_single_payment_replay(chain, &original);
+        let records =
+            FileRecordStore::open(dir.path().join("records"), dir.path().join("log")).unwrap();
+        let (state, blocks) = node.replayed_sources_for_test();
+        let restarted =
+            super::joined::open_kernel(state, blocks, node.instance(), &local, &records, None, 2);
+        assert!(records.log().unwrap() == log);
+        assert!(records.load(&qc.instance, local.public_key()).unwrap() == record);
+        assert_eq!(restarted.core().committed_qc(), Some(&qc));
+        assert_eq!(restarted.exec().applied(), qc.height);
+        assert_eq!(restarted.core().status().applied_height, qc.height);
+        assert_eq!(restarted.core().status().footprint.pending_apply, 0);
+        let (next, _) = restarted.core().control_work_context().unwrap();
+        assert_eq!(
+            (next.height, next.parent_hash, next.parent_result),
+            (qc.height + 1, block_hash, result)
+        );
+        return;
+    }
     let event = kernel
         .next_input(0)
         .expect("published worker fills the feedback queue");
@@ -356,6 +403,10 @@ fn prepared_frame_survives_refused_append_disk_retry_and_state_publication() {
         hex::encode(next.parent_hash.0),
         hex::encode(next.parent_result.0)
     ));
+    assert_eq!(state.committed_height(), height);
+    assert_eq!(queue.queued_len(), 0);
+    drop((staging, state, queue, admission));
+    drop(assert_single_payment_replay(chain, &original));
     if let Some(path) = std::env::var_os("SUMERAGI_LEAN_STORE_TRACE") {
         std::fs::write(path, store.join("\n") + "\n").unwrap();
     }

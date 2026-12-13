@@ -42,6 +42,7 @@ def checkout(tmp_path):
         "import sys\nfrom pathlib import Path\n"
         "assert sys.argv[1] == '--transcript'\n"
         "assert 'RS16_LAST_ROW recovered' in Path(sys.argv[2]).read_text()\n"
+        "assert [Path(p).name for p in sys.argv[3:]] == [f'hold-{n}.log' for n in range(7,32,3)]\n"
     )
     executable(bin_dir / "git", """#!/bin/sh
 case "$*" in
@@ -68,6 +69,11 @@ test "$(basename "$PWD")" = integration_tests
 test "$0" = "$RUNNER_TEMP/{ATTEMPT}/sumeragi"
 test "$TEST_NETWORK_BIN_IROHAD" = "$RUNNER_TEMP/{ATTEMPT}/iroha3d"
 test "$TEST_NETWORK_BIN_IROHA" = "$RUNNER_TEMP/{ATTEMPT}/iroha"
+if [ "${{CHECK_CONTROLS:-}}" = 1 ]; then
+    test "${{IROHA_TEST_NETWORK_START_ATTEMPTS:-}}" = 1
+    test -z "${{IROHA_TEST_NETWORK_BASE_SEED+set}}"
+    test -z "${{RUST_TEST_NOCAPTURE+set}}"
+fi
 case " $* " in
   *' --list '*)
     # Simulate another build replacing Cargo's warm executable after discovery.
@@ -75,6 +81,9 @@ case " $* " in
     echo "$1: test"
     ;;
   *)
+    echo "${{RUNNING-running 1 test}}"
+    printf '%s\\n' "${{TERMINAL-test $1 ... ok}}"
+    echo 'successes:'
     echo "---- $1 stdout ----"
     if [ "$1" = '{SMALL_LOSS}' ] || [ "$1" = '{LARGE_LOSS}' ]; then
       f=$(((n-1)/3))
@@ -89,8 +98,9 @@ case " $* " in
     if [ -z "${{OMIT_RELEASE:-}}" ]; then echo 'RS16_LAST_ROW recovered block=123'; fi
     for count in ${{CLEAN_EXITS-$((n+2))}}; do echo "RS16_TRANSPORT_HOLD_CLEAN_EXITS $count"; done
     fi
+    echo 'successes:'
     echo "    $1"
-    echo 'test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out'
+    echo "test result: ok. 1 passed; 0 failed; 0 ignored; ${{MEASURED:-0}} measured; 104 filtered out; finished in 81.03s"
     ;;
 esac
 """)
@@ -130,7 +140,7 @@ print(json.dumps(dict(reason='build-finished', success=True)))
 
 def test_workflow_receipt_joins_exact_programs_and_trace(checkout):
     run, receipt, programs = checkout
-    for step in ("build-daemons", "run"):
+    for step in ("build-daemons", "run", "committees"):
         result = run(step)
         assert result.returncode == 0, result.stderr
     for line in (receipt / "binaries.sha256").read_text().splitlines():
@@ -144,6 +154,11 @@ def test_workflow_receipt_joins_exact_programs_and_trace(checkout):
     log = (receipt / "proof.log").read_text()
     assert "lake env leanchecker Sumeragi.Availability" in log
     assert f"--transcript {receipt}/libtest.log" in log
+    final = receipt / "committees/hold-31.log"
+    original = final.read_bytes()
+    final.write_bytes(original + b"changed after upload\n")
+    assert run("prove", RS16_TEST_ATTEMPT="1").returncode != 0
+    final.write_bytes(original)
     (receipt / "libtest.log").write_text("changed after upload\n")
     assert run("prove", RS16_TEST_ATTEMPT="1").returncode != 0
 
@@ -162,6 +177,7 @@ def test_unqualified_run_fails(checkout, failure):
         (programs / "iroha3d").write_text("#!/bin/sh\nexit 5\n")
     if failure == "failed-kernel":
         assert run("run").returncode == 0
+        assert run("committees").returncode == 0
         assert run("prove", RS16_TEST_ATTEMPT="1", FAIL_LAKE="env leanchecker Sumeragi.Availability").returncode != 0
         return
     assert run("run", BAD_ARTIFACT=failure, OMIT_RELEASE="1" if failure == "missing-phase" else "").returncode != 0
@@ -176,6 +192,39 @@ def test_receipt_requires_one_clean_exit_per_boot_after_recovery(checkout, count
     result = run("run", CLEAN_EXITS=counts, EARLY_EXITS=early)
     assert result.returncode != 0
     assert not (receipt / "inputs.sha256").exists()
+
+
+@pytest.mark.parametrize("changes", [
+    {"RUNNING": ""},
+    {"RUNNING": "running 1 test\nrunning 1 test"},
+    {"RUNNING": "running 2 tests"},
+    {"TERMINAL": ""},
+    {"TERMINAL": "ok"},
+    {"TERMINAL": "test foreign ... ok"},
+    {"TERMINAL": f"test {SELECTOR} ... FAILED"},
+    {"TERMINAL": f"test {SELECTOR} ... ignored, missing fixture"},
+    {"TERMINAL": f"test {SELECTOR} ... DEBUG startup"},
+    {"TERMINAL": f"test {SELECTOR} ... DEBUG startup\nFAILED\nok"},
+    {"TERMINAL": f"test {SELECTOR} ... ok\nok"},
+    {"TERMINAL": f"test {SELECTOR} ... ok\ntest {SELECTOR} ... ok"},
+    {"TERMINAL": f"test {SELECTOR} ... DEBUG startup\ntest foreign ... ok"},
+    {"MEASURED": "1"},
+])
+def test_daemon_markers_cannot_replace_a_single_successful_terminal(checkout, changes):
+    run, receipt, _ = checkout
+    assert run("build-daemons").returncode == 0
+    assert run("run", **changes).returncode != 0
+    assert not (receipt / "inputs.sha256").exists()
+
+
+def test_logger_split_terminal_remains_bound_to_the_original_boot(checkout):
+    run, _, _ = checkout
+    assert run("build-daemons").returncode == 0
+    result = run("run", CHECK_CONTROLS="1", IROHA_TEST_NETWORK_START_ATTEMPTS="3",
+                 IROHA_TEST_NETWORK_BASE_SEED="override", RUST_TEST_NOCAPTURE="1",
+                 TERMINAL=f"test {SELECTOR} ... DEBUG startup\n"
+                          f"test {SELECTOR} has been running for over 60 seconds\nok")
+    assert result.returncode == 0, result.stderr
 
 
 def test_nightly_uses_producer_attempt_for_the_proof_job():

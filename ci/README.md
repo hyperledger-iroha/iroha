@@ -260,7 +260,10 @@ Five fast, read-only checks keep structural and provisioning debt from returning
   workspace member. Capability bundles belong to the crate or binary that
   consumes them.
 - `python3 scripts/check_workspace_target_inventory.py` keeps ordinary
-  workspace builds limited to the first-release shipping executables. Fixture
+  workspace builds limited to the first-release shipping executables. It joins
+  locked Cargo target metadata to the workspace roots from `cargo tree` with
+  normal and build edges across all platforms. This keeps test-only fixture
+  features out of the default binary count. Fixture
   generators, probes, benchmarks, and evidence tools require explicit opt-in.
   The standalone SoraFS software signer is release-only and requires the
   `irohad/external-software-signer-bin` feature; the shared daemon-side signer

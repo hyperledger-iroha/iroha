@@ -403,6 +403,21 @@ fn build_envelope(
     }
     envelope
 }
+/// Encode the exact bytes committed by the publisher and read by the anchor and viewer.
+///
+/// # Errors
+/// Rejects serialization errors and envelopes too large for the anchor spool.
+pub fn encode_segment_envelope(envelope: &TaikaiSegmentEnvelopeV1) -> Result<Vec<u8>> {
+    use crate::taikai_publication::TAIKAI_ANCHOR_ENVELOPE_MAX_BYTES;
+
+    let bytes = norito::to_bytes(envelope).wrap_err("failed to encode Taikai envelope payload")?;
+    eyre::ensure!(
+        bytes.len() <= TAIKAI_ANCHOR_ENVELOPE_MAX_BYTES,
+        "Taikai envelope exceeds {TAIKAI_ANCHOR_ENVELOPE_MAX_BYTES} bytes including framing; reduce the segment metadata"
+    );
+    Ok(bytes)
+}
+
 fn prepare_outputs<'a>(
     envelope: &TaikaiSegmentEnvelopeV1,
     da_chunk_size: u32,
@@ -412,8 +427,7 @@ fn prepare_outputs<'a>(
     ingest_metadata_out: Option<&'a Path>,
     car_out: &Path,
 ) -> Result<(BundleSummary, Vec<PreparedOutput<'a>>)> {
-    let envelope_bytes =
-        norito::to_bytes(envelope).wrap_err("failed to encode Taikai envelope payload")?;
+    let envelope_bytes = encode_segment_envelope(envelope)?;
     let mut prepared_outputs = vec![PreparedOutput {
         target: envelope_out,
         label: "envelope output",
@@ -1340,6 +1354,24 @@ mod tests {
         assert!(summary.indexes_out.as_ref().unwrap().exists());
         assert!(summary.ingest_metadata_out.as_ref().unwrap().exists());
     }
+    #[test]
+    fn oversized_envelope_does_not_replace_an_existing_bundle() {
+        let (_tmp, dir) = canonical_tempdir();
+        let payload = dir.join("fragment.m4s");
+        let car = dir.join("fragment.car");
+        let envelope = dir.join("fragment.to");
+        fs::write(&payload, b"source").unwrap();
+        fs::write(&car, b"prior CAR").unwrap();
+        fs::write(&envelope, b"prior envelope").unwrap();
+        let mut request = minimal_bundle_request(&payload, &car, &envelope);
+        request.ingest_node_id =
+            Some("x".repeat(crate::taikai_publication::TAIKAI_ANCHOR_ENVELOPE_MAX_BYTES));
+        let err = bundle_segment(&request).unwrap_err();
+        assert!(err.to_string().contains("Taikai envelope exceeds"), "{err}");
+        assert_eq!(fs::read(car).unwrap(), b"prior CAR");
+        assert_eq!(fs::read(envelope).unwrap(), b"prior envelope");
+    }
+
     #[test]
     fn verify_taikai_car_reconstructs_canonical_commitments() {
         let payload = b"taikai-verified-car-payload";

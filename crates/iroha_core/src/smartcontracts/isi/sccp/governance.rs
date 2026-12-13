@@ -76,7 +76,9 @@ pub(in crate::smartcontracts::isi) fn require_parliament_attempt(
     world: &(impl WorldReadOnly + ?Sized),
 ) -> Result<(), Error> {
     if !super::parliament_iface::parliament_binding_ballot_available() {
-        return Err(Error::InvariantViolation("ParliamentBallotUnavailable".into()));
+        return Err(Error::InvariantViolation(
+            "ParliamentBallotUnavailable".into(),
+        ));
     }
     require_attempt_hold(
         world,
@@ -91,10 +93,12 @@ fn require_attempt_hold(
     let parameters = store::parameters::get(world)
         .as_ref()
         .ok_or_else(|| refuse("SCCP does not exist on this network"))?;
-    if !latency_ms.is_some_and(|ms| {
-        ms != 0 && ms != u64::MAX && ms <= parameters.fast_pause_hold_ms
-    }) {
-        return Err(refuse("fast pause hold requires a covered, finite Parliament attempt latency"));
+    if !latency_ms
+        .is_some_and(|ms| ms != 0 && ms != u64::MAX && ms <= parameters.fast_pause_hold_ms)
+    {
+        return Err(refuse(
+            "fast pause hold requires a covered, finite Parliament attempt latency",
+        ));
     }
     Ok(())
 }

@@ -662,8 +662,8 @@ fn prepare_with_checkpoint_writer_inner(
         .defer_derived_persistence_for_startup_replay()
         .map_err(NodeError::Input)?;
     let replay_started = std::time::Instant::now();
-    let mut prepared = if restored == 0 {
-        prepare_genesis(inputs, None)?
+    let (mut prepared, authenticated_floor) = if restored == 0 {
+        (prepare_genesis(inputs, None)?, None)
     } else {
         prepare_restored(inputs, restored, None)?
     };
@@ -782,8 +782,9 @@ fn prepare_with_checkpoint_writer_inner(
     }
     // No runner or incoming request can open a new lane store on this private owner.
     // Missing proof or a busy reader postpones cleanup without impeding startup.
-    if let Err(error) =
-        super::lanes::store::retirement::reclaim_after_restore(state, lane_stores, restored)
+    if let Some(floor) = authenticated_floor
+        && let Err(error) =
+            super::lanes::store::retirement::reclaim_after_restore(state, lane_stores, floor)
     {
         iroha_logger::warn!(%error, "retaining lane history until the next verified restore");
     }
@@ -941,13 +942,19 @@ fn prepare_restored(
     inputs: PrepareInputs,
     height: u64,
     isolated_source: Option<IsolatedSource>,
-) -> Result<Prepared, NodeError> {
+) -> Result<
+    (
+        Prepared,
+        Option<crate::state::upgrade_checkpoint::UpgradeCheckpointV1>,
+    ),
+    NodeError,
+> {
     // Under the keyed commitment a decoded State is still a claim (§16.5). With the node's
     // configuration installed, rebuild its complete selected schema and require the parent
     // State root that the certified successor of its tip binds, before anything is built
     // from it or replayed onto it. Nonempty LtHash snapshots are refused by the decoder:
     // a World-only root cannot authenticate the State-level fields.
-    inputs
+    let authenticated = inputs
         .state
         .authenticate_restored_keyed_state()
         .map_err(|reason| NodeError::Replay {
@@ -957,13 +964,14 @@ fn prepare_restored(
     // A local snapshot signature authenticates bytes, not consensus State. Only
     // the verified complete claim may advance the durable history boundary.
     // This also applies to a copied-store replay without adoption configuration.
-    if let Some(boundary) = crate::runtime::checkpoint::history_boundary(
+    let restored_boundary = crate::runtime::checkpoint::history_boundary(
         &inputs.state.world_view(),
         inputs
             .state
             .latest_block_creation_time_ms_fast()
             .unwrap_or(0),
-    ) {
+    );
+    if let Some(boundary) = restored_boundary {
         inputs
             .state
             .kura()
@@ -1013,7 +1021,14 @@ fn prepare_restored(
         .ok_or_else(|| {
             NodeError::Input("the restored State has no native tip at its height".into())
         })?;
-    assemble_prepared(
+    // A nonempty in-memory State can reach this path with no snapshot claim.
+    // Only this boot's authenticated checkpoint may release physical history.
+    let authenticated_floor = restored_boundary.filter(|floor| {
+        (authenticated || cfg!(all(test, sumeragi_core_mutation = "HC875")))
+            && isolated_source.is_none()
+            && floor.height <= height
+    });
+    let prepared = assemble_prepared(
         inputs,
         &StartupIdentity {
             instance,
@@ -1024,7 +1039,8 @@ fn prepare_restored(
         },
         (height, applied.core_hash()),
         isolated_source,
-    )
+    )?;
+    Ok((prepared, authenticated_floor))
 }
 
 // Everything after the applied cut is known: native availability, block, lane and context
@@ -1184,6 +1200,12 @@ fn assemble_prepared(
 }
 
 impl Prepared {
+    /// Lend only the replayed owners to the driver restart fixture before any network I/O.
+    #[cfg(feature = "iroha-core-tests")]
+    pub fn replayed_sources_for_test(&self) -> (&State, &KuraBlockStore) {
+        (&self.state, &self.blocks)
+    }
+
     /// Bind `SoraFS` capture after startup reconciliation and before consensus can advance.
     ///
     /// # Errors

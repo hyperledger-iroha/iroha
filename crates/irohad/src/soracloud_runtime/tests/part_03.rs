@@ -2145,6 +2145,26 @@ fn inrou_handoff_fixture(
 
 #[cfg(unix)]
 #[test]
+fn inrou_handoff_rechecks_heartbeat_at_the_same_committed_height() -> Result<()> {
+    let temp = canonical_runtime_fixture_tempdir()?;
+    let sink = Arc::new(RecordingRuntimeMutationSink::default());
+    let (manager, _) = inrou_handoff_fixture(&temp, sink)?;
+    let view = manager.state.view();
+    let plan = manager.runtime_reconcile_plan(&view, true)?;
+    assert_eq!(plan.targets.len(), 1);
+    let expiry = view
+        .world()
+        .soracloud_inrou_host_capabilities()
+        .get(&*ALICE_ID)
+        .unwrap()
+        .heartbeat_expires_at_ms;
+    assert!(manager.inrou_workers_match_projection(&plan, &view, expiry - 1));
+    assert!(!manager.inrou_workers_match_projection(&plan, &view, expiry));
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
 fn inrou_handoff_reprojects_hydrated_artifacts_across_unrelated_blocks() -> Result<()> {
     let temp = canonical_runtime_fixture_tempdir()?;
     let sink = Arc::new(RecordingRuntimeMutationSink::default());
@@ -2168,15 +2188,9 @@ fn inrou_handoff_reprojects_hydrated_artifacts_across_unrelated_blocks() -> Resu
     let targets = manager
         .reconcile_hydrated_workers(prepared, true)?
         .expect("an unrelated block must retain a qualified assignment");
-    let materialized: SoracloudRuntimeServicePlan = read_json_optional(
-        &directory.join("runtime_plan.json"),
-        SORACLOUD_RUNTIME_SNAPSHOT_MAX_BYTES,
-        "test runtime plan",
-    )?
-    .unwrap();
     assert!(
-        materialized.bundle_available_locally,
-        "no extra tick after hydration"
+        !directory.join("runtime_plan.json").exists(),
+        "a pre-start plan must not be published before worker revalidation"
     );
     assert!(!targets[0].checkpoint_open);
     assert!(manager.hosted_http_workers.lock().is_empty());
@@ -2195,11 +2209,83 @@ fn inrou_handoff_reprojects_hydrated_artifacts_across_unrelated_blocks() -> Resu
             .map(|hash| hash.to_string())
     );
     let plan = &snapshot.services[&name][version];
-    assert!(plan.bundle_available_locally);
+    assert!(
+        plan.bundle_available_locally,
+        "no extra tick after hydration"
+    );
     assert_eq!(plan.health_status, SoraServiceHealthStatusV1::Hydrating);
     assert!(plan.local_replicas[0].listen_base_url.is_none());
+    let materialized: SoracloudRuntimeServicePlan = read_json_optional(
+        &directory.join("runtime_plan.json"),
+        SORACLOUD_RUNTIME_SNAPSHOT_MAX_BYTES,
+        "test runtime plan",
+    )?
+    .unwrap();
+    assert_eq!(&materialized, plan);
+    let replica = project_hosted_http_replica_plan(plan, plan.local_replica_slots[0])?;
+    let on_disk: SoracloudRuntimeServicePlan = read_json_optional(
+        &Path::new(&replica.materialization_dir).join("runtime_plan.json"),
+        SORACLOUD_RUNTIME_SNAPSHOT_MAX_BYTES,
+        "test replica plan",
+    )?
+    .unwrap();
+    assert_eq!(on_disk, replica);
     assert_eq!(sink.submitted_inrou_host_withdrawals(), 0);
     assert!(!retired.exists());
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn inrou_handoff_materializes_unrelated_changes_from_the_publication_view() -> Result<()> {
+    let temp = canonical_runtime_fixture_tempdir()?;
+    let sink = Arc::new(RecordingRuntimeMutationSink::default());
+    let (mut manager, _) = inrou_handoff_fixture(&temp, sink)?;
+    let prepared = manager.runtime_reconcile_plan(&manager.state.view(), true)?;
+    manager.hydrate_missing_artifacts(&manager.state.view(), &prepared.snapshot)?;
+    let targets = manager.reconcile_hydrated_workers(prepared, true)?.unwrap();
+
+    // A different application and its apartment commit while the worker boots.
+    let mut ivm = load_deployment_bundle_fixture()?;
+    ivm.service.service_name = "new_app".parse()?;
+    let apartment = sample_agent_record()?;
+    let apartment_name = apartment.manifest.apartment_name.to_string();
+    {
+        let world = &mut Arc::get_mut(&mut manager.state)
+            .expect("unique state")
+            .world;
+        insert_service_revision_fixture(world, &ivm);
+        insert_service_deployment_fixture(world, &ivm, sample_deployment_state(&ivm));
+        world
+            .soracloud_agent_apartments_mut_for_testing()
+            .insert(apartment_name.clone(), apartment);
+    }
+    push_committed_test_block_hash(&mut manager.state, 2)?;
+    assert!(manager.publish_reconciled_runtime(&targets, true)?);
+    let snapshot = manager.snapshot.read();
+    assert_eq!(snapshot.observed_height, 2);
+    let service = &snapshot.services["new_app"][&ivm.service.service_version];
+    let service_dir = Path::new(&service.materialization_dir);
+    let persisted: SoracloudRuntimeServicePlan = read_json_optional(
+        &service_dir.join("runtime_plan.json"),
+        SORACLOUD_RUNTIME_SNAPSHOT_MAX_BYTES,
+        "test IVM service plan",
+    )?
+    .expect("materialized new service");
+    assert_eq!(&persisted, service);
+    assert!(service_dir.join("deployment_bundle.json").is_file());
+    assert!(Path::new(&service.effective_env_materialization_path).is_file());
+
+    let apartment = &snapshot.apartments[&apartment_name];
+    let apartment_dir = Path::new(&apartment.materialization_dir);
+    let persisted: SoracloudRuntimeApartmentPlan = read_json_optional(
+        &apartment_dir.join("runtime_plan.json"),
+        SORACLOUD_RUNTIME_SNAPSHOT_MAX_BYTES,
+        "test apartment plan",
+    )?
+    .expect("materialized new apartment");
+    assert_eq!(&persisted, apartment);
+    assert!(apartment_dir.join("apartment_manifest.json").is_file());
     Ok(())
 }
 
@@ -2243,6 +2329,7 @@ fn inrou_handoff_rejects_stale_health_and_replans_superseded_revisions() -> Resu
     assert!(prepared.targets[0].checkpoint_open);
     let old = &prepared.snapshot.services[&name][&version];
     let old_dir = PathBuf::from(&old.materialization_dir);
+    assert!(!old_dir.join("runtime_plan.json").exists());
     let mut stale = read_hosted_http_runtime_state(&old_dir)?.unwrap();
     stale.health_status = SoraServiceHealthStatusV1::Healthy;
     stale.replicas[0].health_status = SoraServiceHealthStatusV1::Healthy;
@@ -2319,7 +2406,8 @@ fn inrou_handoff_scrubs_persisted_health_even_after_failed_retry() -> Result<()>
     assert!(strip_inrou_runtime_plans(&mut published));
     *manager.snapshot.write() = published.clone();
     fs::write(manager.journals_root(), b"blocked retry")?;
-    manager.reconcile_once().expect_err("retry must fail");
+    let error = manager.reconcile_once().expect_err("retry must fail");
+    assert!(error.is::<std::io::Error>());
     let persisted = read_json_optional::<SoracloudRuntimeSnapshot>(
         &path,
         SORACLOUD_RUNTIME_SNAPSHOT_MAX_BYTES,

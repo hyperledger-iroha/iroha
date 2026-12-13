@@ -1051,9 +1051,15 @@ class SettlementStateStructureTests(unittest.TestCase):
     def test_settlement_tables_are_exactly_the_eight_known(self) -> None:
         unknown = _sample_world()
         unknown["private_settlement_ledger"] = {"blocks": {}, "revert": {}}
+        padded = _sample_world()
+        padded["private_settlement_padding"] = {"blocks": {}, "revert": {}}
         missing = _sample_world()
         del missing["private_settlement_aborts"]
-        for name, world in (("unknown table", unknown), ("missing raw-only table", missing)):
+        for name, world in (
+            ("unknown table", unknown),
+            ("unqualified padding selection", padded),
+            ("missing raw-only table", missing),
+        ):
             with self.subTest(case=name):
                 with self.assertRaisesRegex(MODULE.AuditInputError, "settlement tables"):
                     self.compare(world, world)

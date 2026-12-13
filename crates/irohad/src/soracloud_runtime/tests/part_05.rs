@@ -2726,6 +2726,70 @@ fn ensure_inrou_portable_lease_disks_create_reusable_raw_images() -> Result<()> 
 }
 #[cfg(unix)]
 #[test]
+fn inrou_lease_disk_format_requires_this_boot_and_the_exact_disk_uuid() -> Result<()> {
+    let bundle = sample_inrou_test_bundle()?;
+    let (temp_dir, plan, cache_key) = materialize_inrou_replica_plan_for_tests(&bundle)?;
+    let qemu_img = temp_dir.path().join("deliberately-absent-qemu-img");
+    let disks = ensure_inrou_portable_lease_disks(&qemu_img, &plan)?;
+    let disk = &disks[0];
+    let profile = portable_vm_guest_machine_profile(SoraInrouGuestIsaV1::X8664);
+    let first_boot = portable_vm_kernel_cmdline(profile, &disks);
+    let user_data = build_inrou_user_data(
+        &cache_key,
+        8080,
+        &bundle.container.resources,
+        &build_inrou_portable_data_volume_mounts(&disks),
+        Duration::from_secs(10),
+        None,
+        None,
+    )?;
+    let read_boot = user_data.find("read -r boot_args < /proc/cmdline").unwrap();
+    assert!(read_boot < user_data.find("mkfs.ext4 -F").unwrap());
+
+    // Exercise the cached preparation script's actual guard against a synthetic
+    // procfs line. Never invoke blkid or mkfs in this test.
+    let cmdline = temp_dir.path().join("cmdline");
+    let script = INROU_LEASE_FORMAT_BOOT_GUARD.replace("/proc/cmdline", "\"$2\"");
+    let permitted = |line: &str| -> Result<bool> {
+        fs::write(&cmdline, format!("{line}\n"))?;
+        Ok(Command::new("/bin/sh")
+            .args([
+                "-c",
+                &format!("set -eu\nexpected_uuid=$1\n{script}"),
+                "guard",
+            ])
+            .arg(&disk.filesystem_uuid)
+            .arg(&cmdline)
+            .output()?
+            .status
+            .success())
+    };
+    assert!(permitted(&first_boot)?);
+    assert!(!permitted(&format!("{first_boot}extra"))?);
+    assert!(!permitted(
+        &first_boot.replace("inrou.mkfs=", "other.inrou.mkfs=")
+    )?);
+    assert!(!permitted(
+        "inrou.mkfs=00000000-0000-0000-0000-000000000000"
+    )?);
+
+    let file = fs::File::open(&disk.image_path)?;
+    let metadata = file.metadata()?;
+    let custody = InrouDiskCustody {
+        uid: metadata.uid(),
+        gid: metadata.gid(),
+        mode: metadata.mode() & 0o7777,
+    };
+    mark_inrou_portable_lease_disks_initialized(&disks, &[file], custody)?;
+    let restarted = ensure_inrou_portable_lease_disks(&qemu_img, &plan)?;
+    let second_boot = portable_vm_kernel_cmdline(profile, &restarted);
+    assert!(!second_boot.contains("inrou.mkfs="));
+    assert!(!permitted(&second_boot)?, "cached script must fail closed");
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
 fn inrou_unmarked_lease_disks_only_format_provably_unwritten_images() -> Result<()> {
     use std::os::unix::fs::FileExt as _;
 

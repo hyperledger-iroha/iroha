@@ -69,14 +69,55 @@ fn revision_rollover_reserves_all_slots_before_the_first_checkpoint() {
         row.assignment.placement.placement_incarnation = Hash::new(slot.to_be_bytes());
         lease.egress_reporter_checkpoints.push(row);
         assert!(lease.requires_reporting_rollover_for_revision("new"));
-        assert_eq!(lease.requires_reporting_rollover_for_revision("returning"), slot == 3);
+        assert_eq!(
+            lease.requires_reporting_rollover_for_revision("returning"),
+            slot == 3
+        );
         if slot == 2 {
             assert_eq!(lease.egress_reporter_checkpoints.len(), 4095);
             assert!(!lease.requires_reporting_rollover_for_revision("retired-0000"));
         }
     }
     lease.refresh_accounted_egress_bytes().unwrap();
-    lease.validate().expect("a complete roster may fill the epoch exactly");
+    lease
+        .validate()
+        .expect("a complete roster may fill the epoch exactly");
+}
+
+#[test]
+fn revision_rollover_repartitions_only_terminal_usage_for_a_fresh_roster() {
+    let mut lease = sample_hosted_service_lease(3);
+    let share = lease.egress_window_for_slot(1, 0, u64::MAX).unwrap();
+    assert!(share > 0);
+    let mut prior = checkpoint();
+    prior.finalize_reporter = true;
+    prior.accounted_egress_bytes = 0;
+    lease.egress_reporter_checkpoints = (0..4095)
+        .map(|i| {
+            let mut row = prior.clone();
+            row.assignment.service_version = format!("old-{i:04}");
+            row
+        })
+        .collect();
+    lease.egress_reporter_checkpoints[0].accounted_egress_bytes = share;
+    lease.refresh_accounted_egress_bytes().unwrap();
+    lease.validate().unwrap();
+    assert_eq!(lease.egress_window_for_slot(1, 0, 1).unwrap(), 0);
+    assert!(!lease.has_revision_egress("old-0000", 1, 0).unwrap());
+    assert!(!lease.has_revision_egress("new", 4, 0).unwrap());
+    for slot in 1..=3 {
+        assert!(lease.has_revision_egress("new", slot, 0).unwrap());
+    }
+    lease.egress_reporter_checkpoints[0].finalize_reporter = false;
+    assert!(!lease.has_revision_egress("new", 1, 0).unwrap());
+    lease.egress_reporter_checkpoints[0].finalize_reporter = true;
+    for slot in [2_u16, 3] {
+        let row = &mut lease.egress_reporter_checkpoints[usize::from(slot)];
+        row.assignment.placement.replica_slot = slot;
+        row.accounted_egress_bytes = share;
+    }
+    lease.refresh_accounted_egress_bytes().unwrap();
+    assert!(!lease.has_revision_egress("new", 1, 0).unwrap());
 }
 
 #[test]
@@ -121,7 +162,9 @@ fn reporting_rollover_audit_binds_the_opening_assignment_to_the_same_lease() {
     event.block_height = placement.lease_started_height + 1;
     event.from_version = Some(assignment.service_version.clone());
     event.to_version = assignment.service_version.clone();
-    event.signer = KeyPair::from_seed(vec![202; 32], Algorithm::Ed25519).public_key().clone();
+    event.signer = KeyPair::from_seed(vec![202; 32], Algorithm::Ed25519)
+        .public_key()
+        .clone();
     event.governance_tx_hash = None;
     event.binding_name = None;
     event.state_key = None;
@@ -155,13 +198,24 @@ fn reporting_rollover_audit_binds_the_opening_assignment_to_the_same_lease() {
     });
     event.validate().expect("same lease and reporter");
     let reject = |changed: SoraServiceAuditEventV1| {
-        assert_soracloud_invalid_field(changed.validate().unwrap_err(), "lease_reporting_epoch_rollover");
+        assert_soracloud_invalid_field(
+            changed.validate().unwrap_err(),
+            "lease_reporting_epoch_rollover",
+        );
     };
     let mut changed = event.clone();
-    changed.lease_reporting_epoch_rollover.as_mut().unwrap().lease_started_height += 1;
+    changed
+        .lease_reporting_epoch_rollover
+        .as_mut()
+        .unwrap()
+        .lease_started_height += 1;
     reject(changed);
     let mut changed = event.clone();
-    changed.lease_reporting_epoch_rollover.as_mut().unwrap().placement_incarnation = Hash::new(b"reassigned");
+    changed
+        .lease_reporting_epoch_rollover
+        .as_mut()
+        .unwrap()
+        .placement_incarnation = Hash::new(b"reassigned");
     reject(changed);
     event.to_version = "other".to_owned();
     event.from_version = Some(event.to_version.clone());

@@ -7,6 +7,13 @@ import Iroha.Isi.Soracloud.ReconcileFacts
 namespace Iroha.Isi.Soracloud.Upgrade
 open Admit
 
+/-- A fresh roster forced to roll over may repartition all finalized bytes.
+Until then every revision still draws from the current slot shares. -/
+def hasEgress (l : Lease) (v slot budget : Nat) : Bool :=
+  if l.needsRollover v && l.checkpoints.all (fun c => c.final && c.version != v) then
+    decide (l.epoch < maxU64) && ({ l with settled := l.accounted } : Lease).covers budget 1
+  else l.covers budget (l.slotBytes slot + 1)
+
 /-- `require_inrou_revision_capacity`. An in-term reservation can recover from an
 unavailable old revision. Evaluate the new resource envelope, guest and remaining
 slot allowance on the exact pinned validator and peer. V1 allows one slot per host. -/
@@ -20,7 +27,7 @@ def capacity (s : State) (d : Deployment) (b : Bundle) (next : Option Lease) : B
     | none => false
     | some budget => r.placements.all fun p =>
         p.leaseStarted == l.started && s.exactEligible b p usage && decide (p.slot ≤ l.replicas) &&
-        l.covers budget (l.slotBytes p.slot + 1)
+        hasEgress l b.version p.slot budget
   | _, _, _, _ => false
 
 /-- Compute and validate the proposed lease before publishing a revision. -/
@@ -269,6 +276,7 @@ isi "soracloud::UpgradeSoracloudService" where
     "crates/iroha_core/src/soracloud_runtime.rs::fn inrou_placement_record_at(",
     "crates/iroha_core/src/soracloud_runtime.rs::pub fn inrou_bundle_per_replica_storage_bytes(",
     "crates/iroha_data_model/src/soracloud/schema.rs::pub fn egress_window_for_slot(",
+    "crates/iroha_data_model/src/soracloud/schema.rs::pub fn has_revision_egress(",
     "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::fn require_service_operation(",
     "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::fn enforce_service_release_scope(",
     "crates/iroha_core/src/runtime/soracloud_service_permission.rs::pub fn token(",

@@ -113,24 +113,20 @@ impl Queue {
     /// Capture exact rows admitted no later than the original pre-selection high-water.
     /// No queue or accepted-input graph is retained or cloned by this lease.
     ///
-    /// `selected` may hold shared queue handles or owned copies. Each row is matched to its
-    /// resident admission by canonical entrypoint bytes: copies taken from the queue share the
-    /// resident frame, so the comparison is a pointer check and never re-encodes or walks the
-    /// instruction graph under the mutation fence.
+    /// The resident shell identifies the actual admission. Readmission can reuse both
+    /// the same signed bytes and their backing allocation. Comparing the shells under
+    /// the mutation fence also rejects an old handle paired with a fresh selection.
     ///
     /// # Errors
     /// Keeps the original physical pool/allocator refusal before any payload is constructed.
-    pub(crate) fn capture_pending_payload_lease<T>(
+    pub(crate) fn capture_pending_payload_lease(
         &self,
         state: &State,
         selection: PendingPayloadSelection,
         view: &StateView<'_>,
-        selected: &[T],
+        selected: &[QueuedTransaction],
         budget: &AllocationBudget,
-    ) -> Result<Option<PendingPayloadLease>, ChargedBufferError>
-    where
-        T: std::borrow::Borrow<AcceptedTransaction<'static>>,
-    {
+    ) -> Result<Option<PendingPayloadLease>, ChargedBufferError> {
         if selected.is_empty() || selected.len() > crate::sumeragi::payload::MAX_QUEUE_SCAN.get() {
             return Ok(None);
         }
@@ -156,15 +152,16 @@ impl Queue {
             }
             let now = self.time_source.get_unix_time();
             let mut expires_at = None::<Duration>;
-            for original in selected {
-                let original: &AcceptedTransaction<'static> = std::borrow::Borrow::borrow(original);
+            for handle in selected {
+                let original = handle.as_accepted();
                 let hash = original.hash_as_entrypoint();
                 let Some(tracked) = self.txs.get(&hash) else {
                     return Ok(None);
                 };
                 if (!cfg!(all(test, sumeragi_core_mutation = "HC141"))
                     && tracked.incarnation() > selection.admission_high_water)
-                    || tracked.as_accepted().entrypoint_bytes() != original.entrypoint_bytes()
+                    || (!cfg!(all(test, sumeragi_core_mutation = "HC872"))
+                        && !QueuedTransaction::ptr_eq(tracked.value(), handle))
                     || tracked.is_in_blockchain(view)
                     || self.anonymous_ballot_decided(&hash, view)
                     || self.is_expired_at(tracked.as_accepted(), now)
@@ -334,7 +331,20 @@ mod tests {
         else {
             return Ok(None);
         };
-        queue.capture_pending_payload_lease(state, selection, view, selected, budget)
+        // These tests ask for a new selection of currently resident inputs.
+        let handles = selected
+            .iter()
+            .map(|tx| {
+                queue
+                    .txs
+                    .get(&tx.hash_as_entrypoint())
+                    .map(|row| row.value().clone())
+            })
+            .collect::<Option<Vec<_>>>();
+        let Some(handles) = handles else {
+            return Ok(None);
+        };
+        queue.capture_pending_payload_lease(state, selection, view, &handles, budget)
     }
 
     fn signed_work(
@@ -376,6 +386,12 @@ mod tests {
         };
         let original = accept(2_000);
         queue.push(original.clone(), chain.state().view()).unwrap();
+        let handle = queue
+            .txs
+            .get(&original.hash_as_entrypoint())
+            .unwrap()
+            .value()
+            .clone();
         let selection = queue
             .begin_pending_payload_selection(chain.state(), chain.state().state_view_generation())
             .unwrap();
@@ -392,7 +408,7 @@ mod tests {
                 chain.state(),
                 selection,
                 &view,
-                std::slice::from_ref(&original),
+                std::slice::from_ref(&handle),
                 &budget,
             )
             .unwrap();
@@ -441,10 +457,7 @@ mod tests {
             .unwrap()
             .expect("shared handles identify their exact resident admissions");
         assert!(queue.pending_payload_lease_is_current(chain.state(), &view, &lease));
-        let copies = handles
-            .iter()
-            .map(|tx| tx.as_accepted().clone())
-            .collect::<Vec<_>>();
+        let copies = handles.clone();
         drop(handles);
         assert!(
             Arc::ptr_eq(
@@ -455,10 +468,11 @@ mod tests {
                     .unwrap()
                     .entrypoint_bytes()
             ),
-            "copies share the resident canonical frame, so matching them is a pointer check"
+            "cloned handles share the resident canonical frame"
         );
         assert!(
-            capture_current(&queue, chain.state(), &view, &copies, &budget)
+            queue
+                .capture_pending_payload_lease(chain.state(), selection, &view, &copies, &budget)
                 .unwrap()
                 .is_some()
         );
@@ -771,6 +785,7 @@ mod tests {
         )
         .unwrap();
         let hash = accepted.hash_as_entrypoint();
+        let canonical = accepted.entrypoint_bytes();
         queue.push(accepted.clone(), chain.state().view()).unwrap();
         let timestamp = *queue.tx_enqueued_at_ms.get(&hash).unwrap();
         let view = chain.state().view();
@@ -778,7 +793,7 @@ mod tests {
             .begin_pending_payload_selection(chain.state(), chain.state().state_view_generation())
             .unwrap();
         let selected = queue
-            .bounded_pending_snapshot(&view, crate::sumeragi::payload::MAX_QUEUE_SCAN)
+            .bounded_pending_inputs(&view, crate::sumeragi::payload::MAX_QUEUE_SCAN)
             .unwrap();
         assert_eq!(selected.len(), 1);
         queue.clear_all();
@@ -802,15 +817,35 @@ mod tests {
         );
         let budget = chain.state().ivm_execution_budget();
         let before = budget.reserved_bytes();
+        let replacement = queue
+            .bounded_pending_inputs(&view, crate::sumeragi::payload::MAX_QUEUE_SCAN)
+            .unwrap();
+        assert_eq!(replacement.len(), 1);
+        assert!(!QueuedTransaction::ptr_eq(&selected[0], &replacement[0]));
+        assert!(Arc::ptr_eq(&canonical, &selected[0].entrypoint_bytes()));
+        assert!(Arc::ptr_eq(
+            &selected[0].entrypoint_bytes(),
+            &replacement[0].entrypoint_bytes()
+        ));
+        let fresh = queue
+            .begin_pending_payload_selection(chain.state(), chain.state().state_view_generation())
+            .unwrap();
+        for (cut, handles) in [
+            (selection, &selected),
+            (selection, &replacement),
+            (fresh, &selected),
+        ] {
+            assert!(
+                queue
+                    .capture_pending_payload_lease(chain.state(), cut, &view, handles, &budget)
+                    .unwrap()
+                    .is_none()
+            );
+            assert_eq!(budget.reserved_bytes(), before);
+        }
         assert!(
             queue
-                .capture_pending_payload_lease(chain.state(), selection, &view, &selected, &budget)
-                .unwrap()
-                .is_none()
-        );
-        assert_eq!(budget.reserved_bytes(), before);
-        assert!(
-            capture_current(&queue, chain.state(), &view, &selected, &budget)
+                .capture_pending_payload_lease(chain.state(), fresh, &view, &replacement, &budget)
                 .unwrap()
                 .is_some()
         );

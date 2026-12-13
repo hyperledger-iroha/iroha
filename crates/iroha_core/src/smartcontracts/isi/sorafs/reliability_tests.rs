@@ -754,11 +754,21 @@ fn sorafs_reliability_expired_recovery_never_restores_a_lost_source() {
         1
     );
     let history = reliability::rebuild(&block.world).unwrap();
-    for lost in &providers[..2] {
+    let retired = block.world.pin_manifests.get(&pin.digest).unwrap();
+    assert!(matches!(retired.status, PinStatus::Retired(_)));
+    for (lost, order_id) in providers[..2].iter().zip([id, next_id]) {
         assert!(history.contains_key(&reliability::recovery::loss_key(
             &pin.digest,
             *lost.as_bytes()
         )));
+        // Both the already expired order and the one closed by retirement
+        // can be reconciled after a restart, only against the retired pin.
+        let order = block.world.replication_orders.get(&order_id).unwrap();
+        assert_eq!(
+            routing_loss(&block.world, retired, order).unwrap(),
+            *lost.as_bytes()
+        );
+        assert!(routing_loss(&block.world, &pin, order).is_err());
     }
     reliability::validate_index(&block.world).unwrap();
 }

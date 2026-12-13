@@ -293,7 +293,7 @@ private def hostContext (allocate : Bool) : Context :=
 private def checks : ActivationRust.Observations :=
   { predecessorEncodes := true, descriptors := [(some 19, 42)], resolved := some 31
     capacity := true, transitions := true, migration := true, sccpVerifiers := true
-    sccpAccounting := true, stranded := none, support := .supported, native := fun _ => true
+    stranded := none, support := .supported, native := fun _ => true
     installs := true }
 
 /-- Even unanimous support cannot drop the verifier or strand outstanding accounting. -/
@@ -302,18 +302,25 @@ theorem sccp_lapse :
       { Examples.scheduled with attestations := votes } store obs).map fun row =>
         (row.outcome, row.store.selection, row.store.definitions 19)
     run { checks with sccpVerifiers := false } = some (.lapsed, 30, none) ∧
-    run { checks with sccpAccounting := false } = some (.lapsed, 30, none) := ⟨rfl, rfl⟩
+    run { checks with native := fun check => check != .sccpAccounting } =
+      some (.lapsed, 30, none) := ⟨rfl, rfl⟩
 
 private def outcome (x : ActivationRust.Observations) :=
   (ActivationRust.runRow block change.id { Examples.scheduled with attestations := votes }
     store x).map fun row => (row.outcome, row.store.selection, row.store.definitions 19)
 
-/-- A missing local definition only skips release-specific checks. SCCP obligations
-still protect the successor before either filter can publish definitions. -/
-theorem sccp_checks_precede_release :
-    outcome { checks with support := .missing } = some (.activated, 31, some 42) ∧
+/-- A missing definition leaves the shared verifier check in force. The local
+catalog cannot reject accounting on an unknown selection. The staged activation
+stops at the final support check if that selection remains unsupported. -/
+theorem sccp_missing_release_stops :
+    let unsupported := { checks with
+      support := .missing
+      native := fun check => check != .sccpAccounting }
     outcome { checks with support := .missing, sccpVerifiers := false } = some (.lapsed, 30, none) ∧
-    outcome { checks with support := .missing, sccpAccounting := false } = some (.lapsed, 30, none) :=
+    outcome unsupported = some (.activated, 31, some 42) ∧
+    ActivationRust.runBlock true block store
+      [⟨change.id, { Examples.scheduled with attestations := votes }, fun _ => unsupported⟩]
+      (fun s => ⟨if s.selection = 31 then .missing else .supported, true, true⟩) = none :=
   ⟨rfl, rfl, rfl⟩
 
 theorem service_checks_can_lapse :

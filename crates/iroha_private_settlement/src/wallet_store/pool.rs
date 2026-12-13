@@ -493,32 +493,55 @@ impl FilePrivateSettlementWallet {
         {
             return Err(Error::Binding);
         }
-        let mut selected = None;
-        for encrypted in &pool.notes {
-            let note = pool.open_note(self, encrypted)?;
-            if note.commitment() == commitment {
-                selected = Some(note);
-                break;
-            }
-        }
-        let note = selected.ok_or(Error::Missing)?;
-        let input = note.input_id()?;
-        cut.verify_nullifier_absent(note.nullifier())
-            .map_err(|_| Error::Consumed)?;
         let id = reservation_id(intent, ordinal)?;
-        if let Some(other) = state
-            .inputs
-            .reservations
-            .iter()
-            .find(|r| r.input_ids.contains(&input))
-        {
-            if other.id != id {
-                return Err(Error::InputReserved);
+        let input = Note::input_id_for(cut.network(), cut.key().pool_id, commitment)?;
+        let reservations = &state.inputs.reservations;
+        let original = reservations
+            .binary_search_by_key(&id, |r| r.id)
+            .ok()
+            .map(|index| &reservations[index]);
+        if let Some(original) = original {
+            // Terminal markers can outlive every input exclusion. Never invoke
+            // the controller for a closed intent or to replace a staged leg.
+            if original.pending.is_none() {
+                return Err(terminal_error(original));
             }
-            self.reopen(other, intent, ordinal, terms)?;
-            return Ok(());
+            if original.input_ids.as_slice() != [input] {
+                return Err(Error::Binding);
+            }
+        } else if reservations.iter().any(|r| r.input_ids.contains(&input)) {
+            return Err(Error::InputReserved);
+        }
+        let encrypted = pool
+            .notes
+            .iter()
+            .find(|n| n.id == input)
+            .ok_or(Error::Missing)?;
+        let note = pool.open_note(self, encrypted)?;
+        if note.commitment() != commitment
+            || terms.amount == 0
+            || terms.memo.len() > PRIVATE_SETTLEMENT_MAX_AUDIT_MEMO_BYTES_V1
+            || (ordinal == intent.reimbursement_leg_ordinal) != (terms.reimbursement != 0)
+            || terms
+                .amount
+                .checked_add(terms.reimbursement)
+                .is_none_or(|cost| cost > note.value())
+        {
+            return Err(Error::Binding);
+        }
+        let unspent = |nullifiers: [PrivacyNullifierV1; 2]| {
+            for nullifier in nullifiers {
+                cut.verify_nullifier_absent(nullifier)
+                    .map_err(|_| Error::Consumed)?;
+            }
+            Ok(())
+        };
+        if let Some(original) = original {
+            let (_, inspection) = self.reopen(original, intent, ordinal, terms)?;
+            return unspent(inspection.nullifiers);
         }
         let authorized = note.authorize::<Error>(intent, ordinal, |inputs, nullifiers| {
+            unspent(nullifiers)?;
             sign(inputs, nullifiers).map_err(|_| Error::Binding)
         })?;
         if self.stage(&mut state, intent, ordinal, terms, &opening, &authorized)? {

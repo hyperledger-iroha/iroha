@@ -1335,6 +1335,8 @@ class NexusAppClient:
         canonical 32-byte transaction hash matching ``[0-9a-f]{63}[13579bdf]``. The final odd
         nibble is the Iroha ``HashOf`` marker. ToriiClient binds that assertion to the
         authenticated wire before dispatch, even for an empty acknowledgment.
+        With ``wait=True``, a custom Torii waiter must return the matching global,
+        state-resolved ``Applied`` pipeline response.
         """
 
         options = _transaction_wait_options(wait_options)
@@ -1385,36 +1387,61 @@ class NexusAppClient:
             "transaction finalizer hash_hex",
         )
 
-        submission = None
-        status = None
-        if self.torii_client is not None:
-            from .client import ToriiClient
+        from .client import ToriiClient, _normalize_public_pipeline_status
 
-            try:
-                if isinstance(self.torii_client, ToriiClient):
-                    submission = self.torii_client._submit_signed_transaction(
-                        signed_transaction, hash_hex
-                    )
-                else:
-                    submission = self.torii_client.submit_transaction(signed_transaction)
-            except Exception as exc:  # pragma: no cover - transport dependent
-                raise NexusAppError("submit_failed", str(exc)) from exc
-            submitted_hash_hex = _submission_hash_hex(submission)
-            if submitted_hash_hex and submitted_hash_hex != hash_hex:
-                raise NexusAppError(
-                    "transaction_hash_mismatch",
-                    f"Torii returned transaction hash {submitted_hash_hex} but local hash is {hash_hex}",
-                )
-            if wait and hasattr(self.torii_client, "wait_for_transaction_status"):
-                try:
-                    status = self.torii_client.wait_for_transaction_status(hash_hex, **options)
-                except Exception as exc:  # pragma: no cover - transport dependent
-                    raise NexusAppError("status_wait_failed", str(exc)) from exc
-        else:
+        torii = self.torii_client
+        if torii is None:
             raise NexusAppError(
                 "torii_client_unavailable",
                 "Torii client is required to submit the signed transaction",
             )
+        # Resolve the waiter before dispatch. A custom submitter can change its
+        # attributes, and discovering a missing waiter after POST is too late.
+        waiter = None
+        if wait:
+            try:
+                waiter = getattr(torii, "wait_for_transaction_status", None)
+            except Exception as exc:
+                raise NexusAppError("status_wait_unavailable", str(exc)) from exc
+            if not callable(waiter):
+                raise NexusAppError(
+                    "status_wait_unavailable",
+                    "wait=True requires a callable Torii transaction status waiter",
+                )
+
+        try:
+            if isinstance(torii, ToriiClient):
+                submission = torii._submit_signed_transaction(signed_transaction, hash_hex)
+            else:
+                submission = torii.submit_transaction(signed_transaction)
+        except Exception as exc:
+            raise NexusAppError("submit_failed", str(exc)) from exc
+        submitted_hash_hex = _submission_hash_hex(submission)
+        if submitted_hash_hex and submitted_hash_hex != hash_hex:
+            raise NexusAppError(
+                "transaction_hash_mismatch",
+                f"Torii returned transaction hash {submitted_hash_hex} but local hash is {hash_hex}",
+            )
+
+        status = None
+        if waiter is not None:
+            try:
+                observation = waiter(hash_hex, **options)
+            except Exception as exc:
+                raise NexusAppError("status_wait_failed", str(exc)) from exc
+            try:
+                status = _normalize_public_pipeline_status(observation, hash_hex)
+            except (TypeError, ValueError) as exc:
+                raise NexusAppError("status_wait_non_applied", str(exc)) from exc
+            if (
+                status["scope"] != "global"
+                or status["resolved_from"] != "state"
+                or status["status"]["kind"] != "Applied"
+            ):
+                raise NexusAppError(
+                    "status_wait_non_applied",
+                    "Torii status waiter returned before global state-resolved Applied finality",
+                )
 
         return NexusTransferReceipt(
             signed_transaction=signed_transaction,

@@ -56,6 +56,8 @@ pub enum Strategy {
     Silent,
     /// Drop own votes; lead and aggregate correctly (F6, P2).
     WithholdVotes,
+    /// Send own Prepares but withhold own Commits, including retries (F6, ML22).
+    WithholdCommits,
     /// As proxy tail, deliver formed certificates only as chosen (F2, F3, P3).
     WithholdQcs(Deliver),
     /// As leader, send a signed twin block to half of the recipients, then both to everyone
@@ -539,8 +541,10 @@ impl World {
             let mut keep = true;
             for strategy in &strategies {
                 match (strategy, &msg) {
-                    (Strategy::WithholdVotes, WireMessage::Vote(v))
-                        if Some(v.signer) == own_index =>
+                    (Strategy::WithholdVotes | Strategy::WithholdCommits, WireMessage::Vote(v))
+                        if Some(v.signer) == own_index
+                            && (*strategy == Strategy::WithholdVotes
+                                || v.kind == VoteKind::Commit) =>
                     {
                         keep = false;
                     }
@@ -2083,6 +2087,47 @@ impl World {
 mod tests {
     use super::*;
     use crate::{availability::RowBytes, message::PayloadChunk};
+
+    #[test]
+    fn f06_filters_only_the_selected_phases_of_the_senders_own_votes() {
+        // Both seven-member cases have two faulty machines with distinct signing keys.
+        for (seed, commit_only) in [(1, false), (9, true)] {
+            let scenario = crate::sim::scenarios::f06(seed);
+            let sender = scenario.byz[0].0;
+            let other = scenario.byz[1].0;
+            let mut world = World::new(scenario);
+            let relay = world.replica_of(sender, 0).unwrap();
+            let to = world.net_key(world.honest()[0]);
+            for author in [sender, other] {
+                let signer = world.byz_signer(world.replica_of(author, 0).unwrap());
+                for kind in [VoteKind::Prepare, VoteKind::Commit] {
+                    let inst = &world.instances[0];
+                    let mut vote = Vote {
+                        kind,
+                        instance: inst.id,
+                        epoch: inst.epoch(1).id,
+                        height: 1,
+                        view: 0,
+                        block_hash: Hash32([1; 32]),
+                        result: Hash32([2; 32]),
+                        signer: inst.committee(1).index_of(signer.public_key()).unwrap(),
+                        sig: Signature([0; SIGNATURE_LEN]),
+                    };
+                    vote.sig = signer.sign(&vote.preimage()).unwrap();
+                    let action = Action::Broadcast {
+                        to: vec![to.clone()],
+                        msg: WireMessage::Vote(vote),
+                    };
+                    let kept = world.byz_filter(relay, vec![action.clone()], 0);
+                    if author != sender || (commit_only && kind == VoteKind::Prepare) {
+                        assert_eq!(kept, [action], "F6 seed {seed} author {author}");
+                    } else {
+                        assert!(kept.is_empty(), "F6 seed {seed} sent its own {kind:?}");
+                    }
+                }
+            }
+        }
+    }
 
     /// Two malicious relays inject actual corrupt rows once each, even when their packets
     /// feed back through one another; a distinct original row still receives its own fault.

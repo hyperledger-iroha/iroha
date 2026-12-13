@@ -132,9 +132,14 @@ At `registered` and `commit-certified` every validator must report exactly
 28 rows and the sponsor's registration commitment. Three local Prepare
 voters per participant committee suffice. Response versions, peer indices,
 heights and counts must be integers in the raw evidence and its projection.
-Replay and every restart must retain the exact finalized financial state and
-signed finality decision. Observation/file bounds are strict;
-exceeding them fails and retains the run instead of truncating observations.
+The observer starts from the exact baseline response, includes a live preflight
+poll, and ends with the exact retry response. Its heights cannot regress.
+After a poll sees Register, the same replicated reservation must persist until
+financial finality. Fault and leakage replay apply the same reservation check.
+Finalized observations, replay and every restart must retain the original
+Finalize height. Replay and restart also retain the exact financial state and
+signed finality decision. Exceeding an observation or file bound fails the run
+and retains it for inspection without truncation.
 
 The Rust harness verifies contiguous native finality through `CertifiedPrefix`
 from the configured signed genesis, including exact-quorum BLS and original
@@ -158,7 +163,15 @@ Synthetic unit tests are in
 `scripts/tests/private_settlement_smoke_campaign_test.py`; they never start a
 network or create measured release evidence.
 
-The subsequent canonical release campaign keeps its Python execution session
+For the subsequent release benchmark, live acceptance and retained replay
+check the one-call journal intervals against the proof-through-receipt timer
+and the enclosing whole-millisecond native timer. Upload runs from proof
+completion through the last observed promotion and can overlap Prepare.
+Audit and committee observations run inside the availability-to-receipt
+window and can overlap across legs. Adding all stage durations double-counts
+concurrent work.
+
+The canonical release campaign keeps its Python execution session
 alive through physical worker, economic-verifier, capture and adapter shutdown.
 An owner-directed SIGINT/SIGTERM requests draining after the current registered
 job or retained network; it never signals a native child or starts a later job.

@@ -372,25 +372,93 @@ def test_windows_archive_keeps_original_directory_names_and_file_bytes(
     output.rename(tmp_path / "moved-output")
 
 
+@pytest.mark.parametrize(
+    "suffix", (".tar.gz", ".manifest.json", ".tar.gz.sha256", ".manifest.json.sha256")
+)
 def test_candidate_archive_refuses_concurrently_published_destination(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, suffix: str
 ) -> None:
     source = tmp_path / "candidate"
     output = tmp_path / "out"
     output.mkdir()
     _write_candidate(source, target=WINDOWS_TARGET)
-    archive = output / f"sorafs-cli-{VERSION}-{WINDOWS_TARGET}.tar.gz"
+    destination = output / f"sorafs-cli-{VERSION}-{WINDOWS_TARGET}{suffix}"
     original_hash = candidate._sha256
 
     def publish_during_hash(path: Path) -> str:
-        archive.write_bytes(b"concurrent output")
+        destination.write_bytes(b"concurrent output")
         return original_hash(path)
 
     monkeypatch.setattr(candidate, "_sha256", publish_during_hash)
     with pytest.raises(FileExistsError):
         _package(source, output, target=WINDOWS_TARGET)
-    assert archive.read_bytes() == b"concurrent output"
-    assert list(output.iterdir()) == [archive]
+    assert destination.read_bytes() == b"concurrent output"
+    assert list(output.iterdir()) == [destination]
+
+
+def test_metadata_write_failure_leaves_no_archive_and_can_retry(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    source = tmp_path / "candidate"
+    output = tmp_path / "out"
+    _write_candidate(source, target=WINDOWS_TARGET)
+    write = candidate._write_exclusive
+
+    def fail_last_write(path: Path, payload: bytes) -> None:
+        if path.name.endswith(".manifest.json.sha256"):
+            write(path, payload[:1])
+            raise OSError("interrupted checksum")
+        write(path, payload)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(candidate, "_write_exclusive", fail_last_write)
+        with pytest.raises(OSError, match="interrupted checksum"):
+            _package(source, output, target=WINDOWS_TARGET)
+    assert not list(output.iterdir())
+    assert _package(source, output, target=WINDOWS_TARGET)["status"] == "verified"
+    assert len(list(output.iterdir())) == 4
+
+
+@pytest.mark.parametrize("change", ["replace", "edit", "remove", "hardlink"])
+def test_changed_manifest_aborts_publication_without_deleting_another_writers_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, change: str
+) -> None:
+    staging = tmp_path / "staging"
+    staging.mkdir()
+    manifest, checksum, archive = (tmp_path / name for name in ("manifest", "sha", "archive"))
+    outputs = (manifest, checksum, archive)
+    for path in outputs:
+        (staging / path.name).write_bytes(b"verified")
+    operation = "rename" if os.name == "nt" else "link"
+    publish = getattr(os, operation)
+    link = os.link
+
+    def swap_manifest(source: Path, destination: Path) -> None:
+        if destination == archive:
+            assert manifest.read_bytes() == checksum.read_bytes() == b"verified"
+            if change == "replace":
+                replacement = tmp_path / "replacement"
+                replacement.write_bytes(b"replaced")
+                replacement.replace(manifest)
+            elif change == "edit":
+                manifest.write_bytes(b"changed")
+            elif change == "hardlink":
+                link(manifest, tmp_path / "alias")
+            else:
+                manifest.unlink()
+        publish(source, destination)
+
+    monkeypatch.setattr(os, operation, swap_manifest)
+    with pytest.raises(candidate.CandidateError, match="changed during publication"):
+        candidate._publish_candidate(staging, outputs)
+    assert not archive.exists() and not checksum.exists()
+    if change == "hardlink":
+        assert not manifest.exists()
+        assert (tmp_path / "alias").read_bytes() == b"verified"
+    elif change == "remove":
+        assert not manifest.exists()
+    else:
+        assert manifest.read_bytes() == (b"replaced" if change == "replace" else b"changed")
 
 
 def test_candidate_packager_rejects_overlapping_output(tmp_path: Path) -> None:
@@ -463,7 +531,7 @@ def test_candidate_packager_rejects_version_map_mismatch_without_outputs(
     assert not output_dir.exists()
 
 
-@pytest.mark.parametrize("version", ("01.2.3", "1.2", "release-1.2.3"))
+@pytest.mark.parametrize("version", ("01.2.3", "1.2", "release-1.2.3", "1.2.3-rc.01"))
 def test_candidate_packager_rejects_noncanonical_semver_without_outputs(
     tmp_path: Path, version: str
 ) -> None:
@@ -547,6 +615,23 @@ def test_candidate_packager_rejects_unbounded_clean_smoke_output(
     with pytest.raises(candidate.CandidateError, match="invalid bounded output"):
         _package(input_dir, output_dir)
     assert not list(output_dir.glob("sorafs-cli-*"))
+
+
+def test_smoke_bound_measures_the_output_even_if_the_writer_seeks_back(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    source = tmp_path / "candidate"
+    _write_candidate(source, target=WINDOWS_TARGET)
+
+    def write_and_rewind(command, *, stdout, **kwargs):
+        stdout.write(b"x" * (candidate.MAX_SMOKE_OUTPUT_BYTES + 1))
+        stdout.seek(1)
+        return subprocess.CompletedProcess(command, 0)
+
+    monkeypatch.setattr(subprocess, "run", write_and_rewind)
+    with pytest.raises(candidate.CandidateError, match="invalid bounded output"):
+        _package(source, tmp_path / "out", target=WINDOWS_TARGET)
+    assert not list((tmp_path / "out").iterdir())
 
 
 def test_candidate_packager_rejects_symlinked_output_directory(tmp_path: Path) -> None:

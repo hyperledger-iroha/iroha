@@ -27,6 +27,22 @@ def test_manual_workflow_runs_every_consumer_group():
     assert "matrix.group == 'network'" in job and "run: *prepare-local-data" in job
 
 
+def test_windows_packaging_tracks_the_candidate_and_its_imports():
+    workflow = (runner.ROOT / ".github/workflows/platform_native.yml").read_text(encoding="utf-8")
+    paths = workflow.split("\n  pull_request:\n    paths:\n", 1)[1].split("\n  workflow_dispatch:", 1)[0]
+    for module in (
+        "package_sorafs_cli_candidate",
+        "check_sorafs_release_version_map",
+        "sorafs_path_identity",
+        "sorafs_evidence_sensitivity",
+        "workspace_source_keeper_windows",
+        "tests/package_sorafs_cli_candidate_test",
+    ):
+        assert paths.splitlines().count(f'      - "scripts/{module}.py"') == 1
+    native = workflow.split("\n  native:", 1)[1].split("\n  workflow-storage:", 1)[0]
+    assert "scripts/tests/package_sorafs_cli_candidate_test.py" in native
+
+
 def test_native_workflow_checks_cli_library_tests_and_validates_serial_selections():
     workflow = (runner.ROOT / ".github/workflows/platform_native.yml").read_text(encoding="utf-8")
     check = workflow.split("\n  windows-consumer-check:", 1)[1].split("\n  windows-consumer-runtime:", 1)[0]

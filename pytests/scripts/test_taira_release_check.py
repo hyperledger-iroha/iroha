@@ -302,6 +302,7 @@ class BeaconGateTests(unittest.TestCase):
             'sumeragi::certified_chain::execution_read::prefix_construction_tests::prefix_physical_refusal_retains_original_charge_and_retries_without_credit',
             'sumeragi::certified_chain::execution_read::prefix_construction_tests::prefix_physical_abandonment_refunds_original_pool_after_storage_guards_retire',
             'sumeragi::certified_chain::execution_read::prefix_construction_tests::prefix_constructor_preserves_capacity_and_keeps_layout_invariants_terminal',
+            'kura::native_frame_continuation_tests::each_native_frame_boundary_validates_the_durable_marker_once',
             'kura::native_frame_continuation_tests::original_raw_frame_physical_refusal_retains_charge_and_retries_without_credit',
             'kura::native_frame_continuation_tests::original_raw_frame_retry_refuses_replaced_sidecar_before_backing_allocation',
             'kura::native_frame_continuation_tests::original_raw_frame_narrower_scope_replay_retains_physical_charge_and_source',
@@ -708,6 +709,39 @@ class BeaconGateTests(unittest.TestCase):
                         listing = "\n".join(name + ": test" for name in selected if name != regression)
                         with self.assertRaisesRegex(selected_gate.CheckError, "required regressions missing"):
                             selected_gate.require_tests(listing, stages)
+
+    def test_validator_staking_controls_are_required_once_in_both_scopes(self):
+        controls = {
+            "core": (
+                "smartcontracts::isi::staking::tests::nomination_requires_bilateral_consent_minimum_and_capacity_including_pending",
+                "smartcontracts::isi::staking::tests::matured_nomination_returns_while_signed_incumbent_self_stake_remains_held",
+                "smartcontracts::isi::staking::tests::slash_first_loss_and_proportional_delegation_preserve_late_and_released_lots",
+                "state::stake_reserves::tests::restored_lots_obey_both_cut_heights_and_the_original_pending_window",
+                "state::validator_committee::tests::refusal::credentials_must_leave_a_full_seat_response_block",
+                "sumeragi::epoch_election::tests::cancelled_preparation_defers_only_its_unavailable_seats",
+                "sumeragi::lanes::custody::tests::stake_compaction_uses_last_retained_cut_of_original_registration",
+                "validation_fee_rewards::exposure::historical_operator_payment_changes_start_a_new_cohort",
+                "state::deserialize::reward_service_clock_reconciles_activation_and_retired_policy_cuts",
+            ),
+            "cli": ("staking::tests::delegation_flags_require_an_exact_pair_and_refuse_metadata_overrides",),
+            "torii-unit": ("routing::withdrawal_readback_preserves_the_original_lots_and_commitment",
+                           "openapi::tests::registration_metadata_requires_the_complete_delegation_contract"),
+            "data-model": ("nexus::staking::lots::tests::withdrawal_preserves_exact_lots_across_wire_and_rejects_substitution",),
+            "primitives-quantity": ("numeric::quantity_accumulator::tests::xor_basis_points_use_currency_precision_and_preserve_refused_inputs",),
+        }
+        for scope in gate.QUALIFICATION_SCOPES:
+            stages = gate.qualification_stages(scope)
+            for harness, required in controls.items():
+                names = [test for _, tests in stages[harness] for test in tests]
+                for regression in required:
+                    with self.subTest(scope=scope, harness=harness, regression=regression):
+                        self.assertEqual(names.count(regression), 1)
+                        focused = gate.focused_regression_stages(scope, (harness + "=" + regression,))
+                        self.assertEqual([test for _, tests in focused[harness] for test in tests],
+                                         [regression])
+                        listing = "\n".join(name + ": test" for name in names if name != regression)
+                        with self.assertRaisesRegex(gate.CheckError, "required regressions missing"):
+                            gate.require_tests(listing, stages[harness])
 
     def test_reward_accounting_repairs_are_required_once_in_both_scopes(self):
         required = [prefix + name for prefix, names in REWARD_ACCOUNTING_SOURCE_TESTS.values()

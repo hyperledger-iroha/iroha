@@ -177,7 +177,9 @@ authenticated tip payload checks retained custody identity, immutable policy fen
 sparse signer bindings and retirement against the original creation owner. A missing reclaimed
 row grants historical storage authority only; it supplies no monetary authority.
 
-The production lane observer retains only bounded local reports. Proposer selection and follower
+The production lane observer prunes committed frames and refuses to requeue the same canonical
+report. Distinct signed proofs for the same offence still meet the signer replay fence at
+admission, including after restart. Proposer selection and follower
 admission use the same retained original-cut reader: authenticate the global creation and
 admission-parent carriers, restore the signed native branch backwards from the globally merged
 frontier, and keep the original payload and demotion-header owners until verification finishes.
@@ -440,8 +442,9 @@ certified frame per lane height (the same `KuraBlockStore` shape, under the lane
 storage identity). A `G` frame is committed only after the lane frames it merges are durable
 (append order), so replay after restart re-executes `G` blocks from local lane frames. A syncing
 node syncs each lane instance alongside `G` and executes a `G` block once its lanes reach the
-merged tips; lane frames of retired incarnations are kept while any retained `G` block references
-them and pruned with those `G` blocks. Opening a lane store enumerates its contiguous frames and
+merged tips. Retired incarnations keep their frames throughout the governed `G` replay
+interval and its undo and evidence dependencies as described below. Opening a lane store
+enumerates its contiguous frames and
 authenticates and synchronizes only the durable tip frame; every lower frame carries its own
 CommitQC and availability evidence and is authenticated by the read that first uses it, so an
 opening costs one frame whatever the lane's history.
@@ -601,7 +604,8 @@ Physical cleanup is confined to private startup after complete-State restoration
 by the certified successor, replay, the archive barrier and cold verification. Genesis replay
 retains every frame. The governed history boundary must already be covered by the restored
 height and agree with Kura's original locked journal, genesis and durable boundary record.
-The verifier walks the certified global prefix through the exact native execution result.
+The verifier walks the certified global prefix through the exact native execution result
+and checks carrier hashes against the durable journal.
 It releases only an original incarnation retired strictly before the floor's predecessor,
 with no live record, retained custody (including evidence) or merge anywhere from that
 predecessor through the durable tip. A replacement with the same lane number has its own
@@ -670,8 +674,9 @@ lease. Admission, gossip limits, charges and expiry remain per node.
 Each pass covers only admissions present when it starts. An entirely ineligible window with
 more entries schedules the same worker's bounded retry, without advancing another builder's
 cursor. Future inputs arm a clock retry only on their own route. An empty pass across a State
-publication change retries from the front. Successful selection restarts at the front on the
-next build, so a capacity limit leaves the suffix available in FIFO order. The global builder
+publication or Queue admission change retries from the front. This also covers a new view
+when the old build received the admission wakeup. Successful selection restarts at the front
+on the next build, so a capacity limit leaves the suffix available in FIFO order. The global builder
 keeps its own scan and rescue policy (§5.1). These local cursors confer no consensus authority.
 
 ### 5.3 Retirement from the queue

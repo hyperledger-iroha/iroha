@@ -271,7 +271,7 @@ pub fn f05(seed: u64) -> Scenario {
     sc
 }
 
-/// F6: up to `f` Byzantine members withholding their votes while leading correctly.
+/// F6: up to `f` Byzantine members withholding both phases or just Commit while leading correctly.
 pub fn f06(seed: u64) -> Scenario {
     let n = pick(seed, &[4, 7, 22, 5]);
     let mut sc = sized("F6", seed, n);
@@ -282,9 +282,16 @@ pub fn f06(seed: u64) -> Scenario {
     } else {
         f_of(n).max(1)
     };
+    // ML22 needs a timely PrepareQC followed by missing Commits. Alternate
+    // only after a full rotation of committee sizes and fault counts.
+    let strategy = if (seed / 8).is_multiple_of(2) {
+        Strategy::WithholdVotes
+    } else {
+        Strategy::WithholdCommits
+    };
     sc.byz = distinct(&mut rng, n, count)
         .into_iter()
-        .map(|m| (m, vec![Strategy::WithholdVotes]))
+        .map(|m| (m, vec![strategy]))
         .collect();
     sc.checks.perf = if count == 1 { Perf::P2 } else { Perf::None };
     if n <= 7 {

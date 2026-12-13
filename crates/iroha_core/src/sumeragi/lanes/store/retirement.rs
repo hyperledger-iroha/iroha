@@ -111,10 +111,10 @@ impl Dependencies {
 pub(in crate::sumeragi) fn reclaim_after_restore(
     state: &Arc<State>,
     stores: &LaneStores,
-    restored: u64,
+    authenticated_floor: UpgradeCheckpointV1,
 ) -> io::Result<()> {
     let kura = state.kura();
-    if restored == 0 || kura.is_temporary_staging() || kura.emergency_fast_startup_enabled() {
+    if kura.is_temporary_staging() || kura.emergency_fast_startup_enabled() {
         return Ok(());
     }
     let generation = state.state_view_generation();
@@ -128,7 +128,7 @@ pub(in crate::sumeragi) fn reclaim_after_restore(
         else {
             return Ok(());
         };
-        if floor.height > restored || tip.height() < restored {
+        if floor != authenticated_floor || tip.height() <= floor.height {
             return Ok(());
         }
         (floor, view.world().sumeragi_lanes().incarnations, tip)
@@ -170,6 +170,13 @@ fn reclaim_verified_interval(
         .inspect_sumeragi_lane_history(|receipt| {
             let block = receipt.block();
             let height = block.header().height().get();
+            let index = usize::try_from(height)
+                .ok()
+                .and_then(std::num::NonZeroUsize::new)
+                .ok_or("invalid lane retirement carrier index")?;
+            if kura.get_durable_block_hash(index) != Some(block.hash()) {
+                return Err("lane retirement carrier differs from durable history".into());
+            }
             if height == floor.height && block.hash() != floor.block_hash {
                 return Err("lane retirement checkpoint differs from certified history".into());
             }
@@ -260,8 +267,6 @@ fn remove_released_frames(
     let Some(first) = directory.open_regular_optional(&first_name)? else {
         return Ok(());
     };
-    #[cfg(not(all(test, sumeragi_core_mutation = "HC862")))]
-    first.try_lock().map_err(io::Error::from)?;
     directory.require_same_regular_file(&first_name, &first)?;
     let mut count = 0u64;
     let mut tip = 0;
@@ -290,6 +295,33 @@ fn remove_released_frames(
     if count != tip {
         return Err(invalid("noncontiguous retired lane history"));
     }
+    // A directory name cannot authenticate its contents. Rejoin each immutable
+    // artifact to the original committee, exact QC, signed rows and height.
+    let authenticate = |name: &str, height: u64| -> io::Result<()> {
+        let mut frame = super::RestoreFrame::open_in(
+            super::LaneReadCustody {
+                directory: directory.retain()?,
+                ownership: owner.try_clone()?,
+            },
+            name,
+            height,
+            budget.clone(),
+            authority.schedule.clone(),
+            crypto.clone(),
+        )?;
+        frame.poll(budget).map_err(io::Error::other)?;
+        Ok(())
+    };
+    // An exclusive Windows file lock also excludes reads on another handle.
+    // Authenticate the first frame under writer custody, then acquire branch
+    // exclusion and rejoin the same snapshot before removing any child.
+    let original = iroha_fs::FileSnapshot::of(&first, true)?;
+    authenticate(&first_name, 1)?;
+    #[cfg(not(all(test, sumeragi_core_mutation = "HC862")))]
+    first.try_lock().map_err(io::Error::from)?;
+    if iroha_fs::FileSnapshot::of(&first, true)? != original {
+        return Err(invalid("lane history changed during reader exclusion"));
+    }
     // Every synchronized deletion leaves a prefix. On restart the same certified
     // interval is checked from scratch. The lock and safety records stay put.
     for height in (1..=tip).rev() {
@@ -297,23 +329,13 @@ fn remove_released_frames(
         let file = directory
             .open_regular_optional(&name)?
             .ok_or_else(|| invalid("retired frame disappeared"))?;
-        let snapshot = iroha_fs::FileSnapshot::of(&file, true)?;
-        // A directory name cannot authenticate its contents. Rejoin each immutable
-        // artifact to the original committee, exact QC, signed rows and height under
-        // the held owner lock. Refusal leaves this frame and all parents intact.
-        let mut frame = super::RestoreFrame::open_in(
-            super::LaneReadCustody {
-                directory: directory.retain()?,
-                ownership: owner.try_clone()?,
-            },
-            &name,
-            height,
-            budget.clone(),
-            authority.schedule.clone(),
-            crypto.clone(),
-        )?;
-        frame.poll(budget).map_err(io::Error::other)?;
-        drop(frame);
+        let snapshot = if height == 1 {
+            original
+        } else {
+            let snapshot = iroha_fs::FileSnapshot::of(&file, true)?;
+            authenticate(&name, height)?;
+            snapshot
+        };
         directory.require_same_regular_file(&name, &file)?;
         drop(file);
         kura.lane_retirement_root(floor).map_err(io::Error::other)?;

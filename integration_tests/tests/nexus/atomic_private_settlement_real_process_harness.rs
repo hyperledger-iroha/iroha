@@ -3547,6 +3547,7 @@ const LEAKAGE_TIERED_SEGMENT_DIRS: &[&str] = &[
     "global_beacon_active_session",
     "global_beacon_latest_pulse",
     "global_beacon_pulses",
+    "private_settlement_padding",
 ];
 
 /// Whether `value` is one complete value of a pattern token in its writer's domain, or
@@ -17061,6 +17062,11 @@ fn leakage_storage_classifies_the_observed_layout() {
             "tiered_state_cold_payload",
         ),
         (
+            "tiered_state_cold",
+            format!("{n}/private_settlement_padding/7-{h}.bin"),
+            "tiered_state_cold_payload",
+        ),
+        (
             "sccp_keeper_key",
             "keeper.key".to_owned(),
             "sccp_keeper_key",
@@ -17173,6 +17179,10 @@ fn leakage_storage_classifies_the_observed_layout() {
             "potr-receipts/potr-receipts-state.lock.tmp".to_owned(),
         ),
         ("tiered_state_cold", format!("{n}/world_accounts/7-{h}.bin")),
+        (
+            "tiered_state_cold",
+            format!("{n}/private_settlement_paddings/7-{h}.bin"),
+        ),
         ("tiered_state_cold", format!("{n}/accounts/8-{h}.bin")),
         ("tiered_state_cold", format!("{n}/accounts/07-{h}.bin")),
         (

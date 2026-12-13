@@ -325,7 +325,7 @@ impl AdmissionRead {
             frame
                 .append(proof.native_frame())
                 .map_err(|_| EvidencePreparationError::Invariant)?;
-            let native = decode_candidate_source(&frame, &mut observe)?;
+            let native = decode_candidate_source(&frame, budget, &mut observe)?;
             let (instance, height, _) = super::super::evidence_history::subject(&native);
             let mut matching = view
                 .world()
@@ -518,13 +518,14 @@ impl AdmissionRead {
 // mandatory canonical reader borrow this one charged backing. The completed
 // candidate retains it; a failed initial capture retires it normally.
 // TODO: retain unfinished decoded graphs across refusal and physically fund
-// native descendants, model clone and canonical pair-comparison scratch.
+// native descendants beyond the charged frame and canonical pair outputs.
 fn decode_candidate_source(
     frame: &ChargedBuffer<u8>,
+    budget: &AllocationBudget,
     observe: &mut impl FnMut(&ChargedBuffer<u8>),
 ) -> Result<NativeEvidence, EvidenceAdmissionError> {
     observe(frame);
-    Evidence::decode_native_frame(frame.as_slice()).map_err(EvidenceAdmissionError::from)
+    Evidence::decode_native_frame_in(frame.as_slice(), budget).map_err(EvidenceAdmissionError::from)
 }
 
 /// The State owns one bounded original request. A newer publication cancels the obsolete cut;

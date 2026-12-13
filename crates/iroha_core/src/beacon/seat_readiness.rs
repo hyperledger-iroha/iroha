@@ -44,12 +44,12 @@ pub fn global_threshold_beacon_seat_readiness_challenge_v1(
     // A reused roster can sign for several generations. Bind the caller's challenge
     // to the actual signed DKG before requesting any operation from the provider.
     let dkg = &session.record().adaptive_dkg.session;
-    if context.network_id != generation.network_id
-        || context.authority_generation != generation.generation
+    if (context.network_id, context.authority_generation)
+        != (generation.network_id, generation.generation)
         || (!cfg!(all(test, sumeragi_core_mutation = "HC979"))
             && (dkg.authority_generation == 0
-                || dkg.authority_generation != context.authority_generation
-                || dkg.attempt_id != context.transition_id))
+                || (dkg.authority_generation, dkg.attempt_id)
+                    != (context.authority_generation, context.transition_id)))
         || context.authority_id != generation.generation_id().map_err(|_| InvalidBinding)?
         || session.record().network_id != context.network_id
         || context.beacon.session_id != session.record().session_id
@@ -211,7 +211,13 @@ mod tests {
         let mut other_generation = context;
         other_generation.authority_generation = relabeled.generation;
         other_generation.authority_id = relabeled.generation_id().unwrap();
-        for (roster, request) in [(&authority, foreign), (&relabeled, other_generation)] {
+        let mut other_network = context;
+        other_network.network_id = crate::beacon::fixtures::beacon_fixture_network_id(0x82);
+        for (roster, request) in [
+            (&authority, foreign),
+            (&relabeled, other_generation),
+            (&authority, other_network),
+        ] {
             assert_eq!(
                 prove_global_threshold_beacon_seat_readiness_v1(
                     &custody,

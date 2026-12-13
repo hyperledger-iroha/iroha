@@ -13,9 +13,7 @@ use super::params::SccpPolicyError;
 use super::{Error, escrow, generations, store};
 use crate::state::{StateReadOnly as _, StateTransaction, WorldReadOnly};
 use iroha_data_model::{
-    account::AccountId,
-    isi::sccp::InitializeSccpV1,
-    sccp::params::SccpParametersV1,
+    account::AccountId, isi::sccp::InitializeSccpV1, sccp::params::SccpParametersV1,
 };
 use iroha_sccp::v1::committee::{MAX_COMMITTEE_SIZE, MIN_COMMITTEE_SIZE};
 
@@ -445,7 +443,10 @@ mod tests {
         );
         // The Parliament latency is unavailable: the lower bound of the hold is deferred, so
         // the smallest hold the other rules admit passes.
-        assert_eq!(super::super::parliament_iface::parliament_sccp_attempt_latency_ms(), None);
+        assert_eq!(
+            super::super::parliament_iface::parliament_sccp_attempt_latency_ms(),
+            None
+        );
         let mut short_hold = defaults;
         short_hold.fast_pause_hold_ms = 2 * short_hold.fast_pause_renew_lead_ms;
         assert_eq!(check_parameters(&stx, &short_hold), Ok(()));

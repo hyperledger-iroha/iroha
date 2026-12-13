@@ -7282,12 +7282,35 @@ pub fn to_bytes_bounded<T: NoritoSerialize>(
     value: &T,
     max_frame_bytes: usize,
 ) -> Result<Vec<u8>, BoundedEncodeError> {
+    to_bytes_bounded_with_admission(value, max_frame_bytes, |_| {
+        Ok::<(), std::convert::Infallible>(())
+    })
+    .map(|frame| frame.bytes)
+    .map_err(|error| match error {
+        BoundedFrameError::Encoding(error) => error,
+        BoundedFrameError::Admission(never) => match never {},
+    })
+}
+
+/// Encode with the same count, bounds and hard-cap writer as [`to_bytes_bounded`].
+/// The callback admits the exact output layout once, after the protocol and
+/// cumulative allocation checks, immediately before physical allocation.
+/// Its owner remains attached through the final use of the output bytes.
+///
+/// # Errors
+/// Returns the original encoding failure or the callback's typed refusal.
+pub fn to_bytes_bounded_with_admission<T: NoritoSerialize, Owner, E>(
+    value: &T,
+    max_frame_bytes: usize,
+    admit: impl FnOnce(Layout) -> Result<Owner, E>,
+) -> Result<BoundedFrame<Owner>, BoundedFrameError<E>> {
     let encoded_bytes = encoded_frame_len(value)?;
     if encoded_bytes > max_frame_bytes {
         return Err(BoundedEncodeError::FrameTooLarge {
             encoded_bytes,
             max_bytes: max_frame_bytes,
-        });
+        }
+        .into());
     }
     let padding = payload_padding_for::<T>(effective_layout_flags());
     let headroom = Header::SIZE
@@ -7298,12 +7321,13 @@ pub fn to_bytes_bounded<T: NoritoSerialize>(
         .ok_or_else(|| Error::LengthMismatch)?;
     let header_payload_len =
         u64::try_from(expected_payload_len).map_err(|_| Error::LengthMismatch)?;
-    let mut out = exact_byte_vec_with_capacity(encoded_bytes)?;
+    let mut frame = exact_byte_vec_with_capacity(encoded_bytes, admit)?;
+    let out = &mut frame.bytes;
     out.resize(headroom, 0);
     let encode_guard = EncodeContextGuard::enter();
     let base_flags = current_decode_flags_effective().unwrap_or_else(default_encode_flags);
     validate_layout_code(base_flags)?;
-    let mut bounded = FixedCapacityVecWriter::new(&mut out, encoded_bytes);
+    let mut bounded = FixedCapacityVecWriter::new(out, encoded_bytes);
     let serialize_result = {
         let _guard = DecodeFlagsGuard::enter(base_flags);
         let mut encoder = Encoder::new(&mut bounded);
@@ -7332,7 +7356,7 @@ pub fn to_bytes_bounded<T: NoritoSerialize>(
         let mut header_slice = &mut out[..Header::SIZE];
         header.write(&mut header_slice)?;
     }
-    Ok(out)
+    Ok(frame)
 }
 /// Serialize an object to a new byte vector.
 ///
@@ -7906,7 +7930,7 @@ pub fn compression_metrics_delta_json(
 /// Emit zstd only if its body is smaller than the plain payload plus frame padding.
 /// The header identifies the selected compression and payload layout.
 pub fn to_bytes_auto<T: NoritoSerialize>(value: &T) -> Result<Vec<u8>, Error> {
-    encode_adaptive_frame(value, heuristics::compress_auto_with_padding)
+    encode_frame_with(value, heuristics::compress_auto_with_padding)
 }
 
 /// Encode one independently readable storage record using the dense layout.
@@ -7920,10 +7944,10 @@ pub fn to_bytes_auto<T: NoritoSerialize>(value: &T) -> Result<Vec<u8>, Error> {
 /// Use the model's canonical encoder when signing or producing protocol wire.
 pub fn to_storage_bytes<T: NoritoSerialize>(value: &T) -> Result<Vec<u8>, Error> {
     let _layout = DecodeFlagsGuard::enter(WireLayout::Dense.code());
-    encode_adaptive_frame(value, heuristics::compress_for_storage)
+    encode_frame_with(value, heuristics::compress_for_storage)
 }
 
-fn encode_adaptive_frame<T: NoritoSerialize>(
+fn encode_frame_with<T: NoritoSerialize>(
     value: &T,
     compress: impl FnOnce(Vec<u8>, usize) -> std::io::Result<(Compression, Vec<u8>)>,
 ) -> Result<Vec<u8>, Error> {
@@ -7961,83 +7985,54 @@ fn encode_adaptive_frame<T: NoritoSerialize>(
     out.extend_from_slice(&body);
     Ok(out)
 }
-/// Serialize an object using optional compression.
+/// Serialize an object with the requested compression, even if it increases the frame size.
 ///
-/// When the `gpu-compression` feature is enabled, the zstd encoder is executed on the GPU (CUDA on
-/// most platforms, Metal on Apple silicon). Otherwise, the CPU implementation is used.
+/// With `gpu-compression`, eligible payloads can use Metal on Apple silicon
+/// or CUDA on other targets. The CPU encoder handles all other requests.
 pub fn to_compressed_bytes<T: NoritoSerialize>(
     value: &T,
     compression: Option<CompressionConfig>,
 ) -> Result<Vec<u8>, Error> {
-    let (payload, flags) = encode_bare_with_flags(value)?;
-    let checksum = crc64(&payload);
-    let len = payload.len() as u64;
-    #[cfg(feature = "adaptive-telemetry")]
-    let __t0 = std::time::Instant::now();
-    let (algorithm, body) = match compression {
-        None => (Compression::None, payload),
+    encode_frame_with(value, |payload, _| match compression {
+        None => Ok((Compression::None, payload)),
+        #[cfg(feature = "compression")]
         Some(cfg) => {
-            #[cfg(not(feature = "compression"))]
-            {
-                let _ = cfg;
-                return Err(std::io::Error::other("compression support disabled").into());
-            }
-            #[cfg(all(feature = "compression", feature = "gpu-compression"))]
-            {
-                (Compression::Zstd, gpu_zstd::encode_all(payload, cfg.level)?)
-            }
-            #[cfg(all(feature = "compression", not(feature = "gpu-compression")))]
-            {
-                (
-                    Compression::Zstd,
-                    zstd::encode_all(std::io::Cursor::new(payload), cfg.level)?,
-                )
-            }
+            #[cfg(feature = "gpu-compression")]
+            let body = gpu_zstd::encode_all(payload, cfg.level)?;
+            #[cfg(not(feature = "gpu-compression"))]
+            let body = zstd::encode_all(payload.as_slice(), cfg.level)?;
+            Ok((Compression::Zstd, body))
         }
-    };
-    #[cfg(feature = "adaptive-telemetry")]
-    let __ns = __t0.elapsed().as_nanos().min(u128::from(u64::MAX)) as u64;
-    #[cfg(not(feature = "adaptive-telemetry"))]
-    let __ns: u64 = 0;
-    telemetry_compress::record(
-        matches!(algorithm, Compression::Zstd),
-        len as usize,
-        body.len(),
-        __ns,
-    );
-    let padding = if matches!(algorithm, Compression::None) {
-        payload_padding_for::<T>(flags)
-    } else {
-        0
-    };
-    let mut out = Vec::with_capacity(Header::SIZE + padding + body.len());
-    let mut header = Header::new(crate::schema::identity::frame_hash::<T>(), len, checksum);
-    header.compression = algorithm;
-    header.set_layout_code(flags);
-    header.write(&mut out)?;
-    if padding != 0 {
-        let len = out.len();
-        out.resize(len + padding, 0);
-    }
-    out.extend_from_slice(&body);
-    Ok(out)
+        #[cfg(not(feature = "compression"))]
+        Some(_) => Err(std::io::Error::other("compression support disabled")),
+    })
 }
+
+/// Decode exactly one frame. The caller checks the archive limit or supplies
+/// the known input size when verifying an encoder.
 #[cfg(feature = "compression")]
-fn validate_zstd_stream(compressed: &[u8]) -> Result<(), Error> {
-    if compressed.is_empty() {
+fn decode_zstd_exact(compressed: &[u8], payload_len: usize) -> Result<Vec<u8>, Error> {
+    if zstd::zstd_safe::find_frame_compressed_size(compressed) != Ok(compressed.len()) {
         return Err(Error::LengthMismatch);
     }
-    let frame_len = zstd::zstd_safe::find_frame_compressed_size(compressed)
-        .map_err(|_| Error::LengthMismatch)?;
-    if frame_len != compressed.len() {
+
+    // Read one extra byte to detect overflow. Grow with the actual output
+    // instead of reserving the full length from an untrusted header.
+    let decoder = zstd::Decoder::with_buffer(compressed)?;
+    let mut payload = Vec::new();
+    decoder
+        .take((payload_len as u64).saturating_add(1))
+        .read_to_end(&mut payload)?;
+    if payload.len() != payload_len {
         return Err(Error::LengthMismatch);
     }
-    Ok(())
+    Ok(payload)
 }
+
 /// Decompress bytes produced by [`to_compressed_bytes`].
 ///
-/// If the `gpu-compression` feature is enabled, decompression runs on the GPU
-/// (CUDA or Metal depending on the target). Otherwise the CPU path is used.
+/// All builds with compression support use the same bounded CPU decoder.
+/// Reading an archive never probes a GPU compression backend.
 ///
 /// Returns an owning archive wrapper whose [`ArchivedBox::try_deserialize`]
 /// decodes the payload under the frame's schema and layout flags. No payload
@@ -8059,31 +8054,13 @@ pub fn from_compressed_bytes<T: for<'de> NoritoDeserialize<'de>>(
             let trimmed = payload_without_leading_padding_exact(compressed, payload_len, padding)?;
             trimmed.to_vec()
         }
+        #[cfg(feature = "compression")]
+        Compression::Zstd => decode_zstd_exact(compressed, payload_len)?,
+        #[cfg(not(feature = "compression"))]
         Compression::Zstd => {
-            #[cfg(feature = "compression")]
-            validate_zstd_stream(compressed)?;
-            #[cfg(all(feature = "compression", feature = "gpu-compression"))]
-            {
-                gpu_zstd::decode_all(compressed, header.length)?
-            }
-            #[cfg(all(feature = "compression", not(feature = "gpu-compression")))]
-            {
-                let decoder = zstd::Decoder::new(compressed)?;
-                // Bound output to the declared payload length (+1 to detect overflow).
-                let mut out = Vec::with_capacity(payload_len);
-                let max_len = payload_len.saturating_add(1);
-                decoder.take(max_len as u64).read_to_end(&mut out)?;
-                out
-            }
-            #[cfg(not(feature = "compression"))]
-            {
-                return Err(std::io::Error::other("compression support disabled").into());
-            }
+            return Err(std::io::Error::other("compression support disabled").into());
         }
     };
-    if payload.len() != payload_len {
-        return Err(Error::LengthMismatch);
-    }
     if crc64(&payload) != header.checksum {
         return Err(Error::ChecksumMismatch);
     }

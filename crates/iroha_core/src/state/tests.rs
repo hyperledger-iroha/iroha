@@ -23962,7 +23962,7 @@ state_test! { sync inrou_sticky_unavailable_placement_survives_pruned_capability
         "unexpected missing available-capability restore error: {error}"
     );
 }
-state_test! { sync inrou_restore_binds_open_reporters_to_retained_slots_across_upgrades
+state_test! { sync inrou_restore_binds_all_reporters_to_retained_slots_across_upgrades
     use iroha_data_model::soracloud::{
         SORA_SERVICE_LEASE_REPORTER_ASSIGNMENT_VERSION_V1,
         SORA_SERVICE_LEASE_USAGE_AUDIT_VERSION_V1, SORA_SERVICE_ROLLOUT_STATE_VERSION_V1,
@@ -24076,20 +24076,22 @@ state_test! { sync inrou_restore_binds_open_reporters_to_retained_slots_across_u
     };
     deserialize_state_snapshot_value(snapshot(false, |_| {}))
         .expect("an earlier revision can owe its terminal report after host withdrawal");
-    deserialize_state_snapshot_value(snapshot(true, replace))
-        .expect("a terminal historical checkpoint does not claim the current slot");
+    deserialize_state_snapshot_value(snapshot(true, |_| {}))
+        .expect("a terminal report closes the counter while the lease keeps the disk");
     for value in [
         snapshot(false, replace),
+        snapshot(true, replace),
         snapshot(false, |record| record.placements.clear()),
+        snapshot(true, |record| record.placements.clear()),
         snapshot(false, |record| {
             record.placements[0].selected_guest_isa = SoraInrouGuestIsaV1::X8664
         }),
     ] {
         let error = deserialize_state_snapshot_value(value)
             .err()
-            .expect("an open reporter must retain its exact disk assignment");
+            .expect("the lease must retain each reporter's exact disk assignment");
         assert!(
-            error.to_string().contains("open Inrou reporter must match"),
+            error.to_string().contains("Inrou reporter must match"),
             "{error}"
         );
     }

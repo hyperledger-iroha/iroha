@@ -153,11 +153,13 @@ platform helpers or can produce a different compressed representation.
 - `simd-accel`: Enable SIMD-accelerated CRC64 selection when the CPU supports it (deterministic; same output across hardware).
 - `json`: Enable the native JSON parser/writer (`norito::json::{to_json, to_json_fast, from_json, from_json_fast}`), typed derives, DOM helpers, and streaming IO adapters.
 - `json-std-io`: Add std::io streaming helpers (`norito::json::{to_writer, from_reader}`) on top of the native JSON stack.
-- `metal-stage1`: Enable experimental Metal Stage‑1 JSON structural indexer (macOS/aarch64 only). Norito falls back to scalar if the helper reports unavailable or fails validation.
-- `metal-stage2`: Enable experimental Metal Stage‑2 classifier (macOS/aarch64 only). Annotates the structural tape with cached character kinds via the optional `libjsonstage2_metal.dylib` helper and falls back to scalar metadata when unavailable.
-- `cuda-stage1`: Enable experimental CUDA Stage‑1 JSON structural indexer (attempts to load on Windows/macOS/Linux). Norito falls back to scalar if the helper reports unavailable or fails validation.
-- `metal-crc64` / `cuda-crc64`: Offload CRC64 to Metal/CUDA when payloads exceed the GPU cutoff (default 192 KiB, override with `NORITO_GPU_CRC64_MIN_BYTES`), falling back to SIMD/CPU deterministically.
-- `stage1-validate`: Debug-only validator for Stage‑1 accelerated backends. When enabled in debug builds, compares accelerated tapes against the scalar reference for inputs up to 256 KiB and falls back on mismatch. Adds a small overhead in debug builds only.
+- `metal-stage1` and `cuda-stage1` enable optional JSON structural indexing
+  on Apple silicon and CUDA hosts respectively.
+- `metal-crc64` and `cuda-crc64` enable optional GPU checksums.
+- `codec-gpu-metal` and `codec-gpu-cuda` enable both operations for one
+  backend. `codec-gpu` enables both backends.
+- `stage1-validate` compares SIMD and GPU indexes with the scalar reference
+  for inputs up to 256 KiB in debug builds and uses the reference on mismatch.
 
 ## V1 layout selection
 
@@ -234,16 +236,37 @@ path while keeping outputs deterministic:
   `norito::core::frame_bare_with_header_flags` when you must preserve explicit
   layout flags alongside bare payloads.
 - CPU SIMD: CRC64 uses CLMUL (x86_64) or PMULL (aarch64) when available; JSON string escaping uses AVX2/NEON fast paths when supported, with safe scalar fallbacks.
-- GPU CRC64: with `metal-crc64`/`cuda-crc64`, `hardware_crc64` attempts the GPU helper for payloads above the configured cutoff (default 192 KiB via `NORITO_GPU_CRC64_MIN_BYTES`, helper path override via `NORITO_CRC64_GPU_LIB`), then falls back to SIMD/CPU when the helper is unavailable or returns an error. The Metal and CUDA helpers report unavailable or backend errors instead of silently computing CRC64 on the CPU when their GPU backend cannot run.
-- GPU compression: with the `gpu-compression` feature, zstd is offloaded to Metal (macOS/aarch64) or CUDA (other platforms) when a backend is present and the payload exceeds the GPU cutoff (defaults to 16 MiB); falls back to CPU otherwise. GPU helper loading is lazy: CPU/SIMD capability detection and daemon startup do not initialize the helper, so the first large compression request performs backend discovery if GPU offload is still allowed. Sampled GPU output must be a single zstd frame, then is CPU-decoded and compared with the original payload before use; a mismatch disables the backend and falls back to CPU compression. On Apple Silicon builds in this workspace, `gpuzstd_metal` is linked as a target dependency and built automatically while compiling `norito`. On Unix/Windows non-macOS paths, the workspace ships a dedicated `gpuzstd_cuda` helper crate, so `cargo build -p gpuzstd_cuda` produces `libgpuzstd_cuda.so` / `gpuzstd_cuda.dll` in-tree; Norito loads only the CUDA-named helper for CUDA mode, and the helper must pass a real compression self-test before the backend is registered. CUDA detection is helper-driven, so Norito does not require `nvidia-smi` before loading the helper. On Windows the loader locks DLL resolution down to `SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32 | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS)` and then calls `LoadLibraryExW`. Place a trusted helper DLL alongside the Norito binaries or in `%SystemRoot%\\System32` (or add an explicit directory via `AddDllDirectory`) so it is picked up by the restricted search path. Failures to load a GPU helper emit a warning on stderr and automatically fall back to the CPU backend.
-  - Metal and CUDA find matches and generate sequences on the device. The shared
-    `gpuzstd_codec` checks them against the input and assembles the frame on
-    the host. Both plugins use the standard CPU Zstd decoder for a single
-    dictionary-free frame and enforce the caller's output capacity.
-  - Each plugin owns its device code and C exports. Unavailable hardware and
-    compression errors are reported to Norito, which owns CPU fallback.
-- Stage‑2 metadata: enabling `metal-stage2` attempts to load `libjsonstage2_metal.dylib` (falling back to scalar metadata if missing) to cache structural character kinds alongside the Stage‑1 tape.
-- Stage‑1 GPU threshold: Stage‑1 builders (Metal/CUDA) are gated by a 192 KiB default cutoff to amortize launch overhead; override with `NORITO_STAGE1_GPU_MIN_BYTES`. The Metal and CUDA Stage‑1 helpers classify quotes, backslashes, and structural characters on GPU, finalize the tape with quote-parity handling on the host, report the required tape length on no-space, and report unavailable when their GPU backend cannot run. Scalar/CPU SIMD paths remain the Norito-owned fallback and produce identical tapes.
+- For payloads of at least 192 KiB, `hardware_crc64` tries the enabled GPU
+  helpers, preferring Metal. Discovery runs once. A helper must pass startup
+  checks against portable CRC64-XZ. Norito checks its first four successful
+  results and every 257th result. A mismatch switches this and all later
+  calls to CPU. A helper error uses CPU for that call alone.
+- With `gpu-compression`, Norito tries GPU encoding for payloads of at least
+  16 MiB when policy permits. Only a qualifying write or an explicit
+  availability check initializes the helper. Reading a compressed archive
+  uses a bounded CPU decoder and requires exactly one frame of the declared
+  length with the correct CRC64.
+  - Apple silicon builds link `gpuzstd_metal` directly. Other supported
+    targets load the dedicated CUDA helper built by `cargo build -p gpuzstd_cuda`.
+    Detection requires a working helper and does not invoke `nvidia-smi`.
+  - Unix searches for `libgpuzstd_cuda.so` beside the executable, in its
+    parent and nearby library directories, then via the system loader.
+    Intel macOS also searches for `libgpuzstd_cuda.dylib`. Windows uses
+    `SetDefaultDllDirectories` and `LoadLibraryExW` with
+    `LOAD_LIBRARY_SEARCH_SYSTEM32 | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS`.
+    Place a trusted `gpuzstd_cuda.dll` beside the executable, in
+    `%SystemRoot%\System32`, or in a directory added via `AddDllDirectory`.
+  - Metal and CUDA find matches and generate sequences on the device. The
+    shared `gpuzstd_codec` checks them against the input and assembles the
+    frame on the host. Both plugins expose a capacity-bounded CPU decoder
+    for one dictionary-free frame.
+  - Registration tests both plugin operations against the CPU implementation.
+    Norito checks the first four successful encodes and every 257th thereafter
+    by decoding the frame and comparing the original payload. A mismatch
+    disables the helper. Unavailable hardware and encoding failures fall
+    back to CPU compression.
+- Metal and CUDA Stage-1 helpers identify quotes, backslashes and punctuation
+  on the GPU. The host uses those masks to determine string boundaries.
 - Heuristics (defaults): skip compression for payloads < 256 bytes; prefer GPU for >= 16 MiB; use zstd level 1 for 256 bytes-32 KiB and level 3 for larger CPU payloads. The GPU cutoff is intentionally above the current CUDA benchmark window because the 2026-04-25 RTX 3080 Laptop/WSL run showed CUDA zstd slower than CPU through 8 MiB.
 
 Determinism: CRC64 and JSON Stage-1 accelerated paths produce bit-for-bit identical results to their portable counterparts. GPU zstd helpers emit single standard zstd frames that decode to identical payload bytes; compressed frame bytes may differ from the CPU zstd encoder because match finding is backend-specific. Do not use public Norito compressed bytes as consensus-canonical hash/signature input unless the callsite explicitly fixes its own compression implementation, as the query projection DA path does with `zstd::bulk::compress`. Hardware differences only affect performance and compressed representation, never decoded content.
@@ -545,13 +568,20 @@ Error cases returned by the helpers include invalid hex digits, unexpected low s
 
 ### Stage‑1 Backend Selection (JSON)
 
-When building a structural index for JSON (`norito::json::build_struct_index`), Norito opportunistically uses the fastest available backend and falls back to a portable scalar implementation:
+`norito::json::build_struct_index` scans inputs under 4 KiB on the CPU using
+the scalar implementation. For larger inputs it tries the enabled paths in order.
 
-- `metal-stage1` (macOS/aarch64): dynamic Metal helper if present.
-- `cuda-stage1` (Windows/macOS/Linux): dynamic CUDA helper if present.
-- `simd-accel` + `aarch64`: NEON backend (with runtime detection); scalar fallback.
-- `x86_64`: AVX2 backend with runtime detection; scalar fallback when AVX2 is not available.
-- Scalar reference (always available and used for correctness validation in debug builds when `stage1-validate` is enabled).
+1. Parallel indexing for inputs of at least 1 MiB by default. Workers borrow
+   the input. Chunks grow to cover the full document within the worker limit.
+2. Compile-time NEON on aarch64 with `simd-accel`, or AVX2 on x86_64.
+3. GPU indexing for inputs of at least 192 KiB, with Metal tried before CUDA.
+4. Runtime-detected AVX2 or NEON, then the scalar scanner.
+
+GPU registration compares offsets with the scalar scanner. Every SIMD and
+GPU index is checked for ordered, in-bounds offsets pointing to quotes or
+structural punctuation. Invalid indexes are rebuilt with the scalar scanner.
+`norito::json::reset_stage1_backends()` releases the loaded JSON helpers and
+clears cached discovery failures. The next eligible call checks again.
 
 ### Typed Auto Fast‑Path
 
@@ -581,22 +611,22 @@ Current behavior:
 
 Note: This initial API requires `T` to implement both `FastFromJson` and `JsonDeserialize` to keep the selection stable on stable Rust without specialization.
 
-Debug builds print the selected backend to stderr (e.g., `norito/json: stage1 backend = cuda`). Enable `stage1-validate` to verify accelerated results against scalar for inputs up to 256 KiB in debug builds.
+### Accelerator Troubleshooting
 
-When `stage1-validate` is active in debug builds, Norito emits a one-time banner to stderr indicating that validation is enabled to reduce log noise.
+Build `jsonstage1_metal` or `jsonstage1_cuda` and put the trusted library beside
+the executable or in `../lib` relative to its directory. Use
+`libjsonstage1_metal.dylib` on Apple silicon, `libjsonstage1_cuda.so` on Linux
+or `jsonstage1_cuda.dll` on Windows. On macOS the CUDA loader tries
+`.dylib` before `.so`. CRC64 checks for a dedicated `norito_crc64_metal` or
+`norito_crc64_cuda` library before the corresponding JSON library. Restart the
+process to repeat CRC64 discovery.
 
-#### Accelerator Troubleshooting
-
-- Make sure the helper library is discoverable by the dynamic loader:
-  - The CUDA and Metal stage-1 helpers are built from the sources in
-    `crates/norito/accelerators/jsonstage1_cuda` and
-    `crates/norito/accelerators/jsonstage1_metal`.
-  - Linux: add the folder to `LD_LIBRARY_PATH` (e.g., `export LD_LIBRARY_PATH=$PWD:$LD_LIBRARY_PATH`) and use `libjsonstage1_cuda.so`.
-  - macOS: add the folder to `DYLD_LIBRARY_PATH` (e.g., `export DYLD_LIBRARY_PATH=$PWD:$DYLD_LIBRARY_PATH`). CUDA tries `.dylib` first, then `.so`. Metal looks for `libjsonstage1_metal.dylib` and, when `metal-stage2` is enabled, `libjsonstage2_metal.dylib`.
-  - Windows: ensure `jsonstage1_cuda.dll` is on `PATH` or alongside the binary.
-- In debug builds, Norito prints which backend was selected (e.g., `norito/json: stage1 backend = cuda`). If it always says `scalar`, the helper library likely wasn’t found or declined the input.
-- To cross-check accelerator correctness during development, enable validation: `--features stage1-validate` and build with debug assertions (`RUSTFLAGS='-C debug-assertions=yes'`).
-- To make CUDA helper tests fail instead of skipping when CUDA is unavailable, set `GPUZSTD_CUDA_REQUIRE=1` for `gpuzstd_cuda` and `JSONSTAGE1_CUDA_REQUIRE=1` for `jsonstage1_cuda`.
+- In debug builds, `NORITO_TRACE=1` reports Stage-1 selections. The debug and
+  test overrides `NORITO_STAGE1_GPU_MIN_BYTES`, `NORITO_PAR_STAGE1_MIN` and
+  `NORITO_GPU_CRC64_MIN_BYTES` set cutoffs in bytes. `NORITO_CRC64_GPU_LIB`
+  selects a trusted CRC64 library for testing. Set these before first use.
+- To require CUDA in the corresponding tests, set `GPUZSTD_CUDA_REQUIRE=1`,
+  `JSONSTAGE1_CUDA_REQUIRE=1` or `NORITO_CRC64_CUDA_REQUIRE=1`.
 
 ## Encoded Length Hints
 

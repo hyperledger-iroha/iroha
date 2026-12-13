@@ -9,6 +9,45 @@ use iroha_data_model::{
     },
 };
 
+/// The witness borrows a post-execution overlay, while the certified snapshot
+/// precedes the tail. Bind each selected class row to that exact earlier cut.
+fn require_padding_targets(
+    snapshot: &WorldStateSnapshotV1,
+    world: &WorldBlock<'_>,
+    pool: PrivateSettlementPoolKeyV1,
+    projection: &PrivateSettlementPoolGovernanceProjectionV1,
+) -> Result<(), String> {
+    if !crate::runtime::private_settlement_padding_enabled(world.runtime_selection.get())
+        .map_err(|error| error.to_string())?
+    {
+        return Ok(());
+    }
+    for revision in projection
+        .prior_revisions
+        .iter()
+        .copied()
+        .chain(std::iter::once(projection.current_public_revision()))
+    {
+        let key = iroha_data_model::nexus::PrivateSettlementPaddingKeyV1 {
+            pool,
+            revision: revision.lifecycle.governance_revision,
+        };
+        let row = world
+            .private_settlement_padding
+            .get(&key)
+            .filter(|row| row.governance == revision)
+            .ok_or("selected pool padding does not match governance")?;
+        require_target(
+            snapshot,
+            "world.private_settlement_padding",
+            WorldStateElementKindV1::Table,
+            Some(hash_value(&key)?),
+            hash_value(row)?,
+        )?;
+    }
+    Ok(())
+}
+
 impl State {
     /// Borrow the exact canonical governance/frontier rows at a selected Global World cut.
     ///
@@ -67,6 +106,7 @@ impl State {
             {
                 return Err("private pool originals disagree on route, pool or governance".into());
             }
+            require_padding_targets(snapshot, world, key, governance)?;
             let proof = PrivateSettlementPoolCutProofRefV1::new(snapshot, governance, pool);
             if norito::canonical_frame_len(&proof).map_err(|error| error.to_string())?
                 > MAX_WORLD_STATE_SNAPSHOT_BYTES_V1
@@ -200,6 +240,7 @@ impl State {
                         value,
                     )?;
                 }
+                require_padding_targets(snapshot, world, key, governance)?;
                 let lane = private_settlement_native_route_v1(lanes, key.route, height)
                     .map_err(|error| error.to_string())?;
                 let [first, second, third, fourth] = lane.committee.as_slice() else {
@@ -300,4 +341,76 @@ fn private_policy_snapshot_error(
         }
         error => WorldStateSnapshotError::Invalid(error.to_string()),
     }
+}
+
+#[test]
+fn private_settlement_publication_rejects_a_missing_or_changed_archived_class() {
+    use crate::{
+        private_settlement::{
+            sidecar_store::tests::sidecar_fixture, state::PrivateSettlementPoolGovernanceExtV1 as _,
+        },
+        runtime::{activate_additions_for_testing, catalog::additions::PRIVATE_SETTLEMENT_PADDING},
+    };
+    use iroha_data_model::nexus::{
+        PrivateSettlementCapsulePaddingV1 as Class, PrivateSettlementPaddingKeyV1 as Key,
+        PrivateSettlementPaddingRevisionV1 as Row,
+    };
+
+    let fixture = sidecar_fixture();
+    let mut projection =
+        PrivateSettlementPoolGovernanceProjectionV1::from_restricted(&fixture.pool_governance)
+            .unwrap();
+    let pool = PrivateSettlementPoolKeyV1 {
+        route: projection.route,
+        pool_id: projection.pool_id,
+    };
+    let original = projection.current_public_revision();
+    projection.prior_revisions.push(original);
+    projection.lifecycle.governance_revision += 1;
+    projection.lifecycle.activation_height += 1;
+    projection.audit_key_epoch += 1;
+    projection.audit_policy_digest = Hash::new(b"second audit policy");
+    projection.governance_digest = Hash::new(b"second governance record");
+    projection.validate_public_lineage().unwrap();
+    let successor = projection.current_public_revision();
+    let world = crate::state::World::default();
+    activate_additions_for_testing(&world, PRIVATE_SETTLEMENT_PADDING.module).unwrap();
+    let mut block = world.block();
+    let mut snapshot = WorldStateSnapshotV1 {
+        schema_hash: selection_schema(block.runtime_selection.get()).unwrap(),
+        entries: Vec::new(),
+    };
+    for (governance, capsule_padding) in [(successor, Class::KiB16), (original, Class::KiB4)] {
+        let key = Key {
+            pool,
+            revision: governance.lifecycle.governance_revision,
+        };
+        let row = Row {
+            governance,
+            capsule_padding,
+        };
+        block.private_settlement_padding.insert(key, row);
+        // The current row alone cannot authenticate the missing archive, nor
+        // can a row that arrived only in the overlay after certification.
+        assert!(require_padding_targets(&snapshot, &block, pool, &projection).is_err());
+        snapshot.entries.push(WorldStateSnapshotEntryV1 {
+            field_id: "world.private_settlement_padding".into(),
+            kind: WorldStateElementKindV1::Table,
+            key_hash: Some(hash_value(&key).unwrap()),
+            value_hash: hash_value(&row).unwrap(),
+        });
+    }
+    snapshot.entries.sort_by_key(|entry| entry.key_hash);
+    require_padding_targets(&snapshot, &block, pool, &projection).unwrap();
+    block.private_settlement_padding.insert(
+        Key {
+            pool,
+            revision: original.lifecycle.governance_revision,
+        },
+        Row {
+            governance: original,
+            capsule_padding: Class::KiB16,
+        },
+    );
+    assert!(require_padding_targets(&snapshot, &block, pool, &projection).is_err());
 }

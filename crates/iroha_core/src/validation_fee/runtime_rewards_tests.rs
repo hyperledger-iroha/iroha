@@ -330,6 +330,11 @@ fn scheduled_production_conversion_automatically_funds_nominator_signed_claims()
 }
 
 #[test]
+fn scheduled_production_conversion_replays_two_validators_and_both_nominator_claims() {
+    scheduled_conversion_automatically_funds_nominator_signed_claims(true, true);
+}
+
+#[test]
 fn scheduled_funded_pool_conversion_automatically_funds_nominator_signed_claims() {
     scheduled_conversion_automatically_funds_nominator_signed_claims(false, false);
 }

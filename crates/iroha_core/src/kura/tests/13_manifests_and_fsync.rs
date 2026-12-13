@@ -1137,6 +1137,64 @@ fn fresh_commit_marker_reuses_its_synced_temporary_and_a_retry_resyncs() {
     FAIL_COMMIT_MARKER_DIR_SYNCS.with(|remaining| remaining.set(0));
 }
 
+impl Kura {
+    /// Exercise the same proposal through each journal and marker refusal.
+    /// Read-only handles allow the real writer to finish the preceding writes.
+    pub(crate) fn check_funded_append_refusals(
+        &self,
+        mut attempt: impl FnMut() -> crate::execution_attempt::ExecutionAttemptError<std::io::Error>,
+    ) {
+        use crate::execution_attempt::ExecutionAttemptError;
+        for name in [DATA_FILE_NAME, HASHES_FILE_NAME, INDEX_FILE_NAME] {
+            let path = {
+                let mut store = self.block_store.lock();
+                let path = store.path_to_blockchain.join(name);
+                let reader = FileWrap::open_read_only(path.clone()).unwrap();
+                match name {
+                    DATA_FILE_NAME => store.data_file = Some(reader),
+                    HASHES_FILE_NAME => store.hashes_file = Some(reader),
+                    INDEX_FILE_NAME => store.index_file = Some(reader),
+                    _ => unreachable!(),
+                }
+                path
+            };
+            let ExecutionAttemptError::Rejected(error) = attempt() else {
+                panic!("expected the original {name} write refusal")
+            };
+            assert!(
+                matches!(error.get_ref().and_then(|cause| cause.downcast_ref::<Error>()),
+                    Some(Error::IO(_, failed)) if *failed == path),
+                "unexpected failure at {name}: {error:?}"
+            );
+            let mut store = self.block_store.lock();
+            store.drop_cached_handles();
+            assert_eq!(store.read_commit_marker().unwrap().unwrap().count, 1);
+        }
+        for after_sync in [false, true] {
+            {
+                let store = self.block_store.lock();
+                let refusal = if after_sync {
+                    &store.fail_next_commit_marker_after_temp_sync
+                } else {
+                    &store.fail_next_commit_marker_write
+                };
+                refusal.store(true, Ordering::Release);
+            }
+            assert!(matches!(attempt(), ExecutionAttemptError::Rejected(_)));
+            let mut store = self.block_store.lock();
+            assert!(!store.fail_next_commit_marker_write.load(Ordering::Acquire));
+            assert!(
+                !store
+                    .fail_next_commit_marker_after_temp_sync
+                    .load(Ordering::Acquire)
+            );
+            assert_eq!(store.read_commit_marker().unwrap().unwrap().count, 1);
+            assert_eq!(store.read_index_count().unwrap(), 1);
+            assert_eq!(store.read_hashes_count().unwrap(), 1);
+        }
+    }
+}
+
 impl BlockStore {
     /// Reopen the possible disk images of a signed H2 append, including torn journal
     /// writes. Both images come from the real writer. The stable marker alone chooses
@@ -1174,6 +1232,10 @@ impl BlockStore {
             (2, 1, 0, 0, false),
             (2, 2, 0, 0, false),
             (2, 2, 1, 0, false),
+            (0, 2, 2, 0, false),
+            (1, 2, 2, 0, false),
+            (2, 0, 2, 0, false),
+            (2, 1, 2, 0, false),
             (2, 2, 2, 0, false),
             (2, 2, 2, 1, false),
             (2, 2, 2, 2, false),

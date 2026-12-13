@@ -335,10 +335,8 @@ fn paid_payment_and_bank_credit_resume_after_all_validators_restart_at_final_tip
         rt.block_on(wait_for_applied_height(&network, final_height))?;
         let live_context = rt.block_on(allowance::audit(
             &network,
-            &settled.receipt,
-            2,
-            250_000,
-            false,
+            allowance::Phase::BeforeRestart,
+            allowance::Expected::Payment(&settled.receipt),
         ))?;
         ensure!(live_context == settled.receipt.context_id());
         let original_hash = settled.receipt.transaction_hash();
@@ -397,7 +395,11 @@ fn paid_payment_and_bank_credit_resume_after_all_validators_restart_at_final_tip
         );
         ensure!(
             live_context
-                == rt.block_on(allowance::audit(&network, &recovered, 2, 250_000, false))?
+                == rt.block_on(allowance::audit(
+                    &network,
+                    allowance::Phase::AfterRestart,
+                    allowance::Expected::Payment(&recovered)
+                ))?
         );
         let inbox = PaymentInbox::new(Arc::new(FileWorkflowStorage::open_or_create(
             root.join("bank"),

@@ -75,7 +75,9 @@ See the [bridge evidence contract](../connect_norito_bridge/README.md#fee-payout
 for its exact grants and three-original acknowledgement inputs.
 
 `AccountClient::native_payment` composes that verification with submission and
-durable recovery. Supply a `NativePaymentRequest` with the complete intent and
+durable recovery. It accepts one payer-owned Global movement without escrow
+legs. A settlement that also funds an escrow requires the composite settlement
+path and does not open a payment return allowance. Supply a `NativePaymentRequest` with the complete intent and
 fee authorization, durable `WorkflowStorage`, an `Arc<FileNativePaymentFinality>`,
 and an independently rooted `SumeragiFinalityVerifier`. Open finality custody in
 its own directory with a caller-retained encryption key and explicit byte allowance.

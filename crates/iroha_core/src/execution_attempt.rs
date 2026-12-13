@@ -360,7 +360,10 @@ pub(crate) fn prepared_signature_block_attempt_error<E>(
     };
     use iroha_data_model::block::commit_certificate::CertificateCustodyError;
     use iroha_data_model::block::{BlockSignatureCustodyError, PreparedSignatureBlockError};
-    use iroha_data_model::consensus::{NposPenaltyActionsCustodyError, ParentServiceCustodyError};
+    use iroha_data_model::consensus::{
+        NposEvidenceAdmissionsCustodyError, NposPenaltyActionsCustodyError,
+        ParentServiceCustodyError,
+    };
     use iroha_data_model::da::commitment::{DaCommitmentCustodyError, DaProofPolicyCustodyError};
     use iroha_data_model::da::pin_intent::DaPinIntentCustodyError;
     use norito::core::{PreparedDecodeError, PreparedDecodeScopeError};
@@ -385,6 +388,11 @@ pub(crate) fn prepared_signature_block_attempt_error<E>(
             PrepaidSharedError::Reservation(_) => ExecutionDeferral::ActiveMemoryCapacity.into(),
         }
     }
+    if cfg!(all(test, sumeragi_core_mutation = "HC920"))
+        && matches!(&error, PreparedSignatureBlockError::EvidenceAdmissions(_))
+    {
+        return ExecutionAttemptError::Deferred(ExecutionDeferral::ActiveMemoryCapacity.into());
+    }
     if cfg!(all(test, sumeragi_core_mutation = "HC459"))
         && matches!(&error, PreparedSignatureBlockError::PenaltyActions(_))
     {
@@ -399,13 +407,19 @@ pub(crate) fn prepared_signature_block_attempt_error<E>(
         PreparedSignatureBlockError::PinIntents(DaPinIntentCustodyError::Buffer(original)) => {
             ExecutionAttemptError::Deferred(buffer(original))
         }
-        PreparedSignatureBlockError::PenaltyActions(NposPenaltyActionsCustodyError::Buffer(
+        PreparedSignatureBlockError::EvidenceAdmissions(
+            NposEvidenceAdmissionsCustodyError::Buffer(original),
+        )
+        | PreparedSignatureBlockError::PenaltyActions(NposPenaltyActionsCustodyError::Buffer(
             original,
         ))
         | PreparedSignatureBlockError::Storage(original) => {
             ExecutionAttemptError::Deferred(buffer(original))
         }
         PreparedSignatureBlockError::ParentService(ParentServiceCustodyError::Decode(original))
+        | PreparedSignatureBlockError::EvidenceAdmissions(
+            NposEvidenceAdmissionsCustodyError::Decode(original),
+        )
         | PreparedSignatureBlockError::Frame(original)
         | PreparedSignatureBlockError::Certificate(CertificateCustodyError::Decode(original))
         | PreparedSignatureBlockError::Policy(DaProofPolicyCustodyError::Decode(original))
@@ -418,7 +432,10 @@ pub(crate) fn prepared_signature_block_attempt_error<E>(
             PreparedDecodeError::Codec(original)
             | PreparedDecodeError::Destination(BlockSignatureCustodyError::Decode(original)),
         ) => canonical_decode_attempt_error(original, |error| rejected(error.to_string())),
-        PreparedSignatureBlockError::PenaltyActions(
+        PreparedSignatureBlockError::EvidenceAdmissions(
+            NposEvidenceAdmissionsCustodyError::ControlAdmission(original),
+        )
+        | PreparedSignatureBlockError::PenaltyActions(
             NposPenaltyActionsCustodyError::ControlAdmission(original),
         )
         | PreparedSignatureBlockError::ParentService(ParentServiceCustodyError::Admission(
@@ -479,6 +496,11 @@ pub(crate) fn prepared_signature_block_attempt_error<E>(
                 original,
             ))
             | PreparedDecodeError::Scope(PreparedDecodeScopeError::Allocation(original)),
+        )
+        | PreparedSignatureBlockError::EvidenceAdmissions(
+            NposEvidenceAdmissionsCustodyError::ControlAllocation(
+                original @ PrepaidSharedError::Allocator { .. },
+            ),
         )
         | PreparedSignatureBlockError::PenaltyActions(
             NposPenaltyActionsCustodyError::ControlAllocation(
@@ -2305,6 +2327,74 @@ mod move_only_owner_tests;
 #[cfg(test)]
 #[path = "execution_attempt/physical_allocator_tests.rs"]
 mod physical_allocator_tests;
+
+#[cfg(test)]
+#[test]
+fn evidence_decode_retains_the_original_pool_or_physical_failure() {
+    use iroha_allocation::{AllocationBudget, ChargedBufferError, PrepaidSharedError};
+    use iroha_data_model::{
+        block::PreparedSignatureBlockError, consensus::NposEvidenceAdmissionsCustodyError as Cause,
+    };
+    let pool = AllocationBudget::new(8);
+    let held = pool.try_reserve_bytes(8).unwrap();
+    let original = pool.try_reserve_bytes(1).unwrap_err();
+    let classify = |cause| {
+        prepared_signature_block_attempt_error(
+            PreparedSignatureBlockError::EvidenceAdmissions(cause),
+            |reason| reason,
+        )
+    };
+    for cause in [
+        Cause::Buffer(ChargedBufferError::Admission(original.clone())),
+        Cause::ControlAdmission(original.clone()),
+    ] {
+        let ExecutionAttemptError::Deferred(retained) = classify(cause) else {
+            panic!("evidence capacity must defer")
+        };
+        assert_eq!(
+            retained.allocation_refusal(),
+            Some(&original),
+            "HC920 retain the exact evidence capacity refusal"
+        );
+    }
+    for cause in [
+        Cause::Buffer(ChargedBufferError::Allocator {
+            requested_bytes: 37,
+        }),
+        Cause::ControlAllocation(PrepaidSharedError::Allocator {
+            requested_bytes: 61,
+        }),
+    ] {
+        let ExecutionAttemptError::Deferred(retained) = classify(cause) else {
+            panic!("evidence allocator failure must defer")
+        };
+        assert!(retained.allocation_refusal().is_none());
+        let ivm::VMError::Deferred(VmDeferral::AllocatorDeferred(original)) =
+            retained.into_vm_error()
+        else {
+            panic!("lost physical evidence failure")
+        };
+        assert!(
+            matches!(
+                original.buffer_error(),
+                Some(ChargedBufferError::Allocator {
+                    requested_bytes: 37
+                })
+            ) || matches!(
+                original.shared_error(),
+                Some(PrepaidSharedError::Allocator {
+                    requested_bytes: 61
+                })
+            )
+        );
+    }
+    assert!(matches!(
+        classify(Cause::ForeignPool),
+        ExecutionAttemptError::Rejected(_)
+    ));
+    drop(held);
+    assert_eq!(pool.reserved_bytes(), 0);
+}
 
 #[cfg(test)]
 #[test]

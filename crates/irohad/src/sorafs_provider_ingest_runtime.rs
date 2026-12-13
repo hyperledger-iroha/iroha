@@ -204,6 +204,37 @@ pub(crate) fn compose_inert_completed_musubi_attestation_driver_v1(
     )
     .wrap_err("bind inert completed-Musubi provider-attestation effect pump")
 }
+/// Authenticated provider payload with a final, non-consuming publication check.
+pub trait ProviderIngestPayloadReaderV1: Read + Send {
+    /// Recheck source authority after authenticated EOF, just before publication.
+    /// This must not reopen the transport or reenter storage.
+    ///
+    /// # Errors
+    /// Returns an error when the source's authority can no longer be established.
+    fn check_publication(&mut self) -> io::Result<()>;
+}
+
+struct PublicationCheckedReader<R, F> {
+    inner: R,
+    check: F,
+}
+
+impl<R: Read, F> Read for PublicationCheckedReader<R, F> {
+    fn read(&mut self, output: &mut [u8]) -> io::Result<usize> {
+        self.inner.read(output)
+    }
+}
+
+impl<R, F> ProviderIngestPayloadReaderV1 for PublicationCheckedReader<R, F>
+where
+    R: Read + Send,
+    F: FnMut(&mut R) -> io::Result<()> + Send,
+{
+    fn check_publication(&mut self) -> io::Result<()> {
+        (self.check)(&mut self.inner)
+    }
+}
+
 /// Exact verified source material passed directly into local `SoraFS` storage.
 ///
 /// The reader may stream from a bounded authenticated transport or a
@@ -221,7 +252,7 @@ pub struct VerifiedProviderIngestPayloadV1 {
     /// Exact CAR build plan bound to `manifest`.
     pub plan: CarBuildPlan,
     /// Authenticated payload stream whose verification completes at exact EOF.
-    pub reader: Box<dyn Read + Send>,
+    pub reader: Box<dyn ProviderIngestPayloadReaderV1>,
 }
 impl fmt::Debug for VerifiedProviderIngestPayloadV1 {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -234,13 +265,31 @@ impl fmt::Debug for VerifiedProviderIngestPayloadV1 {
     }
 }
 impl VerifiedProviderIngestPayloadV1 {
-    /// Construct exact verified material without copying payload bytes.
+    /// Construct material whose transport verification ends at authenticated EOF.
     #[must_use]
     pub fn new(manifest: ManifestV1, plan: CarBuildPlan, reader: Box<dyn Read + Send>) -> Self {
+        Self::with_publication_check(manifest, plan, reader, |_| Ok(()))
+    }
+
+    /// Keep the actual contributing peers in the reader through the local commit.
+    /// No separate copy of the peer list can become stale during a source switch.
+    fn with_publication_check<R, F>(
+        manifest: ManifestV1,
+        plan: CarBuildPlan,
+        reader: R,
+        check: F,
+    ) -> Self
+    where
+        R: Read + Send + 'static,
+        F: FnMut(&mut R) -> io::Result<()> + Send + 'static,
+    {
         Self {
             manifest,
             plan,
-            reader,
+            reader: Box::new(PublicationCheckedReader {
+                inner: reader,
+                check,
+            }),
         }
     }
 }
@@ -1416,8 +1465,8 @@ fn current_provider_ingest_assignment_v1(
         completion: completion.clone(),
     })
 }
-struct DeadlineBoundedReaderV1 {
-    inner: Box<dyn Read + Send>,
+struct DeadlineBoundedReaderV1<R> {
+    inner: R,
     deadline: Instant,
     remaining: u64,
     terminal_state: DeadlineBoundedReaderTerminalStateV1,
@@ -1443,8 +1492,8 @@ enum DeadlineBoundedReaderTerminalStateV1 {
     Authenticated,
     Failed(io::ErrorKind),
 }
-impl DeadlineBoundedReaderV1 {
-    fn new(inner: Box<dyn Read + Send>, deadline: Instant, expected_bytes: u64) -> Self {
+impl<R: Read> DeadlineBoundedReaderV1<R> {
+    fn new(inner: R, deadline: Instant, expected_bytes: u64) -> Self {
         Self {
             inner,
             deadline,
@@ -1456,7 +1505,7 @@ impl DeadlineBoundedReaderV1 {
     }
     #[cfg(test)]
     fn new_with_clock(
-        inner: Box<dyn Read + Send>,
+        inner: R,
         timeout: Duration,
         expected_bytes: u64,
         clock: Arc<dyn Fn() -> Instant + Send + Sync>,
@@ -1531,7 +1580,7 @@ impl DeadlineBoundedReaderV1 {
         }
     }
 }
-impl Read for DeadlineBoundedReaderV1 {
+impl<R: Read> Read for DeadlineBoundedReaderV1<R> {
     fn read(&mut self, output: &mut [u8]) -> io::Result<usize> {
         if output.is_empty() {
             return Ok(0);
@@ -1598,6 +1647,30 @@ impl Drop for BlockingStoreJoinGuardV1 {
         }
     }
 }
+// The existing-object probe can also ingest a staged publisher session. Both
+// paths hold the same physical join guard through completion and cancellation
+// so the next lease holder cannot race a detached storage write.
+async fn run_storage_operation<T: Send + 'static>(
+    operation: impl FnOnce() -> std::result::Result<T, ProviderIngestLocalStorageErrorV1>
+    + Send
+    + 'static,
+) -> std::result::Result<T, ProviderIngestLocalStorageErrorV1> {
+    let unavailable = ProviderIngestLocalStorageErrorV1::Retryable;
+    let (sender, receiver) = tokio::sync::oneshot::channel();
+    let thread = crate::panic_recovery::spawn_thread_recoverable(
+        std::thread::Builder::new().name("sorafs-provider-ingest-store".to_owned()),
+        move || {
+            let _ = sender.send(operation());
+        },
+    )
+    .map_err(|_| unavailable)?;
+    let guard = BlockingStoreJoinGuardV1(Some(thread));
+    let result = receiver.await.map_err(|_| unavailable)?;
+    if !guard.join() {
+        return Err(unavailable);
+    }
+    result
+}
 impl ProviderIngestLocalStorageV1<VerifiedProviderIngestPayloadV1>
     for NativeProviderIngestLocalStorageV1
 {
@@ -1611,37 +1684,27 @@ impl ProviderIngestLocalStorageV1<VerifiedProviderIngestPayloadV1>
     > {
         let node = self.node.clone();
         let state = Arc::clone(&self.state);
-        Box::pin(async move {
-            crate::panic_recovery::join_recoverable(
-                crate::panic_recovery::spawn_blocking_recoverable(move || {
-                    let existing =
-                        verify_existing_manifest(&node, &authorization, musubi_archive.as_ref())?;
-                    if existing.is_some() {
-                        return Ok(existing);
-                    }
-                    let (revision, mut current_authority) = provider_ingest_authority_callback_v1(
-                        &state,
-                        &authorization,
-                        provider_ingest_unix_now_v1,
-                    )
-                    .map_err(|_| ProviderIngestLocalStorageErrorV1::Retryable)?;
-                    if node
-                        .ingest_staged_publisher_source(
-                            &authorization,
-                            revision,
-                            &mut current_authority,
-                        )
-                        .map_err(|error| classify_storage_error(&error))?
-                        .is_none()
-                    {
-                        return Ok(None);
-                    }
-                    verify_existing_manifest(&node, &authorization, musubi_archive.as_ref())
-                }),
+        Box::pin(run_storage_operation(move || {
+            let existing =
+                verify_existing_manifest(&node, &authorization, musubi_archive.as_ref())?;
+            if existing.is_some() {
+                return Ok(existing);
+            }
+            let (revision, mut current_authority) = provider_ingest_authority_callback_v1(
+                &state,
+                &authorization,
+                provider_ingest_unix_now_v1,
             )
-            .await
-            .map_err(|_| ProviderIngestLocalStorageErrorV1::Retryable)?
-        })
+            .map_err(|_| ProviderIngestLocalStorageErrorV1::Retryable)?;
+            if node
+                .ingest_staged_publisher_source(&authorization, revision, &mut current_authority)
+                .map_err(|error| classify_storage_error(&error))?
+                .is_none()
+            {
+                return Ok(None);
+            }
+            verify_existing_manifest(&node, &authorization, musubi_archive.as_ref())
+        }))
     }
     fn store(
         &self,
@@ -1661,38 +1724,23 @@ impl ProviderIngestLocalStorageV1<VerifiedProviderIngestPayloadV1>
             let operation_deadline = Instant::now()
                 .checked_add(operation_timeout)
                 .unwrap_or_else(Instant::now);
-            let (result_sender, result_receiver) = tokio::sync::oneshot::channel();
-            let thread = crate::panic_recovery::spawn_thread_recoverable(
-                std::thread::Builder::new().name("sorafs-provider-ingest-store".to_owned()),
-                move || {
-                    let result = (|| {
-                        let (_, mut current_authority) = provider_ingest_authority_callback_v1(
-                            &state,
-                            &authorization,
-                            provider_ingest_unix_now_v1,
-                        )
-                        .map_err(|error| classify_storage_backend_error(&error))?;
-                        store_verified_provider_payload_v1(
-                            &node,
-                            &authorization,
-                            musubi_archive.as_ref(),
-                            fetched,
-                            operation_deadline,
-                            &mut current_authority,
-                        )
-                    })();
-                    let _ = result_sender.send(result);
-                },
-            )
-            .map_err(|_| ProviderIngestLocalStorageErrorV1::Retryable)?;
-            let guard = BlockingStoreJoinGuardV1(Some(thread));
-            let result = result_receiver
-                .await
-                .map_err(|_| ProviderIngestLocalStorageErrorV1::Retryable)?;
-            if !guard.join() {
-                return Err(ProviderIngestLocalStorageErrorV1::Retryable);
-            }
-            result
+            run_storage_operation(move || {
+                let (_, mut current_authority) = provider_ingest_authority_callback_v1(
+                    &state,
+                    &authorization,
+                    provider_ingest_unix_now_v1,
+                )
+                .map_err(|error| classify_storage_backend_error(&error))?;
+                store_verified_provider_payload_v1(
+                    &node,
+                    &authorization,
+                    musubi_archive.as_ref(),
+                    fetched,
+                    operation_deadline,
+                    &mut current_authority,
+                )
+            })
+            .await
         })
     }
 }
@@ -1716,6 +1764,11 @@ fn store_verified_provider_payload_v1(
         &mut |reader| {
             reader.require_publishable().map_err(StorageError::Io)?;
             current_authority()?;
+            // CAR validation and syncing the staged files can outlive a peer's
+            // admission. Check the exact stream's contributors without reading again.
+            if let Err(error) = reader.inner.check_publication() {
+                return Err(StorageError::Io(reader.record_inner_failure(error)));
+            }
             reader.require_publishable().map_err(StorageError::Io)
         },
     );
@@ -1727,10 +1780,19 @@ fn store_verified_provider_payload_v1(
         Err(NodeStorageError::Storage(StorageError::ManifestExists { manifest_id })) => {
             match verify_existing_manifest(node, authorization, musubi_archive) {
                 Ok(Some(stored)) if stored.manifest_id() == manifest_id => Ok(stored),
-                Ok(Some(_) | None) => Err(ProviderIngestLocalStorageErrorV1::Permanent),
+                Ok(Some(_)) => Err(ProviderIngestLocalStorageErrorV1::Permanent),
+                // Another writer can hold the manifest reservation before it
+                // publishes. Recheck durable storage on the next bounded attempt.
+                Ok(None) => Err(ProviderIngestLocalStorageErrorV1::Retryable),
                 Err(error) => Err(error),
             }
         }
+        // The remote metadata's full-payload digest is first verifiable here.
+        // A bad source must not permanently disqualify the assignment. Preserve
+        // permanent failure for corrupt persisted metadata and post-admission errors.
+        Err(NodeStorageError::Storage(StorageError::ChunkStore(
+            ChunkStoreError::PayloadDigestMismatch,
+        ))) => Err(ProviderIngestLocalStorageErrorV1::Retryable),
         Err(error) => Err(classify_storage_error(&error)),
     }
 }

@@ -4978,8 +4978,6 @@ impl SoracloudRuntimeManager {
             }
             current
         };
-        self.write_service_materializations(&ready.snapshot, &ready.bundles, &view)?;
-        self.write_apartment_materializations(&ready.snapshot, &view)?;
         if inrou_hosting_available {
             self.refresh_local_inrou_host_capability_if_needed(
                 self.local_inrou_host_capability_refresh_candidate(&view),
@@ -4999,9 +4997,40 @@ impl SoracloudRuntimeManager {
     ) -> eyre::Result<bool> {
         let view = self.state.view();
         let current = self.runtime_reconcile_plan(&view, inrou_hosting_available)?;
-        if current.targets != reconciled || !self.inrou_workers_match_projection(&current) {
+        if current.targets != reconciled
+            || !self.inrou_workers_match_projection(
+                &current,
+                &view,
+                soracloud_runtime_observed_at_ms(),
+            )
+        {
             return Ok(false);
         }
+        // Workers consume the verified bundle and the in-memory launch plan.
+        // Materialize the resulting worker observations and all other services
+        // from the same view as the snapshot, once, after the handoff. The
+        // ledger may have added an unrelated service or apartment during boot.
+        self.write_service_materializations(&current.snapshot, &current.bundles, &view)?;
+        self.write_apartment_materializations(&current.snapshot, &view)?;
+        let latest = self.state.view();
+        if (current.snapshot.observed_height != committed_height(&latest)
+            || current.snapshot.observed_block_hash
+                != latest.latest_block_hash().map(|hash| hash.to_string()))
+            && self
+                .runtime_reconcile_plan(&latest, inrou_hosting_available)?
+                .targets
+                != reconciled
+        {
+            return Ok(false);
+        }
+        if !self.inrou_workers_match_projection(
+            &current,
+            &latest,
+            soracloud_runtime_observed_at_ms(),
+        ) {
+            return Ok(false);
+        }
+        drop(latest);
         let snapshot = current.snapshot;
         // A failed stop retains the old worker and every materialization it
         // owns. Prune only after attested shutdown and authority revalidation.
@@ -5020,7 +5049,24 @@ impl SoracloudRuntimeManager {
 
     // A persisted health row alone cannot resurrect a stopped revision, even
     // when a rollback visits its old materialization directory and replica slot.
-    fn inrou_workers_match_projection(&self, current: &RuntimeReconcilePlan) -> bool {
+    fn inrou_workers_match_projection(
+        &self,
+        current: &RuntimeReconcilePlan,
+        view: &StateView<'_>,
+        now_ms: u64,
+    ) -> bool {
+        // The plan already validated the local advert against every target.
+        // Its heartbeat can expire during materialization without a new block.
+        if !current.targets.is_empty()
+            && !self
+                .config
+                .local_validator_account_id
+                .as_ref()
+                .and_then(|id| view.world().soracloud_inrou_host_capabilities().get(id))
+                .is_some_and(|advert| advert.is_active_at(now_ms))
+        {
+            return false;
+        }
         let workers = self.hosted_http_workers.lock();
         let mut observed = 0;
         for plan in current
@@ -7561,7 +7607,7 @@ Some(runtime_error_summary(&error)),
         }
         command
             .arg("-append")
-            .arg(portable_vm_kernel_cmdline(profile))
+            .arg(portable_vm_kernel_cmdline(profile, &lease_disks))
             .arg("-nodefaults")
             .arg("-no-reboot")
             .arg("-display")
@@ -18262,11 +18308,22 @@ fn stage_portable_vm_bundle_block_device(
     Ok((bundle_path, exact_bytes))
 }
 #[cfg(any(target_os = "linux", test))]
-fn portable_vm_kernel_cmdline(profile: PortableVmGuestMachineProfile) -> String {
-    format!(
+fn portable_vm_kernel_cmdline(
+    profile: PortableVmGuestMachineProfile,
+    lease_disks: &[PortableVmLeaseDisk],
+) -> String {
+    let mut args = format!(
         "root=LABEL={} rw rootwait rootfstype=ext4 panic=1 quiet loglevel=0",
         profile.root_label
-    )
+    );
+    // The guest root can retain an enabled preparation unit across restarts.
+    // Only this boot's command line grants formatting for each exact disk UUID.
+    // The host rechecks the delegated descriptors before spawning QEMU.
+    for disk in lease_disks.iter().filter(|disk| disk.initialize_filesystem) {
+        write!(args, " inrou.mkfs={}", disk.filesystem_uuid)
+            .expect("writing to a string cannot fail");
+    }
+    args
 }
 #[cfg(any(target_os = "linux", test))]
 fn portable_vm_vcpu_count(
@@ -18880,6 +18937,15 @@ fn build_inrou_portable_network_config() -> String {
         "    dhcp6: false\n"
     ))
 }
+// The script itself may be cached on the persistent guest root. Require a
+// complete UUID argument from the running kernel before touching a blank disk.
+#[cfg(any(target_os = "linux", test))]
+const INROU_LEASE_FORMAT_BOOT_GUARD: &str = r#"    IFS= read -r boot_args < /proc/cmdline || exit 1
+    case " $boot_args " in
+      *" inrou.mkfs=$expected_uuid "*) ;;
+      *) echo "Inrou volume initialization not authorized for this boot" >&2; exit 1 ;;
+    esac
+"#;
 #[cfg(any(target_os = "linux", test))]
 fn build_inrou_user_data(
     cache_key: &HostedHttpWorkerCacheKey,
@@ -19302,6 +19368,7 @@ fn build_inrou_user_data(
                         prepare_script.push_str("    fi\n");
                         prepare_script.push_str("    ;;\n");
                         prepare_script.push_str("  2)\n");
+                        prepare_script.push_str(INROU_LEASE_FORMAT_BOOT_GUARD);
                         prepare_script.push_str(
                             "    mkfs.ext4 -F -E nodiscard -U \"$expected_uuid\" \"$expected_device\"\n",
                         );

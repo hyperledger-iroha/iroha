@@ -29,6 +29,7 @@ import org.hyperledger.iroha.sdk.testing.TestNetworkIds
 import org.hyperledger.iroha.sdk.tx.SignedTransaction
 import org.hyperledger.iroha.sdk.tx.SignedTransactionHasher
 import org.hyperledger.iroha.sdk.tx.norito.NoritoJavaCodecAdapter
+import org.hyperledger.iroha.sdk.tx.norito.SignedTransactionEncoder
 
 class TransactionSubmissionCompatibilityTest {
     @Test
@@ -457,12 +458,15 @@ class TransactionSubmissionCompatibilityTest {
             if (postResponses.isNotEmpty()) {
                 lastPostStatus = postResponses.removeFirst()
             }
-            return CompletableFuture.completedFuture(
-                TransportResponse.builder()
-                    .setStatusCode(lastPostStatus)
-                    .setBody(byteArrayOf())
-                    .build(),
-            )
+            val response = TransportResponse.builder().setStatusCode(lastPostStatus)
+            if (lastPostStatus == 202 && request.uri.path.endsWith("/v1/pipeline/transactions") &&
+                request.headers["Content-Type"]?.singleOrNull() == "application/x-norito"
+            ) {
+                val hash = SignedTransactionHasher.hashHex(SignedTransactionEncoder.decodeVersioned(request.body))
+                response.addHeader("x-iroha-entrypoint-hash", hash)
+                response.addHeader("x-iroha-signed-transaction-hash", hash)
+            }
+            return CompletableFuture.completedFuture(response.build())
         }
     }
 

@@ -224,7 +224,7 @@ import { createToriiCollections } from "./query/collections.js";
 import { decodeAssetMovementRow } from "./query/assetMovements.js";
 import { decodePage, decodePageText, stringifyRequestJson } from "./query/page.js";
 import { filterQueryText } from "./query/listQuery.js";
-import { decodeEventFrames } from "./toriiEventStream.js";
+import { decodeEventFrames, readSseEvents } from "./toriiEventStream.js";
 import { observeTransactionRejection, readExplorerTransactionRejection } from "./transactionRejectionObserver.js";
 export { SorafsOrderbookSubmissionAmbiguousError };
 export {
@@ -798,7 +798,7 @@ function responseUrlWithoutUserGetter(response, { optional = false } = {}) {
   return url;
 }
 
-function responseRedirectedWithoutUserGetter(response) {
+function responseRedirectedWithoutUserGetter(response, { optional = false } = {}) {
   let redirected;
   if (responseRedirectedGetter !== null) {
     try {
@@ -809,6 +809,7 @@ function responseRedirectedWithoutUserGetter(response) {
   }
   if (redirected === undefined) {
     const descriptor = objectGetOwnPropertyDescriptor(response, "redirected");
+    if (optional && !descriptor) return false;
     if (!descriptor || !("value" in descriptor)) {
       rejectType("Torii response redirected flag must be an own data property");
     }
@@ -818,6 +819,16 @@ function responseRedirectedWithoutUserGetter(response) {
     rejectType("Torii response redirected flag must be a boolean");
   }
   return redirected;
+}
+
+function requireDirectResponse(response, expectedUrl, context) {
+  if (responseRedirectedWithoutUserGetter(response, { optional: true })) {
+    rejectType(`${context} must not accept a redirected response`);
+  }
+  const url = responseUrlWithoutUserGetter(response, { optional: true });
+  if (url !== null && url !== expectedUrl.href) {
+    rejectType(`${context} URL differs from the configured endpoint`);
+  }
 }
 
 
@@ -5134,19 +5145,23 @@ export class ToriiClient {
       body: pipelinePayload,
       disableRetries: true,
       redirect: "error",
+      enforceFetchSignal: true,
       signal,
     };
     const path = "/v1/pipeline/transactions";
     const response = await this._request("POST", path, requestOptions);
+    try {
+      // A duplicate conflict can also start polling, so bind it before decoding.
+      requireDirectResponse(response, resolveBaseRelativeUrl(this._baseUrl, path), "transaction receipt");
+    } catch (error) {
+      cancelResponseBodyBestEffort(response, "misrouted transaction response");
+      throw error;
+    }
     await this._expectStatus(response, [202], {
       signal,
       decodeErrorEnvelope: decodeNegotiatedToriiErrorEnvelope,
     });
     try {
-      const url = responseUrlWithoutUserGetter(response, { optional: true });
-      if (url !== null && url !== resolveBaseRelativeUrl(this._baseUrl, path).href) {
-        rejectType("transaction receipt URL differs from the configured pipeline endpoint");
-      }
       requireSubmissionReceiptHeaders((name) => this._getHeader(response, name), expectedHash);
     } catch (error) {
       cancelResponseBodyBestEffort(response, "invalid transaction acknowledgement");
@@ -5224,6 +5239,7 @@ export class ToriiClient {
           body: batchPayload,
           disableRetries: true,
           redirect: "error",
+          enforceFetchSignal: true,
           signal,
         },
       );
@@ -5238,10 +5254,7 @@ export class ToriiClient {
     await this._expectStatus(response, [202, 207], { signal });
     let acceptedCount = null;
     try {
-      const url = responseUrlWithoutUserGetter(response, { optional: true });
-      if (url !== null && url !== resolveBaseRelativeUrl(this._baseUrl, path).href) {
-        rejectType("transaction batch response URL differs from the configured pipeline endpoint");
-      }
+      requireDirectResponse(response, resolveBaseRelativeUrl(this._baseUrl, path), "transaction batch response");
       if (this._getHeader(response, "x-iroha-reject-code") !== null) {
         rejectType("transaction batch acknowledgement contains an aggregate rejection code");
       }
@@ -5404,15 +5417,23 @@ export class ToriiClient {
 
   async _fetchTransactionStatus(normalizedHash, options = {}) {
     const { signal, scope } = options;
-    const response = await this._request(
-      "GET",
-      "/v1/pipeline/transactions/status",
-      {
-        params: { hash: normalizedHash, scope },
-        retryProfile: "pipeline",
-        signal,
-      },
-    );
+    const path = "/v1/pipeline/transactions/status";
+    const params = { hash: normalizedHash, scope };
+    const response = await this._request("GET", path, {
+      params,
+      retryProfile: "pipeline",
+      redirect: "error",
+      enforceFetchSignal: true,
+      signal,
+    });
+    try {
+      const expectedUrl = resolveBaseRelativeUrl(this._baseUrl, path);
+      expectedUrl.search = new URLSearchParams(params).toString();
+      requireDirectResponse(response, expectedUrl, "transaction status");
+    } catch (error) {
+      cancelResponseBodyBestEffort(response, "misrouted transaction status");
+      throw error;
+    }
     if (response.status === 404) {
       const { bytes } = await this._readBoundedResponseBytes(
         response,
@@ -5468,12 +5489,7 @@ export class ToriiClient {
     );
     return pollPipelineTransactionStatus({
       ...pollOptions,
-      subscribeAbort: (signal, interrupt) => {
-        throwIfAborted(signal);
-        const abort = () => interrupt(signalAbortReason(signal) ?? createAbortError());
-        addSignalAbortListener(signal, abort);
-        return () => removeSignalAbortListener(signal, abort);
-      },
+      subscribeAbort,
       read: (signal) => this.getTransactionStatus(normalizedHash, { signal, scope: "global" }),
       classify: (payload) => classifyPipelineTransactionStatusResolution(
         payload,
@@ -5555,6 +5571,7 @@ export class ToriiClient {
           params: { filter: `tx_hash = "${transactionHash}"` },
           signal,
           onOpen,
+          redirect: "error",
           canonicalAuth: this.#canonicalRequestAuth,
         }),
         "The transaction rejection stream",
@@ -5582,6 +5599,7 @@ export class ToriiClient {
           const durable = await readExplorerTransactionRejection(async () => {
             const response = await this._request("GET", `/v1/explorer/transactions/${transactionHash}`, {
               headers: JSON_ACCEPT_HEADERS, signal, canonicalAuth: this.#canonicalRequestAuth,
+              enforceFetchSignal: true,
             });
             await this._expectStatus(response, [200], { signal });
             return this._maybeBoundedJson(response, 64 * 1024, "transaction rejection detail", { signal });
@@ -9656,13 +9674,19 @@ export class ToriiClient {
       );
       const signal = attemptSignal.signal;
       try {
-        const response = await Reflect.apply(this._fetch, undefined, [url.toString(), {
+        if (options.enforceFetchSignal) throwIfAborted(signal);
+        const pending = Reflect.apply(this._fetch, undefined, [url.toString(), {
           ...init,
           // Give fetch a fresh header bag for each retry attempt. Reusing the
           // same object across retries can break native fetch implementations.
           headers: cloneHeadersForFetch(initHeaders),
           signal: signal ?? undefined,
         }]);
+        // Pipeline and streaming callers must be able to stop waiting even
+        // when a custom Fetch implementation ignores the abort signal.
+        const response = options.enforceFetchSignal
+          ? await waitForResponseWithSignal(pending, signal, "Torii")
+          : await pending;
         attemptSignal.cleanup();
         let responseStatus;
         try {
@@ -9932,13 +9956,15 @@ export class ToriiClient {
   async _buildHttpError(response, expected, options = {}) {
     const { bodyText, bodyJson, envelope = null, bytes } = await this._readErrorBody(response, options);
     const rejectCodeHeader = this._getHeader(response, "x-iroha-reject-code");
+    const status = responseStatusWithoutUserGetter(response);
+    const untypedConflict = status === 409 && options.decodeErrorEnvelope !== undefined;
     // A canonical envelope supplies its exact message and details rather than
     // a trimmed summary; the reject-code header keeps its usual precedence as `code`.
     const fields = envelope === null
-      ? { ...extractToriiErrorFields({ bodyText, bodyJson, rejectCodeHeader }), bodyText, bodyJson }
+      ? { ...extractToriiErrorFields({ bodyText, bodyJson, rejectCodeHeader, untypedConflict }), bodyText, bodyJson }
       : toriiErrorEnvelopeFields(envelope, bytes, rejectCodeHeader);
     return new ToriiHttpError({
-      status: responseStatusWithoutUserGetter(response),
+      status,
       statusText: responseStatusTextWithoutUserGetter(response),
       expected,
       ...fields,
@@ -10155,6 +10181,7 @@ export class ToriiClient {
       params,
       headers,
       signal,
+      enforceFetchSignal: true,
       retryProfile: "streaming",
       canonicalAuth: options.canonicalAuth,
       operatorSigningContext: options.operatorSigningContext,
@@ -10164,92 +10191,31 @@ export class ToriiClient {
     const self = this;
     return (async function* iterator() {
       const response = await self._request("GET", path, requestOptions);
-      await self._expectStatus(response, [200]);
-      options.onOpen?.();
-      const decoder = new TextDecoder("utf-8", {
-        fatal: options.strictUtf8 === true,
-      });
-      let buffer = "";
-      for await (const chunk of readBodyChunks(responseBodyWithoutUserGetter(response), signal)) {
-        buffer += decoder.decode(chunk, { stream: true });
-        const { events, remainder } = flushSseBuffer(buffer);
-        buffer = remainder;
-        for (const event of events) {
-          yield event;
-        }
-      }
-      buffer += decoder.decode();
-      if (buffer.length > 0) {
-        const { events } = flushSseBuffer(`${buffer}\n\n`);
-        for (const event of events) {
-          yield event;
-        }
-      }
-    })();
-  }
-
-  /**
-   * @template [T=unknown]
-   * @param {string} raw
-   * @returns {SseEvent<T> | null}
-   */
-  static _parseSseEvent(raw) {
-    const lines = raw.split(/\r?\n/);
-    let event = null;
-    let id = null;
-    let retry = null;
-    const dataLines = [];
-    for (const line of lines) {
-      if (!line || line.startsWith(":")) {
-        continue;
-      }
-      const colonIndex = line.indexOf(":");
-      const field = colonIndex === -1 ? line : line.slice(0, colonIndex);
-      let value = colonIndex === -1 ? "" : line.slice(colonIndex + 1);
-      if (value.startsWith(" ")) {
-        value = value.slice(1);
-      }
-      switch (field) {
-        case "event":
-          event = value || null;
-          break;
-        case "data":
-          dataLines.push(value);
-          break;
-        case "id":
-          id = value || null;
-          break;
-        case "retry": {
-          const parsed = Number(value);
-          if (numberIsFinite(parsed)) {
-            retry = parsed;
+      await self._expectStatus(response, [200], { signal });
+      const body = responseBodyWithoutUserGetter(response);
+      if (options.onOpen) {
+        // A rejection observer authorizes the POST only once it owns a reader
+        // on the requested filtered subscription.
+        try {
+          const expected = resolveBaseRelativeUrl(self._baseUrl, path);
+          expected.search = new URLSearchParams(params).toString();
+          requireDirectResponse(response, expected, "transaction rejection stream");
+          const mediaType = self._getHeader(response, "content-type")?.split(";", 1)[0].trim();
+          if (mediaType?.toLowerCase() !== "text/event-stream") {
+            rejectType("transaction rejection stream requires text/event-stream");
           }
-          break;
+          if (!body) rejectType("transaction rejection stream requires a readable body");
+        } catch (error) {
+          cancelResponseBodyBestEffort(response, error);
+          throw error;
         }
-        default:
-          break;
       }
-    }
-    if (dataLines.length === 0 && !event && !id) {
-      return null;
-    }
-    const rawData = dataLines.join("\n");
-    let data = rawData;
-    const trimmed = rawData.trim();
-    if (trimmed.length > 0) {
-      try {
-        data = JSON.parse(trimmed);
-      } catch {
-        data = rawData;
-      }
-    }
-    return {
-      event,
-      data,
-      id,
-      retry,
-      raw: rawData.length > 0 ? rawData : null,
-    };
+      if (!body) return;
+      yield* readSseEvents(body, {
+        signal, subscribeAbort, throwIfAborted,
+        fatal: options.strictUtf8 === true, onOpen: options.onOpen,
+      });
+    })();
   }
 
   _getHeader(response, name) {
@@ -16010,102 +15976,6 @@ const PROVER_REPORT_ITERATOR_OPTION_KEYS = (() => {
   return keys;
 })();
 
-/**
- * Yield the chunks of a streaming response body until it ends, the caller
- * aborts `signal`, or the consumer stops iterating. Aborting or leaving the
- * loop early cancels the body so the underlying connection is released.
- */
-async function* readBodyChunks(body, signal) {
-  if (!body) {
-    return;
-  }
-  throwIfAborted(signal);
-  if (typeof body.getReader === JS_TYPE_FUNCTION) {
-    const reader = body.getReader();
-    try {
-      yield* pumpBodyChunks(
-        () => reader.read(),
-        (reason) => bestEffortCleanup(() => reader.cancel?.(reason)),
-        signal,
-      );
-    } finally {
-      try {
-        reader.releaseLock?.();
-      } catch {
-        // Some custom readers do not implement lock release correctly.
-      }
-    }
-    return;
-  }
-  if (typeof body[Symbol.asyncIterator] === JS_TYPE_FUNCTION) {
-    const iterator = body[Symbol.asyncIterator]();
-    yield* pumpBodyChunks(
-      () => iterator.next(),
-      () => bestEffortCleanup(() => iterator.return?.()),
-      signal,
-    );
-    return;
-  }
-  rejectError("SSE response body is not async iterable");
-}
-
-function bestEffortCleanup(action) {
-  try {
-    Promise.resolve(action()).catch(() => {});
-  } catch {
-    // Cleanup must never replace the authoritative outcome.
-  }
-}
-
-async function* pumpBodyChunks(read, cancel, signal) {
-  let finished = false;
-  let rejectAbort;
-  const aborted = new Promise((_, reject) => {
-    rejectAbort = reject;
-  });
-  aborted.catch(() => {});
-  const onAbort = () => {
-    rejectAbort(signalAbortReason(signal) ?? createAbortError());
-    cancel(signalAbortReason(signal));
-  };
-  if (signal) addSignalAbortListener(signal, onAbort);
-  try {
-    while (true) {
-      const { done, value } = await Promise.race([read(), aborted]);
-      if (done) {
-        finished = true;
-        break;
-      }
-      if (value) {
-        yield value;
-      }
-    }
-  } finally {
-    if (signal) removeSignalAbortListener(signal, onAbort);
-    if (!finished) cancel();
-  }
-  throwIfAborted(signal);
-}
-
-function flushSseBuffer(buffer) {
-  /** @type {Array<SseEvent>} */
-  const events = [];
-  // eslint-disable-next-line no-constant-condition
-  while (true) {
-    const index = buffer.indexOf("\n\n");
-    if (index === -1) {
-      break;
-    }
-    const raw = buffer.slice(0, index);
-    buffer = buffer.slice(index + 2);
-    const parsed = ToriiClient._parseSseEvent(raw);
-    if (parsed) {
-      events.push(parsed);
-    }
-  }
-  return { events, remainder: buffer };
-}
-
 function toBuffer(value) {
   if (Buffer.isBuffer(value)) {
     return value;
@@ -16344,6 +16214,13 @@ function createAbortError() {
   return error;
 }
 
+function subscribeAbort(signal, interrupt) {
+  throwIfAborted(signal);
+  const abort = () => interrupt(signalAbortReason(signal) ?? createAbortError());
+  addSignalAbortListener(signal, abort);
+  return () => removeSignalAbortListener(signal, abort);
+}
+
 function throwIfAborted(signal) {
   if (!signal) {
     return;
@@ -16383,12 +16260,14 @@ function waitForPromiseWithSignal(promise, signal) {
 }
 
 function waitForResponseWithSignal(promise, signal, context) {
+  if (!signal) return promise;
   // Install disposal before observing cancellation: a custom fetch callback may
   // abort synchronously and still produce a response after the caller returns.
-  Promise.resolve(promise).then((response) => {
+  const pending = Promise.resolve(promise);
+  pending.then((response) => {
     if (signalIsAborted(signal)) cancelResponseBodyBestEffort(response, `${context} late response`);
   }, () => {});
-  return waitForPromiseWithSignal(promise, signal);
+  return waitForPromiseWithSignal(pending, signal);
 }
 
 const CONNECT_SID_BYTES = 32;

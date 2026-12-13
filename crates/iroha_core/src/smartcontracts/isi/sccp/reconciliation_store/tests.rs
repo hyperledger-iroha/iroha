@@ -79,7 +79,16 @@ fn reconciliation_record_invariants_reject_malformed_rates_and_keys() {
     assert!(!valid_record(&key, &record));
     record.rho = Some(SccpReconciliationRatioV1 {
         backing: 0,
+        denominator: 0,
+    });
+    assert!(!valid_record(&key, &record));
+    record.rho = Some(SccpReconciliationRatioV1 {
+        backing: 0,
         denominator: 1,
     });
     assert!(valid_record(&key, &record));
+    record.settled_face = 1;
+    assert!(valid_record(&key, &record));
+    record.settled_face = 2;
+    assert!(!valid_record(&key, &record));
 }

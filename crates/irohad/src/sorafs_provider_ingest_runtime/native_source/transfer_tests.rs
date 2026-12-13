@@ -202,3 +202,72 @@ fn loss_of_authority_during_fetch_clears_only_the_copied_bytes() {
     assert_eq!(bytes, [0, 0, 0, 9]);
     assert!(reader.read(&mut bytes).is_err());
 }
+
+#[test]
+fn rejected_metadata_consumes_retry_budget_even_when_another_peer_is_busy() {
+    use ProviderIngestSourceFetchErrorV1::{ContentRejected, Unavailable};
+    for (invalid, busy, expected) in [
+        (false, false, Unavailable),
+        (false, true, Unavailable),
+        (true, false, ContentRejected),
+        (true, true, ContentRejected),
+    ] {
+        let mut peers = SourcePeers {
+            candidates: candidates(),
+            deadline: Instant::now() + Duration::from_secs(30),
+            fetch: |_: &Url, wire: &SorafsAssignedSourceRequestV1, _: Instant| match wire
+                .source_provider[0]
+            {
+                3 if invalid => Ok(chunk(0, b"wrong response variant")),
+                4 if invalid => Err(ContentRejected),
+                5 if busy => Err(Unavailable),
+                _ => Err(rejected()),
+            },
+        };
+        assert_eq!(peers.verified(request(), Some).unwrap_err(), expected);
+    }
+}
+
+#[test]
+fn valid_frame_with_rejected_manifest_does_not_defer_as_unavailable() {
+    let mut peers = SourcePeers {
+        candidates: candidates(),
+        deadline: Instant::now() + Duration::from_secs(30),
+        fetch: |_: &Url, _: &SorafsAssignedSourceRequestV1, _: Instant| {
+            Ok(ProviderSourceResponseV1::Metadata(header()))
+        },
+    };
+    assert_eq!(
+        peers.verified(request(), |_| None::<()>).unwrap_err(),
+        ProviderIngestSourceFetchErrorV1::ContentRejected
+    );
+}
+
+#[test]
+fn contributor_revoked_after_authenticated_eof_cannot_publish() {
+    let permitted = Cell::new(true);
+    let peers = SourcePeers {
+        candidates: candidates(),
+        deadline: Instant::now() + Duration::from_secs(30),
+        fetch: |_: &Url, wire: &SorafsAssignedSourceRequestV1, _: Instant| match wire.chunk_index {
+            Some(0) => Ok(chunk(0, b"abc")),
+            Some(1) => Ok(chunk(1, b"def")),
+            _ => panic!("unexpected fetch"),
+        },
+    };
+    let mut reader = AssignedChunkReaderV1::new(peers, request(), header(), |_, ids| {
+        if !permitted.get() && ids.contains(&[3; 32]) {
+            Err(rejected())
+        } else {
+            Ok(())
+        }
+    });
+    let mut bytes = Vec::new();
+    reader.read_to_end(&mut bytes).unwrap();
+    assert_eq!(bytes, b"abcdef");
+    reader.check().unwrap();
+    permitted.set(false);
+    assert!(reader.check().is_err());
+    permitted.set(true);
+    assert!(reader.check().is_err());
+}

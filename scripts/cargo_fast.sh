@@ -694,15 +694,19 @@ fi
 printf '[cargo-fast] running:'
 printf ' %q' "${cargo_driver}" "${cargo_args[@]}"
 printf '\n'
-# Replace this shell so it never rereads a changed script after a long build.
 cd -- "${REPO_ROOT}"
 if [[ "${CARGO_FAST_TIMINGS:-0}" == 1 ]]; then
-	exec python3 -c '
-import json, subprocess, sys, time
-started = time.perf_counter()
-result = subprocess.run(sys.argv[1:])
-print("[cargo-fast-timings] " + json.dumps({"cargo_seconds": time.perf_counter() - started}), file=sys.stderr)
-sys.exit(result.returncode)
-' "${cargo_driver}" "${cargo_args[@]}"
+	# The system Python launcher on macOS sets SDKROOT and CPATH, invalidating
+	# native build scripts every time profiling switches to/from direct Cargo.
+	# Time the same command in Bash. Forward both streams live and capture only
+	# the timer's output, normalizing a locale-specific decimal comma for JSON.
+	TIMEFORMAT='%3R'
+	status=0
+	{
+		elapsed="$({ time command "${cargo_driver}" "${cargo_args[@]}" >&3 2>&4 3>&- 4>&-; } 2>&1)" || status=$?
+	} 3>&1 4>&2
+	printf '[cargo-fast-timings] {"cargo_seconds": %s}\n' "${elapsed/,/.}" >&2
+	exit "${status}"
 fi
+# Replace this shell so it never rereads a changed script after a long build.
 exec "${cargo_driver}" "${cargo_args[@]}"

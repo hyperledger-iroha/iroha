@@ -21,10 +21,14 @@ use iroha_data_model::{
 use super::*;
 use crate::privacy_engines::zk_x509::{
     engine::{
-        prepare_zk_x509_prover_input_v1, prove_zk_x509_credential_proof_v1_with_rng,
-        verify_zk_x509_credential_proof_v1,
+        ZkX509EngineErrorV1, prepare_zk_x509_prover_input_v1,
+        prove_zk_x509_credential_proof_v1_with_rng, verify_zk_x509_credential_proof_v1,
     },
     profile::ZK_X509_MAXIMUM_ENCODED_X5S1_BYTES_V1,
+    projection_air::{
+        ZK_X509_PROJECTION_HASH_BUFFER_BYTES_V1, ZkX509ProjectionAirErrorV1,
+        compile_zk_x509_projection_fixed_trace_v1,
+    },
 };
 
 fn materialize(tx: &SignedTransaction) -> (IrohaZkX509StarkP256StatementV1, &[u8], u32) {
@@ -58,14 +62,16 @@ fn materialize(tx: &SignedTransaction) -> (IrohaZkX509StarkP256StatementV1, &[u8
 
 /// Fix every signed field before proving. Only the proof occurrence can change
 /// between deriving the ordered intent and signing the completed transaction.
-fn maximum_carrier() -> (
+fn maximum_carrier(
+    algorithm: Algorithm,
+) -> (
     ZkX509ReleaseFixtureV1,
-    impl Fn(Vec<u8>) -> SignedTransaction,
+    impl Fn(Vec<u8>, NonZeroU32) -> SignedTransaction,
 ) {
     let mut fixture = build_zk_x509_release_fixture_v1(reference_statement_context_v1(), true)
         .expect("maximum certificate chain, disclosures and signed CRL");
     let keys: Vec<_> = (1..=16_u8)
-        .map(|i| KeyPair::from_seed(vec![i; 32], Algorithm::MlDsa87))
+        .map(|i| KeyPair::from_seed(vec![i; 32], algorithm))
         .collect();
     let policy = MultisigPolicy::new(
         16,
@@ -84,7 +90,7 @@ fn maximum_carrier() -> (
             slot_index: 0,
         },
     );
-    let sign = move |bytes| {
+    let sign = move |bytes, nonce| {
         let mut plan = SignedAttachmentPlanV1::new();
         plan.push_action(PlannedActionV1 {
             operation: ActionOperationV1::NativeInstruction(
@@ -109,7 +115,7 @@ fn maximum_carrier() -> (
         )
         .with_instructions([request.clone()]);
         builder.set_creation_time(Duration::from_secs(VALIDATION_TIME));
-        builder.set_nonce(NonZeroU32::MAX);
+        builder.set_nonce(nonce);
         builder.set_ttl(Duration::from_secs(60));
         builder
             .with_attachment_plan(plan)
@@ -119,7 +125,7 @@ fn maximum_carrier() -> (
     };
     // The deterministic fixture's leaf must attest to the actual wallet and
     // ordered intent. The fixed reference wallet's ownership signature is stale.
-    fixture.statement = materialize(&sign(vec![1])).0;
+    fixture.statement = materialize(&sign(vec![1], NonZeroU32::MAX)).0;
     fixture.witness.wallet_ownership_signature_rs =
         ownership_signature_v1(&p256_key(2).unwrap(), &fixture.statement).unwrap();
     (fixture, sign)
@@ -127,26 +133,69 @@ fn maximum_carrier() -> (
 
 #[test]
 fn maximum_carrier_ownership_binds_the_signed_intent() {
-    let (fixture, sign) = maximum_carrier();
+    let (fixture, sign) = maximum_carrier(Algorithm::MlDsa87);
     let witness = zeroize::Zeroizing::new(fixture.witness.encode_v1().unwrap());
-    let tx = sign(vec![2; 32]);
+    let tx = sign(vec![2; 32], NonZeroU32::MAX);
     let (statement, _, _) = materialize(&tx);
     assert_eq!(statement, fixture.statement);
-    prepare_zk_x509_prover_input_v1(
-        &statement,
-        &fixture.authoritative_state,
-        VALIDATION_TIME * 1_000,
-        &PrivacyConsensusLimitsV1::taira_default(),
-        &witness,
-    )
-    .expect("the certificate holder authorized this multisig wallet and intent");
+    let prepare = |input: &IrohaZkX509StarkP256StatementV1| {
+        prepare_zk_x509_prover_input_v1(
+            input,
+            &fixture.authoritative_state,
+            VALIDATION_TIME * 1_000,
+            &PrivacyConsensusLimitsV1::taira_default(),
+            &witness,
+        )
+    };
+    prepare(&statement).expect("the certificate holder authorized this multisig wallet and intent");
+
+    // The same sixteen signers can authorize another transaction, but cannot
+    // reuse the holder's authorization for a different ordered intent.
+    let changed = sign(vec![2; 32], NonZeroU32::MIN);
+    let (changed_statement, _, _) = materialize(&changed);
+    assert_ne!(
+        changed_statement.context.transaction_intent_digest,
+        statement.context.transaction_intent_digest
+    );
+    assert!(matches!(
+        prepare(&changed_statement),
+        Err(ZkX509EngineErrorV1::ReferenceRelation(
+            ZkX509RelationErrorV1::InvalidWalletOwnership
+        ))
+    ));
+}
+
+#[test]
+fn maximum_carrier_ownership_distinguishes_transport_from_projection_capacity() {
+    // Both carriers have sixteen valid signatures. The projection hashes the
+    // entire ownership message, including the canonical wallet account.
+    for algorithm in [Algorithm::MlDsa87, Algorithm::Ed25519] {
+        let (fixture, _) = maximum_carrier(algorithm);
+        let statement = &fixture.statement;
+        let message = derive_ownership_signing_message_v1(statement).unwrap();
+        let projection = compile_zk_x509_projection_fixed_trace_v1(statement);
+        eprintln!(
+            "X509_OWNERSHIP algorithm={algorithm} message={} capacity={ZK_X509_PROJECTION_HASH_BUFFER_BYTES_V1}",
+            message.len()
+        );
+        if algorithm == Algorithm::MlDsa87 {
+            assert!(message.len() > ZK_X509_PROJECTION_HASH_BUFFER_BYTES_V1);
+            assert!(matches!(
+                projection,
+                Err(ZkX509ProjectionAirErrorV1::Resource)
+            ));
+        } else {
+            assert!(message.len() <= ZK_X509_PROJECTION_HASH_BUFFER_BYTES_V1);
+            projection.expect("the 16-key Ed25519 wallet fits the fixed projection");
+        }
+    }
 }
 
 #[test]
 #[ignore = "optimized native maximum X.509 proof and independent signed transport verification"]
-fn native_maximum_proof_roundtrips_with_sixteen_mldsa87_signers() {
+fn native_maximum_proof_roundtrips_with_sixteen_ed25519_signers() {
     crate::test_support::require_no_debug_assertions("run with --release");
-    let (fixture, sign) = maximum_carrier();
+    let (fixture, sign) = maximum_carrier(Algorithm::Ed25519);
     let genesis = *fixture.statement.context.network_id.as_bytes();
     let limits = PrivacyConsensusLimitsV1::taira_default();
     let proof = {
@@ -162,8 +211,8 @@ fn native_maximum_proof_roundtrips_with_sixteen_mldsa87_signers() {
         )
         .expect("complete native maximum proof")
     };
-    assert_eq!(proof.len(), ZK_X509_MAXIMUM_ENCODED_X5S1_BYTES_V1 as usize);
-    let signed = sign(proof);
+    assert!(proof.len() <= ZK_X509_MAXIMUM_ENCODED_X5S1_BYTES_V1 as usize);
+    let signed = sign(proof, NonZeroU32::MAX);
     let frame = norito::encode_canonical(&signed).unwrap();
     let decoded: SignedTransaction = norito::decode_canonical(&frame).unwrap();
     assert_eq!(

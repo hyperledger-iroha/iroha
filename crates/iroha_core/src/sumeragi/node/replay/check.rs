@@ -547,8 +547,9 @@ fn check_replay_inner(
             Err(error) => return Err(ReplayCheckError::Start(Box::new(error))),
         }
     } else {
-        prepare_restored(prepare_inputs, restored, isolated)
-            .map_err(|error| ReplayCheckError::Start(Box::new(error)))?
+        let (prepared, _) = prepare_restored(prepare_inputs, restored, isolated)
+            .map_err(|error| ReplayCheckError::Start(Box::new(error)))?;
+        prepared
     };
     let Prepared {
         blocks,

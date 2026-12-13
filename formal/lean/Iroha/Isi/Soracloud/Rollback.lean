@@ -154,6 +154,7 @@ isi "soracloud::RollbackSoracloudService" where
     "crates/iroha_core/src/soracloud_runtime.rs::fn inrou_placement_record_at(",
     "crates/iroha_core/src/soracloud_runtime.rs::pub fn inrou_bundle_per_replica_storage_bytes(",
     "crates/iroha_data_model/src/soracloud/schema.rs::pub fn egress_window_for_slot(",
+    "crates/iroha_data_model/src/soracloud/schema.rs::pub fn has_revision_egress(",
     "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::fn require_service_operation(",
     "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::fn enforce_service_release_scope(",
     "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::fn verify_rollback_provenance(",

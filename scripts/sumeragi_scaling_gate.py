@@ -16,7 +16,11 @@ the load with ``iroha tx load``: an open-loop schedule at a fixed offered rate
 (warmup, drain, measurement, drain), every request StateApplied globally and on a local
 observer, with fixed-cadence resource captures of every validator (RSS, queue, Kura inventory,
 ``/status`` and ``/metrics`` bodies) by ``scripts/nexus/resource_probe_worker.py`` under the
-ten-run evidence ledger of ``scripts/nexus/resource_evidence_budget.py``.
+ten-run evidence ledger of ``scripts/nexus/resource_evidence_budget.py``. The two networks of
+each pair share fresh fixture identities independent of the recorded workload seed. The gate
+keeps generated signing material, configs and raw daemon logs in a private temporary directory
+outside the report. With ``--keep-state``, only the validators' state directories are moved to a
+separate private directory whose path is recorded in ``run.json``.
 
 Measurements (all exact rationals):
 
@@ -69,6 +73,7 @@ import shutil
 import stat
 import subprocess
 import sys
+import tempfile
 import time
 from dataclasses import dataclass
 from fractions import Fraction
@@ -744,7 +749,10 @@ def lanes_used(
             start = (original["record"].get("merged") or {}).get("height")
             end = (status["record"].get("merged") or {}).get("height")
             instance = original["instance"].get("instance")
-            if not instance or instance != status["instance"].get("instance"):
+            if (instance != status["instance"].get("instance")
+                    or original["instance"]["signer"] != status["instance"]["signer"]
+                    or original["record"]["committee"] != status["record"]["committee"]
+                    or original["record"]["incarnation"] != status["record"]["incarnation"]):
                 problems.append(f"lane {lane} changed instance on {peer}")
             if not (type(start) is int and type(end) is int and end > start >= 0):
                 problems.append(f"lane {lane} merged no new block on {peer} ({start} -> {end})")
@@ -1234,25 +1242,41 @@ class GateNetwork(soak.Localnet):
 
 
 def lane_instances_running(snapshot: Mapping[str, Any], lanes: int) -> bool:
-    """Whether every validator's ``/v1/sumeragi/lanes`` shows an unhalted instance of each of
-    the fixed lanes ``1..lanes`` (a validator that did not answer is not running them)."""
+    """Require all four signers of each distinct fixed lane in the universal data space."""
     expected = {str(lane) for lane in range(1, lanes)}
     if set(snapshot) != {f"peer{index}" for index in range(VALIDATORS)}:
         return False
+    pinned = {}
+    signers = set()
     for statuses in snapshot.values():
         if not isinstance(statuses, list) or len(statuses) != len(expected):
             return False
-        running = {
-            str(status["record"].get("lane"))
-            for status in statuses
-            if isinstance(status, Mapping)
-            and isinstance(status.get("record"), Mapping)
-            and isinstance(status.get("instance"), Mapping)
-            and status["instance"].get("halted") is None
-        }
-        if not expected <= running:
+        running = set()
+        peer_keys = set()
+        for status in statuses:
+            if not isinstance(status, Mapping):
+                return False
+            record, instance = status.get("record"), status.get("instance")
+            if not isinstance(record, Mapping) or not isinstance(instance, Mapping):
+                return False
+            lane, identifier = str(record.get("lane")), instance.get("instance")
+            signer, committee = instance.get("signer"), record.get("committee")
+            if (lane not in expected or instance.get("halted") is not None
+                    or record.get("dataspace") != LANE_DATASPACE or record.get("closing") is not None
+                    or not record.get("incarnation") or not isinstance(identifier, str)
+                    or not _HEX64_RE.fullmatch(identifier) or not isinstance(signer, str) or not signer
+                    or not isinstance(committee, list) or len(committee) != VALIDATORS
+                    or not any(isinstance(member, Mapping) and member.get("peer") == signer for member in committee)):
+                return False
+            identity = identifier, record["incarnation"], committee
+            if pinned.setdefault(lane, identity) != identity:
+                return False
+            running.add(lane)
+            peer_keys.add(signer)
+        if running != expected or (expected and len(peer_keys) != 1):
             return False
-    return True
+        signers.update(peer_keys)
+    return (not expected or len(signers) == VALIDATORS) and len({row[0] for row in pinned.values()}) == len(expected)
 
 
 def applied_lane_blocks(log_root: Path, lanes_snapshot: Mapping[str, Any], since_ms: float, until_ms: float) -> dict[str, int]:
@@ -1410,11 +1434,11 @@ def run_one(
     run_index: int,
     pair: int,
     variant: str,
+    pair_secret: str,
 ) -> dict[str, Any]:
     """Launch one fresh network, collect its load and return its run record."""
     directory = run_directory(out, pair, variant)
-    runtime = directory / "runtime"
-    runtime.mkdir(parents=True, exist_ok=False)
+    directory.mkdir(mode=0o700, parents=True, exist_ok=False)
     seed = pair_seed(options.seed_namespace, pair)
     lanes = LANES[variant]
     base_api = options.base_api_port + 10 * run_index
@@ -1433,7 +1457,8 @@ def run_one(
     }
     run_bins = dict(bins)
     run_bins["iroha3d"] = executable
-    net = GateNetwork(runtime, run_bins, VALIDATORS, f"scaling-{options.seed_namespace}-p{pair}", base_api, base_p2p)
+    runtime = Path(tempfile.mkdtemp(prefix="iroha-scaling-runtime-")).resolve()
+    net = GateNetwork(runtime, run_bins, VALIDATORS, pair_secret, base_api, base_p2p)
     load_window = (0.0, 0.0)
     try:
         ports = (*range(base_api, base_api + VALIDATORS), *range(base_p2p, base_p2p + VALIDATORS))
@@ -1445,7 +1470,7 @@ def run_one(
         for index in range(VALIDATORS):
             net.start(index)
         soak.wait_for_torii(net, timeout_s=300, max_restarts=0)
-        accounts = net.load_accounts(options.accounts, seed)
+        accounts = net.load_accounts(options.accounts, pair_secret)
         record["funding"] = net.register_and_fund(accounts, options.fund)
         record["accounts"] = [
             {"index": item["index"], "account_id": item["account_id"], "lane": lane_of_account(item["index"], lanes)}
@@ -1511,24 +1536,35 @@ def run_one(
     except subprocess.SubprocessError as error:
         # A timeout's default message can include key-generation arguments.
         record["failure"] = f"helper failed ({type(error).__name__})"
-    except (GateError, OSError, ValueError, RuntimeError) as error:
+    except GateError as error:
         record["failure"] = str(error)[-2000:]
+    except (OSError, ValueError, RuntimeError) as error:
+        # The shared launcher includes child stderr in its exceptions; do not publish it.
+        record["failure"] = f"localnet helper failed ({type(error).__name__})"
     finally:
         try:
-            net.stop_all()
+            try:
+                net.stop_all()
+            finally:
+                net.kill_everything()
+            if options.keep_state:
+                state = Path(tempfile.mkdtemp(prefix="iroha-scaling-state-", dir=runtime.parent))
+                record["state_directory"] = str(state)
+                for index in range(net.validators):
+                    source = net.state_dir(index)
+                    if source.is_dir():
+                        source.rename(state / net.node(index))
+            record["finished_at_ms"] = soak.now_ms()
+            finish_record(directory, record, options, load_window, net.log_dir)
         finally:
-            net.kill_everything()
-        if not options.keep_state:
-            # Durable state only (each peer's `nodes/peerN/state`); configs, keys and logs stay.
-            for index in range(net.validators):
-                shutil.rmtree(net.state_dir(index), ignore_errors=True)
-    record["finished_at_ms"] = soak.now_ms()
-    finish_record(directory, record, options, load_window)
+            shutil.rmtree(runtime)
     write_bounded_json(directory / "run.json", record, selected.run.run_receipt.max_bytes)
     return record
 
 
-def finish_record(directory: Path, record: dict[str, Any], options: Options, load_window: tuple[float, float]) -> None:
+def finish_record(
+    directory: Path, record: dict[str, Any], options: Options, load_window: tuple[float, float], log_root: Path
+) -> None:
     """Add resource, node-counter and lane observations of a finished run to its record."""
     geometry = options.geometry
     captures = directory / "captures"
@@ -1539,7 +1575,7 @@ def finish_record(directory: Path, record: dict[str, Any], options: Options, loa
     record["global_blocks_committed"] = committed_blocks(record.get("status_before") or {}, record.get("status_after") or {})
     variant = record["variant"]
     applied = (
-        applied_lane_blocks(directory / "runtime" / "logs", record.get("lanes_after") or {}, *load_window)
+        applied_lane_blocks(log_root, record.get("lanes_after") or {}, *load_window)
         if LANES[variant] > 1
         else {}
     )
@@ -1699,7 +1735,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--max-status-requests", type=int, default=64)
     parser.add_argument("--poll-interval-ms", type=int, default=100)
     parser.add_argument("--journal-capacity", type=int, default=4096)
-    parser.add_argument("--keep-state", action="store_true", help="keep the validators' state directories")
+    parser.add_argument("--keep-state", action="store_true", help="retain validator state privately outside the report")
     return parser
 
 
@@ -1780,10 +1816,13 @@ def run_gate(args: argparse.Namespace) -> int:
         f"sumeragi scaling gate: {options.pairs} pair(s), {options.offered_load_tps} tps offered, "
         f"{options.accounts} accounts, seed namespace {options.seed_namespace}, out {out}"
     )
+    pair_secrets = {pair: secrets.token_hex(32) for pair in range(1, options.pairs + 1)}
     for run_index, (pair, variant) in enumerate(run_order(options.pairs)):
         print(f"[{time.strftime('%H:%M:%S')}] pair {pair} {variant}: starting")
         try:
-            record = run_one(out, options, bins, executable, digests["iroha3d"], ledger, run_index, pair, variant)
+            record = run_one(
+                out, options, bins, executable, digests["iroha3d"], ledger, run_index, pair, variant, pair_secrets[pair]
+            )
         except GateError as error:
             # The run record itself could not be published; the verdict reports the run as missing.
             print(f"[{time.strftime('%H:%M:%S')}] pair {pair} {variant}: harness error: {error}", file=sys.stderr)

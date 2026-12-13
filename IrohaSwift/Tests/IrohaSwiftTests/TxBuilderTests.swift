@@ -2056,6 +2056,28 @@ final class TxBuilderTests: XCTestCase {
     }
 
     @available(iOS 15.0, macOS 12.0, *)
+    func testSubmitAndWaitChecksPollPrerequisitesBeforeSubmitting() async throws {
+        let stub = StubPipelineClient()
+        let sdk = IrohaSDK(toriiClient: stub, baseURL: URL(string: "https://example.test")!)
+        let envelope = SignedTransactionEnvelope(
+            norito: Data([1]), signedTransaction: Data([1]), payload: nil,
+            transactionHash: Data(repeating: 0xdd, count: 32)
+        )
+        do {
+            _ = try await sdk.submitAndWait(envelope: envelope, pollOptions: .init(maxAttempts: 0))
+            XCTFail("Invalid poll options must prevent submission")
+        } catch ToriiClientError.invalidPayload {
+            XCTAssertTrue(stub.submitted.isEmpty)
+        }
+        do {
+            _ = try await sdk.submitAndWait(envelope: envelope)
+            XCTFail("Missing REST client must prevent submission")
+        } catch IrohaSDKError.restClientUnavailable {
+            XCTAssertTrue(stub.submitted.isEmpty)
+        }
+    }
+
+    @available(iOS 15.0, macOS 12.0, *)
     func testSubmitAndWaitAsyncSucceeds() async throws {
         try requireEd25519Encoder()
         PipelineURLProtocol.reset()
@@ -2437,6 +2459,24 @@ final class TxBuilderTests: XCTestCase {
             )
             XCTAssertEqual(status.status.kind, "Applied", cachedKind)
             XCTAssertEqual(status.resolvedFrom, "state", cachedKind)
+        }
+    }
+
+    @available(iOS 15.0, macOS 12.0, *)
+    func testPollPipelineStatusDoesNotDispatchAfterDeadline() async throws {
+        PipelineURLProtocol.reset()
+        PipelineURLProtocol.configure(statuses: ["Queued", "Applied"])
+        let sdk = try makePipelineSDK()
+        do {
+            _ = try await sdk.pollPipelineStatus(
+                hashHex: Self.pipelineHash,
+                pollOptions: .init(pollInterval: 1, timeout: 0.25, maxAttempts: 2)
+            )
+            XCTFail("A second read would be past the deadline")
+        } catch PipelineStatusError.timeout(let hash, let attempts) {
+            XCTAssertEqual(hash, Self.pipelineHash)
+            XCTAssertEqual(attempts, 1)
+            XCTAssertEqual(PipelineURLProtocol.drainObservedPaths(), ["/v1/pipeline/transactions/status"])
         }
     }
 

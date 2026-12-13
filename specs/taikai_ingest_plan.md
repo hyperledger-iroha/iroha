@@ -116,6 +116,35 @@ TEST_NETWORK_BIN_IROHAD="$(cd "${CARGO_TARGET_DIR:-target}/debug" && pwd)/iroha3
 
 The network requirement makes a sandbox skip fail the test.
 
+### Decode a mirrored stream after losing the first operator
+
+The opt-in four-peer test requires Python with `pytest` and `blake3` and FFmpeg
+with libx264, CMAF, HLS and framehash support. Build all three tools from the
+same checkout. Run from the repository root.
+
+```sh
+cargo build --locked -p irohad --bin iroha3d -p iroha_cli --bin iroha \
+  -p sorafs_orchestrator --bin taikai_viewer \
+  --features sorafs_orchestrator/cli-orchestrator,sorafs_orchestrator/dev-tools
+bin="$(cd "${CARGO_TARGET_DIR:-target}/debug" && pwd -P)"
+PATH="$bin:$PATH" TEST_NETWORK_BIN_IROHAD="$bin/iroha3d" \
+  IROHA_TEST_REQUIRE_NETWORK=1 IROHA_RUN_IGNORED=1 \
+  cargo test --locked -p integration_tests --test consensus_and_da \
+  taikai_da::taikai_mirrored_cmaf_playback_after_ingress_loss \
+  -- --exact --ignored --nocapture --test-threads=1
+```
+
+Two CLI watchers publish 12 pre-encoded fragments across three checkpoints
+under one opening. The test stops the first peer, checks both sets of
+publisher witnesses and operator receipts, fetches manifests from the second
+peer and copies only the shards needed for repair. It withholds one data
+shard per fragment. After all peers stop, the viewer receives missing CAR
+paths and the private snapshots. FFmpeg compares all 720 decoded frames
+and presentation timestamps with the two source tracks. This checks media
+integrity and recovery. It does not measure real-time capture or capacity.
+
+### Anchor delivery
+
 To measure fragment delivery separately, run
 `cargo test -p iroha_torii --lib taikai_anchor_900_arrival_burst -- --ignored --nocapture`.
 The loopback test starts with 900 ready fragments and a 10 ms receiver

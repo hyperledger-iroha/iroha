@@ -79,23 +79,54 @@ original finite deadline. Synchronous encoding, queries and local Kura/log reads
 checked against that deadline; local file operations are not preemptible. The test
 cannot return success after expiry. Cleanup still runs after a failure.
 
+The maximum carrier exceeds the signed World route's per-block working set.
+At each shutdown the fixture opens peer zero's store read-only and replays
+a fresh isolated Strict copy from the original genesis. It checks the entire
+receipt and allowance inventories, the exact original carrier, 250,000
+remaining units, account balances and both supplies. The pre- and post-restart
+checks bind to the same H3 decision and receipt authenticated on every peer.
+Both replays share the original 120-second deadline.
+
+Successful `native_payment_audit` lines distinguish signed World reads
+(`source=world`) from the maximum case (`source=finality_cold_replay`).
+The latter has four peer observations and one independent reconstruction of
+their common decision per phase. A missing allowance prints `remaining=none`.
+An exhausted allowance prints `remaining=0`.
+
 ## Return accounting at the idle tip
+
+The ordinary paid and two-gateway cases check the original allowance against
+all four signed World snapshots before and after restart. The competing
+gateway's carrier may be unresolved or included at height two or three. If
+included, it must carry the exact second signature and a fee-free replay
+of the original success. The insufficient-funds case verifies absence of
+both a settlement receipt and an allowance after each paid rejection.
 
 The four-validator `native_payment_network::full_return::` cases exercise a
 250,000-unit full return and a 150,000-unit partial return on separate networks.
 Each checks the original 250,000-unit allowance at height two and its exact
 remaining principal (zero or 100,000) at height three. The signed World read
 binds the original transaction and remaining amount to the same certified cut
-as the account balances and fee supply. All peers must agree before and after
-restart. Recovery must preserve both successful receipts, both one-unit burns
+as the account balances and fee supply. It verifies the complete receipt set
+and checks that the reverse payment never opens a second allowance. All peers
+must agree before and after restart. Recovery must preserve both successful receipts, both one-unit burns
 and the single customer credit without a successor block.
 
 The certified-chain fixture in `native_payment_receipt.rs` also gives the
 receiver excess funds, races duplicate and conflicting parts with over-limit
 returns, then consumes the final 100,000 after restart. It compares the ledger,
-receipts, fees, allowance and execution results through replay. This fixture
-does not qualify the four-process or maximum-size runs. The latter keeps its
-original deadline and request sizes.
+receipts, fees, allowance and execution results through replay. A further
+one-unit part must fail even with spare receiver funds. Replay compares the
+complete set of allowance rows, including exhausted rows, and both asset supplies.
+
+The fee rollback case uses the fee asset for the payment itself. An attempt
+to spend all 102 units leaves no balance for the success fee. After rollback
+the payer has 101 and there is no receipt or allowance. After restart a
+100-unit payment succeeds. A signed full return then exhausts the receiver's
+fee balance and fails in the same way. Only its rejection fee survives.
+The receiver keeps 99, the original receipt stays intact and the full 100
+remains returnable. These certified-chain cases provide separate evidence
+from the four-process and maximum-size runs.
 
 ## Remaining private maximum boundary
 

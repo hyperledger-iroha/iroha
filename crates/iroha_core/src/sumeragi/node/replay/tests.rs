@@ -12,7 +12,7 @@ use iroha_test_samples::{ALICE_ID, ALICE_KEYPAIR, BOB_ID};
 use mv::storage::StorageReadOnly as _;
 use std::{collections::BTreeMap, num::NonZeroUsize, path::Path};
 
-fn store_config(path: &Path) -> config::Kura {
+pub(super) fn store_config(path: &Path) -> config::Kura {
     use iroha_config::{
         kura::{FsyncMode, InitMode},
         parameters::defaults,

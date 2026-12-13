@@ -15,11 +15,13 @@ import java.util.Base64
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.CompletionException
 import java.util.concurrent.Executor
-import java.util.concurrent.Executors
 import java.util.concurrent.ScheduledExecutorService
+import java.util.concurrent.ScheduledFuture
+import java.util.concurrent.ScheduledThreadPoolExecutor
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.function.Function
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import org.hyperledger.iroha.sdk.address.requireCanonicalI105Address
 import org.hyperledger.iroha.sdk.address.AccountAddress
 import org.hyperledger.iroha.sdk.address.algorithmForCurveId
@@ -137,9 +139,9 @@ class HttpClientTransport private constructor(
     private val pendingPolls = LinkedHashSet<CompletableFuture<Map<String, Any>>>()
     private val pendingFeeQuotes = LinkedHashSet<CompletableFuture<*>>()
     private val lazyScheduler = lazy {
-        Executors.newSingleThreadScheduledExecutor { r ->
+        ScheduledThreadPoolExecutor(1) { r ->
             Thread(r, "iroha-http-pipeline-poll").apply { isDaemon = true }
-        }
+        }.apply { removeOnCancelPolicy = true }
     }
     private val scheduler: ScheduledExecutorService by lazyScheduler
 
@@ -308,24 +310,27 @@ class HttpClientTransport private constructor(
 
     override fun waitForTransactionStatus(hashHex: String, options: PipelineStatusOptions?): CompletableFuture<Map<String, Any>> {
         ToriiRequestBuilder.requireTransactionHash(hashHex)
-        val resolved = PipelineStatusOptions.resolve(options)
-        val timeoutMillis = resolved.timeoutMillis
-        val deadline = if (timeoutMillis == null) {
-            Long.MAX_VALUE
-        } else {
-            val now = System.currentTimeMillis()
-            if (timeoutMillis > Long.MAX_VALUE - now) Long.MAX_VALUE else now + timeoutMillis
-        }
-        val future = CompletableFuture<Map<String, Any>>()
+        val poll = PipelinePoll(hashHex, PipelineStatusOptions.resolve(options))
+        val future = poll.result
         synchronized(lifecycleLock) {
             if (closed) {
                 future.completeExceptionally(IllegalStateException("HTTP client is closed"))
                 return future
             }
             pendingPolls.add(future)
+            poll.remainingNanos()?.let { remaining ->
+                poll.deadline = scheduler.schedule(poll::timeout, remaining, TimeUnit.NANOSECONDS)
+            }
         }
-        future.whenComplete { _, _ -> synchronized(lifecycleLock) { pendingPolls.remove(future) } }
-        pollPipelineStatus(hashHex, resolved, deadline, 0, null, future)
+        future.whenComplete { _, _ ->
+            synchronized(lifecycleLock) {
+                pendingPolls.remove(future)
+                poll.deadline?.cancel(false)
+                poll.waiting?.cancel(false)
+            }
+            poll.active?.cancel(false)
+        }
+        pollPipelineStatus(poll)
         return future
     }
 
@@ -2110,13 +2115,17 @@ class HttpClientTransport private constructor(
                 val statusCode = response.statusCode
                 val rejectCode = extractRejectCode(response)
                 val responseBody = HttpErrorMessageExtractor.extractMessage(response.body)
-                if (submissionOutcomeIsAmbiguous(statusCode)) {
+                val inconsistentAcceptance = statusCode == 202 &&
+                    (rejectCode != null || !response.matchesExternalTransaction(hashHex, request.uri))
+                if (submissionOutcomeIsAmbiguous(statusCode) || inconsistentAcceptance) {
                     val error = AmbiguousTransactionSubmissionException(
                         hashHex,
                         statusCode,
                         rejectCode,
                         responseBody,
-                        null,
+                        if (inconsistentAcceptance) {
+                            IllegalStateException("Torii acknowledgement does not confirm the signed transaction")
+                        } else null,
                     )
                     notifyFailure(request, error)
                     return@handle CompletableFuture<ClientResponse>().also {
@@ -2139,7 +2148,7 @@ class HttpClientTransport private constructor(
                     statusCode,
                     response.body,
                     response.message,
-                    extractEntrypointHash(response) ?: hashHex,
+                    hashHex,
                     rejectCode,
                 )
                 notifyResponse(request, clientResponse)
@@ -2189,38 +2198,65 @@ class HttpClientTransport private constructor(
     /** Attempt counter and last observed status carried between polls. */
     private class PollProgress(val attempts: Int, val lastPayload: Map<String, Any>?)
 
+    /** One monotonic timeout spans status reads and the intervals between them. */
+    private class PipelinePoll(val hashHex: String, val options: PipelineStatusOptions) {
+        val result = CompletableFuture<Map<String, Any>>()
+        private val started = System.nanoTime()
+        private val budget = options.timeoutMillis?.let { TimeUnit.MILLISECONDS.toNanos(it) }
+        @Volatile var progress = PollProgress(0, null)
+        @Volatile var active: CompletableFuture<TransportResponse>? = null
+        // Scheduled tasks are assigned and cancelled under lifecycleLock.
+        var deadline: ScheduledFuture<*>? = null
+        var waiting: ScheduledFuture<*>? = null
+
+        fun remainingNanos(): Long? = budget?.minus(System.nanoTime() - started)
+
+        fun timeout() {
+            val last = progress
+            result.completeExceptionally(TransactionTimeoutException(
+                "Transaction $hashHex did not reach a terminal status within the configured timeout",
+                hashHex, last.attempts, last.lastPayload,
+            ))
+        }
+
+        fun ended(): Boolean {
+            if (!result.isDone && (remainingNanos() ?: Long.MAX_VALUE) <= 0L) timeout()
+            return result.isDone
+        }
+    }
+
     /**
      * Poll until a terminal status. Synchronously completed requests (and zero intervals) loop here
      * instead of recursing, so long waits cannot overflow the stack; positive intervals hop to the
      * scheduler thread.
      */
-    private fun pollPipelineStatus(hashHex: String, options: PipelineStatusOptions, deadline: Long, attemptsSoFar: Int, lastPayload: Map<String, Any>?, future: CompletableFuture<Map<String, Any>>) {
-        var progress = PollProgress(attemptsSoFar, lastPayload)
-        while (!future.isDone) {
-            val configuredMaxAttempts = options.maxAttempts
-            if (configuredMaxAttempts != null && progress.attempts >= configuredMaxAttempts) {
-                future.completeExceptionally(TransactionTimeoutException("Transaction $hashHex did not reach a terminal status after ${progress.attempts} attempts", hashHex, progress.attempts, progress.lastPayload))
-                return
-            }
+    private fun pollPipelineStatus(poll: PipelinePoll) {
+        val future = poll.result
+        while (!poll.ended()) {
             val request = try {
                 ToriiRequestBuilder.buildStatusRequest(
                     config.baseUri(),
-                    hashHex,
+                    poll.hashHex,
                     config.requestTimeout(),
                     config.defaultHeaders(),
                     config.allowLocalDevelopmentHttp(),
-                )
+                ).also(::notifyRequest)
             } catch (error: RuntimeException) {
                 future.completeExceptionally(error)
                 return
             }
-            notifyRequest(request)
+            if (poll.ended()) return
             val responseFuture = executor.execute(request)
-            val current = progress
             if (!responseFuture.isDone) {
+                poll.active = responseFuture
+                // A timeout or cancellation may have raced with executor admission.
+                if (poll.ended()) {
+                    responseFuture.cancel(false)
+                    return
+                }
                 responseFuture.whenComplete { response, throwable ->
-                    val next = observePipelineStatus(hashHex, options, deadline, current, request, response, throwable, future)
-                    if (next != null) scheduleNextPoll(hashHex, options, deadline, next, future)
+                    poll.active = null
+                    if (observePipelineStatus(poll, request, response, throwable)) scheduleNextPoll(poll)
                 }
                 return
             }
@@ -2229,39 +2265,49 @@ class HttpClientTransport private constructor(
             } catch (error: Throwable) {
                 null to error
             }
-            val next = observePipelineStatus(hashHex, options, deadline, current, request, outcome.first, outcome.second, future) ?: return
-            if (options.intervalMillis > 0L) {
-                scheduleNextPoll(hashHex, options, deadline, next, future)
+            if (!observePipelineStatus(poll, request, outcome.first, outcome.second)) return
+            if (poll.options.intervalMillis > 0L) {
+                scheduleNextPoll(poll)
                 return
             }
-            progress = next
         }
     }
 
-    /** Settle [future] on a terminal or failed observation; otherwise return the next progress. */
+    /** Return true only when the observation warrants another read. */
     private fun observePipelineStatus(
-        hashHex: String,
-        options: PipelineStatusOptions,
-        deadline: Long,
-        progress: PollProgress,
+        poll: PipelinePoll,
         request: TransportRequest,
         response: TransportResponse?,
         throwable: Throwable?,
-        future: CompletableFuture<Map<String, Any>>,
-    ): PollProgress? {
+    ): Boolean {
+        val hashHex = poll.hashHex
+        val future = poll.result
+        val options = poll.options
         try {
-            if (future.isDone) return null
-            if (throwable != null) { val cause = unwrapCompletion(throwable); notifyFailure(request, cause); future.completeExceptionally(cause); return null }
+            if (poll.ended()) return false
+            if (throwable != null) { val cause = unwrapCompletion(throwable); notifyFailure(request, cause); future.completeExceptionally(cause); return false }
             response!!
             val configuredMaxAttempts = options.maxAttempts
-            val clientResponse = ClientResponse(response.statusCode, response.body, response.message, null, extractRejectCode(response))
+            val statusCode = response.statusCode
+            if (statusCode == 200 || statusCode == 404) {
+                check(response.matchesTransactionRequestUri(request.uri)) {
+                    "Pipeline status response must come from the requested URI without redirects"
+                }
+            }
+            val body = response.body
+            if (statusCode == 404) {
+                val contentType = response.headers["content-type"]?.singleOrNull()
+                check(contentType != null && isUnambiguousApplicationJson(contentType) &&
+                    PipelineStatusExtractor.isGlobalStatusMiss(body, hashHex)
+                ) { "Pipeline status HTTP 404 must identify the requested transaction hash and global scope" }
+            }
+            val clientResponse = ClientResponse(statusCode, body, response.message, null, extractRejectCode(response))
             notifyResponse(request, clientResponse)
-            val statusCode = clientResponse.statusCode
-            if (statusCode != 200 && statusCode != 404) { future.completeExceptionally(buildPipelineStatusHttpException(hashHex, response)); return null }
+            if (statusCode != 200 && statusCode != 404) { future.completeExceptionally(buildPipelineStatusHttpException(hashHex, response)); return false }
             val payload =
                 if (statusCode == 404) null
                 else parsePipelineStatusPayload(clientResponse.body)
-            val nextAttempts = progress.attempts + 1
+            val nextAttempts = poll.progress.attempts + 1
             val statusLiteral =
                 if (payload == null) null
                 else PipelineStatusExtractor.requireAuthoritativeStatus(payload, hashHex)
@@ -2270,30 +2316,31 @@ class HttpClientTransport private constructor(
             val isFailure =
                 (statusLiteral == "Rejected" || statusLiteral == "Expired") &&
                     isStateResolved
+            poll.progress = PollProgress(nextAttempts, payload)
             emitPipelineStatusTelemetry(request, hashHex, statusLiteral, isSuccess, isFailure, nextAttempts)
-            if (options.observer != null) { try { options.observer.onStatus(statusLiteral ?: "", payload ?: emptyMap(), nextAttempts) } catch (observerError: RuntimeException) { future.completeExceptionally(observerError); return null } }
-            if (isSuccess) { future.complete(payload); return null }
-            if (isFailure) { future.completeExceptionally(TransactionStatusException(hashHex, statusLiteral, payload)); return null }
-            if (configuredMaxAttempts != null && nextAttempts >= configuredMaxAttempts) { future.completeExceptionally(TransactionTimeoutException("Transaction $hashHex did not reach a terminal status after $nextAttempts attempts", hashHex, nextAttempts, payload)); return null }
-            if (deadline != Long.MAX_VALUE && System.currentTimeMillis() >= deadline) { future.completeExceptionally(TransactionTimeoutException("Transaction $hashHex did not reach a terminal status within the configured timeout", hashHex, nextAttempts, payload)); return null }
-            return PollProgress(nextAttempts, payload)
+            options.observer?.onStatus(statusLiteral ?: "", payload ?: emptyMap(), nextAttempts)
+            if (poll.ended()) return false
+            if (isSuccess) { future.complete(payload); return false }
+            if (isFailure) { future.completeExceptionally(TransactionStatusException(hashHex, statusLiteral, payload)); return false }
+            if (configuredMaxAttempts != null && nextAttempts >= configuredMaxAttempts) { future.completeExceptionally(TransactionTimeoutException("Transaction $hashHex did not reach a terminal status after $nextAttempts attempts", hashHex, nextAttempts, payload)); return false }
+            return true
         } catch (e: Exception) {
             if (!future.isDone) future.completeExceptionally(e)
-            return null
+            return false
         }
     }
 
-    private fun scheduleNextPoll(hashHex: String, options: PipelineStatusOptions, deadline: Long, progress: PollProgress, future: CompletableFuture<Map<String, Any>>) {
-        if (future.isDone) return
-        val interval = options.intervalMillis
+    private fun scheduleNextPoll(poll: PipelinePoll) {
+        if (poll.ended()) return
+        val interval = poll.options.intervalMillis
         if (interval <= 0L) {
-            pollPipelineStatus(hashHex, options, deadline, progress.attempts, progress.lastPayload, future)
+            pollPipelineStatus(poll)
             return
         }
         synchronized(lifecycleLock) {
-            if (closed || future.isDone) return
-            scheduler.schedule(
-                { pollPipelineStatus(hashHex, options, deadline, progress.attempts, progress.lastPayload, future) },
+            if (closed || poll.result.isDone) return
+            poll.waiting = scheduler.schedule(
+                { pollPipelineStatus(poll) },
                 interval,
                 TimeUnit.MILLISECONDS,
             )
@@ -3863,3 +3910,17 @@ class HttpClientTransport private constructor(
         }
     }
 }
+
+/** Reject redirects and any reported destination that conflicts with the requested transaction URL. */
+private fun TransportResponse.matchesTransactionRequestUri(requestUri: URI): Boolean {
+    if (redirected) return false
+    // OkHttp reports the URL it sent, which omits explicit default ports such as HTTPS :443.
+    return finalUri == null || finalUri == requestUri || finalUri == requestUri.toHttpUrlOrNull()?.toUri()
+}
+
+/** Bind the acknowledgement to the submitted intent and any reported network destination. */
+internal fun TransportResponse.matchesExternalTransaction(hashHex: String, submissionUri: URI): Boolean =
+    matchesTransactionRequestUri(submissionUri) &&
+        headers["x-iroha-entrypoint-hash"]?.singleOrNull() == hashHex &&
+        headers["x-iroha-signed-transaction-hash"]?.singleOrNull() == hashHex &&
+        !headers.containsKey("x-iroha-reject-code")

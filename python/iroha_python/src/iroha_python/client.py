@@ -50,7 +50,10 @@ from iroha_torii_client._strict_json_response import (
     read_bounded_identity_response,
 )
 from iroha_torii_client.orderbook_submission import response_header as _submission_header
-from iroha_torii_client.transaction_submission import TRANSACTION_SUBMISSION_MAX_RESPONSE_BYTES_V1
+from iroha_torii_client.transaction_submission import (
+    TRANSACTION_SUBMISSION_MAX_RESPONSE_BYTES_V1,
+    TRANSACTION_SUBMISSION_ROUTE_V1,
+)
 from iroha_torii_client.canonical_request_v1 import (
     require_zero_retry_adapter as _require_zero_retry_adapter,
 )
@@ -11105,6 +11108,44 @@ def _extract_torii_client_section(config: Optional[Mapping[str, Any]]) -> Mappin
     return config
 
 
+def _pipeline_request_target(
+    session: requests.Session, method: str, url: str, params: Mapping[str, Any]
+) -> tuple[str, Dict[str, Any]]:
+    """Bind adapter selection and response checks to the same query Requests sends."""
+
+    merged = requests.sessions.merge_setting(params, getattr(session, "params", None))
+    # Preparing the expected URL must not consume a single-use sequence before
+    # dispatch. Pass the materialized values back as explicit request parameters.
+    query = {
+        key: tuple(value)
+        if isinstance(value, Iterable) and not isinstance(value, (str, bytes))
+        else value
+        for key, value in merged.items()
+    }
+    endpoint = requests.Request(method, url, params=query).prepare().url
+    if not endpoint:
+        raise ValueError("pipeline request has no URL")
+    if endpoint != url:
+        # _request checks the bare URL. A more specific adapter can be mounted
+        # on a normalized origin or a URL prefix that includes the query.
+        _require_zero_retry_adapter(session, endpoint)
+    return endpoint, query
+
+
+def _require_pipeline_response_endpoint(
+    response: requests.Response, endpoint: str, context: str
+) -> None:
+    """Reject misrouted responses before interpreting success or error evidence."""
+
+    try:
+        url = getattr(response, "url", None)
+        if getattr(response, "history", None) or (url is not None and url != endpoint):
+            raise RuntimeError(f"{context} did not come from the pipeline endpoint")
+    except BaseException:
+        response.close()
+        raise
+
+
 def _normalize_public_pipeline_status(payload: Any, expected_hash: str) -> Dict[str, Any]:
     """Validate and copy the metadata-only public pipeline response."""
 
@@ -11148,8 +11189,8 @@ def _normalize_public_pipeline_status(payload: Any, expected_hash: str) -> Dict[
     status: Dict[str, Any] = {"kind": kind}
     if "block_height" in status_value:
         block_height = status_value["block_height"]
-        if isinstance(block_height, bool) or not isinstance(block_height, int) or block_height <= 0:
-            raise ValueError(f"{context}.status.block_height must be a positive integer")
+        if type(block_height) is not int or not 0 < block_height < 1 << 64:
+            raise ValueError(f"{context}.status.block_height must be a positive u64")
         status["block_height"] = block_height
 
     scope = _require_exact_non_empty_string(payload.get("scope"), f"{context}.scope")
@@ -12195,17 +12236,28 @@ class ToriiClient(
         if expected_hash is not None and not hmac.compare_digest(hash_hex, expected_hash):
             raise ValueError("signed transaction hash does not match the supplied envelope hash")
         self._ensure_data_model_validation()
+        # Session state can change during preflight. Digest auth and response
+        # hooks can resend a POST even with adapter retries and redirects off.
+        _reject_session_route_secrets(self._session)
+        if any(getattr(self._session, "hooks", {}).values()):
+            raise ValueError("transaction submission forbids session response hooks")
+        endpoint, query = _pipeline_request_target(
+            self._session, "POST", self._base_url + TRANSACTION_SUBMISSION_ROUTE_V1, {}
+        )
         response = self._request(
             "POST",
-            "/v1/pipeline/transactions",
+            TRANSACTION_SUBMISSION_ROUTE_V1,
+            params=query or None,
             data=payload,
             headers={
                 "Content-Type": "application/x-norito",
                 "Accept": "application/x-norito, application/json",
+                "Accept-Encoding": "identity",
             },
             allow_retry=False,
             stream=True,
         )
+        _require_pipeline_response_endpoint(response, endpoint, "transaction acknowledgment")
         self._expect_status(
             response,
             {202},
@@ -12213,12 +12265,22 @@ class ToriiClient(
         )
         context = "transaction submission"
         limit = TRANSACTION_SUBMISSION_MAX_RESPONSE_BYTES_V1
+        try:
+            if _submission_header(response, "x-iroha-reject-code", context) is not None:
+                raise RuntimeError("transaction HTTP 202 contains contradictory rejection evidence")
+            for name in ("x-iroha-entrypoint-hash", "x-iroha-signed-transaction-hash"):
+                if _submission_header(response, name, context) != hash_hex:
+                    raise RuntimeError(f"{context} {name} does not match the signed transaction")
+            encoding = _submission_header(response, "Content-Encoding", context)
+            if encoding is not None and encoding.lower() != "identity":
+                raise RuntimeError("transaction acknowledgment must use identity Content-Encoding")
+            declared_length = _submission_header(response, "Content-Length", context)
+        except BaseException:
+            response.close()
+            raise
         body = _read_bounded_response_body(response, limit, context)
-        if _submission_header(response, "x-iroha-reject-code", context) is not None:
-            raise RuntimeError("transaction HTTP 202 contains contradictory rejection evidence")
-        for name in ("x-iroha-entrypoint-hash", "x-iroha-signed-transaction-hash"):
-            if _submission_header(response, name, context) != hash_hex:
-                raise RuntimeError(f"{context} {name} does not match the signed transaction")
+        if declared_length is not None and declared_length != str(len(body)):
+            raise RuntimeError("transaction acknowledgment Content-Length does not match its body")
         if not body:
             # A proxy can preserve admission even when it cannot sign a receipt.
             return None
@@ -16048,14 +16110,19 @@ class ToriiClient(
             "get_transaction_status.hash_hex",
         )
         scope = _normalize_transaction_status_scope(scope, "get_transaction_status.scope")
+        path = "/v1/pipeline/transactions/status"
+        endpoint, params = _pipeline_request_target(
+            self._session, "GET", self._base_url + path, {"hash": normalized_hash, "scope": scope}
+        )
         response = self._request(
             "GET",
-            "/v1/pipeline/transactions/status",
-            params={"hash": normalized_hash, "scope": scope},
+            path,
+            params=params,
             headers={"Accept": "application/json"},
             timeout=timeout,
             stream=True,
         )
+        _require_pipeline_response_endpoint(response, endpoint, "transaction status")
         self._expect_status(response, {200, 404})
         if response.status_code == 404:
             envelope = self._bounded_strict_json_object_response(
@@ -16221,13 +16288,22 @@ class ToriiClient(
             if request_timeout is not None and self._timeout is not None:
                 request_timeout = min(self._timeout, request_timeout)
             attempts += 1
-            payload = self.get_transaction_status(
+            observation = self.get_transaction_status(
                 normalized_hash,
                 scope="global",
                 timeout=request_timeout,
             )
-            status = _extract_pipeline_status_kind(payload)
             remaining_seconds()
+            # A custom reader can reuse its mappings. Bind this observation to
+            # the requested hash and snapshot it before notifying the observer.
+            payload = None
+            if observation is not None:
+                payload = _normalize_public_pipeline_status(observation, normalized_hash)
+                if payload["scope"] != "global":
+                    raise ValueError(
+                        "transaction status response.scope must be exactly global while waiting"
+                    )
+            status = _extract_pipeline_status_kind(payload)
 
             if on_status is not None:
                 # Keep observer edits separate from the evidence used for finality.
@@ -16235,10 +16311,6 @@ class ToriiClient(
                 remaining_seconds()
 
             if payload is not None:
-                if payload["scope"] != "global":
-                    raise ValueError(
-                        "transaction status response.scope must be exactly global while waiting"
-                    )
                 authoritative_status = (
                     status if payload["resolved_from"] == "state" else None
                 )

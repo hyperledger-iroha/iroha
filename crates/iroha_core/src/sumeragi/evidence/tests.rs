@@ -244,6 +244,79 @@ fn observer_pool_is_charged_and_refusal_preserves_original_source() {
 }
 
 #[test]
+fn proposal_preserves_original_evidence_backing_and_refunds_after_last_clone() {
+    use iroha_data_model::consensus::{NposConsensusEffects, NposEvidenceAdmissions};
+    use norito::codec::{DecodeAll, Encode};
+
+    let mut chain = chain();
+    chain.commit(Vec::new());
+    let native = conflict(&chain, 2);
+    let state = chain.state();
+    let budget = state.evidence_preparation_budget();
+    assert!(observe(state, &native).unwrap());
+    let held = budget.reserved_bytes();
+    let capture = || pending_evidence_admissions(state, 3, state.state_view_generation()).unwrap();
+    let selected = capture();
+    let frame = selected[0].native_frame().as_ptr();
+    let array = selected.as_slice().as_ptr();
+    let bytes = selected.0.allocation_bytes().unwrap();
+    let layout = NposEvidenceAdmissions::allocation_layout();
+    let original = NposConsensusEffects {
+        evidence_admissions: selected.into_proposal(budget).unwrap(),
+        ..Default::default()
+    };
+    assert!(
+        original.evidence_admissions.admitted_to(budget),
+        "HC918 the proposal must retain its original evidence charges"
+    );
+    assert_eq!(budget.reserved_bytes(), held + bytes + layout.size());
+    let encoded = original.encode();
+    let wire = NposConsensusEffects::decode_all(&mut encoded.as_slice()).unwrap();
+    assert_eq!(wire, original);
+    assert!(!wire.evidence_admissions.admitted_to(budget));
+    let mut shared = None;
+    assert_eq!(
+        crate::test_allocations::allocations_during(|| shared = Some(original.clone())),
+        0
+    );
+    let shared = shared.unwrap();
+    assert!(NposEvidenceAdmissions::ptr_eq(
+        &original.evidence_admissions,
+        &shared.evidence_admissions
+    ));
+    drop(original);
+    assert_eq!(shared.evidence_admissions.as_slice().as_ptr(), array);
+    assert_eq!(shared.evidence_admissions[0].native_frame().as_ptr(), frame);
+    assert_eq!(budget.reserved_bytes(), held + bytes + layout.size());
+    drop(shared);
+    assert_eq!(budget.reserved_bytes(), held);
+
+    let graph = capture();
+    let limit = budget.limit_bytes();
+    budget.set_limit_bytes(held + bytes + layout.size() - 1);
+    let refusal = graph.into_proposal(budget).unwrap_err();
+    assert!(refusal.release_wait().is_some());
+    assert_eq!(budget.reserved_bytes(), held);
+    budget.set_limit_bytes(limit);
+    let graph = capture();
+    let (result, injected) =
+        crate::test_allocations::refuse_one_layout_during(layout, || graph.into_proposal(budget));
+    assert!(injected);
+    assert_eq!(
+        result.unwrap_err(),
+        EvidencePreparationError::Allocator {
+            requested_bytes: layout.size()
+        }
+    );
+    assert_eq!(budget.reserved_bytes(), held);
+    let retry = capture().into_proposal(budget).unwrap();
+    assert_eq!(retry, wire.evidence_admissions);
+    drop(retry);
+    assert_eq!(budget.reserved_bytes(), held);
+    assert!(!observe(state, &native).unwrap());
+}
+
+#[test]
 fn captured_admission_uses_the_original_parent_even_after_successor_admission() {
     let mut chain = chain();
     chain.commit(Vec::new());
@@ -333,6 +406,49 @@ fn original_carrier_admits_then_finality_terminalizes_exact_parent_evidence() {
     drop(view);
     validate_persisted_records(chain.state()).unwrap();
 }
+#[test]
+fn committed_root_observations_release_local_frames_without_requeueing_replays() {
+    let mut chain = chain();
+    chain.commit(Vec::new());
+    let native = conflict(&chain, 2);
+    let NativeEvidence::ConflictingCertificates(first, second) = &native else {
+        unreachable!()
+    };
+    let replay = NativeEvidence::ConflictingCertificates(second.clone(), first.clone());
+    let key = evidence_key(&Evidence::from_native(&native).unwrap());
+    assert!(observe(chain.state(), &native).unwrap());
+    chain.commit(Vec::new());
+    for expected in [
+        EvidencePenaltyStatus::Pending,
+        EvidencePenaltyStatus::Applied { height: 5 },
+    ] {
+        if expected.is_terminal() {
+            chain.commit(Vec::new());
+            chain.commit(Vec::new());
+        }
+        let state = chain.state();
+        assert_eq!(
+            state
+                .view()
+                .world()
+                .consensus_evidence()
+                .get(&key)
+                .unwrap()
+                .penalty_status,
+            expected
+        );
+        assert!(!observe(state, &replay).unwrap());
+        let pending = state.native_pending_evidence.lock();
+        assert_eq!(pending.bytes, 0);
+        assert!(
+            pending
+                .entries
+                .as_ref()
+                .is_none_or(|rows| rows.as_slice().is_empty())
+        );
+    }
+}
+
 #[test]
 fn pristine_token_rejects_an_identical_foreign_state_without_any_effect() {
     let first = chain();
@@ -791,6 +907,7 @@ fn local_lane_observations_use_inclusive_retirement_and_never_a_native_height_cl
     for (subject, byte) in [(1, 1), (u64::MAX, 2)] {
         assert!(
             pool.retain(
+                &world,
                 &Evidence { native: vec![byte] },
                 subject,
                 Some(lane),

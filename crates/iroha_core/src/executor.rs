@@ -7968,9 +7968,10 @@ impl Executor {
             transaction.hash()
         };
         state_transaction.current_tx_hash = Some(tx_hash);
-        state_transaction.direct_payment_id = settlement_replay::direct_payment(state_transaction, transaction)
-            .filter(|_| state_transaction.current_network_entrypoint_hash == Some(call_hash))
-            .map(|payment| payment.settlement_id().clone());
+        state_transaction.direct_payment_id =
+            settlement_replay::direct_payment(state_transaction, transaction)
+                .filter(|_| state_transaction.current_network_entrypoint_hash == Some(call_hash))
+                .map(|payment| payment.settlement_id().clone());
         let tx_bytes_len = fee_metered_bytes(transaction).map_err(|err| {
             if generic_carrier {
                 return state_transaction.attempt_error_to_validation_fail(

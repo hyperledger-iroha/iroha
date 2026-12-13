@@ -1127,7 +1127,8 @@ fn portable_vm_qemu_args_attach_seed_and_bundle_read_only_without_url() -> Resul
         args.iter()
             .all(|arg| !arg.contains("http://") && !arg.contains("https://"))
     );
-    let kernel_cmdline = portable_vm_kernel_cmdline(profile);
+    let kernel_cmdline = portable_vm_kernel_cmdline(profile, &[]);
+    assert!(!kernel_cmdline.contains("inrou.mkfs="));
     assert!(!kernel_cmdline.contains("console="));
     assert!(!kernel_cmdline.contains("ds=nocloud-net"));
     assert!(!kernel_cmdline.contains("http://"));
@@ -2387,7 +2388,7 @@ fn reporter_target_epoch_reserves_the_full_roster_before_the_first_report() -> R
     let lease = deployment.service_lease.as_mut().expect("service lease");
     let epoch = lease.reporting_epoch;
     let started = lease.lease_started_height;
-    let mut retired = sample_lease_egress_checkpoint(
+    let retired = sample_lease_egress_checkpoint(
         (epoch, started),
         "retired".to_owned(),
         1,
@@ -2396,7 +2397,8 @@ fn reporter_target_epoch_reserves_the_full_roster_before_the_first_report() -> R
         0,
         true,
     );
-    lease.egress_reporter_checkpoints = (0..SORA_SERVICE_LEASE_MAX_EGRESS_REPORTER_CHECKPOINTS_V1 - 1)
+    lease.egress_reporter_checkpoints = (0..SORA_SERVICE_LEASE_MAX_EGRESS_REPORTER_CHECKPOINTS_V1
+        - 1)
         .map(|index| {
             let mut row = retired.clone();
             row.assignment.service_version = format!("retired-{index:04}");
@@ -2411,22 +2413,30 @@ fn reporter_target_epoch_reserves_the_full_roster_before_the_first_report() -> R
     })?;
     let view = state.view();
     let target = |version: &str, slot: u16| {
-        fixture.manager.authoritative_service_lease_reporter_target_epoch(
-            &view,
-            bundle.service.service_name.as_ref(),
-            started,
-            version,
-            slot,
-            Hash::new(format!("placement-{slot}")),
-        )
+        fixture
+            .manager
+            .authoritative_service_lease_reporter_target_epoch(
+                &view,
+                bundle.service.service_name.as_ref(),
+                started,
+                version,
+                slot,
+                Hash::new(format!("placement-{slot}")),
+            )
     };
     assert_eq!(
-        target(&bundle.service.service_version, 1), epoch.checked_add(1),
+        target(&bundle.service.service_version, 1),
+        epoch.checked_add(1),
         "a 4095-checkpoint epoch cannot admit the first of three new reporters"
     );
-    assert_eq!(target("retired-0000", 1), Some(epoch), "exact identity reopens");
     assert_eq!(
-        target("retired-0000", 2), Some(epoch),
+        target("retired-0000", 1),
+        Some(epoch),
+        "exact identity reopens"
+    );
+    assert_eq!(
+        target("retired-0000", 2),
+        Some(epoch),
         "a partially admitted revision can use its last free checkpoint"
     );
     Ok(())

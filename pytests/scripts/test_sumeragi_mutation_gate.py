@@ -564,6 +564,35 @@ def test_anonymous_ballot_mutations_have_their_source_owners_and_exact_controls(
         assert f"SPEC: §13.4 {identifier}" in text
 
 
+@pytest.mark.parametrize("number,owner", [
+    (817, "sumeragi/lanes/global.rs"),
+    (818, "sumeragi/lanes/global.rs"),
+    (819, "sumeragi/lanes/global.rs"),
+    (873, "sumeragi/lanes/global.rs"),
+    (840, "sumeragi/net.rs"),
+    (843, "gossiper.rs"),
+    (844, "gossiper.rs"),
+    (874, "gossiper.rs"),
+    (860, "sumeragi/lanes/store/retirement.rs"),
+    (861, "sumeragi/lanes/store/retirement.rs"),
+    (862, "sumeragi/lanes/store/retirement.rs"),
+    (875, "sumeragi/node.rs"),
+])
+def test_lane_isolation_and_retirement_controls_bind_their_native_cause(number, owner):
+    identifier = f"HC{number}"
+    rule = gate.index_mutations(gate.CORE_MUTATIONS)[identifier]
+    (selector,) = rule.tests
+    (cause,) = rule.causes
+    name = selector.rsplit("::", 1)[-1]
+    source = (ROOT / "crates/iroha_core/src" / owner).read_text()
+    assert source.count(f'all(test, sumeragi_core_mutation = "{identifier}")') == 1
+    control = named_rust_function((ROOT / cause.source).read_text(), name)
+    assert cause.cause and cause.cause in control
+    spec = (ROOT / "specs/sumeragi.md").read_text()
+    (row,) = re.findall(rf"^\| {identifier} \| .+$", spec, re.MULTILINE)
+    assert name in row
+
+
 def test_visible_commit_marker_has_a_sync_recovery_control():
     rule = gate.index_mutations(gate.CORE_MUTATIONS)["HC816"]
     name = "visible_marker_requires_successful_directory_sync_before_acknowledgement"
@@ -2906,7 +2935,7 @@ def test_missing_required_baseline_cannot_be_relabelled_as_skipped(monkeypatch, 
 
 @pytest.mark.parametrize("workflow_name,step_name,expected_argv,explicit_count", (
     ("nightly_sumeragi.yml", "Run every fault scenario at 10 000 seeds",
-     ["test", "--locked", "-p", "iroha_sumeragi", "--release", "--features", "sim", "--lib", "--", "sim::"], "10000"),
+     ["test", "--locked", "-p", "iroha_sumeragi", "--release", "--features", "sim", "--lib", "--", "sim::", "--show-output"], "10000"),
     ("pr.yml", "Core, simulator, specification traceability and quorums (default seeds)",
      ["test", "--locked", "-p", "iroha_sumeragi", "--features", "sim"], None),
     ("pr.yml", "Node driver, lanes and four-validator node tests",
@@ -4433,7 +4462,12 @@ def test_funded_offender_graph_moves_original_backing_into_admission_without_wor
     assert "ManuallyDrop<AllocationCharge>" in record
     assert "ManuallyDrop::drop(&mut self.fields)" in record
     assert record.index("ManuallyDrop::drop(&mut self.fields)") < record.index("ManuallyDrop::drop(&mut self.proof_charge)")
-    assert "native proof-decoder/canonical-pair scratch" in record
+    # Both canonical comparison frames now use the original proof pool. The
+    # decoded descendants still have a separate custody obligation.
+    assert "native proof descendants" in record
+    native = named_rust_function(record, "parse_native_record")
+    assert "EvidenceFrameError::Admission(refusal)" in native
+    assert "EvidencePreparationError::Admission(refusal)" in native
     tests = (source / "evidence_history/funded_attribution/tests.rs").read_text()
     for name in ["original_offender_graph_moves_exact_vector_keys_and_ledger_without_allocation",
                  "original_offender_graph_refuses_each_exact_physical_backing_and_retries",
@@ -4490,7 +4524,10 @@ def test_world_evidence_restore_uses_explicit_original_pool_and_canonical_owner_
     owner = (root / "iroha_core/src/sumeragi/evidence/record.rs").read_text()
     assert "impl JsonDeserialize for RetainedEvidenceRecord" not in owner
     assert "impl DerefMut" not in owner
-    assert "parse_record" in owner and "Evidence::decode_native_frame(bytes.as_slice())" in owner
+    assert "parse_record" in owner
+    native = named_rust_function(owner, "parse_native_record")
+    assert "Evidence::decode_native_frame_in(bytes.as_slice(), preparation)" in native
+    assert "Evidence::decode_native_frame(" not in native
     assert "restore_storage" in owner and "Storage::from_snapshot_parts(current, undo)" in owner
     core = (root / "iroha_core/src/state/deserialize_world.rs").read_text()
     assert "decode_evidence(execution_budget)" in core
@@ -4498,6 +4535,7 @@ def test_world_evidence_restore_uses_explicit_original_pool_and_canonical_owner_
     assert "PublicKeyJsonAdmissionError" in crypto and "pub mod prepared_decode" not in crypto
     helpers = (root / "iroha_core/src/sumeragi/evidence/record/tests.rs").read_text()
     for name in ["retained_record_restore_and_borrowed_encoding_preserve_exact_canonical_schema",
+                 "native_restore_funds_both_comparison_frames_from_the_original_proof_pool",
                  "retained_record_storage_restores_complete_current_undo_claims_without_budgetless_decode",
                  "retained_record_body_rejects_equivalent_foreign_graph_pool_before_shell_allocation",
                  "retained_record_reordered_fields_preserve_canonical_values_and_first_invalid_field"]:
@@ -11597,8 +11635,14 @@ def test_incoming_execution_uses_one_scoped_merge_algorithm_and_explicit_native_
     fields = re.findall(r"pub\(super\) (\w+): ([^,]+),", coordinates)
     assert fields == [("instance", "Hash32"), ("height", "u64"), ("view", "u64"),
                       ("block_hash", "Hash32"), ("scope", "lanes::ProposalReadScope")]
+    executor = (lanes.parent / "executor.rs").read_text()
+    wrapper = named_rust_function(executor, "run_execution_with_finisher")
+    decode = named_rust_function(executor, "prepare_execution_decode")
+    assert re.search(r"if attempt\.source != \*block\s*\{\s*return Err\(PublicationError::RecoveryRequired\(", decode)
+    assert re.search(r"if self\.finishing\.is_none\(\)\s*\{\s*self\.prepare_execution_decode\(block, block_hash\)\?;", wrapper)
+    assert wrapper.index("self.prepare_execution_decode(") < wrapper.index("self.run_attempt_with_finisher(")
     execution = execution_attempt()
-    assert execution.index("if attempt.source != *block") < execution.index("self.retain_incoming_lane_reads(")
+    assert execution.index("original.source != *block.source()") < execution.index("return finish(self);") < execution.index("self.retain_incoming_lane_reads(")
     assert execution.index("block.source().config() != &configured") < execution.index("self.retain_incoming_lane_reads(")
     assert execution.index("proposal_matches_header(") < execution.index("self.retain_incoming_lane_reads(")
     registry = (lanes / "registry.rs").read_text()
@@ -12305,7 +12349,16 @@ def test_semantic_parent_qc_custody_controls_have_unique_sources_and_exact_cause
         control = named_rust_function((ROOT / test_owner).read_text(), selector.rsplit("::", 1)[-1])
         assert cause in control
         if mid == "HC462":
-            assert "pool.try_reserve_bytes(pool.limit_bytes() - pool.reserved_bytes())" in control
+            assert "assert!(pool.same_pool(&original_pool));" in control
+            assert "let occupied = external_blocker(pool, 0);" in control
+            assert "*blocker.borrow_mut() = Some(occupied);" in control
+            blocker = named_rust_function((ROOT / test_owner).read_text(), "external_blocker")
+            assert "let demand = pool.limit_bytes() - pool.reserved_bytes() - leave;" in blocker
+            assert "std::thread::scope" in blocker
+            assert "pool.try_reserve_bytes(demand.min(pool.limit_bytes() - pool.reserved_bytes()))" in blocker
+            assert "pool.try_reserve_bytes(local)" in blocker
+            assert "assert_eq!(pool.limit_bytes() - pool.reserved_bytes(), leave);" in blocker
+            assert "set_limit_bytes" not in blocker
             assert "AllocationRefusal::Capacity" in control and "requested_bytes: 1" in control
             assert "drop(retained.borrow_mut().take())" in control
             assert "worker.discard(block.header().height, &[])" in control

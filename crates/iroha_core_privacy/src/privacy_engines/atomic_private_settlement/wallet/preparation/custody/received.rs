@@ -151,7 +151,19 @@ impl AtomicPrivateSettlementReceivedNoteV1 {
     /// # Errors
     /// Native program binding or canonical encoding failure.
     pub fn input_id(&self) -> Result<Hash, Error> {
-        note_id(self.network, self.pool, self.commitment())
+        Self::input_id_for(self.network, self.pool, self.commitment())
+    }
+
+    /// Locate a received record by public commitment without opening unrelated
+    /// notes. The identifier does not establish membership or spending authority.
+    /// # Errors
+    /// Native program binding or canonical encoding failure.
+    pub fn input_id_for(
+        network: NetworkId,
+        pool: PrivacyPoolIdV1,
+        commitment: PrivacyCommitmentV1,
+    ) -> Result<Hash, Error> {
+        note_id(network, pool, commitment)
     }
 
     /// Apply one later leaf to this note's path. Verify against the full cut
@@ -389,6 +401,10 @@ mod tests {
             if let Some(mut received) = opened {
                 assert!(received.value() == expected.value);
                 assert!(received.commitment() == output.commitment);
+                assert_eq!(
+                    received.input_id().unwrap(),
+                    Received::input_id_for(chain, pool, output.commitment).unwrap()
+                );
                 assert!(received.position() == path.position);
                 assert!(received.update_prior_path(&path).is_err());
                 assert!(

@@ -1086,6 +1086,7 @@ fn historical_join_of_runtime_opening_retains_original_recovery_after_lane_retir
     let authority_calls = f.authorities.calls.load(Ordering::SeqCst);
     let historical_error = f.stores.store(LANE, &INCARNATION).unwrap_err();
     assert!(matches!(historical_error, Attempt::Deferred(_)));
+    assert!(!f.stores.unowned_at_startup(LANE, &INCARNATION));
     assert_eq!(f.authorities.calls.load(Ordering::SeqCst), authority_calls);
     assert_eq!(f.stores.budget.reserved_bytes(), ceiling);
     f.stores.release_retired(&SumeragiLaneState::default());
@@ -1096,6 +1097,7 @@ fn historical_join_of_runtime_opening_retains_original_recovery_after_lane_retir
         ),
         "an actual historical caller joined this original unfinished recovery"
     );
+    assert!(!f.stores.unowned_at_startup(LANE, &INCARNATION));
     assert_eq!(
         f.stores.budget.reserved_bytes(),
         ceiling,
@@ -1110,6 +1112,7 @@ fn historical_join_of_runtime_opening_retains_original_recovery_after_lane_retir
         authority_calls,
         "same recovery retains its independently selected authority"
     );
+    assert!(!f.stores.unowned_at_startup(LANE, &INCARNATION));
     let replay = f.stores.block(LANE, &INCARNATION, 1).unwrap().unwrap();
     assert_eq!(replay.block_hash, f.qc.block_hash);
     assert_eq!(replay.result, f.qc.result);
@@ -1117,6 +1120,7 @@ fn historical_join_of_runtime_opening_retains_original_recovery_after_lane_retir
     assert_eq!(f.stores.budget.reserved_bytes(), baseline);
     f.stores.release(LANE, &INCARNATION);
     assert!(f.stores.stores.lock().is_empty());
+    assert!(f.stores.unowned_at_startup(LANE, &INCARNATION));
 }
 
 /// The ordinary cached runtime height cannot certify away an actual reader failure.

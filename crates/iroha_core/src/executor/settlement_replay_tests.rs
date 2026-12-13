@@ -24,7 +24,9 @@ use mv::storage::StorageReadOnly;
 
 use crate::{
     state::{World, WorldReadOnly},
-    sumeragi::test_chain::{CertifiedTestChain, TestChainConfig},
+    sumeragi::test_chain::{
+        CertifiedTestChain, TestChainConfig, native_payment::assert_payment_replay,
+    },
 };
 
 fn payer() -> KeyPair {
@@ -222,6 +224,7 @@ fn direct_payment_replay_two_carriers_charge_once_and_recover_after_certified_re
 
     let mut restored = CertifiedTestChain::start(config()).unwrap();
     restored.replay_from(&chain).unwrap();
+    assert_payment_replay(&chain, &restored);
     let retry = signed(&restored, vec![payment.clone().into()], 1_003);
     // Original payment expiry has passed; recovering the successful original does not re-execute it.
     assert_eq!(restored.commit(vec![retry]), vec![false]);
@@ -470,6 +473,7 @@ fn committed_fraud_permission_preserves_actual_payment_fees_and_certified_restar
 
             let mut restored = CertifiedTestChain::start(configured(transport + 1)).unwrap();
             restored.replay_from(&original).unwrap();
+            assert_payment_replay(&original, &restored);
             assert_eq!(
                 restored.height(),
                 2,
@@ -580,6 +584,7 @@ fn global_fee_policy_payment(signed_limit: u32) {
     let mut restored = CertifiedTestChain::start(config()).unwrap();
     restored.state().nexus.write().fees.base_fee = 7_u32.into();
     restored.replay_from(&original).unwrap();
+    assert_payment_replay(&original, &restored);
     assert_eq!(
         restored.height(),
         2,
@@ -720,6 +725,7 @@ fn committed_fee_update_uses_predecessor_for_entire_block_and_survives_replay() 
     let mut replay = CertifiedTestChain::start(fee_update_config()).unwrap();
     replay.state().nexus.write().fees.base_fee = 999_u32.into();
     replay.replay_from(&chain).unwrap();
+    assert_payment_replay(&chain, &replay);
     assert_eq!(
         replay.height(),
         3,
@@ -806,6 +812,7 @@ fn paid_root_fee_identity_updates_are_rejected_without_replacing_committed_custo
         let mut replay = CertifiedTestChain::start(fee_update_config()).unwrap();
         replay.state().nexus.write().fees.base_fee = 999_u32.into();
         replay.replay_from(&chain).unwrap();
+        assert_payment_replay(&chain, &replay);
         assert_eq!(
             replay.height(),
             2,
@@ -947,6 +954,7 @@ fn direct_payment_returns_require_the_receiver_exact_carrier_and_unambiguous_lin
     assert_eq!(chain.commit(vec![direct]), vec![true]);
     let mut restored = CertifiedTestChain::start(config()).unwrap();
     restored.replay_from(&chain).unwrap();
+    assert_payment_replay(&chain, &restored);
     for cut in [&chain, &restored] {
         assert_eq!(cut.height(), 4);
         assert_eq!(read(cut), (link.original_transaction, 240_000_u32.into()));
@@ -1046,6 +1054,7 @@ fn payment_controller_rotation_cannot_retarget_a_debit_or_rewrite_its_receipt() 
     ));
     let mut restored = CertifiedTestChain::start(configured()).unwrap();
     restored.replay_from(&chain).unwrap();
+    assert_payment_replay(&chain, &restored);
     for cut in [&chain, &restored] {
         assert_eq!(cut.height(), 4);
         assert_eq!(

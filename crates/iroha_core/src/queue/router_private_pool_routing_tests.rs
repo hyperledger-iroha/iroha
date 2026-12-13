@@ -100,7 +100,13 @@ fn private_pool_single_dataspace_stays_local_with_repeated_pool_instructions() {
 
 #[test]
 fn private_settlement_padded_pool_uses_its_route_before_and_after_state_lookup() {
-    use iroha_data_model::isi::private_settlement::ActivatePaddedPrivateSettlementPoolV1;
+    use iroha_data_model::{
+        isi::private_settlement::{
+            ActivatePaddedPrivateSettlementPoolV1, RotatePaddedPrivateSettlementPoolPolicyV1,
+            RotatePrivateSettlementPoolPolicyV1,
+        },
+        nexus::PrivateSettlementCapsulePaddingV1,
+    };
     let (sponsor, signer) = gen_account_in("padded-route");
     let router = private_pool_route_fixture_router();
     let mut state = blank_state();
@@ -110,18 +116,38 @@ fn private_settlement_padded_pool_uses_its_route_before_and_after_state_lookup()
         .downcast_ref::<ActivatePrivateSettlementPoolV1>()
         .unwrap()
         .clone();
-    let instruction = ActivatePaddedPrivateSettlementPoolV1 {
-        activation,
-        capsule_padding: iroha_data_model::nexus::PrivateSettlementCapsulePaddingV1::KiB16,
+    let rotate = RotatePaddedPrivateSettlementPoolPolicyV1 {
+        rotation: RotatePrivateSettlementPoolPolicyV1 {
+            version: activation.version,
+            route: activation.route,
+            pool_id: activation.pool_id,
+            expected_governance_digest: activation.governance_digest,
+            asset_binding_commitment: activation.asset_binding_commitment,
+            audit_policy_digest: Hash::new(b"replacement-policy"),
+            audit_key_epoch: 2,
+            lifecycle: PrivateSettlementPoolGovernanceLifecycleV1 {
+                governance_revision: 2,
+                activation_height: 15,
+                retirement_height: None,
+            },
+            governance_digest: Hash::new(b"replacement-governance"),
+        },
+        capsule_padding: PrivateSettlementCapsulePaddingV1::KiB64,
     };
-    let tx = sample_transaction(&sponsor, signer.private_key(), vec![instruction.into()]);
+    let activate = ActivatePaddedPrivateSettlementPoolV1 {
+        activation,
+        capsule_padding: PrivateSettlementCapsulePaddingV1::KiB16,
+    };
     let expected = RoutingPlan::single(RoutingDecision::new(LaneId::new(2), DataSpaceId::new(2)));
-    assert_eq!(
-        router.try_route_plan_without_state(&tx).unwrap(),
-        Some(expected.clone())
-    );
-    assert_eq!(
-        router.try_route_plan_with_view(&tx, &state.view()).unwrap(),
-        expected
-    );
+    for instruction in [InstructionBox::from(activate), InstructionBox::from(rotate)] {
+        let tx = sample_transaction(&sponsor, signer.private_key(), vec![instruction]);
+        assert_eq!(
+            router.try_route_plan_without_state(&tx).unwrap(),
+            Some(expected.clone())
+        );
+        assert_eq!(
+            router.try_route_plan_with_view(&tx, &state.view()).unwrap(),
+            expected
+        );
+    }
 }

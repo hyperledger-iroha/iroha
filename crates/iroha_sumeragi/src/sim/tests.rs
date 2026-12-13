@@ -302,12 +302,24 @@ scenario_test!(f06_vote_withholders, "F6", scenarios::f06);
 
 #[test]
 fn f06_large_committee_exercises_one_and_all_faulty_withholders() {
-    let counts: Vec<_> = (0..8)
-        .map(scenarios::f06)
-        .filter(|sc| sc.n == 22)
-        .map(|sc| sc.byz.len())
-        .collect();
-    assert_eq!(counts, [1, 7]);
+    for (start, strategy) in [
+        (0, Strategy::WithholdVotes),
+        (8, Strategy::WithholdCommits),
+        (16, Strategy::WithholdVotes),
+    ] {
+        let mut counts = Vec::new();
+        for seed in start..start + 8 {
+            let sc = scenarios::f06(seed);
+            assert!(!sc.byz.is_empty());
+            for (_, strategies) in &sc.byz {
+                assert_eq!(strategies.as_slice(), &[strategy], "F6 seed {seed}");
+            }
+            if sc.n == 22 {
+                counts.push(sc.byz.len());
+            }
+        }
+        assert_eq!(counts, [1, 7]);
+    }
 }
 
 scenario_test!(f07_adversarial_tc_composition, "F7", scenarios::f07);

@@ -1,6 +1,4 @@
-#[tokio::test(flavor = "current_thread")]
-#[allow(clippy::too_many_lines)]
-async fn gossip_accepts_restricted_route_match() {
+pub(super) fn restricted_gossip_fixture() -> (TransactionGossiper, GossipRoute) {
     let restricted_dataspace = DataSpaceId::new(7);
     let restricted_lane = LaneId::new(1);
     let lane_catalog = LaneCatalog::new(
@@ -64,7 +62,7 @@ async fn gossip_accepts_restricted_route_match() {
         &TimeSource::new_system(),
     ));
     let now = Instant::now();
-    let mut gossiper = TransactionGossiper {
+    let gossiper = TransactionGossiper {
         gossip_period: Duration::from_millis(50),
         gossip_size: NonZeroU32::new(2).expect("nonzero size"),
         gossip_resend_ticks: defaults::network::TRANSACTION_GOSSIP_RESEND_TICKS,
@@ -79,18 +77,64 @@ async fn gossip_accepts_restricted_route_match() {
         last_drop_at: None,
         network: IrohaNetwork::closed_for_tests(),
         self_peer_id: native[0].peer.clone(),
-        queue: Arc::clone(&queue),
-        state: Arc::clone(&state),
+        queue,
+        state,
         tx_frame_cap: 1024,
         dataspace_cfg: DataspaceGossip::default(),
         public_seed: GossipTargetSeed::new(0xBEEF_0001, Duration::from_secs(1), now),
         restricted_seed: GossipTargetSeed::new(0xBEEF_0002, Duration::from_secs(1), now),
     };
-    let (signed, _) = build_transaction("restricted-route");
     let route = GossipRoute {
         lane_id: restricted_lane,
         dataspace_id: restricted_dataspace,
     };
+    (gossiper, route)
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn restricted_recipient_is_checked_before_frame_accounting() {
+    let (mut gossiper, route) = restricted_gossip_fixture();
+    let member = gossiper.self_peer_id.clone();
+    let outsiders = super::restricted::tests::install_members(&gossiper.state.world, 31, false);
+    let (signed, _) = build_transaction(&"x".repeat(GOSSIP_RESEND_PACING_QUANTUM_BYTES + 1));
+    let mut message = decode_gossip_message(&TransactionGossip {
+        txs: vec![signed.into()],
+        routes: vec![route],
+        plans: vec![plan_for_route(route)],
+        plane: GossipPlane::Restricted,
+    });
+    let frame = message.txs[0].payload();
+    let mut observed = Vec::new();
+    // Accounting sees the actual frame immediately before duplicate checks
+    // and lazy decoding, even when the semantic cache stays empty.
+    gossiper.self_peer_id = outsiders[0].peer.clone();
+    gossiper
+        .admit_transaction_gossip(&message, &mut observed)
+        .unwrap();
+    assert!(observed.is_empty());
+    gossiper.self_peer_id = member;
+    message.plane = GossipPlane::Public;
+    gossiper
+        .admit_transaction_gossip(&message, &mut observed)
+        .unwrap();
+    assert!(observed.is_empty());
+    assert_eq!(gossiper.queue.queued_len(), 0);
+    message.plane = GossipPlane::Restricted;
+    gossiper
+        .admit_transaction_gossip(&message, &mut observed)
+        .unwrap();
+    assert_eq!(observed, [(Hash::new(frame.as_slice()), frame.len())]);
+    assert_eq!(gossiper.queue.queued_len(), 1);
+}
+
+#[tokio::test(flavor = "current_thread")]
+#[allow(clippy::too_many_lines)]
+async fn gossip_accepts_restricted_route_match() {
+    let (mut gossiper, route) = restricted_gossip_fixture();
+    let queue = Arc::clone(&gossiper.queue);
+    let state = Arc::clone(&gossiper.state);
+    let member = gossiper.self_peer_id.clone();
+    let (signed, _) = build_transaction("restricted-route");
     assert_eq!(
         dataspace_plane(&state.nexus.read().lane_config, route.dataspace_id),
         Some(GossipPlane::Restricted)
@@ -144,6 +188,15 @@ async fn gossip_accepts_restricted_route_match() {
         }))
     };
     let plan = plan_for_route(route);
+    // Checking only the coordinator would let a second plan name a foreign
+    // participant while every outer route still names this committee.
+    let multi = RoutingPlan::native_amx(
+        plan.coordinator_route(),
+        vec![crate::queue::RouteLeg::new(
+            plan_for_route(foreign).coordinator_route(),
+            crate::queue::RouteLegRole::Participant,
+        )],
+    );
     for (routes, plans) in [
         (
             vec![route, sibling],
@@ -157,6 +210,7 @@ async fn gossip_accepts_restricted_route_match() {
             vec![route, route],
             vec![plan.clone(), plan_for_route(sibling)],
         ),
+        (vec![route; 2], vec![plan.clone(), multi]),
         (vec![route], vec![plan.clone(); 2]),
         (vec![route; 2], vec![plan.clone()]),
     ] {
@@ -198,14 +252,14 @@ async fn gossip_accepts_restricted_route_match() {
         2,
         "unrelated identities cannot ingest restricted gossip"
     );
-    gossiper.self_peer_id = native[0].peer.clone();
+    gossiper.self_peer_id = member;
     let original = pair(vec![route; 2], vec![plan; 2]);
     let successors = super::restricted::tests::install_members(&state.world, 41, true);
     let mut world = state.world.block();
     let record = world
         .sumeragi_lanes
         .get_mut()
-        .lane_mut(restricted_lane)
+        .lane_mut(route.lane_id)
         .unwrap();
     record.incarnation = [42; 32];
     record.committee = successors.clone();

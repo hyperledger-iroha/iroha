@@ -279,6 +279,16 @@ taikai_viewer \
   --hls-out artifacts/taikai-playback
 ```
 
+If an operator has provided a private copy of the fragment's Torii source
+directory, replace `backup=mirror.car` with `shards=/path/to/source`.
+Keep `car=video.car` even when the primary file is missing. The directory
+contains `manifest.blake3` and `chunk_XXXXX.bin` files. Keep the directory
+and files accessible only to the owner. The viewer checks the signed
+manifest, uses verified parity if necessary, rebuilds the CAR in memory
+and checks it against the signed envelope. It never overwrites the input.
+The segment report records `shards_path`, `parity_shards_read` and a null
+`car_path` for this repair. Use a separate single-writer directory for HLS.
+
 Open `artifacts/taikai-playback/master.m3u8` in an HLS player. The viewer verifies
 the signed manifest and source bytes before writing CMAF fragments, creates
 switchable variants on aligned timestamps, and groups associated audio.
@@ -311,9 +321,12 @@ the encoder and two offline watchers with the sample account in
 It checks that the two renditions close one routing checkpoint. No request
 is submitted to Torii.
 
-An altered DA manifest, a missing middle segment and an incorrect backup
-must each leave the archive unpublished. A live window resumes after the gap
-on both tracks. The test then recovers one missing and one truncated CAR
-from separate verified copies, decodes both variants through the HLS master
-playlist and compares all 180 frame hashes and timestamps per track with
-the original six seconds of encoded video.
+An altered DA manifest, a missing middle segment, an incorrect backup and a
+mismatched shard marker must each leave the archive unpublished. A live
+window resumes after the gap on both tracks. The test then recovers two
+segments from backup CARs and a third from data shards. It decodes both
+variants through the HLS master playlist and compares all 180 frame hashes
+and timestamps per track with the original six seconds of encoded video.
+
+For a paid opening, two live operators and playback after the first peer
+stops, run the [four-peer FFmpeg test](../../../specs/taikai_ingest_plan.md#decode-a-mirrored-stream-after-losing-the-first-operator).

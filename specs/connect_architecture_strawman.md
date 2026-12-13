@@ -232,30 +232,24 @@ SDK-specific parity evidence is recorded in
 
 ### Journaling contract
 
-Every SDK maintains an append-only journal per session so the dApp and wallet
-can queue frames while offline, resume without data loss, and provide evidence
-for telemetry. The contract mirrors the Norito bridge types so the same byte
-representation survives across the mobile/JS stacks.
+Swift, Kotlin and JavaScript store one queue per session and direction.
+The session key is `sha256(sid)`. Swift and Kotlin use `app_to_wallet.queue`
+and `wallet_to_app.queue` under the session directory. JavaScript uses
+IndexedDB by default.
 
-- Journals live under a hashed session identifier (`sha256(sid)`), producing two
-  files per session: `app_to_wallet.queue` and `wallet_to_app.queue`. Swift uses
-  a sandboxed file wrapper, Android stores the files via `Room`/`FileChannel`,
-  and JS writes to IndexedDB; all formats are binary and endian-stable.
-- Each record serialises as `ConnectJournalRecordV1`:
-  - `direction: u8` (`0 = app→wallet`, `1 = wallet→app`)
-  - `sequence: u64`
-  - `payload_hash: [u8; 32]` (Blake3 of ciphertext + headers)
-  - `ciphertext_len: u32`
-  - `received_at_ms: u64`
-  - `expires_at_ms: u64`
-  - `ciphertext: [u8; ciphertext_len]` (exact Norito frame already AEAD-wrapped)
-- Journals store ciphertext verbatim. We never re-encrypt the payload; AEAD
-  headers already authenticate direction keys, so persistence reduces to
-  fsyncing the appended record.
+- All three writers use the fixed-width
+  [`ConnectJournalRecordV1` layout](../norito.md#connect-journal-records).
+  Direction 0 means app to wallet and 1 means wallet to app.
+  `payload_hash` is BLAKE3 of the exact ciphertext bytes supplied to the
+  journal. The Norito header and queue metadata are outside the hash input.
+- Standalone journals prune expired entries before evicting the oldest live
+  entries to meet the count and byte limits. A live entry too large to fit
+  by itself fails before eviction. File-backed handles coordinate within one
+  process. IndexedDB serializes writes in read-write transactions.
 - A `ConnectQueueState` struct in memory mirrors the file metadata (depth,
   bytes used, oldest/newest seq). It feeds the telemetry exporters and the
   SDK-local queue limiter. This is not a Connect wire control.
-- Journals cap at 32 frames / 1 MiB by default. Hitting the cap quarantines and
+- Journals cap at 32 frames / 1 MiB by default. Session overflow quarantines and
   discards the interrupted SID (`reason=overflow`) rather than retaining a
   sequence suffix with an unrecoverable gap. `ConnectFeatureConfig.max_queue_len`
   overrides these defaults per deployment.

@@ -122,6 +122,7 @@ fn roots() -> RootCertStore {
 fn target() -> RelayTarget {
     RelayTarget {
         relay_id: [1; 32],
+        admission: None,
         endpoint: RelayEndpointV2 {
             quic_multiaddr: ADDRESS.to_owned(),
             tls_server_name: NAME.to_owned(),
@@ -187,7 +188,8 @@ async fn expired_targets_never_resolve_and_late_answers_never_dial() {
 
     let mut delayed = target();
     let cutoff = Instant::now() + Duration::from_millis(100);
-    delayed.deadline.at = cutoff;
+    delayed.admission = Some(ReadDeadline::new(u64::MAX, cutoff).unwrap());
+    assert!(delayed.deadline.at > cutoff);
     let (release, queued) = oneshot::channel();
     let completed = Cell::new(false);
     let mut dial = Box::pin(connector.connect(delayed, |host| {

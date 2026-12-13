@@ -794,7 +794,8 @@ mod tests {
                 1,
             );
             let effects = NposConsensusEffects {
-                evidence_admissions: admissions,
+                evidence_admissions:
+                    iroha::data_model::consensus::NposEvidenceAdmissions::from_untrusted(admissions),
                 penalty_actions: NposPenaltyActions::from_untrusted(actions),
                 ..Default::default()
             };

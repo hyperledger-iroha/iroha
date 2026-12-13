@@ -2134,8 +2134,13 @@ impl SoraServiceLeaseStateV1 {
         let checkpoints = &self.egress_reporter_checkpoints;
         let maximum = SORA_SERVICE_LEASE_MAX_EGRESS_REPORTER_CHECKPOINTS_V1;
         checkpoints.len() >= maximum
-            || (checkpoints.len().saturating_add(usize::from(self.replica_count.get())) > maximum
-                && !checkpoints.iter().any(|row| row.assignment.service_version == version))
+            || (checkpoints
+                .len()
+                .saturating_add(usize::from(self.replica_count.get()))
+                > maximum
+                && !checkpoints
+                    .iter()
+                    .any(|row| row.assignment.service_version == version))
     }
 
     /// Recompute the deterministic exact aggregate egress total.
@@ -2359,12 +2364,49 @@ impl SoraServiceLeaseStateV1 {
         else {
             return false;
         };
+        self.covers_egress_total(budget, total)
+    }
+
+    fn covers_egress_total(&self, budget: &Quantity, total: u128) -> bool {
         let units = total.div_ceil(u128::from(SORA_NETWORK_BYTES_PER_MIB));
         !self.egress_price_per_mib.is_zero()
             && self
                 .egress_price_per_mib
                 .try_mul_decimal(&Numeric::new(units, 0))
                 .is_ok_and(|cost| &cost <= budget)
+    }
+
+    /// Whether the proposed revision can serve another byte on this slot. A fresh
+    /// roster that must roll over can repartition the exact terminal total. Open
+    /// reporters and returning revisions retain the current slot allowances.
+    /// This projection neither settles counters nor grants serving authority.
+    ///
+    /// # Errors
+    /// Returns an error when fixed costs or checkpoint arithmetic are invalid.
+    pub fn has_revision_egress(
+        &self,
+        version: &str,
+        slot: u16,
+        storage: u64,
+    ) -> Result<bool, NumericOperationError> {
+        if !(1..=self.replica_count.get()).contains(&slot) {
+            return Ok(false);
+        }
+        if self.requires_reporting_rollover_for_revision(version)
+            && self
+                .egress_reporter_checkpoints
+                .iter()
+                .all(|row| row.finalize_reporter && row.assignment.service_version != version)
+        {
+            let budget = self.egress_budget(storage)?;
+            return Ok(self.reporting_epoch < u64::MAX
+                && self
+                    .accounted_egress_bytes
+                    .checked_add(u128::from(self.replica_count.get()))
+                    .is_some_and(|total| self.covers_egress_total(&budget, total)));
+        }
+        self.egress_window_for_slot(slot, storage, 1)
+            .map(|bytes| bytes > 0)
     }
 
     /// Additional bytes available to this one-based replica slot, bounded by

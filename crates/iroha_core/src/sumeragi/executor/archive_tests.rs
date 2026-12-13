@@ -654,6 +654,21 @@ fn partial_archive_failure_retains_exact_decision_and_retries_without_reexecutio
         .map(TransactionEntrypoint::hash)
         .collect();
     assert!(!input_hashes.is_empty());
+    let refusal = chain
+        .state()
+        .with_publication_blocked_for_test(|| worker.commit(&block, &qc));
+    assert!(matches!(
+        refusal,
+        Err(PublicationError::Deferred(
+            PublicationDeferral::PublicationBusy(_)
+        ))
+    ));
+    assert!(queue.contains_entrypoint_hash(entry_hash));
+    assert_eq!(chain.state().committed_height(), 1);
+    worker.queue = Some(Arc::new(Queue::test(
+        iroha_config::parameters::actual::Queue::default(),
+        &time,
+    )));
     assert_eq!(provider.health_generation().unwrap(), provider_before);
     assert_eq!(reputation.health_generation().unwrap(), reputation_before);
     let root = reputation.root().to_owned();
@@ -674,7 +689,10 @@ fn partial_archive_failure_retains_exact_decision_and_retries_without_reexecutio
     let retained_events = pending.event_count();
     assert_eq!(pending.events.as_ptr(), original_events);
     assert_eq!(pending.hashes.as_slice().as_ptr(), original_hashes);
-    assert!(Arc::ptr_eq(pending.queue.as_ref().unwrap(), &queue));
+    assert!(
+        Arc::ptr_eq(pending.queue.as_ref().unwrap(), &queue),
+        "State refusal must retain the original Queue for fee release and cleanup"
+    );
     assert!(retained_events > 0);
     assert_eq!(
         worker

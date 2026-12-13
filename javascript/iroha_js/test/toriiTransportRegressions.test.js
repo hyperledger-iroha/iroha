@@ -5,6 +5,7 @@ import assert from "node:assert/strict";
 
 import { ToriiClient } from "../src/toriiClient.js";
 import { ToriiBrowserClient } from "../src/toriiBrowserClient.js";
+import { NexusAppClient } from "../src/nexusApp.js";
 import { NoritoRpcClient } from "../src/noritoRpcClient.js";
 import { TORII_TEST_NATIVE_BINDING } from "../src/toriiTestHooks.js";
 import { ToriiDataModelMismatchError } from "../src/toriiCompatibility.js";
@@ -217,6 +218,71 @@ function sseResponse(chunks, { onCancel } = {}) {
     }),
     { status: 200, headers: { "content-type": "text/event-stream" } },
   );
+}
+
+for (const Client of [ToriiClient, ToriiBrowserClient]) {
+  test(Client.name + " splits SSE at blank lines across UTF-8, CRLF, CR and LF chunks", async () => {
+    const bytes = new TextEncoder().encode(
+      ': ping\r\n\r\nid: 7\r\nretry: 15\r\ndata: {"text":\r\ndata: "東京"}\r\n\r\n' +
+      'data: {"n":2}\n\r\ndata: {"n":3}\r\rdata: {"n":4}\r\n\n' +
+      'data: {"unfinished":true}\n',
+    );
+    const client = new Client("https://node.example", {
+      fetchImpl: async () => new Response(new ReadableStream({
+        start(controller) {
+          for (const byte of bytes) controller.enqueue(Uint8Array.of(byte));
+          controller.close();
+        },
+      }), { headers: { "content-type": "text/event-stream" } }),
+    });
+    const stream = client.streamEvents();
+    assert.deepEqual((await stream.next()).value, {
+      data: { text: "東京" }, raw: '{"text":\n"東京"}', id: "7", retry: 15, event: null,
+    });
+    for (const n of [2, 3, 4]) assert.deepEqual((await stream.next()).value.data, { n });
+    if (Client === ToriiClient) {
+      assert.equal((await stream.next()).done, true);
+    } else {
+      await assert.rejects(stream.next(), (error) => error.code === "stream_unexpected_eof");
+    }
+  });
+
+  test(Client.name + " discards buffered events after cancellation", async () => {
+    let cancelled = 0;
+    const controller = new AbortController();
+    const client = new Client("https://node.example", {
+      fetchImpl: async () => sseResponse(['data: {"n":1}\n\ndata: {"n":2}\n\n'], {
+        onCancel: () => { cancelled += 1; },
+      }),
+    });
+    const stream = client.streamEvents({ signal: controller.signal });
+    assert.deepEqual((await stream.next()).value.data, { n: 1 });
+    controller.abort(new Error("stop reading events"));
+    await assert.rejects(stream.next(), /stop reading events/u);
+    assert.equal(cancelled, 1);
+  });
+
+  test(Client.name + " cancels before SSE headers arrive and disposes late responses", async () => {
+    let dispatch;
+    const started = new Promise((resolve) => { dispatch = resolve; });
+    let release;
+    const pending = new Promise((resolve) => { release = resolve; });
+    const controller = new AbortController();
+    const client = new Client("https://node.example", {
+      fetchImpl: () => { dispatch(); return pending; },
+    });
+    const stream = client.streamEvents({ signal: controller.signal });
+    const next = stream.next();
+    await started;
+    controller.abort(new Error("aborted during connect"));
+    let cancelled = 0;
+    const outcome = next.then(() => "event", (error) => error);
+    const beforeRelease = await Promise.race([outcome, new Promise((resolve) => setImmediate(resolve))]);
+    release(sseResponse([], { onCancel: () => { cancelled += 1; } }));
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(beforeRelease, controller.signal.reason);
+    assert.equal(cancelled, 1);
+  });
 }
 
 test("streamEvents sends the canonical text filter and stops when the caller aborts", async () => {
@@ -492,6 +558,86 @@ for (const Client of [ToriiClient, ToriiBrowserClient]) {
   });
 }
 
+for (const [kind, makeResponse, error] of [
+  ["JSON", () => jsonResponse({}), /text\/event-stream/u],
+  ["missing body", () => new Response(null, { headers: { "content-type": "text/event-stream" } }), /body/u],
+  ["closed stream", () => new Response(new ReadableStream({
+    start(controller) { controller.close(); },
+  }), { headers: { "content-type": "text/event-stream" } }), /closed/u],
+  ["failed stream", () => new Response(new ReadableStream({
+    start(controller) { controller.error(new Error("failed on open")); },
+  }), { headers: { "content-type": "text/event-stream" } }), /failed on open/u],
+  ["locked body", () => {
+    const response = sseResponse([]);
+    response.body.getReader();
+    return response;
+  }, /locked/u],
+  ["redirect", () => ({
+    status: 200, redirected: true, headers: new Headers({ "content-type": "text/event-stream" }),
+    body: sseResponse([]).body,
+  }), /redirect/u],
+  ["wrong filter", (url) => ({
+    status: 200, url: new URL(url).origin + "/v1/events/sse",
+    headers: new Headers({ "content-type": "text/event-stream" }), body: sseResponse([]).body,
+  }), /URL/u],
+]) {
+  test("rejection capture blocks submission on a successful response with " + kind, async () => {
+    let submitted = false;
+    const client = new ToriiClient("https://node.example", {
+      [TORII_TEST_NATIVE_BINDING]: transactionNative(),
+      fetchImpl: async (url) => makeResponse(url),
+    });
+    client.submitTransaction = async () => { submitted = true; };
+    client.waitForTransactionStatus = async () => ({});
+    await assert.rejects(
+      client.submitTransactionAndWait(SIGNED_TRANSACTION, { captureRejection: true }), error,
+    );
+    assert.equal(submitted, false);
+  });
+}
+
+test("rejection capture opens a direct reader before posting and releases it afterward", async () => {
+  let cancelled = 0;
+  const response = sseResponse([], { onCancel: () => { cancelled += 1; } });
+  const client = new ToriiClient("https://node.example/prefix/", {
+    [TORII_TEST_NATIVE_BINDING]: transactionNative(),
+    fetchImpl: async (url, init) => {
+      assert.equal(init.redirect, "error");
+      assert.equal(new URL(url).pathname, "/prefix/v1/events/sse");
+      return { status: 200, url: String(url), body: response.body,
+        headers: new Headers({ "content-type": "Text/Event-Stream; charset=utf-8" }) };
+    },
+  });
+  client.submitTransaction = async () => { assert.equal(response.body.locked, true); };
+  client.waitForTransactionStatus = async () => ({});
+  await client.submitTransactionAndWait(SIGNED_TRANSACTION, { captureRejection: true });
+  assert.equal(cancelled, 1);
+  assert.equal(response.body.locked, false);
+});
+
+test("Node SSE closes a custom iterator only once even if its return never settles", async () => {
+  const controller = new AbortController();
+  let returns = 0;
+  const client = new ToriiClient("https://node.example", {
+    fetchImpl: async () => ({
+      status: 200,
+      body: {
+        [Symbol.asyncIterator]() {
+          return {
+            next: () => Promise.resolve({ done: false, value: new TextEncoder().encode("data: {}\r\r") }),
+            return: () => { returns += 1; return new Promise(() => {}); },
+          };
+        },
+      },
+    }),
+  });
+  const stream = client.streamEvents({ signal: controller.signal });
+  await stream.next();
+  controller.abort(new Error("close iterator"));
+  await assert.rejects(stream.next(), /close iterator/u);
+  assert.equal(returns, 1);
+});
+
 test("rejection capture submits the signed bytes used to start the observer", async () => {
   const payload = Uint8Array.of(0, ...SIGNED_TRANSACTION, 0).subarray(1, 4);
   let posted;
@@ -519,15 +665,45 @@ test("rejection capture submits the signed bytes used to start the observer", as
   assert.deepEqual(posted, Array.from(SIGNED_TRANSACTION));
 });
 
-for (const Client of [ToriiClient, ToriiBrowserClient]) {
-  const timeoutName = Client === ToriiClient
-    ? "TransactionTimeoutError"
-    : "ToriiBrowserTransactionTimeoutError";
+const statusBaseUrl = "https://node.example";
+const unexpectedFetch = async () => assert.fail("unexpected network request");
+const nexusStatusClient = () => new NexusAppClient({
+  toriiBaseUrl: statusBaseUrl, chainDiscriminant: 369, fetchImpl: unexpectedFetch,
+}).toriiClient;
 
-  test(`${Client.name} rejects a late Applied result and starts no post-deadline reads`, async (t) => {
+for (const [name, makeClient, timeoutName] of [
+  ["ToriiClient", () => new ToriiClient(statusBaseUrl, { fetchImpl: unexpectedFetch }), "TransactionTimeoutError"],
+  ["ToriiBrowserClient", () => new ToriiBrowserClient(statusBaseUrl, { fetchImpl: unexpectedFetch }), "ToriiBrowserTransactionTimeoutError"],
+  ["NexusAppClient", nexusStatusClient, "BrowserTransactionStatusTimeoutError"],
+]) {
+  test(`${name} lets cancellation run between immediate zero-interval reads`, async () => {
+    const controller = new AbortController();
+    const reason = new Error("stop polling before the next read");
+    const client = makeClient();
+    let calls = 0;
+    let timer;
+    client.getTransactionStatus = async () => {
+      calls += 1;
+      if (calls === 1) timer = setTimeout(() => controller.abort(reason), 0);
+      return null;
+    };
+    try {
+      await assert.rejects(
+        client.waitForTransactionStatus(TRANSACTION_HASH, {
+          intervalMs: 0, maxAttempts: 3, signal: controller.signal,
+        }),
+        (error) => error === reason,
+      );
+      assert.equal(calls, 1);
+    } finally {
+      clearTimeout(timer);
+    }
+  });
+
+  test(`${name} rejects a late Applied result and starts no post-deadline reads`, async (t) => {
     let now = 0;
     t.mock.method(Date, "now", () => now);
-    const client = new Client("https://node.example", { fetchImpl: async () => assert.fail() });
+    const client = makeClient();
     let calls = 0;
     client.getTransactionStatus = async () => {
       calls += 1;
@@ -544,10 +720,10 @@ for (const Client of [ToriiClient, ToriiBrowserClient]) {
     assert.equal(calls, 1);
   });
 
-  test(`${Client.name} propagates caller cancellation through a stalled status read`, async () => {
+  test(`${name} propagates caller cancellation through a stalled status read`, { timeout: 2_000 }, async () => {
     const controller = new AbortController();
     const reason = new Error("cancel status wait");
-    const client = new Client("https://node.example", { fetchImpl: async () => assert.fail() });
+    const client = makeClient();
     let calls = 0;
     client.getTransactionStatus = async (_hash, { signal }) => {
       calls += 1;
@@ -563,8 +739,8 @@ for (const Client of [ToriiClient, ToriiBrowserClient]) {
     assert.equal(calls, 1);
   });
 
-  test(`${Client.name} bounds a stalled read and aborts its signal`, { timeout: 2000 }, async () => {
-    const client = new Client("https://node.example", { fetchImpl: async () => assert.fail() });
+  test(`${name} bounds a stalled read and aborts its signal`, { timeout: 2000 }, async () => {
+    const client = makeClient();
     let readSignal;
     client.getTransactionStatus = async (_hash, { signal }) => {
       readSignal = signal;
@@ -577,6 +753,36 @@ for (const Client of [ToriiClient, ToriiBrowserClient]) {
     assert.equal(readSignal.aborted, true);
   });
 }
+
+test("NexusAppClient splits long polling intervals at the platform timer limit", async (t) => {
+  const client = nexusStatusClient();
+  const timerLimit = 2_147_483_647;
+  let now = 0;
+  const delays = [];
+  t.mock.method(Date, "now", () => now);
+  t.mock.method(globalThis, "setTimeout", (callback, delay) => {
+    delays.push(delay);
+    now += delay;
+    queueMicrotask(callback);
+  });
+  client.getTransactionStatus = async () => null;
+  await assert.rejects(
+    client.waitForTransactionStatus(TRANSACTION_HASH, {
+      intervalMs: timerLimit + 17, timeoutMs: null, maxAttempts: 2,
+    }),
+    { name: "BrowserTransactionStatusTimeoutError", attempts: 2 },
+  );
+  assert.deepEqual(delays, [timerLimit, 17]);
+});
+
+test("ToriiBrowserClient distinguishes an attempt limit from a deadline", async () => {
+  const client = new ToriiBrowserClient(statusBaseUrl, { fetchImpl: unexpectedFetch });
+  client.getTransactionStatus = async () => null;
+  await assert.rejects(
+    client.waitForTransactionStatus(TRANSACTION_HASH, { maxAttempts: 2, intervalMs: 0 }),
+    { name: "ToriiBrowserTransactionTimeoutError", attempts: 2, message: /after 2 attempts/u },
+  );
+});
 
 test("ToriiClient bounds asynchronous status observers and preserves the last observation", {
   timeout: 2000,

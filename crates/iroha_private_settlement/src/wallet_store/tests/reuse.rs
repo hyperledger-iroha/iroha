@@ -146,6 +146,35 @@ pub(super) fn reopen_and_spend() {
     plaintext.bundle_id = second.bundle_id;
     let commitment = original.legs[0].delta.output_commitments[0];
     let before_signing = index(&reopened);
+    for (amount, reimbursement, memo_len) in [
+        (0, terms.reimbursement, 0),
+        (terms.amount, 0, 0),
+        (terms.amount + 1, terms.reimbursement, 0),
+        (u128::MAX, terms.reimbursement, 0),
+        (
+            terms.amount,
+            terms.reimbursement,
+            PRIVATE_SETTLEMENT_MAX_AUDIT_MEMO_BYTES_V1 + 1,
+        ),
+    ] {
+        let mut impossible = terms.clone();
+        impossible.amount = amount;
+        impossible.reimbursement = reimbursement;
+        impossible.memo.resize(memo_len, 0);
+        assert!(matches!(
+            reopened.stage_received(
+                &head,
+                &updated.block,
+                commitment,
+                &second,
+                0,
+                &impossible,
+                opening(&first, 0),
+                |_, _| panic!("invalid or unaffordable terms reached the controller")
+            ),
+            Err(Error::Binding)
+        ));
+    }
     assert!(matches!(
         reopened.stage_received(
             &head,
@@ -160,8 +189,8 @@ pub(super) fn reopen_and_spend() {
         Err(Error::Binding)
     ));
     assert!(index(&reopened) == before_signing);
-    reopened
-        .stage_received(
+    let stage = |wallet: &FilePrivateSettlementWallet| {
+        wallet.stage_received(
             &head,
             &updated.block,
             commitment,
@@ -170,6 +199,7 @@ pub(super) fn reopen_and_spend() {
             &terms,
             opening(&first, 0),
             |inputs, nullifiers| {
+                let mut plaintext = plaintext.clone();
                 plaintext.inputs = inputs;
                 let payer = KeyPair::from_seed(vec![0x39; 32], Algorithm::Ed25519);
                 let recipient = KeyPair::from_seed(vec![0x38; 32], Algorithm::Ed25519);
@@ -179,7 +209,8 @@ pub(super) fn reopen_and_spend() {
                 Ok(plaintext)
             },
         )
-        .unwrap();
+    };
+    stage(&reopened).unwrap();
     let leg = reopened
         .reserve_or_reopen([84; 32], &second, 0, &terms)
         .expect("payment two needs the actual received input after restart");
@@ -225,6 +256,28 @@ pub(super) fn reopen_and_spend() {
         Err(Error::InputReserved)
     ));
     assert!(index(&reopened) == reserved);
+
+    // The same authorization can be recovered from the pre-advance backup.
+    // The only update material supplied on this branch is the public suffix.
+    let recovered = tempfile::tempdir().unwrap();
+    let restored = open_wallet(&recovered);
+    restored
+        .directory
+        .write_atomic(STATE_NAME, &backup, PublishMode::CreateNew)
+        .unwrap();
+    assert!(matches!(stage(&restored), Err(Error::IncompleteHistory)));
+    let caught_up = restored
+        .scan_pool(&head, &updated.block, &[], &receipts[1..], &[])
+        .unwrap();
+    assert_eq!(caught_up, cursor);
+    stage(&restored).unwrap();
+    drop(restored);
+    let resumed = open_wallet(&recovered)
+        .reserve_or_reopen([84; 32], &second, 0, &terms)
+        .unwrap();
+    assert!(resumed.plaintext().inputs[0].commitment == commitment);
+    assert!(resumed.plaintext().payer_authorization.body.inputs[0].nullifier == spent);
+    drop(resumed);
 
     // A later authenticated receipt spends the restored note. The active wallet
     // still requires verified terminal cleanup for its outstanding reservation.
@@ -327,7 +380,24 @@ fn reconciliation_publishes_change_and_consumption_together() {
         .scan_pool(&cut, &initial.block, &funding, &[], &[])
         .unwrap();
     assert_eq!((start.tree_size, start.spendable), (2, 0));
+    let branch_opening = opening(&first, 1);
     stage_complete(&wallet, &mut first);
+    let conflicting_request = |store: &FilePrivateSettlementWallet| {
+        store.stage_received(
+            &cut,
+            &initial.block,
+            first.receipt.receipt().legs[1].delta.output_commitments[1],
+            &first.intent,
+            1,
+            &first.terms[1],
+            PrivateSettlementRestrictedOpening {
+                governance: branch_opening.governance.clone(),
+                policy: branch_opening.policy.clone(),
+            },
+            |_, _| panic!("an already staged or closed original reached the controller"),
+        )
+    };
+    assert!(matches!(conflicting_request(&wallet), Err(Error::Binding)));
     assert!(
         wallet
             .watch_outputs(&first.intent, 1, &[receive(0)])
@@ -340,6 +410,41 @@ fn reconciliation_publishes_change_and_consumption_together() {
     assert!(index(&wallet) == bytes);
     claim_complete(&wallet, &first, [83; 32]);
     let pending = index(&wallet);
+    let rejected = tempfile::tempdir().unwrap();
+    let alternative = open_wallet(&rejected);
+    alternative
+        .directory
+        .write_atomic(STATE_NAME, &pending, PublishMode::CreateNew)
+        .unwrap();
+    let abort = test_fixture::abort_at(
+        &first,
+        LABEL,
+        3,
+        iroha_data_model::nexus::PrivateSettlementAbortReasonV1::ParticipantRejected,
+    )
+    .unwrap();
+    alternative
+        .release_verified_abort([83; 32], &first.prepared, &abort)
+        .unwrap();
+    drop(alternative);
+    let released = open_wallet(&rejected);
+    assert!(matches!(
+        conflicting_request(&released),
+        Err(Error::Aborted)
+    ));
+    let state = released.load().unwrap().0;
+    assert!(state.watches.is_empty());
+    assert!(
+        state
+            .inputs
+            .reservations
+            .iter()
+            .all(|r| r.pending.is_none() && r.input_ids.is_empty())
+    );
+    assert_eq!(
+        released.pool_cursor(cut.network(), cut.key()).unwrap(),
+        Some(start)
+    );
     let lock = wallet.writer().unwrap();
     assert!(matches!(
         wallet.reconcile_verified([83; 32], &first.prepared, &first.receipt),

@@ -12,7 +12,7 @@ use iroha_data_model::{
     },
     sumeragi_finality::{FinalityValidator, SumeragiFinalityVerifier},
 };
-use iroha_test_network::{Network, NetworkBuilder, Program};
+use iroha_test_network::{Network, NetworkBuilder, PeerLifecycleEvent, Program};
 use iroha_torii_shared::parliament_api::ParliamentDecisionModeProjectionV1;
 use norito::json;
 use replay::CertifiedTip;
@@ -22,6 +22,7 @@ use std::{
     path::Path,
     time::{Duration, Instant},
 };
+use tokio::sync::broadcast;
 
 #[path = "../tests/support/governed_activation.rs"]
 pub mod harness;
@@ -251,21 +252,84 @@ fn exercise(network: &Network, output: &Path, evidence: &[u8]) -> Result<Certifi
     })
 }
 
-fn check_stopped(network: &Network, output: &Path, tip: &CertifiedTip) -> Result<()> {
+/// The receiver is attached to a running validator immediately before the network shuts down.
+fn clean_exit(events: &mut broadcast::Receiver<PeerLifecycleEvent>) -> Result<()> {
+    use PeerLifecycleEvent::{BlockApplied, Killed, ServerStarted, Spawned, Terminated};
+    let mut exited = false;
+    loop {
+        match events.try_recv() {
+            Ok(Terminated { status }) => {
+                ensure!(
+                    !exited && status.success(),
+                    "unexpected validator exit {status}"
+                );
+                exited = true;
+            }
+            Ok(Killed | Spawned) => return Err(eyre!("forced exit or validator replacement")),
+            Ok(BlockApplied { .. } | ServerStarted) => {}
+            Err(broadcast::error::TryRecvError::Lagged(_)) => return Err(eyre!("lost exit event")),
+            Err(broadcast::error::TryRecvError::Empty | broadcast::error::TryRecvError::Closed) => {
+                ensure!(exited, "missing validator exit");
+                return Ok(());
+            }
+        }
+    }
+}
+
+#[test]
+fn shutdown_requires_one_observed_clean_exit() {
+    use PeerLifecycleEvent::{Killed, Spawned, Terminated};
+    let exited = Terminated {
+        status: std::process::ExitStatus::default(),
+    };
+    let check = |events: &[PeerLifecycleEvent]| {
+        let (tx, mut rx) = broadcast::channel(4);
+        for event in events {
+            tx.send(*event).unwrap();
+        }
+        clean_exit(&mut rx)
+    };
+    assert!(check(&[exited]).is_ok());
+    assert!(check(&[]).is_err());
+    assert!(check(&[exited, exited]).is_err());
+    assert!(check(&[Spawned, exited]).is_err());
+    assert!(check(&[Killed, exited]).is_err());
+}
+
+fn check_stopped(
+    network: &Network,
+    output: &Path,
+    tip: Option<&CertifiedTip>,
+    exits: &mut [broadcast::Receiver<PeerLifecycleEvent>],
+) -> Result<()> {
     let daemon = Program::Irohad.resolve()?;
     let mut failures = Vec::new();
+    ensure!(
+        exits.len() == network.validators().len(),
+        "missing seat monitor"
+    );
     for (seat, peer) in network.validators().iter().enumerate() {
-        let (config, sora) = peer
-            .latest_start_config()
-            .ok_or_else(|| eyre!("no seat config"))?;
-        let directory = config
-            .parent()
-            .ok_or_else(|| eyre!("missing working directory"))?;
+        // Preserve each independent offline diagnostic even when shutdown itself failed.
+        if let Err(error) = clean_exit(&mut exits[seat]) {
+            failures.push(format!("seat {seat} shutdown: {error}"));
+        }
+        if peer.is_running() {
+            failures.push(format!("seat {seat} still running"));
+            continue;
+        }
+        let Some((config, sora)) = peer.latest_start_config() else {
+            failures.push(format!("seat {seat} has no start config"));
+            continue;
+        };
+        let Some(directory) = config.parent() else {
+            failures.push(format!("seat {seat} has no working directory"));
+            continue;
+        };
         let check = |name: &str| -> Result<()> {
-            // The node file loader disables environment overlays. Only the independent
-            // cold control after adoption disables the seat's normal snapshot selection.
+            // Disable restoration explicitly for the independent cold control.
+            // The ordinary snapshot diagnostic keeps the original node configuration.
             let cold_config;
-            let path = if name == "cold" && tip.cutover.is_some() {
+            let path = if name == "cold" {
                 cold_config = tempfile::NamedTempFile::new_in(directory)?;
                 let base = toml::Value::String(config.display().to_string());
                 fs::write(
@@ -292,14 +356,11 @@ fn check_stopped(network: &Network, output: &Path, tip: &CertifiedTip) -> Result
                 command.arg("--check-replay");
             }
             let run = output_with_timeout(command, Duration::from_secs(240))?;
-            let report: json::Value = json::from_json(
-                std::str::from_utf8(&run.stdout)?
-                    .lines()
-                    .next_back()
-                    .ok_or_else(|| eyre!("no diagnostic report"))?,
-            )?;
+            let report = replay::diagnostic_report(&run.stdout)
+                .wrap_err_with(|| format!("diagnostic exited with {}", run.status))?;
+            let prefix = if tip.is_some() { "" } else { "unverified-" };
             fs::write(
-                output.join(format!("{name}-seat-{seat}.json")),
+                output.join(format!("{prefix}{name}-seat-{seat}.json")),
                 json::to_json_pretty(&report)?,
             )?;
             ensure!(
@@ -307,6 +368,11 @@ fn check_stopped(network: &Network, output: &Path, tip: &CertifiedTip) -> Result
                 "diagnostic failed with {}",
                 run.status
             );
+            let Some(tip) = tip else {
+                // A partial attempt has no agreed certified cut to compare against.
+                // The original exercise failure still determines the result.
+                return Ok(());
+            };
             if name == "storage" {
                 tip.verify_storage(&report)
             } else {
@@ -314,7 +380,7 @@ fn check_stopped(network: &Network, output: &Path, tip: &CertifiedTip) -> Result
             }
         };
         for name in ["storage", "cold", "snapshot"] {
-            if name == "snapshot" && tip.cutover.is_none() {
+            if name == "snapshot" && tip.and_then(|cut| cut.cutover).is_none() {
                 continue;
             }
             if let Err(error) = check(name) {
@@ -377,8 +443,16 @@ fn main() -> Result<()> {
     let result = (|| {
         runtime.block_on(network.start_all())?;
         runtime.block_on(network.ensure_blocks(1))?;
+        harness::await_height_on_every_peer(&network, 1)?;
         exercise(&network, output, &evidence)
     })();
+    let mut exits: Vec<_> = network
+        .validators()
+        .iter()
+        .map(|peer| peer.events())
+        .collect();
     runtime.block_on(network.shutdown());
-    check_stopped(&network, output, &result?)
+    let diagnostics = check_stopped(&network, output, result.as_ref().ok(), &mut exits);
+    result?;
+    diagnostics
 }

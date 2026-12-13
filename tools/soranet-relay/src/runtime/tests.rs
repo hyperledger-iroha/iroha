@@ -1900,15 +1900,13 @@ mod tests {
     async fn strict_lane_task_reaper_bounds_completed_open_fin_churn() {
         const CHURN_LANES: usize = 512;
         let maximum_lanes = 1;
-        let budget = strict_lane_task_budget(maximum_lanes);
         let mut tasks = JoinSet::new();
-        let mut task_owners = HashMap::new();
+        let mut task_owners = HashSet::new();
         let key = (MuxChannel::Application, 41);
 
         for _ in 0..CHURN_LANES {
-            // A completed handler and its completed egress pump model one
-            // OPEN/FIN lane. The production loop performs this same reap
-            // before admitting the next OPEN.
+            // One task now owns both bridge halves and the handler. The
+            // production loop performs the same reap before the next OPEN.
             for _ in 0..16 {
                 reap_completed_strict_lane_tasks(&mut tasks, &mut task_owners)
                     .expect("completed lane workers must join cleanly");
@@ -1918,14 +1916,13 @@ mod tests {
                 tokio::task::yield_now().await;
             }
             assert!(
-                tasks.len().saturating_add(2) <= budget,
+                tasks.len() < maximum_lanes,
                 "completed lane workers must not accumulate across churn"
             );
-            assert!(!task_owners.contains_key(&key));
-            task_owners.insert(key, 2);
+            assert!(!task_owners.contains(&key));
+            assert!(task_owners.insert(key));
             tasks.spawn(async move { key });
-            tasks.spawn(async move { key });
-            assert!(tasks.len() <= budget);
+            assert!(tasks.len() <= maximum_lanes);
         }
 
         while !tasks.is_empty() {
@@ -1938,41 +1935,36 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn strict_lane_id_reuse_waits_for_both_prior_workers() {
+    async fn strict_lane_id_reuse_waits_for_handler_and_bridge() {
         let key = (MuxChannel::Exit, 73);
-        let release = Arc::new(tokio::sync::Notify::new());
+        let (release, resume) = tokio::sync::oneshot::channel();
+        let (done, finished) = tokio::sync::oneshot::channel();
         let mut tasks = JoinSet::new();
-        let mut task_owners = HashMap::from([(key, 2)]);
+        let mut task_owners = HashSet::from([key]);
 
-        tasks.spawn(async move { key });
-        let waiting_release = Arc::clone(&release);
         tasks.spawn(async move {
-            waiting_release.notified().await;
+            tokio::join!(async { done.send(()).unwrap() }, async {
+                resume.await.unwrap()
+            });
             key
         });
 
-        for _ in 0..16 {
-            tokio::task::yield_now().await;
-            reap_completed_strict_lane_tasks(&mut tasks, &mut task_owners)
-                .expect("first lane worker must join cleanly");
-            if tasks.len() == 1 {
-                break;
-            }
-        }
+        finished.await.unwrap();
+        reap_completed_strict_lane_tasks(&mut tasks, &mut task_owners).unwrap();
         assert_eq!(tasks.len(), 1);
-        assert_eq!(task_owners.get(&key), Some(&1));
+        assert_eq!(task_owners.len(), 1);
         assert!(
-            task_owners.contains_key(&key),
-            "lane ID reuse must remain rejected while either prior worker owns the key"
+            task_owners.contains(&key),
+            "lane ID remains reserved until both futures complete"
         );
 
-        release.notify_one();
+        release.send(()).unwrap();
         while !tasks.is_empty() {
             tokio::task::yield_now().await;
             reap_completed_strict_lane_tasks(&mut tasks, &mut task_owners)
-                .expect("second lane worker must join cleanly");
+                .expect("lane worker must join cleanly");
         }
-        assert!(!task_owners.contains_key(&key));
+        assert!(!task_owners.contains(&key));
     }
 
     #[test]
@@ -2704,6 +2696,19 @@ mod tests {
     }
 
     pub(super) async fn strict_test_quic_pair() -> (Endpoint, Endpoint, Connection, Connection) {
+        let client = Endpoint::client(
+            "127.0.0.1:0"
+                .parse()
+                .expect("parse client loopback address"),
+        )
+        .expect("bind QUIC client endpoint");
+        strict_test_quic_pair_with_client(client, TransportConfig::default()).await
+    }
+
+    pub(super) async fn strict_test_quic_pair_with_client(
+        mut client: Endpoint,
+        mut strict_transport: TransportConfig,
+    ) -> (Endpoint, Endpoint, Connection, Connection) {
         let rcgen::CertifiedKey { cert, signing_key } =
             rcgen::generate_simple_self_signed(vec!["relay.test".to_owned()])
                 .expect("generate test certificate");
@@ -2713,11 +2718,11 @@ mod tests {
             .expect("build relay QUIC configuration");
         // Enable DATAGRAM receive on this loopback fixture only. The production
         // QUIC and strict negotiation gates remain independent of these tests.
-        let mut strict_transport = TransportConfig::default();
         strict_transport
             .datagram_receive_buffer_size(Some(QUIC_DATAGRAM_BUFFER_BYTES_V1))
             .datagram_send_buffer_size(QUIC_DATAGRAM_BUFFER_BYTES_V1);
-        server_config.transport_config(Arc::new(strict_transport));
+        let transport = Arc::new(strict_transport);
+        server_config.transport_config(Arc::clone(&transport));
         let server = Endpoint::server(
             server_config,
             "127.0.0.1:0".parse().expect("parse loopback address"),
@@ -2739,17 +2744,7 @@ mod tests {
         let client_crypto = quinn::crypto::rustls::QuicClientConfig::try_from(client_tls)
             .expect("build QUIC client crypto");
         let mut client_config = quinn::ClientConfig::new(Arc::new(client_crypto));
-        let mut transport = TransportConfig::default();
-        transport
-            .datagram_receive_buffer_size(Some(QUIC_DATAGRAM_BUFFER_BYTES_V1))
-            .datagram_send_buffer_size(QUIC_DATAGRAM_BUFFER_BYTES_V1);
-        client_config.transport_config(Arc::new(transport));
-        let mut client = Endpoint::client(
-            "127.0.0.1:0"
-                .parse()
-                .expect("parse client loopback address"),
-        )
-        .expect("bind QUIC client endpoint");
+        client_config.transport_config(transport);
         client.set_default_client_config(client_config);
         let connecting = client
             .connect(server.local_addr().expect("relay address"), "relay.test")

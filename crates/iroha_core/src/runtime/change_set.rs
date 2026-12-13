@@ -651,10 +651,6 @@ pub fn activate_due(
                         iroha_logger::warn!(change_set = %id, "change set would strand an active SCCP verifier");
                         return false;
                     }
-                    if !crate::smartcontracts::isi::sccp::risk::preserves_obligations(&*wtx, &applied.selection) {
-                        iroha_logger::warn!(change_set = %id, "change set would strand SCCP accounting");
-                        return false;
-                    }
                     // A successor that strands a live obligation never activates (§7.2).
                     let stranded = super::obligations::stranded(
                         &current,
@@ -681,6 +677,12 @@ pub fn activate_due(
                             support_refusal = Some(original);
                             return false;
                         }
+                    }
+                    // SCCP resolves the accounting owner and Parliament tables through
+                    // this release's catalog. Only a supporting release can judge them.
+                    if !crate::smartcontracts::isi::sccp::risk::preserves_obligations(&*wtx, &applied.selection) {
+                        iroha_logger::warn!(change_set = %id, "change set would strand SCCP accounting");
+                        return false;
                     }
                     if let Err(reason) = super::soracloud_service_permission::check_transition(
                         &*wtx, &current, &applied.selection,
@@ -937,9 +939,6 @@ pub fn lapse_reason(
     if !super::catalog::sccp::retains_profiles(wtx, &applied.selection) {
         return Some("change set would strand an active SCCP verifier".into());
     }
-    if !crate::smartcontracts::isi::sccp::risk::preserves_obligations(wtx, &applied.selection) {
-        return Some("change set would strand SCCP accounting".into());
-    }
     let live = super::obligations::LiveObligations::of(wtx).with_registered(wtx, now_ms);
     if let Some(reason) =
         super::obligations::stranded(&current, &applied.selection, &published, &live)
@@ -953,6 +952,9 @@ pub fn lapse_reason(
         // Unsupported selection and interrupted support checks stop the node. The actual
         // activation reports that stop without converting it into a ledger lapse.
         Ok(super::attestation::ReleaseSupport::Missing(_)) | Err(_) => return None,
+    }
+    if !crate::smartcontracts::isi::sccp::risk::preserves_obligations(wtx, &applied.selection) {
+        return Some("change set would strand SCCP accounting".into());
     }
     if let Err(reason) =
         super::soracloud_service_permission::check_transition(wtx, &current, &applied.selection)

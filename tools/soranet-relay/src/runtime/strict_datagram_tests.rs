@@ -259,6 +259,40 @@ fn strict_permanent_payload_loss_exhausts_repairs_despite_reverse_progress() {
 }
 
 #[test]
+fn strict_sparse_authenticated_arrivals_cannot_bank_a_larger_burst() {
+    let epoch = TokioInstant::now();
+    let mut client = Peer::new(RecordEndpoint::Client, 71, epoch);
+    let mut relay = Peer::new(RecordEndpoint::Relay, 71, epoch);
+    for i in 0..80 {
+        let (cell, _) = client.send(i).unwrap();
+        relay.receive(&cell, epoch + TICK * (7 * i));
+    }
+    let now = epoch + TICK * 560;
+    let (first, _) = client.send(80).unwrap();
+    relay.receive(&first, now);
+    // Replays also pay for opening a record. They cannot refresh the
+    // deadline or leave the entire burst allowance for fresh records.
+    let expires = relay.receiver.expires;
+    for _ in 0..4 {
+        relay.receive(&first, now);
+    }
+    for i in 81..86 {
+        relay.receive(&client.send(i).unwrap().0, now);
+    }
+    client.fill(1);
+    let (eleventh, _) = client.send(86).unwrap();
+    assert!(matches!(
+        relay
+            .receiver
+            .receive(&eleventh, now + TICK - Duration::from_nanos(1)),
+        Err(StrictConstantRateRuntimeError::ReceiveRateExceeded)
+    ));
+    assert_eq!(relay.receiver.expires, expires);
+    assert!(relay.inbound.is_empty());
+    assert!(relay.delivered.is_empty());
+}
+
+#[test]
 fn strict_ready_datagram_cannot_revive_a_replayed_or_silent_stream() {
     let epoch = TokioInstant::now();
     for delay in [8, 9] {

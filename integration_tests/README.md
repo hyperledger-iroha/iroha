@@ -20,6 +20,13 @@ This crate hosts cross-component tests for Iroha.
   behavior are covered by the deterministic simulator
   (`cargo test -p iroha_sumeragi --features sim`, `specs/sumeragi.md` §13).
 - Target a harness directly with `cargo test -p integration_tests --test <harness>`.
+- Run `cargo test -p integration_tests --test consensus_and_da taikai_da:: -- --test-threads=1`
+  with `IROHA_TEST_REQUIRE_NETWORK=1` and `TEST_NETWORK_BIN_IROHAD` pointing
+  to the matching daemon. The [Taikai fixtures](../specs/taikai_ingest_plan.md)
+  cover paid openings, restart, spool expiry and parity repair from the
+  second operator's local store after the first peer stops. The
+  [opt-in FFmpeg test](../specs/taikai_ingest_plan.md#decode-a-mirrored-stream-after-losing-the-first-operator)
+  runs two CLI watchers and decodes both renditions from the surviving shards.
 - Native SCCP genesis and finality: `cargo test -p integration_tests --test sccp_lanes -- --nocapture` requires four production validator processes, genuine NPoS registrations before SCCP initialization, an ordinary committed transaction and the same certified SCCP result on every peer, each authenticated against signed genesis with an exact quorum. It also rejects a privileged SCCP proposal while the qualified Parliament ballot is unavailable. No `parliament-test-signers` feature is used; this smoke test does not qualify an external value corridor. After success it exports only public signed genesis, the initial generation and an original live certificate to `target/sccp-continuation/live-fourpeer-sccp.json` for independent destination checkpoint replay.
 - Native payment receipt and customer credit: `cargo test -p integration_tests --test core_api native_payment_receipt:: -- --nocapture` joins actual Core execution and nonzero fees to independently genesis-pinned SDK verification and the durable bank inbox/outbox. It covers distinct carriers for one payer-owned intent, insufficient funds, rejection of the duplicate as a successful receipt, recovery after certified replay, and credit recovery at the final block without successor traffic. A separately finalized full return uses one receiver-owned identity across gateways and restart, charges once, and preserves the original successful receipt. Its four fixture validators certify execution in process; it does not qualify a deployed four-peer network.
 - Real native payment recovery: `cargo test -p integration_tests --test core_api native_payment_network:: -- --nocapture` requires four live validator processes, a funded payer and a nonzero fee. It restarts all validators and the payment/inbox owners, reauthenticates the final payment from independent genesis pins, retries from a second gateway journal and checks one monetary effect and one customer credit without producing a successor block. A skipped network startup fails this acceptance scenario.
@@ -337,6 +344,15 @@ expiry, elapsed rent collection, and hardware signing remain separate coverage.
   privacy proof, retaining every native proof and committee check. The ordinary
   `atomic-private-settlement-release` feature supports the explicit CPU fault,
   leakage and benchmark workloads without compiling the smoke entrypoint.
+- For wallet pool reuse, build `iroha3d` from this checkout with
+  `--release --features test-network-private-settlement-route-control`.
+  Set `TEST_NETWORK_BIN_IROHAD_PRIVATE_SETTLEMENT_ROUTES` to its absolute path,
+  `IROHA_TEST_REQUIRE_NETWORK=1`, `IROHA_TEST_SKIP_BUILD=1` and `RAYON_NUM_THREADS=8`.
+  Run `cargo test --locked --release -p integration_tests --test nexus_and_streaming --features atomic-private-settlement-smoke nexus::atomic_private_settlement_localnet::atomic_private_settlement_n3_wallet_pool_reuse -- --ignored --exact --nocapture --test-threads=1`.
+  On Unix this starts 16 validators and performs five settlements on the same
+  three pools. Eleven `APS_N16_V1` records report reopened wallet positions.
+  Five `APS_N16_FINALIZED_V1` records report verified proofs and exactly-once
+  effects. Require the test to pass after the final recipient scans the history.
 - To measure ordinary-account principal, build `iroha3d` from the same checkout
   with `--release --features test-network-private-settlement-route-control`.
   Set `TEST_NETWORK_BIN_IROHAD_PRIVATE_SETTLEMENT_ROUTES` to the absolute daemon
@@ -632,7 +648,10 @@ with the same committee variable and ignored-test flags as voter loss. Allow
 one extra daemon for the observer. The nightly `ci/sumeragi_last_row.sh committees`
 step checks all sizes with the executables pinned by the four-validator run.
 Each case verifies the actual signing committee and counts every clean process
-exit, including the observer restart or all returning voters.
+exit, including the observer restart or all returning voters. The `prove` phase
+verifies the retained matrix hashes and checks all ten observer admission
+histories against the Lean readiness rule. Each daemon test runs with a single
+startup attempt so that a replacement network cannot hide an earlier failure.
 
 The separately selected macOS
 `rs16_repair_profile::eight_paid_blocks_meet_observer_repair_limits` measures

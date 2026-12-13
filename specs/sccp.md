@@ -1089,6 +1089,12 @@ sender. Execution runs these steps in order:
    execution block counts even before its start height because an existing
    claim has no guaranteed completion height. Deprecation permits existing
    execution. Closing only deposit admission leaves settlement available.
+   At upgrade preview and activation, verifier retention is checked against
+   committed profile identities. Checking which implementation owns the
+   accounting and recovery instructions requires support for the successor.
+   If that support is missing, the node follows the unsupported-runtime stop
+   in [§6 of the upgrade specification](live_runtime_upgrades.md). A supporting
+   node rejects a successor that would strand an existing obligation.
 8. Transfer `a` XOR from the authority to the route escrow (§4.15), and set
    `liability(r) += a`.
 9. `nonce = next_outbound_nonce(r)`, then `next_outbound_nonce(r) += 1`. Nonces
@@ -1832,9 +1838,26 @@ bound. With risk accounting selected, restore checks pending face, enrolled
 message ids, latest deadlines and proof provenance against the corresponding
 cut. Across these two images the opening and pinned source point must
 agree once present. Reinitialization may restart an open grace period without
-changing its duration or the cut. Once priced, neither rate, the window nor its
-evidence total may change. The release day cannot lead its liability clock, and the two daily
-release amounts together must fit the deployment cap.
+changing its duration or the cut. A priced window must have observed the
+full grace period on its own liability clock. Both rates, the window and its
+evidence total then remain fixed. A retired revision must have zero liability
+and no pending settlements.
+
+An enrolled proof keeps its original unlock time across retries. Its fee due
+can only increase and stays below face. The highest accepted source height
+cannot fall. Restore decodes the original burns discharged in the latest block
+and recomputes their payouts at face or at the rate fixed before transactions.
+The increase in settled face must include every priced burn, even one that
+rounds to zero. Only a release can record a zero payout.
+
+Daily buckets must reflect exactly the nonzero gross payouts, including
+bounces and transfers to stranded. A block without payouts for a deployment
+leaves its buckets untouched. Neither image may show a release day ahead of
+its liability clock or a two-day total above the deployment cap. The two
+images omit transaction order. After rotating the prior buckets, even the
+most favorable ordering must fit the reduced allowance. Prior usage plus
+all payouts before unlock must fit one tenth of the cap whenever any such
+payout occurs. A proof first enrolled in this block is still within grace.
 
 For a pool priced at `B / D` with `P` face still pending, at most
 `floor(B × (D − P) / D)` has been paid. Restore requires at least
@@ -1845,8 +1868,8 @@ dust. A pool subject to a haircut cannot retain more than its original
 backing. Once both populations are empty, all residual liability must have
 moved to stranded. A failed check prevents publication of either cut.
 
-The read API returns
-the exact optional accounting row and pending refund sum. An absent row
+The read API returns the exact optional accounting row and pending refund
+sum. An absent row
 remains absent so a reader can authenticate both inclusion and absence.
 
 `SccpForgedMintProofV1` carries both the source light-client proof and the canonical
@@ -2284,7 +2307,10 @@ for the exact network, version and hash under the active services profile.
 A proposal lacking that authorization fails deterministically. It cannot
 make otherwise valid blocks wait for an unavailable implementation.
 A node missing an already selected verifier must stop and refuse the
-affected snapshot. A successor selection must preserve the active verifier.
+affected snapshot. A successor selection must preserve the verifier for
+the newest authorized activation. Emergency containment must also preserve
+the executing verifier through the end of the current block, even when its
+replacement has already been authorized for the next block.
 Torii reports each network's active version, hash, activation height and
 `supported_until` in `GET /v1/sccp/capabilities` (§6).
 

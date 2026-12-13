@@ -488,6 +488,15 @@ fn authority_fee_limits_keep_reserved_xor_out_of_distinct_asset_capacity() {
             strict(&world, &changed).unwrap_err(),
         );
         assert_eq!(error.code(), FeeRejectionCode::SignedLimitExceeded);
+
+        // An adequate amount in the other asset cannot authorize this charge.
+        let mut limits = payload.fee_payment.charge_limits().to_vec();
+        limits[index].asset_definition_id = limits[1 - index].asset_definition_id.clone();
+        changed.fee_payment = FeePaymentIntent::authority(limits, None);
+        let error = crate::execution_attempt::expect_completed_rejection(
+            strict(&world, &changed).unwrap_err(),
+        );
+        assert_eq!(error.code(), FeeRejectionCode::FeeAssetNotCovered);
     }
     world
         .public_lane_stake_reserves

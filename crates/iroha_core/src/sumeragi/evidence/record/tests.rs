@@ -227,6 +227,53 @@ fn retained_record_restore_proof_and_final_shell_refusals_keep_typed_original_ca
 }
 
 #[test]
+fn native_restore_funds_both_comparison_frames_from_the_original_proof_pool() {
+    let original = claim();
+    let source = json::to_json(&original).unwrap();
+    let proof = native_claim(&original);
+    let iroha_sumeragi::message::Evidence::ConflictingCertificates(left, right) =
+        proof.decode_native().unwrap()
+    else {
+        panic!("expected the original certificate pair");
+    };
+    let lengths = [left, right].map(|qc| {
+        norito::core::to_bytes_bounded(&qc, iroha_sumeragi::message::MAX_EVIDENCE_FRAME_BYTES)
+            .unwrap()
+            .len()
+    });
+    let execution = AllocationBudget::new(1 << 20);
+    let preparation = AllocationBudget::new(1 << 20);
+    let frame = proof.native_frame().len();
+    let peak = frame + lengths[0] + lengths[1];
+    let held = preparation
+        .try_reserve_bytes(preparation.limit_bytes() - peak + 1)
+        .unwrap();
+    let parse = || parse_record_in_pools(&mut Parser::new(&source), &execution, &preparation);
+    assert!(matches!(
+        parse(),
+        Err(EvidenceRecordRestoreError::Preparation(EvidencePreparationError::Admission(
+            iroha_allocation::AllocationRefusal::Capacity { requested_bytes, reserved_bytes, .. }
+        ))) if requested_bytes == lengths[1] && reserved_bytes + requested_bytes == preparation.limit_bytes() + 1
+    ));
+    assert_eq!(
+        preparation.reserved_bytes(),
+        preparation.limit_bytes() - peak + 1
+    );
+    assert_eq!(execution.reserved_bytes(), 0);
+    drop(held);
+    let held = preparation
+        .try_reserve_bytes(preparation.limit_bytes() - peak)
+        .unwrap();
+    let restored = parse().unwrap();
+    assert_eq!(restored.native_evidence(), Some(proof));
+    drop(held);
+    assert_eq!(preparation.reserved_bytes(), frame);
+    drop(restored);
+    assert_eq!(preparation.reserved_bytes(), 0);
+    assert_eq!(execution.reserved_bytes(), 0);
+}
+
+#[test]
 fn retained_record_body_rejects_equivalent_foreign_graph_pool_before_shell_allocation() {
     let original = claim();
     let source = json::to_json(&original.attribution).unwrap();

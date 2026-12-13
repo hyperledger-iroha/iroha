@@ -232,6 +232,14 @@ mod tests {
     #[test]
     fn private_settlement_padding_moves_both_policy_writers_and_storage_together() {
         let catalog = release_catalog().unwrap();
+        let mut families = vec![catalog.baseline.clone(), catalog.lifecycle.clone()];
+        if let Some(ironwood) = &catalog.ironwood {
+            let predecessor = ironwood.selection.clone();
+            // The combined profile has Ironwood's event family and Time's service
+            // dependency. It must already exist in the immutable release catalog.
+            families.push(catalog.clone().lifecycle_successor(&predecessor).unwrap());
+            families.push(predecessor);
+        }
         let activate = |before: &RootSelectionV1, module: &str| {
             catalog
                 .activation(module, before, &catalog.definitions, network(), 50, [1; 32])
@@ -240,11 +248,7 @@ mod tests {
                 .unwrap()
                 .selection
         };
-        let mut families = vec![&catalog.baseline, &catalog.lifecycle];
-        if let Some(ironwood) = &catalog.ironwood {
-            families.push(&ironwood.selection);
-        }
-        for before in families {
+        for before in &families {
             assert!(!private_settlement_padding_enabled(before).unwrap());
             let addition = catalog.padding_for(before).unwrap();
             let after = activate(before, ADDITION.module);
@@ -294,6 +298,15 @@ mod tests {
                 .installed_storage
                 .clone_from(&before.installed_storage);
             assert!(private_settlement_padding_enabled(&partial).is_err());
+            let mut storage_only = before.clone();
+            storage_only
+                .installed_storage
+                .clone_from(&after.installed_storage);
+            storage_only.check_closure(&catalog.definitions).unwrap();
+            assert!(
+                check_transition(&World::default().view(), before, &storage_only).is_err(),
+                "storage installation alone is a closed but incomplete transition"
+            );
             let mut swapped = after.clone();
             swapped
                 .bindings
@@ -387,6 +400,12 @@ mod tests {
             assert_eq!(world.runtime_selection.view().get(), &before);
             assert!(world.private_settlement_padding.view().is_empty());
         }
+        // A prepared fixture also has governance. Isolate its outstanding
+        // registration so the retained-policy refusal cannot mask this check.
+        let mut locks = prepared_world_fixture();
+        locks.private_settlement_governance = Default::default();
+        assert!(!locks.private_settlement_staged_locks.view().is_empty());
+        assert!(draft_addition(&locks.view(), network(), ADDITION.module, 150, [1; 32]).is_err());
         let world = World::default();
         let change =
             draft_addition(&world.view(), network(), ADDITION.module, 150, [1; 32]).unwrap();

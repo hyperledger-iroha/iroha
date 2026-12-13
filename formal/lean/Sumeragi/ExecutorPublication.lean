@@ -553,6 +553,13 @@ def rustRules : List (String × String) := [
             .overlay
             .as_mut()
             .ok_or("prepared publication lost its original overlay")?;
+        // A startup execution may predate Queue attachment. Capture its first attached
+        // owner before metadata finalization and retain it until archive completion.
+        if (state_events.is_none() && live.publication_queue.is_none())
+            || cfg!(all(test, sumeragi_core_mutation = "HC871"))
+        {
+            live.publication_queue = self.queue.clone();
+        }
         if state_events.is_none() {
             // A normal authorization refusal retains the same original and can retry
             // after append. Metadata finalization itself is one-shot and may unwind.
@@ -598,8 +605,8 @@ def rustRules : List (String × String) := [
             );
         }
         self.recovery = Some("publishing original State; recovery required on failure".into());
-        let fees = self
-            .queue
+        let fees = live
+            .publication_queue
             .as_deref()
             .map(|queue| (queue, hashes.as_slice()));
         match publish(overlay, fees) {
@@ -642,7 +649,7 @@ def rustRules : List (String × String) := [
                 .take()
                 .expect("original preapply context projection"),
             state_hash: committed.as_ref().hash(),
-            queue: self.queue.clone(),
+            queue: live.publication_queue.take(),
             hashes,
             events: std::mem::take(&mut live.events),
             state_events,

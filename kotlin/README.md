@@ -565,26 +565,58 @@ and bind their hash to the exact signed transaction; admission alone does not es
 
 If `submitTransaction` cannot obtain an authoritative admission result, it fails with
 `AmbiguousTransactionSubmissionException`. Use its `hashHex` or `reconcileWith(client)` to query
-pipeline status. The exact binary endpoint accepts only HTTP `202`; any other non-ambiguous HTTP
-response fails with `TransactionSubmissionHttpException`, retaining the hash, status, reject code,
-and bounded response detail. Never resend the same signed bytes. `RetryPolicy` applies only to
+pipeline status. An external binary submission requires HTTP `202` and exactly one each of
+`x-iroha-entrypoint-hash` and `x-iroha-signed-transaction-hash`, both equal to the local hash.
+Missing or conflicting identities, contradictory rejection codes, redirects, and a reported
+final URI that conflicts with the submission URI leave admission ambiguous.
+This transport returns the receipt body as raw bytes. It does not verify the receipt's
+hash fields or authenticate its signer. Other non-ambiguous HTTP responses fail with
+`TransactionSubmissionHttpException`, retaining the hash, status, reject code and bounded
+response detail. Never resend the same signed bytes. `RetryPolicy` applies only to
 caller-managed replay-safe reads, and configured pending queues are explicit local staging:
 submission neither fills nor drains them.
 
+Within one JVM, handles to the same file or directory coordinate enqueues and drains.
+Both queues decode the whole batch before removing records, so a read or decode failure
+leaves the batch available for recovery. Directory entries use ASCII sequence numbers
+independent of the device locale. Use a single process per backing path. Removal of
+multiple files can still be interrupted by a crash or an I/O failure.
+
 Public pipeline status contains only the canonical transaction hash—exactly
 `[0-9a-f]{63}[13579bdf]`, including the Iroha `HashOf` marker—closed status kind,
-optional committed height, read scope, and resolution source. The parser rejects rejection
-text, diagnostics, trigger completions, batch outcomes, unknown kinds, and noncanonical
-metadata. Status scope is exactly `local` or `global`; `auto` is not a first-release value, and
-`waitForTransactionStatus(...)` always requests `global`. Transaction-hash request values,
+optional positive `u64` block height, read scope, and resolution source. `Applied` requires
+a height. The parser rejects fractions, exponent notation, and out-of-range heights.
+It also rejects diagnostic or rejection text, trigger completions, batch outcomes, unknown
+kinds, and noncanonical metadata. Status scope is exactly `local` or `global`. The SDK rejects
+`auto`, and `waitForTransactionStatus(...)` always requests `global`. Transaction-hash request values,
 status responses, and Torii receipt headers are never trimmed, case-folded, prefix-stripped, or
-decoded from byte-shaped values. Status reads accept only an exact HTTP `200` envelope or `404`
-not-found response; `202` and `204` are protocol errors. State-resolved `Rejected` and `Expired`
-are the only failures; every other non-success status remains progress. Negative polling
-intervals and timeouts are rejected rather than clamped. Detailed transaction reads require an involved account or operator to send a
+decoded from byte-shaped values. Status reads reject redirects and conflicting response URIs.
+Polling accepts HTTP `200` status observations. An HTTP `404` counts as a pending observation
+only for an `application/json` error envelope of at most 4,096 bytes with code
+`pipeline_transaction_status_not_found` and matching `hash` and `global` scope in
+`details.pipeline_transaction_status_not_found`. Other responses fail the wait.
+Only state-resolved `Applied`, `Rejected` and `Expired` end polling. Queue and cache
+observations remain progress.
+
+`PipelineStatusOptions.timeoutMillis` covers the entire wait, including pending requests and
+polling intervals. Zero expires before dispatch and `null` disables the deadline. A timeout or
+cancellation stops the current read and any scheduled retry. Negative intervals and timeouts
+are rejected. Detailed transaction reads require an involved account or operator to send a
 one-shot canonical signed `FindTransactions` query bound to the exact genesis-derived
 `NetworkId`; Kotlin intentionally exposes no details helper until its generated signed-query
 surface supports that contract.
+
+### Connect queue journal
+
+`ConnectQueueJournal` reads fixed-width Norito records with flags set to zero.
+It rejects corrupt files and unsupported layout flags on read. It counts
+the entire Norito envelope against
+`JournalConfiguration.maxBytesPerQueue`. An append that exceeds this limit
+on its own throws `ConnectJournalException` and leaves the stored queue
+unchanged. The journal removes expired entries before evicting older live
+entries. An empty `popOldest` also persists any expiry removals.
+Handles in one JVM coordinate reads, appends and pops for the same session
+and direction. Use a single process per journal.
 
 ### DA commitment and pin-intent proofs
 

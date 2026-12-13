@@ -213,6 +213,47 @@ fn lane_scan_survives_a_saturated_prefix_and_competing_global_reads() {
 }
 
 #[test]
+fn lane_scan_retries_new_admissions_after_a_view_change() {
+    let mut fixture = Fixture::new();
+    let state = fixture.chain.state();
+    fixture.queue.clear_all();
+    for created in [3_001, 3_002] {
+        fixture
+            .queue
+            .push(fixture.unrelated(created), state.view())
+            .unwrap();
+    }
+    assert!(matches!(
+        fixture.source.candidates_in_window(
+            6,
+            1 << 20,
+            &BTreeSet::new(),
+            &fixture.lane.budget,
+            std::num::NonZeroUsize::MIN,
+        ),
+        Err(LaneSelectionError::Publication(
+            PublicationError::Retryable(_)
+        ))
+    ));
+    // This wake belonged to the previous request. The replacement starts with
+    // the old continuation and receives no further admissions or wakeups.
+    fixture
+        .queue
+        .push(fixture.accepted.clone(), state.view())
+        .unwrap();
+    fixture.lane_clock.set(Duration::from_millis(5_000));
+    assert!(
+        matches!(fixture.lane.build(1, 1, 1 << 20, 1_000), Err(PublicationError::Retryable(reason))
+            if reason == "lane Queue admission changed"),
+        "a replacement build cannot report EMPTY past a new admission"
+    );
+    let payload = fixture.lane.build(1, 1, 1 << 20, 1_000).unwrap().unwrap();
+    let batch = LaneBatch::from_payload(payload.payload.as_slice()).unwrap();
+    assert_eq!(batch.transactions, [fixture.accepted.entrypoint().clone()]);
+    assert_eq!(fixture.queue.queued_len(), 3);
+}
+
+#[test]
 fn lane_scan_revisits_its_own_future_input_despite_later_admissions() {
     let fixture = Fixture::new();
     let queue = &fixture.queue;

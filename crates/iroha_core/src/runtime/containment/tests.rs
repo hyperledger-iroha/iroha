@@ -133,6 +133,86 @@ fn committed_restriction(state: &State, definition: &DefinitionId) -> Option<Res
 }
 
 #[test]
+fn sccp_containment_preserves_executing_and_pending_verifier_hooks() {
+    use crate::{
+        runtime::catalog::sccp as verifier, smartcontracts::isi::sccp::store::light_client_profiles,
+    };
+    use iroha_data_model::{bridge::SccpNetworkV1, sccp::light_client::SccpLcProfileActivationV1};
+    use iroha_sccp::light_client::profile::SccpLcProfileRefV1;
+
+    let primary = members(1..8);
+    let state = state_with(Some(&panel(&primary, &members(21..28))));
+    let mut block = state.block(header(4, NOW_MS));
+    let mut tx = block.transaction();
+    let external = SccpNetworkV1::EthereumMainnet;
+    let mut original = tx.world.runtime_selection.canonical().clone();
+    // Publish synthetic post-genesis hooks independently of this release's
+    // compiled profile inventory. Version 3 executes until 4 takes over at h+1.
+    let [superseded, current, pending] = [2_u8, 3, 4].map(|v| {
+        let profile = SccpLcProfileRefV1 {
+            version: u32::from(v),
+            profile_hash: [v; 32],
+        };
+        let descriptor = verifier::descriptor(original.services_profile, external, profile);
+        let id = descriptor.id().unwrap();
+        tx.world.runtime_definitions.insert(id, descriptor);
+        original.active.push(id);
+        light_client_profiles::insert(
+            &mut tx,
+            (external, profile.version),
+            SccpLcProfileActivationV1 {
+                activation_height: u64::from(v) + 1,
+                profile_hash: profile.profile_hash,
+                proposal_id: [v; 32],
+            },
+        )
+        .unwrap();
+        id
+    });
+    original.active.sort_unstable();
+    *tx.world.runtime_selection.get_mut() = original.clone();
+    let network = tx.network_id;
+    let signed = |target, kind| {
+        let value = ContainmentV1 {
+            network,
+            root: RootScopeV1::Universal,
+            incident: [0x53; 32],
+            targets: vec![target],
+            kind,
+            lease_until_ms: NOW_MS + 72 * HOUR_MS,
+        };
+        ContainRuntimeV1 {
+            endorsements: endorse(&value, &primary[..6], NOW_MS),
+            containment: value,
+        }
+    };
+    for target in [current, pending] {
+        for kind in [
+            ContainmentKindV1::AdmissionClosed,
+            ContainmentKindV1::CompletionOnly,
+        ] {
+            let error = contain(&mut tx, signed(target, kind)).unwrap_err();
+            assert!(error.to_string().contains("SCCP verifier"), "{error}");
+            assert_eq!(tx.world.runtime_selection.canonical(), &original);
+            assert!(tx.world.runtime_containments.iter().next().is_none());
+        }
+    }
+    contain(
+        &mut tx,
+        signed(superseded, ContainmentKindV1::AdmissionClosed),
+    )
+    .unwrap();
+    assert_eq!(
+        restriction_of(tx.world.runtime_selection.canonical(), &superseded),
+        Some(RestrictionV1::AdmissionClosed(5)),
+    );
+    assert!(verifier::retains_profiles(
+        &*tx.world,
+        tx.world.runtime_selection.canonical()
+    ));
+}
+
+#[test]
 fn sccp_containment_can_stop_deposits_but_must_leave_settlement_available() {
     use crate::{
         runtime::{activate_additions_for_testing, catalog::additions::SCCP_RISK},

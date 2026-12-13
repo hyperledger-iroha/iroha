@@ -4,13 +4,14 @@
 //! retained graph allocation from the caller's original pool before copying it; the existing
 //! native-history restoration verifier still supplies authority. Current/undo/COW clones share
 //! only the immutable body. TODO(S8): enclosing MV/JSON source maps, diagnostic projections,
-//! native proof-decoder/canonical-pair scratch and general retry-resume remain separate owners.
+//! native proof descendants and general retry-resume remain separate owners.
 
 use std::{fmt, mem::ManuallyDrop, ops::Deref};
 
 use iroha_allocation::{AllocationBudget, AllocationCharge, ChargedBuffer, ChargedShared};
 use iroha_data_model::block::consensus::{
-    Evidence, EvidenceAttribution, EvidencePenaltyStatus, EvidenceRecord, RecordedEvidenceV1,
+    Evidence, EvidenceAttribution, EvidenceFrameError, EvidencePenaltyStatus, EvidenceRecord,
+    RecordedEvidenceV1,
 };
 use norito::{
     core::{Encoder, SerializePayload},
@@ -646,14 +647,21 @@ fn parse_native_record(
                     map.parse_value_with_parser_typed(|parser| parse_proof(parser, preparation))?;
                 // Borrow the exact paid bytes for the existing native validator. It accepts
                 // no body/schema fallback. Its decoded scratch remains an explicit TODO.
-                Evidence::decode_native_frame(bytes.as_slice()).map_err(|error| match error {
-                    iroha_sumeragi::message::CodecError::Resource(error) => {
-                        EvidenceRecordRestoreError::Preparation(
+                Evidence::decode_native_frame_in(bytes.as_slice(), preparation).map_err(
+                    |error| match error {
+                        EvidenceFrameError::Admission(refusal) => {
+                            EvidenceRecordRestoreError::Preparation(
+                                EvidencePreparationError::Admission(refusal),
+                            )
+                        }
+                        EvidenceFrameError::Codec(
+                            iroha_sumeragi::message::CodecError::Resource(error),
+                        ) => EvidenceRecordRestoreError::Preparation(
                             EvidencePreparationError::DecodeResource(error),
-                        )
-                    }
-                    _ => invalid("invalid native evidence proof"),
-                })?;
+                        ),
+                        _ => invalid("invalid native evidence proof"),
+                    },
+                )?;
                 proof = Some(bytes);
             }
             "attribution" => {

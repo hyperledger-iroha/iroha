@@ -99,8 +99,8 @@ pub(super) struct IncomingLaneReads {
 /// One original charged payload and selected-input table; shared lends reuse their same backing.
 pub(super) struct CompletedPayload {
     pub(super) scope: OriginalPayloadScope,
-    pending_inputs: crate::queue::PendingPayloadLease,
-    payload: PayloadBytes,
+    pub(super) pending_inputs: crate::queue::PendingPayloadLease,
+    pub(super) payload: PayloadBytes,
     /// The original source's canonical time, used only for local publication pacing.
     pub(super) creation_time: Duration,
     /// Same charged publication owner is lent on every original-output retry.
@@ -860,10 +860,11 @@ mod tests {
         let selection = queue
             .begin_pending_payload_selection(state, generation)
             .unwrap();
-        let selected = payload::select(
+        let selected = payload::select_with_input_limit(
             &current_view,
             queue,
             (1 << 20) - PAYLOAD_OVERHEAD,
+            usize::MAX,
             &merges,
             worker.context.time_source.now(),
         )
@@ -875,7 +876,7 @@ mod tests {
             .unwrap()
             .unwrap();
         let scheduled = worker.scheduled(height).unwrap();
-        let block = payload::assemble_with_merges(
+        let block = payload::assemble_with_parent_service(
             state,
             Assembly {
                 parent: &parent,
@@ -885,6 +886,8 @@ mod tests {
             },
             &selected,
             &merges,
+            None,
+            true,
         )
         .unwrap();
 
@@ -1808,16 +1811,17 @@ mod tests {
             let selection = queue
                 .begin_pending_payload_selection(worker.state, generation)
                 .unwrap();
-            let selected = payload::select(
+            let selected = payload::select_with_input_limit(
                 &worker.state.view(),
                 &queue,
                 (1 << 20) - PAYLOAD_OVERHEAD,
+                usize::MAX,
                 &payload::MergeProposal::default(),
                 worker.context.time_source.now(),
             )
             .unwrap();
             assert_eq!(selected.len(), 1);
-            let original = selected[0].clone();
+            let original = selected[0].as_accepted().clone();
             let hash = original.hash_as_entrypoint();
             let lease = queue
                 .capture_pending_payload_lease(
@@ -1830,7 +1834,7 @@ mod tests {
                 .unwrap()
                 .unwrap();
             let scheduled = worker.scheduled(2).unwrap();
-            let block = payload::assemble(
+            let block = payload::assemble_with_parent_service(
                 worker.state,
                 Assembly {
                     parent: &parent,
@@ -1839,6 +1843,9 @@ mod tests {
                     proposed_time: worker.context.time_source.now(),
                 },
                 &selected,
+                &payload::MergeProposal::default(),
+                None,
+                true,
             )
             .unwrap();
 
@@ -1977,10 +1984,11 @@ mod tests {
                 let selection = queue
                     .begin_pending_payload_selection(state, generation)
                     .unwrap();
-                let selected = payload::select(
+                let selected = payload::select_with_input_limit(
                     &state.view(),
                     &queue,
                     (1 << 20) - PAYLOAD_OVERHEAD,
+                    usize::MAX,
                     &payload::MergeProposal::default(),
                     worker.context.time_source.now(),
                 )
@@ -1998,7 +2006,7 @@ mod tests {
                     .unwrap()
                     .unwrap();
                 let scheduled = worker.scheduled(2).unwrap();
-                let block = payload::assemble(
+                let block = payload::assemble_with_parent_service(
                     state,
                     Assembly {
                         parent: &parent,
@@ -2007,6 +2015,9 @@ mod tests {
                         proposed_time: worker.context.time_source.now(),
                     },
                     &selected,
+                    &payload::MergeProposal::default(),
+                    None,
+                    true,
                 )
                 .unwrap();
 

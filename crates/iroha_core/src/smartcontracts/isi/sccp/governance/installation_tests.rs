@@ -423,7 +423,13 @@ fn registration_rechecks_the_independent_service_bound_before_any_write() {
     stx.world.take_external_events();
     for latency in [None, Some(0), Some(hold + 1), Some(u64::MAX)] {
         let error = super::tests::with_launch_inputs((true, true, latency), || {
-            enact(&mut stx, CERTIFICATE_ID, EFFECT_HASH, casting_open(), &proposal)
+            enact(
+                &mut stx,
+                CERTIFICATE_ID,
+                EFFECT_HASH,
+                casting_open(),
+                &proposal,
+            )
         })
         .expect_err("two available predicates cannot supply an attempt bound");
         assert!(error.to_string().contains("attempt latency"), "{error}");

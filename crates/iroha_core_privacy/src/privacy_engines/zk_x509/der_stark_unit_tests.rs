@@ -1187,6 +1187,57 @@ fn adversarial_bus_challenge_shape_and_terminal_mutations_fail_closed() {
     assert!(residues.iter().any(|residue| *residue != F::ZERO));
 }
 #[test]
+fn hiding_der_stack_after_values_have_independent_current_residues() {
+    let evaluate = |aux: &[F; ZK_X509_DER_STARK_AUX_WIDTH_V1],
+                    next_aux: &[F; ZK_X509_DER_STARK_AUX_WIDTH_V1]| {
+        evaluate_zk_x509_der_stark_local_residues_v1(
+            &affine_row(3, 1, F(7)),
+            &affine_row(3, 2, F(7)),
+            aux,
+            next_aux,
+            &affine_row(3, 5, F(7)),
+            &affine_row(3, 6, F(7)),
+            &challenges(),
+            ZkX509DerStarkPublicTerminalsV1,
+        )
+        .unwrap()
+    };
+    let aux = affine_row(3, 3, F(7));
+    let next = affine_row(3, 4, F(7));
+    let baseline = evaluate(&aux, &next);
+    let mut deltas = Vec::new();
+    for start in [AUX_STACK_PUSH_AFTER, AUX_STACK_POP_AFTER] {
+        for column in start..start + ZK_X509_DER_STARK_BUS_LANES_V1 {
+            assert!(!zk_x509_der_terminal_columns_v1().contains(&column));
+            let mut shifted = next;
+            shifted[column] = shifted[column].add(F::ONE);
+            assert_eq!(evaluate(&aux, &shifted), baseline);
+            let mut changed = aux;
+            changed[column] = changed[column].add(F::ONE);
+            let actual = evaluate(&changed, &next);
+            deltas.push(
+                actual
+                    .iter()
+                    .zip(&baseline)
+                    .map(|(a, b)| a.sub(*b))
+                    .collect::<Vec<_>>(),
+            );
+        }
+    }
+    // Each input has a unit pivot unaffected by all seven other inputs.
+    assert_eq!(deltas.len(), 8);
+    for (index, delta) in deltas.iter().enumerate() {
+        assert!((0..baseline.len()).any(|row| {
+            delta[row] == F::ONE
+                && deltas
+                    .iter()
+                    .enumerate()
+                    .all(|(other, values)| other == index || values[row] == F::ZERO)
+        }));
+    }
+}
+
+#[test]
 fn complete_evaluator_has_witness_independent_residue_shape() {
     let challenges = challenges();
     let public = ZkX509DerStarkPublicTerminalsV1;

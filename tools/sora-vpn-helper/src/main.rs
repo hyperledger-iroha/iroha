@@ -4,7 +4,9 @@
 use blake3::{Hasher as Blake3Hasher, hash as blake3_hash};
 use hex::FromHexError;
 #[cfg(test)]
-use iroha_crypto::soranet::constant_rate::{ConstantRateReceivePacer, MuxFrame};
+use iroha_crypto::soranet::constant_rate::{
+    ConstantRateReceivePacer, MuxFrame, STRICT_CONSTANT_RATE_RECEIVE_GRACE_TICKS,
+};
 #[cfg(target_os = "linux")]
 use iroha_crypto::soranet::handshake::{
     RelayAuthenticationVerifierV1, RuntimeParams, SessionSecrets, build_client_hello,
@@ -122,8 +124,6 @@ const IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(15);
 #[cfg(test)]
 const STRICT_CONSTANT_RATE_TICK: Duration = Duration::from_millis(5);
-#[cfg(test)]
-const STRICT_CONSTANT_RATE_RECEIVE_GRACE_TICKS: u32 = 8;
 #[cfg(any(target_os = "linux", test))]
 const QUIC_DEPENDENCY_BLOCK_REASON: &str = "Sora VPN helper QUIC is unavailable pending transport requalification of locked quinn-proto 0.11.19; dependency memory and panic fixes alone do not establish authenticated transport, resource, or interoperability qualification";
 #[cfg(target_os = "linux")]

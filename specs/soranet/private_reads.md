@@ -127,7 +127,8 @@ opening a stream.
 
 With `sorafs_orchestrator/private-read-quic`, the caller can pass
 `soranet::circuit::quic::ReadConnector::connect` through the dial callback on
-the client, entry or middle. Construct each connector with a dedicated
+the client, entry or middle. Manifest validation and chunk profiles are
+available even with the CLI features disabled. Construct each connector with a dedicated
 client-only Quinn endpoint, independent TLS roots, a live operation limit
 and an open connection limit. Use only clones of that connector to dial
 through its endpoint. One live permit covers resolution through stream drop.
@@ -152,8 +153,10 @@ DATAGRAM. The connector opens only client bidirectional stream zero. Both
 directions enforce the original deadline even when polled by separate tasks.
 Shutdown waits for acknowledgement of the request FIN. On drop the client
 sends an empty-reason application close with code zero only after that
-acknowledgement and response EOF. Other drops use code one. Code zero
-describes transport completion only. Content verification still applies.
+acknowledgement and response EOF. Once TLS completes, a rejected pin,
+cancelled stream opening or interrupted transfer closes with code one.
+A stream reset remains an error on every later read. Code zero describes
+transport completion only. Content verification still applies.
 
 ### Admission at each hop
 
@@ -187,9 +190,12 @@ checks the hello and the ledger before Argon2 verification and persists
 each spent ticket before sending its handshake response. A competing copy
 cannot verify concurrently on the same relay. Missing or corrupt history,
 invalid proofs, occupied stream slots and exhausted ledger capacity fail
-closed. The operator sets the stream and ledger limits. Keep the ledger TTL
-at least as long as the approved maximum future skew. Durable ledger custody
-currently requires Unix.
+closed. The operator sets the stream and ledger limits. Before reading
+each flight the relay checks that its ledger TTL covers the current head's
+maximum future skew. A rotation that exceeds this limit suspends admission
+even for shorter tickets. Resume the same ledger with sufficient retention
+to preserve spent tickets across the change. Durable ledger custody currently
+requires Unix.
 
 The process admits at most two simultaneous client searches and two
 relay jobs on blocking workers. Each relay job holds its slot through
@@ -198,6 +204,9 @@ after the current Argon2 evaluation. No worker slot is recycled until its
 work finishes. The earlier of the fetch deadline and 30-second circuit
 deadline bounds puzzle generation. The client rechecks all three ticket
 windows before the first dial and each ticket before extending the path.
+The guard dial, including DNS and waiting for stream credit, must finish
+before the earliest ticket reaches its minimum remaining lifetime. This
+setup limit does not shorten the lifetime of an admitted stream.
 Relays recheck the deadline before dialing the next hop and before
 reading local content. Each writer checks both clocks before and after
 writes, flushes and shutdown, including forwarding and the final encrypted

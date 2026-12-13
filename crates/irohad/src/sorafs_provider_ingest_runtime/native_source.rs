@@ -146,13 +146,18 @@ impl ProviderIngestAuthenticatedSourceFetchV1 for NativeAssignedSourceV1 {
         let resolver = Arc::clone(&self.resolver);
         let origins = self.origins.clone();
         Box::pin(async move {
+            // A timed-out async waiter cannot cancel queued blocking work.
+            // Charge queue time to the same deadline as every request and read.
+            let deadline = Instant::now()
+                .checked_add(Duration::from_millis(
+                    resolver.config.source_operation_timeout_ms,
+                ))
+                .ok_or_else(rejected)?;
             crate::panic_recovery::join_recoverable(
                 crate::panic_recovery::spawn_blocking_recoverable(move || {
-                    let deadline = Instant::now()
-                        .checked_add(Duration::from_millis(
-                            resolver.config.source_operation_timeout_ms,
-                        ))
-                        .ok_or_else(rejected)?;
+                    if Instant::now() >= deadline {
+                        return Err(ProviderIngestSourceFetchErrorV1::Unavailable);
+                    }
                     let authorization = request.authorization();
                     if authorization.provider_id() != *resolver.provider.as_bytes() {
                         return Err(rejected());
@@ -179,8 +184,7 @@ impl ProviderIngestAuthenticatedSourceFetchV1 for NativeAssignedSourceV1 {
                         floor_block_hash: floor.block_hash,
                     };
                     let candidates = request
-                        .source_provider_ids()
-                        .iter()
+                        .sources_in_attempt_order()
                         .filter_map(|id| origins.get(id).map(|origin| (*id, origin.clone())))
                         .collect::<Vec<_>>();
                     let client = reqwest::blocking::Client::builder()
@@ -251,10 +255,11 @@ impl ProviderIngestAuthenticatedSourceFetchV1 for NativeAssignedSourceV1 {
                             .map_err(|_| rejected())
                         },
                     );
-                    Ok(VerifiedProviderIngestPayloadV1::new(
+                    Ok(VerifiedProviderIngestPayloadV1::with_publication_check(
                         manifest,
                         plan,
-                        Box::new(reader),
+                        reader,
+                        |stream| stream.check(),
                     ))
                 }),
             )
@@ -331,12 +336,20 @@ fn fetch_response(
     if source_busy(response.status()) {
         return Err(ProviderIngestSourceFetchErrorV1::Unavailable);
     }
-    if !response.status().is_success()
-        || response.headers().get_all("Content-Type").iter().count() != 1
+    if !response.status().is_success() {
+        return Err(rejected());
+    }
+    if response.headers().get_all("Content-Type").iter().count() != 1
         || response
             .headers()
             .get("Content-Type")
             .is_none_or(|value| value != "application/x-norito")
+        || response
+            .headers()
+            .get_all("Content-Encoding")
+            .iter()
+            .count()
+            > 1
         || response
             .headers()
             .get("Content-Encoding")
@@ -345,7 +358,7 @@ fn fetch_response(
             .content_length()
             .is_some_and(|length| length > PROVIDER_SOURCE_RESPONSE_MAX_BYTES_V1 as u64)
     {
-        return Err(rejected());
+        return Err(ProviderIngestSourceFetchErrorV1::ContentRejected);
     }
     let mut bytes = Vec::new();
     response
@@ -356,10 +369,8 @@ fn fetch_response(
     if Instant::now() >= deadline {
         return Err(rejected());
     }
-    let result = ProviderSourceResponseV1::decode(&bytes).map_err(|_| rejected())?;
-    if !response_matches_request(&result, request) {
-        return Err(rejected());
-    }
+    let result = ProviderSourceResponseV1::decode(&bytes)
+        .map_err(|_| ProviderIngestSourceFetchErrorV1::ContentRejected)?;
     authorize_provider_source_v1(
         &state.view(),
         &resolver.completion_signer,
@@ -445,6 +456,7 @@ where
         mut request: SorafsAssignedSourceRequestV1,
         accept: impl Fn(ProviderSourceResponseV1) -> Option<T>,
     ) -> SourceResult<(SorafsAssignedSourceRequestV1, T)> {
+        let mut exhausted = ProviderIngestSourceFetchErrorV1::Unavailable;
         let mut delay = SOURCE_BUSY_RETRY_INITIAL_V1;
         loop {
             let mut busy = false;
@@ -457,17 +469,21 @@ where
                 let (provider, origin) = &self.candidates[index];
                 request.source_provider = *provider;
                 match (self.fetch)(origin, &request, until) {
-                    Ok(response)
-                        if Instant::now() < until
-                            && response_matches_request(&response, &request) =>
-                    {
-                        if let Some(value) = accept(response)
-                            && Instant::now() < self.deadline
+                    Ok(response) if Instant::now() < until => {
+                        if response_matches_request(&response, &request)
+                            && let Some(value) = accept(response)
                         {
+                            if Instant::now() >= until {
+                                continue;
+                            }
                             // Try the last healthy source first for the next chunk.
                             self.candidates.swap(0, index);
                             return Ok((request, value));
                         }
+                        exhausted = ProviderIngestSourceFetchErrorV1::ContentRejected;
+                    }
+                    Err(ProviderIngestSourceFetchErrorV1::ContentRejected) => {
+                        exhausted = ProviderIngestSourceFetchErrorV1::ContentRejected;
                     }
                     Err(ProviderIngestSourceFetchErrorV1::Unavailable) => busy = true,
                     _ => {}
@@ -479,7 +495,9 @@ where
                 || request.chunk_index.is_none()
                 || !wait_for_busy_source(&mut delay, self.deadline)
             {
-                return Err(ProviderIngestSourceFetchErrorV1::Unavailable);
+                // A bad payload uses the bounded retry budget even if another
+                // peer was busy. Only a clean absence can defer indefinitely.
+                return Err(exhausted);
             }
         }
     }
@@ -526,10 +544,12 @@ where
     }
 
     fn check(&mut self) -> io::Result<()> {
-        if Instant::now() >= self.peers.deadline
+        if self.failed
+            || Instant::now() >= self.peers.deadline
             || (self.authorize)(&self.metadata_request, &self.contributors).is_err()
             || Instant::now() >= self.peers.deadline
         {
+            self.failed = true;
             return Err(io::Error::other(
                 "native assigned source authority unavailable",
             ));

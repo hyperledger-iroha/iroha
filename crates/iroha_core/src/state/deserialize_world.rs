@@ -762,6 +762,7 @@ impl SoracloudInrouPersistedStateV1<'_> {
             &service_revisions,
             &service_deployments,
             &service_audit_events,
+            &inrou_service_placements,
         )?;
 
         let training_job_audit_events = self.training_job_audit_events.view();
@@ -1776,9 +1777,12 @@ impl SoracloudInrouPersistedStateV1<'_> {
                     event.service_version.clone(),
                 ))
                 .is_none()
-                || event.sequence != artifact.registered_sequence
-                || event.model_name != artifact.model_name
-                || event.training_job_id != artifact.artifact_id
+                || (event.sequence, &event.model_name, &event.training_job_id)
+                    != (
+                        artifact.registered_sequence,
+                        &artifact.model_name,
+                        &artifact.artifact_id,
+                    )
             {
                 return Err(invalid_soracloud_state(
                     "soracloud_model_artifact_audit_events",
@@ -2086,23 +2090,6 @@ impl SoracloudInrouPersistedStateV1<'_> {
                         placement.desired_replica_count,
                         admitted_bundle.service.replicas.get()
                     ),
-                ));
-            }
-            // An older revision can still owe its terminal report after a
-            // switch. Compare the disk assignment as it was when the reporter
-            // opened. Availability and the reconciliation time can change.
-            let mut retained = placement.placements.clone();
-            for slot in &mut retained {
-                slot.host_availability =
-                    iroha_data_model::soracloud::SoraInrouReplicaHostAvailabilityV1::Available;
-            }
-            if lease.egress_reporter_checkpoints.iter().any(|checkpoint| {
-                !checkpoint.finalize_reporter
-                    && !retained.contains(&checkpoint.assignment.placement)
-            }) {
-                return Err(invalid_soracloud_state(
-                    "soracloud_inrou_service_placements",
-                    "open Inrou reporter must match the retained lease slot and placement incarnation",
                 ));
             }
             let inrou = admitted_bundle.container.inrou.as_ref().ok_or_else(|| {
@@ -2553,6 +2540,7 @@ fn validate_soracloud_service_deployment_history(
     service_revisions: &StorageView<'_, (String, String), SoraDeploymentBundleV1>,
     service_deployments: &StorageView<'_, Name, SoraServiceDeploymentStateV1>,
     service_audit_events: &StorageView<'_, u64, SoraServiceAuditEventV1>,
+    inrou_service_placements: &StorageView<'_, (String, String), SoraInrouServicePlacementRecordV1>,
 ) -> Result<(), json::Error> {
     use iroha_data_model::soracloud::{
         SoraRolloutStageV1, SoraServiceConfigMutationV1,
@@ -2587,6 +2575,9 @@ fn validate_soracloud_service_deployment_history(
         let mut admitted_versions = std::collections::BTreeSet::new();
         let mut folded_rollout = None;
         let mut folded_service_lease = None;
+        // Finalization closes a counter. The slot keeps its original disk even
+        // when a new revision or reporting epoch replaces every checkpoint.
+        let mut reported_slots = BTreeMap::new();
 
         for event in &history {
             let process_changed = matches!(
@@ -2991,6 +2982,16 @@ fn validate_soracloud_service_deployment_history(
                             "lease reporter assignment was not writer-reachable for the retained Inrou revision and event transition",
                         ));
                     }
+                    let slot = &usage.assignment.placement;
+                    if reported_slots
+                        .insert(slot.replica_slot, slot)
+                        .is_some_and(|original| original != slot)
+                    {
+                        return Err(invalid_soracloud_state(
+                            "soracloud_service_audit_events",
+                            "Inrou reporter changed its slot assignment during the same lease",
+                        ));
+                    }
                     let expected = replay_soracloud_service_lease_usage(
                         prior,
                         usage,
@@ -3303,6 +3304,28 @@ fn validate_soracloud_service_deployment_history(
             }
         }
 
+        // Expiry can retire the entire record. While retained, a slot may
+        // change availability, but its assignment must match every report.
+        if let Some(record) = inrou_service_placements.get(&(
+            service_name.to_string(),
+            deployment.current_service_version.clone(),
+        )) {
+            for (slot, original) in reported_slots {
+                if !record.placements.iter().any(|retained| {
+                    if retained.replica_slot != slot {
+                        return false;
+                    }
+                    let mut expected = original.clone();
+                    expected.host_availability = retained.host_availability;
+                    retained == &expected
+                }) {
+                    return Err(invalid_soracloud_state(
+                        "soracloud_inrou_service_placements",
+                        "Inrou reporter must match the retained lease slot and placement incarnation",
+                    ));
+                }
+            }
+        }
         let rollover_events = history
             .iter()
             .filter(|event| event.action == ServiceAction::LeaseReportingEpochRollover)
@@ -4417,10 +4440,13 @@ fn replay_soracloud_service_lease_usage(
             .settled_egress_bytes
             .checked_add(settled_delta)
             .ok_or_else(|| "cumulative lease settlement overflows u128".to_owned())?;
+        let epochs = (
+            rollover.previous_reporting_epoch,
+            rollover.new_reporting_epoch,
+        );
         if rollover.economic_clock != prior.economic_clock
             || rollover.lease_started_height != prior.lease_started_height
-            || rollover.previous_reporting_epoch != prior.reporting_epoch
-            || rollover.new_reporting_epoch != successor
+            || epochs != (prior.reporting_epoch, successor)
             || rollover.reporter_account_id != usage.assignment.placement.validator_account_id
             || rollover.active_service_version != usage.assignment.service_version
             || rollover.replica_slot != usage.assignment.placement.replica_slot
@@ -4867,6 +4893,16 @@ mod soracloud_service_lease_replay_tests {
             rolled.egress_reporter_checkpoints[0].assignment,
             usage.assignment
         );
+        for (previous, new) in [(2, 2), (1, 3)] {
+            let mut mismatched = rollover.clone();
+            mismatched.previous_reporting_epoch = previous;
+            mismatched.new_reporting_epoch = new;
+            assert!(
+                replay_soracloud_service_lease_usage(&lease, &usage, Some(&mismatched), 12, 0)
+                    .expect_err("the audit must bind both ends of the epoch transition")
+                    .contains("exact replayed settlement")
+            );
+        }
         for count in [4_094, 4_096] {
             rollover.finalized_checkpoint_count = count;
             assert!(

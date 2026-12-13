@@ -181,7 +181,10 @@ original receipt. Ties require manual review. Before signing and again before
 dispatch, the issuer verifies current native admission for the selected spare
 and at least one surviving source. Local time must have reached issuance.
 Either local or certified time can establish expiry. The scan skips missing,
-revoked or provably inactive candidates. Unverifiable evidence stops the scan.
+revoked or provably inactive candidates. After a council change it authenticates
+the retained history before skipping an admission that still names the old
+policy. It likewise verifies a former owner's admission before skipping it
+after a governed transfer or removal. Unverifiable evidence stops the scan.
 
 A separate account with
 `CanIssueSorafsReplicationOrder` signs the ordinary instruction and pays its

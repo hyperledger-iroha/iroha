@@ -307,10 +307,11 @@ fn stale_fifo_forgery_spends_no_count_bytes_or_quota_and_retains_original_lease(
             let selection = queue
                 .begin_pending_payload_selection(state, state.state_view_generation())
                 .unwrap();
-            let mut selected = select(
+            let mut selected = select_with_input_limit(
                 &view,
                 &queue,
                 budget,
+                usize::MAX,
                 &MergeProposal::default(),
                 Duration::from_millis(3_102),
             )

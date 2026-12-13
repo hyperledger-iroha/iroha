@@ -1,51 +1,148 @@
-"""Check that nightly Sumeragi seed evidence cannot pass with incomplete coverage."""
+"""Exercise nightly Sumeragi reconciliation against libtest discovery and captured output."""
 
 from pathlib import Path
-import subprocess
 import sys
 
 import pytest
 
-
 ROOT = Path(__file__).resolve().parents[2]
-CHECK = ROOT / "scripts/sumeragi_simulator_receipt.py"
-LABELS = ["exact-quorum" if i == 37 else f"F{i}" for i in range(1, 40)] + ["F9r", "F21+O3", "F32s"]
+sys.path.insert(0, str(ROOT / "scripts"))
+try:
+    import sumeragi_simulator_receipt as receipt
+finally:
+    sys.path.pop(0)
 
 
-@pytest.mark.parametrize(
-    "fault",
-    [None, "short", "failed", "duplicate", "missing", "unfinished", "substitute",
-     "filtered", "extra-ignored", "ambiguous"],
-)
-def test_nightly_seed_receipt(tmp_path, fault):
-    lines = [f"{label}: 10000 seeds passed, 0 failed" for label in LABELS]
+def transcript(signing=False):
+    """Use all registered sweeps plus a fixed control with a separate seed count."""
+    sim = set(receipt.SWEEPS.values()) | receipt.IGNORED | receipt.REGRESSIONS
+    sim.add("sim::tests::f35_sparse_local_work_regression_seeds")
+    signers = receipt.SIGNER_CONTROLS | {"machine::tests::signing::another_control"}
+    inventory = "".join(f"{name}: test\n" for name in sorted(sim | signers))
+    selected = signers if signing else sim
+    ignored = selected & receipt.IGNORED
+    lines = [f"running {len(selected)} tests"]
+    for name in sorted(selected):
+        status = "ignored, heavy" if name in ignored else "ok"
+        lines.append(f"test {name} ... {status}")
+    if not signing:
+        lines.append("successes:")
+        for label, name in receipt.SWEEPS.items():
+            lines.extend([f"---- {name} stdout ----", f"{label}: 10000 seeds passed, 0 failed"])
+        lines.extend(["---- sim::tests::f35_sparse_local_work_regression_seeds stdout ----",
+                      "F35 regressions: 4 seeds passed, 0 failed; heights 9"])
+    lines.append(
+        f"test result: ok. {len(selected - ignored)} passed; 0 failed; {len(ignored)} ignored; "
+        f"0 measured; {len(sim | signers) - len(selected)} filtered out; finished in 0.76s"
+    )
+    return lines, inventory
+
+
+@pytest.mark.parametrize("signing", [False, True])
+def test_nightly_success(signing, capsys):
+    lines, inventory = transcript(signing)
+    receipt.check_receipt("\n".join(lines), inventory, signing)
+    output = capsys.readouterr().out
+    assert ("420000" in output) == (not signing)
+    workflow = (ROOT / ".github/workflows/nightly_sumeragi.yml").read_text()
+    assert "sim:: --show-output" in workflow
+    assert "sumeragi-signing.log --inventory sumeragi-inventory.txt --signing" in workflow
+    assert "sim::tests::f22_idle_chain_100k_intervals" in workflow
+    assert "sumeragi-idle.log --inventory sumeragi-inventory.txt --idle" in workflow
+
+
+@pytest.mark.parametrize("fault", [None, "summary-only", "other-test", "missing-output",
+                                   "duplicate", "outside", "ignored"])
+def test_idle_requires_the_exact_heavy_case_and_its_observation(fault):
+    name = "sim::tests::f22_idle_chain_100k_intervals"
+    inventory = f"{name}: test\nsim::tests::report: test\n"
+    lines = ["running 1 test", f"test {name} has been running for over 60 seconds",
+             f"test {name} ... ok", "successes:", f"---- {name} stdout ----",
+             "F22 100k: zero committed idle heights, bounded live state, signatures logged 71444",
+             "successes:", f"    {name}",
+             "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 1 filtered out; finished in 1.0s"]
+    if fault is None:
+        receipt.check_receipt("\n".join(lines), inventory, idle=True)
+        return
+    if fault == "summary-only":
+        lines = lines[-1:]
+    elif fault == "other-test":
+        lines[2] = "test sim::tests::report ... ok"
+    elif fault == "missing-output":
+        lines.pop(5)
+    elif fault == "duplicate":
+        lines.insert(5, lines[5])
+    elif fault == "outside":
+        lines.append(lines.pop(5))
+    elif fault == "ignored":
+        lines[2] = f"test {name} ... ignored"
+    with pytest.raises(SystemExit, match="incomplete"):
+        receipt.check_receipt("\n".join(lines), inventory, idle=True)
+
+
+@pytest.mark.parametrize("fault", [
+    "short", "failed", "duplicate", "missing", "unfinished", "substitute", "filtered",
+    "extra-ignored", "ambiguous", "wrong-owner", "unknown", "missing-names",
+    "missing-regression", "conflicting-terminal", "unexpected-skip", "extra-inventory",
+    "duplicate-discovery", "duplicate-terminal", "orphan", "reordered",
+])
+def test_nightly_seed_receipt(fault):
+    lines, inventory = transcript()
+    target = lines.index("F38: 10000 seeds passed, 0 failed")
+    regression = next(line for line in lines if "f01_seed7" in line)
     if fault == "short":
-        lines[-1] = "F32s: 1 seeds passed, 0 failed"
-    if fault == "failed":
-        lines[8] = "F9: 9999 seeds passed, 1 failed"
-    if fault == "duplicate":
-        lines.append(lines[0])
-    if fault == "missing":
-        lines.remove("F38: 10000 seeds passed, 0 failed")
-    if fault == "substitute":
-        lines[36] = "F37: 10000 seeds passed, 0 failed"
-    lines.append("F35 regressions: 4 seeds passed, 0 failed; heights 9")
-    if fault != "unfinished":
-        passed = 1 if fault == "filtered" else 49
-        ignored = 3 if fault == "extra-ignored" else 2
-        lines.append(
-            f"test result: ok. {passed} passed; 0 failed; {ignored} ignored; 0 measured; 41 filtered out"
-        )
-    if fault == "ambiguous":
+        lines[target] = "F38: 1 seeds passed, 0 failed"
+    elif fault == "failed":
+        lines[target] = "F38: 9999 seeds passed, 1 failed"
+    elif fault == "duplicate":
+        lines.insert(target, lines[target])
+    elif fault == "missing":
+        lines.pop(target)
+    elif fault == "unfinished":
+        lines.pop()
+    elif fault == "substitute":
+        lines[target] = "F37: 10000 seeds passed, 0 failed"
+    elif fault == "filtered":
+        lines[-1] = "test result: ok. 1 passed; 0 failed; 2 ignored; 0 measured; 6 filtered out; finished in 0.76s"
+    elif fault == "extra-ignored":
+        lines[-1] = lines[-1].replace("2 ignored", "3 ignored")
+    elif fault == "ambiguous":
         lines.append(lines[-1])
-    log = tmp_path / "simulator.log"
-    log.write_text("\n".join(lines) + "\n")
-    run = subprocess.run([sys.executable, str(CHECK), str(log)], capture_output=True, text=True)
-    if fault:
-        assert run.returncode == 1 and "incomplete" in run.stderr
-    else:
-        assert run.returncode == 0, run.stderr
-        assert "420000" in run.stdout
-        workflow = (ROOT / ".github/workflows/nightly_sumeragi.yml").read_text()
-        assert "python3 scripts/sumeragi_simulator_receipt.py" in workflow
-        assert "sim::tests::f22_idle_chain_100k_intervals" in workflow
+    elif fault == "wrong-owner":
+        lines[target - 1] = "---- sim::tests::f01_crashed_leaders stdout ----"
+    elif fault == "unknown":
+        lines.insert(target, "F40: 10000 seeds passed, 0 failed")
+    elif fault == "missing-names":
+        lines = [line for line in lines if "sim::" not in line]
+    elif fault == "missing-regression":
+        lines.remove(regression)
+    elif fault == "conflicting-terminal":
+        lines.insert(2, regression.replace("... ok", "... FAILED"))
+    elif fault == "unexpected-skip":
+        lines[lines.index(regression)] = regression.replace("... ok", "... ignored")
+    elif fault == "extra-inventory":
+        inventory += "sim::tests::missing: test\n"
+    elif fault == "duplicate-discovery":
+        inventory += inventory.splitlines()[0] + "\n"
+    elif fault == "duplicate-terminal":
+        lines[2] = lines[1]
+    elif fault == "orphan":
+        lines.insert(2, "FAILED")
+    elif fault == "reordered":
+        lines.append(lines.pop(2))
+    with pytest.raises(SystemExit, match="incomplete"):
+        receipt.check_receipt("\n".join(lines), inventory)
+
+
+@pytest.mark.parametrize("hide_discovery", [False, True])
+def test_partial_signer_run_cannot_pass(hide_discovery):
+    lines, inventory = transcript(signing=True)
+    omitted = next(line for line in lines if "det_ct5_signer_resource_retry" in line)
+    lines.remove(omitted)
+    if hide_discovery:
+        inventory = "".join(line for line in inventory.splitlines(True)
+                            if "det_ct5_signer_resource_retry" not in line)
+        lines[0] = "running 5 tests"
+        lines[-1] = lines[-1].replace("6 passed", "5 passed")
+    with pytest.raises(SystemExit, match="incomplete"):
+        receipt.check_receipt("\n".join(lines), inventory, signing=True)

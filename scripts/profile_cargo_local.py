@@ -25,6 +25,8 @@ import subprocess
 import sys
 import time
 
+from check_cargo_target_owner import cargo_selection
+
 TIMING_PREFIX = "[cargo-fast-timings] "
 
 
@@ -64,16 +66,36 @@ def phase_times(stderr):
     return result
 
 
-def target_size(root):
-    """Count allocated and logical cache bytes without following target links."""
-    result = {"files": 0, "bytes": 0, "allocated_bytes": 0}
-    for parent, _, files in os.walk(root, followlinks=False):
+def target_size(root, *, expected=None):
+    """Count regular cache files and report concurrent removals separately."""
+    identity = root.lstat()
+    if not stat.S_ISDIR(identity.st_mode) or (
+        expected is not None and not os.path.samestat(identity, expected)
+    ):
+        raise ValueError(f"local target directory changed: {root}")
+    result = {"files": 0, "bytes": 0, "allocated_bytes": 0, "vanished_entries": 0}
+
+    def scan_error(error):
+        # Cargo can rename or remove temporary outputs in another target slot.
+        # Only mutable cache accounting is approximate. Losing the target itself
+        # or failing to read its contents still invalidates the measurement.
+        if not isinstance(error, FileNotFoundError) or error.filename == os.fspath(root):
+            raise error
+        result["vanished_entries"] += 1
+
+    for parent, _, files in os.walk(root, onerror=scan_error, followlinks=False):
         for name in files:
-            info = (Path(parent) / name).lstat()
+            try:
+                info = (Path(parent) / name).lstat()
+            except FileNotFoundError as error:
+                scan_error(error)
+                continue
             if stat.S_ISREG(info.st_mode):
                 result["files"] += 1
                 result["bytes"] += info.st_size
                 result["allocated_bytes"] += info.st_blocks * 512
+    if not os.path.samestat(root.lstat(), identity):
+        raise ValueError(f"local target directory changed during scan: {root}")
     return result
 
 
@@ -243,6 +265,13 @@ def run(argv, api):
         # Exclusive report ownership is established before any build or cache write.
         with out.open("x", encoding="utf-8") as output:
             try:
+                # A dedicated external target can serve more than one checkout.
+                # Bind the selected manifest to the tree we actually fingerprint.
+                selection = cargo_selection(arguments)
+                manifest = root / (selection[1] if selection and selection[1] else "Cargo.toml")
+                if not (manifest.parent.resolve(strict=True).is_relative_to(root)
+                        and manifest.resolve(strict=True).is_relative_to(root)):
+                    raise ValueError("local manifest must be inside the profiled checkout")
                 environment = os.environ.copy()
                 if "IROHA_GIT_COMMIT_HASH" in environment:
                     raise ValueError("local metadata conflicts with IROHA_GIT_COMMIT_HASH")
@@ -266,6 +295,7 @@ def run(argv, api):
                          "--source-root", str(root), "--", *arguments]
                 subprocess.run(guard, cwd=root, env=environment, check=True)
                 target.mkdir(parents=True, exist_ok=True)
+                target_identity = target.lstat()
                 state = private_directory(target / ".iroha-local-profile")
                 lock_path = state / "lock"
                 pinned_file(lock_path, b"", 0o600)
@@ -284,7 +314,7 @@ def run(argv, api):
                             report.setdefault("source_check_seconds", {})[phase] = time.perf_counter() - started
                     report.update(root=str(root), target=str(target), host=platform.platform(),
                                   source_before=snapshot("before"), git_revision=api.closed_git_revision(root, git_environment(environment), git, root),
-                                  cache_before=target_size(target), load_before=host_load())
+                                  cache_before=target_size(target, expected=target_identity), load_before=host_load())
                     report["toolchain"] = {name: {"path": str(path),
                         **api.RUSTC_PROFILE.stable_file_identity(path),
                         "version": subprocess.check_output([str(path), "-vV"], text=True).strip()}
@@ -341,7 +371,7 @@ def run(argv, api):
                                 build_script_messages=[message for message in messages if message.get("reason") == "build-script-executed"],
                             )
                     report.update(source_after=snapshot("after"),
-                                  cache_after=target_size(target), load_after=host_load())
+                                  cache_after=target_size(target, expected=target_identity), load_after=host_load())
                     report["git_revision_after"] = api.closed_git_revision(root, git_environment(environment), git, root)
                     report["source_unchanged"] = (report["source_before"] == report["source_after"]
                                                   and report["git_revision"] == report["git_revision_after"])

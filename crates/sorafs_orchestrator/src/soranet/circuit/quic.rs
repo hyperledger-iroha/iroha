@@ -171,7 +171,7 @@ impl ReadConnector {
             .clone()
             .try_acquire_owned()
             .map_err(|_| io::Error::from(io::ErrorKind::WouldBlock))?;
-        timeout_at(target.deadline.at, async {
+        timeout_at(target.dial_deadline().at, async {
             // Do not disclose the next hop to DNS if draining connections
             // already occupy all slots. Recheck after the resolver yields.
             drop(self.available_endpoint()?);
@@ -188,7 +188,14 @@ impl ReadConnector {
                     .connect_with(self.config.clone(), address, &endpoint.tls_server_name)
                     .map_err(|_| denied())?
             };
-            let connection = connecting.await.map_err(|_| denied())?;
+            // Quinn implicitly closes with code zero on last handle drop.
+            // Arm a failure close before checking the peer or awaiting credit.
+            let transport = ReadConnection {
+                connection: connecting.await.map_err(|_| denied())?,
+                acknowledged: false,
+                read: ReceiveState::Open,
+            };
+            let connection = &transport.connection;
             let remote = connection.remote_address();
             let handshake = connection
                 .handshake_data()
@@ -215,15 +222,13 @@ impl ReadConnector {
                 return Err(denied());
             }
             Ok(ReadStream {
-                connection,
+                transport,
                 deadline: target.deadline,
                 read_timer: Box::pin(sleep_until(target.deadline.at)),
                 write_timer: Box::pin(sleep_until(target.deadline.at)),
                 send,
                 recv,
                 fin: None,
-                acknowledged: false,
-                eof: false,
                 _slot: slot,
             })
         })
@@ -231,11 +236,32 @@ impl ReadConnector {
     }
 }
 
+#[derive(Clone, Copy)]
+enum ReceiveState {
+    Open,
+    Eof,
+    Reset(quinn::VarInt),
+    Failed(io::ErrorKind),
+}
+
+struct ReadConnection {
+    connection: Connection,
+    acknowledged: bool,
+    read: ReceiveState,
+}
+
+impl Drop for ReadConnection {
+    fn drop(&mut self) {
+        let completed = self.acknowledged && matches!(self.read, ReceiveState::Eof);
+        self.connection.close(u32::from(!completed).into(), b"");
+    }
+}
+
 /// A single ordered stream. Shutdown waits for the request FIN to be
 /// acknowledged. Dropping the stream closes its dedicated connection and
 /// releases admission capacity even on cancellation or error.
 pub struct ReadStream {
-    connection: Connection,
+    transport: ReadConnection,
     deadline: ReadDeadline,
     // Sleep retains only the latest waker. Each half of a split stream may
     // be waiting in its own task, including when shutdown is pending.
@@ -244,8 +270,6 @@ pub struct ReadStream {
     send: SendStream,
     recv: RecvStream,
     fin: Option<BoxFuture<'static, io::Result<()>>>,
-    acknowledged: bool,
-    eof: bool,
     _slot: OwnedSemaphorePermit,
 }
 
@@ -273,24 +297,35 @@ impl AsyncRead for ReadStream {
     ) -> Poll<io::Result<()>> {
         Self::check(self.deadline, self.read_timer.as_mut(), cx)?;
         let before = buf.remaining();
-        if before == 0 || self.eof {
-            return Poll::Ready(Ok(()));
+        match self.transport.read {
+            ReceiveState::Eof => return Poll::Ready(Ok(())),
+            ReceiveState::Failed(kind) => return Poll::Ready(Err(kind.into())),
+            ReceiveState::Reset(code) => {
+                return Poll::Ready(Err(quinn::ReadError::Reset(code).into()));
+            }
+            ReceiveState::Open if before == 0 => return Poll::Ready(Ok(())),
+            ReceiveState::Open => {}
         }
         if let Err(error) = ready!(AsyncRead::poll_read(Pin::new(&mut self.recv), cx, buf)) {
-            // Retain a typed numeric reset for the next hop. Never propagate
-            // an arbitrary close reason supplied by a remote peer.
+            // Quinn reports Reset only once and then returns EOF. Keep the
+            // failure terminal without retaining any peer-supplied text.
             if let Some(quinn::ReadError::Reset(code)) =
                 error.get_ref().and_then(|source| source.downcast_ref())
             {
+                self.transport.read = ReceiveState::Reset(*code);
                 return Poll::Ready(Err(quinn::ReadError::Reset(*code).into()));
             }
+            self.transport.read = ReceiveState::Failed(error.kind());
             return Poll::Ready(Err(error.kind().into()));
         }
         if let Err(error) = self.deadline.check() {
             buf.set_filled(buf.capacity() - before);
+            self.transport.read = ReceiveState::Failed(error.kind());
             return Poll::Ready(Err(error));
         }
-        self.eof = buf.remaining() == before;
+        if buf.remaining() == before {
+            self.transport.read = ReceiveState::Eof;
+        }
         Poll::Ready(Ok(()))
     }
 }
@@ -302,7 +337,7 @@ impl AsyncWrite for ReadStream {
         bytes: &[u8],
     ) -> Poll<io::Result<usize>> {
         Self::check(self.deadline, self.write_timer.as_mut(), cx)?;
-        if self.fin.is_some() || self.acknowledged {
+        if self.fin.is_some() || self.transport.acknowledged {
             return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
         }
         Pin::new(&mut self.send)
@@ -315,7 +350,7 @@ impl AsyncWrite for ReadStream {
     }
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         Self::check(self.deadline, self.write_timer.as_mut(), cx)?;
-        if self.acknowledged {
+        if self.transport.acknowledged {
             return Poll::Ready(Ok(()));
         }
         if self.fin.is_none() {
@@ -333,16 +368,8 @@ impl AsyncWrite for ReadStream {
         let result = ready!(self.fin.as_mut().expect("FIN started").as_mut().poll(cx));
         self.fin = None;
         self.deadline.check()?;
-        self.acknowledged = result.is_ok();
+        self.transport.acknowledged = result.is_ok();
         Poll::Ready(result)
-    }
-}
-
-impl Drop for ReadStream {
-    fn drop(&mut self) {
-        // Only the last receiver knows the final bytes reached its reader.
-        let failed = !(self.eof && self.acknowledged);
-        self.connection.close(u32::from(failed).into(), b"");
     }
 }
 

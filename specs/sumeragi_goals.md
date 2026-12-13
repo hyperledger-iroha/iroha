@@ -36,7 +36,7 @@ the cutover.
 | S5 | Dataspace and lane instances | Lanes implemented ([specs/sumeragi_lanes.md](sumeragi_lanes.md)): every lane incarnation is a core instance with a pinned committee, the global chain merges certified lane blocks by reference, and autoscale opens, closes and retires elastic lanes; tested in-process with 4 validators and over P2P (`integration_tests/tests/sumeragi_lanes.rs`). The daemon also hosts one independent signed dataspace root with its own State, Kura, allocation pool and native context archive. Current-source network isolation and restart qualification remain open. | Per-instance identity, committees and records; O9 isolation (one stalled instance never delays another). Nodes host several lane cores; separate dataspace roots may run in separate daemons and need not share a process. |
 | S6 | AMX two-phase commit | In progress. The global instructions and deadline step, native transfer prepare/escrow/settle instructions, signed independent-root binding and historical record-proof construction are implemented in `crates/iroha_core/src/sumeragi/amx/`. Records bind the witnessed-write root of `R`; foreign authority advances through authenticated handoffs. The daemon supervises its signed root and mandatory archive. Explicit and managed Kagami bootstrap retain the parent's original G1/H2 and stage one participant instruction in private genesis. Explicit administrative parent registration preserves the original signed request and certified execution outcome; the proof reader can detach its exact original carrier/archive job from the State view. Current-source qualification of these paths, complete outbound proof custody, durable validator relaying and monetary/network qualification remain open (TODO(S6), Appendix E, E58); lane instances alone do not establish dataspace isolation. | Begin, prepare/escrow, relay, decision by deadline, settle; authenticated persisted record proofs and sequential foreign-committee handoffs (spec §11); O-AMX simulator coverage plus real independent-dataspace commit, abort, deadline and restart. |
 | S7 | Taira reset and qualification | Open handoff gate. The deployment owner supplies authenticated operator context; this task includes fresh cutover execution and evidence. The [reset runbook](runbooks/sumeragi_taira_reset.md) defines cutover; [status.md](../status.md#deployment-state) records deployment observations. Earlier deployment evidence does not qualify a new source candidate. `scripts/sumeragi_soak.py`, `integration_tests/tests/sumeragi_lanes_soak.rs` and `.github/workflows/nightly_sumeragi_soak.yml` provide optional engineering diagnostics. | Fresh genesis and operator runbook (spec §14.5); authenticated native control authority, genesis and committee, safety-record custody, and live four-validator readiness/write/restart evidence. Deployment policy belongs to on-chain governance for Taira and production. No fixed fault-test duration or soak verdict authorizes or blocks deployment. |
-| S8 | Evidence and committee scheduling | Open; complete historical key/PoP records and prefix verifier implemented, Core qualification pending. Original-pool custody is implemented on the SCCP paths (penalty actions, forgery events, certified-prefix authority/metadata/RS16 scratch, BLS pairing scratch, snapshot evidence index); generic custody remains open: the block carrier for consensus effects, the live World evidence table, staking/asset State tables, vendored Concread trees and an admitted AccountId parser | Evidence → penalties; authenticated E+2 elections, a complete E+1 preparation interval and atomic activation/retention under the validator staking requirements below. Qualify every historical `CommitQC` against the genesis-anchored authority prefix (spec §12.7), including rotated-away and revoked keys, without a local-trust fallback. |
+| S8 | Evidence and committee scheduling | Open; complete historical key/PoP records and prefix verifier implemented, Core qualification pending. Original-pool custody is implemented on the SCCP paths (penalty actions, forgery events, certified-prefix authority/metadata/RS16 scratch, BLS pairing scratch, snapshot evidence index); proposal evidence and penalty arrays retain their original charges. Generic custody remains open for semantic decoding, the live World evidence table, staking/asset State tables, vendored Concread trees and an admitted AccountId parser | Evidence → penalties; authenticated E+2 elections, a complete E+1 preparation interval and atomic activation/retention under the validator staking requirements below. Qualify every historical `CommitQC` against the genesis-anchored authority prefix (spec §12.7), including rotated-away and revoked keys, without a local-trust fallback. |
 | S9 | Full state root in `R` | The governed keyed profile implements complete selected-State roots, incremental publication, cold replay verification and snapshot authentication against the certified successor (spec §16; ZK delivery G.3). A decoded keyed snapshot remains a claim until node preparation rebuilds and authenticates every selected World and State-level field; successor replay restores original execution and row-proof custody. Nonempty LtHash snapshots are refused because their World root leaves transaction membership and other State-level fields unauthenticated; native certified replay remains the startup path for that profile. Current-candidate crash/publication, exhaustive table coverage, four-validator agreement and restore/replay equivalence qualification remain open, along with committed policy closure and checkpoint-floor retirement ([`state_table_inventory.json`](state_table_inventory.json)). | Qualify exhaustive canonical World coverage, incremental/cold equivalence, rollback, event ordering and restart against certified results. Accelerated restoration additionally authenticates the complete restored State and retained native tip/history; a matching World root alone is insufficient. |
 
 S2 and S3 come before S4. S5 and S6 build on S4. S7 gates the release.
@@ -72,8 +72,8 @@ the full preparation interval and authenticate paid progress through the first
 successor. Include same-peer readiness renewal and its replay after retention,
 the separate nomination exit, expired-plan rejection and the withdrawal of the
 slashed self-bond remainder. Keep [funded reward evidence](staking_validator_completion.md#real-network-reward-gate)
-on an authentically aged network. Proposal penalty actions retain the original
-planner's allocations. The evidence list and mutable State graphs remain open.
+on an authentically aged network. Proposal penalty actions and signed evidence retain the original
+allocations. Semantic proof decoding and mutable State graphs remain open.
 
 ### Current validation contract (2026-10-12)
 
@@ -141,12 +141,14 @@ withholding by themselves.
 The signed daemon workflow pins the release programs and the integration harness
 once. After `ci/sumeragi_last_row.sh run`, the `committees` phase uses those
 same programs for cold voter loss and selective withholding at every supported
-size. Each test requires its own successful terminal and clean exits for every
-boot. Loss requires `n + f` exits and exactly `n − f` surviving signers. The
+size. Each test gets one startup attempt. Its terminal, captured phases,
+success listing and summary must agree, with clean exits for every boot.
+Loss requires `n + f` exits and exactly `n − f` surviving signers. The
 selective hold requires `n + 2` exits, including both observer boots. It binds
 the incomplete basis, final parity row, custody and application to one observer
-acquisition and the original certified payload. The four-validator hold provides
-the input for `prove`. Report missing sizes and failures separately.
+acquisition and the original certified payload. The `prove` phase rechecks the
+matrix hashes and replays all ten holds in committee order. Report missing
+sizes and failures separately.
 
 Each new safety, liveness or custody rule requires its current registered named
 mutation control under spec §13.4. A prepared runner is not execution evidence.
@@ -202,9 +204,14 @@ and shipping mutation guards remain enforced.
 CI sweeps clear inherited single-seed and seed-base overrides. The nightly
 simulator explicitly runs 10,000 seeds; PR simulator and driver controls clear
 the inherited count as well to preserve each scenario's default coverage.
-The nightly receipt checks one complete seed result per §13.3 scenario
-(`exact-quorum` is F37) and per additional sweep (`F9r`, `F21+O3`, `F32s`).
-The 100,000-interval F22 control and durable signer tests run separately.
+The nightly receipt matches the release libtest inventory against individual
+test results, ignored cases and the final summary. Each §13.3 scenario
+(`exact-quorum` is F37) and additional sweep (`F9r`, `F21+O3`, `F32s`) must
+report 10,000 successful seeds in its own captured output. Fixed regressions
+do not contribute to that count. The 100,000-interval F22 control and the
+complete discovered set of durable signer tests run separately. The idle run
+must contain the named test's successful terminal and its captured observation
+of zero committed idle heights and bounded live state.
 
 Record source inputs, features, toolchain, artifact identity, invocation, results
 and elapsed time. Changed inputs require affected checks to run again; staging

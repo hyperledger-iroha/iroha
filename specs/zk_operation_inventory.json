@@ -588,6 +588,11 @@
      "covers": "Replay rejection with the same no-proof validator."
     },
     {
+     "path": "crates/iroha_core_privacy/src/privacy_engines/atomic_private_settlement/wallet/preparation/received_proof.rs",
+     "test": "received_payment_proves_against_the_advanced_frontier_after_reopen",
+     "covers": "The wallet calls verify_atomic_private_settlement_v1 on two leg proofs, including a spend of the reopened note. This bypasses the committee validator."
+    },
+    {
      "path": "crates/iroha_core/src/private_settlement/state.rs",
      "test": "account_funding_root_extends_the_committed_frontier_by_one_new_commitment",
      "covers": "The funding-root check that leg validation runs before the proof: the extended frontier is accepted; the committed root, another commitment's root and an already present commitment are refused."
@@ -621,7 +626,7 @@
     }
    ],
    "test_evidence": "none",
-   "test_note": "No test in the tree calls `validate_private_settlement_leg_v1` or `verify_atomic_private_settlement_v1` with a proof. The committee tests inject a validator that skips the proof. The account-variant tests check the descriptor and the funding root or prove the leg AIR directly (two only with `--ignored`); none goes through these entry points.",
+   "test_note": "Wallet tests call `verify_atomic_private_settlement_v1` directly. The committee tests inject a validator that skips the proof. None of the cited tests reaches `validate_private_settlement_leg_v1` with a proof.",
    "references": [
     {"inventory": "fastpq", "key": "consumers/atomic-private-settlement"}
    ],
@@ -5486,16 +5491,23 @@
    "routes_note": "The credential draft takes RegisterParliamentCredentialV1 directly in its NoritoJson extractor and frames that typed input. The handler body contains the conversion to InstructionBox. The type name appears in its signature.",
    "sdk": {
     "rust": [
+     {"path": "crates/iroha/src/client/anonymous_ballot.rs", "via": ["type_name"]},
      {"path": "crates/iroha_cli/src/gov/anonymous_parliament/wallet.rs", "via": ["type_name"]},
-     {"path": "crates/iroha_cli/src/gov/anonymous_parliament/wallet/draft.rs", "via": ["type_name"]},
      {"path": "crates/iroha_cli/src/gov/anonymous_parliament/wallet/voting.rs", "via": ["type_name"]}
     ],
     "kotlin_java_android": [
+     {"path": "kotlin/core-jvm/src/main/java/org/hyperledger/iroha/sdk/client/ParliamentApiV1.kt", "via": ["type_name"]},
      {"path": "kotlin/core-jvm/src/main/java/org/hyperledger/iroha/sdk/tx/norito/InstructionWireIdsV1.kt", "via": ["wire_id"]}
     ],
-    "swift": [],
-    "javascript": [],
-    "python": [],
+    "swift": [
+     {"path": "IrohaSwift/Sources/IrohaSwift/ToriiParliamentAPIV1.swift", "via": ["type_name"]}
+    ],
+    "javascript": [
+     {"path": "javascript/iroha_js/src/parliamentApiV1.js", "via": ["type_name"]}
+    ],
+    "python": [
+     {"path": "python/iroha_torii_client/parliament_api.py", "via": ["type_name"]}
+    ],
     "csharp": []
    },
    "tests": [
@@ -6084,7 +6096,7 @@
     }
    ],
    "test_evidence": "none",
-   "test_note": "No test in the tree validates a leg with its proof; the committee tests inject a validator that skips it.",
+   "test_note": "The committee tests inject a validator that skips the proof. Wallet proof checks do not exercise committee preparation.",
    "status": {
     "presence": "carrier",
     "verification": "implemented",
@@ -9457,7 +9469,16 @@
     "operations": [],
     "handler": {"path": "crates/iroha_torii/src/gov/anonymous_drafts.rs", "symbol": "fn attempt("},
     "sdk_literal": "/v1/gov/anonymous-parliament/attempts/draft",
-    "sdk_files": {"rust": [], "kotlin_java_android": [], "swift": [], "javascript": [], "python": [], "csharp": []}
+    "sdk_files": {
+     "rust": [
+      {"path": "crates/iroha/src/client/anonymous_ballot.rs", "via": ["route_path"]}
+     ],
+     "kotlin_java_android": [],
+     "swift": [],
+     "javascript": [],
+     "python": [],
+     "csharp": []
+    }
    },
    {
     "id": "governance.anonymous_parliament.credential.draft",
@@ -9471,7 +9492,16 @@
     "operations": ["anonymous_ballot::RegisterParliamentCredentialV1"],
     "handler": {"path": "crates/iroha_torii/src/gov/anonymous_drafts.rs", "symbol": "fn credential("},
     "sdk_literal": "/v1/gov/anonymous-parliament/credentials/draft",
-    "sdk_files": {"rust": [], "kotlin_java_android": [], "swift": [], "javascript": [], "python": [], "csharp": []}
+    "sdk_files": {
+     "rust": [
+      {"path": "crates/iroha/src/client/anonymous_ballot.rs", "via": ["route_path"]}
+     ],
+     "kotlin_java_android": [],
+     "swift": [],
+     "javascript": [],
+     "python": [],
+     "csharp": []
+    }
    },
    {
     "id": "governance.anonymous_parliament.transition.draft",
@@ -9485,7 +9515,16 @@
     "operations": [],
     "handler": {"path": "crates/iroha_torii/src/gov/anonymous_drafts.rs", "symbol": "fn transition("},
     "sdk_literal": "/v1/gov/anonymous-parliament/transitions/draft",
-    "sdk_files": {"rust": [], "kotlin_java_android": [], "swift": [], "javascript": [], "python": [], "csharp": []}
+    "sdk_files": {
+     "rust": [
+      {"path": "crates/iroha/src/client/anonymous_ballot.rs", "via": ["route_path"]}
+     ],
+     "kotlin_java_android": [],
+     "swift": [],
+     "javascript": [],
+     "python": [],
+     "csharp": []
+    }
    },
    {
     "id": "governance.tally.read",
@@ -11992,6 +12031,13 @@
      "count": 1,
      "route": "definition"
     },
+    {
+     "token": "settlement_leg",
+     "path": "crates/iroha_core_privacy/src/privacy_engines/atomic_private_settlement/wallet/preparation/received_proof.rs",
+     "count": 1,
+     "route": "not_admission",
+     "note": "Wallet proof self-check in the received_proof module. Its parent preparation.rs gates the module with #[cfg(test)]."
+    },
     {"token": "strict_key", "path": "crates/iroha_core/src/smartcontracts/isi/world.rs", "count": 3, "route": "verifying_key_registration"},
     {"token": "strict_key", "path": "crates/iroha_core/src/smartcontracts/ivm/host.rs", "count": 1, "route": "ivm_syscalls"},
     {"token": "strict_key", "path": "crates/iroha_core_zk/src/lib.rs", "count": 1, "route": "verifying_key_registration"},
@@ -12556,7 +12602,7 @@
      "crates/iroha_core_privacy/src/privacy_engines/proof_managed_note_stark.rs",
      "crates/iroha_core_privacy/src/privacy_engines/privacy_outer_hash.rs"
     ],
-    "census": {"iroha_hash": 3, "poseidon": 1, "sha2_256": 2, "sha3_384": 3, "shake256": 3},
+    "census": {"iroha_hash": 3, "poseidon": 1, "sha2_256": 2, "sha3_384": 3, "shake256": 5},
     "native": [
      {
       "role": "carrier and bundle digests",
@@ -12569,6 +12615,12 @@
       "algorithm": "Iroha Blake2b-256 Hash of the plan's 32-byte pool-cohort authorization digest",
       "path": "crates/iroha_core_privacy/src/privacy_engines/atomic_private_settlement/wallet/preparation.rs",
       "symbol": "batch_digest: Hash::new("
+     },
+     {
+      "role": "deterministic virtual input for a received note",
+      "algorithm": "SHAKE256",
+      "path": "crates/iroha_core_privacy/src/privacy_engines/atomic_private_settlement/wallet/preparation/custody/received.rs",
+      "symbol": "let mut xof = Shake256::default();"
      },
      {
       "role": "leg proof commitments and transcript",
@@ -13682,7 +13734,17 @@
     "family": "rust",
     "path": "crates/iroha/src/client/anonymous_ballot.rs",
     "product": "voting",
-    "symbols": ["anonymous_ballot_board", "anonymous_ballot_submission_request", "anonymous_parliament_attempt", "submit_anonymous_ballot"]
+    "symbols": [
+     "anonymous_ballot_board",
+     "anonymous_ballot_submission_request",
+     "anonymous_parliament_attempt",
+     "anonymous_parliament_draft",
+     "post_anonymous_parliament_attempt_draft",
+     "post_anonymous_parliament_transition_draft",
+     "post_parliament_credential_draft",
+     "public_ballot_request",
+     "submit_anonymous_ballot"
+    ]
    },
    {
     "family": "rust",
@@ -14120,7 +14182,14 @@
     "family": "kotlin_java_android",
     "path": "kotlin/core-jvm/src/main/java/org/hyperledger/iroha/sdk/client/HttpClientTransport.kt",
     "product": "voting",
-    "symbols": ["draftParliamentAttemptV1", "draftParliamentTransitionV1", "getElectionTally", "getParliamentAttemptV1", "newAnonymousBallotToriiClientV1"]
+    "symbols": [
+     "draftAnonymousParliamentInstructionV1",
+     "draftParliamentAttemptV1",
+     "draftParliamentTransitionV1",
+     "getElectionTally",
+     "getParliamentAttemptV1",
+     "newAnonymousBallotToriiClientV1"
+    ]
    },
    {
     "family": "kotlin_java_android",
@@ -14475,6 +14544,7 @@
     "path": "IrohaSwift/Sources/IrohaSwift/ToriiClient.swift",
     "product": "voting",
     "symbols": [
+     "draftAnonymousParliamentInstructionV1",
      "draftParliamentAttemptV1",
      "draftParliamentTransitionV1",
      "getElectionTally",
@@ -14704,6 +14774,7 @@
      "buildParliamentTransitionDraftRequestV1",
      "buildSubmitBallotInstruction",
      "buildSubmitBallotTransaction",
+     "draftAnonymousParliamentInstructionV1",
      "draftParliamentAttemptV1",
      "draftParliamentTransitionV1",
      "getElectionTally",
@@ -15049,6 +15120,7 @@
     "symbols": [
      "buildParliamentAttemptDraftRequestV1",
      "buildParliamentTransitionDraftRequestV1",
+     "checkAnonymousParliamentDraft",
      "normalizeParliamentAttemptDraftResponseV1",
      "normalizeParliamentAttemptReadResponseV1",
      "normalizeParliamentGovernanceCertificateV1",
@@ -15255,6 +15327,7 @@
     "path": "javascript/iroha_js/src/toriiClient.js",
     "product": "voting",
     "symbols": [
+     "draftAnonymousParliamentInstructionV1",
      "draftParliamentAttemptV1",
      "draftParliamentTransitionV1",
      "getElectionTally",
@@ -15783,6 +15856,7 @@
      "_parliament_json",
      "_parliament_response",
      "_reject_parliament_ambient_auth",
+     "draft_anonymous_parliament_instruction_v1",
      "draft_parliament_attempt_v1",
      "draft_parliament_transition_v1",
      "get_parliament_attempt_v1"

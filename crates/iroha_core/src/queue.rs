@@ -3720,6 +3720,15 @@ impl Queue {
             .map(|(pending, _)| pending)
     }
 
+    /// A continuation may outlive the build request that observed a new admission.
+    /// Recheck its frozen bound only after completing the pass. A removal can also
+    /// advance this counter and conservatively request one more pass.
+    pub(crate) fn lane_scan_changed(&self, cursor: PendingLaneCursor) -> bool {
+        cursor.through.is_some_and(|through| {
+            through != self.pending_ownership_generation.load(Ordering::Acquire)
+        })
+    }
+
     /// Share a bounded window for the global proposer or a lane's independent FIFO scan.
     /// A lane supplies its first admission key and gets its own continuation. It never
     /// advances the global cursor or wakes unrelated lanes to service its continuation.

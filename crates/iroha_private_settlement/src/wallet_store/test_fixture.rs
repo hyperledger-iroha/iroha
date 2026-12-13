@@ -252,10 +252,19 @@ pub(super) fn complete_at_three(label: &str) -> Fixture {
     complete_on_chain(&mut chain)
 }
 
-pub(super) fn complete_on_chain(chain: &mut NativeFinalityFixture) -> Fixture {
-    let mut independent = chain.verifier();
+fn complete_on_chain(chain: &mut NativeFinalityFixture) -> Fixture {
     let height = chain.latest().height();
-    let (mut originals, mut manifest) = original_materials(chain.network_id(), height, height + 2);
+    let (originals, manifest) = original_materials(chain.network_id(), height, height + 2);
+    complete_materials(chain, originals, manifest)
+}
+
+pub(super) fn complete_materials(
+    chain: &mut NativeFinalityFixture,
+    mut originals: Vec<ApsSidecarMaterialFixtureV1>,
+    mut manifest: AtomicPrivateSettlementV1,
+) -> Fixture {
+    assert_eq!(manifest.authority_context_height, chain.latest().height());
+    let mut independent = chain.verifier();
     let sponsor = KeyPair::from_seed(vec![0x23; 32], Algorithm::Ed25519);
     let intent = manifest.proof_intent();
     let mut terms = Vec::new();

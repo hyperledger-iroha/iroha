@@ -85,44 +85,58 @@ pub(crate) fn read_head(
     {
         return Err(ProviderAdmissionErrorV1);
     }
-    if let Some(expected) = head.predecessor {
-        let previous = world
-            .smart_contract_state()
-            .get(&path(
-                subject,
-                AdmissionHistoryPathV1::Revision(head.revision - 1),
-            ))
-            .ok_or(ProviderAdmissionErrorV1)?;
-        let previous = decode_record(previous)?;
-        if digest(&previous)? != expected
-            || previous.revision + 1 != head.revision
-            || previous.network_id != head.network_id
-            || previous.height > head.height
-            || previous.recorded_at_unix_ms > head.recorded_at_unix_ms
-            || previous.revoked
-        {
-            return Err(ProviderAdmissionErrorV1);
-        }
+    if head.predecessor.is_some() {
+        previous_record(world, subject, &head)?;
     }
     Ok(Some(head))
 }
+
+fn previous_record(
+    world: &impl WorldReadOnly,
+    subject: Option<ProviderId>,
+    head: &AdmissionHistoryRecordV1,
+) -> Result<AdmissionHistoryRecordV1, Error> {
+    let invalid = ProviderAdmissionErrorV1;
+    let revision = head.revision.checked_sub(1).ok_or(invalid)?;
+    let previous = world
+        .smart_contract_state()
+        .get(&path(subject, AdmissionHistoryPathV1::Revision(revision)))
+        .ok_or(invalid)?;
+    let previous = decode_record(previous)?;
+    if Some(digest(&previous)?) != head.predecessor
+        || previous.revision != revision
+        || previous.network_id != head.network_id
+        || previous.height > head.height
+        || previous.recorded_at_unix_ms > head.recorded_at_unix_ms
+        || previous.revoked
+    {
+        return Err(invalid);
+    }
+    Ok(previous)
+}
+
+fn decode_policy(
+    head: &AdmissionHistoryRecordV1,
+) -> Result<ProviderAdmissionCouncilPolicyV1, Error> {
+    let policy: ProviderAdmissionCouncilPolicyV1 =
+        decode_frame(&head.material).map_err(|_| ProviderAdmissionErrorV1)?;
+    policy.validate().map_err(|_| ProviderAdmissionErrorV1)?;
+    if policy.revision != head.revision
+        || policy.network_id != head.network_id
+        || head.revoked
+        || head.owner.is_some()
+    {
+        return Err(ProviderAdmissionErrorV1);
+    }
+    Ok(policy)
+}
+
 pub(crate) fn read_policy(
     world: &impl WorldReadOnly,
 ) -> Result<Option<ProviderAdmissionCouncilPolicyV1>, Error> {
     read_head(world, None)?
-        .map(|head| {
-            let policy: ProviderAdmissionCouncilPolicyV1 =
-                decode_frame(&head.material).map_err(|_| ProviderAdmissionErrorV1)?;
-            policy.validate().map_err(|_| ProviderAdmissionErrorV1)?;
-            if policy.revision != head.revision
-                || policy.network_id != head.network_id
-                || head.revoked
-                || head.owner.is_some()
-            {
-                return Err(ProviderAdmissionErrorV1);
-            }
-            Ok(policy)
-        })
+        .as_ref()
+        .map(decode_policy)
         .transpose()
 }
 pub(crate) fn council(
@@ -134,10 +148,61 @@ pub(crate) fn council(
     )
     .map_err(|_| ProviderAdmissionErrorV1)
 }
-#[derive(Clone, Copy)]
-enum AdmissionLookup {
+// A scan can encounter providers that have not renewed after a council rotation.
+// Walk both predecessor chains lazily, once per certified view. Each retained
+// policy has at most 32 signers and the head bounds the walk to 1,024 revisions.
+#[derive(Default)]
+struct CouncilHistory(Vec<(AdmissionHistoryRecordV1, ProviderAdmissionCouncilPolicyV1)>);
+
+impl CouncilHistory {
+    fn superseded(
+        &mut self,
+        genesis: &mut GenesisRead<'_, impl StateReadOnly>,
+        current: &ProviderAdmissionCouncilPolicyV1,
+        provider: &AdmissionHistoryRecordV1,
+        revision: u64,
+    ) -> Result<&ProviderAdmissionCouncilPolicyV1, Error> {
+        let invalid = ProviderAdmissionErrorV1;
+        if revision == 0 || revision >= current.revision {
+            return Err(invalid);
+        }
+        let index = usize::try_from(current.revision - revision).map_err(|_| invalid)?;
+        if self.0.is_empty() {
+            let head = read_head(genesis.view.world(), None)?.ok_or(invalid)?;
+            self.0.push((head, current.clone()));
+        }
+        while self.0.len() <= index {
+            let (head, policy) = self.0.last().ok_or(invalid)?;
+            let prior = previous_record(genesis.view.world(), None, head)?;
+            if prior.height == 0
+                || prior.recorded_at_unix_ms == 0
+                || (prior.revision == 1) != prior.predecessor.is_none()
+            {
+                return Err(invalid);
+            }
+            if prior.genesis_origin.is_some() {
+                genesis.authenticate(None, &prior)?;
+            }
+            let previous = decode_policy(&prior)?;
+            policy.validate_successor(&previous).map_err(|_| invalid)?;
+            self.0.push((prior, previous));
+        }
+        let (original, policy) = &self.0[index];
+        let successor = &self.0[index - 1].0;
+        if policy.paused
+            || !(original.height..=successor.height).contains(&provider.height)
+            || !(original.recorded_at_unix_ms..=successor.recorded_at_unix_ms)
+                .contains(&provider.recorded_at_unix_ms)
+        {
+            return Err(invalid);
+        }
+        Ok(policy)
+    }
+}
+
+enum AdmissionLookup<'a> {
     Direct,
-    Candidate,
+    Candidate(&'a mut CouncilHistory),
 }
 
 fn active_record(
@@ -146,23 +211,27 @@ fn active_record(
     policy: &ProviderAdmissionCouncilPolicyV1,
     now_secs: u64,
     expiry_time_secs: u64,
-    lookup: AdmissionLookup,
+    lookup: AdmissionLookup<'_>,
 ) -> Result<Option<AdmissionRecord>, Error> {
     let view = genesis.view;
     let world = view.world();
     let Some(head) = read_head(world, Some(provider))? else {
         return Ok(None);
     };
-    if head.height > view.block_hashes().len() as u64 {
+    if head.height > view.block_hashes().len() as u64
+        || head.network_id != policy.network_id
+        || head.owner.is_none()
+    {
         return Err(ProviderAdmissionErrorV1);
     }
     if head.revoked {
         return Ok(None);
     }
-    if head.network_id != policy.network_id
-        || head.owner.is_none()
-        || head.owner.as_ref() != world.provider_owners().get(&provider)
-    {
+    // Governance can remove or rebind a provider while retaining its admission
+    // evidence. Only its recorded owner may use it. Verify inactive candidates
+    // against that original evidence before omitting them from a batch.
+    let owner_matches = head.owner.as_ref() == world.provider_owners().get(&provider);
+    if !owner_matches && matches!(lookup, AdmissionLookup::Direct) {
         return Err(ProviderAdmissionErrorV1);
     }
     let envelope: ProviderAdmissionEnvelopeV1 =
@@ -174,12 +243,21 @@ fn active_record(
     }
     // A fast ledger cannot activate a future local credential and a slow
     // local clock cannot extend one past its certified expiry.
-    let current = now_secs >= envelope.issued_at && expiry_time_secs < envelope.retention_epoch;
-    if !current && matches!(lookup, AdmissionLookup::Direct) {
-        return Err(ProviderAdmissionErrorV1);
-    }
-    // In a scan we may skip an out-of-window provider only after checking
-    // its evidence. A stale record never escapes as an active admission.
+    let superseded = envelope.policy_revision < policy.revision;
+    let current = owner_matches
+        && !superseded
+        && now_secs >= envelope.issued_at
+        && expiry_time_secs < envelope.retention_epoch;
+    // An old policy can authenticate an inactive row but can never grant access.
+    // Direct reads still reject stale evidence. Scans also reject any gap or
+    // substitution in the retained policy or provider history.
+    let policy = match lookup {
+        AdmissionLookup::Direct if !current => return Err(ProviderAdmissionErrorV1),
+        AdmissionLookup::Candidate(history) if superseded => {
+            history.superseded(genesis, policy, &head, envelope.policy_revision)?
+        }
+        _ => policy,
+    };
     if head.revision > 1 {
         let previous = world
             .smart_contract_state()
@@ -274,9 +352,10 @@ pub fn read_finalized_provider_admission_with_block_v1(
 
 /// Check a set of candidate peers under one current receipt and one cumulative
 /// native read allowance. The callback receives the certified block time in
-/// milliseconds and a lookup function. Missing, revoked and out-of-window peers
-/// return `None`. The caller supplies local Unix seconds for issuance. Expiry
-/// uses the later of local time and the certified block time.
+/// milliseconds and a lookup function. Missing, revoked, out-of-window and
+/// verifiably superseded admissions return `None`, as do authenticated admissions
+/// whose provider no longer has the same owner. The caller supplies local Unix
+/// seconds for issuance. Expiry uses the later of local and certified time.
 ///
 /// # Errors
 /// Refuses an uncertified view or unavailable policy. A failure to authenticate
@@ -318,6 +397,7 @@ pub fn with_finalized_provider_admission_records<T>(
         if policy.network_id != *view.network_id().as_bytes() || policy.paused {
             return Err(invalid);
         }
+        let mut councils = CouncilHistory::default();
         let mut failed = false;
         let result = inspect(ledger_ms, &mut |provider| {
             if failed {
@@ -329,7 +409,7 @@ pub fn with_finalized_provider_admission_records<T>(
                 &policy,
                 admission_time_secs,
                 expiry_time_secs,
-                AdmissionLookup::Candidate,
+                AdmissionLookup::Candidate(&mut councils),
             );
             failed = admission.is_err();
             admission

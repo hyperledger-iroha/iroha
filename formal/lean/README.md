@@ -137,7 +137,9 @@ The block-start caller uses the current header's height and creation time in mil
 
 `Worklist.keys` selects the scheduled World rows due by the block height and orders them by effective height, then change-set ID. An overdue row lapses. A due row also lapses when a current validator's counted signature is missing or either notice period has yet to elapse. Each lapse preserves the incoming store. `GovernedProgress.commits_of_authorized` proves that a ready target appears in the block-start transaction's event journal even when other upgrades share its effective height. Its descriptors and all earlier descriptors survive later activations in that transaction. The final selection equals the target's successor if no later row activates. The proof assumes that installer callbacks on one row preserve other change-set rows, the catalog loads, and final support and storage checks succeed on the resulting store. Block finality is handled by Sumeragi.
 
-The positive fixture exercises a successful schedule and activation. Its controls cover allocation refusal, missing validator support and separate lapses for failed SCCP verifier or accounting checks. The translation pins the SoraCloud, private settlement and SoraFS guards and the activated branch’s replication-index write. The projected store covers selection and definitions. Native guard results are observations, and the proof makes no claim about replication-index contents. A separate replay compiles the production G3 publisher against instrumented callbacks. It checks the call order and original refusal cause, and compares the resulting World and receipts with Lean for all 64 callback combinations.
+The positive fixture exercises a successful schedule and activation. Its controls cover allocation refusal, missing validator support and separate lapses for failed SCCP verifier or accounting checks. Verifier retention applies to every successor. Only a release that supports the successor can assess its SCCP accounting through the local catalog. `sccp_missing_release_stops` demonstrates the final block refusal when the staged selection remains unsupported.
+
+The translation pins the SoraCloud, private settlement and SoraFS guards and the activated branch’s replication-index write. The projected store covers selection and definitions. Native guard results are observations, and the proof makes no claim about replication-index contents. A separate replay compiles the production G3 publisher against instrumented callbacks. It checks the call order and original refusal cause, and compares the resulting World and receipts with Lean for all 64 callback combinations.
 
 `WorklistIdentity.sort_projects` proves that sorting the original fixed-width byte IDs at equal heights gives the same order as sorting their big-endian numeric projections, including IDs with leading zeros. The worklist replay compiles the production filter, projection and tuple sort. It compares every ordered pair of height and change-set ID with Lean for 36 input tables, including equal heights, terminal rows and the maximum `u64` height.
 
@@ -927,12 +929,21 @@ tie the cuts to the actual worker append or archive refusal. `notified` ties
 stale refusal to the specific event the driver selected. Replay may repeat
 physical execution or notifications.
 
-The joined native replay starts with canonical BLS Commit votes and carries
+The joined native replay takes a fee-paying settlement from Queue through
+signed availability. It starts the trace with canonical BLS Commit votes and carries
 the locally formed QC through delayed body delivery, refused and retried
 append, Kura readback, State publication and Core acknowledgement. Lean
 re-encodes the votes and QC, derives the signer bitmap, hashes the QC and
 header, and checks the captured storage and feedback identities. Recheck one
 capture with `python3 scripts/formal/sumeragi_driver_replay.py --joined-capture FILE`.
+
+The fresh Rust run also discards the Kernel before it consumes `BlockApplied`.
+Strict Kura opens a copy of the stopped journals and selects the durable prefix.
+Rust checks each frame against that prefix and cold-replays it into a new State.
+Core starts at the paid tip after the production installer verifies the reopened
+safety record, installation log and store identity without a fresh-key assertion.
+Rust checks the original transaction, receipt, balances, burned fee, roots and next
+parent. A saved trace omits this restart case.
 
 The storage replay prepares one certified execution, holds a State writer to
 refuse the first append, releases it, appends, repeats the append and publishes
@@ -1074,7 +1085,10 @@ The audit binds both observations and the applied result to one process and acqu
 Run `python3 -B scripts/formal/sumeragi_daemon_replay.py` to check the observed
 order of admissions in the nine retained last-row recoveries. With
 `--transcript FILE`, the same command reads a fresh exact passing daemon test
-captured with `--show-output`. It compares the observer's original JSON audit
+captured with `--show-output`. The nightly proof passes ten files after
+`--transcript`, starting with the four-validator hold and ending at 31.
+Each hold must identify the expected committee and account for every validator
+and both observer boots. The replay compares the observer's original JSON audit
 events with the independent certificate, payload and result expectations. Log
 offsets identify which admissions preceded release. For each capture the Lean
 kernel evaluates the Rust-derived readiness counter through every admitted
@@ -1240,6 +1254,7 @@ cargo test --locked -p fastpq_prover --lib -- backend::compact_transfer_air::tes
 | `HandoffSettlement.certified_release`, `HandoffSettlement.retry_preserves_ledger` | After any modeled handoffs, a certified decision moves the funded amount from its original custody to the payee on Commit or back to the payer on Abort. The debit and credit are exact on the fee-adjusted balances, and total supply is unchanged from before the instruction. Once the escrow is closed, retrying settlement preserves the ledger even if the prepared row has been pruned. |
 | `RelayExpiry.scan_sound`, `RelayExpiry.discovers_first_decision`, `RelayExpiry.bounded_serviced_scan` | The Global expiry relay recovers the first authenticated decision when captured views cover its height. A Ready result certifies absence from the Begin through its captured end. With recurring successful service of outstanding height reads the scan terminates. With service at every modeled poll it needs at most `deadline + 2 − Begin height` polls. |
 | `RelayDelivery.recover_terminal_iff`, `RelayDelivery.recovery_controls` | Given the reopened authenticated checkpoint for a selected carrier, a terminal result requires matching V1 identity words and the exact certified execution at its target. Either execution result survives a missing status locator. Incomplete progress and a target without this input still allow a corrected locator. |
+| `RelayDelivery.earlier_execution_survives`, `RelayRestart.propose_checkpoint`, `RelayRestart.early_checkpoint_reopens` | When the walk finds the carrier before the locator's hint, the checkpoint records the actual height. This effective target is an admissible advance of the same identity. The restart and publication histories use the effective target for each advance. Their fixed-target progress results require that target to stabilize. |
 | `RelayDelivery.custody_invariant`, `RelayDelivery.unique_application`, `RelayDelivery.prepare_requires_consent`, `RelayDelivery.fair_funded_replacement`, `RelayDelivery.exhausted_stays_unpaid` | For ordinary funded delivery, every superseded carrier has a certified rejection. Under consistent destination finality, at most one selected identity can have applied. A fresh Prepare requires consent. A durably selected replacement with certified execution is eventually recorded delivered when its locator stabilizes and reads and persistence succeed repeatedly. A certified rejection at the third ordinal leaves delivery unfulfilled permanently. |
 | `RelayRestart.restart_selects_named`, `RelayRestart.interrupted_retry`, `RelayRestart.fair_restart_recovery` | Reopening a previously durable Unix custody slot selects the authenticated original or its authorized replacement. Partial staging writes and stale comparisons cannot advance its cursor. After a rename and before directory sync, system recovery can retain either complete version. Once enough verified publications survive and the locator stays correct, the restarted relay reaches the original carrier's certified execution. |
 | `RelayRestartWindow.observed_complete_then_rollback`, `RelayRestartWindow.reconciled_permanent`, `RelayRestartWindow.fair_sealed_recovery` | A read-only reopen can see a complete cursor after rename. A later system crash before directory sync can restore the previous cursor. Successful reconciliation makes the observed version durable across further crashes in that replacement window. Repeated visits reach certified execution when enough verified cursor advances survive and are synced. |

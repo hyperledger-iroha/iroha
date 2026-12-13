@@ -197,6 +197,15 @@ impl ReadDeadline {
         Ok(())
     }
 
+    // Ticket timestamps and the governed minimum TTL are whole seconds.
+    // Once admitted the ordered stream retains the full circuit deadline.
+    fn dial_window(self, expiries: [u64; 3], min_ttl: Duration) -> io::Result<Self> {
+        self.check()?;
+        let first = expiries.into_iter().min().ok_or_else(refused)?;
+        let last_start = first.checked_sub(min_ttl.as_secs()).ok_or_else(refused)?;
+        Self::new(self.expires.min(last_start), self.at)
+    }
+
     fn writer<W>(self, inner: W) -> DeadlineWriter<W> {
         DeadlineWriter {
             inner,
@@ -282,21 +291,27 @@ pub struct RelayTarget {
     /// Certified Ed25519 identity of this hop.
     pub relay_id: RelayId,
     endpoint: RelayEndpointV2,
+    admission: Option<ReadDeadline>,
     deadline: ReadDeadline,
 }
 impl RelayTarget {
+    fn dial_deadline(&self) -> ReadDeadline {
+        self.admission.unwrap_or(self.deadline)
+    }
+
     /// Address, TLS name and SPKI pin for the selected endpoint.
     pub fn endpoint(&self) -> &RelayEndpointV2 {
         &self.endpoint
     }
 
-    /// Recheck the enclosing circuit and certificate lifetimes after resolution
-    /// and before making a connection.
+    /// Recheck the admission, circuit and certificate lifetimes after resolution
+    /// and before making a connection. The guard dial must leave every ticket
+    /// enough time for admission.
     ///
     /// # Errors
-    /// Returns an error if either lifetime has ended or the clock is invalid.
+    /// Returns an error if a lifetime has ended or the clock is invalid.
     pub fn check_deadline(&self) -> io::Result<()> {
-        self.deadline.check()
+        self.dial_deadline().check()
     }
 
     /// Check the negotiated protocol and leaf key after the transport has
@@ -393,6 +408,7 @@ impl Target {
         RelayTarget {
             relay_id: self.relay_id,
             endpoint: self.endpoint.clone(),
+            admission: None,
             deadline,
         }
     }
@@ -564,8 +580,18 @@ impl DirectoryChain {
             for proof in [&first, &second, &last] {
                 proof.check_window(entry.puzzle, current)?;
             }
-            deadline.check()?;
-            let admitted = connect(entry.destination(deadline)).await?;
+            let dial = deadline.dial_window(
+                [
+                    first.ticket.expires_at,
+                    second.ticket.expires_at,
+                    last.ticket.expires_at,
+                ],
+                entry.puzzle.min_ticket_ttl(),
+            )?;
+            let mut destination = entry.destination(deadline);
+            destination.admission = Some(dial);
+            let admitted = timeout_at(dial.at, connect(destination)).await??;
+            dial.check()?;
             let mut stream = entry.establish(Box::new(admitted), first, deadline).await?;
             for (hop, opening) in [(middle, second), (exit, last)] {
                 deadline.check()?;
@@ -660,6 +686,8 @@ impl DirectoryChain {
     ///
     /// # Errors
     /// Rejects identity, role, handshake, directory, read and integrity failures.
+    /// Returns `InvalidInput` before reading a flight when the replay ledger
+    /// cannot retain tickets for the full approved window.
     pub async fn serve_hop<S, F, U, T, R, V>(
         &self,
         role: Hop,
@@ -682,6 +710,14 @@ impl DirectoryChain {
             .map_err(|_| io::Error::from(io::ErrorKind::WouldBlock))?;
         let cutoff = Instant::now() + MAX_LIFETIME;
         let local = self.target(relay.id, role)?;
+        // Handles outlive directory heads. A shorter individual ticket must
+        // not mask a ledger that cannot accommodate the new policy.
+        if relay.ledger_ttl < local.puzzle.max_future_skew() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "private-read ledger TTL is shorter than the approved maximum future skew",
+            ));
+        }
         let deadline = ReadDeadline::new(local.expires, cutoff)?;
         timeout_at(deadline.at, async {
             let mut inbound = local.accept(Box::new(stream), relay, deadline).await?;
@@ -837,6 +873,28 @@ impl DirectoryChain {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn guard_dial_reserves_the_minimum_ttl_for_the_earliest_ticket_only_during_setup() {
+        let start = now().unwrap().as_secs();
+        let circuit = ReadDeadline::new(start + 300, Instant::now() + MAX_LIFETIME).unwrap();
+        let ttl = Duration::from_secs(30);
+        let dial = circuit
+            .dial_window([start + 70, start + 42, start + 80], ttl)
+            .unwrap();
+        assert_eq!(dial.expires, start + 12);
+        assert!(dial.at < circuit.at);
+        assert_eq!(circuit.expires, start + 300);
+        let long = circuit.dial_window([start + 500; 3], ttl).unwrap();
+        assert_eq!(long.at, circuit.at);
+        assert_eq!(long.expires, circuit.expires);
+        assert!(circuit.dial_window([start + 29; 3], ttl).is_err());
+        assert!(
+            circuit
+                .dial_window([0, start + 60, start + 60], ttl)
+                .is_err()
+        );
+    }
 
     #[tokio::test]
     async fn response_limits_reject_invalid_headers_before_reading_the_body() {

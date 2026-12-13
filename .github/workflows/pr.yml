@@ -235,10 +235,17 @@ jobs:
         with:
           image: ${{ needs.ci_image.outputs.image }}
       - name: Complete canonical envelopes and exact/one-over contract bounds
-        run: cargo test --locked -p iroha_data_model --features privacy-exact12-conformance --test resource_contract_v1
+        run: |
+          cargo test --locked -p iroha_data_model --features privacy-exact12-conformance --test resource_contract_v1
+          cargo test --locked -p iroha_core_privacy --lib maximum_carrier_ownership_
       - name: Committed policy coherence, chain frame and sync bounds, complete maximum frames
         run: |
-          cargo test --locked -p iroha_data_model --lib -- parameter::system::resource_coherence parameter::system::tests::sumeragi_parameter_defaults_match_the_consensus_core nexus::private_settlement::tests::cleanup_envelope::
+          cargo test --locked -p iroha_data_model --lib -- \
+            parameter::system::resource_coherence \
+            parameter::system::tests::sumeragi_parameter_defaults_match_the_consensus_core \
+            nexus::private_settlement::tests::cleanup_envelope:: \
+            private_pool_padding_snapshot_preserves_the_row_and_undo_at_the_exact_byte_limit \
+            private_pool_public_keys_roundtrip_once_with_exact_canonical_json_spelling
           cargo test --locked -p iroha_genesis --lib -- effective_resource_parameters effective_chain_parameters_fit_the_protocol_transport_limit
           cargo test --locked -p iroha_config --test iroha_config_integration -- fixtures::network_defaults_carry_maximal_sumeragi_frames
           cargo test --locked -p iroha_sumeragi --lib -- pacemaker:: machine::sync::tests:: message::tests::generic_maximum_frames_fit_every_admissible_transport message::tests::source_complete_maximum_certificate_and_header_fit_declared_frame_allowance
@@ -711,8 +718,11 @@ jobs:
       - name: Verify the signed proof policy boundary and restart all four validators
         if: matrix.lane == 'integration'
         run: |
-          cargo test --locked -p integration_tests --test core_api -- \
-            --ignored --exact resource_policy_network::four_validators_agree_on_resource_policy_bounds_and_coherence
+          case_name=resource_policy_network::four_validators_agree_on_resource_policy_bounds_and_coherence
+          # An exact filter also succeeds with zero tests if the case moves.
+          cargo test --locked -p integration_tests --test core_api -- --ignored --exact "$case_name" --list |
+            grep -Fx "$case_name: test"
+          cargo test --locked -p integration_tests --test core_api -- --ignored --exact "$case_name"
       - name: Upload failed test-network artifacts
         if: failure()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9

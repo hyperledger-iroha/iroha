@@ -252,6 +252,87 @@ pub(crate) fn authenticate_native_snapshot(source: &State, restored: &mut State)
     assert!(restored.authenticate_restored_keyed_state().unwrap());
 }
 
+/// Reopen the disk images of one paid publication, in the actual writer's order.
+/// Only a complete generation may be bound, and only its successor authorizes State.
+pub(crate) fn reopen_paid_snapshot_at_write_cuts(
+    chain: &mut crate::sumeragi::test_chain::CertifiedTestChain,
+) -> Box<State> {
+    use std::fs;
+
+    let root = tempdir().unwrap();
+    let source = root.path().join("source");
+    let store = root.path().join("snapshot");
+    let key = checked_random_snapshot_keypair();
+    assert_eq!(chain.height(), 2);
+    try_write_snapshot(chain.state(), &source, &key, TEST_CHUNK_SIZE).unwrap();
+    let pointer = fs::read(source.join(SNAPSHOT_CURRENT_FILE_NAME)).unwrap();
+    let current = store.join(SNAPSHOT_CURRENT_FILE_NAME);
+    let generation = current_generation_dir(&source);
+    let generations = store.join(SNAPSHOT_GENERATIONS_DIR_NAME);
+    let staging = generations.join(".snapshot-generation-interrupted");
+    let target = generations.join(current_generation_name(&source));
+    fs::create_dir_all(&staging).unwrap();
+    let limit = iroha_config::parameters::defaults::snapshot::MAX_PAYLOAD_BYTES.get() as u64;
+    let bind = || bind_current_snapshot_generation(&store, limit, TEST_CHUNK_SIZE);
+    let artifacts = [
+        SNAPSHOT_FILE_NAME,
+        SNAPSHOT_DIGEST_FILE_NAME,
+        SNAPSHOT_SIGNATURE_FILE_NAME,
+        SNAPSHOT_FAST_MANIFEST_FILE_NAME,
+        SNAPSHOT_MERKLE_FILE_NAME,
+    ];
+    for name in artifacts {
+        let bytes = fs::read(generation.join(name)).unwrap();
+        for end in [bytes.len() / 2, bytes.len()] {
+            fs::write(staging.join(name), &bytes[..end]).unwrap();
+            assert!(matches!(bind(), Err(TryReadError::NotFound)));
+        }
+    }
+    fs::rename(&staging, &target).unwrap();
+    let temporary = store.join(".snapshot-current-interrupted");
+    for end in [pointer.len() / 2, pointer.len()] {
+        fs::write(&temporary, &pointer[..end]).unwrap();
+        assert!(matches!(bind(), Err(TryReadError::NotFound)));
+    }
+    fs::write(&current, &pointer[..pointer.len() / 2]).unwrap();
+    assert!(bind().is_err());
+    fs::remove_file(&current).unwrap();
+    fs::rename(temporary, current).unwrap();
+    let pinned = bind().unwrap();
+    for name in artifacts {
+        let original = target.join(name);
+        let displaced = root.path().join(name);
+        fs::rename(&original, &displaced).unwrap();
+        assert!(bind().is_err(), "selected generation lacks {name}");
+        assert!(pinned.verify_generation_unchanged().is_err());
+        fs::rename(displaced, original).unwrap();
+    }
+    drop(pinned);
+    let budget = snapshot_read_budget_for_testing();
+    let read = |chain: &crate::sumeragi::test_chain::CertifiedTestChain| {
+        strict_snapshot_read_for_custody_test(
+            &store,
+            chain.state(),
+            chain.kura(),
+            &key,
+            &budget,
+            &|_| Ok(()),
+        )
+    };
+    assert!(matches!(
+        read(chain),
+        Err(TryReadError::SuccessorRequired { snapshot_height: 2 })
+    ));
+    assert_eq!(budget.reserved_bytes(), 0);
+    chain.commit(Vec::new());
+    let mut restored = read(chain).unwrap();
+    assert_eq!(budget.reserved_bytes(), 0);
+    restored.set_gov(chain.state().gov.clone());
+    restored.set_pipeline(iroha_config::parameters::actual::Pipeline::default());
+    restored.install_node_fraud_monitoring(iroha_config::parameters::actual::FraudMonitoring::default());
+    restored
+}
+
 fn assert_snapshot_bundle_absent(store_dir: &Path) {
     assert!(
         !store_dir.join(SNAPSHOT_CURRENT_FILE_NAME).exists(),

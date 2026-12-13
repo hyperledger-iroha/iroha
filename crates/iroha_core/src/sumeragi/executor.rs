@@ -935,6 +935,8 @@ struct Finishing<'s> {
 
 /// The executed overlay of one block.
 struct Live<'s> {
+    // Publication debits and retires the same Queue across physical and archive refusals.
+    publication_queue: Option<Arc<Queue>>,
     signature_decode: SignatureDecodeAttempt,
     admission: iroha_allocation::ChargedShared<prepare_admission::NativePrepareAdmission>,
     telemetry_origin: Option<CommitTelemetryOrigin>,
@@ -1136,7 +1138,7 @@ impl SignatureDecodeAttempt {
         }
         let decoder = &mut self.decoder;
         let decoded = &mut self.decoded;
-        // One immutable borrow of the original input: the decode and the three custody
+        // One immutable borrow of the original input: the decode and all custody
         // checks share one whole-input digest; each still checks pool, address and span.
         iroha_data_model::block::PreparedSignedBlockSignaturesDecode::with_input_borrow(
             source,
@@ -1169,6 +1171,16 @@ impl SignatureDecodeAttempt {
                 if !cfg!(all(test, sumeragi_core_mutation = "HC458")) && !original_actions {
                     return Err(payload::PayloadError::SignatureCustodyInvariant(
                         "completed proposal lost its original penalty-action custody".into(),
+                    ));
+                }
+                let original_evidence = decoder
+                    .retains_npos_evidence_custody(source, original)
+                    .map_err(|error| {
+                        payload::PayloadError::SignatureCustodyInvariant(error.to_string())
+                    })?;
+                if !cfg!(all(test, sumeragi_core_mutation = "HC919")) && !original_evidence {
+                    return Err(payload::PayloadError::SignatureCustodyInvariant(
+                        "completed proposal lost its original evidence custody".into(),
                     ));
                 }
                 let original_parent = decoder
@@ -1250,6 +1262,17 @@ impl SignatureDecodeAttempt {
                 if matches!(original_actions, Ok(true))
                     || cfg!(all(test, sumeragi_core_mutation = "HC458"))
                 {
+                    if !cfg!(all(test, sumeragi_core_mutation = "HC919"))
+                        && !matches!(
+                            self.decoder.retains_npos_evidence_custody(source, original),
+                            Ok(true)
+                        )
+                    {
+                        self.returned_refusal = Some(ReturnedDecodedRefusal::SourceMismatch);
+                        return Err(PublicationError::RecoveryRequired(
+                            "returned proposal lost its original evidence custody".into(),
+                        ));
+                    }
                     let original_parent = self
                         .decoder
                         .retains_parent_service_custody(source, original);
@@ -2871,6 +2894,7 @@ impl<'s> Worker<'s> {
             unreachable!("encoded original result")
         };
         self.live = Some(Live {
+            publication_queue: self.queue.clone(),
             signature_decode: original.signature_decode,
             admission: original
                 .admission
@@ -3632,6 +3656,13 @@ impl<'s> Worker<'s> {
             .overlay
             .as_mut()
             .ok_or("prepared publication lost its original overlay")?;
+        // A startup execution may predate Queue attachment. Capture its first attached
+        // owner before metadata finalization and retain it until archive completion.
+        if (state_events.is_none() && live.publication_queue.is_none())
+            || cfg!(all(test, sumeragi_core_mutation = "HC871"))
+        {
+            live.publication_queue = self.queue.clone();
+        }
         if state_events.is_none() {
             // A normal authorization refusal retains the same original and can retry
             // after append. Metadata finalization itself is one-shot and may unwind.
@@ -3677,8 +3708,8 @@ impl<'s> Worker<'s> {
             );
         }
         self.recovery = Some("publishing original State; recovery required on failure".into());
-        let fees = self
-            .queue
+        let fees = live
+            .publication_queue
             .as_deref()
             .map(|queue| (queue, hashes.as_slice()));
         match publish(overlay, fees) {
@@ -3721,7 +3752,7 @@ impl<'s> Worker<'s> {
                 .take()
                 .expect("original preapply context projection"),
             state_hash: committed.as_ref().hash(),
-            queue: self.queue.clone(),
+            queue: live.publication_queue.take(),
             hashes,
             events: std::mem::take(&mut live.events),
             state_events,

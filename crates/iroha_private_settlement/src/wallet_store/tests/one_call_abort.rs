@@ -629,12 +629,38 @@ async fn native_close_out(scenario: Scenario) {
             ledger.include_external_abort(&client);
             ledger.queries.clear();
             let height = ledger.chain.latest().height();
+            let register_height = ledger.carriers[0].height;
+            let Some(PrivateSettlementBundleReceiptResponseV1::Aborted(locator)) =
+                &mut ledger.receipt
+            else {
+                panic!("external Abort receipt is missing");
+            };
+            locator.finalized_height = register_height;
             let proof = ledger.proofs.remove(&height).unwrap();
             (height, proof, ledger.carriers[1].hash.clone())
         };
-        // A real signed Abort has committed, but the receipt alone conveys no authority.
+        // An untrusted locator can point at a real, successfully executed Register.
+        // Its QC must not be accepted as evidence that the wallet can release funds.
         let state = path.path().join("wallet").join(STATE_NAME);
         let reserved = std::fs::read(&state).unwrap();
+        assert!(matches!(
+            open().recover(&options).await,
+            Err(crate::OneCallPrivateSettlementError::Settlement(
+                iroha::client::PrivateSettlementError::Binding
+            ))
+        ));
+        assert_reserved(&open_wallet(path.path()));
+        assert_eq!(std::fs::read(&state).unwrap(), reserved);
+        {
+            let mut ledger = transport.0.lock().unwrap();
+            let Some(PrivateSettlementBundleReceiptResponseV1::Aborted(locator)) =
+                &mut ledger.receipt
+            else {
+                panic!("external Abort receipt is missing");
+            };
+            locator.finalized_height = height;
+        }
+        // A correct locator with a missing proof is still insufficient.
         assert!(matches!(
             open().recover(&options).await,
             Err(crate::OneCallPrivateSettlementError::Settlement(
@@ -644,14 +670,19 @@ async fn native_close_out(scenario: Scenario) {
         assert_reserved(&open_wallet(path.path()));
         assert_eq!(std::fs::read(&state).unwrap(), reserved);
         transport.0.lock().unwrap().proofs.insert(height, proof);
-        // The preceding call durably authenticated Register. Only the missing tip
+        // The durable prefix reaches Register. Only the missing tip
         // may be fetched after another reopen, and no proof may be fetched on replay.
         options.max_finality_proof_reads = 1;
         let outcome = open().recover(&options).await.unwrap().outcome.unwrap();
         let receipt = outcome.abort_receipt().unwrap();
         assert_eq!(receipt.transaction_hash().to_string(), hash);
         assert_eq!(receipt.receipt().finalized_height, height);
-        assert!(transport.0.lock().unwrap().queries.is_empty());
+        {
+            let mut ledger = transport.0.lock().unwrap();
+            assert!(ledger.queries.is_empty());
+            ledger.receipt = None;
+            ledger.proofs.clear();
+        }
         options.max_finality_proof_reads = 0;
         (ParticipantRejected, 2)
     } else if scenario == Scenario::RejectedRegister {
@@ -742,11 +773,17 @@ async fn native_close_out(scenario: Scenario) {
     let state = path.path().join("wallet").join(STATE_NAME);
     let bytes = std::fs::read(&state).unwrap();
     let repeated = open().recover(&options).await.unwrap().outcome.unwrap();
-    assert_eq!(
-        repeated.abort_receipt().unwrap().receipt().reason,
-        expected.0
-    );
-    assert_eq!(transport.0.lock().unwrap().carriers.len(), expected.1);
-    assert_no_settlement(&transport.0.lock().unwrap());
+    let replayed = repeated.abort_receipt().unwrap();
+    assert_eq!(replayed.receipt().reason, expected.0);
+    {
+        let ledger = transport.0.lock().unwrap();
+        assert_eq!(ledger.carriers.len(), expected.1);
+        let terminal = ledger.carriers.last().unwrap();
+        assert!(!terminal.rejected);
+        assert_eq!(terminal.reason, Some(expected.0));
+        assert_eq!(replayed.transaction_hash().to_string(), terminal.hash);
+        assert_eq!(replayed.receipt().finalized_height, terminal.height);
+        assert_no_settlement(&ledger);
+    }
     assert_eq!(std::fs::read(&state).unwrap(), bytes);
 }

@@ -72,7 +72,7 @@ pub fn authorize_publisher_source_v1(
     // The admission reader authenticates both the current certificate and its governance
     // history. Bind that very certificate to the signer head instead of decoding it twice.
     let (_, current) =
-        read_finalized_provider_admission_with_block_v1(view, binding.provider_id, now)
+        read_finalized_provider_admission_with_block_v1(view, binding.provider_id, now_secs)
             .map_err(|_| rejected)?
             .ok_or(rejected)?;
     if current.height() != u64::try_from(view.height()).map_err(|_| rejected)?
@@ -153,8 +153,7 @@ pub fn recovery_source_candidates_v1(
     let finalized = view.authenticated_query_ledger_time_ms().ok_or(rejected)? / 1_000;
     if now_secs == 0
         || order.issued_epoch > finalized
-        || binding.order_id != order.order_id
-        || binding.manifest_digest != pin.digest
+        || (binding.order_id, binding.manifest_digest) != (order.order_id, pin.digest)
         || binding.assignment_revision != order.assignment_revision
     {
         return Err(rejected);

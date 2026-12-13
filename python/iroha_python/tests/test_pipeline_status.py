@@ -98,6 +98,60 @@ def test_get_transaction_status_returns_none_on_exact_scoped_404(scope: str) -> 
     assert session.calls[0]["headers"]["Accept"] == "application/json"
 
 
+@pytest.mark.parametrize("status_code", [200, 404])
+@pytest.mark.parametrize("misroute", ["redirect", "origin", "query"])
+def test_get_transaction_status_closes_misrouted_response_before_reading(
+    status_code: int, misroute: str
+) -> None:
+    response = StubResponse(status_code, _absence() if status_code == 404 else APPLIED_STATUS)
+    response.url = (
+        f"https://torii.example/v1/pipeline/transactions/status?hash={TRANSACTION_HASH}&scope=global"
+    )
+    if misroute == "redirect":
+        response.history = [StubResponse(307)]
+    elif misroute == "origin":
+        response.url = response.url.replace("torii.example", "other.example")
+    else:
+        response.url = response.url.replace("scope=global", "scope=local")
+    response.close = Mock()
+    response.iter_content = Mock(wraps=response.iter_content)
+    session = RecordingSession(response)
+    client = ToriiClient("https://torii.example", session=session, chain_discriminant=753)
+
+    with pytest.raises(RuntimeError, match="pipeline endpoint"):
+        client.get_transaction_status(TRANSACTION_HASH)
+    response.close.assert_called_once()
+    response.iter_content.assert_not_called()
+    assert len(session.calls) == 1
+
+
+def test_get_transaction_status_matches_the_prepared_session_url() -> None:
+    response = StubResponse(payload=APPLIED_STATUS)
+    session = RecordingSession(response)
+    session.params = {"scope": "local", "tag": "one + two"}
+    client = ToriiClient("https://TORII.EXAMPLE/", session=session, chain_discriminant=753)
+    request = requests.Request(
+        "GET",
+        "https://torii.example/v1/pipeline/transactions/status",
+        params={"hash": TRANSACTION_HASH, "scope": "global"},
+    )
+    response.url = session.prepare_request(request).url
+    assert client.get_transaction_status(TRANSACTION_HASH) == APPLIED_STATUS
+
+
+def test_get_transaction_status_checks_the_query_specific_adapter() -> None:
+    session = RecordingSession(StubResponse(payload=APPLIED_STATUS))
+    session.params = {"scope": "local"}
+    client = ToriiClient("https://torii.example", session=session, chain_discriminant=753)
+    session.mount(
+        "https://torii.example/v1/pipeline/transactions/status?scope=global",
+        requests.adapters.HTTPAdapter(max_retries=1),
+    )
+    with pytest.raises(ValueError, match="adapter retries"):
+        client.get_transaction_status(TRANSACTION_HASH)
+    assert session.calls == []
+
+
 def test_wait_for_transaction_status_continues_after_scoped_absence(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -212,6 +266,46 @@ def test_get_transaction_status_rejects_malformed_absence_json(prefix: bytes) ->
     client = ToriiClient("http://localhost:8080", session=session, chain_discriminant=753)
     with pytest.raises(RuntimeError, match="JSON"):
         client.get_transaction_status(TRANSACTION_HASH)
+
+
+def test_get_transaction_status_requires_height_in_the_wire_range() -> None:
+    status = {"kind": "Applied", "block_height": (1 << 64) - 1}
+    session = RecordingSession(StubResponse(payload={**APPLIED_STATUS, "status": status}))
+    client = ToriiClient("https://torii.example", session=session, chain_discriminant=753)
+    assert client.get_transaction_status(TRANSACTION_HASH)["status"] == status
+
+    status["block_height"] += 1
+    session._response = StubResponse(payload={**APPLIED_STATUS, "status": status})
+    with pytest.raises(ValueError, match="block_height"):
+        client.wait_for_transaction_status(TRANSACTION_HASH, max_attempts=1)
+
+
+@pytest.mark.parametrize("mismatch", [{"hash": "cd" * 32}, {"scope": "local"}])
+def test_wait_for_transaction_status_checks_custom_reads_before_observation(
+    monkeypatch: pytest.MonkeyPatch, mismatch: dict[str, str]
+) -> None:
+    client = ToriiClient("https://torii.example", chain_discriminant=753)
+    reader = Mock(return_value={**APPLIED_STATUS, **mismatch})
+    observer = Mock()
+    monkeypatch.setattr(client, "get_transaction_status", reader)
+
+    with pytest.raises(ValueError, match="hash|scope"):
+        client.wait_for_transaction_status(TRANSACTION_HASH, on_status=observer, max_attempts=1)
+    observer.assert_not_called()
+
+
+def test_wait_for_transaction_status_cannot_promote_a_reused_cache_record(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    client = ToriiClient("https://torii.example", chain_discriminant=753)
+    shared = {**APPLIED_STATUS, "resolved_from": "cache"}
+    monkeypatch.setattr(client, "get_transaction_status", Mock(return_value=shared))
+
+    def update_cache(*_args: Any) -> None:
+        shared["resolved_from"] = "state"
+
+    with pytest.raises(TimeoutError, match="after 1 attempts"):
+        client.wait_for_transaction_status(TRANSACTION_HASH, on_status=update_cache, max_attempts=1)
 
 
 def test_get_transaction_status_forwards_request_timeout() -> None:

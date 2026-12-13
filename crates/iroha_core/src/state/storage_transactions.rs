@@ -2603,6 +2603,10 @@ mod tests {
         }
         fn check_view(view1: &TransactionsView, keys: &[Key]) {
             let json = norito::json::to_json(&view1).unwrap();
+            let latest_block = view1.latest_block.as_ref().map(|tip| BlockInfoInput {
+                transactions: tip.transactions.iter().copied().collect(),
+                height: tip.height,
+            });
             let ordered: BTreeMap<_, _> = view1
                 .blocks
                 .iter()
@@ -2610,7 +2614,7 @@ mod tests {
                 .collect();
             let reference = format!(
                 r#"{{"latest_block":{},"blocks":{}}}"#,
-                norito::json::to_json(&view1.latest_block.as_deref()).unwrap(),
+                norito::json::to_json(&latest_block).unwrap(),
                 norito::json::to_json(&ordered).unwrap()
             );
             assert_eq!(json, reference);
@@ -2621,6 +2625,10 @@ mod tests {
             );
             assert!(norito::json::to_json_bounded(&storage2, json.len() - 1).is_err());
             let view2 = storage2.view();
+            assert_eq!(
+                view2.latest_block.as_ref().map(|tip| tip.height),
+                view1.latest_block.as_ref().map(|tip| tip.height)
+            );
             assert_views_equal(view1, &view2, keys);
         }
         fn check_views(views: &[TransactionsView], keys: &[Key]) {

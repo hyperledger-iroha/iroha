@@ -359,7 +359,7 @@ fn watched_outputs_require_their_original_reconciliation_before_later_scans() {
     let mut chain = test_fixture::genesis("wallet-watched-receipt");
     let (mut originals, manifest) = test_fixture::original_materials(chain.network_id(), 2, 4);
     let owner = test_fixture::authorize_original(&manifest.proof_intent(), 0, &mut originals[0]);
-    let governance = &originals[0].pool_governance;
+    let governance = &originals[0].pool_governance.clone();
     let mut leaves = test_fixture::initial_commitments(&owner).to_vec();
     let activation = cut::certify(
         &mut chain,
@@ -372,7 +372,10 @@ fn watched_outputs_require_their_original_reconciliation_before_later_scans() {
     wallet
         .scan_pool(&activation.verified(), &activation.block, &leaves, &[], &[])
         .unwrap();
-    let mut fixture = test_fixture::complete_on_chain(&mut chain);
+    // The inactive input commitment binds the exact bundle. Recreating the
+    // audit policy here could change the funding tree under the receipt.
+    let mut fixture = test_fixture::complete_materials(&mut chain, originals, manifest);
+    assert!(fixture.receipt.receipt().legs[0].delta.old_root == activation.proof.pool.root);
     stage_complete(&wallet, &mut fixture);
     wallet
         .watch_outputs(&fixture.intent, 0, &[RECIPIENT])
@@ -395,6 +398,7 @@ fn watched_outputs_require_their_original_reconciliation_before_later_scans() {
     );
     let cut = head.verified();
     assert_eq!(cut.height(), 4);
+    cut.verify_receipt(receipt).unwrap();
     let wallet = open_wallet(&root);
     assert!(matches!(
         wallet.scan_pool(&cut, &head.block, &[], updates, &[]),

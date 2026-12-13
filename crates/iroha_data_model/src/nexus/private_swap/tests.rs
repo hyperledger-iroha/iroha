@@ -798,6 +798,8 @@ fn pool_id_is_bound_to_network_owner_and_nonce() {
 /// vectors above were computed independently.
 #[test]
 fn priced_identity_vectors() {
+    use std::fmt::Write as _;
+
     let layouts = [
         ("base_in_01", BASE_IN, [0, 1]),
         ("base_in_10", BASE_IN, [1, 0]),
@@ -854,10 +856,10 @@ fn priced_identity_vectors() {
         )),
     ));
     let expected: [(&str, &str); 15] = PRICED_IDENTITY_VECTORS;
-    let rendered = actual
-        .iter()
-        .map(|(name, value)| format!("    (\"{name}\", \"{value}\"),\n"))
-        .collect::<String>();
+    let mut rendered = String::new();
+    for (name, value) in &actual {
+        writeln!(rendered, "    (\"{name}\", \"{value}\"),").expect("write vector to string");
+    }
     let matches = actual.len() == expected.len()
         && actual
             .iter()
@@ -1514,6 +1516,12 @@ fn role_mapping_follows_direction_and_ordinals() {
         other_note_pool.material.legs[1].pool_id = PrivacyPoolIdV1::new([0x68; 32]);
         assert_eq!(
             reseal(other_note_pool).validate_against_config(&fixture.config),
+            invalid
+        );
+        let mut other_route = intent.clone();
+        other_route.material.legs[0].route.lane_incarnation = Hash::new([0x69]);
+        assert_eq!(
+            reseal(other_route).validate_against_config(&fixture.config),
             invalid
         );
     }
@@ -2601,5 +2609,5 @@ fn continuation_carriers_fit_the_pinned_transaction_bound() {
     );
     assert_eq!(PRICED_SETTLEMENT_RESOURCE_LOCKS_V1, 18);
     assert_eq!(PRIVATE_SWAP_BIN_COUNT_V1, 64);
-    assert!(PRIVATE_SWAP_MAX_PROOF_BYTES_V1 >= PRICED_SETTLEMENT_MAX_RECORD_BYTES_V1);
+    const { assert!(PRIVATE_SWAP_MAX_PROOF_BYTES_V1 >= PRICED_SETTLEMENT_MAX_RECORD_BYTES_V1) };
 }

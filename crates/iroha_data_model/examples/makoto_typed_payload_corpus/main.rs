@@ -222,8 +222,8 @@ fn network() -> iroha_data_model::NetworkId {
     )
 }
 
-/// One canonical payload built by the Rust builder: the field template of every candidate.
-fn template(out: &Path) {
+/// The canonical field template for every candidate.
+fn template_builder() -> iroha_data_model::transaction::signed::TransactionBuilder {
     use iroha_data_model::{
         account::AccountId,
         isi::{InstructionBox, Log},
@@ -242,7 +242,13 @@ fn template(out: &Path) {
     ))]);
     builder.set_creation_time(std::time::Duration::from_millis(1_700_000_000_000));
     builder.set_ttl(std::time::Duration::from_millis(100_000));
-    let payload = builder.into_payload().expect("valid template payload");
+    builder
+}
+
+fn template(out: &Path) {
+    let payload = template_builder()
+        .into_payload()
+        .expect("valid template payload");
     let bytes = norito::codec::encode_adaptive(&payload);
     fs::create_dir_all(out).unwrap();
     fs::write(out.join("template.payload"), &bytes).unwrap();
@@ -276,23 +282,35 @@ fn field(out: &mut Vec<u8>, bytes: &[u8]) {
 }
 
 /// Sign the candidate payload bytes exactly as given, assemble the bare compact
-/// SignedTransaction with an absent multisig bundle, and decode its V1 wire with the
-/// Rust decoder. Status 0 refused, 1 decoded and authenticated, 2 decoded but the
-/// signature check refused, 3 the decoder panicked.
+/// SignedTransaction with no multisig bundle and the corpus signer's witness,
+/// and decode its V1 wire. Status 0 means refused, 1 authenticated,
+/// 2 decoded with an invalid signature, and 3 a decoder panic.
 fn decide_one(payload: &[u8]) -> (u8, String, Vec<u8>) {
     use iroha_crypto::{Hash, HashOf, SignatureOf};
-    use iroha_data_model::transaction::{
-        SignedTransaction, TransactionPayload, TransactionSignature,
+    use iroha_data_model::{
+        account::AuthorityWitness,
+        transaction::{SignedTransaction, TransactionPayload},
     };
     use iroha_version::codec::DecodeVersioned as _;
     let key = signer();
     let hash = HashOf::<TransactionPayload>::from_untyped_unchecked(Hash::new(payload));
-    let signature = TransactionSignature(SignatureOf::from_hash(key.private_key(), hash));
-    let signature_bytes = norito::codec::encode_adaptive(&signature);
+    let signature = SignatureOf::from_hash(key.private_key(), hash);
+    // TransactionSignature contains one length-prefixed SignatureOf field.
+    let mut signature_bytes = Vec::new();
+    field(
+        &mut signature_bytes,
+        &norito::codec::encode_adaptive(&signature),
+    );
+    let (algorithm, public_key) = key
+        .public_key()
+        .borrowed_parts()
+        .expect("corpus public key");
+    let witness = AuthorityWitness::single(algorithm, public_key.to_vec());
     let mut bare = Vec::new();
     field(&mut bare, &signature_bytes);
     field(&mut bare, payload);
     field(&mut bare, &[0]);
+    field(&mut bare, &norito::codec::encode_adaptive(&witness));
     let mut wire = vec![1u8];
     wire.extend_from_slice(&bare);
     let outcome = std::panic::catch_unwind(|| SignedTransaction::decode_all_versioned(&wire));
@@ -354,4 +372,23 @@ fn main() {
             std::process::exit(2);
         }
     }
+}
+
+#[test]
+fn raw_candidate_matches_the_signed_v1_template_and_rejects_truncation() {
+    let builder = template_builder();
+    let payload = builder.encode_payload();
+    let signed = builder.try_sign(signer().private_key()).unwrap();
+    let (status, message, bare) = decide_one(&payload);
+    assert_eq!(status, 1, "{message}");
+    assert_eq!(bare, signed.encode_wire_v1().unwrap()[1..]);
+    assert_eq!(decide_one(&payload[..payload.len() - 1]).0, 0);
+
+    let dir = tempfile::tempdir().unwrap();
+    template(dir.path());
+    assert_eq!(
+        fs::read(dir.path().join("template.payload")).unwrap(),
+        payload
+    );
+    assert_eq!(fs::read(dir.path().join("template.wire")).unwrap(), bare);
 }

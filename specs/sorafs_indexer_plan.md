@@ -31,6 +31,8 @@ lookup derives a bounded snapshot from three existing authorities:
    signature and council admission envelope and persists replay high-water
    marks. The routing handler rechecks the matching candidates under one
    certified admission view. It omits expired, absent or revoked admissions.
+   It also omits verified grants that name a superseded council policy or a
+   former owner after a governed transfer or removal.
    Failure to authenticate the evidence or exhaustion of the shared read
    budget returns an uncached error without a partial peer list.
 
@@ -101,7 +103,8 @@ closed rather than merging ownership.
 ## Resource and corruption bounds
 
 The first-release handler rejects authority snapshots above 65,536 manifests
-or orders, more than 262,144 aggregate provider assignment references,
+or orders, more than 262,144 aggregate provider assignment references
+(including historical and incomplete orders),
 individual replication-order payloads above 1 MiB, aggregate replication-order
 payloads above 64 MiB, or a canonical authority projection above 16 MiB.
 Adverts with more than 32 endpoints, path identifiers above 256 bytes, raw

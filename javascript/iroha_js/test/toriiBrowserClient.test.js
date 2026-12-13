@@ -1478,6 +1478,33 @@ test("ToriiBrowserClient resubmission of already committed or enqueued bytes wai
   }
 });
 
+test("ToriiBrowserClient never treats a malformed or misrouted conflict as duplicate admission", async () => {
+  const signed = compactHashSignedTransactionFixture();
+  const duplicate = '{"code":"already_enqueued","message":"duplicate"}';
+  for (const [body, type, url] of [
+    ['{"code":"queue_full","code":"already_enqueued","message":"m"}', "application/json"],
+    ['{"code":"already_committed"}', "application/json"],
+    [duplicate, "text/plain"],
+    [duplicate, "application/json", "https://another.example/v1/pipeline/transactions"],
+  ]) {
+    let waits = 0;
+    const client = new ToriiBrowserClient(BASE_URL, {
+      networkPrefix: 753,
+      fetchImpl: async () => {
+        const response = new Response(body, { status: 409, headers: { "content-type": type } });
+        if (url) Object.defineProperty(response, "url", { value: url });
+        return response;
+      },
+    });
+    client.waitForTransactionStatus = async () => { waits += 1; };
+    await assert.rejects(
+      client.submitTransactionAndWait(signed),
+      (error) => url ? /receipt URL/u.test(error.message) : error instanceof ToriiHttpError && error.status === 409,
+    );
+    assert.equal(waits, 0);
+  }
+});
+
 test("ToriiBrowserClient requires canonical raw lowercase receipt identities", async () => {
   const signedTransaction = compactHashSignedTransactionFixture();
   const entrypointHash = browserSignedTransactionHashHex(signedTransaction, 753);
@@ -1606,6 +1633,52 @@ test("ToriiBrowserClient cannot mistake a UTF-8 BOM or a truncated receipt for a
   await assert.rejects(client.submitTransaction(transaction), /receipt/iu);
   await assert.rejects(client.submitTransaction(transaction), /Content-Length/u);
   assert.equal(await client.submitTransaction(transaction), null);
+});
+
+test("ToriiBrowserClient aborts transaction dispatch even if Fetch ignores the signal", { timeout: 5_000 }, async () => {
+  const transaction = compactHashSignedTransactionFixture();
+  const controller = new AbortController();
+  const reason = new Error("wallet closed");
+  let posts = 0;
+  let resolveFetch;
+  const client = new ToriiBrowserClient(BASE_URL, {
+    networkPrefix: 753,
+    fetchImpl: () => {
+      posts += 1;
+      return new Promise((resolve) => { resolveFetch = resolve; });
+    },
+  });
+  const submit = () => client.submitTransaction(transaction, { signal: controller.signal });
+  const pending = submit();
+  controller.abort(reason);
+  await assert.rejects(pending, (error) => error === reason);
+  let cancelled = false;
+  resolveFetch(new Response(new ReadableStream({ cancel() { cancelled = true; } }), { status: 202 }));
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  assert.equal(cancelled, true, "a late response must be discarded");
+  await assert.rejects(submit(), (error) => error === reason);
+  assert.equal(posts, 1, "a pre-aborted submission must not call Fetch");
+});
+
+test("ToriiBrowserClient bounds transaction rejection bodies and never waits for stream cancellation", { timeout: 5_000 }, async () => {
+  const transaction = compactHashSignedTransactionFixture();
+  const hash = browserSignedTransactionHashHex(transaction, 753);
+  const headers = {
+    "x-iroha-entrypoint-hash": hash,
+    "x-iroha-signed-transaction-hash": hash,
+  };
+  for (const status of [202, 409]) {
+    let cancelled = false;
+    const client = new ToriiBrowserClient(BASE_URL, {
+      networkPrefix: 753,
+      fetchImpl: async () => new Response(new ReadableStream({
+        start(controller) { controller.enqueue(new Uint8Array(1024 * 1024 + 1)); },
+        cancel() { cancelled = true; return new Promise(() => {}); },
+      }), { status, headers }),
+    });
+    await assert.rejects(client.submitTransaction(transaction), /response limit/u);
+    assert.equal(cancelled, true);
+  }
 });
 
 test("ToriiBrowserClient binds the transaction receipt to the configured pipeline URL", async () => {
@@ -2068,6 +2141,35 @@ test("ToriiBrowserClient status reads reject unexpected success codes and empty 
     fetchImpl: async () => new Response(null, { status: 404 }),
   });
   await assert.rejects(missing.getTransactionStatus(hash));
+});
+
+test("ToriiBrowserClient requires JSON from the configured transaction status endpoint", async () => {
+  const hash = "59".repeat(32);
+  const payload = {
+    hash,
+    status: { kind: "Applied", block_height: 1 },
+    scope: "global",
+    resolved_from: "state",
+  };
+  for (const [contentType, metadata, expected] of [
+    ["text/plain", {}, /application\/json/u],
+    ["application/json", { redirected: true }, /redirected response/u],
+    ["application/json", { url: `${BASE_URL}/different` }, /status URL/u],
+    ["application/json", {}, null],
+  ]) {
+    const client = new ToriiBrowserClient(BASE_URL, {
+      fetchImpl: async (url, init) => {
+        const response = jsonResponse(payload, { headers: { "content-type": contentType } });
+        Object.defineProperty(response, "url", { value: metadata.url ?? String(url) });
+        Object.defineProperty(response, "redirected", { value: metadata.redirected ?? false });
+        assert.equal(init.redirect, "error");
+        return response;
+      },
+    });
+    const result = client.waitForTransactionStatus(hash, { maxAttempts: 1 });
+    if (expected) await assert.rejects(result, expected);
+    else assert.deepEqual(await result, payload);
+  }
 });
 
 const typedSumeragiBrowserClients = Object.freeze([

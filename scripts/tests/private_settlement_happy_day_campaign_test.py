@@ -109,7 +109,8 @@ class HappyDayEvidenceTests(unittest.TestCase):
         before = H.shared.state_identity(F.observation(0, False), 0, "before")
         after = H.shared.state_identity(clean, 0, "after")
         with self.assertRaisesRegex(H.CampaignError, "terminal phase observation"):
-            H.shared.validate_continuous(value, 0, bundle, before, after)
+            H.shared.validate_continuous(value, 0, bundle, before, after,
+                                         registered=F.hash_literal(14), finalized_height=306)
 
 
 if __name__ == "__main__":

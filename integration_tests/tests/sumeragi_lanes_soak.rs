@@ -15,13 +15,15 @@
 //! the same elastic ID and requires a new certified frontier.
 //!
 //! The soak is `#[ignore]`d, so the default suite stays fast:
-//! `cargo test -p integration_tests --test sumeragi_lanes -- --ignored soak`. Its length comes
+//! `IROHA_TEST_REQUIRE_NETWORK=1 cargo test --locked -p integration_tests --test sumeragi_lanes -- --ignored --exact soak::lanes_progress_merge_and_agree_under_load_and_restarts`.
+//! Its length comes
 //! from the test-only knob `SUMERAGI_LANES_SOAK_SECS` (default 300). With
 //! `SUMERAGI_LANES_SOAK_OUT=<dir>` it also writes the run, passed or failed (a failed restart is
 //! an exited lifetime), in the layout of `scripts/sumeragi_soak.py` (per-boot JSON node logs with
 //! the driver's audit lines, the timeline of restarts, load and thresholds), so that
 //! `python3 scripts/sumeragi_soak.py --analyze <dir>` computes O-AGR, O-SIGN, O-LIVE and O-PERF
-//! from the nodes' logs.
+//! from the timed phase's logs. The output directory must be new or empty. Only successful
+//! retirement, recreation and replay publish the separate `lifecycle.json` required by analysis.
 
 use std::{
     collections::BTreeMap,
@@ -414,6 +416,14 @@ struct BootRecord {
 #[ignore = "long-running P2P lane soak; length from SUMERAGI_LANES_SOAK_SECS"]
 fn lanes_progress_merge_and_agree_under_load_and_restarts() -> Result<()> {
     let duration = soak_duration()?;
+    let out = std::env::var_os(OUT_ENV).map(PathBuf::from);
+    if let Some(path) = &out {
+        fs::create_dir_all(path)?;
+        ensure!(
+            path.read_dir()?.next().is_none(),
+            "lane soak evidence directory is not empty"
+        );
+    }
     init_instruction_registry();
     let Some((network, rt)) = sandbox::start_network_blocking_or_skip(
         builder(),
@@ -423,10 +433,17 @@ fn lanes_progress_merge_and_agree_under_load_and_restarts() -> Result<()> {
         return Ok(());
     };
     let started_ms = now_ms();
-    let result =
-        soak(&network, &rt, duration, started_ms).and_then(|()| drain_and_recreate(&network, &rt));
+    let result = soak(&network, &rt, duration, started_ms, out.as_deref())
+        .and_then(|()| drain_and_recreate(&network, &rt));
     rt.block_on(async { network.shutdown().await });
-    result
+    let lifecycle = result?;
+    if let Some(path) = out {
+        fs::write(
+            path.join("lifecycle.json"),
+            norito::json::to_json_pretty(&lifecycle)?,
+        )?;
+    }
+    Ok(())
 }
 
 fn soak(
@@ -434,6 +451,7 @@ fn soak(
     rt: &Runtime,
     duration: Duration,
     started_ms: f64,
+    out: Option<&Path>,
 ) -> Result<()> {
     let peers = network.peers().clone();
     let mut boots: Vec<BootRecord> = (0..peers.len())
@@ -571,7 +589,7 @@ fn soak(
 
     // The run is exported whether it passed or not: the node logs and the timeline are what
     // `scripts/sumeragi_soak.py --analyze` judges a failure from.
-    if let Ok(out) = std::env::var(OUT_ENV) {
+    if let Some(out) = out {
         for (peer_index, peer) in peers.iter().enumerate() {
             if let Some(boot) = boots
                 .iter_mut()
@@ -579,7 +597,11 @@ fn soak(
                 .find(|boot| boot.peer == peer_index && boot.end_ms.is_none())
             {
                 boot.end_ms = Some(now_ms());
-                boot.ended = "stopped";
+                boot.ended = if peer.is_running() {
+                    "running"
+                } else {
+                    "exited:unexpected"
+                };
                 boot.log = peer.latest_stdout_log_path();
             }
         }
@@ -593,15 +615,7 @@ fn soak(
                 .map(|submitter| submitter.failed.load(Ordering::Relaxed))
                 .sum::<u64>();
         let probes = probes.lock().expect("probe lock").clone();
-        let exported = export(
-            Path::new(&out),
-            started_ms,
-            &boots,
-            &windows,
-            &probes,
-            load,
-            attempted,
-        );
+        let exported = export(out, started_ms, &boots, &windows, &probes, load, attempted);
         // The soak's own failure is the one to report when both fail.
         if let Err(error) = exported {
             return result.and(Err(error));
@@ -612,7 +626,7 @@ fn soak(
 
 /// Exercise committed autoscale decisions with real work after the timed load. No worker is
 /// submitting concurrently, so each new carrier can be checked at its exact applied height.
-fn drain_and_recreate(network: &Network, rt: &Runtime) -> Result<()> {
+fn drain_and_recreate(network: &Network, rt: &Runtime) -> Result<Value> {
     let peers = network.peers();
     let source = &peers[0];
     let (account, key) = fixed_lane_account();
@@ -737,7 +751,24 @@ fn drain_and_recreate(network: &Network, rt: &Runtime) -> Result<()> {
             "replacement inherited a frontier before activation"
         );
         agree(network)?;
-        return restart(&peers[3]);
+        restart(&peers[3])?;
+        return Ok(object(vec![
+            (
+                "closing",
+                Value::from(
+                    closing
+                        .closing
+                        .ok_or_else(|| eyre!("missing closing height"))?,
+                ),
+            ),
+            ("anchor_freshness", Value::from(closing.anchor_freshness)),
+            ("retired_at", Value::from(retirement)),
+            ("created_at", Value::from(record.created_at)),
+            ("active_from", Value::from(record.active_from)),
+            ("merged_at", Value::from(record.merged_at)),
+            ("original", Value::from(hex::encode(incarnation))),
+            ("replacement", Value::from(hex::encode(record.incarnation))),
+        ]));
     }
     bail!("renewed load never merged through a recreated elastic lane")
 }

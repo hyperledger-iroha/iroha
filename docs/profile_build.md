@@ -18,6 +18,8 @@ The [native input audit](../scripts/audit_native_source_inputs.py) runs separate
 Warm-ups are excluded from the median. For a warm no-op require a valid report,
 the requested sample count, zero compiled artifacts and a stable workload.
 Source or toolchain drift and failed builds invalidate the report.
+If you pass `--manifest-path`, its directory and the manifest itself must
+resolve inside the checkout selected by `--root`.
 
 For the direct comparison, add `--direct` before the Cargo separator and use
 a fresh report path. This times the pinned Cargo executable with incremental
@@ -36,6 +38,12 @@ from Cargo's stderr. Cargo includes any such waits in its wall time and does
 not give their duration. Inspect the logs and competing processes before
 comparing runs.
 
+Cache counts cover the selected target tree, including any nested build slots.
+If temporary files or directories disappear during a scan, the profiler counts
+them in `vanished_entries`. Treat growth as approximate when either scan reports
+removals or another writer uses the tree. A missing or replaced target or a read error
+invalidates the run. These cache observations never relax source checks.
+
 Add `--measure-compiler` for edit-to-check experiments. It uses the maintained
 per-child `wait4` instrumentation at a stable path within the target and records
 compiler-unit time and peak RSS; use that same option for both comparison arms.
@@ -44,8 +52,9 @@ compiler measurements. Custom compiler/wrapper overrides must be unset so the
 reported Cargo and rustc binaries are the ones executed. Local reports have the separate
 `iroha-local-build-diagnostic-v1` schema and do not establish release resource or
 authenticated artifact qualification. The wrapper's `CARGO_FAST_TIMINGS=1`
-diagnostic switch emits phase timings without changing source capture or Cargo
-fingerprints.
+diagnostic switch uses Bash's timer with millisecond resolution. Cargo inherits
+the same native search paths as in an untimed invocation. This avoids injecting
+an SDK launcher's `CPATH` and `SDKROOT` into native dependency fingerprints.
 
 The default isolated mode of `scripts/profile_cargo_build.py` keeps Cargo artifacts
 and its report outside the checkout and never gives the

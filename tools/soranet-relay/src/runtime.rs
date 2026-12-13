@@ -1,6 +1,7 @@
 //! Runtime orchestration for the relay daemon.
 #![allow(unexpected_cfgs)]
 mod preauth;
+mod strict_lane;
 use bytes::Bytes;
 use iroha_crypto::{
     Algorithm, KeyPair, PrivateKey, PublicKey,
@@ -13,7 +14,8 @@ use iroha_crypto::{
             CONSTANT_RATE_MAX_PAYLOAD_BYTES, CellClass as AuthenticatedCellClass,
             ConstantRateError, ConstantRateOpener, ConstantRateReceivePacer, ConstantRateSealer,
             FixedRateScheduler as AuthenticatedFixedRateScheduler, MuxChannel, MuxFlags, MuxFrame,
-            QueueDepths as AuthenticatedQueueDepths, TickKind, codec as constant_rate_codec,
+            QueueDepths as AuthenticatedQueueDepths, STRICT_CONSTANT_RATE_RECEIVE_GRACE_TICKS,
+            TickKind, codec as constant_rate_codec,
         },
         handshake::{
             ClientHelloMetadata, DEFAULT_TLS_SERVER_NAME, HandshakeSuite,
@@ -49,6 +51,7 @@ use std::{
     task::{Context, Poll},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
+use strict_lane::StrictLane;
 iroha_crypto::define_soranet_record_io_adapters!(soranet_record_io);
 #[cfg(test)]
 use crate::metrics::normalize_downgrade_reason;
@@ -124,10 +127,7 @@ use sha2::{Digest as _, Sha256};
 use soranet_record_io::{RecordReader, RecordWriter};
 use thiserror::Error;
 use tokio::{
-    io::{
-        AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, DuplexStream, ReadBuf,
-        ReadHalf as TokioReadHalf, WriteHalf as TokioWriteHalf,
-    },
+    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, DuplexStream, ReadBuf},
     net::{TcpListener, UnixStream},
     sync::{Mutex, OwnedSemaphorePermit, Semaphore, mpsc},
     task::{JoinHandle, JoinSet},
@@ -402,6 +402,27 @@ struct MonitorCircuitResources {
     vpn: Option<Arc<VpnOverlay>>,
     vpn_settlement_store: Option<Arc<VpnSettlementStore>>,
 }
+
+impl CircuitContext {
+    fn monitor_resources(&self) -> MonitorCircuitResources {
+        MonitorCircuitResources {
+            registry: Arc::clone(&self.registry),
+            privacy: Arc::clone(&self.privacy),
+            privacy_events: Arc::clone(&self.privacy_events),
+            performance: Arc::clone(&self.performance),
+            relay_id: self.relay_id,
+            incentives: self.incentives.clone(),
+            mode: self.mode,
+            exit_routing: Arc::clone(&self.exit_routing),
+            compliance: self.compliance.clone(),
+            metrics: Arc::clone(&self.metrics),
+            lane_manager: Arc::clone(&self.lane_manager),
+            vpn: self.vpn.clone(),
+            vpn_settlement_store: self.vpn_settlement_store.clone(),
+        }
+    }
+}
+
 #[derive(Debug)]
 struct ConstantRateLaneManager {
     spec: ConstantRateProfileSpec,
@@ -620,7 +641,6 @@ fn abort_constant_rate_task(task: Option<JoinHandle<()>>) {
 }
 
 const STRICT_CONSTANT_RATE_CLOSE_CODE: u32 = 0x53_4e_01;
-const STRICT_CONSTANT_RATE_RECEIVE_GRACE_TICKS: u32 = 8;
 const QUIC_DEPENDENCY_BLOCK_REASON: &str = "SoraNet relay QUIC is unavailable pending transport requalification of locked quinn-proto 0.11.19; dependency memory and panic fixes alone do not establish authenticated transport, resource, or interoperability qualification";
 
 fn validate_shipping_quinn_dependency() -> Result<(), RelayError> {
@@ -656,10 +676,6 @@ fn strict_mux_consumer(channel: MuxChannel) -> Option<(AuthenticatedCellClass, S
     }
 }
 
-fn strict_lane_task_budget(maximum_lanes: usize) -> usize {
-    maximum_lanes.saturating_mul(2)
-}
-
 #[derive(Debug, Error)]
 enum StrictLaneTaskError {
     #[error("strict constant-rate lane worker failed: {0}")]
@@ -670,29 +686,24 @@ enum StrictLaneTaskError {
 
 fn reap_completed_strict_lane_tasks(
     tasks: &mut JoinSet<StrictLaneKey>,
-    task_owners: &mut HashMap<StrictLaneKey, usize>,
+    task_owners: &mut HashSet<StrictLaneKey>,
 ) -> Result<(), StrictLaneTaskError> {
     while let Some(result) = tasks.try_join_next() {
-        let key = result?;
-        let remove = {
-            let Some(remaining) = task_owners.get_mut(&key) else {
-                return Err(StrictLaneTaskError::Ownership {
-                    channel: key.0,
-                    lane_id: key.1,
-                });
-            };
-            let Some(next) = remaining.checked_sub(1) else {
-                return Err(StrictLaneTaskError::Ownership {
-                    channel: key.0,
-                    lane_id: key.1,
-                });
-            };
-            *remaining = next;
-            next == 0
-        };
-        if remove {
-            task_owners.remove(&key);
-        }
+        release_strict_lane_task(result, task_owners)?;
+    }
+    Ok(())
+}
+
+fn release_strict_lane_task(
+    completed: Result<StrictLaneKey, tokio::task::JoinError>,
+    task_owners: &mut HashSet<StrictLaneKey>,
+) -> Result<(), StrictLaneTaskError> {
+    let key = completed?;
+    if !task_owners.remove(&key) {
+        return Err(StrictLaneTaskError::Ownership {
+            channel: key.0,
+            lane_id: key.1,
+        });
     }
     Ok(())
 }
@@ -4739,24 +4750,6 @@ impl RelayRuntime {
                         None,
                     )
                 };
-                let performance = Arc::clone(&context.performance);
-                let incentives = context.incentives.clone();
-                let relay_id = context.relay_id;
-                let resources = MonitorCircuitResources {
-                    registry,
-                    privacy: Arc::clone(&privacy),
-                    privacy_events: Arc::clone(&privacy_events),
-                    performance,
-                    relay_id,
-                    incentives,
-                    mode,
-                    exit_routing: Arc::clone(&context.exit_routing),
-                    compliance: context.compliance.clone(),
-                    metrics: Arc::clone(&context.metrics),
-                    lane_manager: Arc::clone(&context.lane_manager),
-                    vpn: context.vpn.clone(),
-                    vpn_settlement_store: context.vpn_settlement_store.clone(),
-                };
                 Self::monitor_circuit(
                     connection,
                     remote,
@@ -4765,7 +4758,7 @@ impl RelayRuntime {
                     constant_rate_task,
                     strict_mux,
                     lease,
-                    resources,
+                    context.monitor_resources(),
                     vpn_session,
                     vpn_helper_ticket,
                     record_layer,
@@ -5166,17 +5159,26 @@ impl RelayRuntime {
         vpn_settlement_store: Option<Arc<VpnSettlementStore>>,
         record_layer: Arc<RecordLayer>,
     ) {
-        let mut lanes: HashMap<(MuxChannel, u64), TokioWriteHalf<DuplexStream>> = HashMap::new();
-        let lane_task_budget = strict_lane_task_budget(transport.maximum_lanes);
+        let mut lanes = HashMap::new();
         let mut lane_tasks = JoinSet::new();
-        let mut lane_task_owners = HashMap::new();
+        let mut lane_task_owners = HashSet::new();
         loop {
             let frame = tokio::select! {
-                frame = transport.inbound.recv() => {
-                    let Some(frame) = frame else {
-                        break;
-                    };
-                    frame
+                frame = StrictLane::next_frame(
+                    &mut transport.inbound, &mut lane_tasks, &mut lane_task_owners,
+                ) => {
+                    match frame {
+                        Ok(Some(frame)) => frame,
+                        Ok(None) => break,
+                        Err(_) => {
+                            warn!("strict constant-rate lane worker failed");
+                            connection.close(
+                                VarInt::from_u32(STRICT_CONSTANT_RATE_CLOSE_CODE),
+                                b"strict constant-rate lane worker failed",
+                            );
+                            break;
+                        }
+                    }
                 }
                 stream = connection.accept_bi() => {
                     if let Ok((mut send, mut recv)) = stream {
@@ -5202,16 +5204,6 @@ impl RelayRuntime {
                     break;
                 }
             };
-            if let Err(error) =
-                reap_completed_strict_lane_tasks(&mut lane_tasks, &mut lane_task_owners)
-            {
-                warn!(%error, "strict constant-rate lane worker failed");
-                connection.close(
-                    VarInt::from_u32(STRICT_CONSTANT_RATE_CLOSE_CODE),
-                    b"strict constant-rate lane worker failed",
-                );
-                break;
-            }
             let key = (frame.channel, frame.lane_id);
             if frame.flags.is_open() {
                 let Some((expected_class, consumer)) = strict_mux_consumer(frame.channel) else {
@@ -5219,7 +5211,7 @@ impl RelayRuntime {
                 };
                 if frame.class != expected_class
                     || lanes.contains_key(&key)
-                    || lane_task_owners.contains_key(&key)
+                    || lane_task_owners.contains(&key)
                 {
                     warn!(
                         channel = ?frame.channel,
@@ -5233,10 +5225,10 @@ impl RelayRuntime {
                     );
                     break;
                 }
-                if lane_tasks.len().saturating_add(2) > lane_task_budget {
+                if lane_tasks.len() >= transport.maximum_lanes {
                     warn!(
                         retained_tasks = lane_tasks.len(),
-                        task_budget = lane_task_budget,
+                        task_budget = transport.maximum_lanes,
                         "strict constant-rate lane worker budget exhausted"
                     );
                     connection.close(
@@ -5245,74 +5237,58 @@ impl RelayRuntime {
                     );
                     break;
                 }
-                if lane_task_owners.try_reserve(1).is_err() {
+                if lane_task_owners.try_reserve(1).is_err() || lanes.try_reserve(1).is_err() {
                     connection.close(
                         VarInt::from_u32(STRICT_CONSTANT_RATE_CLOSE_CODE),
                         b"strict constant-rate lane ownership allocation failed",
                     );
                     break;
                 }
-                let (handler_io, mux_io) = tokio::io::duplex(CONSTANT_RATE_CELL_BYTES * 64);
-                let (mux_reader, mux_writer) = tokio::io::split(mux_io);
-                lanes.insert(key, mux_writer);
-                lane_task_owners.insert(key, 2);
-                let pump_key = key;
-                let pump_outbound = transport.outbound.clone();
-                let pump_connection = connection.clone();
-                let pump_channel = frame.channel;
-                let pump_class = frame.class;
-                let pump_lane_id = frame.lane_id;
-                lane_tasks.spawn(async move {
-                    Self::pump_strict_lane_outbound(
-                        mux_reader,
-                        pump_outbound,
-                        pump_connection,
-                        pump_channel,
-                        pump_class,
-                        pump_lane_id,
-                    )
-                    .await;
-                    pump_key
-                });
-                match consumer {
+                let outbound = transport.outbound.clone();
+                let lane = match consumer {
                     StrictMuxConsumer::Measurement => {
                         let resources = measurement_resources.clone();
-                        lane_tasks.spawn(async move {
-                            if let Err(error) = Self::process_measurement_stream(
-                                handler_io,
-                                resources.performance,
-                                resources.relay_id,
-                                resources.incentives,
-                                resources.privacy,
-                                resources.privacy_events,
-                                resources.mode,
-                                resources.compliance,
-                                remote,
-                            )
-                            .await
-                            {
-                                warn!(
-                                    ?error,
-                                    "failed to ingest strict constant-rate measurement lane"
-                                );
-                            }
-                            key
-                        });
+                        StrictLane::spawn(
+                            &mut lane_tasks,
+                            connection.clone(),
+                            outbound,
+                            key,
+                            frame.class,
+                            move |handler_io| async move {
+                                Self::process_measurement_stream(
+                                    handler_io,
+                                    resources.performance,
+                                    resources.relay_id,
+                                    resources.incentives,
+                                    resources.privacy,
+                                    resources.privacy_events,
+                                    resources.mode,
+                                    resources.compliance,
+                                    remote,
+                                )
+                                .await
+                                .map_err(io::Error::other)
+                            },
+                        )
                     }
                     StrictMuxConsumer::Exit => {
                         let resources = exit_resources.clone();
                         let session = vpn_session.clone();
-                        lane_tasks.spawn(async move {
-                            let (mut recv, mut send) = tokio::io::split(handler_io);
-                            if let Err(error) = Self::process_exit_stream(
-                                &resources, &mut send, &mut recv, remote, session,
-                            )
-                            .await
-                            {
-                                warn!(?error, "failed to process strict constant-rate exit lane");
-                            }
-                            key
-                        });
+                        StrictLane::spawn(
+                            &mut lane_tasks,
+                            connection.clone(),
+                            outbound,
+                            key,
+                            frame.class,
+                            move |handler_io| async move {
+                                let (mut recv, mut send) = tokio::io::split(handler_io);
+                                Self::process_exit_stream(
+                                    &resources, &mut send, &mut recv, remote, session,
+                                )
+                                .await
+                                .map_err(io::Error::other)
+                            },
+                        )
                     }
                     StrictMuxConsumer::Vpn => {
                         let (Some(overlay), Some(session), Some(helper_ticket)) =
@@ -5328,111 +5304,43 @@ impl RelayRuntime {
                         let vpn_connection = connection.clone();
                         let vpn_record_layer = Arc::clone(&record_layer);
                         let settlement_store = vpn_settlement_store.clone();
-                        lane_tasks.spawn(async move {
-                            Self::serve_vpn_backend_tunnel(
-                                vpn_connection,
-                                remote,
-                                overlay,
-                                session,
-                                helper_ticket,
-                                vpn_record_layer,
-                                Some(handler_io),
-                                settlement_store,
-                            )
-                            .await;
-                            key
-                        });
+                        StrictLane::spawn(
+                            &mut lane_tasks,
+                            connection.clone(),
+                            outbound,
+                            key,
+                            frame.class,
+                            move |handler_io| async move {
+                                Self::serve_vpn_backend_tunnel(
+                                    vpn_connection,
+                                    remote,
+                                    overlay,
+                                    session,
+                                    helper_ticket,
+                                    vpn_record_layer,
+                                    Some(handler_io),
+                                    settlement_store,
+                                )
+                                .await;
+                                Ok(())
+                            },
+                        )
                     }
-                }
+                };
+                lanes.insert(key, lane);
+                lane_task_owners.insert(key);
             }
-
-            let Some(writer) = lanes.get_mut(&key) else {
-                warn!(
-                    channel = ?frame.channel,
-                    lane_id = frame.lane_id,
-                    "strict constant-rate payload has no routed lane"
-                );
+            if let Err(error) = StrictLane::route(&mut lanes, frame) {
+                warn!(%error, "strict constant-rate lane routing failed");
                 connection.close(
                     VarInt::from_u32(STRICT_CONSTANT_RATE_CLOSE_CODE),
                     b"strict constant-rate lane routing failure",
                 );
                 break;
-            };
-            if !frame.payload.is_empty() && writer.write_all(&frame.payload).await.is_err() {
-                connection.close(
-                    VarInt::from_u32(STRICT_CONSTANT_RATE_CLOSE_CODE),
-                    b"strict constant-rate lane consumer failed",
-                );
-                break;
-            }
-            if frame.flags.is_fin() {
-                let _ = writer.shutdown().await;
-                lanes.remove(&key);
-            } else if frame.flags.is_reset() {
-                lanes.remove(&key);
             }
         }
         lane_tasks.abort_all();
         while lane_tasks.join_next().await.is_some() {}
-    }
-
-    async fn pump_strict_lane_outbound(
-        mut source: TokioReadHalf<DuplexStream>,
-        outbound: mpsc::Sender<MuxFrame>,
-        connection: Connection,
-        channel: MuxChannel,
-        class: AuthenticatedCellClass,
-        lane_id: u64,
-    ) {
-        let mut buffer = vec![0_u8; CONSTANT_RATE_MAX_PAYLOAD_BYTES];
-        let mut first = true;
-        loop {
-            let read = match source.read(&mut buffer).await {
-                Ok(read) => read,
-                Err(error) => {
-                    warn!(%error, ?channel, lane_id, "strict lane producer read failed");
-                    connection.close(
-                        VarInt::from_u32(STRICT_CONSTANT_RATE_CLOSE_CODE),
-                        b"strict constant-rate producer failed",
-                    );
-                    return;
-                }
-            };
-            let flags = if read == 0 {
-                MuxFlags::new(if first {
-                    MuxFlags::OPEN | MuxFlags::FIN
-                } else {
-                    MuxFlags::FIN
-                })
-            } else {
-                MuxFlags::new(if first { MuxFlags::OPEN } else { 0 })
-            };
-            let frame = flags.and_then(|flags| {
-                MuxFrame::new(channel, class, lane_id, flags, buffer[..read].to_vec())
-            });
-            let frame = match frame {
-                Ok(frame) => frame,
-                Err(error) => {
-                    warn!(%error, ?channel, lane_id, "strict lane producer encoded an invalid frame");
-                    connection.close(
-                        VarInt::from_u32(STRICT_CONSTANT_RATE_CLOSE_CODE),
-                        b"strict constant-rate producer frame failed",
-                    );
-                    return;
-                }
-            };
-            if outbound.try_send(frame).is_err() {
-                connection.close(
-                    VarInt::from_u32(STRICT_CONSTANT_RATE_CLOSE_CODE),
-                    b"strict constant-rate producer queue full",
-                );
-                return;
-            }
-            first = false;
-            if read == 0 {
-                return;
-            }
-        }
     }
 
     async fn ingest_measurement_streams(

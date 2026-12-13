@@ -1801,10 +1801,19 @@ mod tests {
             )
             .unwrap();
             let error = initialize(&mut pending, &action, [5; 32]).unwrap_err();
-            assert!(error.to_string().contains("pending light-client profile"), "{error}");
+            assert!(
+                error.to_string().contains("pending light-client profile"),
+                "{error}"
+            );
             assert_eq!(recovery::deadline(&*pending.world, network), Some(0));
-            assert!(store::light_client_sets::contains(&*pending.world, &(network, 2_000)));
-            assert!(!store::light_client_sets::contains(&*pending.world, &(network, 3_000)));
+            assert!(store::light_client_sets::contains(
+                &*pending.world,
+                &(network, 2_000)
+            ));
+            assert!(!store::light_client_sets::contains(
+                &*pending.world,
+                &(network, 3_000)
+            ));
             assert!(!is_usable(&*pending.world, profiles, network, deadline));
         }
         let mut stx = block.transaction();

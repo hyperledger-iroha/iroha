@@ -1659,6 +1659,21 @@ class PrivateSettlementReleaseRunnerTests(unittest.TestCase):
                 with self.assertRaises(MODULE.RunnerError):
                     MODULE._validate_fault_state_response(row, label="registered", expected_peer_index=0)
 
+    def test_state_evidence_counters_and_height_fit_the_native_u64_fields(self) -> None:
+        for name in ("height", "roots"):
+            for value in (2**64 - 1, 2**64):
+                with self.subTest(field=name, value=value):
+                    row = _state_observation(3, 0, label="before", finalized=False, full_locks=False)
+                    if name == "height":
+                        _rewrite_state_observation(row, height=value)
+                    else:
+                        _rewrite_state_observation(row, counts={**row["counts"], name: value})
+                    if value == 2**64:
+                        with self.assertRaises(MODULE.RunnerError):
+                            MODULE._validate_fault_state_response(row, label="state", expected_peer_index=0)
+                    else:
+                        MODULE._validate_fault_state_response(row, label="state", expected_peer_index=0)
+
     def test_smoke_prerequisite_binds_gate_and_execution_source(self) -> None:
         import private_settlement_smoke_campaign as smoke
 
@@ -1915,6 +1930,21 @@ class PrivateSettlementReleaseRunnerTests(unittest.TestCase):
                     run=2,
                     control_by_record=control_by_record,
                 )
+
+            # A live sample still has the baseline financial state after Register.
+            # Bind its lock map to the exact nonfinalized snapshot, even when the
+            # response chain and every control-bound phase digest are regenerated.
+            changed_map = copy.deepcopy(rows[0])
+            poll = copy.deepcopy(changed_map["snapshots"][1]["validators"][0])
+            _rewrite_state_observation(
+                poll, replicated_staged_lock_commitment=_iroha_hash_literal("7" * 64)
+            )
+            changed_map["continuous_observations"][0]["phase_coverage"][1]["attempts"][0][
+                "evidence"
+            ] = poll["response_hex"]
+            _refresh_fault_observation_row(changed_map)
+            with self.assertRaisesRegex(MODULE.RunnerError, "replicated Prepare"):
+                validate_observations([changed_map])
 
             too_short = copy.deepcopy(rows)
             too_short[0]["continuous_observations"][0]["check_count"] = 2
@@ -2866,6 +2896,38 @@ class PrivateSettlementReleaseRunnerTests(unittest.TestCase):
                 MODULE._validate_leakage_atomicity_observations(archive, rows, 3, 16),
                 48,
             )
+
+            # Rebind each layer of the archive. None of these substitutions changes
+            # the ledger deltas or the separately retained registration snapshot.
+            for name in ("version", "peer_index", "response_peer", "format_version",
+                         "raw_height", "raw_count", "registered_map", "rollback"):
+                with self.subTest(substitution=name):
+                    document = json.loads(valid_source)
+                    poll = document["observations"][1]
+                    if name in ("version", "peer_index"):
+                        document[name] = bool(document[name])
+                    elif name == "response_peer":
+                        poll["peer_index"] = False
+                    elif name == "format_version":
+                        _rewrite_state_observation(poll, format_version=True)
+                    elif name == "raw_height":
+                        _rewrite_state_observation(poll, height=2.0)
+                        poll["height"] = 2
+                    elif name == "raw_count":
+                        counts = poll["counts"]
+                        _rewrite_state_observation(poll, counts={**counts, "receipts": False})
+                        poll["counts"] = counts
+                    elif name == "registered_map":
+                        _rewrite_state_observation(
+                            poll, replicated_staged_lock_commitment=_iroha_hash_literal("7" * 64)
+                        )
+                    else:
+                        empty = copy.deepcopy(document["observations"][0])
+                        _rewrite_state_observation(empty, height=2)
+                        document["observations"].insert(2, empty)
+                    rows = write_atomicity_archive(archive, {0: MODULE.canonical_bytes(document)})
+                    with self.assertRaises(MODULE.RunnerError):
+                        MODULE._validate_leakage_atomicity_observations(archive, rows, 3, 16)
 
             bad_checksum = json.loads(valid_source)
             first_observation = bad_checksum["observations"][0]
@@ -3828,6 +3890,11 @@ class LeakageStorageSchemaV2Tests(unittest.TestCase):
                 "tiered_state_cold_payload",
             ),
             (
+                "tiered_state_cold",
+                f"{n}/private_settlement_padding/7-{h}.bin",
+                "tiered_state_cold_payload",
+            ),
+            (
                 "kura",
                 "private-settlement-sidecars-v1/.inventory/0",
                 "private_settlement_sidecar_inventory",
@@ -3850,6 +3917,7 @@ class LeakageStorageSchemaV2Tests(unittest.TestCase):
             ("sorafs_storage", "unknown-service/unknown-service-state.lock"),
             ("sorafs_storage", "potr-receipts/potr-receipts-state.lock.tmp"),
             ("tiered_state_cold", f"{n}/world_accounts/7-{h}.bin"),
+            ("tiered_state_cold", f"{n}/private_settlement_paddings/7-{h}.bin"),
             ("tiered_state_cold", f"{n}/accounts/07-{h}.bin"),
             ("tiered_state_cold", "99999999999999999999/manifest.json"),
             ("kura", "private-settlement-sidecars-v1/.inventory/01"),

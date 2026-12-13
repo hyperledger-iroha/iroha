@@ -423,9 +423,8 @@ def validate_states(evidence: dict[str, Any], finalized_height: int,
         if phase in ("finalized", "replay") or phase.startswith("restarted-"):
             require(all(row["height"] >= finalized_height for row in snapshot["validators"]),
                     f"{name} predates finality")
-            if kind == "cold_one_call":
-                require(all(row["height"] == finalized_height for row in snapshot["validators"]),
-                        "cold case advanced beyond the final payment")
+            require(all(row["height"] == finalized_height for row in snapshot["validators"]),
+                    f"{name} advanced beyond the final payment")
     before, after = vectors["before"][0], vectors["finalized"][0]
     require(len(set(vectors["before"])) == len(set(vectors["finalized"])) == 1,
             "validators lack coherent before/finalized states")
@@ -457,7 +456,8 @@ def validate_states(evidence: dict[str, Any], finalized_height: int,
     return before, after
 
 
-def validate_continuous(record: Any, peer: int, bundle: bytes, before: Any, after: Any) -> int:
+def validate_continuous(record: Any, peer: int, bundle: bytes, before: Any, after: Any,
+                        *, registered: str, finalized_height: int) -> int:
     """Recompute phase/response chains and bind every attempt to retained raw bytes."""
     row = fields(record, {"summary", "observations"}, "continuous evidence")
     summary = fields(row["summary"], {"peer_index", "check_count", "poll_failure_count",
@@ -471,12 +471,19 @@ def validate_continuous(record: Any, peer: int, bundle: bytes, before: Any, afte
             "continuous count/failure mismatch")
     classes = []
     seen_finalized = False
+    seen_registration = False
+    previous_height = 0
     previous_final_local = None
     baseline = release_runner._fault_ledger_attempt_identity(before)
     finalized_ledger = release_runner._fault_ledger_attempt_identity(after)
     for observation in observations:
         identity = state_identity(observation, peer, "continuous observation")
+        require(previous_height <= observation["height"] <= finalized_height,
+                "continuous state height regressed or exceeded the final payment")
+        previous_height = observation["height"]
         if release_runner._fault_ledger_attempt_identity(identity) == finalized_ledger:
+            require(previous_height == finalized_height,
+                    "continuous final state predates the verified receipt")
             previous_final_local = release_runner._validate_finalized_local_reconciliation(
                 identity, after, previous_final_local)
             seen_finalized = True
@@ -484,6 +491,8 @@ def validate_continuous(record: Any, peer: int, bundle: bytes, before: Any, afte
         else:
             require(not seen_finalized and release_runner._fault_ledger_attempt_identity(identity) == baseline,
                     "continuous partial application or rollback")
+            seen_registration = release_runner._validate_live_registration(
+                identity, empty=before[1], registered=registered, participants=3, seen=seen_registration)
             classes.append("baseline")
     require(classes[0] == "baseline" and classes[-1] == "finalized", "continuous stream lacks both endpoints")
     require(state_identity(observations[-1], peer, "continuous terminal") == after,
@@ -509,6 +518,7 @@ def validate_continuous(record: Any, peer: int, bundle: bytes, before: Any, afte
                 and phase["finalization_allowed"] is allowed and phase["checkpoint_control_bindings"] == [],
                 "wrong smoke observation phase contract")
         success = integer(phase["successful_observations"], 1, 10_000, "phase success count")
+        require(name != "preflight" or success >= 2, "missing live preflight poll after baseline")
         checkpoint = integer(phase["checkpoint_attempt"], 0, success - 1, "phase checkpoint")
         require(integer(phase["poll_failures"], 0, 0, "phase failures") == 0, "phase poll failed")
         encoded_name = name.encode("ascii")
@@ -1049,8 +1059,17 @@ def validate_run(path: Path, request: dict[str, Any], validator_sha: str,
     bundle = validate_certificates(evidence, result, identities)
     validate_artifact_sizes(evidence)
     before, after = validate_states(evidence, height, kind=kind)
-    checks = sum(validate_continuous(evidence[f"continuous-{peer:02}.json"], peer, bundle, before, after)
-                 for peer in range(16))
+    checks = 0
+    for peer in range(PEER_COUNT):
+        stream = evidence[f"continuous-{peer:02}.json"]
+        registered = evidence["state-registered.json"]["validators"][peer]
+        checks += validate_continuous(stream, peer, bundle, before, after,
+            registered=registered["replicated_staged_lock_commitment"], finalized_height=height)
+        # Rust starts the observer with the baseline and appends the exact retry
+        # snapshot after the last live poll. Bind both ends, including raw bytes.
+        require(stream["observations"][0] == evidence["state-before.json"]["validators"][peer]
+                and stream["observations"][-1] == evidence["state-replay.json"]["validators"][peer],
+                "continuous stream endpoints differ from the retained snapshots")
     require(integer(result["continuous_checks"], 48, 160_000, "total continuous checks") == checks,
             "aggregate continuous coverage mismatch")
     anchors = {validate_finality(evidence[f"finality-{phase}-{peer:02}.json"], result, identities)

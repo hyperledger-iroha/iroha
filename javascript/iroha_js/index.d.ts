@@ -2560,6 +2560,8 @@ export interface ConnectQueueJournalAppendOptions {
   ttlMs?: number;
   retentionMs?: number;
   receivedAtMs?: number;
+  /** Time used to prune expired entries on append. Defaults to receivedAtMs. */
+  nowMs?: number;
 }
 
 export interface ConnectQueueJournalReadOptions {

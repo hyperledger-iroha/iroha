@@ -124,8 +124,10 @@ pub fn approve_priced_leg_v1<P: PrivateSettlementAuditorCredentialProviderV1 + ?
     } else {
         manifest.swap_statement.delivering
     };
-    if slot_zero_of_v1(statement) != Some(slot)
-        || governance.route != statement.route
+    if slot_zero_of_v1(statement) != Some(slot) {
+        return Err(Error::InvalidView);
+    }
+    if governance.route != statement.route
         || governance.pool_id != statement.pool_id
         || governance.asset_binding_commitment != statement.asset_binding_commitment
     {

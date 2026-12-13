@@ -227,6 +227,40 @@ theorem allowance_retained {c a i w v h k row}
   rw [prepared]
   simp [publishAllowance]
 
+/-- A committed linked return consumes exactly its reverse movement from the
+original carrier's allowance. In particular even a fully funded receiver
+cannot overdraw the original by splitting a return across several identities. -/
+theorem linked_debit {c a i w v r} (run : (exec c a i).run w = .ok ((),v))
+    (linked : c.link i.metadata = some (some r)) :
+    ∃ m before after, i.movements = [m] ∧ m.source.account = a ∧
+      w.fam.allowances r.intent = some (r.carrier,before) ∧
+      v.fam.allowances r.intent = some (r.carrier,after) ∧
+      after + m.amount = before := by
+  obtain ⟨h,good,hr,_⟩ := (ok ..).1 run
+  obtain ⟨write,hw⟩ := Option.isSome_iff_exists.mp hr
+  have hw₀ := hw
+  unfold returnWrite at hw
+  rw [linked] at hw
+  simp only [Option.bind_eq_bind, Option.bind_some] at hw
+  split at hw <;> try contradiction
+  rename_i link direct r' tx m hr' hd
+  cases hr'
+  split at hd <;> try contradiction
+  split at hd <;> try contradiction
+  cases hd
+  split at hw <;> try contradiction
+  simp [Option.bind_eq_some_iff,guard] at hw
+  obtain ⟨_,key,_,_,⟨_,same,_⟩,_,carrier,before,prev,⟨owner,_⟩,
+    next,after,taken,rfl⟩ := hw
+  subst key carrier
+  obtain ⟨sameCarrier,remaining⟩ := consume_exact taken
+  change next = r.carrier at sameCarrier
+  subst next
+  have auth : i.id.owner = a ∧ m.source.account = a ∧ m.source.scope = Scope.global :=
+    by assumption
+  exact ⟨m,before,after,by assumption,auth.2.1,prev,
+    allowance_retained run good.hash hw₀,remaining⟩
+
 /-- Replaying the same identifier is refused whoever signs it and whatever it contains. -/
 theorem no_replay {c a i w v} (h : (exec c a i).run w = .ok ((),v)) (c' b) (j : Intent)
     (same : j.id = i.id) : ∀ z, (exec c' b j).run v ≠ .ok ((),z) := by

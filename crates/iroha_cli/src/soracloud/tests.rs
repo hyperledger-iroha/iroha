@@ -135,18 +135,34 @@ fn inrou_lease_projection_checks_current_terms_and_replenishment() {
     let error = lease_projection::check_upgrade(original, &changed).unwrap_err();
     assert!(error.to_string().contains("unit prices"), "{error}");
     let mut stale = original.clone();
-    let lease = &stale.service_lease.as_ref().unwrap().authoritative_state;
-    stale.inrou_requirements.as_mut().unwrap().block_height = lease.lease_expires_height;
+    let expiry = stale
+        .service_lease
+        .as_ref()
+        .unwrap()
+        .authoritative_state
+        .lease_expires_height;
+    stale.inrou_requirements.as_mut().unwrap().block_height = expiry - 2;
+    lease_projection::check_upgrade(&stale, &bundle).expect("one usable block remains");
+    for height in [expiry - 1, expiry] {
+        stale.inrou_requirements.as_mut().unwrap().block_height = height;
+        let error = lease_projection::check_upgrade(&stale, &bundle).unwrap_err();
+        assert!(error.to_string().contains("lapsed"), "{error}");
+    }
+    stale.inrou_requirements.as_mut().unwrap().block_height = u64::MAX;
     let error = lease_projection::check_upgrade(&stale, &bundle).unwrap_err();
-    assert!(error.to_string().contains("lapsed"), "{error}");
+    assert!(error.to_string().contains("next block height"), "{error}");
 
     let mut depleted = original.clone();
     let lease = &mut depleted.service_lease.as_mut().unwrap().authoritative_state;
     lease.status = SoraServiceLeaseStatusV1::Exhausted;
     lease.prepaid_runtime_balance = "0.000000001".parse().unwrap();
     lease_projection::check_upgrade(&depleted, &bundle).expect("cumulative terms restore quota");
-    depleted.service_lease.as_mut().unwrap().authoritative_state.status =
-        SoraServiceLeaseStatusV1::Suspended;
+    depleted
+        .service_lease
+        .as_mut()
+        .unwrap()
+        .authoritative_state
+        .status = SoraServiceLeaseStatusV1::Suspended;
     let error = lease_projection::check_upgrade(&depleted, &bundle).unwrap_err();
     assert!(error.to_string().contains("active lease"), "{error}");
 }

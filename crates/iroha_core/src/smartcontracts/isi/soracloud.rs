@@ -5458,7 +5458,7 @@ pub(crate) fn write_soracloud_service_lease_usage(
             replica_slot,
             placement_incarnation,
             finalized_checkpoint_count: u32::try_from(lease.egress_reporter_checkpoints.len())
-            .expect("reporter checkpoint protocol limit fits u32"),
+                .expect("reporter checkpoint protocol limit fits u32"),
             settled_egress_bytes_delta,
             settled_egress_bytes,
         });
@@ -7285,12 +7285,15 @@ fn require_inrou_revision_capacity(
                 slot.replica_slot, candidate.service.service_version
             )));
         }
-        if lease
-            .egress_window_for_slot(slot.replica_slot, storage, 1)
+        if !lease
+            .has_revision_egress(
+                &candidate.service.service_version,
+                slot.replica_slot,
+                storage,
+            )
             .map_err(|error| {
                 invalid_quantity_arithmetic("invalid Inrou replica egress window", error)
             })?
-            == 0
         {
             return Err(invalid_parameter(format!(
                 "Inrou service `{service}` slot {} has no egress quota for the candidate revision",

@@ -339,6 +339,7 @@ LEAKAGE_TIERED_SEGMENT_DIRS: tuple[str, ...] = (
     "global_beacon_active_session",
     "global_beacon_latest_pulse",
     "global_beacon_pulses",
+    "private_settlement_padding",
 )
 LEAKAGE_SNAPSHOT_GENERATION_FILES = frozenset(
     {
@@ -2514,7 +2515,7 @@ def _validate_fault_state_response(
     if (
         isinstance(observation["height"], bool)
         or not isinstance(observation["height"], int)
-        or observation["height"] <= 0
+        or not 1 <= observation["height"] <= MAX_OBSERVATION_COUNT
         or type(decoded["height"]) is not int
         or decoded["height"] != observation["height"]
     ):
@@ -2524,7 +2525,7 @@ def _validate_fault_state_response(
         decoded["counts"], FAULT_STATE_COUNT_FIELDS, f"{label}.decoded_response.counts"
     )
     normalized_counts = tuple(
-        (field, nonnegative_integer(counts[field], f"{label}.counts.{field}"))
+        (field, bounded_integer(counts[field], 0, MAX_OBSERVATION_COUNT, f"{label}.counts.{field}"))
         for field in sorted(FAULT_STATE_COUNT_FIELDS)
     )
     normalized_by_name = dict(normalized_counts)
@@ -2554,6 +2555,27 @@ def _validate_fault_state_response(
         observation["staged_lock_commitment"],
         normalized_counts,
     )
+
+
+def _validate_live_registration(
+    identity: tuple[str, str, str, tuple[tuple[str, int], ...]],
+    *,
+    empty: str,
+    registered: str,
+    participants: int,
+    seen: bool,
+) -> bool:
+    """Bind each pre-finality poll to the two permitted replicated lock maps.
+
+    A poll can miss Register completely. Once seen, its reservation must stay
+    intact until the atomic ledger transition. Local votes have separate custody.
+    """
+    count = dict(identity[3])["replicated_staged_locks"]
+    if count == 0 and identity[1] == empty and not seen:
+        return False
+    if count == 1 + 9 * participants and identity[1] == registered and registered != empty:
+        return True
+    raise RunnerError("attempt stream does not bind the replicated Prepare reservation")
 
 
 def _validate_finalized_local_reconciliation(identity, after, previous_local):
@@ -3151,6 +3173,7 @@ def validate_fault_observation_records(
             recomputed_first_response: str | None = None
             recomputed_last_response: str | None = None
             seen_finalized = False
+            seen_registration = False
             previous_final_local = None
             phase_coverage = summary["phase_coverage"]
             if (
@@ -3332,6 +3355,13 @@ def validate_fault_observation_records(
                                 raise RunnerError(
                                     f"fault observation evidence[{index}].continuous_observations[{peer_index}] finalized state rolled back or was misclassified"
                                 )
+                            seen_registration = _validate_live_registration(
+                                response_identity,
+                                empty=before_identity[1],
+                                registered=nonfinalized[peer_index][1],
+                                participants=participants,
+                                seen=seen_registration,
+                            )
                         else:
                             if not finalization_allowed or expected_after_state != "finalized":
                                 raise RunnerError("financial finality in a disallowed phase")
@@ -4486,22 +4516,6 @@ def _validate_leakage_atomicity_observations(
         or len(rows) != expected_peers
     ):
         raise RunnerError("restricted atomicity evidence omits validators")
-    count_fields = {
-        "governance",
-        "pools",
-        "roots",
-        "nullifiers",
-        "commitments",
-        "encrypted_outputs",
-        "replay_markers",
-        "receipts",
-        "abort_markers",
-        "staged_pool_heads",
-        "staged_nullifiers",
-        "staged_output_commitments",
-        "replicated_staged_locks",
-        "staged_locks",
-    }
     expected_deltas = {
         "roots": participants,
         "nullifiers": participants * 2,
@@ -4548,7 +4562,9 @@ def _validate_leakage_atomicity_observations(
         )
         observations = document["observations"]
         if (
-            document["version"] != 1
+            type(document["version"]) is not int
+            or document["version"] != 1
+            or type(document["peer_index"]) is not int
             or document["peer_index"] != peer_index
             or not isinstance(observations, list)
             or len(observations) < 3
@@ -4564,104 +4580,24 @@ def _validate_leakage_atomicity_observations(
         first_height: int | None = None
         peer_final_state: tuple[str, str, str, tuple[tuple[str, int], ...]] | None = None
         previous_final_local = None
-        for observation_index, item in enumerate(observations):
-            observation = exact_fields(
-                item,
-                {
-                    "peer_index",
-                    "response_sha256",
-                    "response_hex",
-                    "height",
-                    "commitment",
-                    "ledger_commitment",
-                    "replicated_staged_lock_commitment",
-                    "staged_lock_commitment",
-                    "counts",
-                },
-                f"atomicity peer {peer_index} observation {observation_index}",
+        seen_registration = False
+        for observation_index, observation in enumerate(observations):
+            identity = _validate_fault_state_response(
+                observation,
+                label=f"atomicity peer {peer_index} observation {observation_index}",
+                expected_peer_index=peer_index,
             )
-            if observation["peer_index"] != peer_index:
-                raise RunnerError("atomicity observation changed validator identity")
-            height = bounded_integer(
-                observation["height"],
-                0,
-                MAX_OBSERVATION_COUNT,
-                "atomicity observation height",
-            )
+            height = observation["height"]
             if previous_height is not None and height < previous_height:
                 raise RunnerError("atomicity observation heights are not nondecreasing")
             if first_height is None:
                 first_height = height
             previous_height = height
-            for field in (
-                "commitment",
-                "ledger_commitment",
-                "replicated_staged_lock_commitment",
-                "staged_lock_commitment",
-            ):
-                canonical_iroha_hash_body(
-                    observation[field], f"atomicity observation {field}"
-                )
-            response, response_document = _decode_bound_evidence_json_hex(
-                observation["response_hex"],
-                f"atomicity response peer {peer_index} observation {observation_index}",
-            )
-            if (
-                hashlib.sha256(response).hexdigest() != observation["response_sha256"]
-            ):
-                raise RunnerError("atomicity observation response binding is false")
-            response_document = exact_fields(
-                response_document,
-                {
-                    "format_version",
-                    "height",
-                    "commitment",
-                    "ledger_commitment",
-                    "replicated_staged_lock_commitment",
-                    "staged_lock_commitment",
-                    "counts",
-                },
-                f"atomicity response peer {peer_index} observation {observation_index}",
-            )
-            if (
-                response_document["format_version"] != 1
-                or response_document["height"] != observation["height"]
-                or response_document["commitment"] != observation["commitment"]
-                or response_document["ledger_commitment"]
-                != observation["ledger_commitment"]
-                or response_document["replicated_staged_lock_commitment"]
-                != observation["replicated_staged_lock_commitment"]
-                or response_document["staged_lock_commitment"]
-                != observation["staged_lock_commitment"]
-                or response_document["counts"] != observation["counts"]
-            ):
-                raise RunnerError("atomicity observation projection differs from its raw response")
-            counts = observation["counts"]
-            if not isinstance(counts, dict) or set(counts) != count_fields:
-                raise RunnerError("atomicity observation count vector is incomplete")
-            normalized = {
-                name: bounded_integer(
-                    counts[name], 0, MAX_OBSERVATION_COUNT, f"atomicity.counts.{name}"
-                )
-                for name in count_fields
-            }
-            staged_pool_heads = normalized["staged_pool_heads"]
-            staged_nullifiers = normalized["staged_nullifiers"]
-            staged_outputs = normalized["staged_output_commitments"]
+            normalized = dict(identity[3])
             staged_total = normalized["staged_locks"]
             replicated_staged_total = normalized["replicated_staged_locks"]
-            if (
-                staged_pool_heads > participants
-                or staged_nullifiers != staged_pool_heads * 2
-                or staged_outputs != staged_pool_heads * 3
-                or staged_total
-                != staged_pool_heads + staged_nullifiers + staged_outputs
-            ):
-                raise RunnerError("atomicity observation has an impossible staged-lock shape")
-            if replicated_staged_total not in (0, 1 + participants * 9):
-                raise RunnerError(
-                    "atomicity observation has an impossible replicated staged-lock shape"
-                )
+            if normalized["staged_pool_heads"] > participants:
+                raise RunnerError("atomicity observation has too many staged pool heads")
             if replicated_staged_total == 0:
                 if empty_replicated_staged_commitment is None:
                     empty_replicated_staged_commitment = observation[
@@ -4692,18 +4628,7 @@ def _validate_leakage_atomicity_observations(
                 and observation["staged_lock_commitment"] == empty_staged_commitment
             ):
                 raise RunnerError("non-empty staged locks reused the empty commitment")
-            ledger_normalized = {
-                name: value
-                for name, value in normalized.items()
-                if name
-                not in {
-                    "staged_pool_heads",
-                    "staged_nullifiers",
-                    "staged_output_commitments",
-                    "replicated_staged_locks",
-                    "staged_locks",
-                }
-            }
+            ledger_normalized = dict(_fault_ledger_attempt_identity(identity)[1])
             if baseline_counts is None:
                 if (
                     staged_total != 0
@@ -4712,6 +4637,13 @@ def _validate_leakage_atomicity_observations(
                     or empty_replicated_staged_commitment is None
                 ):
                     raise RunnerError("atomicity baseline contains staged locks")
+                if (
+                    registered_state[1] == empty_replicated_staged_commitment
+                    or dict(registered_state[3])["replicated_staged_locks"] != 1 + participants * 9
+                ):
+                    raise RunnerError(
+                        "atomicity evidence lacks one complete registered replicated Prepare lock"
+                    )
                 baseline_counts = ledger_normalized
                 baseline_ledger = observation["ledger_commitment"]
                 baseline_states.add(
@@ -4729,6 +4661,13 @@ def _validate_leakage_atomicity_observations(
             ):
                 if finalized:
                     raise RunnerError("atomicity evidence reverted after observing finalization")
+                seen_registration = _validate_live_registration(
+                    identity,
+                    empty=empty_replicated_staged_commitment,
+                    registered=registered_state[1],
+                    participants=participants,
+                    seen=seen_registration,
+                )
                 continue
             if observation["ledger_commitment"] == baseline_ledger:
                 raise RunnerError("atomicity counts changed without a ledger transition")
@@ -4790,11 +4729,10 @@ def _validate_leakage_atomicity_observations(
         raise RunnerError("atomicity evidence validators disagree on baseline state")
     if len(final_ledgers) != 1 or len(final_states) != 1:
         raise RunnerError("atomicity evidence validators disagree on final state")
-    baseline_ledger, empty_replicated, empty_local, baseline_counts_tuple = next(
+    baseline_ledger, _, empty_local, baseline_counts_tuple = next(
         iter(baseline_states)
     )
     baseline_counts = dict(baseline_counts_tuple)
-    expected_replicated = 1 + participants * 9
     replicated_commitment: str | None = None
     committee_commitments: dict[int, str] = {}
     for peer_index, (
@@ -4811,8 +4749,6 @@ def _validate_leakage_atomicity_observations(
         if (
             ledger != baseline_ledger
             or any(counts[field] != baseline_counts[field] for field in baseline_counts)
-            or counts["replicated_staged_locks"] != expected_replicated
-            or registered_replicated == empty_replicated
         ):
             raise RunnerError(
                 "atomicity evidence lacks one complete registered replicated Prepare lock"

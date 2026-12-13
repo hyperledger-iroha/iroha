@@ -756,6 +756,10 @@ fn proposer_selection_is_capped_by_the_fastpq_network_input_bound() {
     }
     assert_eq!(queue.queued_len(), cap + 2);
     let budget = usize::try_from(INCLUDABLE).unwrap();
+    let residents = queue
+        .bounded_pending_inputs(&chain.state().view(), MAX_QUEUE_SCAN)
+        .unwrap();
+    assert_eq!(residents.len(), cap + 2);
     for (input_limit, merged, expected_fresh) in [(1, 0, 1), (4, 2, 2), (1, 3, 0)] {
         let fresh = select_with_input_limit(
             &chain.state().view(),
@@ -770,6 +774,9 @@ fn proposer_selection_is_capped_by_the_fastpq_network_input_bound() {
         )
         .unwrap();
         assert_eq!(fresh.len(), expected_fresh);
+        for (selected, original) in fresh.iter().zip(&residents) {
+            assert!(crate::queue::QueuedTransaction::ptr_eq(selected, original));
+        }
         assert_eq!(queue.queued_len(), cap + 2);
     }
     assert_eq!(

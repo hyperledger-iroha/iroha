@@ -59,7 +59,10 @@ Upgrades and explicit rollbacks rekey the previous placement before reconciliati
 host affinity under the same lease incarnation and removes abandoned replica observations.
 `Rollback.placements_current` and `InrouHost.Reconcile.keeps_hosts` describe the resulting ownership
 and host affinity. `atomic_inrou_upgrade_preserves_the_exact_same_lease_placement` checks upgrade,
-rollback and restoration.
+rollback and restoration. The Rust restore check also compares the full usage
+history to retained assignments, including finalized reporters.
+`inrou_restore_binds_all_reporters_to_retained_slots_across_upgrades` covers
+withdrawal, finalization and replacement of the recorded disk incarnation.
 
 ## 6. Only previously promoted weights may be restored
 
@@ -117,6 +120,13 @@ The fixed slot shares reserve the full term before admitting traffic.
 revisions. `Lease.aggregate_bound` proves that the sum of any slot usages
 bounded by the same funded share fits the epoch budget. This assumes each
 host enforces its own durable byte counter and uses the same finalized epoch.
+
+`LeaseUsage.first_reporter_capacity` proves that opening the first checkpoint
+for a revision in the current epoch leaves room for the whole roster. A
+revision that cannot fit must wait for settlement before opening the next
+epoch. `LeaseUsage.accounting` preserves the previous total and requires
+finalization of every prior checkpoint. Neither property guarantees that an
+unreachable former reporter will finish.
 
 ## 10. Hosted leases represent operator-authorized quotas
 

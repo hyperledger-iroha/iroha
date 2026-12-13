@@ -110,6 +110,7 @@ fn validate_risk_cuts(world: &mut WorldData) -> Result<(), SccpRestoreError> {
         &mut world.sccp_risk,
         &mut world.sccp_routes,
         &mut world.sccp_governance_revisions,
+        &mut world.sccp_reconciliations,
         &world.sccp_liability_clock,
     )?;
     validate_pending_inbound(
@@ -248,24 +249,18 @@ fn risk_snapshot_matches_the_release_cap_and_original_clock_in_both_cuts() {
     }
 }
 
-#[test]
-fn risk_snapshot_checks_exact_face_deadline_and_unlock_ids_in_both_cuts() {
-    use iroha_data_model::sccp::{
-        deployment::SccpCommitteePinV1,
-        inbound::{
-            SccpInboundRecordV1, SccpInboundStatusV1, SccpPendingReasonV1, SccpSourceLocatorV1,
-        },
-        risk::{SccpRiskV1, risk_key},
+fn held_burn(
+    network: SccpNetworkV1,
+    amount: u128,
+) -> iroha_data_model::sccp::inbound::SccpInboundRecordV1 {
+    use iroha_data_model::sccp::inbound::{
+        SccpInboundRecordV1, SccpInboundStatusV1, SccpPendingReasonV1, SccpSourceLocatorV1,
     };
     use iroha_sccp::v1::payload::SccpTransferPayloadV1;
-
-    let network = SccpNetworkV1::EthereumMainnet;
-    let key = risk_key(network, 1);
-    let id = [0xAB; 32];
-    let pending = SccpInboundRecordV1 {
+    SccpInboundRecordV1 {
         network,
         revision: 1,
-        payload: SccpTransferPayloadV1::inbound(network, 1, 1, 3, vec![0x44; 20], vec![0xFE])
+        payload: SccpTransferPayloadV1::inbound(network, 1, 1, amount, vec![0x44; 20], vec![0xFE])
             .unwrap()
             .encode()
             .unwrap(),
@@ -277,7 +272,141 @@ fn risk_snapshot_checks_exact_face_deadline_and_unlock_ids_in_both_cuts() {
         proven_at_height: 1,
         fee_due: 0,
         status: SccpInboundStatusV1::pending(SccpPendingReasonV1::Held),
+    }
+}
+
+#[test]
+fn installed_risk_tables_restore_with_the_original_pending_claim() {
+    use crate::{
+        kura::Kura,
+        query::store::LiveQueryStore,
+        runtime::{activate_additions_for_testing, catalog::additions::SCCP_RISK},
+        smartcontracts::isi::sccp::{risk::DAY_MS, test_support::sample_route},
+        state::deserialize::KuraSeed,
     };
+    use iroha_data_model::sccp::{
+        inbound::{SccpInboundSettledV1, SccpInboundStatusV1},
+        registry::SccpRouteActivationV1,
+        risk::{SccpRiskV1, risk_key},
+    };
+    let network = SccpNetworkV1::EthereumMainnet;
+    let pair = (network, 1);
+    let key = risk_key(network, 1);
+    let id = [0xAB; 32];
+    for (paid, booked) in [(3_u128, 3_u128), (3, 2), (2, 2)] {
+        let world = World::default();
+        activate_additions_for_testing(&world, SCCP_RISK.module).unwrap();
+        let mut route = sample_route(network);
+        let revision = route.revisions.get_mut(&1).unwrap();
+        revision.activation = SccpRouteActivationV1::InboundOnly;
+        revision.ever_activated = true;
+        revision.liability = 3;
+        let mut claim = held_burn(network, 3);
+        let mut parent = world.block();
+        parent.sccp_routes.insert(network, route.clone());
+        parent.sccp_pending_counts.insert(pair, (1, 0));
+        parent.sccp_inbound_messages.insert(id, claim.clone());
+        parent.sccp_release_at.insert(hex::encode(id), DAY_MS);
+        parent.sccp_risk.insert(
+            key,
+            SccpRiskV1 {
+                pending_inbound_amount: 3,
+                ..SccpRiskV1::default()
+            },
+        );
+        parent.commit();
+
+        let mut current = world.block();
+        *current.sccp_liability_clock.get_mut() = DAY_MS;
+        route.revisions.get_mut(&1).unwrap().liability = 0;
+        current.sccp_routes.insert(network, route);
+        current.sccp_pending_counts.remove(pair);
+        claim.status = SccpInboundStatusV1::Released(SccpInboundSettledV1 {
+            height: 2,
+            payout: paid,
+        });
+        current.sccp_inbound_messages.insert(id, claim);
+        current.sccp_release_at.remove(hex::encode(id));
+        current.sccp_risk.insert(
+            key,
+            SccpRiskV1 {
+                release_day: 1,
+                released_today: booked,
+                ..SccpRiskV1::default()
+            },
+        );
+        current.commit();
+
+        // The two governed tables and the core envelope have different snapshot
+        // owners. Exercise the actual State decoder so neither sees an empty peer.
+        let kura = Kura::blank_kura_for_testing();
+        let state = State::try_new(
+            world.sccp_committee_generations.allocation_budget().clone(),
+            world,
+            kura.clone(),
+            LiveQueryStore::start_test(),
+            #[cfg(feature = "telemetry")]
+            Default::default(),
+        )
+        .expect("initialize the snapshot owner without modifying either cut");
+        let snapshot = json::to_json(&state).unwrap();
+        let result = KuraSeed {
+            execution_budget: AllocationBudget::new(
+                iroha_config::parameters::defaults::pipeline::IVM_EXECUTION_MAX_BYTES,
+            ),
+            lane_manifests: state.lane_manifests.read().clone(),
+            kura,
+            query_handle: LiveQueryStore::start_test(),
+            #[cfg(feature = "telemetry")]
+            telemetry: Default::default(),
+        }
+        .into_state_from_json_str(&snapshot);
+        if booked != 3 {
+            let error = result
+                .err()
+                .expect("understating the bucket or both the payout and bucket must fail restore");
+            assert!(
+                error.to_string().contains("gross release history"),
+                "{error}"
+            );
+            continue;
+        }
+        let restored = result.expect("matching risk and settlement history");
+        assert_eq!(
+            restored
+                .world
+                .sccp_risk
+                .view()
+                .get(&key)
+                .unwrap()
+                .released_today,
+            3
+        );
+        let prior = restored.world.block_and_revert();
+        assert_eq!(prior.sccp_pending_counts.get(&pair), Some(&(1, 0)));
+        assert_eq!(prior.sccp_release_at.get(&hex::encode(id)), Some(&DAY_MS));
+        assert_eq!(prior.sccp_risk.get(&key).unwrap().pending_inbound_amount, 3);
+        assert!(
+            prior
+                .sccp_inbound_messages
+                .get(&id)
+                .unwrap()
+                .status
+                .is_pending()
+        );
+    }
+}
+
+#[test]
+fn risk_snapshot_checks_exact_face_deadline_and_unlock_ids_in_both_cuts() {
+    use iroha_data_model::sccp::{
+        deployment::SccpCommitteePinV1,
+        risk::{SccpRiskV1, risk_key},
+    };
+    let network = SccpNetworkV1::EthereumMainnet;
+    let key = risk_key(network, 1);
+    let id = [0xAB; 32];
+    let pending = held_burn(network, 3);
     let rotation = SccpCommitteePinV1 {
         generation: 2,
         committee_root: [5; 32],
@@ -400,6 +529,30 @@ fn risk_snapshot_checks_exact_face_deadline_and_unlock_ids_in_both_cuts() {
         validate(&mut world).expect("a stale pin may remain after a client change");
     }
 
+    let mut changed_unlock = world_with(|block| {
+        block.sccp_inbound_messages.insert(id, pending.clone());
+        block.sccp_routes.insert(
+            network,
+            crate::smartcontracts::isi::sccp::test_support::sample_route(network),
+        );
+        block.sccp_risk.insert(
+            key,
+            SccpRiskV1 {
+                pending_inbound_amount: 3,
+                ..SccpRiskV1::default()
+            },
+        );
+        block.sccp_release_at.insert(hex::encode(id), 100);
+    });
+    validate(&mut changed_unlock).unwrap();
+    let mut block = changed_unlock.block();
+    block.sccp_release_at.insert(hex::encode(id), 1);
+    block.commit();
+    assert!(
+        validate(&mut changed_unlock).is_err(),
+        "an enrolled claim cannot move its unlock"
+    );
+
     // Removal of a never-activated deployment must discard its installation proof
     // in the same transaction. The predecessor still has the original deployment.
     let mut world = World::default();
@@ -431,6 +584,292 @@ fn risk_snapshot_checks_exact_face_deadline_and_unlock_ids_in_both_cuts() {
     assert!(validate(&mut world).is_err(), "orphaned undo rotation");
     world.block().commit();
     validate(&mut world).expect("no outstanding installation");
+}
+
+fn replay_releases(world: &mut WorldData, lc: u64) -> Result<(), SccpRestoreError> {
+    let budget = world.sccp_committee_generations.allocation_budget().clone();
+    validate_release_history(
+        &mut world.sccp_inbound_messages,
+        &mut world.sccp_risk,
+        &mut world.sccp_reconciliations,
+        &mut world.sccp_routes,
+        &mut world.sccp_release_at,
+        lc,
+        &budget,
+    )
+}
+
+#[test]
+fn restore_replays_actual_discharges_without_refreshing_idle_buckets() {
+    use crate::smartcontracts::isi::sccp::risk::DAY_MS;
+    use crate::smartcontracts::isi::sccp::test_support::sample_route;
+    use iroha_data_model::sccp::{
+        inbound::{SccpBounceStatusV1, SccpInboundSettledV1, SccpInboundStatusV1 as Status},
+        risk::{SccpRiskV1, risk_key},
+    };
+    let network = SccpNetworkV1::EthereumMainnet;
+    let key = risk_key(network, 1);
+    let old = SccpRiskV1 {
+        release_day: 1,
+        released_today: 7,
+        released_previous: 3,
+        ..SccpRiskV1::default()
+    };
+    let check = |world: &mut WorldData, day: u64| replay_releases(world, day * DAY_MS);
+
+    for (day, today, previous) in [(1, 13, 3), (2, 6, 7), (4, 6, 0)] {
+        for corrupt in [
+            None,
+            Some("today"),
+            Some("previous"),
+            Some("missing"),
+            Some("identity"),
+            Some("fee"),
+            Some("height"),
+            Some("source"),
+        ] {
+            let mut world = World::default();
+            let mut block = world.block();
+            let mut second = held_burn(network, 2);
+            second.fee_due = 1;
+            block
+                .sccp_inbound_messages
+                .insert([1; 32], held_burn(network, 1));
+            block.sccp_inbound_messages.insert([2; 32], second);
+            for id in [[1; 32], [2; 32]] {
+                block.sccp_release_at.insert(hex::encode(id), DAY_MS);
+            }
+            block.sccp_routes.insert(network, sample_route(network));
+            block.sccp_risk.insert(
+                key,
+                SccpRiskV1 {
+                    latest_verified_height: u64::from(corrupt == Some("height")),
+                    ..old
+                },
+            );
+            block.commit();
+            let mut block = world.block();
+            let mut first = block.sccp_inbound_messages.get(&[1; 32]).unwrap().clone();
+            let mut second = block.sccp_inbound_messages.get(&[2; 32]).unwrap().clone();
+            let mut third = held_burn(network, 3);
+            if corrupt == Some("source") {
+                third.payload = held_burn(SccpNetworkV1::BscMainnet, 3).payload;
+            }
+            if corrupt == Some("fee") {
+                second.fee_due = 0;
+            }
+            if corrupt == Some("identity") {
+                first.payload.push(0);
+            }
+            first.status = Status::Released(SccpInboundSettledV1 {
+                height: 3,
+                payout: 1,
+            });
+            second.status = Status::Stranded(SccpInboundSettledV1 {
+                height: 3,
+                payout: 2,
+            });
+            third.status = Status::Bounced(SccpBounceStatusV1 {
+                bounce_message_id: [9; 32],
+                payout: 3,
+            });
+            block.sccp_inbound_messages.insert([1; 32], first);
+            block.sccp_inbound_messages.insert([2; 32], second);
+            block.sccp_inbound_messages.insert([3; 32], third);
+            for id in [[1; 32], [2; 32]] {
+                block.sccp_release_at.remove(hex::encode(id));
+            }
+            if corrupt != Some("missing") {
+                block.sccp_risk.insert(
+                    key,
+                    SccpRiskV1 {
+                        release_day: day,
+                        released_today: today - u128::from(corrupt == Some("today")),
+                        released_previous: previous + u128::from(corrupt == Some("previous")),
+                        ..old
+                    },
+                );
+            }
+            block.commit();
+            assert_eq!(
+                check(&mut world, day).is_ok(),
+                corrupt.is_none(),
+                "{day} {corrupt:?}"
+            );
+        }
+    }
+    let mut world = world_with(|block| {
+        block.sccp_risk.insert(key, old);
+    });
+    world.block().commit();
+    check(&mut world, 4).expect("no release, so both historical buckets remain");
+    let mut block = world.block();
+    block.sccp_risk.insert(key, SccpRiskV1::default());
+    block.commit();
+    assert!(
+        check(&mut world, 4).is_err(),
+        "idle clock movement cannot erase a committed release"
+    );
+}
+
+#[test]
+fn restore_requires_the_reconciled_payout_and_exact_settled_face_even_for_zero() {
+    use iroha_data_model::sccp::{
+        inbound::{SccpInboundSettledV1, SccpInboundStatusV1 as Status},
+        reconciliation::{SccpReconciliationRatioV1, SccpReconciliationStateV1},
+        risk::{SccpRiskV1, risk_key},
+    };
+    let network = SccpNetworkV1::EthereumMainnet;
+    let key = (network, 1);
+    for (face, paid, settled, stranded, valid) in [
+        (3, 1, 3, false, true),
+        (3, 2, 3, false, false),
+        (3, 1, 2, false, false),
+        (1, 0, 1, false, true),
+        (1, 0, 0, false, false),
+        (1, 0, 1, true, false),
+    ] {
+        let id = [3; 32];
+        let mut claim = held_burn(network, face);
+        let mut world = world_with(|block| {
+            block.sccp_inbound_messages.insert(id, claim.clone());
+            block.sccp_release_at.insert(hex::encode(id), 10);
+        });
+        let mut block = world.block();
+        let value = SccpInboundSettledV1 {
+            height: 2,
+            payout: paid,
+        };
+        claim.status = if stranded {
+            Status::Stranded(value)
+        } else {
+            Status::Released(value)
+        };
+        block.sccp_inbound_messages.insert(id, claim);
+        block.sccp_release_at.remove(hex::encode(id));
+        block.sccp_risk.insert(
+            risk_key(network, 1),
+            SccpRiskV1 {
+                released_today: paid,
+                ..Default::default()
+            },
+        );
+        block
+            .sccp_reconciliations
+            .try_insert_admitted(
+                key,
+                SccpReconciliationStateV1 {
+                    opened_at_ms: 1,
+                    closes_at_ms: 2,
+                    forged_supply: 0,
+                    rho: Some(SccpReconciliationRatioV1 {
+                        backing: 5,
+                        denominator: 10,
+                    }),
+                    settled_face: settled,
+                },
+            )
+            .unwrap();
+        block.commit();
+        assert_eq!(
+            replay_releases(&mut world, 10).is_ok(),
+            valid,
+            "{face} {paid} {settled} {stranded}"
+        );
+    }
+}
+
+#[test]
+fn restore_counts_only_early_payments_against_the_remaining_grace_allowance() {
+    use crate::smartcontracts::isi::sccp::test_support::sample_route;
+    use iroha_data_model::sccp::{
+        inbound::{SccpInboundSettledV1, SccpInboundStatusV1},
+        risk::{SccpRiskV1, risk_key},
+    };
+    let network = SccpNetworkV1::EthereumMainnet;
+    let key = risk_key(network, 1);
+    // Three units already spent. A same-block proof needs two more. At most
+    // five can therefore be paid before unlock even if the unlocked burn is last.
+    for (early, valid) in [(5, true), (6, false)] {
+        let mut world = world_with(|block| {
+            let mut route = sample_route(network);
+            route.revisions.get_mut(&1).unwrap().max_wrapped_supply = 100;
+            block.sccp_routes.insert(network, route);
+            block.sccp_risk.insert(
+                key,
+                SccpRiskV1 {
+                    released_today: 3,
+                    ..Default::default()
+                },
+            );
+            for (id, face, unlock) in [([1; 32], 50, 10), ([2; 32], early, 11)] {
+                block
+                    .sccp_inbound_messages
+                    .insert(id, held_burn(network, face));
+                block.sccp_release_at.insert(hex::encode(id), unlock);
+            }
+        });
+        let mut block = world.block();
+        for (id, face) in [([1; 32], 50), ([2; 32], early), ([3; 32], 2)] {
+            let mut claim = held_burn(network, face);
+            claim.status = SccpInboundStatusV1::Released(SccpInboundSettledV1 {
+                height: 2,
+                payout: face,
+            });
+            block.sccp_inbound_messages.insert(id, claim);
+            block.sccp_release_at.remove(hex::encode(id));
+        }
+        block.sccp_risk.insert(
+            key,
+            SccpRiskV1 {
+                released_today: 3 + 50 + early + 2,
+                ..Default::default()
+            },
+        );
+        block.commit();
+        assert_eq!(replay_releases(&mut world, 10).is_ok(), valid, "{early}");
+    }
+}
+
+#[test]
+fn restore_rejects_unbacked_or_retired_obligations_in_either_image() {
+    use crate::smartcontracts::isi::sccp::test_support::sample_route;
+    use iroha_data_model::sccp::registry::SccpRouteActivationV1;
+    let network = SccpNetworkV1::EthereumMainnet;
+    for bad in ["missing", "retired", "liability", "cap", "revision"] {
+        let mut world = world_with(|block| {
+            let mut route = sample_route(network);
+            let r = route.revisions.get_mut(&1).unwrap();
+            r.activation = SccpRouteActivationV1::Retired;
+            match bad {
+                "missing" | "retired" => {
+                    block.sccp_pending_counts.insert((network, 1), (0, 1));
+                }
+                "liability" => r.liability = 1,
+                "cap" => {
+                    r.activation = SccpRouteActivationV1::InboundOnly;
+                    r.liability = r.max_wrapped_supply + 1;
+                }
+                _ => r.revision = 2,
+            }
+            if bad != "missing" {
+                block.sccp_routes.insert(network, route);
+            }
+        });
+        let check = |world: &mut WorldData| {
+            validate_revision_obligations(&mut world.sccp_routes, &mut world.sccp_pending_counts)
+        };
+        assert!(check(&mut world).is_err(), "current {bad}");
+        let mut block = world.block();
+        let mut route = sample_route(network);
+        route.revisions.get_mut(&1).unwrap().activation = SccpRouteActivationV1::Retired;
+        block.sccp_routes.insert(network, route);
+        block.sccp_pending_counts.remove((network, 1));
+        block.commit();
+        assert!(check(&mut world).is_err(), "predecessor {bad}");
+        world.block().commit();
+        check(&mut world).expect("drained and retired");
+    }
 }
 
 #[test]
@@ -535,6 +974,34 @@ fn risk_snapshot_binds_closed_face_to_original_cutoff_and_undo() {
         )
     };
     validate(&mut world).unwrap();
+    // Both cuts need the entire grace period, even at the last millisecond.
+    let mut block = world.block();
+    block
+        .sccp_governance_revisions
+        .insert(SccpGovernanceSubjectV1::LightClient(key.0), 1);
+    let deadline = window.start_lc + window.window_ms;
+    *block.sccp_liability_clock.get_mut() = deadline - 1;
+    block.commit();
+    world.block().commit();
+    let check_grace = |world: &mut WorldData| {
+        validate_risk_deployments(
+            &mut world.sccp_risk,
+            &mut world.sccp_routes,
+            &mut world.sccp_governance_revisions,
+            &mut world.sccp_reconciliations,
+            &world.sccp_liability_clock,
+        )
+    };
+    assert!(
+        check_grace(&mut world).is_err(),
+        "priced one millisecond early"
+    );
+    let mut block = world.block();
+    *block.sccp_liability_clock.get_mut() = deadline;
+    block.commit();
+    assert!(check_grace(&mut world).is_err(), "underage predecessor");
+    world.block().commit();
+    check_grace(&mut world).expect("inclusive grace boundary");
     for corrupt in [
         // Each of these two cuts is well-formed in isolation. Neither may
         // replace the already priced source or restart its grace period.
@@ -788,6 +1255,11 @@ fn reconciliation_snapshot_refuses_inexact_refund_counters_in_either_cut() {
             block
                 .sccp_outbound_messages
                 .insert([2; 32], refund_record(3, true));
+            block.sccp_pending_counts.insert(key, (0, 2));
+            block.sccp_routes.insert(
+                key.0,
+                crate::smartcontracts::isi::sccp::test_support::sample_route(key.0),
+            );
             block
                 .sccp_pending_refund_amount
                 .try_insert_admitted(key, 4)
@@ -1440,6 +1912,7 @@ fn sccp_snapshot_rejects_every_storage_invariant_violation() {
                 block.sccp_pending_counts.insert((network, 1), (0, 0));
             }),
             world_with(|block| {
+                block.sccp_routes.insert(network, sample_route(network));
                 block.sccp_pending_counts.insert((network, 1), (0, 1));
                 block
                     .sccp_outbound_messages

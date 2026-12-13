@@ -632,9 +632,9 @@ impl Run for IngestWatchArgs {
             .map(IngestSummaryLog::create)
             .transpose()?;
         let clients = journal.publishers(context.config())?;
-        let publishers: Vec<&dyn publication::PublicationSink> = clients
+        let publishers: Vec<_> = clients
             .iter()
-            .map(|client| client as &dyn publication::PublicationSink)
+            .map(|client| -> &dyn publication::PublicationSink { client })
             .collect();
         let poll_interval = Duration::from_millis(self.poll_interval_ms.max(10));
         let matcher = ExtensionMatcher::new(&self.match_ext)?;

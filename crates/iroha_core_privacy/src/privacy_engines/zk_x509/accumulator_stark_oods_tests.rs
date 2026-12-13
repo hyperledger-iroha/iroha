@@ -54,6 +54,50 @@ fn rows() -> [Vec<E>; 5] {
     })
 }
 #[test]
+fn hiding_ca_coordinates_are_current_only_with_distinct_unit_residues() {
+    let (public, _) = public_and_claims();
+    let (sha, io) = challenges();
+    let evaluate = |r: &[Vec<E>; 5]| {
+        evaluate_ca_accumulator_local_residues_v1(
+            &public, &r[0], &r[1], &r[2], &r[3], &r[4], sha, &io,
+        )
+        .unwrap()
+    };
+    let original = rows();
+    let baseline = evaluate(&original);
+    for bit in CA_DIGEST_BYTE_BITS_START..CA_DIGEST_BYTE_BITS_START + 8 {
+        let mut changed = original.clone();
+        changed[1][bit] = changed[1][bit].add(E::ONE);
+        assert_eq!(evaluate(&changed), baseline);
+        changed[0][bit] = changed[0][bit].add(E::ONE);
+        assert_ne!(evaluate(&changed), baseline);
+    }
+    let lanes = ZK_X509_SHA_BUS_LANES_V1;
+    let source = ZK_X509_CA_ACCUMULATOR_BASE_CONSTRAINT_COUNT_V1;
+    let digest = source + (SOURCE_PAIR_STEPS_V1 + 1) * lanes;
+    let coordinates = (0..lanes)
+        .flat_map(|lane| {
+            [
+                (source_aux_cell_v1(0, lane), source + lane),
+                (digest_aux_cell_v1(0, lane), digest + lane),
+            ]
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(coordinates.len(), 8);
+    for &(column, index) in &coordinates {
+        let mut changed = original.clone();
+        changed[3][column] = changed[3][column].add(E::ONE);
+        assert_eq!(evaluate(&changed), baseline);
+        changed[2][column] = changed[2][column].add(E::ONE);
+        let actual = evaluate(&changed);
+        for &(_, row) in &coordinates {
+            let delta = if row == index { E::ONE } else { E::ZERO };
+            assert_eq!(actual[row].sub(baseline[row]), delta);
+        }
+    }
+}
+
+#[test]
 fn ca_fp4_residues_match_independent_base_polynomial_lifting() {
     let (public, claims) = public_and_claims();
     let (sha, io) = challenges();

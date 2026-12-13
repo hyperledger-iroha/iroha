@@ -1,4 +1,4 @@
-//! Single-submit admission against a Rust-signed receipt for the shared ML-DSA transfer.
+//! Single-submit admission against a Rust-signed transaction and matching receipt.
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
@@ -8,25 +8,22 @@ import { secp256k1 } from "@noble/curves/secp256k1.js";
 import { ToriiClient, ToriiHttpError } from "../src/toriiClient.js";
 import { TORII_TEST_NATIVE_BINDING } from "../src/toriiTestHooks.js";
 
-function fixture(name) {
-  return JSON.parse(readFileSync(new URL(`../../../fixtures/sdk/${name}.json`, import.meta.url), "utf8"));
-}
-
-const transfer = fixture("nexus_connect_transfer_ml_dsa_v1").expected;
-const signed = Buffer.from(transfer.signed_transaction_versioned_hex, "hex");
-const hash = transfer.signed_transaction_hash_hex;
-// Rust TransactionSubmissionReceipt::sign, with an Ed25519 fixture key from
-// KeyPair::from_seed(vec![0x5a; 32], ...), height 7 and submitted_at_ms 1234567890.
-const vector = fixture("transaction_submission_receipt_v1");
+// Rust signs the V1 log transaction and receipt with distinct Ed25519 test keys.
+const vector = JSON.parse(readFileSync(
+  new URL("../../../fixtures/sdk/transaction_submission_receipt_v1.json", import.meta.url), "utf8",
+));
+const signed = Buffer.from(vector.signed_transaction_versioned_hex, "hex");
+const hash = vector.signed_transaction_hash_hex;
 const frame = Buffer.from(vector.receipt_norito_base64, "base64");
 const receipt = vector.receipt;
 const headers = { "x-iroha-entrypoint-hash": hash, "x-iroha-signed-transaction-hash": hash };
 const response = (payload = receipt, extraHeaders = {}) =>
   Response.json(payload, { status: 202, headers: { ...headers, ...extraHeaders } });
 
-function transport(reply, overrides = {}) {
+function transport(reply, overrides = {}, timeoutMs) {
   let posts = 0;
   const client = new ToriiClient("https://node.example", {
+    ...(timeoutMs === undefined ? {} : { timeoutMs }),
     [TORII_TEST_NATIVE_BINDING]: {
       encodeSignedTransactionVersioned: (bytes) => Buffer.from(bytes),
       hashSignedTransaction(bytes) {
@@ -61,7 +58,6 @@ function transport(reply, overrides = {}) {
 }
 
 test("Node checks the same signed identity on JSON and Norito receipt paths", async () => {
-  assert.equal(vector.signed_transaction_hash_hex, hash);
   for (const reply of [
     response,
     () => new Response(frame, { status: 202, headers: { ...headers, "content-type": "application/x-norito" } }),
@@ -103,9 +99,69 @@ test("only a 202 with two exact matching transaction hash headers acknowledges a
   }
 });
 
+test("Node times out a stalled submission without replay", { timeout: 5_000 }, async () => {
+  const { client, posts } = transport(() => new Promise(() => {}), {}, 25);
+  await assert.rejects(client.submitTransaction(signed), /request timed out after 25 ms/u);
+  assert.equal(posts(), 1);
+});
+
+test("Node stops waiting for an aborted submission and disposes of a late receipt", async () => {
+  const controller = new AbortController();
+  const reason = new Error("stop waiting for admission");
+  const started = Promise.withResolvers();
+  const late = Promise.withResolvers();
+  let cancellations = 0;
+  const { client, posts } = transport(() => {
+    started.resolve();
+    return late.promise;
+  });
+  let settled = false;
+  const result = client.submitTransaction(signed, { signal: controller.signal });
+  const rejected = assert.rejects(result, (error) => error === reason);
+  result.then(() => { settled = true; }, () => { settled = true; });
+  await started.promise;
+  controller.abort(reason);
+  await new Promise((resolve) => setImmediate(resolve));
+  const settledBeforeReply = settled;
+  late.resolve(new Response(new ReadableStream({
+    cancel() { cancellations += 1; },
+  }), { status: 202, headers }));
+  await rejected;
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(settledBeforeReply, true);
+  assert.equal(cancellations, 1);
+  assert.equal(posts(), 1);
+});
+
+test("Node never treats a malformed or misrouted conflict as duplicate admission", async () => {
+  const duplicate = '{"code":"already_committed","message":"duplicate"}';
+  for (const [body, url] of [
+    ['{"code":"queue_full","code":"already_committed","message":"duplicate"}'],
+    ['{"code":"already_committed"}'],
+    ['{"code":"already_enqueued","message":"m","details":{"reject_code":null}}'],
+    [duplicate, "https://another.example/v1/pipeline/transactions"],
+  ]) {
+    const { client, posts } = transport(() => {
+      const reply = new Response(body, { status: 409, headers: { "content-type": "application/json" } });
+      return url ? { status: 409, headers: reply.headers, body: reply.body, url } : reply;
+    });
+    let waits = 0;
+    client.waitForTransactionStatus = async () => { waits += 1; };
+    await assert.rejects(
+      client.submitTransactionAndWait(signed),
+      (error) => url ? /receipt URL/u.test(error.message) : error instanceof ToriiHttpError && error.status === 409,
+    );
+    assert.equal(waits, 0);
+    assert.equal(posts(), 1);
+  }
+});
+
 test("a contradictory or misrouted 202 cannot start a status wait", async () => {
   for (const [reply, expected] of [
     [() => response(receipt, { "x-iroha-reject-code": "queue_full" }), /rejection code/u],
+    [() => ({
+      status: 202, redirected: true, headers: new Headers(headers), body: null,
+    }), /redirected/u],
     [() => ({
       status: 202, url: "https://another.example/v1/pipeline/transactions",
       headers: new Headers(headers), body: null,

@@ -75,6 +75,7 @@ Gossip routing by data space
 - Unknown data spaces are re-queued when `transaction_gossip_drop_unknown_dataspace` is enabled; otherwise they fall back to restricted targeting to avoid leaks.
 - Receive-side validation drops entries whose lanes/data spaces disagree with the local catalog, whose plane tag does not match the derived data space visibility, or whose advertised route does not match the locally re-derived routing decision.
 - Outbound sampling takes Queue routes, physical lane activity and visibility from the same committed view. A restricted frame with an incomplete or mixed route or plan is refused as a whole before opening any transaction. An independent signed data space root selects its lane-zero recipients from its authenticated next-height schedule.
+- If a local resource limit interrupts a restricted recipient's root authority read, the inbound worker retains the original frame, transport credit and refusal until retry. Retry checks current membership again before opening the body. Outbound senders keep the sampled hashes on the resend ring.
 - The first shared relay drop starts a cooldown of `transaction_gossip_resend_ticks` gossip periods. Later drops cannot extend a pending cooldown. Pending routes get a bounded sampling turn when the cooldown ends, with the existing recipient, frame and queue limits.
 
 Capability manifests & UAID

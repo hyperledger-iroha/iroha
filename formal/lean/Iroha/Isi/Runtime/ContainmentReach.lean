@@ -27,10 +27,10 @@ inductive Step (c : Crypto) : World State → World State → Prop
   | resolve {w : World State} {i r h} : w.fam.records i = some r → r.status = .active → held w.fam r = [] →
       Step c w { w with fam := { w.fam with records := put w.fam.records i (some { r with status := .resolved h }) } }
   /-- A later block; governance may change the selection, the restrictions and the panel. -/
-  | block {w : World State} {h now t act bs ds p o wires} : w.fam.height ≤ h → w.fam.nowMs ≤ now →
+  | block {w : World State} {h now t act bs ds p o hooks wires} : w.fam.height ≤ h → w.fam.nowMs ≤ now →
       Step c w { w with fam := { w.fam with height := h, nowMs := now, restrictions := t, active := act,
                                             bindings := bs, definitions := ds, panel := p, orderbooks := o,
-                                            sccpCompletions := wires } }
+                                            sccpVerifiers := hooks, sccpCompletions := wires } }
 
 /-- At most one active containment per incident, stored under its own identity. -/
 structure Sound (c : Crypto) (s : State) : Prop where

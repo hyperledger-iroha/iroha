@@ -3029,8 +3029,7 @@ use artifact_persistence::{ManifestResolutionFixture, resolved_manifest_fixture}
 #[path = "tests/receipt_journal_and_duplicates.rs"]
 mod receipt_journal_and_duplicates;
 use receipt_journal_and_duplicates::{
-    open_receipt_log, receipt_fingerprint, receipt_spool_path, temp_artifact_names,
-    test_fingerprint, test_receipt,
+    receipt_spool_path, temp_artifact_names, test_fingerprint, test_receipt,
 };
 #[path = "tests/replay_manifest_and_metrics.rs"]
 mod replay_manifest_and_metrics;

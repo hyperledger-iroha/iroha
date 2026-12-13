@@ -891,7 +891,7 @@ SORAFS_CLI_LOCK_TRIGGER_PATHS = frozenset(
 )
 RELEASE_VERSION_MAP_CONTRACT_MARKERS: dict[str, tuple[str, ...]] = {
     "scripts/check_sorafs_release_version_map.py": (
-        'RELEASE_PACKAGE_IDS = frozenset(\n    {"sorafs-car", "sorafs-manifest", "sorafs-orchestrator"}\n)',
+        'RELEASE_PACKAGE_IDS = frozenset(\n    {"sorafs-car", "sorafs-chunker", "sorafs-manifest", "sorafs-orchestrator"}\n)',
         "release_version must match every CLI release package version",
     ),
     "scripts/tests/check_sorafs_release_version_map_test.py": (

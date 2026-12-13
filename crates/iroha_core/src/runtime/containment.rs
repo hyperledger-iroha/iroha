@@ -343,6 +343,12 @@ pub fn contain(
         {
             return Err(invalid(&reason));
         }
+        // Native SCCP verifier hooks have no instruction binding. Keep the
+        // current and any newly authorized verifier available across the cut.
+        if !super::catalog::sccp::retains_profiles_at(&*state_transaction.world, &selection, height)
+        {
+            return Err(invalid("containment would block an SCCP verifier"));
+        }
         // The same completion instructions must remain executable under an emergency
         // restriction as under an ordinary change to the root's selection.
         if !crate::smartcontracts::isi::sccp::risk::preserves_obligations(

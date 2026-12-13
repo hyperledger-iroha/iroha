@@ -961,16 +961,20 @@ pub fn validate_inrou_revision_reporter_capacity(
     if free >= record.placements.len() {
         return Ok(());
     }
-    let missing = record.placements.iter().filter(|slot| {
-        !lease.egress_reporter_checkpoints.iter().any(|checkpoint| {
-            let prior = &checkpoint.assignment.placement;
-            checkpoint.reporting_epoch == lease.reporting_epoch
-                && checkpoint.assignment.service_version == version
-                && prior.replica_slot == slot.replica_slot
-                && prior.placement_incarnation == slot.placement_incarnation
-                && prior.validator_account_id == slot.validator_account_id
+    let missing = record
+        .placements
+        .iter()
+        .filter(|slot| {
+            !lease.egress_reporter_checkpoints.iter().any(|checkpoint| {
+                let prior = &checkpoint.assignment.placement;
+                checkpoint.reporting_epoch == lease.reporting_epoch
+                    && checkpoint.assignment.service_version == version
+                    && prior.replica_slot == slot.replica_slot
+                    && prior.placement_incarnation == slot.placement_incarnation
+                    && prior.validator_account_id == slot.validator_account_id
+            })
         })
-    }).count();
+        .count();
     if missing <= free
         || (missing == record.placements.len()
             && lease.requires_reporting_rollover_for_revision(version)

@@ -1,8 +1,12 @@
 package org.hyperledger.iroha.sdk.client
 
+import java.math.BigInteger
 import java.util.Collections
 import java.util.LinkedHashMap
 import java.util.Optional
+import org.hyperledger.iroha.sdk.json.Json
+import org.hyperledger.iroha.sdk.json.JsonObject
+import org.hyperledger.iroha.sdk.json.JsonString
 
 /** Helpers for validating Torii's metadata-only public pipeline status. */
 internal object PipelineStatusExtractor {
@@ -10,6 +14,23 @@ internal object PipelineStatusExtractor {
         setOf("Queued", "Approved", "Committed", "Applied", "Rejected", "Expired")
     private val ROOT_FIELDS = setOf("hash", "status", "scope", "resolved_from")
     private val STATUS_FIELDS = setOf("kind", "block_height")
+    private const val NOT_FOUND = "pipeline_transaction_status_not_found"
+    private const val NOT_FOUND_MAX_BYTES = 4096
+
+    /** Match Torii's exact PipelineTransactionStatusNotFoundV1 lookup inside the error envelope. */
+    fun isGlobalStatusMiss(body: ByteArray, expectedHash: String): Boolean {
+        if (body.size !in 1..NOT_FOUND_MAX_BYTES) return false
+        val envelope = try {
+            Json.parse(body) as? JsonObject ?: return false
+        } catch (_: IllegalArgumentException) {
+            return false
+        }
+        val details = envelope["details"] as? JsonObject ?: return false
+        val lookup = details[NOT_FOUND] as? JsonObject ?: return false
+        return envelope.size == 3 && envelope["code"] == JsonString(NOT_FOUND) &&
+            envelope["message"] is JsonString && details.size == 1 && lookup.size == 2 &&
+            lookup["hash"] == JsonString(expectedHash) && lookup["scope"] == JsonString("global")
+    }
 
     /** Return the canonical top-level status kind, if present. */
     @JvmStatic
@@ -101,9 +122,10 @@ internal object PipelineStatusExtractor {
         return kind
     }
 
-    private fun hasPositiveBlockHeight(value: Any?): Boolean {
-        val number = value as? Number ?: return false
-        val double = number.toDouble()
-        return double.isFinite() && double > 0.0 && double == kotlin.math.floor(double)
+    // Torii emits a u64. JsonParser preserves integral tokens as Long or BigInteger.
+    private fun hasPositiveBlockHeight(value: Any?): Boolean = when (value) {
+        is Byte, is Short, is Int, is Long -> (value as Number).toLong() > 0
+        is BigInteger -> value.signum() > 0 && value.bitLength() <= 64
+        else -> false
     }
 }

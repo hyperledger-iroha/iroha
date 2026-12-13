@@ -346,12 +346,6 @@ enum Representation {
     Ndjson,
 }
 impl Representation {
-    const fn label(self) -> &'static str {
-        match self {
-            Self::Json => "json",
-            Self::Ndjson => "ndjson",
-        }
-    }
     const fn result_limit(self) -> usize {
         match self {
             Self::Json => JSON_RESULT_LIMIT,

@@ -14,7 +14,7 @@ import { createToriiCollections } from "./query/collections.js";
 import { decodeAssetMovementRow } from "./query/assetMovements.js";
 import { decodePageText, stringifyRequestJson } from "./query/page.js";
 import { filterQueryText } from "./query/listQuery.js";
-import { decodeEventFrames } from "./toriiEventStream.js";
+import { decodeEventFrames, readSseEvents } from "./toriiEventStream.js";
 import { Buffer } from "buffer";
 
 import { blake2b256 } from "./blake2b.js";
@@ -150,6 +150,7 @@ const FIELD_ASSET_DEFINITION_ID = "assetDefinitionId";
 const DEFAULT_SUCCESS_STATUSES = Object.freeze([200]);
 const BOUNDED_RESPONSE_MAX_STREAM_CHUNKS = 16_384;
 const DEFAULT_JSON_RESPONSE_MAX_BYTES = 8 * 1024 * 1024;
+const PIPELINE_RESPONSE_MAX_BYTES = 1024 * 1024;
 const DEFAULT_BINARY_RESPONSE_MAX_BYTES = 64 * 1024 * 1024;
 const KAIGI_JSON_RESPONSE_MAX_BYTES = 64 * 1024 * 1024;
 const KAIGI_RELAY_DIAGNOSTIC_MAX_RELAYS = 500;
@@ -625,17 +626,24 @@ function classifyGlobalPipelineStatusEnvelope(value, requestedHash, context) {
   };
 }
 
-function abortError() {
+function abortError(message = "The operation was aborted") {
   if (typeof DOMException === FIELD_FUNCTION) {
-    return new DOMException("The operation was aborted", "AbortError");
+    return new DOMException(message, "AbortError");
   }
-  const error = new Error("The operation was aborted");
+  const error = new Error(message);
   error.name = "AbortError";
   return error;
 }
 
+function subscribeAbort(signal, interrupt) {
+  throwIfAborted(signal);
+  const abort = () => interrupt(abortReasonOf(signal));
+  signal.addEventListener("abort", abort, { once: true });
+  return () => signal.removeEventListener("abort", abort);
+}
+
 function throwIfAborted(signal) {
-  if (signal?.aborted) throw signal.reason ?? abortError();
+  if (signal?.aborted) throw abortReasonOf(signal);
 }
 
 function requireCanonicalQuantity(value, context) {
@@ -1076,7 +1084,7 @@ function requestSignal(options, timeoutMs) {
   const timeoutId = controller.signal.aborted
     ? undefined
     : setTimeout(
-        () => controller.abort(new Error(`Torii request timed out after ${timeoutMs} ms`)),
+        () => controller.abort(abortError(`Torii request timed out after ${timeoutMs} ms`)),
         timeoutMs,
       );
   let cleaned = false;
@@ -1106,6 +1114,40 @@ function normalizeSuccessStatuses(value, context) {
   });
 }
 
+function cancelResponseBodyBestEffort(response, reason) {
+  try {
+    // A source can leave its cancel promise pending even after the read failed.
+    Promise.resolve(response?.body?.cancel?.(reason)).catch(() => {});
+  } catch {
+    // Keep the original abort or response validation error.
+  }
+}
+
+async function fetchUntilAborted(fetchImpl, url, init) {
+  const { signal } = init;
+  throwIfAborted(signal);
+  const pending = Reflect.apply(fetchImpl, undefined, [url, init]);
+  if (!signal) return pending;
+  // An injected Fetch can ignore its signal or abort synchronously on dispatch.
+  let onAbort;
+  const interrupted = new Promise((_, reject) => {
+    onAbort = () => reject(abortReasonOf(signal));
+    if (signal.aborted) onAbort();
+    else signal.addEventListener("abort", onAbort, { once: true });
+  });
+  try {
+    return await Promise.race([
+      interrupted,
+      Promise.resolve(pending).then((response) => {
+        if (signal.aborted) cancelResponseBodyBestEffort(response, abortReasonOf(signal));
+        return response;
+      }),
+    ]);
+  } finally {
+    signal.removeEventListener("abort", onAbort);
+  }
+}
+
 /**
  * Dispatch one request. On success the caller owns `cleanupSignal` and must
  * call it once the body has been read, so the timeout and the caller's abort
@@ -1119,16 +1161,21 @@ async function fetchToriiResponse(
   cleanupSignal,
   errorBodyOptions,
 ) {
+  const expectedUrl = url.href;
   let response;
   try {
-    response = await Reflect.apply(fetchImpl, undefined, [url, init]);
+    response = await fetchUntilAborted(fetchImpl, url, init);
+    if (init.redirect === "error" && response?.redirected === true) {
+      rejectType(TEXT_TORII_ONE_SHOT_REQUEST_MUST_NOT_ACCEPT_A_REDIRECTED_RESPONSE);
+    }
+    const endpoint = errorBodyOptions?.pipelineEndpoint;
+    if (endpoint && response?.url && response.url !== expectedUrl) {
+      rejectType(`${endpoint} URL differs from the configured pipeline endpoint`);
+    }
   } catch (error) {
+    cancelResponseBodyBestEffort(response, error);
     cleanupSignal();
     throw error;
-  }
-  if (init.redirect === "error" && response?.redirected === true) {
-    cleanupSignal();
-    rejectType(TEXT_TORII_ONE_SHOT_REQUEST_MUST_NOT_ACCEPT_A_REDIRECTED_RESPONSE);
   }
   const status = responseStatus(response);
   if (!successStatuses.includes(status)) {
@@ -1163,11 +1210,7 @@ async function toriiHttpErrorFromResponse(response, status, expected, bodyOption
         bodyOptions.signal,
       );
     } catch (error) {
-      try {
-        Promise.resolve(response.body?.cancel(error)).catch(() => {});
-      } catch {
-        // A rejected or already-locked stream may not be cancelable.
-      }
+      cancelResponseBodyBestEffort(response, error);
       throw error;
     }
   }
@@ -1200,6 +1243,7 @@ async function toriiHttpErrorFromResponse(response, status, expected, bodyOption
     bodyText,
     contentType,
     rejectCodeHeader,
+    untypedConflict: status === 409 && decodeErrorEnvelope !== undefined,
   });
 }
 
@@ -1589,11 +1633,11 @@ async function readBoundedResponseBytes(response, maximumBodyBytes, context, sig
       chunks.push(new Uint8Array(result.value));
     }
   } catch (error) {
-    if (!complete && typeof reader.cancel === FIELD_FUNCTION) {
+    if (!complete) {
       try {
-        await reader.cancel(error);
+        Promise.resolve(reader.cancel?.(error)).catch(() => {});
       } catch {
-        // Preserve the deterministic validation failure.
+        // Preserve the original validation error.
       }
     }
     throw error;
@@ -1621,10 +1665,7 @@ async function readBoundedResponseBytes(response, maximumBodyBytes, context, sig
 }
 
 function abortReasonOf(signal) {
-  if (signal?.reason !== undefined) return signal.reason;
-  const error = new Error("The operation was aborted");
-  error.name = "AbortError";
-  return error;
+  return signal?.reason === undefined ? abortError() : signal.reason;
 }
 
 async function readBoundedResponseText(response, maximumBodyBytes, context, signal, preserveBom = false) {
@@ -1645,54 +1686,6 @@ function streamRequestHeaders(defaultHeaders) {
   }
   headers.Accept = "text/event-stream";
   return headers;
-}
-
-function parseSseEventFrame(rawFrame) {
-  let event = null;
-  let id = null;
-  let retry = null;
-  const dataLines = [];
-  for (const line of rawFrame.split(/\r\n|\r|\n/u)) {
-    if (line === "" || line.startsWith(":")) continue;
-    const separator = line.indexOf(":");
-    const field = separator === -1 ? line : line.slice(0, separator);
-    let value = separator === -1 ? "" : line.slice(separator + 1);
-    if (value.startsWith(" ")) value = value.slice(1);
-    if (field === "event") {
-      event = value || null;
-    } else if (field === "data") {
-      dataLines.push(value);
-    } else if (field === "id" && !value.includes("\0")) {
-      id = value || null;
-    } else if (field === "retry" && /^\d+$/u.test(value)) {
-      const parsed = Number(value);
-      if (Number.isSafeInteger(parsed)) retry = parsed;
-    }
-  }
-  if (dataLines.length === 0 && event === null && id === null) return null;
-  const raw = dataLines.length > 0 ? dataLines.join("\n") : null;
-  let data = raw ?? "";
-  if (raw !== null && raw.trim() !== "") {
-    try {
-      data = JSON.parse(raw);
-    } catch {
-      data = raw;
-    }
-  }
-  return { event, data, id, retry, raw };
-}
-
-function extractSseFrames(buffer) {
-  const frames = [];
-  let remainder = buffer;
-  while (true) {
-    const boundary = /\r\n\r\n|\r\r|\n\n/u.exec(remainder);
-    if (boundary === null) break;
-    const parsed = parseSseEventFrame(remainder.slice(0, boundary.index));
-    if (parsed !== null) frames.push(parsed);
-    remainder = remainder.slice(boundary.index + boundary[0].length);
-  }
-  return { frames, remainder };
 }
 
 function streamGapFromEvent(event, label) {
@@ -2117,6 +2110,8 @@ export class ToriiBrowserClient {
       {
         maximumBodyBytes: normalizedOptions.maximumBodyBytes,
         context: `${method} ${path} error`,
+        pipelineEndpoint: normalizedOptions.pipelineEndpoint,
+        decodeErrorEnvelope: normalizedOptions.decodeErrorEnvelope,
         signal,
       },
     );
@@ -2155,11 +2150,7 @@ export class ToriiBrowserClient {
       if (text === "" && normalizedOptions.jsonParser === undefined) return null;
       return jsonParser(text);
     } catch (error) {
-      try {
-        Promise.resolve(response.body?.cancel(error)).catch(() => {});
-      } catch {
-        // A rejected or already-locked stream may not be cancelable.
-      }
+      cancelResponseBodyBestEffort(response, error);
       throw error;
     } finally {
       cleanup();
@@ -2260,12 +2251,12 @@ export class ToriiBrowserClient {
       oneShot: true,
       signal: signalFrom(opts),
       successStatuses: TRANSACTION_ADMISSION_SUCCESS_STATUSES,
+      maximumBodyBytes: PIPELINE_RESPONSE_MAX_BYTES,
+      pipelineEndpoint: "transaction receipt",
+      decodeErrorEnvelope: decodeTypedToriiErrorEnvelope,
       // A header-only acknowledgement must have zero body bytes.
       preserveBom: true,
       responseObserver: (response) => {
-        if (response.url && response.url !== this.#baseUrl + "/v1/pipeline/transactions") {
-          rejectType("transaction receipt URL differs from the configured pipeline endpoint");
-        }
         requireSubmissionReceiptHeaders(
           (name) => response.headers.get(name),
           expectedEntrypointHash,
@@ -2388,7 +2379,15 @@ export class ToriiBrowserClient {
       params: { hash, scope },
       headers: opts.headers,
       signal: signalFrom(opts),
+      oneShot: true,
       successStatuses: [200, 404],
+      maximumBodyBytes: PIPELINE_RESPONSE_MAX_BYTES,
+      pipelineEndpoint: "transaction status",
+      responseObserver: (response) => {
+        if (response.status === 200 && !isExactJsonMediaType(response.headers?.get?.("content-type"))) {
+          rejectType(`${context} must use application/json`);
+        }
+      },
       readNotFound: async (response, signal) => {
         const text = await readBoundedResponseText(
           response,
@@ -2425,12 +2424,7 @@ export class ToriiBrowserClient {
     const { headers, ...pollOptions } = normalizeTransactionPollOptions(opts);
     return pollPipelineTransactionStatus({
       ...pollOptions,
-      subscribeAbort: (signal, interrupt) => {
-        throwIfAborted(signal);
-        const abort = () => interrupt(abortReasonOf(signal));
-        signal.addEventListener("abort", abort, { once: true });
-        return () => signal.removeEventListener("abort", abort);
-      },
+      subscribeAbort,
       read: (signal) => this.getTransactionStatus(hash, { signal, scope: "global", headers }),
       classify: (payload) => classifyGlobalPipelineStatusEnvelope(
         payload, hash, "pipeline transaction status",
@@ -2443,12 +2437,16 @@ export class ToriiBrowserClient {
         error.payload = payload;
         return error;
       },
-      timeoutError: (_attempts, payload) => {
+      timeoutError: (attempts, payload, attemptsExhausted) => {
+        const limit = attemptsExhausted
+          ? `after ${attempts} ${attempts === 1 ? "attempt" : "attempts"}`
+          : `within ${pollOptions.timeoutMs}ms`;
         const error = new Error(
-          `Transaction ${hash} did not reach global state-resolved Applied finality within ${pollOptions.timeoutMs}ms`,
+          `Transaction ${hash} did not reach global state-resolved Applied finality ${limit}`,
         );
         error.name = "ToriiBrowserTransactionTimeoutError";
         error.hashHex = hash;
+        error.attempts = attempts;
         error.payload = payload;
         return error;
       },
@@ -2663,13 +2661,16 @@ export class ToriiBrowserClient {
         signal: signalFrom(opts),
       };
       await client._applyDataspaceReadIdentity(url, init);
-      const response = await Reflect.apply(client.#fetchImpl, undefined, [url, init]);
+      const response = await fetchUntilAborted(client.#fetchImpl, url, init);
       if (init.redirect === "error" && response?.redirected === true) {
+        cancelResponseBodyBestEffort(response, "redirected event stream");
         rejectType(TEXT_TORII_ONE_SHOT_REQUEST_MUST_NOT_ACCEPT_A_REDIRECTED_RESPONSE);
       }
       const status = responseStatus(response);
       if (status !== 200) {
-        throw await toriiHttpErrorFromResponse(response, status, [200]);
+        throw await toriiHttpErrorFromResponse(response, status, [200], {
+          maximumBodyBytes: DEFAULT_JSON_RESPONSE_MAX_BYTES, context: label, signal: init.signal,
+        });
       }
       if (typeof response?.body?.getReader !== FIELD_FUNCTION) {
         throw new ToriiStreamGapError(
@@ -2678,60 +2679,17 @@ export class ToriiBrowserClient {
         );
       }
 
-      const reader = response.body.getReader();
-      const decoder = new TextDecoder();
-      let buffer = "";
-      let ended = false;
-      // Abort pending reads even when the fetch implementation does not tie
-      // the body to the request signal.
-      const signal = init.signal;
-      let rejectAbort;
-      const aborted = new Promise((_, reject) => {
-        rejectAbort = reject;
-      });
-      aborted.catch(() => {});
-      const onAbort = () => rejectAbort(abortReasonOf(signal));
-      if (signal) {
-        if (signal.aborted) onAbort();
-        else signal.addEventListener("abort", onAbort, { once: true });
+      for await (const event of readSseEvents(response.body, {
+        signal: init.signal, subscribeAbort, throwIfAborted,
+      })) {
+        if (event.event === "stream_error") throw streamGapFromEvent(event, label);
+        yield event;
       }
-      try {
-        while (!ended) {
-          const chunk = await Promise.race([reader.read(), aborted]);
-          ended = chunk.done === true;
-          if (chunk.value !== undefined) {
-            buffer += decoder.decode(chunk.value, { stream: !ended });
-          }
-          if (ended) buffer += decoder.decode();
-          const parsed = extractSseFrames(buffer);
-          buffer = parsed.remainder;
-          for (const event of parsed.frames) {
-            if (event.event === "stream_error") throw streamGapFromEvent(event, label);
-            yield event;
-          }
-        }
-        if (opts.signal?.aborted === true) return;
-        throw new ToriiStreamGapError(
-          `${label}ended unexpectedly and cannot be resumed.`,
-          { code: "stream_unexpected_eof" },
-        );
-      } finally {
-        signal?.removeEventListener("abort", onAbort);
-        if (!ended && typeof reader.cancel === FIELD_FUNCTION) {
-          try {
-            await reader.cancel();
-          } catch {
-            // Preserve the stream error or consumer cancellation that entered this block.
-          }
-        }
-        if (typeof reader.releaseLock === FIELD_FUNCTION) {
-          try {
-            reader.releaseLock();
-          } catch {
-            // A cancelled reader may still hold a settled read request.
-          }
-        }
-      }
+      throwIfAborted(init.signal);
+      throw new ToriiStreamGapError(
+        `${label}ended unexpectedly and cannot be resumed.`,
+        { code: "stream_unexpected_eof" },
+      );
     })();
   }
 

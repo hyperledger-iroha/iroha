@@ -130,9 +130,11 @@ fn proposals_to_attempt(
         // on an existing attempt or unrelated governance work.
         .filter(|p| {
             reconciliation_available
-                || !p.proposal.actions.iter().any(|a| {
-                    matches!(a, SccpGovernanceActionV1::RegisterRoute(_))
-                })
+                || !p
+                    .proposal
+                    .actions
+                    .iter()
+                    .any(|a| matches!(a, SccpGovernanceActionV1::RegisterRoute(_)))
         })
         .collect();
     proposals.sort_by_key(|proposal| (proposal.created_height, *proposal.content_id.as_bytes()));
@@ -226,7 +228,8 @@ fn validate_drive_source(
             "the qualified Parliament ballot is unavailable; SCCP governance remains closed"
         ));
     }
-    if !matches!((hold_ms, latency_ms), (Some(hold), Some(ms)) if ms > 0 && ms < u64::MAX && ms <= hold) {
+    if !matches!((hold_ms, latency_ms), (Some(hold), Some(ms)) if ms > 0 && ms < u64::MAX && ms <= hold)
+    {
         return Err(eyre!(
             "SCCP needs a finite qualified Parliament attempt latency covered by the fast pause hold"
         ));
@@ -262,9 +265,9 @@ fn drive<C: RunContext>(context: &mut C, args: &DriveArgs) -> Result<()> {
             &proposals,
             capabilities.reconciliation_available && readiness.reconciliation_available,
         )
-            .into_iter()
-            .map(|kind| DriveStep::CreateAttempt(Box::new(kind)))
-            .collect();
+        .into_iter()
+        .map(|kind| DriveStep::CreateAttempt(Box::new(kind)))
+        .collect();
         for attempt in proposals
             .iter()
             .filter_map(|proposal| proposal.latest_attempt)
@@ -456,22 +459,31 @@ mod tests {
         };
         let ordinary = open_proposal(true, None);
         let mut bundled = ordinary.clone();
-        bundled.proposal.actions.push(SccpGovernanceActionV1::RegisterRoute(
-            SccpRegisterRouteActionV1 {
-                network: SccpNetworkV1::EthereumMainnet,
-                revision: 1,
-                deployment: SccpDeploymentV1::Evm(SccpEvmDeploymentV1 {
-                    address: [3; 20],
-                    runtime_code_hash: [4; 32],
-                }),
-                initial_committee: SccpCommitteePinV1 {
-                    generation: 1, committee_root: [5; 32], start_height: 1, until_ms: 7_000,
+        bundled
+            .proposal
+            .actions
+            .push(SccpGovernanceActionV1::RegisterRoute(
+                SccpRegisterRouteActionV1 {
+                    network: SccpNetworkV1::EthereumMainnet,
+                    revision: 1,
+                    deployment: SccpDeploymentV1::Evm(SccpEvmDeploymentV1 {
+                        address: [3; 20],
+                        runtime_code_hash: [4; 32],
+                    }),
+                    initial_committee: SccpCommitteePinV1 {
+                        generation: 1,
+                        committee_root: [5; 32],
+                        start_height: 1,
+                        until_ms: 7_000,
+                    },
+                    max_wrapped_supply: 1_000,
                 },
-                max_wrapped_supply: 1_000,
-            },
-        ));
+            ));
         let proposals = [bundled, ordinary.clone()];
-        assert_eq!(proposals_to_attempt(&proposals, false), proposals_to_attempt(&[ordinary], true));
+        assert_eq!(
+            proposals_to_attempt(&proposals, false),
+            proposals_to_attempt(&[ordinary], true)
+        );
         assert_eq!(proposals_to_attempt(&proposals, true).len(), 2);
     }
 

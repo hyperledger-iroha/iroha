@@ -502,6 +502,28 @@ fn native_payment_request_requires_one_global_movement_from_its_namespace_owner(
     assert_eq!(accepted.intent(), &intent);
     assert_eq!(accepted.fee_payment(), &fees);
 
+    // One visible movement can still fund an additional escrow. Core applies
+    // composite fee and replay rules to that intent and opens no return limit.
+    let mut composite = intent.clone();
+    composite.escrows =
+        AtomicSettlementEscrows::try_from(vec![iroha_data_model::isi::AtomicSettlementEscrow {
+            source: movement.source.clone(),
+            escrow_id: iroha_data_model::escrow::EscrowId::new(Hash::new(b"extra-debit")),
+            beneficiary: BOB_ID.clone(),
+            amount: Quantity::one(),
+            conditions: vec![],
+            expires_at_ms: 1_800_000_000_000,
+            evidence_hashes: vec![],
+        }])
+        .unwrap();
+    composite.validate().unwrap();
+    assert!(matches!(
+        NativePaymentRequest::new(composite, fees.clone()),
+        Err(NativePaymentError::InvalidRequest(
+            "native payment requires one Global movement owned by the payment namespace"
+        ))
+    ));
+
     let mut multiple = intent.clone();
     let mut movements = vec![
         movement.clone(),

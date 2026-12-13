@@ -257,8 +257,6 @@ COMMON = """
         iroha_logger::warn!(change_set = %id, %reason, $migration_log:literal); return false; }
     if !super::catalog::sccp::retains_profiles(&*wtx, &applied.selection) {
         iroha_logger::warn!(change_set = %id, $sccp_verifier_log:literal); return false; }
-    if !crate::smartcontracts::isi::sccp::risk::preserves_obligations(&*wtx, &applied.selection) {
-        iroha_logger::warn!(change_set = %id, $sccp_accounting_log:literal); return false; }
     let stranded = super::obligations::stranded(&current, &applied.selection,
         &PublishedDefinitions(&wtx.runtime_definitions), &live,);
     if let Some(reason) = &stranded { iroha_logger::warn!(change_set = %id, %reason, $stranded_log:literal); }
@@ -286,6 +284,12 @@ def native_checks():
                      + f"${label}_log:literal); return false; }}")
         guards.append(success)
 
+    parts.append("""
+        if !crate::smartcontracts::isi::sccp::risk::preserves_obligations(&*wtx, &applied.selection) {
+            iroha_logger::warn!(change_set = %id, $sccp_accounting_log:literal); return false; }
+    """)
+    names.append("sccpAccounting")
+    guards.append("n .sccpAccounting")
     check("soracloud", "let Err(reason) = super::soracloud_service_permission::check_transition("
           "&*wtx, &current, &applied.selection,)", "n .soracloud")
     parts.append(bindings)
@@ -590,7 +594,6 @@ structure Observations where
   transitions : Bool
   migration : Bool
   sccpVerifiers : Bool
-  sccpAccounting : Bool
   stranded : Option Nat
   support : Support
   native : NativeCheck → Bool
@@ -617,8 +620,7 @@ def apply (s : Store) (r : Record) (x : Observations) : Option Candidate := do
     if resolved {convert("succ_op", equality)} r.changeSet.successor then none else return ⟨resolved, added⟩
 
 def common (x : Observations) : Bool :=
-  x.capacity && x.transitions && x.migration && x.sccpVerifiers && x.sccpAccounting &&
-  x.stranded.{convert("absence", option)}
+  x.capacity && x.transitions && x.migration && x.sccpVerifiers && x.stranded.{convert("absence", option)}
 
 /-- The callback returns true immediately for a missing definition. An encoding refusal
 escapes the row before any of its writes. The supported case runs the native filter. -/

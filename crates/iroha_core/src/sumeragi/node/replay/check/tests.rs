@@ -539,3 +539,170 @@ fn rejection_and_start_describe_themselves() {
     assert_eq!(ReplayCheckStart::Genesis.height(), 0);
     assert_eq!(ReplayCheckStart::Snapshot(4).height(), 4);
 }
+
+#[test]
+fn authenticated_restart_replays_the_original_suffix_after_reclaiming_merged_lane_history() {
+    run(|| {
+        use crate::{
+            runtime::checkpoint::{History as _, adoption_record, attest_anchor},
+            snapshot::CapturedStateSnapshot,
+            state::{StateReadOnly as _, StateReadOnlyWithTransactions as _},
+            sumeragi::{
+                certified_chain::CertifiedChain,
+                lanes::{
+                    lane_policy,
+                    merge::{
+                        advance_retirement, assert_original_burn, paid_instruction,
+                        retirement_fixture,
+                    },
+                    store::{frame_name, retirement::pin_history},
+                },
+                test_chain::fixture_keys,
+            },
+        };
+        use iroha_data_model::{
+            isi::runtime_boundary::RatifyRuntimeAdoptionAnchorV1,
+            runtime::checkpoint::RuntimeAdoptionAnchorV1,
+        };
+
+        let (mut chain, follower, stores, key, original) = retirement_fixture();
+        let record = chain.state().view().world().sumeragi_lanes().lanes[0].clone();
+        let instance = stores.instance(record.lane, &record.incarnation);
+        drop((follower, stores));
+        let mut policy = lane_policy(chain.state().view().world()).unwrap().unwrap();
+        policy.fixed.clear();
+        policy.routes.clear();
+        let close = paid_instruction(
+            &chain,
+            &key,
+            iroha_data_model::isi::SetParameter::new(
+                iroha_data_model::parameter::Parameter::Custom(policy.into_custom_parameter()),
+            )
+            .into(),
+            19_999,
+        );
+        assert_eq!(chain.commit_at(20_000, vec![close]), [true]);
+        let retirement = chain
+            .state()
+            .view()
+            .world()
+            .sumeragi_lanes()
+            .lane(record.lane)
+            .unwrap()
+            .retirement_height()
+            .unwrap();
+        while chain.height() < retirement + 3 {
+            advance_retirement(&mut chain);
+        }
+        // The checkpoint covers both the last merge and the complete undo generation.
+        // Every validator checks the real predecessor and successor before attesting.
+        let height = retirement + 2;
+        let floor = UpgradeCheckpointV1 {
+            height,
+            block_hash: chain.committed(height).block_hash(),
+        };
+        let anchor = {
+            let view = chain.state().view();
+            let history = CertifiedChain::new(&view).unwrap();
+            let record = adoption_record(&history, &chain.network_id(), Some(&floor)).unwrap();
+            let committee = history.committee(height).unwrap();
+            let attestations = fixture_keys()
+                .iter()
+                .map(|validator| {
+                    attest_anchor(
+                        &history,
+                        &chain.network_id(),
+                        Some(&floor),
+                        &committee,
+                        &record,
+                        validator,
+                    )
+                    .unwrap()
+                })
+                .collect();
+            RuntimeAdoptionAnchorV1 {
+                record,
+                attestations,
+            }
+        };
+        let ratify = paid_instruction(
+            &chain,
+            &key,
+            RatifyRuntimeAdoptionAnchorV1 { anchor }.into(),
+            29_999,
+        );
+        assert_eq!(chain.commit_at(30_000, vec![ratify]), [true]);
+        assert_eq!(chain.kura().history_boundary(), Some(floor));
+        let snapshot = CapturedStateSnapshot::capture(chain.state()).unwrap();
+        advance_retirement(&mut chain);
+        let tip = chain.state().view().native_execution_tip().unwrap();
+        let root = chain.state().verify_replayed_state_commitment().unwrap();
+        let directory = tempfile::tempdir().unwrap();
+        let config = super::super::tests::store_config(directory.path());
+        let seed = NativeReplaySeed::capture_restored(
+            chain.state(),
+            config.clone(),
+            chain.genesis_account().clone(),
+            ConsensusMode::Permissioned,
+            chain.state().nexus_snapshot(),
+            chain.state().lane_manifests.read().clone(),
+            None,
+        )
+        .unwrap();
+        let branch = directory.path().join("lanes").join(hex::encode(instance.0));
+        let first = branch.join(frame_name(1));
+        let mut copied = 0;
+        copy_tree(
+            &chain.kura().store_root(),
+            directory.path(),
+            true,
+            &mut copied,
+            &mut |_| {},
+        )
+        .unwrap();
+        let original_bytes = std::fs::read(&first).unwrap();
+        let boot = |already_discharged: bool| {
+            let (kura, _) = Kura::new_with_configured_lane_catalog(
+                &config,
+                &seed.nexus.lane_config,
+                &seed.nexus.configured_lane_catalog,
+            )
+            .unwrap();
+            assert!(!kura.is_temporary_staging());
+            assert_eq!(kura.history_boundary(), Some(floor));
+            let state = restored_destination(&seed, snapshot.as_json(), &kura);
+            if already_discharged {
+                assert!(state.authenticate_restored_keyed_state().unwrap());
+            }
+            let prepared = crate::sumeragi::node::prepare(PrepareInputs {
+                state: state.clone(),
+                events: tokio::sync::broadcast::channel(16).0,
+                genesis: None,
+                genesis_account: seed.genesis_account.clone(),
+                consensus_mode: seed.consensus_mode,
+            })
+            .unwrap();
+            assert_eq!(state.view().native_execution_tip(), Some(tip));
+            assert_eq!(state.verify_replayed_state_commitment().unwrap(), root);
+            assert!(state.view().has_entrypoint(original.hash_as_entrypoint()));
+            assert_original_burn(&state);
+            drop(prepared);
+        };
+        boot(true);
+        assert!(
+            first.is_file(),
+            "a nonempty State alone cannot release retired history"
+        );
+        let reader = pin_history(&iroha_fs::OwnerDirectory::open(&branch).unwrap()).unwrap();
+        boot(false);
+        assert_eq!(std::fs::read(&first).unwrap(), original_bytes);
+        drop(reader);
+        boot(false);
+        assert!(
+            !first.exists(),
+            "released frames remained after a verified boot"
+        );
+        boot(false);
+        assert!(!first.exists(), "replay reconstructed the retired branch");
+    });
+}

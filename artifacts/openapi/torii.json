@@ -38249,7 +38249,7 @@
             "type": "array"
           },
           "metadata": {
-            "description": "Optional metadata captured alongside the stake share.",
+            "description": "A third-party stake share records the same delegation_limit_xor_minor and operator_commission_bps signed at registration. Self-stake metadata does not change the validator's terms.",
             "type": "object"
           },
           "pending_unbonds": {
@@ -38425,7 +38425,30 @@
             "type": "integer"
           },
           "metadata": {
-            "description": "Descriptive metadata (endpoints, jurisdiction flags, etc.); commission is zero and metadata cannot change rewards.",
+            "dependentRequired": {
+              "delegation_limit_xor_minor": [
+                "operator_commission_bps"
+              ],
+              "operator_commission_bps": [
+                "delegation_limit_xor_minor"
+              ]
+            },
+            "description": "Omitting both delegation terms permits self-stake only. Both terms are fixed for this registration. Each nominator must sign the exact pair as unsigned JSON integers.",
+            "properties": {
+              "delegation_limit_xor_minor": {
+                "description": "Maximum third-party principal including pending withdrawals, in billionths of XOR. Preserve the exact integer when signing.",
+                "format": "uint64",
+                "maximum": 18446744073709551615,
+                "minimum": 1,
+                "type": "integer"
+              },
+              "operator_commission_bps": {
+                "description": "Basis points of each historical cohort's gross reward paid to the operator before dividing the remainder by stake.",
+                "maximum": 9999,
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
             "type": "object"
           },
           "peer_id": {

@@ -906,7 +906,7 @@
       {"literal":"iroha.private_settlement.activate_padded_pool.v1","owner":"use:name","sources":{"crates/iroha_data_model/src/isi/private_settlement/padding.rs":1,"crates/iroha_data_model/src/isi/registry/wire_ids.rs":1}},
       {"literal":"iroha.private_settlement.activate_pool.v1","owner":"use:name","sources":{"crates/iroha_data_model/src/isi/private_settlement.rs":1,"crates/iroha_data_model/src/isi/registry/wire_ids.rs":1}},
       {"literal":"iroha.private_settlement.finalize_atomic_bundle.v1","owner":"use:name","sources":{"crates/iroha_data_model/src/isi/private_settlement.rs":1,"crates/iroha_data_model/src/isi/registry/wire_ids.rs":1}},
-      {"literal":"iroha.private_settlement.padding.v1","owner":"use:record","sources":{"crates/iroha_core/src/runtime/catalog/additions.rs":1,"crates/iroha_core/src/state/deserialize_world.rs":1}},
+      {"literal":"iroha.private_settlement.padding.v1","owner":"use:record","sources":{"crates/iroha_core/src/private_settlement/sidecar_store.rs":1,"crates/iroha_core/src/runtime/catalog/additions.rs":1,"crates/iroha_core/src/state/deserialize_world.rs":1}},
       {"literal":"iroha.private_settlement.register_atomic_prepare.v1","owner":"use:name","sources":{"crates/iroha_data_model/src/isi/private_settlement.rs":1,"crates/iroha_data_model/src/isi/registry/wire_ids.rs":1}},
       {"literal":"iroha.private_settlement.rotate_padded_pool_policy.v1","owner":"use:name","sources":{"crates/iroha_data_model/src/isi/private_settlement/padding.rs":1,"crates/iroha_data_model/src/isi/registry/wire_ids.rs":1}},
       {"literal":"iroha.private_settlement.rotate_pool_policy.v1","owner":"use:name","sources":{"crates/iroha_data_model/src/isi/private_settlement.rs":1,"crates/iroha_data_model/src/isi/registry/wire_ids.rs":1}},

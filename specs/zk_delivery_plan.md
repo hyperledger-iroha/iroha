@@ -309,8 +309,13 @@ decompressed attachments remain subject to their separate limits. An explicit
 account binding that repeats the transaction authority consumes additional
 frame space outside this minimum reservation.
 
-For an offline native transport check, run
-`cargo test --locked --release -p iroha_core_privacy --lib native_maximum_proof_roundtrips_with_sixteen_mldsa87_signers -- --ignored --nocapture`.
+The X.509 ownership projection hashes the complete wallet account within a
+2,048-byte message buffer. A sixteen-key ML-DSA-87 account alone occupies 83,279
+bytes in the fixture. The signed transport tests cover this worst-case carrier
+with proof-sized bytes. The fixed projection rejects that wallet before proving.
+For an offline native proof with the maximum certificate, CRL and disclosure
+shape and sixteen signers whose ownership message fits, run
+`cargo test --locked --release -p iroha_core_privacy --lib native_maximum_proof_roundtrips_with_sixteen_ed25519_signers -- --ignored --nocapture`.
 It derives the ordered intent before proving and verifies the decoded attachment
 against that intent. Consensus activation, resource qualification and network
 finality have separate gates. The four-validator policy test funds the local

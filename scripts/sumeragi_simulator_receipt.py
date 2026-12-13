@@ -1,39 +1,115 @@
 #!/usr/bin/env python3
-"""Require one complete 10,000-seed result for each nightly Sumeragi sweep."""
+"""Match nightly Sumeragi seed, signer and idle results to libtest discovery."""
 
-from collections import defaultdict
+import argparse
 from pathlib import Path
 import re
-import sys
+
+from sumeragi_mutation_gate import (
+    SCENARIOS,
+    TEST_COMPLETION,
+    TEST_LIST,
+    TEST_RUNNING,
+    serial_test_terminals,
+)
+
+IDLE = "sim::tests::f22_idle_chain_100k_intervals"
+IGNORED = {IDLE, "sim::tests::report"}
+SIGNING = "machine::tests::signing::"
+SWEEPS = {
+    **{f"F{i}": SCENARIOS[f"f{i:02}"] for i in range(1, 40) if i != 37},
+    "exact-quorum": SCENARIOS["exact-quorum"],
+    "F9r": SCENARIOS["f09r"],
+    "F21+O3": SCENARIOS["f21h"],
+    "F32s": SCENARIOS["f32s"],
+}
+REGRESSIONS = {
+    "sim::tests::f01_crash_rotation_includes_large_committee_and_demoted_slot",
+    "sim::tests::f01_seed7_finishes_eight_post_crash_heights_within_original_deadline",
+    "sim::byz::tests::f06_filters_only_the_selected_phases_of_the_senders_own_votes",
+    "sim::tests::f06_large_committee_exercises_one_and_all_faulty_withholders",
+    "sim::tests::amx_final_payment::amx_final_payment_due_job_rebuilds_after_relayer_restart_without_background_work",
+    "sim::tests::amx_final_payment::amx_final_payment_recovers_lost_relayer_jobs_without_unrelated_work",
+}
+SIGNER_CONTROLS = {
+    SIGNING + name for name in (
+        "det_ct3_unsigned_proposal_restart_recovers_original_admission_before_signing",
+        "det_ct3_proposal_signing_rechecks_original_clock_after_backend_refusal",
+        "det_ct3_genuine_matching_pqc_reproposes_without_fresh_clock_owner",
+        "det_ct5_unsigned_prepare_reservation_restart_never_synthesizes_first_signature",
+        "det_ct5_signer_resource_retry_rechecks_freshness_and_genuine_pqc_exempts",
+    )
+}
 
 
-def check_receipt(text: str) -> None:
-    """Reconcile §13.3 and the three supplementary sweeps, excluding fixed regressions."""
-    expected = {"exact-quorum" if i == 37 else f"F{i}" for i in range(1, 40)}
-    expected.update(("F9r", "F21+O3", "F32s"))
-    observed = defaultdict(list)
-    for name, passed, failed in re.findall(
-        r"(?<![\w+-])(F\d+[\w+]*|exact-quorum): (\d+) seeds passed, (\d+) failed\b", text
+def check_receipt(text: str, inventory: str, signing: bool = False, *, idle: bool = False) -> None:
+    """Require every discovered case once, and bind each seed count to its own output."""
+    names = TEST_LIST.findall(inventory)
+    if idle:
+        selected = {IDLE}.intersection(names)
+        required = {IDLE}
+    elif signing:
+        selected = {name for name in names if SIGNING in name}
+        required = SIGNER_CONTROLS
+    else:
+        selected = {name for name in names if "sim::" in name}
+        required = set(SWEEPS.values()) | REGRESSIONS | IGNORED
+    ignored = set() if signing or idle else IGNORED
+    errors = []
+    if len(names) != len(set(names)) or not required <= selected:
+        errors.append(f"duplicate discovery or missing controls {sorted(required - selected)}")
+    terminals, valid = serial_test_terminals(text)
+    running = list(TEST_RUNNING.finditer(text))
+    summaries = list(TEST_COMPLETION.finditer(text))
+    expected = (len(selected) - len(ignored), 0, len(ignored), 0, len(names) - len(selected))
+    if not (
+        valid and terminals and len(running) == len(summaries) == 1
+        and len(re.findall(r"^test result:", text, re.M)) == 1
+        and running[0].end() < terminals[0][2] and terminals[-1][3] < summaries[0].start()
+        and int(running[0][1]) == len(selected) == len(terminals)
+        and summaries[0][1] == "ok" and tuple(map(int, summaries[0].groups()[1:])) == expected
+        and {name for name, *_ in terminals} == selected
+        and all(status.split(",")[0] == ("ignored" if name in ignored else "ok")
+                for name, status, *_ in terminals)
     ):
-        observed[name].append((int(passed), int(failed)))
-    errors = [
-        f"{name}={observed.get(name, [])}"
-        for name in sorted(expected | observed.keys())
-        if name not in expected or observed[name] != [(10_000, 0)]
-    ]
-    summaries = re.findall(r"^test result: .*$", text, re.MULTILINE)
-    # The heavy idle control and the latency report are the only ignored tests.
-    # Every sweep has its own libtest entry, in addition to the fixed controls.
-    summary = re.match(
-        r"test result: ok\. (\d+) passed; 0 failed; 2 ignored; 0 measured; \d+ filtered out\b",
-        summaries[0],
-    ) if len(summaries) == 1 else None
-    if not summary or int(summary[1]) < len(expected):
-        errors.append("expected one successful libtest summary covering every sweep and two ignores")
+        errors.append("discovery, terminal results and libtest summary disagree")
+    if idle:
+        marker = re.findall(
+            r"^F22 100k: zero committed idle heights, bounded live state, signatures logged \d+$",
+            text, re.M,
+        )
+        header = f"---- {IDLE} stdout ----"
+        if not (len(marker) == 1 and text.count(header) == 1 and terminals and summaries
+                and terminals[-1][3] < text.index(header) < text.index(marker[0]) < summaries[0].start()
+                and f"{header}\n{marker[0]}\n" in text):
+            errors.append("missing or misplaced 100,000-interval F22 observation")
+    elif not signing:
+        counts = {}
+        owner = None
+        for line in text.splitlines():
+            if header := re.fullmatch(r"---- (\S+) stdout ----", line):
+                owner = header[1]
+            elif line == "successes:" or line.startswith("test result:"):
+                owner = None
+            elif count := re.match(r"(F\d+[\w+]*|exact-quorum): (\d+) seeds passed, (\d+) failed\b", line):
+                counts.setdefault(count[1], []).append((owner, int(count[2]), int(count[3])))
+        for label in sorted(counts.keys() | SWEEPS.keys()):
+            if label not in SWEEPS or counts.get(label) != [(SWEEPS[label], 10_000, 0)]:
+                errors.append(f"{label}={counts.get(label, [])}")
     if errors:
-        raise SystemExit("incomplete simulator evidence: " + ", ".join(errors))
-    print(f"{len(expected)} sweeps, {sum(v[0][0] for v in observed.values())} seeds passed")
+        raise SystemExit("incomplete Sumeragi evidence: " + ", ".join(errors))
+    print(f"{expected[0]} tests passed, {expected[2]} ignored")
+    if not signing and not idle:
+        print(f"{len(counts)} sweeps, {sum(v[0][1] for v in counts.values())} seeds passed")
 
 
 if __name__ == "__main__":
-    check_receipt(Path(sys.argv[1]).read_text(encoding="utf-8"))
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("log", type=Path)
+    parser.add_argument("--inventory", required=True, type=Path)
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--signing", action="store_true")
+    mode.add_argument("--idle", action="store_true")
+    args = parser.parse_args()
+    check_receipt(args.log.read_text(encoding="utf-8"), args.inventory.read_text(encoding="utf-8"),
+                  args.signing, idle=args.idle)

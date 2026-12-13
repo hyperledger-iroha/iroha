@@ -1,7 +1,23 @@
 //! Match stopped-validator diagnostics to the final cut verified from all four peers.
 
-use eyre::{Result, ensure};
-use norito::json::Value;
+use eyre::{Result, ensure, eyre};
+use norito::json::{self, Value};
+
+/// Accept only the daemon's terminal single-line report. An earlier JSON log entry
+/// cannot substitute for a missing or malformed terminal result.
+pub(super) fn diagnostic_report(stdout: &[u8]) -> Result<Value> {
+    let line = std::str::from_utf8(stdout)?
+        .trim_end()
+        .lines()
+        .next_back()
+        .ok_or_else(|| eyre!("missing diagnostic report"))?;
+    let report: Value = json::from_json(line)?;
+    ensure!(
+        report["tip_height"].as_u64().is_some(),
+        "diagnostic report lacks a durable height"
+    );
+    Ok(report)
+}
 
 pub(super) struct CertifiedTip {
     pub(super) height: u64,
@@ -49,6 +65,17 @@ impl CertifiedTip {
 mod tests {
     use super::*;
     use norito::json;
+
+    #[test]
+    fn only_a_terminal_report_supplies_a_durable_height() -> Result<()> {
+        let valid = b"startup\n{\"tip_height\":8}\r\n\r\n";
+        assert_eq!(diagnostic_report(valid)?["tip_height"].as_u64(), Some(8));
+        assert!(diagnostic_report(b"").is_err());
+        assert!(diagnostic_report(b"{\"tip_height\":8}\ntruncated").is_err());
+        assert!(diagnostic_report(b"{\"tip_height\":8}\n{\"log\":1}").is_err());
+        assert!(diagnostic_report(b"{\"tip_height\":null}").is_err());
+        Ok(())
+    }
 
     #[test]
     fn stopped_store_must_match_the_verified_hash_and_height() -> Result<()> {

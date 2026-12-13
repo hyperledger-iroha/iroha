@@ -13,7 +13,10 @@ use iroha_data_model::{
     Level,
     block::consensus::NexusFeeSettlementV1,
     da::{
-        ingest::{DaIngestReceipt, DaIngestRequest, DaIngestRequestIntentV1, DaPinScopeProposalV1},
+        ingest::{
+            DaIngestReceipt, DaIngestRequest, DaIngestRequestIntentV1, DaPinScopeAuthorizationV1,
+            DaPinScopeProposalV1,
+        },
         manifest::{ChunkRole, DaManifestV1},
         pin_intent::DaPinIntent,
         types::{
@@ -32,6 +35,7 @@ use iroha_data_model::{
     },
     transaction::FeePaymentIntent,
 };
+use iroha_fs::{PrivateDirectory, PublishMode};
 use iroha_model_base::{metadata::Metadata, topology::LaneId};
 use iroha_primitives::numeric::Quantity;
 use iroha_test_network::{Network, NetworkBuilder, NetworkPeer, read_on_dedicated_thread};
@@ -554,6 +558,7 @@ async fn recover_from_peer(
     peer: &NetworkPeer,
     request: &DaIngestRequest,
     receipt: &DaIngestReceipt,
+    playback: Option<&PrivateDirectory>,
 ) -> Result<()> {
     let bytes = read_committed_manifest(peer, receipt).await?;
     assert_eq!(request.norito_manifest.as_deref(), Some(bytes.as_slice()));
@@ -562,17 +567,27 @@ async fn recover_from_peer(
     assert_eq!(manifest.chunk_root, receipt.chunk_root);
     assert_eq!(manifest.blob_hash, request.payload_hash);
     let ticket = hex::encode(receipt.storage_ticket.as_bytes());
-    let source = iroha_fs::PrivateDirectory::open(
+    let source = PrivateDirectory::open(
         peer.kura_store_dir()
             .join("da_manifests/artifacts")
             .join(&ticket[..2])
-            .join(ticket)
+            .join(&ticket)
             .join("source"),
     )?;
     assert_eq!(
         source.read("manifest.blake3", 32)?.as_slice(),
         receipt.manifest_hash.as_bytes()
     );
+    // The viewer gets only the shards actually used by this recovery. Never
+    // remove or rewrite a shard in the operator's retained source directory.
+    let snapshot = playback.map(|dir| dir.create_child(&ticket)).transpose()?;
+    if let Some(dir) = &snapshot {
+        dir.write_atomic(
+            "manifest.blake3",
+            receipt.manifest_hash.as_bytes(),
+            PublishMode::CreateNew,
+        )?;
+    }
     let missing = manifest
         .chunks
         .iter()
@@ -587,10 +602,11 @@ async fn recover_from_peer(
             withheld = true;
             return Ok(None);
         }
-        let bytes = source.read(
-            format!("chunk_{:05}.bin", chunk.index),
-            chunk.length as usize,
-        )?;
+        let name = format!("chunk_{:05}.bin", chunk.index);
+        let bytes = source.read(&name, chunk.length as usize)?;
+        if let Some(dir) = &snapshot {
+            dir.write_atomic(&name, &bytes, PublishMode::CreateNew)?;
+        }
         read_parity |= chunk.parity;
         Ok(Some(bytes.to_vec()))
     })?;
@@ -599,14 +615,10 @@ async fn recover_from_peer(
     Ok(())
 }
 
-#[tokio::test]
-async fn taikai_two_operators_recover_from_surviving_custody_after_ingress_loss() -> Result<()> {
-    let Some(network) =
-        start_network_async_or_skip(streaming_network()?, "taikai_two_operators").await?
-    else {
-        return Ok(());
-    };
-    let (stream, height) = open_stream(&network).await?;
+async fn open_mirrored_stream(
+    network: &Network,
+) -> Result<(TaikaiStreamBindingV1, KeyPair, KeyPair)> {
+    let (stream, height) = open_stream(network).await?;
     let primary = &network.peers()[0];
     let secondary = &network.peers()[1];
     let first = receipt_operator()?;
@@ -647,7 +659,19 @@ async fn taikai_two_operators_recover_from_surviving_custody_after_ingress_loss(
         primary.kura_store_dir().canonicalize()?,
         secondary.kura_store_dir().canonicalize()?
     );
+    Ok((stream, first, second))
+}
 
+#[tokio::test]
+async fn taikai_two_operators_recover_from_surviving_custody_after_ingress_loss() -> Result<()> {
+    let Some(network) =
+        start_network_async_or_skip(streaming_network()?, "taikai_two_operators").await?
+    else {
+        return Ok(());
+    };
+    let (stream, first, second) = open_mirrored_stream(&network).await?;
+    let primary = &network.peers()[0];
+    let secondary = &network.peers()[1];
     let mut published = Vec::new();
     for sequence in 0..3 {
         let pair = live_pair(&network, stream, sequence, |request| {
@@ -690,12 +714,110 @@ async fn taikai_two_operators_recover_from_surviving_custody_after_ingress_loss(
             published.push((b, receipt_b));
         }
     }
-    tokio::time::timeout(timeout, primary.shutdown()).await?;
+    tokio::time::timeout(network.peer_startup_timeout(), primary.shutdown()).await?;
     assert!(!primary.is_running() && primary.process_id().await.is_none());
     for (request, receipt) in &published {
-        recover_from_peer(secondary, request, receipt).await?;
+        recover_from_peer(secondary, request, receipt, None).await?;
     }
     network.shutdown_and_release().await;
+    Ok(())
+}
+
+/// Exercise the actual CLI processes on a paid stream and give the player
+/// only the authenticated sidecars and the surviving operator's shard subset.
+#[tokio::test]
+#[ignore = "requires iroha, taikai_viewer, Python with pytest and blake3, and FFmpeg with libx264"]
+async fn taikai_mirrored_cmaf_playback_after_ingress_loss() -> Result<()> {
+    let network = start_network_async_or_skip(streaming_network()?, "taikai_mirrored_cmaf")
+        .await?
+        .ok_or_else(|| eyre!("mirrored playback requires a live four-peer network"))?;
+    let (stream, first, second) = open_mirrored_stream(&network).await?;
+    let primary = &network.peers()[0];
+    let secondary = &network.peers()[1];
+    let temp = tempfile::tempdir()?;
+    let work = PrivateDirectory::open_or_create(temp.path().canonicalize()?.join("playback"))?;
+    let driver = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../pytests/scripts/taikai_signed_playback_test.py");
+    let run = |phase: &str| {
+        let mut cmd = tokio::process::Command::new("python3");
+        cmd.arg("-B")
+            .arg(&driver)
+            .arg(phase)
+            .arg(work.path())
+            .arg(stream.transaction_hash.to_string())
+            .env_remove("PYTHONOPTIMIZE");
+        cmd
+    };
+    let config = format!(
+        "chain = {:?}\nnetwork_id = {:?}\ntorii_url = {:?}\ntorii_request_timeout_ms = 90000\n\
+         [account]\nchain_discriminant = {}\npublic_key = {:?}\nprivate_key = {:?}\n",
+        network.chain_id().to_string(),
+        network.network_id().to_string(),
+        primary.torii_url(),
+        primary.client().client().account_chain_discriminant(),
+        ALICE_KEYPAIR.public_key().to_string(),
+        ExposedPrivateKey(ALICE_KEYPAIR.private_key().clone()).try_to_multihash_string()?
+    );
+    work.write_atomic("client.toml", config.as_bytes(), PublishMode::CreateNew)?;
+    let published = run("publish")
+        .arg(first.public_key().to_string())
+        .arg(format!("{}={}", second.public_key(), secondary.torii_url()))
+        .status()
+        .await;
+    work.remove_private("client.toml")?;
+    assert!(published?.success(), "mirrored CLI publication failed");
+    tokio::time::timeout(network.peer_startup_timeout(), primary.shutdown()).await?;
+    assert!(!primary.is_running() && primary.process_id().await.is_none());
+
+    let inventory = work.create_child("inventory")?;
+    for name in ["720p", "480p"] {
+        let root = work.path().join(name);
+        let receipts = root.join("da_receipts");
+        let mut count = 0;
+        for file in fs::read_dir(root.join("da_requests"))? {
+            let path = file?.path();
+            let Some(slug) = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .and_then(|n| n.strip_suffix(".request.norito"))
+            else {
+                continue;
+            };
+            let mut request: DaIngestRequest = norito::decode_canonical(&fs::read(&path)?)?;
+            let read = |suffix: &str| fs::read(receipts.join(format!("{slug}.{suffix}.norito")));
+            let a: DaIngestReceipt = norito::decode_canonical(&read("receipt")?)?;
+            let b: DaIngestReceipt = norito::decode_canonical(&read("m1.receipt")?)?;
+            let pin: DaPinScopeAuthorizationV1 = norito::decode_canonical(&read("m1.pin")?)?;
+            let proposal = |receipt: &DaIngestReceipt| {
+                DaPinScopeProposalV1::new(
+                    pin.scope.clone(),
+                    receipt.pin_scope_commitment_digest(request.sequence),
+                )
+            };
+            assert_ne!(pin.signatures, request.pin_scope_signatures);
+            assert_eq!(request.pin_scope_signatures.len(), 1);
+            assert_eq!(pin.signatures.len(), 1);
+            iroha::da::verify_da_pin_receipt(&request, &proposal(&a), &a, first.public_key())?;
+            request.pin_scope_signatures = pin.signatures;
+            iroha::da::verify_da_pin_receipt(&request, &proposal(&b), &b, second.public_key())?;
+            recover_from_peer(secondary, &request, &b, Some(&inventory)).await?;
+            count += 1;
+        }
+        assert_eq!(count, 6);
+    }
+    tokio::time::timeout(network.peer_startup_timeout(), network.shutdown()).await?;
+    for peer in network.peers() {
+        assert!(!peer.is_running() && peer.process_id().await.is_none());
+    }
+    network.shutdown_and_release().await;
+    let played = run("playback")
+        .arg(ALICE_KEYPAIR.public_key().to_string())
+        .status()
+        .await?;
+    assert!(
+        played.success(),
+        "playback from isolated mirror shards failed"
+    );
     Ok(())
 }
 

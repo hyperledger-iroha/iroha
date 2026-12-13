@@ -16,6 +16,7 @@ use crate::{
     nexus::{FeeDebitSource, PublicLaneValidatorRecord},
 };
 use core::{fmt, num::NonZeroU64};
+use iroha_allocation::{AllocationBudget, AllocationRefusal};
 use iroha_crypto::{Hash, HashOf};
 use iroha_model_base::{
     peer::PeerId,
@@ -23,8 +24,9 @@ use iroha_model_base::{
 };
 use iroha_primitives::numeric::{Numeric, Quantity};
 use iroha_schema::IntoSchema;
+use iroha_sumeragi::message::{CodecError, Evidence as NativeEvidence};
 use norito::codec::{Decode, DecodeAll, Encode};
-use std::{string::String, vec::Vec};
+use std::{alloc::Layout, string::String, vec::Vec};
 mod context_json;
 /// Canonical genesis/handshake fingerprint projection.
 pub mod fingerprint;
@@ -365,16 +367,49 @@ pub struct Evidence {
     /// One exact canonical native evidence frame; no proposal body is permitted.
     pub native: Vec<u8>,
 }
+
+/// Native evidence syntax or original pair-comparison allocation failure.
+#[derive(Debug, thiserror::Error)]
+pub enum EvidenceFrameError {
+    /// Original protocol, decoder or physical allocator verdict.
+    #[error(transparent)]
+    Codec(#[from] CodecError),
+    /// The original pool refused one exact bounded artifact frame.
+    #[error(transparent)]
+    Admission(#[from] AllocationRefusal),
+}
+
 impl Evidence {
     /// Canonicalize paired original artifacts and retain their bounded native frame.
     ///
     /// # Errors
     /// Native shape, bound or canonical serialization failure.
-    pub fn from_native(
-        native: &iroha_sumeragi::message::Evidence,
-    ) -> Result<Self, iroha_sumeragi::message::CodecError> {
+    pub fn from_native(native: &NativeEvidence) -> Result<Self, CodecError> {
+        Self::encode_ordered(native, |_| Ok(()))
+    }
+
+    /// Canonicalize a native proof with the original pool funding both complete
+    /// comparison frames. The returned wire bytes require their own custody.
+    ///
+    /// # Errors
+    /// Preserves the native codec verdict or original output admission refusal.
+    pub fn from_native_in(
+        native: &NativeEvidence,
+        pool: &AllocationBudget,
+    ) -> Result<Self, EvidenceFrameError> {
+        Self::encode_ordered(native, |layout| {
+            pool.try_reserve(layout).map_err(Into::into)
+        })
+    }
+
+    fn encode_ordered<Owner, E: From<CodecError>>(
+        native: &NativeEvidence,
+        admit: impl Fn(Layout) -> Result<Owner, E>,
+    ) -> Result<Self, E> {
+        native.check_limits()?;
+        // TODO(S8): fund the borrowed native graph's canonical copy and final wire.
         let mut canonical = native.clone();
-        Self::canonicalize_pairs(&mut canonical)?;
+        Self::canonicalize_pairs(&mut canonical, admit)?;
         Ok(Self {
             native: canonical.encode()?,
         })
@@ -384,36 +419,49 @@ impl Evidence {
     ///
     /// # Errors
     /// Malformed framing, oversized artifacts, proposal bodies or noncanonical order.
-    pub fn decode_native(
-        &self,
-    ) -> Result<iroha_sumeragi::message::Evidence, iroha_sumeragi::message::CodecError> {
+    pub fn decode_native(&self) -> Result<NativeEvidence, CodecError> {
         Self::decode_native_frame(self.native_frame())
     }
 
     /// Decode borrowed original frame bytes through the sole canonical proof validator.
     ///
-    /// This creates no replacement owned Evidence or source buffer. Decoded native
-    /// artifacts and pair-comparison scratch keep their existing independent custody.
+    /// This creates no replacement owned Evidence, source buffer or cloned proof.
     /// Historical signer authority is not supplied by this syntax operation.
     ///
     /// # Errors
     /// Preserves the same bounded framing, artifact and pair-order error as `decode_native`.
-    pub fn decode_native_frame(
+    pub fn decode_native_frame(bytes: &[u8]) -> Result<NativeEvidence, CodecError> {
+        Self::decode_ordered(bytes, |_| Ok(()))
+    }
+
+    /// Validate a borrowed frame with both exact pair-order outputs held by
+    /// the original pool. Decoded native artifacts require separate custody.
+    ///
+    /// # Errors
+    /// Preserves the native codec verdict or original output admission refusal.
+    pub fn decode_native_frame_in(
         bytes: &[u8],
-    ) -> Result<iroha_sumeragi::message::Evidence, iroha_sumeragi::message::CodecError> {
-        // Enter before native decoding, cloning or pair comparison. Nested
+        pool: &AllocationBudget,
+    ) -> Result<NativeEvidence, EvidenceFrameError> {
+        Self::decode_ordered(bytes, |layout| pool.try_reserve(layout).map_err(Into::into))
+    }
+
+    fn decode_ordered<Owner, E: From<CodecError>>(
+        bytes: &[u8],
+        admit: impl Fn(Layout) -> Result<Owner, E>,
+    ) -> Result<NativeEvidence, E> {
+        // Enter before native decoding or pair comparison. Nested
         // canonical kernels capture their original causes within this same root;
         // preserving this typed result also preserves structural error categories.
-        // TODO: fund the complete decoded graph, clone and pair-encoding scratch.
+        // TODO(S8): fund the complete decoded native graph and its controls.
         norito::core::classify_decode_attempt(|| {
             Ok((|| {
-                let native = iroha_sumeragi::message::Evidence::decode(bytes)?;
-                let mut canonical = native.clone();
-                Self::canonicalize_pairs(&mut canonical)?;
-                if canonical != native {
-                    return Err(iroha_sumeragi::message::CodecError::Norito(
+                let mut native = NativeEvidence::decode(bytes)?;
+                if Self::canonicalize_pairs(&mut native, admit)? {
+                    return Err(CodecError::Norito(
                         "native evidence artifact pair is not in canonical frame order".into(),
-                    ));
+                    )
+                    .into());
                 }
                 Ok(native)
             })())
@@ -427,70 +475,78 @@ impl Evidence {
         &self.native
     }
 
-    fn canonicalize_pairs(
-        native: &mut iroha_sumeragi::message::Evidence,
-    ) -> Result<(), iroha_sumeragi::message::CodecError> {
-        use iroha_sumeragi::message::{CodecError, Evidence as NativeEvidence};
-        fn order<T: norito::NoritoSerialize>(
+    // Both callers have checked native artifact bounds. Return whether the
+    // input was reversed so decoding can reject it without a second graph.
+    fn canonicalize_pairs<Owner, E: From<CodecError>>(
+        native: &mut NativeEvidence,
+        admit: impl Fn(Layout) -> Result<Owner, E>,
+    ) -> Result<bool, E> {
+        fn order<T: norito::NoritoSerialize, Owner, E: From<CodecError>>(
             first: &mut T,
             second: &mut T,
-        ) -> Result<(), CodecError> {
-            let left = canonical_pair_frame(first)?;
-            let right = canonical_pair_frame(second)?;
-            if left > right {
+            admit: impl Fn(Layout) -> Result<Owner, E>,
+        ) -> Result<bool, E> {
+            let left = canonical_pair_frame(first, &admit)?;
+            let right = canonical_pair_frame(second, admit)?;
+            let reversed = left.as_slice() > right.as_slice();
+            if reversed {
                 core::mem::swap(first, second);
             }
-            Ok(())
+            Ok(reversed)
         }
-        native.check_limits()?;
         match native {
             NativeEvidence::ProposalEquivocation(first, second) => {
-                order(first.as_mut(), second.as_mut())
+                order(first.as_mut(), second.as_mut(), admit)
             }
-            NativeEvidence::VoteEquivocation(first, second) => order(first, second),
+            NativeEvidence::VoteEquivocation(first, second) => order(first, second, admit),
             NativeEvidence::TimeoutEquivocation(first, second) => {
-                order(first.as_mut(), second.as_mut())
+                order(first.as_mut(), second.as_mut(), admit)
             }
-            NativeEvidence::ConflictingCertificates(first, second) => order(first, second),
-            NativeEvidence::InvalidProposal { .. } => Ok(()),
+            NativeEvidence::ConflictingCertificates(first, second) => order(first, second, admit),
+            NativeEvidence::InvalidProposal { .. } => Ok(false),
         }
     }
 }
 // One canonical pair-order writer. The original fixed flags, schema, header,
 // padding and checksum are unchanged; the exact counted output is fallible.
-// TODO: retain these actual output allocations in the operation's finite pool.
-fn canonical_pair_frame<T: norito::NoritoSerialize>(
+fn canonical_pair_frame<T: norito::NoritoSerialize, Owner, E: From<CodecError>>(
     value: &T,
-) -> Result<Vec<u8>, iroha_sumeragi::message::CodecError> {
-    use iroha_sumeragi::message::{CodecError, MAX_EVIDENCE_FRAME_BYTES};
-    use norito::core::BoundedEncodeError;
+    admit: impl FnOnce(Layout) -> Result<Owner, E>,
+) -> Result<norito::core::BoundedFrame<Owner>, E> {
+    use iroha_sumeragi::message::MAX_EVIDENCE_FRAME_BYTES;
+    use norito::core::{BoundedEncodeError, BoundedFrameError, to_bytes_bounded_with_admission};
     norito::core::classify_decode_attempt(|| {
         let _flags = norito::core::DecodeFlagsGuard::enter(norito::core::default_encode_flags());
-        match norito::core::to_bytes_bounded(value, MAX_EVIDENCE_FRAME_BYTES) {
-            Ok(bytes) => Ok(Ok(bytes)),
-            Err(BoundedEncodeError::FrameTooLarge {
+        let error = match to_bytes_bounded_with_admission(value, MAX_EVIDENCE_FRAME_BYTES, admit) {
+            Ok(bytes) => return Ok(Ok(bytes)),
+            Err(BoundedFrameError::Admission(error)) => return Ok(Err(error)),
+            Err(BoundedFrameError::Encoding(error)) => error,
+        };
+        match error {
+            BoundedEncodeError::FrameTooLarge {
                 encoded_bytes,
                 max_bytes,
-            }) => Ok(Err(CodecError::TooLarge {
+            } => Ok(Err(CodecError::TooLarge {
                 len: encoded_bytes,
                 max: max_bytes,
-            })),
-            Err(BoundedEncodeError::AllocationFailed { bytes }) => {
+            }
+            .into())),
+            BoundedEncodeError::AllocationFailed { bytes } => {
                 // The bounded writer attempted this exact original layout.
                 // Its checked protocol cap fits u64 on every supported target.
                 Err(norito::Error::AllocationFailed {
                     bytes: bytes as u64,
                 })
             }
-            Err(BoundedEncodeError::Serialization(error)) => Err(error),
+            BoundedEncodeError::Serialization(error) => Err(error),
         }
     })
     .map_err(CodecError::from)?
 }
 
 #[derive(Decode, DeriveJsonDeserialize)]
-#[norito(deny_unknown_fields)]
-struct EvidenceWire {
+#[norito(deny_unknown_fields, decode_fields)]
+pub(crate) struct EvidenceWire {
     native: Vec<u8>,
 }
 impl<'de> norito::core::DeserializePayload<'de> for Evidence {

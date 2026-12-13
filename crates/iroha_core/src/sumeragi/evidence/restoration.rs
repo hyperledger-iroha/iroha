@@ -150,9 +150,7 @@ impl RestorationRead {
             frame
                 .append(proof.native_frame())
                 .map_err(|_| EvidencePreparationError::Invariant)?;
-            let native = proof
-                .decode_native()
-                .map_err(EvidenceAdmissionError::from)?;
+            let native = Evidence::decode_native_frame_in(frame.as_slice(), budget)?;
             let height = super::super::evidence_history::subject(&native).1;
             lanes
                 .try_push(RestoredLane {
@@ -287,6 +285,7 @@ pub(super) fn validate(state: &State) -> Result<(), EvidenceAdmissionError> {
             .restore
             .as_ref()
             .expect("same verified original lane proofs"),
+        state.evidence_preparation_budget(),
     );
     let result =
         if crate::state::is_stable_state_view_generation(generation, state.state_view_generation())

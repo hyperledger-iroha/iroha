@@ -819,6 +819,57 @@ fn padded_chain(effective: u64) -> MaskChainV1 {
 }
 
 #[test]
+fn private_settlement_padding_requires_the_selected_writers_and_governance_permission() {
+    use crate::smartcontracts::isi::execute_borrowed_instruction;
+    use iroha_data_model::isi::private_settlement::{
+        ActivatePaddedPrivateSettlementPoolV1, RotatePaddedPrivateSettlementPoolPolicyV1,
+    };
+
+    let first = restricted_governance(&audit_policy(1, KIB4), 1, 2);
+    let second = restricted_governance(&audit_policy(2, KIB16), 2, 3);
+    let activate = ActivatePaddedPrivateSettlementPoolV1 {
+        activation: activation(&first),
+        capsule_padding: KIB4,
+    };
+    let rotate = RotatePaddedPrivateSettlementPoolPolicyV1 {
+        rotation: rotation(&first, &second),
+        capsule_padding: KIB16,
+    };
+    let baseline = MaskChainV1::new(PrivateSettlementPolicyV1::protocol_default());
+    let mut block = baseline.state.block(header(2));
+    let mut tx = block.transaction();
+    tx.world
+        .add_account_permission(&ALICE_ID, Permission::from(CanEnactGovernance));
+    assert!(execute_borrowed_instruction(&activate.clone().into(), &ALICE_ID, &mut tx).is_err());
+    assert!(tx.world.private_settlement_governance.is_empty());
+    assert!(tx.world.private_settlement_padding.is_empty());
+    drop(tx);
+    drop(block);
+
+    let chain = padded_chain(4);
+    for (height, instruction) in [(2, activate.into()), (3, rotate.into())] {
+        let mut block = chain.state.block(header(height));
+        let mut tx = block.transaction();
+        let before = tx.world.private_settlement_padding.len();
+        assert!(
+            execute_borrowed_instruction(&instruction, &iroha_test_samples::BOB_ID, &mut tx)
+                .is_err()
+        );
+        assert_eq!(tx.world.private_settlement_padding.len(), before);
+        tx.world
+            .add_account_permission(&ALICE_ID, Permission::from(CanEnactGovernance));
+        execute_borrowed_instruction(&instruction, &ALICE_ID, &mut tx).unwrap();
+        assert_eq!(tx.world.private_settlement_padding.len(), before + 1);
+        tx.apply();
+        block.commit_world_overlay_for_testing().unwrap();
+    }
+    assert_eq!(
+        chain.governance().governance_digest,
+        second.governance_digest
+    );
+}
+
+#[test]
 fn private_settlement_padding_activation_at_boundary_and_exact_retry() {
     use crate::smartcontracts::isi::execute_borrowed_instruction;
     use iroha_data_model::isi::private_settlement::ActivatePaddedPrivateSettlementPoolV1;

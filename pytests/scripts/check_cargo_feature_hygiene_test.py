@@ -1178,6 +1178,27 @@ def test_repository_model_dependency_closure_excludes_storage() -> None:
     ) == []
 
 
+def test_round_trace_examples_require_the_opt_in_simulator() -> None:
+    document = _guarded_document("iroha_sumeragi")
+    assert "sim" not in document["features"]["default"]
+    examples = {target["name"]: target for target in document.get("example", [])}
+    for name in ("makoto_round_core_traces", "makoto_round_driver_traces"):
+        assert name in examples
+        assert examples[name]["required-features"] == ["sim"]
+
+
+def test_orchestrator_fetches_have_manifest_and_chunk_types_without_cli_tools() -> None:
+    document = _guarded_document("sorafs_orchestrator")
+    dependencies = document["dependencies"]
+    cli = document["features"]["cli-orchestrator"]
+    for name in ("sorafs_manifest", "sorafs_chunker"):
+        assert not dependencies[name].get("optional", False)
+        assert f"dep:{name}" not in cli
+    for name in ("iroha_version", "sha3"):
+        assert dependencies[name].get("optional") is True
+        assert f"dep:{name}" in cli
+
+
 def test_cli_runtime_features_are_mandatory_normal_dependencies() -> None:
     document = _guarded_document("iroha_cli_lib")
     assert _guarded_errors("iroha_cli_lib", document) == []

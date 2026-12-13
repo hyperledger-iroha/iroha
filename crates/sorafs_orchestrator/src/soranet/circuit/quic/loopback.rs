@@ -185,6 +185,7 @@ impl Listener {
 fn target(entry: &Listener) -> RelayTarget {
     RelayTarget {
         relay_id: [1; 32],
+        admission: None,
         endpoint: RelayEndpointV2 {
             quic_multiaddr: entry.address(),
             tls_server_name: entry.name.clone(),
@@ -267,6 +268,75 @@ async fn a_writer_poll_cannot_steal_the_pending_readers_deadline() {
     })
     .await
     .expect("reader missed its deadline wakeup");
+}
+
+#[tokio::test]
+async fn repeated_reads_after_a_reset_never_signal_successful_completion() {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let entry = Listener::new(1);
+        let connector = entry.leaf.connector(&outbound());
+        let (stream, peer) = tokio::join!(entry.dial(&connector, target(&entry)), async {
+            entry.socket.accept().await.unwrap().await.unwrap()
+        });
+        let mut stream = stream.unwrap();
+        stream.write_all(b"a").await.unwrap();
+        stream.shutdown().await.unwrap();
+        let (mut send, mut recv) = peer.accept_bi().await.unwrap();
+        assert_eq!(recv.read_to_end(1).await.unwrap(), b"a");
+        let code = quinn::VarInt::from_u32(42);
+        send.reset(code).unwrap();
+
+        // Quinn can report EOF after delivering the reset once. The adapter
+        // must retain the failure even though the request FIN was acknowledged.
+        let mut byte = [0];
+        for _ in 0..2 {
+            let error = stream.read(&mut byte).await.unwrap_err();
+            assert_eq!(error.kind(), ErrorKind::ConnectionReset);
+            assert!(matches!(
+                error.get_ref().and_then(|e| e.downcast_ref::<quinn::ReadError>()),
+                Some(quinn::ReadError::Reset(actual)) if *actual == code
+            ));
+        }
+        drop(stream);
+        assert!(
+            matches!(peer.closed().await, quinn::ConnectionError::ApplicationClosed(close)
+            if close.error_code == 1_u32.into() && close.reason.is_empty())
+        );
+    })
+    .await
+    .expect("reset did not close the connection");
+}
+
+#[tokio::test]
+async fn cancellation_waiting_for_stream_credit_closes_as_incomplete() {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let entry = Listener::new(1);
+        let mut transport = ordered_transport();
+        Arc::get_mut(&mut transport)
+            .unwrap()
+            .max_concurrent_bidi_streams(0_u32.into());
+        let mut server = entry.leaf.server.clone();
+        server.transport_config(transport);
+        entry.socket.set_server_config(Some(server));
+        let connector = entry.leaf.connector(&outbound());
+        let mut dial = Box::pin(entry.dial(&connector, target(&entry)));
+        let peer = tokio::select! {
+            _ = &mut dial => panic!("dial completed without stream credit"),
+            peer = async { entry.socket.accept().await.unwrap().await.unwrap() } => peer,
+        };
+
+        // The peer has completed TLS. Poll again to reach the blocked open_bi
+        // before cancelling the dial, without relying on a timer or a sleep.
+        assert!(futures::poll!(&mut dial).is_pending());
+        drop(dial);
+        assert!(
+            matches!(peer.closed().await, quinn::ConnectionError::ApplicationClosed(close)
+            if close.error_code == 1_u32.into() && close.reason.is_empty())
+        );
+        assert_eq!(peer.stats().frame_rx.stream, 0);
+    })
+    .await
+    .expect("cancelled stream opening did not close the connection");
 }
 
 #[tokio::test]

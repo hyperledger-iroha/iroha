@@ -17,12 +17,12 @@ use sorafs_car::{
 use sorafs_manifest::{BLAKE3_256_MULTIHASH_CODE, DagCodecId, ManifestBuilder, ManifestV1};
 use sorafs_node::{
     FinalizedProviderIngestAuthorizationV1, NodeHandle, ProviderIngestAuthenticatedSourceFetchV1,
-    ProviderIngestSourceRequestV1, config::StorageConfig,
+    ProviderIngestLocalStorageV1, ProviderIngestSourceRequestV1, config::StorageConfig,
 };
-use std::{convert::Infallible, io::Read as _};
+use std::convert::Infallible;
 use tokio::net::TcpListener;
 
-use crate::sorafs_provider_ingest_runtime::native_software::assigned_source_for_testing;
+use crate::sorafs_provider_ingest_runtime::native_software::native_ingest_for_testing;
 
 const PAYLOAD: &[u8] = b"One intact SoraFS replica restores another provider's lost copy.";
 
@@ -171,6 +171,13 @@ pub(super) fn pull(
     };
     let spare = ProviderId::new(expected.target_provider);
     let state = Arc::clone(chain.state());
+    let dir = tempfile::tempdir().unwrap();
+    let config = StorageConfig::builder()
+        .enabled(true)
+        .provider_id(Some(spare))
+        .data_dir(dir.path().canonicalize().unwrap().join("spare"))
+        .build();
+    let node = NodeHandle::try_new(config).unwrap();
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -179,59 +186,50 @@ pub(super) fn pull(
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let origin = format!("http://{}/", listener.local_addr().unwrap());
             let task = tokio::spawn(serve(listener, Arc::clone(&state), expected, header));
-            let source = assigned_source_for_testing(
-                Arc::clone(&state),
+            let (source, storage) = native_ingest_for_testing(
+                state,
+                node.clone(),
                 spare,
                 key(4),
                 [(hex::encode(expected.source_provider), origin)].into(),
             );
+            assert!(
+                storage
+                    .verify_existing(authorization.clone(), None)
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
             let peers = source.recovery_sources(authorization.clone()).await;
             assert_eq!(peers, [expected.source_provider]);
-            let request = ProviderIngestSourceRequestV1::new(authorization, peers, None).unwrap();
-            let mut fetched = source.fetch(request).await.unwrap();
-            let stored = tokio::task::spawn_blocking(move || {
-                let dir = tempfile::tempdir().unwrap();
-                let config = StorageConfig::builder()
-                    .enabled(true)
-                    .provider_id(Some(spare))
-                    .data_dir(dir.path().canonicalize().unwrap().join("spare"))
-                    .build();
-                let node = NodeHandle::try_new(config).unwrap();
-                let id = node
-                    .ingest_manifest_guarded(
-                        &fetched.manifest,
-                        &fetched.plan,
-                        &mut fetched.reader,
-                        &mut |reader| {
-                            assert_eq!(reader.read(&mut [0; 1]).unwrap(), 0);
-                            authorize_provider_source_v1(
-                                &state.view(),
-                                &account(4),
-                                &expected,
-                                wall_ms().unwrap() / 1_000,
-                            )
-                            .unwrap();
-                            Ok(())
-                        },
-                    )
-                    .unwrap();
-                assert_eq!(id, hex::encode(expected.manifest_digest));
-                assert_eq!(
-                    node.storage()
-                        .unwrap()
-                        .read_chunk_at(&id, 0)
-                        .unwrap()
-                        .unwrap(),
-                    PAYLOAD
-                );
-                (node, dir)
-            })
-            .await
-            .unwrap();
+            let request =
+                ProviderIngestSourceRequestV1::new(authorization.clone(), peers, None).unwrap();
+            let fetched = source.fetch(request).await.unwrap();
+            let stored = storage
+                .store(authorization.clone(), None, fetched)
+                .await
+                .unwrap();
+            assert_eq!(stored.manifest_id(), hex::encode(expected.manifest_digest));
+            assert_eq!(
+                storage
+                    .verify_existing(authorization, None)
+                    .await
+                    .unwrap()
+                    .as_ref(),
+                Some(&stored)
+            );
+            assert_eq!(
+                node.storage()
+                    .unwrap()
+                    .read_chunk_at(stored.manifest_id(), 0)
+                    .unwrap()
+                    .unwrap(),
+                PAYLOAD
+            );
             tokio::time::timeout(Duration::from_secs(5), task)
                 .await
                 .unwrap()
                 .unwrap();
-            stored
+            (node, dir)
         })
 }

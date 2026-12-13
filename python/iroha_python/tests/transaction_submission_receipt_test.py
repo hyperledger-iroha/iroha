@@ -8,6 +8,7 @@ from typing import Any
 from unittest.mock import Mock
 
 import pytest
+import requests
 from iroha_torii_client.errors import ToriiError
 
 from iroha_python import ToriiClient
@@ -82,6 +83,124 @@ def test_transaction_submission_accepts_header_only_acknowledgment(monkeypatch, 
         response.headers["Preference-Applied"] = "return=minimal"
     client, _ = _client(response, monkeypatch)
     assert client.submit_transaction(WIRE) is None
+
+
+@pytest.mark.parametrize("with_receipt", [False, True])
+def test_transaction_submission_requires_exact_declared_length(monkeypatch, with_receipt):
+    response = _response(transaction_receipt_fixture()["receipt"] if with_receipt else None)
+    response.headers["Content-Length"] = str(len(response.content) + 1)
+    response.close = Mock()
+    client, session = _client(response, monkeypatch)
+    with pytest.raises(RuntimeError, match="Content-Length"):
+        client.submit_transaction_envelope_and_wait(
+            SimpleNamespace(signed_transaction_versioned=WIRE, hash=HASH), max_attempts=1
+        )
+    response.close.assert_called_once()
+    assert [call["method"] for call in session.calls] == ["POST"]
+
+
+@pytest.mark.parametrize("invalid", ["endpoint", "redirect", "encoding", "identities"])
+def test_transaction_submission_checks_acknowledgment_before_reading(monkeypatch, invalid):
+    response = _response()
+    if invalid == "endpoint":
+        response.url = "https://other.example/v1/pipeline/transactions"
+    elif invalid == "redirect":
+        response.history = [StubResponse(307)]
+    elif invalid == "encoding":
+        response.headers["Content-Encoding"] = "gzip"
+    elif invalid == "identities":
+        response.headers[IDENTITIES[0]] = OTHER_HASH
+    response.close = Mock()
+    response.iter_content = Mock(side_effect=AssertionError("invalid response body was read"))
+    client, session = _client(response, monkeypatch)
+    with pytest.raises(RuntimeError):
+        client.submit_transaction(WIRE)
+    response.close.assert_called_once()
+    response.iter_content.assert_not_called()
+    assert [call["method"] for call in session.calls] == ["POST"]
+
+
+def test_transaction_submission_matches_prepared_url_and_uncompressed_length(monkeypatch):
+    response = _response(transaction_receipt_fixture()["receipt"])
+    response.url = "https://torii.example/v1/pipeline/transactions"
+    response.headers.update({"Content-Length": str(len(response.content)), "Content-Encoding": "identity"})
+    session = RecordingSession(response)
+    client = ToriiClient("https://TORII.EXAMPLE/", session=session, chain_discriminant=753)
+    monkeypatch.setattr(client, "_ensure_data_model_validation", lambda: None)
+    assert client.submit_transaction(WIRE) == transaction_receipt_fixture()["receipt"]
+    assert session.calls[0]["headers"]["Accept-Encoding"] == "identity"
+
+
+def test_transaction_submission_matches_session_query_on_the_wire(monkeypatch):
+    with requests.Session() as session:
+        session.trust_env = False
+        session.params = {"tag": "one + two", "filter": iter(["a", "b"]), "skip": None}
+        client = ToriiClient("https://TORII.EXAMPLE", session=session, chain_discriminant=753)
+        monkeypatch.setattr(client, "_ensure_data_model_validation", lambda: None)
+
+        def acknowledge(request, **kwargs):
+            response = _response()
+            response.request = request
+            response.url = request.url
+            return response
+
+        send = Mock(side_effect=acknowledge)
+        monkeypatch.setattr(session.get_adapter("https://torii.example"), "send", send)
+        assert client.submit_transaction(WIRE) is None
+        send.assert_called_once()
+        request = send.call_args.args[0]
+        assert request.url == (
+            "https://torii.example/v1/pipeline/transactions?tag=one+%2B+two&filter=a&filter=b"
+        )
+        assert request.body == WIRE
+
+
+def test_transaction_submission_checks_adapter_for_the_effective_query(monkeypatch):
+    client, session = _client(_response(), monkeypatch)
+    session.params = {"tag": "one + two"}
+    session.mount(
+        "https://torii.example/v1/pipeline/transactions?tag=one+%2B+two",
+        requests.adapters.HTTPAdapter(max_retries=2),
+    )
+    with pytest.raises(ValueError, match="adapter retries"):
+        client.submit_transaction(WIRE)
+    assert session.calls == []
+
+
+@pytest.mark.parametrize("source", ["auth", "hook", "cookies", "headers"])
+def test_transaction_submission_rechecks_session_after_preflight(monkeypatch, source):
+    client, session = _client(_response(), monkeypatch)
+
+    def change_session():
+        if source == "auth":
+            session.auth = requests.auth.HTTPDigestAuth("test", "test")
+        elif source == "hook":
+            session.hooks["response"].append(Mock())
+        elif source == "cookies":
+            session.cookies.set("session", "test")
+        else:
+            session.headers["Authorization"] = "Bearer test"
+
+    monkeypatch.setattr(client, "_ensure_data_model_validation", change_session)
+    with pytest.raises(ValueError, match=r"session\.(auth|cookies|headers)|response hooks"):
+        client.submit_transaction(WIRE)
+    assert session.calls == []
+
+
+@pytest.mark.parametrize("code", [202, 400])
+def test_transaction_submission_checks_query_before_decoding_any_outcome(monkeypatch, code):
+    response = _response()
+    response.status_code = code
+    response.url = "https://torii.example/v1/pipeline/transactions?tag=other"
+    response.close = Mock()
+    response.iter_content = Mock(side_effect=AssertionError("misrouted body was read"))
+    client, session = _client(response, monkeypatch)
+    session.params = {"tag": "expected"}
+    with pytest.raises(RuntimeError, match="pipeline endpoint"):
+        client.submit_transaction(WIRE)
+    response.close.assert_called_once()
+    response.iter_content.assert_not_called()
+    assert len(session.calls) == 1
 
 
 @pytest.mark.parametrize("wait", [False, True])

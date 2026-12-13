@@ -51,12 +51,10 @@ fn check_linked(
     ensure!(receipt.original().settlement_id() != receipt.reverse().settlement_id());
     ensure!(receipt.reverse().settlement_id().owner() == recipient);
     let SettlementDetails::Atomic(reverse) = &receipt.reverse().settlement().details else {
-        return Err(eyre!(
-            "verified full return lost its atomic settlement details"
-        ));
+        return Err(eyre!("verified return lost its atomic settlement details"));
     };
     let [movement] = reverse.movements.as_slice() else {
-        return Err(eyre!("full return must have exactly one reverse movement"));
+        return Err(eyre!("return must have exactly one reverse movement"));
     };
     ensure!(
         movement.source == AssetId::of(principal(), recipient.clone())
@@ -145,10 +143,9 @@ fn paid_partial_return_recovers_remaining_principal_without_new_effect() -> Resu
 }
 
 fn run_return(amount: u32, label: &'static str) -> Result<()> {
-    let remaining = 250_000 - amount;
     let authorize = |original| -> Result<NativePaymentReturnRequest> {
         let expiry = NonZeroU64::new(102).unwrap();
-        if remaining == 0 {
+        if amount == 250_000 {
             Ok(NativePaymentFullReturnRequest::new(original, expiry, return_fee())?.into())
         } else {
             Ok(NativePaymentPartialReturnRequest::new(
@@ -170,7 +167,7 @@ fn run_return(amount: u32, label: &'static str) -> Result<()> {
         )),
         label,
     )?
-    .ok_or_else(|| eyre!("required four-process full-return acceptance cannot skip startup"))?;
+    .ok_or_else(|| eyre!("required four-process return acceptance cannot skip startup"))?;
     let result = (|| -> Result<()> {
         ensure!(network.validators().len() == 4 && network.topology_entries().len() == 4);
         let pids = rt.block_on(async {
@@ -233,8 +230,14 @@ fn run_return(amount: u32, label: &'static str) -> Result<()> {
         rt.block_on(network.ensure_blocks(2))?;
         rt.block_on(wait_for_applied_height(&network, 2))?;
         check_balances(&network, &payer, &recipient, 0)?;
-        let original_context =
-            rt.block_on(allowance::audit(&network, &paid.receipt, 2, 250_000, true))?;
+        let original_context = rt.block_on(allowance::audit(
+            &network,
+            allowance::Phase::BeforeRestart,
+            allowance::Expected::BeforeReturn {
+                original: &paid.receipt,
+                amount,
+            },
+        ))?;
         ensure!(original_context == paid.receipt.context_id());
         let original_hash = paid.receipt.transaction_hash();
         let original_receipt = paid.receipt.settlement().clone();
@@ -275,10 +278,11 @@ fn run_return(amount: u32, label: &'static str) -> Result<()> {
         check_balances(&network, &payer, &recipient, amount)?;
         let live_context = rt.block_on(allowance::audit(
             &network,
-            returned.receipt.original(),
-            3,
-            remaining,
-            true,
+            allowance::Phase::BeforeRestart,
+            allowance::Expected::Returned {
+                linked: &returned.receipt,
+                amount,
+            },
         ))?;
         ensure!(original_context == returned.receipt.original().context_id());
         ensure!(live_context == returned.receipt.reverse().context_id());
@@ -360,10 +364,11 @@ fn run_return(amount: u32, label: &'static str) -> Result<()> {
             live_context
                 == rt.block_on(allowance::audit(
                     &network,
-                    recovered.original(),
-                    3,
-                    remaining,
-                    true
+                    allowance::Phase::AfterRestart,
+                    allowance::Expected::Returned {
+                        linked: &recovered,
+                        amount
+                    }
                 ))?
         );
         ensure!(

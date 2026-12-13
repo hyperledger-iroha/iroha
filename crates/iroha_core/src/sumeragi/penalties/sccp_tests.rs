@@ -120,7 +120,7 @@ fn sccp_penalty_uses_captured_tuple_start_and_record_delay_without_generation_or
             &mut tx,
             &NposConsensusEffects {
                 parent_service_commit_qc: None,
-                evidence_admissions: Vec::new(),
+                evidence_admissions: Default::default(),
                 penalty_actions: iroha_data_model::consensus::NposPenaltyActions::from_untrusted(
                     actions.as_slice().to_vec(),
                 ),
@@ -391,7 +391,7 @@ fn sccp_penalty_later_sink_failure_rolls_back_slash_and_applied_marker() {
     let mut proposal = iroha_data_model::block::builder::BlockBuilder::new(penalty_header(2));
     proposal.set_npos_consensus_effects(Some(NposConsensusEffects {
         parent_service_commit_qc: None,
-        evidence_admissions: Vec::new(),
+        evidence_admissions: Default::default(),
         penalty_actions: iroha_data_model::consensus::NposPenaltyActions::from_untrusted(
             actions.as_slice().to_vec(),
         ),
@@ -429,7 +429,7 @@ fn sccp_penalty_later_sink_failure_rolls_back_slash_and_applied_marker() {
             &mut block,
             &NposConsensusEffects {
                 parent_service_commit_qc: None,
-                evidence_admissions: Vec::new(),
+                evidence_admissions: Default::default(),
                 penalty_actions: iroha_data_model::consensus::NposPenaltyActions::from_untrusted(
                     actions.as_slice().to_vec()
                 )
@@ -601,7 +601,7 @@ fn sccp_penalty_late_marker_refusal_rolls_back_prior_child_monetary_effects() {
             &mut tx,
             &NposConsensusEffects {
                 parent_service_commit_qc: None,
-                evidence_admissions: Vec::new(),
+                evidence_admissions: Default::default(),
                 penalty_actions: iroha_data_model::consensus::NposPenaltyActions::from_untrusted(
                     actions.as_slice().to_vec(),
                 ),

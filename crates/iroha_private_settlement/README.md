@@ -89,9 +89,12 @@ on the first call only. `pool_cursor` reports the last durable position.
 and replay the missing suffix before spending. Keep the finality trust source,
 wallet key and any outstanding workflow records independently recoverable.
 
-`stage_received` selects a positive note by its public output commitment and
-hands the signing callback the derived audit openings and nullifiers. The
-callback returns the signed terms and outputs. Membership paths and input
+`stage_received` selects one positive note by its public output commitment.
+Before invoking the signing callback it checks the original reservation,
+the amount including reimbursement and both nullifiers at the selected cut.
+The callback receives derived audit openings and nullifiers and returns the
+signed terms and outputs. An exact retry reopens the original authorization
+without asking the controller to sign again. Membership paths and input
 secrets stay in native custody. To retain payer change, initialize the pool
 checkpoint and bind the change keys with `watch_outputs` after staging and
 before reservation by the prover. Verified settlement updates the checkpoint,

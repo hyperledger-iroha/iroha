@@ -171,9 +171,22 @@ fn policy() -> SumeragiLanePolicy {
     }
 }
 
+pub(in crate::sumeragi) use paid_quantity_source::{assert_original_burn, paid_instruction};
+
+/// Drive closure and successor certification with genuine paid global inputs.
+pub(in crate::sumeragi) fn advance_retirement(chain: &mut CertifiedTestChain) {
+    let work = paid_instruction(
+        chain,
+        &other_user(),
+        Log::new(Level::INFO, "retirement progress".to_owned()).into(),
+        GENESIS_MS + chain.height() - 1,
+    );
+    assert_eq!(chain.commit(vec![work]), [true]);
+}
+
 /// Two nodes apply the same signed lane input. The follower obtains the immutable
 /// certified frame before replay and never submits the transaction.
-pub(in crate::sumeragi::lanes) fn retirement_fixture() -> (
+pub(in crate::sumeragi) fn retirement_fixture() -> (
     CertifiedTestChain,
     CertifiedTestChain,
     Arc<super::super::registry::LaneStores>,
@@ -183,7 +196,18 @@ pub(in crate::sumeragi::lanes) fn retirement_fixture() -> (
     let mut key = None;
     let mut start = || {
         Fixture::start_with_policy_and_configure(policy(), |config| {
-            key = Some(config.genesis_key.clone());
+            let governor = config.genesis_key.clone();
+            key = Some(governor.clone());
+            paid_quantity_source::configure_paid_accounts(
+                config,
+                [lane_user(), other_user(), governor],
+            );
+            crate::runtime::activate_additions_for_testing(
+                &config.world,
+                crate::runtime::catalog::additions::RUNTIME_LIFECYCLE.module,
+            )
+            .unwrap();
+            crate::runtime::keyed_state::install_for_test(&mut config.world);
             config.world.account_permissions.insert(
                 AccountId::new(config.genesis_key.public_key().clone()),
                 BTreeSet::from([iroha_data_model::Permission::from(
@@ -194,16 +218,18 @@ pub(in crate::sumeragi::lanes) fn retirement_fixture() -> (
     };
     let mut source = start();
     let mut recovery = start();
-    source.chain.commit(Vec::new());
-    source.chain.commit(Vec::new());
+    advance_retirement(&mut source.chain);
+    advance_retirement(&mut source.chain);
     recovery.chain.replay_from(&source.chain).unwrap();
-    let transaction = source.log(&lane_user(), "original before closure", GENESIS_MS - 1);
-    source.certify(1, 3, vec![transaction.clone()]);
-    source.chain.commit(Vec::new());
-    assert_eq!(
-        source.chain.committed(4).block().merged_entrypoint_count(),
-        1
+    let transaction = paid_quantity_source::paid_log(
+        &source,
+        &lane_user(),
+        "original before closure",
+        GENESIS_MS + 2,
     );
+    source.certify(1, 3, vec![transaction.clone()]);
+    advance_retirement(&mut source.chain);
+    paid_quantity_source::assert_paid_merge(&source.chain, &transaction);
     let instance = source.stores.instance(LANE, &source.record().incarnation);
     let name = super::super::store::frame_name(1);
     let relative = hex::encode(instance.0);
@@ -215,6 +241,7 @@ pub(in crate::sumeragi::lanes) fn retirement_fixture() -> (
         .unwrap();
     recovery.chain.replay_from(&source.chain).unwrap();
     assert!(recovery.committed(&transaction));
+    paid_quantity_source::assert_paid_merge(&recovery.chain, &transaction);
     drop(source.publication.take());
     (
         source.chain,

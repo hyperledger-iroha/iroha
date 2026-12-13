@@ -468,7 +468,7 @@ impl StateBlock<'_> {
             || durable.commit_certificate() != Some(certificate)
             // The signed header and certificate alone do not cover a substituted output
             // attachment. Recheck the canonical wire if Kura restored a different graph.
-            || (!cfg!(all(test, sumeragi_core_mutation = "HC989"))
+            || (!cfg!(all(test, sumeragi_core_mutation = "HC870"))
                 && !SharedSignedBlock::ptr_eq(&durable, block.shared())
                 && durable.executed_block_wire_identity().map_err(|error| error.to_string())? != executed)
         {

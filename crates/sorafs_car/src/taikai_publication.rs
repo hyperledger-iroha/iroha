@@ -12,6 +12,8 @@ use std::{
     str::FromStr,
     time::{Duration, Instant},
 };
+/// Maximum framed segment envelope shared by publishers, the anchor spool and playback.
+pub const TAIKAI_ANCHOR_ENVELOPE_MAX_BYTES: usize = 256 * 1024;
 /// Canonical `taikai.event_id` metadata key.
 pub const META_TAIKAI_EVENT_ID: &str = "taikai.event_id";
 /// Canonical `taikai.stream_id` metadata key.

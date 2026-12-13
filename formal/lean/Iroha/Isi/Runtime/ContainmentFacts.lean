@@ -45,6 +45,30 @@ theorem contain_once {c index who q es} {w w' : World State}
     rw [hr] at m; obtain ⟨_, rfl⟩ := m
     exact ⟨_, put_self _ _ _, rfl, rfl⟩
 
+/-- Every committed verifier hook remains selected, including a replacement already
+authorized for the next block. No instruction needs to bind to these definitions. -/
+def VerifiersSelected (s : State) : Prop :=
+  ∀ d ∈ s.sccpVerifiers, d ∈ s.active ∧ s.restrictions d = none
+
+theorem verifiersAvailable_spec (s : State) :
+    verifiersAvailable s s.restrictions = true ↔ VerifiersSelected s := by
+  simp only [verifiersAvailable, VerifiersSelected, List.all_eq_true, Bool.and_eq_true,
+    List.contains_iff_mem, Option.isNone_iff_eq_none]
+
+theorem contain_verifiers {c index who q es} {w w' : World State}
+    (h : (contain c index who q es).run w = .ok ((), w'))
+    (ready : renewing w.fam index q.incident = none ∨ VerifiersSelected w.fam) :
+    w'.fam.sccpVerifiers = w.fam.sccpVerifiers ∧ VerifiersSelected w'.fam := by
+  obtain ⟨_, m⟩ := (contain_ok ..).1 h
+  cases hr : renewing w.fam index q.incident with
+  | none =>
+    rw [hr] at m; obtain ⟨g, rfl⟩ := m
+    simp only [freshGuards, List.forall_mem_cons] at g
+    exact ⟨rfl, (verifiersAvailable_spec _).1 g.2.2.2.1⟩
+  | some x =>
+    rw [hr] at m ready; obtain ⟨_, rfl⟩ := m
+    exact ⟨rfl, ready.resolve_left (by simp)⟩
+
 /-- Every required SCCP wire has a selected binding whose interface and implementation
 remain active and have no blocking restriction, including one that starts in the future. -/
 def SccpOpen (s : State) : Prop :=
@@ -69,7 +93,7 @@ theorem contain_sccp {c index who q es} {w w' : World State}
   | none =>
     rw [hr] at m; obtain ⟨g, rfl⟩ := m
     simp only [freshGuards, List.forall_mem_cons] at g
-    exact ⟨rfl, (sccpAvailable_spec _).1 g.2.2.2.1⟩
+    exact ⟨rfl, (sccpAvailable_spec _).1 g.2.2.2.2.1⟩
   | some x =>
     rw [hr] at m ready; obtain ⟨_, rfl⟩ := m
     exact ⟨rfl, ready.resolve_left (by simp)⟩

@@ -39,7 +39,6 @@ export class ConnectQueueJournal {
   }
 
   async append(direction, sequence, ciphertext, options = {}) {
-    await this.#ready;
     const record = ConnectJournalRecord.fromCiphertext({
       direction,
       sequence,
@@ -51,31 +50,42 @@ export class ConnectQueueJournal {
       options.nowMs ?? record.receivedAtMs ?? currentTimestamp(),
       "nowMs",
     );
-    return this.#runLocked(() => this.#store.append(record, nowMs));
+    if (record.encodedLength > this.#config.maxBytesPerQueue) {
+      throw new ConnectJournalError("journal entry exceeds maxBytesPerQueue");
+    }
+    const entry = {
+      direction: record.direction,
+      encoded: record.encode(),
+      expiresAtMs: record.expiresAtMs,
+    };
+    await this.#ready;
+    return this.#runLocked(() => this.#store.append(entry, nowMs));
   }
 
   async records(direction, options = {}) {
-    await this.#ready;
     const canonical = normalizeDirection(direction);
+    const nowMs = options.nowMs;
+    await this.#ready;
     return this.#runLocked(() =>
       this.#store.records(
         canonical,
-        normalizeNonNegative(options.nowMs ?? currentTimestamp(), "nowMs"),
+        normalizeNonNegative(nowMs ?? currentTimestamp(), "nowMs"),
       ),
     );
   }
 
   async popOldest(direction, count = 1, options = {}) {
-    await this.#ready;
     if (!Number.isSafeInteger(count) || count <= 0) {
       throw new ConnectJournalError("pop count must be a positive integer");
     }
     const canonical = normalizeDirection(direction);
+    const nowMs = options.nowMs;
+    await this.#ready;
     return this.#runLocked(() =>
       this.#store.popOldest(
         canonical,
         count,
-        normalizeNonNegative(options.nowMs ?? currentTimestamp(), "nowMs"),
+        normalizeNonNegative(nowMs ?? currentTimestamp(), "nowMs"),
       ),
     );
   }
@@ -90,11 +100,10 @@ export class ConnectQueueJournal {
   }
 
   #runLocked(callback) {
-    this.#mutex = this.#mutex.then(() => callback()).catch((error) => {
-      this.#mutex = Promise.resolve();
-      throw error;
-    });
-    return this.#mutex;
+    const result = this.#mutex.then(callback);
+    // Only the caller of the failed operation should receive its error.
+    this.#mutex = result.then(() => {}, () => {});
+    return result;
   }
 
   #sessionId;
@@ -114,13 +123,9 @@ class MemoryJournalStore {
     };
   }
 
-  async append(record, nowMs) {
-    const queue = this.queues[record.direction];
-    queue.push({
-      encoded: record.encode(),
-      expiresAtMs: record.expiresAtMs,
-    });
-    this.#prune(record.direction, nowMs);
+  async append(entry, nowMs) {
+    this.queues[entry.direction].push(entry);
+    this.#prune(entry.direction, nowMs);
   }
 
   async records(direction, nowMs) {
@@ -138,10 +143,9 @@ class MemoryJournalStore {
   }
 
   #prune(direction, nowMs) {
-    const queue = this.queues[direction];
-    while (queue.length > 0 && queue[0].expiresAtMs <= nowMs) {
-      queue.shift();
-    }
+    // Per-entry TTLs can expire out of insertion order.
+    const queue = this.queues[direction].filter((entry) => entry.expiresAtMs > nowMs);
+    this.queues[direction] = queue;
     while (queue.length > this.config.maxRecordsPerQueue) {
       queue.shift();
     }
@@ -180,52 +184,58 @@ class IndexedDbJournalStore {
     this.config = config;
   }
 
-  async append(record, nowMs) {
-    const encoded = record.encode();
+  async append(entry, nowMs) {
     await this.#withStore(async (store) => {
       await requestToPromise(
-        store.add({
-          sessionKey: this.sessionKey,
-          direction: record.direction,
-          encoded,
-          encodedLength: encoded.length,
-          expiresAtMs: record.expiresAtMs,
-        }),
+        store.add({ ...entry, sessionKey: this.sessionKey }),
       );
-      await this.#collectAndPrune(store, record.direction, nowMs);
+      await this.#collectAndPrune(store, entry.direction, nowMs, { appending: true });
     });
   }
 
   async records(direction, nowMs) {
     return this.#withStore(async (store) => {
       const entries = await this.#collectAndPrune(store, direction, nowMs);
-      return this.#decodeEntries(store, entries);
+      return entries.map((entry) => entry.record);
     });
   }
 
   async popOldest(direction, count, nowMs) {
     return this.#withStore(async (store) => {
       const entries = await this.#collectAndPrune(store, direction, nowMs);
-      const records = [];
-      for (const entry of entries) {
-        const record = decodeEntrySafe(entry);
-        if (record === null) {
-          await requestToPromise(store.delete(entry.id));
-          continue;
-        }
-        if (records.length >= count) {
-          continue;
-        }
+      const removed = entries.slice(0, count);
+      for (const entry of removed) {
         await requestToPromise(store.delete(entry.id));
-        records.push(record);
       }
-      return records;
+      return removed.map((entry) => entry.record);
     });
   }
 
-  async #collectAndPrune(store, direction, nowMs) {
+  async #collectAndPrune(store, direction, nowMs, { appending = false } = {}) {
     const entries = await this.#collectEntries(store, direction, nowMs);
-    return this.#enforceLimits(store, entries);
+    const { maxRecordsPerQueue, maxBytesPerQueue } = this.config;
+    let totalBytes = entries.reduce((sum, entry) => sum + entry.encodedLength, 0);
+    // Avoid decoding the entire queue on an append that needs no eviction.
+    if (appending && entries.length <= maxRecordsPerQueue && totalBytes <= maxBytesPerQueue) {
+      return;
+    }
+    const valid = [];
+    for (const entry of entries) {
+      const record = decodeEntrySafe(entry);
+      if (!record || record.direction !== direction || record.expiresAtMs !== entry.expiresAtMs) {
+        totalBytes -= entry.encodedLength;
+        await requestToPromise(store.delete(entry.id));
+        continue;
+      }
+      valid.push({ id: entry.id, encodedLength: entry.encodedLength, record });
+    }
+    // Corrupt records must never displace live ciphertext at capacity.
+    while (valid.length > maxRecordsPerQueue || totalBytes > maxBytesPerQueue) {
+      const removed = valid.shift();
+      totalBytes -= removed.encodedLength;
+      await requestToPromise(store.delete(removed.id));
+    }
+    return valid;
   }
 
   async #collectEntries(store, direction, nowMs) {
@@ -237,31 +247,13 @@ class IndexedDbJournalStore {
     );
     const entries = [];
     await iterateCursor(index.openCursor(range), async (cursor) => {
-      const { encoded, encodedLength, expiresAtMs } = cursor.value;
-      if (expiresAtMs <= nowMs) {
+      const { encoded, expiresAtMs } = cursor.value;
+      if (expiresAtMs <= nowMs || !(encoded instanceof Uint8Array)) {
         await requestToPromise(cursor.delete());
         return;
       }
-      entries.push({ id: cursor.primaryKey, encoded, encodedLength, expiresAtMs });
+      entries.push({ id: cursor.primaryKey, encoded, encodedLength: encoded.byteLength, expiresAtMs });
     });
-    return entries;
-  }
-
-  async #enforceLimits(store, entries) {
-    let totalBytes = entries.reduce((sum, entry) => sum + entry.encodedLength, 0);
-    while (entries.length > this.config.maxRecordsPerQueue) {
-      const removed = entries.shift();
-      if (removed) {
-        totalBytes -= removed.encodedLength;
-        await requestToPromise(store.delete(removed.id));
-      }
-    }
-    while (totalBytes > this.config.maxBytesPerQueue && entries.length > 0) {
-      const removed = entries.shift();
-      if (!removed) break;
-      totalBytes -= removed.encodedLength;
-      await requestToPromise(store.delete(removed.id));
-    }
     return entries;
   }
 
@@ -271,19 +263,6 @@ class IndexedDbJournalStore {
     const result = await callback(store);
     await transactionComplete(tx);
     return result;
-  }
-
-  async #decodeEntries(store, entries) {
-    const records = [];
-    for (const entry of entries) {
-      const record = decodeEntrySafe(entry);
-      if (record === null) {
-        await requestToPromise(store.delete(entry.id));
-        continue;
-      }
-      records.push(record);
-    }
-    return records;
   }
 }
 
@@ -515,7 +494,10 @@ async function iterateCursor(request, callback) {
 }
 
 function decodeEntry(entry) {
-  const { record } = ConnectJournalRecord.decode(new Uint8Array(entry.encoded));
+  const { record, bytesConsumed } = ConnectJournalRecord.decode(entry.encoded);
+  if (bytesConsumed !== entry.encoded.byteLength) {
+    throw new ConnectJournalError("expected exactly one journal record per entry");
+  }
   return record;
 }
 

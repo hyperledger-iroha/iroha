@@ -414,8 +414,7 @@ impl PricedAvailabilityRequestV1<'_> {
         self.intent
             .validate_against_config(&pool.config)
             .map_err(|_| refused)?;
-        if pool.head != swap.predecessor
-            || pool.config_digest != swap.config_digest
+        if (pool.head, pool.config_digest) != (swap.predecessor, swap.config_digest)
             || ledger.swap_head_lock(&swap.pool_id).is_some()
             || ledger.priced_bundle(&self.intent.bundle_id).is_some()
             || ledger.ordinary_terminal_exists(&self.intent.bundle_id.0)

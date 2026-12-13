@@ -1080,6 +1080,42 @@ pub(crate) fn reserved_fee_custody(
     quantity(reserved, scale).map_err(Into::into)
 }
 
+/// A committed block folds its authenticated parent, including an empty service
+/// roster. Select the parent's payout revision, since a new enactment becomes
+/// effective one block later and cannot price service retroactively.
+pub(crate) fn validate_service_height_at_cut(
+    world: &impl WorldReadOnly,
+    height: u64,
+) -> Result<(), ExecutionAttemptError<Error>> {
+    let parent = height.saturating_sub(1);
+    let active = crate::validation_fee::active_payout_binding_in_world_at_height(world, parent)
+        .map_err(|error| error.map_rejection(|error| fail(error.to_string())))?;
+    let (binding, expected) = match active {
+        Some(binding) => (binding, if parent > 1 { parent } else { 0 }),
+        None => {
+            // Compaction retains the parent's effective revision. Without one,
+            // the first enacted binding has not yet priced any service.
+            let Some(binding) = crate::validation_fee::retained_payout_custody_binding(world)
+                .map_err(|error| error.map_rejection(fail))?
+            else {
+                return Ok(());
+            };
+            (binding, 0)
+        }
+    };
+    let service =
+        read_from_world::<ValidationFeeRewardsState>(world, &state_key(&binding, "State")?)?
+            .unwrap_or_default()
+            .service_height;
+    if service != expected {
+        return Err(fail(format!(
+            "restored parent {parent} requires reward service height {expected}, got {service}"
+        ))
+        .into());
+    }
+    Ok(())
+}
+
 /// Reconcile historical reward and retail frontier sources only during restoration.
 pub(crate) fn validate_fee_reward_history(
     world: &impl WorldReadOnly,
@@ -1681,6 +1717,38 @@ mod tests {
         smart_contract::ContractAddress,
     };
     use iroha_model_base::{domain::DomainId, name::Name, topology::DataSpaceId};
+
+    #[test]
+    fn service_clock_uses_parent_activation_and_rejects_skipped_or_stale_service() {
+        crate::retail_fee_tests::fixture(1_793_451_600_000, |stx, _| {
+            let binding = active_bindings(stx).unwrap().remove(0);
+            // The fixture enacts at 20. Block 21 first uses the binding for
+            // conversions, while block 22 first folds service under it.
+            for height in [0, 1, 2, 20, 21] {
+                validate_service_height_at_cut(&stx.world, height).unwrap();
+            }
+            assert!(validate_service_height_at_cut(&stx.world, 22).is_err());
+            let mut state = read_state(stx, &binding).unwrap();
+            for (service, cut) in [(1, 2), (20, 22), (22, 22), (u64::MAX, 22)] {
+                state.service_height = service;
+                save_state(stx, &binding, &state).unwrap();
+                assert!(validate_service_height_at_cut(&stx.world, cut).is_err());
+            }
+            // Even an earlier height cannot represent service before activation.
+            state.service_height = 19;
+            save_state(stx, &binding, &state).unwrap();
+            assert!(validate_service_height_at_cut(&stx.world, 21).is_err());
+            assert!(validate_service_height_at_cut(&stx.world, 22).is_err());
+            state.service_height = 21;
+            save_state(stx, &binding, &state).unwrap();
+            assert!(validate_service_height_at_cut(&stx.world, 21).is_err());
+            validate_service_height_at_cut(&stx.world, 22).unwrap();
+            assert!(validate_service_height_at_cut(&stx.world, 23).is_err());
+            // A component reader without a ledger clock cannot infer that gap.
+            validate_fee_reward_history(&stx.world).unwrap();
+        });
+    }
+
     #[test]
     fn conversion_projection_keys_match_compiler_declared_map_storage() {
         let artifact = kotodama_lang::compiler::Compiler::new().compile_source(

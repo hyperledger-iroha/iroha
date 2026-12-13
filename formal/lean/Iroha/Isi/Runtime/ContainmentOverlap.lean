@@ -20,13 +20,29 @@ def exState : State :=
     active := [5], bindings := [⟨9, 4, 5⟩], restrictions := fun _ => none,
     definitions := fun d => if d = 5 then some .implementation else none,
     runningMigration := fun _ => false, installed := true, orderbooks := 0,
-    sccpCompletions := some [], records := fun _ => none }
+    sccpVerifiers := [], sccpCompletions := some [], records := fun _ => none }
 
 def world (s : State) : World State :=
   ⟨⟨fun _ => none, fun _ => none, fun _ => 0, fun _ => true⟩, ⟨fun _ => [], fun _ => [], fun _ => none⟩, s⟩
 
 def first : Request := ⟨0, true, 1, [5], .admissionClosed, 150⟩
 def second : Request := ⟨0, true, 2, [5], .completionOnly, 400⟩
+
+/-- Hook 5 executes through this block and 6 takes over at the next height.
+Neither hook has an instruction binding. -/
+def exVerifiers : State :=
+  { exState with active := [5, 6], bindings := [], sccpVerifiers := [5, 6],
+                 definitions := fun _ => some .implementation }
+
+example : (contain exCrypto [1, 2] ⟨7⟩ first [⟨1, 1, 100, 0⟩]).run (world exVerifiers) =
+    .error .policy := by rfl
+
+example :
+    verifiersAvailable exVerifiers exVerifiers.restrictions = true ∧
+    verifiersAvailable exVerifiers (fun d => if d = 6 then some ⟨.closed, 11⟩ else none) = false ∧
+    verifiersAvailable exVerifiers (fun d => if d = 5 then some ⟨.deprecated, 11⟩ else none) = false ∧
+    verifiersAvailable { exVerifiers with active := [5] } exVerifiers.restrictions = false ∧
+    verifiersAvailable exVerifiers (fun d => if d = 4 then some ⟨.closed, 11⟩ else none) = true := by decide
 
 /-- With live SCCP work on wire 9, closing its implementation would strand completion. -/
 def exSccp : State := { exState with active := [4, 5], sccpCompletions := some [9] }
@@ -117,6 +133,8 @@ isi "iroha.runtime.contain.v1" where
     "crates/iroha_data_model/src/runtime/lifecycle.rs::pub fn check_endorsements(",
     "crates/iroha_data_model/src/runtime/lifecycle.rs::pub fn renewal_opens_ms(",
     "crates/iroha_core/src/runtime/native_escrow_capture.rs::pub(crate) fn orderbook_admission_gap(",
+    "crates/iroha_core/src/runtime/catalog/sccp.rs::pub(crate) fn retains_profiles_at(",
+    "crates/iroha_core/src/runtime/catalog/sccp.rs::pub(crate) fn selected(",
     "crates/iroha_core/src/smartcontracts/isi/sccp/risk.rs::pub(crate) fn preserves_obligations(",
     "crates/iroha_core/src/smartcontracts/isi/sccp/risk/continuity.rs::fn required(",
     "crates/iroha_core/src/smartcontracts/isi/sccp/risk/continuity.rs::fn supports(",
@@ -126,7 +144,8 @@ isi "iroha.runtime.contain.v1" where
   characterization := [contain_ok]
   effects := [contain_within]
   authority := [contain_authority]
-  invariant := [contain_once, contain_sound, contain_strengthens, contain_started, contain_sccp]
+  invariant := [contain_once, contain_sound, contain_strengthens, contain_started, contain_sccp,
+    contain_verifiers]
   property := [contain_targets, contain_overlap_counterexample]
 
 end Iroha.Isi.Runtime.Containment

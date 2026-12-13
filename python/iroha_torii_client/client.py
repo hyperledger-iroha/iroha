@@ -11143,13 +11143,9 @@ class ToriiClient(
         block_height = None
         if "block_height" in status_record:
             raw_block_height = status_record["block_height"]
-            if (
-                isinstance(raw_block_height, bool)
-                or not isinstance(raw_block_height, int)
-                or raw_block_height <= 0
-            ):
+            if type(raw_block_height) is not int or not 0 < raw_block_height < 1 << 64:
                 raise RuntimeError(
-                    f"{context}.status.block_height must be a positive integer"
+                    f"{context}.status.block_height must be a positive u64"
                 )
             block_height = raw_block_height
         return PipelineTransactionStatusResponse(

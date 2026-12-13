@@ -2,17 +2,23 @@ package org.hyperledger.iroha.sdk.client.transport
 
 import java.io.ByteArrayInputStream
 import java.net.URI
+import java.util.concurrent.CancellationException
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.CountDownLatch
+import java.util.concurrent.ExecutionException
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
+import org.hyperledger.iroha.sdk.client.AmbiguousTransactionSubmissionException
 import org.hyperledger.iroha.sdk.client.ClientConfig
 import org.hyperledger.iroha.sdk.client.HttpClientTransport
 import org.hyperledger.iroha.sdk.client.HttpTransportExecutor
+import org.hyperledger.iroha.sdk.client.PipelineStatusOptions
+import org.hyperledger.iroha.sdk.client.TransactionTimeoutException
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertFailsWith
+import kotlin.test.assertIs
 import kotlin.test.assertTrue
 
 class HttpTransportScopeTest {
@@ -151,6 +157,73 @@ class HttpTransportScopeTest {
         assertTrue(backendClosed)
         scope.close()
         assertEquals(2, disposed)
+    }
+
+    @Test
+    fun zeroPollingBudgetDoesNotDispatch() {
+        val backend = DeferredBackend()
+        HttpClientTransport(backend, ClientConfig.builder().build()).use { client ->
+            val result = client.waitForTransactionStatus("ab".repeat(32), PipelineStatusOptions(timeoutMillis = 0))
+            val error = assertFailsWith<ExecutionException> { result.get(1, TimeUnit.SECONDS) }
+            assertEquals(0, assertIs<TransactionTimeoutException>(error.cause).attempts)
+            assertTrue(backend.responses.isEmpty())
+        }
+    }
+
+    @Test
+    fun reconciliationTimesOutDuringAnOpenStatusRequest() {
+        val backend = DeferredBackend()
+        val hash = "ab".repeat(32)
+        val ambiguous = AmbiguousTransactionSubmissionException(hash, 202, null, null, null)
+        HttpClientTransport(backend, ClientConfig.builder().build()).use { client ->
+            val result = ambiguous.reconcileWith(client, PipelineStatusOptions(timeoutMillis = 500))
+            val error = assertFailsWith<ExecutionException> { result.get(3, TimeUnit.SECONDS) }
+            val timeout = assertIs<TransactionTimeoutException>(error.cause)
+            assertEquals(hash, timeout.hashHex)
+            assertEquals(0, timeout.attempts)
+            assertEquals(null, timeout.lastPayload)
+            assertFailsWith<CancellationException> { backend.responses.single().get(1, TimeUnit.SECONDS) }
+        }
+    }
+
+    @Test
+    fun cachedAppliedDoesNotExtendThePollingDeadlineThroughTheNextInterval() {
+        val backend = DeferredBackend()
+        val hash = "ab".repeat(32)
+        HttpClientTransport(backend, ClientConfig.builder().build()).use { client ->
+            val result = client.waitForTransactionStatus(
+                hash, PipelineStatusOptions(intervalMillis = 60_000, timeoutMillis = 500),
+            )
+            backend.responses.single().complete(
+                TransportResponse.builder()
+                    .setStatusCode(200)
+                    .setBody(
+                        """{"hash":"$hash","status":{"kind":"Applied","block_height":7},"scope":"global","resolved_from":"cache"}"""
+                            .toByteArray(),
+                    )
+                    .build(),
+            )
+            val error = assertFailsWith<ExecutionException> { result.get(3, TimeUnit.SECONDS) }
+            val timeout = assertIs<TransactionTimeoutException>(error.cause)
+            assertEquals(1, timeout.attempts)
+            assertEquals("cache", timeout.lastPayload?.get("resolved_from"))
+            assertEquals(1, backend.responses.size)
+        }
+    }
+
+    @Test
+    fun cancellingOnePollReleasesOnlyItsOwnStatusRequest() {
+        val backend = DeferredBackend()
+        val options = PipelineStatusOptions(timeoutMillis = null)
+        HttpClientTransport(backend, ClientConfig.builder().build()).use { client ->
+            val first = client.waitForTransactionStatus("ab".repeat(32), options)
+            val second = client.waitForTransactionStatus("cd".repeat(32), options)
+            assertTrue(first.cancel(false))
+            assertTrue(backend.responses.first().isCancelled)
+            assertFalse(second.isDone)
+            assertFalse(backend.responses.last().isDone)
+            assertEquals(0, backend.closes)
+        }
     }
 
     @Test

@@ -470,6 +470,14 @@ where
             return Err(RoutingAuthorityError::Corrupt);
         }
         let payload = decode_canonical_order(record)?;
+        // Bound the work done to inspect all assignments, including those
+        // from incomplete or historical orders that never publish a route.
+        provider_refs = provider_refs
+            .checked_add(payload.assignments.len())
+            .ok_or(RoutingAuthorityError::CapacityExceeded)?;
+        if provider_refs > limits.provider_refs {
+            return Err(RoutingAuthorityError::CapacityExceeded);
+        }
         if payload.chunking_profile != manifest.chunker.to_handle() {
             return Err(RoutingAuthorityError::Corrupt);
         }
@@ -515,10 +523,11 @@ where
         let mut completed_providers = BTreeSet::new();
         let mut previous_completion_epoch = None;
         for completion in &record.provider_completions {
-            if !payload
+            // Canonical validation requires strictly increasing provider IDs.
+            if payload
                 .assignments
-                .iter()
-                .any(|assignment| assignment.provider_id == *completion.provider_id.as_bytes())
+                .binary_search_by_key(completion.provider_id.as_bytes(), |slot| slot.provider_id)
+                .is_err()
                 || !completed_providers.insert(*completion.provider_id.as_bytes())
                 || completion.completion_epoch < record.issued_epoch
                 || completion.completion_epoch > record.deadline_epoch
@@ -588,12 +597,6 @@ where
             // only a currently approved manifest with exact completion evidence
             // grants a route.
             continue;
-        }
-        provider_refs = provider_refs
-            .checked_add(completed_providers.len())
-            .ok_or(RoutingAuthorityError::CapacityExceeded)?;
-        if provider_refs > limits.provider_refs {
-            return Err(RoutingAuthorityError::CapacityExceeded);
         }
         grants.insert(
             *order_id,
@@ -1276,6 +1279,38 @@ mod tests {
             projection.all_providers(),
             &BTreeMap::from([(completed_provider, 1_000)])
         );
+    }
+    #[test]
+    fn inactive_assignments_share_the_limit_before_completion_validation() {
+        let first = sample_manifest(1, PinStatus::Approved(3));
+        let mut second = sample_manifest(2, PinStatus::Approved(3));
+        second.1.retire(25, None);
+        let pending = sample_order(11, &first, &[[1; 32]], ReplicationOrderStatus::Pending);
+        let retired = sample_order(
+            12,
+            &second,
+            &[[2; 32], [3; 32]],
+            ReplicationOrderStatus::Completed(8),
+        );
+        let project = |limit| {
+            build_routing_authority_projection_with_limits(
+                finalized_identity(10, 9),
+                30,
+                [(&first.0, &first.1), (&second.0, &second.1)],
+                [(&pending.0, &pending.1), (&retired.0, &retired.1)],
+                |_| {
+                    assert_eq!(limit, 3, "over-budget order reached receipt checks");
+                    Some([0xA3; 32])
+                },
+                |_, _| Err(RoutingAuthorityError::Corrupt),
+                AuthorityJoinLimits {
+                    provider_refs: limit,
+                    ..AuthorityJoinLimits::PRODUCTION
+                },
+            )
+        };
+        assert_eq!(project(2), Err(RoutingAuthorityError::CapacityExceeded));
+        assert!(project(3).unwrap().all_providers().is_empty());
     }
     #[test]
     fn join_enforces_manifest_provider_and_projection_bounds() {

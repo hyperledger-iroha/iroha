@@ -1326,9 +1326,16 @@ mod tests {
             .precheck_provisional_admission_v1(&upload.material, 11)
             .expect("exact durable retry");
         assert!(durable.already_durable());
-        // The record reaches its signed retention and is removed; a new
-        // admission for the same digest then reserves it.
+        let concurrent_retry = store
+            .precheck_provisional_admission_v1(&upload.material, 11)
+            .expect("second durable retry");
+        // A retry had no growth or sponsor reservation. It cannot resurrect
+        // the record after retention, even if the store has room.
         assert_eq!(store.prune(retention + 1).expect("prune past retention"), 1);
+        assert_eq!(
+            publish_assumed_verified(concurrent_retry, &upload.material),
+            Err(PrivateSettlementSidecarStoreErrorV1::Unavailable)
+        );
         let reserved = store
             .precheck_provisional_admission_v1(&upload.material, 11)
             .expect("new admission after removal");

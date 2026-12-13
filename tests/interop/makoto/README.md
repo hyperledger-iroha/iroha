@@ -328,6 +328,8 @@ The integration example proposes the adoption kernel on four disposable Global v
 
 Only a Parliament schedule permits the fixture to collect support attestations, activate the kernel and propose the keyed profile through the same process. After a governed cutover the fixture waits for all four snapshots before submitting a successor transaction. For each seat, `storage-seat-N.json` must match the independently verified certified tip height and hash. Each `cold-seat-N.json` must reproduce that tip from genesis. The additional `snapshot-seat-N.json` reports must start at a positive keyed height below the tip with `source = snapshot`, `outcome = matched` and `replayed_to` equal to the tip. A successful refusal rehearsal provides no accelerated restoration evidence.
 
+If the exercise cannot establish a common certified tip, the fixture retains available stopped-store diagnostics with an `unverified-` prefix. These files cannot qualify a replay.
+
 Supply a fresh public output directory and the qualification artifact whose digest will be included in the proposal. Only use public data for that artifact. The test network manages the disposable private validator material outside the output directory.
 
 ```sh

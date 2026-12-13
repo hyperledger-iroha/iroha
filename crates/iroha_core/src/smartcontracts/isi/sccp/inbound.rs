@@ -246,11 +246,7 @@ pub fn execute_submit_inbound(
         &message_id,
         &payload_hash,
     )?;
-    super::reconciliation::accept_proof(
-        state_transaction,
-        (network, revision),
-        verified.finality,
-    )?;
+    super::reconciliation::accept_proof(state_transaction, (network, revision), verified.finality)?;
     let fee_due = proof_fee_due(
         state_transaction,
         authority,

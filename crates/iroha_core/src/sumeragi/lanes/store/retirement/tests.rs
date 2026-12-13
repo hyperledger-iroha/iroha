@@ -7,6 +7,7 @@ use crate::state::StateReadOnlyWithTransactions as _;
 use crate::sumeragi::{
     lanes::{
         lane_policy,
+        merge::{advance_retirement, assert_original_burn, paid_instruction},
         record::{PreparedLaneWrite, tests::fixture},
         store::{LaneFrameRead, tests::schedule},
     },
@@ -104,9 +105,10 @@ fn certified_closing_replay_releases_only_the_original_incarnation() {
             remove.fixed.clear();
             remove.routes.clear();
             for (time, change) in [(20_000, remove), (21_000, policy)] {
-                let tx = chain.sign(
+                let tx = paid_instruction(
+                    &chain,
                     &key,
-                    [SetParameter::new(Parameter::Custom(change.into_custom_parameter())).into()],
+                    SetParameter::new(Parameter::Custom(change.into_custom_parameter())).into(),
                     time - 1,
                 );
                 assert_eq!(chain.commit_at(time, vec![tx]), [true]);
@@ -114,7 +116,7 @@ fn certified_closing_replay_releases_only_the_original_incarnation() {
             let original = chain.state().view().world().sumeragi_lanes().lanes[0].clone();
             let retirement = original.retirement_height().expect("original closes");
             while chain.height() < retirement + 3 {
-                chain.commit(Vec::new());
+                advance_retirement(&mut chain);
             }
             replay.replay_from(&chain).unwrap();
             let state = replay.state();
@@ -147,8 +149,6 @@ fn certified_closing_replay_releases_only_the_original_incarnation() {
                 .join(frame_name(1));
             let bytes = std::fs::read(&path).unwrap();
             assert!(!stores.unowned_at_startup(original.lane, &original.incarnation));
-            reclaim_after_restore(state, &stores, 0).unwrap();
-            assert_eq!(std::fs::read(&path).unwrap(), bytes);
             let cut = |height| UpgradeCheckpointV1 {
                 height,
                 block_hash: replay
@@ -180,6 +180,12 @@ fn certified_closing_replay_releases_only_the_original_incarnation() {
             assert_eq!(std::fs::read(&path).unwrap(), bytes);
             let released = cut(retirement + 2);
             replay.kura().record_history_boundary(&released).unwrap();
+            reclaim_after_restore(state, &stores, released).unwrap();
+            assert_eq!(
+                std::fs::read(&path).unwrap(),
+                bytes,
+                "temporary staging retains history"
+            );
             let reader =
                 pin_history(&OwnerDirectory::open(path.parent().unwrap()).unwrap()).unwrap();
             collect(released);
@@ -188,7 +194,7 @@ fn certified_closing_replay_releases_only_the_original_incarnation() {
             collect(released);
             assert!(!path.exists());
             collect(released);
-            chain.commit(Vec::new());
+            advance_retirement(&mut chain);
             replay.replay_from(&chain).unwrap();
             assert_eq!(
                 replay.committed(chain.height()).result(),
@@ -200,6 +206,7 @@ fn certified_closing_replay_releases_only_the_original_incarnation() {
                     .view()
                     .has_entrypoint(original_tx.hash_as_entrypoint())
             );
+            assert_original_burn(replay.state());
             assert!(
                 !path.exists(),
                 "suffix replay must not reopen the expired incarnation"
@@ -284,6 +291,20 @@ fn interrupted_frame_reclamation_waits_for_readers_and_rejects_misplaced_frames(
             assert!(!path.exists());
             assert!(directory.path().join(LOCK_NAME).exists());
             release().unwrap();
+            let orphan = frame_name(2);
+            directory
+                .write_private_atomic(&orphan, bytes, iroha_fs::PublishMode::CreateNew)
+                .unwrap();
+            let unpinned = LaneFrameRead::open(
+                &directory.path().join(&orphan),
+                2,
+                crypto.clone(),
+                budget.clone(),
+                schedule(&source),
+            );
+            assert!(matches!(unpinned, Err(e) if e.kind() == io::ErrorKind::InvalidData));
+            release().unwrap();
+            assert_eq!(std::fs::read(directory.path().join(orphan)).unwrap(), bytes);
         })
         .unwrap()
         .join()

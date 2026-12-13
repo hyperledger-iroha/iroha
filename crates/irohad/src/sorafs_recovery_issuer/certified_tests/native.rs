@@ -6,7 +6,7 @@ use iroha_core::{
         provider_admission::read_finalized_provider_admission_v1,
         provider_ingest_source::{
             PublisherSourceBindingV1, authorize_provider_source_v1, authorize_provider_stream_v1,
-            recovery_source_candidates_v1,
+            authorize_publisher_source_v1, recovery_source_candidates_v1,
         },
     },
     smartcontracts::isi::sorafs_provider_admission::test_fixture::ProviderAdmissionTestFixtureV1,
@@ -117,6 +117,15 @@ pub(super) fn complete_replacement(
         manifest_digest: original.manifest_digest,
         assignment_revision: 1,
     };
+    // The certified clock is past issuance. A lagging local clock must
+    // still pass the provider credential's own not-before check.
+    let issued = read_finalized_provider_admission_v1(&view, spare, now)
+        .unwrap()
+        .unwrap()
+        .envelope()
+        .issued_at;
+    authorize_publisher_source_v1(&view, &account(2), &binding, now).unwrap();
+    assert!(authorize_publisher_source_v1(&view, &account(2), &binding, issued - 1).is_err());
     assert_eq!(
         recovery_source_candidates_v1(&view, &binding, now).unwrap(),
         [survivor]
@@ -132,6 +141,7 @@ pub(super) fn complete_replacement(
         floor_block_hash: floor.block_hash,
     };
     authorize_provider_source_v1(&view, &signer, &request, now).unwrap();
+    assert!(authorize_provider_source_v1(&view, &signer, &request, issued - 1).is_err());
     let chunk = SorafsAssignedSourceRequestV1 {
         chunk_index: Some(0),
         ..request
@@ -165,6 +175,10 @@ pub(super) fn complete_replacement(
         .get(&spare)
         .unwrap()
         .clone();
+    drop(view);
+    // Exercise a legal signed completion with a committed prefix from
+    // before execution. The fetch itself used the current assignment.
+    let prefix = floor.height - 1;
     let completion = CompleteReplicationOrder::new(
         order_id,
         spare,
@@ -172,11 +186,10 @@ pub(super) fn complete_replacement(
         authority,
         1,
         ProviderIngestFinalizedAnchorV1 {
-            height: floor.height,
-            block_hash: floor.block_hash,
+            height: prefix,
+            block_hash: *chain.committed(prefix).block_hash().as_ref(),
         },
     );
-    drop(view);
     let stored = loopback::pull(chain, request, original.issued_epoch);
     let signed = chain.sign(&key(4), [completion.into()], at_ms);
     assert_eq!(chain.commit(vec![signed]), [true]);

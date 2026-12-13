@@ -28,6 +28,9 @@ pub const CONSTANT_RATE_CELL_RECORD_BYTES: usize =
 /// Two ticks tolerate ordinary scheduler and network jitter while preventing an authenticated peer
 /// from turning the fixed-rate receiver into a line-rate record-opening loop.
 pub const CONSTANT_RATE_RECEIVE_EARLY_GRACE_TICKS: u32 = 2;
+/// Fresh-cell silence deadline in ticks. Also bounds how many current and
+/// delayed slots can be consumed together, before the early jitter allowance.
+pub const STRICT_CONSTANT_RATE_RECEIVE_GRACE_TICKS: u32 = 8;
 
 const CELL_TYPE_DATA: u8 = 1;
 const CELL_CLASS_CONTROL: u8 = 0;
@@ -49,16 +52,16 @@ const CONSTANT_RATE_RECORD_CONTEXT_INDEX: u64 = u64::MAX;
 pub const CONSTANT_RATE_MAX_PAYLOAD_BYTES: usize =
     CONSTANT_RATE_CELL_RECORD_BYTES - RECORD_HEADER_LEN - RECORD_TAG_LEN - MUX_HEADER_BYTES;
 
-/// Cumulative arrival envelope for a strict constant-rate receiver.
+/// Bounded arrival envelope for a strict constant-rate receiver.
 ///
-/// The first observed cell establishes time zero. Cell index `n` is accepted only after elapsed
-/// time plus [`CONSTANT_RATE_RECEIVE_EARLY_GRACE_TICKS`] ticks reaches `n * tick_duration`.
-/// Comparing against the cumulative schedule, instead of requiring a minimum gap between adjacent
-/// arrivals, lets delayed datagrams arrive together without granting a sender an unbounded burst.
+/// The first cell establishes time zero. A receiver can accept the current
+/// slot and two early slots immediately. Lost cells leave room for delayed
+/// arrivals, limited to the current and seven preceding ticks. This bounds
+/// a coalesced burst at ten cells even after prolonged sparse traffic.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ConstantRateReceivePacer {
-    tick_duration: Duration,
-    next_cell_index: u128,
+    tick_nanos: u128,
+    next_due_nanos: u128,
 }
 
 impl ConstantRateReceivePacer {
@@ -69,28 +72,27 @@ impl ConstantRateReceivePacer {
             return None;
         }
         Some(Self {
-            tick_duration,
-            next_cell_index: 0,
+            tick_nanos: tick_duration.as_nanos(),
+            next_due_nanos: 0,
         })
     }
 
     /// Admit one received cell at the supplied elapsed time since the first cell.
     ///
-    /// Returns `false` when accepting the cell would put the peer more than two ticks ahead of the
-    /// negotiated cumulative schedule. A rejected observation does not advance the schedule.
+    /// Returns `false` when accepting the cell would exceed the two-tick lead.
+    /// A rejected observation does not advance the schedule. The transport
+    /// separately enforces the deadline for a fresh authenticated cell.
     #[must_use]
     pub fn admit(&mut self, elapsed_since_first: Duration) -> bool {
-        let tick_nanos = self.tick_duration.as_nanos();
-        let early_grace_nanos =
-            tick_nanos.saturating_mul(u128::from(CONSTANT_RATE_RECEIVE_EARLY_GRACE_TICKS));
-        let maximum_cell_index = elapsed_since_first
-            .as_nanos()
-            .saturating_add(early_grace_nanos)
-            / tick_nanos;
-        if self.next_cell_index > maximum_cell_index {
+        let now = elapsed_since_first.as_nanos();
+        let lead = self.tick_nanos * u128::from(CONSTANT_RATE_RECEIVE_EARLY_GRACE_TICKS);
+        if self.next_due_nanos > now + lead {
             return false;
         }
-        self.next_cell_index = self.next_cell_index.saturating_add(1);
+        // Expire older unused slots. Keep the fractional tick so crossing
+        // a clock boundary cannot immediately refill a depleted allowance.
+        let delay = self.tick_nanos * u128::from(STRICT_CONSTANT_RATE_RECEIVE_GRACE_TICKS - 1);
+        self.next_due_nanos = self.next_due_nanos.max(now.saturating_sub(delay)) + self.tick_nanos;
         true
     }
 }
@@ -1681,6 +1683,54 @@ mod tests {
                 "elapsed time must earn slots for a coalesced delivery"
             );
         }
+    }
+
+    #[test]
+    fn receive_pacer_expires_unused_slots_after_sparse_arrivals() {
+        let tick = Duration::from_millis(5);
+        let mut pacing = ConstantRateReceivePacer::new(tick).expect("non-zero tick");
+        // Each fresh arrival precedes the 40 ms silence deadline. Previously
+        // the missed slots accumulated for the lifetime of the connection.
+        for index in 0..100_u32 {
+            assert!(pacing.admit(tick * (7 * index)));
+        }
+        let arrived = tick * 700;
+        for _ in 0..10 {
+            assert!(pacing.admit(arrived));
+        }
+        assert!(!pacing.admit(arrived));
+        assert!(pacing.admit(arrived + tick));
+        assert!(!pacing.admit(arrived + tick));
+    }
+
+    #[test]
+    fn receive_pacer_refills_one_tick_after_a_fractional_catch_up() {
+        let tick = Duration::from_millis(5);
+        let mut pacing = ConstantRateReceivePacer::new(tick).expect("non-zero tick");
+        assert!(pacing.admit(Duration::ZERO));
+        assert!(pacing.admit(tick * 7));
+        let arrived = tick * 14 - Duration::from_nanos(1);
+        for _ in 0..10 {
+            assert!(pacing.admit(arrived));
+        }
+        let exhausted = pacing;
+        assert!(!pacing.admit(tick * 14));
+        assert!(!pacing.admit(arrived + tick - Duration::from_nanos(1)));
+        assert_eq!(pacing, exhausted);
+        assert!(pacing.admit(arrived + tick));
+        assert!(!pacing.admit(arrived + tick));
+    }
+
+    #[test]
+    fn receive_pacer_handles_extreme_tick_lengths_without_overflow() {
+        assert!(ConstantRateReceivePacer::new(Duration::ZERO).is_none());
+        let mut pacing = ConstantRateReceivePacer::new(Duration::MAX).unwrap();
+        for _ in 0..3 {
+            assert!(pacing.admit(Duration::ZERO));
+        }
+        assert!(!pacing.admit(Duration::ZERO));
+        assert!(pacing.admit(Duration::MAX));
+        assert!(!pacing.admit(Duration::MAX));
     }
 
     #[test]

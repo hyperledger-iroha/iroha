@@ -1571,6 +1571,64 @@ fn hosted_http_two_healthy_hosts(temp: &tempfile::TempDir) -> SharedAppState {
 }
 #[tokio::test]
 #[cfg(feature = "app_api")]
+async fn hosted_http_rejects_local_listener_from_a_different_lease() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut app = hosted_http_two_healthy_hosts(&temp);
+    let route = hosted_http_health_route(&app);
+    let method = HttpMethod::POST;
+    let uri = "/app/v1/update?key=7".parse().unwrap();
+    let ip = hosted_http_replica_test_ip("web_portal", "2026.02.0", &method, &uri, |bucket| {
+        bucket % 2 == 0
+    });
+    let select = |app: &SharedAppState| {
+        super::resolve_hosted_http_runtime_target(app, &route, Some(ip), &method, &uri, b"value")
+    };
+    let target = select(&app).expect("a matching local lease can serve the write");
+    assert!(target.local_listen_base_url.is_some());
+    let mut snapshot = app.soracloud_runtime.as_ref().unwrap().snapshot();
+    snapshot
+        .services
+        .get_mut("web_portal")
+        .unwrap()
+        .get_mut("2026.02.0")
+        .unwrap()
+        .local_replicas[0]
+        .lease_started_height += 1;
+    Arc::get_mut(&mut app).unwrap().soracloud_runtime =
+        Some(Arc::new(TestLocalReadRuntime::snapshot_only(snapshot)));
+    assert!(select(&app).is_err());
+    assert!(super::revalidate_hosted_http_target(&app, &target).is_err());
+}
+
+#[test]
+#[cfg(feature = "app_api")]
+fn hosted_http_write_slot_uses_canonical_request_hash_under_nested_decoding() {
+    let scope = "soracloud:hosted-http-replica:v1";
+    let service = "web_portal";
+    let version = Some("2026.02.0");
+    let ip = IpAddr::from([198, 51, 100, 7]);
+    let method = HttpMethod::POST;
+    let uri: axum::http::Uri = "/app/v1/update?key=7".parse().unwrap();
+    let frame = norito::encode_canonical(&(
+        scope,
+        service,
+        version,
+        Some(ip.to_string()),
+        method.as_str(),
+        uri.path(),
+        uri.query(),
+    ))
+    .unwrap();
+    let expected = *super::blake3_hash(&frame).as_bytes();
+    let _flags = norito::core::DecodeFlagsGuard::enter(0);
+    assert_eq!(
+        super::hosted_http_request_hash(scope, service, version, Some(ip), &method, &uri),
+        expected
+    );
+}
+
+#[tokio::test]
+#[cfg(feature = "app_api")]
 async fn hosted_http_rejects_stale_public_routes_and_changed_local_listeners() {
     let temp = tempfile::tempdir().unwrap();
     let mut app = hosted_http_two_healthy_hosts(&temp);
@@ -2669,11 +2727,19 @@ async fn proxy_soracloud_public_hosted_http_falls_back_to_remote_peer() {
     let remote_materialized_bundle_hash = expected_materialized_bundle_hash.clone();
     let tenant_error_size = super::TORII_PROXY_RETRYABLE_RETAINED_BODY_BYTES_V1 + 1;
     let response_task = tokio::spawn(async move {
+        enum Reply {
+            Tenant(StatusCode),
+            TenantTimeout,
+            PeerTimeout,
+            Spoofed,
+        }
         let mut prior_request_id = None;
-        for (status, spoofed) in [
-            (StatusCode::OK, false),
-            (StatusCode::SERVICE_UNAVAILABLE, false),
-            (StatusCode::OK, true),
+        for reply in [
+            Reply::Tenant(StatusCode::OK),
+            Reply::Tenant(StatusCode::SERVICE_UNAVAILABLE),
+            Reply::TenantTimeout,
+            Reply::PeerTimeout,
+            Reply::Spoofed,
         ] {
             let request_id = tokio::time::timeout(Duration::from_secs(2), async {
                 loop {
@@ -2708,6 +2774,38 @@ async fn proxy_soracloud_public_hosted_http_falls_back_to_remote_peer() {
             .await
             .expect("hosted HTTP proxy request should reach the actor queue");
             prior_request_id = Some(request_id);
+            let (status, spoofed) = match reply {
+                Reply::Tenant(status) => (status, false),
+                Reply::Spoofed => (StatusCode::OK, true),
+                Reply::TenantTimeout | Reply::PeerTimeout => {
+                    // The only difference between the two 408 responses is the
+                    // exact target proof added by the peer for a tenant response.
+                    let mut response = super::torii_proxy_error_response(
+                        StatusCode::REQUEST_TIMEOUT,
+                        "proxy_deadline_exceeded",
+                        "deadline reached",
+                    );
+                    if matches!(reply, Reply::TenantTimeout) {
+                        super::overwrite_soracloud_served_revision_headers(
+                            &mut response,
+                            &committed,
+                        )
+                        .unwrap();
+                    }
+                    let response = super::response_to_torii_proxy_snapshot(response, 4096).await;
+                    super::process_incoming_torii_proxy_response(
+                        &app_for_response,
+                        remote_peer_for_response.clone(),
+                        ToriiProxyResponseV1 {
+                            schema_version: TORII_PROXY_RESPONSE_VERSION_V1,
+                            request_id,
+                            response,
+                        },
+                    )
+                    .await;
+                    continue;
+                }
+            };
             super::process_incoming_torii_proxy_response(
                 &app_for_response,
                 remote_peer_for_response.clone(),
@@ -2883,6 +2981,42 @@ async fn proxy_soracloud_public_hosted_http_falls_back_to_remote_peer() {
             .as_ref(),
         vec![b'x'; tenant_error_size].as_slice()
     );
+
+    for (status, code, served) in [
+        (StatusCode::REQUEST_TIMEOUT, "proxy_deadline_exceeded", true),
+        (
+            StatusCode::GATEWAY_TIMEOUT,
+            "hosted_http_outcome_unknown",
+            false,
+        ),
+    ] {
+        let response = super::proxy_soracloud_public_hosted_http(
+            State(app.clone()),
+            method.clone(),
+            uri.clone(),
+            headers.clone(),
+            Bytes::from_static(b"remote-body"),
+            route_match.clone(),
+            Some(baseline_ip),
+        )
+        .await;
+        assert_eq!(response.status(), status);
+        assert_eq!(
+            torii_response_header(&response, "x-iroha-reject-code"),
+            Some(code)
+        );
+        assert_eq!(
+            response
+                .headers()
+                .contains_key(iroha_torii_shared::SORACLOUD_SERVED_SERVICE_NAME_HEADER),
+            served
+        );
+        assert!(
+            !response
+                .headers()
+                .contains_key(super::HOSTED_HTTP_TARGET_HEADER)
+        );
+    }
 
     let spoofed_response = super::proxy_soracloud_public_hosted_http(
         State(app),

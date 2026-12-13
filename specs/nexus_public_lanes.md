@@ -189,6 +189,12 @@ identities. Funded rewards remain separate from staking principal and never
 implicitly mint XOR. Replayed finalized service and conversion allocations do
 not create a second credit.
 
+On restart, the current snapshot and the rollback snapshot each use their own
+committed height. If the parent is above genesis and has an active payout
+policy, the last processed service height must equal that parent's height,
+even when no validator earned service. Before the first eligible parent, this
+height must be zero.
+
 All fee credits and service summaries use the UTC instant of midnight on the
 first day of the Honiara earning month. After complete parent service capture,
 settlement inspects only the earliest queued month per binding per block.

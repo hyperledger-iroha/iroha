@@ -97,7 +97,7 @@ impl SorafsRecoveryIssuer {
         let fee_payment = stream_token_signer::parse_native_fee_payment(&self.fee_payment_json)
             .filter(|intent| {
                 matches!(intent, FeePaymentIntent::Authority(_))
-                    && intent.charge_limits().iter().any(|cap| cap.kind == FeeChargeKind::Nexus)
+                    && intent.charge_limits().iter().any(|cap| cap.kind() == FeeChargeKind::Nexus)
             })
             .ok_or(
                 "fee_payment_json requires an authority-paid intent with a positive Nexus charge limit",
@@ -120,15 +120,18 @@ mod tests {
     use super::*;
     use iroha_data_model::{
         account::{MultisigMember, MultisigPolicy},
-        transaction::FeeChargeLimit,
+        transaction::{
+            FeeChargeKind::{Nexus, PipelineGas},
+            FeeChargeLimit,
+        },
     };
 
-    fn charge(amount: u32) -> FeeChargeLimit {
+    fn charge(kind: FeeChargeKind, amount: u32) -> FeeChargeLimit {
         let asset = AssetDefinitionId::derive_from_components(
             DomainId::try_new("reserve", "universal").expect("domain"),
             "xor".parse().expect("asset"),
         );
-        FeeChargeLimit::new(FeeChargeKind::Nexus, asset, amount.into())
+        FeeChargeLimit::new(kind, asset, amount.into())
     }
 
     fn fixture() -> SorafsRecoveryIssuer {
@@ -147,7 +150,7 @@ mod tests {
             valid_until_unix_ms: 101,
             interval_secs: default_interval_secs(),
             fee_payment_json: norito::json::to_json(&FeePaymentIntent::authority(
-                vec![charge(7)],
+                vec![charge(Nexus, 7)],
                 None,
             ))
             .unwrap(),
@@ -250,14 +253,12 @@ mod tests {
             AccountId::parse_encoded(&config.authority).unwrap(),
             "sponsor".parse().unwrap(),
         );
-        let mut gas_only = charge(1);
-        gas_only.kind = FeeChargeKind::PipelineGas;
         for intent in [
-            FeePaymentIntent::sponsor(sponsor, 1, vec![charge(1)], None),
+            FeePaymentIntent::sponsor(sponsor, 1, vec![charge(Nexus, 1)], None),
             FeePaymentIntent::authority(vec![], None),
-            FeePaymentIntent::authority(vec![charge(0)], None),
-            FeePaymentIntent::authority(vec![charge(1), charge(2)], None),
-            FeePaymentIntent::authority(vec![gas_only], None),
+            FeePaymentIntent::authority(vec![charge(Nexus, 0)], None),
+            FeePaymentIntent::authority(vec![charge(Nexus, 1), charge(Nexus, 2)], None),
+            FeePaymentIntent::authority(vec![charge(PipelineGas, 1)], None),
         ] {
             config.fee_payment_json = norito::json::to_json(&intent).unwrap();
             assert!(

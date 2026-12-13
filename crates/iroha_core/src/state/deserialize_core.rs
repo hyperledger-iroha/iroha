@@ -191,6 +191,14 @@ fn validate_staking_versions(
                 message,
             })
         })?;
+        crate::validation_fee_rewards::validate_service_height_at_cut(cut, height).map_err(
+            |error| {
+                error.map_rejection(|error| json::Error::InvalidField {
+                    field: format!("validation_fee_rewards.service_height.{field}"),
+                    message: error.to_string(),
+                })
+            },
+        )?;
         stake_reserves::validate_stake_lot_heights_at_cut(cut, height).map_err(|message| {
             json::Error::InvalidField {
                 field: format!("public_lane_stake_shares.{field}"),
@@ -202,6 +210,60 @@ fn validate_staking_versions(
     validate(&world.view(), committed_height, "blocks")?;
     let previous = world.try_block_and_revert(execution_budget)?;
     validate(&previous, committed_height.saturating_sub(1), "revert")
+}
+
+#[test]
+fn reward_service_clock_reconciles_activation_and_retired_policy_cuts() {
+    use iroha_data_model::validation_fee_rewards::{
+        ValidationFeeRewardsState, validation_fee_reward_state_key,
+    };
+
+    let mut chain = crate::validation_fee::policy_history::tests::archived_revision_fixture();
+    let state = std::sync::Arc::clone(chain.state());
+    let world = &state.world;
+    let check = |height| {
+        validate_staking_versions(
+            world,
+            height,
+            world.sccp_committee_generations.allocation_budget(),
+        )
+    };
+    // Both revisions were enacted at 20. At 21 neither cut has service to
+    // fold yet. At 22 compaction retires the first revision while the undo
+    // cut still has both. Each must use its own parent's eligibility.
+    assert_eq!(chain.height(), 21);
+    check(chain.height()).unwrap();
+    chain.commit(Vec::new());
+    let height = chain.height();
+    check(height).unwrap();
+    let binding = crate::validation_fee::retained_payout_custody_binding(&world.view())
+        .unwrap()
+        .unwrap();
+    let key = validation_fee_reward_state_key(&binding, "State").unwrap();
+    let mut rewards: ValidationFeeRewardsState =
+        norito::decode_canonical(world.smart_contract_state.view().get(&key).unwrap()).unwrap();
+    assert_eq!(rewards.service_height, height - 1);
+
+    // A forged cursor can skip the next authenticated parent. Once repaired,
+    // that same value remains invalid on the independent undo cut.
+    for (service, expected) in [
+        (height, "validation_fee_rewards.service_height.blocks"),
+        (height - 1, "validation_fee_rewards.service_height.revert"),
+    ] {
+        rewards.service_height = service;
+        let mut block = world.block();
+        block
+            .smart_contract_state
+            .insert(key.clone(), norito::to_bytes(&rewards).unwrap());
+        block.commit();
+        let error = check(height).unwrap_err();
+        assert!(
+            matches!(&error, StateRestoreError::Serialization(json::Error::InvalidField {
+                field, ..
+            }) if field == expected),
+            "{error}"
+        );
+    }
 }
 
 /// Apply L1 to the committed monetary policy of each complete original World cut.

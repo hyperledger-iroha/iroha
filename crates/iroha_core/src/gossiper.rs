@@ -1,7 +1,7 @@
 //! Gossiper actor responsible for transaction gossiping.
 #[cfg(all(feature = "bench", feature = "iroha-core-tests"))]
 pub mod benchmark;
-use crate::execution_attempt::ExecutionDeferred;
+use crate::execution_attempt::{ExecutionAttemptError, ExecutionDeferred};
 use crate::retained_gossip::RetainedGossip;
 use crate::{
     IrohaNetwork, NetworkMessage,
@@ -1382,7 +1382,10 @@ impl TransactionGossiper {
             seed,
         )
     }
-    fn validate_restricted_recipient(&self, route: GossipRoute) -> Result<(), &'static str> {
+    fn validate_restricted_recipient(
+        &self,
+        route: GossipRoute,
+    ) -> Result<(), ExecutionAttemptError<&'static str>> {
         let view = self.state.view();
         let members = restricted::committee(
             &view.world,
@@ -1392,7 +1395,7 @@ impl TransactionGossiper {
         if members.contains(&self.self_peer_id) {
             Ok(())
         } else {
-            Err("not_native_lane_member")
+            Err("not_native_lane_member".into())
         }
     }
     fn is_transaction_known_locally(
@@ -1790,8 +1793,19 @@ impl TransactionGossiper {
                 continue;
             }
             if plane == GossipPlane::Restricted
-                && let Err(reason) = self.validate_restricted_recipient(route)
+                && let Err(error) = self.validate_restricted_recipient(route)
             {
+                // An incomplete authority read must keep the worker's original
+                // frame and transport credit until a fresh membership check.
+                let reason = match error {
+                    ExecutionAttemptError::Rejected(reason) => reason,
+                    ExecutionAttemptError::Deferred(original) => {
+                        if cfg!(all(test, sumeragi_core_mutation = "HC874")) {
+                            continue;
+                        }
+                        return Err(original);
+                    }
+                };
                 self.record_drop_metric(
                     plane,
                     route.dataspace_id,

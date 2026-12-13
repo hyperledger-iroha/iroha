@@ -16187,8 +16187,7 @@
     {"path": "scripts/tests/soracloud_fhe_proof_validation_matrix_source_test.py", "patterns": ["bfv", "fhe"], "test_only": true},
     {"path": "scripts/tests/soracloud_full_bootstrap_proof_case_matrix_source_test.py", "patterns": ["bfv", "fhe"], "test_only": true},
     {"path": "scripts/zk_ams_prefix_nonzero_vectors_v1.py", "patterns": ["mkhe", "rns"]},
-    {"path": "scripts/zk_ams_security_estimator_v1.py", "patterns": ["mkhe"]},
-    {"path": "pytests/scripts/rust_ci_test.py", "patterns": ["fhe"], "test_only": true}
+    {"path": "scripts/zk_ams_security_estimator_v1.py", "patterns": ["mkhe"]}
    ]
   },
   {

@@ -609,17 +609,32 @@ pub fn tip(client: &Client) -> Result<u64> {
     Ok(client.client().get_sumeragi_status()?.committed_height)
 }
 
-/// Wait until every peer has committed `height`. Reads alone never create a block, so the
+fn governance_view_ready(committed: u64, applied: u64, height: u64) -> Result<bool> {
+    ensure!(
+        applied <= committed,
+        "State application exceeds the certified tip"
+    );
+    Ok(applied >= height)
+}
+
+/// Wait until every peer has applied `height`. A certificate can precede State publication,
+/// so waiting only for the committed tip can race the subsequent proposal or attempt read.
+/// Reads alone never create a block, so the
 /// caller has already committed a transaction at that height.
 ///
 /// # Errors
-/// A peer stays below `height` for the harness's height timeout.
+/// A peer halts, serves inconsistent progress or stays below `height` until timeout.
 pub fn await_height_on_every_peer(network: &Network, height: u64) -> Result<()> {
     let deadline = Instant::now() + HEIGHT_TIMEOUT;
     loop {
         let mut behind = false;
         for peer in network.peers() {
-            behind |= tip(&peer.client())? < height;
+            let status = peer.client().client().get_sumeragi_status()?;
+            if let Some(reason) = status.halted {
+                return Err(eyre!("peer {} halted: {reason:?}", peer.id()));
+            }
+            behind |=
+                !governance_view_ready(status.committed_height, status.applied_height, height)?;
         }
         if !behind {
             return Ok(());
@@ -728,6 +743,15 @@ pub fn activate_addition(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn certified_height_alone_cannot_authorize_a_governance_read() -> Result<()> {
+        assert!(!governance_view_ready(8, 7, 8)?);
+        assert!(governance_view_ready(8, 8, 8)?);
+        assert!(governance_view_ready(9, 8, 8)?);
+        assert!(governance_view_ready(7, 8, 8).is_err());
+        Ok(())
+    }
 
     #[test]
     fn the_harness_notice_is_a_valid_committed_policy() {

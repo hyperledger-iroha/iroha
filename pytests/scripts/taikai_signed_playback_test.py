@@ -1,5 +1,7 @@
-"""Offline Taikai publication, repair and HLS decoding with the real CLI tools."""
+"""Offline HLS checks and the media driver for the four-peer Taikai rehearsal."""
 
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from contextlib import ExitStack
 import json
 import os
 import re
@@ -19,9 +21,10 @@ OPENING = "01" * 32
 PUBLISHER = "ed0120CE7FA46C9DCE7EA4B125E2E36BDB63EA33073E7590AC92816AE1E861B7048B03"
 LADDER = {"720p": ("1280x720", 4000), "480p": ("854x480", 2000)}
 SEGMENTS = 3
+NETWORK_SEGMENTS = 6
 
 
-def _decode(ffmpeg: str, path: Path) -> dict:
+def _decode(ffmpeg: str, path: Path, segments: int = SEGMENTS) -> dict:
     """Compare decoded pixels by resolution, preserving all presentation timestamps."""
     hashes = subprocess.check_output(
         [
@@ -42,32 +45,64 @@ def _decode(ffmpeg: str, path: Path) -> dict:
         track = frames[sizes[index]]
         assert int(pts) == len(track) and int(duration) == 1
         track.append(digest)
-    assert all(len(track) == SEGMENTS * 60 for track in frames.values())
+    assert all(len(track) == segments * 60 for track in frames.values())
     return frames
 
 
-def _watch(iroha: str, root: Path, name: str) -> list:
-    size, bitrate = LADDER[name]
-    summary = root / f"{name}.ndjson"
-    subprocess.run(
-        [
-            iroha, "--config", str(ROOT / "defaults/client.toml"), "app", "taikai", "ingest", "watch",
-            "--source-dir", str(root / "source" / name), "--output-root", str(root / name),
-            "--summary-out", str(summary), "--da-journal-dir", str(root / "journal"),
-            "--event-id", "smoke", "--stream-id", "main", "--rendition-id", name,
-            "--track-kind", "video", "--codec", "avc-high", "--resolution", size,
-            "--bitrate-kbps", str(bitrate), "--stream-transaction-hash", OPENING,
-            "--checkpoint-segments", str(SEGMENTS), "--checkpoint-renditions", ",".join(LADDER),
-            "--max-segments", str(SEGMENTS),
-        ],
-        # Isolate fixture signing from account or Torii environment overrides.
-        cwd=root, env={"PATH": os.environ["PATH"]}, check=True, timeout=120,
-    )
-    rows = [json.loads(line) for line in summary.read_text().splitlines()]
-    assert [row["sequence"] for row in rows] == list(range(SEGMENTS))
+def _watch(
+    iroha: str, root: Path, names: list[str], *, opening: str = OPENING, operators: tuple = (),
+) -> list:
+    if operators:
+        primary, mirror = operators
+        publish = ["--publish-da", "--operator-public-key", primary, "--mirror", mirror,
+                   "--da-chunk-size", "65536"]
+        config, event, stream = root / "client.toml", "demo-event", "demo-stream"
+        count, window = NETWORK_SEGMENTS, 2
+    else:
+        publish = []
+        config, event, stream = ROOT / "defaults/client.toml", "smoke", "main"
+        count, window = SEGMENTS, SEGMENTS
+    # A failed publisher can strand its sibling at a checkpoint. Stop only
+    # the children of this fixture and propagate the first failure promptly.
+    with ThreadPoolExecutor(max_workers=len(names)) as pool, ExitStack() as cleanup:
+        waits = {}
+        for name in names:
+            size, bitrate = LADDER[name]
+            summary = root / f"{name}.ndjson"
+            cmd = [
+                iroha, "--config", str(config), "app", "taikai", "ingest", "watch",
+                "--source-dir", str(root / "source" / name), "--output-root", str(root / name),
+                "--summary-out", str(summary), "--da-journal-dir", str(root / "journal"),
+                "--event-id", event, "--stream-id", stream, "--rendition-id", name,
+                "--track-kind", "video", "--codec", "avc-high", "--resolution", size,
+                "--bitrate-kbps", str(bitrate), "--stream-transaction-hash", opening,
+                "--checkpoint-segments", str(window), "--checkpoint-renditions", ",".join(LADDER),
+                "--max-segments", str(count), *publish,
+            ]
+            process = cleanup.enter_context(
+                subprocess.Popen(cmd, cwd=root, env={"PATH": os.environ["PATH"]})
+            )
+            cleanup.callback(process.terminate)
+            waits[pool.submit(process.wait, timeout=600 if operators else 120)] = cmd
+        for task in as_completed(waits):
+            if code := task.result():
+                raise subprocess.CalledProcessError(code, waits[task])
+
+    rows = []
+    for name in names:
+        summary = root / f"{name}.ndjson"
+        track = [json.loads(line) for line in summary.read_text().splitlines()]
+        assert [row["sequence"] for row in track] == list(range(count))
+        rows.extend(track)
     for row in rows:
-        assert row["status"] == "signed" and row["da_receipt"] is None
-        assert row["stream_transaction"] == OPENING
+        if operators:
+            assert row["status"] == "published" and Path(row["da_receipt"]).is_file()
+            replica, = row["da_mirrors"]
+            assert replica["operator_public_key"] == mirror.split("=", 1)[0]
+            assert Path(replica["da_receipt"]).is_file() and Path(replica["pin_authorization"]).is_file()
+        else:
+            assert row["status"] == "signed" and row["da_receipt"] is None
+        assert row["stream_transaction"] == opening
         assert row["segment_start_pts"] == row["sequence"] * 2_000_000
         assert row["segment_duration"] == 2_000_000
         assert row["chunk_count"] > 1
@@ -77,9 +112,55 @@ def _watch(iroha: str, root: Path, name: str) -> list:
 def _segment(row: dict) -> list:
     fields = {key: row[key] for key in ("envelope", "car", "ssm")}
     fields["manifest"] = row["da_manifest"]
-    if "backup" in row:
-        fields["backup"] = row["backup"]
+    for key in ("backup", "shards"):
+        if key in row:
+            fields[key] = row[key]
     return ["--segment", ",".join(f"{key}={value}" for key, value in fields.items())]
+
+
+def _publish_mirrored(root: Path, opening: str, primary: str, mirror: str) -> None:
+    """Publish two renditions concurrently under the disposable network's paid opening."""
+    iroha = shutil.which("iroha")
+    assert iroha and shutil.which("taikai_viewer") and shutil.which("ffmpeg")
+    subprocess.run(
+        [sys.executable, str(ENCODER), "--test-pattern", "--segments", str(NETWORK_SEGMENTS),
+         "--out-dir", str(root / "source")],
+        check=True, timeout=120,
+    )
+    rows = _watch(iroha, root, list(LADDER), opening=opening, operators=(primary, mirror))
+    assert sorted(row["da_sequence"] for row in rows) == list(range(12))
+    assert sorted(row["da_sequence"] for row in rows if row["trm"]) == [3, 7, 11]
+    assert len({row["storage_ticket"] for row in rows}) == 12
+
+
+def _play_surviving_shards(root: Path, opening: str, publisher: str) -> None:
+    """Decode the recovered presentation after all peers have stopped."""
+    ffmpeg, viewer = shutil.which("ffmpeg"), shutil.which("taikai_viewer")
+    assert ffmpeg and viewer and not (root / "client.toml").exists()
+    hls, summary = root / "repaired", root / "repaired.json"
+    cmd = [viewer, "--publisher-key", publisher, "--stream-transaction-hash", opening,
+           "--hls-out", str(hls), "--summary-out", str(summary)]
+    expected = {}
+    for name, (size, _) in LADDER.items():
+        init = root / "source" / name / "init.mp4"
+        cmd.extend(["--init", f"{name}={blake3(init.read_bytes()).hexdigest()}={init}"])
+        media = root / f"{name}.mp4"
+        fragments = sorted(init.parent.glob("*.m4s"))
+        media.write_bytes(init.read_bytes() + b"".join(path.read_bytes() for path in fragments))
+        expected[size] = _decode(ffmpeg, media, NETWORK_SEGMENTS)[size]
+        for line in (root / f"{name}.ndjson").read_text().splitlines():
+            row = json.loads(line)
+            shards = root / "inventory" / row["storage_ticket"]
+            assert shards.is_dir() and not (shards / "chunk_00001.bin").exists()
+            missing = root / f"missing-{row['storage_ticket']}.car"
+            assert not missing.exists()
+            cmd.extend(_segment(dict(row, car=str(missing), shards=str(shards))))
+    subprocess.run(cmd, check=True, timeout=180)
+    report = json.loads(summary.read_text())
+    assert report["verification"] == "pinned_publisher" and report["timeline_gaps"] == 0
+    assert report["repaired_segments"] == len(report["segments"]) == 12
+    assert all(row["car_path"] is None and row["parity_shards_read"] > 0 for row in report["segments"])
+    assert _decode(ffmpeg, hls / "master.m3u8", NETWORK_SEGMENTS) == expected
 
 
 def test_signed_playback_rejects_tampering_and_recovers_lost_media(tmp_path: Path) -> None:
@@ -108,7 +189,7 @@ def test_signed_playback_rejects_tampering_and_recovers_lost_media(tmp_path: Pat
         fragments = sorted(init.parent.glob("*.m4s"))
         media.write_bytes(init.read_bytes() + b"".join(path.read_bytes() for path in fragments))
         expected[size] = _decode(ffmpeg, media)[size]
-        rows.extend(_watch(iroha, root, name))
+        rows.extend(_watch(iroha, root, [name]))
     assert [row["da_sequence"] for row in rows] == list(range(len(rows)))
     assert [row["trm"] for row in rows if row["trm"]] == [rows[-1]["trm"]]
     assert Path(rows[-1]["trm"]).stat().st_size > 0
@@ -170,12 +251,46 @@ def test_signed_playback_rejects_tampering_and_recovers_lost_media(tmp_path: Pat
     damaged = Path(rows[0]["car"])
     rows[0]["backup"] = str(damaged.rename(root / "first.car"))
     damaged.write_bytes(b"truncated")
+
+    # A source-only copy can supply a third segment even if neither CAR is
+    # available. Use the real encoder boundaries and the signed DA layout.
+    row = rows[1]
+    shards = root / "shards"
+    shards.mkdir(mode=0o700)
+    row["shards"] = str(shards)
+    missing = Path(row["car"])
+    missing.unlink()
+    marker = shards / "manifest.blake3"
+    marker.write_bytes(bytes(32))
+    marker.chmod(0o600)
+    reject(rows, "shard directory does not match")
+    marker.write_bytes(blake3(Path(row["da_manifest"]).read_bytes()).digest())
+    payload = Path(row["payload"]).read_bytes()
+    inventory = json.loads(Path(row["da_manifest_json"]).read_text())
+    for chunk in inventory["chunks"]:
+        if chunk["parity"]:
+            continue
+        path = shards / f"chunk_{chunk['index']:05}.bin"
+        start = chunk["offset"]
+        path.write_bytes(payload[start:start + chunk["length"]])
+        path.chmod(0o600)
     subprocess.run(archive + segments(rows), check=True, capture_output=True, timeout=90)
     report = json.loads(summary.read_text())
     assert report["verification"] == "pinned_publisher"
-    assert report["timeline_gaps"] == 0 and report["repaired_segments"] == 2
+    assert report["timeline_gaps"] == 0 and report["repaired_segments"] == 3
     assert len(report["segments"]) == len(rows)
     assert [s["car_path"] for s in report["segments"] if s["repaired"]] == [
-        rows[0]["backup"], rows[-1]["backup"],
+        rows[0]["backup"], None, rows[-1]["backup"],
     ]
+    recovered = report["segments"][1]
+    assert recovered["shards_path"] == str(shards)
+    assert recovered["parity_shards_read"] == 0
+    assert not missing.exists() and damaged.read_bytes() == b"truncated"
     assert _decode(ffmpeg, hls / "master.m3u8") == expected
+
+
+if __name__ == "__main__":
+    # The Rust integration test owns the peers, payment, credentials and teardown.
+    phase, directory, transaction, *keys = sys.argv[1:]
+    action = {"publish": _publish_mirrored, "playback": _play_surviving_shards}[phase]
+    action(Path(directory).resolve(), transaction, *keys)

@@ -9,13 +9,23 @@ impl DurablePricedLocalV1 {
         let body = &self.body.local;
         let leg = &self.local;
         let statement = &leg.statement;
-        let aad = &self.capsule.aad;
         self.intent.validate().map_err(|_| invalid)?;
         body.validate_shape().map_err(|_| invalid)?;
         self.capsule
             .validate_against(&self.policy)
             .map_err(|_| invalid)?;
         leg.delta.validate_against(statement).map_err(|_| invalid)?;
+        let expected_aad = iroha_data_model::nexus::PrivateSettlementAuditAadV1 {
+            network_id: body.network_id,
+            bundle_id: body.bundle_id,
+            leg_ordinal: body.leg_ordinal,
+            route: body.route,
+            authority_digest: body.authority_digest,
+            authority_context_height: body.authority_context_height,
+            audit_policy_digest: statement.audit_policy_digest,
+            audit_key_epoch: statement.audit_key_epoch,
+            plaintext_commitment: statement.audit_plaintext_commitment,
+        };
         if self.magic != PRICED_LOCAL_MAGIC_V1
             || self.version != PRICED_RECORD_VERSION_V1
             || priced_staged_leg_key_v1(body.bundle_id, body.leg_ordinal) != key
@@ -32,15 +42,7 @@ impl DurablePricedLocalV1 {
             // The exact governed horizon was pinned at admission. Reopening
             // cannot substitute the current policy for the original promise.
             || body.retention_until_height <= statement.expiry_height
-            || body.authority_digest != aad.authority_digest
-            || body.route != aad.route
-            || body.authority_context_height != aad.authority_context_height
-            || body.network_id != aad.network_id
-            || body.bundle_id != aad.bundle_id
-            || body.leg_ordinal != aad.leg_ordinal
-            || aad.audit_policy_digest != statement.audit_policy_digest
-            || aad.audit_key_epoch != statement.audit_key_epoch
-            || aad.plaintext_commitment != statement.audit_plaintext_commitment
+            || self.capsule.aad != expected_aad
             || self.capsule.digest().map_err(|_| invalid)? != statement.audit_capsule_digest
             || leg.delta.proof_digest != private_settlement_proof_digest_v1(&leg.apz_proof)
             || body.payload_digest

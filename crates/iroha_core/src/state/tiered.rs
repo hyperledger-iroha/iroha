@@ -1996,6 +1996,11 @@ impl TieredStateBackend {
             GlobalBeaconPulse,
             world.global_beacon_pulses
         );
+        collect_map!(
+            TieredSegment::PrivateSettlementPadding,
+            PrivateSettlementPadding,
+            world.private_settlement_padding
+        );
         Ok(())
     }
     #[cfg(test)]
@@ -2836,8 +2841,8 @@ mod measured_bytes_impls {
             AxtAssetIncarnationV1, AxtHandleBudgetRecord, AxtHandleCounterRecord, AxtPolicyEntry,
             AxtReplayRecord, AxtSourceTransferReplayRecordV1, LanePrivacyMerkleWitness,
             LanePrivacyProof, LanePrivacyWitness, PrivateSettlementAbortReceiptV1,
-            PrivateSettlementPoolGovernanceProjectionV1, PrivateSettlementPoolStateV1,
-            PrivateSettlementReceiptV1, UniversalAccountId,
+            PrivateSettlementPaddingRevisionV1, PrivateSettlementPoolGovernanceProjectionV1,
+            PrivateSettlementPoolStateV1, PrivateSettlementReceiptV1, UniversalAccountId,
         },
         nft::NftData,
         permission::Permission,
@@ -2945,6 +2950,7 @@ mod measured_bytes_impls {
         AxtHandleCounterRecord,
         AxtPolicyEntry,
         PrivateSettlementFinalizationReferenceV1,
+        PrivateSettlementPaddingRevisionV1,
     );
     macro_rules! impl_measured_bytes_canonical {
         ($($ty:ty),+ $(,)?) => {
@@ -4424,6 +4430,7 @@ enum TieredSegment {
     GlobalBeaconActiveSession,
     GlobalBeaconLatestPulse,
     GlobalBeaconPulses,
+    PrivateSettlementPadding,
 }
 /// Every tiered segment in key-handle declaration order: segment variant, key-handle variant,
 /// on-disk directory name and backing `World` storage field. Each consumer expands its own
@@ -4502,6 +4509,7 @@ macro_rules! tiered_segment_table {
             GlobalBeaconActiveSession, GlobalBeaconActiveSession, "global_beacon_active_session", global_beacon_active_session;
             GlobalBeaconLatestPulse, GlobalBeaconLatestPulse, "global_beacon_latest_pulse", global_beacon_latest_pulse;
             GlobalBeaconPulses, GlobalBeaconPulse, "global_beacon_pulses", global_beacon_pulses;
+            PrivateSettlementPadding, PrivateSettlementPadding, "private_settlement_padding", private_settlement_padding;
         }
     };
 }
@@ -4815,6 +4823,7 @@ pub enum TieredKeyHandle {
     GlobalBeaconActiveSession(u64),
     GlobalBeaconLatestPulse(u64),
     GlobalBeaconPulse([u8; 32]),
+    PrivateSettlementPadding(iroha_data_model::nexus::PrivateSettlementPaddingKeyV1),
 }
 impl TieredKeyHandle {
     fn segment(&self) -> TieredSegment {
@@ -4904,6 +4913,7 @@ impl TieredKeyHandle {
             | TieredKeyHandle::ValidatorCommitteeTransition(key)
             | TieredKeyHandle::GlobalBeaconActiveSession(key) => norito::codec::Encode::encode(key),
             TieredKeyHandle::TimedOvnEvidence(key) => norito::codec::Encode::encode(key),
+            TieredKeyHandle::PrivateSettlementPadding(key) => norito::codec::Encode::encode(key),
         }
     }
     fn entry_id(&self) -> (TieredEntryId, Vec<u8>) {
@@ -5127,6 +5137,9 @@ impl fmt::Display for TieredKeyHandle {
             }
             TieredKeyHandle::GlobalBeaconPulse(id) => {
                 write!(f, "global_beacon_pulse:{}", id.encode_hex::<String>())
+            }
+            TieredKeyHandle::PrivateSettlementPadding(id) => {
+                write!(f, "private_settlement_padding:{id:?}")
             }
         }
     }
@@ -6617,6 +6630,95 @@ mod tests {
                 .contains("unknown tiered segment `commit_qcs`"),
             "unexpected retired-segment rejection: {error}"
         );
+    }
+
+    #[test]
+    fn private_settlement_padding_survives_incremental_and_full_tiered_capture() {
+        use crate::private_settlement::state::PrivateSettlementPoolGovernanceExtV1 as _;
+        use iroha_data_model::nexus::{
+            PrivateSettlementPaddingKeyV1, PrivateSettlementPaddingRevisionV1,
+            PrivateSettlementPoolGovernanceProjectionV1, PrivateSettlementPoolKeyV1,
+        };
+
+        let fixture = crate::private_settlement::sidecar_store::tests::sidecar_fixture();
+        let projection =
+            PrivateSettlementPoolGovernanceProjectionV1::from_restricted(&fixture.pool_governance)
+                .unwrap();
+        let key = PrivateSettlementPaddingKeyV1 {
+            pool: PrivateSettlementPoolKeyV1 {
+                route: projection.route,
+                pool_id: projection.pool_id,
+            },
+            revision: projection.lifecycle.governance_revision,
+        };
+        let row = PrivateSettlementPaddingRevisionV1 {
+            governance: projection.current_public_revision(),
+            capsule_padding: fixture.sidecar.policy.body.capsule_padding,
+        };
+        let world = World::default();
+        crate::runtime::activate_additions_for_testing(
+            &world,
+            crate::runtime::catalog::additions::PRIVATE_SETTLEMENT_PADDING.module,
+        )
+        .unwrap();
+        let temp = tempdir().unwrap();
+        let mut backend =
+            TieredStateBackend::new(true, 0, 1, 0, Some(temp.path().to_path_buf()), None, 0, 0);
+        backend.record_world_snapshot(&world).unwrap();
+        let mut block = world.block();
+        block
+            .private_settlement_governance
+            .insert(key.pool, projection);
+        block.private_settlement_padding.insert(key, row);
+        let diff = block.tiered_snapshot_diff();
+        let handle = diff
+            .entries()
+            .iter()
+            .find(|entry| matches!(entry, TieredKeyHandle::PrivateSettlementPadding(id) if *id == key))
+            .expect("the added revision is tracked independently of governance");
+        assert_eq!(
+            handle.to_string(),
+            format!("private_settlement_padding:{key:?}")
+        );
+        let updates = block.tiered_snapshot_payload();
+        block.commit();
+
+        let public_bytes = json::to_vec(&row).unwrap();
+        assert!(handle.encode_value(&world).unwrap() == public_bytes);
+        assert_eq!(
+            handle.measure_value(&world).unwrap(),
+            Some((sha256(&public_bytes), std::mem::size_of_val(&row)))
+        );
+        let check_spill = |backend: &TieredStateBackend| {
+            let manifest = backend.last_manifest().unwrap();
+            assert_persisted_manifest_matches(temp.path(), manifest);
+            let entry = manifest
+                .cold_entries
+                .iter()
+                .find(|entry| entry.segment == TieredSegment::PrivateSettlementPadding)
+                .expect("public padding revision is present in its own segment");
+            assert_eq!(entry.key_payload, norito::codec::Encode::encode(&key));
+            assert_eq!(entry.value_size_bytes, std::mem::size_of_val(&row));
+            let bytes = backend
+                .read_cold_payload(manifest.snapshot_index, entry)
+                .unwrap()
+                .unwrap();
+            assert!(bytes == public_bytes, "only the public revision may spill");
+            assert_eq!(
+                json::from_slice::<PrivateSettlementPaddingRevisionV1>(&bytes).unwrap(),
+                row
+            );
+        };
+        backend
+            .record_world_snapshot_with_payload(&updates)
+            .unwrap();
+        check_spill(&backend);
+        // A complete capture also retains revisions untouched by this block.
+        let full = world.block().tiered_snapshot_payload_with_scope(true);
+        backend.record_world_snapshot_with_payload(&full).unwrap();
+        check_spill(&backend);
+        backend.record_world_snapshot(&world).unwrap();
+        check_spill(&backend);
     }
 
     #[test]

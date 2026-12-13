@@ -283,7 +283,7 @@ theorem funded_reserve {e : Env P} {c a q w w'} (h : (exec e c a q).run w = .ok 
       let b := min (x.liability - w.fam.refunds (q.n, q.r)) face
       b - ((d - pending) * b / d) ≤ b - Closed.paid b d earlier := by
   obtain ⟨x, hx, hxq⟩ := credited h
-  exact ⟨x, hx, hxq, Closed.reserve _ _ _ _ (by omega) (le_trans he (Nat.le_max_left _ _))⟩
+  exact ⟨x, hx, hxq, Closed.reserve _ _ _ _ (by omega) (Nat.le_trans he (Nat.le_max_left _ _))⟩
 
 /-- If the funded revision is still the one presented at close, its increased backing
 survives the positioned booking. The guard cannot debit the route escrow. -/

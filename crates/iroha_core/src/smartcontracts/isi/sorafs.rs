@@ -3616,9 +3616,10 @@ impl Execute for iroha_data_model::isi::sorafs::RecordCapacityTelemetry {
             {
                 return reject("provider_cannot_meter_itself");
             }
+            let within_term = record.window_start_epoch >= declaration_record.valid_from_epoch
+                && record.window_end_epoch <= declaration_record.valid_until_epoch;
             if record.declared_gib != declaration_record.committed_capacity_gib
-                || record.window_start_epoch < declaration_record.valid_from_epoch
-                || record.window_end_epoch > declaration_record.valid_until_epoch
+                || !within_term
                 || record.utilised_gib > record.effective_gib
             {
                 return reject("measurement_outside_commitment");

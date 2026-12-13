@@ -3249,8 +3249,8 @@ def test_pipeline_status_parser_rejects_retired_detail_fields(
         )
 
 
-@pytest.mark.parametrize("block_height", [None, 0, -1, True, 1.5])
-def test_pipeline_status_parser_rejects_non_positive_or_non_integer_height(
+@pytest.mark.parametrize("block_height", [None, 0, -1, True, 1.5, 1 << 64])
+def test_pipeline_status_parser_rejects_invalid_wire_height(
     block_height: object,
 ) -> None:
     payload = {

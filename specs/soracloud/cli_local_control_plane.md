@@ -75,6 +75,13 @@ generic embedded store; a storage-disabled validator returns not found.
   rollbacks within one lease. Rolling back code preserves newer data writes.
   Applications must support the resulting on-disk schema. A new lease gets
   new disks. Replicas cannot share disks or initiate outbound connections.
+  A missing initialization marker alone never permits formatting a data disk.
+  The host verifies the image is unwritten, rechecks the descriptor before
+  launch and supplies `inrou.mkfs=<filesystem UUID>` on that boot's kernel
+  command line. The guest checks this exact disk authorization before
+  formatting, even if the root retains its original setup script. An existing
+  filesystem must match its expected UUID before the daemon can restore a
+  missing marker after a healthy boot.
   Shared authoritative writes can use client-submitted IVM transactions.
   Confidential volumes require application-encrypted or FHE payloads. The
   local ext4 disk itself provides no secrecy from the host operator.
@@ -364,8 +371,10 @@ If capacity changes after pinning, those pins may remain without a deployment.
 
 The status fields `inrou_requirements` and `inrou_placement` describe the
 current revision's scheduling inputs and unexpired reservations, respectively.
-The former includes the block height and accounted storage used for quota
-projection. The latter includes unavailable slots and is omitted when no slots
+The former includes the committed height and accounted storage. The CLI
+projects upgrade terms at the next height, the earliest possible inclusion.
+It rejects a lease that expires at that height even if the proposal extends
+the term. The latter includes unavailable slots and is omitted when no slots
 are reserved. Only `inrou_readiness` reports whether the revision can serve.
 
 - `iroha soracloud service deploy`

@@ -8,20 +8,26 @@ use super::*;
 use eyre::{ensure, eyre};
 use iroha::data_model::{
     asset::{AssetBalancePolicy, AssetDefinition, AssetId},
+    block::consensus::NexusFeeReceipt,
     domain::Domain,
     isi::{InstructionBox, Mint, register::RegisterCommitteePeerWithPop},
+    prelude::{FindAssetById, FindAssetDefinitionById, Identifiable},
+    sumeragi_finality::{FinalityValidator, SumeragiFinalityVerifier},
     transaction::{
         DEFAULT_TRANSACTION_TIME_TO_LIVE, FeePaymentIntent, SignedTransaction, TransactionBuilder,
-        TransactionPayload,
+        TransactionEntrypoint, TransactionPayload,
     },
 };
 use iroha_model_base::{domain::DomainId, peer::PeerId};
-use iroha_primitives::{numeric::NumericSpec, unique_vec::UniqueVec};
+use iroha_primitives::{
+    numeric::{NumericSpec, Quantity},
+    unique_vec::UniqueVec,
+};
 use iroha_test_network::{
     CommitteeValidatorP2pBootstrap, unexecuted_genesis_factory_with_post_topology,
 };
 use iroha_test_samples::{ALICE_ID, ALICE_KEYPAIR, BOB_ID, BOB_KEYPAIR};
-use std::collections::BTreeSet;
+use std::{collections::BTreeSet, num::NonZeroU64};
 
 const LANES: [LaneId; 2] = [LaneId::new(2), LaneId::new(3)];
 const MEMBERS: usize = 4;
@@ -334,6 +340,132 @@ fn applied_on<'a>(
     height.ok_or_else(|| eyre!("no peers checked for {}", transaction.hash()))
 }
 
+/// These two global buckets own the full minted supply. During a quiet cut, every global
+/// validator must agree on both balances, with no residual credit to another account.
+fn paid_balances(network: &Network) -> Result<[Quantity; 2]> {
+    let fees = iroha_genesis::signed_genesis_root_fee_policy(&network.genesis().0)?;
+    let mut agreed = None;
+    let deadline = Instant::now() + network.sync_timeout();
+    for peer in network.validators() {
+        let client = peer.client().with_request_deadline(deadline)?;
+        let balance = |authority| -> Result<Quantity> {
+            let id = AssetId::new(fees.fee_asset_id.clone(), authority);
+            let asset = client
+                .client()
+                .query_single(FindAssetById::new(id.clone()))?;
+            ensure!(
+                asset.id() == &id,
+                "fee query changed the authority or asset"
+            );
+            Ok(asset.value().clone())
+        };
+        let values = [balance(ALICE_ID.clone())?, balance(BOB_ID.clone())?];
+        let definition = client
+            .client()
+            .query_single(FindAssetDefinitionById::new(fees.fee_asset_id.clone()))?;
+        ensure!(
+            definition.id() == &fees.fee_asset_id
+                && definition.total_quantity() == &values[0].checked_add(&values[1])?
+                && agreed.get_or_insert_with(|| values.clone()) == &values,
+            "global validators disagree on fee balances or burned supply"
+        );
+    }
+    agreed.ok_or_else(|| eyre!("no global validator observed fee settlement"))
+}
+
+/// Authenticate every merged fee output against fixture genesis, then reconcile its actual
+/// burn (a signed quote is only a limit). No new carrier is submitted to obtain evidence.
+fn verify_paid_work(
+    network: &Network,
+    baseline: &[Quantity; 2],
+    expected: &[(&SignedTransaction, u64)],
+) -> Result<Vec<NexusFeeReceipt>> {
+    let genesis = network.genesis().0;
+    let fees = iroha_genesis::signed_genesis_root_fee_policy(&genesis)?;
+    let validators = iroha_genesis::signed_genesis_validator_pops(&genesis)?
+        .into_iter()
+        .map(|(public_key, proof_of_possession)| FinalityValidator {
+            public_key,
+            proof_of_possession,
+        })
+        .collect();
+    let mut verifier =
+        SumeragiFinalityVerifier::new(&genesis, network.chain_id().as_ref(), validators)?;
+    let client = network.validators()[0]
+        .client()
+        .with_request_deadline(Instant::now() + network.sync_timeout())?;
+    let mut balances = baseline.clone();
+    let mut receipts = Vec::new();
+    let mut seen = BTreeSet::new();
+    let tip = expected
+        .iter()
+        .map(|(_, height)| *height)
+        .max()
+        .ok_or_else(|| eyre!("no paid inputs"))?;
+    for height in 1..=tip {
+        let (_, authenticated) = client
+            .client()
+            .read_sumeragi_finality_proof_response(
+                NonZeroU64::new(height).unwrap(),
+                verifier.root_scope(),
+            )?
+            .verify_next(&mut verifier)?;
+        let block = authenticated.block();
+        for (index, input) in block.network_entrypoints().enumerate() {
+            let TransactionEntrypoint::External(signed) = input else {
+                continue;
+            };
+            let Some((original, at)) = expected.iter().find(|(tx, _)| tx.hash() == signed.hash())
+            else {
+                continue;
+            };
+            ensure!(
+                signed == *original && *at == height && seen.insert(signed.hash()),
+                "paid input was substituted, moved or repeated"
+            );
+            authenticated.verify_global_scope(network.network_id(), network.chain_id().as_ref())?;
+            let payer = [&*ALICE_ID, &*BOB_ID]
+                .iter()
+                .position(|id| *id == signed.authority())
+                .ok_or_else(|| eyre!("unexpected fee payer"))?;
+            let (_, output) = block
+                .network_output_at(u32::try_from(index)?)
+                .ok_or_else(|| eyre!("missing paid execution output"))?;
+            let receipt = output
+                .result
+                .nexus_fee_receipt()
+                .ok_or_else(|| eyre!("missing lane fee receipt"))?;
+            receipt
+                .validate_for_network_input(input, height)
+                .map_err(|error| eyre!(error))?;
+            ensure!(
+                output.result.0.is_ok()
+                    && block.network_entrypoint_count() - index <= block.merged_entrypoint_count()
+                    && block.lane_merge().is_some_and(|section| section
+                        .merges
+                        .iter()
+                        .any(|range| range.lane == LANES[payer]))
+                    && receipt.lane_id == LANES[payer]
+                    && receipt.dataspace_id == DataSpaceId::UNIVERSAL
+                    && receipt.fee_asset_id == fees.fee_asset_id
+                    && receipt.schedule.instruction_count == 1
+                    && receipt.schedule.base_fee == fees.base_fee
+                    && receipt.schedule.per_byte_fee == fees.per_byte_fee
+                    && receipt.schedule.per_instruction_fee == fees.per_instruction_fee
+                    && receipt.schedule.per_gas_unit_fee == fees.per_gas_unit_fee,
+                "paid work lost its merge, route or original fee policy"
+            );
+            balances[payer] = balances[payer].checked_sub(&receipt.fee_amount)?;
+            receipts.push(receipt.clone());
+        }
+    }
+    ensure!(
+        seen.len() == expected.len() && paid_balances(network)? == balances,
+        "certified lane burns do not reconcile with both original authority balances"
+    );
+    Ok(receipts)
+}
+
 #[test]
 fn disjoint_lane_committees_keep_progress_when_one_stops_and_all_restart() -> Result<()> {
     init_instruction_registry();
@@ -353,6 +485,7 @@ fn disjoint_lane_committees_keep_progress_when_one_stops_and_all_restart() -> Re
         register_account_everywhere(&network)?;
         register_account_everywhere(&network)?;
         wait_frontiers(&network, [0, 0])?;
+        let baseline = paid_balances(&network)?;
         let first = submit_lane_work(
             &network,
             0,
@@ -395,6 +528,12 @@ fn disjoint_lane_committees_keep_progress_when_one_stops_and_all_restart() -> Re
                 .chain(&network.committee_validators()[MEMBERS..]),
             &independent,
         )?;
+        let mut settled = vec![
+            (&first, first_height),
+            (&second, second_height),
+            (&independent, independent_height),
+        ];
+        verify_paid_work(&network, &baseline, &settled)?;
         // Already certified lane blocks may still merge after shutdown. The new carrier
         // submitted after every member stopped must remain pending while the other lane runs.
         ensure!(
@@ -424,6 +563,8 @@ fn disjoint_lane_committees_keep_progress_when_one_stops_and_all_restart() -> Re
                 iroha::client::TransactionWaitOptions::default(),
             )?;
         let stalled_height = applied_on(network.all_peers(), &stalled)?;
+        settled.push((&stalled, stalled_height));
+        let original_receipts = verify_paid_work(&network, &baseline, &settled)?;
         ensure!(
             stalled_height > independent_height,
             "stopped-lane work did not wait for recovery"
@@ -441,17 +582,16 @@ fn disjoint_lane_committees_keep_progress_when_one_stops_and_all_restart() -> Re
             wait_frontiers(&network, recovered)? == recovered,
             "restart changed a certified lane frontier"
         );
-        for (transaction, original_height) in [
-            (&first, first_height),
-            (&second, second_height),
-            (&independent, independent_height),
-            (&stalled, stalled_height),
-        ] {
+        for &(transaction, original_height) in &settled {
             ensure!(
                 applied_on(network.all_peers(), transaction)? == original_height,
                 "restart moved original paid application"
             );
         }
+        ensure!(
+            verify_paid_work(&network, &baseline, &settled)? == original_receipts,
+            "restart changed the original certified fee receipts"
+        );
         let new_first = submit_lane_work(
             &network,
             0,
@@ -465,8 +605,9 @@ fn disjoint_lane_committees_keep_progress_when_one_stops_and_all_restart() -> Re
             DEFAULT_TRANSACTION_TIME_TO_LIVE,
         )?;
         wait_frontiers(&network, [recovered[0] + 1, recovered[1] + 1])?;
-        applied_on(network.all_peers(), &new_first)?;
-        applied_on(network.all_peers(), &new_second)?;
+        settled.push((&new_first, applied_on(network.all_peers(), &new_first)?));
+        settled.push((&new_second, applied_on(network.all_peers(), &new_second)?));
+        verify_paid_work(&network, &baseline, &settled)?;
         Ok(())
     })();
     rt.block_on(network.shutdown());

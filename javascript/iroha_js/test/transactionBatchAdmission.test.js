@@ -110,6 +110,7 @@ test("a full accepted count cannot override conflicting batch responses", async 
     () => Response.json(wireOutcomes, { status: 202, headers: accepted }),
     () => new Response(null, { status: 202, headers: { ...accepted, "content-length": "1" } }),
     () => ({ status: 202, headers: new Headers(accepted), body: null, url: `${BASE_URL}/different` }),
+    () => ({ status: 202, headers: new Headers(accepted), body: null, redirected: true }),
   ]) {
     let posts = 0;
     const client = new ToriiClient(BASE_URL, {

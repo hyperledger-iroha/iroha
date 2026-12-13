@@ -27,7 +27,7 @@ use iroha_data_model::{
 };
 use std::collections::BTreeMap;
 
-fn evidence(block: &SignedBlock, input: u32) -> Result<CommittedTransaction> {
+pub(super) fn evidence(block: &SignedBlock, input: u32) -> Result<CommittedTransaction> {
     let entrypoint = block
         .network_entrypoint_at(usize::try_from(input)?)
         .ok_or_else(|| eyre!("original signed input is absent"))?
@@ -352,6 +352,16 @@ fn included_rejected_payment_never_credits_customer_across_restart_and_explicit_
             &network, &wire, &selected, &request, identity, 2,
         ))?;
         check_principal_and_fees(&network, &payer, &recipient, 1)?;
+        let first_attempt = [original_hash];
+        let expected = allowance::Expected::Rejected {
+            request: &request,
+            attempts: &first_attempt,
+        };
+        let original_context = rt.block_on(allowance::audit(
+            &network,
+            allowance::Phase::BeforeRestart,
+            expected,
+        ))?;
         let error = rt.block_on(operation.resume(&options)).expect_err(
             "resume must not reinterpret a retained rejected carrier as successful payment",
         );
@@ -436,6 +446,13 @@ fn included_rejected_payment_never_credits_customer_across_restart_and_explicit_
         );
         rt.block_on(require_idle(&network, 2))?;
         check_principal_and_fees(&network, &payer, &recipient, 1)?;
+        ensure!(
+            rt.block_on(allowance::audit(
+                &network,
+                allowance::Phase::AfterRestart,
+                expected
+            ))? == original_context
+        );
         // This is an explicit second business attempt. Failed execution did not
         // create a successful settlement receipt, so a new gateway may sign and
         // pay again. We deliberately do not claim exactly-once rejection fees.
@@ -456,6 +473,14 @@ fn included_rejected_payment_never_credits_customer_across_restart_and_explicit_
         ensure!(rt.block_on(resumed.recover(&options))?.receipt.is_none());
         ensure!(rt.block_on(fresh.recover(&options))?.receipt.is_none());
         check_principal_and_fees(&network, &payer, &recipient, 2)?;
+        rt.block_on(allowance::audit(
+            &network,
+            allowance::Phase::AfterRestart,
+            allowance::Expected::Rejected {
+                request: &request,
+                attempts: &[original_hash, second_hash],
+            },
+        ))?;
         rt.block_on(require_idle(&network, 3))?;
         Ok(())
     })();

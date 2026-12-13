@@ -15,14 +15,15 @@ import org.hyperledger.iroha.sdk.tx.norito.NoritoException
  *
  * Each line contains a Base64-encoded canonical pending-transaction record.
  *
- * The queue preserves insertion order and deletes the underlying file when drained.
+ * The queue preserves insertion order and truncates the file after decoding all entries.
  */
 @OptIn(ExperimentalEncodingApi::class)
 class FilePendingTransactionQueue @Throws(IOException::class) constructor(
-    private val queueFile: Path
+    queueFile: Path
 ) : PendingTransactionQueue {
 
-    private val lock = Any()
+    private val lock: PendingQueueStorage
+    private val queueFile: Path
 
     init {
         val parent = queueFile.parent
@@ -35,6 +36,8 @@ class FilePendingTransactionQueue @Throws(IOException::class) constructor(
             } catch (_: java.nio.file.FileAlreadyExistsException) {
             }
         }
+        lock = PendingQueueStorage.forPath(queueFile)
+        this.queueFile = lock.path
     }
 
     @Throws(IOException::class)

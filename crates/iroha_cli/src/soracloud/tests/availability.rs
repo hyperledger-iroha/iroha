@@ -228,6 +228,20 @@ fn availability_requires_exact_current_slots_and_allows_recovering_hosts() {
             .to_string()
             .contains("generation changed")
     );
+    for coordinate in 0..5 {
+        let mut changed = snapshot.clone();
+        let revision = changed.services[0].latest_revision.as_mut().unwrap();
+        match coordinate {
+            0 => revision.route_host = Some("changed.example".into()),
+            1 => revision.route_path_prefix = Some("/elsewhere".into()),
+            2 => revision.route_service_port = Some(49_887),
+            3 => revision.route_visibility = None,
+            4 => revision.route_tls_mode = None,
+            _ => unreachable!(),
+        }
+        let error = check(&changed).unwrap_err();
+        assert!(error.to_string().contains("service route"), "{error}");
+    }
     let mut changed = snapshot.clone();
     changed.services[0].inrou_requirements = None;
     assert!(

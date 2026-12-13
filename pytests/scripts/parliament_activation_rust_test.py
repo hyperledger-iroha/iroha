@@ -60,6 +60,18 @@ def test_missing_effect_fails_translation(gate, name, before, after):
         gate.generate(items)
 
 
+def test_catalog_dependent_sccp_accounting_must_follow_release_support(gate):
+    items = gate.read_items()
+    body = items["activate"]
+    start = body.index("if !crate::smartcontracts::isi::sccp::risk::preserves_obligations")
+    guard = body[start:body.index("}", start) + 1]
+    common = "let stranded = super::obligations::stranded("
+    assert body.index(common) < body.index("ReleaseSupport::Supported") < start
+    moved = body.replace(guard, "").replace(common, guard + "\n" + common)
+    with pytest.raises(subprocess.CalledProcessError):
+        gate.generate({**items, "activate": moved})
+
+
 def test_replication_index_must_be_published_only_after_acceptance(gate):
     items = gate.read_items()
     body = items["activate"]

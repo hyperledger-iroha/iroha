@@ -355,6 +355,26 @@ fn only_original_remaining_lots_wait_for_a_live_generation_or_its_pending_penalt
 }
 
 #[test]
+fn generation_offences_selects_only_the_requested_generation() {
+    let v = validator();
+    let g = generation(&v);
+    let (_, mut current) = worlds(&g);
+    let id = insert_pending_claim(&mut current, &v, &g);
+    let view = current.view();
+    let mut entries = generation_offences(&view, g.generation);
+    assert_eq!(
+        entries.next().map(|(_, evidence)| evidence),
+        Some(id.as_ref())
+    );
+    assert!(entries.next().is_none());
+    assert!(
+        generation_offences(&view, g.generation ^ 1)
+            .next()
+            .is_none()
+    );
+}
+
+#[test]
 fn missing_record_and_exhausted_original_query_pool_never_release() {
     let v = validator();
     let g = generation(&v);

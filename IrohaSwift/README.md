@@ -1297,6 +1297,15 @@ Submission locally verifies Ed25519 authority/signature binding, uses native
 finalization, and requires Torii's final transaction and entrypoint hashes to
 match. `IrohaSDK` forwards the same prepare, submit, and finality methods.
 
+For crash recovery, persist the evidence from `finalizeDetachedAssetTransfer`
+before calling `submitFinalizedDetachedAssetTransfer`. If the response is lost
+or ambiguous, pass that same evidence to `recoverDetachedAssetTransferSubmission`
+on the original network. Recovery checks the exact global hash and can replay
+only the saved signed request. While the clock's confidence interval touches
+expiry, recovery polls without posting. It reports expiry only after a fresh
+global lookup confirms absence beyond that interval. Keep the evidence across
+timeouts and lookup failures.
+
 For locally assembled transactions, build the complete unsigned payload first,
 then call `quoteAndApplyFees(unsignedPayload:canonicalAuth:)`. Sign the returned
 payload without changing any other field. `quoteFees` and
@@ -1640,9 +1649,13 @@ flow. No additional configuration is required when targeting Torii builds that s
 pipeline surface. The primary binary submitter rejects noncanonical or non-V1 signed wires before
 network access. Its HTTP `202` acknowledgment must include both `x-iroha-entrypoint-hash` and
 `x-iroha-signed-transaction-hash` matching the lowercase transaction hash computed from the
-signed payload. The JSON submission method checks agreement between those headers and any receipt.
-If `/v1/pipeline/transactions/status` responds with `404`, Torii likely restarted or
-evicted the in-memory status cache; the SDK treats this as "pending" and continues polling.
+signed payload. Before submitting a saved `SignedTransactionEnvelope`, the SDK verifies
+that its polling hash matches the signed bytes. The JSON submission method checks
+agreement between the headers and any receipt.
+Status polling treats HTTP `404` as pending only when Torii returns
+`pipeline_transaction_status_not_found` and the requested hash and global scope in
+`details.pipeline_transaction_status_not_found`. Other `404` responses throw and
+cannot trigger a detached transfer replay.
 Pipeline submissions include an `Idempotency-Key` header derived from the transaction
 hash. This deduplication hint does not authorize replay after an ambiguous outcome;
 reconcile the exact hash first. Override `sdk.pipelineSubmitOptions.idempotencyKeyFactory`
@@ -1679,7 +1692,8 @@ if #available(iOS 15.0, macOS 12.0, *) {
 If you need the immediate submission receipt without waiting for a terminal state,
 call `torii.submitTransaction(data: envelope.norito)` directly. An empty acknowledgment returns
 `nil`. For a JSON or Norito receipt the SDK checks the checksummed `hash:…#…` fields against the
-acknowledgment headers. This checks transaction identity without authenticating the signer.
+acknowledgment headers. It also requires a canonical signer multihash and a nonzero signature
+encoded as uppercase hexadecimal bytes. These checks do not authenticate the signer.
 Use the lowercase `receipt.hash` or `envelope.hashHex` with `torii.getTransactionStatus(hashHex:)`.
 `submitTransaction` validates the transaction submit schema from `/v1/node/capabilities`
 (`data_model_version` + `signed_transaction_schema_hash_hex`) and throws
@@ -1713,7 +1727,9 @@ if #available(iOS 15, macOS 12, *) {
 POST to `/v1/pipeline/transactions` and poll `/v1/pipeline/transactions/status` until a
 canonical `Applied` status or a failure (`Rejected`/`Expired`) is observed. `Approved` and
 `Committed` remain progress states. Tune only polling timing via
-`PipelineStatusPollOptions` or by setting `sdk.pipelinePollOptions`:
+`PipelineStatusPollOptions` or by setting `sdk.pipelinePollOptions`. A positive
+`timeout` covers both status reads and the waits between them. Zero disables the
+time limit. The SDK checks polling options and REST availability before submitting.
 
 ```swift
 var options = PipelineStatusPollOptions()
@@ -1722,7 +1738,7 @@ options.timeout = 20        // abort if no status within 20 seconds
 
 if #available(iOS 15, macOS 12, *) {
     let status = try await sdk.submitAndWait(envelope: envelope, pollOptions: options)
-    print("hash", status.content.hash, "status", status.content.status.kind)
+    print("hash", status.hash, "status", status.status.kind)
 }
 ```
 
@@ -1730,9 +1746,8 @@ The public status response is deliberately metadata-only: an exact canonical typ
 transaction hash matching `^[0-9a-f]{63}[13579bdf]$`,
 closed status kind, optional committed height, read scope, and resolution source. The
 decoder rejects unknown status kinds and retired rejection, diagnostic, trigger, or batch
-fields. Status lookups request exact `scope=global`; responses accept only the current exact
-`local` or `global` scope values; every other spelling is invalid. Detailed
-committed-transaction data requires an involved account or operator to
+fields. Status lookups request `scope=global` and require the same scope and hash
+in the response. Detailed committed-transaction data requires an involved account or operator to
 submit a canonical signed `FindTransactions` query; Swift does not expose that method until
 its generated signed-query surface is available.
 
@@ -2560,6 +2575,13 @@ outputs and all generated SDK mirrors together; never use Java resources, an arc
 or a retained historical payload as an alternate Swift fixture source.
 
 ### Connect (WalletConnect-style relay)
+
+`ConnectQueueJournal` counts the entire Norito envelope against
+`maxBytesPerQueue`. A live record that exceeds the limit on its own throws
+`ConnectQueueError.overflow` and leaves the stored queue unchanged. A record
+that fits exactly can replace older entries after the journal prunes expired ones.
+Journal handles in the same process serialize operations for each session and
+direction. Separate processes must coordinate access to shared files themselves.
 
 For a qualified deployment carrying complete native execution proofs, construct
 `ConnectClient` with `webSocketFactory: .urlSessionForExecutionProofs()`. This

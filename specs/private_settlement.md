@@ -873,13 +873,22 @@ The table key is the route-scoped pool and governance revision.
 appends a row in the same transaction as the frontier and governance writes,
 leaving the superseded row intact. Snapshot restore checks both current and
 undo cuts for complete lineage with no extra rows. The certified complete
-World proof already commits the table key and value hashes.
+World proof already commits the table key and value hashes. Both the pool
+and multi-pool context publishers check the current and archived rows against
+the certified cut before exposing any borrowed proof.
 `VerifiedPrivateSettlementPoolCutV1::verify_padding_revision` checks an exact
 typed preimage at the original height. An earlier digest-only cut cannot
 supply this proof. The selected wallet checks the class from the opened policy,
 and admission, Prepare and auditor access check the corresponding rows.
 Historical reads use the original class for each revision, independently of
 the current admission mask.
+
+The selected schema must be pinned independently. The addition does not expand
+the default set of qualified SDK schemas. The registered leakage comparison
+still requires its eight baseline settlement tables. It rejects a snapshot
+containing `private_settlement_padding` even if both captures agree. Qualifying
+the addition needs a predeclared comparison for the extra table, including
+its current and undo rows, before running that campaign.
 
 No pool activation or rotation can run in the genesis block: block `h` resolves
 the route at anchor `h - 1`, and anchor zero authorizes no route.
@@ -1055,7 +1064,10 @@ The share route runs these steps in order:
    that holds no reservation, because its material was durable at the
    precheck, is refused with 503 `private_settlement_admission_pending` if
    the record has since been removed and another request now holds the
-   digest or bundle leg.
+   digest or bundle leg. If pruning removed the record and no replacement
+   is pending, publication returns 404 `private_settlement_unavailable`.
+   The retry cannot recreate the record or obtain a share. A new write
+   requires a fresh admission and its own reservation.
 
    A block that commits after that fresh view and before the signature is
    not seen: Torii reads committed state without ordering against block
@@ -2949,7 +2961,12 @@ network:
   SDK abort receipts over synthetic outcomes
   (`operation/tests/abort_receipt.rs`), and wallet abort cleanup over a
   synthetic execution result
-  (`crates/iroha_private_settlement/src/wallet_store/tests/abort.rs`);
+  (`crates/iroha_private_settlement/src/wallet_store/tests/abort.rs`). The
+  [native wallet regression](../crates/iroha_private_settlement/src/wallet_store/tests/one_call_abort.rs)
+  reopens after a lost Register response. It presents a locator pointing
+  at Register, withholds the external Abort proof, then restores the proof
+  and checks replay with a zero proof-read budget. It uses a file wallet,
+  native preparation and synthetic committee and execution responses.
 - the TLA+ models in `formal/private_settlement/`, whose crashes, sponsor abort
   and expiry are abstract transitions.
 

@@ -122,12 +122,26 @@ from any prior lease incarnation is rejected even if its epoch, revision, replic
 slot, and validator otherwise match. Every newly
 assigned Inrou reporter must first submit an accepted zero/open checkpoint for
 that exact lease-and-epoch pair before its replica may be marked as serving.
-Reporter counters are monotonic and terminal delivery is explicit. At exactly
-4,096 reporter identities, the exact newly assigned active public-lane
-validator may compare-and-swap the same `lease_started_height` and the exact
-successor `reporting_epoch` only with a zero/open counter, after every prior
-checkpoint has been explicitly finalized and no exact prior reporter remains
-actively placed. A retiring reporter can deliver at most one outstanding
+Reporter counters are monotonic and terminal delivery is explicit. Each
+reporting epoch holds at most 4,096 identities. Before a revision opens its
+first checkpoint, the remaining entries must cover its full replica count.
+For three replicas, 4,093 existing entries still fit and 4,094 require
+rollover. A returning revision reuses its exact existing counters. Admission
+rejects a partial return if its missing reporters cannot all fit.
+When all prior reporters have finalized and a fresh revision must roll over,
+admission checks the new equal shares after subtracting the exact accounted
+total. A returning revision or an open prior reporter keeps the existing
+per-slot allowance check. Only the rollover transaction settles those bytes.
+
+When the table is full or cannot fit a fresh revision, a newly assigned
+active public-lane validator can open the exact successor `reporting_epoch`
+at zero with the same `lease_started_height`. Every prior checkpoint must have
+been explicitly finalized and no exact prior reporter may remain actively
+placed. The rollover audit binds the actual number of finalized checkpoints,
+the lease and the opening assignment. Replay checks this count against the
+prior table and the same replica-capacity rule.
+
+A retiring reporter can deliver at most one outstanding
 window of 1 GiB in its terminal update, and zero additional bytes in the same
 block as its prior checkpoint. Waiting longer cannot increase this allowance.
 After finalization only an exact terminal replay is idempotent. If
@@ -177,6 +191,9 @@ closed. Only the exact original host becoming eligible again may change it back
 to `Available`. Exhaustion or suspension also makes retained placements
 unavailable. They keep their reservations without acquiring new hosts until
 expiry. A quota increase before expiry restores eligibility on the same host.
+Restore compares retained slots with all audited assignments under the lease.
+Finalizing a counter or advancing the reporting epoch cannot release a disk
+or change the host, peer, guest ISA or placement incarnation.
 
 Placement records use strictly increasing, unique slot numbers bounded by
 `desired_replica_count`; sparse records are canonical when an earlier slot has

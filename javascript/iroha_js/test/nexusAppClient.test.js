@@ -2463,6 +2463,46 @@ test("NexusAppClient enforces abort and timeout around injected waiters", async 
   );
 });
 
+for (const phase of ["synchronous", "microtask", "zero budget"]) {
+  test(`NexusAppClient counts ${phase} waiter time against finality`, async (t) => {
+    let now = 1000;
+    t.mock.method(Date, "now", () => now);
+    const { client } = finalizationHarness({
+      signedTransaction: fixtureSignedTransaction,
+      hashHex: fixtureSignedTransactionHashHex,
+    });
+    let waits = 0;
+    let submissions = 0;
+    const toriiClient = {
+      async submitTransaction() {
+        submissions += 1;
+        return { hashHex: fixtureSignedTransactionHashHex };
+      },
+      waitForTransactionStatus() {
+        waits += 1;
+        const finish = () => {
+          now += 10;
+          return authoritativeAppliedStatus();
+        };
+        return phase === "microtask" ? Promise.resolve().then(finish) : finish();
+      },
+    };
+    await assert.rejects(
+      client.finalizeAndSubmit(fixtureSignable(), fixtureWalletSignature, {
+        toriiClient, timeoutMs: phase === "zero budget" ? 0 : 10,
+      }),
+      (error) => {
+        assert.equal(error.code, "status_wait_timeout");
+        assert.equal(error.submissionState, "submitted");
+        assert.equal(error.signedTransactionHashHex, fixtureSignedTransactionHashHex);
+        return true;
+      },
+    );
+    assert.equal(submissions, 1);
+    assert.equal(waits, phase === "zero budget" ? 0 : 1);
+  });
+}
+
 test("NexusAppClient observes waiter rejection after synchronous cancellation", async () => {
   const controller = new AbortController();
   const abortReason = new Error("waiter cancelled itself");

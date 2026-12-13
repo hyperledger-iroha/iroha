@@ -130,11 +130,7 @@ pub fn execute_submit_void(
     if !emitter.matches(&deployment) {
         return Err(refuse("the void was not emitted by this deployment"));
     }
-    super::reconciliation::accept_proof(
-        state_transaction,
-        (network, revision),
-        verified.finality,
-    )?;
+    super::reconciliation::accept_proof(state_transaction, (network, revision), verified.finality)?;
     apply_void(
         state_transaction,
         network,

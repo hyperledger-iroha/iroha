@@ -388,9 +388,11 @@ impl QueueLaneTransactions {
             if scan
                 .first_generation
                 .is_some_and(|first| first != generation)
+                || (!cfg!(all(test, sumeragi_core_mutation = "HC873"))
+                    && self.queue.lane_scan_changed(scan.next))
             {
-                // Applied routing may have changed for a previously skipped input.
-                // Finish the finite pass before revisiting its front under the new cut.
+                // Routing may have changed, or a replacement build may have lost
+                // the old request's wake for work beyond this pass's frozen bound.
                 return Err(LaneSelectionError::Changed);
             }
             return Ok((Vec::new(), None));

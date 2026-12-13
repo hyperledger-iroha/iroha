@@ -318,7 +318,10 @@ pub(super) fn append_live_parliament_checks(
             readiness.reconciliation_available
         ));
     }
-    if readiness.attempt_latency_ms.is_none_or(|ms| ms == 0 || ms == u64::MAX) {
+    if readiness
+        .attempt_latency_ms
+        .is_none_or(|ms| ms == 0 || ms == u64::MAX)
+    {
         warnings.push(
             "parliament_attempt_latency: no finite positive service bound for the SCCP fast pause hold"
                 .to_owned(),

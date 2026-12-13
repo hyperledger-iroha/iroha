@@ -23,6 +23,7 @@ use sorafs_car::taikai::{
     DEFAULT_DA_CHUNK_SIZE, MAX_TAIKAI_CAR_BYTES, validate_distinct_artifact_paths,
     validate_track_metadata, verify_taikai_car_retained,
 };
+use sorafs_car::taikai_publication::TAIKAI_ANCHOR_ENVELOPE_MAX_BYTES;
 use sorafs_car::{ensure_output_parent_dir, set_no_follow_flag};
 #[cfg(unix)]
 use std::os::unix::fs::OpenOptionsExt;
@@ -36,14 +37,14 @@ use std::{
     time::{Instant, SystemTime, UNIX_EPOCH},
 };
 const USAGE: &str = "\
-taikai_viewer --segment envelope=PATH,car=PATH[,backup=PATH][,manifest=PATH,ssm=PATH] [--segment ...]
+taikai_viewer --segment envelope=PATH,car=PATH[,backup=PATH|shards=DIR][,manifest=PATH,ssm=PATH] [--segment ...]
               [--publisher-key KEY --stream-transaction-hash HASH] [--da-chunk-size BYTES]
               [--hls-out DIRECTORY --init RENDITION=BLAKE3_HEX=PATH ...] [--live-window COUNT]
               [--cluster LABEL] [--lane LABEL]
               [--rebuffer-events N] [--pq-health PCT] [--cek-receipt PATH] [--cek-fetch-ms N]
               [--alert ALERTNAME ...] [--metrics-out PATH] [--summary-out PATH]
+              shards=DIR requires signed playback and a private Taikai source directory.
 ";
-const TAIKAI_VIEWER_ENVELOPE_MAX_BYTES: usize = 256 * 1024;
 const TAIKAI_VIEWER_CEK_RECEIPT_MAX_BYTES: usize = 256 * 1024;
 
 #[derive(Debug, Default)]
@@ -51,6 +52,7 @@ struct SegmentInput {
     manifest: Option<PathBuf>,
     ssm: Option<PathBuf>,
     backup: Option<PathBuf>,
+    shards: Option<PathBuf>,
     envelope: PathBuf,
     car: PathBuf,
 }
@@ -104,8 +106,18 @@ fn run_with_args(args: ParsedArgs) -> Result<(), Box<dyn std::error::Error>> {
             .unwrap_or(DEFAULT_DA_CHUNK_SIZE);
         let mut path = segment.car.as_path();
         let mut retried = false;
+        let mut parity_read = None;
         loop {
-            let bytes = read_bounded_regular_file(path, "Taikai CAR", MAX_TAIKAI_CAR_BYTES);
+            let bytes = if retried && segment.shards.is_some() {
+                let manifest = manifest
+                    .as_ref()
+                    .ok_or("shard repair requires a signed manifest")?;
+                let (bytes, count) = recover_car(path, &envelope, manifest)?;
+                parity_read = Some(count);
+                Ok(bytes)
+            } else {
+                read_bounded_regular_file(path, "Taikai CAR", MAX_TAIKAI_CAR_BYTES)
+            };
             let result = match &bytes {
                 Ok(bytes) => validate_car(&envelope, bytes, path, width, manifest.as_ref()),
                 Err(err) => Err(io::Error::new(err.kind(), err.to_string()).into()),
@@ -122,7 +134,10 @@ fn run_with_args(args: ParsedArgs) -> Result<(), Box<dyn std::error::Error>> {
                     break;
                 }
                 Err(error) => {
-                    if !retried && let Some(backup) = segment.backup.as_deref() {
+                    if !retried
+                        && let Some(backup) =
+                            segment.backup.as_deref().or(segment.shards.as_deref())
+                    {
                         retried = true;
                         path = backup;
                         continue;
@@ -151,10 +166,14 @@ fn run_with_args(args: ParsedArgs) -> Result<(), Box<dyn std::error::Error>> {
         entry.insert("stream".into(), Value::from(stream));
         entry.insert("rendition".into(), Value::from(render_name));
         entry.insert("sequence".into(), Value::from(envelope.segment_sequence));
-        entry.insert(
-            "car_path".into(),
-            Value::from(path.to_string_lossy().into_owned()),
-        );
+        let source = Value::from(path.to_string_lossy().into_owned());
+        if let Some(count) = parity_read {
+            entry.insert("car_path".into(), Value::Null);
+            entry.insert("shards_path".into(), source);
+            entry.insert("parity_shards_read".into(), Value::from(count));
+        } else {
+            entry.insert("car_path".into(), source);
+        }
         entry.insert("repaired".into(), Value::from(retried));
         entry.insert("da_chunk_size".into(), Value::from(width));
         entry.insert(
@@ -872,7 +891,7 @@ fn load_envelope(path: &Path) -> Result<TaikaiSegmentEnvelopeV1, Box<dyn std::er
     let bytes = read_bounded_regular_file(
         path,
         "Taikai segment envelope",
-        TAIKAI_VIEWER_ENVELOPE_MAX_BYTES,
+        TAIKAI_ANCHOR_ENVELOPE_MAX_BYTES,
     )?;
     let envelope: TaikaiSegmentEnvelopeV1 = decode_from_bytes(&bytes)
         .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err.to_string()))?;
@@ -919,6 +938,44 @@ fn validate_envelope(envelope: &TaikaiSegmentEnvelopeV1) -> io::Result<()> {
         })?;
     Ok(())
 }
+// The publisher's authenticated manifest is the only shard inventory.
+// Rebuild the same canonical CAR in memory and submit it to validate_car,
+// keeping both the damaged CAR and the source directory read-only.
+fn recover_car(
+    path: &Path,
+    envelope: &TaikaiSegmentEnvelopeV1,
+    manifest: &DaManifestV1,
+) -> Result<(Vec<u8>, u64), Box<dyn std::error::Error>> {
+    let size = usize::try_from(envelope.ingest.car.car_size_bytes)?;
+    if size > MAX_TAIKAI_CAR_BYTES || envelope.ingest.car.car_size_bytes < manifest.total_size {
+        return Err("invalid signed Taikai CAR size for shard repair".into());
+    }
+    let source = iroha_fs::PrivateDirectory::open(path)?;
+    if source.read("manifest.blake3", 32)?.as_slice() != envelope.ingest.manifest_hash.as_bytes() {
+        return Err("shard directory does not match the signed Taikai manifest".into());
+    }
+    let mut parity_read = 0;
+    let payload = sorafs_car::da_recovery::recover_payload(manifest, |chunk| {
+        let bytes = source.read_optional(
+            format!("chunk_{:05}.bin", chunk.index),
+            chunk.length as usize,
+        )?;
+        if chunk.parity && bytes.is_some() {
+            parity_read += 1;
+        }
+        Ok(bytes.map(|bytes| bytes.to_vec()))
+    })?;
+    let plan = sorafs_car::CarBuildPlan::single_file(&payload)?;
+    let mut bytes = Vec::new();
+    bytes.try_reserve_exact(size)?;
+    bytes.resize(size, 0);
+    let stats = sorafs_car::CarWriter::new(&plan, &payload)?.write_to(bytes.as_mut_slice())?;
+    if stats.car_size != envelope.ingest.car.car_size_bytes {
+        return Err("recovered CAR differs from the signed length".into());
+    }
+    Ok((bytes, parity_read))
+}
+
 fn validate_car<'a>(
     envelope: &TaikaiSegmentEnvelopeV1,
     car_bytes: &'a [u8],
@@ -1254,6 +1311,7 @@ fn preflight_output_collisions(args: &ParsedArgs) -> io::Result<()> {
             require_distinct_paths(output_label, output_path, "segment CAR input", &segment.car)?;
             for (label, path) in [
                 ("secondary CAR input", segment.backup.as_deref()),
+                ("Taikai shard directory", segment.shards.as_deref()),
                 ("DA manifest input", segment.manifest.as_deref()),
                 ("SSM input", segment.ssm.as_deref()),
             ] {
@@ -1483,6 +1541,7 @@ fn parse_segment(raw: &str) -> Result<SegmentInput, Box<dyn std::error::Error>> 
     let mut manifest = None;
     let mut ssm = None;
     let mut backup = None;
+    let mut shards = None;
     for part in raw.split(',') {
         let (component, value) = part.split_once('=').ok_or_else(|| {
             io::Error::new(
@@ -1498,10 +1557,11 @@ fn parse_segment(raw: &str) -> Result<SegmentInput, Box<dyn std::error::Error>> 
             .into());
         }
         match component {
-            "manifest" | "ssm" | "backup" => {
+            "manifest" | "ssm" | "backup" | "shards" => {
                 let slot = match component {
                     "manifest" => &mut manifest,
                     "ssm" => &mut ssm,
+                    "shards" => &mut shards,
                     _ => &mut backup,
                 };
                 if slot.replace(PathBuf::from(value)).is_some() {
@@ -1547,12 +1607,16 @@ fn parse_segment(raw: &str) -> Result<SegmentInput, Box<dyn std::error::Error>> 
             "segment missing car=PATH component",
         )
     })?;
+    if backup.is_some() && shards.is_some() {
+        return Err("choose either backup or shards for segment repair".into());
+    }
     Ok(SegmentInput {
         envelope,
         car,
         manifest,
         ssm,
         backup,
+        shards,
     })
 }
 #[cfg(test)]
@@ -1640,7 +1704,7 @@ mod tests {
         }
     }
     fn signed_presentation(dir: &Path, tracks: &[&str]) -> ParsedArgs {
-        signed_presentation_for(dir, tracks, "soranet-demo", "primary")
+        signed_presentation_for(dir, tracks, "soranet-demo", "primary", false)
     }
 
     fn signed_presentation_for(
@@ -1648,6 +1712,7 @@ mod tests {
         tracks: &[&str],
         event: &str,
         channel: &str,
+        include_shards: bool,
     ) -> ParsedArgs {
         use iroha_crypto::{Algorithm, Hash, HashOf, KeyPair, SignatureOf};
         use iroha_data_model::{
@@ -1766,7 +1831,45 @@ mod tests {
             );
             let signature = SignatureOf::try_new(key.private_key(), &body).unwrap();
             let signed = TaikaiSegmentSigningManifestV1::new(body, signature);
-            let input = parse_segment(&format!("envelope={dir}/{id}.norito,car={dir}/{id}.car,manifest={dir}/{id}.manifest,ssm={dir}/{id}.ssm", dir=dir.display())).unwrap();
+            let mut spec = format!(
+                "envelope={dir}/{id}.norito,car={dir}/{id}.car,manifest={dir}/{id}.manifest,ssm={dir}/{id}.ssm",
+                dir = dir.display()
+            );
+            if include_shards {
+                use iroha_fs::{PrivateDirectory, PublishMode};
+                let source =
+                    PrivateDirectory::open_or_create(dir.join(format!("{id}.source"))).unwrap();
+                source
+                    .write_atomic(
+                        "manifest.blake3",
+                        envelope.ingest.manifest_hash.as_bytes(),
+                        PublishMode::CreateNew,
+                    )
+                    .unwrap();
+                let mut store = sorafs_car::ChunkStore::with_profile(
+                    sorafs_car::da_payload::chunk_profile_for_request(request.chunk_size),
+                );
+                store.ingest_bytes(&request.payload).unwrap();
+                let chunks = sorafs_car::da_commitments::visit_chunk_commitments(
+                    &request,
+                    &store,
+                    &request.payload,
+                    |chunk, bytes| {
+                        source
+                            .write_atomic(
+                                format!("chunk_{:05}.bin", chunk.index),
+                                bytes,
+                                PublishMode::CreateNew,
+                            )
+                            .unwrap();
+                        Ok(())
+                    },
+                )
+                .unwrap();
+                assert_eq!(chunks, manifest.chunks);
+                spec.push_str(&format!(",shards={}", source.path().display()));
+            }
+            let input = parse_segment(&spec).unwrap();
             fs::write(&input.envelope, encoded).unwrap();
             fs::write(&input.car, bytes).unwrap();
             fs::write(
@@ -1798,7 +1901,7 @@ mod tests {
         for (event, stream) in [("elsewhere", "primary"), ("soranet-demo", "secondary")] {
             let (_temp, dir) = canonical_tempdir();
             let mut args = signed_presentation(&dir, &["1080p"]);
-            let other = signed_presentation_for(&dir, &["720p"], event, stream);
+            let other = signed_presentation_for(&dir, &["720p"], event, stream, false);
             args.playback.output = None;
             args.playback.initializers.clear();
             args.segments.extend(other.segments);
@@ -1807,6 +1910,101 @@ mod tests {
             assert!(!dir.join("verified.json").exists());
             assert!(!dir.join("verified.prom").exists());
         }
+    }
+
+    #[test]
+    fn signed_viewer_repairs_missing_and_corrupt_data_with_private_parity() {
+        let (_tmp, dir) = canonical_tempdir();
+        let args = signed_presentation_for(&dir, &["720p"], "concert", "main", true);
+        let car = args.segments[0].car.clone();
+        let shards = args.segments[0].shards.clone().unwrap();
+        fs::remove_file(&car).unwrap();
+        fs::remove_file(shards.join("chunk_00000.bin")).unwrap();
+        fs::write(shards.join("chunk_00001.bin"), [42; 1024]).unwrap();
+        run_with_args(args).unwrap();
+        let report: Value =
+            json::from_slice(&fs::read(dir.join("verified.json")).unwrap()).unwrap();
+        assert_eq!(
+            report.get("repaired_segments").and_then(Value::as_u64),
+            Some(1)
+        );
+        let entry = &report.get("segments").unwrap().as_array().unwrap()[0];
+        assert_eq!(entry.get("car_path"), Some(&Value::Null));
+        assert_eq!(
+            entry.get("shards_path").and_then(Value::as_str),
+            shards.to_str()
+        );
+        assert!(
+            entry
+                .get("parity_shards_read")
+                .and_then(Value::as_u64)
+                .unwrap()
+                >= 2
+        );
+        let hls = dir.join("hls");
+        let playlist =
+            fs::read_to_string(hls.join(format!("track-{}.m3u8", blake3_hash(b"720p")))).unwrap();
+        let fragment = playlist
+            .lines()
+            .find(|line| line.ends_with(".m4s"))
+            .unwrap();
+        assert_eq!(fs::read(hls.join(fragment)).unwrap(), vec![1; 2049]);
+        assert!(!car.exists());
+        assert!(!shards.join("chunk_00000.bin").exists());
+        assert_eq!(
+            fs::read(shards.join("chunk_00001.bin")).unwrap(),
+            vec![42; 1024]
+        );
+    }
+
+    #[test]
+    fn shard_repair_rejects_mismatches_and_never_writes_inside_the_source() {
+        let (_tmp, dir) = canonical_tempdir();
+        let mut unsigned = parsed_args_fixture(&dir);
+        unsigned.segments[0].shards = Some(dir.join("source"));
+        assert!(unsigned.playback.validate(&unsigned).is_err());
+        for case in ["marker", "insufficient", "collision", "oversized"] {
+            let child = dir.join(case);
+            fs::create_dir(&child).unwrap();
+            let mut args = signed_presentation_for(&child, &["720p"], "concert", "main", true);
+            let input = &args.segments[0];
+            let shards = input.shards.as_ref().unwrap();
+            fs::write(&input.car, b"damaged").unwrap();
+            match case {
+                "marker" => fs::write(shards.join("manifest.blake3"), [0; 32]).unwrap(),
+                "insufficient" => {
+                    for entry in fs::read_dir(shards).unwrap() {
+                        let path = entry.unwrap().path();
+                        if path.extension().is_some_and(|ext| ext == "bin") {
+                            fs::remove_file(path).unwrap();
+                        }
+                    }
+                }
+                "collision" => args.playback.output = Some(shards.join("hls")),
+                _ => fs::write(shards.join("chunk_00000.bin"), [0; 1025]).unwrap(),
+            }
+            let error = run_with_args(args).expect_err(case);
+            if case == "collision" {
+                assert!(error.to_string().contains("nested paths"), "{error}");
+            }
+            assert!(!child.join("verified.json").exists());
+            assert!(!child.join("hls/master.m3u8").exists());
+        }
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn shard_repair_rejects_indirect_shards_even_if_bytes_match() {
+        let (_tmp, dir) = canonical_tempdir();
+        let args = signed_presentation_for(&dir, &["720p"], "concert", "main", true);
+        let input = &args.segments[0];
+        fs::remove_file(&input.car).unwrap();
+        let path = input.shards.as_ref().unwrap().join("chunk_00000.bin");
+        let original = dir.join("original");
+        fs::rename(&path, &original).unwrap();
+        std::os::unix::fs::symlink(&original, &path).unwrap();
+        assert!(run_with_args(args).is_err());
+        assert!(!dir.join("verified.json").exists());
     }
 
     #[test]
@@ -1957,6 +2155,11 @@ mod tests {
             ("envelope=a,car=b,car=c", "duplicate car=PATH"),
             ("envelope=a,car=b,ssm=c,ssm=d", "duplicate ssm"),
             ("envelope=a,car=b,backup=c,backup=d", "duplicate backup"),
+            ("envelope=a,car=b,shards=c,shards=d", "duplicate shards"),
+            (
+                "envelope=a,car=b,backup=c,shards=d",
+                "either backup or shards",
+            ),
             ("envelope=a,car=b,manifest=", "requires a non-empty path"),
             ("envelope=,car=b", "requires a non-empty path"),
             ("envelope=a,car", "expected NAME=PATH"),
@@ -2399,7 +2602,7 @@ mod tests {
         let (_temp, temp_path) = canonical_tempdir();
         let path = temp_path.join("oversized-envelope.norito");
         let file = fs::File::create(&path).expect("create sparse envelope");
-        file.set_len(u64::try_from(TAIKAI_VIEWER_ENVELOPE_MAX_BYTES + 1).expect("limit fits u64"))
+        file.set_len(u64::try_from(TAIKAI_ANCHOR_ENVELOPE_MAX_BYTES + 1).expect("limit fits u64"))
             .expect("size sparse envelope");
 
         let error = load_envelope(&path).expect_err("oversized envelope must be rejected");

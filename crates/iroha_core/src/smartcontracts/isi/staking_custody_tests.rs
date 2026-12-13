@@ -182,6 +182,17 @@ fn signed_incumbent_custody(
     KeyPair,
     AssetId,
 ) {
+    signed_incumbent_with_free_xor(metadata, 0)
+}
+
+fn signed_incumbent_with_free_xor(
+    metadata: Metadata,
+    free_xor: u32,
+) -> (
+    crate::sumeragi::test_chain::CertifiedTestChain,
+    KeyPair,
+    AssetId,
+) {
     use crate::sumeragi::test_chain::{CertifiedTestChain, TestChainConfig};
     use iroha_data_model::{
         nexus::PublicLaneMonetaryPlanV1, parameter::system::SumeragiConsensusMode,
@@ -208,7 +219,10 @@ fn signed_incumbent_custody(
             None,
         )
         .build(&ALICE_ID)],
-        [Asset::new(asset.clone(), Quantity::from(10_000_u64))],
+        [Asset::new(
+            asset.clone(),
+            Quantity::from(10_000_u64 + u64::from(free_xor)),
+        )],
         [],
     );
     let mut validators = (0x61..=0x64)
@@ -255,6 +269,73 @@ fn signed_incumbent_custody(
     );
     let chain = CertifiedTestChain::start(config).expect("original signed custody registration");
     (chain, validator_key, asset)
+}
+
+#[test]
+fn staking_queue_holds_only_the_free_xor_above_a_signed_incumbent_bond() {
+    use crate::{queue::Queue, tx::AcceptedTransaction};
+    use iroha_data_model::{
+        isi::Log,
+        level::Level,
+        nexus::FeeRejectionCode,
+        transaction::{FeeChargeKind, FeeChargeLimit, FeePaymentIntent, TransactionBuilder},
+    };
+    use iroha_primitives::time::TimeSource;
+
+    let (chain, key, asset) = signed_incumbent_with_free_xor(Metadata::default(), 1);
+    let clock = TimeSource::new_system();
+    let queue = Queue::test(iroha_config::parameters::actual::Queue::default(), &clock);
+    let state = chain.state();
+    let signed = |message: &str| {
+        let tx = TransactionBuilder::new_with_time_source(
+            chain.network_id(),
+            asset.account().clone(),
+            &clock,
+            FeePaymentIntent::authority(
+                vec![FeeChargeLimit::new(
+                    FeeChargeKind::Nexus,
+                    asset.definition().clone(),
+                    Quantity::one(),
+                )],
+                None,
+            ),
+        )
+        .with_instructions([Log::new(Level::INFO, message.to_owned())])
+        .sign(key.private_key());
+        let parameters = state.transaction_admission_parameters();
+        AcceptedTransaction::accept_with_time_source(
+            tx,
+            &chain.network_id(),
+            parameters.sumeragi().max_clock_drift(),
+            parameters.transaction(),
+            parameters.require_crypto_policy().unwrap(),
+            &clock,
+        )
+        .unwrap()
+    };
+    queue.push(signed("first"), state.view()).unwrap();
+    let refused = queue.push(signed("second"), state.view()).unwrap_err();
+    assert!(matches!(
+        refused.err,
+        crate::queue::Error::NexusFeeAdmissionRejected {
+            code: FeeRejectionCode::AuthorityPayerInsufficient,
+            ref reason,
+        } if reason.contains("live queue reservations")
+    ));
+    assert_eq!(queue.active_len(), 1);
+    // Removing the first local hold frees precisely one fee for the same
+    // refused input. Neither admission nor eviction may mutate the ledger.
+    queue.clear_all();
+    queue.push(*refused.tx, state.view()).unwrap();
+    let view = state.view();
+    assert_eq!(
+        view.world().public_lane_stake_reserves().get(&asset),
+        Some(&Quantity::from(10_000_u64))
+    );
+    assert_eq!(
+        view.world().assets().get(&asset).unwrap().as_ref(),
+        &Quantity::from(10_001_u64)
+    );
 }
 
 #[test]

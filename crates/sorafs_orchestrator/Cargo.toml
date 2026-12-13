@@ -20,9 +20,9 @@ dev-tools = ["sorafs_car/da-ipa"]
 # model's constructor surface (`transparent_api`) in standalone builds too.
 cli-orchestrator = [
     "dep:iroha_torii_shared",
+    "dep:iroha_version",
     "dep:sha2",
-    "dep:sorafs_chunker",
-    "dep:sorafs_manifest",
+    "dep:sha3",
     "dep:toml",
     "iroha_data_model/transparent_api",
 ]
@@ -60,12 +60,14 @@ rcgen = { version = "=0.14.10", optional = true }
 futures = { workspace = true }
 tempfile = "3.23.0"
 sha2 = { version = "0.11.1", default-features = false, features = ["alloc"], optional = true }
-sha3 = { version = "0.12.0", default-features = false, features = ["alloc"] }
+sha3 = { version = "0.12.0", default-features = false, features = ["alloc"], optional = true }
 url = { workspace = true }
 zeroize = { workspace = true }
-iroha_version = { workspace = true }
-sorafs_chunker = { path = "../sorafs_chunker", optional = true }
-sorafs_manifest = { path = "../sorafs_manifest", features = ["pqc"], optional = true }
+iroha_version = { workspace = true, optional = true }
+# The library prelude exports ChunkProfile and private reads verify manifests
+# even when the CLI and its default features are disabled.
+sorafs_chunker = { path = "../sorafs_chunker" }
+sorafs_manifest = { path = "../sorafs_manifest", features = ["pqc"] }
 iroha_crypto = { path = "../iroha_crypto", default-features = false, features = ["application"] }
 iroha_torii_shared = { workspace = true, optional = true }
 toml = { workspace = true, optional = true }
@@ -83,7 +85,6 @@ futures = "0.3.31"
 hex = "0.4.3"
 assert_cmd = "2.1.1"
 httpmock = "0.9.0"
-sorafs_manifest = { path = "../sorafs_manifest", features = ["pqc"] }
 soranet_pq = { path = "../soranet_pq" }
 
 [[bin]]

@@ -244,7 +244,12 @@ class FakeTorii:
             raise self.wait_error
         self.waited.append(hash_hex)
         self.wait_options.append(dict(_options))
-        return {"status": "Applied"}
+        return {
+            "hash": hash_hex,
+            "status": {"kind": "Applied", "block_height": 7},
+            "scope": "global",
+            "resolved_from": "state",
+        }
 
 
 def test_nexus_app_builds_transfer_draft_and_computes_payload_hash():
@@ -917,6 +922,81 @@ def test_nexus_app_forwards_only_current_transaction_wait_options():
     )
 
     assert torii.wait_options == [options]
+
+
+@pytest.mark.parametrize("missing", [True, False])
+def test_nexus_app_requires_a_transaction_status_waiter_before_submission(monkeypatch, missing):
+    wire, hash_hex = signed_transaction_fixture()
+    client, draft, torii = _client_for_finalized_result(
+        {"signed_transaction": wire, "hash_hex": hash_hex}
+    )
+    if missing:
+        monkeypatch.delattr(type(torii), "wait_for_transaction_status")
+    else:
+        monkeypatch.setattr(torii, "wait_for_transaction_status", None)
+    signature = NexusWalletSignature(FIXTURE_SIGNATURE, "ed25519")
+    with pytest.raises(NexusAppError) as error:
+        client.finalize_and_submit(draft.signable, signature)
+    assert error.value.code == "status_wait_unavailable"
+    assert torii.submitted == []
+
+    receipt = client.finalize_and_submit(draft.signable, signature, wait=False)
+    assert receipt.status is None
+    assert torii.submitted == [wire]
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"hash": "ab" * 32},
+        {"scope": "local"},
+        {"resolved_from": "cache"},
+        {"resolved_from": "queue"},
+        {"status": {"kind": "Committed", "block_height": 7}},
+        {"status": {"kind": "Rejected", "block_height": 7}},
+        {"status": {"kind": "Applied", "block_height": 1 << 64}},
+        {"status": "Applied"},
+        {"details": "unsupported"},
+    ],
+)
+def test_nexus_app_checks_delegated_transaction_status_before_return(monkeypatch, overrides):
+    wire, hash_hex = signed_transaction_fixture()
+    client, draft, torii = _client_for_finalized_result(
+        {"signed_transaction": wire, "hash_hex": hash_hex}
+    )
+    wait = torii.wait_for_transaction_status
+    monkeypatch.setattr(torii, "wait_for_transaction_status", lambda h: {**wait(h), **overrides})
+    with pytest.raises(NexusAppError) as error:
+        client.finalize_and_submit(
+            draft.signable, NexusWalletSignature(FIXTURE_SIGNATURE, "ed25519")
+        )
+    assert error.value.code == "status_wait_non_applied"
+    assert torii.submitted == [wire]
+    assert torii.waited == [hash_hex]
+
+
+def test_nexus_app_snapshots_the_waiter_and_returned_transaction_status(monkeypatch):
+    wire, hash_hex = signed_transaction_fixture()
+    client, draft, torii = _client_for_finalized_result(
+        {"signed_transaction": wire, "hash_hex": hash_hex}
+    )
+    response = torii.wait_for_transaction_status(hash_hex)
+    monkeypatch.setattr(torii, "wait_for_transaction_status", lambda h: response)
+    submit = torii.submit_transaction
+
+    def replace_waiter(payload):
+        torii.wait_for_transaction_status = None
+        return submit(payload)
+
+    monkeypatch.setattr(torii, "submit_transaction", replace_waiter)
+    receipt = client.finalize_and_submit(
+        draft.signable, NexusWalletSignature(FIXTURE_SIGNATURE, "ed25519")
+    )
+    response["hash"] = "ab" * 32
+    response["status"]["kind"] = "Rejected"
+    assert receipt.status["hash"] == hash_hex
+    assert receipt.status["status"]["kind"] == "Applied"
+    assert torii.submitted == [wire]
 
 
 @pytest.mark.parametrize(

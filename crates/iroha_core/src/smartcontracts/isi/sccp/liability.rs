@@ -44,12 +44,11 @@ pub(super) fn generation_offences(
     generation: u64,
 ) -> impl Iterator<Item = (&OffenceKey, &[u8; 32])> {
     use std::ops::Bound::Excluded;
-    let lo = OffenceOrder(generation, MinMaxExt::Min);
-    let hi = OffenceOrder(generation, MinMaxExt::Max);
-    world.sccp_forgery_offences().range::<dyn AsOffenceOrder>((
-        Excluded(&lo as &dyn AsOffenceOrder),
-        Excluded(&hi as &dyn AsOffenceOrder),
-    ))
+    let lo: &dyn AsOffenceOrder = &OffenceOrder(generation, MinMaxExt::Min);
+    let hi: &dyn AsOffenceOrder = &OffenceOrder(generation, MinMaxExt::Max);
+    world
+        .sccp_forgery_offences()
+        .range::<dyn AsOffenceOrder>((Excluded(lo), Excluded(hi)))
 }
 
 /// Exclude lots which a prior recorded SCCP penalty can still spend. The union

@@ -22835,7 +22835,8 @@ fn hosted_http_request_hash(
     method: &axum::http::Method,
     uri: &axum::http::Uri,
 ) -> [u8; 32] {
-    let payload = norito::to_bytes(&(
+    // A nested decoder's layout must never change which disk receives a write.
+    let payload = norito::encode_canonical(&(
         scope,
         service_name,
         service_version,
@@ -23181,6 +23182,7 @@ fn resolve_local_hosted_http_replica_runtime(
                 .iter()
                 .find(|replica| {
                     replica.replica_slot == placement.replica_slot
+                        && replica.lease_started_height == placement.lease_started_height
                         && replica.host_availability.is_available()
                         && replica.placement_incarnation
                             == placement.placement_incarnation.to_string()
@@ -23816,6 +23818,28 @@ async fn proxy_soracloud_public_hosted_http_locally(
     Ok(Response::from_parts(parts, Body::new(guarded_body)))
 }
 #[cfg(all(feature = "app_api", feature = "connect"))]
+fn hosted_http_peer_deadline(snapshot: &ToriiProxyHttpResponseV1) -> bool {
+    // The peer's execution timer may expire after dispatch. A committed tenant
+    // response can use the same status and reject code and must pass through.
+    if snapshot.status_code != StatusCode::REQUEST_TIMEOUT.as_u16()
+        || snapshot
+            .headers
+            .iter()
+            .any(|header| header.name.eq_ignore_ascii_case(HOSTED_HTTP_TARGET_HEADER))
+    {
+        return false;
+    }
+    let mut codes = snapshot
+        .headers
+        .iter()
+        .filter(|header| header.name.eq_ignore_ascii_case("x-iroha-reject-code"));
+    codes
+        .next()
+        .is_some_and(|header| header.value.as_slice() == b"proxy_deadline_exceeded")
+        && codes.next().is_none()
+}
+
+#[cfg(all(feature = "app_api", feature = "connect"))]
 async fn execute_hosted_http_proxy_request(
     app: &SharedAppState,
     target: &ResolvedHostedHttpTarget,
@@ -23907,6 +23931,15 @@ async fn execute_hosted_http_proxy_request(
     let outcome =
         execute_torii_proxy_request_via_peer(app, peer_id.clone(), request.into_arc()).await;
     mark_torii_proxy_request_completed(app, request_id).await;
+    let outcome = outcome.and_then(|snapshot| {
+        if hosted_http_peer_deadline(&snapshot) {
+            Err(ToriiProxyAttemptError::after_dispatch(
+                "hosting peer exhausted its execution deadline",
+            ))
+        } else {
+            Ok(snapshot)
+        }
+    });
     match outcome {
         Ok(snapshot) => {
             require_hosted_http_proxy_commitment(&snapshot.headers, target)

@@ -896,6 +896,13 @@ An empty acknowledgement yields `null` or, in Node, any available routing
 metadata. If a response is lost or inconsistent, check the local hash before
 resubmitting. Admission alone does not establish finality.
 
+Node and `ToriiBrowserClient` limit single-transaction receipts and successful
+status responses to 1 MiB. The built-in Nexus browser transport limits each
+to 64 KiB. All three reject redirected acknowledgements and status responses,
+check the final URL when Fetch provides one, and require `application/json`
+for HTTP 200 status responses. Cancelling a request stops the local wait.
+The transaction may already have reached Torii.
+
 Node's `submitTransactionBatch` requires an empty HTTP 202 response with the
 full accepted count for an all-accepted batch. On HTTP 207 it checks the
 count and each outcome's hash against the input at the same position and
@@ -903,17 +910,26 @@ returns `signed_transaction_hash` as lowercase hex for status lookups. A batch
 can be partially accepted. Reconcile each transaction independently.
 
 `ToriiClient.submitTransactionAndWait` and its browser counterpart validate
-polling options before submission. An HTTP 409 envelope naming `already_committed`
-or `already_enqueued` lets the client continue polling the locally derived hash.
-Any supplied rejection codes must agree with the envelope. The
+polling options before submission. A canonical HTTP 409 error envelope from
+the submission endpoint naming `already_committed` or `already_enqueued`
+lets the client continue polling the locally derived hash. Any supplied
+rejection codes must agree with the envelope. A malformed conflict remains
+an HTTP error even when its diagnostic text mentions a duplicate. The
 `submitSignedTransaction` helper follows the same rule with `waitForCommit: true`
 and returns `submission: null` when the duplicate response supplied no new receipt.
 Without a wait, the helper propagates the HTTP error.
 
+Node, `ToriiBrowserClient` and the built-in Nexus browser transport share
+one deadline for status reads, callbacks and delays. An interval of zero
+still yields to the event loop between attempts so cancellation can run.
+An attempt limit can end a wait before its deadline.
+
 In Node, state-resolved rejections throw `TransactionStatusError` with the authoritative
 status payload and `blockHeight`. Use `{ captureRejection: true }` to establish
 an event subscription before submission and attach `rejectionCode` and
-`rejectionReason` to that error. Once state reports rejection, the helper also
+`rejectionReason` to that error. The client requires a direct, readable
+`text/event-stream` response for the requested transaction filter before
+posting the signed bytes. Once state reports rejection, the helper also
 reads the bounded explorer transaction record, requires the exact requested
 hash and Rejected status, and prefers its full `rejection_reason.message` over
 the generic event text. Subscription failure prevents submission; a missing
@@ -1368,9 +1384,10 @@ and signing key to a copy of that session.
 With `finalizeAndSubmit(..., { wait: true, signal })`, an already-aborted signal
 is rejected before finalization, and the signal is checked again after
 finalization and capability capture but before Torii submission. Wait-enabled
-injected Torii clients must provide `waitForTransactionStatus`; the facade
-enforces the wait signal and deadline even if that client does not. Retry logic
-must inspect both `code` and `submissionState`: `operation_aborted` with
+injected Torii clients must provide `waitForTransactionStatus`. The deadline
+includes synchronous work inside that method. A zero timeout skips the
+waiter after submission and reports `status_wait_timeout`. Retry logic
+must inspect both `code` and `submissionState`. An `operation_aborted` result with
 `not_submitted` was stopped before dispatch; `submission_outcome_unknown` with
 `unknown` may already have reached Torii and includes
 `signedTransactionHashHex` for reconciliation; `invalid_submission_response`,
@@ -4756,9 +4773,14 @@ instance; the helper will pass it through unchanged.
 ### Connect queue journal
 
 Use `ConnectQueueJournal` to persist Connect queue entries inside the browser.
-The journal mirrors the Swift/Android file layout: entries are encoded as
-`ConnectJournalRecordV1` Norito blobs, session identifiers are hashed with SHA-256,
-and a background retention policy prunes expired or excess entries.
+The journal stores `ConnectJournalRecordV1` Norito blobs with a BLAKE3
+ciphertext digest and a CRC64-XZ frame checksum. It hashes session identifiers
+with SHA-256. Each append captures its bytes and TTL immediately.
+Both storage modes remove expired entries before enforcing capacity limits on
+each append, read, or pop, even when newer entries expire first. An entry
+whose encoded size alone exceeds `maxBytesPerQueue` fails with
+`ConnectJournalError` and leaves queued messages intact. IndexedDB reads
+and pops remove corrupt entries, including records with a checksum mismatch.
 
 ```js
 import {
@@ -5646,6 +5668,10 @@ Torii accepts `=` and `in` on `tx_hash`, `tx_status`, `tx_block_height`,
 `tx_block_height is null`; anything else is rejected with `400 invalid_filter`.
 Transaction statuses are `Queued`, `Expired`, `Approved` and `Rejected`; block
 statuses are `Created`, `Approved`, `Rejected`, `Committed` and `Applied`.
+
+Both clients dispatch events only after a blank line. They accept LF, CRLF,
+and CR across reads, discard incomplete frames at EOF, and stop delivering
+buffered events when the caller aborts.
 
 Each payload frame's `data` is one JSON object typed as `ToriiEventPayload`,
 discriminated on `category` (`Pipeline`, `Data`, `Other`) and `event`:

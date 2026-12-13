@@ -25,7 +25,10 @@ is permitted only before H1; ordinary execution and quoting reject absence.
 A fresh `GenesisBuilder` authors the recipe's fee declaration when the caller
 does not supply one. Editing an unsigned manifest preserves its existing
 declaration or replaces it once, for example to bind generated custody.
-Rebuilding a manifest missing the declaration fails. The builder rejects
+The builder retains the manifest's account discriminant across edits. It
+validates the original declaration under the original root scope before
+accepting a replacement for the selected scope. A missing, malformed or
+wrong-network declaration cannot be repaired by rebuilding. The builder rejects
 multiple explicit fee assignments, including identical values in different
 batches, before constructing the parameter snapshot. Validators independently
 check that signed H1 contains exactly one original declaration and that its

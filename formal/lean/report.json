@@ -14,7 +14,7 @@
   }
  ],
  "totals": {
-  "proved": 3717,
+  "proved": 3729,
   "refuted": 0,
   "unknown": 0,
   "unsupported": 0
@@ -4180,9 +4180,11 @@
     "crates/iroha_core/src/state/asset_fi.rs::pub fn link(",
     "crates/iroha_core/src/state/asset_fi.rs::pub(super) fn fi_with_owner(",
     "crates/iroha_core/src/state/asset_fi.rs::pub fn attestation(",
-    "crates/iroha_core/src/state/asset_uid.rs::pub(super) fn member_policy_with_owner(",
-    "crates/iroha_core/src/state/asset_uid.rs::fn policy_with_owner(",
-    "crates/iroha_core/src/state/asset_uid/binding_custody.rs::pub(super) fn binding_uid_with_owner(",
+    "crates/iroha_core/src/state/asset_uid.rs::pub fn member_policy(",
+    "crates/iroha_core/src/state/asset_uid.rs::pub fn binding(",
+    "crates/iroha_core/src/state/asset_uid.rs::fn validate_binding(",
+    "crates/iroha_core/src/state/asset_uid.rs::pub fn policy(",
+    "crates/iroha_data_model/src/asset/uid.rs::fn validate_uid_shape(",
     "crates/iroha_data_model/src/asset/uid.rs::pub fn validate_shape(",
     "crates/iroha_core/src/state/asset_uid.rs::pub fn encode<"
    ],
@@ -5417,7 +5419,12 @@
     "crates/iroha_core/src/smartcontracts/isi/asset_uid_enrollment.rs::fn owner(",
     "crates/iroha_core/src/state/asset_uid_enrollment.rs::pub fn validate_reconciliation(",
     "crates/iroha_core/src/state/asset_uid_enrollment.rs::pub fn beneficial_with_owner(",
-    "crates/iroha_core/src/state/asset_uid.rs::fn member_policy_with_owner(",
+    "crates/iroha_core/src/state/asset_uid.rs::pub fn member_policy(",
+    "crates/iroha_core/src/state/asset_uid.rs::pub(super) fn member_policy_with_owner(",
+    "crates/iroha_core/src/state/asset_uid/binding_custody.rs::pub(super) fn binding_uid_with_owner(",
+    "crates/iroha_core/src/state/asset_uid.rs::pub(super) fn decode_admitted<T>(",
+    "crates/iroha_data_model/src/asset/uid/policy_custody.rs::impl AllocatedAssetUidPolicyV1 {",
+    "crates/iroha_data_model/src/asset/uid.rs::fn validate_uid_shape(",
     "crates/iroha_core/src/state/asset_uid_enrollment.rs::pub fn enrollment_with_owner("
    ],
    "obligations": [
@@ -5566,7 +5573,8 @@
    "rust": [
     "crates/iroha_core/src/smartcontracts/isi/asset_uid.rs::impl Execute for SetAssetUidPolicyV1",
     "crates/iroha_data_model/src/asset/uid.rs::pub fn validate_shape(",
-    "crates/iroha_core/src/state/asset_uid.rs::fn policy_with_owner(",
+    "crates/iroha_data_model/src/asset/uid.rs::fn validate_uid_shape(",
+    "crates/iroha_core/src/state/asset_uid.rs::pub fn policy(",
     "crates/iroha_core/src/state/asset_uid.rs::fn validate_binding(",
     "crates/iroha_core/src/state/asset_uid_enrollment.rs::fn system_with_owner(",
     "crates/iroha_core/src/state/asset_fi.rs::fn fi_with_owner("
@@ -10049,6 +10057,8 @@
     "crates/iroha_core/src/smartcontracts/isi/settlement.rs::impl Execute for SettlementInstructionBox",
     "crates/iroha_core/src/smartcontracts/isi/settlement/atomic.rs::impl Execute for SettleAtomic",
     "crates/iroha_core/src/smartcontracts/isi/settlement/atomic.rs::fn validate_atomic_intent(",
+    "crates/iroha_core/src/smartcontracts/isi/settlement/atomic/returns.rs::pub(super) fn prepare(",
+    "crates/iroha_core/src/executor/settlement_replay.rs::pub(super) fn direct_payment",
     "crates/iroha_core/src/smartcontracts/isi/settlement/atomic.rs::fn create_escrow_custody_accounts(",
     "crates/iroha_core/src/smartcontracts/isi/settlement/atomic.rs::fn remove_escrow_custody_accounts(",
     "crates/iroha_core/src/smartcontracts/isi/settlement.rs::fn settlement_consent_sources(",
@@ -10122,6 +10132,20 @@
      "kind": "conservation",
      "status": "proved",
      "title": "∀ {c : Iroha.Isi.Custody.Settlement.Atomic.Context} {a : Iroha.AccountId}\n  {i : Iroha.Isi.Custody.Settlement.Atomic.Intent} {w v : Iroha.World Iroha.Isi.Custody.Settlement.Atomic.Full},\n  (Iroha.Isi.Custody.Settlement.Atomic.exec c a i).run w = Except.ok ((), v) →\n    ∃ ps,\n      Iroha.Isi.Custody.Settlement.Atomic.openings\n            (Iroha.Isi.Custody.Joined.sub Iroha.Isi.Custody.Settlement.Atomic.nativeLens w) i =\n          some ps ∧\n        ∀ (l : Iroha.Isi.Custody.Settlement.Leg),\n          l ∈\n              List.map Iroha.Isi.Custody.Settlement.Atomic.movement i.movements ++\n                List.map Iroha.Isi.Custody.Settlement.Atomic.funding ps →\n            ∃ before,\n              w.ledger.bal l.source = some before ∧\n                Iroha.Isi.Custody.Settlement.Atomic.outbound l.source\n                    (List.map Iroha.Isi.Custody.Settlement.Atomic.movement i.movements ++\n                      List.map Iroha.Isi.Custody.Settlement.Atomic.funding ps) ≤\n                  before",
+     "location": null,
+     "axioms": [
+      "Classical.choice",
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.Custody.Settlement.Atomic.allowance_retained",
+     "kind": "invariant",
+     "status": "proved",
+     "title": "∀ {c : Iroha.Isi.Custody.Settlement.Atomic.Context} {a : Iroha.AccountId}\n  {i : Iroha.Isi.Custody.Settlement.Atomic.Intent} {w v : Iroha.World Iroha.Isi.Custody.Settlement.Atomic.Full}\n  {h k : Nat} {row : Nat × Nat},\n  (Iroha.Isi.Custody.Settlement.Atomic.exec c a i).run w = Except.ok ((), v) →\n    c.encoding.intentHash i = some h →\n      Iroha.Isi.Custody.Settlement.Atomic.returnWrite c i a h w.fam = some (some (k, row)) →\n        v.fam.allowances k = some row",
      "location": null,
      "axioms": [
       "Classical.choice",
@@ -18907,6 +18931,8 @@
    "rust": [
     "crates/iroha_core/src/smartcontracts/isi/world.rs::impl Execute for gov::CreateParliamentGovernanceAttemptV1",
     "crates/iroha_core/src/smartcontracts/isi/world.rs::fn create_parliament_host_attempt(",
+    "crates/iroha_core/src/smartcontracts/isi/sccp/governance.rs::pub(in crate::smartcontracts::isi) fn require_parliament_attempt(",
+    "crates/iroha_core/src/smartcontracts/isi/sccp/parliament_iface.rs::pub const fn parliament_binding_ballot_available(",
     "crates/iroha_core/src/governance/parliament.rs::pub(crate) fn try_new_with_randomness_redraws_before_attempt(",
     "crates/iroha_core/src/governance/parliament.rs::pub(crate) fn parliament_attempt_policy_v1("
    ],
@@ -18954,6 +18980,19 @@
      "kind": "invariant",
      "status": "proved",
      "title": "∀ {ch : Iroha.Isi.Governance.Parliament.Chain} {who : Iroha.AccountId} {p : Iroha.Isi.Governance.Parliament.Proposal}\n  {seq : Nat} {w w' : Iroha.World Iroha.Isi.Governance.Parliament.State},\n  (Iroha.Isi.Governance.Parliament.CreateParliamentGovernanceAttempt.exec ch who p seq).run w = Except.ok ((), w') →\n    w.fam.attempts (ch.attemptId p.content seq) = none ∧\n      (∃ a,\n          w'.fam.attempts (ch.attemptId p.content seq) = some a ∧\n            a.status = Iroha.Isi.Governance.Parliament.Status.active ∧\n              a.stage = 0 ∧ a.certificate = none ∧ a.riskLocked = false) ∧\n        (seq ≠ 0 →\n          ∃ q,\n            w.fam.attempts (ch.attemptId p.content (seq - 1)) = some q ∧\n              Iroha.Isi.Governance.Parliament.retryable q.status = true ∧\n                q.redraws < Iroha.Isi.Governance.Parliament.maxRedraws)",
+     "location": null,
+     "axioms": [
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.Governance.Parliament.CreateParliamentGovernanceAttempt.ballot_required",
+     "kind": "invariant",
+     "status": "proved",
+     "title": "∀ {ch : Iroha.Isi.Governance.Parliament.Chain} {who : Iroha.AccountId} {p : Iroha.Isi.Governance.Parliament.Proposal}\n  {seq : Nat} {w w' : Iroha.World Iroha.Isi.Governance.Parliament.State},\n  (Iroha.Isi.Governance.Parliament.CreateParliamentGovernanceAttempt.exec ch who p seq).run w = Except.ok ((), w') →\n    p.sccp = false",
      "location": null,
      "axioms": [
       "Quot.sound",
@@ -21632,9 +21671,11 @@
     "crates/iroha_core/src/smartcontracts/isi/world.rs::impl Execute for gov::ProposeSccpRouteGovernance",
     "crates/iroha_core/src/smartcontracts/isi/world.rs::fn ensure_sccp_route_governance_proposer(",
     "crates/iroha_core/src/smartcontracts/isi/sccp/parliament_iface.rs::pub const fn parliament_binding_ballot_available(",
+    "crates/iroha_core/src/smartcontracts/isi/sccp/governance.rs::pub(in crate::smartcontracts::isi) fn require_parliament_attempt(",
     "crates/iroha_core/src/smartcontracts/isi/sccp/governance.rs::pub(crate) fn is_test_network_operator(",
     "crates/iroha_core/src/smartcontracts/isi/sccp/governance.rs::pub(in crate::smartcontracts::isi) fn enact_as_operator(",
     "crates/iroha_core/src/smartcontracts/isi/sccp/governance.rs::pub(super) fn preflight_rejection_in(",
+    "crates/iroha_core/src/smartcontracts/isi/sccp/governance.rs::fn mixed_client_progress(",
     "crates/iroha_core/src/smartcontracts/isi/sccp/governance.rs::fn enact_as(",
     "crates/iroha_core/src/smartcontracts/isi/sccp/governance.rs::fn apply_action(",
     "crates/iroha_core/src/smartcontracts/isi/sccp/governance.rs::fn register_route(",
@@ -21700,6 +21741,19 @@
      "kind": "invariant",
      "status": "proved",
      "title": "∀ {R : Type} {e : Iroha.Isi.Governance.Proposal.ProposeSccpRouteGovernance.Env} {a : Iroha.AccountId}\n  {i : Iroha.Isi.Governance.Proposal.ProposeSccpRouteGovernance.Input}\n  {w w' : Iroha.World (Iroha.Isi.Governance.Proposal.State R)},\n  (Iroha.Isi.Governance.Proposal.ProposeSccpRouteGovernance.exec e a i).run w = Except.ok ((), w') →\n    w'.fam.proposals = w.fam.proposals ∧ w'.fam.feeIndex = w.fam.feeIndex ∧ w'.fam.height = w.fam.height",
+     "location": null,
+     "axioms": [
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.Governance.Proposal.ProposeSccpRouteGovernance.separate_progress",
+     "kind": "invariant",
+     "status": "proved",
+     "title": "∀ {R : Type} {e : Iroha.Isi.Governance.Proposal.ProposeSccpRouteGovernance.Env} {a : Iroha.AccountId}\n  {i : Iroha.Isi.Governance.Proposal.ProposeSccpRouteGovernance.Input}\n  {w w' : Iroha.World (Iroha.Isi.Governance.Proposal.State R)},\n  (Iroha.Isi.Governance.Proposal.ProposeSccpRouteGovernance.exec e a i).run w = Except.ok ((), w') →\n    Iroha.Isi.Governance.Proposal.ProposeSccpRouteGovernance.mixedClientProgress i = false",
      "location": null,
      "axioms": [
       "Quot.sound",
@@ -22913,14 +22967,18 @@
     "crates/iroha_core/src/smartcontracts/isi/sccp/outbound.rs::pub fn write_planned(",
     "crates/iroha_core/src/smartcontracts/isi/sccp/escrow.rs::pub fn lock(",
     "crates/iroha_core/src/smartcontracts/isi/sccp/hold.rs::pub(super) fn forgery_or_quarantine(",
-    "crates/iroha_core/src/smartcontracts/isi/sccp/risk.rs::pub(super) fn check_new_exposure("
+    "crates/iroha_core/src/smartcontracts/isi/sccp/risk.rs::pub(super) fn check_new_exposure(",
+    "crates/iroha_core/src/smartcontracts/isi/sccp/risk/continuity.rs::pub(super) fn permits_exposure(",
+    "crates/iroha_core/src/smartcontracts/isi/sccp/risk.rs::fn check_collateral(",
+    "crates/iroha_core/src/smartcontracts/isi/sccp/liability.rs::pub(super) fn prior_pending_cuts<E>(",
+    "crates/iroha_core/src/smartcontracts/isi/sccp/liability.rs::fn offence_pending("
    ],
    "obligations": [
     {
      "id": "Iroha.Isi.Governance.Sccp.Record.ok_iff",
      "kind": "characterization",
      "status": "proved",
-     "title": "∀ {P : Type} (e : Iroha.Isi.Governance.Sccp.Env P) (a : Iroha.AccountId) (n r q recipient : Nat)\n  (w w' : Iroha.World (Iroha.Isi.Governance.Sccp.State P)),\n  (Iroha.Isi.Governance.Sccp.Record.exec e a n r q recipient).run w = Except.ok ((), w') ↔\n    Iroha.Isi.Governance.Sccp.captured e w.ledger w.fam = true ∧\n      ((∀ (g : Bool × Iroha.Err), g ∈ Iroha.Isi.Governance.Sccp.Record.checks e a n r q recipient w → g.fst = true) ∧\n          ∃ t p l,\n            w.fam.routes.get n = some t ∧\n              Iroha.Isi.Governance.Paid e.kernel w.authz Iroha.Isi.Governance.Purpose.sccpLock a\n                  { account := a, definition := e.xor, scope := Iroha.Scope.global }\n                  (Iroha.Isi.Governance.Sccp.escrowKey e t) (q * Iroha.Isi.Governance.Sccp.unit) w.fam.pol w.ledger p\n                  l ∧\n                w' =\n                  { ledger := l, authz := w.authz,\n                    fam :=\n                      Iroha.Isi.Governance.Sccp.writeOutbound e n r q a recipient\n                        (Iroha.Isi.Governance.Sccp.credit\n                          (have __src := w.fam;\n                          { height := __src.height, now := __src.now, params := __src.params,\n                            degraded := __src.degraded, routes := __src.routes, inbound := __src.inbound,\n                            outbound := __src.outbound, byNonce := __src.byNonce, pendingIn := __src.pendingIn,\n                            pendingOut := __src.pendingOut, refunds := __src.refunds,\n                            refundShortfall := __src.refundShortfall, cutoff := __src.cutoff,\n                            proofHeight := __src.proofHeight, exposure := __src.exposure,\n                            latestDeadline := __src.latestDeadline, clock := __src.clock, grace := __src.grace,\n                            unlock := __src.unlock, released := __src.released, pendingFace := __src.pendingFace,\n                            clientRevision := __src.clientRevision, frozenAt := __src.frozenAt, recon := __src.recon,\n                            forgedMints := __src.forgedMints, leaves := __src.leaves, fastTaira := __src.fastTaira,\n                            fastDestination := __src.fastDestination, event := __src.event, lc := __src.lc,\n                            learned := __src.learned, feeSink := __src.feeSink, selfClaim := __src.selfClaim,\n                            pol := p })\n                          n r q) }) ∧\n        Iroha.Isi.Governance.Sccp.balanced e w.ledger w.fam w'.ledger w'.fam = true",
+     "title": "∀ {P : Type} (e : Iroha.Isi.Governance.Sccp.Env P) (a : Iroha.AccountId) (n r q recipient : Nat)\n  (w w' : Iroha.World (Iroha.Isi.Governance.Sccp.State P)),\n  (Iroha.Isi.Governance.Sccp.Record.exec e a n r q recipient).run w = Except.ok ((), w') ↔\n    Iroha.Isi.Governance.Sccp.captured e w.ledger w.fam = true ∧\n      ((∀ (g : Bool × Iroha.Err), g ∈ Iroha.Isi.Governance.Sccp.Record.checks e a n r q recipient w → g.fst = true) ∧\n          ∃ t p l,\n            w.fam.routes.get n = some t ∧\n              Iroha.Isi.Governance.Paid e.kernel w.authz Iroha.Isi.Governance.Purpose.sccpLock a\n                  { account := a, definition := e.xor, scope := Iroha.Scope.global }\n                  (Iroha.Isi.Governance.Sccp.escrowKey e t) (q * Iroha.Isi.Governance.Sccp.unit) w.fam.pol w.ledger p\n                  l ∧\n                w' =\n                  { ledger := l, authz := w.authz,\n                    fam :=\n                      Iroha.Isi.Governance.Sccp.writeOutbound e n r q a recipient\n                        (Iroha.Isi.Governance.Sccp.credit\n                          (have __src := w.fam;\n                          { height := __src.height, now := __src.now, params := __src.params,\n                            degraded := __src.degraded, routes := __src.routes, inbound := __src.inbound,\n                            outbound := __src.outbound, byNonce := __src.byNonce, pendingIn := __src.pendingIn,\n                            pendingOut := __src.pendingOut, refunds := __src.refunds,\n                            refundShortfall := __src.refundShortfall, cutoff := __src.cutoff,\n                            proofHeight := __src.proofHeight, exposure := __src.exposure,\n                            latestDeadline := __src.latestDeadline, clock := __src.clock, grace := __src.grace,\n                            unlock := __src.unlock, released := __src.released, pendingFace := __src.pendingFace,\n                            client := __src.client, frozenAt := __src.frozenAt, recon := __src.recon,\n                            forgedMints := __src.forgedMints, leaves := __src.leaves, fastTaira := __src.fastTaira,\n                            fastDestination := __src.fastDestination, event := __src.event, lc := __src.lc,\n                            learned := __src.learned, feeSink := __src.feeSink, selfClaim := __src.selfClaim,\n                            pol := p })\n                          n r q) }) ∧\n        Iroha.Isi.Governance.Sccp.balanced e w.ledger w.fam w'.ledger w'.fam = true",
      "location": null,
      "axioms": [
       "Quot.sound",
@@ -23428,6 +23486,8 @@
     "crates/iroha_core/src/smartcontracts/isi/sccp/mod.rs::    SubmitSccpOutboundVoidV1 => |instruction, authority, state| voids::execute_submit_void(&instruction, authority, state),",
     "crates/iroha_core/src/smartcontracts/isi/sccp/voids.rs::pub fn execute_submit_void(",
     "crates/iroha_core/src/smartcontracts/isi/sccp/voids.rs::pub fn apply_void(",
+    "crates/iroha_core/src/smartcontracts/isi/sccp/light_clients.rs::pub(super) fn progress_revision(",
+    "crates/iroha_core/src/smartcontracts/isi/sccp/light_clients.rs::fn profile_pending(",
     "crates/iroha_core/src/smartcontracts/isi/sccp/voids.rs::pub fn check_void_range(",
     "crates/iroha_core/src/smartcontracts/isi/sccp/settle.rs::pub(super) fn refund(",
     "crates/iroha_core/src/smartcontracts/isi/sccp/registry.rs::pub fn apply_frozen_void("
@@ -23506,6 +23566,20 @@
      "kind": "invariant",
      "status": "proved",
      "title": "∀ {P : Type} {e : Iroha.Isi.Governance.Sccp.Env P} {c : Iroha.Isi.Governance.Sccp.Void.Limits} {n r proof : Nat}\n  {w w' : Iroha.World (Iroha.Isi.Governance.Sccp.State P)},\n  (Iroha.Isi.Governance.Sccp.Void.exec e c n r proof).run w = Except.ok ((), w') →\n    w'.fam.inbound = w.fam.inbound ∧\n      ∀ (j : Nat) (o : Iroha.Isi.Governance.Sccp.OutRec),\n        w.fam.outbound j = some o →\n          ∃ o',\n            w'.fam.outbound j = some o' ∧\n              Iroha.Isi.Governance.Sccp.outRank o.status ≤ Iroha.Isi.Governance.Sccp.outRank o'.status ∧\n                o'.amount = o.amount ∧ o'.nonce = o.nonce",
+     "location": null,
+     "axioms": [
+      "Classical.choice",
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.Governance.Sccp.Void.progress_stamp",
+     "kind": "invariant",
+     "status": "proved",
+     "title": "∀ {P : Type} {e : Iroha.Isi.Governance.Sccp.Env P} {c : Iroha.Isi.Governance.Sccp.Void.Limits} {n r proof : Nat}\n  {w w' : Iroha.World (Iroha.Isi.Governance.Sccp.State P)},\n  (Iroha.Isi.Governance.Sccp.Void.exec e c n r proof).run w = Except.ok ((), w') →\n    w'.fam.frozenAt (n, r) = w.fam.frozenAt (n, r) ∨\n      (w.fam.client n).progressRevision w.fam.height = some (w'.fam.frozenAt (n, r))",
      "location": null,
      "axioms": [
       "Classical.choice",
@@ -23912,8 +23986,18 @@
     "crates/iroha_core/src/smartcontracts/isi/sccp/reconciliation.rs::pub(super) fn execute_fund(",
     "crates/iroha_core/src/smartcontracts/isi/sccp/risk.rs::pub(super) fn require_funding_selected(",
     "crates/iroha_core/src/smartcontracts/isi/sccp/risk.rs::fn require_recovery_wire(",
+    "crates/iroha_core/src/smartcontracts/isi/sccp/risk/continuity.rs::pub(super) fn executable(",
+    "crates/iroha_core/src/runtime.rs::pub(crate) fn blocking_restriction(",
+    "crates/iroha_core/src/state/sccp_snapshot_state.rs::fn minimum_reserve(",
+    "crates/iroha_core/src/state/sccp_snapshot_state.rs::fn validate_risk_windows(",
     "crates/iroha_core/src/smartcontracts/isi/sccp/escrow.rs::pub fn lock(",
+    "crates/iroha_core/src/smartcontracts/isi/sccp/reconciliation.rs::pub fn open(",
+    "crates/iroha_core/src/smartcontracts/isi/sccp/risk/continuity.rs::pub(in crate::smartcontracts::isi::sccp) fn permits_reconciliation(",
+    "crates/iroha_core/src/smartcontracts/isi/sccp/risk/continuity.rs::fn governance_supported(",
     "crates/iroha_core/src/smartcontracts/isi/sccp/reconciliation.rs::pub fn end_one(",
+    "crates/iroha_core/src/smartcontracts/isi/sccp/reconciliation.rs::pub(super) fn reserve_residual(",
+    "crates/iroha_core/src/smartcontracts/isi/sccp/conservation.rs::impl CloseGuard {",
+    "crates/iroha_core/src/smartcontracts/isi/sccp/conservation.rs::fn escrow_units(",
     "crates/iroha_sccp/src/v1/reconciliation.rs::pub fn payout("
    ],
    "obligations": [
@@ -23921,7 +24005,7 @@
      "id": "Iroha.Isi.Governance.Sccp.Fund.ok_iff",
      "kind": "characterization",
      "status": "proved",
-     "title": "∀ {P : Type} (e : Iroha.Isi.Governance.Sccp.Env P) (c : Iroha.Isi.Governance.Sccp.Fund.Cut) (a : Iroha.AccountId)\n  (q : Iroha.Isi.Governance.Sccp.Fund.Quote) (w w' : Iroha.World (Iroha.Isi.Governance.Sccp.State P)),\n  (Iroha.Isi.Governance.Sccp.Fund.exec e c a q).run w = Except.ok ((), w') ↔\n    Iroha.Isi.Governance.Sccp.captured e w.ledger w.fam = true ∧\n      ((∀ (g : Bool × Iroha.Err), g ∈ Iroha.Isi.Governance.Sccp.Fund.checks c a q w → g.fst = true) ∧\n          ∃ t p l,\n            w.fam.routes.get q.n = some t ∧\n              Iroha.Isi.Governance.Paid e.kernel w.authz Iroha.Isi.Governance.Purpose.sccpLock a\n                  { account := a, definition := e.xor, scope := Iroha.Scope.global }\n                  (Iroha.Isi.Governance.Sccp.escrowKey e t) (q.amount * Iroha.Isi.Governance.Sccp.unit) w.fam.pol\n                  w.ledger p l ∧\n                w' =\n                  { ledger := l, authz := w.authz,\n                    fam :=\n                      Iroha.Isi.Governance.Sccp.credit\n                        (have __src := w.fam;\n                        { height := __src.height, now := __src.now, params := __src.params, degraded := __src.degraded,\n                          routes := __src.routes, inbound := __src.inbound, outbound := __src.outbound,\n                          byNonce := __src.byNonce, pendingIn := __src.pendingIn, pendingOut := __src.pendingOut,\n                          refunds := __src.refunds, refundShortfall := __src.refundShortfall, cutoff := __src.cutoff,\n                          proofHeight := __src.proofHeight, exposure := __src.exposure,\n                          latestDeadline := __src.latestDeadline, clock := __src.clock, grace := __src.grace,\n                          unlock := __src.unlock, released := __src.released, pendingFace := __src.pendingFace,\n                          clientRevision := __src.clientRevision, frozenAt := __src.frozenAt, recon := __src.recon,\n                          forgedMints := __src.forgedMints, leaves := __src.leaves, fastTaira := __src.fastTaira,\n                          fastDestination := __src.fastDestination, event := __src.event, lc := __src.lc,\n                          learned := __src.learned, feeSink := __src.feeSink, selfClaim := __src.selfClaim, pol := p })\n                        q.n q.r q.amount }) ∧\n        Iroha.Isi.Governance.Sccp.balanced e w.ledger w.fam w'.ledger w'.fam = true",
+     "title": "∀ {P : Type} (e : Iroha.Isi.Governance.Sccp.Env P) (c : Iroha.Isi.Governance.Sccp.Fund.Cut) (a : Iroha.AccountId)\n  (q : Iroha.Isi.Governance.Sccp.Fund.Quote) (w w' : Iroha.World (Iroha.Isi.Governance.Sccp.State P)),\n  (Iroha.Isi.Governance.Sccp.Fund.exec e c a q).run w = Except.ok ((), w') ↔\n    Iroha.Isi.Governance.Sccp.captured e w.ledger w.fam = true ∧\n      ((∀ (g : Bool × Iroha.Err), g ∈ Iroha.Isi.Governance.Sccp.Fund.checks c a q w → g.fst = true) ∧\n          ∃ t p l,\n            w.fam.routes.get q.n = some t ∧\n              Iroha.Isi.Governance.Paid e.kernel w.authz Iroha.Isi.Governance.Purpose.sccpLock a\n                  { account := a, definition := e.xor, scope := Iroha.Scope.global }\n                  (Iroha.Isi.Governance.Sccp.escrowKey e t) (q.amount * Iroha.Isi.Governance.Sccp.unit) w.fam.pol\n                  w.ledger p l ∧\n                w' =\n                  { ledger := l, authz := w.authz,\n                    fam :=\n                      Iroha.Isi.Governance.Sccp.credit\n                        (have __src := w.fam;\n                        { height := __src.height, now := __src.now, params := __src.params, degraded := __src.degraded,\n                          routes := __src.routes, inbound := __src.inbound, outbound := __src.outbound,\n                          byNonce := __src.byNonce, pendingIn := __src.pendingIn, pendingOut := __src.pendingOut,\n                          refunds := __src.refunds, refundShortfall := __src.refundShortfall, cutoff := __src.cutoff,\n                          proofHeight := __src.proofHeight, exposure := __src.exposure,\n                          latestDeadline := __src.latestDeadline, clock := __src.clock, grace := __src.grace,\n                          unlock := __src.unlock, released := __src.released, pendingFace := __src.pendingFace,\n                          client := __src.client, frozenAt := __src.frozenAt, recon := __src.recon,\n                          forgedMints := __src.forgedMints, leaves := __src.leaves, fastTaira := __src.fastTaira,\n                          fastDestination := __src.fastDestination, event := __src.event, lc := __src.lc,\n                          learned := __src.learned, feeSink := __src.feeSink, selfClaim := __src.selfClaim, pol := p })\n                        q.n q.r q.amount }) ∧\n        Iroha.Isi.Governance.Sccp.balanced e w.ledger w.fam w'.ledger w'.fam = true",
      "location": null,
      "axioms": [
       "Quot.sound",
@@ -24035,6 +24119,32 @@
      "detail": null
     },
     {
+     "id": "Iroha.Isi.Governance.Sccp.Fund.funded_reserve",
+     "kind": "invariant",
+     "status": "proved",
+     "title": "∀ {P : Type} {e : Iroha.Isi.Governance.Sccp.Env P} {c : Iroha.Isi.Governance.Sccp.Fund.Cut} {a : Iroha.AccountId}\n  {q : Iroha.Isi.Governance.Sccp.Fund.Quote} {w w' : Iroha.World (Iroha.Isi.Governance.Sccp.State P)},\n  (Iroha.Isi.Governance.Sccp.Fund.exec e c a q).run w = Except.ok ((), w') →\n    ∀ (earlier : List Nat) (pending : Nat),\n      earlier.sum + pending ≤ c.pendingFace (q.n, q.r) →\n        have face := c.pendingFace (q.n, q.r);\n        have d := max face 1;\n        ∃ x,\n          Iroha.Isi.Governance.Sccp.rev w'.fam q.n q.r = some x ∧\n            x.liability = q.liability + q.amount ∧\n              have b := min (x.liability - w.fam.refunds (q.n, q.r)) face;\n              b - (d - pending) * b / d ≤ b - Iroha.Isi.Governance.Sccp.Closed.paid b d earlier",
+     "location": null,
+     "axioms": [
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.Governance.Sccp.Fund.funded_close",
+     "kind": "invariant",
+     "status": "proved",
+     "title": "∀ {P : Type} {e : Iroha.Isi.Governance.Sccp.Env P} {c : Iroha.Isi.Governance.Sccp.Fund.Cut} {a : Iroha.AccountId}\n  {q : Iroha.Isi.Governance.Sccp.Fund.Quote} {w w' : Iroha.World (Iroha.Isi.Governance.Sccp.State P)},\n  (Iroha.Isi.Governance.Sccp.Fund.exec e c a q).run w = Except.ok ((), w') →\n    ∀ {due candidate closed : Iroha.World (Iroha.Isi.Governance.Sccp.State P)},\n      Iroha.Isi.Governance.Sccp.rev due.fam q.n q.r = Iroha.Isi.Governance.Sccp.rev w'.fam q.n q.r →\n        Iroha.Isi.Governance.Sccp.Closed.publish e (q.n, q.r) due candidate = some closed →\n          ∃ p z,\n            Iroha.Isi.Governance.Sccp.Closed.capture e due (q.n, q.r) = some p ∧\n              Iroha.Isi.Governance.Sccp.Closed.capture e closed (q.n, q.r) = some z ∧\n                z.escrow = p.escrow ∧\n                  z.balance = p.balance ∧ z.stranded + z.liability = p.stranded + (q.liability + q.amount)",
+     "location": null,
+     "axioms": [
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
      "id": "Iroha.Isi.Witness.SccpRecovery.funding_succeeds",
      "kind": "witness",
      "status": "proved",
@@ -24055,6 +24165,8 @@
    "rust": [
     "crates/iroha_core/src/smartcontracts/isi/sccp/mod.rs::iroha_data_model::isi::sccp::ProveSccpRotationV1 =>",
     "crates/iroha_core/src/smartcontracts/isi/sccp/rotation.rs::pub(super) fn execute(",
+    "crates/iroha_core/src/smartcontracts/isi/sccp/light_clients.rs::pub(super) fn progress_revision(",
+    "crates/iroha_core/src/smartcontracts/isi/sccp/light_clients.rs::fn profile_pending(",
     "crates/iroha_core/src/smartcontracts/isi/sccp/rotation.rs::fn original_handoff(",
     "crates/iroha_core/src/smartcontracts/isi/sccp/rotation.rs::fn check_result(",
     "crates/iroha_core/src/smartcontracts/isi/sccp/rotation.rs::fn bind_installation<",
@@ -24090,7 +24202,20 @@
      "id": "Iroha.Isi.Governance.Sccp.Rotation.authenticated",
      "kind": "authority",
      "status": "proved",
-     "title": "∀ {a : Iroha.AccountId} {p : Iroha.Isi.Governance.Sccp.Rotation.Proof}\n  {w w' : Iroha.World Iroha.Isi.Governance.Sccp.Rotation.Store},\n  (Iroha.Isi.Governance.Sccp.Rotation.exec a p).run w = Except.ok ((), w') →\n    have s := w.fam;\n    s.selected = true ∧\n      s.globalParent = true ∧\n        s.anchor p.x.height p.witnessPath = some (s.result p.x p.body) ∧\n          s.generation (p.x.generation + 1) = some (Iroha.Isi.Governance.Sccp.Rotation.successor p.x) ∧\n            ∃ d i,\n              s.route p.key = some d ∧\n                Iroha.Isi.Governance.Sccp.Rotation.allowed s p d = true ∧\n                  Iroha.Isi.Governance.Sccp.Rotation.source s p = some i ∧\n                    i.emitter = d.rev.deployment ∧\n                      i.checkpoint = s.checkpoint p.x ∧\n                        i.pin = Iroha.Isi.Governance.Sccp.Rotation.boundPin p.x i.sourceTime ∧\n                          i.sourceTime ≤ i.pin.deadline ∧ w'.fam.proven p.key = some (s.clientRevision p.key.fst, i.pin)",
+     "title": "∀ {a : Iroha.AccountId} {p : Iroha.Isi.Governance.Sccp.Rotation.Proof}\n  {w w' : Iroha.World Iroha.Isi.Governance.Sccp.Rotation.Store},\n  (Iroha.Isi.Governance.Sccp.Rotation.exec a p).run w = Except.ok ((), w') →\n    have s := w.fam;\n    s.selected = true ∧\n      s.globalParent = true ∧\n        s.anchor p.x.height p.witnessPath = some (s.result p.x p.body) ∧\n          s.generation (p.x.generation + 1) = some (Iroha.Isi.Governance.Sccp.Rotation.successor p.x) ∧\n            ∃ d i,\n              s.route p.key = some d ∧\n                Iroha.Isi.Governance.Sccp.Rotation.allowed s p d = true ∧\n                  Iroha.Isi.Governance.Sccp.Rotation.source s p = some i ∧\n                    i.emitter = d.rev.deployment ∧\n                      i.checkpoint = s.checkpoint p.x ∧\n                        i.pin = Iroha.Isi.Governance.Sccp.Rotation.boundPin p.x i.sourceTime ∧\n                          i.sourceTime ≤ i.pin.deadline ∧\n                            w'.fam.proven p.key = some ((s.client p.key.fst).revision, i.pin)",
+     "location": null,
+     "axioms": [
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.Governance.Sccp.Rotation.current_client",
+     "kind": "authority",
+     "status": "proved",
+     "title": "∀ {a : Iroha.AccountId} {p : Iroha.Isi.Governance.Sccp.Rotation.Proof}\n  {w w' : Iroha.World Iroha.Isi.Governance.Sccp.Rotation.Store},\n  (Iroha.Isi.Governance.Sccp.Rotation.exec a p).run w = Except.ok ((), w') →\n    have c := w.fam.client p.key.fst;\n    c.frozen = some false ∧ c.activationHeight ≤ w.fam.height ∧ 0 < c.revision",
      "location": null,
      "axioms": [
       "Quot.sound",
@@ -24103,7 +24228,7 @@
      "id": "Iroha.Isi.Governance.Sccp.Rotation.strictly_newer",
      "kind": "invariant",
      "status": "proved",
-     "title": "∀ {a : Iroha.AccountId} {p : Iroha.Isi.Governance.Sccp.Rotation.Proof}\n  {w w' : Iroha.World Iroha.Isi.Governance.Sccp.Rotation.Store},\n  (Iroha.Isi.Governance.Sccp.Rotation.exec a p).run w = Except.ok ((), w') →\n    0 < w.fam.clientRevision p.key.fst ∧\n      ∃ d pin,\n        w.fam.route p.key = some d ∧\n          w'.fam.proven p.key = some (w.fam.clientRevision p.key.fst, pin) ∧\n            (Iroha.Isi.Governance.Sccp.Rotation.previous w.fam p.key d).generation < pin.generation ∧\n              (Iroha.Isi.Governance.Sccp.Rotation.previous w.fam p.key d).startHeight < pin.startHeight ∧\n                pin.generation = p.x.generation + 1",
+     "title": "∀ {a : Iroha.AccountId} {p : Iroha.Isi.Governance.Sccp.Rotation.Proof}\n  {w w' : Iroha.World Iroha.Isi.Governance.Sccp.Rotation.Store},\n  (Iroha.Isi.Governance.Sccp.Rotation.exec a p).run w = Except.ok ((), w') →\n    0 < (w.fam.client p.key.fst).revision ∧\n      ∃ d pin,\n        w.fam.route p.key = some d ∧\n          w'.fam.proven p.key = some ((w.fam.client p.key.fst).revision, pin) ∧\n            (Iroha.Isi.Governance.Sccp.Rotation.previous w.fam p.key d).generation < pin.generation ∧\n              (Iroha.Isi.Governance.Sccp.Rotation.previous w.fam p.key d).startHeight < pin.startHeight ∧\n                pin.generation = p.x.generation + 1",
      "location": null,
      "axioms": [
       "Quot.sound",
@@ -24116,7 +24241,7 @@
      "id": "Iroha.Isi.Governance.Sccp.Rotation.no_replay",
      "kind": "invariant",
      "status": "proved",
-     "title": "∀ {a : Iroha.AccountId} {p : Iroha.Isi.Governance.Sccp.Rotation.Proof}\n  {w w' : Iroha.World Iroha.Isi.Governance.Sccp.Rotation.Store},\n  (Iroha.Isi.Governance.Sccp.Rotation.exec a p).run w = Except.ok ((), w') →\n    ∀ (b : Iroha.AccountId) (later w'' : Iroha.World Iroha.Isi.Governance.Sccp.Rotation.Store),\n      later.fam.clientRevision p.key.fst = w.fam.clientRevision p.key.fst →\n        later.fam.proven p.key = w'.fam.proven p.key →\n          (Iroha.Isi.Governance.Sccp.Rotation.exec b p).run later ≠ Except.ok ((), w'')",
+     "title": "∀ {a : Iroha.AccountId} {p : Iroha.Isi.Governance.Sccp.Rotation.Proof}\n  {w w' : Iroha.World Iroha.Isi.Governance.Sccp.Rotation.Store},\n  (Iroha.Isi.Governance.Sccp.Rotation.exec a p).run w = Except.ok ((), w') →\n    ∀ (b : Iroha.AccountId) (later w'' : Iroha.World Iroha.Isi.Governance.Sccp.Rotation.Store),\n      (later.fam.client p.key.fst).revision = (w.fam.client p.key.fst).revision →\n        later.fam.proven p.key = w'.fam.proven p.key →\n          (Iroha.Isi.Governance.Sccp.Rotation.exec b p).run later ≠ Except.ok ((), w'')",
      "location": null,
      "axioms": [
       "Quot.sound",
@@ -24129,7 +24254,7 @@
      "id": "Iroha.Isi.Governance.Sccp.Rotation.replacement",
      "kind": "invariant",
      "status": "proved",
-     "title": "∀ {a : Iroha.AccountId} {p : Iroha.Isi.Governance.Sccp.Rotation.Proof}\n  {w w' : Iroha.World Iroha.Isi.Governance.Sccp.Rotation.Store},\n  (Iroha.Isi.Governance.Sccp.Rotation.exec a p).run w = Except.ok ((), w') →\n    ∀ (later : Iroha.Isi.Governance.Sccp.Rotation.Store) (d : Iroha.Isi.Governance.Sccp.Rotation.Deployment),\n      later.clientRevision p.key.fst ≠ w.fam.clientRevision p.key.fst →\n        later.proven p.key = w'.fam.proven p.key → Iroha.Isi.Governance.Sccp.Rotation.previous later p.key d = d.initial",
+     "title": "∀ {a : Iroha.AccountId} {p : Iroha.Isi.Governance.Sccp.Rotation.Proof}\n  {w w' : Iroha.World Iroha.Isi.Governance.Sccp.Rotation.Store},\n  (Iroha.Isi.Governance.Sccp.Rotation.exec a p).run w = Except.ok ((), w') →\n    ∀ (later : Iroha.Isi.Governance.Sccp.Rotation.Store) (d : Iroha.Isi.Governance.Sccp.Rotation.Deployment),\n      (later.client p.key.fst).revision ≠ (w.fam.client p.key.fst).revision →\n        later.proven p.key = w'.fam.proven p.key → Iroha.Isi.Governance.Sccp.Rotation.previous later p.key d = d.initial",
      "location": null,
      "axioms": [
       "Quot.sound",
@@ -42985,7 +43110,14 @@
     "crates/iroha_core/src/runtime/containment.rs::pub fn expire_due(",
     "crates/iroha_data_model/src/runtime/lifecycle.rs::pub fn check_endorsements(",
     "crates/iroha_data_model/src/runtime/lifecycle.rs::pub fn renewal_opens_ms(",
-    "crates/iroha_core/src/runtime/native_escrow_capture.rs::pub(crate) fn orderbook_admission_gap("
+    "crates/iroha_core/src/runtime/native_escrow_capture.rs::pub(crate) fn orderbook_admission_gap(",
+    "crates/iroha_core/src/runtime/catalog/sccp.rs::pub(crate) fn retains_profiles_at(",
+    "crates/iroha_core/src/runtime/catalog/sccp.rs::pub(crate) fn selected(",
+    "crates/iroha_core/src/smartcontracts/isi/sccp/risk.rs::pub(crate) fn preserves_obligations(",
+    "crates/iroha_core/src/smartcontracts/isi/sccp/risk/continuity.rs::fn required(",
+    "crates/iroha_core/src/smartcontracts/isi/sccp/risk/continuity.rs::fn supports(",
+    "crates/iroha_core/src/smartcontracts/isi/sccp/risk/continuity.rs::pub(super) fn executable(",
+    "crates/iroha_core/src/smartcontracts/isi/sccp/risk/continuity.rs::pub(super) fn preserves("
    ],
    "obligations": [
     {
@@ -43070,6 +43202,32 @@
      "kind": "invariant",
      "status": "proved",
      "title": "∀ {c : Iroha.Isi.Runtime.Containment.Crypto} {index : List Nat} {who : Iroha.AccountId}\n  {q : Iroha.Isi.Runtime.Containment.Request} {es : List Iroha.Isi.Runtime.Containment.Endorsement}\n  {w w' : Iroha.World Iroha.Isi.Runtime.Containment.State},\n  Iroha.Isi.Runtime.Containment.Started w.fam →\n    (Iroha.Isi.Runtime.Containment.contain c index who q es).run w = Except.ok ((), w') →\n      Iroha.Isi.Runtime.Containment.Started w'.fam",
+     "location": null,
+     "axioms": [
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.Runtime.Containment.contain_sccp",
+     "kind": "invariant",
+     "status": "proved",
+     "title": "∀ {c : Iroha.Isi.Runtime.Containment.Crypto} {index : List Nat} {who : Iroha.AccountId}\n  {q : Iroha.Isi.Runtime.Containment.Request} {es : List Iroha.Isi.Runtime.Containment.Endorsement}\n  {w w' : Iroha.World Iroha.Isi.Runtime.Containment.State},\n  (Iroha.Isi.Runtime.Containment.contain c index who q es).run w = Except.ok ((), w') →\n    Iroha.Isi.Runtime.Containment.renewing w.fam index q.incident = none ∨\n        Iroha.Isi.Runtime.Containment.SccpOpen w.fam →\n      w'.fam.sccpCompletions = w.fam.sccpCompletions ∧ Iroha.Isi.Runtime.Containment.SccpOpen w'.fam",
+     "location": null,
+     "axioms": [
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.Runtime.Containment.contain_verifiers",
+     "kind": "invariant",
+     "status": "proved",
+     "title": "∀ {c : Iroha.Isi.Runtime.Containment.Crypto} {index : List Nat} {who : Iroha.AccountId}\n  {q : Iroha.Isi.Runtime.Containment.Request} {es : List Iroha.Isi.Runtime.Containment.Endorsement}\n  {w w' : Iroha.World Iroha.Isi.Runtime.Containment.State},\n  (Iroha.Isi.Runtime.Containment.contain c index who q es).run w = Except.ok ((), w') →\n    Iroha.Isi.Runtime.Containment.renewing w.fam index q.incident = none ∨\n        Iroha.Isi.Runtime.Containment.VerifiersSelected w.fam →\n      w'.fam.sccpVerifiers = w.fam.sccpVerifiers ∧ Iroha.Isi.Runtime.Containment.VerifiersSelected w'.fam",
      "location": null,
      "axioms": [
       "Quot.sound",
@@ -46004,6 +46162,7 @@
     "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::fn enforce_service_release_scope(",
     "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::fn verify_rollout_provenance(",
     "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::pub(crate) fn refresh_hosted_lease_status(",
+    "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::pub fn project_http_service_lease_state(",
     "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::fn build_http_service_lease_state(",
     "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::fn next_service_process_generation(",
     "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::fn record_deployment_state(",
@@ -46646,6 +46805,7 @@
     "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::fn verify_bundle_provenance(",
     "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::fn insert_admitted_bundle(",
     "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::pub(crate) fn refresh_hosted_lease_status(",
+    "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::pub fn project_http_service_lease_state(",
     "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::fn build_http_service_lease_state(",
     "crates/iroha_data_model/src/soracloud/schema.rs::fn minimum_hosted_runtime_prepaid(",
     "crates/iroha_data_model/src/soracloud/schema.rs::fn validate_execution_plane_requirements(",
@@ -47314,6 +47474,8 @@
     "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::fn reconcile_inrou_service_placements(",
     "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::fn retain_inrou_replica_placement_for_lease(",
     "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::fn select_inrou_replica_placement(",
+    "crates/iroha_core/src/soracloud_runtime.rs::pub fn inrou_replica_selection_digest(",
+    "crates/iroha_core/src/soracloud_runtime.rs::pub fn inrou_bundle_per_replica_storage_bytes(",
     "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::fn exact_inrou_placement_host_is_eligible(",
     "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::fn active_inrou_service_versions("
    ],
@@ -48343,6 +48505,19 @@
      "detail": null
     },
     {
+     "id": "Iroha.Isi.Soracloud.LeaseUsage.first_reporter_capacity",
+     "kind": "property",
+     "status": "proved",
+     "title": "∀ {a : Iroha.AccountId} {x : Iroha.Isi.Soracloud.Usage.Report} {w w' : Iroha.Isi.Soracloud.W},\n  (Iroha.Isi.Soracloud.LeaseUsage.exec a x).run w = Except.ok ((), w') →\n    ∀ {d : Iroha.Isi.Soracloud.Deployment},\n      w.fam.deployment x.service = some d →\n        ∀ {l : Iroha.Isi.Soracloud.Lease},\n          d.lease = some l →\n            x.epoch = l.epoch →\n              (l.checkpoints.any fun x_1 ↦ x_1.version == x.version) = false →\n                l.checkpoints.length + l.replicas ≤ Iroha.Isi.Soracloud.maxCheckpoints",
+     "location": null,
+     "axioms": [
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
      "id": "Iroha.Isi.Witness.SoracloudInrou.leaseUsage_succeeds",
      "kind": "witness",
      "status": "proved",
@@ -48903,12 +49078,23 @@
    "model": "Iroha.Isi.Soracloud.Rollback.exec",
    "rust": [
     "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::impl Execute for isi::RollbackSoracloudService {",
+    "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::fn require_inrou_revision_capacity(",
+    "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::fn exact_inrou_placement_host_is_eligible(",
+    "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::fn checked_inrou_host_reservation_usage(",
+    "crates/iroha_core/src/soracloud_runtime.rs::pub fn validate_inrou_revision_reporter_capacity(",
+    "crates/iroha_data_model/src/soracloud/schema.rs::pub fn requires_reporting_rollover_for_revision(",
+    "crates/iroha_core/src/soracloud_runtime.rs::pub fn resolve_reserved_inrou_placement_record(",
+    "crates/iroha_core/src/soracloud_runtime.rs::fn inrou_placement_record_at(",
+    "crates/iroha_core/src/soracloud_runtime.rs::pub fn inrou_bundle_per_replica_storage_bytes(",
+    "crates/iroha_data_model/src/soracloud/schema.rs::pub fn egress_window_for_slot(",
+    "crates/iroha_data_model/src/soracloud/schema.rs::pub fn has_revision_egress(",
     "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::fn require_service_operation(",
     "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::fn enforce_service_release_scope(",
     "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::fn verify_rollback_provenance(",
     "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::fn load_admitted_bundle(",
     "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::fn next_service_process_generation(",
     "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::pub(crate) fn refresh_hosted_lease_status(",
+    "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::pub fn project_http_service_lease_state(",
     "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::fn build_http_service_lease_state(",
     "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::fn record_deployment_state(",
     "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::fn carry_inrou_placement_across_revision_change(",
@@ -48977,6 +49163,19 @@
      "location": null,
      "axioms": [
       "Classical.choice",
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.Soracloud.Rollback.capacity_checked",
+     "kind": "invariant",
+     "status": "proved",
+     "title": "∀ {a : Iroha.AccountId} {x : Iroha.Isi.Soracloud.Rollback.Args} {w w' : Iroha.Isi.Soracloud.W},\n  (Iroha.Isi.Soracloud.Rollback.exec a x).run w = Except.ok ((), w') →\n    ∃ d b l,\n      w.fam.deployment x.service = some d ∧\n        w.fam.svc.revisions d.service x.target = some b ∧\n          Iroha.Isi.Soracloud.buildLease b (some d) w.fam.env.height false = some l ∧\n            Iroha.Isi.Soracloud.Upgrade.capacity w.fam d b l = true",
+     "location": null,
+     "axioms": [
       "Quot.sound",
       "propext"
      ],
@@ -49420,6 +49619,16 @@
    "rust": [
     "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::impl Execute for isi::UpgradeSoracloudService {",
     "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::fn admit_bundle(",
+    "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::fn require_inrou_revision_capacity(",
+    "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::fn exact_inrou_placement_host_is_eligible(",
+    "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::fn checked_inrou_host_reservation_usage(",
+    "crates/iroha_core/src/soracloud_runtime.rs::pub fn validate_inrou_revision_reporter_capacity(",
+    "crates/iroha_data_model/src/soracloud/schema.rs::pub fn requires_reporting_rollover_for_revision(",
+    "crates/iroha_core/src/soracloud_runtime.rs::pub fn resolve_reserved_inrou_placement_record(",
+    "crates/iroha_core/src/soracloud_runtime.rs::fn inrou_placement_record_at(",
+    "crates/iroha_core/src/soracloud_runtime.rs::pub fn inrou_bundle_per_replica_storage_bytes(",
+    "crates/iroha_data_model/src/soracloud/schema.rs::pub fn egress_window_for_slot(",
+    "crates/iroha_data_model/src/soracloud/schema.rs::pub fn has_revision_egress(",
     "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::fn require_service_operation(",
     "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::fn enforce_service_release_scope(",
     "crates/iroha_core/src/runtime/soracloud_service_permission.rs::pub fn token(",
@@ -49434,6 +49643,7 @@
     "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::fn carry_inrou_placement_across_revision_change(",
     "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::fn reconcile_inrou_service_placements(",
     "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::pub(crate) fn refresh_hosted_lease_status(",
+    "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::pub fn project_http_service_lease_state(",
     "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::fn build_http_service_lease_state("
    ],
    "obligations": [
@@ -49522,6 +49732,19 @@
      "kind": "invariant",
      "status": "proved",
      "title": "∀ {a : Iroha.AccountId} {x : Iroha.Isi.Soracloud.Admit.Args} {w w' : Iroha.Isi.Soracloud.W},\n  (Iroha.Isi.Soracloud.Upgrade.exec a x).run w = Except.ok ((), w') →\n    x.bundle.runtime = Iroha.Isi.Soracloud.Runtime.inrou → x.bundle.replicas ≤ x.bundle.maxUnavailable",
+     "location": null,
+     "axioms": [
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.Soracloud.Upgrade.capacity_checked",
+     "kind": "invariant",
+     "status": "proved",
+     "title": "∀ {a : Iroha.AccountId} {x : Iroha.Isi.Soracloud.Admit.Args} {w w' : Iroha.Isi.Soracloud.W},\n  (Iroha.Isi.Soracloud.Upgrade.exec a x).run w = Except.ok ((), w') →\n    ∃ d l,\n      w.fam.deployment x.bundle.service = some d ∧\n        Iroha.Isi.Soracloud.buildLease x.bundle (some d) w.fam.env.height true = some l ∧\n          Iroha.Isi.Soracloud.Upgrade.capacity w.fam d x.bundle l = true",
      "location": null,
      "axioms": [
       "Quot.sound",

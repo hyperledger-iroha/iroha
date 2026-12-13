@@ -2732,6 +2732,56 @@ CORE_NATIVE_STAKING_PENALTY_STAGES = (("authenticated detector and funded XOR pe
 CORE_STAGES += CORE_NATIVE_STAKING_PENALTY_STAGES
 CORE_STARTUP_STAGES += CORE_NATIVE_STAKING_PENALTY_STAGES
 CORE_ADMISSION_STARTUP_STAGES += CORE_NATIVE_STAKING_PENALTY_STAGES
+
+CORE_VALIDATOR_STAKING_STAGES = (
+    ("validator consent, principal and historical slash liability", (
+        'smartcontracts::isi::staking::tests::global_registration_requires_the_signed_self_bond_before_taking_capacity',
+        'smartcontracts::isi::staking::tests::nomination_requires_bilateral_consent_minimum_and_capacity_including_pending',
+        'smartcontracts::isi::staking::tests::pending_parameter_reduction_cannot_admit_a_subminimum_nomination',
+        'smartcontracts::isi::staking::tests::zero_self_bond_retires_and_operator_can_only_return_matured_principal_to_its_owner',
+        'smartcontracts::isi::staking::tests::matured_nomination_returns_while_signed_incumbent_self_stake_remains_held',
+        'smartcontracts::isi::staking::tests::slash_first_loss_and_proportional_delegation_preserve_late_and_released_lots',
+        'smartcontracts::isi::staking::tests::deposit_at_capacity_preserves_original_generation_and_native_exposure',
+        'smartcontracts::isi::staking::tests::sccp_liable_unbond_keeps_exact_pending_request_and_both_balances',
+        'state::stake_reserves::tests::restored_lots_obey_both_cut_heights_and_the_original_pending_window',
+        'state::stake_reserves::tests::restored_global_exit_keeps_open_tenure_until_actual_release',
+        'state::stake_reserves::tests::restored_nominations_require_matching_terms_bounded_pending_principal_and_exact_lots',
+    )),
+    ("validator readiness, retained seats and historical commission", (
+        'smartcontracts::isi::staking::tests::missed_readiness_reentry_requires_fresh_owner_and_same_peer_consent',
+        'state::validator_committee::tests::refusal::credentials_must_leave_a_full_seat_response_block',
+        'state::validator_committee::tests::certified_missing_proof_requires_renewal_and_restore_checks_the_exact_seat',
+        'state::validator_committee::tests::committee_retention_extends_exit_and_pending_unbond_liability',
+        'sumeragi::epoch_election::tests::cancelled_preparation_defers_only_its_unavailable_seats',
+        'sumeragi::epoch_election::tests::frozen_self_unbond_counts_only_while_liable_for_every_target_height',
+        'validation_fee_rewards::exposure::historical_operator_payment_changes_start_a_new_cohort',
+        'validation_fee_rewards::exposure::recovered_operator_and_commission_share_one_beneficiary',
+        'validation_fee_rewards::tests::service_clock_uses_parent_activation_and_rejects_skipped_or_stale_service',
+        'state::deserialize::reward_service_clock_reconciles_activation_and_retired_policy_cuts',
+    )),
+)
+CORE_STAGES += CORE_VALIDATOR_STAKING_STAGES
+CORE_STARTUP_STAGES += CORE_VALIDATOR_STAKING_STAGES
+CORE_ADMISSION_STARTUP_STAGES += CORE_VALIDATOR_STAKING_STAGES
+STAGES += (("signed delegation terms and readiness renewal", (
+    'staking::tests::delegation_flags_require_an_exact_pair_and_refuse_metadata_overrides',
+    'staking::tests::register_candidate_signs_exact_registration_and_network',
+    'staking::tests::rebind_renews_the_same_peer_for_the_certified_cutoff',
+)),)
+TORII_UNIT_STAGES += (("public staking terms and verifiable withdrawal readback", (
+    'routing::withdrawal_readback_preserves_the_original_lots_and_commitment',
+    'openapi::tests::registration_metadata_requires_the_complete_delegation_contract',
+    'openapi::tests::public_lane_staking_schema_closes_status_variants_and_unbond_cutoff',
+)),)
+DATA_MODEL_STAGES += (("signed nomination, withdrawal and historical commission", (
+    'nexus::staking::delegation::tests::delegation_contract_is_explicit_bounded_and_signed_in_metadata',
+    'nexus::staking::lots::tests::withdrawal_preserves_exact_lots_across_wire_and_rejects_substitution',
+    'validation_fee_rewards::tests::service_commission_preserves_historical_rates_and_full_precision',
+)),)
+PRIMITIVES_QUANTITY_STAGES += (("XOR penalty rounding at currency precision", (
+    'numeric::quantity_accumulator::tests::xor_basis_points_use_currency_precision_and_preserve_refused_inputs',
+)),)
+
 KAGAMI_CANONICAL_XOR_STAGES = (("generated and verified canonical network XOR", (
     'genesis::generate::consensus_manifest_tests::every_network_xor_is_generated_with_global_scale_nine',
     'verify::tests::public_xor_verification_rejects_wrong_scope_and_precision',

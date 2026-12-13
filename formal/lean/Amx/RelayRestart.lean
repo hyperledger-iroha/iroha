@@ -174,7 +174,7 @@ requires the original workflow's signing and retry gates (RelayDelivery.mayRepla
 This is the native custody gate used when binding that durable journal selection. -/
 inductive Action where
   | select (journalId : Identity)
-  | advance (journalId : Identity) (locatedHeight : Nat)
+  | advance (journalId : Identity) (effectiveHeight : Nat)
   deriving DecidableEq
 
 def frontier : Saved → Option (Identity × Cursor)
@@ -196,6 +196,30 @@ def propose (p : Plan) (a : Archive) (old : Saved) : Action → Option Saved
     let (original, c) ← frontier old
     guard (id == original && decide (2 ≤ h ∧ h < 2^64))
     return .carrier original (extend c h)
+
+/-- A verified step can discover the carrier before the locator's hint. The
+checkpoint then names this exact height. In both cases its effective target
+is an admissible advance of the original identity, including after a rewind. -/
+theorem propose_checkpoint (p : Plan) (a : Archive) {old id c hint}
+    (saved : frontier old = some (id, c)) (lo : 2 ≤ hint) (hi : hint < 2^64) :
+    let next := RelayDelivery.checkpoint a id hint (extend c hint).tip
+    2 ≤ next.target ∧ next.target ≤ hint ∧
+      propose p a old (.advance id next.target) = some (.carrier id next) := by
+  dsimp only
+  unfold RelayDelivery.checkpoint
+  split
+  next hit =>
+    have step : (extend c hint).tip = c.tip + 1 := by
+      rcases Nat.lt_trichotomy c.tip hint with lt | eq | gt
+      · simp [extend, lt, Nat.ne_of_lt lt]
+      · simp [extend, eq] at hit
+      · simp [extend, Nat.ne_of_gt gt, Nat.not_lt_of_ge (Nat.le_of_lt gt)] at hit
+    have lower := hit.1
+    have earlier := hit.2.1
+    rw [step] at lower earlier ⊢
+    have fits := Nat.lt_trans earlier hi
+    exact ⟨lower, Nat.le_of_lt earlier, by simp [propose, saved, guard, lower, fits, extend]⟩
+  next => exact ⟨lo, Nat.le_refl _, by simp [propose, saved, guard, lo, hi, extend]⟩
 
 /-- The expected digest names the exact stored representation, including its storage
 encoding. The read and final comparison here occur with an unchanged lock and quota.
@@ -412,6 +436,18 @@ private def original : Identity := ⟨6,6⟩
 private def retryId : Identity := ⟨9,9⟩
 private def archive (applied : Bool) : Archive := fun height =>
   if height = 4 then [⟨true,original,some 3,7,some [5],true,true,true,applied⟩] else []
+
+/-- A hint at height seven cannot push the checkpoint past the carrier at four.
+A stale compare-and-publish still fails even when the carrier was found. -/
+theorem early_checkpoint_reopens :
+    let before := pack owner (.carrier original ⟨7,3⟩)
+    let next := RelayDelivery.checkpoint (archive true) original 7 (extend ⟨7,3⟩ 7).tip
+    let advance := Action.advance original next.target
+    next = ⟨4,4⟩ ∧
+    (prepare owner route (archive true) before before advance).bind (load owner) =
+      some (.carrier original next) ∧
+    prepare owner route (archive true) {before with encoding := 1} before advance = none :=
+  by decide
 
 theorem reopen_refusals :
     let before := pack owner (.carrier original ⟨4,3⟩)

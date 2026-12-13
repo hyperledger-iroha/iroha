@@ -190,9 +190,10 @@ fn sccp_uid_calendar_encode_keeps_original_digit_charges_through_both_amounts() 
         let world = tx.world();
         let pool = world.sccp_committee_generations.allocation_budget();
         let baseline = pool.reserved_bytes();
-        let (result, refused) = crate::test_allocations::refuse_layout_occurrence_during(
-            layout, occurrence, || row.encode(world),
-        );
+        let (result, refused) =
+            crate::test_allocations::refuse_layout_occurrence_during(layout, occurrence, || {
+                row.encode(world)
+            });
         assert!(refused && result.is_err());
         let reason = tx.borrow_execution_deferral().unwrap();
         assert!(reason.allocator_refusal().is_some());
@@ -203,7 +204,10 @@ fn sccp_uid_calendar_encode_keeps_original_digit_charges_through_both_amounts() 
     let pool = tx.world().sccp_committee_generations.allocation_budget();
     let baseline = pool.reserved_bytes();
     let (key, bytes) = row.encode(tx.world()).unwrap();
-    assert_eq!(key, usage_key(&expected.asset_definition_id, &expected.uid, 0));
+    assert_eq!(
+        key,
+        usage_key(&expected.asset_definition_id, &expected.uid, 0)
+    );
     assert_eq!(bytes, encode(&expected).unwrap());
     assert_eq!(pool.reserved_bytes(), baseline);
     assert!(!tx.is_execution_deferred());

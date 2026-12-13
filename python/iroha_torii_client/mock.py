@@ -305,6 +305,27 @@ class _MockState:
                 "abi_version": 1,
                 "data_model_version": _CURRENT_DATA_MODEL_VERSION,
                 "signed_transaction_schema_hash_hex": "7ab5ff9c572efb316deac478f19209c5",
+                # Mirror Torii's scalar-only advert with the fixture's Ed25519 key.
+                "crypto": {
+                    "sm": {
+                        "enabled": False,
+                        "default_hash": "blake2b-256",
+                        "allowed_signing": ["ed25519"],
+                        "sm2_distid_default": "1234567812345678",
+                        "openssl_preview": False,
+                        "acceleration": {
+                            "scalar": True,
+                            "neon_sm3": False,
+                            "neon_sm4": False,
+                            "policy": "scalar-only",
+                        },
+                    },
+                    "curves": {
+                        "registry_version": 1,
+                        "allowed_curve_ids": [1],
+                        "allowed_curve_bitmap": [2],
+                    },
+                },
             }
             self._seed_sumeragi()
 
@@ -877,7 +898,7 @@ class _MockState:
                 sequence["last"] = current
                 if not sequence["repeat_last"]:
                     self.pipeline_sequences.pop(hash_value, None)
-        payload = self._make_status_payload(hash_value, current)
+        payload = self._make_status_payload(hash_value, current, scope)
         return _json_response(HTTPStatus.OK, payload)
 
     def _pipeline_config(self, body: bytes) -> _Response:
@@ -1017,6 +1038,7 @@ class _MockState:
                 {"kind": "Queued"},
                 {"kind": "Approved"},
                 {"kind": "Committed"},
+                {"kind": "Applied"},
             ]
         return {
             "hash": None,
@@ -1064,7 +1086,9 @@ class _MockState:
         raise ValueError("invalid status entry")
 
     @staticmethod
-    def _make_status_payload(hash_value: str, entry: Mapping[str, Any]) -> Dict[str, Any]:
+    def _make_status_payload(
+        hash_value: str, entry: Mapping[str, Any], requested_scope: str
+    ) -> Dict[str, Any]:
         kind = str(entry.get("kind", "Queued"))
         block_height = entry.get("block_height")
         if block_height is None and kind == "Applied":
@@ -1072,9 +1096,8 @@ class _MockState:
         status: Dict[str, Any] = {"kind": kind}
         if block_height is not None:
             status["block_height"] = block_height
-        scope = entry.get("scope")
-        if scope is None:
-            scope = "global"
+        # An explicit scenario override can still exercise a scope mismatch.
+        scope = entry.get("scope", requested_scope)
         resolved_from = entry.get("resolved_from")
         if resolved_from is None:
             resolved_from = (

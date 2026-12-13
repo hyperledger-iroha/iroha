@@ -1506,9 +1506,17 @@ if isinstance(receipt, dict):
 ```
 
 The client authenticates the signed transaction bytes and checks any envelope hash
-before sending the POST once. HTTP `202` must include exactly one
+before sending the POST once. Use a session without response hooks, ambient credentials
+or cookies. The client rechecks those settings after data model validation because a
+response hook or authentication challenge can replay the POST. Submission and status
+reads check the retry policy for the URL including session query parameters. They
+reject redirects and mismatched response URLs before interpreting success or error
+responses.
+
+HTTP `202` must include exactly one
 `x-iroha-entrypoint-hash` and one `x-iroha-signed-transaction-hash` matching the local
-lowercase hash. An empty acknowledgment returns `None`. JSON and Norito receipts
+lowercase hash. The client requests an uncompressed response and checks any declared
+length against the bytes received. An empty acknowledgment returns `None`. JSON and Norito receipts
 must carry that same identity in both checksummed `hash:…#…` fields. The client
 checks the receipt structure and transaction identity. To verify a receipt against
 a trusted signer, use `verify_transaction_submission_receipt_v1` with its Norito bytes.
@@ -1516,17 +1524,23 @@ If the response is lost or invalid, check global status by the local hash before
 submitting again.
 
 Public pipeline status is metadata-only. `get_transaction_status(...)` returns exactly the
-canonical hash, closed status kind, optional committed height, scope, and resolution source;
-retired rejection, diagnostic, trigger, and batch fields are rejected. Raw reads may explicitly
-select `local` or `global`. Every wait, submit-and-wait, and contract-and-wait helper is fixed to
-`global`; only an exact `Applied` status resolved from `state` succeeds. State-resolved `Rejected`
-and `Expired` always fail, while queue/cache and pre-Applied lifecycle observations remain
-progress. Wait APIs expose no scope or configurable success-status override. Signed transaction
-hashes must match `[0-9a-f]{63}[13579bdf]` (the canonical Iroha `HashOf` marker) and are never
-trimmed, case-folded, prefix-stripped, or loosely rebound from embedded contract response aliases.
-Status reads require an HTTP `200` JSON envelope of at most 64 KiB matching the requested
-hash and scope. They return `None` only for an HTTP `404` `application/json` error of at
-most 4096 bytes with code `pipeline_transaction_status_not_found` and the same hash and
+canonical hash, closed status kind, optional positive 64-bit unsigned block height, scope,
+and resolution source. It rejects retired rejection, diagnostic, trigger, and batch fields.
+Raw reads may explicitly select `local` or `global`. Every wait, submit-and-wait, and
+contract-and-wait helper is fixed to `global`. Only an exact `Applied` status resolved from
+`state` succeeds. With `wait=True`, `NexusAppClient` raises `status_wait_unavailable`
+before submitting if the custom Torii client has no waiter. If the waiter returns an
+invalid response or fails to confirm finality for the submitted hash, the error is
+`status_wait_non_applied`. An exception from the waiter produces `status_wait_failed`.
+State-resolved `Rejected` and `Expired` always fail, while queue/cache and pre-Applied lifecycle
+observations remain progress. Wait APIs expose no scope or configurable success-status override.
+Signed transaction hashes must match `[0-9a-f]{63}[13579bdf]` (the canonical Iroha `HashOf`
+marker) and are never trimmed, case-folded, prefix-stripped, or loosely rebound from
+embedded contract response aliases.
+Status reads require an HTTP `200` JSON envelope of at most 64 KiB
+matching the requested hash and scope. They return `None` only for an HTTP `404`
+`application/json` error of at most 4096 bytes with code
+`pipeline_transaction_status_not_found` and the same hash and
 scope in `details.pipeline_transaction_status_not_found`. Other responses, including
 unrelated `404` errors, `202`, and `204`, raise an error.
 Polling intervals and timeouts must be finite and non-negative, and

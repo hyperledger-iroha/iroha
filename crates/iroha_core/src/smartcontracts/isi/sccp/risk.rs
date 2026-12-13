@@ -208,7 +208,7 @@ pub(super) fn discharged(stx: &mut StateTransaction<'_, '_>, id: [u8; 32]) -> Re
 
 /// Counting the whole previous liability day overestimates every overlapping 24h interval.
 /// This bounds retained work independently of the number and timing of payments.
-fn rotate(mut risk: SccpRiskV1, lc: u64) -> Option<SccpRiskV1> {
+pub(crate) fn rotate(mut risk: SccpRiskV1, lc: u64) -> Option<SccpRiskV1> {
     let day = lc / DAY_MS;
     match day.checked_sub(risk.release_day)? {
         0 => return Some(risk),

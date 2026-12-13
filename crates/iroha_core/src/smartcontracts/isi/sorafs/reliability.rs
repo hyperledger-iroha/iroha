@@ -16,7 +16,10 @@ pub(super) fn enabled(world: &impl WorldReadOnly) -> ResultOf<bool> {
 }
 
 /// Identify the original provider excluded by an independently authorized
-/// supplemental order. Resolve all rows from the same committed routing view.
+/// supplemental order. Resolve all rows from the same committed view.
+/// The durable loss remains verifiable after the pin retires so an issuer
+/// restarting after execution can reconcile the signed order. This identifies
+/// a lost provider only. A route still requires an approved, unexpired pin.
 ///
 /// # Errors
 /// Rejects an unselected, substituted or unproven recovery. An expired
@@ -26,15 +29,25 @@ pub fn routing_loss(
     pin: &PinManifestRecord,
     order: &ReplicationOrderRecord,
 ) -> Result<[u8; 32], InstructionExecutionError> {
+    // The original placement completed. Its pin cannot retire before
+    // retention, which strictly exceeds every supplemental order deadline.
+    let lifecycle_matches = match (pin.status, order.status) {
+        (PinStatus::Approved(_), ReplicationOrderStatus::Cancelled(_)) => false,
+        (PinStatus::Approved(_), _) => true,
+        (
+            PinStatus::Retired(retired),
+            ReplicationOrderStatus::Expired(at) | ReplicationOrderStatus::Completed(at),
+        ) => retired >= pin.policy.retention_epoch && at <= retired,
+        _ => false,
+    };
     if !enabled(world)?
         || world.pin_manifests().get(&pin.digest) != Some(pin)
         || world.replication_orders().get(&order.order_id) != Some(order)
-        || !matches!(pin.status, PinStatus::Approved(_))
+        || !lifecycle_matches
         || order.manifest_digest != pin.digest
         || order.manifest_root_cid != pin.root_cid
         || order.musubi_archive.is_some()
         || order.assignment_revision != 1
-        || matches!(order.status, ReplicationOrderStatus::Cancelled(_))
     {
         return Err(invalid_parameter("unbound routing recovery"));
     }
@@ -647,10 +660,9 @@ fn independent_of_completions(item: &Candidate, order: &ReplicationOrderRecord) 
 
 fn independent(existing: &[Candidate], candidate: &Candidate) -> bool {
     existing.iter().all(|other| {
-        other.owner != candidate.owner
-            && other.signer != candidate.signer
-            && other.signer != candidate.owner
-            && other.owner != candidate.signer
+        [&other.owner, &other.signer]
+            .into_iter()
+            .all(|identity| identity != &candidate.owner && identity != &candidate.signer)
             && other.pool != candidate.pool
             && (candidate.domain.is_none() || candidate.domain != other.domain)
     })
@@ -869,4 +881,23 @@ pub(super) fn replace(
     change.apply(tx);
     tx.world.replication_orders.insert(record.order_id, next);
     Ok(())
+}
+
+#[test]
+fn replica_independence_rejects_cross_role_identity_reuse() {
+    use iroha_test_samples::{ALICE_ID, BOB_ID, CARPENTER_ID, SAMPLE_GENESIS_ACCOUNT_ID};
+
+    let replica = |seed, owner, signer| Candidate {
+        rank: [seed; 32],
+        id: ProviderId::new([seed; 32]),
+        owner,
+        signer,
+        pool: [seed; 32],
+        domain: None,
+    };
+    let existing = [replica(1, ALICE_ID.clone(), BOB_ID.clone())];
+    let disjoint = |owner, signer| independent(&existing, &replica(2, owner, signer));
+    assert!(disjoint(CARPENTER_ID.clone(), SAMPLE_GENESIS_ACCOUNT_ID.clone()));
+    assert!(!disjoint(BOB_ID.clone(), SAMPLE_GENESIS_ACCOUNT_ID.clone()));
+    assert!(!disjoint(CARPENTER_ID.clone(), ALICE_ID.clone()));
 }

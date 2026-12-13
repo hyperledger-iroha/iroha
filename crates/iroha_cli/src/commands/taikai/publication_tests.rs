@@ -301,6 +301,34 @@ fn invalid_retention_cannot_reserve_a_publication_sequence() -> Result<()> {
 }
 
 #[test]
+fn oversized_metadata_leaves_the_shared_sequence_available() -> Result<()> {
+    let tmp = tempdir();
+    let layout = IngestOutputLayout::new(Some(tmp.path().join("out")))?;
+    let config = crate::fallback_config();
+    let source = tmp.path().join("0001.m4s");
+    fs::write(&source, b"media")?;
+    let args = signed_args(tmp.path(), "main");
+    let mut options = PublicationOptions::new(&args)?;
+    let journal = PublisherJournal::open(&options, &config, &layout)?;
+    options.extra = Some(ExtraMetadata {
+        items: vec![MetadataEntry::new(
+            "caption",
+            vec![0; 300 * 1024],
+            MetadataVisibility::Public,
+        )],
+    });
+    let err = process(&journal, &source, &layout, &options, &config)
+        .err()
+        .expect("oversized envelope");
+    assert!(err.to_string().contains("Taikai envelope exceeds"), "{err}");
+    assert!(journal.locked_cursor()?.1.pending.is_none());
+    options.extra = None;
+    let summary = process(&journal, &source, &layout, &options, &config)?.unwrap();
+    assert_eq!((summary.sequence, summary.da_sequence), (42, 7));
+    Ok(())
+}
+
+#[test]
 fn interrupted_publish_recovers_exact_signed_bytes_after_source_rotation() -> Result<()> {
     let tmp = tempdir();
     let layout = IngestOutputLayout::new(Some(tmp.path().join("out")))?;
@@ -339,7 +367,13 @@ fn interrupted_publish_recovers_exact_signed_bytes_after_source_rotation() -> Re
     );
     let alt_args = signed_args(tmp.path(), "alt");
     let alt_opts = PublicationOptions::new(&alt_args)?;
-    assert!(process(&restart, &source, &layout, &alt_opts, &config).is_err());
+    let sibling = tmp.path().join("0002.m4s");
+    fs::write(&sibling, b"waiting for the original fragment")?;
+    let saved = restart.dir.read(CURSOR, MAX_CURSOR_BYTES)?;
+    for watcher in [&alt_opts, &options] {
+        assert!(process(&restart, &sibling, &layout, watcher, &config)?.is_none());
+        assert_eq!(restart.dir.read(CURSOR, MAX_CURSOR_BYTES)?, saved);
+    }
     let mut unrelated = signed_args(tmp.path(), "main");
     unrelated.event_id = "other".into();
     let other = PublicationOptions::new(&unrelated)?;
@@ -356,6 +390,9 @@ fn interrupted_publish_recovers_exact_signed_bytes_after_source_rotation() -> Re
     );
     assert!(restart.locked_cursor()?.1.pending.is_none());
     assert!(process(&restart, &source, &layout, &options, &config)?.is_none());
+    let resumed = process(&restart, &sibling, &layout, &alt_opts, &config)?.unwrap();
+    assert_eq!(resumed.da_sequence, 8);
+    assert_eq!(resumed.sequence, 42);
     Ok(())
 }
 
@@ -820,6 +857,23 @@ fn mirrors_require_distinct_pinned_operators_and_credential_free_origins() -> Re
     }
     args.mirror = vec![arg.clone(), arg];
     assert!(PublisherJournal::targets(&args, &config).is_err());
+    args.mirror.clear();
+    let state = tmp.path().join("state");
+    args.da_journal_dir = Some(state.clone());
+    let layout = IngestOutputLayout::new(Some(tmp.path().join("out")))?;
+    for bad in [
+        "file:///tmp/media",
+        "https://login:password@primary.example.org/v1/da/ingest",
+        "https://primary.example.org/v1/da/ingest#fragment",
+    ] {
+        args.da_endpoint = Some(bad.into());
+        let options = PublicationOptions::new(&args)?;
+        assert!(PublisherJournal::open(&options, &config, &layout).is_err());
+        assert!(!state.try_exists()?);
+    }
+    args.da_endpoint = Some("https://primary.example.org/custom/ingest".into());
+    let targets = PublisherJournal::targets(&args, &config)?;
+    assert_eq!(targets[0].1.path(), "/custom/ingest");
     Ok(())
 }
 

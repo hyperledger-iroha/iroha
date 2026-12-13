@@ -16,7 +16,8 @@ use iroha_data_model::{
     block::{
         BlockHeader,
         consensus::{
-            Evidence, EvidenceAttribution, EvidenceOffender, EvidencePenaltyStatus, EvidenceRecord,
+            Evidence, EvidenceAttribution, EvidenceFrameError, EvidenceOffender,
+            EvidencePenaltyStatus, EvidenceRecord,
         },
     },
     consensus::NposPenaltyAction,
@@ -83,6 +84,16 @@ impl From<iroha_sumeragi::message::CodecError> for EvidenceAdmissionError {
                 Self::Preparation(EvidencePreparationError::DecodeResource(refusal))
             }
             other => Self::Invalid(other.to_string()),
+        }
+    }
+}
+impl From<EvidenceFrameError> for EvidenceAdmissionError {
+    fn from(error: EvidenceFrameError) -> Self {
+        match error {
+            EvidenceFrameError::Codec(error) => error.into(),
+            EvidenceFrameError::Admission(refusal) => {
+                Self::Preparation(EvidencePreparationError::Admission(refusal))
+            }
         }
     }
 }
@@ -507,6 +518,7 @@ pub fn restoration_failure(error: EvidenceAdmissionError) -> crate::state::Merge
 fn validate_persisted_records_inner(
     view: &StateView<'_>,
     restored: &restoration::RestorationRead,
+    preparation: &AllocationBudget,
 ) -> Result<(), EvidenceAdmissionError> {
     restored.validate_sccp()?;
     let capacity = committed_evidence_capacity(view.world());
@@ -550,9 +562,11 @@ fn validate_persisted_records_inner(
                 return Err(invalid("SCCP material cannot enter native restoration"));
             }
             iroha_data_model::block::consensus::EvidenceScope::Root => {
-                let native = proof
-                    .decode_native()
-                    .map_err(EvidenceAdmissionError::from)?;
+                let native = if cfg!(all(test, sumeragi_core_mutation = "HC922")) {
+                    proof.decode_native()?
+                } else {
+                    Evidence::decode_native_frame_in(proof.native_frame(), preparation)?
+                };
                 root = super::evidence_history::verify_from_state(view, &native, |_, _| Ok(()))?;
                 &root
             }
@@ -711,16 +725,20 @@ pub struct NativeEvidencePool {
 impl NativeEvidencePool {
     fn retain(
         &mut self,
+        committed: &impl WorldReadOnly,
         evidence: &Evidence,
         subject_height: u64,
         lane: Option<LocalLane>,
         budget: &AllocationBudget,
     ) -> Result<bool, EvidenceAdmissionError> {
         let key = evidence_key(evidence);
-        if self
-            .entries
-            .as_ref()
-            .is_some_and(|entries| entries.as_slice().iter().any(|entry| entry.key == key))
+        // Pruning may just have released this frame. A committed replay must not
+        // reacquire it. Leave distinct signed frames for authenticated admission.
+        if committed.consensus_evidence().get(&key).is_some()
+            || self
+                .entries
+                .as_ref()
+                .is_some_and(|entries| entries.as_slice().iter().any(|entry| entry.key == key))
         {
             return Ok(false);
         }
@@ -812,7 +830,7 @@ impl NativeEvidencePool {
 /// Independently validate a reducer observation and retain only its bounded canonical bytes.
 /// Finalized World and stake remain unchanged. The actual candidate reauthenticates the proof.
 pub fn observe(state: &State, native: &NativeEvidence) -> Result<bool, EvidenceAdmissionError> {
-    let evidence = Evidence::from_native(native).map_err(EvidenceAdmissionError::from)?;
+    let evidence = Evidence::from_native_in(native, state.evidence_preparation_budget())?;
     let generation = state.state_view_generation();
     let view = state.view();
     let Some(horizon) = horizon(view.world())? else {
@@ -831,6 +849,7 @@ pub fn observe(state: &State, native: &NativeEvidence) -> Result<bool, EvidenceA
     let mut pending = state.native_pending_evidence.lock();
     pending.prune(view.world(), height)?;
     pending.retain(
+        view.world(),
         &evidence,
         subject_height,
         None,
@@ -878,13 +897,14 @@ pub fn observe_lane(
     ) {
         return Ok(false);
     }
-    let evidence = Evidence::from_native(native).map_err(EvidenceAdmissionError::from)?;
+    let evidence = Evidence::from_native_in(native, state.evidence_preparation_budget())?;
     if !crate::state::is_stable_state_view_generation(generation, state.state_view_generation()) {
         return Ok(false);
     }
     let mut pending = state.native_pending_evidence.lock();
     pending.prune(view.world(), carrier)?;
     pending.retain(
+        view.world(),
         &evidence,
         subject_height,
         Some(scope),
@@ -983,7 +1003,7 @@ pub fn pending_evidence_admissions(
         }
     }
     // SAFETY: every frame and this exact backing enter the closed owner together.
-    // No conversion to the proposal's bare wire graph happens inside this owner.
+    // The proposal takes this owner intact, including every native frame charge.
     let (selected, backing) = unsafe { selected.into_allocation_parts() };
     if count == 0 {
         drop(backing);
@@ -1004,6 +1024,36 @@ pub fn pending_evidence_admissions(
 pub struct FundedEvidenceAdmissions(iroha_allocation::RetainedPayload<Vec<Evidence>>);
 
 impl FundedEvidenceAdmissions {
+    /// Transfer the original captured array and its frame charges into the proposal.
+    /// A shared owner proves custody only. Every replica still authenticates the
+    /// submitted reports against its own certified parent before execution.
+    pub(super) fn into_proposal(
+        self,
+        budget: &AllocationBudget,
+    ) -> Result<iroha_data_model::consensus::NposEvidenceAdmissions, EvidencePreparationError> {
+        use iroha_allocation::PrepaidSharedError;
+        use iroha_data_model::consensus::{
+            NposEvidenceAdmissions, NposEvidenceAdmissionsCustodyError,
+        };
+
+        if cfg!(all(test, sumeragi_core_mutation = "HC918")) {
+            return Ok(NposEvidenceAdmissions::from_untrusted(
+                self.as_slice().to_vec(),
+            ));
+        }
+        NposEvidenceAdmissions::try_from_retained(self.0, budget).map_err(
+            |(_, error)| match error {
+                NposEvidenceAdmissionsCustodyError::ControlAdmission(original) => {
+                    EvidencePreparationError::Admission(original)
+                }
+                NposEvidenceAdmissionsCustodyError::ControlAllocation(
+                    PrepaidSharedError::Allocator { requested_bytes },
+                ) => EvidencePreparationError::Allocator { requested_bytes },
+                _ => EvidencePreparationError::Invariant,
+            },
+        )
+    }
+
     /// Admit an allocation-free empty selection in the captured original pool.
     #[allow(unsafe_code)]
     pub(crate) fn empty(

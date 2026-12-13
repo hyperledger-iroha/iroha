@@ -3,15 +3,14 @@
 //! Core SCCP stores have compound or binary keys without a JSON key codec. The governed
 //! risk tables have JSON keys and use the normal runtime installation envelope. For core stores,
 //! this module persists them as canonical bare Norito records through the shared snapshot
-//! storage envelope, and the SCCP cells through their current/predecessor JSON envelopes. The State snapshot carries the envelope under one `sccp` member, bound to the
-//! same publication generation as World. Decoding validates structural key/value agreement
-//! before any field is published and never derives a predecessor from current state.
+//! storage envelope and the SCCP cells through their current/predecessor JSON envelopes.
+//! The State snapshot carries the envelope under one `sccp` member, bound to the same
+//! publication generation as World.
 //!
-//! Owner: ws20 (layout). The structural key/value invariants checked here are each map's
-//! `valid_entry` rule in `crate::smartcontracts::isi::sccp::store`, the single write funnel,
-//! whose `insert` refuses an entry that breaks it; so every committed state restores. Semantic
-//! invariants of the stored records are enforced by the SCCP instructions and hooks that write
-//! them (ws30–ws33, ws41).
+//! Restore applies each store's structural rules and checks the joins between messages,
+//! deployments, proof windows and accounting in both images before publication. It uses
+//! the original undo entries to replay the latest block's releases and verify that
+//! previously fixed cutoffs, prices and unlock times survived the transition.
 
 use super::*;
 use crate::smartcontracts::isi::sccp::{
@@ -54,6 +53,17 @@ pub enum SccpRestoreError {
     ReconciliationDecode(norito::core::DecodeResourceError),
 }
 
+/// Decode the canonical deployment key without narrowing an unknown network.
+fn deployment_key(encoded: u64) -> Result<(SccpNetworkV1, u32), SccpRestoreError> {
+    use iroha_data_model::sccp::{registry::SCCP_ROUTE_NETWORKS_V1, risk::risk_key};
+    let revision = u32::try_from(encoded & u64::from(u32::MAX)).expect("low 32 bits");
+    SCCP_ROUTE_NETWORKS_V1
+        .into_iter()
+        .find(|network| revision != 0 && risk_key(*network, revision) == encoded)
+        .map(|network| (network, revision))
+        .ok_or_else(|| invalid("sccp_risk", "unknown deployment key").into())
+}
+
 /// Match each proof and release counter to its own deployment and liability clock.
 /// A later freeze or client replacement may leave historical provenance behind.
 /// It must never validate an impossible value in the earlier image.
@@ -61,10 +71,11 @@ fn validate_risk_deployments<C: Send + Sync + 'static>(
     risk: &mut Storage<u64, iroha_data_model::sccp::risk::SccpRiskV1>,
     routes: &mut Storage<SccpNetworkV1, SccpRouteV1>,
     governance: &mut Storage<SccpGovernanceSubjectV1, u64>,
+    records: &mut crate::smartcontracts::isi::sccp::reconciliation_store::Records,
     clock: &Cell<u64, C>,
 ) -> Result<(), SccpRestoreError> {
     use crate::smartcontracts::isi::sccp::risk::DAY_MS;
-    use iroha_data_model::sccp::{registry::SCCP_ROUTE_NETWORKS_V1, risk::risk_key};
+    let records = records.history();
     let risk = risk.history();
     let routes = routes.history();
     let governance = governance.history();
@@ -73,11 +84,7 @@ fn validate_risk_deployments<C: Send + Sync + 'static>(
     let current_rows = risk.current().iter().map(|(key, row)| (key, row, false));
     let previous_rows = risk.iter_before_block().map(|(key, row)| (key, row, true));
     for (&encoded, row, before) in current_rows.chain(previous_rows) {
-        let revision = u32::try_from(encoded & u64::from(u32::MAX)).expect("low 32 bits");
-        let network = SCCP_ROUTE_NETWORKS_V1
-            .into_iter()
-            .find(|network| risk_key(*network, revision) == encoded)
-            .ok_or_else(|| invalid("sccp_risk", "unknown deployment network"))?;
+        let (network, revision) = deployment_key(encoded)?;
         let subject = SccpGovernanceSubjectV1::LightClient(network);
         let (route, version, lc) = if before {
             (
@@ -118,6 +125,25 @@ fn validate_risk_deployments<C: Send + Sync + 'static>(
             )
             .into());
         }
+        if let Some(window) = row.proof_window {
+            let key = (network, revision);
+            let record = if before {
+                records.get_before_block(&key)
+            } else {
+                records.current().get(&key)
+            };
+            // An open window can wait for a usable client beyond its deadline.
+            // A priced window must already have observed the full grace period.
+            if record.is_some_and(|record| record.rho.is_some())
+                && lc.saturating_sub(window.start_lc) < window.window_ms
+            {
+                return Err(invalid(
+                    "sccp_risk",
+                    "reconciliation priced before proof grace elapsed",
+                )
+                .into());
+            }
+        }
         if row.release_day > lc / DAY_MS
             || (row.release_day == 0 && row.released_previous != 0)
             || row
@@ -133,6 +159,189 @@ fn validate_risk_deployments<C: Send + Sync + 'static>(
     Ok(())
 }
 
+/// Borrow the original burn without allocating a decoded recipient or sender.
+fn inbound_face(record: &iroha_data_model::sccp::inbound::SccpInboundRecordV1) -> Option<u128> {
+    let burn = crate::smartcontracts::isi::sccp::inbound::decode_inbound_payload(
+        record.network,
+        record.revision,
+        &record.payload,
+    )
+    .ok()?;
+    (record.fee_due < burn.amount).then_some(burn.amount)
+}
+
+/// Replay the latest block's gross releases from the touched inbound messages.
+/// Only deployments with a discharge need an admitted scratch row.
+/// A block with no payout for a deployment must leave its buckets alone, even
+/// when the liability clock has advanced by several days.
+fn validate_release_history(
+    inbound: &mut Storage<[u8; 32], iroha_data_model::sccp::inbound::SccpInboundRecordV1>,
+    risk: &mut Storage<u64, iroha_data_model::sccp::risk::SccpRiskV1>,
+    records: &mut crate::smartcontracts::isi::sccp::reconciliation_store::Records,
+    routes: &mut Storage<SccpNetworkV1, SccpRouteV1>,
+    unlocks: &mut Storage<String, u64>,
+    lc: u64,
+    budget: &AllocationBudget,
+) -> Result<(), SccpRestoreError> {
+    use crate::smartcontracts::isi::sccp::{
+        reconciliation_store::{Key, Mode, ReleaseTotals},
+        risk::rotate,
+    };
+    use iroha_data_model::sccp::{inbound::SccpInboundStatusV1 as Status, risk::risk_key};
+
+    let mismatch = || {
+        SccpRestoreError::from(invalid(
+            "sccp_risk",
+            "gross release history differs from settled burns",
+        ))
+    };
+    let inbound = inbound.history();
+    let risk = risk.history();
+    let records = records.history();
+    let routes = routes.history();
+    let unlocks = unlocks.history();
+    let sums = mv::storage::Storage::<Key, ReleaseTotals, Mode>::try_new_admitted(budget.clone())?;
+    sums.try_with_admitted_block(|block| {
+        for (id, before) in inbound.revert_map().iter() {
+            let Some(after) = inbound.current().get(id) else {
+                // A key touched and removed within this block can leave a tombstone.
+                if before.is_some() {
+                    return Err(mismatch());
+                }
+                continue;
+            };
+            if let Some(old) = before {
+                if old.network != after.network
+                    || old.revision != after.revision
+                    || old.payload != after.payload
+                    || old.source_locator != after.source_locator
+                    || old.proven_at_height != after.proven_at_height
+                    || old.fee_due > after.fee_due
+                {
+                    return Err(mismatch());
+                }
+                if !old.status.is_pending() {
+                    if old != after {
+                        return Err(mismatch());
+                    }
+                    continue;
+                }
+            }
+            let amount = match &after.status {
+                Status::Pending(_) => continue,
+                Status::Released(value) | Status::Stranded(value) => value.payout,
+                Status::Bounced(value) => value.payout,
+            };
+            let key = (after.network, after.revision);
+            let mut total = block.get(&key).copied().unwrap_or_default();
+            let face = inbound_face(after).ok_or_else(mismatch)?;
+            // Pricing runs at block start. All discharges in the block see
+            // the same rate, including burns whose payout rounds to zero.
+            let due = match records.current().get(&key).and_then(|r| r.rho) {
+                Some(rate) => {
+                    total.priced_face = total.priced_face.checked_add(face).ok_or_else(mismatch)?;
+                    iroha_sccp::v1::reconciliation::payout(
+                        rate.backing,
+                        rate.denominator,
+                        face,
+                        rate.backing,
+                    )
+                    .ok_or_else(mismatch)?
+                }
+                None => face,
+            };
+            if amount != due || (amount == 0 && !matches!(after.status, Status::Released(_))) {
+                return Err(mismatch());
+            }
+            total.gross = total.gross.checked_add(amount).ok_or_else(mismatch)?;
+            // A burn proven and settled in this block has a fresh, positive
+            // grace period. Earlier enrollments retain their original unlock.
+            let early = if before.is_some() {
+                let mut encoded = [0; 64];
+                hex::encode_to_slice(id, &mut encoded).expect("fixed message id");
+                let hex = std::str::from_utf8(&encoded).expect("ASCII hex");
+                lc < *unlocks.get_before_block(hex).ok_or_else(mismatch)?
+            } else {
+                true
+            };
+            if early {
+                total.before_unlock = total
+                    .before_unlock
+                    .checked_add(amount)
+                    .ok_or_else(mismatch)?;
+            }
+            block
+                .try_insert_admitted(key, total)
+                .map_err(|(_, error)| SccpRestoreError::Storage(error))?;
+        }
+        for (&key, total) in block.iter() {
+            if (total.gross != 0 && risk.revert_map().get(&risk_key(key.0, key.1)).is_none())
+                || (total.priced_face != 0 && records.revert_map().get(&key).is_none())
+            {
+                return Err(mismatch());
+            }
+        }
+        for (key, old) in records.revert_map().iter() {
+            let prior = old.as_ref().map_or(0, |r| r.settled_face);
+            let face = block.get(key).map_or(0, |total| total.priced_face);
+            if prior.checked_add(face).ok_or_else(mismatch)?
+                != records.current().get(key).map_or(0, |r| r.settled_face)
+            {
+                return Err(mismatch());
+            }
+        }
+        for (&encoded, old) in risk.revert_map().iter() {
+            let key = deployment_key(encoded)?;
+            let mut expected = old.unwrap_or_default();
+            if let Some(total) = block.get(&key).filter(|total| total.gross != 0) {
+                expected = rotate(expected, lc).ok_or_else(mismatch)?;
+                // Within-block order is unavailable. Even if every early
+                // payout went first, it must fit the reduced allowance.
+                if total.before_unlock != 0 {
+                    let cap = routes
+                        .current()
+                        .get(&key.0)
+                        .and_then(|route| route.revisions.get(&key.1))
+                        .ok_or_else(mismatch)?
+                        .max_wrapped_supply;
+                    if expected
+                        .released_previous
+                        .checked_add(expected.released_today)
+                        .and_then(|used| used.checked_add(total.before_unlock))
+                        .is_none_or(|used| used > cap / 10)
+                    {
+                        return Err(mismatch());
+                    }
+                }
+                expected.released_today = expected
+                    .released_today
+                    .checked_add(total.gross)
+                    .ok_or_else(mismatch)?;
+            }
+            // Removing a never-activated staged deployment may discard a pin.
+            let actual = risk.current().get(&encoded).copied().unwrap_or_default();
+            if actual.latest_verified_height < expected.latest_verified_height
+                || (
+                    expected.release_day,
+                    expected.released_today,
+                    expected.released_previous,
+                ) != (
+                    actual.release_day,
+                    actual.released_today,
+                    actual.released_previous,
+                )
+            {
+                return Err(mismatch());
+            }
+        }
+        Ok(())
+    })
+    .map_err(|error| match error {
+        mv::storage::AdmittedBlockError::Admission(original) => original.into(),
+        mv::storage::AdmittedBlockError::Callback(original) => original,
+    })
+}
+
 /// Recompute the governed scalar amounts and maximum deadlines in the original
 /// State pool. Both cuts keep the original payloads and message graphs borrowed.
 fn validate_pending_inbound(
@@ -143,11 +352,7 @@ fn validate_pending_inbound(
     budget: &AllocationBudget,
 ) -> Result<(), SccpRestoreError> {
     use crate::smartcontracts::isi::sccp::reconciliation_store::{Key, Refunds};
-    use iroha_data_model::sccp::{
-        registry::SCCP_ROUTE_NETWORKS_V1,
-        risk::{SccpRiskV1, risk_key},
-    };
-    use iroha_sccp::v1::payload::SccpTransferPayloadRefV1;
+    use iroha_data_model::sccp::risk::SccpRiskV1;
 
     fn mismatch() -> SccpRestoreError {
         invalid(
@@ -180,18 +385,13 @@ fn validate_pending_inbound(
             }
             let mut found = 0;
             for (&encoded, risk) in risks {
-                let revision = u32::try_from(encoded & u64::from(u32::MAX)).expect("low 32 bits");
-                let network = SCCP_ROUTE_NETWORKS_V1
-                    .into_iter()
-                    .find(|network| risk_key(*network, revision) == encoded)
-                    .ok_or_else(mismatch)?;
+                let (network, revision) = deployment_key(encoded)?;
                 let actual = if deadlines {
                     u128::from(risk.latest_deadline_ms)
                 } else {
                     risk.pending_inbound_amount
                 };
-                if revision == 0 || block.get(&(network, revision)).copied().unwrap_or(0) != actual
-                {
+                if block.get(&(network, revision)).copied().unwrap_or(0) != actual {
                     return Err(mismatch());
                 }
                 found += usize::from(actual > 0);
@@ -225,7 +425,13 @@ fn validate_pending_inbound(
             Some(id)
         }
     };
-    if !inbound
+    // Enrollment sets the unlock once. A retry may change the hold reason but
+    // cannot shorten or extend a surviving proof's evidence grace.
+    if unlocks.revert_map().iter().any(|(key, old)| {
+        old.as_ref()
+            .zip(unlocks.current().get(key))
+            .is_some_and(|(a, b)| a != b)
+    }) || !inbound
         .current()
         .iter()
         .filter_map(pending)
@@ -243,15 +449,10 @@ fn validate_pending_inbound(
         &[u8; 32],
         &iroha_data_model::sccp::inbound::SccpInboundRecordV1,
     )| {
-        record.status.is_pending().then(|| {
-            let amount = SccpTransferPayloadRefV1::decode(&record.payload)
-                .ok()
-                .filter(|p| {
-                    p.source() == Some(record.network) && p.route_revision == record.revision
-                })
-                .map(|p| p.amount);
-            ((record.network, record.revision), amount)
-        })
+        record
+            .status
+            .is_pending()
+            .then(|| ((record.network, record.revision), inbound_face(record)))
     };
     let deadline = |(_, record): (
         &[u8; 32],
@@ -670,6 +871,59 @@ fn validate_pending_settlements(
         refunds.iter_before_block(),
         budget,
     )
+}
+
+/// A retired revision cannot receive proofs or hold unsettled obligations.
+/// Match the revision key and cap in each image before trusting its liabilities.
+fn validate_revision_obligations(
+    routes: &mut Storage<SccpNetworkV1, SccpRouteV1>,
+    counts: &mut Storage<(SccpNetworkV1, u32), (u64, u64)>,
+) -> Result<(), SccpRestoreError> {
+    use iroha_data_model::sccp::registry::SccpRouteActivationV1;
+    let routes = routes.history();
+    let counts = counts.history();
+    let current = routes
+        .current()
+        .iter()
+        .map(|(key, route)| (key, route, false));
+    let previous = routes
+        .iter_before_block()
+        .map(|(key, route)| (key, route, true));
+    let mut matched = 0;
+    for (&network, route, before) in current.chain(previous) {
+        for (&id, revision) in &route.revisions {
+            let key = (network, id);
+            let pending = if before {
+                counts.get_before_block(&key)
+            } else {
+                counts.current().get(&key)
+            }
+            .is_some();
+            matched += usize::from(pending);
+            if id == 0
+                || id != revision.revision
+                || revision.liability > revision.max_wrapped_supply
+                || (revision.activation == SccpRouteActivationV1::Retired
+                    && (pending || revision.liability != 0))
+            {
+                return Err(invalid(
+                    "sccp_routes",
+                    "invalid revision or outstanding retired obligation",
+                )
+                .into());
+            }
+        }
+    }
+    if matched
+        != counts
+            .current()
+            .iter()
+            .chain(counts.iter_before_block())
+            .count()
+    {
+        return Err(invalid("sccp_pending_counts", "obligation lacks its deployment").into());
+    }
+    Ok(())
 }
 
 /// Authenticate each reconciliation's quarantine and open-window supply bound in both cuts.
@@ -1486,7 +1740,17 @@ impl SnapshotSccpState {
                 &mut world.sccp_risk,
                 &mut routes,
                 &mut governance_revisions,
+                &mut reconciliations,
                 &self.sccp_liability_clock,
+            )?;
+            validate_release_history(
+                &mut inbound_messages,
+                &mut world.sccp_risk,
+                &mut reconciliations,
+                &mut routes,
+                &mut world.sccp_release_at,
+                *self.sccp_liability_clock.view().get(),
+                budget,
             )?;
             validate_pending_inbound(
                 &mut inbound_messages,
@@ -1504,6 +1768,7 @@ impl SnapshotSccpState {
             budget,
         )?;
         validate_reconciliation_routes(&mut reconciliations, &mut routes)?;
+        validate_revision_obligations(&mut routes, &mut pending_counts)?;
         let mut light_clients = self
             .sccp_light_clients
             .decode::<SccpNetworkV1, SccpLightClientV1>("sccp_light_clients", |_, _| true)?;

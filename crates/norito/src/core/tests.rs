@@ -1321,6 +1321,66 @@ fn bounded_frame_matches_canonical_bytes_at_exact_limit() {
     assert_eq!(bounded, canonical);
     assert_eq!(bounded.capacity(), bounded.len());
 }
+
+#[test]
+fn bounded_frame_admission_owns_exact_layout_and_preserves_logical_charges() {
+    let value = vec![3_u64, 5, 8, 13];
+    for flags in [0, header_flags::COMPACT_LEN] {
+        let _flags = DecodeFlagsGuard::enter(flags);
+        let expected = to_bytes(&value).unwrap();
+        let exact = expected.len();
+        let pool = iroha_allocation::AllocationBudget::new(exact);
+        let limits = DecodeLimits::new(128, 4096, 128, exact, 64);
+        let (frame, usage) = with_decode_limits_measured(limits, || {
+            to_bytes_bounded_with_admission(&value, exact, |layout| {
+                assert_eq!(layout, Layout::array::<u8>(exact).unwrap());
+                pool.try_reserve(layout)
+            })
+            .unwrap()
+        });
+        assert_eq!(frame.as_slice(), expected);
+        assert_eq!(frame.bytes.capacity(), exact);
+        assert_eq!(usage.total_allocated_bytes(), exact);
+        assert_eq!(pool.reserved_bytes(), exact);
+        drop(frame);
+        assert_eq!(pool.reserved_bytes(), 0);
+    }
+}
+
+#[test]
+fn bounded_frame_admission_follows_protocol_and_logical_limits_before_output() {
+    let value = 37_u64;
+    let exact = encoded_frame_len(&value).unwrap();
+    let calls = Cell::new(0);
+    let refuse = |layout: Layout| {
+        calls.set(calls.get() + 1);
+        Err::<(), _>(layout)
+    };
+    assert!(matches!(
+        to_bytes_bounded_with_admission(&value, exact - 1, refuse),
+        Err(BoundedFrameError::Encoding(
+            BoundedEncodeError::FrameTooLarge { .. }
+        ))
+    ));
+    let limits = DecodeLimits::new(128, 4096, 128, exact - 1, 64);
+    with_decode_limits_scope(limits, || {
+        assert!(matches!(
+            to_bytes_bounded_with_admission(&value, exact, refuse),
+            Err(BoundedFrameError::Encoding(BoundedEncodeError::Serialization(
+                Error::TotalAllocationExceeded { attempted, limit }
+            ))) if attempted == exact as u64 && limit == (exact - 1) as u64
+        ));
+    });
+    assert_eq!(calls.get(), 0);
+    let (result, usage) =
+        with_decode_limits_measured(crate::canonical_decode_limits(exact), || {
+            to_bytes_bounded_with_admission(&value, exact, refuse)
+        });
+    assert!(matches!(result, Err(BoundedFrameError::Admission(layout))
+        if layout == Layout::array::<u8>(exact).unwrap()));
+    assert_eq!(calls.get(), 1);
+    assert_eq!(usage.total_allocated_bytes(), exact);
+}
 #[test]
 fn bounded_frame_rejects_one_byte_below_real_count_before_second_pass() {
     use std::cell::Cell;
@@ -1372,6 +1432,21 @@ fn bounded_frame_rejects_second_pass_growth_past_counted_capacity() {
         Err(BoundedEncodeError::Serialization(Error::LengthMismatch))
     ));
     assert_eq!(value.0.get(), 2);
+    value.0.set(0);
+    let pool = iroha_allocation::AllocationBudget::new(exact);
+    let result = to_bytes_bounded_with_admission(&value, exact, |layout| {
+        assert_eq!(value.0.get(), 1);
+        pool.try_reserve(layout)
+    });
+    assert!(matches!(
+        result,
+        Err(BoundedFrameError::Encoding(
+            BoundedEncodeError::Serialization(Error::LengthMismatch)
+        ))
+    ));
+    assert_eq!(value.0.get(), 2);
+    assert_eq!(pool.peak_reserved_bytes(), exact);
+    assert_eq!(pool.reserved_bytes(), 0);
 }
 #[test]
 fn bounded_frame_rejects_second_pass_shrinkage() {

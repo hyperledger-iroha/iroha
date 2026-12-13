@@ -512,8 +512,9 @@ retain a full audit trail.
   cannot overwrite a successor's snapshot even if its original ownership
   lock was moved away and restored between checks. An initial publication
   uses exclusive creation. A synced enrollment marker on the sibling lock
-  prevents silently recreating a missing snapshot. A missing lock can be
-  recovered with the intact snapshot. Protect both files against deletion,
+  prevents silently recreating a missing snapshot. Reopening an intact
+  snapshot with a missing lock restores and syncs the marker before checking
+  the ledger namespace. A damaged marker disables a live writer. Protect both files against deletion,
   rollback and independent copies of the same relay identity.
 
 ### Relay descriptor manifest

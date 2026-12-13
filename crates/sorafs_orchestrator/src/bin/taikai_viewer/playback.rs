@@ -81,6 +81,11 @@ impl Options {
             );
         }
         for segment in &args.segments {
+            if segment.shards.is_some() && !signed {
+                return Err(
+                    "shard repair requires a pinned publisher and stream transaction".into(),
+                );
+            }
             if segment.ssm.is_some() != signed || segment.manifest.is_some() != signed {
                 return Err("signed playback requires a manifest and SSM for every segment and both independent pins".into());
             }

@@ -99,11 +99,23 @@ fn control_plane_snapshot_projects_full_hosted_service_lease() -> Result<(), eyr
     let app = mk_app_state_for_tests_with_world(world);
     let current_height = u64::try_from(app.state.view().height()).unwrap_or(u64::MAX);
     let snapshot = control_plane_snapshot(&app, Some(service_name.as_ref()), 10)?;
-    let requirements = snapshot.services[0].inrou_requirements.as_ref().expect("Inrou requirements");
+    let requirements = snapshot.services[0]
+        .inrou_requirements
+        .as_ref()
+        .expect("Inrou requirements");
     assert_eq!(requirements.block_height, current_height);
-    assert_eq!(requirements.accounted_storage_bytes, accounted_storage_bytes);
-    assert_eq!(requirements.placement_targets, bundle.service.placement_targets);
-    assert_eq!(Some(&requirements.guest_platform), bundle.container.inrou.as_ref());
+    assert_eq!(
+        requirements.accounted_storage_bytes,
+        accounted_storage_bytes
+    );
+    assert_eq!(
+        requirements.placement_targets,
+        bundle.service.placement_targets
+    );
+    assert_eq!(
+        Some(&requirements.guest_platform),
+        bundle.container.inrou.as_ref()
+    );
     assert!(snapshot.services[0].inrou_placement.is_none());
     let projected = snapshot.services[0]
         .service_lease

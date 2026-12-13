@@ -15178,9 +15178,8 @@ public struct ToriiDetachedAssetTransferSubmissionUncertainError: Error, Sendabl
     }
 }
 
-/// Durable evidence was absent from pipeline state after its authoritative
-/// transaction TTL elapsed. The exact transaction can no longer be admitted or
-/// applied, so callers may terminate recovery without risking a late duplicate.
+/// A fresh global lookup found no transfer after the network clock's
+/// conservative lower bound passed the signed expiry time.
 public struct ToriiDetachedAssetTransferRecoveryExpiredError: Error, Sendable {
     public let evidence: ToriiDetachedAssetTransferSubmissionEvidence
 
@@ -17604,12 +17603,16 @@ public struct ToriiSubmitTransactionResponse: Decodable, Sendable {
                 key: .submittedAtHeight,
                 field: "payload.submitted_at_height"
             )
-            signerValue = try container.decode(ToriiJSONValue.self, forKey: .signer)
-            signer = try ToriiSubmitTransactionResponse.receiptFieldString(
-                signerValue,
-                field: "payload.signer",
-                codingPath: container.codingPath + [CodingKeys.signer]
+            signer = try container.decode(String.self, forKey: .signer)
+            let key = try governancePublicKeyOrderV1(
+                signer, codingPath: container.codingPath + [CodingKeys.signer]
             )
+            guard key.payload.contains(where: { $0 != 0 }) else {
+                throw DecodingError.dataCorruptedError(
+                    forKey: .signer, in: container, debugDescription: "Receipt signer cannot be all-zero."
+                )
+            }
+            signerValue = .string(signer)
         }
     }
 
@@ -17638,12 +17641,19 @@ public struct ToriiSubmitTransactionResponse: Decodable, Sendable {
         )
         let container = try decoder.container(keyedBy: CodingKeys.self)
         payload = try container.decode(Payload.self, forKey: .payload)
-        signatureValue = try container.decode(ToriiJSONValue.self, forKey: .signature)
-        signature = try Self.receiptFieldString(
-            signatureValue,
-            field: "signature",
-            codingPath: container.codingPath + [CodingKeys.signature]
-        )
+        signature = try container.decode(String.self, forKey: .signature)
+        // Rust Signature::try_from_hex rejects empty and all-zero payloads.
+        // These wire checks alone cannot authenticate the receipt's signer.
+        guard signature.utf8.count <= 2 * MlDsaSuite.mlDsa87.parameters().signatureLength,
+              signature.utf8.count.isMultiple(of: 2),
+              signature.utf8.contains(where: { $0 != 0x30 }),
+              signature.utf8.allSatisfy({ (0x30...0x39).contains($0) || (0x41...0x46).contains($0) }) else {
+            throw DecodingError.dataCorruptedError(
+                forKey: .signature, in: container,
+                debugDescription: "Receipt signature must contain nonzero uppercase hexadecimal bytes."
+            )
+        }
+        signatureValue = .string(signature)
     }
 
     /// Lowercase entrypoint digest for pipeline status requests.
@@ -17694,38 +17704,6 @@ public struct ToriiSubmitTransactionResponse: Decodable, Sendable {
                       debugDescription: "\(field) must be an unsigned integer")
             )
         }
-    }
-
-    private static func receiptFieldString(_ value: ToriiJSONValue,
-                                           field: String,
-                                           codingPath: [CodingKey]) throws -> String {
-        if case let .string(string) = value {
-            return string
-        }
-        guard value != .null else {
-            throw DecodingError.valueNotFound(
-                ToriiJSONValue.self,
-                .init(codingPath: codingPath,
-                      debugDescription: "\(field) must not be null")
-            )
-        }
-        let encoder = JSONEncoder()
-        encoder.outputFormatting = [.sortedKeys]
-        do {
-            let data = try encoder.encode(value)
-            if let string = String(data: data, encoding: .utf8) {
-                return string
-            }
-        } catch {
-            throw DecodingError.dataCorrupted(
-                .init(codingPath: codingPath,
-                      debugDescription: "\(field) could not be encoded as JSON: \(error)")
-            )
-        }
-        throw DecodingError.dataCorrupted(
-            .init(codingPath: codingPath,
-                  debugDescription: "\(field) could not be encoded as UTF-8 JSON")
-        )
     }
 }
 
@@ -20449,12 +20427,38 @@ public final class ToriiClient: ToriiTransactionEntrypointSubmitting, @unchecked
             hashHex,
             field: "hashHex"
         )
-        var attempts = 0
-        let deadline = pollOptions.timeout > 0 ? Date().addingTimeInterval(pollOptions.timeout) : nil
-        while true {
+        let deadline = pollOptions.timeout > 0 ? DispatchTime.now() + pollOptions.timeout : .distantFuture
+        let interval = StrictJSONNumber.saturatingNanoseconds(from: pollOptions.pollInterval)
+        @Sendable func remainingTime(attempts: Int) throws -> UInt64 {
             try Task.checkCancellation()
+            let now = DispatchTime.now().uptimeNanoseconds
+            guard now < deadline.uptimeNanoseconds else {
+                throw PipelineStatusError.timeout(hash: expectedHash, attempts: attempts)
+            }
+            return deadline.uptimeNanoseconds - now
+        }
+
+        var attempts = 0
+        while true {
+            _ = try remainingTime(attempts: attempts)
             attempts += 1
-            if let status = try await getTransactionStatus(hashHex: expectedHash) {
+            let observation: ToriiPipelineTransactionStatus?
+            if deadline == .distantFuture {
+                observation = try await getTransactionStatus(hashHex: expectedHash)
+            } else {
+                // Cancel the URLSession read if it outlives the total polling budget.
+                observation = try await withThrowingTaskGroup(of: ToriiPipelineTransactionStatus?.self) { group in
+                    group.addTask { try await self.getTransactionStatus(hashHex: expectedHash) }
+                    group.addTask { [attempts] in
+                        try await Task.sleep(nanoseconds: remainingTime(attempts: attempts))
+                        throw PipelineStatusError.timeout(hash: expectedHash, attempts: attempts)
+                    }
+                    defer { group.cancelAll() }
+                    return try await group.next() ?? nil
+                }
+            }
+            let remaining = try remainingTime(attempts: attempts)
+            if let status = observation {
                 switch try classifyAuthoritativePipelineStatus(status, expectedHash: expectedHash) {
                 case .applied:
                     return status
@@ -20467,14 +20471,8 @@ public final class ToriiClient: ToriiTransactionEntrypointSubmitting, @unchecked
             if let maxAttempts = pollOptions.maxAttempts, attempts >= maxAttempts {
                 throw PipelineStatusError.timeout(hash: hashHex, attempts: attempts)
             }
-            if let deadline, Date() >= deadline {
-                throw PipelineStatusError.timeout(hash: hashHex, attempts: attempts)
-            }
-            let interval = pollOptions.pollInterval
             if interval > 0 {
-                try await Task.sleep(
-                    nanoseconds: StrictJSONNumber.saturatingNanoseconds(from: interval)
-                )
+                try await Task.sleep(nanoseconds: min(interval, remaining))
             } else {
                 await Task.yield()
             }
@@ -21800,7 +21798,7 @@ public final class ToriiClient: ToriiTransactionEntrypointSubmitting, @unchecked
         _ evidence: ToriiDetachedAssetTransferSubmissionEvidence,
         validationTimeMs: UInt64
     ) async throws -> ToriiAssetTransferResponse {
-        try evidence.validateIntrinsicBindings()
+        try validateDetachedAssetTransferEvidence(evidence)
         let currentRequest = try evidence.submittedRequest.revalidatedSignedSubmission(
             nowMilliseconds: validationTimeMs
         )
@@ -21837,12 +21835,23 @@ public final class ToriiClient: ToriiTransactionEntrypointSubmitting, @unchecked
         }
     }
 
+    private func validateDetachedAssetTransferEvidence(
+        _ evidence: ToriiDetachedAssetTransferSubmissionEvidence
+    ) throws {
+        if let localSigningContext, localSigningContext.networkId != evidence.networkId {
+            throw ToriiClientError.invalidPayload(
+                "detached asset-transfer evidence belongs to a different network."
+            )
+        }
+        try evidence.validateIntrinsicBindings()
+    }
+
     /// Reconcile durable evidence without rebuilding or resubmitting a payment.
     public func reconcileDetachedAssetTransferSubmission(
         _ evidence: ToriiDetachedAssetTransferSubmissionEvidence,
         pollOptions: PipelineStatusPollOptions = .default
     ) async throws -> ToriiPipelineTransactionStatus {
-        try evidence.validateIntrinsicBindings()
+        try validateDetachedAssetTransferEvidence(evidence)
         return try await reconcileValidatedDetachedAssetTransferEvidence(
             evidence,
             pollOptions: pollOptions
@@ -21855,12 +21864,14 @@ public final class ToriiClient: ToriiTransactionEntrypointSubmitting, @unchecked
     /// signed request only when the hash is absent and Torii's authoritative
     /// clock says the request is still within every admission window. A replay
     /// conflict or ambiguous response is reconciled by hash and never causes a
-    /// replacement payment.
+    /// replacement payment. Expiry requires a fresh global absence observation
+    /// after the clock's entire confidence interval has passed the signed TTL.
     public func recoverDetachedAssetTransferSubmission(
         _ evidence: ToriiDetachedAssetTransferSubmissionEvidence,
         pollOptions: PipelineStatusPollOptions = .default
     ) async throws -> ToriiPipelineTransactionStatus {
-        try evidence.validateIntrinsicBindings()
+        try pollOptions.validate()
+        try validateDetachedAssetTransferEvidence(evidence)
         if let status = try await getTransactionStatus(hashHex: evidence.transactionHashHex) {
             return try await resolveDetachedAssetTransferRecoveryStatus(
                 status,
@@ -21869,9 +21880,29 @@ public final class ToriiClient: ToriiTransactionEntrypointSubmitting, @unchecked
             )
         }
 
-        let authoritativeNowMs = try await getTimeNow().now
-        if evidence.expiresAtMs <= authoritativeNowMs {
+        let clock = try await getTimeNow()
+        if let earliest = clock.healthyLowerBoundMs, earliest > evidence.expiresAtMs {
+            // The transfer may have committed between the first lookup and the
+            // clock read. Only an absence observed after expiry can end recovery.
+            if let status = try await getTransactionStatus(hashHex: evidence.transactionHashHex) {
+                return try await resolveDetachedAssetTransferRecoveryStatus(
+                    status,
+                    evidence: evidence,
+                    pollOptions: pollOptions
+                )
+            }
             throw ToriiDetachedAssetTransferRecoveryExpiredError(evidence: evidence)
+        }
+
+        // At the TTL boundary the clock cannot establish either outcome.
+        // Continue polling without replaying the signed request.
+        let authoritativeNowMs = clock.now
+        guard authoritativeNowMs < evidence.expiresAtMs,
+              clock.confidence_ms < evidence.expiresAtMs - authoritativeNowMs else {
+            return try await reconcileValidatedDetachedAssetTransferEvidence(
+                evidence,
+                pollOptions: pollOptions
+            )
         }
 
         do {
@@ -21946,27 +21977,19 @@ public final class ToriiClient: ToriiTransactionEntrypointSubmitting, @unchecked
         evidence: ToriiDetachedAssetTransferSubmissionEvidence,
         pollOptions: PipelineStatusPollOptions
     ) async throws -> ToriiPipelineTransactionStatus {
-        switch status.state {
+        switch try classifyAuthoritativePipelineStatus(status, expectedHash: evidence.transactionHashHex) {
         case .applied:
-            try ToriiAssetTransferDraft.validateAuthoritativeFinality(
-                status,
-                expectedTransactionHashHex: evidence.transactionHashHex
-            )
             return status
-        case .rejected, .expired:
+        case .failed(let kind):
             throw PipelineStatusError.failure(
                 hash: evidence.transactionHashHex,
-                status: status.status.kind,
+                status: kind,
                 payload: status
             )
-        case .queued, .approved, .committed:
+        case .pending:
             return try await reconcileValidatedDetachedAssetTransferEvidence(
                 evidence,
                 pollOptions: pollOptions
-            )
-        case .other(let kind):
-            throw ToriiClientError.invalidPayload(
-                "pipeline status has unsupported kind \(kind)."
             )
         }
     }
@@ -22077,8 +22100,9 @@ public final class ToriiClient: ToriiTransactionEntrypointSubmitting, @unchecked
         case .transport, .invalidResponse, .emptyBody, .decoding, .invalidPayload:
             return error
         case let .api(apiError)
-            where apiError.status == 408 || apiError.status == 409 || apiError.status == 425
-                || apiError.status == 429 || (500...599).contains(apiError.status):
+            where !(400...499).contains(apiError.status)
+                || [408, 409, 425, 429].contains(apiError.status):
+            // An unexpected success or redirect may follow admission, too.
             return error
         case .ramLfeEncryptionUnavailable, .invalidURL, .api, .invalidQuery, .stream,
              .dataModelMismatch, .transactionSchemaMismatch:
@@ -23279,8 +23303,8 @@ public final class ToriiClient: ToriiTransactionEntrypointSubmitting, @unchecked
                                                   expectedHash: Self.externalIntentHash(canonicalV1: data))
     }
 
-    /// After canonical decoding, hash the external entrypoint's payload projection.
-    /// Neither the signature bundle nor the authority witness is part of this identity.
+    /// Project the payload identity used by the external entrypoint. This can detect a stale
+    /// envelope hash before submission. The binary submitter still validates the complete wire.
     static func externalIntentHash(canonicalV1 data: Data) throws -> String {
         var reader = CanonicalNoritoReader(data: data.dropFirst())
         _ = try reader.readCompactField() // TransactionSignature
@@ -23920,27 +23944,54 @@ public final class ToriiClient: ToriiTransactionEntrypointSubmitting, @unchecked
         }
     }
 
+    /// Returns nil only for an explicit absence at this exact hash and global scope.
     public func getTransactionStatus(hashHex: String) async throws -> ToriiPipelineTransactionStatus? {
         let normalizedHash = try ToriiRequestValidation.exactTransactionHashHex(
             hashHex,
             field: "hashHex"
         )
-        let request = try makeRequest(
+        var request = try makeRequest(
             path: "/v1/pipeline/transactions/status",
             queryItems: [
                 URLQueryItem(name: "hash", value: normalizedHash),
                 URLQueryItem(name: "scope", value: "global"),
             ],
-            headers: ["Accept": "application/json"]
+            headers: ["Accept": "application/json", "Cache-Control": "no-cache, no-store"]
         )
-        let (data, response) = try await send(request)
-        if response.statusCode == 404 { return nil }
+        request.cachePolicy = .reloadIgnoringLocalCacheData
+        // Match iroha_torii_shared::PIPELINE_TRANSACTION_STATUS_NOT_FOUND_MAX_BYTES.
+        let (data, response) = try await sendBoundedResponse(
+            request, context: "pipeline transaction status", maximumBytes: 4096
+        )
+        if response.statusCode == 404 {
+            try ensureResponseMediaType(response, equals: "application/json")
+            try validatePipelineStatusAbsence(data, expectedHash: normalizedHash)
+            return nil
+        }
         try ensureStatus(response, equals: 200, responseBody: data)
+        try ensureResponseMediaType(response, equals: "application/json")
         guard !data.isEmpty else { throw ToriiClientError.emptyBody }
-        try rejectDuplicateJSONKeys(data, context: "pipeline transaction status response")
+        try rejectDuplicateJSONKeys(
+            data, context: "pipeline transaction status response", requireAllNumbersInteger: true
+        )
         let status = try decodeJSON(ToriiPipelineTransactionStatus.self, from: data)
         try validatePipelineStatusObservation(status, expectedHash: normalizedHash)
         return status
+    }
+
+    private func validatePipelineStatusAbsence(_ data: Data, expectedHash: String) throws {
+        // A route failure must never be treated as permission to replay a persisted request.
+        try rejectDuplicateJSONKeys(data, context: "pipeline transaction status absence")
+        let code = "pipeline_transaction_status_not_found"
+        guard let envelope = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              envelope.count == 3, envelope["code"] as? String == code, envelope["message"] is String,
+              let details = envelope["details"] as? [String: Any], details.count == 1,
+              let lookup = details[code] as? [String: String], lookup.count == 2,
+              lookup["hash"] == expectedHash, lookup["scope"] == "global" else {
+            throw ToriiClientError.invalidPayload(
+                "pipeline status HTTP 404 must identify the requested transaction hash and global scope."
+            )
+        }
     }
 
     /// Pipeline status events of one transaction, filtered on Torii with
@@ -23997,9 +24048,14 @@ public final class ToriiClient: ToriiTransactionEntrypointSubmitting, @unchecked
     /// Return a healthy sampled network clock. Fallback, incomplete or unhealthy
     /// snapshots are rejected before they can influence transaction timestamps.
     public func getTimeNow() async throws -> ToriiTimeSnapshot {
-        let request = try makeRequest(path: "/v1/time/now")
+        var request = try makeRequest(
+            path: "/v1/time/now",
+            headers: ["Accept": "application/json", "Cache-Control": "no-cache, no-store"]
+        )
+        request.cachePolicy = .reloadIgnoringLocalCacheData
         let (data, response) = try await send(request)
-        try ensureStatus(response, in: 200..<300, responseBody: data)
+        try ensureStatus(response, equals: 200, responseBody: data)
+        try rejectDuplicateJSONKeys(data, context: "time/now response", requireAllNumbersInteger: true)
         let snapshot = try decodeJSON(ToriiTimeSnapshot.self, from: data)
         guard snapshot.healthyLowerBoundMs != nil else {
             throw ToriiClientError.invalidPayload(

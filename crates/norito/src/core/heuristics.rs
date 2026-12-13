@@ -206,19 +206,8 @@ pub(super) fn compress_auto_with_padding(
 #[cfg(test)]
 mod tests {
     use super::*;
-    struct GpuPolicyGuard(bool);
-    impl GpuPolicyGuard {
-        fn set(allowed: bool) -> Self {
-            let previous = hw::gpu_policy_allowed();
-            hw::set_gpu_compression_allowed(allowed);
-            Self(previous)
-        }
-    }
-    impl Drop for GpuPolicyGuard {
-        fn drop(&mut self) {
-            hw::set_gpu_compression_allowed(self.0);
-        }
-    }
+    use hw::GpuPolicyGuard;
+
     #[cfg(feature = "compression")]
     #[test]
     fn cpu_archive_roundtrips_at_parser_and_block_boundaries() {

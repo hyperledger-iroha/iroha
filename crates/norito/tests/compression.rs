@@ -48,6 +48,50 @@ fn deterministic_compression() {
     let b2 = to_compressed_bytes(&d, Some(cfg)).unwrap();
     assert_eq!(b1, b2);
 }
+
+#[test]
+fn explicit_compression_preserves_plain_header_and_keeps_larger_body() {
+    let value = 42_u8;
+    let plain = to_bytes(&value).unwrap();
+    assert_eq!(to_compressed_bytes(&value, None).unwrap(), plain);
+    let bytes = to_compressed_bytes(&value, Some(CompressionConfig { level: 1 })).unwrap();
+    let mut expected = plain[..Header::SIZE].to_vec();
+    expected[22] = Compression::Zstd as u8;
+    expected.extend(zstd::encode_all(&plain[Header::SIZE..], 1).unwrap());
+    assert_eq!(bytes, expected);
+    assert!(bytes.len() > plain.len());
+    assert_eq!(
+        from_compressed_bytes::<u8>(&bytes).unwrap().deserialize(),
+        value
+    );
+}
+
+#[test]
+fn compressed_archive_requires_one_frame_with_exact_length_and_checksum() {
+    let bytes = to_compressed_bytes(&42_u8, Some(CompressionConfig { level: 1 })).unwrap();
+    let mut invalid = bytes.clone();
+    invalid.extend(zstd::encode_all(std::io::empty(), 1).unwrap());
+    assert!(matches!(
+        from_compressed_bytes::<u8>(&invalid),
+        Err(Error::LengthMismatch)
+    ));
+
+    // The encoded length occupies bytes 23..31, followed by the CRC64.
+    for len in [0_u64, 2] {
+        let mut invalid = bytes.clone();
+        invalid[23..31].copy_from_slice(&len.to_le_bytes());
+        assert!(matches!(
+            from_compressed_bytes::<u8>(&invalid),
+            Err(Error::LengthMismatch)
+        ));
+    }
+    let mut invalid = bytes;
+    invalid[31] ^= 1;
+    assert!(matches!(
+        from_compressed_bytes::<u8>(&invalid),
+        Err(Error::ChecksumMismatch)
+    ));
+}
 #[test]
 fn no_compression() {
     let d = Data::new(3);
@@ -75,14 +119,16 @@ fn corrupt_data() {
 #[cfg(feature = "gpu-compression")]
 #[test]
 fn gpu_zstd_roundtrip() {
-    if !norito::core::gpu_zstd::available() {
-        // No GPU backend; skip the test
+    if !gpu_zstd::available() {
         return;
     }
-    let d = Data::new(5);
-    let cfg = CompressionConfig { level: 1 };
-    let bytes = to_compressed_bytes(&d, Some(cfg)).unwrap();
-    let archived = from_compressed_bytes::<Data>(&bytes).unwrap();
-    let decoded = archived.deserialize();
-    assert_eq!(decoded.a, 5);
+    // The string length prefix takes the payload just past the cutoff.
+    let text = "abcd".repeat(heuristics::get().min_compress_bytes_gpu / 4);
+    let bytes = to_compressed_bytes(&text, Some(CompressionConfig { level: 1 })).unwrap();
+    assert!(
+        gpu_zstd::available(),
+        "sampled compression failed validation"
+    );
+    let archived = from_compressed_bytes::<String>(&bytes).unwrap();
+    assert_eq!(archived.try_deserialize().unwrap(), text);
 }

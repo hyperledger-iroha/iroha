@@ -4,6 +4,7 @@ import java.net.URI
 import java.nio.charset.StandardCharsets
 import java.security.KeyPairGenerator
 import java.util.concurrent.CompletableFuture
+import java.util.concurrent.CompletionException
 import java.util.concurrent.atomic.AtomicInteger
 import org.hyperledger.iroha.sdk.client.transport.TransportRequest
 import org.hyperledger.iroha.sdk.client.transport.TransportResponse
@@ -99,15 +100,78 @@ class ClientRuntimeSafetyTest {
     }
 
     @Test
+    fun statusPollingRequiresScopedJsonAbsenceAndTheRequestedDestination() {
+        val hash = "ab".repeat(32)
+        val miss = statusMiss(hash)
+        val applied = """{"hash":"$hash","status":{"kind":"Applied","block_height":5},"scope":"global","resolved_from":"state"}"""
+        fun read(
+            status: Int,
+            body: String,
+            contentTypes: List<String> = listOf("application/json"),
+            redirected: Boolean = false,
+            changeScope: Boolean = false,
+        ): Map<String, Any> {
+            val executor = object : HttpTransportExecutor {
+                override fun execute(request: TransportRequest): CompletableFuture<TransportResponse> {
+                    val uri = if (changeScope) URI(request.uri.toString().replace("scope=global", "scope=local"))
+                        else request.uri
+                    val response = TransportResponse.builder()
+                        .setStatusCode(status)
+                        .setBody(body.toByteArray())
+                        .setHeaders(mapOf("content-type" to contentTypes))
+                        .setNetworkProvenance(uri, redirected)
+                        .build()
+                    return CompletableFuture.completedFuture(response)
+                }
+            }
+            return HttpClientTransport(executor, ClientConfig.builder().build()).use { client ->
+                client.waitForTransactionStatus(hash, PipelineStatusOptions(maxAttempts = 1, timeoutMillis = null)).join()
+            }
+        }
+        val absent = assertFailsWith<CompletionException> {
+            read(404, miss.padEnd(4096), listOf("application/json; charset=utf-8"))
+        }
+        assertEquals(1, assertIs<TransactionTimeoutException>(absent.cause).attempts)
+        TransactionFinality.requireApplied(read(200, applied), hash)
+        for (invalid in listOf(
+            "", "{}", miss.padEnd(4097), statusMiss("cd".repeat(32)),
+            miss.replace("global", "local"), miss.replaceFirst("pipeline_transaction_status_not_found", "not_found"),
+            miss.replace("\"message\"", "\"unknown\""), miss.replace("\"hash\"", "\"extra\":1,\"hash\""),
+            miss.replace("\"scope\"", "\"scope\":\"local\",\"scope\""),
+        )) {
+            val error = assertFailsWith<CompletionException> { read(404, invalid) }
+            assertIs<IllegalStateException>(error.cause)
+        }
+        for (types in listOf(emptyList(), listOf("text/plain"), listOf("application/json", "application/json"))) {
+            val error = assertFailsWith<CompletionException> { read(404, miss, types) }
+            assertIs<IllegalStateException>(error.cause)
+        }
+        for ((code, body) in listOf(404 to miss, 200 to applied)) {
+            val redirected = assertFailsWith<CompletionException> { read(code, body, redirected = true) }
+            assertIs<IllegalStateException>(redirected.cause)
+            val changed = assertFailsWith<CompletionException> { read(code, body, changeScope = true) }
+            assertIs<IllegalStateException>(changed.cause)
+        }
+    }
+
+    private fun statusMiss(hash: String): String =
+        """{"code":"pipeline_transaction_status_not_found","message":"No transaction status is available for the exact requested hash and scope.","details":{"pipeline_transaction_status_not_found":{"hash":"$hash","scope":"global"}}}"""
+
+    @Test
     fun statusPollingWithZeroIntervalAndSynchronousTransportDoesNotRecurse() {
         val hash = "a".repeat(63) + "b"
         val pending = 20_000
         val polls = AtomicInteger()
+        val missing = TransportResponse.builder()
+            .setStatusCode(404)
+            .addHeader("Content-Type", "application/json")
+            .setBody(statusMiss(hash).toByteArray())
+            .build()
         val executor = object : HttpTransportExecutor {
             override fun execute(request: TransportRequest): CompletableFuture<TransportResponse> {
                 val poll = polls.incrementAndGet()
                 val response = if (poll <= pending) {
-                    TransportResponse.builder().setStatusCode(404).build()
+                    missing
                 } else {
                     TransportResponse.builder()
                         .setStatusCode(200)

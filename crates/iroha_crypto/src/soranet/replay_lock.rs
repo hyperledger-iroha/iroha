@@ -11,6 +11,8 @@ use std::{
 };
 use tempfile::NamedTempFile;
 
+const ENROLLED: [u8; 1] = [1];
+
 // Keep the actual predecessor open, so a replacement cannot reuse its inode
 // while this writer sleeps. A sidecar may move away and back between checks.
 struct Snapshot {
@@ -79,7 +81,6 @@ pub(super) struct ExclusiveLedgerLock {
     path: PathBuf,
     custody: CustodiedSnapshotPath,
     snapshot: Option<Snapshot>,
-    enrolled: bool,
     poisoned: bool,
 }
 impl fmt::Debug for ExclusiveLedgerLock {
@@ -122,20 +123,57 @@ impl ExclusiveLedgerLock {
             ))
         })?;
         let snapshot = Snapshot::open(&custody)?;
-        // A failed open_existing probe may leave an empty sidecar. Only a
-        // successful enrollment marks it, after publishing the snapshot.
-        let enrolled = file.metadata()?.len() != 0;
         let mut lock = Self {
             file,
             path: lock_path,
             custody,
             snapshot,
-            enrolled,
             poisoned: false,
         };
+        if let Some(snapshot) = &lock.snapshot {
+            // Repair a missing sidecar before parsing an existing ledger. A
+            // failed open must never leave existing history looking unenrolled.
+            lock.custody
+                .validate_opened_file(&lock.path, &lock.file, "replay ledger lock")?;
+            snapshot.verify(&lock.custody)?;
+            lock.sync_enrollment()?;
+            #[cfg(unix)]
+            lock.custody.sync_parent()?;
+        }
         lock.require_owned()?;
         Ok(lock)
     }
+
+    // An empty sidecar can be left by an open_existing probe on a new path.
+    // Once enrolled, both the marker and the original file must survive.
+    fn enrolled(&self) -> io::Result<bool> {
+        match self.file.metadata()?.len() {
+            0 => return Ok(false),
+            1 => {}
+            _ => return Err(io::ErrorKind::InvalidData.into()),
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::FileExt as _;
+            let mut marker = [0];
+            self.file.read_exact_at(&mut marker, 0)?;
+            if marker != ENROLLED {
+                return Err(io::ErrorKind::InvalidData.into());
+            }
+            Ok(true)
+        }
+        #[cfg(not(unix))]
+        Err(io::ErrorKind::Unsupported.into())
+    }
+
+    fn sync_enrollment(&mut self) -> io::Result<()> {
+        if !self.enrolled()? {
+            self.file.write_all(&ENROLLED)?;
+        }
+        // A previous attempt may have written the byte but failed to sync it.
+        self.file.sync_all()
+    }
+
     pub(super) fn custody(&self) -> &CustodiedSnapshotPath {
         &self.custody
     }
@@ -147,15 +185,13 @@ impl ExclusiveLedgerLock {
                 .custody
                 .validate_opened_file(&self.path, &self.file, "replay ledger lock")
                 .is_err()
+            || self.enrolled().ok() != Some(self.snapshot.is_some())
             || match &self.snapshot {
                 Some(snapshot) => snapshot.verify(&self.custody).is_err(),
-                None => {
-                    self.enrolled
-                        || !matches!(
-                            fs::symlink_metadata(self.custody.destination()),
-                            Err(err) if err.kind() == io::ErrorKind::NotFound
-                        )
-                }
+                None => !matches!(
+                    fs::symlink_metadata(self.custody.destination()),
+                    Err(err) if err.kind() == io::ErrorKind::NotFound
+                ),
             }
         {
             self.poisoned = true;
@@ -183,6 +219,10 @@ impl ExclusiveLedgerLock {
     }
 
     fn publish_owned(&mut self, temporary: NamedTempFile, subject: &'static str) -> io::Result<()> {
+        // Both persist variants rename a path. Check its binding to the
+        // synchronized file before allowing it to replace the predecessor.
+        self.custody
+            .validate_opened_file(temporary.path(), temporary.as_file(), subject)?;
         // Serialize the check-and-replace across owners of different sidecar
         // generations. Hold this second lock only for publication, so a new
         // owner can recover from a missing sidecar while the old owner sleeps.
@@ -204,18 +244,13 @@ impl ExclusiveLedgerLock {
             result?
         } else {
             // With no predecessor to lock, only an exclusive create may win.
-            self.custody
-                .validate_opened_file(temporary.path(), temporary.as_file(), subject)?;
-            temporary
+            let file = temporary
                 .persist_noclobber(self.custody.destination())
-                .map_err(|err| err.error)?
+                .map_err(|err| err.error)?;
+            self.sync_enrollment()?;
+            file
         };
         self.snapshot = Some(Snapshot::new(file)?);
-        if !self.enrolled {
-            self.file.write_all(&[1])?;
-            self.file.sync_all()?;
-            self.enrolled = true;
-        }
         #[cfg(unix)]
         self.custody.sync_parent()?;
         Ok(())
@@ -254,6 +289,107 @@ fn lock_path(ledger_path: &Path) -> PathBuf {
 mod tests {
     use super::*;
     use tempfile::tempdir;
+
+    #[cfg(unix)]
+    fn stage(owner: &ExclusiveLedgerLock, bytes: &[u8]) -> NamedTempFile {
+        use super::super::snapshot_file::create_temporary_direct_regular_file;
+        use std::io::Write as _;
+
+        let mut staged =
+            create_temporary_direct_regular_file(owner.custody(), "test snapshot").unwrap();
+        staged.write_all(bytes).unwrap();
+        staged.as_file().sync_all().unwrap();
+        staged
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn failed_recovery_preserves_enrollment_before_accepting_a_namespace() {
+        use super::super::replay::{
+            PersistentReplayLedger, ReplayInsertStatus, ReplayLedgerLimits,
+        };
+
+        let directory = tempdir().unwrap();
+        let path = directory.path().join("tickets.nrt");
+        let sidecar = lock_path(&path);
+        let saved = directory.path().join("saved.nrt");
+        let limits = ReplayLedgerLimits::new(4, 1000).unwrap();
+        let mut owner = PersistentReplayLedger::create_new(&path, b"read", limits, 10).unwrap();
+        let spent = [7; 32];
+        assert_eq!(
+            owner.insert(spent, 500, 10).unwrap(),
+            ReplayInsertStatus::Accepted
+        );
+        drop(owner);
+        fs::remove_file(&sidecar).unwrap();
+        assert!(PersistentReplayLedger::open_existing(&path, b"wrong", limits, 20).is_err());
+        assert_eq!(fs::read(&sidecar).unwrap(), ENROLLED);
+        fs::rename(&path, &saved).unwrap();
+        assert!(PersistentReplayLedger::load(&path, b"read", limits, 20).is_err());
+        assert!(PersistentReplayLedger::create_new(&path, b"read", limits, 20).is_err());
+        assert!(!path.exists());
+        fs::rename(saved, &path).unwrap();
+        let mut resumed =
+            PersistentReplayLedger::open_existing(&path, b"read", limits, 20).unwrap();
+        assert_eq!(
+            resumed.insert(spent, 500, 20).unwrap(),
+            ReplayInsertStatus::Duplicate
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn marker_loss_or_corruption_disables_the_live_writer() {
+        let directory = tempdir().unwrap();
+        let path = directory.path().join("ledger.nrt");
+        let sidecar = lock_path(&path);
+        let mut first = ExclusiveLedgerLock::acquire(&path).unwrap();
+        assert!(!first.enrolled().unwrap());
+        first
+            .publish(stage(&first, b"history"), "test snapshot")
+            .unwrap();
+        drop(first);
+        for damaged in [&[][..], &[0], &[1, 1]] {
+            let mut owner = ExclusiveLedgerLock::acquire(&path).unwrap();
+            let pending = stage(&owner, b"pending");
+            fs::write(&sidecar, damaged).unwrap();
+            assert!(owner.publish(pending, "test snapshot").is_err());
+            assert!(owner.is_poisoned());
+            assert_eq!(fs::read(&path).unwrap(), b"history");
+            fs::write(&sidecar, ENROLLED).unwrap();
+            assert!(owner.require_owned().is_err());
+            drop(owner);
+
+            fs::write(&sidecar, damaged).unwrap();
+            if damaged.is_empty() {
+                let recovered = ExclusiveLedgerLock::acquire(&path).unwrap();
+                assert!(recovered.enrolled().unwrap());
+            } else {
+                assert!(ExclusiveLedgerLock::acquire(&path).is_err());
+                assert_eq!(fs::read(&sidecar).unwrap(), damaged);
+                fs::write(&sidecar, ENROLLED).unwrap();
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn replaced_staging_path_never_displaces_the_published_snapshot() {
+        let directory = tempdir().unwrap();
+        let path = directory.path().join("ledger.nrt");
+        let mut owner = ExclusiveLedgerLock::acquire(&path).unwrap();
+        owner
+            .publish(stage(&owner, b"history"), "test snapshot")
+            .unwrap();
+        let pending = stage(&owner, b"pending");
+        fs::rename(pending.path(), directory.path().join("displaced")).unwrap();
+        let other = stage(&owner, b"other");
+        other.persist(pending.path()).unwrap();
+        assert!(owner.publish(pending, "test snapshot").is_err());
+        assert_eq!(fs::read(&path).unwrap(), b"history");
+        owner.require_owned().unwrap();
+    }
+
     #[cfg(unix)]
     #[test]
     fn staged_snapshot_cannot_publish_after_lock_replacement() {
@@ -283,19 +419,9 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn staged_snapshot_cannot_replace_an_unobserved_successor() {
-        use super::super::snapshot_file::create_temporary_direct_regular_file;
-        use std::io::Write as _;
-
         let directory = tempdir().unwrap();
         let ledger = directory.path().join("tickets.nrt");
         let mut first = ExclusiveLedgerLock::acquire(&ledger).unwrap();
-        let stage = |owner: &ExclusiveLedgerLock, bytes: &[u8]| {
-            let mut staged =
-                create_temporary_direct_regular_file(owner.custody(), "test snapshot").unwrap();
-            staged.write_all(bytes).unwrap();
-            staged.as_file().sync_all().unwrap();
-            staged
-        };
         let initial = stage(&first, b"old");
         first.publish(initial, "test snapshot").unwrap();
         let stale = stage(&first, b"stale");

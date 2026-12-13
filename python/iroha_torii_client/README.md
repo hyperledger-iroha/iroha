@@ -193,7 +193,8 @@ operational-health surface; its queue and historical lane telemetry must not be
 treated as consensus-authoritative state.
 
 Typed public pipeline metadata keeps every lifecycle kind and both exact read
-scopes visible. `PipelineTransactionStatusResponse.is_authoritatively_applied`
+scopes visible. When present, `block_height` must be a positive unsigned 64-bit integer.
+`PipelineTransactionStatusResponse.is_authoritatively_applied`
 is the sole finality-success helper: it is true only for `Applied` with
 `scope == "global"` and `resolved_from == "state"`. `Committed`, local results,
 and queue/cache observations are not successful finality.
@@ -205,6 +206,13 @@ the same exact spelling, as do contract entrypoint hashes.
 The shared Torii mock returns missing pipeline status as an HTTP 404 JSON
 `ErrorEnvelope` bound to the requested hash and scope. Omitted scope means
 `global`; explicit `local` and `global` lookups retain their exact scope.
+
+The mock generates synthetic hashes and leaves signed transaction bytes
+unparsed. For an SDK submission test, first POST `{"hash":"<lowercase hex>"}`
+to `/__mock__/pipeline/config` using the locally computed transaction hash.
+This sets the identity for the next submission only. The default success
+scenario advances through `Queued`, `Approved` and `Committed` to state-resolved
+`Applied`. The mock receipt signature is synthetic.
 
 ## Caller-trusted unsigned drafts
 

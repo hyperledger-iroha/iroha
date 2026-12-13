@@ -1315,7 +1315,7 @@ impl PrivateSettlementProvisionalAdmissionV1<'_> {
     ///
     /// Such an upload holds no reservation. A durable record is evidence of
     /// bytes only, never of a verified proof, so admission still runs the
-    /// native verifier on it.
+    /// native verifier on it. A retry cannot recreate a pruned record.
     #[must_use]
     pub fn already_durable(&self) -> bool {
         self.reservation.is_none()
@@ -1363,7 +1363,7 @@ impl<'store> PrivateSettlementVerifiedProvisionalUploadV1<'store> {
     /// # Errors
     ///
     /// As the store's `store_provisional_v1`: a redacted validation,
-    /// conflict, pending, capacity, corruption, or persistence error.
+    /// conflict, pending, unavailable, capacity, corruption, or persistence error.
     pub(super) fn publish(
         self,
     ) -> Result<PrivateSettlementSidecarStoreOutcomeV1, PrivateSettlementSidecarStoreErrorV1> {
@@ -1630,6 +1630,25 @@ struct SidecarStoreStateV1 {
     poisoned: bool,
 }
 
+impl SidecarStoreStateV1 {
+    /// Both identities must be free before a request without a ticket can proceed.
+    fn ensure_no_pending_upload_v1(
+        &self,
+        candidate: &DurablePrivateSettlementProvisionalSidecarV1,
+    ) -> Result<(), PrivateSettlementSidecarStoreErrorV1> {
+        let leg_key = candidate.leg_key();
+        if self.pending.contains_key(&candidate.payload_digest())
+            || self
+                .pending
+                .values()
+                .any(|pending| pending.leg_key == leg_key)
+        {
+            return Err(PrivateSettlementSidecarStoreErrorV1::AdmissionPending);
+        }
+        Ok(())
+    }
+}
+
 #[derive(Debug)]
 struct SidecarStoreDirectoryLeaseV1 {
     canonical_root: PathBuf,
@@ -1768,21 +1787,49 @@ impl PrivateSettlementFileSidecarStoreV1 {
         Ok(PrivateSettlementStagedLockEvidenceV1 { commitment, counts })
     }
 
+    /// Resolve an exact retry under the same lock at precheck and publication.
+    /// Promotion can change the stored representation between those two points.
+    /// Only a vacant digest and bundle leg return `Ok(false)`.
+    fn has_durable_material_v1(
+        &self,
+        state: &SidecarStoreStateV1,
+        candidate: &DurablePrivateSettlementProvisionalSidecarV1,
+    ) -> Result<bool, PrivateSettlementSidecarStoreErrorV1> {
+        let digest = candidate.payload_digest();
+        let leg_key = candidate.leg_key();
+        let matches = if state.provisional_index.contains_key(&digest) {
+            self.read_provisional_record_v1(digest)?.material == candidate.material
+        } else if state.index.contains_key(&digest) {
+            let durable = self.read_record_v1(digest)?;
+            final_matches_provisional_v1(&durable.sidecar, candidate)
+        } else if state.provisional_by_leg.contains_key(&leg_key)
+            || state.by_leg.contains_key(&leg_key)
+        {
+            false
+        } else {
+            return Ok(false);
+        };
+        if !matches {
+            return Err(PrivateSettlementSidecarStoreErrorV1::Conflict);
+        }
+        Ok(true)
+    }
+
     /// Durably persist exact pre-certification material before issuing a share.
     ///
     /// Reached only through [`PrivateSettlementVerifiedProvisionalUploadV1::publish`],
     /// so the material passed native proof verification. Exact retries are
     /// idempotent. A new record must hold `admission`'s own reservation, by
-    /// digest and ticket, and the write takes that reservation over; a write
-    /// without one is refused while another admission holds the digest or leg.
+    /// digest and ticket. A retry without a reservation can only reuse a
+    /// matching durable record.
     /// The durable record is fsynced and its directory entry committed before
     /// this method returns success; callers must not sign the availability
     /// body before that point.
     ///
     /// # Errors
     ///
-    /// Returns a redacted validation, conflict, pending, capacity, corruption,
-    /// or persistence error.
+    /// Returns a redacted validation, conflict, pending, unavailable, capacity,
+    /// corruption, or persistence error.
     fn store_provisional_v1(
         &self,
         admission: &PrivateSettlementProvisionalAdmissionV1<'_>,
@@ -1804,7 +1851,6 @@ impl PrivateSettlementFileSidecarStoreV1 {
             .validate()
             .map_err(|_| PrivateSettlementSidecarStoreErrorV1::InvalidSidecar)?;
         let digest = candidate.payload_digest();
-        let leg_key = candidate.leg_key();
         let encoded = norito::encode_canonical(&candidate)
             .map_err(|_| PrivateSettlementSidecarStoreErrorV1::InvalidSidecar)?;
         let encoded_len = u64::try_from(encoded.len())
@@ -1821,54 +1867,26 @@ impl PrivateSettlementFileSidecarStoreV1 {
             .lock()
             .map_err(|_| PrivateSettlementSidecarStoreErrorV1::Backend)?;
         ensure_healthy_v1(&state)?;
-        if state.provisional_index.contains_key(&digest) {
-            let durable = self.read_provisional_record_v1(digest)?;
-            return if durable.material == candidate.material {
-                Ok(PrivateSettlementSidecarStoreOutcomeV1::AlreadyStored)
-            } else {
-                Err(PrivateSettlementSidecarStoreErrorV1::Conflict)
-            };
+        if self.has_durable_material_v1(&state, &candidate)? {
+            return Ok(PrivateSettlementSidecarStoreOutcomeV1::AlreadyStored);
         }
-        if state.index.contains_key(&digest) {
-            let durable = self.read_record_v1(digest)?;
-            return if final_matches_provisional_v1(&durable.sidecar, &candidate) {
-                Ok(PrivateSettlementSidecarStoreOutcomeV1::AlreadyStored)
-            } else {
-                Err(PrivateSettlementSidecarStoreErrorV1::Conflict)
-            };
-        }
-        if state.provisional_by_leg.contains_key(&leg_key) || state.by_leg.contains_key(&leg_key) {
-            return Err(PrivateSettlementSidecarStoreErrorV1::Conflict);
+        let Some((reserved_digest, ticket)) = admission.reservation else {
+            // A retry can reuse durable bytes above today's admission bounds.
+            // If pruning won the race, only a fresh admission may recreate them.
+            state.ensure_no_pending_upload_v1(&candidate)?;
+            return Err(PrivateSettlementSidecarStoreErrorV1::Unavailable);
+        };
+        if reserved_digest != digest
+            || !state
+                .pending
+                .get(&digest)
+                .is_some_and(|pending| pending.ticket == ticket)
+        {
+            return Err(PrivateSettlementSidecarStoreErrorV1::Backend);
         }
         state.inventory.ensure_slot_available()?;
-        match admission.reservation {
-            // This write takes over the reservation its own admission holds,
-            // by digest and ticket, so the bounds below count the record once
-            // and the admission guard finds no entry of its own to release.
-            Some((reserved_digest, ticket)) => {
-                if reserved_digest != digest
-                    || !state
-                        .pending
-                        .get(&digest)
-                        .is_some_and(|pending| pending.ticket == ticket)
-                {
-                    return Err(PrivateSettlementSidecarStoreErrorV1::Backend);
-                }
-                state.pending.remove(&digest);
-            }
-            // The upload was durable at the precheck and has since been
-            // removed; it never takes another admission's reservation.
-            None => {
-                if state.pending.contains_key(&digest)
-                    || state
-                        .pending
-                        .values()
-                        .any(|pending| pending.leg_key == leg_key)
-                {
-                    return Err(PrivateSettlementSidecarStoreErrorV1::AdmissionPending);
-                }
-            }
-        }
+        // Take over only this ticket so the bounds count the record once.
+        state.pending.remove(&digest);
         admit_new_record_v1(
             &state,
             self.config,
@@ -2073,39 +2091,13 @@ impl PrivateSettlementFileSidecarStoreV1 {
             .lock()
             .map_err(|_| PrivateSettlementSidecarStoreErrorV1::Backend)?;
         ensure_healthy_v1(&state)?;
-        if state.provisional_index.contains_key(&digest) {
-            let durable = self.read_provisional_record_v1(digest)?;
-            return if durable.material == candidate.material {
-                Ok(PrivateSettlementProvisionalAdmissionV1 {
-                    store: self,
-                    reservation: None,
-                })
-            } else {
-                Err(PrivateSettlementSidecarStoreErrorV1::Conflict)
-            };
+        if self.has_durable_material_v1(&state, &candidate)? {
+            return Ok(PrivateSettlementProvisionalAdmissionV1 {
+                store: self,
+                reservation: None,
+            });
         }
-        if state.index.contains_key(&digest) {
-            let durable = self.read_record_v1(digest)?;
-            return if final_matches_provisional_v1(&durable.sidecar, &candidate) {
-                Ok(PrivateSettlementProvisionalAdmissionV1 {
-                    store: self,
-                    reservation: None,
-                })
-            } else {
-                Err(PrivateSettlementSidecarStoreErrorV1::Conflict)
-            };
-        }
-        if state.provisional_by_leg.contains_key(&leg_key) || state.by_leg.contains_key(&leg_key) {
-            return Err(PrivateSettlementSidecarStoreErrorV1::Conflict);
-        }
-        if state.pending.contains_key(&digest)
-            || state
-                .pending
-                .values()
-                .any(|pending| pending.leg_key == leg_key)
-        {
-            return Err(PrivateSettlementSidecarStoreErrorV1::AdmissionPending);
-        }
+        state.ensure_no_pending_upload_v1(&candidate)?;
         if growth > PRIVATE_SETTLEMENT_SIDECAR_GROWTH_RESERVE_BYTES_V1 {
             return Err(PrivateSettlementSidecarStoreErrorV1::CapacityExceeded);
         }

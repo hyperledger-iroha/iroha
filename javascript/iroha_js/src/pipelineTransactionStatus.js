@@ -27,7 +27,7 @@ export function assertPipelineTransactionStatusMiss(text, contentType, hash, sco
   }
 }
 
-// Both transports use the same finality rule and one budget for reads,
+// All transports use the same finality rule and one budget for reads,
 // observations and delays. They retain their own response and error types.
 export async function pollPipelineTransactionStatus({
   intervalMs, timeoutMs, maxAttempts, signal, onStatus,
@@ -80,16 +80,16 @@ export async function pollPipelineTransactionStatus({
       if (maxAttempts !== null && attempts >= maxAttempts) {
         throw timeoutError(attempts, payload, true);
       }
-      if (intervalMs > 0) {
-        const nextRead = Math.min(Date.now() + intervalMs, deadline);
-        let remaining = nextRead - Date.now();
-        while (remaining > 0) {
-          await new Promise((resolve) => {
-            intervalTimer = setTimeout(resolve, Math.min(remaining, 0x7fff_ffff));
-          });
-          remaining = nextRead - Date.now();
-        }
-      }
+      // Even zero-delay polling must let cancellation and I/O run when a
+      // transport resolves every read in the current microtask queue.
+      const nextRead = Math.min(Date.now() + intervalMs, deadline);
+      let remaining = Math.max(0, nextRead - Date.now());
+      do {
+        await new Promise((resolve) => {
+          intervalTimer = setTimeout(resolve, Math.min(remaining, 0x7fff_ffff));
+        });
+        remaining = nextRead - Date.now();
+      } while (remaining > 0);
     }
   };
 

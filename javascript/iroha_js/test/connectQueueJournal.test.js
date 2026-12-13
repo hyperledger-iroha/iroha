@@ -2,7 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 
 import { ConnectQueueJournal } from "../src/connectQueueJournal.js";
-import { ConnectDirection } from "../src/connectJournalRecord.js";
+import { ConnectDirection, ConnectJournalRecord } from "../src/connectJournalRecord.js";
 
 class FakeIndexedDbFactory {
   constructor() {
@@ -129,13 +129,14 @@ class FakeIndex {
           entry.value.sessionKey === sessionKey && entry.value.direction === direction,
       )
       .sort((a, b) => a.id - b.id);
-    return new FakeCursorRequest(matches);
+    return new FakeCursorRequest(matches, this.entries);
   }
 }
 
 class FakeCursorRequest {
-  constructor(entries) {
+  constructor(entries, storeEntries) {
     this.entries = entries;
+    this.storeEntries = storeEntries;
     this.index = 0;
     queueMicrotask(() => this.#dispatch());
   }
@@ -153,9 +154,9 @@ class FakeCursorRequest {
         this.#dispatch();
       },
       () => {
-        const idx = this.entries.indexOf(entry);
+        const idx = this.storeEntries.indexOf(entry);
         if (idx >= 0) {
-          this.entries.splice(idx, 1);
+          this.storeEntries.splice(idx, 1);
         }
       },
     );
@@ -194,6 +195,128 @@ globalThis.IDBKeyRange ??= {
     return { lower, upper };
   },
 };
+
+for (const storage of ["memory", "indexeddb"]) {
+  const direction = ConnectDirection.APP_TO_WALLET;
+  const createJournal = () => new ConnectQueueJournal("AQIDBA", {
+    storage,
+    maxRecordsPerQueue: 2,
+    indexedDbFactory: new FakeIndexedDbFactory(),
+  });
+
+  test(`${storage} journal rejects an oversized entry without evicting a full queue`, async () => {
+    const ciphertext = Uint8Array.of(1, 2, 3);
+    const maxBytesPerQueue = ConnectJournalRecord.fromCiphertext({
+      direction, sequence: 1, ciphertext, receivedAtMs: 1, retentionMs: 100,
+    }).encodedLength;
+    const journal = new ConnectQueueJournal("AQIDBA", {
+      storage, maxBytesPerQueue, indexedDbFactory: new FakeIndexedDbFactory(),
+    });
+    await journal.append(direction, 1, ciphertext, { receivedAtMs: 1 });
+    await assert.rejects(
+      journal.append(direction, 2, Uint8Array.of(1, 2, 3, 4), { receivedAtMs: 2 }),
+      (error) => error.name === "ConnectJournalError" && /maxBytesPerQueue/u.test(error.message),
+    );
+    const records = await journal.records(direction, { nowMs: 3 });
+    assert.deepEqual(records.map((record) => record.sequence), [1n]);
+    await journal.append(direction, 3, ciphertext, { receivedAtMs: 4 });
+    const popped = await journal.popOldest(direction, 2, { nowMs: 5 });
+    assert.deepEqual(popped.map((record) => record.sequence), [3n]);
+  });
+
+  test(`${storage} journal snapshots bytes and options when the operation starts`, async () => {
+    const journal = createJournal();
+    const ciphertext = Buffer.from([0, 1, 2, 0]).subarray(1, 3);
+    const options = { receivedAtMs: 10, ttlMs: 20 };
+    const pending = journal.append(direction, 1, ciphertext, options);
+    ciphertext.fill(9);
+    options.ttlMs = 5;
+    await pending;
+    const clock = { nowMs: 20 };
+    const read = journal.records(direction, clock);
+    clock.nowMs = 30;
+    const [record] = await read;
+    assert.deepEqual([...record.ciphertext], [1, 2]);
+    assert.equal(record.expiresAtMs, 30);
+    const pop = journal.popOldest(direction, 1, { nowMs: 29 });
+    assert.deepEqual(await pop, [record]);
+  });
+
+  test(`${storage} journal reads cannot mutate the persisted entry`, async () => {
+    const journal = createJournal();
+    await journal.append(direction, 1, [1, 2], { receivedAtMs: 10 });
+    const [record] = await journal.records(direction, { nowMs: 11 });
+    record.ciphertext.fill(0);
+    record.payloadHash.fill(0);
+    const [stored] = await journal.popOldest(direction, 1, { nowMs: 12 });
+    assert.deepEqual([...stored.ciphertext], [1, 2]);
+    assert.notDeepEqual(stored.payloadHash, record.payloadHash);
+  });
+
+  test(`${storage} journal expires later entries before applying capacity limits`, async () => {
+    const journal = createJournal();
+    await journal.append(direction, 1, [1], { receivedAtMs: 10, ttlMs: 100 });
+    await journal.append(direction, 2, [2], { receivedAtMs: 20, ttlMs: 5 });
+    await journal.append(direction, 3, [3], { receivedAtMs: 25, ttlMs: 5 });
+    const live = await journal.records(direction, { nowMs: 25 });
+    assert.deepEqual(live.map((record) => record.sequence), [1n, 3n]);
+    const clock = { nowMs: 30 };
+    const pop = journal.popOldest(direction, 2, clock);
+    clock.nowMs = 110;
+    assert.deepEqual((await pop).map((record) => record.sequence), [1n]);
+  });
+}
+
+test("a corrupt IndexedDB entry cannot displace a live entry at capacity", async () => {
+  const factory = new FakeIndexedDbFactory();
+  const direction = ConnectDirection.WALLET_TO_APP;
+  const journal = new ConnectQueueJournal("AQIDBA", {
+    indexedDbFactory: factory, maxRecordsPerQueue: 2,
+  });
+  await journal.append(direction, 1, [1], { receivedAtMs: 1 });
+  await journal.append(direction, 2, [2], { receivedAtMs: 2 });
+  const [db] = factory.databases.values();
+  const store = db.stores.get("records");
+  const frame = store.entries[1].value.encoded;
+  frame[frame.length - 1] ^= 1;
+  await journal.append(direction, 3, [3], { receivedAtMs: 3 });
+  const records = await journal.popOldest(direction, 3, { nowMs: 4 });
+  assert.deepEqual(records.map((record) => record.sequence), [1n, 3n]);
+  assert.equal(store.entries.length, 0);
+});
+
+test("indexeddb journal continues queued operations after a failed transaction", async () => {
+  const factory = new FakeIndexedDbFactory();
+  const direction = ConnectDirection.WALLET_TO_APP;
+  const journal = new ConnectQueueJournal("AQIDBA", { indexedDbFactory: factory });
+  await journal.records(direction);
+  const [db] = factory.databases.values();
+  db.transaction = function () {
+    delete this.transaction;
+    throw new Error("transaction failed");
+  };
+  const failed = journal.append(direction, 1, [1]);
+  const queued = journal.append(direction, 2, [2]);
+  const read = journal.records(direction);
+  const [, , records] = await Promise.all([assert.rejects(failed, /transaction failed/u), queued, read]);
+  assert.deepEqual(records.map((record) => record.sequence), [2n]);
+});
+
+test("indexeddb drops inconsistent expiry metadata and concatenated journal entries", async () => {
+  const factory = new FakeIndexedDbFactory();
+  const journal = new ConnectQueueJournal("AQIDBA", { indexedDbFactory: factory });
+  const direction = ConnectDirection.APP_TO_WALLET;
+  for (const sequence of [1, 2, 3]) {
+    await journal.append(direction, sequence, [sequence], { receivedAtMs: 1, ttlMs: sequence * 10 });
+  }
+  const [db] = factory.databases.values();
+  const { entries } = db.stores.get("records");
+  entries[0].value.expiresAtMs = 100;
+  entries[1].value.encoded = Uint8Array.of(...entries[1].value.encoded, ...entries[2].value.encoded);
+  const records = await journal.records(direction, { nowMs: 11 });
+  assert.deepEqual(records.map((record) => record.sequence), [3n]);
+  assert.equal(entries.length, 1);
+});
 
 test("memory journal round-trip", async () => {
   const journal = new ConnectQueueJournal("AQIDBA", {
@@ -366,7 +489,6 @@ test("indexeddb journal drops corrupted entries and keeps valid records", async 
   const store = db.stores.get("records");
   assert.ok(store, "records object store should exist");
   store.entries[0].value.encoded = new Uint8Array([0x00, 0x01, 0x02]);
-  store.entries[0].value.encodedLength = 3;
 
   const records = await journal.records(ConnectDirection.APP_TO_WALLET, { nowMs: 100 });
   assert.deepEqual(

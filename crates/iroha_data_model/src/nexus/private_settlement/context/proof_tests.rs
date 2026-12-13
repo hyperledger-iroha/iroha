@@ -159,6 +159,100 @@ fn private_pool_cut_rejects_network_schema_key_value_and_genesis_substitution() 
 }
 
 #[test]
+fn private_pool_padding_proof_binds_the_class_on_both_sides_of_rotation() {
+    use crate::nexus::{
+        PrivateSettlementCapsulePaddingV1 as Class, PrivateSettlementPaddingKeyV1 as Key,
+        PrivateSettlementPaddingRevisionV1 as Row,
+    };
+
+    let (pool, mut proof) = fixture();
+    let original = Row {
+        governance: proof.governance.current_public_revision(),
+        capsule_padding: Class::KiB4,
+    };
+    let mut baseline = NativeFinalityFixture::new();
+    let before = certify(&mut baseline, &proof);
+    let digest_only = proof
+        .verify(
+            baseline.network_id(),
+            proof.world.schema_hash,
+            pool,
+            &before,
+        )
+        .unwrap();
+    assert!(
+        digest_only
+            .verify_padding_revision(before.height(), &original)
+            .is_err()
+    );
+
+    // A separate root has the addition from this pool's first revision.
+    let mut native = NativeFinalityFixture::start("private-selected-padding");
+    proof.world.schema_hash = Hash::new(b"independently pinned padded schema");
+    proof.world.entries.insert(
+        1,
+        row(
+            "world.private_settlement_padding",
+            &Key { pool, revision: 1 },
+            &original,
+        ),
+    );
+    let first = certify(&mut native, &proof);
+    proof
+        .verify(native.network_id(), proof.world.schema_hash, pool, &first)
+        .unwrap()
+        .verify_padding_revision(first.height(), &original)
+        .unwrap();
+    let activation = first.height() + 1;
+    let governance = &mut proof.governance;
+    governance.prior_revisions.push(original.governance);
+    governance.lifecycle.governance_revision += 1;
+    governance.lifecycle.activation_height = activation;
+    governance.audit_key_epoch += 1;
+    governance.audit_policy_digest = Hash::new(b"new audit policy");
+    governance.governance_digest = Hash::new(b"new restricted governance");
+    proof.pool.restricted_pool_policy_digest = governance.governance_digest;
+    let current = Row {
+        governance: governance.current_public_revision(),
+        capsule_padding: Class::KiB64,
+    };
+    proof.world.entries = vec![
+        row("world.private_settlement_governance", &pool, governance),
+        row("world.private_settlement_pools", &pool, &proof.pool),
+    ];
+    for revision in [original, current] {
+        let key = Key {
+            pool,
+            revision: revision.governance.lifecycle.governance_revision,
+        };
+        proof
+            .world
+            .entries
+            .push(row("world.private_settlement_padding", &key, &revision));
+    }
+    proof
+        .world
+        .entries
+        .sort_by(|a, b| (&a.field_id, a.kind, a.key_hash).cmp(&(&b.field_id, b.kind, b.key_hash)));
+    let after = certify(&mut native, &proof);
+    let cut = proof
+        .verify(native.network_id(), proof.world.schema_hash, pool, &after)
+        .unwrap();
+    for (height, expected, other) in [
+        (activation - 1, original, current),
+        (activation, current, original),
+    ] {
+        cut.verify_padding_revision(height, &expected).unwrap();
+        assert!(cut.verify_padding_revision(height, &other).is_err());
+        let substituted = Row {
+            capsule_padding: other.capsule_padding,
+            ..expected
+        };
+        assert!(cut.verify_padding_revision(height, &substituted).is_err());
+    }
+}
+
+#[test]
 fn private_pool_cut_authenticates_whole_receipt_across_policy_rotation() {
     use super::super::super::tests::measured_receipt_at;
 
@@ -280,6 +374,39 @@ fn private_pool_cut_refuses_an_independently_authenticated_private_root() {
 }
 
 #[test]
+fn private_pool_padding_snapshot_preserves_the_row_and_undo_at_the_exact_byte_limit() {
+    use crate::nexus::{PrivateSettlementCapsulePaddingV1, PrivateSettlementPaddingRevisionV1};
+    use mv::storage::{Storage, StorageReadOnly as _};
+    use norito::json::{BoundedJsonError, from_json, to_json, to_json_bounded};
+
+    let (pool, proof) = fixture();
+    let row = PrivateSettlementPaddingRevisionV1 {
+        governance: proof.governance.current_public_revision(),
+        capsule_padding: PrivateSettlementCapsulePaddingV1::KiB64,
+    };
+    let key = PrivateSettlementPaddingKeyV1 {
+        pool,
+        revision: row.governance.lifecycle.governance_revision,
+    };
+    let storage = Storage::new();
+    let mut block = storage.block();
+    block.insert(key, row);
+    block.commit();
+
+    let canonical = to_json(&storage).unwrap();
+    let bounded = to_json_bounded(&storage, canonical.len()).unwrap();
+    assert_eq!(bounded, canonical);
+    assert_eq!(
+        to_json_bounded(&storage, canonical.len() - 1),
+        Err(BoundedJsonError::BodyTooLarge)
+    );
+    let restored: Storage<PrivateSettlementPaddingKeyV1, PrivateSettlementPaddingRevisionV1> =
+        from_json(&bounded).unwrap();
+    assert_eq!(restored.view().get(&key), Some(&row));
+    assert!(restored.block_and_revert().is_empty());
+}
+
+#[test]
 fn private_pool_public_keys_roundtrip_once_with_exact_canonical_json_spelling() {
     use norito::json::JsonKeyCodec;
     fn check<T>(value: &T)
@@ -300,6 +427,10 @@ fn private_pool_public_keys_roundtrip_once_with_exact_canonical_json_spelling() 
     }
     let (key, _) = fixture();
     check(&key);
+    check(&PrivateSettlementPaddingKeyV1 {
+        pool: key,
+        revision: 2,
+    });
     check(&PrivateSettlementNullifierKeyV1 {
         pool: key,
         nullifier: PrivacyNullifierV1::new([41; 32]),

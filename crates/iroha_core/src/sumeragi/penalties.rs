@@ -5,8 +5,8 @@
 //! Action ordering and quantity comparisons use no allocator scratch.
 //! Pristine penalty preparation retains the complete action graph through apply.
 //! TODO(S8): slash planning/application storage and exposure arithmetic still need
-//! complete original-pool owners. Proposal actions retain their original allocations
-//! while the evidence list still copies into untrusted data-model transport.
+//! complete original-pool owners. Proposal evidence and actions retain their
+//! original allocations through the last shared clone.
 //! Evidence and history ownership is tracked by their respective modules.
 #[cfg(test)]
 use crate::smartcontracts::isi::staking::max_slash_amount;
@@ -356,33 +356,6 @@ fn selection_report(error: super::evidence::EvidenceAdmissionError) -> eyre::Rep
     }
 }
 
-/// Copy the funded selection into the bare proposal wire vector without an
-/// infallible allocation. The selection keeps its own custody until it drops.
-fn wire_evidence_admissions(
-    admissions: &[iroha_data_model::block::consensus::Evidence],
-) -> Result<Vec<iroha_data_model::block::consensus::Evidence>, EvidencePreparationError> {
-    use iroha_data_model::block::consensus::Evidence;
-    let backing = Layout::array::<Evidence>(admissions.len())
-        .map_err(|_| EvidencePreparationError::Admission(AllocationRefusal::DemandOverflow))?;
-    let mut wire = Vec::new();
-    wire.try_reserve_exact(admissions.len())
-        .map_err(|_| EvidencePreparationError::Allocator {
-            requested_bytes: backing.size(),
-        })?;
-    for evidence in admissions {
-        let frame = evidence.native_frame();
-        let mut native = Vec::new();
-        native
-            .try_reserve_exact(frame.len())
-            .map_err(|_| EvidencePreparationError::Allocator {
-                requested_bytes: frame.len(),
-            })?;
-        native.extend_from_slice(frame);
-        wire.push(Evidence { native });
-    }
-    Ok(wire)
-}
-
 #[path = "penalties/funded_actions.rs"]
 mod funded_actions;
 #[path = "penalties/sccp.rs"]
@@ -665,10 +638,8 @@ impl<'a> PenaltyApplier<'a> {
             self.derive_from_stable_parent(block_header, true)?;
         Ok(NposConsensusEffects {
             parent_service_commit_qc: None,
-            // TODO(S8): extend the immutable proposal carrier to the evidence list.
-            // This transport remains untrusted; never extract the funded vector
-            // and refund its ledger before its canonical allocations retire.
-            evidence_admissions: wire_evidence_admissions(evidence_admissions.as_slice())?,
+            evidence_admissions: evidence_admissions
+                .into_proposal(self.state.evidence_preparation_budget())?,
             penalty_actions: penalty_actions
                 .into_proposal(self.state.evidence_preparation_budget())?,
         })
@@ -4136,7 +4107,7 @@ mod tests {
         .expect("due evidence derives a complete penalty bundle");
         let effects = NposConsensusEffects {
             parent_service_commit_qc: None,
-            evidence_admissions: Vec::new(),
+            evidence_admissions: Default::default(),
             penalty_actions: iroha_data_model::consensus::NposPenaltyActions::from_untrusted(
                 penalty_actions.as_slice().to_vec(),
             ),
@@ -4364,7 +4335,7 @@ mod tests {
         let mut tx = block.consensus_effects_transaction().unwrap();
         let effects = NposConsensusEffects {
             parent_service_commit_qc: None,
-            evidence_admissions: Vec::new(),
+            evidence_admissions: Default::default(),
             penalty_actions: iroha_data_model::consensus::NposPenaltyActions::from_untrusted(
                 actions.as_slice().to_vec(),
             ),
@@ -4522,7 +4493,7 @@ mod tests {
         );
         let effects = NposConsensusEffects {
             parent_service_commit_qc: None,
-            evidence_admissions: Vec::new(),
+            evidence_admissions: Default::default(),
             penalty_actions: iroha_data_model::consensus::NposPenaltyActions::from_untrusted(
                 actions.as_slice().to_vec(),
             ),
@@ -4726,9 +4697,11 @@ mod tests {
             .derive_npos_consensus_effects(&header)
             .expect("the same selection retries after its original capacity is released");
         assert_eq!(
-            effects.evidence_admissions,
+            effects.evidence_admissions.as_slice(),
             [Evidence::from_native(&native).unwrap()]
         );
+        assert!(effects.evidence_admissions.admitted_to(budget));
+        drop(effects);
         assert_eq!(budget.reserved_bytes(), observed);
     }
 
@@ -4753,39 +4726,6 @@ mod tests {
             Some(EvidenceAdmissionError::Invalid(reason)) if reason == "forged"
         ));
         drop(blocker);
-    }
-
-    #[test]
-    fn proposal_wire_admissions_copy_exact_frames_and_refuse_typed_allocations() {
-        let frames = [fixture_vote_evidence(1, 0), fixture_vote_evidence(2, 1)];
-        let wire = wire_evidence_admissions(&frames).unwrap();
-        assert_eq!(wire, frames);
-        for (copy, original) in wire.iter().zip(&frames) {
-            assert_ne!(
-                copy.native_frame().as_ptr(),
-                original.native_frame().as_ptr(),
-                "the wire vector owns an independent frame copy"
-            );
-        }
-        assert!(wire_evidence_admissions(&[]).unwrap().is_empty());
-        for layout in [
-            Layout::array::<Evidence>(frames.len()).unwrap(),
-            Layout::array::<u8>(frames[0].native_frame().len()).unwrap(),
-        ] {
-            let (result, refused) =
-                crate::test_allocations::refuse_one_layout_during(layout, || {
-                    wire_evidence_admissions(&frames)
-                });
-            assert!(
-                refused,
-                "the exact wire layout {layout:?} reaches the allocator"
-            );
-            assert!(matches!(
-                result,
-                Err(EvidencePreparationError::Allocator { requested_bytes })
-                    if requested_bytes == layout.size()
-            ));
-        }
     }
 
     #[test]

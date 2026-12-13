@@ -76,6 +76,52 @@ def test_private_instrument_reuse_refuses_links_and_content_changes(tmp_path):
         local.private_directory(link)
     size = local.target_size(directory)
     assert size["files"] == 1 and size["bytes"] == len(b"original")
+    assert size["vanished_entries"] == 0
+
+
+def test_cache_scan_marks_disappearing_build_outputs(tmp_path, monkeypatch):
+    (tmp_path / "retained").write_bytes(b"abc")
+
+    def walk(root, *, onerror, followlinks):
+        assert root == tmp_path and not followlinks
+        yield root, [], ["removed.o.tmp", "retained"]
+        onerror(FileNotFoundError(2, "removed", str(root / "old-build-dir")))
+
+    monkeypatch.setattr(local.os, "walk", walk)
+    size = local.target_size(tmp_path)
+    assert size["files"] == 1 and size["bytes"] == 3
+    assert size["vanished_entries"] == 2
+    assert size["allocated_bytes"] == (tmp_path / "retained").stat().st_blocks * 512
+
+
+def test_cache_scan_refuses_missing_target_or_unreadable_directory(tmp_path, monkeypatch):
+    with pytest.raises(FileNotFoundError):
+        local.target_size(tmp_path / "missing")
+
+    def walk(root, *, onerror, followlinks):
+        onerror(PermissionError(13, "unreadable", str(root / "denied")))
+
+    monkeypatch.setattr(local.os, "walk", walk)
+    with pytest.raises(PermissionError):
+        local.target_size(tmp_path)
+
+
+def test_cache_scan_refuses_replaced_target(tmp_path, monkeypatch):
+    target = tmp_path / "target"
+    target.mkdir()
+    link = tmp_path / "link"
+    link.symlink_to(target, target_is_directory=True)
+    with pytest.raises(ValueError, match="target"):
+        local.target_size(link)
+
+    def walk(root, *, onerror, followlinks):
+        root.rename(tmp_path / "old")
+        root.mkdir()
+        yield root, [], ["vanished.o"]
+
+    monkeypatch.setattr(local.os, "walk", walk)
+    with pytest.raises(ValueError, match="target"):
+        local.target_size(target)
 
 
 @pytest.fixture
@@ -135,13 +181,47 @@ def measured_run(tmp_path, monkeypatch):
     monkeypatch.setattr(local.subprocess, "check_output", check_output)
     monkeypatch.setattr(local.subprocess, "run", run)
 
-    def invoke(*options):
+    def invoke(*options, cargo_args=()):
         result = local.run(["--root", str(root), "--target-dir", str(state.target),
-                            "--out", str(state.out), *options, "--", "check", "--lib"], api)
+                            "--out", str(state.out), *options, "--", "check", "--lib", *cargo_args], api)
         return result, json.loads(state.out.read_text())
 
     state.invoke = invoke
     return state
+
+
+@pytest.mark.parametrize("options", [(), ("--direct",)])
+@pytest.mark.parametrize("selector", ["relative", "symlink", "local"])
+def test_manifest_must_belong_to_the_profiled_checkout(measured_run, options, selector):
+    case = measured_run
+    foreign = case.root.parent / "Cargo.toml"
+    foreign.write_bytes((case.root / "Cargo.toml").read_bytes())
+    if selector == "symlink":
+        (case.root / "link").symlink_to(case.root.parent, target_is_directory=True)
+    args = {"relative": ["--manifest-path", "../Cargo.toml"],
+            "symlink": ["--manifest-path=link/Cargo.toml"],
+            "local": ["--manifest-path", "Cargo.toml"]}[selector]
+    result, report = case.invoke(*options, cargo_args=args)
+    if selector == "local":
+        assert result == 0 and report["valid"]
+    else:
+        assert result == 3 and not report["valid"]
+        assert "manifest" in report["error"]
+        assert not case.calls and not case.target.exists()
+
+
+def test_cache_growth_refuses_a_different_target_after_cargo(measured_run):
+    case = measured_run
+
+    def replace_target():
+        case.target.rename(case.target.with_name("previous"))
+        case.target.mkdir()
+
+    case.on_cargo = replace_target
+    result, report = case.invoke()
+    assert result == 3 and not report["valid"]
+    assert "target directory changed" in report["error"]
+    assert "summary" not in report
 
 
 def test_rejected_release_target_has_no_profiler_state_writes(measured_run):

@@ -257,7 +257,9 @@ def _assert_quarantine_restart_contract(source: str, parent: str) -> None:
         "assert_ne!(manifest_id, shared_manifest_id);",
         'assert_eq!(node.stored_manifests().expect("stored manifests").len(), 2);',
         '''assert!(matches!(
-            current_staged_publisher_assignment_v1(&storage.state, &authorization, None),
+            provider_ingest_authority_callback_v1(
+                &storage.state, &authorization, provider_ingest_unix_now_v1
+            ),
             Err(StorageError::Io(error)) if error.kind() == std::io::ErrorKind::PermissionDenied
         ), "historical authorization cannot admit staging without current durable native finality");''',
         "assert_eq!(fetch.calls.load(Ordering::SeqCst), 0);",
@@ -333,6 +335,8 @@ def test_quarantine_restart_proof_is_connected_and_preserves_recovery_invariants
         ("#[tokio::test]", "#[tokio::test]\n#[ignore]"),
         ("#[tokio::test]", "#[tokio::test]\n#[cfg(any())]"),
         ("    let temp =", "    return;\n    let temp ="),
+        ("provider_ingest_authority_callback_v1(", "unrelated_authority_check("),
+        ("provider_ingest_unix_now_v1", "historical_time"),
         ("assert_eq!(fetch.calls.load(Ordering::SeqCst), 0);", ""),
         ("assert_eq!(outcome.source_jobs_claimed, 1);", "assert_eq!(outcome.source_jobs_claimed, 0);"),
         ("assert_eq!(outcome.manifests_stored, 0);", "assert_eq!(outcome.manifests_stored, 1);"),

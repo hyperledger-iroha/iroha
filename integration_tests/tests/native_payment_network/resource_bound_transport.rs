@@ -197,3 +197,96 @@ pub(super) fn verify_cold_stores(
     ensure!(Instant::now() < deadline);
     Ok(())
 }
+
+/// The ordinary signed World route admits at most one eighth of a 48,000,000-byte
+/// working set per source block. Use the four peers' already authenticated common
+/// decision and re-execute one exact cold copy instead of raising that bound.
+/// The same context and receipt must also be freshly verified on every restart.
+pub(super) fn verify_replayed_world(
+    network: &Network,
+    request: &SettleAtomic,
+    transaction: HashOf<SignedTransaction>,
+    context: iroha_crypto::Hash,
+    receipt_hash: HashOf<iroha_data_model::isi::SettlementReceipt>,
+    deadline: Instant,
+) -> Result<allowance::CheckedCut> {
+    use iroha_core::{
+        state::{StorageReadOnly as _, WorldReadOnly as _},
+        sumeragi::certified_chain::CertifiedChain,
+    };
+    use iroha_data_model::isi::NativePaymentReturnLink;
+
+    ensure!(Instant::now() < deadline);
+    let peer = &network.validators()[0];
+    ensure!(!peer.is_running());
+    let (config, sora) = peer
+        .latest_start_config()
+        .ok_or_else(|| eyre!("missing original payment run configuration"))?;
+    ensure!(!sora, "unexpected profile for permissioned payment fixture");
+    let voters = network.validators().iter().map(NetworkPeer::id).collect();
+    let state = retained_state::replay(
+        &config,
+        &peer.kura_store_dir(),
+        &network.genesis(),
+        &network.chain_id(),
+        &voters,
+        3,
+    )?;
+    ensure!(Instant::now() < deadline);
+    let view = state.try_view_once()?;
+    let tip = CertifiedChain::new(&view)?.certified(3)?.into_committed();
+    ensure!(tip.id().0.as_ref() == context.as_ref());
+    let world = view.world();
+    let receipts = world.settlement_receipts();
+    ensure!(receipts.iter().count() == 1);
+    let receipt = receipts
+        .get(&request.settlement_id)
+        .ok_or_else(|| eyre!("missing original maximum receipt"))?;
+    ensure!(HashOf::try_new(receipt)? == receipt_hash);
+    let path = NativePaymentReturnLink::allowance_path(request.intent_hash()?);
+    let mut allowances = world.smart_contract_state().iter().filter(|(key, _)| {
+        key.as_ref()
+            .starts_with(NativePaymentReturnLink::STATE_ROOT)
+    });
+    let (key, bytes) = allowances
+        .next()
+        .ok_or_else(|| eyre!("missing maximum allowance"))?;
+    ensure!(key == &path && allowances.next().is_none());
+    let remaining = 250_000_u32;
+    ensure!(bytes == &norito::encode_canonical(&(transaction, Quantity::from(remaining)))?);
+    let [payment] = request.movements.as_slice() else {
+        return Err(eyre!("expected one maximum payment movement"));
+    };
+    let payer = request.settlement_id.owner();
+    let receiver = &payment.recipient;
+    for (asset, units) in [
+        (
+            AssetId::of(principal(), payer.clone()),
+            1_000_000 - remaining,
+        ),
+        (AssetId::of(principal(), receiver.clone()), remaining),
+        (AssetId::of(fee_asset(), payer.clone()), 98),
+        (AssetId::of(fee_asset(), ALICE_ID.clone()), 100),
+    ] {
+        ensure!(world.asset(&asset)?.value().as_ref() == &Quantity::from(units));
+    }
+    ensure!(
+        world
+            .assets()
+            .get(&AssetId::of(fee_asset(), receiver.clone()))
+            .is_none()
+    );
+    ensure!(world.asset_total_amount(&principal())? == Quantity::from(1_000_000_u32));
+    ensure!(world.asset_total_amount(&fee_asset())? == Quantity::from(198_u32));
+    ensure!(Instant::now() < deadline);
+    Ok(allowance::CheckedCut {
+        case: allowance::Case::Maximum,
+        height: 3,
+        context,
+        payer_fees: 98,
+        receiver_fees: 0,
+        original: Some(transaction),
+        reverse: None,
+        remaining,
+    })
+}

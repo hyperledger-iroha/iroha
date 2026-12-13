@@ -87,6 +87,74 @@ async fn private_read_admission_binds_hello_and_rejects_spent_tickets_after_rest
     assert!(open().is_err());
 }
 
+// Publish a successor within the same signed certificate windows.
+fn advance_directory(
+    chain: &mut DirectoryChain,
+    native: &mut NativeFinalityFixture,
+    mut head: DirectoryHead,
+    bytes: &[u8],
+) {
+    let mut snapshot =
+        GuardDirectorySnapshotV2::authenticate_bytes_at(bytes, head.snapshot, now()).unwrap();
+    snapshot.published_at_unix += 30;
+    snapshot.valid_after_unix = snapshot.published_at_unix;
+    let successor = snapshot.to_bytes().unwrap();
+    head.previous = chain.commitment();
+    head.epoch += 1;
+    head.snapshot = compute_snapshot_digest(&successor);
+    let approved = Approved::certify(native, &mut head);
+    chain
+        .advance(approved.proof(native), head, &successor, now())
+        .unwrap();
+}
+
+#[tokio::test]
+async fn private_read_rotation_requires_ledger_retention_for_the_entire_approved_window() {
+    use futures::FutureExt as _;
+
+    let mut native = native();
+    let (mut head, bytes, keys) = publication(now() - 120);
+    // Keep the first record active through the two subsequent circuit attempts.
+    head.policy.read_puzzle.min_ttl_secs = 120;
+    let first = Approved::certify(&mut native, &mut head);
+    let mut chain =
+        DirectoryChain::from_finalized(first.proof(&native), head.clone(), &bytes, now()).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().canonicalize().unwrap().join("entry.nrt");
+    let streams = NonZeroUsize::MIN;
+    let limits = ReplayLedgerLimits::new(2, 300_999).unwrap();
+    let entry = ReadRelay::create(&keys[0], &path, limits, streams).unwrap();
+    let spent = flight(&chain).await;
+    assert!(offer(&chain, &entry, &spent.0, &spent.1).await);
+
+    head.policy.read_puzzle.max_future_skew_secs = 301;
+    advance_directory(&mut chain, &mut native, head, &bytes);
+    let before = std::fs::read(&path).unwrap();
+    // Even a silent peer must be refused immediately, without occupying
+    // the only stream slot for the duration of a handshake.
+    let (_silent, inbound) = duplex(4096);
+    let error = chain
+        .serve_hop(Hop::Entry, &entry, inbound, forbidden, |_| async {
+            panic!()
+        })
+        .now_or_never()
+        .expect("undersized ledger must fail before reading")
+        .unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+    let fresh = flight(&chain).await;
+    assert!(!offer(&chain, &entry, &fresh.0, &fresh.1).await);
+    assert_eq!(std::fs::read(&path).unwrap(), before);
+    drop(entry);
+
+    // The same ticket now succeeds at the precise boundary. The prior
+    // epoch's spent ticket still occupies the other ledger position.
+    let limits = ReplayLedgerLimits::new(2, 301_000).unwrap();
+    let entry = ReadRelay::resume(&keys[0], &path, limits, streams).unwrap();
+    assert!(offer(&chain, &entry, &fresh.0, &fresh.1).await);
+    let extra = flight(&chain).await;
+    assert!(!offer(&chain, &entry, &extra.0, &extra.1).await);
+}
+
 #[tokio::test]
 async fn private_read_rotation_rejects_unspent_admission_and_stale_plan_before_dial() {
     use iroha_crypto::soranet::puzzle::{self, ChallengeBinding};
@@ -102,20 +170,7 @@ async fn private_read_rotation_rejects_unspent_admission_and_stale_plan_before_d
     let policy = chain.read_puzzle().unwrap();
     let (ticket, hello) = flight(&chain).await;
 
-    // Publish a successor within the same signed certificate windows. Keep
-    // every descriptor, signer, replay ledger and puzzle parameter unchanged.
-    let mut snapshot =
-        GuardDirectorySnapshotV2::authenticate_bytes_at(&bytes, head.snapshot, now()).unwrap();
-    snapshot.published_at_unix += 30;
-    snapshot.valid_after_unix = snapshot.published_at_unix;
-    let successor = snapshot.to_bytes().unwrap();
-    head.previous = chain.commitment();
-    head.epoch += 1;
-    head.snapshot = compute_snapshot_digest(&successor);
-    let approved = Approved::certify(&mut native, &mut head);
-    chain
-        .advance(approved.proof(&native), head, &successor, now())
-        .unwrap();
+    advance_directory(&mut chain, &mut native, head, &bytes);
     assert_eq!(chain.read_puzzle().unwrap(), policy);
     assert!(chain.establish(&stale, old_route, forbidden).await.is_err());
     let ledger = root.path().join("relay-0.nrt");

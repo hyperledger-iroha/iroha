@@ -32,14 +32,26 @@ fn received_payment_proves_against_the_advanced_frontier_after_reopen() {
     );
     // The fixture supplies initial funding only. Neither its placeholder proof
     // nor any of its initial authentication paths enter the two proof attempts.
-    let (_, _, _, mut initial) = atomic_private_settlement_reservation_fixture_v1(None);
-    let mut reserve = initial.plaintext.inputs[0].clone();
+    // Reuse this exact fixture's policy, bundle and controller identities. A
+    // second fixture could carry a different auditor encryption key.
+    let mut original = fixture.plaintext.clone();
+    let secrets = Zeroizing::new([[0x81; 32], [0x82; 32]]);
+    let nullifiers = prepare_atomic_private_settlement_authorization_inputs_v1(
+        &manifest.proof_intent(),
+        0,
+        &mut original.inputs,
+        &secrets,
+    )
+    .unwrap();
+    authorize_payer_inputs(&mut original, &nullifiers, &fixture.accounts.payer);
+    let mut reserve = original.inputs[0].clone();
     reserve.rho[0] ^= 1;
     prepare_atomic_private_settlement_funding_note_v1(&mut reserve).unwrap();
-    let mut origin = [initial.plaintext.inputs[0].commitment, reserve.commitment];
-    initial.inputs =
-        plan_atomic_private_settlement_initial_inputs_v1(pool, origin, [[0x81; 32], [0x82; 32]])
-            .unwrap();
+    let mut origin = [original.inputs[0].commitment, reserve.commitment];
+    let initial = AtomicPrivateSettlementAuthorizedWalletLegV1::new(
+        original,
+        plan_atomic_private_settlement_initial_inputs_v1(pool, origin, *secrets).unwrap(),
+    );
     origin.sort_unstable();
     let mut frontier = build_proof_managed_frontier_v1(ns, &origin).unwrap();
     let prove = |manifest: &AtomicPrivateSettlementV1,

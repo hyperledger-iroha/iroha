@@ -6,6 +6,9 @@ use iroha_crypto::soranet::handshake::{
     client_handle_relay_hello,
 };
 
+mod loss;
+mod mux;
+
 struct WirePeer {
     connection: Connection,
     state: Peer,
@@ -56,12 +59,12 @@ impl WirePeer {
         wire.as_ref().try_into().unwrap()
     }
 
-    fn check_wire(&self, slots: u64) {
+    fn check_wire(&self, slots: u64, received: u64) {
         let stats = self.connection.stats();
         assert_eq!(stats.frame_tx.stream, 0);
         assert_eq!(stats.frame_rx.stream, 0);
         assert_eq!(stats.frame_tx.datagram, slots);
-        assert_eq!(stats.frame_rx.datagram, slots);
+        assert_eq!(stats.frame_rx.datagram, received);
         assert_eq!(self.state.sender.total_sent, slots);
         let payload = self.state.sent.len() + self.state.repairs.len();
         assert_eq!(self.state.sender.cover_sent, slots - payload as u64);
@@ -71,7 +74,10 @@ impl WirePeer {
 // Quinn verifies the exact loopback leaf and TLS name on the real socket.
 // Generate two independent record halves with the real hybrid crypto engine
 // locally. This is a component fixture, with no admission or listener override.
-fn authenticated_records(client: &Connection, relay: &Connection) -> (RecordLayer, RecordLayer) {
+fn authenticated_records(
+    client: &Connection,
+    relay: &Connection,
+) -> (RecordLayer, RecordLayer, MonitorCircuitResources) {
     preauth::check_transport(relay, "relay.test").unwrap();
     let leaves = client
         .peer_identity()
@@ -149,6 +155,7 @@ fn authenticated_records(client: &Connection, relay: &Connection) -> (RecordLaye
     (
         RecordLayer::new(client.session_key, RecordEndpoint::Client).unwrap(),
         RecordLayer::new(server.session_key, RecordEndpoint::Relay).unwrap(),
+        runtime.circuit_context().monitor_resources(),
     )
 }
 
@@ -162,8 +169,13 @@ struct Session {
 
 impl Session {
     async fn open() -> Self {
-        let (server, dialer, relay, client) = super::super::tests::strict_test_quic_pair().await;
-        let (client_keys, relay_keys) = authenticated_records(&client, &relay);
+        Self::from_pair(super::super::tests::strict_test_quic_pair().await)
+    }
+
+    fn from_pair(
+        (server, dialer, relay, client): (Endpoint, Endpoint, Connection, Connection),
+    ) -> Self {
+        let (client_keys, relay_keys, _) = authenticated_records(&client, &relay);
         let epoch = TokioInstant::now();
         Self {
             server,
@@ -227,8 +239,8 @@ async fn strict_quic_duplex_recovers_bursts_reordering_and_asymmetric_ack_loss()
         assert_eq!(session.relay.state.repairs, [59, 107]);
         session.client.state.check_delivery(&session.relay.state);
         session.relay.state.check_delivery(&session.client.state);
-        session.client.check_wire(320);
-        session.relay.check_wire(320);
+        session.client.check_wire(320, 320);
+        session.relay.check_wire(320, 320);
         session.finish().await;
     })
     .await
@@ -265,8 +277,9 @@ async fn terminal_slot(
         quinn::ConnectionError::ApplicationClosed(close)
             if close.error_code == VarInt::from_u32(STRICT_CONSTANT_RATE_CLOSE_CODE)
     ));
-    relay.check_wire(u64::from(slot));
-    session.client.check_wire(u64::from(slot));
+    let count = u64::from(slot);
+    relay.check_wire(count, count);
+    session.client.check_wire(count, count);
     failure
 }
 

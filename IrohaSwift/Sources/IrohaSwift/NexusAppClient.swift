@@ -258,8 +258,9 @@ public protocol NexusToriiSubmitting: AnyObject {
 
 extension ToriiClient: NexusToriiSubmitting {
     public func submitNexusTransaction(_ envelope: SignedTransactionEnvelope) async throws -> ToriiSubmitTransactionResponse? {
-        try await submitTransaction(data: envelope.norito,
-                                    idempotencyKey: envelope.hashHex)
+        try envelope.validateSubmissionHash()
+        return try await submitTransaction(data: envelope.norito,
+                                            idempotencyKey: envelope.hashHex)
     }
 
     public func waitForNexusTransactionStatus(hashHex: String,

@@ -210,48 +210,93 @@ static BOOL wait_for_command_buffer(id<MTLCommandBuffer> command) {
     }
 }
 
-// Host finalize: combine masks into tape offsets with correct escape + quote parity across blocks.
-static int finalize_tape_from_masks(const uint8_t* in, size_t n, const uint32_t* s, const uint32_t* q, const uint32_t* b, size_t blocks, uint32_t* out, size_t out_cap, size_t* out_len) {
-    (void)in; // suppress unused-parameter warning; masks provide all needed info
-    size_t need = 0;
-    size_t bs_carry = 0; // backslash run length carry into current block
-    bool in_string = false;
-    for (size_t blk = 0; blk < blocks; ++blk) {
-        uint32_t sm = s[blk];
-        uint32_t qm = q[blk];
-        uint32_t bm = b[blk];
-        size_t base = blk * 32;
-        for (uint32_t bit = 0; bit < 32; ++bit) {
-            size_t pos = base + bit;
-            if (pos >= n) break;
-            bool is_bslash = ((bm >> bit) & 1u) != 0u;
-            bool is_quote  = ((qm >> bit) & 1u) != 0u;
-            bool is_struct = ((sm >> bit) & 1u) != 0u;
-            if (is_bslash) {
-                bs_carry += 1;
-                continue;
-            }
-            if (is_quote) {
-                bool escaped = (bs_carry & 1u) == 1u;
-                if (!escaped) {
-                    // Unescaped quote toggles string state and is recorded.
-                    in_string = !in_string;
-                    if (need < out_cap) { out[need] = (uint32_t)pos; }
-                    need += 1;
-                }
-                bs_carry = 0;
-                continue;
-            }
-            // Non-backslash, non-quote: reset run
-            bs_carry = 0;
-            if (!in_string && is_struct) {
-                if (need < out_cap) { out[need] = (uint32_t)pos; }
-                need += 1;
-            }
+// Keep only immutable Metal objects across calls. Switching devices or
+// unloading this helper releases the library and all three pipelines.
+static id<MTLLibrary> library;
+static NSMutableDictionary<NSString*, id<MTLComputePipelineState>>* pipelines;
+
+__attribute__((destructor))
+static void release_pipelines(void) {
+    @autoreleasepool {
+        @synchronized (kMSLSource) {
+            pipelines = nil;
+            library = nil;
         }
     }
+}
+
+static int run_kernel(id<MTLDevice> device, NSString* name,
+                      const uint8_t* input, size_t len, NSUInteger threads,
+                      void (^bind)(id<MTLComputeCommandEncoder>)) {
+    id<MTLComputePipelineState> pipeline;
+    @synchronized (kMSLSource) {
+        if (library.device != device) {
+            pipelines = [NSMutableDictionary dictionary];
+            library = [device newLibraryWithSource:kMSLSource options:nil error:NULL];
+            if (!library) return 4;
+        }
+        pipeline = pipelines[name];
+        if (!pipeline) {
+            id<MTLFunction> fn = [library newFunctionWithName:name];
+            if (!fn) return 5;
+            pipeline = [device newComputePipelineStateWithFunction:fn error:NULL];
+            if (!pipeline) return 6;
+            pipelines[name] = pipeline;
+        }
+    }
+
+    // Each call owns the queue and copies the input. A timeout cannot leave
+    // the device using the caller's memory or a callback into this library.
+    NSUInteger group = MIN(threads, MIN(pipeline.maxTotalThreadsPerThreadgroup, 256u));
+    if (group == 0) return 6;
+    if (len > device.maxBufferLength) return 8;
+    id<MTLBuffer> bytes = [device newBufferWithBytes:input length:len options:MTLResourceStorageModeShared];
+    if (!bytes) return 8;
+    id<MTLCommandQueue> queue = [device newCommandQueue];
+    id<MTLCommandBuffer> command = [queue commandBuffer];
+    id<MTLComputeCommandEncoder> encoder = [command computeCommandEncoder];
+    if (!encoder) return 7;
+    [encoder setComputePipelineState:pipeline];
+    [encoder setBuffer:bytes offset:0 atIndex:0];
+    bind(encoder);
+    [encoder dispatchThreads:MTLSizeMake(threads, 1, 1)
+      threadsPerThreadgroup:MTLSizeMake(group, 1, 1)];
+    [encoder endEncoding];
+    [command commit];
+    return wait_for_command_buffer(command) ? 0 : 4;
+}
+
+static id<MTLBuffer> output_buffer(id<MTLDevice> device, NSUInteger count, NSUInteger width) {
+    if (count > device.maxBufferLength / width) return nil;
+    return [device newBufferWithLength:count * width options:MTLResourceStorageModeShared];
+}
+
+// Preserve quote state and the parity of an escape run between 32-byte masks.
+static int finalize_tape_from_masks(size_t n, const uint32_t* structure, const uint32_t* quotes,
+                                    const uint32_t* backslashes, uint32_t* out,
+                                    size_t capacity, size_t* out_len) {
+    size_t need = 0;
+    bool escaped = false;
+    bool in_string = false;
+    for (size_t pos = 0; pos < n; ++pos) {
+        size_t block = pos / 32;
+        uint32_t bit = 1u << (pos % 32);
+        if (in_string && (backslashes[block] & bit)) {
+            escaped = !escaped;
+            continue;
+        }
+        bool quote = !escaped && (quotes[block] & bit);
+        escaped = false;
+        if (quote) {
+            in_string = !in_string;
+        } else if (in_string || !(structure[block] & bit)) {
+            continue;
+        }
+        if (need < capacity) out[need] = (uint32_t)pos;
+        ++need;
+    }
     *out_len = need;
-    return need > out_cap ? 2 : 0;
+    return need > capacity ? 2 : 0;
 }
 
 int json_stage1_build_tape_metal_impl(const uint8_t* input_ptr,
@@ -269,52 +314,22 @@ int json_stage1_build_tape_metal_impl(const uint8_t* input_ptr,
     @autoreleasepool {
         id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
         if (!dev) return 3;
-        NSError* err = nil;
-        id<MTLLibrary> lib = [dev newLibraryWithSource:kMSLSource options:nil error:&err];
-        if (!lib) { return 4; }
-        id<MTLFunction> fn = [lib newFunctionWithName:@"classify_json"];
-        if (!fn) { return 5; }
-        id<MTLComputePipelineState> pso = [dev newComputePipelineStateWithFunction:fn error:&err];
-        if (!pso) { return 6; }
-        id<MTLCommandQueue> queue = [dev newCommandQueue];
-        if (!queue) { return 7; }
-
-        // Buffers
-        NSUInteger n = (NSUInteger)input_len;
-        NSUInteger blocks = (n + 31u) / 32u;
-        MTLResourceOptions opts = MTLResourceStorageModeShared;
-        id<MTLBuffer> inbuf = [dev newBufferWithLength:n options:opts];
-        if (!inbuf) { return 8; }
-        memcpy([inbuf contents], input_ptr, n);
-        id<MTLBuffer> sBuf = [dev newBufferWithLength:blocks * sizeof(uint32_t) options:opts];
-        id<MTLBuffer> qBuf = [dev newBufferWithLength:blocks * sizeof(uint32_t) options:opts];
-        id<MTLBuffer> bBuf = [dev newBufferWithLength:blocks * sizeof(uint32_t) options:opts];
-        id<MTLBuffer> nBuf = [dev newBufferWithLength:sizeof(uint32_t) options:opts];
-        *(uint32_t*)[nBuf contents] = (uint32_t)n;
-
-        id<MTLCommandBuffer> cb = [queue commandBuffer];
-        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
-        [enc setComputePipelineState:pso];
-        [enc setBuffer:inbuf offset:0 atIndex:0];
-        [enc setBuffer:sBuf offset:0 atIndex:1];
-        [enc setBuffer:qBuf offset:0 atIndex:2];
-        [enc setBuffer:bBuf offset:0 atIndex:3];
-        [enc setBuffer:nBuf offset:0 atIndex:4];
-
-        NSUInteger tg = MIN((NSUInteger)pso.maxTotalThreadsPerThreadgroup, 256u);
-        if (tg == 0) tg = 64u;
-        MTLSize threadsPerGrid = MTLSizeMake(blocks, 1, 1);
-        MTLSize threadsPerTG = MTLSizeMake(tg, 1, 1);
-        [enc dispatchThreads:threadsPerGrid threadsPerThreadgroup:threadsPerTG];
-        [enc endEncoding];
-        [cb commit];
-        if (!wait_for_command_buffer(cb)) { return 3; }
-
-        // Host finalize using masks.
-        const uint32_t* s = (const uint32_t*)[sBuf contents];
-        const uint32_t* qmask = (const uint32_t*)[qBuf contents];
-        const uint32_t* b = (const uint32_t*)[bBuf contents];
-        return finalize_tape_from_masks(input_ptr, (size_t)n, s, qmask, b, (size_t)blocks, out_offsets, out_capacity, out_len);
+        NSUInteger blocks = (input_len + 31u) / 32u;
+        id<MTLBuffer> structure = output_buffer(dev, blocks, sizeof(uint32_t));
+        id<MTLBuffer> quotes = output_buffer(dev, blocks, sizeof(uint32_t));
+        id<MTLBuffer> backslashes = output_buffer(dev, blocks, sizeof(uint32_t));
+        if (!structure || !quotes || !backslashes) return 8;
+        uint32_t n = (uint32_t)input_len;
+        int rc = run_kernel(dev, @"classify_json", input_ptr, input_len, blocks,
+                            ^(id<MTLComputeCommandEncoder> enc) {
+            [enc setBuffer:structure offset:0 atIndex:1];
+            [enc setBuffer:quotes offset:0 atIndex:2];
+            [enc setBuffer:backslashes offset:0 atIndex:3];
+            [enc setBytes:&n length:sizeof(n) atIndex:4];
+        });
+        if (rc != 0) return rc;
+        return finalize_tape_from_masks(n, structure.contents, quotes.contents, backslashes.contents,
+                                        out_offsets, out_capacity, out_len);
     }
 }
 
@@ -346,55 +361,29 @@ int norito_sequence_plan_metal_impl(const uint8_t* input_ptr,
     @autoreleasepool {
         id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
         if (!dev) return 3;
-        NSError* err = nil;
-        id<MTLLibrary> lib = [dev newLibraryWithSource:kMSLSource options:nil error:&err];
-        if (!lib) { return 4; }
-        id<MTLFunction> fn = [lib newFunctionWithName:@"sequence_length_prefixed"];
-        if (!fn) { return 4; }
-        id<MTLComputePipelineState> pso = [dev newComputePipelineStateWithFunction:fn error:&err];
-        if (!pso) { return 4; }
-        id<MTLCommandQueue> queue = [dev newCommandQueue];
-        if (!queue) { return 4; }
-
-        MTLResourceOptions opts = MTLResourceStorageModeShared;
-        id<MTLBuffer> inbuf = [dev newBufferWithLength:(NSUInteger)input_len options:opts];
-        if (!inbuf) { return 4; }
-        memcpy([inbuf contents], input_ptr, input_len);
-        id<MTLBuffer> nBuf = [dev newBufferWithLength:sizeof(uint64_t) options:opts];
-        id<MTLBuffer> countBuf = [dev newBufferWithLength:sizeof(uint64_t) options:opts];
-        id<MTLBuffer> spanBuf = [dev newBufferWithLength:count * sizeof(NoritoSequenceSpanMetal) options:opts];
-        id<MTLBuffer> statusBuf = [dev newBufferWithLength:sizeof(uint32_t) options:opts];
-        id<MTLBuffer> usedBuf = [dev newBufferWithLength:sizeof(uint64_t) options:opts];
-        id<MTLBuffer> flagsBuf = [dev newBufferWithLength:sizeof(uint8_t) options:opts];
-        if (!nBuf || !countBuf || !spanBuf || !statusBuf || !usedBuf || !flagsBuf) { return 4; }
-        *(uint64_t*)[nBuf contents] = (uint64_t)input_len;
-        *(uint64_t*)[countBuf contents] = (uint64_t)count;
-        *(uint32_t*)[statusBuf contents] = 0;
-        *(uint64_t*)[usedBuf contents] = 0;
-        *(uint8_t*)[flagsBuf contents] = flags;
-
-        id<MTLCommandBuffer> cb = [queue commandBuffer];
-        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
-        [enc setComputePipelineState:pso];
-        [enc setBuffer:inbuf offset:0 atIndex:0];
-        [enc setBuffer:nBuf offset:0 atIndex:1];
-        [enc setBuffer:countBuf offset:0 atIndex:2];
-        [enc setBuffer:flagsBuf offset:0 atIndex:3];
-        [enc setBuffer:spanBuf offset:0 atIndex:4];
-        [enc setBuffer:usedBuf offset:0 atIndex:5];
-        [enc setBuffer:statusBuf offset:0 atIndex:6];
-        [enc dispatchThreads:MTLSizeMake(1, 1, 1)
-        threadsPerThreadgroup:MTLSizeMake(1, 1, 1)];
-        [enc endEncoding];
-        [cb commit];
-        if (!wait_for_command_buffer(cb)) { return 4; }
-
-        uint32_t status = *(uint32_t*)[statusBuf contents];
-        if (status != 0) { return 1; }
-        uint64_t used64 = *(uint64_t*)[usedBuf contents];
-        if (used64 > (uint64_t)SIZE_MAX) { return 1; }
+        if (count > input_len - sizeof(count64)) return 1;
+        id<MTLBuffer> spans = output_buffer(dev, count, sizeof(*out_spans));
+        id<MTLBuffer> status = output_buffer(dev, 1, sizeof(uint32_t));
+        id<MTLBuffer> used = output_buffer(dev, 1, sizeof(uint64_t));
+        if (!spans || !status || !used) return 4;
+        *(uint32_t*)status.contents = 0;
+        *(uint64_t*)used.contents = 0;
+        uint64_t n = input_len;
+        int rc = run_kernel(dev, @"sequence_length_prefixed", input_ptr, input_len, 1,
+                            ^(id<MTLComputeCommandEncoder> enc) {
+            [enc setBytes:&n length:sizeof(n) atIndex:1];
+            [enc setBytes:&count64 length:sizeof(count64) atIndex:2];
+            [enc setBytes:&flags length:sizeof(flags) atIndex:3];
+            [enc setBuffer:spans offset:0 atIndex:4];
+            [enc setBuffer:used offset:0 atIndex:5];
+            [enc setBuffer:status offset:0 atIndex:6];
+        });
+        if (rc != 0) return 4;
+        if (*(uint32_t*)status.contents != 0) return 1;
+        uint64_t used64 = *(uint64_t*)used.contents;
+        if (used64 > input_len) return 1;
         *out_used = (size_t)used64;
-        memcpy(out_spans, [spanBuf contents], count * sizeof(NoritoSequenceSpanMetal));
+        memcpy(out_spans, spans.contents, count * sizeof(*out_spans));
         return 0;
     }
 }
@@ -411,58 +400,22 @@ int norito_crc64_metal_impl(const uint8_t* input_ptr,
     @autoreleasepool {
         id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
         if (!dev) return 3;
-        NSError* err = nil;
-        id<MTLLibrary> lib = [dev newLibraryWithSource:kMSLSource options:nil error:&err];
-        if (!lib) { return 4; }
-        id<MTLFunction> fn = [lib newFunctionWithName:@"crc64_chunks"];
-        if (!fn) { return 5; }
-        id<MTLComputePipelineState> pso = [dev newComputePipelineStateWithFunction:fn error:&err];
-        if (!pso) { return 6; }
-        id<MTLCommandQueue> queue = [dev newCommandQueue];
-        if (!queue) { return 7; }
+        NSUInteger chunks = 1 + (input_len - 1) / CRC64_CHUNK_SIZE;
+        id<MTLBuffer> output = output_buffer(dev, chunks, sizeof(uint64_t));
+        if (!output) return 10;
+        uint64_t n = input_len;
+        int rc = run_kernel(dev, @"crc64_chunks", input_ptr, input_len, chunks,
+                            ^(id<MTLComputeCommandEncoder> enc) {
+            [enc setBytes:&n length:sizeof(n) atIndex:1];
+            [enc setBuffer:output offset:0 atIndex:2];
+        });
+        if (rc != 0) return rc;
 
-        NSUInteger n = (NSUInteger)input_len;
-        MTLResourceOptions opts = MTLResourceStorageModeShared;
-        id<MTLBuffer> inbuf = [dev newBufferWithLength:n options:opts];
-        if (!inbuf) { return 8; }
-        memcpy([inbuf contents], input_ptr, n);
-
-        id<MTLBuffer> nBuf = [dev newBufferWithLength:sizeof(uint64_t) options:opts];
-        if (!nBuf) { return 9; }
-        *(uint64_t*)[nBuf contents] = (uint64_t)n;
-
-        NSUInteger chunks = (n + (NSUInteger)CRC64_CHUNK_SIZE - 1u) / (NSUInteger)CRC64_CHUNK_SIZE;
-        if (chunks == 0) {
-            *out_crc = 0;
-            return 0;
-        }
-
-        id<MTLBuffer> outBuf = [dev newBufferWithLength:chunks * sizeof(uint64_t) options:opts];
-        if (!outBuf) { return 10; }
-
-        id<MTLCommandBuffer> cb = [queue commandBuffer];
-        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
-        [enc setComputePipelineState:pso];
-        [enc setBuffer:inbuf offset:0 atIndex:0];
-        [enc setBuffer:nBuf offset:0 atIndex:1];
-        [enc setBuffer:outBuf offset:0 atIndex:2];
-
-        NSUInteger tg = MIN((NSUInteger)pso.maxTotalThreadsPerThreadgroup, 256u);
-        if (tg == 0) tg = 64u;
-        MTLSize threadsPerGrid = MTLSizeMake(chunks, 1, 1);
-        MTLSize threadsPerTG = MTLSizeMake(tg, 1, 1);
-        [enc dispatchThreads:threadsPerGrid threadsPerThreadgroup:threadsPerTG];
-        [enc endEncoding];
-        [cb commit];
-        if (!wait_for_command_buffer(cb)) { return 3; }
-
-        const uint64_t* out_ptr = (const uint64_t*)[outBuf contents];
+        const uint64_t* parts = output.contents;
         uint64_t crc = CRC64_INIT;
         for (NSUInteger idx = 0; idx < chunks; ++idx) {
-            size_t offset = (size_t)idx * CRC64_CHUNK_SIZE;
-            size_t remaining = (offset < n) ? (n - offset) : 0;
-            size_t seg_len = (remaining < CRC64_CHUNK_SIZE) ? remaining : CRC64_CHUNK_SIZE;
-            crc = crc64_combine(crc, out_ptr[idx], seg_len);
+            size_t remaining = input_len - idx * CRC64_CHUNK_SIZE;
+            crc = crc64_combine(crc, parts[idx], MIN(remaining, CRC64_CHUNK_SIZE));
         }
         *out_crc = crc ^ CRC64_XOR_OUT;
         return 0;

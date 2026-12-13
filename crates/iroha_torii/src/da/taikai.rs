@@ -63,8 +63,6 @@ pub(crate) const TAIKAI_ANCHOR_SENTINEL_MAX_BYTES: usize = 8 * 1024;
 pub(crate) const TAIKAI_ANCHOR_RESPONSE_MAX_BYTES: usize = TAIKAI_ANCHOR_SENTINEL_MAX_BYTES;
 const TAIKAI_ANCHOR_FRAGMENT_MARKER: &[u8] = b"fragment-v1\n";
 const TAIKAI_ANCHOR_WINDOW_MARKER: &[u8] = b"window-v1\n";
-/// Maximum encoded Taikai segment envelope accepted by the anchor spool.
-pub(crate) const TAIKAI_ANCHOR_ENVELOPE_MAX_BYTES: usize = 256 * 1024;
 /// Maximum encoded Taikai indexes JSON accepted by the anchor spool.
 pub(crate) const TAIKAI_ANCHOR_INDEXES_MAX_BYTES: usize = 256 * 1024;
 /// Maximum encoded Taikai signing manifest accepted by the anchor spool.

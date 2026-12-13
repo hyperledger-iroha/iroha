@@ -780,6 +780,97 @@ fn block_start_stops_a_release_that_cannot_install_the_successor_storage() {
 }
 
 #[test]
+fn live_sccp_distinguishes_a_missing_release_from_a_blocked_settlement() {
+    use crate::smartcontracts::isi::sccp::test_support::{
+        ONE_XOR, authority, funded_xor_state, install_value_route,
+    };
+    use iroha_data_model::{
+        bridge::SccpNetworkV1,
+        isi::{sccp::SettleSccpV1, wire_id_of},
+        sccp::registry::SccpRouteActivationV1,
+    };
+
+    let keys = validators();
+    let committee: Vec<_> = keys.iter().map(|pair| pair.public_key().clone()).collect();
+    for missing in [true, false] {
+        let state = funded_xor_state(&authority(1), ONE_XOR);
+        let mut block = state.block(header_at(149));
+        let mut tx = block.transaction();
+        install_value_route(
+            &mut tx,
+            SccpNetworkV1::EthereumMainnet,
+            1,
+            SccpRouteActivationV1::InboundOnly,
+            ONE_XOR,
+        );
+        // Apply each single baseline edit over the selected accounting family.
+        // Its settlement binding retains the baseline interface.
+        let mut change = if missing {
+            test_support::install_storage(network(), 150, false)
+        } else {
+            test_support::restrict_baseline_interface(
+                network(),
+                150,
+                wire_id_of::<SettleSccpV1>().unwrap(),
+                RestrictionKindV1::Disabled,
+            )
+        };
+        let current = tx.world.runtime_selection.get().clone();
+        let mut next = current.clone();
+        match change.transitions[0] {
+            SelectionTransitionV1::InstallStorage(storage) => {
+                next.installed_storage.push(storage);
+                next.installed_storage.sort_unstable();
+            }
+            SelectionTransitionV1::Restrict {
+                definition,
+                restriction,
+            } => {
+                next.restrictions.push(RestrictionEntryV1 {
+                    definition,
+                    restriction: restriction.at(150),
+                });
+                next.restrictions.sort_unstable();
+            }
+            _ => unreachable!(),
+        }
+        change.predecessor = current.id().unwrap();
+        change.successor = next.id().unwrap();
+        let id = change.id().unwrap();
+        let mut scheduled = record(change.clone());
+        for key in &keys {
+            record_attestation(&mut scheduled, attest(&change, &committee, key));
+        }
+        tx.world.runtime_change_sets.insert(id, scheduled);
+
+        let reason = lapse_reason(&tx.world, id, 150, 10_000, &committee);
+        let result = activate_due(&mut tx.world, 150, 10_000, &committee);
+        if missing {
+            assert_eq!(reason, None);
+            let crate::state::StateStorageAdmissionError::UnsupportedRuntime {
+                height: 150,
+                reason,
+            } = result.unwrap_err()
+            else {
+                panic!("an unrelated future table requires a supporting release");
+            };
+            assert!(reason.contains(&change.successor.to_string()), "{reason}");
+        } else {
+            assert_eq!(
+                reason.as_deref(),
+                Some("change set would strand SCCP accounting")
+            );
+            result.unwrap();
+            assert_eq!(
+                tx.world.runtime_change_sets.get(&id).unwrap().status,
+                ChangeSetStatusV1::Lapsed(150)
+            );
+            assert_eq!(*tx.world.runtime_selection.get(), current);
+        }
+    }
+}
+
+#[test]
 fn block_start_activates_an_addition_and_installs_its_cell() {
     use crate::runtime::catalog::{
         additions::test_additions::{CELL_INITIAL, LOG, LOG_MODULE, LOG_WIRE_ID},

@@ -19,6 +19,8 @@ use iroha_data_model::{
 use iroha_primitives::json::Json;
 use std::{collections::BTreeMap, time::Instant};
 
+#[path = "../support/retained_state.rs"]
+mod retained_state;
 #[path = "resource_bound_transport.rs"]
 mod transport;
 
@@ -533,6 +535,7 @@ fn fixed_maximum_payment_and_rejection_survive_http_rs16_kura_and_receipt_recove
         );
         let success_hash = completed.receipt.transaction_hash();
         let success_context = completed.receipt.context_id();
+        let receipt_hash = HashOf::try_new(completed.receipt.settlement())?;
         let destination = AssetId::of(principal(), recipient.clone());
         let customer = "maximum-customer".parse()?;
         let inbox = PaymentInbox::new(Arc::new(FileWorkflowStorage::open_or_create(
@@ -587,6 +590,18 @@ fn fixed_maximum_payment_and_rejection_survive_http_rs16_kura_and_receipt_recove
             contexts.map(|value| value.expect("each independently verified maximum block")),
             deadline,
         )?;
+        let replay = || {
+            transport::verify_replayed_world(
+                &network,
+                request.intent(),
+                success_hash,
+                success_context,
+                receipt_hash,
+                deadline,
+            )
+        };
+        let checked = replay()?;
+        checked.report(allowance::Phase::BeforeRestart, &network);
         bounded(&rt, deadline, network.start_all())??;
         bounded(&rt, deadline, network.ensure_blocks(3))??;
         bounded(&rt, deadline, wait_for_applied_height(&network, 3))??;
@@ -613,6 +628,7 @@ fn fixed_maximum_payment_and_rejection_survive_http_rs16_kura_and_receipt_recove
             ensure!(
                 receipt.transaction_hash() == success_hash
                     && receipt.context_id() == success_context
+                    && HashOf::try_new(receipt.settlement())? == receipt_hash
                     && receipt.settlement().metadata == request.intent().metadata
             );
             let inbox = PaymentInbox::new(Arc::new(FileWorkflowStorage::open_or_create(
@@ -643,10 +659,19 @@ fn fixed_maximum_payment_and_rejection_survive_http_rs16_kura_and_receipt_recove
             ensure!(bounded(&rt, deadline, resumed.client().status().get())??.blocks == 3);
         }
         check_balances(&network, &payer, &recipient, 2, 250_000, deadline)?;
+        // Reopen the post-restart store independently. The original successful
+        // receipt alone cannot establish the current remaining allowance.
+        bounded(&rt, deadline, network.shutdown())?;
+        let restored = replay()?;
+        ensure!(
+            restored == checked,
+            "maximum payment state changed on restart"
+        );
         ensure!(
             Instant::now() < deadline,
             "fixed-cap case exceeded its original deadline"
         );
+        restored.report(allowance::Phase::AfterRestart, &network);
         Ok(())
     })();
     rt.block_on(network.shutdown_and_release());

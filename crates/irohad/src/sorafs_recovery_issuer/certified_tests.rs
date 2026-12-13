@@ -1,5 +1,6 @@
-//! Daemon-to-Core exercise with a seeded original placement and local three-of-four
-//! certificates. Genesis admissions, grants, task, order and spare completion are signed.
+//! Daemon-to-Core exercise with local three-of-four certificates. Provider capacity is
+//! seeded. Genesis admissions, paid pin, original completions, grants, repair, replacement
+//! order and spare completion use signed instructions.
 //! The native client fetches real Norito frames from a loopback fixture into local storage.
 //! This checks routing before advert filtering. It does not start Torii's HTTP server,
 //! run a scheduled worker pool or qualify a replicated network.
@@ -7,6 +8,7 @@
 use super::*;
 mod loopback;
 mod native;
+use iroha_config::parameters::actual::Governance;
 use iroha_core::{
     runtime::activate_additions_for_testing,
     smartcontracts::isi::sorafs::seed_eligible_auto_replication_providers_for_test,
@@ -17,11 +19,14 @@ use iroha_crypto::ExposedPrivateKey;
 use iroha_data_model::{
     Registrable,
     account::Account,
+    asset::{Asset, AssetBalancePolicy, AssetDefinition, AssetDefinitionId, AssetId},
+    domain::Domain,
     isi::{
         Grant, Revoke,
         sorafs::{
-            ApplySorafsRepairTaskAction, SorafsRepairClaimV1, SorafsRepairFailV1,
-            SorafsRepairTaskActionV1, SubmitSorafsRepairTask,
+            ApplySorafsRepairTaskAction, CompleteReplicationOrder, RegisterPinManifest,
+            SorafsRepairClaimV1, SorafsRepairFailV1, SorafsRepairTaskActionV1,
+            SubmitSorafsRepairTask,
         },
     },
     permission::Permission,
@@ -29,22 +34,19 @@ use iroha_data_model::{
         capacity::ProviderId,
         moderation_ledger::REPAIR_LEDGER_MIN_LEASE_MS_V1,
         pin_registry::{
-            ChunkerProfileHandle, ManifestDigest, ManifestRootCid, PinManifestRecord, PinPolicy,
-            ProviderIngestFinalizedAnchorV1, ReplicationOrderCompletionRecord, ReplicationOrderId,
-            ReplicationOrderRecord, ReplicationOrderStatus,
-            SORAFS_AUTO_REPLICATION_ORDER_INGEST_DEADLINE_SECS_V1, StorageClass,
+            ChunkerProfileHandle, ManifestDigest, ProviderIngestFinalizedAnchorV1,
+            ReplicationOrderId, ReplicationOrderRecord, ReplicationOrderStatus, StorageClass,
             derive_sorafs_auto_replication_order_id_v1,
         },
     },
 };
 use iroha_executor_data_model::permission::sorafs::CanIssueSorafsReplicationOrder;
 use iroha_fs::PublishMode;
-use sorafs_manifest::{
-    capacity::{REPLICATION_ORDER_VERSION_V1, ReplicationAssignmentV1, ReplicationOrderSlaV1},
-    repair::{
-        REPAIR_EVIDENCE_VERSION_V1, REPAIR_REPORT_VERSION_V1, RepairCauseV1, RepairEvidenceV1,
-        RepairManualCauseV1, RepairReportV1, RepairTicketId,
-    },
+use iroha_model_base::domain::DomainId;
+use iroha_primitives::numeric::{NumericSpec, Quantity};
+use sorafs_manifest::repair::{
+    REPAIR_EVIDENCE_VERSION_V1, REPAIR_REPORT_VERSION_V1, RepairCauseV1, RepairEvidenceV1,
+    RepairManualCauseV1, RepairReportV1, RepairTicketId,
 };
 use zeroize::Zeroizing;
 
@@ -58,14 +60,13 @@ fn account(seed: u8) -> AccountId {
     AccountId::new(key(seed).public_key().clone())
 }
 
-fn seed_placement(
+fn register_and_complete_placement(
     chain: &mut CertifiedTestChain,
     time_ms: u64,
 ) -> (ProviderId, ProviderId, ReplicationOrderRecord) {
     let epoch = time_ms / 1_000;
     let (manifest, _) = loopback::material(epoch);
     let digest = ManifestDigest::from_manifest(&manifest).unwrap();
-    let root = ManifestRootCid::try_from_slice(&manifest.root_cid).unwrap();
     let id = derive_sorafs_auto_replication_order_id_v1(&digest);
     let chunker = ChunkerProfileHandle {
         profile_id: manifest.chunking.profile_id.0,
@@ -74,112 +75,86 @@ fn seed_placement(
         semver: manifest.chunking.semver.clone(),
         multihash_code: manifest.chunking.multihash_code,
     };
-    let mut pin = PinManifestRecord::new(
-        digest,
-        root,
-        chunker.clone(),
-        manifest.chunk_digest_sha3_256,
-        manifest.por_root,
-        manifest.content_length,
-        PinPolicy {
-            min_replicas: 2,
-            storage_class: StorageClass::Hot,
-            retention_epoch: manifest.pin_policy.retention_epoch,
-        },
-        account(2),
-        epoch,
-        None,
-        None,
-        Default::default(),
-    );
-    pin.approve(epoch, None);
+    // The spare has native admission but offers capacity only after placement.
+    // Only Core selects the original pair and creates the pin and order indexes.
+    let offer_capacity = |chain: &CertifiedTestChain, at_ms: u64, seeds: &[u8]| {
+        chain.setup_world_at(at_ms, |tx| {
+            for &seed in seeds {
+                let providers = seed_eligible_auto_replication_providers_for_test(
+                    tx,
+                    &account(seed),
+                    1,
+                    StorageClass::Hot,
+                    &chunker,
+                    (at_ms / 1_000, 100_000),
+                    1,
+                )
+                .unwrap();
+                assert_eq!(providers, [native::provider(seed)]);
+            }
+        });
+    };
+    offer_capacity(chain, time_ms, &[2, 3]);
+    let register = RegisterPinManifest::new(manifest.encode().unwrap(), None, None);
+    let signed = chain.sign(&key(2), [register.into()], time_ms);
+    assert_eq!(chain.commit_at(time_ms, vec![signed]), [true]);
+
     let anchor = ProviderIngestFinalizedAnchorV1 {
         height: chain.height(),
         block_hash: *chain.committed(chain.height()).block_hash().as_ref(),
     };
-    let mut placement = None;
-    chain.setup_world_at(time_ms, |tx| {
-        let [lost, survivor, spare] = [2, 3, 4].map(|seed| {
-            let provider = seed_eligible_auto_replication_providers_for_test(
-                tx,
-                &account(seed),
-                1,
-                StorageClass::Hot,
-                &chunker,
-                (epoch, 100_000),
-                1,
-            )
-            .unwrap()[0];
-            assert_eq!(provider, native::provider(seed));
-            provider
-        });
-        let mut originals = [lost, survivor];
-        originals.sort_unstable();
-        let window = SORAFS_AUTO_REPLICATION_ORDER_INGEST_DEADLINE_SECS_V1;
-        let order = ReplicationOrderV1 {
-            version: REPLICATION_ORDER_VERSION_V1,
-            order_id: *id.as_bytes(),
-            manifest_cid: root.as_bytes().to_vec(),
-            manifest_digest: *digest.as_bytes(),
-            chunking_profile: chunker.to_handle(),
-            target_replicas: 2,
-            assignments: originals
-                .iter()
-                .map(|provider| ReplicationAssignmentV1 {
-                    provider_id: *provider.as_bytes(),
-                    slice_gib: 1,
-                    lane: None,
-                })
-                .collect(),
-            issued_at: epoch,
-            deadline_at: epoch + u64::from(window),
-            sla: ReplicationOrderSlaV1 {
-                ingest_deadline_secs: window,
-                min_availability_percent_milli: 99_500,
-                min_por_success_percent_milli: 98_000,
-            },
-            metadata: Vec::new(),
-        };
-        let parent = ReplicationOrderRecord {
-            order_id: id,
-            manifest_digest: digest,
-            manifest_root_cid: root,
-            musubi_archive: None,
-            issued_by: account(2),
-            issued_epoch: epoch,
-            deadline_epoch: order.deadline_at,
-            canonical_order: norito::encode_canonical(&order).unwrap(),
-            assignment_revision: 1,
-            provider_completions: originals
-                .into_iter()
-                .map(|provider_id| {
-                    let authority = tx
-                        .world()
-                        .provider_ingest_completion_authorities()
-                        .get(&provider_id)
-                        .unwrap()
-                        .clone();
-                    ReplicationOrderCompletionRecord {
-                        provider_id,
-                        completed_by: authority.completion_signer.clone(),
-                        completion_authority: authority,
-                        completion_epoch: epoch,
-                        assignment_revision: 1,
-                        finalized_anchor: anchor,
-                    }
-                })
-                .collect(),
-            status: ReplicationOrderStatus::Completed(epoch),
-        };
-        let world = tx.world_mut_for_testing();
-        world.pin_manifests_mut_for_testing().insert(digest, pin);
-        world
-            .replication_orders_mut_for_testing()
-            .insert(id, parent.clone());
-        placement = Some((lost, spare, parent));
-    });
-    chain.commit_at(time_ms, Vec::new());
-    placement.unwrap()
+    let completed_ms = time_ms + 2_000;
+    let completions = {
+        let view = chain.state().view();
+        let pin = view.world().pin_manifests().get(&digest).unwrap();
+        let payment = pin.pin_fee_payment.as_ref().expect("paid public pin");
+        assert_eq!(payment.paid_by, account(2));
+        assert_eq!(payment.treasury_account_id, account(6));
+        assert!(payment.amount > Quantity::zero());
+        let treasury = AssetId::new(
+            payment.fee_asset_id.clone(),
+            payment.treasury_account_id.clone(),
+        );
+        assert_eq!(
+            view.world().assets().get(&treasury).unwrap().as_ref(),
+            &payment.amount
+        );
+
+        let order = view.world().replication_orders().get(&id).unwrap();
+        assert_eq!(order.status, ReplicationOrderStatus::Pending);
+        assert!(order.provider_completions.is_empty());
+        [2, 3].map(|seed| {
+            let provider = native::provider(seed);
+            let authority = view
+                .world()
+                .provider_ingest_completion_authorities()
+                .get(&provider)
+                .unwrap()
+                .clone();
+            let completion = CompleteReplicationOrder::new(
+                id,
+                provider,
+                completed_ms / 1_000,
+                authority,
+                order.assignment_revision,
+                anchor,
+            );
+            chain.sign(&key(seed), [completion.into()], completed_ms)
+        })
+    };
+    offer_capacity(chain, completed_ms, &[4]);
+    assert_eq!(
+        chain.commit_at(completed_ms, completions.into()),
+        [true, true]
+    );
+    let view = chain.state().view();
+    let original = view.world().replication_orders().get(&id).unwrap();
+    assert_eq!(
+        original.status,
+        ReplicationOrderStatus::Completed(completed_ms / 1_000)
+    );
+    assert_eq!(original.provider_completions.len(), 2);
+    (native::provider(2), native::provider(4), original.clone())
 }
 
 fn report_failure(
@@ -252,10 +227,15 @@ fn issuer(
     let root = PrivateDirectory::open_or_create(dir.join("journal")).unwrap();
     policy.credential = credentials.path().join("issuer");
     policy.journal_dir = root.path().to_path_buf();
+    drop(root);
+    open_issuer(chain, policy)
+}
+
+fn open_issuer(chain: &CertifiedTestChain, policy: Policy) -> Worker {
     validate_policy(&policy).unwrap();
     Worker {
+        root: PrivateDirectory::open(&policy.journal_dir).unwrap(),
         policy,
-        root,
         cursor: None,
         notices: Default::default(),
         state: chain.state().clone(),
@@ -283,26 +263,47 @@ fn certified_failure() -> Fixture {
 fn certified_failure_with_expiry(expiring: Option<ProviderId>) -> Fixture {
     let now = wall_ms().unwrap();
     let (issuer_key, mut scope, mut policy) = super::tests::fixture();
-    let world = World::with(
-        [],
+    let domain = DomainId::parse_fully_qualified("app.recovery-test").unwrap();
+    let fee_asset =
+        AssetDefinitionId::derive_from_components(domain.clone(), "pin_fee".parse().unwrap());
+    let definition = AssetDefinition::new(
+        fee_asset.clone(),
+        "Recovery pin fee",
+        NumericSpec::fractional(9),
+        AssetBalancePolicy::Global,
+        Some(domain.clone()),
+    )
+    .build(&scope.authority);
+    let world = World::with_assets(
+        [Domain::new(domain).build(&scope.authority)],
         [
             scope.authority.clone(),
             account(2),
             account(3),
             account(4),
             account(5),
+            account(6),
         ]
         .map(|id| Account::new(id).build(&scope.authority)),
+        [definition],
+        [Asset::new(
+            AssetId::new(fee_asset.clone(), account(2)),
+            Quantity::from(1_000_000_u32),
+        )],
         [],
     );
     activate_additions_for_testing(&world, "iroha.sorafs.reliability.v1").unwrap();
     let mut config = TestChainConfig::new(world, now - 9_000);
+    config.governance = Some(Governance {
+        sorafs_pin_fee_asset_id: fee_asset,
+        sorafs_pin_fee_treasury_account: account(6),
+        ..Default::default()
+    });
     native::install_admissions(&mut config, expiring);
     let mut chain = CertifiedTestChain::start(config)
         .map_err(|error| error.error)
         .unwrap();
-    chain.commit_at(now - 7_000, Vec::new());
-    let (lost, spare, original) = seed_placement(&mut chain, now - 5_000);
+    let (lost, spare, original) = register_and_complete_placement(&mut chain, now - 7_000);
     report_failure(&mut chain, lost, original.manifest_digest, now - 3_000);
 
     scope.network = chain.network_id();
@@ -384,17 +385,24 @@ fn certified_failure_requires_separate_grant_then_dispatches_and_reconciles_once
         .collect();
     assert_eq!(queued, [attempt.transaction.clone()]);
 
-    // Losing the scan cursor cannot confer another dispatch right, even before execution.
-    worker.cursor = None;
+    // An empty new queue cannot confer another dispatch right. The first
+    // submission can still reach execution after the original worker exits.
+    let policy = worker.policy.clone();
+    drop(worker);
+    let mut worker = open_issuer(&chain, policy.clone());
     assert_eq!(worker.tick().unwrap(), Outcome::Waiting);
+    assert_eq!(worker.queue.queued_len(), 0);
+    drop(worker);
     assert_eq!(chain.commit(queued), [true]);
-    worker.cursor = None;
+    let mut worker = open_issuer(&chain, policy.clone());
     assert_eq!(worker.tick().unwrap(), Outcome::Applied);
-    worker.cursor = None;
+    assert_eq!(worker.queue.queued_len(), 0);
+    drop(worker);
+    let mut worker = open_issuer(&chain, policy);
     assert_eq!(worker.tick().unwrap(), Outcome::Idle);
     let slot = Slot::open_under(&worker.root, &scope).unwrap();
     let application = slot.application(&attempt).unwrap().unwrap();
-    let queued_after_issuance = worker.queue.queued_len();
+    assert_eq!(worker.queue.queued_len(), 0);
     assert_eq!(slot.read().unwrap().unwrap(), attempt);
     drop(slot);
     let view = chain.state().view();
@@ -444,7 +452,7 @@ fn certified_failure_requires_separate_grant_then_dispatches_and_reconciles_once
         Outcome::ReplicaCompleted(*id.as_bytes())
     );
     assert_eq!(worker.tick().unwrap(), Outcome::Idle);
-    assert_eq!(worker.queue.queued_len(), queued_after_issuance);
+    assert_eq!(worker.queue.queued_len(), 0);
 }
 
 #[test]

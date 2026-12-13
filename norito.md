@@ -291,6 +291,18 @@ They do not merge defaults into an active layout: changing length formats
 after an enclosing field has been written would make the frame internally
 inconsistent. Defaults apply only when no layout context is active.
 
+### Connect journal records
+
+`ConnectJournalRecordV1` uses minor 0, no compression, fixed-width lengths
+(`flags = 0x00`), and the standard CRC64-XZ payload checksum. The 61-byte
+payload prefix holds direction (`u8`), sequence, receipt and expiry times in
+milliseconds (three little-endian `u64` values), ciphertext length (little-endian
+`u32`) and the 32-byte BLAKE3 digest of the ciphertext. The ciphertext must
+occupy exactly the remaining payload. A second record begins after the entire
+frame. The [shared SDK fixture](fixtures/sdk/connect_journal_record_v1.hex)
+encodes app-to-wallet sequence 1, receipt time 0, expiry 60000 and the twelve
+UTF-8 bytes of `payload-hash`.
+
 ### rANS table V1 checksum
 
 `RansTablesV1.checksum_sha256` is SHA-256 of the complete uncompressed Norito
@@ -1496,10 +1508,11 @@ clearing owner too. The previous instruction-vector layout is not decoded.
 Norito hardware acceleration is performance-only. Accelerated paths must either
 produce the same semantic result as the scalar path or fall back:
 
-- GPU CRC64 helpers must pass startup self-tests that include large payloads and
-  chunk-boundary sizes. Sampled production calls compare the GPU checksum to the
-  portable CRC64-XZ fallback; any mismatch marks the helper unavailable and the
-  call is recomputed on CPU.
+- GPU CRC64 helpers must pass registration checks covering large payloads and
+  chunk boundaries. Norito compares the first four successful calls and every
+  257th call with portable CRC64-XZ. On mismatch the CPU computes the checksum
+  and the helper stays disabled for the process. A transient helper error
+  uses the CPU for that call and leaves the registered helper available.
 - CPU SIMD CRC64 candidates are selected only after startup parity checks against
   the portable fallback. Targets whose SIMD kernel fails the check use the
   portable slicing-by-16 tables instead. PMULL and PCLMULQDQ fold complete
@@ -1509,6 +1522,10 @@ produce the same semantic result as the scalar path or fall back:
   every match against the input before assembling the frame. Both plugin
   decoders accept a single self-contained Zstd frame and respect the caller's
   output capacity. Dictionary-trained archives use a separate path.
+- Norito reads compressed archives with the same bounded CPU decoder even
+  when GPU compression is enabled. Reading does not initialize the compression
+  helper. The archive must contain one frame that expands to the declared
+  payload length and matches the header CRC64.
 - GPU zstd compression is validated by requiring sampled GPU output to be a
   single zstd frame, decoding it on CPU, and comparing the uncompressed bytes to
   the original payload. GPU helpers may emit different valid single-frame zstd
@@ -1517,8 +1534,13 @@ produce the same semantic result as the scalar path or fall back:
   decode mismatch disables the GPU backend and falls back to CPU compression.
   Consensus-critical code must not hash or sign public Norito compressed bytes
   unless that callsite fixes its own compression implementation.
-- JSON Stage-1 output is validated against scalar results before use so
-  quote/string state and error ordering remain hardware-independent.
+- JSON Stage-1 GPU registration compares offsets with the scalar reference.
+  Every SIMD and GPU index must have strictly increasing, in-bounds offsets
+  pointing to quotes or structural punctuation. With `stage1-validate`, debug
+  builds also compare these indexes with the scalar result up to 256 KiB.
+  Failed checks use the scalar result. Parallel scans compose chunk boundaries
+  in order, preserving whether the next byte is outside a string, inside a
+  string or escaped.
 
 ## String Encoding
 
