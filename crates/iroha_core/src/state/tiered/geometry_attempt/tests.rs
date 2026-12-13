@@ -107,6 +107,47 @@ fn capture_has_no_filesystem_effects() {
 }
 
 #[test]
+fn preparation_refuses_moving_a_configured_root_or_its_ancestor() {
+    let temp = tempfile::tempdir().expect("temporary directory");
+    let root = temp.path().join("cold");
+    let old = configuration("old");
+    let new = configuration("new");
+    let old_entry = old.entry(LaneId::SINGLE).unwrap();
+    let new_entry = new.entry(LaneId::SINGLE).unwrap();
+    let live = lane_path(&root, &old);
+    fs::create_dir_all(&live).unwrap();
+    fs::write(live.join("state"), b"original").unwrap();
+
+    let mut da_roots = vec![live.clone(), live.join("pending").join("da")];
+    let alias = live.with_file_name(old_entry.kura_segment.to_ascii_uppercase());
+    if alias.try_exists().unwrap() {
+        da_roots.push(alias);
+    }
+    for da in da_roots {
+        let backend = TieredStateBackend {
+            enabled: true,
+            cold_store_root: Some(root.clone()),
+            da_store_root: Some(da),
+            ..TieredStateBackend::default()
+        };
+        for result in [
+            backend.prepare_lane_geometry_attempt(&old, &new, &[], &[(old_entry, new_entry)]),
+            backend.prepare_lane_geometry_attempt(&old, &old, &[(old_entry, old_entry)], &[]),
+        ] {
+            let error = result.expect_err("must reject the move during preparation");
+            assert!(
+                error.to_string().contains("configured storage root"),
+                "{error:#}"
+            );
+        }
+    }
+    assert_eq!(fs::read(live.join("state")).unwrap(), b"original");
+    assert!(!live.join("pending").try_exists().unwrap());
+    assert!(!root.join("retired").try_exists().unwrap());
+    assert!(!lane_path(&root, &new).try_exists().unwrap());
+}
+
+#[test]
 fn rename_sync_retry_retains_exact_archive_and_original_directory() {
     let temp = tempfile::tempdir().expect("temporary directory");
     let root = temp.path();
@@ -375,6 +416,87 @@ fn retained_attempt_rejects_changed_backend_roots_and_root_identity() {
         .expect_err("same-path physical root replacement");
     assert!(error.to_string().contains("replaced"), "{error:?}");
     assert!(!root.join("lanes").exists());
+}
+
+#[cfg(windows)]
+#[test]
+fn native_kura_sibling_pin_allows_cold_root_startup_relabel_and_rollback() {
+    let temp = tempfile::tempdir().expect("native temporary directory");
+    let parent = fs::canonicalize(temp.path()).unwrap().join("storage");
+    let kura = iroha_fs::OwnerDirectory::open_or_create(parent.join("kura")).unwrap();
+    let kura_identity = kura.identity().unwrap();
+    let root = parent.join("cold");
+    let mut backend = TieredStateBackend::default();
+    backend.reconfigure_without_storage_effects(true, 0, 0, 0, Some(root.clone()), None, 0, 0);
+    let old = configuration("old");
+    let new = configuration("new");
+
+    // Kura pins the shared parent against deletion. Tiered startup must still
+    // be able to create and sync a sibling without moving that parent.
+    let mut startup = backend
+        .prepare_lane_geometry_attempt(&old, &old, &[], &[])
+        .expect("capture missing cold root below the pinned parent");
+    assert!(!root.try_exists().unwrap());
+    startup.faults.remaining = Some(0);
+    let error = startup
+        .resume(&mut backend)
+        .expect_err("fail the first parent sync after creation");
+    assert!(
+        error
+            .to_string()
+            .contains("injected tiered geometry directory sync failure")
+    );
+    assert_eq!(startup.operations[0].phase, OperationPhase::Changed);
+    let cold_identity = iroha_fs::FileMetadata::symlink_metadata(&root)
+        .unwrap()
+        .identity();
+    startup.resume(&mut backend).expect("retry the parent sync");
+    startup.authenticate_applied(&backend).unwrap();
+    assert_eq!(
+        iroha_fs::FileMetadata::symlink_metadata(&root)
+            .unwrap()
+            .identity(),
+        cold_identity
+    );
+
+    let mut relabel = backend
+        .prepare_lane_geometry_attempt(
+            &old,
+            &new,
+            &[],
+            &[(
+                old.entry(LaneId::SINGLE).unwrap(),
+                new.entry(LaneId::SINGLE).unwrap(),
+            )],
+        )
+        .expect("capture the existing cold root with Kura still open");
+    relabel
+        .resume(&mut backend)
+        .expect("move the original lane");
+    relabel.authenticate_applied(&backend).unwrap();
+    assert!(lane_path(&root, &new).is_dir());
+    assert!(!lane_path(&root, &old).try_exists().unwrap());
+    assert!(startup.authenticate_applied(&backend).is_err());
+    relabel
+        .rollback(&mut backend)
+        .expect("restore the original lane");
+    assert!(relabel.is_rolled_back());
+    drop(relabel);
+    startup
+        .authenticate_applied(&backend)
+        .expect("exact original lane restored");
+    startup
+        .rollback(&mut backend)
+        .expect("remove only the startup directories");
+    assert!(startup.is_rolled_back());
+    drop(startup);
+    assert!(!root.try_exists().unwrap());
+    let displaced = parent.with_extension("displaced");
+    let error = fs::rename(&parent, &displaced).expect_err("Kura still pins its ancestry");
+    assert!(matches!(error.raw_os_error(), Some(5 | 32)), "{error}");
+    assert!(!displaced.try_exists().unwrap());
+    kura.revalidate().unwrap();
+    assert_eq!(kura.identity().unwrap(), kura_identity);
 }
 
 #[cfg(windows)]

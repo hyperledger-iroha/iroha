@@ -11788,7 +11788,7 @@ fn provider_advert_is_fresh(advert: &sorafs_manifest::ProviderAdvertV1, now: u64
         && advert.validate_with_body(now).is_ok()
         && advert.verify_signature().is_ok()
 }
-#[cfg(any(target_os = "linux", test))]
+#[cfg(all(unix, any(target_os = "linux", test)))]
 fn open_inrou_runtime_log(
     directory: &PinnedInrouDirectory,
     name: &OsStr,

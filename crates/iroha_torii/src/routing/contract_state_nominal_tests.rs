@@ -492,6 +492,7 @@ fn contract_state_tuple_keys_use_exact_records_and_shared_argument_json() {
             .unwrap();
     assert_eq!(query_key, format!("record-{suffix}"));
     assert_eq!(stored, suffix);
+    assert_eq!(key_json.get(), logical);
     assert_eq!(
         key_json,
         decode_contract_state_scalar_json(&expected, &ty).unwrap()

@@ -1,5 +1,5 @@
 // Compiled inside the stock Torii HTTP fixture. The external client is the checked-native Makoto peer.
-use std::{io::Write as _, os::unix::fs::OpenOptionsExt as _, path::Path as FsPath};
+use std::{io::Write as _, path::Path as FsPath};
 
 use iroha_data_model::sumeragi_finality::{
     FinalityValidator as ReaderValidator, KeyedStateRowsV1, SelectedStateSchemaV1,
@@ -10,6 +10,22 @@ use iroha_sumeragi::{
     availability::RowBytes,
     message::{PayloadChunk, PayloadManifest, SyncEntry, SyncResponse, WireMessage},
 };
+
+fn write_reader_seed(dir: &FsPath, bytes: &[u8]) -> std::io::Result<()> {
+    let mut seed = iroha_fs::RetainedFile::create_new_private(dir.join("reader.seed"))?;
+    seed.file_mut().write_all(bytes)?;
+    seed.seal()?;
+    Ok(())
+}
+
+#[test]
+fn makoto_reader_seed_is_private_and_never_replaced() {
+    let root = tempfile::tempdir().unwrap();
+    write_reader_seed(root.path(), &[7; 32]).unwrap();
+    assert!(write_reader_seed(root.path(), &[9; 32]).is_err());
+    let original = iroha_fs::read_private(root.path().join("reader.seed"), 32).unwrap();
+    assert_eq!(original.as_slice(), &[7; 32]);
+}
 
 fn write_cut(dir: &FsPath, fixture: &PoolProofFixture) {
     let chain = &fixture.chain;
@@ -131,13 +147,7 @@ fn write_cut(dir: &FsPath, fixture: &PoolProofFixture) {
     let reader = &iroha_test_samples::ALICE_KEYPAIR;
     let (algorithm, bytes) = reader.private_key().to_bytes();
     assert_eq!(algorithm, iroha_crypto::Algorithm::Ed25519);
-    let mut private = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(dir.join("reader.seed"))
-        .unwrap();
-    private.write_all(&bytes).unwrap();
+    write_reader_seed(dir, &bytes).unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

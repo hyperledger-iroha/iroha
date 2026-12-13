@@ -1,5 +1,6 @@
 """Windows consumer selection, native host checks and serial libtest accounting."""
 
+from pathlib import Path
 import re
 import subprocess
 import sys
@@ -27,6 +28,191 @@ def test_manual_workflow_runs_every_consumer_group():
     assert "matrix.group == 'network'" in job and "run: *prepare-local-data" in job
 
 
+def test_every_native_job_checks_link_creation_and_the_git_entry_before_building():
+    workflow = (runner.ROOT / ".github/workflows/platform_native.yml").read_text(encoding="utf-8")
+    assert f'- "{runner.SWIFT_LINK}"' in workflow.split("  workflow_dispatch:", 1)[0]
+    assert "check_link_creation()" in workflow
+    assert "check_checkout_link(Path.cwd())" in workflow
+    for name in ("native", "workflow-storage", "windows-consumer-check", "windows-consumer-runtime"):
+        job = workflow.split(f"\n  {name}:\n", 1)[1]
+        job = re.split(r"^  \S+:$", job, flags=re.M)[0]
+        host = "run: &native-host-check" if name == "native" else "run: *native-host-check"
+        assert job.index("actions/checkout@") < job.index("HOST_LOG_DIR:") < job.index(host)
+        assert job.index(host) < job.index("cargo " if name != "windows-consumer-runtime"
+                                           else "python scripts/windows_native_consumers.py")
+
+
+def test_check_host_uses_actual_native_links_and_never_starts_cargo_tests(tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(runner, "sys", SimpleNamespace(platform="win32", stderr=sys.stderr))
+    monkeypatch.setattr(runner, "ROOT", tmp_path)
+    monkeypatch.delenv("CARGO_BUILD_TARGET", raising=False)
+    monkeypatch.setattr(runner.tempfile, "tempdir", str(tmp_path))
+    observed = []
+    monkeypatch.setattr(runner, "check_checkout_link", observed.append)
+
+    def version(command, **kwargs):
+        assert command in (["rustc", "-vV"], ["cargo", "-vV"])
+        return f"host: {runner.HOST}\n"
+
+    monkeypatch.setattr(runner.subprocess, "check_output", version)
+    monkeypatch.setattr(runner.subprocess, "run", lambda *args, **kwargs: pytest.fail("unexpected build"))
+    assert runner.main(["--check-host", "--log-dir", str(tmp_path)]) == 0
+    assert observed == [tmp_path]
+    assert "tracked Swift link verified" in capsys.readouterr().out
+    assert not list(tmp_path.glob("iroha-link-check-*"))
+
+
+@pytest.mark.parametrize("directory", [False, True])
+def test_missing_privilege_identifies_the_denied_kind_before_any_build(tmp_path, monkeypatch, directory):
+    original = Path.symlink_to
+
+    def deny(link, target, target_is_directory=False):
+        if target_is_directory == directory:
+            error = OSError("test privilege refusal")
+            error.winerror = 1314
+            raise error
+        original(link, target, target_is_directory=target_is_directory)
+
+    monkeypatch.setattr(Path, "symlink_to", deny)
+    monkeypatch.setattr(runner.tempfile, "tempdir", str(tmp_path))
+    kind = "directory" if directory else "file"
+    with pytest.raises(ValueError, match=rf"{kind} symlink.*1314.*Developer Mode"):
+        runner.check_link_creation()
+    assert not list(tmp_path.iterdir())
+
+
+def test_link_probe_does_not_relabel_other_io_failures(monkeypatch):
+    def deny(*args, **kwargs):
+        raise OSError("read-only volume")
+
+    monkeypatch.setattr(Path, "symlink_to", deny)
+    with pytest.raises(OSError, match="read-only volume"):
+        runner.check_link_creation()
+
+
+@pytest.mark.parametrize("object_format", ["sha1", "sha256"])
+def test_checkout_requires_the_exact_tracked_link_and_target_blob(tmp_path, object_format, monkeypatch):
+    def git(*args, content=None):
+        return subprocess.check_output(
+            ["git", "-c", "core.symlinks=true", *args], cwd=tmp_path, input=content
+        )
+
+    git("init", "--quiet", f"--object-format={object_format}")
+    link = tmp_path / runner.SWIFT_LINK
+    target = runner.SWIFT_TARGET.encode("ascii")
+    oid = git("hash-object", "-w", "--stdin", content=target).strip().decode("ascii")
+    git("update-index", "--add", "--cacheinfo", "120000", oid, runner.SWIFT_LINK)
+    git("checkout-index", "--", runner.SWIFT_LINK)
+    assert link.is_symlink() and not link.exists()
+    check_output = subprocess.check_output
+
+    def index_only(command, **kwargs):
+        assert "ls-files" in command
+        return check_output(command, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(runner.subprocess, "check_output", index_only)
+        runner.check_checkout_link(tmp_path)
+    git("update-index", "--force-remove", "--", runner.SWIFT_LINK)
+    with pytest.raises(ValueError, match="stage-zero"):
+        runner.check_checkout_link(tmp_path)
+    git("update-index", "--add", "--cacheinfo", "100644", oid, runner.SWIFT_LINK)
+    with pytest.raises(ValueError, match="stage-zero"):
+        runner.check_checkout_link(tmp_path)
+    other = git("hash-object", "-w", "--stdin", content=target + b"\n").strip().decode("ascii")
+    git("update-index", "--cacheinfo", "120000", other, runner.SWIFT_LINK)
+    with pytest.raises(ValueError, match="Git target"):
+        runner.check_checkout_link(tmp_path)
+    git("update-index", "--cacheinfo", "120000", oid, runner.SWIFT_LINK)
+    link.unlink()
+    link.write_bytes(target)
+    with pytest.raises(ValueError, match="native link"):
+        runner.check_checkout_link(tmp_path)
+    link.unlink()
+    link.symlink_to("other")
+    with pytest.raises(ValueError, match="native link"):
+        runner.check_checkout_link(tmp_path)
+
+
+def test_checkout_rejects_an_untracked_link_despite_inherited_git_index(tmp_path, monkeypatch):
+    def git(*args, content=None):
+        return subprocess.check_output(["git", *args], cwd=tmp_path, input=content)
+
+    git("init", "--quiet")
+    link = tmp_path / runner.SWIFT_LINK
+    link.parent.mkdir()
+    link.symlink_to(Path(runner.SWIFT_TARGET), target_is_directory=True)
+    oid = git("hash-object", "-w", "--stdin", content=runner.SWIFT_TARGET.encode("ascii")).strip()
+    monkeypatch.setenv("GIT_INDEX_FILE", str(tmp_path / "alternate.index"))
+    git("update-index", "--add", "--cacheinfo", "120000", oid.decode("ascii"), runner.SWIFT_LINK)
+    assert git("ls-files", "--stage", "-z").startswith(b"120000 " + oid + b" 0\t")
+    with pytest.raises(ValueError, match="stage-zero"):
+        runner.check_checkout_link(tmp_path)
+
+
+@pytest.mark.parametrize("options", [[], ["--check-host"]])
+def test_preflight_refuses_indirect_swift_parent_before_git_or_build(tmp_path, monkeypatch, capsys, options):
+    checkout = tmp_path / "checkout"
+    checkout.mkdir()
+    parent = (checkout / runner.SWIFT_LINK).parent
+    other = tmp_path / "other"
+    other.mkdir()
+    (other / Path(runner.SWIFT_LINK).name).symlink_to(Path(runner.SWIFT_TARGET), target_is_directory=True)
+    parent.symlink_to(other, target_is_directory=True)
+    assert (checkout / runner.SWIFT_LINK).is_symlink()
+    monkeypatch.setattr(runner, "sys", SimpleNamespace(platform="win32", stderr=sys.stderr))
+    monkeypatch.setattr(runner, "ROOT", checkout)
+    monkeypatch.delenv("CARGO_BUILD_TARGET", raising=False)
+
+    def version(command, **kwargs):
+        assert command in (["rustc", "-vV"], ["cargo", "-vV"])
+        return f"host: {runner.HOST}\n"
+
+    monkeypatch.setattr(runner.subprocess, "check_output", version)
+    monkeypatch.setattr(runner.subprocess, "run", lambda *args, **kwargs: pytest.fail("unexpected build"))
+    with pytest.raises(SystemExit) as failure:
+        runner.main([*options, "--log-dir", str(tmp_path / "logs")])
+    assert failure.value.code == 2
+    assert "direct checkout directory" in capsys.readouterr().err
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="native NTFS junction")
+def test_checkout_refuses_a_junction_to_an_otherwise_valid_swift_directory(tmp_path):
+    parent = (tmp_path / runner.SWIFT_LINK).parent
+    other = tmp_path / "other"
+    other.mkdir()
+    (other / Path(runner.SWIFT_LINK).name).symlink_to(Path(runner.SWIFT_TARGET), target_is_directory=True)
+    subprocess.run(["cmd.exe", "/D", "/C", "mklink", "/J", parent.name, other.name], cwd=tmp_path, check=True)
+    assert parent.is_dir() and not parent.is_symlink()
+    assert (tmp_path / runner.SWIFT_LINK).is_symlink()
+    with pytest.raises(ValueError, match="direct checkout directory"):
+        runner.check_checkout_link(tmp_path)
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="native NTFS long paths")
+def test_preflight_reads_deep_swift_link_without_redirecting_git(tmp_path, monkeypatch):
+    root = tmp_path / ("r" * max(1, 234 - len(str(tmp_path))))
+    link = Path("\\\\?\\" + str(root)) / runner.SWIFT_LINK
+    link.parent.mkdir(parents=True)
+    try:
+        assert len(str(root / runner.SWIFT_LINK)) >= 260
+        link.symlink_to(Path(runner.SWIFT_TARGET), target_is_directory=True)
+        oid = subprocess.check_output(
+            ["git", "hash-object", "--stdin"], input=runner.SWIFT_TARGET.encode("ascii")
+        ).strip()
+
+        def index(command, *, cwd, env):
+            assert cwd == root
+            assert command[-1] == runner.SWIFT_LINK
+            return b"120000 " + oid + b" 0\t" + runner.SWIFT_LINK.encode("ascii") + b"\0"
+
+        monkeypatch.setattr(subprocess, "check_output", index)
+        runner.check_checkout_link(root)
+    finally:
+        link.unlink(missing_ok=True)
+        link.parent.rmdir()
+
+
 def test_native_workflow_checks_cli_library_tests_and_validates_serial_selections():
     workflow = (runner.ROOT / ".github/workflows/platform_native.yml").read_text(encoding="utf-8")
     check = workflow.split("\n  windows-consumer-check:", 1)[1].split("\n  windows-consumer-runtime:", 1)[0]
@@ -37,7 +223,9 @@ def test_native_workflow_checks_cli_library_tests_and_validates_serial_selection
     assert "--test ivm_group_03 gas_bench_policy::" in gas
     assert "verify_result(GAS_BENCH_POLICY," in gas
     sdk = workflow.split("- name: Execute the actual Rust SDK", 1)[1].split("- name:", 1)[0]
-    assert 'workflow_suites(windows=sys.platform == "win32")' in sdk
+    assert 'sdk_suite(windows=sys.platform == "win32")' in sdk
+    assert "--lib -- " + " ".join(runner.sdk_suite(windows=True).filters) in sdk
+    assert 'tee target/platform-workflow/sdk.log' in sdk
     assert "verify_result(suite," in sdk
     for step in (gas, sdk):
         assert "--test-threads=1 --format=pretty --color=never" in step
@@ -64,6 +252,12 @@ def test_gas_policy_requires_the_isolated_parent_and_all_three_actual_cases():
             runner.verify_result(runner.GAS_BENCH_POLICY, passing_transcript(names).replace(name, "other"))
 
 
+def sdk_selection(prefix, *, windows):
+    suite = runner.sdk_suite(windows=windows)
+    minimum = {key: count for key, count in suite.minimum.items() if key.startswith(prefix)}
+    return runner.Suite(suite.package, (prefix,), minimum=minimum)
+
+
 def test_storage_requires_both_windows_custody_controls_only_on_windows():
     prefix = "workflow::storage::tests::"
     names = [f"{prefix}portable_{i}" for i in range(10)]
@@ -71,16 +265,53 @@ def test_storage_requires_both_windows_custody_controls_only_on_windows():
         prefix + "original_journal_read_pins_native_name_through_both_read_boundaries",
         prefix + "file_runner_lease_retains_native_ancestry_after_all_stores_drop",
     ])
-    windows = runner.workflow_suites(windows=True)["storage"]
-    unix = runner.workflow_suites(windows=False)["storage"]
+    windows = sdk_selection(prefix, windows=True)
+    unix = sdk_selection(prefix, windows=False)
+    unix_names = names[:-2] + [
+        prefix + "original_journal_read_refuses_late_absence_and_equal_byte_substitution",
+        prefix + "missing_workflow_under_displaced_root_is_unavailable_not_absent",
+    ]
     assert runner.verify_result(windows, passing_transcript(names)) == 12
-    for missing in names[-2:]:
-        other = passing_transcript(names).replace(missing, prefix + "other")
-        assert runner.verify_result(unix, other) == 12
+    assert runner.verify_result(unix, passing_transcript(unix_names)) == 12
+    for suite, selected in ((windows, names), (unix, unix_names)):
+        for missing in selected[-2:]:
+            other = passing_transcript(selected).replace(missing, prefix + "other")
+            with pytest.raises(ValueError, match=missing):
+                runner.verify_result(suite, other)
         with pytest.raises(ValueError, match="missing required passes"):
-            runner.verify_result(windows, other)
-    with pytest.raises(ValueError, match="missing required passes"):
-        runner.verify_result(windows, passing_transcript(names[1:]))
+            runner.verify_result(suite, passing_transcript(selected[1:]))
+
+
+def test_sdk_group_runs_the_workflow_beyond_storage_and_engine():
+    workflow, = (suite for suite in runner.GROUPS["sdk"] if suite.package == "iroha")
+    assert workflow.filters == ("workflow::", "config::private_key_file::tests::")
+    assert workflow.minimum["config::private_key_file::tests::canonical_private_key_loads_on_every_native_platform"] == 1
+    assert workflow.minimum["config::private_key_file::tests::native_key_parse_errors_never_echo_key_material"] == 1
+    assert workflow == runner.sdk_suite(windows=True)
+    assert workflow.minimum["workflow::journal_tests::"] == 16
+    assert workflow.minimum["workflow::scenario_tests::"] == 2
+    assert not workflow.include_ignored
+    assert set(workflow.allowed_ignores) == {
+        "workflow::journal_tests::regenerate_canonical_byte_vectors",
+        "workflow::scenario_tests::regenerate_state_machine",
+    }
+
+
+def test_sdk_key_controls_require_both_unix_reader_tests_only_on_unix():
+    prefix = "config::private_key_file::tests::"
+    windows = sdk_selection(prefix, windows=True)
+    unix = sdk_selection(prefix, windows=False)
+    names = [
+        prefix + "canonical_private_key_loads_on_every_native_platform",
+        prefix + "native_key_parse_errors_never_echo_key_material",
+        prefix + "native_key_reader_accepts_only_private_canonical_single_link_files",
+        prefix + "native_key_reader_rejects_path_replacement_while_holding_original_file",
+    ]
+    assert runner.verify_result(windows, passing_transcript(names[:2])) == 2
+    assert runner.verify_result(unix, passing_transcript(names)) == 4
+    for missing in names:
+        with pytest.raises(ValueError, match=missing):
+            runner.verify_result(unix, passing_transcript(names).replace(missing, "other"))
 
 
 def test_engine_requires_restart_secret_custody_and_both_continuations_but_allows_more_tests():
@@ -92,7 +323,7 @@ def test_engine_requires_restart_secret_custody_and_both_continuations_but_allow
         prefix + "round_continuation_tests::first",
         prefix + "round_continuation_tests::second",
     ])
-    suite = runner.workflow_suites(windows=True)["engine_tests"]
+    suite = sdk_selection(prefix, windows=True)
     assert runner.verify_result(suite, passing_transcript(names + [prefix + "extra"])) == 15
     for missing in names[-4:]:
         with pytest.raises(ValueError, match="missing required passes"):
@@ -188,14 +419,102 @@ def test_native_persistence_and_removal_groups_require_every_windows_case():
     ):
         assert prefix in suite.filters
         assert suite.minimum[prefix] == count
+    for name, count in (
+        ("query::finalized_archive_fs::windows::tests::", 15),
+        ("query::provider_ingest_finalized::tests::", 96),
+        ("query::reputation_finalized::tests::", 68),
+        ("state::tiered::geometry_attempt::tests::", 12),
+        ("state::tiered::geometry_attempt::tests::native_kura_sibling_pin_allows_cold_root_startup_relabel_and_rollback", 1),
+        ("state::tiered::geometry_attempt::tests::preparation_refuses_moving_a_configured_root_or_its_ancestor", 1),
+        ("native_finalized_archive_root_", 2),
+        ("kura::native_compaction_recovery_tests::", 1),
+        ("kura::lane_geometry::tests::native_geometry_snapshot_", 1),
+        ("kura::lane_geometry::tests::native_geometry_completed_reader_", 1),
+        ("kura::lane_geometry::tests::prepared_geometry_journal_", 10),
+        ("kura::lane_geometry::tests::raw_geometry_", 12),
+        ("kura::lane_geometry::tests::original_recovery_release_tests::", 8),
+        ("state::tests::geometry_completion_tests::", 8),
+        ("state::tests::configured_lane_catalog_", 6),
+        ("receiver_snapshot::fastpq_source_archive_tests::", 12),
+        ("receiver_snapshot::fastpq_source_archive_bridge_tests::", 11),
+        ("kura::tests::native_pipeline_public_callers::", 3),
+        ("kura::native_journal_tests::native_commit_marker_sync_preserves_create_and_replace_readback", 1),
+    ):
+        assert any(token in name for token in core.filters)
+        assert core.minimum[name] == count
+    assert "query::provider_ingest_finalized::tests::archive_is_single_writer" in core.filters
+    assert "provider_prepared_plan_refuses_directory_substitution_before_publication" in core.filters
     assert "native_checkpoint_cleanup_retries_post_close_failure_before_rescan_and_new_insert" in core.filters
     assert "noncanonical_publication_fails_before_any_path_mutation" in core.filters
     assert "native_artifact_publication_syncs_parent_and_preserves_exact_retry" in torii.filters
+    assert "makoto_keyed_cut::makoto_reader_seed_is_private_and_never_replaced" in torii.filters
     cli, = runner.GROUPS["cli"]
     assert "commands::taikai::tests::policy_" in cli.filters
     assert "native_windows_cli_does_not_offer_unix_host_reset_commands" in cli.filters
     assert cli.minimum["policy_artifact_writer_replaces_existing_output_on_windows"] == 1
     assert cli.minimum["policy_artifact_writer_rejects_windows_reparse_target"] == 1
+
+
+def test_cli_requires_private_state_root_and_native_discovery_reconstruction():
+    cli, = runner.GROUPS["cli"]
+    root = "taira_dataspace_deploy::definition::tests::native_state_root_is_private_original_and_status_never_creates_it"
+    discovery = "soracloud::tests::public_service_discovery_cross_binds_canonical_document_and_artifact_envelope"
+    assert "taira_dataspace_deploy::" in cli.filters and cli.minimum[root] == 1
+    assert discovery in cli.filters
+
+
+def test_daemon_requires_portable_device_resolution_and_bounded_log_drain():
+    daemon, = (suite for suite in runner.GROUPS["services"] if suite.package == "irohad_lib")
+    devices = "soracloud_runtime::inrou_cgroup_io_device_tests::tests::cgroup_io_device_"
+    assert devices in daemon.filters
+    assert daemon.minimum[devices] == 4
+    assert "soracloud_runtime::tests::inrou_runtime_log_drain_caps_output_and_marks_truncation" in daemon.filters
+
+
+def test_daemon_requires_credential_and_signer_checks_independently_of_symlink_privilege():
+    daemon, = (suite for suite in runner.GROUPS["services"] if suite.package == "irohad_lib")
+    assert daemon.minimum["runtime_credential::tests::"] == 5
+    for case in (
+        "runtime_credential_requires_an_absolute_single_link_file",
+        "windows_runtime_credential_rejects_inherited_access_and_competing_writers",
+        "windows_native_signer_refuses_inherited_dacl_and_competing_writer",
+        "windows_native_signer_refuses_symlink_to_valid_credential",
+    ):
+        assert daemon.minimum[case] == 1
+
+
+def test_daemon_requires_all_portable_receipt_tests_including_lock_and_process_custody():
+    daemon, = (suite for suite in runner.GROUPS["services"] if suite.package == "irohad_lib")
+    prefix = "signer_operation::journal::portable_tests::"
+    inventory = "signer_operation::journal::inventory_pool::tests::"
+    assert inventory in daemon.filters
+    assert daemon.minimum[inventory] == 6
+    lock = "native_lock_control_substitution_never_becomes_missing_receipt_authority"
+    lease = "native_pinned_receipt_excludes_a_separate_process_until_its_last_owner_drops"
+    assert prefix in daemon.filters
+    required = {key: daemon.minimum[key] for key in (prefix, lock, lease)}
+    suite = runner.Suite(daemon.package, (prefix,), minimum=required)
+    names = [prefix + lock, prefix + lease, *(f"{prefix}other_{i}" for i in range(7))]
+    assert runner.verify_result(suite, passing_transcript(names)) == 9
+    with pytest.raises(ValueError, match="missing required passes"):
+        runner.verify_result(suite, passing_transcript(names[:-1]))
+    for missing in (lock, lease):
+        with pytest.raises(ValueError, match=missing):
+            runner.verify_result(suite, passing_transcript(names).replace(missing, "replacement"))
+
+
+def test_node_requires_root_walk_checkpointed_publication_and_ingest_leases():
+    suite, = (s for s in runner.GROUPS["sorafs"] if s.package == "sorafs_node" and s.target == ("--lib",))
+    for case in (
+        "windows_root_walk_allows_unrelated_sibling_changes",
+        "windows_root_walk_rejects_indirect_parent_of_the_same_directory",
+        "source_loader_accepts_checkpointed_full_history_from_real_publisher",
+        "slow_fetch_renews_the_source_lease_until_atomic_storage_finishes",
+        "missed_renewal_expires_the_claim_before_fetch_can_finish",
+        "mutating_storage_soft_timeout_awaits_late_success_without_retry",
+        "cooperative_shutdown_drains_active_store_before_skipping_next_row",
+    ):
+        assert suite.minimum[case] == 1
 
 
 def test_node_cli_requires_original_receipts_and_both_proof_flows():
@@ -232,7 +551,17 @@ def test_known_child_probe_earns_no_pass_and_native_diagnostics_are_retained():
         runner.verify_result(runner.Suite("consumer", ("probe",), allowed_ignores=("probe",)), OUTPUT)
 
 
+def test_wallet_distinguishes_corrupt_content_from_unsafe_discovery_names():
+    wallet, = (s for s in runner.GROUPS["sccp"] if s.package == "iroha_sccp_wallet")
+    assert "journal::tests::" in wallet.filters
+    assert wallet.minimum["discovery_hint_resumes_bounded_pages_but_corruption_never_changes_original_custody"] == 1
+    assert wallet.minimum["discovery_hint_rejects_a_second_name_for_valid_bytes"] == 1
+    assert wallet.minimum["discovery_hint_rejects_a_symlink_to_the_original_operation"] == 1
+
+
 @pytest.mark.parametrize(("group", "module", "probe", "parent"), [
+    ("sccp", "journal::tests::", "relative_root_child",
+     "root_accepts_relative_and_existing_dot_paths_without_creating_missing_parents"),
     ("network", "fslock_ports::port_lease::tests::", "lease_child",
      "cross_process_unbound_lease_and_abrupt_exit_release"),
     ("network", "windows_process::tests::", "process_child",
@@ -241,6 +570,8 @@ def test_known_child_probe_earns_no_pass_and_native_diagnostics_are_retained():
      "native_shutdown_closes_original_input_and_waits_for_clean_exit"),
     ("services", "input_close::tests::", "stdin_shutdown_child_fixture",
      "actual_child_stdin_data_and_original_pipe_close_drive_shutdown"),
+    ("services", "signer_operation::journal::portable_tests::", "receipt_lease_child",
+     "native_pinned_receipt_excludes_a_separate_process_until_its_last_owner_drops"),
     ("cli", "taira_dataspace_deploy::windows::refresh::tests::", "refresh_crash_child",
      "real_crashes_recover_each_durable_state_without_fresh_journal_adoption"),
 ])
@@ -320,6 +651,8 @@ def test_serial_runner_retains_logs_and_continues_after_failure(tmp_path, monkey
         "IROHA_TEST_WINDOWS_REFRESH_ROOT", "IROHA_TEST_WINDOWS_REFRESH_STEP",
         "IROHA_TEST_RELEASE_CACHE_CONTROL", "IROHA_TEST_NETWORK_LIVENESS_CHILD",
         "IROHA_TEST_PEER_SHUTDOWN_CHILD", "IROHAD_INPUT_CLOSE_TEST_CHILD",
+        "IROHA_PORTABLE_SIGNER_JOURNAL_LEASE_CHILD_PATH",
+        "IROHA_SCCP_RELATIVE_ROOT_CHILD",
         "IROHA_PORT_LEASE_TEST_ROOT", "IROHA_PORT_LEASE_TEST_MODE", "IROHA_PORT_LEASE_TEST_PORT",
     )
     for key in inherited:

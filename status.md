@@ -134,13 +134,14 @@ profile's complete-State root has component coverage only, and no network select
 Validate-to-Apply custody remain open. Component repairs do not establish one
 retained execution through finality and restart.
 
-The Windows SoraFS Node library reports 1,576 passes, two error-1314
-symlink failures and three intentional ignores. The full gate remains
-rejected. Both real Kubo publication, restart and tamper tests pass separately
-on the same executable. The Node CLI passes 22 tests and the pin workflows
-pass 17. The SORA CARS release case still needs its distribution and native
-package. The current Linux Node library and both real Kubo
-controls pass, as do the complete orchestrator library/CLI suite and selected
+The Windows SoraFS Node library passes 1,581 tests with three intentional
+ignores. All 19 required tests pass during concurrent changes to the shared
+NTFS parent. Both real Kubo publication, restart and tamper tests pass
+separately on the same executable. The Node CLI passes 22 tests and the pin
+workflows pass 17. The SORA CARS release case still needs its distribution
+and native package. The [December checks](docs/validation/windows_native.md#december-2026-component-checks)
+also cover the complete Linux Node library and both real Kubo tests.
+Linux passes the complete orchestrator library and CLI suite and selected
 CLI, Core, Torii, daemon and telemetry filesystem consumers. Core's pipeline
 fixtures now capture runtime consent from a founded State; its repaired selected
 suite has no remaining failures. Each result retains its own source/image scope
@@ -158,10 +159,16 @@ CAR library, manifest builder, fetch, orchestrator, CLI and its parity and
 integration targets. Deployment authenticates signed genesis on a larger
 Windows worker stack. Signed moderation records accommodate ML-DSA-87 within
 the existing byte budgets. The full telemetry library passes with exclusive
-private Windows developer output and partial-record recovery. Final-source
-selected Linux TestNetwork owners pass. Windows CLI packaging reproduces the
-archive, manifest and checksums from an MSVC fixture. Two SoraFS candidate
-symlink checks require privilege that this host lacks. Shipping binaries,
+private Windows developer output and partial-record recovery. The selected
+TestNetwork checks pass on Linux and Windows. The selected Windows Torii
+tests pass, including exact attachment removal and ISO directory replacement.
+Windows Core passes the selected geometry recovery and finalized archive
+tests. All five symlink checks across Core, the CLI and the daemon pass on
+NTFS, as do both SoraFS packaging symlink checks. Windows CLI packaging
+reproduces the archive, manifest and checksums from an MSVC fixture.
+The native Windows and Linux source manifests agree on the clean base
+commit. The reviewed release source digest has drifted and Windows storage
+is below the 50 GiB build requirement. Shipping binaries,
 deployment and release qualification remain open under the
 [reliability goals](specs/sorafs/first_release_reliability_goals.md) and
 [closure ledger](specs/sorafs/v1_closure_ledger.md).
@@ -445,8 +452,10 @@ from its configured cap across expansion, pruning and restoration.
 
 Current native integration has passing macOS storage component coverage: shared
 filesystem custody, Core sidecars, SDK workflow storage and Musubi journal/clock
-consumers. Selected Linux Core sidecar and SDK workflow storage controls also
-pass under their recorded owner/image scope. Full Windows storage qualification
+consumers. Selected Linux Core sidecar controls pass. The Rust SDK workflow
+suite and native private-key checks pass on Windows MSVC and Linux. The
+[Windows wallet journal](docs/validation/windows_native.md) passes the discovery
+hint corruption, hard link and symlink tests. Full Windows storage qualification
 remains open. Settlement relation/security, managed recovery, the five-second target and
 proof-bearing network/physical qualification remain open.
 Focused Torii checks pass with and without default features, and the corrected

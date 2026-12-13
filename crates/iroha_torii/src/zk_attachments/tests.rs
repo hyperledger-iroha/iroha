@@ -31,16 +31,38 @@ fn attachment_config_lock_remains_usable_after_writer_panic() {
     let _guard = super::attach_cfg().read();
 }
 #[cfg(windows)]
+fn exact_removal_parent(tmp: &tempfile::TempDir) -> PathBuf {
+    let private = iroha_fs::PrivateDirectory::open_or_create(tmp.path().join("private"))
+        .expect("create private fixture root");
+    // Exact removal validates the attachment storage DACL on both parent and target.
+    // This policy gives SYSTEM and Administrators access alongside the current user.
+    let parent = private.path().join("attachments");
+    sorafs_node::create_private_local_storage_directory(&parent)
+        .expect("create private attachment parent");
+    parent
+}
+#[cfg(windows)]
+fn write_private_attachment(path: &std::path::Path) {
+    sorafs_node::create_private_local_storage_file(
+        path,
+        sorafs_node::PrivateLocalFileSharing::ReadDelete,
+    )
+    .expect("create private attachment")
+    .write_all(b"attachment")
+    .expect("write attachment");
+}
+#[cfg(windows)]
 #[test]
 fn exact_file_removal_unlinks_read_only_name_while_identity_handle_is_retained() {
     let tmp = tempfile::tempdir().expect("temp dir");
-    let path = tmp.path().join("retained-read-only.bin");
-    fs::write(&path, b"attachment").expect("write attachment");
+    let path = exact_removal_parent(&tmp).join("retained-read-only.bin");
+    write_private_attachment(&path);
     let mut permissions = fs::metadata(&path)
         .expect("attachment metadata")
         .permissions();
     permissions.set_readonly(true);
     fs::set_permissions(&path, permissions).expect("mark attachment read-only");
+    assert!(fs::metadata(&path).unwrap().permissions().readonly());
     let retained = crate::secure_file_metadata::from_path(&path)
         .expect("retain delete-sharing identity handle");
 
@@ -58,8 +80,8 @@ fn exact_file_removal_unlinks_read_only_name_while_identity_handle_is_retained()
 #[test]
 fn exact_directory_removal_unlinks_name_while_identity_handle_is_retained() {
     let tmp = tempfile::tempdir().expect("temp dir");
-    let path = tmp.path().join("retained-empty-directory");
-    fs::create_dir(&path).expect("create empty directory");
+    let path = exact_removal_parent(&tmp).join("retained-empty-directory");
+    sorafs_node::create_private_local_storage_directory(&path).expect("create empty directory");
     let retained = crate::secure_file_metadata::from_path(&path)
         .expect("retain delete-sharing identity handle");
 
@@ -77,9 +99,9 @@ fn exact_directory_removal_unlinks_name_while_identity_handle_is_retained() {
 #[test]
 fn exact_directory_removal_preserves_nonempty_directory() {
     let tmp = tempfile::tempdir().expect("temp dir");
-    let path = tmp.path().join("nonempty-directory");
-    fs::create_dir(&path).expect("create directory");
-    fs::write(path.join("entry"), b"attachment").expect("write directory entry");
+    let path = exact_removal_parent(&tmp).join("nonempty-directory");
+    sorafs_node::create_private_local_storage_directory(&path).expect("create directory");
+    write_private_attachment(&path.join("entry"));
 
     let error = super::remove_direct_empty_directory_if_present(&path)
         .expect_err("nonempty directory must not be removed");

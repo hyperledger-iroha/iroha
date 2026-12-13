@@ -8225,7 +8225,8 @@ fn exact_test_tree_fingerprint(root: &Path) -> Vec<(PathBuf, bool, Vec<u8>)> {
         entries.sort();
         for path in entries {
             let_row! { relative = path .strip_prefix(root) .expect("fingerprint path remains below root") .to_path_buf() };
-            let metadata = std::fs::symlink_metadata(&path).expect("stat fingerprint entry");
+            let metadata =
+                iroha_fs::FileMetadata::symlink_metadata(&path).expect("stat fingerprint entry");
             if metadata.is_dir() {
                 out.push((relative, true, Vec::new()));
                 visit(root, &path, out);
@@ -8233,7 +8234,7 @@ fn exact_test_tree_fingerprint(root: &Path) -> Vec<(PathBuf, bool, Vec<u8>)> {
                 out.push((
                     relative,
                     false,
-                    std::fs::read(&path).expect("read fingerprint file"),
+                    crate::unit_test_support::read_fixture_extent(&path, &metadata),
                 ));
             }
         }
@@ -31460,7 +31461,7 @@ fn frozen_plain_minimum_bond_is_enforced_by_validator_tally_and_restore() {
 #[path = "lifecycle_index_release_tests.rs"]
 mod lifecycle_index_release_tests;
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 #[path = "geometry_completion_tests.rs"]
 mod geometry_completion_tests;
 
