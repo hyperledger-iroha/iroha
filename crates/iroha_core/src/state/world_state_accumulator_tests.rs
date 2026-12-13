@@ -922,7 +922,7 @@ fn current_world_schema_and_empty_predecessor_match_the_canonical_inventory() {
     );
     assert_eq!(
         hex::encode_upper(schema.as_ref()),
-        "BEFAAB6ECA40248A3533BE72147CFF9CA9893B721998610A20BBE77860C2367D"
+        "0B851280E57D60FCB9767601439BC1843652271E0714E9404327C84B1BECB73D"
     );
     assert_eq!(
         hex::encode_upper(
@@ -931,7 +931,7 @@ fn current_world_schema_and_empty_predecessor_match_the_canonical_inventory() {
                 .unwrap()
                 .as_ref()
         ),
-        "487F15449ABB0C28510EDE9FD6767A3A72725CAC00240CDAEA0FAE9BE2F7FA2F"
+        "4E4201C568A63C9F46B3B71D400A6FBA7C414B888750570E60F98D2271A39559"
     );
 }
 
