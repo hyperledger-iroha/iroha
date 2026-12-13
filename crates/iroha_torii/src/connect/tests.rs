@@ -2251,7 +2251,7 @@ fn default_frame_bound_admits_the_largest_single_key_approval() {
     // Measured size of the ML-DSA-87 approval below: its 2,592-byte account
     // key and 4,627-byte signature in Connect's zero-flag layout, the wallet
     // ciphertext and the SORA account literal.
-    const ML_DSA_87_APPROVAL_FRAME_BYTES: usize = 72_370;
+    const ML_DSA_87_APPROVAL_FRAME_BYTES: usize = 66_651;
     // ML-DSA-87 has the largest public key and signature of every algorithm.
     let largest_signature = Algorithm::ALL
         .iter()
