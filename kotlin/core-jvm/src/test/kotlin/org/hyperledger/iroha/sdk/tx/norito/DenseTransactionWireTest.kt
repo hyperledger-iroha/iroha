@@ -6,6 +6,7 @@ import org.bouncycastle.crypto.params.Ed25519PublicKeyParameters
 import org.bouncycastle.crypto.signers.Ed25519Signer as BcEd25519Signer
 import org.hyperledger.iroha.sdk.address.AccountAddress
 import org.hyperledger.iroha.sdk.address.AccountAddressException
+import org.hyperledger.iroha.sdk.address.AccountIdBytes
 import org.hyperledger.iroha.sdk.core.model.InstructionBox
 import org.hyperledger.iroha.sdk.core.model.DenseWirePayload
 import org.hyperledger.iroha.sdk.core.model.WirePayload
@@ -89,6 +90,8 @@ class DenseTransactionWireTest {
             // No nested instruction frame survives in the dense layout.
             assertEquals(-1, indexOf(signedBytes, NoritoHeader.MAGIC), "$name: nested Norito frame")
             val compactSigned = bareFrame(twin.signedBase64, "$name.signed")
+            val compact = NoritoCodec.decodeBare(compactSigned, SIGNED_WIRE, WireLayout.COMPACT)
+            assertContentEquals(compact.witnessKey, signed.witnessKey, "$name: twin witness")
             assertTrue(signedBytes.size < compactSigned.size, "$name: dense is smaller")
 
             // One layout's bytes are refused under the other, truncated or extended.
@@ -128,7 +131,7 @@ class DenseTransactionWireTest {
             assertFalse(payload.attachments.isPresent, "$name: attachments")
             val compact = NoritoCodec.decodeBare(bareFrame(twin.payloadBase64, "$name.payload"), PAYLOAD_WIRE, WireLayout.COMPACT)
             assertContentEquals(compact.networkId, payload.networkId, "$name: twin network_id")
-            assertContentEquals(compact.authorityKey, payload.authorityKey, "$name: twin authority")
+            assertContentEquals(compact.authorityId, payload.authorityId, "$name: twin authority")
             assertEquals(compact.creationTimeMs, payload.creationTimeMs)
             assertEquals(compact.timeToLiveMs, payload.timeToLiveMs)
             assertEquals(compact.nonce, payload.nonce)
@@ -156,7 +159,12 @@ class DenseTransactionWireTest {
             val compactHash = IrohaHash.prehash(bareFrame(twin.payloadBase64, "$name.payload"))
             assertNotEquals(fixture.signingHash, hex(compactHash), "$name: compact hash")
 
-            assertContentEquals(publicKey.encoded, payload.authorityKey, "$name: fixture authority key")
+            assertContentEquals(publicKey.encoded, signed.witnessKey, "$name: fixture authority key")
+            assertContentEquals(
+                AccountIdBytes.singleKey("ed25519", signed.witnessKey).bytes,
+                payload.authorityId,
+                "$name: witness binds payload authority",
+            )
             assertTrue(verify(publicKey, signingHash, signed.signature), "$name: dense signature")
             assertFalse(verify(publicKey, compactHash, signed.signature), "$name: dense signature over compact hash")
 
@@ -166,7 +174,11 @@ class DenseTransactionWireTest {
             assertContentEquals(signed.signature, signature, "$name: reproduced signature")
             assertContentEquals(
                 signedBytes,
-                NoritoCodec.encodeBare(SignedWire(signature, payloadBytes, Optional.empty()), SIGNED_WIRE, WireLayout.DENSE),
+                NoritoCodec.encodeBare(
+                    SignedWire(signature, payloadBytes, Optional.empty(), publicKey.encoded),
+                    SIGNED_WIRE,
+                    WireLayout.DENSE,
+                ),
                 "$name: reproduced signed transaction",
             )
         }
@@ -304,6 +316,7 @@ class DenseTransactionWireTest {
         val signature: ByteArray,
         val payload: ByteArray,
         val multisigSignatures: Optional<ByteArray>,
+        val witnessKey: ByteArray,
     )
 
     private class EnvelopeWire(val wireName: String, val payload: ByteArray)
@@ -325,7 +338,7 @@ class DenseTransactionWireTest {
 
     private class PayloadWire(
         val networkId: ByteArray,
-        val authorityKey: ByteArray,
+        val authorityId: ByteArray,
         val creationTimeMs: Long,
         val executable: ExecutableWire,
         val timeToLiveMs: Optional<Long>,
@@ -346,7 +359,8 @@ class DenseTransactionWireTest {
         private const val EXECUTABLE_BATCH = 4L
         private const val BATCH_ITEM_INSTRUCTION = 0L
         private const val BATCH_ITEM_CONTRACT_CALL = 1L
-        private const val ED25519_COMPACT_TAG = 0
+        private const val SINGLE_WITNESS_TAG = 0L
+        private const val ED25519_ALGORITHM_TAG = 0L
 
         private val TAG = NoritoAdapters.enumTag()
         private val HASH = NoritoAdapters.fixedBytes(32)
@@ -380,15 +394,38 @@ class DenseTransactionWireTest {
         private val RAW_FIELD = sized(REST)
         private val OPTIONAL_REST = sized(NoritoAdapters.option(REST))
 
+        /** The signing fixtures carry a single Ed25519 key in the fourth signed field. */
+        private val WITNESS = sized(object : TypeAdapter<ByteArray> {
+            private val algorithm = sized(TAG)
+            private val key = sized(NoritoAdapters.rawByteVecAdapter())
+
+            override fun encode(encoder: NoritoEncoder, value: ByteArray) {
+                TAG.encode(encoder, SINGLE_WITNESS_TAG)
+                algorithm.encode(encoder, ED25519_ALGORITHM_TAG)
+                key.encode(encoder, value)
+            }
+
+            override fun decode(decoder: NoritoDecoder): ByteArray {
+                require(TAG.decode(decoder) == SINGLE_WITNESS_TAG) { "fixture witness must be a single key" }
+                require(algorithm.decode(decoder) == ED25519_ALGORITHM_TAG) { "fixture key must be Ed25519" }
+                return key.decode(decoder).also { require(it.size == 32) { "invalid Ed25519 key length" } }
+            }
+        })
+
         private val SIGNED_WIRE = object : TypeAdapter<SignedWire> {
             override fun encode(encoder: NoritoEncoder, value: SignedWire) {
                 SIGNATURE.encode(encoder, value.signature)
                 RAW_FIELD.encode(encoder, value.payload)
                 OPTIONAL_REST.encode(encoder, value.multisigSignatures)
+                WITNESS.encode(encoder, value.witnessKey)
             }
 
-            override fun decode(decoder: NoritoDecoder): SignedWire =
-                SignedWire(SIGNATURE.decode(decoder), RAW_FIELD.decode(decoder), OPTIONAL_REST.decode(decoder))
+            override fun decode(decoder: NoritoDecoder): SignedWire = SignedWire(
+                SIGNATURE.decode(decoder),
+                RAW_FIELD.decode(decoder),
+                OPTIONAL_REST.decode(decoder),
+                WITNESS.decode(decoder),
+            )
         }
 
         /** The instruction envelope: `(wire_id, payload)`, a framed payload or a bare dense one. */
@@ -479,21 +516,7 @@ class DenseTransactionWireTest {
                     return hash.decode(decoder)
                 }
             })
-            private val authority = sized(object : TypeAdapter<ByteArray> {
-                private val key = sized(NoritoAdapters.byteVecAdapter())
-                override fun encode(encoder: NoritoEncoder, value: ByteArray) {
-                    TAG.encode(encoder, 0)
-                    key.encode(encoder, byteArrayOf(ED25519_COMPACT_TAG.toByte()) + value)
-                }
-                override fun decode(decoder: NoritoDecoder): ByteArray {
-                    require(TAG.decode(decoder) == 0L) { "fixture authority must be a single key" }
-                    val compactKey = key.decode(decoder)
-                    require(compactKey.size == 33 && compactKey[0].toInt() == ED25519_COMPACT_TAG) {
-                        "fixture authority must be an Ed25519 key"
-                    }
-                    return compactKey.copyOfRange(1, compactKey.size)
-                }
-            })
+            private val authority = sized(NoritoAdapters.rawByteVecAdapter())
             private val creationTimeMs = sized(NoritoAdapters.uint(64))
             private val executable = sized(EXECUTABLE)
             private val timeToLiveMs = sized(NoritoAdapters.option(NoritoAdapters.uint(64)))
@@ -501,7 +524,7 @@ class DenseTransactionWireTest {
 
             override fun encode(encoder: NoritoEncoder, value: PayloadWire) {
                 networkId.encode(encoder, value.networkId)
-                authority.encode(encoder, value.authorityKey)
+                authority.encode(encoder, value.authorityId)
                 creationTimeMs.encode(encoder, value.creationTimeMs)
                 executable.encode(encoder, value.executable)
                 timeToLiveMs.encode(encoder, value.timeToLiveMs)
