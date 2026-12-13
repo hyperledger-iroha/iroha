@@ -1004,11 +1004,8 @@ fn local_refusal_create_trigger_with_a_self_limited_instruction_traps_on_every_n
     assert!(host.queued.is_empty());
 }
 
-// B8 (rulings 16 and 17): the host's JSON readers decode nested frames. A frame declaring a
-// length between two nodes' configured archive caps completes a different error on each
-// (`ArchiveLengthExceeded` naming the narrow cap; the length mismatch under the wide one). The
-// syscall commits the site's trap code, not the error, so both nodes record the same trap and
-// queue nothing. The configured cap is process-wide: the two caps run in an isolated child.
+// A nested short frame has the same length mismatch and trap at either configured ceiling.
+// Only the isolated child changes the process-wide setting.
 #[test]
 fn local_refusal_create_trigger_under_two_archive_ceilings_traps_alike() {
     const EXACT: &str = "smartcontracts::ivm::host::tests::local_refusal_create_trigger_under_two_archive_ceilings_traps_alike";
@@ -1066,21 +1063,12 @@ fn local_refusal_create_trigger_under_two_archive_ceilings_traps_alike() {
     let narrow = at(NARROW);
     let wide = at(WIDE);
     norito::core::set_max_archive_len(before);
-    assert!(
-        matches!(
-            narrow.0,
-            norito::json::Error::DecodeResource(
-                norito::core::DecodeResourceError::ArchiveLengthExceeded { length, limit }
-            ) if length == NARROW + 1 && limit == NARROW
-        ),
-        "{:?}",
-        narrow.0
-    );
-    assert!(
-        matches!(&wide.0, norito::json::Error::Message(text) if text == "length mismatch"),
-        "{:?}",
-        wide.0
-    );
+    for error in [&narrow.0, &wide.0] {
+        assert!(
+            matches!(error, norito::json::Error::Message(text) if text == "length mismatch"),
+            "{error:?}"
+        );
+    }
     assert_eq!(format!("{:?}", narrow.1), format!("{:?}", wide.1));
     assert_eq!((narrow.2, wide.2), (0, 0));
     assert_completed_trap!(narrow.1, VmTrap::DecodeError);

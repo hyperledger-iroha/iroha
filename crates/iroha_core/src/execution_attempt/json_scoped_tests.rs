@@ -367,12 +367,9 @@ fn json_refusal_of_a_live_local_scope_or_the_allocator_still_defers() {
     assert!(parse().is_ok());
 }
 
-// B10 (review F1): Norito checks the configured archive cap before it knows that the declared
-// payload exists, so a short frame can declare any length. Deferring that refusal would let one
-// literal stall every node that runs the same cap (the default included); it stays a completed
-// error, and a node with a wider cap completes a length mismatch.
+// A short frame cannot establish a configured ceiling refusal, even under a live observer.
 #[test]
-fn json_frame_declaring_a_length_above_the_archive_cap_is_a_verdict() {
+fn short_json_frame_declaring_a_length_above_the_archive_cap_is_a_verdict() {
     use base64::Engine as _;
     use iroha_data_model::prelude::{InstructionBox, Level, Log};
     let mut frame =
@@ -386,51 +383,21 @@ fn json_frame_declaring_a_length_above_the_archive_cap_is_a_verdict() {
         base64::engine::general_purpose::STANDARD.encode(&frame)
     );
     let parse = || norito::json::from_str::<InstructionBox>(&literal).unwrap_err();
-    let error = parse();
-    assert!(
-        matches!(
-            &error,
-            norito::json::Error::DecodeResource(
-                norito::core::DecodeResourceError::ArchiveLengthExceeded { length, limit }
-            ) if *length == declared && *limit == cap
-        ),
-        "{error:?}"
-    );
-    let resource = norito::core::DecodeResourceError::ArchiveLengthExceeded {
-        length: declared,
-        limit: cap,
-    };
-    assert!(matches!(
-        super::json_decode_attempt_error(error, std::convert::identity),
-        ExecutionAttemptError::Rejected(norito::json::Error::DecodeResource(found))
-            if found == resource
-    ));
-    let observed = norito::core::classify_decode_attempt(|| {
-        Ok::<_, norito::Error>(super::json_decode_attempt_error(
-            parse(),
-            std::convert::identity,
-        ))
-    })
-    .unwrap();
-    // The verdict carries this node's archive cap refusal, not some other cause or ceiling.
-    let ExecutionAttemptError::Rejected(observed) = observed else {
-        panic!("an observer adopted a completed refusal: {observed:?}");
-    };
-    assert_eq!(
-        observed.into_core_error().decode_resource_error(),
-        Some(resource)
-    );
+    let classify = || super::json_decode_attempt_error(parse(), std::convert::identity);
+    let observed =
+        norito::core::classify_decode_attempt(|| Ok::<_, norito::Error>(classify())).unwrap();
     let unrelated = norito::DecodeLimits::new(usize::MAX, usize::MAX, usize::MAX, usize::MAX, 64);
-    let enclosed = norito::with_decode_limits_scope(unrelated, || {
-        super::json_decode_attempt_error(parse(), std::convert::identity)
-    });
-    let ExecutionAttemptError::Rejected(enclosed) = enclosed else {
-        panic!("an unrelated live scope adopted a completed refusal: {enclosed:?}");
-    };
-    assert_eq!(
-        enclosed.into_core_error().decode_resource_error(),
-        Some(resource)
-    );
+    let enclosed = norito::with_decode_limits_scope(unrelated, classify);
+    for result in [classify(), observed, enclosed] {
+        assert!(
+            matches!(
+                &result,
+                ExecutionAttemptError::Rejected(norito::json::Error::Message(text))
+                    if text == "length mismatch"
+            ),
+            "{result:?}"
+        );
+    }
 }
 
 // B10 (review F7): account-address refusals use the one rule. The allocator now defers as
@@ -462,14 +429,8 @@ fn account_address_refusal_follows_the_norito_rule() {
     assert_eq!(reason(AccountAddressError::UnsupportedAddressFormat), None);
 }
 
-// B10 (review F1, rulings 16 and 17): one frame literal under two fixed configured archive caps.
-// The frame declares one byte more than the narrow cap and carries almost none of it, so the
-// narrow node completes `ArchiveLengthExceeded` and the wide node the length mismatch. Each
-// edited caller gets the errors these bytes produce: the grant reader parses them itself; the
-// trigger-argument, SNS, literal and pattern handlers are the functions production calls (their
-// production inputs cannot reach the cap; see the B10 message). No caller defers on either cap,
-// and the grant, literal and pattern answers are identical. A caller reverted to the rule before
-// B10 defers on the narrow cap only, which the first assertion reports by caller.
+// The same short frame must give every caller byte-identical results under both ceilings.
+// A complete frame exceeding only the configured ceiling must defer and retry unchanged.
 #[test]
 fn two_archive_ceilings_complete_a_short_frame_without_deferral() {
     const EXACT: &str =
@@ -492,6 +453,22 @@ fn two_archive_ceilings_complete_a_short_frame_without_deferral() {
     let mut frame =
         norito::encode_canonical(&InstructionBox::from(Log::new(Level::INFO, "a".to_owned())))
             .expect("canonical instruction frame");
+    let before = norito::core::max_archive_len();
+    let valid = format!(
+        "\"{}\"",
+        base64::engine::general_purpose::STANDARD.encode(&frame)
+    );
+    let payload_len = norito::core::Header::read(frame.as_slice()).unwrap().length;
+    norito::core::set_max_archive_len(payload_len - 1);
+    let error = norito::json::from_str::<InstructionBox>(&valid).unwrap_err();
+    assert!(matches!(
+        super::json_decode_attempt_error(error, std::convert::identity),
+        ExecutionAttemptError::Deferred(reason)
+            if reason.reason() == ExecutionDeferral::ActiveMemoryCapacity
+    ));
+    norito::core::set_max_archive_len(payload_len);
+    assert!(norito::json::from_str::<InstructionBox>(&valid).is_ok());
+    norito::core::set_max_archive_len(before);
     frame[23..31].copy_from_slice(&declared.to_le_bytes());
     let literal = format!(
         "\"{}\"",
@@ -534,17 +511,13 @@ fn two_archive_ceilings_complete_a_short_frame_without_deferral() {
         let pattern = format!("{:?}", crate::queue::account_pattern_refusal(address()));
         (parse(), grant, trigger, sns, alias_path, pattern)
     };
-    let before = norito::core::max_archive_len();
     let narrow = at(NARROW);
     let wide = at(WIDE);
     norito::core::set_max_archive_len(before);
     let callers = [
         ("executor read_permission_payload", narrow.1 == wide.1),
-        ("state trigger_args_json_refusal", narrow.2.0 == wide.2.0),
-        (
-            "alias alias_permission_json_refusal",
-            narrow.3.0 == wide.3.0,
-        ),
+        ("state trigger_args_json_refusal", narrow.2 == wide.2),
+        ("alias alias_permission_json_refusal", narrow.3 == wide.3),
         ("block account_literal_refusal", narrow.4 == wide.4),
         ("router account_pattern_refusal", narrow.5 == wide.5),
     ];
@@ -562,31 +535,16 @@ fn two_archive_ceilings_complete_a_short_frame_without_deferral() {
     assert_eq!(narrow.4, "Ok(())");
     assert_eq!(narrow.5, "Ok(false)");
     assert_eq!((narrow.2.0, narrow.3.0), ("rejected", "internal"));
-    // The two errors the frame produces.
-    let narrow_text = format!("archive length {declared} exceeds limit {NARROW}");
-    assert!(matches!(
-        &narrow.0,
-        norito::json::Error::DecodeResource(
-            norito::core::DecodeResourceError::ArchiveLengthExceeded { length, limit }
-        ) if *length == declared && *limit == NARROW
-    ));
-    assert_eq!(narrow.0.to_string(), narrow_text);
-    assert!(matches!(&wide.0, norito::json::Error::Message(text) if text == "length mismatch"));
-    // TODO(B16): the completed internal texts still name the narrow node's cap. Norito checks
-    // that cap before the payload's existence; once it checks existence first, both caps report
-    // the length mismatch and these pins change to one value.
-    let internal = |text: &str| {
-        norito::encode_canonical(&ValidationFail::InternalError(text.to_owned()))
-            .expect("encodable rejection")
-    };
-    assert_eq!(narrow.2.1, internal(&narrow_text));
-    assert_eq!(wide.2.1, internal("length mismatch"));
+    for error in [&narrow.0, &wide.0] {
+        assert!(matches!(error, norito::json::Error::Message(text) if text == "length mismatch"));
+    }
     assert_eq!(
-        narrow.3.1,
-        format!("exact alias permission cannot be encoded: {narrow_text}")
+        narrow.2.1,
+        norito::encode_canonical(&ValidationFail::InternalError("length mismatch".to_owned()))
+            .expect("encodable rejection")
     );
     assert_eq!(
-        wide.3.1,
+        narrow.3.1,
         "exact alias permission cannot be encoded: length mismatch"
     );
 }

@@ -253,9 +253,9 @@ storage on success or malformed-frame errors. They share the existing bare-frame
 header/CRC writer; the V1 bytes do not change. Validation rejects the wrong schema,
 flags, compression, length, padding, checksum, truncation or suffix. Input buffer
 alignment is irrelevant because returned bytes are borrowed without archived
-casts, typed deserialization or a decoder-budget allocation. The exact fixed
-length admitted at construction is retained; these operations do not renegotiate
-ambient flags or a later global archive limit.
+casts, typed deserialization or a decoder-budget allocation. Both operations
+retain the fixed layout and ignore ambient flags. A slice read also checks the
+current configured ceiling after validating the complete frame.
 
 The schema owner still defines and validates the fixed fields, discriminants and
 reserved bytes. This API does not infer that schema from a payload or accept a
@@ -564,6 +564,23 @@ decoded graph with `native_resource_names_state_decode_limits`, preserves strict
 enclosing budgets, and requires the decoded value to re-encode to the exact frame.
 The default archive ceiling for other readers remains 64 MiB.
 
+Slice decoders validate the envelope before refusing the configured ceiling.
+They check the schema and layout available to the reader, the payload's exact
+extent, allowed alignment padding and checksum. Compressed slices charge their
+expansion against the frame-derived allowance or the caller's explicit decode
+budget first. A zstd frame must expand to exactly the declared size, consume
+the entire compressed body and match the checksum. Above the configured
+ceiling the decoder hashes chunks in a fixed buffer without retaining the
+expanded payload. A missing payload, damaged frame or excessive expansion
+therefore has the same error at different configured ceilings.
+
+Only a verified envelope can produce `ConfiguredArchiveLimit`. This local
+refusal survives nested binary and JSON decoding and defers execution.
+The envelope check makes no claim about the payload's type-specific semantics.
+A stream cannot establish that the payload exists before admitting a read.
+It reports `ArchiveLengthExceeded` for an excessive declaration. That
+error also denotes explicit per-call bounds and encoder size checks and
+cannot authorize a local retry.
 
 Archive byte limits do not bound collection reservations: an eight-byte
 sequence header can advertise an element count far larger than the containing
@@ -627,8 +644,9 @@ original error after inner decoder scopes unwind. The hidden
 sequence, cumulative element or allocation ceiling to match a surviving scope.
 A decode-budget nesting refusal also requires an exact surviving caller depth
 that is narrower than `MAX_VALUE_NESTING_DEPTH`. An unrelated wider scope cannot
-turn an inner format limit into local pressure; the global archive cap and
-canonical nesting ceiling remain format rejections. This query
+turn an inner format limit into local pressure. A validated archive-cap
+refusal needs no surviving scope. Canonical nesting, explicit archive bounds
+and unverified stream declarations remain terminal. This query
 adds no wire data, allocation owner or release notification, and does not retry
 the decoder.
 
@@ -646,8 +664,8 @@ values are dropped by that same slot, without adding allocation charges.
 
 Canonical artifact admission uses `decode_canonical_for_admission` for the complete
 single decode and exact canonical-byte comparison. Its opaque result distinguishes
-a decoder-reported allocator failure, an original enclosing admission-budget refusal, and invalid
-input. Canonical/default/schema budgets are checked before enclosing operational budgets
+a decoder-reported allocator failure, a local ceiling refusal (an enclosing
+admission budget or a verified archive cap), and invalid input. Canonical/default/schema budgets are checked before enclosing operational budgets
 at each resource check. The original emitting layer, counter family and process-unique
 observer root/boundary are carried privately in the Rust error, so equal numeric ceilings,
 cumulative consumption and nested attempts do not guess provenance. Direct JSON parsers

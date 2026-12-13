@@ -2309,6 +2309,7 @@ pub mod extractors {
             Error::UnsupportedMinorVersion { .. } => "unsupported_minor_version",
             Error::UnsupportedCompression { .. } => "unsupported_compression",
             Error::LengthMismatch => "length_mismatch",
+            Error::ConfiguredArchiveLimit(_) => "configured_archive_limit",
             Error::ArchiveLengthExceeded { .. } => "archive_length_exceeded",
             Error::ChecksumMismatch => "checksum_mismatch",
             Error::SchemaMismatch => "schema_mismatch",

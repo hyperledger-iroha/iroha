@@ -114,7 +114,7 @@ impl Drop for Scope {
 pub enum DecodeAttemptErrorKind {
     /// The decoder reported `AllocationFailed`; no allocation-pool release owner exists here.
     Allocator,
-    /// The original attempt's enclosing admission budget refused the operation.
+    /// The caller's admission budget or the configured ceiling on a validated slice refused it.
     EnclosingLimit,
     /// Invalid bytes, a protocol limit, or an error without current-attempt provenance.
     Invalid,
@@ -137,7 +137,8 @@ impl DecodeAttemptError {
 
     /// Whether a decode limit that was already live when this attempt began refused it.
     ///
-    /// That is a caller's scope ([`DecodeAttemptErrorKind::EnclosingLimit`]) or a limit an
+    /// That is the configured ceiling on a validated slice, a caller's scope
+    /// ([`DecodeAttemptErrorKind::EnclosingLimit`]), or a limit an
     /// enclosing decoder of the same root installed, such as the canonical budget of the frame
     /// that carries the bytes this attempt reads. [`Self::kind`] reports the latter as
     /// [`DecodeAttemptErrorKind::Invalid`]: it is a verdict about the enclosing decoder's input,
@@ -175,6 +176,9 @@ impl DecodeAttemptError {
             (DecodeAttemptErrorKind::EnclosingLimit, Error::ScopedDecodeResource(original)) => {
                 LocalRefusal::Enclosing(original.clone())
             }
+            (DecodeAttemptErrorKind::EnclosingLimit, Error::ConfiguredArchiveLimit(original)) => {
+                LocalRefusal::Archive(*original)
+            }
             _ => return None,
         };
         Some(DecodeLocalRefusal { original })
@@ -193,6 +197,9 @@ impl DecodeAttemptError {
             (DecodeAttemptErrorKind::EnclosingLimit, Error::ScopedDecodeResource(original)) => {
                 LocalRefusal::Enclosing(original)
             }
+            (DecodeAttemptErrorKind::EnclosingLimit, Error::ConfiguredArchiveLimit(original)) => {
+                LocalRefusal::Archive(original)
+            }
             (kind, error) => {
                 return Err(Self {
                     error,
@@ -210,7 +217,7 @@ impl DecodeAttemptError {
 pub enum DecodeLocalRefusalKind {
     /// The decoder reported an allocator failure with the original byte demand.
     Allocator,
-    /// The captured original enclosing admission budget refused the operation.
+    /// A caller's budget or the configured ceiling on a validated slice refused it.
     EnclosingLimit,
 }
 
@@ -231,6 +238,7 @@ pub struct DecodeLocalRefusal {
 enum LocalRefusal {
     Allocator { bytes: u64 },
     Enclosing(ScopedDecodeResourceError),
+    Archive(super::ArchiveLimitRefusal),
 }
 
 impl DecodeLocalRefusal {
@@ -239,7 +247,9 @@ impl DecodeLocalRefusal {
     pub const fn kind(&self) -> DecodeLocalRefusalKind {
         match &self.original {
             LocalRefusal::Allocator { .. } => DecodeLocalRefusalKind::Allocator,
-            LocalRefusal::Enclosing(_) => DecodeLocalRefusalKind::EnclosingLimit,
+            LocalRefusal::Enclosing(_) | LocalRefusal::Archive(_) => {
+                DecodeLocalRefusalKind::EnclosingLimit
+            }
         }
     }
 
@@ -248,7 +258,7 @@ impl DecodeLocalRefusal {
     pub const fn allocation_bytes(&self) -> Option<u64> {
         match &self.original {
             LocalRefusal::Allocator { bytes } => Some(*bytes),
-            LocalRefusal::Enclosing(_) => None,
+            LocalRefusal::Enclosing(_) | LocalRefusal::Archive(_) => None,
         }
     }
 
@@ -260,6 +270,9 @@ impl DecodeLocalRefusal {
                 DecodeResourceError::AllocationFailed { bytes: *bytes }
             }
             LocalRefusal::Enclosing(original) => original.resource(),
+            LocalRefusal::Archive(original) => {
+                DecodeResourceError::ConfiguredArchiveLimit(*original)
+            }
         }
     }
 
@@ -269,6 +282,7 @@ impl DecodeLocalRefusal {
         match self.original {
             LocalRefusal::Allocator { bytes } => Error::AllocationFailed { bytes },
             LocalRefusal::Enclosing(original) => Error::ScopedDecodeResource(original),
+            LocalRefusal::Archive(original) => Error::ConfiguredArchiveLimit(original),
         }
     }
 }
@@ -283,6 +297,7 @@ impl std::error::Error for DecodeLocalRefusal {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match &self.original {
             LocalRefusal::Enclosing(original) => Some(original),
+            LocalRefusal::Archive(original) => Some(original),
             LocalRefusal::Allocator { .. } => None,
         }
     }
@@ -513,6 +528,7 @@ pub(super) fn observe<R>(body: impl FnOnce() -> R) -> R {
 pub(super) fn capture(error: Error) -> DecodeAttemptError {
     let (kind, enclosing_layer) = match &error {
         Error::AllocationFailed { .. } => (DecodeAttemptErrorKind::Allocator, false),
+        Error::ConfiguredArchiveLimit(_) => (DecodeAttemptErrorKind::EnclosingLimit, true),
         Error::ScopedDecodeResource(origin) => OBSERVER.with(|slot| {
             let observer = slot.borrow();
             let observer = observer

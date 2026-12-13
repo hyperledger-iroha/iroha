@@ -9243,18 +9243,7 @@ where
 }
 /// Deserialize an object from a stream, validating header and checksum without
 /// buffering the entire input.
-pub fn deserialize_stream<R: Read, T>(reader: R) -> Result<T, Error>
-where
-    T: NoritoSerialize,
-    for<'de> T: NoritoDeserialize<'de>,
-{
-    deserialize_stream_with_window(reader, None)
-}
-
-fn deserialize_stream_with_window<R: Read, T>(
-    mut reader: R,
-    window_log_max: Option<u32>,
-) -> Result<T, Error>
+pub fn deserialize_stream<R: Read, T>(mut reader: R) -> Result<T, Error>
 where
     T: NoritoSerialize,
     for<'de> T: NoritoDeserialize<'de>,
@@ -9269,65 +9258,36 @@ where
     // Set decode flags for this stream
     let _guard = core::DecodeFlagsGuard::enter(header.layout_code());
     core::reserve_decode_allocation(payload_len)?;
+    if header.compression == Compression::Zstd {
+        // The reader already checked its unverified declaration before the allocation charge.
+        #[cfg(feature = "compression")]
+        return decode_payload_exact(&core::read_zstd_payload(reader, &header, None, u64::MAX)?);
+        #[cfg(not(feature = "compression"))]
+        return Err(std::io::Error::other("compression support disabled").into());
+    }
     let mut payload = Vec::new();
     payload
         .try_reserve_exact(payload_len)
         .map_err(|_| Error::AllocationFailed {
-            bytes: u64::try_from(payload_len).unwrap_or(u64::MAX),
+            bytes: header.length,
         })?;
-    match header.compression {
-        Compression::None => {
-            let mut buf = [0u8; 64 * 1024];
-            let padding = core::payload_padding_for::<T>(header.layout_code());
-            if padding != 0 {
-                core::stream::skip_padding(&mut reader, padding)?;
-            }
-            let mut remaining = payload_len;
-            while remaining > 0 {
-                let chunk = remaining.min(buf.len());
-                let read = reader.read(&mut buf[..chunk])?;
-                if read == 0 {
-                    return Err(Error::LengthMismatch);
-                }
-                payload.extend_from_slice(&buf[..read]);
-                remaining -= read;
-            }
-            if reader.read(&mut [0u8; 1])? != 0 {
-                return Err(Error::LengthMismatch);
-            }
+    let mut buf = [0u8; 64 * 1024];
+    let padding = core::payload_padding_for::<T>(header.layout_code());
+    if padding != 0 {
+        core::stream::skip_padding(&mut reader, padding)?;
+    }
+    let mut remaining = payload_len;
+    while remaining > 0 {
+        let chunk = remaining.min(buf.len());
+        let read = reader.read(&mut buf[..chunk])?;
+        if read == 0 {
+            return Err(Error::LengthMismatch);
         }
-        Compression::Zstd => {
-            #[cfg(feature = "compression")]
-            {
-                let mut decoder = zstd::Decoder::new(reader)?.single_frame();
-                if let Some(log) = window_log_max {
-                    decoder.window_log_max(log)?;
-                }
-                let mut buf = [0u8; 64 * 1024];
-                let mut remaining = payload_len;
-                while remaining > 0 {
-                    let chunk = remaining.min(buf.len());
-                    let read = decoder.read(&mut buf[..chunk])?;
-                    if read == 0 {
-                        return Err(Error::LengthMismatch);
-                    }
-                    payload.extend_from_slice(&buf[..read]);
-                    remaining -= read;
-                }
-                if decoder.read(&mut [0u8; 1])? != 0 {
-                    return Err(Error::LengthMismatch);
-                }
-                let mut compressed = decoder.finish();
-                if compressed.read(&mut [0u8; 1])? != 0 {
-                    return Err(Error::LengthMismatch);
-                }
-            }
-            #[cfg(not(feature = "compression"))]
-            {
-                let _ = (reader, window_log_max);
-                return Err(std::io::Error::other("compression support disabled").into());
-            }
-        }
+        payload.extend_from_slice(&buf[..read]);
+        remaining -= read;
+    }
+    if reader.read(&mut [0u8; 1])? != 0 {
+        return Err(Error::LengthMismatch);
     }
     let crc = core::hardware_crc64(&payload);
     if crc != header.checksum {
@@ -9356,13 +9316,30 @@ fn checked_frame_payload<'a, T: NoritoSerialize>(
     bytes: &'a [u8],
     header: &core::Header,
 ) -> Result<&'a [u8], Error> {
-    checked_frame_payload_with_archive_limit::<T>(bytes, header, core::max_archive_len())
+    let payload = validate_frame_payload::<T>(bytes, header)?;
+    core::check_validated_archive_limit(header.length, core::max_archive_len())?;
+    Ok(payload)
 }
 
 fn checked_frame_payload_with_archive_limit<'a, T: NoritoSerialize>(
     bytes: &'a [u8],
     header: &core::Header,
     archive_limit: u64,
+) -> Result<&'a [u8], Error> {
+    let payload = validate_frame_payload::<T>(bytes, header)?;
+    let limit = archive_limit.min(usize::MAX as u64);
+    if header.length > limit {
+        return Err(Error::ArchiveLengthExceeded {
+            length: header.length,
+            limit,
+        });
+    }
+    Ok(payload)
+}
+
+fn validate_frame_payload<'a, T: NoritoSerialize>(
+    bytes: &'a [u8],
+    header: &core::Header,
 ) -> Result<&'a [u8], Error> {
     if header.compression != Compression::None {
         return Err(Error::unsupported_compression_with(
@@ -9373,17 +9350,7 @@ fn checked_frame_payload_with_archive_limit<'a, T: NoritoSerialize>(
     if header.schema != norito::schema::identity::frame_hash::<T>() {
         return Err(Error::SchemaMismatch);
     }
-    let limit = archive_limit.min(usize::MAX as u64);
-    if header.length > limit {
-        return Err(Error::ArchiveLengthExceeded {
-            length: header.length,
-            limit,
-        });
-    }
-    let payload_len = usize::try_from(header.length).map_err(|_| Error::ArchiveLengthExceeded {
-        length: header.length,
-        limit,
-    })?;
+    let payload_len = core::len_u64_to_usize(header.length)?;
     let padding = core::payload_padding_for::<T>(header.layout_code());
     let slice = bytes
         .get(core::Header::SIZE..)
@@ -9525,18 +9492,11 @@ where
     T: NoritoSerialize,
     for<'de> T: NoritoDeserialize<'de>,
 {
-    use std::io::Cursor;
-    let mut cursor = Cursor::new(bytes);
-    let header = core::Header::read(&mut cursor)?;
-    if header.compression == Compression::None {
-        return decode_from_uncompressed_bytes::<T>(bytes, header);
+    let header = core::Header::read(bytes)?;
+    match header.compression {
+        Compression::None => decode_from_uncompressed_bytes::<T>(bytes, header),
+        Compression::Zstd => decode_from_zstd_slice::<T>(bytes, header, None),
     }
-    let mut cursor = Cursor::new(bytes);
-    let value = deserialize_stream(&mut cursor)?;
-    if cursor.position() != bytes.len() as u64 {
-        return Err(Error::LengthMismatch);
-    }
-    Ok(value)
 }
 /// Decode a Norito archive with explicit per-value and cumulative resource limits.
 ///

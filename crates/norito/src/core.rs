@@ -252,7 +252,9 @@ pub fn max_archive_len() -> u64 {
         .load(Ordering::Relaxed)
         .min(usize::MAX as u64)
 }
-/// Convert a header-declared length into a `usize`, enforcing the configured cap.
+/// Convert an unverified stream declaration or an encoder's size. A stream cannot prove the
+/// declared bytes exist before allocating. Its early refusal therefore grants no retry authority.
+/// Slice decoders must use `len_u64_to_usize` and validate the envelope before checking the cap.
 pub(crate) fn payload_len_to_usize(length: u64) -> Result<usize, Error> {
     let limit = max_archive_len();
     if length > limit {
@@ -1222,12 +1224,16 @@ pub fn active_decode_limits_remaining() -> Option<DecodeLimits> {
 /// Check whether an original decoder error names a still-active resource ceiling.
 ///
 /// Call this after the inner decoder's scopes have unwound and before projecting the error.
-/// A wider surviving scope cannot claim an inner format limit. The global archive cap and
-/// canonical nesting limits are not local capacity refusals. A narrower caller's decode-budget
+/// A wider surviving scope cannot claim an inner format limit. A validated slice above this
+/// node's configured ceiling is local even without an enclosing scope. An unverified stream
+/// declaration and canonical nesting limits are format errors. A narrower caller's decode-budget
 /// depth is local only while that exact ceiling survives. This does not supply an allocation-pool
 /// owner or a release notification.
 #[doc(hidden)]
 pub fn decode_error_matches_active_limits(error: &Error) -> bool {
+    if matches!(error, Error::ConfiguredArchiveLimit(_)) {
+        return true;
+    }
     if let Error::ScopedDecodeResource(origin) = error {
         return origin.matches_enclosing_scope();
     }
@@ -4130,6 +4136,28 @@ impl Compression {
         }
     }
 }
+/// A fully validated frame exceeded this node's configured archive ceiling.
+///
+/// Only the slice validator can construct this report. A length and a limit alone
+/// cannot establish that any payload exists.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+#[error("validated archive length {length} exceeds configured limit {limit}")]
+pub struct ArchiveLimitRefusal {
+    length: u64,
+    limit: u64,
+}
+
+/// Use only after checking the complete frame, including its expanded length and checksum.
+pub(crate) fn check_validated_archive_limit(length: u64, limit: u64) -> Result<(), Error> {
+    if length > limit {
+        return Err(Error::ConfiguredArchiveLimit(ArchiveLimitRefusal {
+            length,
+            limit,
+        }));
+    }
+    Ok(())
+}
+
 /// Errors returned during serialization and deserialization.
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -4154,7 +4182,10 @@ pub enum Error {
     /// Stored length does not match data size.
     #[error("length mismatch")]
     LengthMismatch,
-    /// Archive length exceeds the supported limit for this build.
+    /// A validated slice exceeds the configured ceiling on this node.
+    #[error(transparent)]
+    ConfiguredArchiveLimit(ArchiveLimitRefusal),
+    /// An explicit archive bound, encoder size or unverified stream declaration exceeded its limit.
     #[error("archive length {length} exceeds limit {limit}")]
     ArchiveLengthExceeded { length: u64, limit: u64 },
     /// A decoded sequence declares more elements than the active decode scope permits.
@@ -4268,7 +4299,9 @@ pub enum Error {
 /// reconstruct [`Error`] at a nested codec boundary. It is not a wire type.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DecodeResourceError {
-    /// Archive byte length exceeds the admitted limit.
+    /// A validated slice exceeds the configured ceiling on this node.
+    ConfiguredArchiveLimit(ArchiveLimitRefusal),
+    /// Archive byte length exceeds an explicit bound or a stream's early allocation limit.
     ArchiveLengthExceeded {
         /// Declared archive byte length.
         length: u64,
@@ -4322,6 +4355,9 @@ pub enum DecodeResourceError {
 impl From<DecodeResourceError> for Error {
     fn from(error: DecodeResourceError) -> Self {
         match error {
+            DecodeResourceError::ConfiguredArchiveLimit(original) => {
+                Self::ConfiguredArchiveLimit(original)
+            }
             DecodeResourceError::ArchiveLengthExceeded { length, limit } => {
                 Self::ArchiveLengthExceeded { length, limit }
             }
@@ -4395,6 +4431,9 @@ impl Error {
     #[must_use]
     pub const fn decode_resource_error(&self) -> Option<DecodeResourceError> {
         Some(match *self {
+            Self::ConfiguredArchiveLimit(original) => {
+                DecodeResourceError::ConfiguredArchiveLimit(original)
+            }
             Self::ArchiveLengthExceeded { length, limit } => {
                 DecodeResourceError::ArchiveLengthExceeded { length, limit }
             }
@@ -8075,6 +8114,61 @@ fn validate_zstd_stream(compressed: &[u8]) -> Result<(), Error> {
     }
     Ok(())
 }
+/// Validate one complete compressed frame after charging its expansion budget. Above the
+/// configured ceiling, consume the same decoder into a fixed buffer and hash incrementally.
+/// Only a complete expansion of the right length and checksum may report a local refusal.
+#[cfg(feature = "compression")]
+pub(crate) fn read_zstd_payload<R: Read>(
+    reader: R,
+    header: &Header,
+    window_log_max: Option<u32>,
+    limit: u64,
+) -> Result<Vec<u8>, Error> {
+    let payload_len = len_u64_to_usize(header.length)?;
+    let mut payload = Vec::new();
+    let mut digest = Crc64Digest::new();
+    let retain = header.length <= limit;
+    if retain {
+        payload
+            .try_reserve_exact(payload_len)
+            .map_err(|_| Error::AllocationFailed {
+                bytes: header.length,
+            })?;
+    }
+    let mut decoder = zstd::Decoder::new(reader)?.single_frame();
+    if let Some(log) = window_log_max {
+        decoder.window_log_max(log)?;
+    }
+    let mut buf = [0u8; 64 * 1024];
+    let mut remaining = payload_len;
+    while remaining > 0 {
+        let chunk = remaining.min(buf.len());
+        let read = decoder.read(&mut buf[..chunk])?;
+        if read == 0 {
+            return Err(Error::LengthMismatch);
+        }
+        if retain {
+            payload.extend_from_slice(&buf[..read]);
+        } else {
+            digest.write(&buf[..read]);
+        }
+        remaining -= read;
+    }
+    if decoder.read(&mut [0u8; 1])? != 0 || decoder.finish().read(&mut [0u8; 1])? != 0 {
+        return Err(Error::LengthMismatch);
+    }
+    let checksum = if retain {
+        crc64(&payload)
+    } else {
+        digest.sum64()
+    };
+    if checksum != header.checksum {
+        return Err(Error::ChecksumMismatch);
+    }
+    check_validated_archive_limit(header.length, limit)?;
+    Ok(payload)
+}
+
 /// Decompress bytes produced by [`to_compressed_bytes`].
 ///
 /// If the `gpu-compression` feature is enabled, decompression runs on the GPU
@@ -8092,29 +8186,49 @@ pub fn from_compressed_bytes<T: for<'de> NoritoDeserialize<'de>>(
     if header.schema != crate::schema::identity::frame_hash::<T>() {
         return Err(Error::SchemaMismatch);
     }
-    let payload_len = payload_len_to_usize(header.length)?;
+    let payload_len = len_u64_to_usize(header.length)?;
     let compressed = &bytes[Header::SIZE..];
     let payload = match header.compression {
         Compression::None => {
             let padding = payload_padding_for::<T>(header.layout_code());
             let trimmed = payload_without_leading_padding_exact(compressed, payload_len, padding)?;
-            trimmed.to_vec()
+            if crc64(trimmed) != header.checksum {
+                return Err(Error::ChecksumMismatch);
+            }
+            check_validated_archive_limit(header.length, max_archive_len())?;
+            let mut owned = Vec::new();
+            owned
+                .try_reserve_exact(payload_len)
+                .map_err(|_| Error::AllocationFailed {
+                    bytes: header.length,
+                })?;
+            owned.extend_from_slice(trimmed);
+            owned
         }
         Compression::Zstd => {
             #[cfg(feature = "compression")]
-            validate_zstd_stream(compressed)?;
-            #[cfg(all(feature = "compression", feature = "gpu-compression"))]
             {
-                gpu_zstd::decode_all(compressed, header.length)?
-            }
-            #[cfg(all(feature = "compression", not(feature = "gpu-compression")))]
-            {
-                let decoder = zstd::Decoder::new(compressed)?;
-                // Bound output to the declared payload length (+1 to detect overflow).
-                let mut out = Vec::with_capacity(payload_len);
-                let max_len = payload_len.saturating_add(1);
-                decoder.take(max_len as u64).read_to_end(&mut out)?;
-                out
+                with_decode_limits(crate::canonical_decode_limits(bytes.len()), || {
+                    reserve_decode_allocation(payload_len)
+                })?;
+                validate_zstd_stream(compressed)?;
+                let limit = max_archive_len();
+                #[cfg(feature = "gpu-compression")]
+                if header.length <= limit {
+                    let payload = gpu_zstd::decode_all(compressed, header.length)?;
+                    if payload.len() != payload_len {
+                        return Err(Error::LengthMismatch);
+                    }
+                    if crc64(&payload) != header.checksum {
+                        return Err(Error::ChecksumMismatch);
+                    }
+                    return Ok(ArchivedBox::from_payload(
+                        payload,
+                        header.schema,
+                        header.layout_code(),
+                    ));
+                }
+                read_zstd_payload(compressed, &header, None, limit)?
             }
             #[cfg(not(feature = "compression"))]
             {
@@ -8122,12 +8236,6 @@ pub fn from_compressed_bytes<T: for<'de> NoritoDeserialize<'de>>(
             }
         }
     };
-    if payload.len() != payload_len {
-        return Err(Error::LengthMismatch);
-    }
-    if crc64(&payload) != header.checksum {
-        return Err(Error::ChecksumMismatch);
-    }
     Ok(ArchivedBox::from_payload(
         payload,
         header.schema,
@@ -8165,12 +8273,13 @@ pub fn from_bytes<'a, T: NoritoDeserialize<'a>>(
     }
     let pos = cursor.position() as usize;
     let slice = &bytes[pos..];
-    let payload_len = payload_len_to_usize(header.length)?;
+    let payload_len = len_u64_to_usize(header.length)?;
     let padding = payload_padding_for::<T>(header.layout_code());
     let payload = payload_without_leading_padding_exact(slice, payload_len, padding)?;
     if crc64(payload) != header.checksum {
         return Err(Error::ChecksumMismatch);
     }
+    check_validated_archive_limit(header.length, max_archive_len())?;
     Ok(ArchivedFrame {
         payload,
         schema: header.schema,
@@ -8293,6 +8402,12 @@ fn validate_decode_consumption(bytes: &[u8], used: usize) -> Result<(), Error> {
 }
 /// Validate bytes and return an archive view over the payload slice.
 pub fn from_bytes_view<'a>(bytes: &'a [u8]) -> Result<ArchiveView<'a>, Error> {
+    let view = validate_archive_view(bytes)?;
+    check_validated_archive_limit(view.bytes.len() as u64, max_archive_len())?;
+    Ok(view)
+}
+
+fn validate_archive_view(bytes: &[u8]) -> Result<ArchiveView<'_>, Error> {
     let mut cursor = std::io::Cursor::new(bytes);
     let header = Header::read(&mut cursor)?;
     if header.compression != Compression::None {
@@ -8303,7 +8418,7 @@ pub fn from_bytes_view<'a>(bytes: &'a [u8]) -> Result<ArchiveView<'a>, Error> {
     }
     let pos = cursor.position() as usize;
     let slice = &bytes[pos..];
-    let payload_len = payload_len_to_usize(header.length)?;
+    let payload_len = len_u64_to_usize(header.length)?;
     // A dense frame has no padding; a minor-0 frame read without its type may
     // carry up to `MAX_HEADER_PADDING` zero bytes, checked by typed decoders.
     let max_padding = match header.layout() {
@@ -8337,13 +8452,14 @@ where
     T: crate::NoritoDeserialize<'a> + DecodeFromSlice<'a> + 'a,
 {
     let _state_guard = IsolatedDecodeGuard::enter();
-    let view = from_bytes_view(bytes)?;
+    let view = validate_archive_view(bytes)?;
     if view.schema() != crate::schema::identity::frame_hash::<T>() {
         return Err(Error::SchemaMismatch);
     }
     if view.padding_len != payload_padding_for::<T>(view.flags) {
         return Err(Error::LengthMismatch);
     }
+    check_validated_archive_limit(view.bytes.len() as u64, max_archive_len())?;
     let payload_src = view.as_bytes();
     let flags = view.flags;
     crate::guarded_try_deserialize(|| {

@@ -525,8 +525,9 @@ pub(crate) fn metadata_hint<T: norito::json::JsonDeserializeOwned>(
 /// Preserve a local Norito refusal before a caller constructs a deterministic rejection.
 ///
 /// Matching surviving field, element and allocation ceilings belong to the current attempt. An
-/// allocator failure is local even without an enclosing scope. Global archive and inner format limits,
-/// malformed input and canonical-depth rejection remain deterministic. A matching surviving
+/// allocator failure and an authenticated archive-cap refusal are local even without an enclosing
+/// scope. Unverified stream declarations, explicit bounds, malformed input and canonical-depth
+/// rejection remain deterministic. A matching surviving
 /// narrower caller depth is local, like its field and allocation ceilings. Norito's cumulative
 /// scope has no allocation-pool release owner, so this must not invent one.
 pub(crate) fn norito_decode_attempt_error<E>(
@@ -769,9 +770,8 @@ pub(crate) fn kura_read_attempt_error<E>(
 /// A public key in JSON, including the SCCP genesis operator, may name a parser this
 /// node lacks. Preserve its exact algorithm before reporting a malformed literal.
 /// The node's runtime-checkpoint receiver classifies its transport JSON with the same rule.
-/// A completed refusal keeps its own cause. TODO(B16): Norito checks the node-configured
-/// archive cap before the input-derived checks, so for a frame declaring a length between two
-/// nodes' caps the completed error differs by cap (`ArchiveLengthExceeded` or the later check).
+/// A configured archive ceiling is local only after the nested frame's envelope, expansion
+/// allowance and checksum pass. An unverified stream declaration cannot carry this evidence.
 pub fn json_decode_attempt_error<E>(
     error: norito::json::Error,
     rejected: impl FnOnce(norito::json::Error) -> E,
@@ -1618,7 +1618,7 @@ mod tests {
     };
 
     #[test]
-    fn norito_global_archive_cap_is_terminal_inside_an_outer_decode_scope() {
+    fn norito_stream_archive_cap_is_terminal_inside_an_outer_decode_scope() {
         let mut bytes = norito::to_bytes(&vec![7_u64]).unwrap();
         let limit = norito::core::max_archive_len();
         let length_offset = 4 + 1 + 1 + 16 + 1;
@@ -1626,7 +1626,13 @@ mod tests {
         norito::with_decode_limits_scope(
             norito::DecodeLimits::new(usize::MAX, usize::MAX, usize::MAX, usize::MAX, 32),
             || {
-                let error = norito::decode_from_bytes::<Vec<u64>>(&bytes).unwrap_err();
+                let short = norito::decode_from_bytes::<Vec<u64>>(&bytes).unwrap_err();
+                assert!(matches!(
+                    super::norito_decode_attempt_error(short, std::convert::identity),
+                    ExecutionAttemptError::Rejected(norito::Error::LengthMismatch)
+                ));
+                let error =
+                    norito::deserialize_stream::<_, Vec<u64>>(bytes.as_slice()).unwrap_err();
                 assert!(
                     matches!(&error, norito::Error::ArchiveLengthExceeded { length, limit: actual } if *length == limit + 1 && *actual == limit)
                 );
@@ -1637,7 +1643,7 @@ mod tests {
                             norito::Error::ArchiveLengthExceeded { .. }
                         )
                     ),
-                    "global archive format cap was mistaken for an inherited local refusal"
+                    "unverified stream cap was mistaken for an inherited local refusal"
                 );
             },
         );
