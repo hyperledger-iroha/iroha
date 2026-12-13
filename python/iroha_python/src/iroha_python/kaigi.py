@@ -144,7 +144,9 @@ def _struct(*payloads: bytes) -> bytes:
     return b"".join(_field(payload) for payload in payloads)
 
 
-def _frame(payload: bytes, schema_hash: bytes) -> bytes:
+def _frame(
+    payload: bytes, schema_hash: bytes, *, flags: int = _COMPACT_LENGTH_FLAG
+) -> bytes:
     if len(schema_hash) != 16:
         raise ValueError("Norito schema hash must contain exactly 16 bytes")
     frame = (
@@ -153,7 +155,7 @@ def _frame(payload: bytes, schema_hash: bytes) -> bytes:
         + b"\x00"
         + struct.pack("<Q", len(payload))
         + struct.pack("<Q", _crc64(payload))
-        + bytes([_COMPACT_LENGTH_FLAG])
+        + bytes([flags])
         + payload
     )
     if len(frame) > _MAX_ARCHIVE_BYTES:
@@ -237,7 +239,10 @@ def _canonical_identity(
     if len(frame) < _NORITO_HEADER_BYTES or len(frame) > _MAX_ARCHIVE_BYTES:
         raise RuntimeError(f"native {kind} encoder returned an invalid frame length")
     payload = frame[_NORITO_HEADER_BYTES:]
-    if frame != _frame(payload, _schema_hash(expected_type)):
+    # An AccountId is a counted 50-byte vector. Its standalone canonical
+    # frame declares fixed lengths, even inside a compact Kaigi instruction.
+    flags = 0 if kind == "account_id" else _COMPACT_LENGTH_FLAG
+    if frame != _frame(payload, _schema_hash(expected_type), flags=flags):
         raise RuntimeError(f"native {kind} encoder returned a noncanonical frame")
     return canonical, payload
 
