@@ -867,6 +867,65 @@ fn compact_release_envelope_authority_witness_is_the_bound_witness_of_the_publis
     ));
     assert!(envelope.reconstruct_signed_transaction(&request).is_err());
 }
+fn ed25519_non_point() -> [u8; 32] {
+    (0_u8..=u8::MAX)
+        .map(|byte| [byte; 32])
+        .find(|bytes| {
+            iroha::crypto::validate_public_key_structure(Algorithm::Ed25519, bytes).is_ok()
+                && iroha::crypto::PublicKey::from_bytes(Algorithm::Ed25519, bytes).is_err()
+        })
+        .expect("some repeated byte is no Ed25519 point")
+}
+#[test]
+fn compact_release_envelope_decodes_only_referenced_policy_members() {
+    use iroha::data_model::{
+        account::{AuthorityWitnessMember, AuthorityWitnessPolicy},
+        transaction::signed::MultisigSignature,
+    };
+
+    let (mut request, _) = request();
+    let (_, signer) = account(20);
+    let valid = signer.public_key().to_bytes().1.to_vec();
+    let invalid = ed25519_non_point().to_vec();
+    let member = u16::from(valid > invalid);
+    let mut keys = [valid, invalid];
+    keys.sort();
+    let witness = AuthorityWitness::Multisig(AuthorityWitnessPolicy::new(
+        1,
+        1,
+        keys.into_iter()
+            .map(|key| AuthorityWitnessMember::new(Algorithm::Ed25519, key, 1))
+            .collect(),
+    ));
+    request.publisher = AccountId::from_id_bytes(witness.commitment_id_bytes().unwrap());
+    let mut builder = TransactionBuilder::new(
+        request.network_id(),
+        request.publisher.clone(),
+        FeePaymentIntent::authority(Vec::new(), None),
+    )
+    .with_instructions([request.publish_instruction()]);
+    builder.set_creation_time(std::time::Duration::from_millis(2_000));
+    let signature = SignatureOf::new(signer.private_key(), builder.payload());
+    let signed = builder
+        .with_multisig_signatures(MultisigSignatures::new(vec![MultisigSignature::new(
+            member,
+            signature.clone(),
+        )]))
+        .try_build_with_carried_witness(signature.into(), witness)
+        .expect("the commitment includes both keys, but only the signer must decode");
+    let mut envelope =
+        PublicationReleaseSignedEnvelopeV1::try_from_signed_transaction(&request, &signed)
+            .expect("the signer alone meets the threshold");
+    assert_eq!(
+        envelope.reconstruct_signed_transaction(&request).unwrap(),
+        signed
+    );
+
+    // The same witness still binds, but now the bundle names the undecodable member.
+    envelope.multisig_signatures.as_mut().unwrap().signatures[0].member = 1 - member;
+    assert!(envelope.authority_witness(&request).is_ok());
+    assert!(envelope.reconstruct_signed_transaction(&request).is_err());
+}
 #[test]
 fn compact_release_envelope_refuses_a_witness_that_does_not_bind_before_decoding_it() {
     let refused_with = |result: Result<SignedTransaction, PublicationError>, expected: &str| {
@@ -912,13 +971,7 @@ fn compact_release_envelope_refuses_a_witness_that_does_not_bind_before_decoding
 
     // No key of a witness is decoded before it binds: a structurally valid Ed25519 value that is
     // no curve point reports the binding, not the decoding; a structurally invalid one likewise.
-    let not_a_point = (0_u8..=u8::MAX)
-        .map(|byte| [byte; 32])
-        .find(|bytes| {
-            iroha::crypto::validate_public_key_structure(Algorithm::Ed25519, bytes).is_ok()
-                && iroha::crypto::PublicKey::from_bytes(Algorithm::Ed25519, bytes).is_err()
-        })
-        .expect("some repeated byte is no Ed25519 point");
+    let not_a_point = ed25519_non_point();
     for key in [not_a_point.to_vec(), vec![0x11; 31]] {
         let mut unbound = envelope.clone();
         unbound.authority_witness = AuthorityWitness::single(Algorithm::Ed25519, key);
@@ -992,10 +1045,6 @@ fn compact_release_envelope_refuses_a_witness_that_does_not_bind_before_decoding
         forged_stray.reconstruct_signed_transaction(&request),
         UNBOUND
     ));
-    // TODO(account-id cutover): from the flip a commitment ID can name a policy with a member
-    // this build cannot decode; then add the case that such an envelope rebuilds when its bundle
-    // does not name that member (the builder decodes no key). Before the flip every member of a
-    // bound policy is a decoded key.
     let mut wrong_primary = multisig_envelope.clone();
     wrong_primary.signature = TransactionSignature(
         multisig_envelope
