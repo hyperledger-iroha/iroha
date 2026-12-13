@@ -998,8 +998,24 @@ Finished in 00s at (2026-09-07 11:35:01)
             set(count_modes) | set(indexed_mutations),
             {name for name, outcome, _ in MODULE.CONFIGURATIONS if outcome != "pass"},
         )
+        # The priced model shares this directory but has a separate TLC matrix.
+        # Name each row so a missing or unreviewed configuration still fails.
+        priced = {
+            "PricedSettlementV1_2.cfg",
+            "PricedSettlementV1_expiry.cfg",
+            "PricedSettlementV1_mismatched_swap_statement_bug.cfg",
+            "PricedSettlementV1_no_relayer.cfg",
+            "PricedSettlementV1_partial_apply_bug.cfg",
+            "PricedSettlementV1_pre_expiry_abort_bug.cfg",
+            "PricedSettlementV1_pre_expiry_abort_liveness_bug.cfg",
+            "PricedSettlementV1_shared_note_pools.cfg",
+            "PricedSettlementV1_skip_pool_lock_bug.cfg",
+            "PricedSettlementV1_sponsor_only_completion_bug.cfg",
+            "PricedSettlementV1_sponsor_only_completion_liveness_bug.cfg",
+        }
+        self.assertTrue(priced.isdisjoint(names))
         self.assertEqual(
-            sorted(names),
+            sorted([*names, *priced]),
             sorted(path.name for path in formal_dir.glob("*.cfg")),
         )
         for name, outcome, model in MODULE.CONFIGURATIONS:

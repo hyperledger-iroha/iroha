@@ -24,7 +24,7 @@ pub(super) enum Space {
 }
 
 /// What a typed pointer denotes.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum Handle {
     /// A scalar of one pointer type.
     Scalar { kind: PointerType, value: Poly },
@@ -51,7 +51,7 @@ pub(super) enum Handle {
 }
 
 /// One 64-bit word.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum Word {
     Const(u64),
     /// `1` when the formula holds and `0` otherwise.

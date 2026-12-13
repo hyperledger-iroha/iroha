@@ -888,6 +888,34 @@ struct PrivateSettlementRestrictedSidecarWireV1 {
     stored_at_height: u64,
 }
 
+impl PrivateSettlementRestrictedSidecarWireV1 {
+    /// Bind a request to this validated record, its exact leg and the
+    /// committee member serving it. Both Prepare and QC handoff require it.
+    fn phase_member_index_v1(
+        &self,
+        digest: Hash,
+        validator: &PeerId,
+        manifest: &AtomicPrivateSettlementV1,
+    ) -> Result<u8, PrivateSettlementSidecarStoreErrorV1> {
+        let ordinal = usize::from(self.payload.statement.leg_ordinal);
+        let validator_index = self
+            .authority
+            .validators
+            .iter()
+            .position(|candidate| candidate == validator)
+            .ok_or(PrivateSettlementSidecarStoreErrorV1::Unavailable)?;
+        if &self.manifest != manifest
+            || manifest
+                .legs
+                .get(ordinal)
+                .is_none_or(|leg| leg.payload_digest != digest)
+        {
+            return Err(PrivateSettlementSidecarStoreErrorV1::Unavailable);
+        }
+        u8::try_from(validator_index).map_err(|_| PrivateSettlementSidecarStoreErrorV1::Corrupt)
+    }
+}
+
 #[derive(Clone, PartialEq, Eq, Decode, Encode, norito::NoritoSchema)]
 #[norito_schema(
     name = "iroha_core::private_settlement::sidecar_store::DurablePrivateSettlementProvisionalSidecarV1"
@@ -2557,6 +2585,7 @@ impl PrivateSettlementFileSidecarStoreV1 {
         &self,
         digest: Hash,
         validator: &PeerId,
+        manifest: &AtomicPrivateSettlementV1,
         authoritative_height: u64,
     ) -> Result<PrivateSettlementCommitteeValidationMaterialV1, PrivateSettlementSidecarStoreErrorV1>
     {
@@ -2582,9 +2611,9 @@ impl PrivateSettlementFileSidecarStoreV1 {
             return Err(PrivateSettlementSidecarStoreErrorV1::Unavailable);
         }
         let durable = self.read_record_v1(digest)?;
-        if !durable.sidecar.authority.validators.contains(validator) {
-            return Err(PrivateSettlementSidecarStoreErrorV1::Unavailable);
-        }
+        durable
+            .sidecar
+            .phase_member_index_v1(digest, validator, manifest)?;
         let availability = durable_availability_evidence_for_wire_v1(&durable.sidecar)?;
         Ok(PrivateSettlementCommitteeValidationMaterialV1 {
             manifest: durable.sidecar.manifest,
@@ -2928,24 +2957,9 @@ impl PrivateSettlementFileSidecarStoreV1 {
             return Err(PrivateSettlementSidecarStoreErrorV1::Unavailable);
         }
         let durable = self.read_record_v1(digest)?;
-        let ordinal = usize::from(durable.sidecar.payload.statement.leg_ordinal);
         let validator_index = durable
             .sidecar
-            .authority
-            .validators
-            .iter()
-            .position(|candidate| candidate == validator)
-            .ok_or(PrivateSettlementSidecarStoreErrorV1::Unavailable)?;
-        if &durable.sidecar.manifest != manifest
-            || manifest
-                .legs
-                .get(ordinal)
-                .is_none_or(|leg| leg.payload_digest != digest)
-        {
-            return Err(PrivateSettlementSidecarStoreErrorV1::Unavailable);
-        }
-        let validator_index = u8::try_from(validator_index)
-            .map_err(|_| PrivateSettlementSidecarStoreErrorV1::Corrupt)?;
+            .phase_member_index_v1(digest, validator, manifest)?;
         Ok((validator_index, durable.sidecar.authority))
     }
 

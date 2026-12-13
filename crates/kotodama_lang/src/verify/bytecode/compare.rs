@@ -257,8 +257,16 @@ impl<'p, 'a> Sides<'p, 'a> {
                 }
             }
         }
-        // Reported only when the bytecode was split on a number.
         let mut out = Vec::new();
+        if !run.reductions.is_empty() {
+            let mut reductions =
+                Aspect::new("each arithmetic branch decision follows from its premise");
+            for (&(fact, decision), &at) in &run.reductions {
+                reductions.push(vec![fact], decision, format!("branch at instruction {at}"));
+            }
+            out.push(reductions);
+        }
+        // Reported only when the bytecode was split on a number.
         if !aspects.unreachable.goals.is_empty() {
             out.push(aspects.unreachable);
         }
@@ -336,6 +344,12 @@ impl<'p, 'a> Sides<'p, 'a> {
                     aspect.push(facts.clone(), falsity, "");
                     continue;
                 };
+                // Later scans can observe a deleted position even when every
+                // key has the same membership and value at return.
+                let positions = machine.arena.eq(&wanted.positions, &found.positions);
+                if positions != machine.arena.truth() {
+                    aspect.push(facts.clone(), positions, "map scan positions at return");
+                }
                 let pairs = core::iter::once((wanted.present, found.present)).chain(
                     wanted
                         .leaves
@@ -544,7 +558,10 @@ fn decisive(
             FormulaNode::False => true,
             FormulaNode::Not(inner) => facts.contains(inner),
             _ => false,
-        })?;
+        });
+    let Some(contradiction) = contradiction else {
+        return guarded_premises(machine, assumptions, &facts, goal);
+    };
     let positive = match machine.arena.formula(contradiction) {
         FormulaNode::Not(inner) => *inner,
         _ => contradiction,
@@ -560,6 +577,76 @@ fn decisive(
             })
             .collect(),
     )
+}
+
+/// A path merged under a guard g contains implications such as ¬g ∨ p.
+/// Isolate the clause and the facts refuting all alternatives except
+/// the goal. These are candidate premises only. The kernel checks the
+/// implication and an unsuccessful attempt falls back to the full path.
+fn guarded_premises(
+    machine: &mut Machine<'_>,
+    assumptions: &[FormulaId],
+    facts: &BTreeSet<FormulaId>,
+    goal: FormulaId,
+) -> Option<Vec<FormulaId>> {
+    let select = |machine: &Machine<'_>, parts: &[FormulaId]| {
+        assumptions
+            .iter()
+            .copied()
+            .filter(|fact| {
+                parts
+                    .iter()
+                    .any(|p| fact == p || mentions(machine, *fact, *p))
+            })
+            .collect::<Vec<_>>()
+    };
+    if let FormulaNode::Or(parts) = machine.arena.formula(goal)
+        && let Some(part) = parts.iter().find(|part| facts.contains(part))
+    {
+        return Some(select(machine, &[*part]));
+    }
+    let mut required = Vec::new();
+    // A return join may wrap the same check in two clauses with
+    // complementary guards. Collect the original premises for both.
+    // The kernel must still prove the goal from these premises alone.
+    let mut branches = BTreeMap::<FormulaId, Vec<FormulaId>>::new();
+    for fact in facts {
+        let FormulaNode::Or(parts) = machine.arena.formula(*fact) else {
+            continue;
+        };
+        let guarded = parts.contains(&goal);
+        let mut missing = None;
+        required.clear();
+        required.push(*fact);
+        for part in parts.clone() {
+            if part == goal {
+                continue;
+            }
+            let opposite = machine.arena.not(part);
+            if !facts.contains(&opposite) {
+                if guarded && missing.is_none() {
+                    missing = Some(part);
+                    continue;
+                }
+                required.clear();
+                break;
+            }
+            required.push(opposite);
+        }
+        if !required.is_empty() {
+            if let Some(guard) = missing {
+                let opposite = machine.arena.not(guard);
+                if let Some(other) = branches.get(&opposite) {
+                    required.extend_from_slice(other);
+                    return Some(select(machine, &required));
+                }
+                branches.insert(guard, required.clone());
+            } else {
+                return Some(select(machine, &required));
+            }
+        }
+    }
+    None
 }
 
 /// Whether a conjunction has this part.

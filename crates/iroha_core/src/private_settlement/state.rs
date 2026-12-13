@@ -931,8 +931,12 @@ impl ValidatedPrivateSettlementLegV1 {
 }
 
 /// Verify one complete leg and derive its sole admissible successor token.
+///
+/// The sidecar store may supply an exact prior verification of the ordinary
+/// proof. No committed-state or final artifact check is cached.
 #[allow(clippy::too_many_arguments)]
 pub fn validate_private_settlement_leg_v1(
+    store: &PrivateSettlementFileSidecarStoreV1,
     manifest: &AtomicPrivateSettlementV1,
     payload: &PrivateSettlementLegPayloadV1,
     policy: &PrivateSettlementAuditPolicyV1,
@@ -957,6 +961,14 @@ pub fn validate_private_settlement_leg_v1(
         existing_commitments,
         current_height,
         || {
+            if store.admission_verified_proof_v1(
+                manifest,
+                payload,
+                canonical_genesis_hash,
+                current_height,
+            ) {
+                return Ok(());
+            }
             verify_atomic_private_settlement_v1(
                 manifest,
                 &payload.statement,
@@ -1092,9 +1104,8 @@ where
     {
         return Err(PrivateSettlementStateErrorV1::CallerSelectedSuccessor);
     }
-    // Every gate above reads only public state and the leg's own bytes. The native
-    // proof verifier runs last, so a stale, replayed or misrouted leg is refused
-    // without its cost. No verified leg is returned unless it has succeeded.
+    // Every gate above reads only public state and the leg's own bytes. Even
+    // an exact admission verdict is consulted only after these gates pass.
     verify_proof().map_err(private_settlement_proof_error_v1)?;
     let manifest_digest = manifest
         .manifest_digest()

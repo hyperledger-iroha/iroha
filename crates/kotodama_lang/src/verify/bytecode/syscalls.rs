@@ -162,6 +162,10 @@ enum Numeric {
     },
 }
 
+pub(super) fn is_numeric(number: u32) -> bool {
+    numeric(number).is_some()
+}
+
 fn numeric(number: u32) -> Option<Numeric> {
     use BinaryOp as O;
     use Numeric as N;
@@ -1244,7 +1248,7 @@ impl Executor<'_, '_> {
 
     /// Only combine canonical scalar envelopes of the same pointer type.
     /// Other representations retain both alternatives until a register read.
-    pub(super) fn select_read(
+    pub(super) fn select_scalar(
         &mut self,
         yes: FormulaId,
         left: &Word,

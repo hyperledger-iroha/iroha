@@ -4,6 +4,10 @@
 //! conditional fault is recorded as a check, exactly like in the source executor. An instruction,
 //! access or host call outside the model stops the whole function; a path is never dropped.
 
+mod blocks;
+mod returns;
+mod stores;
+
 use super::{
     super::{
         exec::{Check, Failure, Machine, decided},
@@ -15,13 +19,52 @@ use super::{
     word::{Access, Frame, Handle, REGISTERS, Region, Space, Table, WORD, Word},
 };
 use ivm_abi::{pointer_abi::PointerType, syscalls};
-use kotodama_verify::term::{FormulaId, Poly};
+use kotodama_verify::term::{FormulaId, FormulaNode, Poly};
 use std::collections::{BTreeMap, HashMap};
 
-/// Paths of one function.
+/// Unfinished paths and non-rejecting endpoints of one function.
 const MAX_PATHS: usize = 1_024;
+/// Include short paths ending in a named contract error in the total
+/// budget. Every rejection still has a comparison obligation.
+const MAX_TOTAL_PATHS: usize = 4_096;
 /// Instructions executed for one function over all paths.
 const MAX_STEPS: usize = 2_000_000;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Joining {
+    Separate,
+    Reads,
+    Blocks,
+    Stores,
+    Returns,
+}
+
+impl Joining {
+    fn retry(self, steps: usize) -> Option<Self> {
+        match self {
+            Self::Separate => Some(Self::Reads),
+            Self::Reads => Some(Self::Blocks),
+            // Reserve the remaining instructions for the most complete
+            // pass once the first three attempts used half the budget.
+            Self::Blocks if steps >= MAX_STEPS / 2 => Some(Self::Returns),
+            Self::Blocks => Some(Self::Stores),
+            Self::Stores => Some(Self::Returns),
+            Self::Returns => None,
+        }
+    }
+}
+
+fn branch_taken(op: u8, holds: bool) -> bool {
+    matches!(op, control::BEQ | control::BLT | control::BLTU) == holds
+}
+
+fn path_limit(paths: usize, rejects: usize, join_reads: bool) -> Option<usize> {
+    if !join_reads || paths - rejects > MAX_PATHS {
+        (paths > MAX_PATHS).then_some(MAX_PATHS)
+    } else {
+        (paths > MAX_TOTAL_PATHS).then_some(MAX_TOTAL_PATHS)
+    }
+}
 
 /// Why an instruction did not complete.
 pub(super) enum Stop {
@@ -102,6 +145,11 @@ pub(super) struct Path {
 }
 
 impl Path {
+    fn assume_fork(&mut self, fact: FormulaId) {
+        self.state.path.push(fact);
+        self.forks.push(fact);
+    }
+
     /// A value used by a typed operation, as opposed to a local word copy.
     pub(super) fn observed<'w>(&self, word: &'w Word) -> Stepped<&'w Word> {
         word.resolve(&self.forks).map_err(Stop::Fork)
@@ -143,6 +191,8 @@ pub(super) struct Reached<T> {
 
 /// Result of executing one entry.
 pub(super) struct Run {
+    /// Each derived branch is checked as a separate single-premise implication.
+    pub(super) reductions: BTreeMap<(FormulaId, FormulaId), usize>,
     pub(super) ends: Vec<Reached<End>>,
     pub(super) checks: Vec<Reached<Check>>,
 }
@@ -154,6 +204,7 @@ pub(super) struct Executor<'m, 'p> {
     /// Layouts of the arguments and the result of every callable, as far as they are modelled.
     callables: Vec<Modelled<(Vec<Layout>, Layout)>>,
     by_entry: HashMap<usize, usize>,
+    reductions: BTreeMap<(FormulaId, FormulaId), usize>,
     /// Identifier literals of the source: pointer type, canonical payload, value.
     pub(super) identifiers: Vec<(PointerType, Vec<u8>, Poly)>,
 }
@@ -185,6 +236,7 @@ impl<'m, 'p> Executor<'m, 'p> {
             image,
             callables,
             by_entry,
+            reductions: BTreeMap::new(),
             identifiers: Vec::new(),
         }
     }
@@ -226,27 +278,39 @@ impl<'m, 'p> Executor<'m, 'p> {
         };
         let mut checks = Vec::new();
         let initial = path;
-        let mut join_reads = false;
+        let mut joining = Joining::Separate;
+        #[cfg(test)]
+        if self.machine.guarded_returns {
+            joining = Joining::Returns;
+            self.machine.join_exits = true;
+        }
         let mut waiting = vec![(initial.clone(), true)];
         let mut ends = Vec::new();
+        let mut rejects = 0;
         let mut steps = 0_usize;
         while let Some((mut path, root)) = waiting.pop() {
-            if waiting.len() + ends.len() + 1 > MAX_PATHS {
+            let join_reads = joining != Joining::Separate;
+            if let Some(limit) = path_limit(waiting.len() + ends.len() + 1, rejects, join_reads) {
                 // Separate paths specialize source arithmetic to the exact
                 // operand types and decisions at a fault. Keep that precision
                 // unless enumeration itself is incomplete. Only then restart
-                // the entire entry with read joins, before any comparison.
-                // Both attempts share one instruction budget.
-                if !join_reads {
-                    join_reads = true;
+                // the entire entry, adding read joins, short arithmetic,
+                // conditional stores and finally private returns. All attempts share one instruction
+                // budget. Never retry after comparison has begun.
+                if let Some(next) = joining.retry(steps) {
+                    self.machine.guarded_returns =
+                        joining == Joining::Blocks && next == Joining::Returns;
+                    joining = next;
+                    self.machine.join_exits = joining == Joining::Returns;
                     waiting.clear();
                     checks.clear();
                     ends.clear();
+                    rejects = 0;
                     waiting.push((initial.clone(), true));
                     continue;
                 }
                 return Err(Unsupported::new(format!(
-                    "the bytecode has more than {MAX_PATHS} paths"
+                    "the bytecode has more than {limit} paths"
                 )));
             }
             if root {
@@ -290,6 +354,7 @@ impl<'m, 'p> Executor<'m, 'p> {
                 }
                 let at = path.at;
                 let known = self.machine.checks.len();
+                let prior_forks = path.forks.len();
                 let flow = match self.image.code.get(at).copied() {
                     Some(op) => self.step(&mut path, op),
                     None => trap("execution leaves the instruction stream"),
@@ -297,7 +362,7 @@ impl<'m, 'p> Executor<'m, 'p> {
                 for mut check in self.machine.checks.split_off(known) {
                     check.site = Some(format!("instruction {at}"));
                     checks.push(Reached {
-                        forks: path.forks.clone(),
+                        forks: path.forks[..prior_forks].to_vec(),
                         what: check,
                     });
                 }
@@ -305,6 +370,7 @@ impl<'m, 'p> Executor<'m, 'p> {
                     Ok(Flow::Next) => path.at = at + 1,
                     Ok(Flow::Jump(target)) => path.at = target,
                     Ok(Flow::End(end)) => {
+                        rejects += usize::from(matches!(&*end, End::Reject { .. }));
                         ends.push(Reached {
                             forks: path.forks,
                             what: *end,
@@ -319,6 +385,33 @@ impl<'m, 'p> Executor<'m, 'p> {
                             )
                             && path.get(10).is_ok()
                             && let Some(joined) = self.join_read(&path, formula, &mut steps)
+                        {
+                            path = joined;
+                            continue;
+                        }
+                        if matches!(joining, Joining::Stores | Joining::Returns)
+                            && let Some(joined) = self.join_store(&path, formula, &mut steps)
+                        {
+                            path = joined;
+                            continue;
+                        }
+                        if matches!(
+                            joining,
+                            Joining::Blocks | Joining::Stores | Joining::Returns
+                        ) && let Some(joined) =
+                            self.join_block(&path, formula, &mut steps, &mut waiting, &mut checks)
+                        {
+                            path = joined;
+                            continue;
+                        }
+                        if joining == Joining::Returns
+                            && let Some(joined) = self.join_return(
+                                &path,
+                                formula,
+                                &mut steps,
+                                &mut checks,
+                                &mut waiting,
+                            )
                         {
                             path = joined;
                             continue;
@@ -354,38 +447,52 @@ impl<'m, 'p> Executor<'m, 'p> {
                 }
             }
         }
-        Ok(Run { ends, checks })
+        Ok(Run {
+            ends,
+            checks,
+            reductions: self.reductions,
+        })
     }
 
     fn split(&mut self, path: &Path, formula: FormulaId, push: &mut dyn FnMut(Path)) {
         let negated = self.machine.arena.not(formula);
         for fact in [negated, formula] {
             let mut next = path.clone();
-            next.state.path.push(fact);
-            next.forks.push(fact);
+            next.assume_fork(fact);
             push(next);
         }
     }
 
     /// Execute a short read on *both* sides of map membership. Only follow
-    /// local instructions, decoding and allocation, up to the next effect
-    /// or call. A trap, another split or a long arm leaves the normal path
+    /// local instructions, decoding, allocation and map deletion, up to
+    /// any other effect or call. A trap, another split or a long arm leaves the normal path
     /// explorer in charge. Count speculative instructions against its budget.
     fn read_arm(&mut self, path: &mut Path, fact: FormulaId, steps: &mut usize) -> Option<()> {
         path.state.path.push(fact);
         for distance in 0..96 {
             let op = *self.image.code.get(path.at)?;
             match op {
+                // A private getter may converge at the instruction that
+                // copies the selected result into its caller's table.
+                // Join *before* it. The real store still checks the address
+                // and forces any unresolved word choice on the normal path.
+                Op::Store { base, offset, .. } => {
+                    let (space, address) =
+                        effective_address(path.get(base).ok()?, offset, &path.frames).ok()?;
+                    if path.frames.last()?.results.index(space, address).is_some() {
+                        return (path.state.path.pop() == Some(fact)).then_some(());
+                    }
+                }
                 Op::Syscall(syscalls::SYSCALL_STATE_GET) if distance == 0 => {}
                 Op::Syscall(
                     syscalls::SYSCALL_STATE_VALUE_DECODE
+                    | syscalls::SYSCALL_STATE_DEL
                     | syscalls::SYSCALL_ALLOC
                     | syscalls::SYSCALL_INPUT_PUBLISH_TLV,
                 )
                 | Op::Register(_)
                 | Op::Immediate { .. }
                 | Op::Load { .. }
-                | Op::Store { .. }
                 | Op::LiteralPointer { .. }
                 | Op::LiteralWord { .. }
                 | Op::Branch { .. }
@@ -416,7 +523,8 @@ impl<'m, 'p> Executor<'m, 'p> {
     /// At a common instruction, select scalar results with the membership
     /// formula. Keep incompatible scratch registers as delayed decisions,
     /// never as one arm's value. The arms allocate disjoint regions. Existing
-    /// memory, frames, facts and durable state must agree at the join.
+    /// memory outside the current spill slots, frame metadata, facts and
+    /// non-map state must agree at the join.
     fn join_read(&mut self, path: &Path, yes: FormulaId, steps: &mut usize) -> Option<Path> {
         let no = self.machine.arena.not(yes);
         let mut a = path.clone();
@@ -426,35 +534,176 @@ impl<'m, 'p> Executor<'m, 'p> {
             .extend_from_slice(&a.regions[path.regions.len()..]);
         self.read_arm(&mut b, no, steps)?;
         if a.at != b.at
-            || a.state != path.state
-            || b.state != path.state
-            || a.frames != b.frames
+            || a.state.path != path.state.path
+            || b.state.path != path.state.path
+            || a.state.commit != path.state.commit
+            || b.state.commit != path.state.commit
             || a.present != b.present
             || a.pending_query != b.pending_query
             || a.regions != b.regions[..a.regions.len()]
         {
             return None;
         }
-        for (left, right) in a.registers.into_iter().zip(&mut b.registers) {
+        // Register pressure can put the result in a local stack slot,
+        // written by different instructions on the two paths. Select only
+        // initialized, same-type numeric envelopes, as for registers. The
+        // final equality also checks for extra slots, caller memory, and
+        // writes to protected result tables.
+        let left = &mut a.frames.last_mut()?.words;
+        let right = &mut b.frames.last_mut()?.words;
+        for (offset, x) in left {
+            let y = right.get_mut(offset)?;
+            if x != y {
+                *x = self.select_scalar(yes, x, y)?;
+                *y = x.clone();
+            }
+        }
+        if a.frames != b.frames {
+            return None;
+        }
+        if a.state != b.state {
+            // A remove decodes the old value and deletes on its present
+            // arm. Select what was actually deleted on each arm, using
+            // the checked syscall's key. Do not assume it was the key we
+            // read. Keep the position as well as the presence and leaves.
+            let left = std::mem::take(&mut a.state.durable.maps);
+            let mut right = std::mem::take(&mut b.state.durable.maps);
+            if a.state != b.state || left.len() != right.len() {
+                return None;
+            }
+            for (name, map) in left {
+                let other = right.get_mut(&name)?;
+                if map != *other {
+                    *other =
+                        super::super::state::SymMap::ite(&mut self.machine.arena, yes, &map, other);
+                }
+            }
+            b.state.durable.maps = right;
+        }
+        self.join_registers(yes, no, a.registers, &mut b.registers);
+        Some(b)
+    }
+
+    fn join_registers(
+        &mut self,
+        yes: FormulaId,
+        no: FormulaId,
+        left: Vec<Word>,
+        right: &mut [Word],
+    ) {
+        for (left, right) in left.into_iter().zip(right) {
             if left == *right {
                 continue;
             }
-            *right = self
-                .select_read(yes, &left, right)
-                .unwrap_or_else(|| Word::Choice {
-                    yes,
-                    no,
-                    arms: std::rc::Rc::new((left, right.clone())),
-                });
+            *right = self.join_word(yes, no, left, right);
         }
-        Some(b)
+    }
+
+    fn join_word(&mut self, yes: FormulaId, no: FormulaId, left: Word, right: &Word) -> Word {
+        self.select_scalar(yes, &left, right)
+            .unwrap_or_else(|| Word::Choice {
+                yes,
+                no,
+                arms: std::rc::Rc::new((left, right.clone())),
+            })
     }
 
     // ----- formulas -----------------------------------------------------------------------------
 
     /// Truth of a formula on this path, if the path decides it.
     pub(super) fn decided(&self, path: &Path, formula: FormulaId) -> Option<bool> {
-        decided(&self.machine.arena, &path.state.path, formula)
+        // Even on an inconsistent prefix, concrete comparisons used to
+        // decode an option must follow the actual tag.
+        match self.machine.arena.formula(formula) {
+            FormulaNode::True => Some(true),
+            FormulaNode::False => Some(false),
+            // The chosen arm can be an entire short-circuit guard, which
+            // atom evaluation alone cannot recover.
+            FormulaNode::Not(inner) if path.state.path.contains(inner) => Some(false),
+            _ => decided(&self.machine.arena, &path.state.path, formula),
+        }
+    }
+
+    /// Keep a derived branch decision in the source replay as well. The
+    /// comparison separately proves every decision, including any made on
+    /// speculative arms later discarded, using only the recorded premise.
+    fn branch_value(&mut self, path: &mut Path, condition: FormulaId) -> Stepped<bool> {
+        if let Some(holds) = self.decided(path, condition) {
+            return Ok(holds);
+        }
+        if !self.machine.guarded_returns {
+            return Err(Stop::Fork(condition));
+        }
+        // Small private selectors often return an arithmetic conditional
+        // also computed earlier in the caller. Prefer a joined result in
+        // the first 32 instructions to keep both expressions identical.
+        if let Some(frame) = path.frames.last()
+            && frame.return_to.is_some()
+            && !matches!(
+                self.callables.get(frame.callable),
+                Some(Ok((_, Layout::Unit { .. })))
+            )
+            && self
+                .image
+                .interface
+                .callables
+                .get(frame.callable)
+                .and_then(|f| self.image.index(f.entry_pc))
+                .is_some_and(|pc| path.at.saturating_sub(pc) < 32)
+        {
+            return Err(Stop::Fork(condition));
+        }
+        let Some((fact, holds)) = self.implied_bound(path, condition) else {
+            return Err(Stop::Fork(condition));
+        };
+        let conclusion = if holds {
+            condition
+        } else {
+            self.machine.arena.not(condition)
+        };
+        self.reductions.insert((fact, conclusion), path.at);
+        path.assume_fork(conclusion);
+        Ok(holds)
+    }
+
+    /// Candidate reductions for repeated comparisons of the same polynomial
+    /// with a constant, including the case where the sides were exchanged.
+    fn implied_bound(&self, path: &Path, condition: FormulaId) -> Option<(FormulaId, bool)> {
+        let atom = |f| match self.machine.arena.formula(f) {
+            FormulaNode::Not(inner) => (*inner, false),
+            _ => (f, true),
+        };
+        let (query, positive) = atom(condition);
+        let FormulaNode::Le(q) = self.machine.arena.formula(query) else {
+            return None;
+        };
+        let negative = q.neg();
+        for &fact in path.state.path.iter().rev() {
+            let (prior, holds) = atom(fact);
+            let FormulaNode::Le(p) = self.machine.arena.formula(prior) else {
+                continue;
+            };
+            if p.monomials().eq(q.monomials())
+                && let Some(delta) = q.sub(p).as_constant()
+            {
+                if holds && !delta.is_positive() {
+                    return Some((fact, positive));
+                }
+                if !holds && !delta.is_negative() {
+                    return Some((fact, !positive));
+                }
+            } else if p.monomials().eq(negative.monomials())
+                && let Some(delta) = q.add(p).as_constant()
+            {
+                if holds && delta.is_positive() {
+                    return Some((fact, !positive));
+                }
+                if !holds && !delta.is_positive() {
+                    return Some((fact, positive));
+                }
+            }
+        }
+        None
     }
 
     /// Truth of a formula; splits the path when it does not decide it.
@@ -1399,12 +1648,8 @@ impl<'m, 'p> Executor<'m, 'p> {
                     control::BLTU | control::BGEU => self.below(&a, &b, false)?,
                     _ => return unsupported("an unknown branch"),
                 };
-                let holds = self.decide(path, condition)?;
-                let taken = match op {
-                    control::BEQ | control::BLT | control::BLTU => holds,
-                    _ => !holds,
-                };
-                if taken {
+                let holds = self.branch_value(path, condition)?;
+                if branch_taken(op, holds) {
                     self.jump(target)
                 } else {
                     Ok(Flow::Next)
@@ -1683,6 +1928,24 @@ fn compute(op: u8, x: u64, y: u64) -> Stepped<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn last_pass_shares_the_remaining_instruction_budget() {
+        assert!(Joining::Blocks.retry(MAX_STEPS / 2 - 1) == Some(Joining::Stores));
+        assert!(Joining::Blocks.retry(MAX_STEPS / 2) == Some(Joining::Returns));
+        assert!(Joining::Returns.retry(MAX_STEPS).is_none());
+    }
+
+    #[test]
+    fn completed_rejections_only_extend_the_second_path_budget() {
+        assert_eq!(path_limit(1024, 0, false), None);
+        assert_eq!(path_limit(1025, 1, false), Some(1024));
+        assert_eq!(path_limit(1025, 0, true), Some(1024));
+        assert_eq!(path_limit(1025, 1, true), None);
+        assert_eq!(path_limit(4096, 3072, true), None);
+        assert_eq!(path_limit(4096, 3071, true), Some(1024));
+        assert_eq!(path_limit(4097, 4096, true), Some(4096));
+    }
 
     #[test]
     fn stack_arithmetic_keeps_frame_boundaries_and_caller_tables() {
