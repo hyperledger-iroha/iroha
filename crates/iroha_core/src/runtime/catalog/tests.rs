@@ -8,6 +8,14 @@ use iroha_data_model::runtime::definition::{
 
 use super::*;
 
+/// Test-only selection IDs derived from the account-commitment release catalog.
+/// The certified Taira read-scope predecessor and successor are different authorities.
+pub(crate) const CANDIDATE_KEYED: &str =
+    "17e1b8a87b04f00302fbbfc9178cf17c5a03cda19df8a42c3c037bc47c99fa13";
+/// Keyed selection after activating only the scoped-read permission.
+pub(crate) const CANDIDATE_SCOPED: &str =
+    "bfc1fdc017bfb6cc08b16ea6aeb4fc4b3662ddcc33b4d04711e4a59eb79c8ee5";
+
 const PINNED: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
     "/../../specs/runtime_baseline_catalog.json"

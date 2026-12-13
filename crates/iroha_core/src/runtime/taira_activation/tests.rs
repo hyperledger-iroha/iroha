@@ -39,9 +39,9 @@ use crate::{
     sumeragi::test_chain::fixture_keys,
 };
 
-/// Taira's selection as read from its authenticated runtime route and replayed State at H12509.
-const LIVE_REPAIRED_SELECTION: &str =
-    "f4f73c1261d087963bdfdd045b09551e9dbefbc889b9e735b62f72d9e49e07bb";
+/// Synthetic repair successor of the committed-account baseline. The deployed
+/// H12509 selection is recorded separately in the Taira activation evidence.
+const CANDIDATE_REPAIRED: &str = "978941e62d4a63f2ad31a7694379547b4c9e02622227490c6f6b10acbc76ddf9";
 
 fn network() -> NetworkId {
     NetworkId::from_genesis_hash(HashOf::from_untyped_unchecked(Hash::prehashed([0x25; 32])))
@@ -83,12 +83,12 @@ fn change_set(
 }
 
 #[test]
-fn this_release_reconstructs_the_selection_taira_runs() {
+fn the_candidate_repair_matches_its_catalog_pin() {
     let catalog = crate::runtime::release_catalog().expect("catalog");
     let (selection, _) = repaired(catalog);
     assert_eq!(
         hex::encode(selection.id().expect("selection id").0),
-        LIVE_REPAIRED_SELECTION,
+        CANDIDATE_REPAIRED,
     );
 }
 
@@ -214,7 +214,7 @@ fn only_the_exact_repaired_selection_is_a_predecessor() {
     );
 }
 
-/// A certified chain standing where Taira stands: repaired, with the retained repair certificate.
+/// Synthetic chain with a certified repair and a retained repair certificate.
 fn repaired_chain() -> Fixture {
     let domain = Domain::new(DomainId::try_new("privacy", "universal").unwrap()).build(&account(1));
     let definition = AssetDefinition::numeric(
@@ -301,8 +301,7 @@ fn sign(plan: TairaActivationPlanV1) -> TairaActivationCertificateV1 {
     TairaActivationCertificateV1 { plan, signatures }
 }
 
-/// A certified chain standing where Taira stands after its certified activation: repaired, then
-/// the Time and Ironwood change set scheduled by its certificate, attested and activated.
+/// The synthetic repair followed by the scheduled, attested Time and Ironwood change set.
 pub(in crate::runtime) fn time_ironwood_chain() -> Fixture {
     let mut fixture = repaired_chain();
     let certificate = sign(plan(&fixture));
@@ -689,7 +688,7 @@ fn the_rehearsal_activates_in_a_discarded_overlay_and_changes_nothing() {
 
     let report = state.rehearse_taira_activation(pool()).expect("rehearsal");
     assert!(report.activated, "{}", report.status);
-    assert_eq!(report.predecessor, LIVE_REPAIRED_SELECTION);
+    assert_eq!(report.predecessor, CANDIDATE_REPAIRED);
     assert_eq!(report.resulting_kernel, report.predecessor_kernel);
     assert!(report.lifecycle_enabled);
     assert!(
@@ -736,7 +735,7 @@ fn the_rehearsal_activates_in_a_discarded_overlay_and_changes_nothing() {
     let view = state.view();
     assert_eq!(
         view.world().runtime_selection().id().unwrap().to_string(),
-        LIVE_REPAIRED_SELECTION,
+        CANDIDATE_REPAIRED,
     );
     assert!(retained_certificate(view.world()).unwrap().is_none());
 }
