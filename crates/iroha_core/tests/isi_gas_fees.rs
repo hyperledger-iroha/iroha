@@ -94,6 +94,13 @@ fn signed_gas_chain(state: State) -> crate::sumeragi::test_chain::CertifiedTestC
 fn new_account_in_domain(account_id: &AccountId, _domain: &str) -> Account {
     Account::new(account_id.clone()).build(account_id)
 }
+/// The work-only fee cases start after the authority has already signed once.
+/// A bare account in the fixture World has no controller record.
+fn record_authority(world: &mut World, signer: &iroha_crypto::KeyPair) {
+    world.record_account_controllers_for_tests([
+        iroha_data_model::account::AccountController::single(signer.public_key().clone()),
+    ]);
+}
 fn default_fee_sponsor_program_id(sponsor: &AccountId) -> FeeSponsorProgramId {
     FeeSponsorProgramId::new(
         sponsor.clone(),
@@ -198,7 +205,8 @@ fn non_vm_instructions_charge_fees() {
     let payer_asset = AssetId::of(asset_def_id.clone(), alice_id.clone());
     let init = 100_000u128;
     let payer_balance = Asset::new(payer_asset.clone(), Quantity::from(init));
-    let world = World::with_assets([dom_w, dom_i], [alice, tech], [ad], [payer_balance], []);
+    let mut world = World::with_assets([dom_w, dom_i], [alice, tech], [ad], [payer_balance], []);
+    record_authority(&mut world, &alice_kp);
     let kura = Kura::blank_kura_for_testing();
     let query_handle = query::store::LiveQueryStore::start_test();
     let chain: ChainId = "test-chain".parse().unwrap();
@@ -269,6 +277,7 @@ fn non_vm_instructions_charge_fees() {
     executor
         .execute_transaction(&mut state_tx, &alice_id, &tx, &mut ivm_cache)
         .expect("execution");
+    assert_eq!(state_tx.block_controller_record_gas(), 0);
     // Used gas is recorded for block-level accounting
     assert!(state_tx.last_tx_gas_used >= used);
     // Fee = used * rate (units_per_gas)
@@ -324,7 +333,8 @@ fn non_vm_instructions_charge_restricted_gas_asset_on_current_route() {
     );
     let init = 100_000u128;
     let payer_balance = Asset::new(payer_asset.clone(), Quantity::from(init));
-    let world = World::with_assets([dom_w, dom_i], [alice, tech], [ad], [payer_balance], []);
+    let mut world = World::with_assets([dom_w, dom_i], [alice, tech], [ad], [payer_balance], []);
+    record_authority(&mut world, &alice_kp);
     let kura = Kura::blank_kura_for_testing();
     let query_handle = query::store::LiveQueryStore::start_test();
     let chain: ChainId = "test-chain".parse().unwrap();
@@ -391,6 +401,7 @@ fn non_vm_instructions_charge_restricted_gas_asset_on_current_route() {
     executor
         .execute_transaction(&mut state_tx, &alice_id, &tx, &mut ivm_cache)
         .expect("execution");
+    assert_eq!(state_tx.block_controller_record_gas(), 0);
     assert_eq!(state_tx.current_dataspace_id, Some(route));
     let fee = u128::from(state_tx.last_tx_gas_used) * u128::from(rate);
     let payee_asset = AssetId::with_scope(
@@ -451,13 +462,14 @@ fn non_vm_instructions_can_charge_gas_to_fee_sponsor() {
     let init = 100_000u128;
     let sponsor_balance = Asset::new(sponsor_asset.clone(), Quantity::from(init));
     let payer_balance = Asset::new(payer_asset.clone(), Quantity::from(0_u64));
-    let world = World::with_assets(
+    let mut world = World::with_assets(
         [dom_w, dom_i],
         [alice, sponsor, custody, tech],
         [ad],
         [sponsor_balance, payer_balance],
         [],
     );
+    record_authority(&mut world, &alice_kp);
     let kura = Kura::blank_kura_for_testing();
     let query_handle = query::store::LiveQueryStore::start_test();
     let chain: ChainId = "test-chain".parse().unwrap();
@@ -568,6 +580,7 @@ fn non_vm_instructions_can_charge_gas_to_fee_sponsor() {
     executor
         .execute_transaction(&mut state_tx, &alice_id, &tx, &mut ivm_cache)
         .expect("execution");
+    assert_eq!(state_tx.block_controller_record_gas(), 0);
     // Used gas is recorded for block-level accounting
     assert!(state_tx.last_tx_gas_used >= used);
     // Fee = used * rate (units_per_gas)
@@ -1083,7 +1096,8 @@ fn ivm_syscall_charges_fees() {
     let fee_capacity = u128::from(gas_bound) * u128::from(rate);
     let init = fee_capacity + 100;
     let payer_balance = Asset::new(payer_asset.clone(), Quantity::from(init));
-    let world = World::with_assets([dom_w, dom_i], [alice, tech], [ad], [payer_balance], []);
+    let mut world = World::with_assets([dom_w, dom_i], [alice, tech], [ad], [payer_balance], []);
+    record_authority(&mut world, &alice_kp);
     let kura = Kura::blank_kura_for_testing();
     let query_handle = query::store::LiveQueryStore::start_test();
     let chain: ChainId = "test-chain".parse().unwrap();
@@ -1142,6 +1156,7 @@ fn ivm_syscall_charges_fees() {
     executor
         .execute_transaction(&mut state_tx, &alice_id, &tx, &mut ivm_cache)
         .expect("execution");
+    assert_eq!(state_tx.block_controller_record_gas(), 0);
     assert_eq!(state_tx.current_dataspace_id, Some(contract_route));
     let scall_cost = ivm::gas::baseline::cost_of(scall).expect("SCALL must have gas cost");
     // DEBUG_PRINT charges deterministic host work gas on top of the SCALL opcode.
@@ -1206,12 +1221,7 @@ fn an_ivm_transaction_without_a_record_quotes_its_gas_limit_and_write_3() {
     let init = quoted + 100;
     let payer_balance = Asset::new(payer_asset.clone(), Quantity::from(init));
     let world = World::with_assets([dom_w, dom_i], [alice, tech], [ad], [payer_balance], []);
-    // The constructor records every account's controller: Alice signs for the first time.
-    {
-        let mut block = world.block();
-        block.account_controllers.remove(alice_id.clone());
-        block.commit();
-    }
+    // Leave Alice without a controller so her first signature incurs write 3.
     let kura = Kura::blank_kura_for_testing();
     let query_handle = query::store::LiveQueryStore::start_test();
     let chain: ChainId = "test-chain".parse().unwrap();
@@ -1290,6 +1300,7 @@ fn an_ivm_transaction_without_a_record_quotes_its_gas_limit_and_write_3() {
         if admitted {
             let scall_cost = ivm::gas::baseline::cost_of(scall).expect("SCALL gas");
             let work = scall_cost + 16;
+            assert_eq!(state_tx.block_controller_record_gas(), record_gas);
             let fee = u128::from(work + record_gas) * u128::from(rate);
             assert_eq!(balance(&state_tx, &alice_id), init - fee);
             assert_eq!(balance(&state_tx, &gas_id), fee);
@@ -1390,7 +1401,8 @@ fn ivm_gas_fees_transfer_exact_signed_asset_quantity() {
     let fee_capacity = u128::from(gas_bound) * u128::from(rate);
     let init = fee_capacity + 100;
     let payer_balance = Asset::new(payer_asset.clone(), Quantity::from(init));
-    let world = World::with_assets([dom_w, dom_i], [alice, tech], [ad], [payer_balance], []);
+    let mut world = World::with_assets([dom_w, dom_i], [alice, tech], [ad], [payer_balance], []);
+    record_authority(&mut world, &alice_kp);
     let kura = Kura::blank_kura_for_testing();
     let query_handle = query::store::LiveQueryStore::start_test();
     let chain: ChainId = "test-chain".parse().unwrap();
@@ -1458,6 +1470,7 @@ fn ivm_gas_fees_transfer_exact_signed_asset_quantity() {
     executor
         .execute_transaction(&mut state_tx, &alice_id, &tx, &mut ivm_cache)
         .expect("execution");
+    assert_eq!(state_tx.block_controller_record_gas(), 0);
     assert!(state_tx.last_tx_gas_used > 0);
     let fee = u128::from(state_tx.last_tx_gas_used) * u128::from(rate);
     assert_eq!(
@@ -1516,7 +1529,8 @@ fn block_gas_rejection_rolls_back_actual_fee_and_business_effects() {
     let init = fee.saturating_add(100);
     let payer_asset = AssetId::of(asset_def_id.clone(), alice_id.clone());
     let payer_balance = Asset::new(payer_asset.clone(), Quantity::from(init));
-    let world = World::with_assets([dom_w, dom_i], [alice, tech], [ad], [payer_balance], []);
+    let mut world = World::with_assets([dom_w, dom_i], [alice, tech], [ad], [payer_balance], []);
+    record_authority(&mut world, &alice_kp);
     let kura = Kura::blank_kura_for_testing();
     let query_handle = query::store::LiveQueryStore::start_test();
     let chain: ChainId = "test-chain".parse().unwrap();
