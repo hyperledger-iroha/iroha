@@ -16,8 +16,8 @@
       },
       "entries": [
         {
-          "oracle_id": "sorauﾛ1NﾗhBUd2BﾂｦﾄiﾔﾆﾂﾇKSﾃaﾘﾒﾓQﾗrﾒoﾘﾅnｳﾘbQｳQJﾆLJ5HSE",
-          "observation_hash": "hash:BC14324600B96C1DCC544FA02073C1D0EBE633FFD89454E7733B74582F97257B#89C2",
+          "oracle_id": "soraQﾌbﾏUｴﾙNﾆcNｶ3a4ヱ7ｺuｳMpRﾃBﾑﾈｼｻGxｵﾄEG9pXi7ﾂﾓｱｸUUﾙJﾛKyFﾛヰjWKNﾋ8N74X8",
+          "observation_hash": "hash:477DA42666B72D99750FE3891FD20B1F2DA2188B3C08A0E97BC8C49DBF43D2C9#DDD9",
           "value": {
             "mantissa": "36956587003717982388190835231522344358",
             "scale": 0
@@ -25,8 +25,8 @@
           "outlier": false
         },
         {
-          "oracle_id": "sorauﾛ1PaQｽGh1ｴ6pAﾜnqｸfJuｿMﾑVqﾏvQﾐﾚｼｾﾋaﾈｳﾊc1ｺﾊ1GGM2D",
-          "observation_hash": "hash:DB585BE14C40678CEF88D382E85BDD7ADAC3EE756D9014F89E4A6C8E913CEE83#1AF2",
+          "oracle_id": "soraQﾌﾛﾇ5ﾊ1r8LﾋNyZﾎtヰEﾈﾀﾜヰﾍﾚﾜｹｸ3kDNBﾏﾊ3wﾘﾘpﾄﾈﾆBAﾜEbtﾔﾐDTﾗpnｳ3ｴDSWJ6B3",
+          "observation_hash": "hash:49814FEC3DB0EB6D8B85580CC2EAFBB0580B3E59B2E039528EC08B9FD526F8E9#6977",
           "value": {
             "mantissa": "36956587003717982388190835231522344358",
             "scale": 0

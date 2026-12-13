@@ -316,22 +316,13 @@ fn write_fixture<T: JsonSerialize>(path: &Path, value: &T) {
     });
 }
 fn sample_providers() -> Vec<AccountId> {
-    [
-        "sorauﾛ1NﾗhBUd2BﾂｦﾄiﾔﾆﾂﾇKSﾃaﾘﾒﾓQﾗrﾒoﾘﾅnｳﾘbQｳQJﾆLJ5HSE",
-        "sorauﾛ1PaQｽGh1ｴ6pAﾜnqｸfJuｿMﾑVqﾏvQﾐﾚｼｾﾋaﾈｳﾊc1ｺﾊ1GGM2D",
-    ]
-    .into_iter()
-    .map(parse_fixture_account)
-    .collect()
-}
-fn parse_fixture_account(literal: &str) -> AccountId {
-    AccountId::parse_encoded(literal).expect("fixture account id")
+    SAMPLE_PROVIDER_KEYS
+        .into_iter()
+        .map(|text| AccountId::new(PublicKey::from_str(text).expect("fixture provider key")))
+        .collect()
 }
 /// The fixture providers' keys, which their observations carry after the
 /// signature (`specs/account_id_commitment.md` section 6.2).
-///
-/// TODO(account-id cutover): the provider literals above change with the
-/// commitment IDs, and the fixtures are then regenerated from these keys.
 const SAMPLE_PROVIDER_KEYS: [&str; 2] = [
     "ed01203B6A27BCCEB6A42D62A3A8D02A6F0D73653215771DE243A63AC048A18B59DA29",
     "ed01208A88E3DD7409F195FD52DB2D3CBA5D72CA6709BF1D94121BF3748801B40F6F5C",
