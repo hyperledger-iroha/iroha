@@ -2031,7 +2031,7 @@ historical test artifacts remain evidence only.
 ### 9.1 Cutover sequencing
 
 The first release uses chain-only Android E1 attestation, the closed E5/E6
-exchange, the signed client runtime and bridge ABI 33. No first-device
+exchange, the signed client runtime and bridge ABI 34. No first-device
 Google authentication or Play Integrity input remains. Fact bit 9 is reserved
 zero for every credential evidence record, including retained enrollment
 evidence and renewal fresh evidence. Native record validation and the
@@ -2131,7 +2131,7 @@ and wallet installation remain mandatory after lossless decoding.
 Nothing in this revision is deployed piecemeal. The cutover is one coordinated
 change, and the release driver builds and releases it:
 
-1. **Bridge ABI 33.** `connect_norito_bridge` deletes the first-device
+1. **Bridge ABI 34.** `connect_norito_bridge` deletes the first-device
    authentication-key C/JNI exports (`first_device_auth_key_v1.rs` and its JNI
    adapter), its enrollment `prepare_request` takes the Android chain only, and
    the runtime capacity results of §5.3 become typed. Abandonment returns an
@@ -2145,7 +2145,7 @@ change, and the release driver builds and releases it:
    on mutation calls bind accepted work before SDK worker or UI queues. Receipt setup
    56 retains the exact Send-bound original before verification; setups 57/58 retry
    verification and drain one scheduler-admitted Archive. Setups 3/41/54 are retired;
-   setup 44 observes only the retained anchor. ABI 33 artifacts refuse older callers;
+   setup 44 observes only the retained anchor. ABI 34 artifacts refuse older callers;
    there is no compatibility export. These source interfaces require matching
    rebuilt artifacts and qualification before release.
 2. **`firstDeviceAuthentication` is removed everywhere at once.** That selection
@@ -2190,7 +2190,7 @@ change, and the release driver builds and releases it:
    READMEs that still describe Play Integrity change with their code.
 4. **Mobile Native rebuild.** The release driver rebuilds Native for the three
    Android ABIs and the Apple xcframework from the cutover source, and the
-   Android and iOS apps bind ABI 33. No other work package builds, promotes or
+   Android and iOS apps bind ABI 34. No other work package builds, promotes or
    deploys mobile natives.
 
 **Cutover acceptance.** Each case below passes against the cutover source and

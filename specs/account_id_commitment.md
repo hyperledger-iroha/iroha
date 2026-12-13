@@ -5173,7 +5173,7 @@ list hold the evidence.
   - Options: (a) controller only; (b) also the registered signing key.
   - Recommended: (a), by the spec lane: it matches section 5.5's stateless
     rule, and (b) would make query verification read State.
-  - Blocks: the edit to `account_signing_keys.md`; nothing in the series.
+  - The implementation and both specifications describe (a). A change to (b) requires an owner decision.
   - Meanwhile: everything.
 - **Item 33, attribution of a Torii batch refusal (low).**
   - Question: whether a refused batch names the refused input.
@@ -5770,8 +5770,8 @@ Decisions and open items in detail
 30. Owner question: which key signs a query for an account with an off-chain
     signing key. Today, for such an account and for a multisig account:
     - Signed queries take only the controller key, because the carried witness
-      must bind the authority (section 5.5; today `verify_signature` in
-      `query/mod.rs` verifies under the key the ID embeds). A registered
+      must bind the authority (section 5.5). In `query/mod.rs`, `verify_signature`
+      binds the carried key to the commitment before decoding it. A registered
       signing key never binds, and a multisig account cannot sign a query
       (`AuthorityNotSingleKey`).
     - Sealed commitments take only the controller key of a single-key account
@@ -5791,12 +5791,8 @@ Decisions and open items in detail
       (`connect_sdk::verify_raw_request_signature`). The transaction key signs
       `SignRequestTx`. No Connect request asks for a query signature.
 
-    `account_signing_keys.md` opens with "An account's controller ... signs
-    only transactions". Its follow-up list says that signed queries and
-    Connect approvals stay with the controller. The query rule agrees with the
-    follow-up list and contradicts the opening sentence. Options:
-    - (a) Queries stay controller-only. The opening sentence of
-      `account_signing_keys.md` is corrected to match its follow-up list.
+    - (a) Queries stay controller-only, as implemented and described in
+      `account_signing_keys.md`.
     - (b) Queries also accept the registered signing key. The verifier then
       reads the key and its generation from State before the signature check,
       so the check is no longer stateless. Today Torii checks a query's
@@ -5812,8 +5808,8 @@ Decisions and open items in detail
     Core refuses a query for that ID because the rekey removed its account
     row (`isi/multisig.rs` `rekey_account_id`; section 9.3.1). If someone
     re-creates the old ID by implicit receive (section 7.3), the old key reads
-    as that new, empty account. Decision needed: (a) or (b). The edit to
-    `account_signing_keys.md` is outside this record.
+    as that new, empty account. Owner decision pending on whether to change
+    this rule.
 31. **Decided by the owner.** The sole source of retired inputs for
     Minamoto import tests is `fixtures/account/rekey_vectors.json`.
     Pin the ordered predecessor bytes and literals independently of the
@@ -6104,11 +6100,9 @@ Decisions and open items in detail
     node-local outer scope that installs an inner scope derived from its input,
     and the coordinator decides the rest before any network qualification.
 49. Downloads for the SDK suites (the sdk-ks lane, 2026-12-12).
-    `csharp/global.json` pins the .NET SDK 10.0.403; this machine has 10.0.203,
-    so the lane's C# runs used a scratch `global.json`. The Android modules
-    `:client-android` and `:kagemusha-wallet-android` need the Android SDK and
-    Maven artifacts that are not on this machine. Each download needs the
-    owner's yes. Decision needed: which downloads to allow.
+    The host now has the .NET SDK 10.0.403 pinned by `csharp/global.json`
+    and the Android SDK. The Android sample still requires missing Gradle
+    dependencies for its offline build. Download approval remains open.
 50. The configured archive ceiling in consensus decoding (the B10 review's F1,
     section 11). Norito's slice decoders check the node-configured archive
     ceiling before they check that a declared payload exists, so a short frame
