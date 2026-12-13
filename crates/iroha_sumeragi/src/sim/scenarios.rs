@@ -914,16 +914,103 @@ pub fn f23(seed: u64) -> Scenario {
 /// from a backup older than a dataspace instance (with that instance's record deleted, or onto a
 /// new, empty record store), and probe echoes forged, replayed and relayed by a Byzantine
 /// member. A deleted record counts as one of the `f` faults until it anchors: no script pairs it
-/// with `f` other members that ignore probes (the Byzantine members here answer them).
+/// with `f` other members that ignore probes (the Byzantine members here answer them). Last, a
+/// whole-image rollback of one node (SR46), which counts as one of the `f` faults.
 pub fn f24(seed: u64) -> Scenario {
-    match seed % 7 {
+    match seed % 8 {
         2 => f24_forged_parent(seed),
         3 => f24_record_and_kura_lost(seed),
         4 => f24_reinstall(seed),
         5 => f24_keystore_rollback(seed),
         6 => f24_echo_adversary(seed),
+        7 => f24_image_rollback(seed),
         _ => f24_corrupt_or_delete(seed),
     }
+}
+
+/// One machine's durable image: its key store with the installation log, its store id and,
+/// per instance, its records, bodies and block store, as one volume snapshot captures them.
+#[derive(Clone)]
+struct Image {
+    keystore: super::records::KeyStore,
+    store_id: Option<super::records::StoreId>,
+    replicas: Vec<ReplicaImage>,
+}
+
+#[derive(Clone)]
+struct ReplicaImage {
+    replica: usize,
+    records: std::collections::BTreeMap<crate::types::PublicKey, super::world::Durable>,
+    bodies: std::collections::BTreeMap<crate::types::Hash32, crate::availability::AvailableBody>,
+    store: Vec<(crate::availability::AvailableBody, crate::message::Qc)>,
+}
+
+fn take_image(world: &super::world::World, m: usize) -> Image {
+    let machine = &world.machines[m];
+    Image {
+        keystore: machine.keystore.clone(),
+        store_id: machine.store_id,
+        replicas: (machine.replicas.iter().flatten())
+            .map(|r| ReplicaImage {
+                replica: *r,
+                records: world.replicas[*r].records.clone(),
+                bodies: world.replicas[*r].bodies.clone(),
+                store: world.replicas[*r].store.clone(),
+            })
+            .collect(),
+    }
+}
+
+/// Restore a crashed machine's image. From now on the machine is one of the `f` faults: its
+/// records no longer cover its own signatures (§1 item 3), so it leaves the honest set.
+fn restore_image(world: &mut super::world::World, m: usize, image: Image) {
+    world.machines[m].byz = true;
+    world.machines[m].keystore = image.keystore;
+    world.machines[m].store_id = image.store_id;
+    for replica in image.replicas {
+        let target = &mut world.replicas[replica.replica];
+        target.records = replica.records;
+        target.bodies = replica.bodies;
+        target.store = replica.store;
+    }
+}
+
+/// Whole-image rollback (SR46): one node's records, installation log and block store are
+/// restored together from a snapshot taken some heights earlier while the others continue.
+/// The node cannot see the rollback at startup (§7.4 rule 1); SR46 halts it when it verifies
+/// one of its own signatures that its record does not cover, which it may or may not receive
+/// (detection is opportunistic). It counts as one of the `f` faults; O-AGR and O-LIVE hold for
+/// the rest.
+fn f24_image_rollback(seed: u64) -> Scenario {
+    let n = pick(seed, &[4, 7, 5]);
+    let mut sc = sized("F24", seed, n);
+    let mut rng = side("F24", seed);
+    let victim = rng.index(n);
+    let t0 = rng.range(6_000, 12_000);
+    let t1 = t0 + rng.range(2_000, 8_000);
+    let image = std::rc::Rc::new(std::cell::RefCell::new(None));
+    let taken = std::rc::Rc::clone(&image);
+    sc.script.push((
+        t0,
+        Fault::Custom(Box::new(move |world| {
+            *taken.borrow_mut() = Some(take_image(world, victim));
+        })),
+    ));
+    sc.script.push((t1, Fault::Crash(victim)));
+    sc.script.push((
+        t1 + 400,
+        Fault::Custom(Box::new(move |world| {
+            if let Some(image) = image.borrow().clone() {
+                restore_image(world, victim, image);
+            }
+        })),
+    ));
+    sc.script.push((t1 + 800, Fault::Restart(victim)));
+    sc.checks.may_halt = vec![victim];
+    sc.heal_at = t1 + 800;
+    sc.duration = t1 + 45_000;
+    sc.checks.progress = 5;
+    sc
 }
 
 fn f24_corrupt_or_delete(seed: u64) -> Scenario {

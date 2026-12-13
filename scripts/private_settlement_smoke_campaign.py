@@ -390,7 +390,8 @@ def state_identity(observation: Any, peer: int, label: str) -> Any:
     for name in ("commitment", "ledger_commitment", "replicated_staged_lock_commitment", "staged_lock_commitment"):
         protocol_hash(observation[name], f"{label}.{name}", allow_empty=True)
     counts = dict(result[3])
-    require(counts["staged_pool_heads"] <= 3 and counts["replicated_staged_locks"] in (0, 28),
+    # One bundle row and eight resource rows per leg; no row names a pool head.
+    require(counts["staged_output_commitments"] <= 9 and counts["replicated_staged_locks"] in (0, 25),
             f"{label} has wrong N=3 lock geometry")
     return result
 

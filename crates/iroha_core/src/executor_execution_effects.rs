@@ -2,7 +2,7 @@
 //!
 //! The agreed limits count `InstructionBox` entries and their individual fixed V1
 //! bare encodings. They do not bound durable state, AXT, callbacks or host memory.
-//! Every authored group and consumed VM/replay group debits one retained owner.
+//! Every authored group and consumed VM group debits one retained owner.
 
 use super::*;
 use std::io::{self, Write};
@@ -29,7 +29,7 @@ enum EffectState {
 enum RootKind {
     Instructions,
     Carrier,
-    Replay,
+    ProvedUnavailable,
     Vm,
     Batch,
 }
@@ -200,7 +200,7 @@ impl StateTransaction<'_, '_> {
                     RootKind::Instructions
                 }
             }
-            Executable::IvmProved(_) => RootKind::Replay,
+            Executable::IvmProved(_) => RootKind::ProvedUnavailable,
             Executable::Ivm(_) | Executable::ContractCall(_) => RootKind::Vm,
             Executable::Batch(_) => RootKind::Batch,
         };
@@ -242,15 +242,7 @@ impl StateTransaction<'_, '_> {
         &mut self,
         instructions: impl ExactSizeIterator<Item = &'a InstructionBox> + 'a,
     ) -> Result<(), ValidationFail> {
-        self.admit_execution_effect_group(instructions, false, false)
-    }
-
-    /// Admit an authenticated replay's actual queued instructions before applying it.
-    pub(crate) fn admit_replayed_execution_effects<'a>(
-        &mut self,
-        instructions: impl ExactSizeIterator<Item = &'a InstructionBox> + 'a,
-    ) -> Result<(), ValidationFail> {
-        self.admit_execution_effect_group(instructions, true, false)
+        self.admit_execution_effect_group(instructions, false)
     }
 
     /// Called only by the consuming actual `HostExecutionArtifacts` apply boundary.
@@ -258,7 +250,7 @@ impl StateTransaction<'_, '_> {
         &mut self,
         instructions: impl ExactSizeIterator<Item = &'a InstructionBox> + 'a,
     ) -> Result<(), ValidationFail> {
-        self.admit_execution_effect_group(instructions, false, true)
+        self.admit_execution_effect_group(instructions, true)
     }
 
     /// Consume the private carrier host's already validated typed group exactly once.
@@ -314,7 +306,6 @@ impl StateTransaction<'_, '_> {
     fn admit_execution_effect_group<'a>(
         &mut self,
         instructions: impl ExactSizeIterator<Item = &'a InstructionBox> + 'a,
-        replay: bool,
         host: bool,
     ) -> Result<(), ValidationFail> {
         match &self.execution_effects.state {
@@ -348,8 +339,6 @@ impl StateTransaction<'_, '_> {
         let legal_group = if host {
             (root.kind == RootKind::Vm && root.artifact_groups == 0)
                 || (root.kind == RootKind::Batch && root.authored)
-        } else if replay {
-            root.kind == RootKind::Replay && !root.authored
         } else {
             matches!(
                 root.kind,

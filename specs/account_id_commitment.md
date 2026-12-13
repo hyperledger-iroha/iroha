@@ -2715,6 +2715,15 @@ symbols).
   (`iroha_config/src/profile.rs` `protocol_custody_account` and
   `keyless_role_account`, already `AccountId::protocol` IDs) is registered in
   that genesis, so no profile role relies on implicit receive.
+- **Contract subjects.** Direct and Parliament deployments first validate the
+  lifecycle binding and reverse address. On the first deployment, the native
+  handler derives the subject from the address (section 6.10) and creates a
+  missing account without a controller. It applies the rekey and escrow
+  exclusions, reopens retained retail state and emits the account creation
+  event. A subject already present at genesis keeps its metadata. A retained
+  binding with a missing account is inconsistent and activation refuses it.
+  Only activation can reuse a binding, even when the contract is inactive.
+  Public `Register<Account>` retains its initial-genesis restriction.
 - **Multisig registration is permissionless.** Anyone may register a multisig
   account by presenting a policy that binds to its ID:
   - Instruction: `Register<Account>` with `NewAccount { id, controller:

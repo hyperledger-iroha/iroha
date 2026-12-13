@@ -4231,7 +4231,7 @@ export interface ToriiRuntimeChangeSet {
   predecessor: string;
   /** Exact selection the change produces. */
   successor: string;
-  /** First height executed under the successor; at most `Number.MAX_SAFE_INTEGER`. */
+  /** Earliest activation height, at most `Number.MAX_SAFE_INTEGER`. */
   effective_height: number;
   publish: ReadonlyArray<Readonly<{ kind: string; content: unknown }>>;
   transitions: ReadonlyArray<Readonly<{ kind: string; content: unknown }>>;
@@ -5546,15 +5546,14 @@ export interface ToriiRuntimeReleaseSupport {
 }
 
 /**
- * Where a change set stands. `Scheduled` waits for its effective height; `Activated`, `Lapsed`
- * (the effective height passed without complete, current support or notice) and `Cancelled`
- * (withdrawn by governance) record the height at which that happened.
+ * `Scheduled` waits for activation. `Activated`, `Lapsed` and `Cancelled` record the
+ * actual transition height, using bigint above `Number.MAX_SAFE_INTEGER`.
  */
 export type ToriiRuntimeChangeSetStatus =
   | Readonly<{ kind: "Scheduled" }>
-  | Readonly<{ kind: "Activated"; height: number }>
-  | Readonly<{ kind: "Lapsed"; height: number }>
-  | Readonly<{ kind: "Cancelled"; height: number }>;
+  | Readonly<{ kind: "Activated"; height: number | bigint }>
+  | Readonly<{ kind: "Lapsed"; height: number | bigint }>
+  | Readonly<{ kind: "Cancelled"; height: number | bigint }>;
 
 /** Notice policy frozen for a change set when its proposal was admitted. */
 export interface ToriiRuntimeNotice {
@@ -5574,10 +5573,12 @@ export interface ToriiRuntimeChangeSetListItem {
   successorHex: string;
   status: ToriiRuntimeChangeSetStatus;
   notice: ToriiRuntimeNotice;
+  /** Positive number of candidate activation heights frozen at scheduling. */
+  supportWindowBlocks: number | bigint;
   /**
    * The complete `ChangeSetRecordV1` JSON object (`change_set`, `status`, `proposed_ms`,
-   * `approved_height`, `approved_ms`, `notice`, `attestations`); integers above
-   * `Number.MAX_SAFE_INTEGER` are bigint.
+   * `approved_height`, `approved_ms`, `notice`, `support_window_blocks`, `attestations`).
+   * Integers above `Number.MAX_SAFE_INTEGER` are bigint.
    */
   record: Readonly<Record<string, unknown>>;
 }
@@ -5591,10 +5592,11 @@ export interface ToriiRuntimeUpgradesSnapshot {
   selectionIdHex: string;
   /** The committed `RootSelectionV1` JSON object; integers above the safe range are bigint. */
   selection: Readonly<Record<string, unknown>>;
-  /** Public keys (multihash) of the validators that attest a change set before it activates. */
+  /**
+   * Validator public keys (multihash) scheduled for the next block.
+   * Membership can change before activation. Signed support follows the validator key.
+   */
   committee: ReadonlyArray<string>;
-  /** Committee digest an attestation binds, 32-byte lowercase hex. */
-  committeeDigestHex: string;
   /** Recorded change sets by effective height, then identity. */
   items: ReadonlyArray<ToriiRuntimeChangeSetListItem>;
 }

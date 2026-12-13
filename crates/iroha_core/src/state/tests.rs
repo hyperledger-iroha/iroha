@@ -107,6 +107,7 @@ use std::{
 };
 #[path = "committed_hash_journal_tests.rs"]
 mod committed_hash_journal_tests;
+mod family_writes;
 #[path = "tiered_stack_tests.rs"]
 mod tiered_stack_tests;
 #[path = "transaction_stack_tests.rs"]

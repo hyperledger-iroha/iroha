@@ -1145,8 +1145,10 @@ fn det_l26_raise_only_on_slow_commit_or_exec() {
 
     // (h) A slow execution raises even when the committing view is fast (the slow block's
     // view failed; view 1's block is executed at once and commits at once): the height's
-    // longest execution counts, not its last (ML28).
-    let mut h = H::new(4, pick::set_a(0));
+    // longest execution counts, not its last (ML28). The proxy tail of view 0 leads neither
+    // view 0 nor view 1, so both proposals are signed by their leaders, not with this node's
+    // key (an own signature it never made would halt it, SR46).
+    let mut h = H::new(4, pick::proxy_tail(0));
     let a = h.block(0, b"A");
     prop(&mut h, 0, &a, None);
     h.now += half + 1;
@@ -1175,8 +1177,10 @@ fn det_l27_pending_execution_counts() {
     let half = LocalParams::default().t_base / 2; // T(0)/2
     let start = |h: &H| h.core.status().start_level;
 
-    // (a) Views 0 and 1 time out executing; view 2 commits EMPTY.
-    let mut h = H::new(4, pick::set_a(0));
+    // (a) Views 0 and 1 time out executing; view 2 commits EMPTY. The set-B member of view 0
+    // (which executes too, §5.1) leads none of views 0-2, so every proposal is signed by its
+    // leader, not with this node's key (an own signature it never made would halt it, SR46).
+    let mut h = H::new(4, pick::set_b(0));
     let a = h.block(0, b"A");
     prop(&mut h, 0, &a, None);
     assert_eq!(h.pending_exec.len(), 1, "Execute{{A}}");

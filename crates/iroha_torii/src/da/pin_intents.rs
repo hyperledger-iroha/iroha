@@ -55,7 +55,12 @@ pub async fn handler_prove_pin_intent(
 ) -> Result<JsonBody<Option<DaPinIntentProof>>, Error> {
     request.validate().map_err(pin_query_error)?;
     let nexus = app.state.nexus_snapshot();
-    let proof = build_active_proof_from_state(&request, &nexus, app.state.as_ref())?;
+    let proof = build_active_proof_from_state(
+        &request,
+        &nexus,
+        app.state.as_ref(),
+        app.endpoint_execution.budget(),
+    )?;
     Ok(JsonBody(proof))
 }
 /// HTTP handler for `/v1/da/pin-intents/verify`.
@@ -63,7 +68,8 @@ pub async fn handler_verify_pin_intent(
     State(app): State<SharedAppState>,
     NoritoJson(proof): NoritoJson<DaPinIntentProof>,
 ) -> Result<JsonBody<DaPinIntentVerifyResponse>, Error> {
-    let response = verify_against_kura_block(&proof, app.state.as_ref())?;
+    let response =
+        verify_against_kura_block(&proof, app.state.as_ref(), app.endpoint_execution.budget())?;
     Ok(JsonBody(response))
 }
 fn list_active_from_store(
@@ -246,6 +252,7 @@ fn build_active_proof_from_state(
     request: &DaPinIntentQueryRequest,
     nexus: &Nexus,
     state: &iroha_core::state::State,
+    budget: &iroha_core::state::AllocationBudget,
 ) -> Result<Option<DaPinIntentProof>, Error> {
     let policy_context = ActiveLaneProofPolicyContext::new(nexus);
     let target = {
@@ -264,7 +271,7 @@ fn build_active_proof_from_state(
         return Ok(None);
     };
     let Some(block) = state
-        .block_by_height(block_height)
+        .block_by_height_in(block_height, budget)
         .map_err(crate::canonical_history::canonical_attempt_error)?
     else {
         return Ok(None);
@@ -281,6 +288,7 @@ fn build_active_proof_from_state(
 fn verify_against_kura_block(
     proof: &DaPinIntentProof,
     state: &iroha_core::state::State,
+    budget: &iroha_core::state::AllocationBudget,
 ) -> Result<DaPinIntentVerifyResponse, Error> {
     let Ok(block_height) = usize::try_from(proof.location.block_height) else {
         return Ok(DaPinIntentVerifyResponse {
@@ -295,7 +303,7 @@ fn verify_against_kura_block(
         });
     };
     let Some(block) = state
-        .block_by_height(block_height)
+        .block_by_height_in(block_height, budget)
         .map_err(crate::canonical_history::canonical_attempt_error)?
     else {
         return Ok(DaPinIntentVerifyResponse {
@@ -999,7 +1007,8 @@ mod tests {
         app.kura
             .forget_cached_block_for_testing(NonZeroUsize::new(1).unwrap())
             .unwrap();
-        let pool = app.state.ivm_execution_budget();
+        let state_pool = app.state.ivm_execution_budget();
+        let pool = app.endpoint_execution.budget();
         let held = pool
             .try_reserve_bytes(pool.limit_bytes() - pool.reserved_bytes())
             .unwrap();
@@ -1016,7 +1025,11 @@ mod tests {
                 axum::http::StatusCode::TOO_MANY_REQUESTS
             );
         }
+        assert!(state_pool.try_reserve_bytes(1).is_ok());
         drop(held);
+        let _state_occupied = state_pool
+            .try_reserve_bytes(state_pool.limit_bytes() - state_pool.reserved_bytes())
+            .unwrap();
         let JsonBody(retried) = handler_prove_pin_intent(State(app.clone()), NoritoJson(request))
             .await
             .unwrap();

@@ -118,6 +118,13 @@ fn swarm_error_messages() {
             "Prepared validator 3 safety-record directory `/storage/records` must be a normalized portable path below the container data directory and outside its secrets.",
         ),
         (
+            Error::InvalidPreparedInstallationLog {
+                index: 2,
+                path: "/storage/log".into(),
+            },
+            "Prepared validator 2 installation log `/storage/log` must be a normalized portable path below the container data directory and outside its secrets.",
+        ),
+        (
             Error::DuplicatePreparedDataDir { index: 2 },
             "Prepared validator 2 shares its node data directory with another validator.",
         ),

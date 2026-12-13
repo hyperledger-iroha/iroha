@@ -19,7 +19,7 @@ export interface AtomicPrivateSettlementOperationDescriptorV1 {
   readonly maximumRequestBytes: number;
 }
 
-/** Closed mutation-route catalog for atomic private settlement V1. */
+/** Closed route catalog for native-prepared atomic private settlement V1 requests. */
 export const AtomicPrivateSettlementOperationV1: Readonly<{
   AVAILABILITY_SHARE: AtomicPrivateSettlementOperationDescriptorV1;
   PREPARE_VOTE: AtomicPrivateSettlementOperationDescriptorV1;
@@ -27,6 +27,8 @@ export const AtomicPrivateSettlementOperationV1: Readonly<{
   PHASE_CERTIFICATE: AtomicPrivateSettlementOperationDescriptorV1;
   LEG_UPLOAD: AtomicPrivateSettlementOperationDescriptorV1;
   AUDITOR_CAPSULE: AtomicPrivateSettlementOperationDescriptorV1;
+  RETAINED_PROOF: AtomicPrivateSettlementOperationDescriptorV1;
+  RETAINED_CAPSULE: AtomicPrivateSettlementOperationDescriptorV1;
   AUDIT_APPROVAL: AtomicPrivateSettlementOperationDescriptorV1;
   BUNDLE_SUBMIT: AtomicPrivateSettlementOperationDescriptorV1;
 }>;
@@ -47,6 +49,18 @@ export interface AtomicPrivateSettlementNativeVerifierV1 {
   readonly privateSettlementAuditApprovalSignatureDomainV1: () => Uint8Array;
   readonly privateSettlementVerifyCommitteeProofResponseV1: (
     responseJson: Uint8Array,
+    expectedNetworkId: Uint8Array,
+    requestedPayloadDigest: Uint8Array,
+  ) => void;
+  readonly privateSettlementVerifyRetainedProofResponseV1: (
+    responseJson: Uint8Array,
+    requestJson: Uint8Array,
+    expectedNetworkId: Uint8Array,
+    requestedPayloadDigest: Uint8Array,
+  ) => void;
+  readonly privateSettlementVerifyRetainedCapsuleResponseV1: (
+    responseJson: Uint8Array,
+    requestJson: Uint8Array,
     expectedNetworkId: Uint8Array,
     requestedPayloadDigest: Uint8Array,
   ) => void;
@@ -186,6 +200,18 @@ export class AtomicPrivateSettlementToriiClientV1 {
     options: AtomicPrivateSettlementRoleOptionsV1,
   ): Promise<AtomicPrivateSettlementJsonResponseV1>;
   getAuditorCapsule(
+    payloadDigest: string | AtomicPrivateSettlementIdentifierV1,
+    request: AtomicPrivateSettlementPreparedRequestV1,
+    options: AtomicPrivateSettlementRoleOptionsV1,
+  ): Promise<AtomicPrivateSettlementJsonResponseV1>;
+  /** Fetch the certificate-bound retained proof with a leg committee validator signature. */
+  getRetainedProof(
+    payloadDigest: string | AtomicPrivateSettlementIdentifierV1,
+    request: AtomicPrivateSettlementPreparedRequestV1,
+    options: AtomicPrivateSettlementRoleOptionsV1,
+  ): Promise<AtomicPrivateSettlementJsonResponseV1>;
+  /** Fetch the certificate-bound retained encrypted capsule with a governed auditor signature. */
+  getRetainedCapsule(
     payloadDigest: string | AtomicPrivateSettlementIdentifierV1,
     request: AtomicPrivateSettlementPreparedRequestV1,
     options: AtomicPrivateSettlementRoleOptionsV1,

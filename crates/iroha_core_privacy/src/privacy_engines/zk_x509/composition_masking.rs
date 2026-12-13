@@ -1,11 +1,12 @@
-//! Private adjacent-chunk masks shared by the X509 and settlement quotient decompositions.
+//! Private adjacent-chunk masks shared by the X509 and note-profile quotient decompositions.
 //!
 //! With stride s and independent `T_i` of degree below h, replace `Q_i` by
 //! `Q_i` + X^s `T_i` - T_{i-1}. The recomposed quotient is unchanged, while each
 //! chunk stays below the original FRI cap D by choosing s = D - h. Here h is
-//! the number of FRI queries plus the DEEP query and the APZ1-specific reserve.
+//! the number of FRI queries plus the DEEP query and, for every note profile
+//! (IPS1, PQS1, APZ1, APX1), one reserved unopened coefficient.
 //!
-//! For APZ1, fix the verifier's coins and at most 137 distinct opening points.
+//! For a note profile, fix the verifier's coins and at most 137 distinct opening points.
 //! Evaluation of each 138-coefficient Fp4 boundary polynomial is onto at these
 //! points. At each point the three independent shifts span the kernel of the
 //! four-block recomposition, so the replies are uniform conditional on its
@@ -16,8 +17,11 @@
 //! terminal. The offset replies at queried points are implied by that joint view.
 //! See `specs/private_settlement.md`, “Private-note proof profile”, for the counts
 //! and the outstanding adaptive Fiat–Shamir and unsalted Merkle argument.
-//! TODO: complete the joint mixed-native-domain transcript hiding argument,
-//! including adaptive openings, full FRI terminals, and construction failures.
+//! `boundary_masks_make_block_answers_uniform_given_their_sum` checks the onto claim by
+//! exact rank over the quartic field.
+//! TODO: complete the joint mixed-native-domain transcript hiding argument for every
+//! note profile, including adaptive repeated proofs, full FRI terminals and construction
+//! failures, and obtain independent review.
 
 use crate::privacy_engines::aggregate_stark::{
     AggregateProofLayoutV1, AggregateStarkErrorV1 as Error, AggregateStarkParametersV1,
@@ -336,6 +340,147 @@ mod prover {
                     }
                 }
             }
+        }
+
+        /// Rank over the quartic field by Gaussian elimination.
+        fn rank(mut rows: Vec<Vec<E>>) -> usize {
+            let width = rows.first().map_or(0, Vec::len);
+            let mut rank = 0;
+            for column in 0..width {
+                let Some(pivot) = (rank..rows.len()).find(|&row| rows[row][column] != E::ZERO)
+                else {
+                    continue;
+                };
+                rows.swap(rank, pivot);
+                let inverse = rows[rank][column].inv().unwrap();
+                let pivot_row = rows[rank]
+                    .iter()
+                    .map(|value| value.mul(inverse))
+                    .collect::<Vec<_>>();
+                for row in rows.iter_mut().skip(rank + 1) {
+                    let factor = row[column];
+                    if factor != E::ZERO {
+                        for (value, pivot_value) in row.iter_mut().zip(&pivot_row) {
+                            *value = value.sub(factor.mul(*pivot_value));
+                        }
+                    }
+                }
+                rows[rank] = pivot_row;
+                rank += 1;
+            }
+            rank
+        }
+        /// `count - 1` distinct points of the 2^17 evaluation coset and one quartic point off it.
+        fn opening_points(count: usize) -> Vec<E> {
+            let log = 17;
+            let root = goldilocks_primitive_root_v1(log).unwrap();
+            let shift = F(GOLDILOCKS_GENERATOR_V1);
+            let mut points = (0..count - 1)
+                .map(|index| E::from_base(shift.mul(root.pow((index * 997 + 5) as u128))))
+                .collect::<Vec<_>>();
+            let deep = E::canonical([11, 13, 17, 19]).unwrap();
+            assert_ne!(deep.pow(1 << log), E::from_base(shift.pow(1 << log)));
+            points.push(deep);
+            points
+        }
+        /// Answers of the first `chunks - 1` blocks of the zero quotient at `points`, after
+        /// one independent blinding by the production code; checks that the last block is
+        /// fixed by the recomposition.
+        fn zero_quotient_answers(
+            geometry: QuotientChunkGeometryV1,
+            points: &[E],
+            rng: &mut ChaCha12Rng,
+        ) -> Vec<E> {
+            let mut chunks = PrivateTableV1::new(geometry.split_v1(&[]).unwrap(), erase_chunks);
+            geometry.blind_v1(&mut chunks, rng).unwrap();
+            let mut answers = Vec::new();
+            for point in points {
+                let values = chunks
+                    .iter()
+                    .map(|chunk| evaluate(chunk, *point))
+                    .collect::<Vec<_>>();
+                let sum = values
+                    .iter()
+                    .enumerate()
+                    .fold(E::ZERO, |sum, (index, value)| {
+                        sum.add(value.mul(point.pow((index * geometry.stride) as u128)))
+                    });
+                assert_eq!(sum, E::ZERO, "the masks cancel in the recomposition");
+                answers.extend_from_slice(&values[..geometry.chunks - 1]);
+            }
+            answers
+        }
+
+        // The answers of all four blocks at k distinct opening points are an affine image of
+        // the 3h mask coefficients, constrained only by the k AIR-determined sums. If the
+        // linear part has rank 3k, uniform masks make the 3k free answers uniform: the
+        // disclosed blocks carry no information beyond their sum. Samples of the production
+        // blinding of the zero quotient span that image.
+        #[test]
+        fn boundary_masks_make_block_answers_uniform_given_their_sum() {
+            // Reduced profile with the note reserve: 5 queries, h = 7, stride 57.
+            let geometry = QuotientChunkGeometryV1::from_dimensions_v1(64, 4, 5, 1).unwrap();
+            assert_eq!((geometry.stride, geometry.masks), (57, 7));
+            let mut rng = ChaCha12Rng::from_seed([0x5b; 32]);
+            // 5 queries and one DEEP point: onto. h points: still onto. One more point than
+            // mask coefficients: the answers become dependent.
+            for (points, expected) in [(6, 18), (7, 21), (8, 21)] {
+                let points = opening_points(points);
+                let samples = (0..3 * geometry.masks + 4)
+                    .map(|_| zero_quotient_answers(geometry, &points, &mut rng))
+                    .collect::<Vec<_>>();
+                assert_eq!(rank(samples), expected);
+            }
+        }
+
+        // The production note geometry (cap 18,432, 136 queries, reserve 1): the blinding
+        // writes T_i at the top of block i and -T_i at the bottom of block i + 1 and nothing
+        // else, so at a point x the free answers are (x^s T0, x^s T1 - T0, x^s T2 - T1). Their
+        // map from the 414 mask coefficients has rank 3 * 137 at 136 coset points and one DEEP
+        // point.
+        #[test]
+        fn production_note_boundary_masks_are_onto_at_every_opening() {
+            let geometry = QuotientChunkGeometryV1::from_dimensions_v1(18_432, 4, 136, 1).unwrap();
+            let (stride, masks) = (geometry.stride, geometry.masks);
+            assert_eq!((stride, masks), (18_294, 138));
+            let mut chunks = PrivateTableV1::new(geometry.split_v1(&[]).unwrap(), erase_chunks);
+            geometry
+                .blind_v1(&mut chunks, &mut ChaCha12Rng::from_seed([0x5c; 32]))
+                .unwrap();
+            for (index, chunk) in chunks.iter().enumerate() {
+                for (degree, value) in chunk.iter().enumerate() {
+                    let top = index + 1 < geometry.chunks && degree >= stride;
+                    let bottom = index > 0 && degree < masks;
+                    if top {
+                        assert_eq!(*value, chunks[index + 1][degree - stride].neg());
+                    } else if !bottom {
+                        assert_eq!(*value, E::ZERO, "block {index} coefficient {degree}");
+                    }
+                }
+            }
+            let points = opening_points(137);
+            let mut rows = Vec::new();
+            for point in &points {
+                let powers = (0..masks)
+                    .scan(E::ONE, |power, _| {
+                        let current = *power;
+                        *power = power.mul(*point);
+                        Some(current)
+                    })
+                    .collect::<Vec<_>>();
+                let shifted = point.pow(stride as u128);
+                for block in 0..geometry.chunks - 1 {
+                    let mut row = vec![E::ZERO; (geometry.chunks - 1) * masks];
+                    for (term, power) in powers.iter().enumerate() {
+                        row[block * masks + term] = shifted.mul(*power);
+                        if block > 0 {
+                            row[(block - 1) * masks + term] = power.neg();
+                        }
+                    }
+                    rows.push(row);
+                }
+            }
+            assert_eq!(rank(rows), 3 * points.len());
         }
 
         #[test]

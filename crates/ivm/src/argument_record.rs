@@ -737,7 +737,8 @@ fn decode_canonical_norito<T>(payload: &[u8]) -> Result<T, VMError>
 where
     T: for<'__frame> norito::NoritoDeserialize<'__frame> + norito::NoritoSerialize,
 {
-    decode_abi_canonical_norito(payload).map_err(|_| VMError::Trap(VmTrap::DecodeError))
+    decode_abi_canonical_norito(payload)
+        .map_err(crate::error::trap_unless_deferred(VmTrap::DecodeError))
 }
 pub(crate) fn validate_pointer_payload(
     kind: EntrypointValueKindV1,
@@ -1588,6 +1589,28 @@ fn materialize_decode_plan(
 mod tests {
     use super::*;
     use crate::error::{VmDeferral, VmTrap};
+
+    #[test]
+    fn pointer_payload_validation_defers_local_decode_refusal() {
+        use norito::core::{DecodeLimits, with_decode_limits_scope};
+        let name: Name = "alice".parse().expect("fixture name");
+        let payload = to_bytes(&name).expect("name bytes");
+        let exhausted = DecodeLimits::new(usize::MAX, usize::MAX, usize::MAX, 0, usize::MAX);
+        let refused = with_decode_limits_scope(exhausted, || {
+            validate_pointer_payload(EntrypointValueKindV1::Name, &payload)
+        })
+        .expect_err("an exhausted decoder cannot admit the name");
+        assert!(
+            matches!(refused, VMError::Deferred(VmDeferral::DecodeDeferred(_))),
+            "local decoder capacity cannot become an argument trap: {refused:?}"
+        );
+        validate_pointer_payload(EntrypointValueKindV1::Name, &payload)
+            .expect("the same name decodes with capacity");
+        assert!(matches!(
+            validate_pointer_payload(EntrypointValueKindV1::Name, &[0xFF]),
+            Err(VMError::Trap(VmTrap::DecodeError))
+        ));
+    }
     use ivm_abi::entrypoint::{
         EntrypointArgumentFieldV1, EntrypointListTypeNodeV1, EntrypointStructTypeNodeV1,
         EntrypointValueKindV1, EntrypointValueTypeNodeV1, EntrypointValueTypeV1,
@@ -2622,6 +2645,7 @@ mod tests {
             ("stack", crate::memory::Memory::STACK_START),
         ] {
             let mut vm = IVM::new(u64::MAX);
+            vm.attach_access_logs();
             vm.store_bytes(pointer, &record_envelope)
                 .unwrap_or_else(|error| panic!("store {label} record: {error:?}"));
             let schema_pointer = vm

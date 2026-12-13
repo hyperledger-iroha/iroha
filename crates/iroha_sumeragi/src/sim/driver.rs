@@ -246,6 +246,8 @@ pub enum OwnedWrite {
     Record(Box<SafetyRecord>, Vec<u8>),
     /// A block body.
     Body(Box<AvailableBody>),
+    /// The lock-superseded release (§7.4 body durability) of named bodies at one height.
+    Release(u64, Vec<Hash32>),
     /// A committed block and its `CommitQC`, appended to the block store (no apply).
     Append(Box<(AvailableBody, Qc)>),
 }

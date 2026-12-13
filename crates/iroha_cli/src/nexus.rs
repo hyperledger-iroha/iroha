@@ -7,7 +7,8 @@ use iroha::client::BorrowedKeyPairIdentityRequestSignerV1;
 use iroha::data_model::nexus::{
     AtomicPrivateSettlementV1, PrivateSettlementCommitteeAuthorityV1,
     PrivateSettlementPhaseCertificateV1, PrivateSettlementPrepareBarrierV1,
-    PrivateSettlementProvisionalLegMaterialV1, ValidatorCommitteeOperationV1,
+    PrivateSettlementProvisionalLegMaterialV1, PrivateSettlementSidecarAvailabilityV1,
+    ValidatorCommitteeOperationV1,
 };
 use iroha_core::private_settlement::{
     PrivateSettlementAuditEvaluationV1, PrivateSettlementAuditPolicyEvaluatorV1,
@@ -18,6 +19,7 @@ use iroha_model_base::topology::LaneId;
 use iroha_torii_shared::private_settlement_api::{
     PrivateSettlementAuditApprovalRequestV1, PrivateSettlementAuditorCapsuleRequestV1,
     PrivateSettlementBundleSubmitRequestV1, PrivateSettlementLegUploadRequestV1,
+    PrivateSettlementRetainedCapsuleRequestV1, PrivateSettlementRetainedProofRequestV1,
 };
 use norito::json::{Map, Value};
 use std::{
@@ -130,8 +132,14 @@ pub enum PrivateSettlementCommand {
     LegStatus(PrivateSettlementDigestArgs),
     /// Fetch the restricted proof view as an exact committee identity
     CommitteeProof(PrivateSettlementDigestArgs),
+    /// Fetch the material one validator's availability share covers, promoted or
+    /// not, as an exact committee identity
+    RetainedProof(PrivateSettlementRetainedLegArgs),
     /// Fetch the encrypted capsule as an exact governed auditor identity
     AuditCapsule(PrivateSettlementAuditCapsuleArgs),
+    /// Fetch the retained encrypted capsule one validator's availability share
+    /// covers, promoted or not, as an exact governed auditor identity
+    RetainedCapsule(PrivateSettlementRetainedCapsuleArgs),
     /// Submit one purpose-separated auditor approval
     AuditApproval(PrivateSettlementAuditApprovalArgs),
     /// Fetch, decrypt, decide, sign, and quorum-submit one auditor approval
@@ -234,6 +242,35 @@ pub struct PrivateSettlementAuditCapsuleArgs {
     /// Exact leg payload digest.
     #[arg(long)]
     pub payload_digest: String,
+    /// Absolute owner-only current governed auditor-policy file.
+    #[arg(long, value_name = "PATH")]
+    pub audit_policy: PathBuf,
+}
+
+/// One validator's retained leg, named by the final manifest and certificate.
+#[derive(clap::Args, Debug)]
+pub struct PrivateSettlementRetainedLegArgs {
+    /// Exact participant Torii root URL of the validator that holds the share.
+    #[arg(long)]
+    pub endpoint: Url,
+    /// Exact leg payload digest.
+    #[arg(long)]
+    pub payload_digest: String,
+    /// Bounded Norito JSON final `AtomicPrivateSettlementV1` file.
+    #[arg(long, value_name = "PATH")]
+    pub manifest: PathBuf,
+    /// Bounded Norito JSON `PrivateSettlementSidecarAvailabilityV1` certificate the
+    /// manifest binds for this leg.
+    #[arg(long, value_name = "PATH")]
+    pub availability: PathBuf,
+}
+
+/// One validator's retained capsule, named by the final manifest and certificate.
+#[derive(clap::Args, Debug)]
+pub struct PrivateSettlementRetainedCapsuleArgs {
+    /// The retained leg.
+    #[command(flatten)]
+    pub leg: PrivateSettlementRetainedLegArgs,
     /// Absolute owner-only current governed auditor-policy file.
     #[arg(long, value_name = "PATH")]
     pub audit_policy: PathBuf,
@@ -363,6 +400,24 @@ fn private_settlement_digest(literal: &str, label: &str) -> Result<Hash> {
     Hash::from_str(literal).map_err(|_| eyre!("{label} must be an exact bare hash string"))
 }
 
+/// Read the payload digest, final manifest and certificate naming one retained leg.
+fn private_settlement_retained_leg(
+    args: &PrivateSettlementRetainedLegArgs,
+) -> Result<(
+    Hash,
+    AtomicPrivateSettlementV1,
+    PrivateSettlementSidecarAvailabilityV1,
+)> {
+    Ok((
+        private_settlement_digest(&args.payload_digest, "payload digest")?,
+        read_private_settlement_json(&args.manifest, "private-settlement manifest")?,
+        read_private_settlement_json(
+            &args.availability,
+            "private-settlement availability certificate",
+        )?,
+    ))
+}
+
 fn private_settlement_operator_key<C: RunContext>(context: &C) -> Result<KeyPair> {
     context.operator_key_pair().cloned().ok_or_else(|| {
         eyre!("this restricted private-settlement operation requires --operator-private-key-file")
@@ -455,6 +510,36 @@ fn private_settlement<C: RunContext>(
             context.print_data(
                 &client.private_settlement_committee_proof_v1(payload_digest, &role_key)?,
             )
+        }
+        PrivateSettlementCommand::RetainedProof(args) => {
+            let role_key = private_settlement_operator_key(context)?;
+            let (payload_digest, manifest, availability) = private_settlement_retained_leg(&args)?;
+            let request = PrivateSettlementRetainedProofRequestV1 {
+                manifest,
+                availability,
+            };
+            context.print_data(&client.private_settlement_retained_proof_from_v1(
+                &args.endpoint,
+                payload_digest,
+                &request,
+                &role_key,
+            )?)
+        }
+        PrivateSettlementCommand::RetainedCapsule(args) => {
+            let role_key = private_settlement_operator_key(context)?;
+            let (payload_digest, manifest, availability) =
+                private_settlement_retained_leg(&args.leg)?;
+            let request = PrivateSettlementRetainedCapsuleRequestV1 {
+                manifest,
+                availability,
+                audit_policy: load_private_settlement_audit_policy_v1(&args.audit_policy)?,
+            };
+            context.print_data(&client.private_settlement_retained_capsule_from_v1(
+                &args.leg.endpoint,
+                payload_digest,
+                &request,
+                &BorrowedKeyPairIdentityRequestSignerV1::new(&role_key),
+            )?)
         }
         PrivateSettlementCommand::AuditCapsule(args) => {
             let role_key = private_settlement_operator_key(context)?;
@@ -997,6 +1082,33 @@ mod tests {
             .collect::<Vec<_>>();
         assert!(argument_ids.contains(&"endpoint"));
         assert!(argument_ids.contains(&"payload_digest"));
+    }
+
+    #[test]
+    fn private_settlement_cli_exposes_retained_leg_reads_keyed_by_manifest_and_certificate() {
+        let command = <PrivateSettlementCommand as clap::Subcommand>::augment_subcommands(
+            clap::Command::new("private-settlement"),
+        );
+        for (name, extra) in [
+            ("retained-proof", None),
+            ("retained-capsule", Some("audit_policy")),
+        ] {
+            let subcommand = command
+                .get_subcommands()
+                .find(|subcommand| subcommand.get_name() == name)
+                .unwrap_or_else(|| panic!("{name} subcommand"));
+            let required = subcommand
+                .get_arguments()
+                .filter(|argument| argument.is_required_set())
+                .map(|argument| argument.get_id().as_str())
+                .collect::<Vec<_>>();
+            for id in ["endpoint", "payload_digest", "manifest", "availability"]
+                .into_iter()
+                .chain(extra)
+            {
+                assert!(required.contains(&id), "{name} requires {id}");
+            }
+        }
     }
 
     #[test]

@@ -1,32 +1,27 @@
 //! Four-validator rejection until the complete IVM execution relation is admitted.
 //!
 //! A normal contract call establishes a live counter. Fresh signed `IvmProved`
-//! requests at every peer must yield the exact unavailable-relation rejection,
-//! exact typed admission or committed results and unchanged state after an Applied barrier.
-//! Native alias, corruption and forged-witness coverage belongs to the retained
-//! relation tests; this case does not claim a complete execution proof.
+//! requests at every peer must be refused at queue admission with the typed
+//! `PRTRY:PROVED_EXECUTION_UNAVAILABLE` code, and State must be unchanged after an
+//! Applied barrier. No profile of this release admits proved IVM execution; this case
+//! does not claim a complete execution proof.
 use super::{
     contract_probe_call_intent, contract_state_json_value, deploy_contract_artifact,
     wait_for_tx_applied,
 };
-use eyre::{Report, Result, ensure, eyre};
+use eyre::{Result, ensure, eyre};
 use integration_tests::sandbox;
 use iroha::{
     blocking::Client,
-    client::{AccountTransactionDraft, FeeQuoteRequest, TransactionFinalityFailure},
-    query::QueryError,
+    client::{AccountTransactionDraft, FeeQuoteRequest},
 };
 use iroha_crypto::{Hash, HashOf};
 use iroha_data_model::{
-    Level, ValidationFail,
+    Level,
     isi::{Grant, InstructionBox, Log},
     permission::Permission,
-    query::error::QueryExecutionFail,
     smart_contract::{ContractAddress, ContractAlias},
-    transaction::{
-        Executable, FeePaymentIntent, IvmBytecode, IvmProved, SignedTransaction,
-        TransactionEntrypoint, error::TransactionRejectionReason,
-    },
+    transaction::{Executable, FeePaymentIntent, IvmBytecode, IvmProved, SignedTransaction},
 };
 use iroha_executor_data_model::permission::{
     account::{AccountAliasPermissionScope, CanManageAccountAlias},
@@ -41,8 +36,7 @@ use std::{num::NonZeroU32, time::Duration};
 const TEST_NAME: &str =
     "four_validator_ivm_proved_rejects_unavailable_execution_and_preserves_state";
 const OBSERVATION_TIMEOUT: Duration = Duration::from_secs(600);
-const EXECUTION_UNAVAILABLE: &str =
-    "zk_proof: IvmProved requires the complete native STARK execution relation";
+const PROVED_EXECUTION_UNAVAILABLE_CODE: &str = "PRTRY:PROVED_EXECUTION_UNAVAILABLE";
 
 fn counter_artifact() -> Vec<u8> {
     kotodama_lang::compiler::Compiler::new_with_options(kotodama_lang::compiler::CompilerOptions {
@@ -157,127 +151,22 @@ async fn counter_everywhere(
     .map_err(|_| eyre!("all-peer counter observations exceeded the shared deadline"))?
 }
 
-fn require_exact_rejection(
-    result: Result<HashOf<SignedTransaction>>,
-    expected: &str,
-) -> Result<()> {
-    let error = result
-        .err()
-        .ok_or_else(|| eyre!("invalid proved transaction was Applied"))?;
-    let Some(TransactionRejectionReason::Validation(ValidationFail::NotPermitted(message))) =
-        error.downcast_ref::<TransactionRejectionReason>()
-    else {
-        return Err(eyre!(
-            "transport, timeout, fee or unrelated rejection cannot establish proof rejection: {error:?}"
-        ));
-    };
+/// Require the queue's exact HTTP status and single reject-code header.
+fn require_queue_refusal(response: &reqwest::Response) -> Result<()> {
     ensure!(
-        message == expected,
-        "wrong native rejection: {message:?}, expected {expected:?}"
+        response.status() == reqwest::StatusCode::BAD_REQUEST,
+        "expected HTTP 400 for proved execution, got {}",
+        response.status()
+    );
+    let codes = response.headers().get_all("x-iroha-reject-code");
+    ensure!(
+        codes
+            .iter()
+            .map(|value| value.as_bytes())
+            .eq([PROVED_EXECUTION_UNAVAILABLE_CODE.as_bytes()]),
+        "expected one x-iroha-reject-code header equal to {PROVED_EXECUTION_UNAVAILABLE_CODE}"
     );
     Ok(())
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum RejectionEvidence {
-    Admission,
-    Committed,
-}
-
-async fn require_authenticated_rejection(
-    client: &Client,
-    transaction: &SignedTransaction,
-    result: Result<HashOf<SignedTransaction>>,
-    expected: &str,
-) -> Result<RejectionEvidence> {
-    let error = result
-        .err()
-        .ok_or_else(|| eyre!("invalid proved transaction was Applied"))?;
-    if error.downcast_ref::<TransactionRejectionReason>().is_some() {
-        // A typed response to this exact signed submission can reject before
-        // persistence. Do not invent a committed transaction-details record.
-        require_exact_rejection(Err(error), expected)?;
-        return Ok(RejectionEvidence::Admission);
-    }
-    let failure = error
-        .downcast_ref::<TransactionFinalityFailure>()
-        .ok_or_else(|| {
-            eyre!(
-                "proof rejection requires a typed native result, not transport failure: {error:?}"
-            )
-        })?;
-    failure.validate_for_hash(transaction.hash())?;
-    ensure!(
-        failure.response().status.kind == "Rejected",
-        "expiry is not proof rejection"
-    );
-    committed_rejection_on_peer(client, transaction, expected).await?;
-    Ok(RejectionEvidence::Committed)
-}
-
-async fn committed_rejection_on_peer(
-    client: &Client,
-    transaction: &SignedTransaction,
-    expected: &str,
-) -> Result<()> {
-    let entrypoint_hash = transaction.hash_as_entrypoint();
-    tokio::time::timeout(OBSERVATION_TIMEOUT, async {
-        loop {
-            let details = read_on_dedicated_thread({
-                let client = client.clone();
-                move || {
-                    client
-                        .client()
-                        .get_transaction_details(entrypoint_hash)
-                        .map_err(Report::new)
-                }
-            })
-            .await;
-            let details = match details {
-                Ok(details) => details,
-                Err(error)
-                    if matches!(
-                        error.downcast_ref::<QueryError>(),
-                        Some(QueryError::Validation(ValidationFail::QueryFailed(
-                            QueryExecutionFail::NotFound | QueryExecutionFail::CapacityLimit
-                        )))
-                    ) =>
-                {
-                    tokio::time::sleep(Duration::from_millis(200)).await;
-                    continue;
-                }
-                Err(error) => return Err(error),
-            };
-            // The normal signed details API already validates the canonical
-            // source/output binding. Also require the exact original signed
-            // payload, not merely another rejection at the requested height.
-            ensure!(
-                details.transaction.entrypoint_hash() == &entrypoint_hash,
-                "wrong details entrypoint"
-            );
-            let TransactionEntrypoint::External(committed) = details.transaction.entrypoint()
-            else {
-                return Err(eyre!(
-                    "rejection details must contain an external signed transaction"
-                ));
-            };
-            ensure!(
-                committed == transaction,
-                "rejection details changed the signed transaction"
-            );
-            let reason = details
-                .transaction
-                .result()
-                .as_ref()
-                .err()
-                .ok_or_else(|| eyre!("rejection details contain a successful result"))?
-                .baseline()
-                .ok_or_else(|| eyre!("the proved baseline artifact returned a C10 rejection"))?;
-            return require_exact_rejection(Err(eyre!(reason.clone())), expected);
-        }
-    })
-    .await
-    .map_err(|_| eyre!("authenticated rejection details exceeded the shared deadline"))?
 }
 
 #[expect(
@@ -307,27 +196,18 @@ async fn rejected_unchanged_everywhere(
             100 + 4 * case + u32::try_from(index)?,
         )
         .await?;
-        let result = read_on_dedicated_thread({
-            let client = client.clone();
-            let transaction = transaction.clone();
-            move || client.submit_transaction_and_wait(&transaction)
-        })
-        .await;
-        let evidence =
-            require_authenticated_rejection(&client, &transaction, result, EXECUTION_UNAVAILABLE)
-                .await?;
-        // A committed result must converge on every validator. An exact typed
-        // admission refusal need not have a persisted transaction record.
-        if evidence == RejectionEvidence::Committed {
-            for observer in network.peers() {
-                committed_rejection_on_peer(
-                    &bounded_client(&observer.client()),
-                    &transaction,
-                    EXECUTION_UNAVAILABLE,
-                )
-                .await?;
-            }
-        }
+        let url = client
+            .client()
+            .endpoint()
+            .join(iroha_torii_shared::route_catalog::pipeline::TRANSACTION.path())?;
+        let response = http
+            .post(url)
+            .header("Content-Type", "application/x-norito")
+            .header("Accept", "application/x-norito")
+            .body(transaction.encode_wire_v1()?)
+            .send()
+            .await?;
+        require_queue_refusal(&response)?;
     }
     // An independently Applied barrier rules out stalled validators. Its own
     // ordinary log effect is unrelated to the counter under test.
@@ -400,7 +280,11 @@ async fn run() -> Result<()> {
     );
     network.ensure_blocks(1).await?;
     let client = bounded_client(&network.client());
-    let http = integration_tests::http::client();
+    let http = reqwest::Client::builder()
+        .timeout(integration_tests::http::request_timeout())
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()?;
     let artifact = counter_artifact();
     // The caller signs the gas budget; the artifact's trace bound derives none.
     ivm::ProgramMetadata::parse_for_profile(
@@ -498,26 +382,40 @@ fn counter_fixture_uses_real_v1_interface_and_zk_mode() -> Result<()> {
 }
 
 #[test]
-fn unavailable_relation_rejection_rejects_transport_and_unrelated_native_errors() {
-    let rejection = |message: &str| {
-        eyre!(TransactionRejectionReason::Validation(
-            ValidationFail::NotPermitted(message.to_owned())
-        ))
+fn queue_refusal_requires_exact_http_status_and_single_header() {
+    use reqwest::StatusCode;
+
+    let response = |status: StatusCode, codes: &[&str], body: &'static str| {
+        let mut response = iroha::http::Response::builder().status(status);
+        for &code in codes {
+            response = response.header("x-iroha-reject-code", code);
+        }
+        reqwest::Response::from(response.body(body).unwrap())
     };
-    require_exact_rejection(Err(rejection(EXECUTION_UNAVAILABLE)), EXECUTION_UNAVAILABLE).unwrap();
-    assert!(
-        require_exact_rejection(
-            Err(eyre!("transport: {EXECUTION_UNAVAILABLE}")),
-            EXECUTION_UNAVAILABLE
-        )
-        .is_err()
-    );
-    assert!(require_exact_rejection(Err(rejection("fee refused")), EXECUTION_UNAVAILABLE).is_err());
-    assert!(
-        require_exact_rejection(
-            Err(rejection("zk_proof: malformed proof")),
-            EXECUTION_UNAVAILABLE
-        )
-        .is_err()
-    );
+    let exact = [PROVED_EXECUTION_UNAVAILABLE_CODE];
+    require_queue_refusal(&response(StatusCode::BAD_REQUEST, &exact, "")).unwrap();
+
+    // Body text can repeat the entire diagnostic of a different response.
+    let misleading_body =
+        "status: 400 Bad Request; reject code: PRTRY:PROVED_EXECUTION_UNAVAILABLE";
+    for (status, codes) in [
+        (StatusCode::ACCEPTED, exact.as_slice()),
+        (StatusCode::SERVICE_UNAVAILABLE, &exact),
+        (StatusCode::SERVICE_UNAVAILABLE, &[]),
+        (StatusCode::BAD_REQUEST, &[]),
+        (StatusCode::BAD_REQUEST, &["PRTRY:RUNTIME_REJECTED"]),
+        (
+            StatusCode::BAD_REQUEST,
+            &["PRTRY:PROVED_EXECUTION_UNAVAILABLE_EXTRA"],
+        ),
+        (
+            StatusCode::BAD_REQUEST,
+            &[PROVED_EXECUTION_UNAVAILABLE_CODE; 2],
+        ),
+    ] {
+        assert!(
+            require_queue_refusal(&response(status, codes, misleading_body)).is_err(),
+            "accepted {status} with reject-code headers {codes:?}"
+        );
+    }
 }

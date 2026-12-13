@@ -141,11 +141,17 @@ form:
   Do not run the containers and the bundle's `start.sh` against one bundle at
   the same time.
 - The launcher runs `iroha3d` from `/var/lib/iroha` with `umask 077` and passes
-  `--sumeragi-assert-fresh-key` exactly while
-  `/var/lib/iroha/state/kura-sumeragi-records` does not exist, the same rule
-  as the generated `start.sh`. Deriving that assertion from a missing
-  directory is for disposable developer networks only, so Kagami refuses a
-  `data_dir` bundle whose chain is a public chain identity.
+  `--sumeragi-assert-fresh-key` only by consuming the empty one-shot token
+  `/var/lib/iroha/state/sumeragi-first-boot` that bundle generation writes,
+  and only while neither the safety records nor the installation log exist:
+  the same rule as the generated `start.sh` (Sumeragi spec §7.4). Missing
+  history alone never asserts freshness, because a key whose history was lost
+  may already have signed. Without history and without a token the container
+  refuses to start and names the two choices: create the empty one-shot
+  marker `state/sumeragi-reanchor` to start once without the assertion, so the
+  same key re-anchors through probes (§7.4 R2), or rotate the key. A token
+  beside existing history also refuses. Kagami refuses a `data_dir` bundle
+  whose chain is a public chain identity.
 - Kagami refuses a `data_dir` config that sets an inline private key, an
   explicit key file, or a state path the layout derives (such as
   `kura.store_dir` or `sumeragi.records_dir`): keys and consensus state outside

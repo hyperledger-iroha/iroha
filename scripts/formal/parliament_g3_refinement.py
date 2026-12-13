@@ -249,7 +249,7 @@ rule("scheduled_row", """fn scheduled(state_transaction: &crate::state::StateTra
 # The residual admission body is explicitly opaque. The theory quantifies its result
 # through c.admitSchedule, including codec, selection, native and timeline checks.
 rule("admit", """fn admit(change: &ChangeSetV1, notice: RuntimeNoticeV1, state: &StateTransaction<'_, '_>,)
-    -> Attempt<ChangeSetId> {
+    -> Attempt<(ChangeSetId, bool)> {
     if change.network != state.network_id || change.root != RootScopeV1::Universal {
       return Err(invalid($root:literal).into());}
     if change.effective_height < state._curr_block.height().get().saturating_add(notice.blocks) {
@@ -308,7 +308,8 @@ more("native", """let event = match &proposal.action {
     RuntimeUpgradeActionV1::Cancel(id) => {$($cancel:tt)*}
     };""", "  let result ← match action with\n  | .schedule change proposed notice => do\n",
     ("schedule", "$($schedule)*"), "  | .cancel _ => do\n", ("cancel", "$($cancel)*"))
-more("schedule", """let id = admit(change, RuntimeNoticeV1 {blocks: 1, ..proposal.notice}, state,)?;""",
+more("schedule", """let (id, spartan) = admit(change, RuntimeNoticeV1 {blocks: 1, ..proposal.notice}, state,)?;
+    let support_window_blocks = checked_support_window( change, if spartan { NonZeroU64::MIN } else { upgrade_policy(state)?.support_window_blocks }, )?;""",
     """    if !rustEnvelope c change 1 then
       return .rejected h.dirtyRow
     match c.admitSchedule change with
@@ -321,8 +322,8 @@ more("schedule", """if state.world.runtime_change_sets.get(&id).is_some() {
 more("schedule", """state.world.runtime_change_sets.insert(id, ChangeSetRecordV1 {
     change_set: change.clone(), status: ChangeSetStatusV1::Scheduled,
     proposed_ms: proposal.proposed_ms, approved_height: height, approved_ms: now_ms,
-    notice: proposal.notice, attestations: Vec::new(),},);""",
-    "    let record : Record := ⟨change, .scheduled, proposed, height, now, notice, []⟩\n")
+    notice: proposal.notice, support_window_blocks, attestations: Vec::new(),},);""",
+    "    let record : Record := ⟨change, .scheduled, proposed, height, now, notice, c.supportWindow change, []⟩\n")
 more("schedule", "crate::runtime::containment::record_review(&mut state.world, id, change, height);", "")
 rule("schedule", "RuntimeUpgradeEvent::Scheduled(RuntimeUpgradeScheduled {id, effective_height: change.effective_height,})",
      "    pure (.ok (some record))\n")

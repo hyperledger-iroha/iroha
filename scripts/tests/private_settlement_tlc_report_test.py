@@ -1000,7 +1000,7 @@ Finished in 00s at (2026-09-07 11:35:01)
         )
         # The priced model shares this directory but has a separate TLC matrix.
         # Name each row so a missing or unreviewed configuration still fails.
-        priced = {
+        expected_priced = {
             "PricedSettlementV1_2.cfg",
             "PricedSettlementV1_expiry.cfg",
             "PricedSettlementV1_mismatched_swap_statement_bug.cfg",
@@ -1013,11 +1013,21 @@ Finished in 00s at (2026-09-07 11:35:01)
             "PricedSettlementV1_sponsor_only_completion_bug.cfg",
             "PricedSettlementV1_sponsor_only_completion_liveness_bug.cfg",
         }
-        self.assertTrue(priced.isdisjoint(names))
-        self.assertEqual(
-            sorted([*names, *priced]),
-            sorted(path.name for path in formal_dir.glob("*.cfg")),
+        self.assertTrue(expected_priced.isdisjoint(names))
+        priced = re.findall(
+            r"^\| `(PricedSettlementV1_\w+\.cfg)` \| `(FairSpec|Spec)` \|",
+            (formal_dir / "PricedSettlementV1.md").read_text(encoding="utf-8"),
+            re.MULTILINE,
         )
+        self.assertCountEqual([name for name, _ in priced], expected_priced)
+        self.assertCountEqual(
+            names + [name for name, _ in priced],
+            [path.name for path in formal_dir.glob("*.cfg")],
+        )
+        for name, spec in priced:
+            with self.subTest(config=name):
+                config = (formal_dir / name).read_text(encoding="utf-8")
+                self.assertEqual(re.findall(r"^SPECIFICATION (\w+)$", config, re.MULTILINE), [spec])
         for name, outcome, model in MODULE.CONFIGURATIONS:
             config = (formal_dir / name).read_text(encoding="utf-8")
             with self.subTest(config=name):

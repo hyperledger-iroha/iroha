@@ -2044,14 +2044,22 @@ def test_node_local_validity_limits_are_checked_against_the_typed_catalogs() -> 
     assert len(catalogs["execution_policy_digest_v1"]["fields"]) == 15
     assert len(catalogs["zk_consensus_policy_hash"]["fields"]) == 45
     assert catalogs["nexus_consensus_policy_v1"]["fields"] == {}
-    # The execution-policy digest binds 157 fields: fraud is one exact typed policy,
+    # The execution-policy digest binds 163 fields: fraud is one exact typed policy,
     # and ten committee sizes come from a loop. Ordinary signing admission now has
     # the separate committed CryptoAdmissionPolicyV1 owner, so the four retired
     # node-local crypto fields are absent from this digest. The five frozen
     # runtime-provenance baseline slots remain signed through their builder helper.
     execution_source = (ROOT / catalogs["execution_policy_digest_v1"]["path"]).read_text(encoding="utf-8")
     execution_fields = CHECKER["catalog_fields"](execution_source, catalogs["execution_policy_digest_v1"], "t")
-    assert len(execution_fields) == 157
+    assert len(execution_fields) == 163
+    assert execution_fields[0] == "chain_id"
+    assert [field for field in execution_fields if field.startswith("governance.parliament_tle_")] == [
+        "governance.parliament_tle_key_lifecycle.session_lifetime_blocks",
+        "governance.parliament_tle_key_lifecycle.max_fresh_ballots_per_session",
+        "governance.parliament_tle_partial_release_signer_provider_handle",
+        "governance.parliament_tle_partial_release_signer_provider_revision",
+        "governance.parliament_tle_partial_release_signer_provider_policy_digest",
+    ]
     assert {
         "crypto.default_hash",
         "crypto.allowed_signing",
@@ -5066,9 +5074,28 @@ def test_every_term_of_the_path_crates_is_pinned_with_the_limits_it_is_part_of()
     swap_depth = (swap_path, "PRIVATE_SWAP_DEPTH_V1")
     assert excluded_terms[swap_depth] == [f"{swap_path}: PRIVATE_SWAP_BIN_COUNT_V1"]
     assert holders[swap_depth][1].startswith("Shape and range constants of the private-swap family")
+    # The pool scan counts three reserved output rows for each registered leg.
+    # The registration limit and the window apply across transactions.
+    pool_path = "crates/iroha_data_model/src/nexus/private_settlement.rs"
+    pool_owner = "crates/iroha_core/src/private_settlement/global_state.rs"
+    slots = (pool_path, "PRIVATE_SETTLEMENT_OUTPUT_SLOTS_V1")
+    scan = "PRIVATE_SETTLEMENT_REGISTERED_OUTPUT_ROWS_CAP_V1"
+    shape, reason = holders[slots]
+    assert shape["exprs"] == {
+        "PRIVATE_SETTLEMENT_OUTPUT_SLOTS_V1": "3",
+        "PRIVATE_SETTLEMENT_ANCHOR_WINDOW_EPOCHS_V1": "1024",
+        "PRIVATE_SETTLEMENT_MAX_REGISTERED_LEGS_PER_POOL_V1": "4096",
+    }
+    assert excluded_terms[slots] == [f"{pool_owner}: {scan}"]
+    bound_owner, bound_reason = holders[(pool_owner, scan)]
+    assert bound_owner["exprs"][scan] == (
+        "PRIVATE_SETTLEMENT_MAX_REGISTERED_LEGS_PER_POOL_V1 * PRIVATE_SETTLEMENT_OUTPUT_SLOTS_V1"
+    )
+    assert bound_reason == reason
+    assert reason.startswith("Settlement pool capacity and anchor freshness")
     # Every other term retains the general term classification.
     for key in excluded_terms:
-        if key not in (geometry_term, bls_term, swap_depth):
+        if key not in (geometry_term, bls_term, swap_depth, slots):
             assert holders[key][1].startswith("Terms of excluded limits"), key
     # The cases a reviewer would try: a term of a product limit, of a limit function, of a
     # limit of another crate and of another term.

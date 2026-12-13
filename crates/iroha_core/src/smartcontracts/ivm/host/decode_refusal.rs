@@ -30,18 +30,6 @@ use crate::execution_attempt::{
 };
 use ivm::error::{VMError, VmTrap};
 
-/// Map an `ivm::codec` decode failure to `trap`, keeping a local refusal as its deferral.
-///
-/// `ivm::codec::decode_canonical_norito` already classifies its error: an enclosing
-/// admission or allocator refusal is `VmDeferral::DecodeDeferred`, everything else
-/// `VmTrap::NoritoInvalid`.
-pub(super) fn codec_failure(trap: VmTrap) -> impl FnOnce(VMError) -> VMError {
-    move |error| match error {
-        deferred @ VMError::Deferred(_) => deferred,
-        _ => VMError::Trap(trap),
-    }
-}
-
 /// Map a Norito decode failure to `trap`, keeping a local refusal as its deferral.
 pub(super) fn norito_failure(trap: VmTrap) -> impl FnOnce(norito::Error) -> VMError {
     move |error| match deferral_of_norito(error) {

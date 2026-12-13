@@ -247,10 +247,8 @@ fn measured_delta(manifest: &AtomicPrivateSettlementV1, index: usize) -> Private
         route: leg.route,
         pool_id: leg.pool_id,
         asset_binding_commitment: leg.asset_binding_commitment,
-        old_root: PrivacyRootV1::new(measured_bytes32(b"old-root", index, 0)),
-        new_root: PrivacyRootV1::new(measured_bytes32(b"new-root", index, 0)),
-        old_epoch: 7,
-        new_epoch: 8,
+        anchor_root: PrivacyRootV1::new(measured_bytes32(b"anchor-root", index, 0)),
+        anchor_epoch: 7,
         nullifiers: (0_u8..2)
             .map(|slot| PrivacyNullifierV1::new(measured_bytes32(b"nullifier", index, slot)))
             .collect(),
@@ -640,10 +638,8 @@ fn unbound_leg_payload(proof: Vec<u8>) -> PrivateSettlementLegPayloadV1 {
         route: statement.route,
         pool_id: statement.pool_id,
         asset_binding_commitment: statement.asset_binding_commitment,
-        old_root: statement.old_root,
-        new_root: statement.new_root,
-        old_epoch: statement.old_epoch,
-        new_epoch: statement.new_epoch,
+        anchor_root: statement.anchor_root,
+        anchor_epoch: statement.anchor_epoch,
         nullifiers: statement.nullifiers.clone(),
         output_commitments: statement.output_commitments.clone(),
         encrypted_outputs,
@@ -1861,8 +1857,7 @@ fn approval_body_for_payload(
         proof_digest: payload.delta.proof_digest,
         capsule_digest: payload.delta.capsule_digest,
         delta_digest: payload.delta.digest().expect("delta digest"),
-        old_root: payload.delta.old_root,
-        new_root: payload.delta.new_root,
+        anchor_root: payload.delta.anchor_root,
         authority_digest: payload.audit_capsule.aad.authority_digest,
         authority_context_height: payload.statement.authority_context_height,
         expiry_height: payload.statement.expiry_height,
@@ -2115,21 +2110,20 @@ fn auditor_approval_binds_route_statement_authority_and_expiry_of_the_leg() {
         20,
     )
     .expect("exact approval binds");
-    let mutations: [fn(&mut PrivateSettlementAuditApprovalBodyV1); 14] = [
+    let mutations: [fn(&mut PrivateSettlementAuditApprovalBodyV1); 13] = [
         |body| body.route.lane_incarnation = hash(0xB1),
         |body| body.route.lane_id = LaneId::new(77),
         |body| body.statement_digest = hash(0xB2),
         |body| body.authority_digest = hash(0xB3),
         |body| body.authority_context_height += 1,
         |body| body.expiry_height += 1,
-        |body| body.old_root = PrivacyRootV1::new([0xB4; 32]),
+        |body| body.anchor_root = PrivacyRootV1::new([0xB4; 32]),
         |body| body.capsule_digest = hash(0xB5),
         |body| body.network_id = network(0xB6),
         |body| body.bundle_id = hash(0xB7),
         |body| body.leg_ordinal += 1,
         |body| body.proof_digest = hash(0xB8),
         |body| body.delta_digest = hash(0xB9),
-        |body| body.new_root = PrivacyRootV1::new([0xBA; 32]),
     ];
     for mutate in mutations {
         let mut body = exact.clone();
@@ -2762,10 +2756,8 @@ fn fixed_output_statement() -> (
         authority_context_height: 10,
         pool_id: PrivacyPoolIdV1::new([3; 32]),
         asset_binding_commitment: hash(4),
-        old_root: PrivacyRootV1::new([5; 32]),
-        new_root: PrivacyRootV1::new([6; 32]),
-        old_epoch: 1,
-        new_epoch: 2,
+        anchor_root: PrivacyRootV1::new([5; 32]),
+        anchor_epoch: 1,
         nullifiers: vec![
             PrivacyNullifierV1::new([7; 32]),
             PrivacyNullifierV1::new([8; 32]),
@@ -2794,8 +2786,8 @@ fn assert_fixed_output_commitment(
         norito::decode_canonical::<PrivateSettlementProofStatementV1>(&statement_bytes)
             .expect("statement decodes");
     assert_eq!(decoded_statement, *statement);
-    assert_eq!(decoded_statement.new_root, PrivacyRootV1::new([6; 32]));
-    assert_eq!(decoded_statement.new_epoch, 2);
+    assert_eq!(decoded_statement.anchor_root, PrivacyRootV1::new([5; 32]));
+    assert_eq!(decoded_statement.anchor_epoch, 1);
     assert_eq!(decoded_statement.audit_input_commitment, [17; 32]);
     let json_statement = norito::json::to_value(statement).expect("statement JSON encodes");
     assert_eq!(
@@ -2863,10 +2855,8 @@ fn assert_fixed_output_delta(
         route: statement.route,
         pool_id: statement.pool_id,
         asset_binding_commitment: statement.asset_binding_commitment,
-        old_root: statement.old_root,
-        new_root: statement.new_root,
-        old_epoch: statement.old_epoch,
-        new_epoch: statement.new_epoch,
+        anchor_root: statement.anchor_root,
+        anchor_epoch: statement.anchor_epoch,
         nullifiers: statement.nullifiers.clone(),
         output_commitments: statement.output_commitments.clone(),
         encrypted_outputs: encrypted_outputs.to_vec(),
@@ -2895,18 +2885,29 @@ fn assert_fixed_output_delta(
         reused_delta_recipient.validate_public_shape(),
         Err(PrivateSettlementValidationError::DuplicateStateItem)
     );
-    let mut substituted_successor = delta.clone();
-    substituted_successor.new_root = PrivacyRootV1::new([17; 32]);
+    let mut substituted_anchor = delta.clone();
+    substituted_anchor.anchor_root = PrivacyRootV1::new([17; 32]);
     assert_eq!(
-        substituted_successor.validate_against(statement),
+        substituted_anchor.validate_against(statement),
         Err(PrivateSettlementValidationError::DeltaStatementMismatch)
     );
     let mut substituted_epoch = delta.clone();
-    substituted_epoch.old_epoch = 2;
-    substituted_epoch.new_epoch = 3;
+    substituted_epoch.anchor_epoch = 2;
     assert_eq!(
         substituted_epoch.validate_against(statement),
         Err(PrivateSettlementValidationError::DeltaStatementMismatch)
+    );
+    let mut zero_anchor_epoch = delta.clone();
+    zero_anchor_epoch.anchor_epoch = 0;
+    assert_eq!(
+        zero_anchor_epoch.validate_public_shape(),
+        Err(PrivateSettlementValidationError::InvalidEpoch)
+    );
+    let mut zero_anchor = delta.clone();
+    zero_anchor.anchor_root = PrivacyRootV1::new([0; 32]);
+    assert_eq!(
+        zero_anchor.validate_public_shape(),
+        Err(PrivateSettlementValidationError::ZeroCommitment)
     );
     delta.encrypted_outputs[2].ciphertext.pop();
     assert_eq!(
@@ -2919,22 +2920,16 @@ fn assert_fixed_output_delta(
 fn fixed_output_codec_rejects_variable_or_unbound_ciphertext() {
     let (statement, encrypted_outputs) = fixed_output_statement();
     let substituted_input_commitment = assert_fixed_output_commitment(&statement);
-    let mut zero_successor = statement.clone();
-    zero_successor.new_root = PrivacyRootV1::new([0; 32]);
+    let mut zero_anchor = statement.clone();
+    zero_anchor.anchor_root = PrivacyRootV1::new([0; 32]);
     assert_eq!(
-        zero_successor.validate(),
+        zero_anchor.validate(),
         Err(PrivateSettlementValidationError::ZeroCommitment)
     );
-    let mut unchanged_successor = statement.clone();
-    unchanged_successor.new_root = unchanged_successor.old_root;
+    let mut zero_anchor_epoch = statement.clone();
+    zero_anchor_epoch.anchor_epoch = 0;
     assert_eq!(
-        unchanged_successor.validate(),
-        Err(PrivateSettlementValidationError::InvalidEpoch)
-    );
-    let mut skipped_epoch = statement.clone();
-    skipped_epoch.new_epoch = 3;
-    assert_eq!(
-        skipped_epoch.validate(),
+        zero_anchor_epoch.validate(),
         Err(PrivateSettlementValidationError::InvalidEpoch)
     );
     assert_fixed_output_delta(
@@ -3883,6 +3878,30 @@ fn audit_authorizations_carry_the_policy_after_their_signatures() {
                 .expect_err("omitted account policy must reject");
         assert!(error.to_string().contains("missing field `account_policy`"));
     }
+}
+
+#[test]
+fn anchor_window_admits_retained_epochs_up_to_the_bound_behind_the_head() {
+    use super::{
+        PRIVATE_SETTLEMENT_ANCHOR_WINDOW_EPOCHS_V1 as W,
+        private_settlement_anchor_in_window_v1 as in_window,
+    };
+    assert!(in_window(1, 1), "the head itself anchors");
+    assert!(
+        in_window(W + 1, 1),
+        "an anchor exactly W epochs behind is admitted"
+    );
+    assert!(
+        !in_window(W + 2, 1),
+        "an anchor W + 1 epochs behind is stale"
+    );
+    assert!(
+        !in_window(5, 6),
+        "an anchor ahead of the head does not exist yet"
+    );
+    assert!(!in_window(5, 0), "epoch zero is never a pool root");
+    assert!(in_window(u64::MAX, u64::MAX - W));
+    assert!(!in_window(u64::MAX, u64::MAX - W - 1));
 }
 
 #[path = "tests/account_ticket.rs"]

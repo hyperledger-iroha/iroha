@@ -18,6 +18,8 @@ inductive Write where
   | record (owner : Key) (contents : Nat)
   | body (height contents : Nat)
   | prune (height : Nat)
+  /-- `Write::Release`, the lock-superseded release (§7.4 body durability): `push` keeps it. -/
+  | release (height contents : Nat)
   deriving DecidableEq, Repr
 
 structure Entry where
@@ -302,7 +304,7 @@ theorem queuedRecord_source (q : Queue) (k : Key) {seq : Nat}
       cases owner; cases k
       simp_all [namesKey, keyTest, instanceTest, Compare.eval]
       exact ⟨contents, mem⟩
-    | body | prune => simp [namesKey] at hit
+    | body | prune | release => simp [namesKey] at hit
 
 theorem failed_supersedes_same_key {q : Queue} (h : Ordered q) {seq newer : Nat} {w : Write}
     {now : Time} (redirected : (failed q seq w now).2 = some (seq,newer)) :
@@ -323,7 +325,7 @@ theorem failed_supersedes_same_key {q : Queue} (h : Ordered q) {seq newer : Nat}
         subst n
         obtain ⟨payload, mem⟩ := queuedRecord_source q k hr
         exact ⟨k, contents, payload, rfl, sorted.1 _ mem, mem⟩
-    | body | prune => simp [failed, ha, replacement] at redirected
+    | body | prune | release => simp [failed, ha, replacement] at redirected
 
 theorem push_ordered (q : Queue) (h : Ordered q) (w : Write) : Ordered (push q w) :=
   append_ordered q h _ _

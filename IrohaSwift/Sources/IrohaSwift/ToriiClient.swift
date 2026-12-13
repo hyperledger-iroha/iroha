@@ -6512,11 +6512,11 @@ public struct ToriiConfigurationSnapshot: Decodable, Sendable {
 
 /// Recorded runtime change sets by lifecycle status (`specs/live_runtime_upgrades.md` §6).
 public struct ToriiRuntimeUpgradeCounters: Decodable, Sendable, Equatable {
-    /// Approved and waiting for their effective height.
+    /// Approved and waiting for activation.
     public let scheduled: UInt64
     /// Took effect.
     public let activated: UInt64
-    /// Reached their effective height without taking effect.
+    /// Lapsed without taking effect.
     public let lapsed: UInt64
     /// Withdrawn by governance.
     public let canceled: UInt64
@@ -7398,7 +7398,7 @@ public struct ToriiRuntimeChangeSet: Decodable, Sendable, Equatable {
     public let predecessorHex: String
     /// Exact selection the change set produces, 32-byte lowercase hex.
     public let successorHex: String
-    /// First height executed under the successor; a first-release exact JSON integer
+    /// Earliest activation height, a first-release exact JSON integer
     /// (at most `2^53 - 1`).
     public let effectiveHeight: UInt64
     /// The complete `ChangeSetV1` JSON object.
@@ -7510,11 +7510,11 @@ public struct ToriiRuntimeChangeSetEndorsement: Decodable, Sendable, Equatable {
 
 /// Where a governed runtime change set stands (`ChangeSetStatusV1`).
 public enum ToriiRuntimeChangeSetStatus: Decodable, Sendable, Equatable {
-    /// Approved; it applies at its effective height once every validator supports it.
+    /// Approved and awaiting activation within its support window.
     case scheduled
     /// Applied at this height.
     case activated(height: UInt64)
-    /// Its effective height passed without complete, current support or notice; it never applies.
+    /// Permanently lapsed at this height.
     case lapsed(height: UInt64)
     /// Governance withdrew it at this height, before activation.
     case cancelled(height: UInt64)
@@ -7569,9 +7569,9 @@ public enum ToriiRuntimeChangeSetStatus: Decodable, Sendable, Equatable {
 
 /// A governed runtime change set and its progress (`ChangeSetRecordV1`).
 ///
-/// The change set, its status and the notice frozen at proposal are typed. `json` keeps the
-/// complete record, including the proposal and approval times and the latest support
-/// attestation of each validator.
+/// The typed fields include the notice frozen at proposal and the support window frozen at
+/// scheduling. `json` keeps the complete record, including the proposal and approval times
+/// and the latest support attestation of each validator.
 public struct ToriiRuntimeChangeSetRecord: Decodable, Sendable, Equatable {
     /// The change set.
     public let changeSet: ToriiRuntimeChangeSet
@@ -7579,18 +7579,21 @@ public struct ToriiRuntimeChangeSetRecord: Decodable, Sendable, Equatable {
     public let status: ToriiRuntimeChangeSetStatus
     /// The notice policy in force when its proposal was admitted.
     public let notice: ToriiRuntimeNotice
+    /// Positive number of candidate activation heights starting at the effective height.
+    public let supportWindowBlocks: UInt64
     /// The complete `ChangeSetRecordV1` JSON object.
     public let json: ToriiJSONValue
 
     private static let fields: Set<String> = [
         "change_set", "status", "proposed_ms", "approved_height", "approved_ms", "notice",
-        "attestations",
+        "support_window_blocks", "attestations",
     ]
 
     private enum CodingKeys: String, CodingKey {
         case changeSet = "change_set"
         case status
         case notice
+        case supportWindowBlocks = "support_window_blocks"
     }
 
     public init(from decoder: Decoder) throws {
@@ -7603,6 +7606,20 @@ public struct ToriiRuntimeChangeSetRecord: Decodable, Sendable, Equatable {
         changeSet = try container.decode(ToriiRuntimeChangeSet.self, forKey: .changeSet)
         status = try container.decode(ToriiRuntimeChangeSetStatus.self, forKey: .status)
         notice = try container.decode(ToriiRuntimeNotice.self, forKey: .notice)
+        let window = try decodeExactJSONUInt64(
+            container,
+            forKey: .supportWindowBlocks,
+            userInfo: decoder.userInfo,
+            field: "support_window_blocks"
+        )
+        guard window > 0 else {
+            throw DecodingError.dataCorruptedError(
+                forKey: .supportWindowBlocks,
+                in: container,
+                debugDescription: "support_window_blocks must be positive"
+            )
+        }
+        supportWindowBlocks = window
         json = try ToriiJSONValue(from: decoder)
     }
 }
@@ -7612,7 +7629,7 @@ public struct ToriiRuntimeUpgradeListItem: Decodable, Sendable, Equatable {
     /// Change-set identity, 32-byte lowercase hex; `ToriiClient.cancelRuntimeUpgrade(idHex:)`
     /// takes it.
     public let idHex: String
-    /// The change set with its status and frozen notice.
+    /// The change set with its status, frozen notice and support window.
     public let record: ToriiRuntimeChangeSetRecord
 
     private enum CodingKeys: String, CodingKey, CaseIterable {
@@ -7640,11 +7657,9 @@ public struct ToriiRuntimeUpgradesSnapshot: Decodable, Sendable, Equatable {
     public let selectionIdHex: String
     /// The committed `RootSelectionV1` object.
     public let selection: ToriiJSONValue
-    /// Public keys (multihash strings) of the current validator committee; every member
-    /// attests a change set before it activates.
+    /// Validator public keys (multihash strings) scheduled for the next block.
+    /// Membership can change before activation. Signed support follows the validator key.
     public let committee: [String]
-    /// Committee digest an attestation binds, 32-byte lowercase hex.
-    public let committeeDigestHex: String
     /// Recorded change sets by effective height, then identity.
     public let items: [ToriiRuntimeUpgradeListItem]
 
@@ -7652,7 +7667,6 @@ public struct ToriiRuntimeUpgradesSnapshot: Decodable, Sendable, Equatable {
         case selectionIdHex = "selection_id_hex"
         case selection
         case committee
-        case committeeDigestHex = "committee_digest_hex"
         case items
     }
 
@@ -7689,11 +7703,6 @@ public struct ToriiRuntimeUpgradesSnapshot: Decodable, Sendable, Equatable {
                 debugDescription: "committee keys must be exact non-empty multihash text"
             )
         }
-        committeeDigestHex = try decodeRuntimeHash32(
-            container,
-            forKey: .committeeDigestHex,
-            field: "committee_digest_hex"
-        )
         items = try container.decode([ToriiRuntimeUpgradeListItem].self, forKey: .items)
     }
 }
@@ -22605,9 +22614,9 @@ public final class ToriiClient: ToriiTransactionEntrypointSubmitting, @unchecked
     /// the SORA Parliament proposal that schedules `changeSet`. A root without a committed
     /// `runtime_provenance_policy_v1` takes no endorsements.
     ///
-    /// Nothing activates a change set by request. Once enacted it is `Scheduled`; at the start
-    /// of its effective height it activates if every committee member attested it, its notice
-    /// elapsed and it still applies to the committed selection, and lapses otherwise.
+    /// At block start, a scheduled change can activate within its support window after
+    /// notice elapses and every member of that height's committee has attested support.
+    /// The change must still apply to the committed selection.
     public func proposeRuntimeUpgrade(
         changeSet: ToriiRuntimeChangeSet,
         provenance: [ToriiRuntimeChangeSetEndorsement] = []

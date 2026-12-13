@@ -4631,7 +4631,7 @@ fn public_observer_is_rejected_before_source_authority_and_admitted_after_explic
         proto_version: 1,
         consensus_fingerprint: [0; 32],
         config: crate::ConsensusConfigCaps {
-            execution_policy_hash: [0; 32],
+            execution_policy_hash: [7; 32],
             nexus_policy_digest: [0; 32],
             native_config_fingerprint: [0; 32],
             host_profiles: crate::HostProfileSet::default(),
@@ -4779,7 +4779,7 @@ fn accepted_public_observer_churn_does_not_expand_consensus_or_metadata_state() 
         proto_version: 1,
         consensus_fingerprint: [0; 32],
         config: crate::ConsensusConfigCaps {
-            execution_policy_hash: [0; 32],
+            execution_policy_hash: [7; 32],
             nexus_policy_digest: [0; 32],
             native_config_fingerprint: [0; 32],
             host_profiles: crate::HostProfileSet::default(),

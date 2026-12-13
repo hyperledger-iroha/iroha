@@ -194,10 +194,10 @@ STAGES = (
         "tests::account_permission_list_rejects_zero_limit_before_http",
         "tests::account_permission_list_propagates_server_page_cap_rejection",
     )),
-    ("public account key conversion", (
-        "address::tests::public_key_output_roundtrips_taira_i105_and_cli_format",
-        "address::tests::public_key_output_rejects_multisig",
-        "address::tests::public_key_output_rejects_malformed_and_wrong_prefix",
+    ("public key input and canonical account address output", (
+        "address::tests::convert_public_key_input_emits_canonical_i105",
+        "address::tests::public_key_output_is_not_offered",
+        "address::tests::address_output_rejects_malformed_and_wrong_prefix",
     )),
     ("private config descriptors", (
         "client_config::tests::inherited_config_loads_exact_descriptor_without_reopening_provenance",
@@ -915,13 +915,14 @@ CORE_MONETARY_AUTHORITY_STAGES = (("exact signed staking and reward monetary aut
     'smartcontracts::isi::staking::tests::genesis_monetary_scope_requires_exact_height_without_npos_parameters',
     'smartcontracts::isi::staking::tests::prepared_optional_npos_removal_preserves_monetary_owners_and_exact_genesis_scope',
     'executor::opaque_monetary_tests::raw_ivm_staking_trigger_requires_signed_monetary_plan',
-    'executor::opaque_monetary_tests::supplied_proved_staking_effects_require_signed_monetary_plan',
+    'executor::tests::proved_refusal::block_carrying_ivm_proved_is_valid_and_commits_the_same_rejection',
     'smartcontracts::isi::multisig::tests::proposal_attempt::live_multisig_proposal_decode_refusal_retries_original_signed_xor_transfer',
     'smartcontracts::isi::multisig::tests::proposal_attempt::live_multisig_proposal_missing_malformed_and_rebound_state_are_not_deferrals',
     'smartcontracts::isi::multisig::tests::proposal_attempt::live_multisig_proposal_body_binding_rolls_back_original_signed_xor_transfer',
     'smartcontracts::isi::multisig::tests::proposal_attempt::outstanding_occurrence_invalidation_preserves_original_decode_refusal',
     'smartcontracts::isi::multisig::tests::proposal_attempt::cancel_wrapper_decode_refusal_rolls_back_and_retries_original_signed_approval',
     'smartcontracts::isi::multisig::tests::proposal_attempt::expiry_child_decode_refusal_rolls_back_and_retries_original_signed_approval',
+    'smartcontracts::isi::multisig::tests::proposal_attempt::nested_tolerant_refusal_in_a_proposal_instruction_defers_at_every_ceiling',
     'smartcontracts::isi::multisig::tests::multisig_expiry_traversal_rejects_cycles_and_excessive_depth',
     'smartcontracts::isi::multisig::tests::replace_account_controller_requires_invalidation_and_retains_original_terminal_history',
     'queue::router::tests::persisted_multisig_body_binding_and_local_refusal_reach_signed_queue_admission',
@@ -1040,22 +1041,26 @@ MODEL_MONETARY_CODEC_STAGES = (('canonical monetary authority payload schemas an
 )),)
 DATA_MODEL_STAGES += MODEL_MONETARY_CODEC_STAGES
 
-DATA_MODEL_STAGES += (("native AMX original multisig diagnostic custody", (
-    "sumeragi_amx::native::leg_decode::tests::invalid_native_multisig_threshold_replay_preserves_original_cause_without_diagnostic_allocations",
-    "sumeragi_amx::native::leg_decode::tests::invalid_native_multisig_member_replay_preserves_original_cause_without_diagnostic_allocations",
+# AMX legs carry fixed-width account IDs. Member and threshold validation
+# belongs to the separately supplied authority witness.
+DATA_MODEL_STAGES += (("account commitments and multisig authority witnesses", (
+    "account::commitment_codec_tests::the_payload_is_that_of_a_byte_vector_in_every_layout",
+    "account::commitment_codec_tests::retired_layouts_and_other_counts_are_refused",
+    "account::witness::codec_tests::multisig_payload_is_pinned",
+    "account::witness::codec_tests::multisig_structure_failures",
 )),)
 
-DATA_MODEL_STAGES += (('native AMX retained partial decode and borrowed validation', (
+DATA_MODEL_STAGES += (('native AMX fixed account decoding and borrowed validation', (
     'sumeragi_amx::native::leg_decode::tests::funded_native_leg_preserves_exact_original_capacity_release_generation_and_final_refund',
     'sumeragi_amx::native::leg_decode::tests::funded_native_leg_preserves_original_root_depth_field_and_source_context',
     'sumeragi_amx::native::leg_decode::tests::funded_native_leg_rejects_original_malformed_frames_flags_and_payload_bound',
-    'sumeragi_amx::native::leg_decode::tests::partial_native_multisig_retains_original_member_ledger_spans_and_key_pointer_through_retry',
-    'sumeragi_amx::native::leg_decode::tests::partial_native_member_values_survive_original_ledger_refusal_without_prefix_refund',
-    'sumeragi_amx::native::leg_decode::tests::partial_native_leg_rejects_substituted_frame_and_retains_original_graph_through_retry',
-    'sumeragi_amx::native::leg_decode::tests::partial_native_retry_rechecks_cached_field_and_depth_limits_without_retiring_original_backing',
+    'sumeragi_amx::native::leg_decode::tests::funded_native_leg_matches_ordinary_canonical_single_multisig_uuid_scope_and_digits',
+    'sumeragi_amx::native::leg_decode::tests::funded_native_leg_cumulative_prefix_refusal_precedes_late_invalid_quantity_without_preview',
+    'sumeragi_amx::native::leg_decode::tests::funded_native_leg_destination_reset_retains_backing_and_rechecks_original_frame',
+    'sumeragi_amx::native::leg_decode::tests::completed_native_leg_retains_original_graph_counter_controls_and_last_owner_refund',
     'account::controller::borrowed_validation_tests::borrowed_member_validation_preserves_constructor_causes_and_original_key',
     'account::controller::borrowed_validation_tests::borrowed_policy_validation_preserves_canonical_causes_and_member_storage',
-    'sumeragi_amx::native::leg_decode::tests::invalid_native_multisig_retains_original_policy_and_member_prefix_on_replay',
+    'sumeragi_amx::native::leg_decode::tests::funded_native_leg_preserves_canonical_header_error_order_without_crc_preview',
 )),)
 
 NORITO_RETAINED_SEQUENCE_STAGES = (('retained canonical sequence custody', (
@@ -2561,6 +2566,9 @@ CONCREAD_STAGES = (
         'internals::bptree::cursor::checkpoint::tests::public_untracked_checkpoint_reads_saved_values_and_applies_without_allocation',
         'internals::bptree::cursor::checkpoint::tests::caught_untracked_insert_remove_and_mutable_clone_panics_fail_the_original_cursor',
         'internals::bptree::cursor::checkpoint::tests::untracked_checkpoint_retains_only_live_rollback_metadata',
+        'internals::bptree::cursor::checkpoint::tests::deferred_checkpoint_refuses_the_same_final_generation_and_opens_at_first_edit',
+        'internals::bptree::cursor::checkpoint::tests::untouched_deferred_checkpoint_applies_and_aborts_without_changing_the_writer',
+        'internals::bptree::cursor::checkpoint::tests::deferred_checkpoint_edits_nesting_apply_and_abort_match_an_eager_checkpoint',
     )),
     ('joint current and undo admission custody', (
         'bptree::admission::pair_admission::tests::exact_joined_limit_and_one_byte_below_preserve_original_owners',

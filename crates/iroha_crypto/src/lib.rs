@@ -131,6 +131,11 @@ pub use self::signature::bls::{
     BlsSmallPublicKey, ETHEREUM_BLS_POP_DST, ethereum_bls_pop_fast_aggregate_verify,
     ethereum_bls_pop_validate_public_key,
 };
+#[cfg(all(feature = "bls", feature = "pqc"))]
+/// ML-DSA-65 consensus signatures of the hybrid post-quantum Sumeragi suite
+/// (`specs/sumeragi_pq_finality.md` §4.2): deterministic FIPS 204 signing over the same
+/// allowlisted preimages as [`bls::consensus`], under the context `"sumeragi/consensus"`.
+pub use self::signature::mldsa_consensus;
 pub use blake2;
 mod prepared_decode;
 pub use prepared_decode::{

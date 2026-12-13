@@ -87,11 +87,12 @@ pub(super) const PQ_MASP_PROFILE_CONSTRAINT_DEGREE_V1: u8 =
     PROOF_MANAGED_NOTE_MAX_CONSTRAINT_DEGREE_V1;
 const PROFILE_AUX_VM_CARRY_BRIDGE: usize = 0;
 /// Relation-local descriptor combined with the shared proof-driver geometry.
-pub const PQ_MASP_STARK_PROFILE_DESCRIPTOR_V1: &[u8] = b"pq-masp-stark-v1:relation=proof-managed-note:wire=PQA1-outer+PQS1-inner-v1:trace=2^14:base=556:profile-aux=1:profile-fixed=122:profile-constraints=1372:constraint-degree=4:max-inner-proof=9431915:sha256-wide-air:public-digest=sha3-384-opaque48(canonical-statement,PrivacyNativeConsensusBindingDigestV1):tree-depth=32:authorization=ML-DSA-65(statement-digest+native-consensus-binding-digest-v1+inner-proof-digest):encryption=ML-KEM-768+XChaCha20Poly1305:value=u128-checked:fee=separate:legacy=unrepresentable:governance=typed-lifecycle";
+pub const PQ_MASP_STARK_PROFILE_DESCRIPTOR_V1: &[u8] = b"pq-masp-stark-v1:relation=proof-managed-note:wire=PQA1-outer+PQS1-inner-v1:trace=2^14:base=556:profile-aux=1:profile-fixed=122:profile-constraints=1372:constraint-degree=4:max-inner-proof=9431915:quotient=adjacent-masked-monomial-blocks:blocks=4:cap=18432:stride=18294:boundary-mask=138-fp4:sha256-wide-air:public-digest=sha3-384-opaque48(canonical-statement,PrivacyNativeConsensusBindingDigestV1):tree-depth=32:authorization=ML-DSA-65(statement-digest+native-consensus-binding-digest-v1+inner-proof-digest):encryption=ML-KEM-768+XChaCha20Poly1305:value=u128-checked:fee=separate:legacy=unrepresentable:governance=typed-lifecycle";
 const PQ_MASP_PARAMETERS_V1: aggregate::AggregateStarkParametersV1 =
     aggregate::AggregateStarkParametersV1 {
         proof_magic: *b"PQS1",
-        quotient_mask_domain: None,
+        // Adjacent quotient blocks are randomized by private boundary polynomials (ZK-AUDIT-37).
+        quotient_mask_domain: Some(b"iroha.privacy.pq-masp.quotient-boundary-masks.v1"),
         proof_version: 1,
         fri_commitment_layout: aggregate::AggregateFriCommitmentLayoutV1::Scalar,
         security_lanes: PROOF_MANAGED_NOTE_SECURITY_LANES_V1,
@@ -130,7 +131,7 @@ pub const PQ_MASP_DOMAINS_V1: aggregate::AggregateStarkDomainsV1 =
         fri_beta_label: b"pq-masp-stark-fri-beta-v1",
         query_seed: b"pq-masp-stark-query-seed-v1",
     };
-fn pq_masp_protocol_v1() -> ProofManagedNoteStarkProtocolV1 {
+pub(in crate::privacy_engines) fn pq_masp_protocol_v1() -> ProofManagedNoteStarkProtocolV1 {
     ProofManagedNoteStarkProtocolV1 {
         parameters: PQ_MASP_PARAMETERS_V1,
         domains: PQ_MASP_DOMAINS_V1,
@@ -649,7 +650,7 @@ mod tests {
         },
         proof_managed_note_stark::{
             NoteCopyCellPolicyV1, build_note_copy_aux_columns_v1, derive_note_copy_challenges_v1,
-            note_copy_constraint_residues_v1,
+            note_copy_constraint_residues_v1, quotient_mask_audit,
         },
     };
     use rand::SeedableRng as _;
@@ -835,7 +836,7 @@ mod tests {
         .expect("profile digest");
         assert_ne!(profile_digest, PrivacyOuterDigestV1::default());
         let expected_descriptor = format!(
-            "pq-masp-stark-v1:relation=proof-managed-note:wire=PQA1-outer+PQS1-inner-v1:trace=2^{}:base={}:profile-aux={}:profile-fixed={}:profile-constraints={}:constraint-degree={}:max-inner-proof={}:sha256-wide-air:public-digest=sha3-384-opaque48(canonical-statement,PrivacyNativeConsensusBindingDigestV1):tree-depth=32:authorization=ML-DSA-65(statement-digest+native-consensus-binding-digest-v1+inner-proof-digest):encryption=ML-KEM-768+XChaCha20Poly1305:value=u128-checked:fee=separate:legacy=unrepresentable:governance=typed-lifecycle",
+            "pq-masp-stark-v1:relation=proof-managed-note:wire=PQA1-outer+PQS1-inner-v1:trace=2^{}:base={}:profile-aux={}:profile-fixed={}:profile-constraints={}:constraint-degree={}:max-inner-proof={}:quotient=adjacent-masked-monomial-blocks:blocks=4:cap=18432:stride=18294:boundary-mask=138-fp4:sha256-wide-air:public-digest=sha3-384-opaque48(canonical-statement,PrivacyNativeConsensusBindingDigestV1):tree-depth=32:authorization=ML-DSA-65(statement-digest+native-consensus-binding-digest-v1+inner-proof-digest):encryption=ML-KEM-768+XChaCha20Poly1305:value=u128-checked:fee=separate:legacy=unrepresentable:governance=typed-lifecycle",
             PQ_MASP_TRACE_LOG2_V1,
             PQ_MASP_BASE_WIDTH_V1,
             PQ_MASP_PROFILE_AUX_WIDTH_V1,
@@ -921,6 +922,35 @@ mod tests {
             expected_rng.try_next_u64().expect("test RNG draw succeeds"),
             "invalid authorization keys must fail before entropy is consumed"
         );
+    }
+    #[test]
+    fn pq_masp_descriptor_names_the_masked_quotient_geometry() {
+        let (statement, _witness) = valid_fixture();
+        let (binding, limits) = consensus_material(&statement);
+        let adapter = PqMaspStarkAdapterV1::new(&statement, &binding, &limits);
+        quotient_mask_audit::assert_descriptor_names_masked_geometry_v1(&adapter);
+        assert_eq!(
+            quotient_mask_audit::quotient_geometry_v1(&adapter),
+            (18_432, 18_294, 138)
+        );
+    }
+    #[test]
+    #[ignore = "release gate: generates and verifies full-domain PQ-MASP inner proofs"]
+    fn pq_masp_masked_quotient_proofs_verify_and_reject_tampered_or_unmasked_openings() {
+        let (statement, witness) = valid_fixture();
+        let (binding, limits) = consensus_material(&statement);
+        let adapter = PqMaspStarkAdapterV1::new(&statement, &binding, &limits);
+        let columns =
+            compile_pq_masp_prover_columns_v1(&statement, &witness).expect("fixture columns");
+        quotient_mask_audit::assert_masked_quotient_openings_v1(&adapter, &columns);
+    }
+    #[test]
+    #[ignore = "isolated programmable-oracle privacy experiment"]
+    fn pq_masp_full_transcript_model_replay() {
+        let (statement, _witness) = valid_fixture();
+        let (binding, limits) = consensus_material(&statement);
+        let adapter = PqMaspStarkAdapterV1::new(&statement, &binding, &limits);
+        quotient_mask_audit::assert_public_only_simulation_v1(&adapter, "PQS1");
     }
     #[test]
     #[ignore = "release gate: generates and verifies the full-domain PQ-MASP proof"]

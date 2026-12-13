@@ -1809,7 +1809,7 @@ pub enum BlockValidationError {
     SignatureVerification(#[from] SignatureVerificationError),
     /// Invalid genesis block: {0}
     InvalidGenesis(#[source] InvalidGenesisError),
-    /// Signed genesis policy mismatch: execution {expected_execution} != {actual_execution}, Nexus {expected_nexus} != {actual_nexus}; this node's consensus-bound sections (`nexus`, `gov`, `oracle`, `content`, `settlement`) differ from the configuration the genesis was signed with, so copy them from the network's reference node configuration (`iroha3d --check-config` lists the differing Nexus fields when the network's `nexus-amx-context.v1.bin` sits beside the signed genesis file)
+    /// Signed genesis policy mismatch (execution signed {expected_execution}, local {actual_execution}, Nexus signed {expected_nexus}, local {actual_nexus}). Check `chain` and the consensus settings in `nexus`, `gov` and `oracle` against the network's reference configuration. `iroha3d --check-config` lists the differing Nexus fields when the network's `nexus-amx-context.v1.bin` sits beside the signed genesis file.
     #[expect(
         clippy::doc_markdown,
         reason = "displaydoc field placeholders must retain their exact format syntax"
@@ -7712,6 +7712,9 @@ pub(crate) mod valid {
                     crate::smartcontracts::isi::sorafs::PinExpiryMaintenanceError::Storage(
                         error,
                     ) => BlockValidationError::StateStorageAdmission(error),
+                    crate::smartcontracts::isi::sorafs::PinExpiryMaintenanceError::Deferred(
+                        original,
+                    ) => BlockValidationError::ExecutionDeferred(original),
                     crate::smartcontracts::isi::sorafs::PinExpiryMaintenanceError::Instruction(
                         error,
                     ) => Self::execution_context_error(format!(

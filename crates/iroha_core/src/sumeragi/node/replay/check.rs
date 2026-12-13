@@ -855,4 +855,8 @@ fn as_height(height: usize) -> u64 {
 }
 
 #[cfg(test)]
+mod boundary_tests;
+#[cfg(test)]
+mod crash_tests;
+#[cfg(test)]
 mod tests;

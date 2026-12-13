@@ -22,6 +22,7 @@ use parking_lot::Mutex;
 
 use super::super::{
     Completion, DriverConfig, Kernel, KernelStart, Op, Report,
+    custody::{BodyCapacity, BodyCustody},
     exec::{ExecDone, ExecOp},
     ingress::{Ingress, IngressLimits},
     persist::Write,
@@ -110,6 +111,14 @@ impl DriverHost {
                     seq,
                     result: Ok(()),
                 }),
+                Write::Release { height, hashes } => {
+                    out.push(SimOp::Release {
+                        op: seq,
+                        height: *height,
+                        hashes: hashes.clone(),
+                    });
+                    self.writing = Some((seq, write));
+                }
             },
             Op::Exec(ExecOp::Execute {
                 block, certified, ..
@@ -192,17 +201,33 @@ impl Host for DriverHost {
     fn start(&mut self, start: Start) -> Result<Vec<Action>, Box<dyn std::error::Error>> {
         STARTS.with(|s| s.set(s.get() + 1));
         self.now = start.now;
-        let (kernel, actions) = Kernel::start(KernelStart {
+        let hasher = SimCrypto::new();
+        // The world's body device has a fixed size; the kernel admits bodies within it,
+        // starting from the bodies the device still holds (§7.4).
+        let stored = start
+            .stored_bodies
+            .iter()
+            .map(|body| {
+                let len = crate::sumeragi::body_record::record_len(body).unwrap_or(u64::MAX);
+                (body.header().height, body.hash(&hasher), len)
+            })
+            .collect();
+        let custody = BodyCustody {
+            capacity: BodyCapacity::fixed(start.body_capacity.unwrap_or(u64::MAX)),
+            stored,
+        };
+        let (mut kernel, actions) = Kernel::start(KernelStart {
             allocation_budget: start.budget,
             local: start.local,
             init: start.init,
             signers: start.signers,
             crypto: start.crypto,
-            hasher: Box::new(SimCrypto::new()),
+            hasher: Box::new(hasher),
             now: start.now,
             ingress: Arc::new(Mutex::new(Ingress::new(IngressLimits::default()))),
             config: DriverConfig::default(),
         })?;
+        kernel.set_body_custody(custody);
         self.kernel = Some(kernel);
         self.unanswered = requests(&actions);
         Ok(actions)

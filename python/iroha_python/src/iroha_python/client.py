@@ -9804,10 +9804,10 @@ class RuntimeNotice:
 class RuntimeUpgradeListItem:
     """One recorded change set returned by `/v1/runtime/upgrades`.
 
-    The typed fields are the ones a client acts on. ``record`` keeps the
-    complete ``ChangeSetRecordV1`` object as Torii returned it: the change set
-    with its published definitions and transitions, the approval times and the
-    validator attestations.
+    The support window starts at ``effective_height`` and lasts
+    ``support_window_blocks`` blocks. ``record`` keeps the complete
+    ``ChangeSetRecordV1`` returned by Torii, including published definitions,
+    transitions, approval times and validator attestations.
     """
 
     id_hex: str
@@ -9816,6 +9816,7 @@ class RuntimeUpgradeListItem:
     successor_hex: str
     status: RuntimeChangeSetStatus
     notice: RuntimeNotice
+    support_window_blocks: int
     record: Dict[str, Any]
 
     @classmethod
@@ -9835,6 +9836,7 @@ class RuntimeUpgradeListItem:
                 "approved_height",
                 "approved_ms",
                 "notice",
+                "support_window_blocks",
                 "attestations",
             ),
             context=record_context,
@@ -9843,6 +9845,11 @@ class RuntimeUpgradeListItem:
         change_set = _require_mapping(record["change_set"], change_set_context)
         for name in ("proposed_ms", "approved_height", "approved_ms"):
             _require_u64(record[name], f"{record_context}.{name}")
+        support_window_blocks = _require_u64(
+            record["support_window_blocks"], f"{record_context}.support_window_blocks"
+        )
+        if support_window_blocks == 0:
+            raise ValueError(f"{record_context}.support_window_blocks must be positive")
         attestations = record["attestations"]
         if not isinstance(attestations, list) or not all(
             isinstance(attestation, Mapping) for attestation in attestations
@@ -9861,6 +9868,7 @@ class RuntimeUpgradeListItem:
             ),
             status=RuntimeChangeSetStatus.from_payload(record["status"]),
             notice=RuntimeNotice.from_payload(record["notice"]),
+            support_window_blocks=support_window_blocks,
             record=dict(record),
         )
 
@@ -9871,15 +9879,15 @@ class RuntimeUpgradesSnapshot:
 
     ``selection_id_hex`` is the identity a new change set names as its
     predecessor and ``selection`` the committed ``RootSelectionV1`` object.
-    ``committee`` lists the validator public keys that attest a change set
-    before it activates, and ``committee_digest_hex`` is the digest each
-    attestation binds. ``items`` are ordered by effective height, then identity.
+    ``committee`` lists the validator keys scheduled for the next block.
+    Membership can change before activation. Signed support follows
+    the validator key.
+    ``items`` are ordered by effective height, then identity.
     """
 
     selection_id_hex: str
     selection: Dict[str, Any]
     committee: List[str]
-    committee_digest_hex: str
     items: List[RuntimeUpgradeListItem]
 
     @classmethod
@@ -9892,7 +9900,6 @@ class RuntimeUpgradesSnapshot:
                 "selection_id_hex",
                 "selection",
                 "committee",
-                "committee_digest_hex",
                 "items",
             ),
             context=context,
@@ -9908,9 +9915,6 @@ class RuntimeUpgradesSnapshot:
             decode_canonical_public_key_multihash(key, f"{context}.committee[{index}]")[0]
             for index, key in enumerate(committee_payload)
         ]
-        committee_digest_hex = _require_runtime_hex32(
-            record["committee_digest_hex"], f"{context}.committee_digest_hex"
-        )
         items_payload = record["items"]
         if not isinstance(items_payload, list):
             raise TypeError(f"{context}.items must be a list")
@@ -9927,7 +9931,6 @@ class RuntimeUpgradesSnapshot:
             selection_id_hex=selection_id_hex,
             selection=dict(selection),
             committee=committee,
-            committee_digest_hex=committee_digest_hex,
             items=items,
         )
 

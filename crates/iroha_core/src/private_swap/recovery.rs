@@ -19,12 +19,13 @@ use iroha_crypto::Hash;
 use iroha_data_model::{
     NetworkId,
     nexus::{
-        PricedBundleIdV1, PricedBundleStateV1, PricedPrepareBarrierV1, PricedRegistrationV1,
-        PricedSettlementReceiptV1, PrivateSettlementAbortReceiptV1, PrivateSettlementDeltaV1,
-        PrivateSettlementNullifierKeyV1, PrivateSettlementOutputKeyV1,
-        PrivateSettlementPoolGovernanceProjectionV1, PrivateSettlementPoolKeyV1,
-        PrivateSettlementPoolStateV1, PrivateSettlementReceiptV1, SwapHeadLockV1, SwapPoolIdV1,
-        SwapPoolRecordV1, SwapTransitionCauseV1, SwapTransitionKeyV1, SwapTransitionRecordV1,
+        PRIVATE_SETTLEMENT_OUTPUT_SLOTS_V1, PricedBundleIdV1, PricedBundleStateV1,
+        PricedPrepareBarrierV1, PricedRegistrationV1, PricedSettlementReceiptV1,
+        PrivateSettlementAbortReceiptV1, PrivateSettlementDeltaV1, PrivateSettlementNullifierKeyV1,
+        PrivateSettlementOutputKeyV1, PrivateSettlementPoolGovernanceProjectionV1,
+        PrivateSettlementPoolKeyV1, PrivateSettlementPoolStateV1, PrivateSettlementReceiptV1,
+        SwapHeadLockV1, SwapPoolIdV1, SwapPoolRecordV1, SwapTransitionCauseV1, SwapTransitionKeyV1,
+        SwapTransitionRecordV1,
     },
     privacy::{PrivacyRecipientIdV1, PrivacyRootV1},
 };
@@ -42,8 +43,8 @@ use crate::private_settlement::{
         PrivateSettlementRootKeyV1, PrivateSettlementRootProvenanceV1,
         PrivateSettlementStagedLockKeyV1, PrivateSettlementStagedLockRecordV1,
         canonical_receipt_digest_v1, governance_origin_matches_current_v1,
-        private_settlement_staged_lock_records_v1, rebuild_private_settlement_recipient_index_v1,
-        receipt_leg_matches_governance_lineage_v1,
+        pool_registration_has_capacity_v1, private_settlement_staged_lock_records_v1,
+        rebuild_private_settlement_recipient_index_v1, receipt_leg_matches_governance_lineage_v1,
     },
     protocol::verify_private_settlement_receipt_v1,
     state::{PrivateSettlementPoolGovernanceExtV1 as _, PrivateSettlementPoolStateExtV1 as _},
@@ -189,7 +190,7 @@ struct FinalizedLegV1<'a> {
 /// The revision pinned at registration must be the lineage revision both at
 /// the authority context and at the finalization height. No rotation of the
 /// pool activates in between: while the registration is live, rotation finds
-/// its note-pool head lock, and once the completion releases that lock the
+/// its reserved note outputs. Once completion releases these rows, the
 /// State refuses a rotation of the pool at the finalization height
 /// ([`super::planner::priced_completion_on_note_pool_at_v1`]), as it does
 /// after an ordinary receipt at that height.
@@ -443,9 +444,7 @@ pub fn validate_private_settlement_and_swap_persisted_state_v1(
             let governed_pool = governance
                 .get(&note_pool_key_v1(&leg.delta)?)
                 .ok_or(Ordinary::Governance)?;
-            if !receipt_leg_matches_governance_lineage_v1(governed_pool, receipt, &leg.delta)
-                || leg.delta.old_epoch.checked_add(1) != Some(leg.delta.new_epoch)
-            {
+            if !receipt_leg_matches_governance_lineage_v1(governed_pool, receipt, &leg.delta) {
                 return Err(Ordinary::Governance.into());
             }
             legs.push(FinalizedLegV1 {
@@ -488,6 +487,7 @@ pub fn validate_private_settlement_and_swap_persisted_state_v1(
                     registration,
                     governance,
                     pools,
+                    roots,
                     nullifiers,
                     outputs,
                     recipient_index,
@@ -573,32 +573,51 @@ pub fn validate_private_settlement_and_swap_persisted_state_v1(
         }
     }
 
-    // Forward: every finalized leg owns exactly its financial rows.
-    let mut transitions = BTreeMap::<PrivateSettlementRootKeyV1, PrivateSettlementRootKeyV1>::new();
-    let mut transition_targets = BTreeSet::new();
-    for leg in finalized.values().flatten() {
-        let delta = leg.delta;
-        let pool = note_pool_key_v1(delta)?;
-        let old_root_key = PrivateSettlementRootKeyV1 {
-            pool,
-            epoch: delta.old_epoch,
-            root: delta.old_root,
-        };
-        let new_root_key = PrivateSettlementRootKeyV1 {
-            pool,
-            epoch: delta.new_epoch,
-            root: delta.new_root,
-        };
-        if roots.get(&old_root_key).is_none()
-            || roots.get(&new_root_key)
-                != Some(&PrivateSettlementRootProvenanceV1::Settlement(
-                    leg.reference,
-                ))
-            || transitions.insert(old_root_key, new_root_key).is_some()
-            || !transition_targets.insert(new_root_key)
+    // The root each finalized leg created, keyed by its bundle and leg ordinal.
+    let mut created_roots = BTreeMap::<
+        (Hash, u8),
+        (
+            PrivateSettlementFinalizationReferenceV1,
+            PrivateSettlementRootKeyV1,
+        ),
+    >::new();
+    for (key, provenance) in roots.iter() {
+        if let PrivateSettlementRootProvenanceV1::Settlement(reference) = provenance
+            && created_roots
+                .insert(
+                    (reference.bundle_id, reference.leg_ordinal),
+                    (*reference, *key),
+                )
+                .is_some()
         {
             return Err(PrivateSwapRecoveryErrorV1::Financial);
         }
+    }
+
+    // Forward: every finalized leg owns exactly its financial rows, and created
+    // exactly one root of its pool at an epoch after its retained anchor.
+    let mut settled_legs = 0_usize;
+    for leg in finalized.values().flatten() {
+        let delta = leg.delta;
+        let pool = note_pool_key_v1(delta)?;
+        let created = created_roots
+            .get(&(leg.reference.bundle_id, leg.reference.leg_ordinal))
+            .filter(|(reference, key)| *reference == leg.reference && key.pool == pool)
+            .map(|(_, key)| *key)
+            .ok_or(PrivateSwapRecoveryErrorV1::Financial)?;
+        if delta.anchor_epoch == 0
+            || delta.anchor_epoch >= created.epoch
+            || roots
+                .get(&PrivateSettlementRootKeyV1 {
+                    pool,
+                    epoch: delta.anchor_epoch,
+                    root: delta.anchor_root,
+                })
+                .is_none()
+        {
+            return Err(PrivateSwapRecoveryErrorV1::Financial);
+        }
+        settled_legs += 1;
         if delta.nullifiers.iter().any(|nullifier| {
             nullifiers.get(&PrivateSettlementNullifierKeyV1 {
                 pool,
@@ -673,10 +692,9 @@ pub fn validate_private_settlement_and_swap_persisted_state_v1(
             }
             PrivateSettlementRootProvenanceV1::Settlement(reference) => {
                 let delta = resolve(reference)?;
-                if key.pool.route != delta.route
+                if key.epoch <= 1
+                    || key.pool.route != delta.route
                     || key.pool.pool_id != delta.pool_id
-                    || key.epoch != delta.new_epoch
-                    || key.root != delta.new_root
                 {
                     return Err(PrivateSwapRecoveryErrorV1::Financial);
                 }
@@ -684,40 +702,40 @@ pub fn validate_private_settlement_and_swap_persisted_state_v1(
         }
     }
 
-    // One contiguous root chain per note pool, ending at its current head.
+    // Every Settlement root is some finalized leg's, and every finalized leg made one.
+    if created_roots.len() != settled_legs {
+        return Err(PrivateSwapRecoveryErrorV1::Financial);
+    }
+    // One root per epoch per note pool, from its governed origin to its current
+    // head, appended in finalization order.
     for (key, pool) in pools.iter() {
-        let origin_root = roots_by_pool
+        let pool_roots = roots_by_pool
             .get(key)
-            .and_then(|pool_roots| pool_roots.get(&1))
-            .copied()
             .ok_or(PrivateSwapRecoveryErrorV1::NotePool)?;
-        let mut cursor = PrivateSettlementRootKeyV1 {
-            pool: *key,
-            epoch: 1,
-            root: origin_root,
-        };
-        let transition_count = transitions
-            .keys()
-            .filter(|root_key| root_key.pool == *key)
-            .count();
-        let mut traversed = 0_usize;
-        while let Some(next) = transitions.get(&cursor).copied() {
-            if next.pool != *key
-                || cursor.epoch.checked_add(1) != Some(next.epoch)
-                || traversed >= transition_count
-            {
-                return Err(PrivateSwapRecoveryErrorV1::NotePool);
-            }
-            cursor = next;
-            traversed += 1;
-        }
-        if cursor.epoch != pool.epoch()
-            || cursor.root != pool.root()
-            || traversed != transition_count
-            || roots_by_pool.get(key).map(BTreeMap::len) != Some(transition_count + 1)
+        if !pool_roots.keys().copied().eq(1..=pool.epoch())
+            || pool_roots.get(&pool.epoch()) != Some(&pool.root())
         {
             return Err(PrivateSwapRecoveryErrorV1::NotePool);
         }
+        let mut previous_height = 0_u64;
+        for (&epoch, &root) in pool_roots.range(2..) {
+            let Some(PrivateSettlementRootProvenanceV1::Settlement(reference)) =
+                roots.get(&PrivateSettlementRootKeyV1 {
+                    pool: *key,
+                    epoch,
+                    root,
+                })
+            else {
+                return Err(PrivateSwapRecoveryErrorV1::NotePool);
+            };
+            if reference.finalized_height < previous_height {
+                return Err(PrivateSwapRecoveryErrorV1::NotePool);
+            }
+            previous_height = reference.finalized_height;
+        }
+    }
+    if roots_by_pool.keys().any(|key| pools.get(key).is_none()) {
+        return Err(PrivateSwapRecoveryErrorV1::NotePool);
     }
 
     for (bundle_id, abort) in aborts.iter() {
@@ -750,8 +768,7 @@ pub fn validate_private_settlement_and_swap_persisted_state_v1(
             let pool_key = note_pool_key_v1(delta)?;
             let governed_pool = governance.get(&pool_key).ok_or(Ordinary::Governance)?;
             let pool = pools.get(&pool_key).ok_or(Ordinary::Pool)?;
-            if pool.epoch() != delta.old_epoch
-                || pool.root() != delta.old_root
+            if !anchor_is_retained_at_or_before_head_v1(delta, pool_key, pool, roots)
                 || delta.asset_binding_commitment != governed_pool.asset_binding_commitment
                 || delta.audit_policy_digest
                     != governed_pool
@@ -783,6 +800,27 @@ pub fn validate_private_settlement_and_swap_persisted_state_v1(
             .any(|(key, record)| staged_locks.get(key) != Some(record))
     {
         return Err(PrivateSwapRecoveryErrorV1::Locks);
+    }
+    // Registration of both families admitted no more legs than each pool's
+    // cap and tree can take: the registered output rows are as if the last
+    // leg were being admitted now.
+    let mut output_rows_by_pool = BTreeMap::<PrivateSettlementPoolKeyV1, usize>::new();
+    for (key, _) in staged_locks.iter() {
+        if let PrivateSettlementStagedLockKeyV1::Output(output) = key {
+            *output_rows_by_pool.entry(output.pool).or_insert(0) += 1;
+        }
+    }
+    for (pool_key, rows) in output_rows_by_pool {
+        let pool = pools.get(&pool_key).ok_or(Ordinary::Pool)?;
+        if !rows.is_multiple_of(PRIVATE_SETTLEMENT_OUTPUT_SLOTS_V1)
+            || !pool_registration_has_capacity_v1(
+                rows - PRIVATE_SETTLEMENT_OUTPUT_SLOTS_V1,
+                pool,
+                1,
+            )
+        {
+            return Err(Ordinary::Capacity.into());
+        }
     }
 
     // Swap head locks: exactly one per live registration.
@@ -850,6 +888,27 @@ pub fn validate_private_settlement_and_swap_persisted_state_v1(
     Ok(())
 }
 
+/// Whether a registered leg's anchor is a retained root of its pool no later than the head.
+///
+/// Registration checked the anchor window; after it the head may move any
+/// distance, so restore checks retention only.
+fn anchor_is_retained_at_or_before_head_v1(
+    delta: &PrivateSettlementDeltaV1,
+    pool_key: PrivateSettlementPoolKeyV1,
+    pool: &PrivateSettlementPoolStateV1,
+    roots: &impl StorageReadOnly<PrivateSettlementRootKeyV1, PrivateSettlementRootProvenanceV1>,
+) -> bool {
+    delta.anchor_epoch != 0
+        && delta.anchor_epoch <= pool.epoch()
+        && roots
+            .get(&PrivateSettlementRootKeyV1 {
+                pool: pool_key,
+                epoch: delta.anchor_epoch,
+                root: delta.anchor_root,
+            })
+            .is_some()
+}
+
 fn delta_touches_financial_rows_v1(
     delta: &PrivateSettlementDeltaV1,
     pool_key: PrivateSettlementPoolKeyV1,
@@ -892,6 +951,7 @@ fn validate_live_registration_v1(
         PrivateSettlementPoolGovernanceProjectionV1,
     >,
     pools: &impl StorageReadOnly<PrivateSettlementPoolKeyV1, PrivateSettlementPoolStateV1>,
+    roots: &impl StorageReadOnly<PrivateSettlementRootKeyV1, PrivateSettlementRootProvenanceV1>,
     nullifiers: &impl StorageReadOnly<
         PrivateSettlementNullifierKeyV1,
         PrivateSettlementFinalizationReferenceV1,
@@ -925,13 +985,12 @@ fn validate_live_registration_v1(
     {
         return Err(PrivateSwapRecoveryErrorV1::HeadLock);
     }
-    // Both note parents are still current under the pinned governance revisions.
+    // Both note anchors are still retained under the pinned governance revisions.
     for (index, delta) in barrier.deltas.iter().enumerate() {
         let pool_key = note_pool_key_v1(delta)?;
         let governed_pool = governance.get(&pool_key).ok_or(invalid)?;
         let pool = pools.get(&pool_key).ok_or(invalid)?;
-        if pool.epoch() != delta.old_epoch
-            || pool.root() != delta.old_root
+        if !anchor_is_retained_at_or_before_head_v1(delta, pool_key, pool, roots)
             || registration.note_policy_revisions.get(index)
                 != Some(&governed_pool.governance_digest)
             || delta.asset_binding_commitment != governed_pool.asset_binding_commitment

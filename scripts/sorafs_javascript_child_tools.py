@@ -9,7 +9,7 @@ CHILD_TOOL_SHA256 = (
     ('sorafs_javascript_child_files.mjs', 'e7308e4d997d2a759555024e16193eafe2267ad286849e77a2397fe714c19dfe'),
     ('sorafs_javascript_child_input.mjs', '79d9a3b0c70f12b69a39a401baa1a6dce717b6b385161c12ee6efca11ce52202'),
     ('sorafs_javascript_child_loads.mjs', 'b69112bf278c6341b36380cc74b60fdae0ad286ffebdb98bddc7b8ee3b72a28b'),
-    ('sorafs_javascript_child_session.mjs', '8396de4196bd3c4e47001a739c1738acb673bf21368bf3baf2a3cdab4e88fbae'),
+    ('sorafs_javascript_child_session.mjs', '5e66106764d291a67cb358e482724627f6e0f1d6133ffdebfdeaaf4a475a495a'),
     ('sorafs_javascript_native_cache.mjs', '504ffaa891127e9eb4839baecb0fb51b70d782a0eeea0d96485747152b0bc39d'),
     ('sorafs_javascript_test_events.mjs', '3b099ca8679767f868930ed69fbf73965563cc38c50b0d37d7b2e5a250c5efe2'),
 )

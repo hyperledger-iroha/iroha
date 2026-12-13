@@ -16,8 +16,8 @@ use iroha_data_model::{
             ContainmentKindV1, ContainmentRecordV1, ContainmentStatusV1, ContainmentV1,
             ENDORSEMENT_LIFETIME_MS, EndorsementV1, ExpectationV1, ProvenanceShortfall,
             RestrictionKindV1, RootScopeV1, RuntimeRejectionV1, SelectionTransitionV1,
-            SupportAttestationV1, check_change_set_provenance, committee_digest,
-            committee_supports,
+            SignedSupportAttestationV1, SupportAttestationV1, check_change_set_provenance,
+            committee_digest, committee_supports, missing_supporters,
         },
     },
 };
@@ -468,24 +468,87 @@ fn expectations_reject_execution_profile_changes_and_retired_dependencies() {
     }
 }
 
-fn attestation(
-    change: &ChangeSetV1,
-    committee: [u8; 32],
-    validator: PublicKey,
-) -> SupportAttestationV1 {
+fn attestation(change: &ChangeSetV1, validator: PublicKey) -> SupportAttestationV1 {
     SupportAttestationV1 {
         network: network(),
         root: RootScopeV1::Universal,
         change_set: change.id().unwrap(),
         predecessor: change.predecessor,
         successor: change.successor,
-        committee,
         tested_checkpoint: 100,
         valid_from: 101,
         valid_until: 200,
         release: [0x2e; 32],
         validator,
     }
+}
+
+#[test]
+fn support_covers_the_whole_nonempty_window_for_one_change() {
+    let (_, _, _, change) = add_call();
+    let mut statement = attestation(&change, key(1).public_key().clone());
+    let id = change.id().unwrap();
+    assert!(statement.covers(id, 101, 200));
+    assert!(statement.covers(id, 120, 121));
+    assert!(!statement.covers(ChangeSetId([0xff; 32]), 120, 121));
+    assert!(!statement.covers(id, 100, 200));
+    assert!(!statement.covers(id, 101, 201));
+    assert!(!statement.covers(id, 120, 120));
+    assert!(!statement.covers(id, 130, 120));
+    statement.valid_until = statement.valid_from;
+    assert!(!statement.covers(id, 101, 102));
+    assert!(!statement.covers(id, 101, 101));
+}
+
+#[test]
+fn frozen_support_window_is_half_open_and_rejects_overflow() {
+    use iroha_data_model::runtime::lifecycle::{
+        ChangeSetRecordV1, ChangeSetStatusV1, RuntimeNoticeV1,
+    };
+    use std::num::NonZeroU64;
+
+    let (_, _, _, change_set) = add_call();
+    let mut record = ChangeSetRecordV1 {
+        change_set,
+        status: ChangeSetStatusV1::Scheduled,
+        proposed_ms: 5,
+        approved_height: 100,
+        approved_ms: 10,
+        notice: RuntimeNoticeV1 {
+            blocks: 10,
+            ms: 100,
+            approval_cushion_ms: 25,
+        },
+        support_window_blocks: NonZeroU64::new(3).unwrap(),
+        attestations: Vec::new(),
+    };
+    let bytes = norito::to_bytes(&record).unwrap();
+    assert_eq!(
+        norito::decode_from_bytes::<ChangeSetRecordV1>(&bytes).unwrap(),
+        record
+    );
+    let json = norito::json::to_json(&record).unwrap();
+    assert_eq!(
+        norito::json::from_str::<ChangeSetRecordV1>(&json).unwrap(),
+        record
+    );
+    assert_eq!(record.support_window_end(), Some(123));
+    assert!(!record.in_support_window(119));
+    assert!(record.in_support_window(120));
+    assert!(record.has_later_height(121));
+    assert!(record.in_support_window(122));
+    assert!(!record.has_later_height(122));
+    assert!(!record.in_support_window(123));
+    record.support_window_blocks = NonZeroU64::MIN;
+    record.change_set.effective_height = u64::MAX - 1;
+    assert_eq!(record.support_window_end(), Some(u64::MAX));
+    assert!(record.in_support_window(u64::MAX - 1));
+    assert!(!record.has_later_height(u64::MAX - 1));
+    assert!(!record.in_support_window(u64::MAX));
+    record.change_set.effective_height = u64::MAX;
+    assert_eq!(record.support_window_end(), None);
+    assert!(!record.in_support_window(u64::MAX));
+    assert!(!record.has_later_height(u64::MAX));
 }
 
 #[test]
@@ -497,15 +560,7 @@ fn activation_needs_every_validator() {
         .iter()
         .map(|pair| pair.public_key().clone())
         .collect();
-    let digest = committee_digest(&committee).unwrap();
-    let signed: Vec<_> = validators
-        .iter()
-        .map(|pair| {
-            attestation(&change, digest, pair.public_key().clone())
-                .sign(pair.private_key())
-                .unwrap()
-        })
-        .collect();
+    let signed = signed_by(&change, &validators);
 
     assert!(committee_supports(&committee, &signed, id, 150));
     assert!(
@@ -514,14 +569,120 @@ fn activation_needs_every_validator() {
     );
     assert!(!committee_supports(&committee, &signed, id, 200), "expired");
     assert!(
-        !committee_supports(&committee[1..], &signed[1..], id, 150),
-        "another committee"
+        !committee_supports(&committee, &signed, id, 100),
+        "not yet valid"
     );
 
     let mut forged = signed.clone();
     forged[0].attestation.successor = SelectionId([0x99; 32]);
     assert!(forged[0].verify().is_err());
     assert!(!committee_supports(&committee, &forged, id, 150));
+}
+
+/// Signed support of every key in `validators` for `change`.
+fn signed_by(change: &ChangeSetV1, validators: &[KeyPair]) -> Vec<SignedSupportAttestationV1> {
+    validators
+        .iter()
+        .map(|pair| {
+            attestation(change, pair.public_key().clone())
+                .sign(pair.private_key())
+                .unwrap()
+        })
+        .collect()
+}
+
+#[test]
+fn continuing_member_support_survives_a_roster_change() {
+    let (_, _, _, change) = add_call();
+    let id = change.id().unwrap();
+    // Validators 1 and 2 signed before the rotation. Validators 5 and 6 replaced 3 and 4
+    // and supplied their own signatures before activation.
+    let earlier: Vec<KeyPair> = (1..=2).map(key).collect();
+    let joined: Vec<KeyPair> = (5..=6).map(key).collect();
+    let mut signed = signed_by(&change, &earlier);
+    signed.extend(signed_by(&change, &joined));
+    let activating: Vec<PublicKey> = earlier
+        .iter()
+        .chain(&joined)
+        .map(|pair| pair.public_key().clone())
+        .collect();
+
+    assert!(
+        committee_supports(&activating, &signed, id, 150),
+        "the continuing members' attestations still count"
+    );
+    assert!(missing_supporters(&activating, &signed, id, 150).is_empty());
+}
+
+#[test]
+fn departed_member_support_does_not_count() {
+    let (_, _, _, change) = add_call();
+    let id = change.id().unwrap();
+    let validators: Vec<KeyPair> = (1..=4).map(key).collect();
+    let signed = signed_by(&change, &validators);
+    // Validator 4 left; validator 7 joined and has not attested yet.
+    let mut activating: Vec<PublicKey> = validators[..3]
+        .iter()
+        .map(|pair| pair.public_key().clone())
+        .collect();
+    activating.push(key(7).public_key().clone());
+
+    assert!(
+        !committee_supports(&activating, &signed, id, 150),
+        "a departed member's attestation stands in for nobody"
+    );
+    assert_eq!(
+        missing_supporters(&activating, &signed, id, 150),
+        vec![key(7).public_key().clone()]
+    );
+
+    // The fourth key rejoins without signing again. Its original interval still applies.
+    activating[3] = validators[3].public_key().clone();
+    assert!(committee_supports(&activating, &signed, id, 150));
+    assert!(missing_supporters(&activating, &signed, id, 150).is_empty());
+    assert!(!committee_supports(&activating, &signed, id, 200));
+}
+
+#[test]
+fn missing_supporters_names_unattested_members_in_committee_order() {
+    let (_, _, _, change) = add_call();
+    let id = change.id().unwrap();
+    let validators: Vec<KeyPair> = (1..=4).map(key).collect();
+    let committee: Vec<PublicKey> = validators
+        .iter()
+        .map(|pair| pair.public_key().clone())
+        .collect();
+    let mut signed = signed_by(&change, &[validators[1].clone(), validators[2].clone()]);
+    assert_eq!(
+        missing_supporters(&committee, &signed, id, 150),
+        vec![committee[0].clone(), committee[3].clone()]
+    );
+    // A forged attestation is no support either.
+    signed.extend(signed_by(&change, &validators[..1]));
+    signed.last_mut().unwrap().attestation.release = [0x77; 32];
+    assert_eq!(
+        missing_supporters(&committee, &signed, id, 150),
+        vec![committee[0].clone(), committee[3].clone()]
+    );
+    // Outside its interval nobody supports.
+    assert_eq!(missing_supporters(&committee, &signed, id, 200), committee);
+}
+
+#[test]
+fn support_for_another_change_set_does_not_count() {
+    let (_, _, _, change) = add_call();
+    let validators: Vec<KeyPair> = (1..=4).map(key).collect();
+    let committee: Vec<PublicKey> = validators
+        .iter()
+        .map(|pair| pair.public_key().clone())
+        .collect();
+    let signed = signed_by(&change, &validators);
+    let other = ChangeSetId([0x5a; 32]);
+    assert!(!committee_supports(&committee, &signed, other, 150));
+    assert_eq!(
+        missing_supporters(&committee, &signed, other, 150),
+        committee
+    );
 }
 
 #[test]
@@ -560,14 +721,14 @@ fn the_committee_digest_names_members_not_their_order() {
     assert_eq!(
         committee_digest(&committee).unwrap(),
         committee_digest(&rotated).unwrap(),
-        "a leader rotation keeps the attestations"
+        "a leader rotation is the same committee"
     );
     let mut replaced = committee.clone();
     replaced[3] = key(9).public_key().clone();
     assert_ne!(
         committee_digest(&committee).unwrap(),
         committee_digest(&replaced).unwrap(),
-        "a membership change needs new attestations"
+        "a membership change is another committee"
     );
 }
 

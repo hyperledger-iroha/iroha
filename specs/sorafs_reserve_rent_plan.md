@@ -29,7 +29,7 @@ The canonical implementation consists of:
 
 Native reserve transitions exclusively own physical state keys beginning with
 `sorafs_reserve_`. Contract `STATE_SET`/`STATE_DEL` and retained host or pipeline
-durable artifacts cannot mutate that namespace, including proved-artifact replay.
+durable artifacts cannot mutate that namespace.
 These checks preserve existing reads and contract-scoped user state. Initial policy
 activation separately requires the entire physical namespace to be empty;
 an independently authenticated absent policy singleton does not prove that condition.

@@ -3341,6 +3341,7 @@ fn invocation_alias_decoding_preserves_read_deferral_before_test_failure() {
         );
         let budget = iroha_allocation::AllocationBudget::new(64 * 1024 * 1024);
         let mut vm = IVM::try_new_with_memory_budget(u64::MAX, &budget).unwrap();
+        vm.attach_access_logs();
         let envelope = make_tlv(PointerType::Blob, b"unknown");
         vm.memory.preload_input(0, &envelope).unwrap();
         let register = if target_actor { 10 } else { 11 };
@@ -4667,7 +4668,9 @@ fn durable_list_reads_and_writes_are_snapshots() {
     // Reads in one block and a read after a write must not share the handle of another read or
     // of the written list.
     let temp = TestTempDir::new();
-    let path = temp.write("durable_lists.ko", r#"
+    let path = temp.write(
+        "durable_lists.ko",
+        r#"
 seiyaku Lists {
     state List<int, 4> saved;
     hajimari() { saved = []; }
@@ -4691,7 +4694,8 @@ seiyaku Lists {
         test::assert_eq(actual: observed, expected: (1, 1, 1, 2));
     }
 }
-"#);
+"#,
+    );
     let suite = discover_suite(&path).expect("discover durable lists");
     let compiled = compile_suite(&suite, false).expect("compile durable lists");
     let results = execute_suite(&compiled, TraceMode::Off, 1).expect("run durable lists");

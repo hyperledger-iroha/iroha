@@ -614,6 +614,14 @@ and retries disabled. It rejects header collisions, response URL substitution,
 unknown public fields, malformed identifiers, and oversized responses, and it
 never renders request or response bodies in errors.
 
+`getRetainedProof` and `getRetainedCapsule` read from the selected
+validator during signed retention, including when it missed promotion.
+Configure the client's `networkId` and pass the leg's payload digest and
+a native-prepared `RETAINED_PROOF` or `RETAINED_CAPSULE` request. Both
+requests carry the final manifest and its leg availability certificate.
+The capsule request also carries the current governed audit policy.
+The native verifier checks the response against the exact signed request.
+
 This transport does not activate the protocol or establish production
 readiness. Operators must keep the feature governed and disabled until the
 deployment has passed the real-process, leakage, performance, independent
@@ -4809,18 +4817,21 @@ mirror the compiler guardrails, and `getRuntimeMetrics()` for the recorded chang
 status (`scheduled`, `activated`, `lapsed`, `canceled`).
 
 The runtime changes only through change sets. A `ChangeSetV1` moves the universal root from one
-selection (`predecessor`) to the next (`successor`) at `effective_height`, publishing new
-immutable definitions and applying transitions. The change-set helpers are operator routes: they
-require an immutable `OperatorSigningContext` and sign every request.
+selection (`predecessor`) to the next (`successor`), publishing new immutable definitions
+and applying transitions. The earliest activation height is `effective_height`. The
+change-set helpers are operator routes. They require an immutable `OperatorSigningContext`
+and sign every request.
 
 - `listRuntimeUpgrades()` returns the committed selection (`selectionIdHex` and the opaque
-  `selection`), the validator `committee` and `committeeDigestHex` that support attestations bind,
-  and every recorded change set by effective height, then identity. A new change set names as its
+  `selection`), the validator `committee` for the next block and every recorded change set by
+  effective height, then identity. Membership may change before activation. A valid statement
+  still counts for a key on the activation roster. A new change set names as its
   predecessor the selection it will meet: the committed one, advanced by every change set scheduled
   to take effect before it. Each item types `idHex`, `effectiveHeight`, `predecessorHex`,
   `successorHex`, `status` (`Scheduled`, or `Activated`, `Lapsed` or `Cancelled` with the
-  `height` at which that happened) and the frozen `notice`. The complete `ChangeSetRecordV1` stays
-  available as `record`, with integers above `Number.MAX_SAFE_INTEGER` as bigint.
+  `height` at which that happened), the frozen `notice` and `supportWindowBlocks`. The complete
+  `ChangeSetRecordV1` stays available as `record`. The window size, transition height and raw
+  record use bigint for integers above `Number.MAX_SAFE_INTEGER`.
 - `proposeRuntimeUpgrade(changeSet, { provenance })` posts the exact `ChangeSetV1` JSON object as
   `change_set` with the trusted release signers' `ChangeSetEndorsementV1` objects as `provenance`,
   and returns the drafted SORA Parliament proposal that schedules it. While the universal root
@@ -4844,9 +4855,11 @@ Each propose or cancel draft contains exactly one
 framed `payload_hex`) for your wallet or key store to sign and submit; a propose draft with
 endorsements contains the release addition's
 `iroha.instruction.v1::governance::ProposeEndorsedRuntimeUpgradeProposal` instead, which a root
-executes once a change set activates it. Admission happens when the signed proposal executes. There is no activation call: an approved change set activates at the
-start of its effective block once the validator committee has attested support and the frozen
-notice has elapsed, and otherwise lapses.
+executes once a change set activates it. Admission happens when the signed proposal executes.
+The support window starts at `effectiveHeight` and lasts `supportWindowBlocks` blocks.
+Activation at block start requires elapsed notice, support from every member of that
+height’s committee and a change that still applies to the committed selection. A change
+still waiting at the end of its window lapses.
 
 ```js
 import { NetworkId, OperatorSigningContext, ToriiClient } from "@iroha/iroha-js";

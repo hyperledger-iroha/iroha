@@ -259,6 +259,21 @@ impl QueueLaneTransactions {
     }
 }
 
+/// Lane-batch bytes framing one entrypoint at most: its length prefix, with margin.
+const LANE_BATCH_ELEMENT_FRAMING_BYTES: u64 = 16;
+/// Lane-batch bytes outside its entrypoints at most: the anchor and sequence framing.
+const LANE_BATCH_HEADER_BYTES: u64 = 256;
+
+/// An upper bound on the certified payload length of a lane batch of `inputs` entrypoints
+/// whose canonical bytes total `entrypoint_bytes`.
+fn lane_payload_bound(entrypoint_bytes: usize, inputs: usize) -> u64 {
+    u64::try_from(inputs)
+        .unwrap_or(u64::MAX)
+        .saturating_mul(LANE_BATCH_ELEMENT_FRAMING_BYTES)
+        .saturating_add(LANE_BATCH_HEADER_BYTES)
+        .saturating_add(u64::try_from(entrypoint_bytes).unwrap_or(u64::MAX))
+}
+
 impl LaneTransactions for QueueLaneTransactions {
     type Lease = Option<QueueLaneLease>;
 
@@ -294,8 +309,16 @@ impl LaneTransactions for QueueLaneTransactions {
         let inputs = routing.inputs(view.world());
         let mut selected = Vec::new();
         let mut bytes = 0usize;
-        // A certified fresh lane frame is merged whole, so it must fit one global block.
+        // A certified fresh lane frame is merged whole, so it must fit one global block: its
+        // inputs and its executed bytes take at most the block's input slots (§4.2), judged
+        // at the next global height. A frame that does not fit is merged without effect.
         let max_inputs = super::merge::block_capacity(view.world());
+        let next_height = u64::try_from(view.height())
+            .unwrap_or(u64::MAX)
+            .saturating_add(1);
+        let Some(merge_budget) = super::merge::MergeBudget::at(view.world(), next_height) else {
+            return Ok((Vec::new(), None));
+        };
         let wall_time = self.time_source.now();
         let mut future = false;
         for transaction in pending {
@@ -323,6 +346,13 @@ impl LaneTransactions for QueueLaneTransactions {
                 continue;
             };
             if next > max_bytes {
+                continue;
+            }
+            let inputs = selected.len().saturating_add(1);
+            // SPEC: §13.4 HC819 — lane selection bounds a frame by its merged slot cost.
+            if !cfg!(all(test, sumeragi_core_mutation = "HC819"))
+                && merge_budget.frame_cost(inputs, lane_payload_bound(next, inputs)) > max_inputs
+            {
                 continue;
             }
             bytes = next;

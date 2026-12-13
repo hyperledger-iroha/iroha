@@ -33,7 +33,7 @@
 //! pending ordinary record. Every pending or retained leg reserves one
 //! staged record until it is staged or pruned.
 //!
-//! Staged legs of both kinds hold their parent head, nullifiers and output
+//! Staged legs of both kinds hold nullifiers and output
 //! commitments against each other within a note pool. A priced leg is refused
 //! while a live priced leg (not past its expiry) or a staged ordinary leg
 //! holds one of its keys; an ordinary leg is refused while a priced leg that
@@ -175,7 +175,7 @@ impl PricedCustodyIndexV1 {
     }
 
     /// Whether a staged priced leg whose Prepare body has not expired at
-    /// `height` holds the parent head, a nullifier or an output commitment of
+    /// `height` holds a nullifier or an output commitment of
     /// the ordinary leg `ordinary` in the same note pool.
     ///
     /// One pass over the staged priced legs under the store lock, without
@@ -190,7 +190,6 @@ impl PricedCustodyIndexV1 {
         }
         let route = ordinary.delta().route;
         let pool_id = ordinary.pool_id();
-        let parent = ordinary.parent_head();
         let (nullifiers, output_commitments) =
             (ordinary.nullifiers(), ordinary.output_commitments());
         self.staged
@@ -199,11 +198,10 @@ impl PricedCustodyIndexV1 {
             .any(|staged| {
                 let keys = staged.keys();
                 (keys.route, keys.pool_id) == (route, pool_id)
-                    && ((keys.parent_epoch, keys.parent_root) == parent
-                        || keys
-                            .nullifiers
-                            .iter()
-                            .any(|nullifier| nullifiers.contains(nullifier))
+                    && (keys
+                        .nullifiers
+                        .iter()
+                        .any(|nullifier| nullifiers.contains(nullifier))
                         || keys
                             .output_commitments
                             .iter()
@@ -282,12 +280,6 @@ fn priced_reservation_keys_v1(
 ) -> PrivateSettlementReservationKeysV1 {
     let keys = verified.keys();
     PrivateSettlementReservationKeysV1 {
-        pool_head: (
-            keys.route,
-            keys.pool_id,
-            keys.parent_epoch,
-            keys.parent_root,
-        ),
         nullifiers: keys
             .nullifiers
             .iter()

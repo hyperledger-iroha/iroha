@@ -1,5 +1,10 @@
 # Optimized Transaction Pipeline with IVM‑First Execution, AOT_SIMD Acceleration, and Parallelism
 
+Status: design proposal. The production executor runs a block's Network sources serially
+in canonical order (`iroha_core::state::output_network`); the conflict-aware scheduler
+below is not part of the execution path, and lanes add no execution parallelism
+(`sumeragi_lanes.md` §0, §4.3).
+
 This document proposes a revised, high‑throughput transaction pipeline that
 makes IVM the primary execution path, integrates built‑in ISIs cleanly, and
 parallelizes validation and execution across all CPU cores while preserving
@@ -66,7 +71,7 @@ Harmonization constraints
 
 Implementation status (current node)
 - Access‑set derivation: static for built‑ins; IVM dynamic prepass honored when enabled; manifests can carry advisory hints.
-- Deterministic scheduler: per‑wave stable order with conflict‑free layers; parallel apply path guarded by `pipeline.parallel_apply` (feature complete, parity‑tested).
+- Deterministic scheduler: not in production. The conflict-graph and layer helpers in `iroha_core::block` are test-only, and `pipeline.parallel_apply` has no production reader; blocks execute serially.
 - Recovery sidecars: Core persists admission sets and a stable DAG fingerprint per block; startup scan recomputes and logs mismatches.
 - Warning events: a `PipelineEvent::Warning` is emitted on DAG fingerprint mismatches (non‑forking); Torii streams warning events and exposes a recovery sidecar endpoint.
 - Overlay bounds/chunking: enforced via `overlay_max_*` and `overlay_chunk_instructions` of the committed `pipeline_validity_policy_v1` parameter (not node configuration); negative tests cover bounds.

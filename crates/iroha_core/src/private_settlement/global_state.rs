@@ -10,6 +10,7 @@ use super::{
     },
     state::PrivateSettlementStateErrorV1,
 };
+use crate::privacy_engines::ivm_private_note::PRIVATE_NOTE_TREE_DEPTH_V1;
 use crate::private_settlement::state::{
     PrivateSettlementPoolGovernanceExtV1 as _, PrivateSettlementPoolStateExtV1 as _,
 };
@@ -17,10 +18,12 @@ use iroha_crypto::Hash;
 #[cfg(test)]
 use iroha_data_model::nexus::PrivateSettlementPoolGovernanceV1;
 use iroha_data_model::nexus::{
+    PRIVATE_SETTLEMENT_MAX_REGISTERED_LEGS_PER_POOL_V1, PRIVATE_SETTLEMENT_OUTPUT_SLOTS_V1,
     PrivateSettlementNullifierKeyV1, PrivateSettlementOutputKeyV1,
     PrivateSettlementPoolGovernanceProjectionV1, PrivateSettlementPoolKeyV1,
     PrivateSettlementPoolStateV1, decode_private_settlement_storage_key_v1,
     encode_private_settlement_storage_key_v1, encode_private_settlement_storage_key_v1_to,
+    private_settlement_anchor_in_window_v1,
 };
 #[cfg(test)]
 use iroha_data_model::privacy::PrivacyNullifierV1;
@@ -128,15 +131,6 @@ pub struct PrivateSettlementRootKeyV1 {
 pub enum PrivateSettlementStagedLockKeyV1 {
     /// One exact complete-bundle Prepare registration.
     Bundle(Hash),
-    /// The authoritative predecessor frontier of one governed pool.
-    PoolHead {
-        /// Opaque route-scoped pool identity.
-        pool: PrivateSettlementPoolKeyV1,
-        /// Exact predecessor epoch.
-        epoch: u64,
-        /// Exact predecessor root.
-        root: PrivacyRootV1,
-    },
     /// One fixed-slot nullifier reservation.
     Nullifier(PrivateSettlementNullifierKeyV1),
     /// One fixed-slot output commitment reservation.
@@ -601,29 +595,30 @@ pub fn private_settlement_staged_lock_records_v1(
             u8::try_from(index).map_err(|_| PrivateSettlementGlobalStateErrorV1::Bounds)?;
         let pool = PrivateSettlementPoolKeyV1::new(delta.route, delta.pool_id)?;
         let resource = staged_lock_resource_record_v1(barrier, leg_ordinal);
-        let keys = std::iter::once(PrivateSettlementStagedLockKeyV1::PoolHead {
-            pool,
-            epoch: delta.old_epoch,
-            root: delta.old_root,
-        })
-        .chain(delta.nullifiers.iter().copied().map(|nullifier| {
-            PrivateSettlementStagedLockKeyV1::Nullifier(PrivateSettlementNullifierKeyV1 {
-                pool,
-                nullifier,
+        // A leg locks what it consumes and creates, never its pool's head:
+        // finalization appends its outputs to whatever head is current then.
+        let keys = delta
+            .nullifiers
+            .iter()
+            .copied()
+            .map(|nullifier| {
+                PrivateSettlementStagedLockKeyV1::Nullifier(PrivateSettlementNullifierKeyV1 {
+                    pool,
+                    nullifier,
+                })
             })
-        }))
-        .chain(delta.output_commitments.iter().copied().map(|commitment| {
-            PrivateSettlementStagedLockKeyV1::Output(PrivateSettlementOutputKeyV1 {
-                pool,
-                commitment,
-            })
-        }))
-        .chain(
-            delta
-                .encrypted_outputs
-                .iter()
-                .map(|output| PrivateSettlementStagedLockKeyV1::Recipient(output.recipient)),
-        );
+            .chain(delta.output_commitments.iter().copied().map(|commitment| {
+                PrivateSettlementStagedLockKeyV1::Output(PrivateSettlementOutputKeyV1 {
+                    pool,
+                    commitment,
+                })
+            }))
+            .chain(
+                delta
+                    .encrypted_outputs
+                    .iter()
+                    .map(|output| PrivateSettlementStagedLockKeyV1::Recipient(output.recipient)),
+            );
         for key in keys {
             if records.insert(key, resource.clone()).is_some() {
                 return Err(PrivateSettlementGlobalStateErrorV1::Conflict);
@@ -654,13 +649,20 @@ pub(crate) fn prepare_barrier_from_receipt_v1(
     Ok(barrier)
 }
 
-/// Point reads available to the live lock planners and the participant Commit gate.
+/// Reads available to the live lock planners and the participant Commit gate.
 pub trait PrivateSettlementLockLookupV1 {
     /// Read the canonical record for this exact resource or bundle.
     fn lock(
         &self,
         key: &PrivateSettlementStagedLockKeyV1,
     ) -> Option<&PrivateSettlementStagedLockRecordV1>;
+    /// Count the registered output rows of one pool, reading at most `limit` rows.
+    ///
+    /// Every registered leg holds exactly [`PRIVATE_SETTLEMENT_OUTPUT_SLOTS_V1`]
+    /// output rows in its pool, so the count divided by that is the number of
+    /// legs the pool's frontier must still take. The bound keeps the read
+    /// proportional to the per-pool registration cap, never to the table.
+    fn pool_output_rows(&self, pool: PrivateSettlementPoolKeyV1, limit: usize) -> usize;
 }
 
 impl<T: StorageReadOnly<PrivateSettlementStagedLockKeyV1, PrivateSettlementStagedLockRecordV1>>
@@ -672,20 +674,74 @@ impl<T: StorageReadOnly<PrivateSettlementStagedLockKeyV1, PrivateSettlementStage
     ) -> Option<&PrivateSettlementStagedLockRecordV1> {
         self.get(key)
     }
+
+    fn pool_output_rows(&self, pool: PrivateSettlementPoolKeyV1, limit: usize) -> usize {
+        self.range(pool_output_lock_range_v1(pool))
+            .take(limit)
+            .count()
+    }
 }
 
-/// Every possible predecessor of one route-scoped pool is consecutive in the primary key order.
-pub(crate) fn pool_head_lock_range_v1(
+/// Every possible output row of one route-scoped pool is consecutive in the primary key order.
+///
+/// A registered leg owns exactly three of them, so a nonempty range means the
+/// pool has registered legs still to finalize, abort or expire.
+pub(crate) fn pool_output_lock_range_v1(
     pool: PrivateSettlementPoolKeyV1,
 ) -> std::ops::RangeInclusive<PrivateSettlementStagedLockKeyV1> {
-    PrivateSettlementStagedLockKeyV1::PoolHead {
+    PrivateSettlementStagedLockKeyV1::Output(PrivateSettlementOutputKeyV1 {
         pool,
-        epoch: 0,
-        root: PrivacyRootV1::new([0; 32]),
-    }..=PrivateSettlementStagedLockKeyV1::PoolHead {
+        commitment: PrivacyCommitmentV1::new([0; 32]),
+    })..=PrivateSettlementStagedLockKeyV1::Output(PrivateSettlementOutputKeyV1 {
         pool,
-        epoch: u64::MAX,
-        root: PrivacyRootV1::new([u8::MAX; 32]),
+        commitment: PrivacyCommitmentV1::new([u8::MAX; 32]),
+    })
+}
+
+/// Output rows of one pool a registration planner reads at most: the rows of
+/// [`PRIVATE_SETTLEMENT_MAX_REGISTERED_LEGS_PER_POOL_V1`] registered legs.
+/// TODO: If the cap increases, replace the bounded scan with a derived per-pool count.
+pub(crate) const PRIVATE_SETTLEMENT_REGISTERED_OUTPUT_ROWS_CAP_V1: usize =
+    PRIVATE_SETTLEMENT_MAX_REGISTERED_LEGS_PER_POOL_V1 * PRIVATE_SETTLEMENT_OUTPUT_SLOTS_V1;
+
+/// Whether one pool can take `new_legs` more registered legs.
+///
+/// `registered_output_rows` is the pool's registered output-row count, read
+/// with the bound [`PRIVATE_SETTLEMENT_REGISTERED_OUTPUT_ROWS_CAP_V1`]. Both
+/// the per-pool cap and the tree's capacity are checked against every
+/// registered leg, including those that will abort or expire, so every
+/// registered leg can always finalize. Ordinary and priced registrations
+/// share the rows and this rule.
+pub(crate) fn pool_registration_has_capacity_v1(
+    registered_output_rows: usize,
+    pool: &PrivateSettlementPoolStateV1,
+    new_legs: usize,
+) -> bool {
+    let legs =
+        (registered_output_rows / PRIVATE_SETTLEMENT_OUTPUT_SLOTS_V1).saturating_add(new_legs);
+    let appended_leaves = u64::try_from(legs)
+        .ok()
+        .and_then(|legs| legs.checked_mul(PRIVATE_SETTLEMENT_OUTPUT_SLOTS_V1 as u64));
+    registered_output_rows < PRIVATE_SETTLEMENT_REGISTERED_OUTPUT_ROWS_CAP_V1
+        && legs <= PRIVATE_SETTLEMENT_MAX_REGISTERED_LEGS_PER_POOL_V1
+        && appended_leaves
+            .and_then(|leaves| pool.tree_size.checked_add(leaves))
+            .is_some_and(|size| size <= 1_u64 << PRIVATE_NOTE_TREE_DEPTH_V1)
+}
+
+/// Refuse an ordinary registration that would exceed one pool's capacity.
+fn ensure_pool_registration_capacity_v1(
+    staged_locks: &impl PrivateSettlementLockLookupV1,
+    pool_key: PrivateSettlementPoolKeyV1,
+    pool: &PrivateSettlementPoolStateV1,
+    new_legs: usize,
+) -> Result<(), PrivateSettlementGlobalStateErrorV1> {
+    let rows =
+        staged_locks.pool_output_rows(pool_key, PRIVATE_SETTLEMENT_REGISTERED_OUTPUT_ROWS_CAP_V1);
+    if pool_registration_has_capacity_v1(rows, pool, new_legs) {
+        Ok(())
+    } else {
+        Err(PrivateSettlementGlobalStateErrorV1::Capacity)
     }
 }
 
@@ -837,50 +893,60 @@ pub fn plan_private_settlement_prepare_locks_v1(
     }
 
     let records = private_settlement_staged_lock_records_v1(barrier, current_height, pinned_locks)?;
+    let mut seen_pools = BTreeSet::new();
     for delta in &barrier.deltas {
         let key = PrivateSettlementPoolKeyV1::new(delta.route, delta.pool_id)?;
+        // One leg per pool per bundle, as finalization requires.
+        if !seen_pools.insert(key) {
+            return Err(PrivateSettlementGlobalStateErrorV1::Conflict);
+        }
         let governed_pool = governance
             .get(&key)
             .ok_or(PrivateSettlementGlobalStateErrorV1::Governance)?;
         let pool = pools
             .get(&key)
             .ok_or(PrivateSettlementGlobalStateErrorV1::Pool)?;
-        let next_pool = pool
-            .apply_certified_delta(
-                delta,
-                governed_pool,
-                barrier.manifest.authority_context_height,
-                barrier.manifest.expiry_height,
-                current_height,
-            )
-            .map_err(PrivateSettlementGlobalStateErrorV1::from_pool)?;
-        if roots
-            .get(&PrivateSettlementRootKeyV1 {
-                pool: key,
-                epoch: next_pool.epoch(),
-                root: next_pool.root(),
-            })
-            .is_some()
-            || delta.nullifiers.iter().any(|nullifier| {
-                nullifiers
-                    .get(&PrivateSettlementNullifierKeyV1 {
-                        pool: key,
-                        nullifier: *nullifier,
-                    })
-                    .is_some()
-            })
-            || delta.output_commitments.iter().any(|commitment| {
-                outputs
-                    .get(&PrivateSettlementOutputKeyV1 {
-                        pool: key,
-                        commitment: *commitment,
-                    })
-                    .is_some()
-            })
-            || delta
-                .encrypted_outputs
-                .iter()
-                .any(|output| recipient_index.get(&output.recipient).is_some())
+        pool.validate_certified_delta(
+            delta,
+            governed_pool,
+            barrier.manifest.authority_context_height,
+            barrier.manifest.expiry_height,
+            current_height,
+        )
+        .map_err(PrivateSettlementGlobalStateErrorV1::from_pool)?;
+        // The anchor must be a retained root of this pool inside the window of
+        // the head current at registration. Finalization rechecks retention
+        // only: a registered leg is not refused because the head moved on.
+        if !private_settlement_anchor_in_window_v1(pool.epoch(), delta.anchor_epoch)
+            || roots
+                .get(&PrivateSettlementRootKeyV1 {
+                    pool: key,
+                    epoch: delta.anchor_epoch,
+                    root: delta.anchor_root,
+                })
+                .is_none()
+        {
+            return Err(PrivateSettlementGlobalStateErrorV1::Anchor);
+        }
+        ensure_pool_registration_capacity_v1(staged_locks, key, pool, 1)?;
+        if delta.nullifiers.iter().any(|nullifier| {
+            nullifiers
+                .get(&PrivateSettlementNullifierKeyV1 {
+                    pool: key,
+                    nullifier: *nullifier,
+                })
+                .is_some()
+        }) || delta.output_commitments.iter().any(|commitment| {
+            outputs
+                .get(&PrivateSettlementOutputKeyV1 {
+                    pool: key,
+                    commitment: *commitment,
+                })
+                .is_some()
+        }) || delta
+            .encrypted_outputs
+            .iter()
+            .any(|output| recipient_index.get(&output.recipient).is_some())
         {
             return Err(PrivateSettlementGlobalStateErrorV1::Conflict);
         }
@@ -997,6 +1063,17 @@ pub fn plan_private_settlement_receipt_v1(
                 receipt.finalized_height,
             )
             .map_err(PrivateSettlementGlobalStateErrorV1::from_pool)?;
+        // Retention only: the head may be any distance past the anchor by now.
+        if roots
+            .get(&PrivateSettlementRootKeyV1 {
+                pool: key,
+                epoch: leg.delta.anchor_epoch,
+                root: leg.delta.anchor_root,
+            })
+            .is_none()
+        {
+            return Err(PrivateSettlementGlobalStateErrorV1::Anchor);
+        }
         let root_key = PrivateSettlementRootKeyV1 {
             pool: key,
             epoch: next_pool.epoch(),
@@ -1297,8 +1374,27 @@ pub fn validate_private_settlement_persisted_state_v1(
     }
 
     let mut receipt_digests = BTreeMap::new();
-    let mut transitions = BTreeMap::<PrivateSettlementRootKeyV1, PrivateSettlementRootKeyV1>::new();
-    let mut transition_targets = BTreeSet::new();
+    // The root each finalized leg created, keyed by its bundle and leg ordinal.
+    let mut created_roots = BTreeMap::<
+        (Hash, u8),
+        (
+            PrivateSettlementFinalizationReferenceV1,
+            PrivateSettlementRootKeyV1,
+        ),
+    >::new();
+    for (key, provenance) in roots.iter() {
+        if let PrivateSettlementRootProvenanceV1::Settlement(reference) = provenance
+            && created_roots
+                .insert(
+                    (reference.bundle_id, reference.leg_ordinal),
+                    (*reference, *key),
+                )
+                .is_some()
+        {
+            return Err(PrivateSettlementGlobalStateErrorV1::Conflict);
+        }
+    }
+    let mut settled_legs = 0_usize;
     for (bundle_id, receipt) in receipts.iter() {
         verify_private_settlement_receipt_v1(receipt)
             .map_err(|_| PrivateSettlementGlobalStateErrorV1::Receipt)?;
@@ -1331,9 +1427,7 @@ pub fn validate_private_settlement_persisted_state_v1(
             let governed_pool = governance
                 .get(&pool)
                 .ok_or(PrivateSettlementGlobalStateErrorV1::Governance)?;
-            if !receipt_leg_matches_governance_lineage_v1(governed_pool, receipt, &leg.delta)
-                || leg.delta.old_epoch.checked_add(1) != Some(leg.delta.new_epoch)
-            {
+            if !receipt_leg_matches_governance_lineage_v1(governed_pool, receipt, &leg.delta) {
                 return Err(PrivateSettlementGlobalStateErrorV1::Governance);
             }
             let reference = PrivateSettlementFinalizationReferenceV1 {
@@ -1342,24 +1436,29 @@ pub fn validate_private_settlement_persisted_state_v1(
                 leg_ordinal,
                 finalized_height: receipt.finalized_height,
             };
-            let old_root_key = PrivateSettlementRootKeyV1 {
-                pool,
-                epoch: leg.delta.old_epoch,
-                root: leg.delta.old_root,
-            };
-            let new_root_key = PrivateSettlementRootKeyV1 {
-                pool,
-                epoch: leg.delta.new_epoch,
-                root: leg.delta.new_root,
-            };
-            if roots.get(&old_root_key).is_none()
-                || roots.get(&new_root_key)
-                    != Some(&PrivateSettlementRootProvenanceV1::Settlement(reference))
-                || transitions.insert(old_root_key, new_root_key).is_some()
-                || !transition_targets.insert(new_root_key)
+            // Each finalized leg created exactly one root of its pool, at an
+            // epoch after the retained root it was anchored at.
+            let (created_by, created) = created_roots
+                .get(&(*bundle_id, leg_ordinal))
+                .copied()
+                .ok_or(PrivateSettlementGlobalStateErrorV1::Conflict)?;
+            if created_by != reference
+                || created.pool != pool
+                || leg.delta.anchor_epoch == 0
+                || leg.delta.anchor_epoch >= created.epoch
+                || roots
+                    .get(&PrivateSettlementRootKeyV1 {
+                        pool,
+                        epoch: leg.delta.anchor_epoch,
+                        root: leg.delta.anchor_root,
+                    })
+                    .is_none()
             {
                 return Err(PrivateSettlementGlobalStateErrorV1::Conflict);
             }
+            settled_legs = settled_legs
+                .checked_add(1)
+                .ok_or(PrivateSettlementGlobalStateErrorV1::Conflict)?;
             for nullifier in &leg.delta.nullifiers {
                 if nullifiers.get(&PrivateSettlementNullifierKeyV1 {
                     pool,
@@ -1441,51 +1540,48 @@ pub fn validate_private_settlement_persisted_state_v1(
                     .get(&reference.bundle_id)
                     .ok_or(PrivateSettlementGlobalStateErrorV1::Receipt)?;
                 let delta = &receipt.legs[usize::from(reference.leg_ordinal)].delta;
-                if key.pool.route != delta.route
+                if key.epoch <= 1
+                    || key.pool.route != delta.route
                     || key.pool.pool_id != delta.pool_id
-                    || key.epoch != delta.new_epoch
-                    || key.root != delta.new_root
                 {
                     return Err(PrivateSettlementGlobalStateErrorV1::Conflict);
                 }
             }
         }
     }
+    // Every Settlement root is some finalized leg's, and every finalized leg made one.
+    if created_roots.len() != settled_legs {
+        return Err(PrivateSettlementGlobalStateErrorV1::Conflict);
+    }
+    // Each pool's retained roots are exactly one per epoch from its governed
+    // origin to its head, appended in finalization order.
     for (key, pool) in pools.iter() {
-        let origin_root = roots_by_pool
+        let pool_roots = roots_by_pool
             .get(key)
-            .and_then(|pool_roots| pool_roots.get(&1))
-            .copied()
             .ok_or(PrivateSettlementGlobalStateErrorV1::Conflict)?;
-        let mut cursor = PrivateSettlementRootKeyV1 {
-            pool: *key,
-            epoch: 1,
-            root: origin_root,
-        };
-        let transition_count = transitions
-            .keys()
-            .filter(|root_key| root_key.pool == *key)
-            .count();
-        let mut traversed = 0_usize;
-        while let Some(next) = transitions.get(&cursor).copied() {
-            if next.pool != *key || cursor.epoch.checked_add(1) != Some(next.epoch) {
-                return Err(PrivateSettlementGlobalStateErrorV1::Conflict);
-            }
-            cursor = next;
-            traversed = traversed
-                .checked_add(1)
-                .ok_or(PrivateSettlementGlobalStateErrorV1::Conflict)?;
-            if traversed > transition_count {
-                return Err(PrivateSettlementGlobalStateErrorV1::Conflict);
-            }
-        }
-        if cursor.epoch != pool.epoch()
-            || cursor.root != pool.root()
-            || traversed != transition_count
-            || roots_by_pool.get(key).map(BTreeMap::len) != Some(transition_count + 1)
-        {
+        let contiguous = pool_roots.keys().copied().eq(1..=pool.epoch());
+        if !contiguous || pool_roots.get(&pool.epoch()) != Some(&pool.root()) {
             return Err(PrivateSettlementGlobalStateErrorV1::Conflict);
         }
+        let mut previous_height = 0_u64;
+        for (&epoch, &root) in pool_roots.range(2..) {
+            let Some(PrivateSettlementRootProvenanceV1::Settlement(reference)) =
+                roots.get(&PrivateSettlementRootKeyV1 {
+                    pool: *key,
+                    epoch,
+                    root,
+                })
+            else {
+                return Err(PrivateSettlementGlobalStateErrorV1::Conflict);
+            };
+            if reference.finalized_height < previous_height {
+                return Err(PrivateSettlementGlobalStateErrorV1::Conflict);
+            }
+            previous_height = reference.finalized_height;
+        }
+    }
+    if roots_by_pool.keys().any(|key| pools.get(key).is_none()) {
+        return Err(PrivateSettlementGlobalStateErrorV1::Conflict);
     }
     for (bundle_id, abort) in aborts.iter() {
         abort
@@ -1527,8 +1623,16 @@ pub fn validate_private_settlement_persisted_state_v1(
             let pool = pools
                 .get(&pool_key)
                 .ok_or(PrivateSettlementGlobalStateErrorV1::Pool)?;
-            if pool.epoch() != delta.old_epoch
-                || pool.root() != delta.old_root
+            // A registered leg's anchor stays retained; the head may have moved past it.
+            if delta.anchor_epoch == 0
+                || delta.anchor_epoch > pool.epoch()
+                || roots
+                    .get(&PrivateSettlementRootKeyV1 {
+                        pool: pool_key,
+                        epoch: delta.anchor_epoch,
+                        root: delta.anchor_root,
+                    })
+                    .is_none()
                 || delta.asset_binding_commitment != governed_pool.asset_binding_commitment
                 || delta.audit_policy_digest
                     != governed_pool
@@ -1561,6 +1665,28 @@ pub fn validate_private_settlement_persisted_state_v1(
             .any(|(key, record)| staged_locks.get(key) != Some(record))
     {
         return Err(PrivateSettlementGlobalStateErrorV1::Substitution);
+    }
+    // Registration admitted no more legs than each pool's cap and tree can take:
+    // the registered output rows are as if the last leg were being admitted now.
+    let mut output_rows_by_pool = BTreeMap::<PrivateSettlementPoolKeyV1, usize>::new();
+    for (key, _) in staged_locks.iter() {
+        if let PrivateSettlementStagedLockKeyV1::Output(output) = key {
+            *output_rows_by_pool.entry(output.pool).or_insert(0) += 1;
+        }
+    }
+    for (pool_key, rows) in output_rows_by_pool {
+        let pool = pools
+            .get(&pool_key)
+            .ok_or(PrivateSettlementGlobalStateErrorV1::Pool)?;
+        if !rows.is_multiple_of(PRIVATE_SETTLEMENT_OUTPUT_SLOTS_V1)
+            || !pool_registration_has_capacity_v1(
+                rows - PRIVATE_SETTLEMENT_OUTPUT_SLOTS_V1,
+                pool,
+                1,
+            )
+        {
+            return Err(PrivateSettlementGlobalStateErrorV1::Capacity);
+        }
     }
     Ok(())
 }
@@ -1629,7 +1755,7 @@ impl PrivateSettlementGlobalStateV1 {
             PrivateSettlementPoolKeyV1::new(replacement.route, replacement.pool_id)?;
         if self
             .staged_locks
-            .range(pool_head_lock_range_v1(replacement_key))
+            .range(pool_output_lock_range_v1(replacement_key))
             .next()
             .is_some()
         {
@@ -1928,8 +2054,7 @@ impl PrivateSettlementGlobalStateV1 {
                     .delta;
                     if key.pool.route != delta.route
                         || key.pool.pool_id != delta.pool_id
-                        || key.epoch != delta.new_epoch
-                        || key.root != delta.new_root
+                        || key.epoch <= delta.anchor_epoch
                     {
                         return Err(PrivateSettlementGlobalStateErrorV1::Conflict);
                     }
@@ -1963,9 +2088,16 @@ pub enum PrivateSettlementGlobalStateErrorV1 {
     /// Restricted pool governance is missing, malformed, or inactive.
     #[error("private-settlement pool governance is invalid")]
     Governance,
-    /// The pool state or caller-selected successor is invalid.
+    /// The pool state, or a leg's binding to it, is invalid.
     #[error("private-settlement pool transition is invalid")]
     Pool,
+    /// A leg's anchor is not a retained root of its pool, or at registration
+    /// is outside the anchor window of the pool's head.
+    #[error("private-settlement anchor is not a retained root inside the anchor window")]
+    Anchor,
+    /// The pool's registered legs would exceed the per-pool cap or the tree's capacity.
+    #[error("private-settlement pool has no capacity for another registered leg")]
+    Capacity,
     /// The finalized receipt or its phase certificates are invalid.
     #[error("private-settlement receipt is invalid")]
     Receipt,
@@ -1996,8 +2128,11 @@ pub enum PrivateSettlementGlobalStateErrorV1 {
 }
 
 impl PrivateSettlementGlobalStateErrorV1 {
-    fn from_pool(_: PrivateSettlementStateErrorV1) -> Self {
-        Self::Pool
+    fn from_pool(error: PrivateSettlementStateErrorV1) -> Self {
+        match error {
+            PrivateSettlementStateErrorV1::Anchor => Self::Anchor,
+            _ => Self::Pool,
+        }
     }
 }
 
@@ -2022,7 +2157,9 @@ impl crate::state::WorldBlock<'_> {
 #[cfg(test)]
 pub mod tests {
     mod commit_vote;
+    mod lane_closing;
     mod max_legs;
+    mod pool_concurrency;
     mod state_lock_indexes;
     mod state_machine_fixture;
 
@@ -2047,6 +2184,16 @@ pub mod tests {
         account_bridge::PrivateSettlementAccountBatchV1,
     };
     use iroha_model_base::peer::PeerId;
+
+    /// The head a leg's finalization appends to `pool`: its outputs, in order, at the next epoch.
+    pub(crate) fn appended_head_v1(
+        pool: &PrivateSettlementPoolStateV1,
+        delta: &PrivateSettlementDeltaV1,
+    ) -> (u64, PrivacyRootV1) {
+        pool.successor(&delta.output_commitments)
+            .expect("the pool takes three more outputs")
+            .epoch_and_root_for_tests_v1()
+    }
 
     /// Verify one declared owner frame, reconstruction, and strict malformed-frame rejection.
     pub fn assert_private_settlement_frame_v1<T>(value: &T, nominal: &str)
@@ -2085,8 +2232,8 @@ pub mod tests {
         let pool = PrivateSettlementPoolKeyV1::new(delta.route, delta.pool_id).expect("pool key");
         let root = PrivateSettlementRootKeyV1 {
             pool,
-            epoch: delta.old_epoch,
-            root: delta.old_root,
+            epoch: delta.anchor_epoch,
+            root: delta.anchor_root,
         };
         let nullifier = PrivateSettlementNullifierKeyV1 {
             pool,
@@ -2128,11 +2275,7 @@ pub mod tests {
         );
         check!(
             PrivateSettlementStagedLockKeyV1,
-            PrivateSettlementStagedLockKeyV1::PoolHead {
-                pool,
-                epoch: root.epoch,
-                root: root.root,
-            }
+            PrivateSettlementStagedLockKeyV1::Output(output)
         );
         check!(
             PrivateSettlementStagedLockRecordV1,
@@ -2646,13 +2789,8 @@ pub mod tests {
                     output.recipient = PrivacyRecipientIdV1::new([seed; 32]);
                 }
             }
-            delta.old_epoch = pool.epoch();
-            delta.old_root = pool.root();
-            let successor = pool
-                .successor(&delta.output_commitments)
-                .expect("successor");
-            delta.new_epoch = successor.epoch;
-            delta.new_root = successor.root;
+            delta.anchor_epoch = pool.epoch();
+            delta.anchor_root = pool.root();
             manifest.legs[index].delta_digest = delta.digest().expect("delta digest");
         }
         manifest.validate().expect("manifest");
@@ -2763,6 +2901,15 @@ pub mod tests {
                     .expect("old head")
             })
             .collect::<Vec<_>>();
+        let appended = receipt
+            .legs
+            .iter()
+            .map(|leg| {
+                let key = PrivateSettlementPoolKeyV1::new(leg.delta.route, leg.delta.pool_id)
+                    .expect("fixture pool key");
+                appended_head_v1(&state.pools[&key], &leg.delta)
+            })
+            .collect::<Vec<_>>();
         assert_eq!(
             state.apply_receipt(receipt.clone(), 20),
             Ok(PrivateSettlementGlobalStateOutcomeV1::Applied)
@@ -2770,9 +2917,9 @@ pub mod tests {
         for (index, leg) in receipt.legs.iter().enumerate() {
             assert_eq!(
                 state.pool_head(leg.delta.route, leg.delta.pool_id),
-                Some((leg.delta.new_epoch, leg.delta.new_root))
+                Some(appended[index])
             );
-            assert_ne!(old_heads[index], (leg.delta.new_epoch, leg.delta.new_root));
+            assert_ne!(old_heads[index], appended[index]);
         }
         assert_eq!(state.nullifiers.len(), 4);
         assert_eq!(state.outputs.len(), 6);
@@ -2907,7 +3054,7 @@ pub mod tests {
         let resource_key = state
             .staged_locks
             .keys()
-            .find(|key| matches!(key, PrivateSettlementStagedLockKeyV1::PoolHead { .. }))
+            .find(|key| matches!(key, PrivateSettlementStagedLockKeyV1::Nullifier(_)))
             .copied()
             .unwrap();
         let exact = state
@@ -3016,13 +3163,14 @@ pub mod tests {
     }
 
     #[test]
-    fn competing_bundle_cannot_reserve_an_active_pool_head() {
+    fn competing_bundle_cannot_reserve_an_active_nullifier_or_output() {
         let (mut state, receipt, sidecar_fixture) = fixture();
         register_receipt_prepare(&mut state, &receipt).expect("register first Prepare barrier");
 
+        // The competing bundle spends the same notes and creates the same outputs.
         let mut competing = receipt.clone();
         competing.manifest.reimbursement_terms_commitment =
-            Hash::new(b"competing active pool-head reservation");
+            Hash::new(b"competing active resource reservation");
         competing.manifest.bundle_id = competing
             .manifest
             .computed_bundle_id()
@@ -3137,20 +3285,29 @@ pub mod tests {
             receipt.legs[1].delta.pool_id,
         )
         .unwrap();
-        let range = pool_head_lock_range_v1(key);
-        for (epoch, root) in [(0, [0; 32]), (u64::MAX, [u8::MAX; 32])] {
-            let root = PrivacyRootV1::new(root);
-            assert!(range.contains(&PrivateSettlementStagedLockKeyV1::PoolHead {
-                pool: key,
-                epoch,
-                root
-            }));
-            assert!(
-                !range.contains(&PrivateSettlementStagedLockKeyV1::PoolHead {
+        let range = pool_output_lock_range_v1(key);
+        for commitment in [[0; 32], [u8::MAX; 32]] {
+            let commitment = PrivacyCommitmentV1::new(commitment);
+            assert!(range.contains(&PrivateSettlementStagedLockKeyV1::Output(
+                PrivateSettlementOutputKeyV1 {
+                    pool: key,
+                    commitment
+                }
+            )));
+            assert!(!range.contains(&PrivateSettlementStagedLockKeyV1::Output(
+                PrivateSettlementOutputKeyV1 {
                     pool: other,
-                    epoch,
-                    root
-                })
+                    commitment
+                }
+            )));
+            assert!(
+                !range.contains(&PrivateSettlementStagedLockKeyV1::Nullifier(
+                    PrivateSettlementNullifierKeyV1 {
+                        pool: key,
+                        nullifier: PrivacyNullifierV1::new([u8::MAX; 32]),
+                    }
+                )),
+                "the in-flight range holds output rows only"
             );
         }
         let current = state.governance.get(&key).expect("governance").clone();
@@ -3197,8 +3354,8 @@ pub mod tests {
                 .expect("fixture pool key");
             let pool = state.pools.get(&pool_key).expect("advanced fixture pool");
             leg.delta.bundle_id = later.manifest.bundle_id;
-            leg.delta.old_epoch = pool.epoch();
-            leg.delta.old_root = pool.root();
+            leg.delta.anchor_epoch = pool.epoch();
+            leg.delta.anchor_root = pool.root();
             for (slot, nullifier) in leg.delta.nullifiers.iter_mut().enumerate() {
                 let seed = 0x90_u8
                     .checked_add(
@@ -3237,11 +3394,6 @@ pub mod tests {
                     )
                 };
             }
-            let successor = pool
-                .successor(&leg.delta.output_commitments)
-                .expect("later successor");
-            leg.delta.new_epoch = successor.epoch;
-            leg.delta.new_root = successor.root;
             later.manifest.legs[leg_index].delta_digest =
                 leg.delta.digest().expect("later delta digest");
         }
@@ -3465,7 +3617,7 @@ pub mod tests {
     fn invalid_later_leg_leaves_all_state_bytes_identical() {
         let (mut state, mut receipt, _) = fixture();
         register_receipt_prepare(&mut state, &receipt).expect("register Prepare barrier");
-        receipt.legs[1].delta.new_root = PrivacyRootV1::new([0xFF; 32]);
+        receipt.legs[1].delta.anchor_root = PrivacyRootV1::new([0xFF; 32]);
         let before = norito::encode_canonical(&state).expect("state bytes");
         assert!(state.apply_receipt(receipt, 20).is_err());
         let after = norito::encode_canonical(&state).expect("state bytes");
@@ -4696,6 +4848,22 @@ pub mod tests {
                     .expect("seeded pool head")
             })
             .collect::<Vec<_>>();
+        let appended = receipt
+            .legs
+            .iter()
+            .map(|leg| {
+                let key = PrivateSettlementPoolKeyV1::new(leg.delta.route, leg.delta.pool_id)
+                    .expect("seeded pool key");
+                appended_head_v1(
+                    block
+                        .world
+                        .private_settlement_pools
+                        .get(&key)
+                        .expect("seeded pool"),
+                    &leg.delta,
+                )
+            })
+            .collect::<Vec<_>>();
 
         {
             let mut transaction = block.transaction();
@@ -4852,7 +5020,7 @@ pub mod tests {
         }
 
         let mut invalid = receipt.clone();
-        invalid.legs[1].delta.new_root = PrivacyRootV1::new([0xFF; 32]);
+        invalid.legs[1].delta.anchor_root = PrivacyRootV1::new([0xFF; 32]);
         {
             let mut transaction = block.transaction();
             assert!(
@@ -4896,10 +5064,10 @@ pub mod tests {
                 transaction.apply_private_settlement_receipt_v1(receipt.clone()),
                 Ok(PrivateSettlementGlobalStateOutcomeV1::Applied)
             );
-            for leg in &receipt.legs {
+            for (index, leg) in receipt.legs.iter().enumerate() {
                 assert_eq!(
                     transaction.private_settlement_pool_head_v1(leg.delta.route, leg.delta.pool_id),
-                    Some((leg.delta.new_epoch, leg.delta.new_root))
+                    Some(appended[index])
                 );
             }
             transaction.apply();
@@ -4919,10 +5087,10 @@ pub mod tests {
             committed.private_settlement_receipt_v1(&receipt.manifest.bundle_id),
             Some(&receipt)
         );
-        for leg in &receipt.legs {
+        for (index, leg) in receipt.legs.iter().enumerate() {
             assert_eq!(
                 committed.private_settlement_pool_head_v1(leg.delta.route, leg.delta.pool_id),
-                Some((leg.delta.new_epoch, leg.delta.new_root))
+                Some(appended[index])
             );
         }
     }

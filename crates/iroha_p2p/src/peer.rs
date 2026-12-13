@@ -6137,14 +6137,9 @@ mod state {
                     .ok_or_else(|| crate::Error::HandshakeConsensusMismatch {
                         reason: "missing consensus runtime config".to_string(),
                     })?;
-            if let Some(reason) = consensus_config_mismatch(&caps.config, peer_config) {
-                iroha_logger::warn!(
-                    ?peer_config,
-                    expected=?caps.config,
-                    %reason,
-                    "peer rejected due to consensus config mismatch"
-                );
-                return Err(crate::Error::HandshakeConsensusMismatch { reason });
+            if let Some(error) = consensus_config_mismatch(&caps.config, peer_config) {
+                iroha_logger::warn!(%error, "peer rejected due to consensus config mismatch");
+                return Err(error);
             }
             let required = caps.required_host_profiles.map_or_else(
                 crate::HostProfileSet::default,
@@ -6160,27 +6155,33 @@ mod state {
     pub(super) fn consensus_config_mismatch(
         expected: &ConsensusConfigCaps,
         got: &ConsensusConfigCaps,
-    ) -> Option<String> {
-        if expected.execution_policy_hash != got.execution_policy_hash {
-            return Some(format!(
-                "execution_policy_hash mismatch (expected 0x{}, got 0x{})",
-                hex_bytes(&expected.execution_policy_hash),
-                hex_bytes(&got.execution_policy_hash),
-            ));
+    ) -> Option<crate::Error> {
+        if got.execution_policy_hash == [0; 32]
+            || (expected.execution_policy_hash != got.execution_policy_hash
+                && !cfg!(all(test, sumeragi_p2p_mutation = "HC840")))
+        {
+            return Some(crate::Error::HandshakeExecutionPolicyMismatch {
+                expected: expected.execution_policy_hash,
+                found: got.execution_policy_hash,
+            });
         }
         if expected.nexus_policy_digest != got.nexus_policy_digest {
-            return Some(format!(
-                "nexus_policy_digest mismatch (expected 0x{}, got 0x{})",
-                hex_bytes(&expected.nexus_policy_digest),
-                hex_bytes(&got.nexus_policy_digest),
-            ));
+            return Some(crate::Error::HandshakeConsensusMismatch {
+                reason: format!(
+                    "nexus_policy_digest mismatch (expected 0x{}, got 0x{})",
+                    hex_bytes(&expected.nexus_policy_digest),
+                    hex_bytes(&got.nexus_policy_digest),
+                ),
+            });
         }
         if expected.native_config_fingerprint != got.native_config_fingerprint {
-            return Some(format!(
-                "native_config_fingerprint mismatch (expected 0x{}, got 0x{})",
-                hex_bytes(&expected.native_config_fingerprint),
-                hex_bytes(&got.native_config_fingerprint),
-            ));
+            return Some(crate::Error::HandshakeConsensusMismatch {
+                reason: format!(
+                    "native_config_fingerprint mismatch (expected 0x{}, got 0x{})",
+                    hex_bytes(&expected.native_config_fingerprint),
+                    hex_bytes(&got.native_config_fingerprint),
+                ),
+            });
         }
         None
     }

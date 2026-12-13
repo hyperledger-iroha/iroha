@@ -185,7 +185,15 @@ impl DataspaceChain {
         .append_parameter(Parameter::Sumeragi(
             SumeragiParameter::PayloadRetryIntervalMs(200_u64.try_into().unwrap()),
         ))
-        .append_instruction(Register::account(Account::new(ALICE_ID.clone())))
+        // Establish the payer at genesis. Every subsequent signed work item
+        // then pays exactly the base and metered work quoted by work_fee.
+        .append_instruction(Register::account(
+            Account::new(ALICE_ID.clone()).with_controller(Some(
+                iroha_data_model::account::AccountController::single(
+                    ALICE_KEYPAIR.public_key().clone(),
+                ),
+            )),
+        ))
         .append_instruction(Register::domain(Domain::new(owning_domain.clone())))
         .append_instruction(Register::asset_definition(AssetDefinition::numeric(
             fee_asset.clone(),

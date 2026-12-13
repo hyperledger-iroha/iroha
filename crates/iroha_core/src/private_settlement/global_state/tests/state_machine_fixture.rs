@@ -1,12 +1,8 @@
 //! Deterministic, independently governed pools and signed barriers for State machine tests.
 use super::*;
 use crate::{
-    kura::Kura,
-    private_settlement::{
-        protocol::private_settlement_prepare_barrier_v1, state::PrivateSettlementPoolStateExtV1,
-    },
-    query::store::LiveQueryStore,
-    state::State,
+    kura::Kura, private_settlement::protocol::private_settlement_prepare_barrier_v1,
+    query::store::LiveQueryStore, state::State,
 };
 use iroha_data_model::block::BlockHeader;
 use iroha_model_base::{
@@ -88,12 +84,8 @@ pub(super) fn prepare_barrier(
             recipient[0] = u8::try_from(slot).unwrap();
             output.recipient = PrivacyRecipientIdV1::new(recipient);
         }
-        let successor =
-            PrivateSettlementPoolStateExtV1::successor(pool, &delta.output_commitments).unwrap();
-        delta.old_epoch = pool.epoch();
-        delta.old_root = pool.root();
-        delta.new_epoch = successor.epoch;
-        delta.new_root = successor.root;
+        delta.anchor_epoch = pool.epoch();
+        delta.anchor_root = pool.root();
         let mut leg = template_leg;
         leg.ordinal = ordinal;
         leg.route = route;

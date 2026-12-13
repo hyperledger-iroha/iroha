@@ -172,7 +172,8 @@ theorem delivered (timing : Schedule w l ts) (v : Projection a x.config p.live)
   have pop := InputMachine.noticeSelected selectedHere
   refine ⟨run,cursor,i,ready,sameWork,done,turns,within,bound,position,emitted,picked,atTurn,
     ⟨alive,(pop 0 []).1,fun old ingress => (pop old ingress).2,
-      fun reduce => InputMachine.compiledHandle _ _ _ reduce,forward⟩,
+      fun applied refuse reduce => InputMachine.compiledHandle _ _ applied _ _ _ reduce
+        (DriverFeedback.admitWorker (refuse applied) _),forward⟩,
     CompiledCycle.delivery w,?_⟩
   have decoded : notice v.decode raw = some (event a p v) := by
     simpa only [picked, readNotice] using read

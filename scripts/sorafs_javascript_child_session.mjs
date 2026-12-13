@@ -20,12 +20,13 @@ const SUITES = Object.freeze([
   ["sorafsOrchestrator.parity", "registerSorafsOrchestratorParityTests"],
   ["sorafsPdpValidation", "registerSorafsPdpValidationTests"],
 ]);
-// The first nine entries are the existing native ABI checker's exact Node inventory.
+// These entries are the native ABI checker's exact Node inventory.
 // A source contract control must keep this projection bound to that sole owner.
 const ABI_SYMBOLS = Object.freeze([
   "connectNoritoBridgeAbiVersion", "inspectSorafsOrderbookSubmissionForDiscriminantV1",
   "privateSettlementVerifyAuditApprovalResponseV1", "privateSettlementVerifyAuditorCapsuleResponseWithRequestV1",
-  "privateSettlementVerifyCommitteeProofResponseV1", "sorafsValidateAppealFinanceCancelAssetLockJson",
+  "privateSettlementVerifyCommitteeProofResponseV1", "privateSettlementVerifyRetainedCapsuleResponseV1",
+  "privateSettlementVerifyRetainedProofResponseV1", "sorafsValidateAppealFinanceCancelAssetLockJson",
   "validationFeeCurrentPolicyProofRequestV1", "validationFeeVerifyCurrentPolicyProofV1",
   "verifySorafsOrderbookSubmissionReceiptV1",
 ]);

@@ -198,7 +198,7 @@ mod tests {
                 consensus_fingerprint: [2; 32],
                 config: ConsensusConfigCaps {
                     host_profiles: HostProfileSet::new([[3; 32]]).unwrap(),
-                    execution_policy_hash: [0; 32],
+                    execution_policy_hash: [7; 32],
                     nexus_policy_digest: [4; 32],
                     native_config_fingerprint: [5; 32],
                 },
@@ -221,6 +221,7 @@ mod tests {
         let consensus = caps.consensus.unwrap();
         assert!(consensus.config.host_profiles.as_slice().is_empty());
         assert_eq!(consensus.consensus_fingerprint, [2; 32]);
+        assert_eq!(consensus.config.execution_policy_hash, [7; 32]);
         let confidential = caps.confidential.unwrap();
         assert!(!confidential.enabled && confidential.assume_valid);
         let crypto = caps.crypto.unwrap();

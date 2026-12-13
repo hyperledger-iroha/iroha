@@ -22,6 +22,8 @@ pub(crate) mod ed25519;
 #[cfg(feature = "gost")]
 pub(crate) mod gost;
 pub(crate) mod mldsa;
+#[cfg(all(feature = "bls", feature = "pqc"))]
+pub mod mldsa_consensus;
 pub(crate) mod secp256k1;
 #[cfg(feature = "sm")]
 pub(crate) mod sm;

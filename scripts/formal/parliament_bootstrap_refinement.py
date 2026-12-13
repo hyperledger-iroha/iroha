@@ -88,6 +88,7 @@ RULES = {
                 record.status $status_cmp:tt status
                     && record.change_set $change_cmp:tt plan.change_set
                     && record.notice $notice_cmp:tt plan.notice
+                    && record.support_window_blocks == std::num::NonZeroU64::MIN
             })
         }"""),
     "activated": (CORE, None, 'fn activated(', """
@@ -385,7 +386,7 @@ def scopedPlan (h : Host) (s : State) : Read (Option Certificate) := do
 
 def matchesRow (r : Record) (cert : Certificate) : Bool :=
   r.status {compare[fields["status_cmp"]]} .{status[fields["accepted_status"]]} cert.changeSet.effective &&
-    r.changeSet {compare[fields["change_cmp"]]} cert.changeSet && r.notice {compare[fields["notice_cmp"]]} cert.notice
+    r.changeSet {compare[fields["change_cmp"]]} cert.changeSet && r.notice {compare[fields["notice_cmp"]]} cert.notice && r.window == 1
 
 def activated (h : Host) (s : State) : Read (Option Certificate) := do
   let some cert ← scopedPlan h s | return none

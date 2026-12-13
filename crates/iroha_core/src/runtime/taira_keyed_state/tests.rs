@@ -10,7 +10,7 @@ use iroha_data_model::{
         keyed_state::{adoption_kernel, profile_id},
         lifecycle::{
             ChangeSetId, ChangeSetV1, RuntimeNoticeV1, RuntimeRejectionV1, SelectionTransitionV1,
-            SupportAttestationV1, committee_digest,
+            SupportAttestationV1,
         },
         taira_keyed_state::{
             TAIRA_KEYED_STATE_SIGNATURE_DOMAIN_V1, TAIRA_KEYED_STATE_VERSION_V1,
@@ -742,7 +742,6 @@ fn forged_attestation(
         change_set: id,
         predecessor: change.predecessor,
         successor: change.successor,
-        committee: committee_digest(&committee).unwrap(),
         tested_checkpoint: fixture.chain.height(),
         valid_from: change.effective_height,
         valid_until: change.effective_height + 1,

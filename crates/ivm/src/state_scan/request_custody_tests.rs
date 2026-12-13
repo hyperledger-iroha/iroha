@@ -12,6 +12,7 @@ fn fixture() -> (IVM, AllocationBudget) {
         .expect("compile admitted map");
     let pool = AllocationBudget::new(POOL_BYTES);
     let mut vm = IVM::try_new_with_memory_budget(u64::MAX, &pool).unwrap();
+    vm.attach_access_logs();
     vm.load_program(&code).unwrap();
     tests::arguments(&mut vm, "orders", None, 16);
     (vm, pool)

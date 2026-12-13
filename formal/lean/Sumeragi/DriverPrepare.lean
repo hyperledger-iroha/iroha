@@ -77,6 +77,9 @@ inductive Trace (c : Config α σ) (stored : Entry → Prop) (origin : Nat) (bef
   | prune {s d} (past : Trace c stored origin before b0 i0 r0 sig delivery s d) (h : Nat)
       (room : d.writes.last + 1 < 2^64) :
       Trace c stored origin before b0 i0 r0 sig delivery s {d with writes := push d.writes (.prune h)}
+  | release {s d} (past : Trace c stored origin before b0 i0 r0 sig delivery s d) (h contents : Nat)
+      (room : d.writes.last + 1 < 2^64) :
+      Trace c stored origin before b0 i0 r0 sig delivery s {d with writes := push d.writes (.release h contents)}
   | offer {s d} (past : Trace c stored origin before b0 i0 r0 sig delivery s d) (a : DriverBarrier.Action)
       (gated : DriverBarrier.gated a = true) (different : a ≠ delivery.action) :
       Trace c stored origin before b0 i0 r0 sig delivery s (DriverPipeline.routeHeld d a).1
@@ -207,6 +210,7 @@ private theorem safe {c : Config α σ} {stored origin before b i r sig dst s d}
     exact ⟨{ih.1 with path := .record ih.1.path k contents (fun eq => (ne eq).elim) room},ih.2⟩
   | body _ h bytes room ih => exact ⟨{ih.1 with path := .body ih.1.path h bytes room},ih.2⟩
   | prune _ h room ih => exact ⟨{ih.1 with path := .prune ih.1.path h room},ih.2⟩
+  | release _ h v room ih => exact ⟨{ih.1 with path := .release ih.1.path h v room},ih.2⟩
   | offer _ a _ _ ih => exact ⟨{ih.1 with path := .offer ih.1.path a},ih.2⟩
   | poll _ now ih => exact ⟨{ih.1 with path := .poll ih.1.path now},ih.2⟩
   | ok _ seq auth ih => exact ⟨{ih.1 with path := .ok ih.1.path seq auth},ih.2⟩

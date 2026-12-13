@@ -18,7 +18,7 @@ use iroha_data_model::runtime::{
     },
     lifecycle::{
         ChangeSetId, ChangeSetRecordV1, ChangeSetStatusV1, LifecycleSignatureError,
-        SignedSupportAttestationV1, SupportAttestationV1, committee_digest,
+        SignedSupportAttestationV1, SupportAttestationV1,
     },
 };
 use iroha_torii_shared::status::BuildStatus;
@@ -102,7 +102,7 @@ pub enum NodeAttestationError {
     /// The release catalog cannot be built (a build defect).
     #[error(transparent)]
     Catalog(#[from] CatalogError),
-    /// The attestation or the committee cannot be encoded, or the key cannot sign.
+    /// The attestation cannot be encoded, or the key cannot sign.
     #[error(transparent)]
     Signature(#[from] LifecycleSignatureError),
 }
@@ -244,11 +244,49 @@ pub fn successor_release_support(
     Ok((record, projection.selection, support))
 }
 
+/// Resolve the validator keys authorized to vote at `height` in scheduled order.
+///
+/// At a handoff the last committed block may have different signers. Both admission
+/// and activation use the ready slot in the authenticated parent schedule.
+///
+/// # Errors
+/// Returns the original local deferral on a resource refusal. Rejects an absent,
+/// pending or invalid authority before any signature can count.
+pub fn support_committee(
+    world: &impl WorldReadOnly,
+    height: u64,
+) -> Result<Vec<PublicKey>, ExecutionAttemptError<crate::sumeragi::schedule::ScheduleError>> {
+    let peers = crate::sumeragi::schedule::scheduled_committee(world, height)
+        .map_err(schedule_attempt_error)?;
+    Ok(peers.iter().map(|peer| peer.public_key().clone()).collect())
+}
+
+fn schedule_attempt_error(
+    error: crate::sumeragi::schedule::ScheduleError,
+) -> ExecutionAttemptError<crate::sumeragi::schedule::ScheduleError> {
+    use crate::sumeragi::schedule::ScheduleError;
+    match error {
+        ScheduleError::Admission(original) => ExecutionAttemptError::Deferred(original.into()),
+        ScheduleError::Allocator { requested_bytes } => {
+            let original = iroha_allocation::AllocatorRefusal::try_from(
+                iroha_allocation::ChargedBufferError::Allocator { requested_bytes },
+            )
+            .expect("physical schedule allocation refusal");
+            ExecutionAttemptError::Deferred(original.into())
+        }
+        ScheduleError::CommittedSource(_) => {
+            ExecutionAttemptError::Deferred(ivm::ExecutionDeferral::LocalInvariantViolation.into())
+        }
+        invalid => ExecutionAttemptError::Rejected(invalid),
+    }
+}
+
 /// Sign this node's support for the scheduled change set `id` (§6, "Attest").
 ///
-/// The node attests only a change set whose successor selection this release executes, only
-/// while its key is a member of `committee`, and binds the attestation to that committee. It
-/// counts exactly at the effective height, the only height activation reads it.
+/// The node attests only a change set whose successor selection this release executes, and only
+/// while its key is a member of `committee`. The attestation names this validator, not the
+/// committee, so it keeps counting across committee changes while the validator stays a member.
+/// Sign the full frozen interval so that the statement also counts after a delayed start.
 ///
 /// # Errors
 /// The change set is not scheduled or no longer applies, this node is not in the committee,
@@ -292,13 +330,14 @@ pub fn sign_support(
         change_set: id,
         predecessor: change_set.predecessor,
         successor: change_set.successor,
-        committee: committee_digest(committee).map_err(NodeAttestationError::from)?,
         // TODO(live_runtime_upgrades.md §7.3): name the checkpoint the release was qualified on
         // once checkpoints exist; until then, the committed height whose State the node resolved
         // the successor against.
         tested_checkpoint: committed_height,
         valid_from: effective_height,
-        valid_until: effective_height.saturating_add(1),
+        valid_until: record.support_window_end().ok_or_else(|| {
+            NodeAttestationError::NoLongerApplies("support window end overflows".into())
+        })?,
         release,
         validator,
     }

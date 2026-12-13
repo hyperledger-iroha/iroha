@@ -647,18 +647,18 @@ mod tests {
             // commitments, and the exact native geometry/relation descriptors.
             let expected_bindings = match protocol_id {
                 PrivacyRuntimeProtocolIdV1::IrohaIvmPrivateNoteStarkV1 => (
-                    "b478a8c1078d3efadff53e63dcf0ef5bdf95a845c444ff3e92d4905af6741f4c".to_owned(),
-                    "9d3fe012eca91ef629a997e056e9c4629044170671fb8aec0de7c9e88600b5f8".to_owned(),
-                    "63c757dfdc0c152bcf6df12babda20f06f0031edac34d077d20df65a14096f40".to_owned(),
+                    "224be1fd3a377b5c2cde176f616c4a25a46cef354dfadb0fb4160e6e8c5c65fe".to_owned(),
+                    "792a014c47a149d5f9ac3107998c62eb04d381f28d9d5b4b02c0916accbb587d".to_owned(),
+                    "f3c70e178a1b171766f952357104a26263aec6588d35758f444556d172129987".to_owned(),
                     "59aac0b35adf82940e87293f55f304ab52904896a19bc5a5989aca24eb9c4bc9".to_owned(),
-                    "2d5512ecb7ca57e22d3baeaa25d499127f96d4754e58c6ad88dba9adb12ad58c".to_owned(),
+                    "0875d8733c32f3425556921dda19e4cbd617558d1be0f12925a25fab215030b8".to_owned(),
                 ),
                 PrivacyRuntimeProtocolIdV1::PqMaspStarkV1 => (
-                    "78f6257fb6fca9e9832eda4b7274212bf6460e992ad77f3e192f697443bfd259".to_owned(),
-                    "f91aa59d47f9ac85d911f5623bc12e8fd1880467ce87273d0b24daa63f48d985".to_owned(),
-                    "4c9ae12d41666ab38876127149162194434b1f0c96b98cc0278d7a30ac823a4c".to_owned(),
+                    "97c5ea266948627bce332456b8deffb3bbf573a8a30cb29e4b43b9cd1a3de9ca".to_owned(),
+                    "c877c315acea091a654e2bb42826ff944edf6bdee777041ae7030385a55b3d13".to_owned(),
+                    "6d821e69547bbb5372b2403e3bb20a0698aaebf7aaaf4684511a969bddb74997".to_owned(),
                     "a6314323ab707a3766599aed2d109b3ada63acec793ff2a729c749cd951a332d".to_owned(),
-                    "1b51df05a07f772481f333f011c46b41bcad9598926e76e019c93efdd5957be5".to_owned(),
+                    "a980f8a6e6590e2124bcd1eadda7b78f5f353eaec03dae205006579315f2bb31".to_owned(),
                 ),
                 _ => unreachable!("the test covers only IVM private note and PQ-MASP"),
             };
@@ -1253,15 +1253,17 @@ mod tests {
                 hex::encode(first.engine_manifest_digest.as_bytes()),
             ),
             (
-                // Deployed baseline evidence supplied by Claude on 2026-10-31: Taira
-                // a660d601 (local tree cade8d5a) matches 89b71821 privacy sources and
-                // Cargo.lock by blob OID: Orchard 0.16.0 / Halo2 0.4.1. Earlier goldens
-                // predated those dependency upgrades; these values freeze deployed identities.
+                // The parameter identifier, parameter digest and statement schema match
+                // the Orchard 0.16.0 / Halo2 0.4.1 identities deployed on Taira a660d601
+                // (2026-10-31). The verifier and engine-manifest digests also bind the
+                // bootstrap schema, whose reserve `AccountId` reaches the signing
+                // `Algorithm` enum; they moved when ML-DSA-87 and Aigis-Sig2-SM3 were
+                // added (see `account_bootstrap_schemas_bind_the_signing_algorithm_set`).
                 "d53bdf99bb4a112d018efccfd949579d1bd917b5fef086b918594033b29eee43".to_owned(),
                 "2c2d3d4f1901a1067a5653b1e3770c9e99b05dd1ebbdddb1e69cc321174ff02a".to_owned(),
-                "0c1d3ba20ea6ae8f3c49474342d3db39d9bc13edb7f1d849be220ae1312d6688".to_owned(),
+                "8b2c69a74f2f911671ce92529dff003211da726948d9145ac0336e258ce866ee".to_owned(),
                 "2141dd88d579b2460cfb0f79f230bfb2f71663364d8700c8e7e6b3e8f57c5a2a".to_owned(),
-                "9f981ac374079e1411925f2795cc10c76b71b27dc52536fa56a1a5634754ac91".to_owned(),
+                "1764e2487c483e13f3af7a75dc36e9c3a31e5f39e7713e116273d48620b7eb60".to_owned(),
             ),
             "every consensus-critical Orchard profile binding is a pinned KAT"
         );
@@ -1938,6 +1940,95 @@ mod tests {
             let mut changed = valid;
             mutate(&mut changed);
             assert!(validate_compiled_privacy_profile_v1(&changed).is_err());
+        }
+    }
+
+    /// Canonical schema digest of `T` with the named `Algorithm` variant removed.
+    fn schema_digest_without_algorithm_v1<T: IntoSchema>(tag: &str) -> [u8; 32] {
+        use iroha_schema::{EnumMeta, Metadata};
+        let mut map = T::schema();
+        let Some(Metadata::Enum(meta)) = map.get::<iroha_crypto::Algorithm>().cloned() else {
+            return canonical_schema_digest_v1::<T>().expect("canonical schema");
+        };
+        let variants: Vec<_> = meta
+            .variants
+            .into_iter()
+            .filter(|variant| variant.tag != tag)
+            .collect();
+        assert!(map.remove::<iroha_crypto::Algorithm>());
+        assert!(map.insert::<iroha_crypto::Algorithm>(Metadata::Enum(EnumMeta { variants })));
+        canonical_schema_map_digest_v1::<T>(map).expect("canonical schema")
+    }
+    #[test]
+    fn account_bootstrap_schemas_bind_the_signing_algorithm_set() {
+        // A pool bootstrap that names a reserve `AccountId` reaches `AccountController`,
+        // `PublicKey` and the `Algorithm` enum, so adding a signing algorithm changes which
+        // bootstraps decode. The bootstrap schema digest feeds the verifier and
+        // engine-manifest digests: when these pins move, re-pin the Orchard and IPS1 profile
+        // KATs and the Orchard compatibility catalog after review.
+        assert_eq!(
+            (
+                hex::encode(
+                    canonical_schema_digest_v1::<PrivacyOrchardPoolBootstrapV1>()
+                        .expect("Orchard bootstrap schema")
+                ),
+                hex::encode(
+                    canonical_schema_digest_v1::<PrivacyIvmPrivateNotePoolBootstrapV1>()
+                        .expect("IVM private-note bootstrap schema")
+                ),
+            ),
+            (
+                "6390be1c6be4c1dd3544c2b49bd5985a292b8b82a071d5c4f554a244dec3c73b".to_owned(),
+                "8a8ee30e49ad95f1cd2d389fdda3ffcdb933166a7462917ea812c7144b08f603".to_owned(),
+            ),
+            "the account bootstrap schemas are consensus inputs of their profiles"
+        );
+        for tag in ["MlDsa87", "AigisSig2Sm3"] {
+            let moves = [
+                (
+                    canonical_schema_digest_v1::<PrivacyOrchardPoolBootstrapV1>().unwrap(),
+                    schema_digest_without_algorithm_v1::<PrivacyOrchardPoolBootstrapV1>(tag),
+                ),
+                (
+                    canonical_schema_digest_v1::<PrivacyIvmPrivateNotePoolBootstrapV1>().unwrap(),
+                    schema_digest_without_algorithm_v1::<PrivacyIvmPrivateNotePoolBootstrapV1>(tag),
+                ),
+                (
+                    canonical_schema_digest_v1::<
+                        iroha_data_model::privacy::PrivacyIronwoodPoolBootstrapV1,
+                    >()
+                    .unwrap(),
+                    schema_digest_without_algorithm_v1::<
+                        iroha_data_model::privacy::PrivacyIronwoodPoolBootstrapV1,
+                    >(tag),
+                ),
+            ];
+            for (current, without) in moves {
+                assert_ne!(
+                    current, without,
+                    "{tag} is part of an account bootstrap schema"
+                );
+            }
+            let stays = [
+                (
+                    canonical_schema_digest_v1::<PrivacyPqMaspPoolBootstrapV1>().unwrap(),
+                    schema_digest_without_algorithm_v1::<PrivacyPqMaspPoolBootstrapV1>(tag),
+                ),
+                (
+                    canonical_schema_digest_v1::<PrivacyFcmpPoolBootstrapV1>().unwrap(),
+                    schema_digest_without_algorithm_v1::<PrivacyFcmpPoolBootstrapV1>(tag),
+                ),
+                (
+                    canonical_schema_digest_v1::<PrivacyPgcAccountBootstrapV1>().unwrap(),
+                    schema_digest_without_algorithm_v1::<PrivacyPgcAccountBootstrapV1>(tag),
+                ),
+            ];
+            for (current, without) in stays {
+                assert_eq!(
+                    current, without,
+                    "{tag} must not reach an accountless bootstrap"
+                );
+            }
         }
     }
 }

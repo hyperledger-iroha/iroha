@@ -244,15 +244,34 @@ where
             |current| current.decode_limits(bytes.len(), limits),
         )
         .map_err(InstructionExecutionError::Query)?;
-    let (value, allocation_bytes) = if current.is_some() {
-        let (value, usage) = norito::core::with_decode_limits_measured(limits, || {
-            decode_canonical_with_limits::<T>(bytes, limits)
-        });
-        (value, Some(usage.total_allocated_bytes()))
-    } else {
-        (decode_canonical_with_limits::<T>(bytes, limits), None)
-    };
-    let value = value.map_err(|error| {
+    // Observe outside the measured scope. Both the schema limits and our
+    // accounting layer belong to this read. Only a genuine enclosing budget
+    // or physical allocation refusal can defer the execution attempt.
+    let mut allocation_bytes = 0;
+    let value = norito::core::classify_decode_attempt(|| {
+        let decode = || decode_canonical_with_limits::<T>(bytes, limits);
+        if current.is_some() {
+            let (value, usage) = norito::core::with_decode_limits_measured(limits, decode);
+            allocation_bytes = usage.total_allocated_bytes();
+            value
+        } else {
+            decode()
+        }
+    })
+    .map_err(|attempt| {
+        use crate::execution_attempt::{
+            ExecutionAttemptError, canonical_decode_attempt_error, query_deferral,
+        };
+
+        let error = match canonical_decode_attempt_error(
+            attempt,
+            norito::core::DecodeAttemptError::into_error,
+        ) {
+            ExecutionAttemptError::Deferred(owner) => {
+                return InstructionExecutionError::Query(query_deferral(owner));
+            }
+            ExecutionAttemptError::Rejected(error) => error,
+        };
         if crate::smartcontracts::isi::query::singular_query_limits_active()
             && error.is_decode_resource_limit()
         {
@@ -269,7 +288,7 @@ where
             invalid_parameter(message)
         }
     })?;
-    if let (Some(current), Some(allocation_bytes)) = (current, allocation_bytes) {
+    if let Some(current) = current {
         current
             .add_nested(allocation_bytes)
             .map_err(InstructionExecutionError::Query)?;
@@ -1186,6 +1205,13 @@ fn validate_audit_binding_with_current(
     }
     Ok(())
 }
+/// Preserve local decoder refusals across shared registry reads and writes.
+pub(super) fn with_pop_audit_allocations<T>(
+    run: impl FnOnce() -> Result<T, InstructionExecutionError>,
+) -> Result<T, crate::execution_attempt::ExecutionAttemptError<InstructionExecutionError>> {
+    crate::execution_attempt::with_query_allocation_scope(|| run().map_err(Into::into))
+}
+
 fn prepare_audit(
     status: &PopRegistryStatusV1,
     kind: PopRegistryAuditEventKindV1,
@@ -1316,99 +1342,107 @@ impl Execute for SetSorafsPopIssuerPolicy {
         authority: &AccountId,
         state_transaction: &mut StateTransaction<'_, '_>,
     ) -> Result<(), InstructionExecutionError> {
-        require_permission(state_transaction, authority, MANAGE_PERMISSION)?;
-        self.policy
-            .validate()
-            .map_err(|error| invalid_parameter(format!("invalid SoraFS PoP policy: {error}")))?;
-        if state_transaction
-            .world
-            .accounts
-            .get(&self.policy.issuer_account)
-            .is_none()
-        {
-            return Err(invalid_parameter(
-                "SoraFS PoP issuer policy account is not registered",
-            ));
-        }
-        let now = block_time_epoch(state_transaction)?;
-        let digest = self.policy.digest().map_err(|error| {
-            invalid_parameter(format!("failed to digest SoraFS PoP policy: {error}"))
-        })?;
-        let current = read_policy(state_transaction.world())?;
-        let mut status = match (current.as_ref(), read_status(state_transaction.world())?) {
-            (None, None) => {
-                if self.policy.revision != 1 || self.policy.predecessor_policy_digest.is_some() {
-                    return Err(invalid_parameter(
-                        "first PoP issuer policy must be revision one without a predecessor",
-                    ));
-                }
-                PopRegistryStatusV1::default()
-            }
-            (Some(current), Some(status)) => {
-                let expected = current
-                    .policy
-                    .revision
-                    .checked_add(1)
-                    .ok_or_else(|| corrupt_state("PoP issuer policy revision overflow"))?;
-                if self.policy.revision != expected {
-                    return Err(invalid_parameter(format!(
-                        "PoP issuer policy revision {} must exactly follow active revision {}",
-                        self.policy.revision, current.policy.revision
-                    )));
-                }
-                if self.policy.predecessor_policy_digest != Some(current.policy_digest) {
-                    return Err(invalid_parameter(
-                        "PoP issuer policy predecessor does not match the active policy digest",
-                    ));
-                }
-                if self.policy.issuer_id != current.policy.issuer_id {
-                    return Err(invalid_parameter(
-                        "PoP issuer id is immutable after first activation",
-                    ));
-                }
-                status
-            }
-            _ => {
-                return Err(corrupt_state(
-                    "PoP issuer policy and registry status state are inconsistent",
+        with_pop_audit_allocations(|| {
+            require_permission(state_transaction, authority, MANAGE_PERMISSION)?;
+            self.policy.validate().map_err(|error| {
+                invalid_parameter(format!("invalid SoraFS PoP policy: {error}"))
+            })?;
+            if state_transaction
+                .world
+                .accounts
+                .get(&self.policy.issuer_account)
+                .is_none()
+            {
+                return Err(invalid_parameter(
+                    "SoraFS PoP issuer policy account is not registered",
                 ));
             }
-        };
-        let policy_payload = norito::encode_canonical(&self.policy).map_err(|error| {
-            invalid_parameter(format!("failed to encode SoraFS PoP policy: {error}"))
-        })?;
-        let audit = prepare_audit(
-            &status,
-            PopRegistryAuditEventKindV1::PolicyActivated,
-            pop_registry_payload_digest_v1(&policy_payload),
-            now,
-            authority,
-        )?;
-        apply_audit(&mut status, &audit);
-        let record = PopIssuerPolicyRecordV1 {
-            policy: self.policy,
-            policy_digest: digest,
-            activated_at_epoch: now,
-            activated_by: authority.clone(),
-            audit_sequence: audit.sequence,
-            audit_digest: audit.audit_digest,
-        };
-        let encoded_policy = encode_state(&record, "PoP issuer policy")?;
-        let encoded_status = encode_state(&status, "PoP registry status")?;
-        let encoded_audit = encode_state(&audit, "PoP registry audit link")?;
-        state_transaction
-            .world
-            .smart_contract_state
-            .insert(policy_key().clone(), encoded_policy);
-        state_transaction
-            .world
-            .smart_contract_state
-            .insert(audit_key(audit.sequence), encoded_audit);
-        state_transaction
-            .world
-            .smart_contract_state
-            .insert(status_key().clone(), encoded_status);
-        Ok(())
+            let now = block_time_epoch(state_transaction)?;
+            let digest = self.policy.digest().map_err(|error| {
+                invalid_parameter(format!("failed to digest SoraFS PoP policy: {error}"))
+            })?;
+            let current = read_policy(state_transaction.world())?;
+            let mut status = match (current.as_ref(), read_status(state_transaction.world())?) {
+                (None, None) => {
+                    if self.policy.revision != 1 || self.policy.predecessor_policy_digest.is_some()
+                    {
+                        return Err(invalid_parameter(
+                            "first PoP issuer policy must be revision one without a predecessor",
+                        ));
+                    }
+                    PopRegistryStatusV1::default()
+                }
+                (Some(current), Some(status)) => {
+                    let expected = current
+                        .policy
+                        .revision
+                        .checked_add(1)
+                        .ok_or_else(|| corrupt_state("PoP issuer policy revision overflow"))?;
+                    if self.policy.revision != expected {
+                        return Err(invalid_parameter(format!(
+                            "PoP issuer policy revision {} must exactly follow active revision {}",
+                            self.policy.revision, current.policy.revision
+                        )));
+                    }
+                    if self.policy.predecessor_policy_digest != Some(current.policy_digest) {
+                        return Err(invalid_parameter(
+                            "PoP issuer policy predecessor does not match the active policy digest",
+                        ));
+                    }
+                    if self.policy.issuer_id != current.policy.issuer_id {
+                        return Err(invalid_parameter(
+                            "PoP issuer id is immutable after first activation",
+                        ));
+                    }
+                    status
+                }
+                _ => {
+                    return Err(corrupt_state(
+                        "PoP issuer policy and registry status state are inconsistent",
+                    ));
+                }
+            };
+            let policy_payload = norito::encode_canonical(&self.policy).map_err(|error| {
+                invalid_parameter(format!("failed to encode SoraFS PoP policy: {error}"))
+            })?;
+            let audit = prepare_audit(
+                &status,
+                PopRegistryAuditEventKindV1::PolicyActivated,
+                pop_registry_payload_digest_v1(&policy_payload),
+                now,
+                authority,
+            )?;
+            apply_audit(&mut status, &audit);
+            let record = PopIssuerPolicyRecordV1 {
+                policy: self.policy,
+                policy_digest: digest,
+                activated_at_epoch: now,
+                activated_by: authority.clone(),
+                audit_sequence: audit.sequence,
+                audit_digest: audit.audit_digest,
+            };
+            let encoded_policy = encode_state(&record, "PoP issuer policy")?;
+            let encoded_status = encode_state(&status, "PoP registry status")?;
+            let encoded_audit = encode_state(&audit, "PoP registry audit link")?;
+            state_transaction
+                .world
+                .smart_contract_state
+                .insert(policy_key().clone(), encoded_policy);
+            state_transaction
+                .world
+                .smart_contract_state
+                .insert(audit_key(audit.sequence), encoded_audit);
+            state_transaction
+                .world
+                .smart_contract_state
+                .insert(status_key().clone(), encoded_status);
+            Ok(())
+        })
+        .map_err(|error| {
+            state_transaction
+                .world
+                .attempt_error_to_instruction_error(error)
+        })
     }
 }
 impl Execute for CommitSorafsPopCredentialBatch {
@@ -1417,6 +1451,7 @@ impl Execute for CommitSorafsPopCredentialBatch {
         authority: &AccountId,
         state_transaction: &mut StateTransaction<'_, '_>,
     ) -> Result<(), InstructionExecutionError> {
+        with_pop_audit_allocations(|| {
         if self.batch_payload.len() > BATCH_PAYLOAD_MAX_BYTES {
             return Err(invalid_parameter(format!(
                 "PoP credential batch payload exceeds {BATCH_PAYLOAD_MAX_BYTES} bytes"
@@ -1703,6 +1738,7 @@ impl Execute for CommitSorafsPopCredentialBatch {
             .smart_contract_state
             .insert(status_key().clone(), encoded_status);
         Ok(())
+        }).map_err(|error| state_transaction.world.attempt_error_to_instruction_error(error))
     }
 }
 impl Execute for PublishSorafsPopRevocationList {
@@ -1711,6 +1747,7 @@ impl Execute for PublishSorafsPopRevocationList {
         authority: &AccountId,
         state_transaction: &mut StateTransaction<'_, '_>,
     ) -> Result<(), InstructionExecutionError> {
+        with_pop_audit_allocations(|| {
         let publication = decode_revocation_payload(&self.revocation_list_payload, false)?;
         verify_pop_revocation_list_signature_v1(&publication).map_err(|error| {
             invalid_parameter(format!("invalid signed PoP revocation list: {error}"))
@@ -1912,6 +1949,7 @@ impl Execute for PublishSorafsPopRevocationList {
             .smart_contract_state
             .insert(status_key().clone(), encoded_status);
         Ok(())
+        }).map_err(|error| state_transaction.world.attempt_error_to_instruction_error(error))
     }
 }
 impl ValidSingularQuery for FindSorafsPopIssuerPolicy {
@@ -2261,7 +2299,7 @@ mod tests {
         assert_eq!(actual, expected);
     }
     #[test]
-    fn streamed_audit_authority_matches_legacy_i105_preimage() {
+    fn streamed_audit_authority_matches_i105_preimage_without_allocating() {
         let single = account(&keypair(0x10));
         let multisig = AccountId::new_multisig(
             MultisigPolicy::new(
@@ -2285,31 +2323,33 @@ mod tests {
                 iroha_data_model::account::address::ChainDiscriminantGuard::enter(discriminant);
             for authority in [&single, &multisig] {
                 let authority_text = authority.to_string();
-                let mut legacy = blake3::Hasher::new();
-                legacy.update(POP_REGISTRY_AUDIT_DIGEST_DOMAIN_V1);
-                legacy.update(&sequence.to_le_bytes());
-                legacy.update(&[kind.digest_tag()]);
-                legacy.update(&[1]);
-                legacy.update(&previous);
-                legacy.update(&payload_digest);
-                legacy.update(&now.to_le_bytes());
-                legacy.update(
+                let mut expected = blake3::Hasher::new();
+                expected.update(POP_REGISTRY_AUDIT_DIGEST_DOMAIN_V1);
+                expected.update(&sequence.to_le_bytes());
+                expected.update(&[kind.digest_tag()]);
+                expected.update(&[1]);
+                expected.update(&previous);
+                expected.update(&payload_digest);
+                expected.update(&now.to_le_bytes());
+                expected.update(
                     &u64::try_from(authority_text.len())
                         .expect("I105 fixture length fits in u64")
                         .to_le_bytes(),
                 );
-                legacy.update(authority_text.as_bytes());
-                assert_eq!(
-                    audit_digest(
+                expected.update(authority_text.as_bytes());
+                let expected = *expected.finalize().as_bytes();
+                let allocations = crate::test_allocations::allocations_during(|| {
+                    let actual = audit_digest(
                         sequence,
                         kind,
                         payload_digest,
                         Some(previous),
                         now,
-                        authority
-                    ),
-                    *legacy.finalize().as_bytes(),
-                );
+                        authority,
+                    );
+                    assert_eq!(actual, expected);
+                });
+                assert_eq!(allocations, 0, "fixed-size IDs need no audit scratch");
             }
         }
     }
@@ -2341,6 +2381,175 @@ mod tests {
             .execute(authority, state_transaction)
             .expect("commit initial credential batch");
     }
+    const NO_DECODE_ALLOCATION: DecodeLimits =
+        DecodeLimits::new(usize::MAX, usize::MAX, usize::MAX, 0, 64);
+
+    fn assert_pop_batch_decode_retry(kind: norito::core::DecodeLocalRefusalKind) {
+        use norito::core::{DecodeLocalRefusalKind, with_decode_limits_scope};
+
+        let operator = keypair(0x11);
+        let state = state(&operator, &[]);
+        let mut block = state.block(non_genesis_block_header());
+        let mut setup = block.transaction();
+        let authority = activate(&operator, &mut setup);
+        let before = FindSorafsPopRegistryStatus.execute(&setup).unwrap();
+        setup.apply();
+        let batch = initial_batch(&operator);
+        let payload = encode(&batch);
+        let instruction = CommitSorafsPopCredentialBatch::new(payload.clone());
+        let mut tx = block.transaction();
+        let result = match kind {
+            DecodeLocalRefusalKind::EnclosingLimit => {
+                with_decode_limits_scope(NO_DECODE_ALLOCATION, || {
+                    instruction.execute(&authority, &mut tx)
+                })
+            }
+            DecodeLocalRefusalKind::Allocator => {
+                // Norito reserves this exact byte vector before reading the signed root.
+                let layout =
+                    std::alloc::Layout::array::<u8>(batch.commitment_root_payload.len()).unwrap();
+                let (result, refused) =
+                    crate::test_allocations::refuse_one_layout_during(layout, || {
+                        instruction.execute(&authority, &mut tx)
+                    });
+                assert!(
+                    refused,
+                    "the canonical decoder must request the root payload"
+                );
+                result
+            }
+        };
+        result.expect_err("a refused decoder cannot publish the batch");
+        let owner = tx
+            .take_execution_deferral()
+            .expect("local PoP decode refusal must defer");
+        let original = owner.decode_refusal().expect("retain the decoder cause");
+        assert_eq!(original.kind(), kind);
+        assert!(
+            owner.allocation_refusal().is_none(),
+            "no pool release source"
+        );
+        if kind == DecodeLocalRefusalKind::Allocator {
+            assert_eq!(
+                original.allocation_bytes(),
+                Some(u64::try_from(batch.commitment_root_payload.len()).unwrap())
+            );
+        }
+        assert!(tx.take_execution_deferral().is_none());
+        assert_eq!(FindSorafsPopRegistryStatus.execute(&tx).unwrap(), before);
+        assert!(read_audit(tx.world(), 2).unwrap().is_none());
+        drop(tx);
+
+        let mut retry = block.transaction();
+        assert_eq!(FindSorafsPopRegistryStatus.execute(&retry).unwrap(), before);
+        CommitSorafsPopCredentialBatch::new(payload)
+            .execute(&authority, &mut retry)
+            .expect("the same batch succeeds when the decoder is funded");
+        assert!(retry.take_execution_deferral().is_none());
+        let after = FindSorafsPopRegistryStatus.execute(&retry).unwrap();
+        assert_eq!(after.credential_commitment_count, 1);
+        assert_eq!(after.audit_sequence, before.audit_sequence + 1);
+    }
+
+    #[test]
+    fn pop_decode_batch_enclosing_refusal_defers_and_retries() {
+        assert_pop_batch_decode_retry(norito::core::DecodeLocalRefusalKind::EnclosingLimit);
+    }
+
+    #[test]
+    fn pop_decode_batch_allocator_refusal_defers_and_retries() {
+        assert_pop_batch_decode_retry(norito::core::DecodeLocalRefusalKind::Allocator);
+    }
+
+    #[test]
+    fn pop_decode_measured_read_defers_in_execution_and_reports_paging_capacity() {
+        use crate::execution_attempt::{ExecutionAttemptError, with_query_allocation_scope};
+        use norito::core::{DecodeLocalRefusalKind, with_decode_limits_scope};
+
+        let operator = keypair(0x11);
+        let state = state(&operator, &[]);
+        let mut block = state.block(non_genesis_block_header());
+        let mut tx = block.transaction();
+        let authority = activate(&operator, &mut tx);
+        let read = || {
+            with_decode_limits_scope(NO_DECODE_ALLOCATION, || {
+                FindSorafsPopIssuerPolicy.execute(&tx)
+            })
+        };
+        let result =
+            with_query_allocation_scope(|| read().map_err(ExecutionAttemptError::Rejected));
+        let Err(ExecutionAttemptError::Deferred(owner)) = result else {
+            panic!("a refused policy read cannot become a guest-visible error");
+        };
+        assert_eq!(
+            owner.decode_refusal().unwrap().kind(),
+            DecodeLocalRefusalKind::EnclosingLimit
+        );
+        assert!(matches!(read(), Err(QueryExecutionFail::CapacityLimit)));
+        let fallback: Result<(), ExecutionAttemptError<QueryExecutionFail>> =
+            with_query_allocation_scope(|| {
+                let _ = read();
+                let _ = crate::execution_attempt::query_allocation::<()>(|| None);
+                Ok(())
+            });
+        let Err(ExecutionAttemptError::Deferred(first)) = fallback else {
+            panic!("a fallback cannot hide a refused decoder");
+        };
+        assert_eq!(
+            first.decode_refusal().unwrap().kind(),
+            DecodeLocalRefusalKind::EnclosingLimit
+        );
+        let retried = with_query_allocation_scope(|| {
+            FindSorafsPopIssuerPolicy
+                .execute(&tx)
+                .map_err(ExecutionAttemptError::Rejected)
+        })
+        .expect("scope retirement must not poison a later read");
+        assert_eq!(retried.activated_by, authority);
+    }
+
+    #[test]
+    fn pop_decode_bad_input_and_intrinsic_limits_stay_terminal() {
+        use crate::execution_attempt::ExecutionAttemptError;
+        use norito::core::with_decode_limits_scope;
+
+        let operator = keypair(0x11);
+        let state = state(&operator, &[]);
+        let mut block = state.block(non_genesis_block_header());
+        let mut tx = block.transaction();
+        let authority = activate(&operator, &mut tx);
+        let mut bytes = encode(&initial_batch(&operator));
+        bytes.truncate(bytes.len() - 1);
+        assert!(matches!(
+            CommitSorafsPopCredentialBatch::new(bytes).execute(&authority, &mut tx),
+            Err(InstructionExecutionError::InvalidParameter(_))
+        ));
+        assert!(tx.take_execution_deferral().is_none());
+
+        // A protocol ceiling wins even if a caller sets the same numeric limit.
+        let bytes = encode(&vec![1_u8; 32]);
+        let mut current = pop_query_current(0).unwrap();
+        let failed = with_decode_limits_scope(NO_DECODE_ALLOCATION, || {
+            with_pop_audit_allocations(|| {
+                decode_exact_for_current::<Vec<u8>>(
+                    &bytes,
+                    NO_DECODE_ALLOCATION,
+                    STATE_MAX_BYTES,
+                    "PoP row",
+                    true,
+                    &mut current,
+                )
+            })
+        });
+        assert!(matches!(
+            failed,
+            Err(ExecutionAttemptError::Rejected(
+                InstructionExecutionError::InvariantViolation(_)
+            ))
+        ));
+        assert_eq!(current.resident_bytes(), 0);
+    }
+
     #[test]
     fn policy_batch_queries_and_audit_chain_are_authoritative() {
         let operator = keypair(0x11);

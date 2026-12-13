@@ -32,6 +32,7 @@ _RESPONSE_PUBLIC_BUNDLE_MAX_BYTES = 8 * 1024 * 1024
 _RESPONSE_RESTRICTED_MAX_BYTES = 32 * 1024 * 1024
 _JSON_MAX_DEPTH = 128
 _JSON_MAX_NODES = 1_000_000
+_RETAINED_PROOF_MAX_BYTES = 8 * 1024 * 1024
 # Purpose domain that begins every approval signing preimage. A native module
 # built before approvals carried it verified a bare body hash and lacks the
 # domain export, so every restricted-response verifier refuses that module.
@@ -78,7 +79,7 @@ class AtomicPrivateSettlementAuthV1(Enum):
 
 
 class AtomicPrivateSettlementOperationV1(Enum):
-    """Closed catalog of atomic-private-settlement mutation routes."""
+    """Closed catalog of atomic-private-settlement routes with prepared request bodies."""
 
     AVAILABILITY_SHARE = (
         "/v1/nexus/private-settlements/legs/availability-shares",
@@ -109,6 +110,18 @@ class AtomicPrivateSettlementOperationV1(Enum):
         AtomicPrivateSettlementAuthV1.SPONSOR,
         frozenset({"manifest", "audit_policy", "committee_authority", "payload"}),
         32 * 1024 * 1024,
+    )
+    RETAINED_PROOF = (
+        "/v1/nexus/private-settlements/legs/{payload_digest}/retained-proof",
+        AtomicPrivateSettlementAuthV1.ROLE_IDENTITY,
+        frozenset({"manifest", "availability"}),
+        12 * 1024 * 1024,
+    )
+    RETAINED_CAPSULE = (
+        "/v1/nexus/private-settlements/legs/{payload_digest}/retained-capsule",
+        AtomicPrivateSettlementAuthV1.ROLE_IDENTITY,
+        frozenset({"manifest", "availability", "audit_policy"}),
+        12 * 1024 * 1024,
     )
     AUDITOR_CAPSULE = (
         "/v1/nexus/private-settlements/legs/{payload_digest}/audit-capsule",
@@ -246,7 +259,9 @@ def _unique_object(pairs: Sequence[tuple[str, Any]]) -> dict[str, Any]:
     return result
 
 
-def _parse_exact_json_object(data: bytes, label: str) -> dict[str, Any]:
+def _parse_exact_json_object(
+    data: bytes, label: str, *, retained_proof: bool = False,
+) -> dict[str, Any]:
     try:
         text = data.decode("utf-8", "strict")
     except UnicodeDecodeError as error:
@@ -264,6 +279,17 @@ def _parse_exact_json_object(data: bytes, label: str) -> dict[str, Any]:
     if not isinstance(parsed, dict):
         raise ValueError(f"{label} must be one strict JSON object")
 
+    # Norito represents a proof as a flat numeric array. Bound it by the
+    # protocol byte limit without allocating a stack entry per byte. All
+    # other arrays and objects still consume the structural node budget.
+    if retained_proof:
+        proof = parsed.get("proof")
+        if (
+            not isinstance(proof, list)
+            or not 0 < len(proof) <= _RETAINED_PROOF_MAX_BYTES
+            or any(type(byte) is not int or not 0 <= byte <= 255 for byte in proof)
+        ):
+            raise ValueError(f"{label} has an invalid retained proof")
     nodes = 0
     stack: list[tuple[Any, int]] = [(parsed, 1)]
     while stack:
@@ -274,6 +300,8 @@ def _parse_exact_json_object(data: bytes, label: str) -> dict[str, Any]:
         if isinstance(value, dict):
             stack.extend((child, depth + 1) for child in value.values())
         elif isinstance(value, list):
+            if retained_proof and value is parsed["proof"]:
+                continue
             stack.extend((child, depth + 1) for child in value)
     return parsed
 
@@ -449,6 +477,20 @@ _RESPONSE_FIELDS: tuple[tuple[str, frozenset[str]], ...] = (
         ),
     ),
     (
+        "/retained-proof",
+        frozenset({
+            "authoritative_height", "manifest", "audit_policy", "committee_authority",
+            "statement", "proof", "delta", "audit_capsule_digest", "availability",
+        }),
+    ),
+    (
+        "/retained-capsule",
+        frozenset({
+            "authoritative_height", "manifest", "audit_policy", "access_audit_policy",
+            "committee_authority", "statement", "delta", "audit_capsule", "availability",
+        }),
+    ),
+    (
         "/audit-capsule",
         frozenset(
             {
@@ -575,8 +617,7 @@ def _audit_approval_request_context(
             "proof_digest",
             "capsule_digest",
             "delta_digest",
-            "old_root",
-            "new_root",
+            "anchor_root",
             "authority_digest",
             "authority_context_height",
             "expiry_height",
@@ -1078,7 +1119,10 @@ def create_atomic_private_settlement_client_mixin(
                 )
             try:
                 body = _read_bounded_response(response, maximum_bytes)
-                parsed = _parse_exact_json_object(body, "atomic private settlement response")
+                parsed = _parse_exact_json_object(
+                    body, "atomic private settlement response",
+                    retained_proof=route.endswith("/retained-proof"),
+                )
                 if frozenset(parsed) != _response_fields(route):
                     raise ValueError("settlement response has unexpected public fields")
                 if route.endswith("/bundles"):
@@ -1149,6 +1193,8 @@ def create_atomic_private_settlement_client_mixin(
                 if native_verification is not None:
                     native_function, native_arguments = native_verification
                     native_function(body, *native_arguments)
+                    if route.endswith(("/retained-proof", "/retained-capsule")):
+                        return AtomicPrivateSettlementJsonResponseV1(route, body)
                 canonical = json.dumps(
                     parsed,
                     ensure_ascii=False,
@@ -1376,6 +1422,59 @@ def create_atomic_private_settlement_client_mixin(
                 network_id,
                 None,
                 (native_function, (network_id.bytes, identifier.bytes)),
+            )
+
+        def _private_settlement_retained_read(
+            self,
+            payload_digest: Union[str, AtomicPrivateSettlementIdentifierV1],
+            request: AtomicPrivateSettlementPreparedRequestV1,
+            operation: AtomicPrivateSettlementOperationV1,
+            verifier_name: str,
+            signing_context: Any,
+        ) -> AtomicPrivateSettlementJsonResponseV1:
+            if request.operation is not operation:
+                raise ValueError("prepared settlement request is bound to another operation")
+            if not isinstance(signing_context, operator_context_type):
+                raise TypeError("settlement role identity has the wrong signing-context type")
+            identifier = (
+                payload_digest
+                if isinstance(payload_digest, AtomicPrivateSettlementIdentifierV1)
+                else AtomicPrivateSettlementIdentifierV1(payload_digest)
+            )
+            network = AtomicPrivateSettlementIdentifierV1(signing_context.network_id)
+            verify = self._private_settlement_native_function(verifier_name)
+            body = request.bytes()
+            path = operation.path.replace("{payload_digest}", identifier.path_component)
+            response = self._private_settlement_role_request("POST", path, body, signing_context)
+            return self._private_settlement_validate_response(
+                response, path, _RESPONSE_RESTRICTED_MAX_BYTES,
+                native_verification=(verify, (body, network.bytes, identifier.bytes)),
+            )
+
+        def private_settlement_retained_proof_v1(
+            self,
+            payload_digest: Union[str, AtomicPrivateSettlementIdentifierV1],
+            request: AtomicPrivateSettlementPreparedRequestV1,
+            *,
+            validator_signing_context: Any,
+        ) -> AtomicPrivateSettlementJsonResponseV1:
+            """Read the proof covered by a retained share as a leg committee member."""
+            return self._private_settlement_retained_read(
+                payload_digest, request, AtomicPrivateSettlementOperationV1.RETAINED_PROOF,
+                "private_settlement_verify_retained_proof_response_v1", validator_signing_context,
+            )
+
+        def private_settlement_retained_capsule_v1(
+            self,
+            payload_digest: Union[str, AtomicPrivateSettlementIdentifierV1],
+            request: AtomicPrivateSettlementPreparedRequestV1,
+            *,
+            auditor_signing_context: Any,
+        ) -> AtomicPrivateSettlementJsonResponseV1:
+            """Read the encrypted capsule covered by a retained share as a governed auditor."""
+            return self._private_settlement_retained_read(
+                payload_digest, request, AtomicPrivateSettlementOperationV1.RETAINED_CAPSULE,
+                "private_settlement_verify_retained_capsule_response_v1", auditor_signing_context,
             )
 
         def private_settlement_auditor_capsule_v1(

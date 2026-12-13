@@ -26,6 +26,15 @@ MANIFEST = ROOT / "formal" / "lean" / "sumeragi_anchors.json"
 # and rules. The same handler can discharge obligations for several models.
 MODELS = {
     DRIVER_MODEL: wiring_anchors(),
+    "Sumeragi.BodyRetention": {
+        "crates/iroha_core/src/sumeragi/driver/custody.rs": (
+            "impl RecordLock {", "impl SignedViews {", "pub fn releasable(",
+            "pub fn new(custody: BodyCustody)", "pub fn store(", "pub fn retire_through(",
+            "pub fn record_routed(", "pub fn superseded(", "pub fn durable(",
+        ),
+        "crates/iroha_core/src/sumeragi/driver/mod.rs": ("fn release_bodies(",),
+        "machine/mod": ("pub fn keeps_body(",),
+    },
     "Sumeragi.KuraAppend": {
         "crates/iroha_core/src/block.rs": (
             "impl AsRef<SignedBlock> for ValidBlock {", "impl From<ValidBlock> for SignedBlock {",
@@ -439,13 +448,16 @@ MODELS = {
         "crates/iroha_core/src/sumeragi/lanes/merge.rs": (
             "fn load(", "fn expand_from_view<", "fn own_input_covered(",
             "impl<'policy> Admissibility<'policy> {", "impl MergeWorkIdentity {",
-            "impl MergeIdentityIndex {", "impl Expansion<'_> {",
+            "impl MergeIdentityIndex {", "impl Expansion<'_> {", "impl MergeBudget {",
+            "fn apply(", "fn checks_before_identity(",
         ),
         "crates/iroha_core/src/sumeragi/lanes/step.rs": ("fn apply_merges(",),
         "crates/iroha_data_model/src/sumeragi_lanes.rs": ("fn is_stale(",),
     },
     "Sumeragi.LaneLiveness": {
-        "crates/iroha_core/src/sumeragi/lanes/merge.rs": ("fn propose<", "fn block_capacity(", "fn load("),
+        "crates/iroha_core/src/sumeragi/lanes/merge.rs": (
+            "fn propose<", "fn block_capacity(", "impl MergeBudget {", "fn load(",
+        ),
         "crates/iroha_core/src/sumeragi/lanes/step.rs": ("fn apply_merges(",),
         "crates/iroha_data_model/src/sumeragi_lanes.rs": (
             "fn validate(&self) -> Result<(), SumeragiLanePolicyError>", "fn is_stale(",

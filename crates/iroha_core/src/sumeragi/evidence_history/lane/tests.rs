@@ -282,6 +282,7 @@ fn anchored_chain_with_config(
             source.0.write().push(CommittedLaneBlock {
                 block_hash: hash,
                 result: Hash32(parent.result),
+                payload_len: 0,
                 batch: None,
             });
         }

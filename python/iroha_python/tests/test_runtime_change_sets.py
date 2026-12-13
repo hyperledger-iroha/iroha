@@ -26,7 +26,6 @@ from .helpers import RecordingSession, StubResponse
 NETWORK_ID = "hash:A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5#95D7"
 SELECTION_ID = "5a" * 32
 SUCCESSOR_ID = "6b" * 32
-COMMITTEE_DIGEST = "7c" * 32
 COMMITTEE = [
     "ea013094D37A1FCA72E8734CAAD4163678D82C36FE2CA70B80F5626E6591709E0D44831BE86CBA9BD0471C6D0D73FF9C4B54E0",
     "ed012066BE7E332C7A453332BD9D0A7F7DB055F5C5EF1A06ADA66D98B39FB6810C473A",
@@ -67,6 +66,7 @@ def _item(id_hex: str, effective_height: int, status: Dict[str, Any]) -> Dict[st
             "approved_height": 90,
             "approved_ms": 1_700_000_600_000,
             "notice": {"blocks": 3_600, "ms": 1_209_600_000, "approval_cushion_ms": 86_400_000},
+            "support_window_blocks": 10_800,
             "attestations": [],
         },
     }
@@ -77,7 +77,6 @@ def _snapshot(*items: Dict[str, Any]) -> Dict[str, Any]:
         "selection_id_hex": SELECTION_ID,
         "selection": {"kernel": "11" * 32, "active": [], "bindings": []},
         "committee": list(COMMITTEE),
-        "committee_digest_hex": COMMITTEE_DIGEST,
         "items": list(items),
     }
 
@@ -124,6 +123,7 @@ def test_list_runtime_upgrades_typed_parses_selection_and_change_sets() -> None:
         _item("bb" * 32, 120, {"kind": "Scheduled"}),
         _item("cc" * 32, 140, {"kind": "Cancelled", "content": 101}),
     )
+    payload["items"][0]["record"]["support_window_blocks"] = 1 << 63
     session = RecordingSession(StubResponse(payload=payload))
 
     snapshot = _client(session).list_runtime_upgrades_typed()
@@ -135,8 +135,10 @@ def test_list_runtime_upgrades_typed_parses_selection_and_change_sets() -> None:
     assert snapshot.selection_id_hex == SELECTION_ID
     assert snapshot.selection == payload["selection"]
     assert snapshot.committee == COMMITTEE
-    assert snapshot.committee_digest_hex == COMMITTEE_DIGEST
+    assert not hasattr(snapshot, "committee_digest_hex")
     scheduled, scheduled_without_content, cancelled = snapshot.items
+    assert scheduled.support_window_blocks == 1 << 63
+    assert cancelled.support_window_blocks == 10_800
     assert scheduled.status == RuntimeChangeSetStatus(kind="Scheduled")
     assert scheduled_without_content.status == RuntimeChangeSetStatus(kind="Scheduled")
     assert cancelled.status == RuntimeChangeSetStatus(kind="Cancelled", height=101)
@@ -190,9 +192,9 @@ def _retired_manifest_record(payload: Dict[str, Any]) -> None:
         (_retired_manifest_record, ValueError, "unknown field `created_height`"),
         (lambda payload: payload.__setitem__("total", 2), ValueError, "unknown field `total`"),
         (
-            lambda payload: payload.pop("committee_digest_hex"),
-            TypeError,
-            "missing required `committee_digest_hex`",
+            lambda payload: payload.__setitem__("committee_digest_hex", "7c" * 32),
+            ValueError,
+            "unknown field `committee_digest_hex`",
         ),
         (
             lambda payload: payload["committee"].__setitem__(0, COMMITTEE[0].lower()),
@@ -209,6 +211,26 @@ def _retired_manifest_record(payload: Dict[str, Any]) -> None:
             lambda payload: payload["items"].append(copy.deepcopy(payload["items"][-1])),
             ValueError,
             "must be unique",
+        ),
+        (
+            lambda payload: payload["items"][0]["record"].pop("support_window_blocks"),
+            TypeError,
+            "missing required `support_window_blocks`",
+        ),
+        (
+            lambda payload: payload["items"][0]["record"].__setitem__("support_window_blocks", 0),
+            ValueError,
+            "support_window_blocks must be positive",
+        ),
+        (
+            lambda payload: payload["items"][0]["record"].__setitem__("support_window_blocks", True),
+            TypeError,
+            "support_window_blocks must be an unsigned 64-bit integer",
+        ),
+        (
+            lambda payload: payload["items"][0]["record"].__setitem__("support_window_blocks", 1 << 64),
+            ValueError,
+            "support_window_blocks must be an unsigned 64-bit integer",
         ),
         (
             lambda payload: payload["items"][0]["record"]["change_set"].pop("effective_height"),

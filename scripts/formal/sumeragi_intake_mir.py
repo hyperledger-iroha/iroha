@@ -906,9 +906,9 @@ class Corridor:
             return [(("opaque", "buffer"), [])]
         if callee in ("BTreeMap::<u64, BufferedSyncEntry>::values",
                       "<std::collections::btree_map::Values<'_, u64, BufferedSyncEntry> as Iterator>::map::"
-                      "<usize, {closure@crates/iroha_sumeragi/src/machine/sync.rs:417:51: 417:61}>",
+                      "<usize, {closure@crates/iroha_sumeragi/src/machine/sync.rs:424:51: 424:61}>",
                       "<std::iter::Map<std::collections::btree_map::Values<'_, u64, BufferedSyncEntry>, "
-                      "{closure@crates/iroha_sumeragi/src/machine/sync.rs:417:51: 417:61}> as Iterator>::sum::<usize>",
+                      "{closure@crates/iroha_sumeragi/src/machine/sync.rs:424:51: 424:61}> as Iterator>::sum::<usize>",
                       "core::num::<impl usize>::saturating_sub"):
             for a in args:
                 value = self.arg(path, a)

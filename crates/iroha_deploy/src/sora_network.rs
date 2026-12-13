@@ -1141,6 +1141,8 @@ fn generate_localnet_runtime<T: Write>(
         custody::ensure_directory(&paths.state).wrap_err_with(|| {
             format!("failed to create peer state dir {}", paths.state.display())
         })?;
+        // The only authority for the peer's one `--sumeragi-assert-fresh-key` start.
+        crate::first_boot::arm(&paths.state)?;
         custody::ensure_directory(&paths.tiered_state).wrap_err_with(|| {
             format!(
                 "failed to create tiered state dir {}",
@@ -2273,8 +2275,8 @@ fn render_peer_config(
         lane_manifest_directory,
     );
     root.insert("nexus".into(), Value::Table(nexus));
-    // Safety records and the key installation log live beside the peer's state, outside Kura:
-    // the start script asserts fresh keys exactly when the records directory does not exist.
+    // Safety records and the key installation log live beside the peer's state, outside Kura.
+    // The start script asserts fresh keys only by consuming the peer's first-boot token.
     sumeragi.insert(
         "records_dir".into(),
         Value::String(
@@ -6688,16 +6690,11 @@ fn write_start_script(
             "command -v python3 >/dev/null 2>&1 || {{ echo \"python3 is required before starting localnet validators\" >&2; exit 1; }}"
         )?;
     }
+    start_file.write_all(crate::first_boot::start_decision_function().as_bytes())?;
     writeln!(start_file, "for i in $SELECTED_PEERS; do")?;
     writeln!(
         start_file,
         "  SNAPSHOT_STORE_DIR=\"$DIR/state/peer${{i}}/snapshot\""
-    )?;
-    // The first boot of a peer's consensus key: no safety record exists yet (Sumeragi §7.4).
-    writeln!(start_file, "  FRESH_KEY_ARG=\"\"")?;
-    writeln!(
-        start_file,
-        "  if [ ! -d \"$DIR/state/peer${{i}}/{LOCALNET_SUMERAGI_RECORDS_DIR}\" ]; then FRESH_KEY_ARG=\"--sumeragi-assert-fresh-key\"; fi"
     )?;
     if taira {
         writeln!(
@@ -6724,6 +6721,13 @@ fn write_start_script(
         writeln!(start_file, "    rm -f \"$PIDFILE\"")?;
         writeln!(start_file, "  fi")?;
     }
+    // Only the peer's consumed first-boot token asserts that its key never signed (§7.4).
+    writeln!(start_file, "  STATE_DIR=\"$DIR/state/peer${{i}}\"")?;
+    writeln!(
+        start_file,
+        "  sumeragi_start_decision \"peer$i\" \"$STATE_DIR\" \"$STATE_DIR/{LOCALNET_SUMERAGI_RECORDS_DIR}\" \"$STATE_DIR/{LOCALNET_SUMERAGI_INSTALLATION_LOG}\" || exit 1"
+    )?;
+    writeln!(start_file, "  FRESH_KEY_ARG=\"$SUMERAGI_FRESH_KEY_ARG\"")?;
     writeln!(start_file, "  mkdir -p \"$SNAPSHOT_STORE_DIR/generations\"")?;
     writeln!(start_file, "  if command -v python3 >/dev/null 2>&1; then")?;
     writeln!(

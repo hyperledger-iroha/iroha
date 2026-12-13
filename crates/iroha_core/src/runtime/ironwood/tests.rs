@@ -510,6 +510,7 @@ fn ironwood_successor_admission_rejects_codec_retirement_before_attestation() {
         let scheduled = BTreeMap::from([(
             activation.id().unwrap(),
             iroha_data_model::runtime::lifecycle::ChangeSetRecordV1 {
+                support_window_blocks: std::num::NonZeroU64::MIN,
                 change_set: activation,
                 status: iroha_data_model::runtime::lifecycle::ChangeSetStatusV1::Scheduled,
                 proposed_ms: 0,

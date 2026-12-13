@@ -26570,6 +26570,10 @@
         "type": "ProviderAdmissionHeadProofV1"
       },
       {
+        "name": "council_history",
+        "type": "Vec<Vec<u8>>"
+      },
+      {
         "name": "provider",
         "type": "ProviderAdmissionHeadProofV1"
       },

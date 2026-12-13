@@ -887,8 +887,7 @@ public final class AtomicPrivateSettlementToriiClientV1 {
             "proof_digest",
             "capsule_digest",
             "delta_digest",
-            "old_root",
-            "new_root",
+            "anchor_root",
             "authority_digest",
             "authority_context_height",
             "expiry_height");

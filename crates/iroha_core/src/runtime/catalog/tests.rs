@@ -1329,3 +1329,91 @@ fn lifecycle_successor_preserves_retained_restrictions_and_consumes_retired_bund
         successor
     );
 }
+
+#[test]
+fn keyed_genesis_foundation_preserves_application_bindings_and_publishes_exact_owners() {
+    let catalog = release_catalog().unwrap();
+    let recipe = catalog.keyed_genesis_foundation().unwrap();
+    let profile = iroha_data_model::runtime::keyed_state::profile_id();
+    let permission = crate::runtime::state_row_permission::descriptor()
+        .id()
+        .unwrap();
+    let mut expected = catalog.baseline.clone();
+    expected.commitment_profile = profile;
+    expected.active.push(permission);
+    expected.active.sort_unstable();
+    expected
+        .installed_storage
+        .extend_from_slice(&catalog.keyed_storage);
+    expected.installed_storage.sort_unstable();
+    assert_eq!(recipe.selection, expected);
+    assert_eq!(recipe.selection_id, expected.id().unwrap());
+    assert_ne!(recipe.selection_id, catalog.baseline_id);
+
+    let mut published: BTreeSet<_> = catalog.baseline_definitions.iter().copied().collect();
+    assert!(published.remove(&catalog.baseline.commitment_profile));
+    published.extend([profile, permission]);
+    published.extend(catalog.keyed_storage.iter().copied());
+    assert_eq!(
+        recipe.definition_ids,
+        published.into_iter().collect::<Vec<_>>()
+    );
+    let lookup = GenesisDefinitionLookup {
+        catalog,
+        ids: &recipe.definition_ids,
+    };
+    assert!(
+        lookup
+            .definition(&catalog.baseline.commitment_profile)
+            .is_none()
+    );
+    for id in &recipe.definition_ids {
+        assert!(core::ptr::eq(
+            lookup.definition(id).unwrap(),
+            &catalog.definitions[id]
+        ));
+    }
+    recipe.selection.check_closure(&lookup).unwrap();
+    assert_eq!(catalog.unsupported(&recipe.selection), None);
+
+    let exhausted = norito::core::DecodeBudgetContext::new(norito::DecodeLimits::new(
+        usize::MAX,
+        usize::MAX,
+        usize::MAX,
+        0,
+        usize::MAX,
+    ));
+    assert!(exhausted.with(|| core::ptr::eq(catalog.keyed_genesis_foundation().unwrap(), recipe)));
+}
+
+#[test]
+fn keyed_genesis_foundation_rejects_downgrade_and_repeat_cutover() {
+    use iroha_crypto::{Hash, HashOf};
+    let catalog = release_catalog().unwrap();
+    let recipe = catalog.keyed_genesis_foundation().unwrap();
+    let network = NetworkId::from_genesis_hash(HashOf::from_untyped_unchecked(Hash::new(
+        b"fresh keyed genesis",
+    )));
+    let downgrade =
+        crate::runtime::keyed_state::validate_transition(&recipe.selection, &catalog.baseline);
+    assert!(
+        downgrade
+            .unwrap_err()
+            .contains("cannot restore the predecessor commitment")
+    );
+    let redundant = crate::runtime::keyed_state::next_change_set(
+        network,
+        &recipe.selection,
+        &GenesisDefinitionLookup {
+            catalog,
+            ids: &recipe.definition_ids,
+        },
+        5,
+        [1; 32],
+    );
+    assert!(
+        redundant
+            .unwrap_err()
+            .contains("unsupported keyed State activation predecessor")
+    );
+}

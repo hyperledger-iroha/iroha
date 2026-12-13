@@ -73,7 +73,7 @@ def scopedPlan (h : Host) (s : State) : Read (Option Certificate) := do
 
 def matchesRow (r : Record) (cert : Certificate) : Bool :=
   r.status == .activated cert.changeSet.effective &&
-    r.changeSet == cert.changeSet && r.notice == cert.notice
+    r.changeSet == cert.changeSet && r.notice == cert.notice && r.window == 1
 
 def activated (h : Host) (s : State) : Read (Option Certificate) := do
   let some cert ← scopedPlan h s | return none

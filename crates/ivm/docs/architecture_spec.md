@@ -184,9 +184,22 @@ as alternate execution paths.
 - Runtime state mutation uses safe Rust; acceleration-specific unsafe code is isolated behind
   parity-tested helpers and deterministic fallbacks.
 
+### Optional memory access histories
+
+Production VMs retain no read ranges or write payloads per access. Tests and
+diagnostic tools can call `IVM::attach_access_logs()` or
+`Memory::attach_access_logs()` before the accesses they need to inspect.
+Unattached memories return empty read and write snapshots. Reattaching keeps
+the current rows. Clearing the histories preserves the observer, so observed
+VMs cannot return to a production runtime pool.
+
+These histories grow with the number of accesses. They are independent of
+call-frame initialization, Merkle dirty tracking, physical access diagnostics,
+gas and protocol trace commitments.
+
 ### Write-log allocation custody
 
-Memory records writes through private row and payload owners. Row growth and payload
+An attached log records writes through private row and payload owners. Row growth and payload
 copying are reserved before guest bytes or output cursors change. Each payload is
 scrubbed on final drop, and clearing the log retains the charged row capacity.
 `Memory::try_write_log_snapshot` returns an independently owned immutable snapshot;
@@ -225,7 +238,7 @@ resume it as though the failed attempt were a successful instruction.
 
 ### Read-log allocation custody
 
-Reads use a specific row owner. State-owned Memory reserves the complete next
+An attached read log has a row owner. State-owned Memory reserves the next
 row array from its original finite execution pool before allocation, diagnostic
 publication or caller output. The old array stays charged while its initialized
 ranges are copied to the replacement. Diagnostic refusal discards that replacement
@@ -243,9 +256,9 @@ charge, and budget shrink or eviction cannot refund live backing.
 
 Memory defers allocation-release callbacks until the read-log mutex has released,
 including diagnostic refusal and unwind. Invalid address/alignment errors still
-precede row admission. Ordinary guest loads, unprepared instruction fetches and
-trusted call-result reads retain their existing tracking rules; quote-only
-inspection and prepared diagnostic fetches remain separate. Allocation refusal
+precede row admission. Attached logs track ordinary guest loads, unprepared
+instruction fetches and trusted call-result reads. Quote-only inspection and
+prepared diagnostic fetches remain separate. Allocation refusal
 uses the existing operational deferral and attempt rollback boundary, without
 changing gas schedules or transaction validity. TLV/numeric decoders and signature
 preflight/verification retain the complete operational error instead of reporting

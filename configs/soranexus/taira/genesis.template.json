@@ -470,7 +470,8 @@
                 "approval_cushion_ms": 0,
                 "blocks": 1,
                 "ms": 1800000
-              }
+              },
+              "support_window_blocks": 10800
             }
           },
           "sumeragi_npos_parameters": {

@@ -583,8 +583,8 @@ mod tests {
         let mut foreign = owners.clone();
         foreign[0] = KeyPair::from_seed(b"foreign retained owner".to_vec(), Algorithm::BlsNormal);
         assert!(attempt(originals.clone(), foreign));
-        // Genesis transactions use the Genesis marker; the operator's chain label
-        // is selected externally and does not alter the signed genesis or NetworkId.
+        // A renamed manifest can carry the same original proposal bytes. Native
+        // execution must still check its chain label against the signed policy.
         let selected_chain = ChainId::from("renamed-retained-chain");
         assert_ne!(admitted.genesis.manifest.chain_id(), &selected_chain);
         let mut manifest_value: norito::json::Value =
@@ -599,7 +599,7 @@ mod tests {
         assert!(attempt(source.clone(), owners.clone()));
         source.manifest_sha256 = sha256(&source.manifest_json);
         let renamed = RetainedNetworkGenesis::new(source, owners.clone())
-            .expect("an independently selected chain label preserves the signed genesis");
+            .expect("structural admission does not re-execute genesis");
         assert_eq!(renamed.genesis.manifest.chain_id(), &selected_chain);
         assert_eq!(renamed.genesis.profile().unwrap().chain_id, selected_chain);
         assert_eq!(renamed.genesis.originals.signed_wire, originals.signed_wire);
@@ -611,6 +611,26 @@ mod tests {
             iroha_data_model::NetworkId::from_genesis_hash(
                 admitted.genesis.validated.block().hash()
             )
+        );
+        let topology = generated
+            .peers
+            .iter()
+            .map(NetworkPeer::id)
+            .collect::<Vec<_>>();
+        let layers = generated
+            .config_layers()
+            .map(Cow::into_owned)
+            .collect::<Vec<_>>();
+        let mut runtime = resolve_actual_config_result(&generated.peers[0], &layers).unwrap();
+        runtime.common.chain = selected_chain;
+        let refusal = renamed
+            .genesis
+            .validate_runtime(&runtime, &topology)
+            .err()
+            .expect("native admission must reject the renamed chain");
+        assert!(
+            format!("{refusal:#}").contains("Signed genesis policy mismatch"),
+            "{refusal:#}"
         );
         assert_eq!(config::genesis_signing_count(), signs_before);
         // A validly encoded change to signed semantics still fails with a new digest.

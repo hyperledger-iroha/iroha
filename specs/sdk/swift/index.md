@@ -634,7 +634,7 @@ For higher-level walkthroughs, see:
   `proposeRuntimeUpgrade` (with the release signers' `ToriiRuntimeChangeSetEndorsement`s the
   committed provenance policy requires) and `cancelRuntimeUpgrade` return the drafted SORA
   Parliament proposal.
-  Change sets activate at their effective height without a client call
+  Change sets can activate within their frozen window without a client call
   (`specs/runtime_upgrades.md`).
 - **Governance:** draft typed V1 deployment proposals
   (`submitGovernanceDeployContractProposal`), submit standalone plain/ZK

@@ -14,10 +14,7 @@ use iroha_data_model::{
     privacy::PrivacyPoolIdV1,
     runtime::{
         definition::{DefinitionDescriptorV1, DefinitionId, RootSelectionV1},
-        lifecycle::{
-            ChangeSetV1, RuntimeNoticeV1, RuntimeRejectionV1, SupportAttestationV1,
-            committee_digest,
-        },
+        lifecycle::{ChangeSetV1, RuntimeNoticeV1, RuntimeRejectionV1, SupportAttestationV1},
         taira_activation::{
             TAIRA_ACTIVATION_SIGNATURE_DOMAIN_V1, TAIRA_ACTIVATION_VERSION_V1,
             TairaActivationPlanV1,
@@ -380,12 +377,6 @@ fn schedule(
 
 pub(in crate::runtime) fn attest_all(fixture: &mut Fixture, change: &ChangeSetV1) {
     let id = change.id().unwrap();
-    let committee: Vec<_> = fixture
-        .chain
-        .validators()
-        .iter()
-        .map(|(peer, _)| peer.public_key().clone())
-        .collect();
     let height = fixture.chain.height();
     let time = fixture.next_time_ms();
     let view = fixture.chain.state().view();
@@ -403,7 +394,6 @@ pub(in crate::runtime) fn attest_all(fixture: &mut Fixture, change: &ChangeSetV1
             change_set: id,
             predecessor: change.predecessor,
             successor: change.successor,
-            committee: committee_digest(&committee).unwrap(),
             tested_checkpoint: height,
             valid_from: height,
             valid_until: change.effective_height + 1,
@@ -777,7 +767,6 @@ fn validators_attest_only_the_certified_change_set_by_ordinary_transactions() {
         change_set: id,
         predecessor: change.predecessor,
         successor: change.successor,
-        committee: committee_digest(&committee).unwrap(),
         tested_checkpoint: fixture.chain.height(),
         valid_from: change.effective_height,
         valid_until: change.effective_height + 1,
@@ -801,7 +790,6 @@ fn validators_attest_only_the_certified_change_set_by_ordinary_transactions() {
         change_set: other_id,
         predecessor: change.predecessor,
         successor: change.successor,
-        committee: committee_digest(&committee).unwrap(),
         tested_checkpoint: fixture.chain.height(),
         valid_from: change.effective_height,
         valid_until: change.effective_height + 1,

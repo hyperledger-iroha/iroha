@@ -4969,7 +4969,6 @@ def test_runtime_metrics_parser_rejects_retired_and_malformed_counters(
 
 _RUNTIME_SELECTION_ID = "5a" * 32
 _RUNTIME_SUCCESSOR_ID = "6b" * 32
-_RUNTIME_COMMITTEE_DIGEST = "7c" * 32
 _RUNTIME_PROPOSAL_WIRE_ID = "iroha.instruction.v1::governance::ProposeRuntimeUpgradeProposal"
 
 
@@ -5002,6 +5001,7 @@ def _runtime_change_set_item(
                 "ms": 1_209_600_000,
                 "approval_cushion_ms": 86_400_000,
             },
+            "support_window_blocks": 10_800,
             "attestations": [],
         },
     }
@@ -5021,7 +5021,6 @@ def _runtime_upgrades_payload(*items: Dict[str, Any]) -> Dict[str, Any]:
             "completion_closures": [],
         },
         "committee": list(_NATIVE_AMX_VALIDATOR_SET),
-        "committee_digest_hex": _RUNTIME_COMMITTEE_DIGEST,
         "items": list(items),
     }
 
@@ -5187,6 +5186,7 @@ def test_list_runtime_upgrades_parses_selection_and_change_sets() -> None:
         _runtime_change_set_item("bb" * 32, 120, {"kind": "Scheduled"}),
         _runtime_change_set_item("cc" * 32, 140, {"kind": "Cancelled", "content": 101}),
     )
+    payload["items"][0]["record"]["support_window_blocks"] = 1 << 63
     session = RecordingSession()
     session.queue(StubResponse(payload=payload))
     client = ToriiClient(
@@ -5201,9 +5201,11 @@ def test_list_runtime_upgrades_parses_selection_and_change_sets() -> None:
     assert snapshot.selection_id_hex == _RUNTIME_SELECTION_ID
     assert snapshot.selection == payload["selection"]
     assert snapshot.committee == _NATIVE_AMX_VALIDATOR_SET
-    assert snapshot.committee_digest_hex == _RUNTIME_COMMITTEE_DIGEST
+    assert not hasattr(snapshot, "committee_digest_hex")
     assert [item.id_hex for item in snapshot.items] == ["aa" * 32, "bb" * 32, "cc" * 32]
     scheduled, scheduled_without_content, cancelled = snapshot.items
+    assert scheduled.support_window_blocks == 1 << 63
+    assert cancelled.support_window_blocks == 10_800
     assert scheduled.status == RuntimeChangeSetStatus(kind="Scheduled", height=None)
     assert scheduled_without_content.status == RuntimeChangeSetStatus(
         kind="Scheduled", height=None
@@ -5270,13 +5272,29 @@ def _retired_manifest_record(payload: Dict[str, Any]) -> None:
             r"committee\[0\] must be an exact canonical public-key multihash",
         ),
         (
-            lambda payload: payload.__setitem__("committee_digest_hex", "7C" * 32),
-            "committee_digest_hex must be an exact lowercase 32-byte hex string",
+            lambda payload: payload.__setitem__("committee_digest_hex", "7c" * 32),
+            "contains unsupported fields: committee_digest_hex",
         ),
         (lambda payload: payload["items"].reverse(), "ordered by effective height, then id"),
         (
             lambda payload: payload["items"].append(copy.deepcopy(payload["items"][-1])),
             "must be unique",
+        ),
+        (
+            lambda payload: payload["items"][0]["record"].pop("support_window_blocks"),
+            "missing required fields: support_window_blocks",
+        ),
+        (
+            lambda payload: payload["items"][0]["record"].__setitem__("support_window_blocks", 0),
+            "support_window_blocks must be positive",
+        ),
+        (
+            lambda payload: payload["items"][0]["record"].__setitem__("support_window_blocks", True),
+            "support_window_blocks must be an unsigned 64-bit JSON integer",
+        ),
+        (
+            lambda payload: payload["items"][0]["record"].__setitem__("support_window_blocks", 1 << 64),
+            "support_window_blocks must be an unsigned 64-bit JSON integer",
         ),
         (
             lambda payload: payload["items"][0]["record"]["change_set"].__setitem__(

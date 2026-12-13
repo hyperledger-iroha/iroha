@@ -479,6 +479,7 @@ impl FinalizedPublicationSurface {
             previous_topology: block.prev_commit_topology.get().clone(),
             next_topology: block.commit_topology.get().clone(),
             execution_policy: compute_execution_policy_digest_v1(
+                &block.chain_id,
                 &block.pipeline,
                 &block.oracle,
                 &block.nexus,

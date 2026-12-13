@@ -213,7 +213,12 @@ fn assert_loads_from_data_dir(out_dir: &Path, index: usize, parsed: &actual::Roo
     assert_eq!(
         parsed.sumeragi.records_dir,
         data_dir.root().join(config::records_dir_in_data_dir()),
-        "start.sh asserts fresh keys while exactly this directory is absent"
+        "start.sh checks exactly this directory before it consumes a first-boot token"
+    );
+    assert_eq!(
+        parsed.sumeragi.installation_log,
+        data_dir.root().join(config::installation_log_in_data_dir()),
+        "start.sh checks exactly this log before it consumes a first-boot token"
     );
     assert!(
         parsed.sumeragi.installation_log.starts_with(&state),
@@ -384,12 +389,27 @@ fn developer_bundle_is_minimal_and_loads_like_the_node() {
         !start.contains("python"),
         "the launcher needs only a POSIX shell"
     );
-    assert!(start.contains("--sumeragi-assert-fresh-key"));
     assert!(start.contains(r#"NODE_DIR="$DIR/nodes/peer${i}""#));
+    assert!(start.contains(&crate::first_boot::start_decision_function()));
     assert!(
-        start.contains(r#"if [ ! -d "$NODE_DIR/state/kura-sumeragi-records" ]; then"#),
-        "a fresh key is asserted only before the node's safety records exist: {start}"
+        start.contains(
+            r#"sumeragi_start_decision "peer$i" "$NODE_DIR/state" "$NODE_DIR/state/kura-sumeragi-records" "$NODE_DIR/state/kura-sumeragi-installation.log" || exit 1"#
+        ),
+        "a fresh key is asserted only by consuming the node's first-boot token: {start}"
     );
+    assert!(
+        !start.contains("if [ ! -d"),
+        "missing history never asserts freshness: {start}"
+    );
+    for index in 0..4 {
+        let token = config::peer_data_dir(&out_dir, index)
+            .state_dir()
+            .join(crate::first_boot::SUMERAGI_FIRST_BOOT_TOKEN);
+        assert_eq!(
+            fs::read(&token).expect("every validator is armed for its first boot"),
+            b""
+        );
+    }
     assert!(
         start.contains(r#"(cd "$NODE_DIR" && exec nohup "$@""#),
         "each validator runs from its own data directory"
@@ -923,6 +943,91 @@ fn custom_chain_prefix_configs_leave_default_governance_accounts_implicit() {
     );
 }
 
+/// The generated `start.sh` asserts a fresh key exactly once, by consuming the first-boot token,
+/// and a start that finds neither history nor a token refuses with both choices.
+#[cfg(unix)]
+#[test]
+fn start_script_asserts_a_fresh_key_only_by_consuming_the_first_boot_token() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let (_temporary, parent) = private_parent();
+    let out_dir = parent.join("network");
+    generate_into(&options(
+        out_dir.clone(),
+        SumeragiConsensusMode::Permissioned,
+    ));
+    // A daemon that records its arguments and exits before it writes any history.
+    let daemon = parent.join("fake-iroha3d");
+    let argv = parent.join("argv");
+    fs::write(
+        &daemon,
+        format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> {}\n",
+            crate::shell::quote_path(&argv).expect("quote argv path")
+        ),
+    )
+    .expect("write fake daemon");
+    fs::set_permissions(&daemon, fs::Permissions::from_mode(0o700)).expect("daemon mode");
+    let start = |index: &str| {
+        let output = std::process::Command::new("bash")
+            .arg(out_dir.join("start.sh"))
+            .args(["--peer-index", index])
+            .env("IROHAD_BIN", &daemon)
+            .output()
+            .expect("run start.sh");
+        // The background daemon appends its line; wait for it.
+        for _ in 0..200 {
+            if !output.status.success()
+                || fs::read_to_string(&argv).is_ok_and(|argv| argv.lines().count() > 0)
+            {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
+        output
+    };
+    let state = config::peer_data_dir(&out_dir, 0).state_dir();
+    let token = state.join(crate::first_boot::SUMERAGI_FIRST_BOOT_TOKEN);
+    assert!(token.is_file(), "generation arms the first boot");
+    let first = start("0");
+    assert!(first.status.success(), "{first:?}");
+    let launched = fs::read_to_string(&argv).expect("daemon arguments");
+    assert_eq!(launched.lines().count(), 1, "{launched}");
+    assert!(
+        launched.ends_with("--sumeragi-assert-fresh-key\n"),
+        "the first boot asserts freshness: {launched}"
+    );
+    assert!(!token.exists(), "the token is consumed");
+    fs::remove_file(&argv).expect("reset argv");
+    // The daemon wrote no history: the next start must not assert freshness again.
+    let second = start("0");
+    assert!(!second.status.success(), "{second:?}");
+    let diagnostic = String::from_utf8_lossy(&second.stderr);
+    for expected in [
+        "missing history never asserts freshness",
+        "quarantine",
+        "rotate",
+    ] {
+        assert!(diagnostic.contains(expected), "{diagnostic}");
+    }
+    assert!(!argv.exists(), "no daemon was started");
+    // With history the validator restarts without the assertion.
+    fs::write(state.join("kura-sumeragi-installation.log"), b"log").expect("history");
+    assert!(start("0").status.success());
+    let launched = fs::read_to_string(&argv).expect("daemon arguments");
+    assert!(
+        !launched.contains("--sumeragi-assert-fresh-key"),
+        "{launched}"
+    );
+    // Another validator's token is untouched by peer0's starts.
+    assert!(
+        config::peer_data_dir(&out_dir, 1)
+            .state_dir()
+            .join(crate::first_boot::SUMERAGI_FIRST_BOOT_TOKEN)
+            .is_file()
+    );
+}
+
 #[test]
 fn node_layout_paths_follow_the_data_dir_layout() {
     let root = Path::new("/bundle");
@@ -935,6 +1040,11 @@ fn node_layout_paths_follow_the_data_dir_layout() {
     assert_eq!(
         config::records_dir_in_data_dir(),
         Path::new("state/kura-sumeragi-records"),
+        "a sibling of the derived Kura store, outside it"
+    );
+    assert_eq!(
+        config::installation_log_in_data_dir(),
+        Path::new("state/kura-sumeragi-installation.log"),
         "a sibling of the derived Kura store, outside it"
     );
 }

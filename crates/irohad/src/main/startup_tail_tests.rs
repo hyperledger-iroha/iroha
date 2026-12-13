@@ -45,6 +45,74 @@ fn feature_only_parliament_beacon_signer_mode_is_exact_and_hidden() {
     );
 }
 #[test]
+fn sumeragi_storage_restored_is_one_shot_and_never_asserts_freshness() {
+    let args = Args::try_parse_from(["test"]).unwrap();
+    assert!(!args.startup.sumeragi_storage_restored);
+    let args = Args::try_parse_from(["test", "--sumeragi-storage-restored"]).unwrap();
+    assert!(args.startup.sumeragi_storage_restored);
+    assert!(!args.startup.sumeragi_assert_fresh_key);
+    for conflict in [
+        "--sumeragi-assert-fresh-key",
+        "--check-config",
+        "--check-storage",
+        "--check-replay",
+        "--attest-runtime-floor=1",
+        "--receive-runtime-checkpoint-from=http://localhost",
+    ] {
+        assert_eq!(
+            Args::try_parse_from(["test", "--sumeragi-storage-restored", conflict])
+                .unwrap_err()
+                .kind(),
+            clap::error::ErrorKind::ArgumentConflict,
+            "{conflict}"
+        );
+    }
+}
+#[test]
+fn sumeragi_storage_restored_quarantines_records_and_keeps_the_log() {
+    let dir = tempfile::tempdir().unwrap();
+    let records = dir.path().join("kura-sumeragi-records");
+    let log = dir.path().join("kura-sumeragi-installation.log");
+    let kura = dir.path().join("kura");
+    assert_eq!(
+        quarantine_sumeragi_records(&records, &log, &kura).unwrap(),
+        None
+    );
+    std::fs::create_dir(&records).unwrap();
+    std::fs::write(records.join("store_id"), b"restored").unwrap();
+    std::fs::write(&log, b"log").unwrap();
+    let aside = quarantine_sumeragi_records(&records, &log, &kura)
+        .unwrap()
+        .expect("the records exist");
+    assert_eq!(
+        aside,
+        dir.path().join("kura-sumeragi-records.quarantined-1")
+    );
+    assert!(!records.exists());
+    assert_eq!(std::fs::read(aside.join("store_id")).unwrap(), b"restored");
+    assert_eq!(std::fs::read(&log).unwrap(), b"log");
+    assert!(quarantine_sumeragi_records(&records, &records.join("log"), &kura).is_err());
+}
+#[test]
+fn sumeragi_storage_restored_refuses_to_move_kura_or_retained_bodies() {
+    let dir = tempfile::tempdir().unwrap();
+    let records = dir.path().join("data");
+    let kura = records.join("kura");
+    let bodies = records.join("kura-sumeragi-bodies");
+    let log = dir.path().join("installation.log");
+    for store in [&kura, &bodies] {
+        std::fs::create_dir_all(store).unwrap();
+        std::fs::write(store.join("retained"), b"retained").unwrap();
+    }
+    for bad_records in [&records, &bodies] {
+        let error = quarantine_sumeragi_records(bad_records, &log, &kura).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
+    }
+    for store in [&kura, &bodies] {
+        assert_eq!(std::fs::read(store.join("retained")).unwrap(), b"retained");
+    }
+}
+#[test]
 fn check_config_flag_is_opt_in() {
     let args = Args::try_parse_from(["test", "--check-config"]).unwrap();
     assert!(args.startup.check_config);
