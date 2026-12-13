@@ -629,7 +629,10 @@ def test_prepared_transaction_v1_rejects_validly_signed_missing_operation_bindin
 
     original_wire = bytes.fromhex(prepared["signed_transaction_wire_hex"])
     _, offset = read_field(original_wire, 1)  # authority signature
-    payload, _ = read_field(original_wire, offset)
+    payload, offset = read_field(original_wire, offset)
+    multisig_signatures, offset = read_field(original_wire, offset)
+    witness, offset = read_field(original_wire, offset)
+    assert offset == len(original_wire)
     fields = []
     offset = 0
     for _ in range(9):
@@ -650,7 +653,11 @@ def test_prepared_transaction_v1_rejects_validly_signed_missing_operation_bindin
     signature_wire = len(signature).to_bytes(8, "little") + b"".join(
         field(bytes([byte])) for byte in signature
     )
-    unbound_wire = b"\x01" + field(field(signature_wire)) + field(unbound_payload) + field(b"\x00")
+    # Keep the authenticated key witness so only the operation binding changes.
+    unbound_wire = (
+        b"\x01" + field(field(signature_wire)) + field(unbound_payload)
+        + field(multisig_signatures) + field(witness)
+    )
     network_id = NetworkId.parse(vector["network_id"])
     # The negative case must reach the prepared verifier with a valid signature.
     crypto_module.signed_transaction_envelope_from_versioned_v1(unbound_wire, network_id, chain_discriminant=753)

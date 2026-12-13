@@ -9,6 +9,7 @@ import json
 from pathlib import Path
 
 import pytest
+from norito.header import NoritoHeader
 from iroha_native import require_account_codec_v1
 from iroha_torii_client import _account_id
 from iroha_torii_client.account_id_commitment import algorithm_of_curve_id
@@ -54,7 +55,7 @@ def _malformed_keys():
 def test_every_account_owner_preserves_the_rust_fixture(item):
     native = require_account_codec_v1()
     assert FIXTURE["schema"] == "iroha.account.multisig-wire.v1"
-    assert item["layout_flags"] == 2
+    assert item["layout_flags"] == 0
     raw = bytes.fromhex(item["canonical_address_hex"])
     address = AccountAddress.from_canonical_bytes(raw)
     assert address.to_i105(753) == item["i105"]
@@ -63,7 +64,11 @@ def test_every_account_owner_preserves_the_rust_fixture(item):
     assert _account_id.decode_canonical_i105_account_id(item["i105"]) == raw
     assert _account_id.encode_i105_account_id(raw, 753) == item["i105"]
     assert str(AccountId(item["i105"])) == item["i105"]
-    assert bytes(native._encode_account_id_v1(item["i105"])[1]) == bytes.fromhex(item["account_id_frame_hex"])
+    text, frame = native._encode_account_id_v1(item["i105"])
+    assert text == item["i105"]
+    assert bytes(frame) == bytes.fromhex(item["account_id_frame_hex"])
+    _, payload = NoritoHeader.decode(bytes(frame), expected_flags=item["layout_flags"])
+    assert payload == len(raw).to_bytes(8, "little") + raw
     # Generic typed instruction identities retain the exact account ID.
     instructions = (
         native.Instruction.register_account(item["i105"], None),
