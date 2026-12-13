@@ -756,7 +756,13 @@ after normalizing only the retry-equivalent Collecting/Audited lifecycle and
 height, then returns the actually signed middle-height response; it never
 rewrites an authenticated height after verification. The authority-bootstrap
 compatibility method is not a production trust anchor. Approval delivery is
-then attempted at all four authority-ordered endpoints. Each durable
+then attempted at all four authority-ordered endpoints. On each validator,
+the auditor view and active policy come from one committed snapshot. After
+the sidecar reads, the validator checks the tip and policy again. Only a
+height advance permits a fresh local authorization pass, at most twice,
+before the single durable approval write. A rollback, rejection or continued
+movement fails closed. This never repeats the POST, write or signature.
+Each durable
 acknowledgement carries a separate purpose-separated BLS responder attestation
 binding the network, exact signed approval digest, payload, authority/roster,
 complete acknowledgement view, lifecycle, node-authoritative height, and

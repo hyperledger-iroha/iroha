@@ -1894,6 +1894,17 @@ fn view_height_v1(view: &iroha_core::state::StateView<'_>) -> Result<u64, Respon
     })
 }
 
+/// Bind sidecar read eligibility and the retention check to one committed view.
+#[expect(
+    clippy::result_large_err,
+    reason = "HTTP rejections retain the complete Axum response at this transport boundary."
+)]
+fn active_sidecar_height(view: &iroha_core::state::StateView<'_>) -> Result<u64, Response> {
+    let height = view_height_v1(view)?;
+    active_config_at_view(height, view)?;
+    Ok(height)
+}
+
 /// Policy for a promotion upload, evaluated against one committed `view`.
 ///
 /// Cheap structural and governed-limit checks run first; the committee
@@ -2676,13 +2687,10 @@ pub async fn handler_phase_certificates_get(
         Ok(digest) => digest,
         Err(response) => return response,
     };
-    let height = match authoritative_height(&app) {
+    let height = match active_sidecar_height(&app.state.view()) {
         Ok(height) => height,
         Err(response) => return response,
     };
-    if active_config(&app, height).is_err() {
-        return private_settlement_unavailable();
-    }
     let store = match runtime.store() {
         Ok(store) => store,
         Err(response) => return response,
@@ -2826,13 +2834,10 @@ pub async fn handler_leg_status(
     let Ok(store) = runtime.store() else {
         return private_settlement_unavailable();
     };
-    let height = match authoritative_height(&app) {
+    let height = match active_sidecar_height(&app.state.view()) {
         Ok(height) => height,
         Err(response) => return response,
     };
-    if active_config(&app, height).is_err() {
-        return private_settlement_unavailable();
-    }
     let digest = match parse_digest(&payload_digest) {
         Ok(digest) => digest,
         Err(response) => return response,
@@ -2870,13 +2875,10 @@ pub async fn handler_committee_proof(
     let Ok(store) = runtime.store() else {
         return private_settlement_unavailable();
     };
-    let height = match authoritative_height(&app) {
+    let height = match active_sidecar_height(&app.state.view()) {
         Ok(height) => height,
         Err(response) => return response,
     };
-    if active_config(&app, height).is_err() {
-        return private_settlement_unavailable();
-    }
     let digest = match parse_digest(&payload_digest) {
         Ok(digest) => digest,
         Err(response) => return response,
@@ -2928,13 +2930,7 @@ fn governed_auditor_view(
 > {
     let store = runtime.store()?;
     let state = app.state.view();
-    let height = u64::try_from(state.height()).map_err(|_| {
-        error_response(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "private_settlement_height_unavailable",
-        )
-    })?;
-    active_config(app, height)?;
+    let height = active_sidecar_height(&state)?;
     let digest = parse_digest(payload_digest)?;
     let authenticated = fetch_private_settlement_auditor_view_v1(
         &state,
@@ -3088,6 +3084,35 @@ pub async fn handler_auditor_approval(
     }
 }
 
+// The sidecar reads may span publication of an unrelated bundle. Only an
+// advancing committed height permits another read. Re-run authorization
+// from scratch at most twice and discard the stale material before each pass.
+// A failed authorization, changed policy or rollback cannot grant access.
+// There is no write, signature or network retry inside this loop.
+#[expect(
+    clippy::result_large_err,
+    reason = "HTTP rejections retain the complete Axum response at this transport boundary."
+)]
+fn current_audit_material<T, C>(
+    mut read: impl FnMut() -> Result<(u64, T), Response>,
+    mut current: impl FnMut() -> Result<(u64, C), Response>,
+) -> Result<(u64, T, C), Response> {
+    let mut minimum = 0;
+    for _ in 0..3 {
+        let (height, material) = read()?;
+        if height < minimum {
+            return Err(private_settlement_unavailable());
+        }
+        let (tip, config) = current()?;
+        match tip.cmp(&height) {
+            std::cmp::Ordering::Equal => return Ok((height, material, config)),
+            std::cmp::Ordering::Less => return Err(private_settlement_unavailable()),
+            std::cmp::Ordering::Greater => minimum = tip,
+        }
+    }
+    Err(private_settlement_unavailable())
+}
+
 /// Blocking body of [`handler_auditor_approval`].
 fn auditor_approval_v1(
     app: &SharedAppState,
@@ -3099,53 +3124,51 @@ fn auditor_approval_v1(
     let Ok(signer) = runtime.availability_signer() else {
         return private_settlement_unavailable();
     };
-    let (digest, height, authenticated_view) = match governed_auditor_view(
-        app,
-        runtime,
-        payload_digest,
-        &request.audit_policy,
-        signing_key,
-    ) {
-        Ok(value) => value,
+    let approval: PrivateSettlementAuditApprovalV1 = request.approval;
+    let checked = current_audit_material(
+        || {
+            let (digest, height, authenticated) = governed_auditor_view(
+                app,
+                runtime,
+                payload_digest,
+                &request.audit_policy,
+                signing_key,
+            )?;
+            if authenticated.access_policy != authenticated.view.policy
+                || approval.body.auditor_id != authenticated.auditor_id
+                || !authenticated
+                    .view
+                    .authority
+                    .validators
+                    .contains(signer.peer_id())
+            {
+                return Err(private_settlement_unavailable());
+            }
+            let status = runtime
+                .store()?
+                .public_status(digest, height)
+                .map_err(map_store_error)?;
+            Ok((height, (digest, authenticated, status.stored_at_height)))
+        },
+        || {
+            let state = app.state.view();
+            let tip = view_height_v1(&state)?;
+            Ok((tip, active_config_at_view(tip, &state)?))
+        },
+    );
+    let (height, (digest, authenticated_view, stored_at), config) = match checked {
+        Ok(material) => material,
         Err(response) => return response,
     };
-    let approval: PrivateSettlementAuditApprovalV1 = request.approval;
-    if authenticated_view.access_policy != authenticated_view.view.policy
-        || approval.body.auditor_id != authenticated_view.auditor_id
-    {
-        return private_settlement_unavailable();
+    if height > stored_at.saturating_add(config.audit_timeout_blocks) {
+        return error_response(StatusCode::CONFLICT, "private_settlement_audit_timeout");
     }
     let authority = authenticated_view.view.authority.clone();
-    if !authority
-        .validators
-        .iter()
-        .any(|validator| validator == signer.peer_id())
-    {
-        return private_settlement_unavailable();
-    }
     let network_id = approval.body.network_id;
     let approval_digest = match approval.digest() {
         Ok(digest) => digest,
         Err(_) => return private_settlement_unavailable(),
     };
-    let config = match active_config(app, height) {
-        Ok(config) => config,
-        Err(response) => return response,
-    };
-    let status = match runtime
-        .store()
-        .and_then(|store| store.public_status(digest, height).map_err(map_store_error))
-    {
-        Ok(status) => status,
-        Err(response) => return response,
-    };
-    if height
-        > status
-            .stored_at_height
-            .saturating_add(config.audit_timeout_blocks)
-    {
-        return error_response(StatusCode::CONFLICT, "private_settlement_audit_timeout");
-    }
     let outcome = match runtime.store().and_then(|store| {
         store
             .record_audit_approval(digest, approval, height)
@@ -3562,6 +3585,63 @@ mod tests {
     };
     use iroha_model_base::{topology::DataSpaceId, topology::LaneId};
 
+    #[test]
+    fn approval_refresh_discards_stale_material_and_checks_the_new_authority() {
+        let mut reads = [(10, "old"), (11, "next"), (14, "current")].into_iter();
+        let mut tips = [(11, 1), (13, 2), (14, 3)].into_iter();
+        let selected =
+            current_audit_material(|| Ok(reads.next().unwrap()), || Ok(tips.next().unwrap()))
+                .unwrap();
+        assert_eq!(selected, (14, "current", 3));
+        let mut calls = 0;
+        let denied = current_audit_material(
+            || {
+                calls += 1;
+                match calls {
+                    1 => Ok((10, ())),
+                    2 => Err(error_response(StatusCode::FORBIDDEN, "revoked")),
+                    _ => panic!("denial must be terminal"),
+                }
+            },
+            || Ok((11, ())),
+        )
+        .unwrap_err();
+        assert_eq!(denied.status(), StatusCode::FORBIDDEN);
+        assert_eq!(calls, 2);
+    }
+
+    #[test]
+    fn approval_refresh_refuses_rollback_policy_failure_and_unstable_tip() {
+        assert!(current_audit_material(|| Ok((3, ())), || Ok((2, ()))).is_err());
+        let mut tips = [5, 4].into_iter();
+        assert!(current_audit_material(|| Ok((4, ())), || Ok((tips.next().unwrap(), ()))).is_err());
+        let mut reads = 0;
+        let denied = current_audit_material::<_, ()>(
+            || {
+                reads += 1;
+                Ok((3, ()))
+            },
+            || Err(error_response(StatusCode::FORBIDDEN, "disabled")),
+        )
+        .unwrap_err();
+        assert_eq!(denied.status(), StatusCode::FORBIDDEN);
+        assert_eq!(reads, 1);
+        let mut height = 0;
+        let mut tip = 1;
+        let stale = current_audit_material(
+            || {
+                height += 1;
+                Ok((height, ()))
+            },
+            || {
+                tip += 1;
+                Ok((tip, ()))
+            },
+        );
+        assert!(stale.is_err());
+        assert_eq!(height, 3);
+    }
+
     #[tokio::test]
     async fn availability_refusals_retain_public_codes_across_typed_error_negotiation() {
         use axum::{Router, body::Body, http::Request, routing::post};
@@ -3915,6 +3995,7 @@ mod tests {
             .genesis_parameters
             .push(Parameter::Custom(policy.to_custom_parameter().unwrap()));
         let mut chain = CertifiedTestChain::start(config).expect("signed private policy schedule");
+        assert_eq!(active_sidecar_height(&chain.state().view()).unwrap(), 1);
         assert_eq!(
             active_config_at_view(1, &chain.state().view()).unwrap(),
             policy.current_limits,
@@ -3924,6 +4005,7 @@ mod tests {
             active_config_at_view(2, &chain.state().view()).unwrap(),
             successor
         );
+        assert_eq!(active_sidecar_height(&chain.state().view()).unwrap(), 2);
     }
 
     #[cfg(feature = "app_api")]
