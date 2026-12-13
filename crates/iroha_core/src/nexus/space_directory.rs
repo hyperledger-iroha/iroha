@@ -789,8 +789,15 @@ mod tests {
     fn axt_issuer_resolution_uses_only_consistent_committed_identity() {
         let uaid = UniversalAccountId::from_hash(Hash::new(b"uaid::axt-issuer"));
         let dataspace = DataSpaceId::new(31);
-        let (world, authority, keypair) = world_with_uaid(uaid, dataspace, true, true);
+        let (mut world, authority, keypair) = world_with_uaid(uaid, dataspace, true, true);
         let root = active_manifest_root(&world, uaid, dataspace);
+        assert_eq!(
+            resolve_axt_issuer_binding(&world.view(), dataspace, root),
+            Err(AxtIssuerResolutionError::IssuerControllerUnrevealed)
+        );
+        world.record_account_controllers_for_tests([
+            iroha_data_model::account::AccountController::single(keypair.public_key().clone()),
+        ]);
         assert_eq!(
             resolve_axt_issuer_binding(&world.view(), dataspace, root),
             Ok(AxtIssuerBinding {

@@ -13,7 +13,7 @@ use crate::{
 use iroha_crypto::{Algorithm, Hash, HashOf, KeyPair};
 use iroha_data_model::{
     IntoKeyValue, Registrable,
-    account::{Account, AccountId},
+    account::{Account, AccountController, AccountId},
     asset::{AssetBalancePolicy, AssetDefinition, AssetDefinitionId},
     block::BlockHeader,
     isi::space_directory::{PublishSpaceDirectoryManifest, RevokeSpaceDirectoryManifest},
@@ -75,6 +75,9 @@ fn fixture() -> Fixture {
     )
     .build(&issuer_account);
     let mut world = World::with([], [account], [definition]);
+    world.record_account_controllers_for_tests([AccountController::single(
+        issuer.public_key().clone(),
+    )]);
     let mut manifest = SpaceDirectoryManifestRecord::new(AssetPermissionManifest {
         version: ManifestVersion::default(),
         uaid: issuer_uaid,
@@ -680,9 +683,22 @@ fn current_issuer_rejects_changed_policy_envelope_code_and_key() {
         .uaid_accounts
         .insert(uaid, changed_account_id.clone());
     let mut bindings = UaidDataspaceBindings::default();
-    bindings.bind_account(dsid, changed_account_id);
+    bindings.bind_account(dsid, changed_account_id.clone());
     transaction.world.uaid_dataspaces.insert(uaid, bindings);
     assert_ne!(fixture.issuer.public_key(), changed_key.public_key());
+    assert_eq!(
+        verify(&transaction, &fixture),
+        Err(AxtCurrentIssuerErrorV1::Issuer(
+            AxtIssuerResolutionError::IssuerControllerUnrevealed
+        ))
+    );
+    assert_eq!(
+        transaction.world.record_account_controller(
+            &changed_account_id,
+            &AccountController::single(changed_key.public_key().clone()),
+        ),
+        Ok(true)
+    );
     assert_eq!(
         verify(&transaction, &fixture),
         Err(AxtCurrentIssuerErrorV1::Authentication(
