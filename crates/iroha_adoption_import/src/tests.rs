@@ -503,13 +503,8 @@ fn keyed_tables_list_every_refusal() {
     )));
 }
 
-/// Review finding 6: two derived rows whose different predecessor fields
-/// carry the same adopted fields map two old IDs to one protocol ID. Before,
-/// each store was rebuilt through `R` alone, so asset rows with different
-/// definitions, faucet rows with different semantic hashes and rows in
-/// separate stores each succeeded. Now every public entry refuses: the
-/// account table lists the collision, and a table built without one of the
-/// two refuses every store that names it.
+/// Two retired subjects cannot acquire one adopted protocol ID, even when
+/// the subjects appear in separate scopes or different inputs.
 #[test]
 fn colliding_derived_rows_refuse_every_public_entry() {
     let root = vectors();
@@ -542,8 +537,6 @@ fn colliding_derived_rows_refuse_every_public_entry() {
         table.rekey_account_keyed([(second.clone(), ())], Ok).expect_err("refused").as_slice(),
         [RekeyRefusal::NotInAccountTable { retired }] if *retired == second
     ));
-    // Faucet markers with different semantic hashes: see
-    // `faucet::tests::colliding_derived_authorities_refuse_the_markers`.
 }
 
 /// Two derived rows with different predecessor fields and the same adopted

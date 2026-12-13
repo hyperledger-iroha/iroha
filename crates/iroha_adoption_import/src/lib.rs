@@ -1,6 +1,5 @@
-//! Minamoto's foundation adoption import: the re-keying function `R`, the
-//! parts of the import that read no State, and the SORA 2 claim mapping
-//! (`specs/account_id_commitment.md` sections 9.3.2 to 9.3.6).
+//! One-time Minamoto import of XOR balances and SORA 2 claim rights.
+//! See `specs/account_id_commitment.md` sections 9.3.2 through 9.3.6.
 //!
 //! `R` maps a predecessor account ID (`specs/account_structure.md` §2.3:
 //! header `0x02` or `0x0A`, then the embedded controller payload) to a 50-byte
@@ -15,25 +14,16 @@
 //!   `0x04` and the old curve byte for a single key, or header `0x0C` and curve
 //!   `0x00` for a multisig policy ([`rekey_controller_id`]).
 //!
-//! The import enumerates State at the checkpoint `H` and passes its rows in.
-//! It first builds the complete account table of every ID in State, nested
-//! ones included ([`AdoptionRekey::account_table`]): `R` must accept each, map
-//! no two to one new ID, and find each multisig policy within the stored
-//! bound. Every store is then rebuilt through that one table
-//! ([`AccountTable`]), so a collision anywhere in State refuses adoption before
-//! any store is rebuilt. Every refusal is returned with the input that caused
-//! it, in an order that does not depend on the input's, and nothing is dropped
-//! (section 9.3.1, step 4). The stores whose records cannot be carried
-//! by re-keying, with the rule section 9.3.4 gives for each, are in
-//! [`stores`]. Faucet claim markers, whose `smart_contract_state` paths hash
-//! the authority's encoding, are re-derived for the new ID in [`faucet`]. The
-//! SORA 2 burn claim mapping of section 9.3.5 is in [`sora2_claim`].
+//! [`xor_checkpoint`] joins the XOR ledger at the certified checkpoint
+//! with verified SORA 2 burns and payment history. A single [`AccountTable`]
+//! binds the holdings, paid destinations and eligible version 1 recipients.
+//! [`xor_balances`] checks each imported holding and the independent total.
+//! [`sora2_claim`] keeps paid and reserved burns out of the payable set.
 //!
 //! The predecessor decoder ([`predecessor`]) reads the retired layout from
 //! bytes. New IDs come only from the data model's commitment constructors
 //! ([`AccountIdBytes::single_key`], [`AccountIdBytes::multisig`],
-//! [`AccountIdBytes::protocol`]), which the cutover keeps, so this crate builds
-//! and gives the same results before and after it.
+//! [`AccountIdBytes::protocol`]).
 //!
 //! This crate is the adoption import module of section 9.3.6. No node, Torii
 //! route, SDK or other workspace crate depends on it
@@ -68,10 +58,10 @@ use self::predecessor::{
     predecessor_i105, predecessor_id_bytes, predecessor_non_signing_key,
 };
 
-pub mod faucet;
 pub mod predecessor;
 pub mod sora2_claim;
-pub mod stores;
+pub mod xor_balances;
+pub mod xor_checkpoint;
 
 #[cfg(test)]
 mod tests;
@@ -609,12 +599,10 @@ impl AdoptionRekey {
         }
     }
 
-    /// The account table of the checkpoint: every account ID in the
-    /// predecessor State at `H`, nested ones included (repeats allowed), with
-    /// the new ID `R` gives it, as the rows of the table `T` in new ID order
-    /// with the literals of `chain_discriminant`. This is the injectivity check
-    /// of section 9.3.2 and the policy bound of section 9.3.3, I6; every store
-    /// is rebuilt through the table it returns, never through `R` alone.
+    /// Build the injective mapping for all XOR holders, applied mint
+    /// destinations and resolved version 1 recipients, including those with
+    /// no current balance. Repeated subjects share a row. Rows are ordered by
+    /// the new ID and use the literals of `chain_discriminant`.
     ///
     /// A multisig policy is measured before its literal is rendered, so an
     /// oversize policy costs no quadratic conversion.
@@ -685,11 +673,8 @@ impl AdoptionRekey {
     }
 }
 
-/// The complete validated account table of the checkpoint
-/// ([`AdoptionRekey::account_table`]): `R` restricted to the IDs in State,
-/// injective, every policy within the stored bound. The import rebuilds every
-/// store through it, so an ID that two stores name maps once, and a store that
-/// names an ID the table lacks refuses adoption.
+/// The checked account mapping shared by holdings and claim rights.
+/// Every subject maps once. An unknown account or oversized policy blocks import.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct AccountTable {
     by_retired: BTreeMap<Vec<u8>, AccountIdBytes>,
@@ -703,8 +688,7 @@ impl AccountTable {
         &self.rows
     }
 
-    /// The new ID of an old ID in the table. The checkpoint reader maps every
-    /// account field nested in a stored value with this.
+    /// Look up a holder or claim destination in the checked mapping.
     ///
     /// # Errors
     ///
