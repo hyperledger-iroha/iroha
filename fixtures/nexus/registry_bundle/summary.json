@@ -6,8 +6,8 @@
       "slug": "governance",
       "source": "manifests/governance.manifest.json",
       "path": "manifests/governance.manifest.json",
-      "sha256": "b9e4e8dd1132d8cd10c01d45a2f91be8dfbfb8acf568664d4178551125216de3",
-      "blake2b": "97006863c4efbf21e716832c9b2934f9cfb348eed68f14f16fcc11f716a07bb0",
+      "sha256": "1cf54d7f5df81647da70ac499e2a0faf55185f9c05a641a1051775a0215cc479",
+      "blake2b": "b17c2616af48d226d809c419092fcb07555403a4ca39d07067609930b84a6ed6",
       "privacy_commitments": []
     },
     {
@@ -15,8 +15,8 @@
       "slug": "payments",
       "source": "manifests/payments.manifest.json",
       "path": "manifests/payments.manifest.json",
-      "sha256": "1d41032e7c66aa00a374c54d180a582d1678cf438620f87562509c260f593a77",
-      "blake2b": "b9acda7f871a4313b03e7459628a5fc1aeb721cadf000676070aa46ecd92faa0",
+      "sha256": "1455a5aa63119e2dbebb0f89904a8e1b1dc09ed7235b8e256507bc2ffae02f09",
+      "blake2b": "ae1935ae0c2ceb2da8dfce3fb8270520b1731f1d564a1185b28ec89dad7dcb30",
       "privacy_commitments": []
     }
   ],
