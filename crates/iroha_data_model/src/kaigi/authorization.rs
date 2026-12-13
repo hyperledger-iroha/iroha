@@ -385,14 +385,14 @@ mod tests {
         assert_eq!(
             norito::encode_canonical(&account).unwrap(),
             hex::decode(concat!(
-                "4e525430000060e81473aed0a1276f1c5776d0f69c38004f0000000000000018cb63d94c8fc56a02",
-                "000000004a2100000000000000010001ce017f01a4016c019d01ce017e01a401b1012501e201e301",
-                "6b01db016301ea01330107013e0175019001ac01920181016a01e101e8016101b70104018b0103",
+                "4e525430000060e81473aed0a1276f1c5776d0f69c38003a0000000000000095f5b7a5d1e90fe300",
+                "32000000000000000401f21f6f4663a7d5537360bbdab215f74258c9461b7ed284a678cf12e5f953",
+                "624d128951abaa77e534eafebe148a5c3745",
             ))
             .unwrap()
         );
         let account_digest: [u8; 32] =
-            hex::decode("b23bd023a5beb6da1e0473a701b0fe28f9a2e5db13b09903acf306c12d06dd89")
+            hex::decode("065a3e3af5ad1e69cb44a640077d371deb774582da88012734705194001199dd")
                 .unwrap()
                 .try_into()
                 .unwrap();
@@ -417,10 +417,10 @@ mod tests {
         assert_eq!(
             inputs.host_id.words(),
             [
-                0xdab6_bea5_23d0_3bb2,
-                0x28fe_b001_a773_041e,
-                0x0399_b013_dbe5_a2f9,
-                0x89dd_062d_c106_f3ac
+                0x691e_adf5_3a3e_5a06,
+                0x1d37_7d07_40a6_44cb,
+                0x2701_88da_8245_77eb,
+                0xdd99_1100_9451_7034
             ]
         );
         assert_eq!(
