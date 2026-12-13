@@ -38,13 +38,13 @@ REAL_RUN_LOCKED_INROU_OPERATOR_PRESEED_SESSION = (
     module.run_locked_inrou_operator_preseed_session
 )
 FAKE_FAUCET_AUTHORITY = "testuﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uﾽoPGｱﾔnjﾑKﾋTCW2PV"
-FEE_QUOTE_AUTHORITY = "sorauﾛ1PｺfMﾇﾘｾﾄoﾂﾊﾔH7ZdﾘhﾚmAｸdnｳu1ｱﾄ1ｺﾋuSﾑﾀﾇﾐuHEB5DP"
-OTHER_CANONICAL_AUTHORITY = "sorauﾛ1NﾗhBUd2BﾂｦﾄiﾔﾆﾂﾇKSﾃaﾘﾒﾓQﾗrﾒoﾘﾅnｳﾘbQｳQJﾆLJ5HSE"
+FEE_QUOTE_AUTHORITY = "soraQｺK1ｽevヰhﾄヰKｱCﾀpFﾊsｾW3mヱSPJﾚqｦﾖｾB2ﾉｿWeﾔﾊhpﾒfQqﾓｷScｺｽｶdﾜﾖｽﾇﾂYQFBX1"
+OTHER_CANONICAL_AUTHORITY = "soraQﾌﾛﾇ5ﾊ1r8LﾋNyZﾎtヰEﾈﾀﾜヰﾍﾚﾜｹｸ3kDNBﾏﾊ3wﾘﾘpﾄﾈﾆBAﾜEbtﾔﾐDTﾗpnｳ3ｴDSWJ6B3"
 FAKE_VALIDATOR_AUTHORITIES = (
     "test" + FEE_QUOTE_AUTHORITY.removeprefix("sora"),
     "test" + OTHER_CANONICAL_AUTHORITY.removeprefix("sora"),
-    "testuﾛ1NｲﾘｳdPBeｼRoｸQ2ﾔgｼQqeｶﾍｽﾁhRW2ｺｿZ9ﾕｦUﾅRX5NJYH53",
-    "testuﾛ1PYﾛ9ｵﾆﾘﾐ3Yf8wﾜｿﾋﾉajｼｱ6eﾑbHｱﾜｶBｳdUｺcヰｲnﾌNP21YC",
+    "testQｹPﾁEﾁGﾁojﾖEzｲnNﾚqYnR5ﾘ1ﾘWVｺ4ヰkｶｲﾙﾎﾁWdｷﾕaﾇﾂZHｿｿｵbﾎaspﾓヰhaﾑdGV6P6E",
+    "testQｹvDﾍVaﾇ9qQﾅwｴMy57TEﾛﾔﾋﾕｽRbGﾌﾚﾂﾂﾘﾏWPSDﾌwｳﾄwPpﾂｽWｻwnｻy8tyﾘcdXG4F44",
 )
 FAKE_FAUCET_ASSET_ID = "6TEAJqbb8oEPmLncoNiMRbLEK6tw"
 FAKE_FAUCET_AMOUNT = "25000"
@@ -3665,7 +3665,7 @@ class TairaDevnetTests(unittest.TestCase):
             module._validate_fee_quote_v1(substituted_name, "fixture.fee_quote")
 
     def test_fee_quote_account_identity_ignores_i105_discriminant(self) -> None:
-        sora = "sorauﾛ1PｺfMﾇﾘｾﾄoﾂﾊﾔH7ZdﾘhﾚmAｸdnｳu1ｱﾄ1ｺﾋuSﾑﾀﾇﾐuHEB5DP"
+        sora = "soraQｺK1ｽevヰhﾄヰKｱCﾀpFﾊsｾW3mヱSPJﾚqｦﾖｾB2ﾉｿWeﾔﾊhpﾒfQqﾓｷScｺｽｶdﾜﾖｽﾇﾂYQFBX1"
         test = "test" + sora.removeprefix("sora")
         dev = "dev" + sora.removeprefix("sora")
 
@@ -6383,6 +6383,7 @@ class TairaDevnetTests(unittest.TestCase):
                 "taira_native_nginx_check_test.py",
                 "taira_native_runtime_build_test.py",
                 "taira_native_validator_forwarding_test.py",
+                "taira_parliament_campaign_daemons.py",
                 "taira_public_identity_defaults_test.py",
                 "taira_release_priority_partition_test.py",
                 "taira_retry_live_reference_test.py",
@@ -6390,6 +6391,7 @@ class TairaDevnetTests(unittest.TestCase):
                 "taira_signer_observation_test.py",
                 "taira_update_test.py",
                 "taira_validator_unit_test.py",
+                "test_taira_parliament_campaign_daemons.py",
                 "update_taira_privacy_rollout_pins_test.py",
             },
         )

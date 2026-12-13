@@ -675,7 +675,7 @@ def _decode_canonical_i105_account_id(
 
     global _I105_ACCOUNT_DECODER
     if _I105_ACCOUNT_DECODER is None:
-        codec_path = REPO_ROOT / "python" / "iroha_torii_client" / "_account_id.py"
+        codec_path = REPO_ROOT / "python" / "iroha_torii_client" / "account_id_commitment.py"
         spec = importlib.util.spec_from_file_location(
             "taira_devnet_account_id_codec", codec_path
         )
@@ -686,9 +686,13 @@ def _decode_canonical_i105_account_id(
         # their module up in sys.modules while the class is created.
         sys.modules[spec.name] = codec
         spec.loader.exec_module(codec)
-        decoder = getattr(codec, "decode_canonical_i105_account_id", None)
-        if not callable(decoder):
-            fail("canonical I105 AccountId codec omits its decoder")
+        account = codec.AccountIdBytes
+
+        def decoder(text: str, *, expected_discriminant: int | None) -> bytes:
+            if expected_discriminant is None:
+                return account.from_i105(text)[1].bytes
+            return account.from_i105_for_discriminant(text, expected_discriminant).bytes
+
         _I105_ACCOUNT_DECODER = decoder
     return _I105_ACCOUNT_DECODER(
         value,

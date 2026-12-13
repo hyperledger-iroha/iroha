@@ -113,7 +113,7 @@ def _fixture_entry(
         "name": "alpha",
         "encoded_file": "alpha.norito",
         "network_id": network_id,
-        "authority": "sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV",
+        "authority": "soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ",
         "payload_base64": base64.b64encode(payload).decode("ascii"),
         "payload_hash": MODULE.iroha_hash_hex(payload),
         "signed_base64": base64.b64encode(signed).decode("ascii"),
@@ -342,7 +342,7 @@ def test_compare_manifests_flags_authority_drift(tmp_path: Path) -> None:
 
     payload = json.loads(target_path.read_text(encoding="utf-8"))
     payload["fixtures"][0]["authority"] = (
-        "sorauﾛ1NfｷgﾉﾓﾉBｦKﾌﾘﾒoﾇﾂﾛrG81ﾋjWﾎﾕVncwﾌSｱ3pﾘﾋﾉhUS9Q76"
+        "soraQﾌaHｲﾇｷﾀZQMｻDA6aﾔｸ7ｹｾBCBwL87ﾂﾋyﾙ8vDﾚAmrbXP4QﾙｻSｹｦﾗxﾅS56rVb7KCP25P"
     )
     target_path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
 
