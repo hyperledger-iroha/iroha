@@ -3297,10 +3297,15 @@ digest and its binding to the governance authorization.
 
 `iroha_adoption_import::xor_checkpoint::XorCheckpoint::prepare` checks the
 supplied rows and constructs the balances, controllers and claim inventory.
-`reconcile` checks an independent read-back. Include verified SORA 2 burns,
-the attested derived inventory and current payment exclusions even for
-recipients without a balance. Separate unpaid rights from issued supply.
-Never mint an unpaid claim as part of the balance import.
+`reconcile` checks an independent read-back. Read the target XOR definition
+and its stored total from the same State as the target holdings. Require the
+certified definition ID and exact supply even for an empty ledger. A total
+recomputed from those holdings cannot detect an inconsistent stored supply.
+
+Include verified SORA 2 burns, the attested derived inventory and current
+payment exclusions even for recipients without a balance. Separate unpaid
+rights from issued supply. Never mint an unpaid claim as part of the
+balance import.
 
 For each consumed hash, require one applied mint and one verified burn.
 Resolve the burn with the same table used for unpaid claims. Compare its
