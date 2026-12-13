@@ -5259,12 +5259,14 @@ public sealed partial class ToriiClient : IDisposable
                 $"{context} new account",
                 nameof(encoded));
             var id = account.ReadField("id");
+            var controller = account.ReadField("controller");
             var metadata = account.ReadField("metadata");
             var label = account.ReadField("label");
             var uaid = account.ReadField("uaid");
             var opaqueIds = account.ReadField("opaque_ids");
             account.RequireEnd();
             if (!id.SequenceEqual(encoding.EncodeAccountId(accountId))
+                || !controller.SequenceEqual(new byte[] { 0 })
                 || !metadata.SequenceEqual(encoding.EncodeEmptyMetadata())
                 || !label.SequenceEqual(new byte[] { 0 })
                 || !uaid.SequenceEqual(new byte[] { 0 })

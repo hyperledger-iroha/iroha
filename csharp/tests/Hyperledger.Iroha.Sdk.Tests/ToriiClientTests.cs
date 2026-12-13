@@ -1803,7 +1803,7 @@ public sealed partial class ToriiClientTests
         Assert.Equal("soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ", snapshot.Literal);
         Assert.Equal(753, snapshot.NetworkPrefix);
         Assert.Equal("<svg/>", snapshot.Svg);
-        Assert.Equal("/v1/explorer/accounts/sorau%EF%BE%9B1P%EF%BE%89%EF%BD%B3%EF%BE%87mE%EF%BD%B4W%EF%BD%B5ebH%EF%BE%916%EF%BE%94%EF%BE%99%EF%BD%B2%E3%83%B0iwuCWErJ7u%EF%BD%BDoPG%EF%BD%B1%EF%BE%94nj%EF%BE%91K%EF%BE%8BTCW2PV/qr", handler.LastRequest!.RequestUri!.AbsolutePath);
+        Assert.Equal("/v1/explorer/accounts/soraQ%EF%BD%BAUS3%EF%BD%B7aa%EF%BD%B6%E3%83%B0%EF%BE%9BRk%EF%BE%83gyY%EF%BE%9AMQ%EF%BD%B1FQ3%EF%BD%B6%EF%BE%9A%EF%BE%81bPK%EF%BE%94%EF%BE%81%EF%BE%95u%EF%BE%9598FJF%EF%BD%BEz%EF%BD%BD%EF%BE%8D%EF%BE%99r4jWNK%E3%83%B0H%EF%BD%A6fA%EF%BE%92vgDDU8SJ/qr", handler.LastRequest!.RequestUri!.AbsolutePath);
     }
 
     [Fact]
@@ -11970,10 +11970,10 @@ data: {"authority":"{{{ExplorerInstructionAuthorityAccountId}}}","created_at":"2
                 MaxAttempts = 200,
             }, cancellationToken: TestContext.Current.CancellationToken);
 
-        Assert.Equal("000000000000008f", solution.NonceHex);
-        Assert.Equal("00131aaf07fbd1946655b49ba9ec69c43e153c60ffab73b49b8f04de4de02694", solution.DigestHex);
-        Assert.Equal(11, solution.LeadingZeroBits);
-        Assert.Equal(144, solution.Attempts);
+        Assert.Equal("00000000000000bb", solution.NonceHex);
+        Assert.Equal("00e5339151af5a282bb74665a3871fd92ab23d1f5aed2dd84c415454d93ce3e6", solution.DigestHex);
+        Assert.Equal(8, solution.LeadingZeroBits);
+        Assert.Equal(188, solution.Attempts);
     }
 
     [Fact]
@@ -12138,14 +12138,14 @@ data: {"authority":"{{{ExplorerInstructionAuthorityAccountId}}}","created_at":"2
         using var client = new ToriiClient(new Uri("https://torii.example"), new HttpClient(handler));
         var solution = await client.SolveAccountFaucetAsync(CanonicalAccountId, new ToriiAccountFaucetSolveOptions { MaxAttempts = 200 }, cancellationToken: TestContext.Current.CancellationToken);
 
-        Assert.Equal("000000000000008f", solution.NonceHex);
+        Assert.Equal("00000000000000bb", solution.NonceHex);
         Assert.Equal(CanonicalAccountId, solution.AccountId);
         Assert.Equal((ulong)68, solution.AnchorHeight);
         Assert.Equal(
             new ToriiAccountFaucetClaimV1(
                 CanonicalAccountId,
                 68,
-                "000000000000008f"),
+                "00000000000000bb"),
             solution.ToClaim());
     }
 
