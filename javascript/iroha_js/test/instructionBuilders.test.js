@@ -239,17 +239,7 @@ function canonicalizeClone(value) {
 }
 
 function canonicalizeAccountIdUsingNorito(accountId) {
-  const encoded = noritoEncodeInstruction({
-    Register: {
-      Account: {
-        id: accountId,
-        label: null,
-        uaid: null,
-        opaque_ids: [],
-        metadata: {},
-      },
-    },
-  }, 753);
+  const encoded = noritoEncodeInstruction(buildRegisterAccountInstruction({ accountId }), 753);
   const decoded = noritoDecodeInstruction(encoded, 753);
   return canonicalizeValue(decoded).Register.Account.id;
 }

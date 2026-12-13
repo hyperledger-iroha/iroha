@@ -230,12 +230,12 @@ def test_staking_exact_fields_and_shared_account_owner_reject_alternate_layouts(
     parts[2] = _record(asset[:-1])
     with pytest.raises((ValueError, DecodeError)):
         StakingMonetaryPlanV1.from_norito(_record(parts))
-    # Source geometry is checked before allocating/iterating a forged public-key count.
+    # The account byte count must match the commitment before decoding it.
     parts = _fields(bytes_)
     asset = _fields(parts[2])
-    asset[0] = bytes(4) + _record([(1 << 40).to_bytes(8, "little")])
+    asset[0] = (1 << 40).to_bytes(8, "little") + asset[0][8:]
     parts[2] = _record(asset)
-    with pytest.raises(ValueError, match="bound|geometry"):
+    with pytest.raises(ValueError, match="AccountId count does not match its bytes"):
         StakingMonetaryPlanV1.from_norito(_record(parts))
     multi = AccountAddress.from_multisig_policy(
         threshold=1, members=[MultisigMember(CurveId.ED25519, _RFC8032_ED25519_KEY, 1)]

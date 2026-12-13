@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
 import { encodeValidatorStakingValueV1 as encode, decodeValidatorStakingValueV1 as decode,
-  decodeAccountIdNoritoValue } from "../src/norito.js";
+  decodeAccountIdNoritoValue, encodeAccountIdNoritoValue } from "../src/norito.js";
 import { AccountAddress } from "../src/address.js";
 import { computeHashLiteralCrc } from "../src/hashLiteralCrc.js";
 import { NetworkId } from "../src/networkId.js";
@@ -58,10 +58,10 @@ test("staking typed preconditions reject old opaque bindings, wrong hashes and m
   const unmarked = `hash:${zero}#${computeHashLiteralCrc("hash", zero)}`;
   assert.throws(() => encode("MonetaryPlan", { ...value, precondition: { kind: "unbond", value: { activation_height: 201n, request_hash: unmarked } } }), /marker/);
 
-  // A tiny genuine AccountController frame advertises an impossible ConstVec count.
-  // The shared owner must reject before Buffer.allocUnsafe(count).
-  const count = Buffer.alloc(8); count.writeBigUInt64LE(1n << 40n);
-  assert.throws(() => decodeAccountIdNoritoValue(Buffer.concat([Buffer.alloc(4), Buffer.of(8), count])), /count exceeds its encoded byte geometry/);
+  // Corrupt only the byte count of an otherwise valid account commitment.
+  const account = Buffer.from(encodeAccountIdNoritoValue(value.source_asset.account));
+  account.writeBigUInt64LE(1n << 40n);
+  assert.throws(() => decodeAccountIdNoritoValue(account), /AccountId\.bytes overran payload/);
   assert.throws(() => encode("MonetaryPlan", { ...value, valid_until_height: Number.MAX_SAFE_INTEGER + 1 }), /exact unsigned/);
 });
 
