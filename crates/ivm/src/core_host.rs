@@ -2157,7 +2157,8 @@ mod tests {
     /// The authority key, I105 commitment and canonical Norito bytes name the same account.
     #[test]
     fn authority_account_matches_its_commitment() {
-        const AUTHORITY_I105: &str = "soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ";
+        const AUTHORITY_I105: &str =
+            "soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ";
         let _sora = iroha_data_model::account::address::ChainDiscriminantGuard::enter(0x02F1);
         let authority = authority_account().expect("sample key parses");
         assert_eq!(
@@ -5044,7 +5045,8 @@ mod tests {
     fn fastpq_batch_validates_transfer_entries() {
         let mut host = CoreHost::new();
         let mut vm = IVM::new(1_000);
-        let from_account = "soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ";
+        let from_account =
+            "soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ";
         let from = make_pointer_tlv(PointerType::AccountId, from_account.as_bytes());
         vm.memory.preload_input(0, &from).expect("preload from");
         let to_account = "soraQﾌaHｲﾇｷﾀZQMｻDA6aﾔｸ7ｹｾBCBwL87ﾂﾋyﾙ8vDﾚAmrbXP4QﾙｻSｹｦﾗxﾅS56rVb7KCP25P";

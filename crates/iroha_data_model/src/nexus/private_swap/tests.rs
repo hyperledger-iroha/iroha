@@ -1083,7 +1083,8 @@ fn priced_intent_binds_the_sponsor_policy_before_deriving_its_identity() {
     let policy = crate::account::MultisigPolicy::new(2, members.clone()).expect("sponsor policy");
     let forged = crate::account::MultisigPolicy::new(1, members[..1].to_vec()).expect("forged");
     let multisig = AccountId::new_multisig(policy.clone());
-    let construct = |sponsor: &AccountId, sponsor_policy: Option<&crate::account::MultisigPolicy>| {
+    let construct = |sponsor: &AccountId,
+                     sponsor_policy: Option<&crate::account::MultisigPolicy>| {
         PricedSettlementIntentV1::new(
             original.material.network_id,
             original.material.authority_context_height,

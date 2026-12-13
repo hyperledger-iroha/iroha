@@ -5,7 +5,8 @@ use ivm::{
     mock_wsv::{MockWorldStateView, PermissionToken, WsvHost},
 };
 use kotodama_lang::compiler::Compiler as KotodamaCompiler;
-const TEST_ACCOUNT_LITERAL: &str = "soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ";
+const TEST_ACCOUNT_LITERAL: &str =
+    "soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ";
 const TEST_CALLER_PUBLIC_KEY: &str =
     "ed0120CE7FA46C9DCE7EA4B125E2E36BDB63EA33073E7590AC92816AE1E861B7048B03";
 fn literal_account() -> ivm::mock_wsv::AccountId {

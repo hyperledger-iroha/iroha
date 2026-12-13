@@ -39,7 +39,8 @@ fn sample_descriptor() -> AxtDescriptor {
 #[test]
 fn tlv_account_id_structure() {
     // "soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ"
-    let payload = "soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ".as_bytes();
+    let payload =
+        "soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ".as_bytes();
     let tlv = make_tlv(0x0001, 1, payload);
     // type, version, len, payload, hash
     assert_eq!(tlv.len(), 2 + 1 + 4 + payload.len() + 32);

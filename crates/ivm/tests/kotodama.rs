@@ -762,8 +762,10 @@ fn manifest_includes_exact_access_hints_for_static_typed_query_get_helpers() {
         account::AccountId,
         asset::id::{AssetDefinitionId, AssetId},
     };
-    let account = AccountId::parse_encoded("soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ")
-        .expect("parse account literal");
+    let account = AccountId::parse_encoded(
+        "soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ",
+    )
+    .expect("parse account literal");
     let asset_definition = AssetDefinitionId::parse_address_literal("62Fk4FPcMuLvW5QjDGNF2a4jAmjM")
         .expect("parse asset definition");
     let asset = AssetId::of(asset_definition.clone(), account.clone());
@@ -1171,9 +1173,10 @@ fn manifest_includes_isi_access_hints_for_static_targets() {
     let hints = manifest
         .access_set_hints
         .expect("access_set_hints must be present");
-    let account: AccountId =
-        AccountId::parse_encoded("soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ")
-            .expect("parse encoded account literal");
+    let account: AccountId = AccountId::parse_encoded(
+        "soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ",
+    )
+    .expect("parse encoded account literal");
     let asset_def =
         AssetDefinitionId::parse_address_literal(asset_literal).expect("parse canonical asset");
     let asset_id = AssetId::of(asset_def.clone(), account.clone());

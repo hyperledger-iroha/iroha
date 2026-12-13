@@ -2108,7 +2108,12 @@ impl PrivateSettlementFileSidecarStoreV1 {
         {
             return Err(PrivateSettlementSidecarStoreErrorV1::AdmissionPending);
         }
-        admit_new_record_v1(&state, self.config, material.manifest.sponsor(), encoded_len)?;
+        admit_new_record_v1(
+            &state,
+            self.config,
+            material.manifest.sponsor(),
+            encoded_len,
+        )?;
         let ticket = state.next_pending_ticket;
         state.next_pending_ticket = ticket
             .checked_add(1)
