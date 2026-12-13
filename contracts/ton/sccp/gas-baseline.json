@@ -25,27 +25,27 @@
       "limit": 260000
     },
     "5.4 inline finalize n=31": {
-      "gas": 190636,
+      "gas": 190431,
       "limit": 550000
     },
     "5.4 inline finalize n=4": {
-      "gas": 126556,
+      "gas": 126351,
       "limit": 550000
     },
     "5.4 inline finalize n=7": {
-      "gas": 133660,
+      "gas": 133455,
       "limit": 550000
     },
     "5.4 inline void n=31": {
-      "gas": 189959,
+      "gas": 189754,
       "limit": 535000
     },
     "5.4 inline void n=4": {
-      "gas": 125879,
+      "gas": 125674,
       "limit": 535000
     },
     "5.4 inline void n=7": {
-      "gas": 132983,
+      "gas": 132778,
       "limit": 535000
     },
     "5.4 rotation heartbeat n=31": {
@@ -157,23 +157,23 @@
       "limit": 250000
     },
     "finalize checkpoint": {
-      "gas": 50907,
+      "gas": 50776,
       "limit": 550000
     },
     "finalize inline n=31": {
-      "gas": 195672,
+      "gas": 195441,
       "limit": 550000
     },
     "finalize inline n=4": {
-      "gas": 131592,
+      "gas": 131361,
       "limit": 550000
     },
     "finalize inline worst case n=31": {
-      "gas": 259242,
+      "gas": 252483,
       "limit": 550000
     },
     "finalize inline worst case n=4": {
-      "gas": 195162,
+      "gas": 188403,
       "limit": 550000
     },
     "limit apply control n=31": {
@@ -201,15 +201,15 @@
       "limit": 250000
     },
     "limit finalize n=31": {
-      "gas": 481256,
+      "gas": 474497,
       "limit": 550000
     },
     "limit finalize n=4": {
-      "gas": 414647,
+      "gas": 407888,
       "limit": 550000
     },
     "limit finalize n=7": {
-      "gas": 422244,
+      "gas": 415485,
       "limit": 550000
     },
     "limit ton-testnet apply control n=31": {
@@ -221,23 +221,23 @@
       "limit": 250000
     },
     "limit ton-testnet finalize n=31": {
-      "gas": 482361,
+      "gas": 474498,
       "limit": 550000
     },
     "limit ton-testnet void n=31": {
-      "gas": 482608,
+      "gas": 474745,
       "limit": 535000
     },
     "limit void n=31": {
-      "gas": 481503,
+      "gas": 474744,
       "limit": 535000
     },
     "limit void n=4": {
-      "gas": 414894,
+      "gas": 408135,
       "limit": 535000
     },
     "limit void n=7": {
-      "gas": 422491,
+      "gas": 415732,
       "limit": 535000
     },
     "minter bounced mint dispatch": {
@@ -293,7 +293,7 @@
       "limit": 300000
     },
     "recovery minter admission at 512 rows n=31": {
-      "gas": 198166,
+      "gas": 197961,
       "limit": 550000
     },
     "recovery minter confirm retry at 63 dictionary forks": {
@@ -325,15 +325,15 @@
       "limit": 80000
     },
     "recovery wallet confirm at 512 receipts": {
-      "gas": 5895,
+      "gas": 5870,
       "limit": 80000
     },
     "recovery wallet delete at 512 receipts": {
-      "gas": 12550,
+      "gas": 12450,
       "limit": 80000
     },
     "recovery wallet insert at 512 receipts": {
-      "gas": 15848,
+      "gas": 15698,
       "limit": 80000
     },
     "rotation run cheap path heartbeat n=4": {
@@ -381,12 +381,12 @@
       "limit": 80000
     },
     "step minter burn": {
-      "gas": 40106,
-      "limit": 48000
+      "gas": 18384,
+      "limit": 26000
     },
     "step minter burn ton-testnet": {
-      "gas": 41679,
-      "limit": 48000
+      "gas": 18385,
+      "limit": 26000
     },
     "step minter consumed mint": {
       "gas": 19708,
@@ -409,31 +409,31 @@
       "limit": 80000
     },
     "step wallet burn": {
-      "gas": 13169,
-      "limit": 15000
+      "gas": 7135,
+      "limit": 10000
     },
     "step wallet receive": {
-      "gas": 8848,
+      "gas": 8698,
       "limit": 80000
     },
     "step wallet receive existing": {
-      "gas": 8848,
+      "gas": 8698,
       "limit": 80000
     },
     "step wallet receive with notification": {
-      "gas": 8368,
+      "gas": 8268,
       "limit": 10000
     },
     "step wallet transfer": {
-      "gas": 7445,
+      "gas": 7345,
       "limit": 8000
     },
     "void checkpoint": {
-      "gas": 49829,
+      "gas": 49698,
       "limit": 535000
     },
     "void inline n=4": {
-      "gas": 130514,
+      "gas": 130283,
       "limit": 535000
     },
     "void_frozen": {

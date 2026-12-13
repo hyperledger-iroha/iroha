@@ -3886,7 +3886,7 @@ public struct ToriiExplorerAccountQr: Decodable, Sendable {
     public let qrVersion: UInt8
     public let svg: String
 
-    private enum CodingKeys: String, CodingKey {
+    private enum CodingKeys: String, CodingKey, CaseIterable {
         case canonicalId = "canonical_id"
         case literal
         case networkPrefix = "network_prefix"
@@ -3894,6 +3894,40 @@ public struct ToriiExplorerAccountQr: Decodable, Sendable {
         case modules
         case qrVersion = "qr_version"
         case svg
+    }
+
+    public init(from decoder: Decoder) throws {
+        try requireExactJSONFields(
+            from: decoder,
+            required: Set(CodingKeys.allCases.map(\.rawValue)),
+            debugName: "explorer account QR response"
+        )
+        let values = try decoder.container(keyedBy: CodingKeys.self)
+        canonicalId = try values.decode(String.self, forKey: .canonicalId)
+        literal = try values.decode(String.self, forKey: .literal)
+        let prefix = try decodeExactJSONUInt64(
+            values, forKey: .networkPrefix, userInfo: decoder.userInfo, field: "network_prefix",
+            maximum: UInt64(UInt16.max)
+        )
+        networkPrefix = UInt16(prefix)
+        errorCorrection = try values.decode(String.self, forKey: .errorCorrection)
+        let dimension = try decodeExactJSONUInt64(
+            values, forKey: .modules, userInfo: decoder.userInfo, field: "modules", maximum: 192
+        )
+        modules = UInt32(dimension)
+        let version = try decodeExactJSONUInt64(
+            values, forKey: .qrVersion, userInfo: decoder.userInfo, field: "qr_version", maximum: 40
+        )
+        qrVersion = UInt8(version)
+        svg = try values.decode(String.self, forKey: .svg)
+        guard canonicalId.utf8.elementsEqual(literal.utf8),
+              (try? AccountAddress.fromI105(canonicalId, expectedPrefix: networkPrefix)) != nil,
+              errorCorrection == "M", modules == 192, qrVersion > 0,
+              svg.range(of: #"^<svg(?:[ \t\r\n>]|/>)"#, options: .regularExpression) != nil else {
+            throw DecodingError.dataCorrupted(.init(
+                codingPath: decoder.codingPath, debugDescription: "Invalid account QR identity or parameters"
+            ))
+        }
     }
 }
 
@@ -20018,12 +20052,16 @@ public final class ToriiClient: ToriiTransactionEntrypointSubmitting, @unchecked
     }
 
     public func getExplorerAccountQr(accountId: String) async throws -> ToriiExplorerAccountQr {
-        let encodedAccountId = try encodeAccountIdPath(accountId)
+        _ = try AccountAddress.fromI105(accountId)
         let request = try makeDataspaceVisibleRequest(
-            path: "/v1/explorer/accounts/\(encodedAccountId)/qr"
+            path: "/v1/explorer/accounts/\(encodePathComponent(accountId))/qr"
         )
         let data = try await data(for: request)
-        return try decodeJSON(ToriiExplorerAccountQr.self, from: data)
+        let qr = try decodeJSON(ToriiExplorerAccountQr.self, from: data)
+        guard qr.canonicalId.utf8.elementsEqual(accountId.utf8) else {
+            throw ToriiClientError.invalidPayload("QR response does not match the requested account")
+        }
+        return qr
     }
 
     public func getExplorerRwaDetail(rwaId: String) async throws -> ToriiExplorerRwaRecord {

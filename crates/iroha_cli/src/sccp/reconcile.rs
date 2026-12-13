@@ -232,7 +232,7 @@ mod tests {
         .to_bytes()
         .unwrap();
         let payload =
-            SccpTransferPayloadV1::outbound(network, 1, 7, 1_000, 10, vec![2; 32], vec![1; 20])
+            SccpTransferPayloadV1::outbound(network, 1, 7, 1_000, 10, vec![4; 50], vec![1; 20])
                 .unwrap();
         let proof = SccpForgedMintProofV1 {
             source,

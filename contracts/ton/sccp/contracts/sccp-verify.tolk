@@ -387,9 +387,8 @@ const SCCP_INBOUND_SUFFIX_FIXED_BYTES = 42
 /// The destination domain and the route id are those of `profile`, so a
 /// payload of the other TON profile is `BadPayload`.
 ///
-/// The fixed prefix always lies in the first 127-byte chunk; the suffix (at
-/// most 63 bytes) spans at most the last two chunks and is joined into one
-/// slice.
+/// The prefix and commitment occupy 109 bytes of the first 127-byte
+/// chunk. The remaining 18 bytes join the last chunk to form the suffix.
 fun sccpParseInboundPayload(
     profile: SccpTonProfile,
     payload: cell,
@@ -403,7 +402,9 @@ fun sccpParseInboundPayload(
     );
     val routeIdLen = profile.routeIdLen();
     val suffixBytes = SCCP_INBOUND_SUFFIX_FIXED_BYTES + routeIdLen;
-    assert (total > SCCP_INBOUND_PREFIX_BYTES + suffixBytes) throw SccpErrors.BadPayload;
+    assert (
+        total == SCCP_INBOUND_PREFIX_BYTES + SCCP_TAIRA_ACCOUNT_BYTES + suffixBytes
+    ) throw SccpErrors.BadPayload;
     var s = chunks.get(0);
     assert (s.loadUint(8) == SCCP_PAYLOAD_KIND_TRANSFER) throw SccpErrors.BadPayload;
     assert (s.loadUint(8) == SCCP_PAYLOAD_VERSION) throw SccpErrors.BadPayload;
@@ -420,18 +421,10 @@ fun sccpParseInboundPayload(
     val amount = s.loadUint(128);
     assert ((amount != 0) & (amount < SCCP_TON_AMOUNT_LIMIT)) throw SccpErrors.BadPayload;
     assert (s.loadUint(8) == SCCP_CODEC_TAIRA_ACCOUNT) throw SccpErrors.BadPayload;
-    val senderLen = s.loadUint(16);
-    assert (
-        (senderLen >= 1) & (senderLen <= SCCP_MAX_TAIRA_ACCOUNT_BYTES)
-    ) throw SccpErrors.BadPayload;
-    val offset = SCCP_INBOUND_PREFIX_BYTES + senderLen;
-    assert (total == offset + suffixBytes) throw SccpErrors.BadPayload;
-    val (index, within) = divMod(offset, SCCP_SNAKE_CHUNK_BYTES);
-    var suffix = chunks.get(index);
-    suffix.skipBits(within * 8);
-    if (index + 1 < chunks.size()) {
-        suffix = beginCell().storeSlice(suffix).storeSlice(chunks.get(index + 1)).toSlice();
-    }
+    assert (s.loadUint(16) == SCCP_TAIRA_ACCOUNT_BYTES) throw SccpErrors.BadPayload;
+    assert (sccpIsTairaAccountPrefix(s.preloadUint(16))) throw SccpErrors.BadPayload;
+    s.skipBits(SCCP_TAIRA_ACCOUNT_BYTES * 8);
+    var suffix = beginCell().storeSlice(s).storeSlice(chunks.get(1)).toSlice();
     assert (suffix.loadUint(8) == SCCP_CODEC_TON_ACCOUNT36) throw SccpErrors.BadPayload;
     assert (suffix.loadUint(16) == SCCP_TON_ACCOUNT36_LEN) throw SccpErrors.BadPayload;
     val workchain = suffix.loadUint(32);
@@ -462,15 +455,14 @@ struct OutboundPayload {
 /// Builds the TON→Taira payload of a burn (§5.1.7): the source domain and
 /// the route id of `profile`, `dest_domain 0`, `deadline_ms 0`, sender =
 /// `ton_account36` of the owner, recipient = the validated `taira_account`
-/// chunks.
+/// commitment.
 fun sccpBuildOutboundPayload(
     profile: SccpTonProfile,
     nonce: int,
     routeRevision: int,
     amount: int,
     ownerHash: int,
-    recipientChunks: array<slice>,
-    recipientLen: int,
+    recipient: slice,
 ): OutboundPayload {
     // kind … recipient_len: 98 bytes in the first chunk
     var w: SnakeWriter = {
@@ -493,13 +485,9 @@ fun sccpBuildOutboundPayload(
             .storeUint(0, 32)
             .storeUint(ownerHash, 256)
             .storeUint(SCCP_CODEC_TAIRA_ACCOUNT, 8)
-            .storeUint(recipientLen, 16),
+            .storeUint(SCCP_TAIRA_ACCOUNT_BYTES, 16),
     };
-    var i = 0;
-    while (i < recipientChunks.size()) {
-        w.writeSlice(recipientChunks.get(i));
-        i += 1;
-    }
+    w.writeSlice(recipient);
     // route_id codec ‖ len ‖ route id text: 16 bytes on ton-mainnet, 24 on
     // ton-testnet
     val routeIdLen = profile.routeIdLen();

@@ -69,7 +69,7 @@ const U128_MAX = (1n << 128n) - 1n;
 const U256_MAX = (1n << 256n) - 1n;
 // The last block time whose milliseconds fit `u64` (§5.1.2 "Arithmetic").
 const LAST_UNSATURATED_SECOND = U64_MAX / 1000n;
-const TAIRA_RECIPIENT = ethers.concat(["0x0102", ethers.keccak256("0x02")]); // 34 bytes
+const TAIRA_RECIPIENT = `0x0402${"ee".repeat(48)}`;
 const FIELD_P_BYTES = m.be(m.FIELD_P, 48);
 // The address the dirty-memory runs move every build to, so that all of them see the same leaves.
 const SHARED_ADDRESS = ethers.getAddress(`0x${"33".repeat(20)}`);
@@ -1616,7 +1616,11 @@ for (const hardfork of HARDFORKS) {
           ["sender codec 2", { senderCodec: 2 }, "BadPayload"],
           ["sender codec 7", { senderCodec: 7 }, "BadPayload"],
           ["an empty sender", { sender: "0x" }, "BadPayload"],
-          ["a sender of 1025 bytes", { sender: `0x${"ab".repeat(1025)}` }, "BadPayload"],
+          ["a sender of 49 bytes", { sender: `0x0401${"ab".repeat(47)}` }, "BadPayload"],
+          ["a sender of 51 bytes", { sender: `0x0401${"ab".repeat(49)}` }, "BadPayload"],
+          ...["0201", "0400", "0501", "0c01", "1401", "1c00", "2401"].map((prefix) =>
+            [`invalid sender prefix ${prefix}`, { sender: `0x${prefix}${"ab".repeat(48)}` }, "BadPayload"]),
+
           ["a sender length one above its bytes", { senderLen: ethers.dataLength(sender) + 1 }, "BadPayload"],
           ["a sender length one below its bytes", { senderLen: ethers.dataLength(sender) - 1 }, "BadPayload"],
           ["recipient codec 3", { recipientCodec: 3 }, "BadPayload"],
@@ -1649,8 +1653,8 @@ for (const hardfork of HARDFORKS) {
         };
         const truncated = [ethers.dataLength(whole.payload) - 1, 58, 0].map(truncate);
         const accepted = [
-          transferOf(ctx, { nonce: 300, overrides: { sender: "0x01" } }),
-          transferOf(ctx, { nonce: 301, overrides: { sender: `0x${"cd".repeat(1024)}` } }),
+          transferOf(ctx, { nonce: 300, overrides: { sender: `0x0c00${"cd".repeat(48)}` } }),
+          transferOf(ctx, { nonce: 301, overrides: { sender: `0x1400${"cd".repeat(48)}` } }),
           transferOf(ctx, { nonce: 302, amount: 1n }),
         ];
         const aboveCap = transferOf(ctx, { nonce: 303, amount: U128_MAX });
@@ -2054,8 +2058,8 @@ for (const hardfork of HARDFORKS) {
         assertLogs(ctx, ok(ctx, await burn(ctx, 6, UNIT, 0n)), burnOf(second, UNIT, 0n).logs, "another sender");
         refused(ctx, await burn(ctx, 6, UNIT, 0n), "BadNonce", [1n], "another sender, replayed");
 
-        // Recipient lengths 1..=1024, the bytes themselves are not judged.
-        const recipients = ["0x7f", `0x${"00".repeat(32)}`, `0x${"ee".repeat(33)}`, `0x${"ee".repeat(1024)}`];
+        // Codec 3 checks structure, including single-key curves outside the current registry.
+        const recipients = ["0401", "04ff", "0c00", "1400"].map((prefix) => `0x${prefix}${"ee".repeat(48)}`);
         for (const [index, tairaRecipient] of recipients.entries()) {
           const nonce = 1n + BigInt(index);
           const expected = burnOf(sender, 1n, nonce, tairaRecipient);
@@ -2068,7 +2072,10 @@ for (const hardfork of HARDFORKS) {
         const unpadded = { padding: "0x" };
         for (const [where, data, error] of [
           ["an empty recipient", transferCalldata("0x", 1n, 5n), "NonCanonicalCalldata"],
-          ["a recipient of 1025 bytes", transferCalldata(`0x${"ee".repeat(1025)}`, 1n, 5n), "NonCanonicalCalldata"],
+          ["a recipient of 49 bytes", transferCalldata(ethers.dataSlice(TAIRA_RECIPIENT, 0, 49), 1n, 5n), "NonCanonicalCalldata"],
+          ["a recipient of 51 bytes", transferCalldata(TAIRA_RECIPIENT + "ee", 1n, 5n), "NonCanonicalCalldata"],
+          ...["0201", "0400", "0501", "0c01", "1401", "1c00", "2401"].map((prefix) =>
+            [`invalid recipient prefix ${prefix}`, transferCalldata(`0x${prefix}${"ee".repeat(48)}`, 1n, 5n), "NonCanonicalCalldata"]),
           [
             "the recipient one word further",
             transferCalldata(TAIRA_RECIPIENT, 1n, 5n, { offset: 0x80, inserted: [m.word(0)] }),
@@ -2082,17 +2089,17 @@ for (const hardfork of HARDFORKS) {
           ],
           [
             "a nonzero last padding byte",
-            transferCalldata(TAIRA_RECIPIENT, 1n, 5n, { padding: `0x${"00".repeat(29)}01` }),
+            transferCalldata(TAIRA_RECIPIENT, 1n, 5n, { padding: `0x${"00".repeat(13)}01` }),
             "NonCanonicalCalldata",
           ],
           [
             "a nonzero first padding byte",
-            transferCalldata(TAIRA_RECIPIENT, 1n, 5n, { padding: `0x01${"00".repeat(29)}` }),
+            transferCalldata(TAIRA_RECIPIENT, 1n, 5n, { padding: `0x01${"00".repeat(13)}` }),
             "NonCanonicalCalldata",
           ],
           [
             "a length one below the bytes",
-            transferCalldata(TAIRA_RECIPIENT, 1n, 5n, { length: 33 }),
+            transferCalldata(TAIRA_RECIPIENT, 1n, 5n, { length: 49 }),
             "NonCanonicalCalldata",
           ],
           ["no padding", transferCalldata(TAIRA_RECIPIENT, 1n, 5n, unpadded), "NonCanonicalCalldata"],

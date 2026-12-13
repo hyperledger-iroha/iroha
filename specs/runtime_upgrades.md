@@ -614,12 +614,15 @@ The checkpoint policy and the two certified facts about a root's history are com
 - **Boundaries.** `world.runtime_boundaries` holds the adoption anchor and the startup floors,
   keyed by height, as storage of the lifecycle addition. Only the addition's two instructions
   write it and activation starts it empty, so nothing a root committed before it activated the
-  lifecycle State is ever read as a boundary. Every validator's statement is the authority of a
-  record, so any account relays one.
+  lifecycle State is ever read as a boundary. Any account may relay a record carrying every
+  validator’s statement. An anchor also requires the committed approval.
   - `RatifyRuntimeAdoptionAnchorV1 { anchor }` commits the `AdoptionRecordV1` with one statement
     of it from every validator. The root holds no boundary yet, and the record names this
     network and the block the chain committed at its height. A ratified anchor never changes.
-    `authorization` is zero for a network whose node configuration authorized the adoption.
+    The complete record must match the canonical committed parameter
+    `runtime_adoption_approval_v1` when validators sign and again at ratification.
+    Its nonzero `authorization` binds the reviewed import evidence. The local
+    configuration identifies a block and cannot authorize adoption.
   - `RaiseRuntimeStartupFloorV1 { floor, attestations }` commits a floor. A raise needs the
     committed policy, names the block the chain committed at its height, and lies above the
     latest floor and the anchor. The kernel, not the relayer, sets the time the floor comes into

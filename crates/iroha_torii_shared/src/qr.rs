@@ -15,6 +15,10 @@ use std::{
 };
 const MIN_VERSION: u8 = 1;
 const MAX_VERSION: u8 = 40;
+// ECI assignment 26 is UTF-8. Account addresses include half-width kana, so
+// readers must not have to guess between Shift JIS and UTF-8.
+const UTF8_ECI: u32 = (0b0111 << 8) | 26;
+const UTF8_ECI_BITS: usize = 12;
 const MODE_BYTE: u32 = 0b0100;
 const QUIET_ZONE_MODULES: u32 = 4;
 const PAD_CODEWORDS: [u8; 2] = [0xEC, 0x11];
@@ -174,8 +178,20 @@ impl QrCode {
     /// Returns [`QrError`] when `data` cannot fit in a supported QR Code version or an internal
     /// QR table invariant is violated.
     pub fn with_error_correction_level(data: &[u8], level: EcLevel) -> Result<Self, QrError> {
-        let version = choose_version(data.len(), level)?;
-        let data_codewords = encode_data_codewords(data, version, level)?;
+        Self::encode(data, level, false)
+    }
+
+    /// Encode text with an explicit UTF-8 ECI segment followed by one byte segment.
+    ///
+    /// # Errors
+    /// Returns an error if the tagged text exceeds the symbol capacity.
+    pub fn utf8(text: &str, level: EcLevel) -> Result<Self, QrError> {
+        Self::encode(text.as_bytes(), level, true)
+    }
+
+    fn encode(data: &[u8], level: EcLevel, utf8: bool) -> Result<Self, QrError> {
+        let version = choose_version(data.len(), level, utf8)?;
+        let data_codewords = encode_data_codewords(data, version, level, utf8)?;
         let codewords = add_error_correction_and_interleave(&data_codewords, version, level)?;
         let mut base = Self::blank(version);
         base.draw_function_patterns();
@@ -500,19 +516,27 @@ impl QrCode {
         k * 10
     }
 }
-fn choose_version(data_len: usize, level: EcLevel) -> Result<u8, QrError> {
+fn choose_version(data_len: usize, level: EcLevel, utf8: bool) -> Result<u8, QrError> {
     for version in MIN_VERSION..=MAX_VERSION {
         let capacity_bits = usize::from(num_data_codewords(version, level)) * 8;
-        let required_bits = 4 + char_count_bits(version) + data_len * 8;
-        if required_bits <= capacity_bits {
+        let header = 4 + char_count_bits(version) + if utf8 { UTF8_ECI_BITS } else { 0 };
+        if data_len <= (capacity_bits - header) / 8 {
             return Ok(version);
         }
     }
     Err(QrError::DataTooLong { bytes: data_len })
 }
-fn encode_data_codewords(data: &[u8], version: u8, level: EcLevel) -> Result<Vec<u8>, QrError> {
+fn encode_data_codewords(
+    data: &[u8],
+    version: u8,
+    level: EcLevel,
+    utf8: bool,
+) -> Result<Vec<u8>, QrError> {
     let capacity_bits = usize::from(num_data_codewords(version, level)) * 8;
     let mut bits = BitBuffer::default();
+    if utf8 {
+        bits.append_bits(UTF8_ECI, UTF8_ECI_BITS);
+    }
     bits.append_bits(MODE_BYTE, 4);
     bits.append_bits(data.len() as u32, char_count_bits(version));
     for &byte in data {
@@ -711,6 +735,21 @@ mod tests {
 
     use super::*;
     #[test]
+    fn text_declares_utf8_and_accounts_for_the_tag_at_capacity() {
+        let encoded = encode_data_codewords("ヰ".as_bytes(), 1, EcLevel::M, true).unwrap();
+        assert_eq!(&encoded[..6], &[0x71, 0xa4, 3, 0xe3, 0x83, 0xb0]);
+        assert_eq!(
+            QrCode::utf8(&"a".repeat(13), EcLevel::M).unwrap().version(),
+            1
+        );
+        assert_eq!(
+            QrCode::utf8(&"a".repeat(14), EcLevel::M).unwrap().version(),
+            2
+        );
+        assert_eq!(QrCode::new(&[0xff; 14]).unwrap().version(), 1);
+        assert!(QrCode::utf8(&"a".repeat(2331), EcLevel::M).is_err());
+    }
+    #[test]
     fn encodes_basic_payload() {
         let code = QrCode::new(b"iroha").expect("qr");
         assert_eq!(code.version(), 1);
@@ -838,8 +877,8 @@ mod tests {
                     );
                 }
                 let literal = literal.as_str();
-                let code = QrCode::with_error_correction_level(literal.as_bytes(), EcLevel::M)
-                    .expect("an I105 literal fits a QR symbol");
+                let code =
+                    QrCode::utf8(literal, EcLevel::M).expect("an I105 literal fits a QR symbol");
                 assert_eq!(
                     u64::from(code.version()),
                     expected_version,
@@ -919,7 +958,7 @@ mod tests {
     #[test]
     fn account_id_literals_stay_within_version_ten() {
         for (utf8_bytes, version) in [(69, 5), (126, 8), (128, 8), (199, 10), (202, 10)] {
-            let code = QrCode::new(&vec![b'1'; utf8_bytes]).expect("qr");
+            let code = QrCode::utf8(&"1".repeat(utf8_bytes), EcLevel::M).expect("qr");
             assert_eq!(code.version(), version, "{utf8_bytes} bytes");
         }
     }

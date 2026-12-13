@@ -549,10 +549,16 @@ public sealed partial class ToriiClient : IDisposable
         CancellationToken cancellationToken = default)
     {
         var encodedAccountId = EncodeIdentifierPathSegment(accountId, nameof(accountId));
+        _ = AccountAddress.Parse(accountId);
         var response = await GetAsync<ToriiExplorerAccountQrSnapshot>(
             $"/v1/explorer/accounts/{encodedAccountId}/qr",
             cancellationToken: cancellationToken);
         ValidateExplorerAccountQrSnapshot(response, "explorer account QR response");
+        if (!string.Equals(response.CanonicalId, accountId, StringComparison.Ordinal))
+        {
+            throw new JsonException("Explorer account QR response does not match the requested account.");
+        }
+
         return response;
     }
 

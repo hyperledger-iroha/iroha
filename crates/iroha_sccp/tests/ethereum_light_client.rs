@@ -95,8 +95,9 @@ fn params() -> SccpLightClientParamsV1 {
 }
 
 fn taira_recipient() -> Vec<u8> {
-    let mut bytes = vec![0x02, 0x01, 0x20];
+    let mut bytes = vec![0x04, 0x01];
     bytes.extend_from_slice(&keccak256(&[b"SCCP/FIXTURE/TAIRA/V1", &[1]]));
+    bytes.extend_from_slice(&keccak256(&[b"SCCP/FIXTURE/TAIRA/V1", &[1, 1]])[..16]);
     bytes
 }
 

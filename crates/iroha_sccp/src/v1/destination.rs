@@ -111,8 +111,7 @@ use super::{
         signer_ys, successor_keys_match,
     },
     constants::{
-        MAX_BLOCK_LEAVES, MAX_TAIRA_ACCOUNT_BYTES, MAX_VOID_FROZEN_RANGE_EVM,
-        MAX_VOID_FROZEN_RANGE_TON,
+        MAX_BLOCK_LEAVES, MAX_VOID_FROZEN_RANGE_EVM, MAX_VOID_FROZEN_RANGE_TON, TAIRA_ACCOUNT_BYTES,
     },
     control::{
         ControlLeafV1, applied_fast_pause_until_ms, check_control_constraints,
@@ -1619,13 +1618,13 @@ pub const fn next_source_nonce(stored: u64, expected: u64) -> Result<u64, Destin
 /// Admit a TON burn's exact wrapper and complete recipient before any debit or forwarding.
 ///
 /// The wrapper is exactly the 32-bit `sccp_burn_to_taira` opcode and one reference. Its
-/// recipient is an ordinary canonical snake of 1..=1024 bytes (§5.3.2, §5.3.4). The ordinary
+/// recipient is an ordinary canonical snake of 50 account bytes (§5.3.2, §5.3.4). The ordinary
 /// [`Cell`] type and [`super::ton_cell::cell_from_boc`] reject exotic wrappers and children;
 /// an opaque reference is refused because its admission cannot be verified.
 ///
 /// # Errors
 /// `BadBurnPayload` for an absent wrapper or wrong opcode, `BadSnake` for malformed or
-/// unavailable cells, and `BadRecipient` for a recipient exceeding 1024 bytes.
+/// unavailable cells, and `BadRecipient` for a malformed account commitment.
 pub fn check_ton_burn_payload(payload: Option<&Cell>) -> Result<Vec<u8>, DestinationError> {
     let payload = payload.ok_or(DestinationError::BadBurnPayload)?;
     if payload.bit_len() != 32 || payload.refs().len() != 1 {
@@ -1635,10 +1634,14 @@ pub fn check_ton_burn_payload(payload: Option<&Cell>) -> Result<Vec<u8>, Destina
         return Err(DestinationError::BadBurnPayload);
     }
     let recipient = payload.refs()[0].cell().ok_or(DestinationError::BadSnake)?;
-    parse_snake_bytes(recipient, MAX_TAIRA_ACCOUNT_BYTES).map_err(|error| match error {
+    let bytes = parse_snake_bytes(recipient, TAIRA_ACCOUNT_BYTES).map_err(|error| match error {
         TonCellError::SnakeTooLong => DestinationError::BadRecipient,
         _ => DestinationError::BadSnake,
-    })
+    })?;
+    if !super::payload::is_valid_account(super::constants::CODEC_TAIRA_ACCOUNT, &bytes) {
+        return Err(DestinationError::BadRecipient);
+    }
+    Ok(bytes)
 }
 
 /// The last nonce of a `voidFrozen` range, when the range is valid (§5.1.8): `1 ≤ count ≤`
@@ -2158,7 +2161,7 @@ mod tests {
         deadline_ms: u64,
         recipient: &[u8],
     ) -> SccpTransferPayloadV1 {
-        let sender = [&[0x01][..], &[0x5a; 33]].concat();
+        let sender = [&[0x04, 0x01][..], &[0x5a; 48]].concat();
         SccpTransferPayloadV1::outbound(
             target,
             nonce,
@@ -4449,7 +4452,7 @@ mod tests {
                 bad_payload,
             ),
             (
-                SccpTransferPayloadV1::inbound(eth, 9, 1, 5, RECIPIENT.to_vec(), vec![0x01; 34])
+                SccpTransferPayloadV1::inbound(eth, 9, 1, 5, RECIPIENT.to_vec(), vec![4; 50])
                     .unwrap()
                     .encode()
                     .unwrap(),
@@ -5223,8 +5226,9 @@ mod tests {
                 .unwrap()
                 .build()
         };
-        for len in [1, 127, 128, MAX_TAIRA_ACCOUNT_BYTES] {
-            let recipient = vec![0x42; len];
+        for prefix in [[4, 1], [12, 0], [20, 0]] {
+            let mut recipient = vec![0x42; TAIRA_ACCOUNT_BYTES];
+            recipient[..2].copy_from_slice(&prefix);
             let payload = burn_to_taira_payload(&recipient).unwrap();
             assert_eq!(check_ton_burn_payload(Some(&payload)), Ok(recipient));
         }
@@ -5232,7 +5236,7 @@ mod tests {
             check_ton_burn_payload(None),
             Err(DestinationError::BadBurnPayload)
         );
-        for len in [MAX_TAIRA_ACCOUNT_BYTES + 1, 12_700] {
+        for len in [1, 49, 50, 51, 127, 12_700] {
             let payload = wrap(snake_bytes(&vec![0x42; len]).unwrap());
             assert_eq!(
                 check_ton_burn_payload(Some(&payload)),
@@ -5266,13 +5270,17 @@ mod tests {
             short_continuation,
             non_byte,
             two_refs,
-            opaque,
         ] {
             assert_eq!(
                 check_ton_burn_payload(Some(&wrap(recipient))),
                 Err(DestinationError::BadSnake)
             );
         }
+        // The first chunk already proves the length invalid without resolving the child.
+        assert_eq!(
+            check_ton_burn_payload(Some(&wrap(opaque))),
+            Err(DestinationError::BadRecipient)
+        );
         let wrong_op = CellBuilder::new()
             .store_uint(0, 32)
             .unwrap()

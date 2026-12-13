@@ -196,10 +196,29 @@ def test_format_and_version_words_match_the_standard():
     assert [qr.raw_codeword_count(version) for version in (1, 7, 40)] == [26, 196, 3706]
 
 
+@pytest.mark.parametrize("version,count", [(9, b"\x03"), (10, b"\x00\x03")])
+def test_utf8_eci_and_byte_segment_are_the_entire_payload(version, count):
+    body = "ア".encode("utf-8")
+    segment = b"\x71\xa4" + count + body
+    assert qr._account_segment(segment, version) == body
+    assert qr._account_segment(segment + bytes.fromhex("00ec11ec"), version) == body
+    for malformed in (
+        b"\x40" + count + body,  # missing ECI
+        b"\x71\x94" + count + body,  # another character set
+        segment[:-1],
+        segment[:-1] + b"\xff",
+        segment + b"\x40",
+        segment + b"\x00\x11",
+    ):
+        with pytest.raises(qr.QrReadError):
+            qr._account_segment(malformed, version)
+
+
 def test_block_tables_fill_every_version_exactly():
     # Level M data capacity in bytes for byte mode, versions 1 to 10 (ISO/IEC 18004 table 7).
     expected = [14, 26, 42, 62, 84, 106, 122, 152, 180, 213]
     capacities = []
+    text_capacities = []
     for version in range(1, 41):
         for level in "LMQH":
             blocks = qr.ERROR_CORRECTION_BLOCKS[level][version]
@@ -209,7 +228,9 @@ def test_block_tables_fill_every_version_exactly():
             if level == "M" and version <= 10:
                 count_bits = 8 if version <= 9 else 16
                 capacities.append((data * 8 - 4 - count_bits) // 8)
+                text_capacities.append((data * 8 - 16 - count_bits) // 8)
     assert capacities == expected
+    assert text_capacities == [value - 1 for value in expected]
 
 
 def test_endpoint_response_is_checked_against_its_own_fields():

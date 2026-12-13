@@ -581,7 +581,7 @@ mod tests {
                 1,
                 900,
                 amount,
-                vec![1; 32],
+                sent.sender.id_bytes().as_bytes().to_vec(),
                 sent.recipient.clone(),
             )
             .unwrap()

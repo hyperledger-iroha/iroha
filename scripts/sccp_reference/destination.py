@@ -26,7 +26,7 @@ fixture row: `AlreadyConsumed` stands for the bucket's `sccp_already_consumed` o
 harness never sends, since one `sccp_checkpoint` message carries one certificate.
 
 `check_ton_burn_payload` separately models the exact ordinary burn wrapper and
-the entire canonical 1..=1024-byte recipient snake admitted by wallet and minter
+the entire canonical 50-byte account admitted by wallet and minter
 before any debit or forwarding. Balances and asynchronous burns remain covered
 by the Acton harness.
 
@@ -227,7 +227,7 @@ def check_ton_burn_payload(payload: TonCell | None) -> bytes:
     """Validate the full §5.3 burn input before debit or forwarding.
 
     Missing payload or wrong opcode: BadBurnPayload. Exotic/nonexact wrapper,
-    empty or noncanonical/exotic snake: BadSnake. Above 1024 bytes: BadRecipient.
+    empty or noncanonical/exotic snake: BadSnake. Malformed account: BadRecipient.
     No cell is automatically loaded or resolved as a library reference.
     """
     if payload is None:

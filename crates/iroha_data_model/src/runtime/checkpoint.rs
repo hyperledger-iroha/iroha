@@ -19,8 +19,8 @@
 //!   checkpoint policy's notice after the block that raises it. The floor only moves forward,
 //!   and only to a checkpoint that policy calls recoverable.
 //!
-//! The statements are the authority: any account relays a record that carries all of them, and
-//! the instruction that commits it checks everything committed State can decide: the network,
+//! Any account can relay a record with every statement. Adoption also requires an exact match
+//! to the committed governance approval. The executing instruction checks the network,
 //! the committed block hash at the named height, the transition rules and the all-`n` coverage
 //! of the current committee. What State cannot decide, the validators vouch for: each node signs
 //! a record only after checking it against its own store (`iroha_core::runtime::checkpoint`).
@@ -78,6 +78,9 @@ pub struct StartupFloorV1 {
 /// A record, a statement or a transition that breaks the rules of this module.
 #[derive(Debug, thiserror::Error)]
 pub enum CheckpointError {
+    /// The anchor names no authorizing evidence.
+    #[error("an adoption requires a nonzero governance evidence digest")]
+    MissingAuthorization,
     /// The record names another network.
     #[error("the record belongs to another network")]
     Network,
@@ -320,6 +323,9 @@ impl RuntimeAdoptionAnchorV1 {
         }
         if self.record.network != *network {
             return Err(CheckpointError::Network);
+        }
+        if self.record.authorization == [0; 32] {
+            return Err(CheckpointError::MissingAuthorization);
         }
         committed_block(
             self.record.height,

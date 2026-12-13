@@ -52,19 +52,13 @@ fun expectBurnRefused(env: Env, res: SendResultList, owner: address, exitCode: i
 
 /// Expected `(payload cell hash, message id)` of a burn.
 fun expectedBurn(env: Env, nonce: int, amount: int, owner: address, recipient: cell): (int, int) {
-    val (chunks, len) = sccpParseSnakeBytes(
-        recipient,
-        SCCP_MAX_TAIRA_ACCOUNT_BYTES,
-        SccpErrors.BadRecipient,
-    );
     val payload = sccpBuildOutboundPayload(
         mainnetProfile(),
         nonce,
         TEST_REVISION,
         amount,
         owner.accountId(),
-        chunks,
-        len,
+        recipient.beginParse(),
     );
     return (
         payload.cell.hash(),
@@ -122,11 +116,11 @@ get fun `test burn emits the transfer event with a sequential nonce`() {
     expect(state.totalSupply).toEqual(7000);
 }
 
-get fun `test maximal recipient and payload`() {
+get fun `test fixed-width protocol recipient and payload`() {
     val env = setupEnv();
     val alice = testing.treasury("alice").address;
     finalizeOk(env, 0, 10, alice);
-    val recipient = snakeOfLength(1024);
+    val recipient = tairaAccount(0x1400);
     val res = sendBurn(env, alice, 10, recipient, burnValue(env, alice));
     expect(res).toHaveSuccessfulTx<BurnNotificationForMinter>({ to: env.minter.address });
     val event = res
@@ -138,7 +132,7 @@ get fun `test maximal recipient and payload`() {
         SCCP_MAX_PAYLOAD_BYTES,
         SccpErrors.BadPayload,
     );
-    expect(len).toEqual(1138);
+    expect(len).toEqual(164);
     expect(jettonBalanceOf(env, alice)).toEqual(0);
     val state = env.minter.getSccpState();
     expect(state.totalSupply).toEqual(0);
@@ -318,7 +312,7 @@ get fun `test the ton-testnet to Taira payload vector of the fixture is what a t
     tail.skipBits(tail.remainingBitsCount() - SCCP_ROUTE_ID_TON_TESTNET_LEN * 8);
     expect(tail.loadUint(SCCP_ROUTE_ID_TON_TESTNET_LEN * 8)).toEqual(SCCP_ROUTE_ID_TON_TESTNET);
     // 8 bytes longer than the ton-mainnet payload of the same sender and recipient
-    expect(total).toEqual(98 + 35 + 3 + SCCP_ROUTE_ID_TON_TESTNET_LEN);
+    expect(total).toEqual(98 + 50 + 3 + SCCP_ROUTE_ID_TON_TESTNET_LEN);
     // the same payload hash on the ton-mainnet lane is another message id
     expect(
         sccpOutboundMessageId(mainnetProfile(), env.networkId, VEC_TESTNET_OUTBOUND_PAYLOAD_HASH) ==
@@ -353,7 +347,7 @@ get fun `test plain burns and foreign custom payloads are rejected by the wallet
         1,
         10,
         alice,
-        beginCell().storeUint(0x12345678, 32).storeRef(snakeOfLength(4)).endCell(),
+        beginCell().storeUint(0x12345678, 32).storeRef(tairaAccount()).endCell(),
         { value: burnValue(env, alice), bounce: true },
     );
     expect(
@@ -364,17 +358,17 @@ get fun `test plain burns and foreign custom payloads are rejected by the wallet
         1,
         10,
         alice,
-        beginCell().storeUint(0x53434254, 32).storeRef(snakeOfLength(4)).storeUint(1, 1).endCell(),
+        beginCell().storeUint(0x53434254, 32).storeRef(tairaAccount()).storeUint(1, 1).endCell(),
         { value: burnValue(env, alice), bounce: true },
     );
     expect(
         trailing,
     ).toHaveFailedTx<AskToBurn>({ to: wallet.address, exitCode: SccpErrors.BadSnake as int });
-    val zero = sendBurn(env, alice, 0, snakeOfLength(4), burnValue(env, alice));
+    val zero = sendBurn(env, alice, 0, tairaAccount(), burnValue(env, alice));
     expect(
         zero,
     ).toHaveFailedTx<AskToBurn>({ to: wallet.address, exitCode: SccpErrors.BadAmount as int });
-    val poor = sendBurn(env, alice, 10, snakeOfLength(4), burnValue(env, alice) - 1);
+    val poor = sendBurn(env, alice, 10, tairaAccount(), burnValue(env, alice) - 1);
     expect(
         poor,
     ).toHaveFailedTx<AskToBurn>({ to: wallet.address, exitCode: SccpErrors.NotEnoughValue as int });
@@ -384,7 +378,7 @@ get fun `test plain burns and foreign custom payloads are rejected by the wallet
         1,
         10,
         stranger,
-        (SccpBurnToTaira { recipient: snakeOfLength(4) }).toCell(),
+        (SccpBurnToTaira { recipient: tairaAccount() }).toCell(),
         { value: burnValue(env, alice), bounce: true },
     );
     expect(
@@ -398,9 +392,17 @@ get fun `test malformed recipients are refused before the wallet debits or forwa
     val alice = testing.treasury("alice").address;
     finalizeOk(env, 0, 100, alice);
     // a published library with a canonical recipient is still not canonical
-    testing.registerLibrary(snakeOfLength(4));
+    testing.registerLibrary(tairaAccount());
     val recipients: array<[cell, int]> = [
-        [snakeOfLength(1025), SccpErrors.BadRecipient as int],
+        [snakeOfLength(49), SccpErrors.BadRecipient as int],
+        [snakeOfLength(51), SccpErrors.BadRecipient as int],
+        [tairaAccount(0x0201), SccpErrors.BadRecipient as int],
+        [tairaAccount(0x0400), SccpErrors.BadRecipient as int],
+        [tairaAccount(0x0501), SccpErrors.BadRecipient as int],
+        [tairaAccount(0x0C01), SccpErrors.BadRecipient as int],
+        [tairaAccount(0x1401), SccpErrors.BadRecipient as int],
+        [tairaAccount(0x1C00), SccpErrors.BadRecipient as int],
+        [tairaAccount(0x2401), SccpErrors.BadRecipient as int],
         [snakeOfLength(12700), SccpErrors.BadRecipient as int],
         // no recipient byte at all
         [beginCell().endCell(), SccpErrors.BadSnake as int],
@@ -409,7 +411,7 @@ get fun `test malformed recipients are refused before the wallet debits or forwa
             beginCell().storeUint(0xAB, 8).storeRef(snakeOfLength(3)).endCell(),
             SccpErrors.BadSnake as int,
         ],
-        [snakeOfLength(4).toLibraryReference(), SccpErrors.BadSnake as int],
+        [tairaAccount().toLibraryReference(), SccpErrors.BadSnake as int],
     ];
     var i = 0;
     while (i < recipients.size()) {
@@ -454,7 +456,7 @@ get fun `test burn wrappers must be exact ordinary cells at both boundaries`() {
     val alice = testing.treasury("alice").address;
     finalizeOk(env, 0, 100, alice);
     val wallet = walletOf(env, alice);
-    val canonical = SccpBurnToTaira { recipient: snakeOfLength(4) }.toCell();
+    val canonical = SccpBurnToTaira { recipient: tairaAccount() }.toCell();
     testing.registerLibrary(canonical);
     val wrappers: array<[cell, int]> = [
         [canonical.toLibraryReference(), SccpErrors.BadSnake as int],
@@ -466,8 +468,8 @@ get fun `test burn wrappers must be exact ordinary cells at both boundaries`() {
         [
             beginCell()
                 .storeUint(0x53434254, 32)
-                .storeRef(snakeOfLength(4))
-                .storeRef(snakeOfLength(4))
+                .storeRef(tairaAccount())
+                .storeRef(tairaAccount())
                 .endCell(),
             SccpErrors.BadSnake as int,
         ],
@@ -475,12 +477,12 @@ get fun `test burn wrappers must be exact ordinary cells at both boundaries`() {
             beginCell()
                 .storeUint(0x53434254, 32)
                 .storeUint(0, 1)
-                .storeRef(snakeOfLength(4))
+                .storeRef(tairaAccount())
                 .endCell(),
             SccpErrors.BadSnake as int,
         ],
         [
-            beginCell().storeUint(0x12345678, 32).storeRef(snakeOfLength(4)).endCell(),
+            beginCell().storeUint(0x12345678, 32).storeRef(tairaAccount()).endCell(),
             SccpErrors.BadBurnPayload as int,
         ],
     ];
@@ -555,7 +557,7 @@ get fun `test owners outside workchain 0 cannot burn`() {
         }),
     );
     expect(credit).toHaveSuccessfulDeploy({ to: wallet.address });
-    val res = sendBurn(env, owner, 50, snakeOfLength(8), burnValue(env, owner));
+    val res = sendBurn(env, owner, 50, tairaAccount(), burnValue(env, owner));
     expect(res).toHaveFailedTx<BurnNotificationForMinter>({
         to: env.minter.address,
         exitCode: SccpErrors.WrongWorkchain as int,
@@ -574,7 +576,7 @@ get fun `test burn notifications from a non-wallet are rejected`() {
             1000,
             stranger,
             stranger,
-            { recipient: snakeOfLength(8) },
+            { recipient: tairaAccount() },
             { value: grams("1"), bounce: true },
         );
     expect(res).toHaveFailedTx<BurnNotificationForMinter>({ to: env
@@ -612,7 +614,7 @@ get fun `test a burn of 2^96 or more is refused by the minter`() {
     finalizeOk(env, 0, SCCP_TON_AMOUNT_LIMIT - 1, alice);
     finalizeOk(env, 1, SCCP_TON_AMOUNT_LIMIT - 1, alice);
     val held = 2 * (SCCP_TON_AMOUNT_LIMIT - 1);
-    val over = sendBurn(env, alice, SCCP_TON_AMOUNT_LIMIT, snakeOfLength(8), burnValue(env, alice));
+    val over = sendBurn(env, alice, SCCP_TON_AMOUNT_LIMIT, tairaAccount(), burnValue(env, alice));
     expectBurnRefused(env, over, alice, SccpErrors.BadAmount as int, held);
     expect(env.minter.getSccpState().outboundNonce).toEqual(0);
     // the largest amount burns
@@ -620,7 +622,7 @@ get fun `test a burn of 2^96 or more is refused by the minter`() {
         env,
         alice,
         SCCP_TON_AMOUNT_LIMIT - 1,
-        snakeOfLength(8),
+        tairaAccount(),
         burnValue(env, alice),
     );
     expect(ok).toHaveSuccessfulTx<BurnNotificationForMinter>({ to: env.minter.address });
@@ -635,7 +637,7 @@ get fun `test a burn notification requires the ton mainnet global id`() {
     val alice = testing.treasury("alice").address;
     finalizeOk(env, 0, 100, alice);
     setGlobalId(-3);
-    val res = sendBurn(env, alice, 30, snakeOfLength(8), burnValue(env, alice));
+    val res = sendBurn(env, alice, 30, tairaAccount(), burnValue(env, alice));
     expectBurnRefused(env, res, alice, SccpErrors.WrongChain as int, 100);
     var state = env.minter.getSccpState();
     expect(state.outboundNonce).toEqual(0);
@@ -651,7 +653,7 @@ get fun `test a burn notification requires the ton mainnet global id`() {
             1000,
             stranger,
             stranger,
-            { recipient: snakeOfLength(8) },
+            { recipient: tairaAccount() },
             { value: grams("1"), bounce: true },
         );
     expect(forged).toHaveFailedTx<BurnNotificationForMinter>({
@@ -659,7 +661,7 @@ get fun `test a burn notification requires the ton mainnet global id`() {
         exitCode: SccpErrors.WrongChain as int,
     });
     setGlobalId(SCCP_TON_MAINNET_GLOBAL_ID);
-    val ok = sendBurn(env, alice, 30, snakeOfLength(8), burnValue(env, alice));
+    val ok = sendBurn(env, alice, 30, tairaAccount(), burnValue(env, alice));
     expect(ok).toHaveSuccessfulTx<BurnNotificationForMinter>({ to: env.minter.address });
     state = env.minter.getSccpState();
     expect(state.outboundNonce).toEqual(1);
@@ -687,7 +689,7 @@ get fun `test burns work after the generation expired`() {
         sendFinalize(env, env.deployer, late, finalizeValue(env, 1)),
         SccpErrors.CommitteeNotAccepted,
     );
-    val res = sendBurn(env, alice, 100, snakeOfLength(8), burnValue(env, alice));
+    val res = sendBurn(env, alice, 100, tairaAccount(), burnValue(env, alice));
     expect(res).toHaveSuccessfulTx<BurnNotificationForMinter>({ to: env.minter.address });
     expect(res).toEmitExternalMessage<SccpTransferToTairaEvent>();
     val state = env.minter.getSccpState();
@@ -705,7 +707,7 @@ get fun `test burns work on a latched minter`() {
     expectOutcome(checkpointBy(env, env.committee, below, null), 0);
     expect(env.minter.getSccpState().equivocated).toBeTrue();
     // no message of a burn throws 433: holders can always leave
-    val res = sendBurn(env, alice, 40, snakeOfLength(8), burnValue(env, alice));
+    val res = sendBurn(env, alice, 40, tairaAccount(), burnValue(env, alice));
     expect(res).toHaveAllSuccessfulTxs();
     expect(res).toEmitExternalMessage<SccpTransferToTairaEvent>();
     expect(jettonBalanceOf(env, alice)).toEqual(60);
@@ -737,7 +739,7 @@ get fun `test exhausted source nonces answer BadNonce before any state change`()
     var st = minterStorage(env);
     st.outboundNonce = SCCP_MAX_U64 - 1;
     setMinterStorage(env, st);
-    val recipient = snakeOfLength(8);
+    val recipient = tairaAccount();
     val last = sendBurn(env, alice, 100, recipient, burnValue(env, alice));
     expect(last).toHaveSuccessfulTx<BurnNotificationForMinter>({ to: env.minter.address });
     val event = last
@@ -762,7 +764,7 @@ get fun `test exhausted source nonces answer BadNonce before any state change`()
     );
     expectBurnRefused(
         env,
-        sendBurn(env, alice, 900, snakeOfLength(1024), burnValue(env, alice)),
+        sendBurn(env, alice, 900, tairaAccount(), burnValue(env, alice)),
         alice,
         SccpErrors.BadNonce as int,
         900,
@@ -780,7 +782,7 @@ get fun `test exhausted source nonces answer BadNonce before any state change`()
     expect(state.totalSupply).toEqual(1400);
     expect(state.opCount).toEqual(3);
     // the recipient is still validated first, so a malformed burn keeps its own code
-    val malformed = sendBurn(env, bob, 500, snakeOfLength(1025), burnValue(env, bob));
+    val malformed = sendBurn(env, bob, 500, snakeOfLength(51), burnValue(env, bob));
     expect(malformed).toHaveFailedTx<AskToBurn>({
         to: walletOf(env, bob).address,
         exitCode: SccpErrors.BadRecipient as int,
@@ -803,11 +805,11 @@ get fun `test opCount saturates at the top of u64 under a burn`() {
     var st = minterStorage(env);
     st.opCount = SCCP_MAX_U64 - 1;
     setMinterStorage(env, st);
-    val first = sendBurn(env, alice, 10, snakeOfLength(8), burnValue(env, alice));
+    val first = sendBurn(env, alice, 10, tairaAccount(), burnValue(env, alice));
     expect(first).toHaveSuccessfulTx<BurnNotificationForMinter>({ to: env.minter.address });
     expect(env.minter.getSccpState().opCount).toEqual(SCCP_MAX_U64);
     // the burn that meets the bound still succeeds, and the counter stays
-    val second = sendBurn(env, alice, 10, snakeOfLength(8), burnValue(env, alice));
+    val second = sendBurn(env, alice, 10, tairaAccount(), burnValue(env, alice));
     expect(second).toHaveSuccessfulTx<BurnNotificationForMinter>({ to: env.minter.address });
     expect(second).toEmitExternalMessage<SccpTransferToTairaEvent>();
     val state = env.minter.getSccpState();

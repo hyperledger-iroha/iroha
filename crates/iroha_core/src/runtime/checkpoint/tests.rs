@@ -63,7 +63,7 @@ fn adoption(keys: &[KeyPair]) -> (AdoptionRecordV1, Store, UpgradeCheckpointV1) 
         imported_state_root: [3; 32],
         committee: committee_digest(&committee).unwrap(),
         selection: release_catalog().unwrap().baseline_id,
-        authorization: [0; 32],
+        authorization: [8; 32],
     };
     let store = Store {
         blocks: BTreeMap::from([(40, ([1; 32], 160_000)), (41, ([4; 32], 164_000))]),
@@ -78,14 +78,31 @@ fn adoption(keys: &[KeyPair]) -> (AdoptionRecordV1, Store, UpgradeCheckpointV1) 
     (record, store, configured)
 }
 
+fn approval(record: &AdoptionRecordV1) -> Parameters {
+    let mut parameters = Parameters::default();
+    parameters.set_parameter(iroha_data_model::parameter::Parameter::Custom(
+        record.approval_parameter().unwrap(),
+    ));
+    parameters
+}
+
 #[test]
 fn a_node_signs_an_anchor_only_if_its_store_agrees_with_every_field() {
     let keys = keys();
     let committee = committee(&keys);
     let (record, store, configured) = adoption(&keys);
+    let parameters = approval(&record);
     let sign =
         |record: &AdoptionRecordV1, store: &Store, configured: Option<&UpgradeCheckpointV1>| {
-            attest_anchor(store, &network(), configured, &committee, record, &keys[0])
+            attest_anchor(
+                store,
+                &network(),
+                configured,
+                &parameters,
+                &committee,
+                record,
+                &keys[0],
+            )
         };
     let signed = sign(&record, &store, Some(&configured)).expect("the store agrees");
     assert!(signed.verify_for(&record).is_ok());
@@ -97,6 +114,7 @@ fn a_node_signs_an_anchor_only_if_its_store_agrees_with_every_field() {
             &store,
             &network(),
             Some(&configured),
+            &parameters,
             &committee,
             &record,
             &outsider
@@ -110,13 +128,22 @@ fn a_node_signs_an_anchor_only_if_its_store_agrees_with_every_field() {
             &store,
             &elsewhere,
             Some(&configured),
+            &parameters,
             &committee,
             &record,
             &keys[0]
         ),
         Err(RecordAttestationError::Network)
     );
-    // The anchor is the checkpoint the node adopted at, which no governance record authorized.
+    assert_eq!(
+        adoption_record(
+            &store,
+            &network(),
+            Some(&configured),
+            &Parameters::default()
+        ),
+        Err(RecordAttestationError::NotApproved)
+    );
     assert_eq!(
         sign(&record, &store, None),
         Err(RecordAttestationError::NotAdopted)
@@ -131,7 +158,7 @@ fn a_node_signs_an_anchor_only_if_its_store_agrees_with_every_field() {
     authorized.authorization = [7; 32];
     assert_eq!(
         sign(&authorized, &store, Some(&configured)),
-        Err(RecordAttestationError::NotAdopted)
+        Err(RecordAttestationError::NotApproved)
     );
 
     // Every field the committed State cannot decide is checked against the node's history.
@@ -139,7 +166,15 @@ fn a_node_signs_an_anchor_only_if_its_store_agrees_with_every_field() {
         let mut changed = record;
         change(&mut changed);
         matches!(
-            sign(&changed, &store, Some(&configured)),
+            attest_anchor(
+                &store,
+                &network(),
+                Some(&configured),
+                &approval(&changed),
+                &committee,
+                &changed,
+                &keys[0]
+            ),
             Err(RecordAttestationError::History(_))
         )
     };
@@ -160,8 +195,9 @@ fn a_node_derives_the_adoption_record_from_its_own_store() {
     let keys = keys();
     let committee = committee(&keys);
     let (record, store, configured) = adoption(&keys);
+    let parameters = approval(&record);
     assert_eq!(
-        adoption_record(&store, &network(), Some(&configured)),
+        adoption_record(&store, &network(), Some(&configured), &parameters),
         Ok(record),
         "every field comes from the store, the configuration and the release"
     );
@@ -171,21 +207,22 @@ fn a_node_derives_the_adoption_record_from_its_own_store() {
             &store,
             &network(),
             Some(&configured),
+            &parameters,
             &committee,
-            &adoption_record(&store, &network(), Some(&configured)).unwrap(),
+            &adoption_record(&store, &network(), Some(&configured), &parameters).unwrap(),
             &keys[2]
         )
         .is_ok()
     );
     assert_eq!(
-        adoption_record(&store, &network(), None),
+        adoption_record(&store, &network(), None, &parameters),
         Err(RecordAttestationError::NotAdopted)
     );
     let mut another_block = configured;
     another_block.block_hash = HashOf::from_untyped_unchecked(Hash::prehashed([9; 32]));
     assert!(matches!(
-        adoption_record(&store, &network(), Some(&another_block)),
-        Err(RecordAttestationError::History(_))
+        adoption_record(&store, &network(), Some(&another_block), &parameters),
+        Err(RecordAttestationError::NotAdopted)
     ));
     // A store that does not hold the first foundation block states no record.
     let without_successor = Store {
@@ -195,7 +232,12 @@ fn a_node_derives_the_adoption_record_from_its_own_store() {
         committees: store.committees.clone(),
     };
     assert!(matches!(
-        adoption_record(&without_successor, &network(), Some(&configured)),
+        adoption_record(
+            &without_successor,
+            &network(),
+            Some(&configured),
+            &parameters
+        ),
         Err(RecordAttestationError::History(_))
     ));
 }
@@ -468,7 +510,34 @@ fn a_root_ratifies_its_anchor_once_and_raises_its_floor_above_it() {
     assert!(ratify_anchor(&mut stx, quorum).is_err());
     assert_eq!(committed_anchor(&stx.world), None);
 
+    assert!(ratify_anchor(&mut stx, anchor.clone()).is_err());
+    let approved = anchor.record.approval_parameter().unwrap();
+    assert_eq!(admit_parameter(&stx, &approved), Ok(()));
+    assert!(
+        admit_parameter(
+            &stx,
+            &chain_anchor(&keys, self::network(), &hashes)
+                .record
+                .approval_parameter()
+                .unwrap()
+        )
+        .is_err()
+    );
+    let mut different = anchor.record;
+    different.authorization[0] ^= 1;
+    stx.world
+        .set_parameter_for_testing(iroha_data_model::parameter::Parameter::Custom(
+            different.approval_parameter().unwrap(),
+        ))
+        .unwrap();
+    assert!(ratify_anchor(&mut stx, anchor.clone()).is_err());
+    stx.world
+        .set_parameter_for_testing(iroha_data_model::parameter::Parameter::Custom(
+            approved.clone(),
+        ))
+        .unwrap();
     ratify_anchor(&mut stx, anchor.clone()).expect("ratify");
+    assert!(admit_parameter(&stx, &approved).is_err());
     assert_eq!(committed_anchor(&stx.world), Some(anchor.clone()));
     assert_eq!(history_boundary(&stx.world, now), boundary(4, &hashes));
     let reason = ratify_anchor(&mut stx, anchor.clone()).expect_err("ratified once");

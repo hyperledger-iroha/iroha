@@ -9,10 +9,59 @@
 
 use std::collections::BTreeSet;
 
+use crate::parameter::{CustomParameter, CustomParameterId};
 use iroha_crypto::{PrivateKey, PublicKey, Signature};
+use iroha_primitives::json::Json;
 use norito::codec::{Decode, Encode};
 
 use super::lifecycle::{AdoptionRecordV1, LifecycleSignatureError, committee_digest};
+
+impl AdoptionRecordV1 {
+    /// Governance commits the exact record validators may attest, including both
+    /// certified roots and the evidence digest. A checkpoint setting supplies no approval.
+    #[must_use]
+    pub fn approval_parameter_id() -> &'static CustomParameterId {
+        static ID: std::sync::OnceLock<CustomParameterId> = std::sync::OnceLock::new();
+        ID.get_or_init(|| {
+            "runtime_adoption_approval_v1"
+                .parse()
+                .expect("static parameter id")
+        })
+    }
+
+    /// Prepare the canonical value for governance review. Creating it confers no authority.
+    ///
+    /// # Errors
+    /// A checkpoint without a predecessor, an absent evidence digest or encoding failure.
+    pub fn approval_parameter(&self) -> Result<CustomParameter, &'static str> {
+        if self.height < 2 || self.height == u64::MAX || self.authorization == [0; 32] {
+            return Err("adoption needs a checkpoint, successor and nonzero evidence digest");
+        }
+        let payload = Json::try_new(self).map_err(|_| "cannot encode adoption approval")?;
+        Ok(CustomParameter::new(
+            Self::approval_parameter_id().clone(),
+            payload,
+        ))
+    }
+
+    /// Read one bounded, canonical governance approval. Callers must authenticate
+    /// the parameter through committed State and independently verify history.
+    ///
+    /// # Errors
+    /// Another parameter, a malformed value, or any noncanonical representation.
+    pub fn from_approval_parameter(parameter: &CustomParameter) -> Result<Self, &'static str> {
+        if parameter.id() != Self::approval_parameter_id() || parameter.payload().get().len() > 2048
+        {
+            return Err("invalid adoption approval identity or size");
+        }
+        let record: Self = norito::json::from_str(parameter.payload().get())
+            .map_err(|_| "invalid adoption approval")?;
+        if record.approval_parameter()?.payload() != parameter.payload() {
+            return Err("noncanonical adoption approval");
+        }
+        Ok(record)
+    }
+}
 
 /// Signature purpose distinct from release support, the record ID, and consensus votes.
 pub const ADOPTION_ATTESTATION_DOMAIN: &[u8] = b"iroha:runtime:adoption-attestation:v1\0";

@@ -20,15 +20,11 @@ support_playbook
 
 ## Explorer helpers
 
-The Torii client now exposes the `/v1/explorer/accounts/{account_id}/qr` route
-so wallets and explorers can render canonical account QR codes without re‑implementing
-the encoder. Call
-`ToriiClient.get_explorer_account_qr_typed(account_id)`
-to receive an `ExplorerAccountQrSnapshot`, which includes the canonical I105 account id,
-the Norito literal used for the QR payload, the network prefix, error‑correction
-setting, module count, QR version, and the inline SVG rendering emitted by Torii.
-described in the ADDR‑6b roadmap item; omit it to keep the preferred i105 output
-while still matching the QR payloads used by the JS and Swift SDKs.
+`ToriiClient.get_explorer_account_qr_typed(account_id)` returns an
+`ExplorerAccountQr` with the exact I105 literal, network prefix, level M,
+rendered size, QR version and SVG from Torii. The raw mapping method
+`get_explorer_account_qr` applies the same checks. Both require an explicit
+`chain_discriminant` and reject aliases or inconsistent account metadata.
 
 ## ISO 20022 bridge helpers
 

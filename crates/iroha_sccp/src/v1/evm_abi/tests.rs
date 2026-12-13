@@ -194,7 +194,7 @@ fn every_state_changing_call_uses_its_selector() {
         void_expired_from_checkpoint_calldata(9, &checkpoint, &proof),
         void_frozen_calldata(4, 2),
         TransferToTairaCallV1 {
-            taira_recipient: vec![1],
+            taira_recipient: vec![4; 50],
             token_amount: 5,
             expected_nonce: 0,
         }
@@ -489,7 +489,7 @@ fn void_frozen_decodes_only_admitted_ranges() {
 #[test]
 fn transfer_to_taira_canonical_roundtrip_and_negatives() {
     let call = TransferToTairaCallV1 {
-        taira_recipient: vec![0xaa; 35],
+        taira_recipient: vec![4; 50],
         token_amount: 1_000_000_000,
         expected_nonce: 7,
     };
@@ -498,7 +498,7 @@ fn transfer_to_taira_canonical_roundtrip_and_negatives() {
     assert_eq!(word_hex(&data[4..], 0), format!("{:064x}", 0x60));
     assert_eq!(TransferToTairaCallV1::decode(&data), Ok(call.clone()));
     let max = TransferToTairaCallV1 {
-        taira_recipient: vec![1; 1024],
+        taira_recipient: vec![4; 50],
         token_amount: u128::MAX,
         expected_nonce: u64::MAX,
     };
@@ -542,7 +542,7 @@ fn transfer_to_taira_canonical_roundtrip_and_negatives() {
         Err(AbiError::BadRecipientLength)
     );
     let long = TransferToTairaCallV1 {
-        taira_recipient: vec![1; 1025],
+        taira_recipient: vec![4; 51],
         ..call.clone()
     };
     assert_eq!(
@@ -574,7 +574,7 @@ fn transfer_to_taira_canonical_roundtrip_and_negatives() {
 #[test]
 fn transfer_to_taira_rebuilds_the_inbound_payload() {
     let call = TransferToTairaCallV1 {
-        taira_recipient: vec![0xaa; 35],
+        taira_recipient: vec![4; 50],
         token_amount: 1_000_000_000,
         expected_nonce: 7,
     };
@@ -780,7 +780,7 @@ fn inbound_log() -> (TransferToTairaLogV1, SccpTransferPayloadV1) {
         1,
         77,
         sender.to_vec(),
-        vec![9; 40],
+        vec![4; 50],
     )
     .unwrap();
     let log = TransferToTairaLogV1 {

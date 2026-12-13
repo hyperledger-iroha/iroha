@@ -70,7 +70,7 @@ enum SccpErrors {
     UnknownCheckpoint = 411
     /// The recipient of an otherwise valid payload is not an account this
     /// minter can mint to (another workchain, a zero account id or the
-    /// minter), or the Taira recipient of a burn exceeds 1024 bytes.
+    /// minter), or the Taira recipient has invalid length, header or curve.
     BadRecipient = 412
     /// Burn amount is zero or out of range. The amount of an inbound
     /// payload is a §3.2 rule and answers `BadPayload`.

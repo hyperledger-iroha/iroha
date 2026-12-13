@@ -1297,9 +1297,9 @@ def test_op_count_saturates_at_the_u64_end():
     assert dest.void_frozen(7, 1, FROZEN)["outcome"] == "AlreadyConsumed" and dest.state.op_count == U64_MAX
 
 
-@pytest.mark.parametrize("length", [1, 126, 127, 128, 1024])
-def test_ton_burn_recipient_bound_and_canonical_wrapper(length):
-    recipient = bytes(i % 251 for i in range(length))
+@pytest.mark.parametrize("prefix", ["0401", "04ff", "0c00", "1400"])
+def test_ton_burn_recipient_bound_and_canonical_wrapper(prefix):
+    recipient = bytes.fromhex(prefix) + bytes(range(48))
     wrapper = burn_to_taira_payload(recipient)
     assert wrapper.bits == f"{TON_BURN_TO_TAIRA_OP:032b}"
     assert not wrapper.exotic and len(wrapper.refs) == 1
@@ -1309,7 +1309,7 @@ def test_ton_burn_recipient_bound_and_canonical_wrapper(length):
 
 def test_ton_burn_refuses_every_malformed_wrapper_and_recipient():
     """Wallet admission walks the entire snake before a debit or value-bearing send."""
-    good = burn_to_taira_payload(b"x")
+    good = burn_to_taira_payload(bytes([4]) * 50)
     tail = good.refs[0]
     oversized = dataclasses.replace(good, refs=(snake_bytes(bytes(12700)),))
     cases = {
@@ -1324,7 +1324,7 @@ def test_ton_burn_refuses_every_malformed_wrapper_and_recipient():
         "extra recipient bit": (dataclasses.replace(good, refs=(TonCell("0" * 9),)), "BadSnake"),
         "extra recipient ref": (dataclasses.replace(good, refs=(TonCell("0" * 1016, (tail, tail)),)), "BadSnake"),
         "exotic recipient": (dataclasses.replace(good, refs=(dataclasses.replace(tail, exotic=True),)), "BadSnake"),
-        "exotic continuation": (dataclasses.replace(good, refs=(TonCell("0" * 1016, (dataclasses.replace(tail, exotic=True),)),)), "BadSnake"),
+        "exotic continuation": (dataclasses.replace(good, refs=(TonCell("0" * 1016, (dataclasses.replace(tail, exotic=True),)),)), "BadRecipient"),
         "1025 bytes": (dataclasses.replace(good, refs=(snake_bytes(bytes(1025)),)), "BadRecipient"),
         "100 full chunks": (oversized, "BadRecipient"),
     }
@@ -1334,7 +1334,7 @@ def test_ton_burn_refuses_every_malformed_wrapper_and_recipient():
         assert refusal.value.name == expected, label
 
 
-@pytest.mark.parametrize("recipient,expected", [(b"", "BadSnake"), (bytes(1025), "BadRecipient")])
+@pytest.mark.parametrize("recipient,expected", [(b"", "BadSnake")] + [(data, "BadRecipient") for data in (bytes(1025), bytes(49), bytes(51), bytes(50), bytes([12])*50, bytes([4])+bytes(49))])
 def test_ton_burn_builder_refuses_unadmitted_recipients(recipient, expected):
     with pytest.raises(SccpError) as refusal:
         burn_to_taira_payload(recipient)
@@ -2185,7 +2185,7 @@ def test_ton_checks_the_payload_before_x_and_evm_after():
     for flavor, expected in (("evm", "UnknownCheckpoint"), ("ton", "BadPayload")):
         sim, k0, dest = _destination(flavor)
         block = sim.block(1010, T0)
-        other = outbound_payload(sim.target, 0, 2, T0 + 1000, 10**9, b"\x01" + rep(0x5A, 33), _recipient(flavor))
+        other = outbound_payload(sim.target, 0, 2, T0 + 1000, 10**9, b"\x04\x01" + rep(0x5A, 48), _recipient(flavor))
         proof = MessageProof(other, 0, [], BlockRef(1010, rep(0x01), 1))
         assert dest.finalize(("checkpoint", block.x), proof, T0)["outcome"] == expected, flavor
         assert dest.void_expired(0, ("checkpoint", block.x), proof, T0)["outcome"] == expected, flavor

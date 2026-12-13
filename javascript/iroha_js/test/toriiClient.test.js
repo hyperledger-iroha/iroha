@@ -20702,6 +20702,9 @@ test("getExplorerAccountQr reads the QR for the requested canonical account", as
   };
   assert.deepEqual(await client.getExplorerAccountQr(account, { signal }), expected);
   assert.deepEqual(await client.getExplorerAccountQr(account), expected);
+  record.network_prefix = 369;
+  await assert.rejects(() => client.getExplorerAccountQr(account), /network prefix/);
+  record.network_prefix = 753;
   record.literal = "other";
   await assert.rejects(() => client.getExplorerAccountQr(account), /does not match the requested account/);
 });
@@ -20711,6 +20714,14 @@ test("getExplorerAccountQr rejects account aliases before transport", async () =
     fetchImpl: async () => assert.fail("alias should not be sent to the account ID route"),
   });
   await assert.rejects(() => client.getExplorerAccountQr("operator@banka.universal"), /accountId/);
+});
+
+test("getExplorerAccountQr rejects another signing network before transport", async () => {
+  const client = new ToriiClient(BASE_URL, {
+    localSigningContext: new LocalSigningContext(VK_SIGNING_NETWORK_ID, 369),
+    fetchImpl: async () => assert.fail("a foreign account should never be sent"),
+  });
+  await assert.rejects(() => client.getExplorerAccountQr(FIXTURE_ALICE_ID), /network prefix/);
 });
 
 test("getExplorerAccountQr rejects non-object options", async () => {

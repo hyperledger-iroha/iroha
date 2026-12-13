@@ -40,9 +40,10 @@ use super::{
 };
 
 /// The sender of every simulated transfer: a Taira account, codec 3.
-pub const DEFAULT_SENDER: [u8; 34] = {
-    let mut sender = [0x5a; 34];
-    sender[0] = 0x01;
+pub const DEFAULT_SENDER: [u8; 50] = {
+    let mut sender = [0x5a; 50];
+    sender[0] = 0x04;
+    sender[1] = 0x01;
     sender
 };
 

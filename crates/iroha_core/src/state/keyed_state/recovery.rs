@@ -614,7 +614,7 @@ mod tests {
                         imported_state_root: [0; 32],
                         committee: [0; 32],
                         selection: runtime::release_catalog().unwrap().baseline_id,
-                        authorization: [0; 32],
+                        authorization: [8; 32],
                     },
                     attestations: Vec::new(),
                 }),

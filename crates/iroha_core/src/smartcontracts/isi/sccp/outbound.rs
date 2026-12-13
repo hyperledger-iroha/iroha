@@ -12,7 +12,7 @@ use super::{
 };
 use crate::state::{StateReadOnly, StateTransaction};
 use iroha_data_model::{
-    account::{AccountAddress, AccountId},
+    account::AccountId,
     bridge::SccpNetworkV1,
     isi::sccp::RecordSccpMessage,
     sccp::{
@@ -39,7 +39,7 @@ pub struct OutboundRecordArgsV1 {
     pub revision: u32,
     /// Amount in Taira units.
     pub amount: u128,
-    /// Taira sender; its `AccountAddress` bytes are the payload's codec-3 sender.
+    /// Taira sender; its 50 commitment bytes are the payload's codec-3 sender.
     pub sender: AccountId,
     /// Recipient bytes in the target's codec (§3.1).
     pub recipient: Vec<u8>,
@@ -62,17 +62,6 @@ pub struct PlannedOutboundV1 {
 
 fn refuse(reason: impl core::fmt::Display) -> Error {
     Error::InvariantViolation(format!("SCCP: RecordSccpMessage refused: {reason}").into())
-}
-
-/// Return the codec-3 `AccountAddress` bytes of `account` (§3.1).
-///
-/// # Errors
-///
-/// Fails when the account has no canonical address encoding.
-pub fn sender_bytes(account: &AccountId) -> Result<Vec<u8>, Error> {
-    AccountAddress::from_account_id(account)
-        .and_then(|address| address.canonical_bytes())
-        .map_err(|error| refuse(format_args!("sender has no account address: {error}")))
 }
 
 /// Check §4.4 step 5: `recipient` is valid for `network`'s codec and is not the destination
@@ -164,11 +153,7 @@ pub fn execute_record(
     }
     check_lane_amount(amount, SccpNetworkV1::SoraTaira, network)
         .map_err(|error| refuse(format_args!("amount: {error}")))?;
-    // Steps 4–5: sender and recipient.
-    let sender = sender_bytes(authority)?;
-    if sender.len() > iroha_sccp::v1::constants::MAX_TAIRA_ACCOUNT_BYTES {
-        return Err(refuse("sender address exceeds 1024 bytes"));
-    }
+    // Steps 4–5. The typed authority already holds exactly one codec-3 commitment.
     check_recipient(network, &revision.deployment, &instruction.recipient)?;
     // Step 6: supply cap.
     if revision
@@ -247,7 +232,7 @@ pub fn plan(
         args.revision,
         deadline_ms,
         args.amount,
-        sender_bytes(&args.sender)?,
+        args.sender.id_bytes().as_bytes().to_vec(),
         args.recipient.clone(),
     )
     .map_err(|error| refuse(format_args!("payload: {error}")))?;

@@ -1781,12 +1781,13 @@ public sealed partial class ToriiClientTests
     [Fact]
     public async Task GetExplorerAccountQrAsyncEncodesAccountIdAndDeserializesSvgSnapshot()
     {
+        const string account = "soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ";
         using var handler = new RecordingHandler(_ => new HttpResponseMessage(HttpStatusCode.OK)
         {
             Content = new StringContent($$"""
                 {
-                  "canonical_id": "{{ExplorerDirectoryAccountId}}",
-                  "literal": "soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ",
+                  "canonical_id": "{{account}}",
+                  "literal": "{{account}}",
                   "network_prefix": 753,
                   "error_correction": "M",
                   "modules": 192,
@@ -1797,13 +1798,72 @@ public sealed partial class ToriiClientTests
         });
 
         using var client = new ToriiClient(new Uri("https://torii.example"), new HttpClient(handler));
-        var snapshot = await client.GetExplorerAccountQrAsync("soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ", cancellationToken: TestContext.Current.CancellationToken);
+        var snapshot = await client.GetExplorerAccountQrAsync(account, cancellationToken: TestContext.Current.CancellationToken);
 
-        Assert.Equal(ExplorerDirectoryAccountId, snapshot.CanonicalId);
-        Assert.Equal("soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ", snapshot.Literal);
+        Assert.Equal(account, snapshot.CanonicalId);
+        Assert.Equal(account, snapshot.Literal);
         Assert.Equal(753, snapshot.NetworkPrefix);
         Assert.Equal("<svg/>", snapshot.Svg);
         Assert.Equal("/v1/explorer/accounts/soraQ%EF%BD%BAUS3%EF%BD%B7aa%EF%BD%B6%E3%83%B0%EF%BE%9BRk%EF%BE%83gyY%EF%BE%9AMQ%EF%BD%B1FQ3%EF%BD%B6%EF%BE%9A%EF%BE%81bPK%EF%BE%94%EF%BE%81%EF%BE%95u%EF%BE%9598FJF%EF%BD%BEz%EF%BD%BD%EF%BE%8D%EF%BE%99r4jWNK%E3%83%B0H%EF%BD%A6fA%EF%BE%92vgDDU8SJ/qr", handler.LastRequest!.RequestUri!.AbsolutePath);
+    }
+
+    [Fact]
+    public async Task GetExplorerAccountQrAsyncPreservesSharedMlDsaSvg()
+    {
+        var path = AccountIdWirePinTests.Fixture("id_commitment_qr_vectors.json");
+        using var vectors = JsonDocument.Parse(await File.ReadAllTextAsync(path, TestContext.Current.CancellationToken));
+        var sample = vectors.RootElement.GetProperty("svg_sample");
+        Assert.Equal("V3", sample.GetProperty("case_id").GetString());
+        var symbol = vectors.RootElement.GetProperty("symbols").EnumerateArray().Single(row =>
+            row.GetProperty("case_id").GetString() == "V3" && row.GetProperty("sentinel").GetString() == "sora");
+        var account = symbol.GetProperty("literal").GetString()!;
+        var body = ExplorerAccountQrJsonObject();
+        body["canonical_id"] = account;
+        body["literal"] = account;
+        body["qr_version"] = symbol.GetProperty("version").GetInt32();
+        body["svg"] = sample.GetProperty("svg").GetString();
+        using var handler = new RecordingHandler(_ => new HttpResponseMessage(HttpStatusCode.OK)
+        {
+            Content = new StringContent(body.ToJsonString()),
+        });
+        using var client = new ToriiClient(new Uri("https://torii.example"), new HttpClient(handler));
+        var qr = await client.GetExplorerAccountQrAsync(account, TestContext.Current.CancellationToken);
+        Assert.Equal(account, qr.Literal);
+        Assert.Equal(sample.GetProperty("svg").GetString(), qr.Svg);
+        Assert.Equal(symbol.GetProperty("version").GetInt32(), qr.QrVersion);
+    }
+
+    [Fact]
+    public async Task GetExplorerAccountQrAsyncRequiresTheRequestedAccount()
+    {
+        using var handler = new RecordingHandler(_ => new HttpResponseMessage(HttpStatusCode.OK)
+        {
+            Content = new StringContent(ExplorerAccountQrJsonObject().ToJsonString()),
+        });
+        using var client = new ToriiClient(new Uri("https://torii.example"), new HttpClient(handler));
+
+        await Assert.ThrowsAsync<AccountAddressException>(() => client.GetExplorerAccountQrAsync(
+            "operator@public", TestContext.Current.CancellationToken));
+        Assert.Null(handler.LastRequest);
+        var error = await Assert.ThrowsAsync<JsonException>(() => client.GetExplorerAccountQrAsync(
+            TestAccountId(0x42), TestContext.Current.CancellationToken));
+        Assert.Contains("requested account", error.Message, StringComparison.Ordinal);
+    }
+
+    [Theory]
+    [InlineData("literal", "other")]
+    [InlineData("network_prefix", 369)]
+    [InlineData("error_correction", "L")]
+    [InlineData("modules", 193)]
+    [InlineData("qr_version", 41)]
+    [InlineData("svg", "<svgx/>")]
+    [InlineData("address_format", "i105")]
+    public void AccountQrRequiresCanonicalFieldsAndMatchingMetadata(string field, object value)
+    {
+        var payload = ExplorerAccountQrJsonObject();
+        payload[field] = JsonValueForExplorer(value);
+        Assert.Throws<JsonException>(() => JsonSerializer.Deserialize<ToriiExplorerAccountQrSnapshot>(
+            payload.ToJsonString()));
     }
 
     [Fact]
@@ -19355,7 +19415,7 @@ data: {"authority":"{{{ExplorerInstructionAuthorityAccountId}}}","created_at":"2
         return new ToriiExplorerAccountQrSnapshot
         {
             CanonicalId = ExplorerDirectoryAccountId,
-            Literal = "soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ",
+            Literal = ExplorerDirectoryAccountId,
             NetworkPrefix = 753,
             ErrorCorrection = "M",
             Modules = 192,
@@ -23467,7 +23527,7 @@ data: {"authority":"{{{ExplorerInstructionAuthorityAccountId}}}","created_at":"2
         return new JsonObject
         {
             ["canonical_id"] = ExplorerDirectoryAccountId,
-            ["literal"] = "soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ",
+            ["literal"] = ExplorerDirectoryAccountId,
             ["network_prefix"] = 753,
             ["error_correction"] = "M",
             ["modules"] = 192,

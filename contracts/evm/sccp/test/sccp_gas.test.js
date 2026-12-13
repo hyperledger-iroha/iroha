@@ -67,7 +67,7 @@ const RECIPIENT = ethers.getAddress(`0x${"c1".repeat(20)}`);
 // Account 5 of every EDR test chain (`edr-provider.js`): the sender of the measured burns.
 const BURNER_INDEX = 5;
 const BURNER = ethers.getAddress("0x9965507D1a55bcC2695C58ba16FB37d819B0A4dc");
-const TAIRA_RECIPIENT = ethers.concat(["0x0102", ethers.keccak256("0x02")]); // 34 bytes
+const TAIRA_RECIPIENT = `0x0402${"ee".repeat(48)}`;
 const CERTIFICATE_TOPIC = m.iface.getEvent("SccpCertificate").topicHash;
 
 const ms = (seconds) => BigInt(seconds) * 1000n;
@@ -295,9 +295,9 @@ function checkpointUseCallsOf(profile) {
         ],
       ],
       burns: [
-        ["transferToTaira (34-byte recipient; first burn of the sender)", [TAIRA_RECIPIENT, UNIT, 0n]],
-        ["transferToTaira (34-byte recipient; later burn)", [TAIRA_RECIPIENT, UNIT, 1n]],
-        ["transferToTaira (1024-byte recipient; later burn)", [`0x${"ee".repeat(1024)}`, UNIT, 2n]],
+        ["transferToTaira (50-byte recipient; first burn of the sender)", [TAIRA_RECIPIENT, UNIT, 0n]],
+        ["transferToTaira (50-byte recipient; later burn)", [TAIRA_RECIPIENT, UNIT, 1n]],
+        ["transferToTaira (protocol recipient; later burn)", [`0x1400${"ee".repeat(48)}`, UNIT, 2n]],
       ].map(([label, args]) => [label, encode("transferToTaira", args)]),
       frozen: [
         ["voidFrozen, 1 nonce (new bitmap word)", [5000n, 1n]],

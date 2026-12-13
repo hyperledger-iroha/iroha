@@ -3,12 +3,6 @@
 
 // Account ID commitments (specs/account_id_commitment.md): every account ID is the fixed 50 bytes
 // `header · curve_id · BLAKE2b-384(preimage)` with personalization `iroha:acct:id:v1`.
-//
-// TODO(account-id cutover): this module is internal and nothing imports it yet. `AccountAddress`
-// still encodes the embedded-controller layout through the native host, which reads a numeric I105
-// sentinel under every canonical reading as the Rust owner does. At the flip (native bridge ABI 34)
-// account IDs move to `AccountIdBytes`, it is exported with types, and the account-ID owner module
-// (`accountId.js`) reads the class from these bytes.
 
 import { blake2b } from "@noble/hashes/blake2.js";
 

@@ -14,6 +14,7 @@ def feesId : String := "root_fees_v1"
 def codeCapId : String := "max_contract_code_bytes"
 def childId : String := "runtime_child_foundation_v1"
 def candidateId : String := "parliament_candidate_testing_v1"
+def approvalId : String := "runtime_adoption_approval_v1"
 def checkpointId : String := "runtime_checkpoint_policy_v1"
 def operatorId : String := "sccp_test_network_operator"
 
@@ -64,6 +65,9 @@ def classGuards (e : Env) (a : AccountId) (id : String) (p : Nat) (s : State) : 
    (id != candidateId || (!s.callback && (s.custom candidateId).isNone && s.candidate == some (p, a)), .unauthorized),
    (id != childId || !s.childFounded || s.genesisChild == some p, .policy),
    (!policyIds.contains id || e.policyOk id p, .malformed),
+   -- Canonical nonzero adoption evidence and a prior block on the current unanchored chain.
+   -- The state-dependent history and network checks are part of typedOk below.
+   (id != approvalId || e.policyOk id p, .malformed),
    (id != checkpointId || !s.lifecycleInstalled || e.policyOk id p, .malformed),
    (!s.recognized.contains id || e.policyOk id p, .malformed),
    (e.typedOk id s (s.custom id) p, .policy),

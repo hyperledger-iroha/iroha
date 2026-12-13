@@ -48,7 +48,7 @@ theorem step_hist {c : Crypto} {w w' : World State} (sh : Shape w.fam.boundaries
     hist w.fam.nowMs w.fam.boundaries ≤ hist w'.fam.nowMs w'.fam.boundaries := by
   cases st with
   | ratify h =>
-    obtain ⟨e, _, _, _, _, rfl⟩ := (ratify_ok ..).1 h
+    obtain ⟨e, _, _, _, _, _, _, rfl⟩ := (ratify_ok ..).1 h
     rw [e]; exact Nat.zero_le _
   | @raise w' a f ss h =>
     obtain ⟨⟨p, ok⟩, rfl⟩ := (raise_ok ..).1 h
@@ -145,6 +145,9 @@ theorem raise_strict {c a f ss} {w w' : World State} (sh : Shape w.fam.boundarie
 
 isi "iroha.runtime.boundary.anchor.v1" where
   rust := ["crates/iroha_core/src/smartcontracts/isi/runtime_boundary.rs::impl Execute for RatifyRuntimeAdoptionAnchorV1 {",
+    "crates/iroha_core/src/runtime/checkpoint.rs::fn approved_record(",
+    "crates/iroha_data_model/src/runtime/adoption.rs::pub fn from_approval_parameter(",
+    "crates/iroha_data_model/src/runtime/adoption.rs::pub fn approval_parameter(",
     "crates/iroha_core/src/runtime/checkpoint.rs::pub(crate) fn ratify_anchor(",
     "crates/iroha_core/src/runtime/checkpoint.rs::fn committed_chain<'a>(",
     "crates/iroha_data_model/src/runtime/checkpoint.rs::pub fn check_ratification(",
@@ -153,7 +156,7 @@ isi "iroha.runtime.boundary.anchor.v1" where
   model := ratify
   characterization := [ratify_ok]
   effects := [ratify_within]
-  authority := [ratify_authority, ratify_permissionless]
+  authority := [ratify_approved, ratify_authority, ratify_permissionless]
   invariant := [ratify_once, ratify_shape]
 
 isi "iroha.runtime.boundary.floor.v1" where

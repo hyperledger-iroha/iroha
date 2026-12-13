@@ -1,33 +1,39 @@
 package org.hyperledger.iroha.sdk.explorer
 
-/** Immutable view over `/v1/explorer/accounts/{account_id}/qr` responses. */
-class ExplorerAccountQrSnapshot(
-    canonicalId: String,
-    literal: String,
-    addressFormat: String,
-    networkPrefix: Int,
-    modules: Int,
-    qrVersion: Int,
-    errorCorrection: String,
-    svg: String,
+import org.hyperledger.iroha.sdk.address.AccountAddress
+import org.hyperledger.iroha.sdk.client.JsonParser
+
+/** Torii's QR metadata bound to the requested canonical I105 account. */
+class ExplorerAccountQrSnapshot private constructor(
+    @JvmField val canonicalId: String,
+    @JvmField val literal: String,
+    @JvmField val networkPrefix: Int,
+    @JvmField val modules: Int,
+    @JvmField val qrVersion: Int,
+    @JvmField val errorCorrection: String,
+    @JvmField val svg: String,
 ) {
-    @JvmField val canonicalId: String = requireNonEmpty(canonicalId, "canonicalId")
-    @JvmField val literal: String = requireNonEmpty(literal, "literal")
-    @JvmField val addressFormat: String = requireNonEmpty(addressFormat, "addressFormat")
-    @JvmField val networkPrefix: Int = requirePositive(networkPrefix, "networkPrefix")
-    @JvmField val modules: Int = requirePositive(modules, "modules")
-    @JvmField val qrVersion: Int = requirePositive(qrVersion, "qrVersion")
-    @JvmField val errorCorrection: String = requireNonEmpty(errorCorrection, "errorCorrection")
-    @JvmField val svg: String = requireNonEmpty(svg, "svg")
-}
+    internal companion object {
+        private val fields = setOf(
+            "canonical_id", "literal", "network_prefix", "modules", "qr_version", "error_correction", "svg",
+        )
+        private val svgRoot = Regex("""^<svg(?:[ \t\r\n>]|/>)""")
 
-private fun requireNonEmpty(value: String, label: String): String {
-    val trimmed = value.trim()
-    require(trimmed.isNotEmpty()) { "$label must not be blank" }
-    return trimmed
-}
-
-private fun requirePositive(value: Int, label: String): Int {
-    require(value > 0) { "$label must be positive" }
-    return value
+        /** [requested] has been admitted as an exact I105 literal before dispatch. */
+        fun decode(body: ByteArray, requested: String): ExplorerAccountQrSnapshot {
+            val record = JsonParser.parse(body.decodeToString(throwOnInvalidSequence = true))
+            require(record is Map<*, *> && record.keys == fields) { "Invalid account QR response fields" }
+            require(record["canonical_id"] == requested && record["literal"] == requested) {
+                "Account QR response does not match the requested account"
+            }
+            val prefix = requireNotNull(AccountAddress.detectI105Discriminant(requested))
+            require(record["network_prefix"] == prefix.toLong()) { "Account QR network prefix mismatch" }
+            val version = record["qr_version"]
+            require(record["error_correction"] == "M" && record["modules"] == 192L &&
+                version is Long && version in 1L..40L) { "Invalid account QR parameters" }
+            val svg = record["svg"]
+            require(svg is String && svgRoot.containsMatchIn(svg)) { "Expected account QR SVG root" }
+            return ExplorerAccountQrSnapshot(requested, requested, prefix, 192, version.toInt(), "M", svg)
+        }
+    }
 }

@@ -153,7 +153,7 @@ fn forged_mint_actual_bsc_receipt_proof_counts_once_and_checks_payload_and_windo
         1,
         now + 86_400_000,
         100,
-        vec![1, 2, 3],
+        vec![4; 50],
         vec![0x42; 20],
     )
     .unwrap();

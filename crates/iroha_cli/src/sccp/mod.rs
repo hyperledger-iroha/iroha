@@ -1524,7 +1524,7 @@ mod tests {
             route.route_revision,
             10,
             vec![1; 20],
-            vec![2; 32],
+            vec![4; 50],
         )
         .unwrap();
         require_claim_route(&payload, route).unwrap();
@@ -1546,7 +1546,7 @@ mod tests {
             route.route_revision,
             1_000,
             10,
-            vec![2; 32],
+            vec![4; 50],
             vec![1; 20],
         )
         .unwrap();
@@ -1747,7 +1747,7 @@ mod tests {
                 1,
                 9,
                 15,
-                vec![1; 32],
+                account(1).id_bytes().as_bytes().to_vec(),
                 recipient.to_vec(),
             )
             .and_then(|payload| payload.encode())

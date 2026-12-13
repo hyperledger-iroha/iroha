@@ -213,8 +213,8 @@ fn hops_need_a_quorum_and_the_next_key_block() {
 fn burn_payload(network: SccpNetworkV1, nonce: u64, amount: u128) -> Vec<u8> {
     let mut sender = vec![0_u8; 4];
     sender.extend_from_slice(&OWNER);
-    let mut recipient = vec![0x02, 0x01, 0x20];
-    recipient.extend_from_slice(&[0x5a; 32]);
+    let mut recipient = vec![0x04, 0x01];
+    recipient.extend_from_slice(&[0x5a; 48]);
     SccpTransferPayloadV1::inbound(network, nonce, 1, amount, sender, recipient)
         .and_then(|payload| payload.encode())
         .expect("valid payload")

@@ -2278,26 +2278,13 @@ for Ed25519), the bytes a witness carries.
 
 ### 6.8 SCCP
 
-Codec 3 carries the 50-byte ID, so every account fits. `MAX_TAIRA_ACCOUNT_BYTES`
-(1,024), its Solidity and Tolk mirrors and the TON fee budgets do **not** change
-in this cutover; the SCCP workstream owns them. Only vectors that embed account
-bytes regenerate: `fixtures/sccp/payload_v1.json` (codec-3 recipients embed the
-retired single-key encoding `020120‖key`) and the other SCCP fixtures that
-contain it (`evm_calldata_v1.json`, `native_transfer_event_v1.json`,
-`ton_stateinit_v1.json`, `commitment_tree_v1.json`), with their mirrors under
-`contracts/evm/sccp/test/`. The SCCP route-escrow IDs
-(`sccp_route_escrow_account_id_v1`) and contract subjects
-(`ContractAddress::subject_id`, section 6.10) are protocol commitments from the
-flip, whose tests compare each with an independently computed commitment; phase
-4 pins their bytes with these vectors. Core recipient classification follows
-section 7.3. The CLI burn guard (`iroha_cli/src/sccp/transfers/burn_guard.rs`)
-checks a single-key recipient's clear curve and, for a multisig recipient,
-refuses one for which Torii reports no controller record, because the chain
-would bounce it.
-
-Follow-up for the SCCP owner: tighten codec 3 to exactly 50 bytes with the
-section 2.3 header and curve-byte validation, and adjust the mirrors and fee
-budgets, before any route is installed.
+Codec 3 accepts one 50-byte commitment. Rust uses `AccountIdBytes::parse`.
+The EVM, TON and Python parsers check the same class and curve rules
+(section 2.3). TON uses one ordinary 400-bit recipient cell. Contract
+builds, gas measurements and fixture checks are described in
+[`sccp.md`](sccp.md). The wallet checks curve admission and the registered
+multisig policy separately from structural parsing. No route is installed
+by the cutover.
 
 ### 6.9 Off-chain signing keys
 
@@ -2856,8 +2843,8 @@ symbols).
 
 ## 8. Display and QR
 
-- **I105 is the QR payload.** A QR code encodes the I105 literal as UTF-8 in
-  byte mode. At the explorer's error-correction level M
+- **I105 is the QR payload.** The symbol declares UTF-8 with ECI assignment 26,
+  followed by one byte segment containing the exact I105 literal. At the explorer's error-correction level M
   (`ACCOUNT_QR_ERROR_CORRECTION` in `crates/iroha_torii/src/explorer.rs`):
 
   | Class | UTF-8 bytes (range, typical) | QR version at M (range, typical) |
@@ -2872,6 +2859,13 @@ symbols).
   `sora` sentinel with the alphabet's average of 1.9 bytes per symbol. Every
   class, including ML-DSA, typically needs version 8. The QR payload size
   is independent of key size and member count.
+- **Explorer.** `GET /v1/explorer/accounts/{account_id}/qr` returns exactly
+  `canonical_id`, `literal`, `network_prefix`, `error_correction`, `modules`,
+  `qr_version` and `svg`. Both strings must match the requested canonical
+  I105, with the matching network discriminant, level M, dimension 192
+  and version 1 through 40. SDK checks on response metadata are separate
+  from verifying the encoded payload. The independent reader checks the
+  UTF-8 marker, data, error correction and symbol version.
 - **Display:** wallets show the I105 literal with a resolved alias when one
   exists. The alias may change; the I105 literal is the stable identity.
 - **Input:** Torii and SDKs accept canonical I105 IDs only, as today. Inputs
@@ -2924,7 +2918,7 @@ transaction constants, the account byte limits
 that change and are pinned in `specs/zk_resource_contract.json`
 (`ACCOUNT_FAUCET_POLICY_MAX_BYTES`, `MAX_TRANSACTION_SIGNER_BYTES` and
 `MAXIMAL_ACTION_TRANSACTION_FRAMING_BYTES`; section 6.3 lists the limits that
-stay; `MAX_TAIRA_ACCOUNT_BYTES` stays with the SCCP owner, section 6.8), checked
+stay. SCCP uses `TAIRA_ACCOUNT_BYTES`, section 6.8), checked
 with `scripts/check_zk_resource_contract.py`, the retired-layout account
 literals in `iroha_config/src/parameters/defaults.rs`
 (`pipeline::GAS_TECH_ACCOUNT_ID`, which `nexus::fees::FEE_SINK_ACCOUNT_ID`
@@ -3155,8 +3149,11 @@ anchors there, accepts only the new layout and executes forward.
    `AdoptionRecordV1` binds the network, height, block hash, predecessor
    World root and imported State root. Governance must bind the reviewed
    account mapping and claim evidence to the same checkpoint (item 24).
-   The configuration-only zero authorization in `adoption_record` and
-   `attest_anchor` is insufficient for Minamoto.
+   The approval parameter `runtime_adoption_approval_v1` carries the exact
+   canonical record and its nonzero evidence digest. Commit the approval
+   separately from the imported State so it cannot depend on its own hash.
+   Validators check the certified roots and committee when signing. Ratification
+   checks the current approval again and requires every validator's signature.
 
 Three adoption gates remain.
 
@@ -3315,39 +3312,32 @@ Keep it excluded from payment while investigating. A rejected mint consumes
 no right. A service reservation remains on hold until reconciled.
 
 These checks require an authenticated source and an independently verified
-target. The offline crate neither reads the live ledger nor certifies roots,
-proves custody access or issues payments. Preserve predecessor signatures
+target. The offline crate never accesses a live ledger. The application adapter
+must verify finality before calling the issuer. The issuer journal persists
+the reservation and the exact signed transaction before returning it for
+broadcast. Holds require a verified resolution. An uncertain submission
+cannot be replaced on a local timeout. Preserve predecessor signatures
 and receipts as historical evidence. Only archived predecessor tools verify
 their original bytes. Do not rewrite signed history or replay old envelopes.
 
 #### 9.3.5 SORA 2 burn claims
 
-**How claims work today** (repository evidence; the sibling checkouts were read
-only):
+**Issuance and historical evidence**
 
-- **The burn.** On SORA 2, Polkaswap's burn page submits `utility.batchAll` with
-  an XOR `assets.burn` and a `system.remark` whose text is
+- **The burn.** From finalized SORA 2 block 25,867,650, each eligible burned
+  XOR reserves one Minamoto XOR. The Polkaswap page submits
+  `utility.batchAll` with an XOR `assets.burn` and a `system.remark`.
+  The page and indexer use only version 2 for current recipients. The
+  `sora` address carries one 50-byte commitment to a signing key on an
+  assigned curve or to a multisig policy. Both reject protocol accounts.
+  The indexer retains the original remark and the position of each burn
+  even when it cannot attach a payable recipient. Equal burns in one
+  transaction count separately and require review.
+- **Historical evidence.** Earlier remarks use
   `{"type":"soraNexusXorClaim","version":1,"recipient":"<I105 literal>"}`.
-  Sources: `polkaswap-exchange-web` `src/utils/soraNexusAccount.ts` and
-  `src/components/pages/Burn/BurnDialog.vue`; `polkaswap-indexer`
-  `src/worker/chain.ts`.
-  - From SORA 2 block 25,867,650, each burned XOR reserves one Minamoto XOR.
-  - The page's validator, `normalizeSoraNexusAccountId`, accepts only
-    retired-layout single-key and multisig literals. It rejects every
-    commitment-form literal: in a single-key ID it reads the curve byte as a
-    controller tag and refuses every value except `0x00` and `0x02`, and it
-    reads `0x02` (ML-DSA-65's curve) as the extended tag and refuses it on the
-    length check (vector RL9); in a multisig ID the second byte is `0x00`, not
-    `0x01`; and the protocol class is refused.
-  - It reads only the extension bit and the class of the header, validates no
-    key, and skips the multisig policy version and checks no policy rule (it
-    accepts a policy with no members). It accepts the curves `0x01`, `0x02`,
-    `0x04` and `0x0A` to `0x0F`, so it refuses BLS (`0x03`, `0x05`),
-    ML-DSA-87 (`0x10`) and AIGIS-sig2-SM3 (`0x11`) recipients. Remarks
-    written outside the page can carry those recipients, and `R` maps them
-    (vectors R8, R9, R20, R25 and R28).
-  - The indexer's version 1 parser takes the recipient string without
-    validating it.
+  The one-time import verifies the original evidence at the approved cutoff.
+  The issuer uses the resulting authenticated lookup table. It never runs
+  the predecessor decoder on a payment request.
 - **The claim.** On Minamoto, an authority listed in the root fee policy's
   `successful_claim_fee_exempt_authorities` submits one `Mint` of the network
   XOR to the recipient, with transaction metadata `sora_v2_claim_tx_hash` and
@@ -3378,19 +3368,14 @@ only):
 
 **Plan of record:**
 
-1. **Version 1 remarks.** Every version 1 recipient is a retired literal, and
-   `R` maps it, so the same keys control the new ID.
-   - The claim path resolves a version 1 remark with a parser of that remark
-     format. The parser is selected by the remark's explicit `version` and used
-     for nothing else. It decodes the predecessor literal, validates the
-     controller and applies `R` (section 9.3.2).
+1. **Version 1 remarks.** Only the one-time importer handles the retired
+   literal. It selects the parser by the explicit remark version, validates
+   the controller and applies `R` (section 9.3.2).
    - These are listed for manual review and not paid automatically:
      - a recipient in `D`, which is a derived account and maps to a protocol ID
        that nobody can spend from;
-     - a remark the parser refuses. The page lets through a non-canonical
-       header, an invalid key and a multisig policy that breaks section 3.2.
-       An unassigned curve, a malformed literal and a commitment-form literal
-       are possible only in remarks written outside the page;
+     - a malformed or noncanonical literal, an unassigned curve, an invalid
+       key or policy, or a commitment inside a version 1 remark;
      - a version 1 literal longer than 65,536 I105 symbols after its chain
        sentinel, or than 65,542 in all, as a resource refusal
        (`resource_limit`) before any symbol is decoded, because the retired
@@ -3482,17 +3467,12 @@ only):
    refresh the exclusions before each payment. Record the SORA 2 hash,
    block, burn index, exact amount, original recipient, new recipient or
    review reason, consumed status, holds and current eligibility.
-5. **Polkaswap.** Before adoption, Polkaswap ships the following, tested against
-   section 10's vectors:
-   - a commitment-form validator in `soraNexusAccount.ts`: header `0x04` with a
-     curve of section 3.2, or header `0x0C`; 50 bytes; protocol class refused;
-   - creation and parsing of version 2 remarks;
-   - version 2 in the indexer's `parseSoraNexusRecipient`.
-
-   At cutover the page writes version 2 with a commitment address. Announce
-   the last SORA 2 height for version 1 issuance and direct retired address
-   holders to the verified lookup (item 20). A version 2 burn made before
-   adoption remains eligible for resolution at adoption.
+5. **Polkaswap.** Release the version 2 page and indexer together and
+   verify their deployed behavior against section 10. Each checkout owns
+   `src/utils/soraNexusAccount.ts`. Check successful, finalized burns and
+   preserve the original remark for review. Announce the last SORA 2 height
+   for version 1 issuance and direct holders to the verified lookup
+   (item 20). A version 2 burn before adoption remains eligible for resolution.
 6. **Ending the parser.** At the version 1 issuance end, after SORA 2
    finality, the recipient table is frozen with every version 1 remark up to
    that height.
@@ -3515,12 +3495,13 @@ vectors come from `fixtures/account/rekey_vectors.json`. No node, Torii
 route, SDK or other workspace crate depends on the import. Delete it and
 its predecessor types after adoption.
 
-Version 1 names a SORA 2 historical remark format. Only its explicit
-version selects that parser. Until the issuance end the external claim
-service may need to process such records. Freeze verified mappings as
-claim evidence, then delete the parser (section 9.3.5, step 6). No
-compatibility decoder, fallback, alias or parallel account implementation
-enters Iroha.
+The standalone `iroha_claim_issuer` library uses the authenticated frozen
+table and current version 2 burns. Its operator directory retains
+`recipients.nrt` beside the journal so a restart requires neither the import
+image nor its decoder. Its certified-history adapter must reconcile the application's SQLite
+reservations and payments with archived and current certified transactions.
+Retain the approved table, journal and evidence through the application's
+handoff. The issuer must remain usable after deletion of the importer.
 
 ### 9.4 Landing order
 
@@ -3652,7 +3633,11 @@ its literal, which `pytests/scripts/account_qr_roundtrip_test.py` recomputes
 under every sentinel with this section's generator. The same program
 checks a running node: `--torii URL --account LITERAL` fetches
 `GET /v1/explorer/accounts/{account_id}/qr` and compares the decoded bytes, the
-version and the level with the response.
+version and the level with the response. On macOS,
+`swift scripts/swift/check_account_qr.swift` checks the same 50 symbols at
+192, 384 and 576 pixels with Core Image and Vision. Both must return exactly
+one result with byte-identical UTF-8. This tests rendering and decoding.
+Physical camera capture is a separate qualification.
 
 The re-keying function `R` of section 9.3.2 has its own vectors.
 `scripts/account_rekey_vectors.py` writes `fixtures/account/rekey_vectors.json`
@@ -4953,15 +4938,15 @@ list hold the evidence.
   - Step 6 implemented the route-specific bound. The regression is
     `account_object_controller_state_follows_the_configured_route_bound`.
 
-Outstanding work includes the SCCP codec (item 7), access to the claim
+Outstanding work includes access to the claim
 application (item 13) and the authenticated XOR inventory at `H` (item 19).
 Item 10 records the Rust-produced frame vectors. Item 48 records the
 decode-budget review.
 
 Decisions and open items in detail
 
-7. SCCP codec 3 exact-length tightening, owned by the SCCP workstream (section
-   6.8); it must land before any SCCP route is installed.
+7. SCCP codec 3 uses the exact 50-byte commitment (section 6.8). Route
+   installation remains separately governed.
 10. The Rust codec produces the frame vectors in `address_vectors.json`.
     The account payload uses a byte string with its count, as in section 2.3.
     Single-key and multisig cases also include an authority witness. Protocol
@@ -5135,13 +5120,11 @@ Decisions and open items in detail
     `null`, which would read as no record; `FindAccountController`, added in
     series step 6, returns the record (section 6.3).
  Account reads carry the same object (section 7.1).
-24. Where Minamoto's adoption names `T`'s digest (section 9.3.1): through the
-    governance record that `AdoptionRecordV1.authorization` names, or a new
-    `AdoptionRecordV1` field. Either way `adoption_record` and `attest_anchor`
-    (`iroha_core/src/runtime/checkpoint.rs`) change, because both require
-    `authorization` to be zero today. `T`'s serialization and digest function
-    are decided with it. Bind the scoped inventory, custody evidence and
-    claim reconciliation to the same checkpoint (section 9.3.1).
+24. `AdoptionRecordV1.authorization` commits to the independently pinned
+    export, ordered mapping with derived inventory, frozen recipient table
+    and the canonical read-back, including scoped custody receipts.
+    `xor_checkpoint::publication` defines the order and digest domains.
+    A node configuration only locates a checkpoint. It cannot authorize it.
 25. **Decided by the owner.** Preserve the original 499-case `baseline_v1`
     capture at anchor `77600a4840`. Replay by case ID. Record only reviewed
     differences and their provenance, including ABI-dependent hashes,
@@ -5477,10 +5460,12 @@ Decisions and open items in detail
     step 4. Owner decision: confirm, or choose (b) with its stored constant.
 46. Faucet markers are outside the owner's Minamoto scope. The SORA 2
     consumed set, holds and reservations remain mandatory (section 9.3.5).
-47. The offline checks require an authenticated checkpoint reader, target
-    writer and independent read-back. Assign their implementation and
-    operation, verify source completeness and rehearse against the
-    predecessor's root rule before adoption (section 9.3.1).
+47. `xor_checkpoint::publication` reads a pinned export, stages the
+    stopped writer's image and checks the destination read-back. The
+    predecessor owner must prove the export under its certified root rule.
+    The target owner must restore real State and the issuer ledger, read
+    back both and prove that escrow release and account access work. A
+    staged file by itself proves none of these external facts.
 48. **Decode limits and caller ownership.** A malformed frame can exceed
     an input-derived ceiling that happens to equal a node's outer budget.
     If a decoder classifies the error after dropping the inner scope, the

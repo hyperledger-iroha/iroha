@@ -1069,7 +1069,7 @@ get fun `test a certified history entry that breaks the block rules proves nothi
 
 /// An inline finalize with proofs at the largest sizes under a committee of
 /// `n`: the last leaf of a 512-leaf block (9 siblings), the last entry of a
-/// history of 2^32 blocks (32 siblings), a 1024-byte sender, the largest
+/// history of 2^32 blocks (32 siblings), a 50-byte sender, the largest
 /// amount, and four bucket activations.
 fun finalizeLargestProofs(n: int, label: string) {
     val env = setupEnvWith(n, SCCP_TON_AMOUNT_LIMIT - 1);
@@ -1081,7 +1081,7 @@ fun finalizeLargestProofs(n: int, label: string) {
         NOW_MS + DAY_MS,
         SCCP_TON_AMOUNT_LIMIT - 1,
         alice.accountId(),
-        1024,
+        TEST_SENDER_LEN,
     );
     val leaf = inboundLeaf(env.networkId, payload, env.minter.address);
     // the last leaf of a 512-leaf block: nine siblings
@@ -1830,6 +1830,7 @@ struct PayloadFields {
     amount: int
     senderCodec: int
     senderLen: int
+    senderPrefix: int
     recipientCodec: int
     recipientLen: int
     workchain: int
@@ -1857,6 +1858,7 @@ fun inboundFields(recipientHash: int): PayloadFields {
         amount: 1000,
         senderCodec: SCCP_CODEC_TAIRA_ACCOUNT,
         senderLen: TEST_SENDER_LEN,
+        senderPrefix: 0x0402,
         recipientCodec: SCCP_CODEC_TON_ACCOUNT36,
         recipientLen: SCCP_TON_ACCOUNT36_LEN,
         workchain: 0,
@@ -1889,7 +1891,10 @@ fun PayloadFields.toCell(self): cell {
     w.writeUint(self.senderLen, 2);
     var i = 1;
     while (i <= self.senderLen) {
-        w.writeUint(i & 0xFF, 1);
+        w.writeUint(
+            i == 1 ? self.senderPrefix >> 8 : i == 2 ? self.senderPrefix & 0xFF : i & 0xFF,
+            1,
+        );
         i += 1;
     }
     w.writeUint(self.recipientCodec, 1);
@@ -1983,7 +1988,7 @@ get fun `test a payload that violates the transfer rules is BadPayload`() {
     f = good;
     f.amount = (1 << 128) - 1;
     cases.push(f);
-    // sender: another codec, no bytes, 1025 bytes
+    // sender: another codec, wrong length or invalid commitment prefix
     f = good;
     f.senderCodec = 2;
     cases.push(f);
@@ -1991,8 +1996,27 @@ get fun `test a payload that violates the transfer rules is BadPayload`() {
     f.senderLen = 0;
     cases.push(f);
     f = good;
-    f.senderLen = 1025;
+    f.senderLen = 49;
     cases.push(f);
+    f = good;
+    f.senderLen = 51;
+    cases.push(f);
+    val invalidPrefixes = [
+        0x0201,
+        0x0400,
+        0x0501,
+        0x0C01,
+        0x1401,
+        0x1C00,
+        0x2401,
+    ];
+    var bad = 0;
+    repeat (invalidPrefixes.size()) {
+        f = good;
+        f.senderPrefix = invalidPrefixes.get(bad);
+        cases.push(f);
+        bad += 1;
+    }
     // recipient: an EVM codec, and another length
     f = good;
     f.recipientCodec = 2;
@@ -2029,15 +2053,18 @@ get fun `test a payload that violates the transfer rules is BadPayload`() {
         expectRefused(env, res, SccpErrors.BadPayload);
         i += 1;
     }
-    expect(i).toEqual(27);
-    // the largest amount and the longest sender are valid
-    f = good;
-    f.amount = SCCP_TON_AMOUNT_LIMIT - 1;
-    f.senderLen = 1024;
-    expectRefused(env, sendPayloadProbe(env, f.toCell()), SccpErrors.UnknownCheckpoint);
-    f = good;
-    f.senderLen = 1;
-    expectRefused(env, sendPayloadProbe(env, f.toCell()), SccpErrors.UnknownCheckpoint);
+    expect(i).toEqual(35);
+    // The largest amount, an unassigned nonzero curve and both keyless
+    // curve fields all pass structural parsing.
+    val prefixes = [0x0401, 0x04FF, 0x0C00, 0x1400];
+    var j = 0;
+    repeat (prefixes.size()) {
+        f = good;
+        f.amount = SCCP_TON_AMOUNT_LIMIT - 1;
+        f.senderPrefix = prefixes.get(j);
+        expectRefused(env, sendPayloadProbe(env, f.toCell()), SccpErrors.UnknownCheckpoint);
+        j += 1;
+    }
     // fewer bytes than the fixed fields, and more than 4096
     expectRefused(env, sendPayloadProbe(env, snakeOfLength(114)), SccpErrors.BadPayload);
     expectRefused(env, sendPayloadProbe(env, snakeOfLength(4097)), SccpErrors.BadPayload);
@@ -2116,14 +2143,13 @@ get fun `test a recipient the minter cannot mint to is BadRecipient`() {
 get fun `test a payload cell that is no canonical snake is BadSnake`() {
     val env = setupEnv();
     val alice = testing.treasury("alice").address;
-    // a valid payload of 150 bytes: one full chunk and a last chunk of 23 bytes
-    var f = inboundFields(alice.accountId());
-    f.senderLen = 36;
+    // One full chunk and a last chunk of 37 bytes.
+    val f = inboundFields(alice.accountId());
     val payload = f.toCell();
     var first = payload.beginParse();
     val second = first.loadRef();
     expect(first.remainingBitsCount()).toEqual(SCCP_SNAKE_CHUNK_BITS);
-    expect(second.beginParse().remainingBitsCount()).toEqual(23 * 8);
+    expect(second.beginParse().remainingBitsCount()).toEqual(37 * 8);
     expectRefused(env, sendPayloadProbe(env, payload), SccpErrors.UnknownCheckpoint);
     val shapes: array<cell> = [
         // the same bytes split after 100 bytes, and with an empty last chunk
@@ -2250,7 +2276,7 @@ get fun `test a duplicate of a minted message in flight cannot block an honest m
     val bob = testing.treasury("bob").address;
     finalizeOk(env, 0, amount, alice);
     expect(
-        sendBurn(env, alice, amount, snakeOfLength(8), burnValue(env, alice)),
+        sendBurn(env, alice, amount, tairaAccount(), burnValue(env, alice)),
     ).toHaveSuccessfulTx<BurnNotificationForMinter>({ to: env.minter.address });
     expect(env.minter.getSccpState().totalSupply).toEqual(0);
     val minted = deliverDefault(env, 0, amount, alice);
@@ -2326,7 +2352,7 @@ get fun `test a consume the cap cannot take when applied clears its flag and fin
     expect(minterStorage(env).recovery.load().count).toEqual(0);
     // once a burn frees the cap, the same proof finalizes
     expect(
-        sendBurn(env, alice, 600, snakeOfLength(8), burnValue(env, alice)),
+        sendBurn(env, alice, 600, tairaAccount(), burnValue(env, alice)),
     ).toHaveSuccessfulTx<BurnNotificationForMinter>({ to: env.minter.address });
     val again = finalizeOk(env, 1, 600, bob);
     expectEvents(again, [eventFinalized(second.messageId, 1)]);
@@ -2430,10 +2456,10 @@ get fun `test the largest amount mints under the largest cap`() {
     expect(state.maxSupply).toEqual(SCCP_TON_AMOUNT_LIMIT - 1);
     // once the supply is burned, the largest amount mints in one message
     expect(
-        sendBurn(env, alice, SCCP_TON_AMOUNT_LIMIT - 2, snakeOfLength(8), burnValue(env, alice)),
+        sendBurn(env, alice, SCCP_TON_AMOUNT_LIMIT - 2, tairaAccount(), burnValue(env, alice)),
     ).toHaveSuccessfulTx<BurnNotificationForMinter>({ to: env.minter.address });
     expect(
-        sendBurn(env, bob, 1, snakeOfLength(8), burnValue(env, bob)),
+        sendBurn(env, bob, 1, tairaAccount(), burnValue(env, bob)),
     ).toHaveSuccessfulTx<BurnNotificationForMinter>({ to: env.minter.address });
     finalizeOk(env, 3, SCCP_TON_AMOUNT_LIMIT - 1, alice);
     state = env.minter.getSccpState();

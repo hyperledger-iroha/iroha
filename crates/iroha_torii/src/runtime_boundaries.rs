@@ -4,8 +4,8 @@
 //! of a startup floor.
 //!
 //! A node signs a statement only after deriving the record from, or checking it against, its own
-//! certified history (`iroha_core::runtime::checkpoint`). The statements are the authority of a
-//! record, so the operator collects one from every validator and any account relays them in
+//! certified history (`iroha_core::runtime::checkpoint`). The committed approval binds the anchor.
+//! The operator collects one from every validator and any account relays them in
 //! `RatifyRuntimeAdoptionAnchorV1` or `RaiseRuntimeStartupFloorV1`. The validator key never
 //! leaves the node. Floor signing currently refuses until a sealed exact-checkpoint restore and
 //! certified catch-up owner supplies evidence; retained artifact inventory is insufficient.
@@ -201,12 +201,14 @@ pub fn handle_runtime_attest_anchor(
     let configured = kura.upgrade_checkpoint();
     let history =
         CertifiedChain::new(&view).map_err(|error| refused(format!("certified chain: {error}")))?;
-    let record = adoption_record(&history, &network, configured)
+    let parameters = WorldReadOnly::parameters(view.world());
+    let record = adoption_record(&history, &network, configured, parameters)
         .map_err(|error| statement_refused(&error))?;
     let attestation = attest_anchor(
         &history,
         &network,
         configured,
+        parameters,
         &current_committee(&view),
         &record,
         signer,

@@ -21,9 +21,7 @@ use std::path::Path;
 
 use iroha_data_model::bridge::SccpNetworkV1;
 use iroha_sccp::v1::{
-    constants::{
-        BSC_CHAIN_ID, ETHEREUM_CHAIN_ID, MAX_TAIRA_ACCOUNT_BYTES, MAX_VOID_FROZEN_RANGE_EVM,
-    },
+    constants::{BSC_CHAIN_ID, CODEC_TAIRA_ACCOUNT, ETHEREUM_CHAIN_ID, MAX_VOID_FROZEN_RANGE_EVM},
     evm_abi::{
         TransferToTairaCallV1, apply_control_calldata as abi_apply_control,
         apply_control_from_checkpoint_calldata, finalize_from_checkpoint_calldata,
@@ -56,7 +54,7 @@ pub enum EvmError {
     WrongPurpose,
     /// `voidFrozen` needs `1 ≤ count ≤ 256` and `firstNonce + count ≤ 2^64`.
     BadVoidRange,
-    /// `transferToTaira` needs a `taira_account` recipient of 1..=1024 bytes.
+    /// `transferToTaira` needs a `taira_account` recipient of 50 bytes.
     BadRecipient,
     /// `transferToTaira` needs `0 < amount < 2^128`.
     BadAmount,
@@ -105,7 +103,7 @@ impl fmt::Display for EvmError {
                 formatter.write_str("voidFrozen needs 1..=256 nonces that end at or below 2^64")
             }
             Self::BadRecipient => {
-                formatter.write_str("the Taira recipient must be 1..=1024 account bytes")
+                formatter.write_str("the Taira recipient must be a canonical 50-byte commitment")
             }
             Self::BadAmount => formatter.write_str("the amount must be in 1..2^128"),
             Self::UnsupportedNetwork(network) => write!(
@@ -251,7 +249,7 @@ pub fn transfer_to_taira_calldata(
     amount: u128,
     expected_nonce: u64,
 ) -> Result<Vec<u8>, EvmError> {
-    if taira_recipient.is_empty() || taira_recipient.len() > MAX_TAIRA_ACCOUNT_BYTES {
+    if !iroha_sccp::v1::payload::is_valid_account(CODEC_TAIRA_ACCOUNT, taira_recipient) {
         return Err(EvmError::BadRecipient);
     }
     if amount == 0 {
@@ -1296,14 +1294,14 @@ mod tests {
             Err(EvmError::BadRecipient)
         );
         assert_eq!(
-            transfer_to_taira_calldata(&[1; 1025], 1, 0),
+            transfer_to_taira_calldata(&[4; 51], 1, 0),
             Err(EvmError::BadRecipient)
         );
         assert_eq!(
-            transfer_to_taira_calldata(&[1; 34], 0, 0),
+            transfer_to_taira_calldata(&[4; 50], 0, 0),
             Err(EvmError::BadAmount)
         );
-        let calldata = transfer_to_taira_calldata(&[1; 34], 5, 9).expect("calldata");
+        let calldata = transfer_to_taira_calldata(&[4; 50], 5, 9).expect("calldata");
         let decoded = TransferToTairaCallV1::decode(&calldata).expect("canonical");
         assert_eq!(decoded.token_amount, 5);
         assert_eq!(decoded.expected_nonce, 9);

@@ -188,7 +188,7 @@ get fun `test exact quotes taken before time advances still pass at the floor`()
     // minter (the range reply above left its value in the minter)
     testing.setNow(successorUntilS + 34 * DAY_S);
     val before = testing.getAccountBalance(env.minter.address);
-    val burn = sendBurn(env, alice, 10, snakeOfLength(8), burnValue(env, alice));
+    val burn = sendBurn(env, alice, 10, tairaAccount(), burnValue(env, alice));
     expect(burn).toHaveAllSuccessfulTxs();
     expect(burn).toEmitExternalMessage<SccpTransferToTairaEvent>();
     expect(testing.getAccountBalance(env.minter.address) < before).toBeTrue();
@@ -246,7 +246,7 @@ get fun `test the quote is the entry minimum plus the storage grace`() {
     val stale = env.minter.deployBucketsRequiredValue(1);
     expect(stale).toEqual(sccpDeployBucketsRequiredValue(1) + sccpMinterStorageGrace());
     expect(
-        sendBurn(env, alice, 1, snakeOfLength(8), burnValue(env, alice)),
+        sendBurn(env, alice, 1, tairaAccount(), burnValue(env, alice)),
     ).toHaveAllSuccessfulTxs();
     val rejected = sendDeployBuckets(env, 1, stale);
     expect(rejected).toHaveFailedTx<SccpDeployBuckets>({
@@ -327,7 +327,7 @@ get fun `test burns below the floor complete without paying toward it`() {
     // storage drift or a storage-price increase left the minter far below its floor
     val low = sccpMinterFloor() / 2;
     setAccountBalance(env.minter.address, low);
-    val burn = sendBurn(env, alice, 400, snakeOfLength(1024), burnValue(env, alice));
+    val burn = sendBurn(env, alice, 400, tairaAccount(), burnValue(env, alice));
     expect(burn).toHaveAllSuccessfulTxs();
     val event = burn
         .findExternalOutMessage<SccpTransferToTairaEvent>({ from: env.minter.address })!
@@ -345,7 +345,7 @@ get fun `test burns below the floor complete without paying toward it`() {
 get fun `test a burn whose event cannot be sent bounces and restores the wallet`() {
     val alice = testing.treasury("alice").address;
     val env = envAtFloor(alice);
-    val payload: SccpBurnToTaira = { recipient: snakeOfLength(1024) };
+    val payload: SccpBurnToTaira = { recipient: tairaAccount() };
     val cursor = testing.createTraceIterationCursor(
         alice,
         createMessage({

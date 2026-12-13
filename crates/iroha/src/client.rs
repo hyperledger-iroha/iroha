@@ -5699,62 +5699,79 @@ pub struct ExplorerAccountQrSnapshot {
     pub literal: String,
     /// I105 prefix for the network.
     pub network_prefix: u16,
-    /// QR error-correction label (`L`, `M`, `Q`, `H`).
+    /// Account QR error-correction level (`M`).
     pub error_correction: String,
-    /// Module width/height in pixels.
+    /// Rendered width and height in pixels (192).
     pub modules: u32,
     /// QR version number reported by the renderer.
     pub qr_version: u8,
-    /// Inline SVG payload for direct embedding.
+    /// SVG supplied by Torii. Treat it as untrusted image data.
     pub svg: String,
 }
 impl ExplorerAccountQrSnapshot {
-    fn from_value(value: JsonValue) -> Result<Self> {
+    fn from_value(value: JsonValue, requested: &str, prefix: u16) -> Result<Self> {
         let JsonValue::Object(map) = value else {
             return Err(eyre!("explorer account qr response must be an object"));
         };
+        require_exact_fields(
+            &map,
+            &[
+                "canonical_id",
+                "literal",
+                "network_prefix",
+                "error_correction",
+                "modules",
+                "qr_version",
+                "svg",
+            ],
+            "explorer account qr response",
+        )?;
         let canonical_id = require_string(
             map.get("canonical_id"),
             "explorer account qr response.canonical_id",
-        )?
-        .to_owned();
-        let literal =
-            require_string(map.get("literal"), "explorer account qr response.literal")?.to_owned();
-        let network_prefix = parse_required_u64(
+        )?;
+        let literal = require_string(map.get("literal"), "explorer account qr response.literal")?;
+        let network_prefix = parse_required_json_u64(
             map.get("network_prefix"),
             "explorer account qr response.network_prefix",
         )?;
-        let network_prefix = u16::try_from(network_prefix).map_err(|_| {
-            eyre!(
-                "explorer account qr response.network_prefix must fit in a u16 (got {network_prefix})"
-            )
-        })?;
+        if canonical_id != requested || literal != requested || network_prefix != u64::from(prefix)
+        {
+            return Err(eyre!(
+                "explorer account qr response does not match the requested account and network"
+            ));
+        }
         let modules =
-            parse_required_u64(map.get("modules"), "explorer account qr response.modules")?;
-        let modules = u32::try_from(modules).map_err(|_| {
-            eyre!("explorer account qr response.modules must fit in a u32 (got {modules})")
-        })?;
-        let qr_version = parse_required_u64(
+            parse_required_json_u64(map.get("modules"), "explorer account qr response.modules")?;
+        let qr_version = parse_required_json_u64(
             map.get("qr_version"),
             "explorer account qr response.qr_version",
         )?;
-        let qr_version = u8::try_from(qr_version).map_err(|_| {
-            eyre!("explorer account qr response.qr_version must fit in a u8 (got {qr_version})")
-        })?;
         let error_correction = require_string(
             map.get("error_correction"),
             "explorer account qr response.error_correction",
-        )?
-        .to_owned();
-        let svg = require_string(map.get("svg"), "explorer account qr response.svg")?.to_owned();
+        )?;
+        if modules != 192 || error_correction != "M" || !(1..=40).contains(&qr_version) {
+            return Err(eyre!(
+                "explorer account qr response has invalid rendering parameters"
+            ));
+        }
+        let svg = require_string(map.get("svg"), "explorer account qr response.svg")?;
+        if !svg.strip_prefix("<svg").is_some_and(|rest| {
+            rest.starts_with("/>") || rest.starts_with([' ', '\t', '\r', '\n', '>'])
+        }) {
+            return Err(eyre!(
+                "explorer account qr response.svg must be an SVG image"
+            ));
+        }
         Ok(Self {
-            canonical_id,
-            literal,
-            network_prefix,
-            error_correction,
-            modules,
-            qr_version,
-            svg,
+            canonical_id: canonical_id.to_owned(),
+            literal: literal.to_owned(),
+            network_prefix: prefix,
+            error_correction: error_correction.to_owned(),
+            modules: u32::try_from(modules)?,
+            qr_version: u8::try_from(qr_version)?,
+            svg: svg.to_owned(),
         })
     }
 }
@@ -6499,12 +6516,6 @@ fn parse_signed_transaction_schema_hash_hex(
             actual: advertised,
         })
     }
-}
-fn parse_required_u64(value: Option<&JsonValue>, context: &str) -> Result<u64> {
-    let Some(raw) = value else {
-        return Err(eyre!("{context} is missing"));
-    };
-    parse_u64(raw, context)
 }
 fn parse_optional_u64(value: Option<&JsonValue>, context: &str) -> Result<Option<u64>> {
     match value {
@@ -21838,28 +21849,34 @@ impl Client {
     }
     /// GET `/v1/explorer/accounts/{account_id}/qr` — share-ready QR metadata.
     ///
-    /// The exact GET is canonically signed so Torii may include a restricted
-    /// dataspace visible to this client account; public dataspaces remain
-    /// readable through clients that intentionally issue anonymous requests.
+    /// Supply a canonical I105 literal for this client's chain. The exact GET is
+    /// canonically signed so Torii may include a restricted data space visible
+    /// to this client account.
     ///
     /// # Errors
-    /// Returns an error if the account id fails validation, the HTTP request fails,
-    /// the response is non-OK, or JSON deserialization fails.
+    /// Returns an error for an invalid address, an HTTP failure, or a response
+    /// that does not match the requested account and QR contract.
     pub fn get_explorer_account_qr(&self, account_id: &str) -> Result<ExplorerAccountQrSnapshot> {
-        let trimmed = account_id.trim();
-        if trimmed.is_empty() {
-            return Err(eyre!(
-                "get_explorer_account_qr.account_id must not be empty or whitespace"
-            ));
-        }
-        let path = format!("v1/explorer/accounts/{trimmed}/qr");
-        let url = join_torii_url(&self.torii_url, &path);
+        let prefix = self.account_chain_discriminant;
+        AccountAddress::from_i105_for_discriminant(account_id, Some(prefix))?;
+        let url = join_torii_url_with_path_segments(
+            &self.torii_url,
+            "v1/explorer/accounts",
+            &[account_id, "qr"],
+        );
         let builder = self
             .account_signed_request(HttpMethod::GET, url, Vec::new())?
             .header("Accept", APPLICATION_JSON);
         let resp = self.send_builder(builder)?;
+        if resp.status() == StatusCode::OK
+            && !Self::is_exact_json_content_type(Self::response_content_type(&resp))
+        {
+            return Err(eyre!(
+                "explorer account qr request requires application/json"
+            ));
+        }
         let payload = Self::parse_json_ok_response(&resp, "explorer account qr request")?;
-        ExplorerAccountQrSnapshot::from_value(payload)
+        ExplorerAccountQrSnapshot::from_value(payload, account_id, prefix)
     }
     /// POST `/v1/runtime/upgrades/propose` with a JSON body of the runtime change set to schedule
     /// and its trusted release signers' endorsements (`{"change_set": …, "provenance": […]}`);
@@ -24416,10 +24433,10 @@ mod tests {
         },
         expected_prepared_transaction_metadata, eyre, faucet_claim_hash, fmt, join_torii_url,
         join_torii_url_with_path_segments, mk_response, parse_canonical_i105_account_id,
-        parse_canonical_validation_fee_u64, parse_prepared_submit_response, parse_required_u64,
-        sccp_route_governance_proposal_kind, signed_transaction_schema_hash_hex, status,
-        test_network_id, to_bytes, torii_routes, transaction_batch_outcomes,
-        tx_rejection_to_report, validate_account_faucet_claim,
+        parse_canonical_validation_fee_u64, parse_prepared_submit_response,
+        parse_required_json_u64, sccp_route_governance_proposal_kind,
+        signed_transaction_schema_hash_hex, status, test_network_id, to_bytes, torii_routes,
+        transaction_batch_outcomes, tx_rejection_to_report, validate_account_faucet_claim,
         validate_canonical_request_account_literal, validate_prepared_semantic_binding,
         validate_public_prepared_transaction_lifetime,
         validate_sccp_route_governance_draft_request,
@@ -32697,35 +32714,46 @@ mod tests {
     }
     #[test]
     fn get_explorer_account_qr_parses_payload_and_omits_query_params() {
-        let account_id = ALICE_ID.to_string();
-        let address = AccountAddress::from_account_id(&ALICE_ID).expect("address from account");
-        let i105_literal = address.to_i105().expect("i105 literal");
         let client = client_with_base_url(base_url());
-        let payload = format!(
-            r#"{{
-  "canonical_id":"{account_id}",
-  "literal":"{i105_literal}",
-  "network_prefix":73,
-  "error_correction":"M",
-  "modules":192,
-  "qr_version":5,
-  "svg":"<svg i105 />"
-}}"#
-        );
+        let vectors: JsonValue = norito::json::from_str(include_str!(
+            "../../../fixtures/account/id_commitment_qr_vectors.json"
+        ))
+        .unwrap();
+        let sample = &vectors["svg_sample"];
+        let symbol = vectors["symbols"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| {
+                row["case_id"] == sample["case_id"] && row["sentinel"] == sample["sentinel"]
+            })
+            .unwrap();
+        let account_id = symbol["literal"].as_str().unwrap();
+        let payload = norito::json::to_json(&norito::json!({
+            "canonical_id": account_id,
+            "literal": account_id,
+            "network_prefix": (client.account_chain_discriminant),
+            "error_correction": "M",
+            "modules": 192_u64,
+            "qr_version": (symbol["version"].clone()),
+            "svg": (sample["svg"].clone())
+        }))
+        .unwrap();
         let (qr, snapshot) =
             capture_request(json_response(StatusCode::OK, &payload), |mock_transport| {
                 let client = client
                     .clone()
                     .with_test_http_transport(mock_transport.clone());
 
-                client.get_explorer_account_qr(&account_id)
+                client.get_explorer_account_qr(account_id)
             });
         let qr = qr.expect("explorer QR request succeeds");
         assert_eq!(qr.canonical_id, account_id);
-        assert_eq!(qr.literal, i105_literal);
-        assert_eq!(qr.network_prefix, 73);
+        assert_eq!(qr.literal, account_id);
+        assert_eq!(qr.network_prefix, client.account_chain_discriminant);
         assert_eq!(qr.modules, 192);
-        assert_eq!(qr.qr_version, 5);
+        assert_eq!(Some(u64::from(qr.qr_version)), symbol["version"].as_u64());
+        assert_eq!(Some(qr.svg.as_str()), sample["svg"].as_str());
         assert_eq!(qr.error_correction, "M");
         let expected_url = join_torii_url(
             &client.torii_url,
@@ -32740,6 +32768,64 @@ mod tests {
             "request should set Accept: application/json"
         );
         assert_canonical_account_signed_request(&client, &snapshot);
+    }
+    #[test]
+    fn get_explorer_account_qr_rejects_invalid_selectors_before_transport() {
+        let client = with_mock_http(
+            |_| panic!("invalid QR account reached HTTP transport"),
+            |transport| client_with_base_url(base_url()).with_test_http_transport(transport),
+        );
+        let address = AccountAddress::from_account_id(&ALICE_ID).unwrap();
+        let account = address
+            .to_i105_for_discriminant(client.account_chain_discriminant)
+            .unwrap();
+        let foreign = address
+            .to_i105_for_discriminant(client.account_chain_discriminant ^ 1)
+            .unwrap();
+        for selector in [
+            "owner@public",
+            &format!(" {account}"),
+            &format!("{account}/assets"),
+            &foreign,
+        ] {
+            assert!(client.get_explorer_account_qr(selector).is_err());
+        }
+    }
+    #[test]
+    fn get_explorer_account_qr_rejects_mismatched_or_malformed_responses() {
+        let account = TEST_WORKER_I105;
+        let prefix = AccountAddress::i105_discriminant(account).unwrap();
+        let payload = norito::json!({
+            "canonical_id": account,
+            "literal": account,
+            "network_prefix": prefix,
+            "error_correction": "M",
+            "modules": 192_u64,
+            "qr_version": 7_u64,
+            "svg": "<svg/>"
+        });
+        let parse = |body| super::ExplorerAccountQrSnapshot::from_value(body, account, prefix);
+        parse(payload.clone()).unwrap();
+        for (field, invalid) in [
+            ("canonical_id", JsonValue::from(TEST_AUDITOR_I105)),
+            ("literal", JsonValue::from(TEST_AUDITOR_I105)),
+            ("network_prefix", JsonValue::from(u64::from(prefix ^ 1))),
+            ("network_prefix", JsonValue::from(prefix.to_string())),
+            ("error_correction", JsonValue::from("L")),
+            ("modules", JsonValue::from(191_u64)),
+            ("modules", JsonValue::from("192")),
+            ("qr_version", JsonValue::from(0_u64)),
+            ("qr_version", JsonValue::from(41_u64)),
+            ("qr_version", JsonValue::from("7")),
+            ("svg", JsonValue::from("<svgx/>")),
+            ("address_format", JsonValue::from("i105")),
+        ] {
+            let mut body = payload.clone();
+            body.as_object_mut()
+                .unwrap()
+                .insert(field.to_owned(), invalid);
+            assert!(parse(body).is_err(), "accepted invalid {field}");
+        }
     }
     #[test]
     fn txs_same_except_for_nonce_have_different_hashes() {
@@ -32920,7 +33006,7 @@ mod tests {
                 .get_node_capabilities_json()
                 .expect("node capabilities should decode");
             assert_eq!(
-                parse_required_u64(
+                parse_required_json_u64(
                     capabilities.get("data_model_version"),
                     "node capabilities data_model_version"
                 )

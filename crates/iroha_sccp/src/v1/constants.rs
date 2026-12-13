@@ -80,8 +80,8 @@ pub const CODEC_TAIRA_ACCOUNT: u8 = 3;
 pub const CODEC_TON_ACCOUNT36: u8 = 7;
 /// Maximum canonical-text length.
 pub const MAX_CANONICAL_TEXT_BYTES: usize = 256;
-/// Maximum Taira account payload length.
-pub const MAX_TAIRA_ACCOUNT_BYTES: usize = 1024;
+/// Fixed codec-3 length, shared with the canonical account parser.
+pub const TAIRA_ACCOUNT_BYTES: usize = iroha_data_model::account::commitment::ACCOUNT_ID_LEN;
 /// Exclusive upper bound of amounts when either endpoint is TON (`2^96`).
 pub const TON_AMOUNT_BOUND: u128 = 1 << 96;
 /// Scale of Taira XOR and decimals of every destination token.

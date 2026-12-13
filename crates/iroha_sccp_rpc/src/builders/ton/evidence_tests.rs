@@ -111,8 +111,8 @@ const SENDER: [u8; 32] = [0x0a; 32];
 fn burn_payload(nonce: u64, amount: u128) -> Vec<u8> {
     let mut sender = vec![0_u8; 4];
     sender.extend_from_slice(&SENDER);
-    let mut recipient = vec![0x02, 0x01, 0x20];
-    recipient.extend_from_slice(&[0x5a; 32]);
+    let mut recipient = vec![4, 1];
+    recipient.extend_from_slice(&[0x5a; 48]);
     SccpTransferPayloadV1::inbound(TON, nonce, 1, amount, sender, recipient)
         .and_then(|payload| payload.encode())
         .expect("valid payload")

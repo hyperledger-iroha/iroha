@@ -110,8 +110,9 @@ fn profile(network: SccpNetworkV1) -> Value {
 // ---------------------------------------------------------------------------------------------
 
 fn taira_account(seed: u8) -> Vec<u8> {
-    let mut bytes = vec![0x02, 0x01, 0x20];
+    let mut bytes = vec![0x04, 0x01];
     bytes.extend_from_slice(&keccak256(&[b"SCCP/FIXTURE/TAIRA/V1", &[seed]]));
+    bytes.extend_from_slice(&keccak256(&[b"SCCP/FIXTURE/TAIRA/V1", &[seed, 1]])[..16]);
     bytes
 }
 
@@ -351,8 +352,8 @@ fn rejected_payloads() -> Vec<Value> {
         mutate(&|payload| payload.sender.bytes.clear()),
     ));
     cases.push((
-        "taira_sender_1025_bytes",
-        mutate(&|payload| payload.sender.bytes = vec![0xab; 1025]),
+        "taira_sender_51_bytes",
+        mutate(&|payload| payload.sender.bytes = vec![4; 51]),
     ));
     cases.push((
         "route_id_mismatch",
@@ -930,11 +931,35 @@ fn calldata_conformance(transfer_call: &TransferToTairaCallV1) -> Vec<Value> {
                 EMPTY_REVERT,
             ),
             ("empty_recipient", empty_recipient, NON_CANONICAL),
+            (
+                "recipient_49_bytes",
+                with(TransferToTairaCallV1 {
+                    taira_recipient: vec![4; 49],
+                    ..transfer_call.clone()
+                }),
+                NON_CANONICAL,
+            ),
+            (
+                "recipient_bad_header",
+                with(TransferToTairaCallV1 {
+                    taira_recipient: vec![2; 50],
+                    ..transfer_call.clone()
+                }),
+                NON_CANONICAL,
+            ),
+            (
+                "recipient_bad_curve",
+                with(TransferToTairaCallV1 {
+                    taira_recipient: vec![12; 50],
+                    ..transfer_call.clone()
+                }),
+                NON_CANONICAL,
+            ),
             ("recipient_length_short_by_one", length_short, NON_CANONICAL),
             (
-                "recipient_1025_bytes",
+                "recipient_51_bytes",
                 with(TransferToTairaCallV1 {
-                    taira_recipient: vec![0x5a; 1025],
+                    taira_recipient: vec![4; 51],
                     ..transfer_call.clone()
                 }),
                 NON_CANONICAL,

@@ -16,8 +16,8 @@
 //! `sora_v2_claim_tx_hash` (`iroha_core` `executor.rs`
 //! `successful_claim_fee_exempt_instructions`), and State holds no claim
 //! registry. Consumed burns are the claim transactions in Minamoto's block
-//! history and the claim application's own store. The import therefore carries
-//! nothing for them. The consumed set is extracted from the certified blocks at
+//! history and the claim application's own store. The frozen table carries
+//! payment exclusions. The consumed set is extracted from the certified blocks at
 //! or below `H` with the archived predecessor release, keyed by the normalized
 //! SORA 2 transaction hash, and published with `T`: [`ConsumedBurns`]. Its key
 //! never involves a recipient, so a consumed burn stays refused after adoption
@@ -44,10 +44,11 @@
 //! all automatic payments until each applied mint with an unreadable burn
 //! hash is reconciled. Of several eligible requests for one burn, only
 //! one is payable, selected independently of the batch order.
-//! This module holds no state between calls. The claim application
-//! must reserve each hash durably before it signs the mint that pays it, and
-//! reconcile a retried request against that reservation before it issues
-//! another mint (section 9.3.1, adoption blocker 1).
+//! The offline decision is stateless. After the last finalized version 1
+//! issuance block, [`iroha_claim_issuer`] uses only the approved frozen lookup and
+//! canonical version 2 parser. It reserves a burn before signing and durably
+//! retains the exact signed intent until certified settlement, rejection
+//! or a complete finalized history proving expiry without payment.
 //!
 //! `fixtures/account/sora2_claim_recipient_vectors.json` pins the answers of
 //! this module and of the Python tool: both give the answers pinned for every
@@ -63,11 +64,11 @@ use std::{
     sync::Arc,
 };
 
-use iroha_data_model::account::{
-    MultisigPolicy,
-    commitment::{AccountAlgorithmError, AccountClass, AccountIdBytes, AccountIdBytesError},
-    protocol_domains::ProtocolDomain,
+use iroha_claim_issuer::{
+    BurnRemark, CLAIM_CHAIN_DISCRIMINANT, ClaimRecipient, ClaimRequest, LiteralReview,
+    RESERVATION_START_BLOCK, Sora2TxHash, check_literal_whitespace, resolve_v2,
 };
+use iroha_data_model::account::{commitment::AccountIdBytes, protocol_domains::ProtocolDomain};
 use iroha_primitives::numeric::{Numeric, Quantity, XOR_QUANTITY_SCALE, XorQuantity};
 use sha2::{Digest as _, Sha256};
 use thiserror::Error;
@@ -77,21 +78,11 @@ use super::{
     predecessor::PredecessorAddressError,
 };
 
+mod freeze;
+pub use freeze::freeze;
 mod remark_v1;
 #[cfg(test)]
 mod tests;
-
-/// The remark's `type`.
-pub const CLAIM_REMARK_TYPE: &str = "soraNexusXorClaim";
-
-/// The chain discriminant of claim recipients: Minamoto's `sora` sentinel
-/// (753), the only one the burn page writes.
-pub const CLAIM_CHAIN_DISCRIMINANT: u16 = 0x02F1;
-
-/// The first SORA 2 block from which each burned XOR reserves one Minamoto XOR
-/// (section 9.3.5). A burn in an earlier block is never paid automatically: it
-/// goes to review until its eligibility and amount are established.
-pub const RESERVATION_START_BLOCK: u64 = 25_867_650;
 
 /// The domain of [`DerivedInventory::of`]'s digest.
 pub const DERIVED_INVENTORY_DOMAIN: &[u8] = b"iroha:sora2-claim:derived-inventory:v1";
@@ -118,33 +109,6 @@ impl ClaimRemarkVersion {
     }
 }
 
-/// The account a claim pays.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum ClaimRecipient {
-    /// A single-key ID.
-    SingleKey(AccountIdBytes),
-    /// A multisig ID. Without a controller record it is first registered with
-    /// its policy (permissionless, section 7.3) in its own transaction,
-    /// because the claim exemption covers exactly one mint.
-    Multisig {
-        /// The ID.
-        id: AccountIdBytes,
-        /// The policy, which a version 1 recipient reveals; a version 2
-        /// recipient's policy comes from its holder.
-        policy: Option<MultisigPolicy>,
-    },
-}
-
-impl ClaimRecipient {
-    /// The ID to pay.
-    #[must_use]
-    pub fn id(&self) -> AccountIdBytes {
-        match self {
-            Self::SingleKey(id) | Self::Multisig { id, .. } => *id,
-        }
-    }
-}
-
 /// A resolved remark recipient.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ResolvedRecipient {
@@ -160,11 +124,9 @@ pub struct ResolvedRecipient {
 #[allow(variant_size_differences)]
 #[derive(Clone, Copy, Debug, Error)]
 pub enum RecipientReview {
-    /// The literal has surrounding whitespace, which the burn page never
-    /// writes: a character that Rust's `str::trim` or JavaScript's
-    /// `String.prototype.trim` removes.
-    #[error("the recipient has surrounding whitespace")]
-    SurroundingWhitespace,
+    /// A noncanonical remark or invalid current commitment.
+    #[error(transparent)]
+    Literal(#[from] LiteralReview),
     /// Version 1: the retired-layout parser refuses the literal (a
     /// non-canonical header or encoding, an invalid key, a policy that breaks
     /// section 3.2, an unassigned curve, a malformed or wrong-network literal,
@@ -186,19 +148,6 @@ pub enum RecipientReview {
         /// The protocol ID it maps to.
         protocol_id: AccountIdBytes,
     },
-    /// Version 2: section 2's parser refuses the literal.
-    #[error("version 2 recipient refused as {code}: {0}", code = .0.code())]
-    CommitmentLiteral(AccountIdBytesError),
-    /// Version 2: the literal parses but is not the canonical spelling.
-    #[error("version 2 recipient is not the canonical I105 spelling")]
-    NonCanonicalSpelling,
-    /// Version 2: a protocol ID, which no key controls.
-    #[error("version 2 recipient is a protocol account")]
-    ProtocolAccount,
-    /// Version 2: a single-key ID whose curve names no algorithm, which
-    /// implicit receive refuses.
-    #[error("version 2 recipient has the unassigned curve {0:#04x}")]
-    UnassignedCurve(u8),
 }
 
 /// Resolve a remark recipient with the parser its version selects. A version
@@ -216,121 +165,26 @@ pub fn resolve_recipient(
 ) -> Result<ResolvedRecipient, RecipientReview> {
     match version {
         ClaimRemarkVersion::V1 => remark_v1::resolve(recipient, rekey),
-        ClaimRemarkVersion::V2 => {
-            if has_surrounding_whitespace(recipient) {
-                return Err(RecipientReview::SurroundingWhitespace);
-            }
-            resolve_v2(recipient).map(|recipient| ResolvedRecipient {
-                retired: None,
-                recipient,
-            })
-        }
-    }
-}
-
-/// Whether a recipient carries at either end a character of Rust's
-/// `char::is_whitespace` (the set `str::trim` removes, as the executor trims
-/// claim metadata) or of JavaScript's `String.prototype.trim` set (the burn
-/// page's). Their union adds only U+FEFF to Rust's set.
-/// `scripts/sora2_claim_recipient_table.py` checks the same two sets.
-fn has_surrounding_whitespace(recipient: &str) -> bool {
-    recipient.trim_matches(|c: char| c.is_whitespace() || c == '\u{FEFF}') != recipient
-}
-
-/// Version 2 (plan step 2): section 2's parser, single key or multisig only.
-fn resolve_v2(literal: &str) -> Result<ClaimRecipient, RecipientReview> {
-    let id = AccountIdBytes::from_i105_for_discriminant(literal, CLAIM_CHAIN_DISCRIMINANT)
-        .map_err(RecipientReview::CommitmentLiteral)?;
-    if id.to_i105(CLAIM_CHAIN_DISCRIMINANT) != literal {
-        return Err(RecipientReview::NonCanonicalSpelling);
-    }
-    match id.class() {
-        AccountClass::Protocol => Err(RecipientReview::ProtocolAccount),
-        AccountClass::Multisig => Ok(ClaimRecipient::Multisig { id, policy: None }),
-        AccountClass::SingleKey => match id.single_key_algorithm() {
-            Ok(_) => Ok(ClaimRecipient::SingleKey(id)),
-            Err(AccountAlgorithmError::UnassignedCurve(curve)) => {
-                Err(RecipientReview::UnassignedCurve(curve))
-            }
-            Err(AccountAlgorithmError::NotSingleKey) => Err(RecipientReview::ProtocolAccount),
-        },
-    }
-}
-
-/// A SORA 2 transaction hash: 32 bytes, keyed in the consumed set as 64
-/// lowercase hex digits without `0x`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct Sora2TxHash([u8; 32]);
-
-impl Sora2TxHash {
-    /// A hash from its bytes, as SORA 2's history gives them.
-    #[must_use]
-    pub const fn from_bytes(bytes: [u8; 32]) -> Self {
-        Self(bytes)
-    }
-
-    /// A hash as a record of SORA 2's history spells it in text: exactly 64
-    /// lowercase hex digits without a prefix, the one spelling
-    /// [`Self::to_hex`] writes. `None` for any other spelling, so a reader
-    /// refuses the record instead of indexing two spellings of one transaction
-    /// apart.
-    #[must_use]
-    pub fn from_hex(value: &str) -> Option<Self> {
-        if value
-            .bytes()
-            .any(|digit| !matches!(digit, b'0'..=b'9' | b'a'..=b'f'))
-        {
-            return None;
-        }
-        Self::from_digits(value.as_bytes())
-    }
-
-    /// The executor's reading of a `sora_v2_claim_tx_hash` value
-    /// (`metadata_string`, then `is_sora_v2_tx_hash_literal`): trimmed with
-    /// `str::trim`, an optional lowercase `0x`, then exactly 64 hex digits of
-    /// either case. `None` where the executor would not treat the transaction
-    /// as a claim of a SORA 2 hash.
-    #[must_use]
-    pub fn normalize(value: &str) -> Option<Self> {
-        let trimmed = value.trim();
-        Self::from_digits(trimmed.strip_prefix("0x").unwrap_or(trimmed).as_bytes())
-    }
-
-    fn from_digits(digits: &[u8]) -> Option<Self> {
-        if digits.len() != 64 {
-            return None;
-        }
-        let mut hash = [0_u8; 32];
-        for (byte, pair) in hash.iter_mut().zip(digits.chunks_exact(2)) {
-            *byte = (hex_value(pair[0])? << 4) | hex_value(pair[1])?;
-        }
-        Some(Self(hash))
-    }
-
-    /// The hash bytes.
-    #[must_use]
-    pub const fn as_bytes(&self) -> &[u8; 32] {
-        &self.0
-    }
-
-    /// The consumed set's key: 64 lowercase hex digits without `0x`.
-    #[must_use]
-    pub fn to_hex(self) -> String {
-        hex::encode(self.0)
-    }
-}
-
-const fn hex_value(digit: u8) -> Option<u8> {
-    match digit {
-        b'0'..=b'9' => Some(digit - b'0'),
-        b'a'..=b'f' => Some(digit - b'a' + 10),
-        b'A'..=b'F' => Some(digit - b'A' + 10),
-        _ => None,
+        ClaimRemarkVersion::V2 => Ok(ResolvedRecipient {
+            retired: None,
+            recipient: resolve_v2(recipient)?,
+        }),
     }
 }
 
 /// A claim transaction committed on Minamoto, as read from its block history.
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(
+    Clone,
+    Debug,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    norito::Encode,
+    norito::Decode,
+    norito::NoritoSchema,
+)]
+#[norito_schema(name = "iroha::minamoto::CommittedClaimV1")]
 pub struct CommittedClaim {
     /// The block height.
     pub height: u64,
@@ -564,7 +418,8 @@ impl ConsumedBurns {
 }
 
 /// A record of the claim application's store export.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, norito::Encode, norito::Decode, norito::NoritoSchema)]
+#[norito_schema(name = "iroha::minamoto::ClaimStoreRecordV1")]
 pub struct ClaimStoreRecord {
     /// The `sora_v2_claim_tx_hash` value the store keeps.
     pub sora2_tx_hash: String,
@@ -696,26 +551,6 @@ fn hash_refusal(hash: &Sora2TxHash, exclusions: &PaymentExclusions) -> Option<Cl
         .first()
         .copied()
         .map(ClaimRefusal::Held)
-}
-
-/// One burn as SORA 2's history gives it: its transaction, its position in the
-/// transaction, block and amount, and its remark's `version` and `recipient`
-/// as written.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct BurnRemark {
-    /// The SORA 2 transaction hash.
-    pub sora2_tx_hash: Sora2TxHash,
-    /// The burn's index within its transaction (its event order).
-    pub burn_index: u32,
-    /// The SORA 2 block.
-    pub sora2_block: u64,
-    /// The burned amount, exactly as SORA 2 records it.
-    pub amount: Numeric,
-    /// The remark's `version` integer.
-    pub version: u64,
-    /// The original recipient literal. The index, table and reviews share
-    /// the same bytes even when the literal exceeds the decoder's bound.
-    pub recipient: Arc<str>,
 }
 
 /// Why burn records are not a SORA 2 history.
@@ -908,19 +743,6 @@ impl<'a> ClaimRekey<'a> {
     }
 }
 
-/// A claim request: the SORA 2 transaction it claims and, if it names one, a
-/// recipient. The burn's remark decides the recipient; the request's is only
-/// compared with it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct ClaimRequest<'a> {
-    /// The `sora_v2_claim_tx_hash` value as given.
-    pub sora2_tx_hash: &'a str,
-    /// The recipient the request names, if any: the remark's literal or the
-    /// canonical literal of the ID it resolves to, or the request goes to
-    /// review. It is never paid in place of the remark's.
-    pub stated_recipient: Option<&'a str>,
-}
-
 /// What a claim pays: the burn's own recipient and amount.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ClaimPayment {
@@ -1110,6 +932,30 @@ pub enum TableReview {
     DerivedInventoryUnattested,
 }
 
+/// The review code of the shared vectors and of the Python tool.
+fn review_code(review: &TableReview) -> String {
+    match review {
+        TableReview::SeveralBurns(_) => "several_burns".to_owned(),
+        TableReview::BeforeReservationStart(_) => "before_reservation_start".to_owned(),
+        TableReview::AmountNotXorQuantity(_) => "amount_not_xor_quantity".to_owned(),
+        TableReview::UnknownVersion(_) => "remark".to_owned(),
+        TableReview::DerivedInventoryUnattested => "derived_inventory_unattested".to_owned(),
+        TableReview::Recipient(review) => match review {
+            RecipientReview::RetiredLiteral(error) => {
+                format!("retired:{}", RetiredRefusalCategory::of(error).as_str())
+            }
+            RecipientReview::DerivedAccount { .. } => "derived_account".to_owned(),
+            RecipientReview::Literal(reason) => match reason {
+                LiteralReview::SurroundingWhitespace => "surrounding_whitespace".to_owned(),
+                LiteralReview::CommitmentLiteral(error) => format!("commitment:{}", error.code()),
+                LiteralReview::NonCanonicalSpelling => "non_canonical_spelling".to_owned(),
+                LiteralReview::ProtocolAccount => "protocol_account".to_owned(),
+                LiteralReview::UnassignedCurve(_) => "unassigned_curve".to_owned(),
+            },
+        },
+    }
+}
+
 /// One entry of the recipient table (section 9.3.5, plan step 4).
 #[derive(Clone, Debug)]
 pub struct RecipientTableEntry {
@@ -1167,4 +1013,29 @@ pub fn recipient_table(
             burn: burn.clone(),
         })
         .collect()
+}
+
+/// Each paid hash must be backed by exactly one verified burn and one applied
+/// mint to its carried destination for the exact entitlement. Check in both
+/// directions so that a paid hash absent from the burn export cannot disappear.
+pub(crate) fn verify_consumed(
+    recipients: &[RecipientTableEntry],
+    exclusions: &PaymentExclusions,
+) -> bool {
+    let mut matched = 0;
+    for row in recipients.iter().filter(|row| row.consumed) {
+        let [paid] = exclusions.consumed().claims(&row.burn.sora2_tx_hash) else {
+            return false;
+        };
+        let Ok(recipient) = &row.resolution else {
+            return false;
+        };
+        if paid.carried_destination != Some(recipient.recipient.id())
+            || paid.amount != row.burn.amount
+        {
+            return false;
+        }
+        matched += 1;
+    }
+    matched == exclusions.consumed().len()
 }

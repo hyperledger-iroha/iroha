@@ -96,7 +96,7 @@ struct ConsumeTail {
 
 /// TEP-74 burn custom payload required by SCCP wallets.
 struct (0x53434254) SccpBurnToTaira {
-    /// `^SnakeBytes` with the `taira_account` recipient bytes (1..=1024).
+    /// `^SnakeBytes` with a 50-byte `taira_account` commitment.
     recipient: cell
 }
 

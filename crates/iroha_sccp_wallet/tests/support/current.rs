@@ -134,7 +134,7 @@ impl Fixture {
             self.destination.route_revision,
             T0 + 86_400_000,
             1_000,
-            vec![1, 2, 3],
+            vec![4; 50],
             vec![0x33; 20],
         )
         .unwrap();

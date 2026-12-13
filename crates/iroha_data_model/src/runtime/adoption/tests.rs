@@ -257,3 +257,27 @@ fn original_signature_bytes_survive_canonical_and_json_roundtrips() {
     assert_eq!(decoded, signed);
     decoded.verify_for(&record).unwrap();
 }
+
+#[test]
+fn governance_approval_binds_all_fields_and_rejects_missing_evidence() {
+    let mut record = record(&keys(4));
+    let parameter = record.approval_parameter().unwrap();
+    assert_eq!(
+        AdoptionRecordV1::from_approval_parameter(&parameter),
+        Ok(record)
+    );
+    let wrong = CustomParameter::new("other".parse().unwrap(), parameter.payload().clone());
+    assert!(AdoptionRecordV1::from_approval_parameter(&wrong).is_err());
+    let malformed = CustomParameter::new(
+        AdoptionRecordV1::approval_parameter_id().clone(),
+        Json::new(42_u64),
+    );
+    assert!(AdoptionRecordV1::from_approval_parameter(&malformed).is_err());
+    record.authorization = [0; 32];
+    assert!(record.approval_parameter().is_err());
+    let zero = CustomParameter::new(
+        AdoptionRecordV1::approval_parameter_id().clone(),
+        Json::new(record),
+    );
+    assert!(AdoptionRecordV1::from_approval_parameter(&zero).is_err());
+}

@@ -114,7 +114,7 @@ def payAll (e : Env P) (esc : AccountId) : List (AccountId × Nat) → Prog (Sta
 /-- `plan` and `write_planned` of an outbound record. -/
 def outboundOk (e : Env P) (s : State P) (n r q : Nat) (sender : AccountId) (recipient : Nat) : Bool :=
   (rev s n r).any (fun x => !x.heldByForgery && decide (x.nonce + 1 ≤ u64Max)) && s.params.isSome &&
-  s.params.all (fun p => decide (s.now + p.ttl ≤ u64Max)) && e.validSender sender &&
+  s.params.all (fun p => decide (s.now + p.ttl ≤ u64Max)) &&
   decide (s.leaves < e.maxLeaves) &&
   (s.outbound (e.messageId n (((rev s n r).map Rev.nonce).getD 0) r
     (s.now + (s.params.map Params.ttl).getD 0) q sender recipient)).isNone

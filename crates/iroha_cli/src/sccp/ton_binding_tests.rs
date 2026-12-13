@@ -186,7 +186,7 @@ fn genuine_burn_requires_original_payload_owner_nonce_and_emitter() {
     let mut owner = vec![0; 4];
     owner.extend_from_slice(&[8; 32]);
     let payload =
-        SccpTransferPayloadV1::inbound(SccpNetworkV1::TonMainnet, 19, 1, 55, owner, vec![6; 32])
+        SccpTransferPayloadV1::inbound(SccpNetworkV1::TonMainnet, 19, 1, 55, owner, vec![4; 50])
             .unwrap()
             .encode()
             .unwrap();

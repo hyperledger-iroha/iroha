@@ -122,7 +122,7 @@ const ROW_COUNTS = Object.freeze({
   "calldata.calls": 13,
   "calldata.views": 15,
   "calldata.logs": 4,
-  "calldata_conformance.transferToTaira": 13,
+  "calldata_conformance.transferToTaira": 16,
   "calldata_conformance.voidFrozen": 12,
   "calldata_conformance.voidExpired": 25,
   "calldata_conformance.voidExpiredFromCheckpoint": 19,
@@ -363,7 +363,11 @@ function rustGoldenScenario() {
   const proof2 = [scenario.payloads[2].payload, 1n, m.merklePath(leaves, 1), historical];
   const controlProof = (block) => [control.control_nonce, control.track, control.parliament_paused,
     control.fast_pause_until_ms, control.certificate_id, control.effect_hash, 2n, m.merklePath(leaves, 2), block];
-  const account = (seed) => ethers.concat(["0x020120", ethers.keccak256(ethers.concat([m.ascii("SCCP/FIXTURE/TAIRA/V1"), m.be(seed, 1)]))]);
+  const account = (seed) => {
+    const input = ethers.concat([m.ascii("SCCP/FIXTURE/TAIRA/V1"), m.be(seed, 1)]);
+    const suffix = ethers.keccak256(ethers.concat([input, "0x01"]));
+    return ethers.concat(["0x0401", ethers.keccak256(input), ethers.dataSlice(suffix, 0, 16)]);
+  };
   const recipient = ethers.getAddress(ethers.dataSlice(ethers.keccak256(ethers.concat([m.ascii("SCCP/FIXTURE/EXTERNAL/V1"), "0x02"])), 12));
   const args = {
     finalize_direct: [c100, proof1], finalize_historical: [c200, proof2],

@@ -61,6 +61,7 @@ from iroha_torii_client.canonical_transport import (
 from iroha_torii_client.client import (
     ConfidentialGasSchedule,
     ConfigurationSnapshot,
+    ExplorerAccountQr,
     GovernanceProposalDraft,
     GovernanceTally,
     NetworkTimeRttBucket,
@@ -4392,67 +4393,6 @@ class ExplorerMetricsSnapshot:
                 "avg_block_time",
                 "explorer_metrics.avg_block_time",
             ),
-        )
-
-
-@dataclass(frozen=True)
-class ExplorerAccountQrSnapshot:
-    """Account QR metadata exposed via `/v1/explorer/accounts/{account_id}/qr`."""
-
-    canonical_id: str
-    literal: str
-    network_prefix: int
-    error_correction: str
-    modules: int
-    qr_version: int
-    svg: str
-
-    @classmethod
-    def from_payload(cls, payload: Mapping[str, Any]) -> "ExplorerAccountQrSnapshot":
-        if not isinstance(payload, Mapping):
-            raise TypeError("explorer account qr payload must be an object")
-
-        def _require_string(key: str, label: str) -> str:
-            raw = payload.get(key)
-            if not isinstance(raw, str) or not raw.strip():
-                raise TypeError(f"{label} must be a non-empty string")
-            return raw.strip()
-
-        def _require_positive_int(key: str, label: str) -> int:
-            value = _coerce_int(payload.get(key), label, allow_zero=False)
-            if value is None:
-                raise TypeError(f"{label} must be provided")
-            return value
-
-        canonical_id = _require_string(
-            "canonical_id",
-            "explorer_account_qr.canonical_id",
-        )
-        literal = _require_string("literal", "explorer_account_qr.literal")
-        error_correction = _require_string(
-            "error_correction",
-            "explorer_account_qr.error_correction",
-        )
-        svg = _require_string("svg", "explorer_account_qr.svg")
-
-        network_prefix = _require_positive_int(
-            "network_prefix",
-            "explorer_account_qr.network_prefix",
-        )
-        modules = _require_positive_int("modules", "explorer_account_qr.modules")
-        qr_version = _require_positive_int(
-            "qr_version",
-            "explorer_account_qr.qr_version",
-        )
-
-        return cls(
-            canonical_id=canonical_id,
-            literal=literal,
-            network_prefix=network_prefix,
-            error_correction=error_correction,
-            modules=modules,
-            qr_version=qr_version,
-            svg=svg,
         )
 
 
@@ -11407,7 +11347,7 @@ __all__ = [
     "SorafsPorIngestionProviderStatus",
     "SorafsPorIngestionStatus",
     "ExplorerMetricsSnapshot",
-    "ExplorerAccountQrSnapshot",
+    "ExplorerAccountQr",
     "IsoSubmissionRecord",
     "IsoStatusHistoryRecord",
     "IsoMessageTimeoutError",
@@ -13016,32 +12956,24 @@ class ToriiClient(
             raise RuntimeError("explorer metrics endpoint returned non-object payload")
         return ExplorerMetricsSnapshot.from_payload(payload)
 
-    def get_explorer_account_qr(
-        self,
-        account_id: str,
-    ) -> Mapping[str, Any]:
-        """Fetch explorer QR metadata via `GET /v1/explorer/accounts/{account_id}/qr`."""
+    def get_explorer_account_qr(self, account_id: str) -> Mapping[str, Any]:
+        """Return validated account QR fields as a mapping."""
+        return asdict(self.get_explorer_account_qr_typed(account_id))
 
-        canonical_account_id = self._normalize_canonical_account_id(account_id, "account_id")
+    def get_explorer_account_qr_typed(self, account_id: str) -> ExplorerAccountQr:
+        """Fetch QR metadata bound to the exact I105 account on the selected network."""
+        prefix = self._require_chain_discriminant("explorer account QR")
+        account = _normalize_exact_i105_account_id(
+            account_id, "account_id", expected_discriminant=prefix
+        )
         response = self._get_explorer_response(
-            f"/v1/explorer/accounts/{quote(canonical_account_id, safe='')}/qr"
+            f"/v1/explorer/accounts/{quote(account, safe='')}/qr"
         )
         self._expect_status(response, (200,))
         payload = self._maybe_json(response)
-        if payload is None:
-            raise RuntimeError("explorer account qr endpoint returned no payload")
         if not isinstance(payload, Mapping):
-            raise TypeError("explorer account qr response must be a JSON object")
-        return payload
-
-    def get_explorer_account_qr_typed(
-        self,
-        account_id: str,
-    ) -> ExplorerAccountQrSnapshot:
-        """Typed QR wrapper for :meth:`get_explorer_account_qr`."""
-
-        payload = self.get_explorer_account_qr(account_id)
-        return ExplorerAccountQrSnapshot.from_payload(payload)
+            raise TypeError("explorer account QR response must be a JSON object")
+        return self._parse_explorer_account_qr(payload, account, prefix)
 
     def get_explorer_rwa_detail(self, rwa_id: str) -> Mapping[str, Any]:
         """Fetch a single explorer RWA detail via `GET /v1/explorer/rwas/{rwa_id}`."""

@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { readFileSync } from "node:fs";
 import { ToriiBrowserClient, ToriiHttpError } from "@iroha/iroha-js/torii-browser";
 import { NetworkId } from "../dist/networkId.js";
 
@@ -42,6 +43,26 @@ test("browser QR binds the returned projection to the exact account and signs th
   assert.equal(signed.path, `/proxy${route}`);
 });
 
+test("browser QR preserves the shared ML-DSA SVG", async () => {
+  const fixture = JSON.parse(readFileSync(
+    new URL("../../../fixtures/account/id_commitment_qr_vectors.json", import.meta.url), "utf8",
+  ));
+  const sample = fixture.svg_sample;
+  assert.equal(sample.case_id, "V3");
+  const symbol = fixture.symbols.find(({ case_id, sentinel }) =>
+    case_id === sample.case_id && sentinel === sample.sentinel);
+  const client = new ToriiBrowserClient("https://torii.example", {
+    fetchImpl: async () => Response.json({
+      ...qr, literal: symbol.literal, canonical_id: symbol.literal,
+      qr_version: symbol.version, svg: sample.svg,
+    }),
+  });
+  const snapshot = await client.getExplorerAccountQr(symbol.literal);
+  assert.equal(snapshot.literal, symbol.literal);
+  assert.equal(snapshot.svg, sample.svg);
+  assert.equal(snapshot.qrVersion, symbol.version);
+});
+
 test("browser QR preserves HTTP errors and rejects invalid paths and inconsistent responses", async () => {
   let requests = 0;
   const client = new ToriiBrowserClient("https://torii.example", {
@@ -50,10 +71,14 @@ test("browser QR preserves HTTP errors and rejects invalid paths and inconsisten
       return new Response("missing", { status: 404 });
     },
   });
-  for (const selector of ["alice@public", "..", ".", "", ` ${account}`]) {
+  for (const selector of ["alice@public", "..", ".", "", ` ${account}`, `${account}x`, account.normalize("NFKC")]) {
     assert.throws(() => client.getExplorerAccountQr(selector), /accountId/);
   }
   assert.throws(() => client.getExplorerAccountQr(account, { format: "i105" }), /unsupported option/);
+  const otherNetwork = new ToriiBrowserClient("https://torii.example", {
+    networkPrefix: 369, fetchImpl: () => assert.fail("wrong network sent"),
+  });
+  assert.throws(() => otherNetwork.getExplorerAccountQr(account), /network prefix/);
   assert.equal(requests, 0);
   await assert.rejects(() => client.getExplorerAccountQr(account), (error) =>
     error instanceof ToriiHttpError && error.status === 404 && error.bodyText === "missing");

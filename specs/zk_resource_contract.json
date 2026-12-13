@@ -25139,14 +25139,12 @@
         ]
       },
       {
-        "reason": "SCCP product record shapes: canonical Taira account bytes and the exclusive 2^96 TON amount value bound. An amount value is not a byte, count or work ceiling. The transfer/control leaf and payload limits have moved to the native read owner and are classified there. This census does not certify SCCP validation or custody.",
+        "reason": "The exclusive 2^96 TON amount value bound. An amount value is not a byte, count or work ceiling. The transfer/control leaf and payload limits have moved to the native read owner and are classified there. This census does not certify SCCP validation or custody.",
         "path": "crates/iroha_sccp/src/v1/constants.rs",
         "symbols": [
-          "MAX_TAIRA_ACCOUNT_BYTES",
           "TON_AMOUNT_BOUND"
         ],
         "exprs": {
-          "MAX_TAIRA_ACCOUNT_BYTES": "1024",
           "TON_AMOUNT_BOUND": "1 << 96"
         }
       },
@@ -28243,6 +28241,17 @@
       "why": "A comparison with 0 or 1 tests presence, emptiness, sign or a single item. It is not a size, count or work bound and is not scanned.",
       "groups": [
         {
+          "reason": "A one-time governance approval for the runtime adoption checkpoint is a fixed record of hashes, height and network. Its JSON parameter is capped before decoding to bound that record independently of transaction or proof limits.",
+          "files": [
+            {
+              "path": "crates/iroha_data_model/src/runtime/adoption.rs",
+              "sites": {
+                "parameter.payload().get().len() > 2048": 1
+              }
+            }
+          ]
+        },
+        {
           "reason": "A Unix storage test probes whether the fixture volume leaves a 64 KiB hole sparse. Allocated 512-byte sectors below 32 KiB establish this filesystem capability for the extent test.",
           "files": [
             {
@@ -28256,6 +28265,12 @@
         {
           "reason": "Block heights and generations compared with the first heights after genesis (2 is the first block that follows genesis): a reader that serves no evidence at the genesis height, a proof whose window opens after genesis, a generation that has a predecessor. They select which history exists and bound no size, count or work. Runtime records (keyed State and lifecycle activation heights, the retirement history start, the Taira activation, keyed State and Parliament bootstrap effective heights, keyed-row and lifecycle-runtime witnesses), the game-partition capture, checkpoint transfer, the certified current cut, the KAGEMUSHA suffix custody record and the ledger State-rows and SNS lease readers compare heights with 2 in the same way. The native provider capture of a retained World also starts at the first height after genesis.",
           "files": [
+            {
+              "path": "crates/iroha_data_model/src/runtime/adoption.rs",
+              "sites": {
+                "self.height < 2": 1
+              }
+            },
             {
               "path": "crates/iroha_data_model/src/sumeragi_amx/approval_proof.rs",
               "sites": {

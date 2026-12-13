@@ -6,7 +6,7 @@
 //   for 512 prepaid recovery slots) and the largest message of each kind.
 // - Every per-step gas limit covers its step at the largest inputs: n = 31
 //   with the 21 highest signers, full checkpoint slots, the last leaf of a
-//   512-leaf block under a history of 2^32 blocks, a 1024-byte sender or
+//   512-leaf block under a history of 2^32 blocks, a 50-byte sender or
 //   recipient and four bucket activations.
 // - Every row of the §5.4 TON table is measured at n = 4, 7 and 31. The
 //   measured steps are reported with `reportGas`; `scripts/ton_sccp_builder.py
@@ -358,15 +358,13 @@ get fun `test message size constants cover the largest messages`() {
         SCCP_MSG_EXT_CERTIFICATE_CELLS,
         SCCP_MSG_EXT_CERTIFICATE_BITS,
     );
-    val (chunks, len) = sccpParseSnakeBytes(snakeOfLength(1024), 1024, 1);
     val payload = sccpBuildOutboundPayload(
-        mainnetProfile(),
+        testnetProfile(),
         (1 << 64) - 1,
         1,
         SCCP_TON_AMOUNT_LIMIT - 1,
         1,
-        chunks,
-        len,
+        tairaAccount().beginParse(),
     );
     val transfer = createExternalLogMessage({
         dest: createAddressNone(),
@@ -395,7 +393,7 @@ get fun `test message size constants cover the largest messages`() {
             jettonAmount: SCCP_TON_AMOUNT_LIMIT - 1,
             burnInitiator: a,
             sendExcessesTo: b,
-            sccp: (SccpBurnToTaira { recipient: snakeOfLength(1024) }).toCell(),
+            sccp: (SccpBurnToTaira { recipient: tairaAccount() }).toCell(),
         },
     });
     val (nc, nb) = treeSize(burn.messageCell);
@@ -494,8 +492,8 @@ fun largestProof(env: Env, leaf: int, height: int): LargestProof {
 }
 
 /// A Taira→TON payload of the lane of `env` of the largest size: a
-/// 1024-byte sender and the largest amount. It is 1138 bytes (nine snake
-/// chunks) on `ton-mainnet` and 1146 bytes (ten) on `ton-testnet`, whose
+/// 50-byte sender and the largest amount. It is 164 bytes (two snake
+/// chunks) on `ton-mainnet` and 172 bytes (two) on `ton-testnet`, whose
 /// route id is eight bytes longer.
 fun largestPayload(env: Env, nonce: int, deadlineMs: int, recipient: address): cell {
     return inboundPayloadFor(
@@ -505,7 +503,7 @@ fun largestPayload(env: Env, nonce: int, deadlineMs: int, recipient: address): c
         deadlineMs,
         SCCP_TON_AMOUNT_LIMIT - 1,
         recipient.accountId(),
-        SCCP_MAX_TAIRA_ACCOUNT_BYTES,
+        SCCP_TAIRA_ACCOUNT_BYTES,
     );
 }
 
@@ -659,7 +657,7 @@ get fun `test the cost rows of the specification at n=31`() {
 /// `sccp_checkpoint` on a minter with a committee of `n` at the largest
 /// inputs of each, and reports their gas against the limits that price them:
 /// the `q` highest signers, full checkpoint slots, proofs of the largest
-/// sizes, a 1024-byte sender, four bucket activations, and a key-changing
+/// sizes, a 50-byte sender, four bucket activations, and a key-changing
 /// rotation to another committee of `n`.
 fun measureLimits(n: int) {
     measureLimitsOn(
@@ -829,9 +827,9 @@ get fun `test the largest burn of a ton-testnet minter stays within its gas limi
     val env = setupTestnetEnv();
     val alice = testing.treasury("alice").address;
     finalizeOk(env, 0, 100, alice);
-    // a 1024-byte recipient under the 21-byte route id: 1146 bytes, the
+    // a 50-byte recipient under the 21-byte route id: 172 bytes, the
     // largest payload the minter builds and hashes on either profile
-    val burn = sendBurn(env, alice, 100, snakeOfLength(1024), burnValue(env, alice));
+    val burn = sendBurn(env, alice, 100, tairaAccount(), burnValue(env, alice));
     expect(burn).toHaveAllSuccessfulTxs();
     val event = burn
         .findExternalOutMessage<SccpTransferToTairaEvent>({ from: env.minter.address })!
@@ -841,7 +839,7 @@ get fun `test the largest burn of a ton-testnet minter stays within its gas limi
         SCCP_MAX_PAYLOAD_BYTES,
         SccpErrors.BadPayload,
     );
-    expect(total).toEqual(1146);
+    expect(total).toEqual(172);
     reportGas(
         "step minter burn ton-testnet",
         gasOf<BurnNotificationForMinter>(burn, env.minter.address),
@@ -948,7 +946,7 @@ get fun `test the bucket and wallet round trip of a finalize and the floors`() {
     // cap is full, and the early refusal of §5.1.4 would answer first, so a
     // burn frees it.
     expect(
-        sendBurn(env, alice, SCCP_TON_AMOUNT_LIMIT - 1, snakeOfLength(8), burnValue(env, alice)),
+        sendBurn(env, alice, SCCP_TON_AMOUNT_LIMIT - 1, tairaAccount(), burnValue(env, alice)),
     ).toHaveAllSuccessfulTxs();
     val again = sendFinalize(env, env.deployer, d, finalizeValue(env, nonce));
     expect(again).toHaveAllSuccessfulTxs();
@@ -1024,7 +1022,7 @@ get fun `test burn, deploy, void frozen and unconsume gas`() {
     val env = setupEnv();
     val alice = testing.treasury("alice").address;
     finalizeOk(env, 0, 100, alice);
-    val burn = sendBurn(env, alice, 100, snakeOfLength(1024), burnValue(env, alice));
+    val burn = sendBurn(env, alice, 100, tairaAccount(), burnValue(env, alice));
     expect(burn).toHaveAllSuccessfulTxs();
     println(
         "burn_required_value: {}; consumed: {}",
@@ -1036,7 +1034,7 @@ get fun `test burn, deploy, void frozen and unconsume gas`() {
         gasOf<AskToBurn>(burn, walletOf(env, alice).address),
         SCCP_GAS_WALLET_BURN,
     );
-    // a 1024-byte recipient: the largest payload the minter builds and hashes
+    // a 50-byte recipient: the largest payload the minter builds and hashes
     reportGas(
         "step minter burn",
         gasOf<BurnNotificationForMinter>(burn, env.minter.address),

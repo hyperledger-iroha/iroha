@@ -44,6 +44,7 @@ iroha_managed_ipc = { path = "crates/iroha_managed_ipc" }
 iroha_release_bundle = { path = "crates/iroha_release_bundle" }
 iroha_operation_journal = { path = "crates/iroha_operation_journal" }
 iroha_wallet = { path = "crates/iroha_wallet" }
+iroha_claim_issuer = { path = "crates/iroha_claim_issuer" }
 iroha_storage_client = { path = "crates/iroha_storage_client" }
 iroha_musubi_service = { path = "crates/iroha_musubi_service" }
 

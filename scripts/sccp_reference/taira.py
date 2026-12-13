@@ -151,7 +151,7 @@ class TairaSim:
     # -- leaves ----------------------------------------------------------------
 
     def transfer(
-        self, nonce: int, amount: int, deadline_ms: int, recipient: bytes, sender: bytes = b"\x01" + rep(0x5A, 33)
+        self, nonce: int, amount: int, deadline_ms: int, recipient: bytes, sender: bytes = b"\x04\x01" + rep(0x5A, 48)
     ) -> LeafItem:
         payload = outbound_payload(self.target, nonce, self.route_revision, deadline_ms, amount, sender, recipient)
         mid = message_id(TAIRA, self.target, self.network_id, payload)

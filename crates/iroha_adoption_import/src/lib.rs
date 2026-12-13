@@ -31,9 +31,10 @@
 //!
 //! TODO: delete this crate after Minamoto's adoption. `AGENTS.md` requires
 //! every bridge or import used up to and including adoption to be deleted
-//! afterwards. The version 1 remark parser goes at the version 1 issuance end
-//! (plan step 6) if that comes first; after adoption the claim path keeps it
-//! outside this repository (section 9.3.6).
+//! afterwards. Delete the version 1 parser once the final recipient table
+//! has been reproduced and frozen (plan step 6). The independent
+//! [`iroha_claim_issuer`] library retains the approved lookup and current
+//! issuance logic. No retired decoder is needed for a restart.
 
 use std::collections::{BTreeMap, BTreeSet, btree_map::Entry};
 

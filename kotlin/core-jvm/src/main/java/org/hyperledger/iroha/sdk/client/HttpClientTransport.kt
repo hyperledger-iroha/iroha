@@ -23,6 +23,7 @@ import java.util.function.Function
 import org.hyperledger.iroha.sdk.address.requireCanonicalI105Address
 import org.hyperledger.iroha.sdk.address.AccountIdCodec
 import org.hyperledger.iroha.sdk.crypto.Blake3
+import org.hyperledger.iroha.sdk.explorer.ExplorerAccountQrSnapshot
 import org.hyperledger.iroha.sdk.crypto.Ed25519PublicKeyAdmission
 import org.hyperledger.iroha.sdk.crypto.IrohaHash
 import org.hyperledger.iroha.sdk.crypto.NativeSignerBridge
@@ -442,6 +443,18 @@ class HttpClientTransport private constructor(
     @get:JvmName("explorerAccounts")
     val explorerAccounts: ToriiCollection<org.hyperledger.iroha.sdk.json.JsonObject> =
         collection("/v1/explorer/accounts", { it }, history = true).json()
+
+    /** Retrieve the account QR projection for an exact I105 literal. */
+    fun getExplorerAccountQr(accountId: String): CompletableFuture<ExplorerAccountQrSnapshot> {
+        val canonical = requireCanonicalI105Address(accountId, "accountId")
+        val path = "/v1/explorer/accounts/${encodePathSegment(canonical)}/qr"
+        // Even a version-40 symbol has at most 177² SVG path commands of at most 16 bytes each.
+        return fetchExactJson(
+            buildExactJsonGetRequest(path, 1024L * 1024),
+            { body -> ExplorerAccountQrSnapshot.decode(body, canonical) },
+            "explorer account QR",
+        )
+    }
 
     /** Explorer domains rows, with bounded cursor pagination. */
     @get:JvmName("explorerDomains")

@@ -46,7 +46,7 @@ fn record(keys: &[KeyPair]) -> AdoptionRecordV1 {
         imported_state_root: [3; 32],
         committee: committee_digest(&committee(keys)).unwrap(),
         selection: SelectionId([5; 32]),
-        authorization: [0; 32],
+        authorization: [8; 32],
     }
 }
 
@@ -413,4 +413,15 @@ fn a_floor_statement_is_not_an_adoption_statement() {
         signature: adoption.signature,
     };
     assert!(crossed.verify_for(&floor).is_err());
+}
+
+#[test]
+fn committee_signatures_do_not_replace_governance_authorization() {
+    let keys = keys(4);
+    let mut candidate = anchor(&keys);
+    candidate.record.authorization = [0; 32];
+    assert!(matches!(
+        candidate.check_ratification(None, &network(7), &committee(&keys), 5525, chain),
+        Err(CheckpointError::MissingAuthorization)
+    ));
 }

@@ -1834,7 +1834,7 @@ get fun `test burns, checkpoints, rotations and voids stay open while paused`() 
     expectPause(env, 1, true, until, true);
     expectOps(env, 2);
     // burn
-    val burn = sendBurn(env, alice, 400, snakeOfLength(32), burnValue(env, alice));
+    val burn = sendBurn(env, alice, 400, tairaAccount(0x0C00), burnValue(env, alice));
     expect(burn).toHaveSuccessfulTx<BurnNotificationForMinter>({ to: env.minter.address });
     expect(jettonBalanceOf(env, alice)).toEqual(600);
     // checkpoint

@@ -1094,7 +1094,7 @@ fun onInternalMessage(in: InMessage) {
             assert (sccpIsBasechainStd(owner)) throw SccpErrors.WrongWorkchain;
             val amount = msg.jettonAmount;
             assert ((amount > 0) & (amount < SCCP_TON_AMOUNT_LIMIT)) throw SccpErrors.BadAmount;
-            val (recipientChunks, recipientLen) = sccpParseBurnToTaira(msg.sccp);
+            val recipient = sccpParseBurnToTaira(msg.sccp);
 
             // §5.1.7: source nonces are 0 ..= 2^64 − 2. An exhausted counter
             // throws `BadNonce` here, before any state change, and the bounce
@@ -1107,8 +1107,7 @@ fun onInternalMessage(in: InMessage) {
                 config.routeRevision,
                 amount,
                 owner.accountId(),
-                recipientChunks,
-                recipientLen,
+                recipient,
             );
             val messageId = sccpOutboundMessageId(
                 profile,

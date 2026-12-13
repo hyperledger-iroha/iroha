@@ -334,26 +334,30 @@ def read_symbol(modules: list[list[bool]]) -> Symbol:
         if not _syndromes_are_zero(data[index] + checks[index], check):
             raise QrReadError(f"error-correction block {index} is not a code word")
 
-    payload_bits = "".join(f"{codeword:08b}" for block in data for codeword in block)
-    count_bits = 8 if version <= 9 else 16
-    payload = bytearray()
-    cursor = 0
-    while len(payload_bits) - cursor >= 4:
-        mode = payload_bits[cursor:cursor + 4]
-        cursor += 4
-        if mode == "0000":
-            break
-        if mode != "0100":
-            raise QrReadError(f"segment mode {mode} is not byte mode")
-        if len(payload_bits) - cursor < count_bits:
-            raise QrReadError("a byte segment has no character count")
-        count = int(payload_bits[cursor:cursor + count_bits], 2)
-        cursor += count_bits
-        if len(payload_bits) - cursor < count * 8:
-            raise QrReadError("a byte segment is longer than the symbol")
-        payload += int(payload_bits[cursor:cursor + count * 8] or "0", 2).to_bytes(count, "big")
-        cursor += count * 8
-    return Symbol(version=version, level=level, mask=mask, payload=bytes(payload))
+    words = bytes(codeword for block in data for codeword in block)
+    return Symbol(version=version, level=level, mask=mask, payload=_account_segment(words, version))
+
+
+def _account_segment(words: bytes, version: int) -> bytes:
+    """Read the sole text segment and verify the remainder of the data region."""
+    # ECI mode 0111, assignment 26, byte mode 0100. This makes the count byte-aligned.
+    start = 3 if version <= 9 else 4
+    if words[:2] != b"\x71\xa4" or len(words) < start:
+        raise QrReadError("expected UTF-8 ECI followed by a byte segment")
+    end = start + int.from_bytes(words[2:start], "big")
+    if end > len(words):
+        raise QrReadError("byte segment exceeds the symbol")
+    # If any room remains the terminator and byte alignment fill a zero byte.
+    if end < len(words) and (words[end] != 0 or any(
+        byte != (0xEC, 0x11)[index % 2] for index, byte in enumerate(words[end + 1:])
+    )):
+        raise QrReadError("unexpected additional segment or invalid padding")
+    payload = words[start:end]
+    try:
+        payload.decode("utf-8")
+    except UnicodeDecodeError as error:
+        raise QrReadError("invalid UTF-8 payload") from error
+    return payload
 
 
 def read_svg(svg: str) -> Symbol:

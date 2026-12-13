@@ -701,10 +701,9 @@ pub struct AdoptionRecordV1 {
     pub committee: [u8; 32],
     /// The foundation's initial selection.
     pub selection: SelectionId,
-    /// Identity of the governance record that authorized the adoption. All zero for a network
-    /// whose node configuration alone authorized it (Taira): the record that ratifies its anchor
-    /// is the activated change set that publishes the anchor's definition
-    /// ([`super::checkpoint`]), which this field cannot name without a hash cycle.
+    /// Nonzero commitment to the adoption evidence approved by governance.
+    /// Governance commits the complete record separately from the imported State,
+    /// so the successor root does not depend on its own approval.
     #[norito(json = "crate::json_helpers::fixed_bytes_hex")]
     pub authorization: [u8; 32],
 }

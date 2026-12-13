@@ -230,7 +230,7 @@ fn install_message(chain: &CertifiedTestChain, at_ms: u64, nonce: u64) -> [u8; 3
         1,
         at_ms + 86_400_000,
         1_000_000_000,
-        vec![0x33; 32],
+        vec![4; 50],
         vec![0x22; 20],
     )
     .unwrap();
@@ -879,7 +879,7 @@ fn message_rejects_payload_and_stored_coordinate_disagreement_before_admission()
                     changed.revision,
                     changed.amount,
                     vec![0x22; 20],
-                    vec![0x33; 32],
+                    vec![4; 50],
                 )
                 .unwrap()
                 .encode()

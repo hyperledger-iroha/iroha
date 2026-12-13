@@ -27,7 +27,7 @@ use iroha_data_model::sccp::deployment::{SccpCommitteePinV1, SccpTonCodeRefV1};
 use super::{
     committee::{committee_root, is_canonical_order, is_valid_committee_size},
     constants::{
-        MAX_TAIRA_ACCOUNT_BYTES, TON_AMOUNT_BOUND, TON_HASH_CHUNK_HASHES, TON_KEY_CHUNK_KEYS,
+        TAIRA_ACCOUNT_BYTES, TON_AMOUNT_BOUND, TON_HASH_CHUNK_HASHES, TON_KEY_CHUNK_KEYS,
         TON_SNAKE_CHUNK_BYTES,
     },
 };
@@ -586,19 +586,22 @@ pub fn parse_snake_bytes(cell: &Cell, max_bytes: usize) -> Result<Vec<u8>, TonCe
 
 /// Build the ordinary `sccp_burn_to_taira` wrapper and its complete recipient snake.
 ///
-/// The wallet and minter admit exactly 1..=1024 recipient bytes, in ordinary canonical
-/// 127-byte chunks, before debiting or forwarding (§5.3.4). A [`Cell`] cannot contain an
+/// The wallet and minter admit exactly one canonical 50-byte account commitment
+/// in an ordinary cell, before debiting or forwarding (§5.3.4). A [`Cell`] cannot contain an
 /// exotic cell; importing a bag through [`cell_from_boc`] enforces the same rule.
 ///
 /// # Errors
-/// Returns [`TonCellError::BadSnake`] for an empty recipient and
+/// Returns [`TonCellError::BadSnake`] for an invalid account and
 /// [`TonCellError::SnakeTooLong`] for a recipient above the Taira account bound.
 pub fn burn_to_taira_payload(recipient: &[u8]) -> Result<Cell, TonCellError> {
     if recipient.is_empty() {
         return Err(TonCellError::BadSnake);
     }
-    if recipient.len() > MAX_TAIRA_ACCOUNT_BYTES {
+    if recipient.len() > TAIRA_ACCOUNT_BYTES {
         return Err(TonCellError::SnakeTooLong);
+    }
+    if !super::payload::is_valid_account(super::constants::CODEC_TAIRA_ACCOUNT, recipient) {
+        return Err(TonCellError::BadSnake);
     }
     Ok(CellBuilder::new()
         .store_uint(u128::from(TON_BURN_TO_TAIRA_OP), 32)?
@@ -1162,21 +1165,22 @@ mod tests {
 
     #[test]
     fn burn_payload_bounds_and_exact_wrapper() {
-        for len in [1, 127, 128, MAX_TAIRA_ACCOUNT_BYTES] {
-            let recipient = vec![0x42; len];
+        for prefix in [[4, 1], [12, 0], [20, 0]] {
+            let mut recipient = vec![0x42; TAIRA_ACCOUNT_BYTES];
+            recipient[..2].copy_from_slice(&prefix);
             let wrapper = burn_to_taira_payload(&recipient).unwrap();
             assert_eq!(wrapper.bit_len(), 32);
             assert_eq!(wrapper.data(), TON_BURN_TO_TAIRA_OP.to_be_bytes());
             assert_eq!(wrapper.refs().len(), 1);
             assert_eq!(
-                parse_snake_bytes(wrapper.refs()[0].cell().unwrap(), MAX_TAIRA_ACCOUNT_BYTES),
+                parse_snake_bytes(wrapper.refs()[0].cell().unwrap(), TAIRA_ACCOUNT_BYTES),
                 Ok(recipient)
             );
             assert_eq!(cell_from_boc(&wrapper.to_boc().unwrap()), Ok(wrapper));
         }
         assert_eq!(burn_to_taira_payload(&[]), Err(TonCellError::BadSnake));
         assert_eq!(
-            burn_to_taira_payload(&[0x42; MAX_TAIRA_ACCOUNT_BYTES + 1]),
+            burn_to_taira_payload(&[0x42; TAIRA_ACCOUNT_BYTES + 1]),
             Err(TonCellError::SnakeTooLong)
         );
     }

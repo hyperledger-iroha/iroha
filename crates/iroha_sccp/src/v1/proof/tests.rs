@@ -26,7 +26,7 @@ fn payload(nonce: u64, recipient: [u8; 20]) -> Vec<u8> {
         1,
         1_800_000_000_000,
         1_000,
-        vec![1, 2, 3],
+        vec![4; 50],
         recipient.to_vec(),
     )
     .unwrap()

@@ -156,7 +156,7 @@ theorem step_shape {c : Crypto} {w w' : World State} (sh : Shape w.fam.boundarie
     (st : Step c w w') : Shape w'.fam.boundaries := by
   cases st with
   | @ratify w' a r ss h =>
-    obtain ⟨_, _, _, _, _, rfl⟩ := (ratify_ok ..).1 h
+    obtain ⟨_, _, _, _, _, _, _, rfl⟩ := (ratify_ok ..).1 h
     exact ⟨some (r, ss), [], rfl, trivial, by simp, fun _ _ f hf => by cases hf⟩
   | @raise w' a f ss h =>
     obtain ⟨⟨p, ok⟩, rfl⟩ := (raise_ok ..).1 h

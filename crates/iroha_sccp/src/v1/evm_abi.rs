@@ -15,7 +15,7 @@ use iroha_data_model::{bridge::SccpNetworkV1, sccp::deployment::SccpCommitteePin
 use super::committee::CommitteeStateV1;
 
 use super::{
-    constants::{MAX_TAIRA_ACCOUNT_BYTES, MAX_VOID_FROZEN_RANGE_EVM},
+    constants::{MAX_VOID_FROZEN_RANGE_EVM, TAIRA_ACCOUNT_BYTES},
     destination::{
         BlockRefV1, CheckpointRefV1, ControlProofV1, MessageProofV1, TairaCertificateV1,
     },
@@ -99,8 +99,10 @@ unit_error! {
         BadBool => "ABI bool word is not 0 or 1",
         /// The padding after a `bytes` value is not zero.
         DirtyPadding => "ABI bytes padding is not zero",
-        /// `tairaRecipient` is not 1..=1024 bytes.
-        BadRecipientLength => "tairaRecipient must be 1..=1024 bytes",
+        /// `tairaRecipient` is not 50 bytes.
+        BadRecipientLength => "tairaRecipient must be 50 bytes",
+        /// The commitment header and curve byte disagree.
+        BadRecipient => "invalid tairaRecipient commitment",
         /// `tokenAmount` is zero or at least `2^128`.
         BadAmount => "tokenAmount must be in 1..2^128",
         /// A `voidFrozen` count is outside 1..=256 or the range passes `2^64 - 1`.
@@ -384,7 +386,7 @@ pub fn void_frozen_calldata(first_nonce: u64, count: u64) -> Vec<u8> {
 /// The arguments of a canonical `transferToTaira` call (§5.1.7).
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct TransferToTairaCallV1 {
-    /// `taira_account` recipient bytes (1..=1024).
+    /// `taira_account` recipient bytes (50).
     pub taira_recipient: Vec<u8>,
     /// Amount in token units (= Taira units), in `1..2^128`.
     pub token_amount: u128,
@@ -408,7 +410,7 @@ impl TransferToTairaCallV1 {
     }
 
     /// Strictly decode canonical `transferToTaira` calldata: the selector, the offset `0x60`,
-    /// a recipient length in 1..=1024, exact length `4 + 0x80 + ceil32(len)`, zero padding, a
+    /// a 50-byte account commitment, exact length `4 + 0x80 + ceil32(len)`, zero padding, a
     /// clean `uint64` nonce and `0 < tokenAmount < 2^128`. The contract reverts on every other
     /// encoding, so this is exactly the set of successful calls (§4.12.2).
     ///
@@ -424,13 +426,16 @@ impl TransferToTairaCallV1 {
             return Err(AbiError::BadOffset);
         }
         let len = read_usize(args, 3 * WORD)?;
-        if !(1..=MAX_TAIRA_ACCOUNT_BYTES).contains(&len) {
+        if len != TAIRA_ACCOUNT_BYTES {
             return Err(AbiError::BadRecipientLength);
         }
         if args.len() != 4 * WORD + len + padding(len) {
             return Err(AbiError::BadLength);
         }
         let recipient = &args[4 * WORD..4 * WORD + len];
+        if !super::payload::is_valid_account(super::constants::CODEC_TAIRA_ACCOUNT, recipient) {
+            return Err(AbiError::BadRecipient);
+        }
         if args[4 * WORD + len..].iter().any(|byte| *byte != 0) {
             return Err(AbiError::DirtyPadding);
         }

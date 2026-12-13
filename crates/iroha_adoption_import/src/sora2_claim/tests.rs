@@ -1,6 +1,10 @@
 //! SORA 2 claim mapping against the re-keying vectors (section 9.3.5).
 
-use iroha_data_model::account::AccountController;
+use iroha_claim_issuer::CLAIM_REMARK_TYPE;
+use iroha_data_model::account::{
+    AccountController,
+    commitment::{AccountClass, AccountIdBytesError},
+};
 use iroha_primitives::numeric::Numeric;
 use norito::json::Value;
 
@@ -464,7 +468,9 @@ fn refused_recipients_go_to_review_with_their_errors() {
     for version in [ClaimRemarkVersion::V1, ClaimRemarkVersion::V2] {
         assert!(matches!(
             resolve_recipient(version, &padded, &rekey),
-            Err(RecipientReview::SurroundingWhitespace)
+            Err(RecipientReview::Literal(
+                LiteralReview::SurroundingWhitespace
+            ))
         ));
     }
 
@@ -487,7 +493,9 @@ fn refused_recipients_go_to_review_with_their_errors() {
                     nested(entry, "retired_i105", "sora"),
                     &rekey
                 ),
-                Err(RecipientReview::CommitmentLiteral(_))
+                Err(RecipientReview::Literal(LiteralReview::CommitmentLiteral(
+                    _
+                )))
             ),
             "{case}"
         );
@@ -498,9 +506,9 @@ fn refused_recipients_go_to_review_with_their_errors() {
                     nested(entry, "new_i105", "test"),
                     &rekey
                 ),
-                Err(RecipientReview::CommitmentLiteral(
+                Err(RecipientReview::Literal(LiteralReview::CommitmentLiteral(
                     AccountIdBytesError::UnexpectedNetworkPrefix { .. }
-                ))
+                )))
             ),
             "{case}"
         );
@@ -509,7 +517,9 @@ fn refused_recipients_go_to_review_with_their_errors() {
         assert!(
             matches!(
                 resolve_recipient(ClaimRemarkVersion::V2, malformed, &rekey),
-                Err(RecipientReview::CommitmentLiteral(_))
+                Err(RecipientReview::Literal(LiteralReview::CommitmentLiteral(
+                    _
+                )))
             ),
             "{malformed}"
         );
@@ -522,7 +532,9 @@ fn refused_recipients_go_to_review_with_their_errors() {
     let unassigned = AccountIdBytes::parse(&raw).expect("the curve byte is clear");
     assert!(matches!(
         resolve_recipient(ClaimRemarkVersion::V2, &unassigned.to_i105(SORA), &rekey),
-        Err(RecipientReview::UnassignedCurve(0xEE))
+        Err(RecipientReview::Literal(LiteralReview::UnassignedCurve(
+            0xEE
+        )))
     ));
 
     // Several burns in one SORA 2 transaction go to review; the hash is read
@@ -560,7 +572,7 @@ fn version_2_requires_the_canonical_spelling() {
         .expect_err("a named chain spelled as a number is not canonical");
     assert!(matches!(
         resolve_recipient(ClaimRemarkVersion::V2, &respelled, &rekey),
-        Err(RecipientReview::CommitmentLiteral(error)) if error == refused
+        Err(RecipientReview::Literal(LiteralReview::CommitmentLiteral(error))) if error == refused
     ));
     let retired = nested(entry, "retired_i105", "sora");
     let retired_respelled = format!(
@@ -682,7 +694,7 @@ fn multisig_and_protocol_recipients_follow_the_spec_rule() {
         ));
         assert!(matches!(
             resolve_recipient(ClaimRemarkVersion::V2, &protocol_literal, &rekey),
-            Err(RecipientReview::ProtocolAccount)
+            Err(RecipientReview::Literal(LiteralReview::ProtocolAccount))
         ));
     }
 }
@@ -898,9 +910,9 @@ fn the_recipient_table_lists_what_it_cannot_pay() {
                 Err(TableReview::Recipient(RecipientReview::RetiredLiteral(_))) => {
                     "retired literal".to_owned()
                 }
-                Err(TableReview::Recipient(RecipientReview::CommitmentLiteral(_))) => {
-                    "commitment literal".to_owned()
-                }
+                Err(TableReview::Recipient(RecipientReview::Literal(
+                    LiteralReview::CommitmentLiteral(_),
+                ))) => "commitment literal".to_owned(),
                 Err(other) => format!("{other}"),
             })
             .collect()
@@ -1045,9 +1057,9 @@ fn a_consumed_burn_is_refused_after_re_keying_whatever_the_recipient_form() {
                 ClaimDecision::ReviewBurn(TableReview::Recipient(
                     RecipientReview::DerivedAccount { protocol_id, .. },
                 )) => assert_eq!(protocol_id, new_id, "{case}"),
-                ClaimDecision::ReviewBurn(TableReview::Recipient(
-                    RecipientReview::ProtocolAccount,
-                )) => {
+                ClaimDecision::ReviewBurn(TableReview::Recipient(RecipientReview::Literal(
+                    LiteralReview::ProtocolAccount,
+                ))) => {
                     assert_eq!(new_id.class(), AccountClass::Protocol, "{case}");
                 }
                 other => panic!("{case}: {other:?}"),
@@ -1341,7 +1353,9 @@ fn surrounding_whitespace_is_read_with_both_trim_sets() {
                 assert!(
                     matches!(
                         resolve_recipient(version, &padded, &rekey),
-                        Err(RecipientReview::SurroundingWhitespace)
+                        Err(RecipientReview::Literal(
+                            LiteralReview::SurroundingWhitespace
+                        ))
                     ),
                     "U+{:04X}",
                     u32::from(c)
@@ -1378,7 +1392,9 @@ fn surrounding_whitespace_is_read_with_both_trim_sets() {
             assert!(
                 matches!(
                     resolve_recipient(ClaimRemarkVersion::V2, &padded, &rekey),
-                    Err(RecipientReview::CommitmentLiteral(_))
+                    Err(RecipientReview::Literal(LiteralReview::CommitmentLiteral(
+                        _
+                    )))
                 ),
                 "U+{:04X}",
                 u32::from(c)
@@ -1633,7 +1649,9 @@ fn oversized_literals_are_resource_refusals() {
     for literal in [format!("sora{long}"), "x".repeat(beyond)] {
         assert!(matches!(
             resolve_recipient(ClaimRemarkVersion::V2, &literal, &rekey),
-            Err(RecipientReview::CommitmentLiteral(_))
+            Err(RecipientReview::Literal(LiteralReview::CommitmentLiteral(
+                _
+            )))
         ));
     }
 }
@@ -2117,28 +2135,6 @@ fn shared_recipient(recipient: &Value, rekey: &BTreeMap<String, Value>) -> Strin
         text(recipient, "repeat").repeat(count),
         text(recipient, "suffix")
     )
-}
-
-/// The review code of the shared vectors and of the Python tool.
-fn review_code(review: &TableReview) -> String {
-    match review {
-        TableReview::SeveralBurns(_) => "several_burns".to_owned(),
-        TableReview::BeforeReservationStart(_) => "before_reservation_start".to_owned(),
-        TableReview::AmountNotXorQuantity(_) => "amount_not_xor_quantity".to_owned(),
-        TableReview::UnknownVersion(_) => "remark".to_owned(),
-        TableReview::DerivedInventoryUnattested => "derived_inventory_unattested".to_owned(),
-        TableReview::Recipient(review) => match review {
-            RecipientReview::SurroundingWhitespace => "surrounding_whitespace".to_owned(),
-            RecipientReview::RetiredLiteral(error) => {
-                format!("retired:{}", RetiredRefusalCategory::of(error).as_str())
-            }
-            RecipientReview::DerivedAccount { .. } => "derived_account".to_owned(),
-            RecipientReview::CommitmentLiteral(error) => format!("commitment:{}", error.code()),
-            RecipientReview::NonCanonicalSpelling => "non_canonical_spelling".to_owned(),
-            RecipientReview::ProtocolAccount => "protocol_account".to_owned(),
-            RecipientReview::UnassignedCurve(_) => "unassigned_curve".to_owned(),
-        },
-    }
 }
 
 /// A resolution as the shared vectors record it.
@@ -2871,7 +2867,9 @@ fn version_1_length_is_checked_before_whitespace() {
         assert!(
             matches!(
                 resolve_recipient(ClaimRemarkVersion::V1, &literal, &rekey),
-                Err(RecipientReview::SurroundingWhitespace)
+                Err(RecipientReview::Literal(
+                    LiteralReview::SurroundingWhitespace
+                ))
             ),
             "{}",
             literal.len()
@@ -2883,7 +2881,9 @@ fn version_1_length_is_checked_before_whitespace() {
             &format!("sora{} ", "2".repeat(bound + 1)),
             &rekey
         ),
-        Err(RecipientReview::SurroundingWhitespace)
+        Err(RecipientReview::Literal(
+            LiteralReview::SurroundingWhitespace
+        ))
     ));
 }
 

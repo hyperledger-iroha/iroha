@@ -11,7 +11,7 @@
 //!
 //! - **Commitment.** `ratify_anchor` and `raise_floor` check what committed State decides:
 //!   the committed block hash at the record's height, the transition rules and the statement of
-//!   every validator of the current committee. Those statements are the authority, so any
+//!   every validator of the current committee. Anchors also require governance approval. Any
 //!   account relays a record.
 //! - **Attestation.** What State cannot decide, each validator vouches for. A node derives the
 //!   adoption record from its own store ([`adoption_record`]) and signs a record only after
@@ -139,6 +139,23 @@ pub(crate) fn admit_parameter(
     state_transaction: &StateTransaction<'_, '_>,
     parameter: &CustomParameter,
 ) -> Result<(), String> {
+    if parameter.id() == AdoptionRecordV1::approval_parameter_id() {
+        let approved =
+            AdoptionRecordV1::from_approval_parameter(parameter).map_err(str::to_owned)?;
+        if approved.network != state_transaction.network_id
+            || approved.height >= state_transaction._curr_block.height().get()
+            || committed_anchor(&state_transaction.world).is_some()
+        {
+            return Err(
+                "adoption approval must name a prior block of this unanchored network".into(),
+            );
+        }
+        let (_, _, block_hash_at) = committed_chain(state_transaction);
+        if block_hash_at(approved.height) != Some(approved.block_hash) {
+            return Err("adoption approval names another checkpoint block".into());
+        }
+        return Ok(());
+    }
     if parameter.id() != RuntimeCheckpointPolicyV1::parameter_id()
         || !lifecycle_installed(state_transaction.world.runtime_selection.get())
     {
@@ -212,6 +229,13 @@ pub(crate) fn ratify_anchor(
                 block_hash_at,
             )
             .map_err(refused)?;
+    }
+    // Signatures alone cannot turn a superseded or absent approval into authority.
+    if approved_record(state_transaction.world.parameters.get()).map_err(refused)? != anchor.record
+    {
+        return Err(refused(
+            "anchor differs from the committed adoption approval",
+        ));
     }
     state_transaction.world.runtime_boundaries.insert(
         anchor.record.height,
@@ -372,6 +396,9 @@ pub enum RecordAttestationError {
     /// The anchor is not the checkpoint this node was configured to adopt at.
     #[error("the anchor is not the upgrade checkpoint this node adopted the foundation at")]
     NotAdopted,
+    /// No committed governance approval matches the record.
+    #[error("no matching governance approval for the adoption anchor")]
+    NotApproved,
     /// Retained checkpoint bytes do not prove this build restored and caught up from them.
     #[error(
         "startup floor signing requires verified exact-checkpoint restore and certified catch-up evidence"
@@ -382,87 +409,33 @@ pub enum RecordAttestationError {
     Signature(String),
 }
 
-/// The adoption record this node's own store states (§13): the upgrade checkpoint the node was
-/// `configured` to adopt the foundation at, with the certified World roots around it and the
-/// committee of its height from `history`, the baseline this release founds a root on, and no
-/// authorizing governance record.
-///
-/// Every validator of a network derives the same record from its own store, so none signs a
-/// field another party supplied, and the statements a ratification collects agree only if the
-/// stores do.
+fn approved_record(parameters: &Parameters) -> Result<AdoptionRecordV1, RecordAttestationError> {
+    parameters
+        .custom()
+        .get(AdoptionRecordV1::approval_parameter_id())
+        .and_then(|value| AdoptionRecordV1::from_approval_parameter(value).ok())
+        .ok_or(RecordAttestationError::NotApproved)
+}
+
+/// Derive a governed adoption anchor from the current committed approval and
+/// this validator's certified history. Local configuration only locates the boundary.
 ///
 /// # Errors
-/// The node was not configured to adopt at a checkpoint, or its history does not certify the
-/// block at that height, the roots around it or its committee.
+/// Missing approval, absent history, or a disagreement on any approved field.
 pub fn adoption_record(
     history: &impl History,
     network: &NetworkId,
     configured: Option<&UpgradeCheckpointV1>,
+    parameters: &Parameters,
 ) -> Result<AdoptionRecordV1, RecordAttestationError> {
     let configured = configured.ok_or(RecordAttestationError::NotAdopted)?;
-    let differs = |reason| RecordAttestationError::History(reason);
-    let block_hash: &[u8; 32] = configured.block_hash.as_ref();
-    if history.block_hash(configured.height) != Some(*block_hash) {
-        return Err(differs("another block at the adoption height"));
-    }
-    let predecessor_world_root = history
-        .world_root(configured.height)
-        .ok_or_else(|| differs("no certified World root at the adoption height"))?;
-    let imported_state_root = configured
-        .height
-        .checked_add(1)
-        .and_then(|successor| history.parent_world_root(successor))
-        .ok_or_else(|| differs("no certified first foundation block"))?;
-    let adopting = history
-        .committee(configured.height)
-        .ok_or_else(|| differs("no certified committee at the adoption height"))?;
-    Ok(AdoptionRecordV1 {
-        network: *network,
-        height: configured.height,
-        block_hash: *block_hash,
-        predecessor_world_root,
-        imported_state_root,
-        committee: committee_digest(&adopting)
-            .map_err(|error| RecordAttestationError::Signature(error.to_string()))?,
-        selection: super::release_catalog()
-            .map_err(|error| RecordAttestationError::Signature(error.to_string()))?
-            .baseline_id,
-        authorization: [0; 32],
-    })
-}
-
-/// Sign this node's statement of the adoption `record` (§13), after checking every field of it
-/// against the node's own store.
-///
-/// The record names this network and the upgrade checkpoint the node was `configured` to adopt
-/// the foundation at, with no authorizing governance record, because node configuration
-/// authorized that adoption. `history` certifies the block at that height, the World root the
-/// predecessor certified after it, the root the first foundation block executed on, and the
-/// committee of the adoption height. Its selection is the baseline this release founds a root
-/// on. The node signs only while its key is a member of the current `committee`.
-///
-/// # Errors
-/// The first check that fails; the node then signs nothing.
-pub fn attest_anchor(
-    history: &impl History,
-    network: &NetworkId,
-    configured: Option<&UpgradeCheckpointV1>,
-    committee: &[PublicKey],
-    record: &AdoptionRecordV1,
-    key_pair: &KeyPair,
-) -> Result<SignedAdoptionAttestationV1, RecordAttestationError> {
-    let validator = key_pair.public_key().clone();
-    if !committee.contains(&validator) {
-        return Err(RecordAttestationError::NotInCommittee);
-    }
-    if record.network != *network {
+    let record = approved_record(parameters)?;
+    if &record.network != network {
         return Err(RecordAttestationError::Network);
     }
-    let adopted = configured.is_some_and(|checkpoint| {
-        let block_hash: &[u8; 32] = checkpoint.block_hash.as_ref();
-        checkpoint.height == record.height && *block_hash == record.block_hash
-    });
-    if !adopted || record.authorization != [0; 32] {
+    if configured.height != record.height
+        || *AsRef::<[u8; 32]>::as_ref(&configured.block_hash) != record.block_hash
+    {
         return Err(RecordAttestationError::NotAdopted);
     }
     let differs = |reason| RecordAttestationError::History(reason);
@@ -494,6 +467,29 @@ pub fn attest_anchor(
         .baseline_id;
     if record.selection != founded {
         return Err(differs("another founded selection"));
+    }
+    Ok(record)
+}
+
+/// Sign only the exact governance-approved record reproduced from this node's store.
+///
+/// # Errors
+/// Missing approval, disagreement with certified history or a nonmember signer.
+pub fn attest_anchor(
+    history: &impl History,
+    network: &NetworkId,
+    configured: Option<&UpgradeCheckpointV1>,
+    parameters: &Parameters,
+    committee: &[PublicKey],
+    record: &AdoptionRecordV1,
+    key_pair: &KeyPair,
+) -> Result<SignedAdoptionAttestationV1, RecordAttestationError> {
+    let validator = key_pair.public_key().clone();
+    if !committee.contains(&validator) {
+        return Err(RecordAttestationError::NotInCommittee);
+    }
+    if adoption_record(history, network, configured, parameters)? != *record {
+        return Err(RecordAttestationError::NotApproved);
     }
     RuntimeAdoptionAnchorV1::statement(record, validator)
         .map_err(|error| RecordAttestationError::Signature(error.to_string()))?

@@ -3473,7 +3473,7 @@ pub fn ton_open_shard_block_with(
 }
 
 // This reads a proven *event payload*, bounded by 4096 bytes, rather than the burn's
-// 1..=1024-byte recipient. Proof envelopes may virtualize ordinary chunks; library
+// 50-byte recipient. Proof envelopes may virtualize ordinary chunks; library
 // references never resolve here. Raw burn-cell admission lives in v1::ton_cell and
 // v1::destination::check_ton_burn_payload, before wallet/minter state changes.
 #[cfg(test)]

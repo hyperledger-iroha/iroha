@@ -73,7 +73,7 @@ The contract is created only through `SCCP_EVM_DEPLOYER` (the keyless
 deterministic-deployment proxy, §5.2.1) with salt `0^32` and init code
 `SCCP_EVM_CREATION_CODE ‖ abi.encode(arguments)`, so its address is a function
 of the arguments. The creation code is `creation_bytecode_hex` of the artifact
-lock: 18,271 bytes; the runtime is 17,059 bytes.
+lock: 18,363 bytes; the runtime is 17,151 bytes.
 
 ## Entry points
 
@@ -168,7 +168,11 @@ low-order one.
 `transferToTaira` and `voidFrozen` accept only the encoding Solidity's own
 encoder produces (§5.2.2): the canonical offset (`0x60` for the recipient),
 integer words within their declared widths, zero `bytes` padding and the exact
-length (`0x44` for `voidFrozen`). Anything else reverts
+length (`0xc4` for `transferToTaira`, `0x44` for `voidFrozen`). The Taira
+recipient and the inbound Taira sender each occupy exactly 50 bytes. The
+first two bytes are `04` followed by a nonzero curve tag, `0c00` for multisig
+or `1400` for protocol accounts. The ABI pads the recipient with 14 zero
+bytes. Noncanonical calldata reverts with
 `NonCanonicalCalldata()`, or with empty data where Solidity's ABI decoder
 already refuses it. `test/sccp_v1_fixtures.test.js` replays the
 `transferToTaira` and `voidFrozen` entries of the `calldata_conformance` table
@@ -263,10 +267,10 @@ for work on an unlocked source) and `SCCP_CORRIDOR_PYTHON_BIN`.
 
 ## Measured gas (§5.4)
 
-Gas used by the whole transaction on the locked EDR `0.12.1` runtime, Ethereum
+Gas used by the whole transaction on the locked EDR `0.25.0` runtime, Ethereum
 profile: the values of the committed baseline `test/gas_baseline_v1.json`,
 which the gas suite holds every row of the locked build to within 0.9..1.1 ×.
-The BSC profile differs by at most 70 gas. A full-path certificate costs
+The BSC profile differs by at most 43 gas. A full-path certificate costs
 exactly 1,200 gas more under Osaka (the EIP-7883 `MODEXP` repricing of the
 four field reductions of hash-to-G2); nothing else differs between the two
 hardforks. `n` is the committee size and `X` the finality header.
@@ -279,21 +283,21 @@ hardforks. `n` is the committee size and `X` the finality header.
 | … each extra certificate, n = 4 / 7 / 31 | 221,999 / 229,169 / 285,735 | 223,199 / 230,369 / 286,935 |
 | `submitCheckpoints`, 16 certificates, n = 4 / 7 / 31 | 3,583,256 / 3,697,934 / 4,602,731 | 3,602,456 / 3,717,134 / 4,621,931 |
 | `submitCheckpoints`, 16 rotations (key changes), n = 4 / 7 / 31 | 3,641,232 / 3,755,910 / 4,660,695 | 3,660,432 / 3,775,110 / 4,679,895 |
-| `finalizeFromCheckpoint`, 1-leaf block, existing balance, used bitmap word | 71,400 | 71,400 |
-| `finalizeFromCheckpoint`, 1-leaf block, first operation | 139,788 | 139,788 |
-| `finalizeFromCheckpoint`, 512-leaf block, 32-sibling history path | 148,843 | 148,843 |
-| `voidExpiredFromCheckpoint`, 1-leaf block / 512-leaf block with history path | 58,374 / 118,642 | 58,374 / 118,642 |
-| `applyControlFromCheckpoint`, 1-leaf block / 512-leaf block with history path | 51,196 / 94,377 | 51,196 / 94,377 |
-| `finalizeFromTaira` inline, new `X`, existing balance, n = 4 / 7 / 31 | 288,866 / 295,984 / 352,284 | 290,066 / 297,184 / 353,484 |
-| `finalizeFromTaira` inline, new `X`, first operation, n = 4 / 7 / 31 | 356,192 / 363,310 / 419,646 | 357,392 / 364,510 / 420,846 |
-| `finalizeFromTaira` inline, stored `X` (cheap path), n = 4 / 7 / 31 | 92,578 / 98,080 / 155,110 | 92,578 / 98,080 / 155,110 |
-| `applyControl` inline, n = 4 / 7 / 31 | 267,508 / 274,662 / 330,986 | 268,708 / 275,862 / 332,186 |
-| `voidExpired` inline, n = 4 / 7 / 31 | 274,694 / 281,872 / 338,172 | 275,894 / 283,072 / 339,372 |
-| `voidFrozen`, 1 nonce | 54,458 | 54,458 |
-| `voidFrozen`, 256 nonces in one / two bitmap words | 450,206 / 472,836 | 450,206 / 472,836 |
-| `transferToTaira`, 34-byte recipient, first / later burn of the sender | 68,646 / 51,558 | 68,646 / 51,558 |
-| `transferToTaira`, 1024-byte recipient, later burn | 75,829 | 75,829 |
-| deployment through `SCCP_EVM_DEPLOYER` | 3,811,293 | 3,811,293 |
+| `finalizeFromCheckpoint`, 1-leaf block, existing balance, used bitmap word | 71,873 | 71,873 |
+| `finalizeFromCheckpoint`, 1-leaf block, first operation | 140,249 | 140,249 |
+| `finalizeFromCheckpoint`, 512-leaf block, 32-sibling history path | 149,337 | 149,337 |
+| `voidExpiredFromCheckpoint`, 1-leaf block / 512-leaf block with history path | 58,847 / 119,136 | 58,847 / 119,136 |
+| `applyControlFromCheckpoint`, 1-leaf block / 512-leaf block with history path | 51,217 / 94,398 | 51,217 / 94,398 |
+| `finalizeFromTaira` inline, new `X`, existing balance, n = 4 / 7 / 31 | 289,312 / 296,478 / 352,778 | 290,512 / 297,678 / 353,978 |
+| `finalizeFromTaira` inline, new `X`, first operation, n = 4 / 7 / 31 | 356,662 / 363,804 / 420,116 | 357,862 / 365,004 / 421,316 |
+| `finalizeFromTaira` inline, stored `X` (cheap path), n = 4 / 7 / 31 | 93,024 / 98,574 / 155,620 | 93,024 / 98,574 / 155,620 |
+| `applyControl` inline, n = 4 / 7 / 31 | 267,541 / 274,671 / 331,019 | 268,741 / 275,871 / 332,219 |
+| `voidExpired` inline, n = 4 / 7 / 31 | 275,200 / 282,342 / 338,642 | 276,400 / 283,542 / 339,842 |
+| `voidFrozen`, 1 nonce | 54,479 | 54,479 |
+| `voidFrozen`, 256 nonces in one / two bitmap words | 450,227 / 472,857 | 450,227 / 472,857 |
+| `transferToTaira`, 50-byte single-key recipient, first / later burn of the sender | 69,049 / 51,961 | 69,049 / 51,961 |
+| `transferToTaira`, 50-byte protocol recipient, later burn | 51,965 | 51,965 |
+| deployment through `SCCP_EVM_DEPLOYER` | 3,827,974 | 3,827,974 |
 
 "First operation" also initializes the recipient's balance, the bitmap word
 and slot C. The cheap path at n = 31 is bound by the EIP-7623 calldata floor

@@ -21,8 +21,8 @@ use super::{
     amount::check_lane_amount,
     constants::{
         ASSET_ID_XOR, CODEC_CANONICAL_TEXT, CODEC_EVM_ADDRESS20, CODEC_TAIRA_ACCOUNT,
-        CODEC_TON_ACCOUNT36, MAX_CANONICAL_TEXT_BYTES, MAX_PAYLOAD_BYTES, MAX_TAIRA_ACCOUNT_BYTES,
-        PAYLOAD_KIND_TRANSFER, PAYLOAD_VERSION,
+        CODEC_TON_ACCOUNT36, MAX_CANONICAL_TEXT_BYTES, MAX_PAYLOAD_BYTES, PAYLOAD_KIND_TRANSFER,
+        PAYLOAD_VERSION,
     },
     hashes,
     network::{self, account_codec, network_from_domain},
@@ -98,8 +98,8 @@ impl PayloadAccountV1 {
 
 /// Whether `bytes` satisfies the §3.1 rule of `codec`.
 ///
-/// Codec 1 is printable ASCII of 1..=256 bytes; 2 is 20 nonzero bytes; 3 is 1..=1024 bytes
-/// (Taira decodes the `AccountAddress` itself); 7 is a big-endian `i32` workchain 0 then a
+/// Codec 1 is printable ASCII of 1..=256 bytes; 2 is 20 nonzero bytes; 3 is a 50-byte
+/// account commitment with a canonical header and curve byte; 7 is a big-endian `i32` workchain 0 then a
 /// nonzero 32-byte account id. Codecs 4, 5, 6 and every other value are unassigned; codec 5
 /// belonged to the removed TRON profile.
 #[must_use]
@@ -107,7 +107,7 @@ pub fn is_valid_account(codec: u8, bytes: &[u8]) -> bool {
     match codec {
         CODEC_CANONICAL_TEXT => is_canonical_text(bytes),
         CODEC_EVM_ADDRESS20 => bytes.len() == 20 && bytes.iter().any(|byte| *byte != 0),
-        CODEC_TAIRA_ACCOUNT => (1..=MAX_TAIRA_ACCOUNT_BYTES).contains(&bytes.len()),
+        CODEC_TAIRA_ACCOUNT => iroha_data_model::account::AccountIdBytes::parse(bytes).is_ok(),
         CODEC_TON_ACCOUNT36 => {
             bytes.len() == 36 && bytes[..4] == [0; 4] && bytes[4..].iter().any(|byte| *byte != 0)
         }
@@ -617,7 +617,7 @@ mod tests {
     const TAIRA: [u8; 32] = [0x11; 32];
 
     fn taira_account() -> Vec<u8> {
-        vec![0x01, 0x02, 0x03, 0x04, 0x05]
+        vec![0x04; 50]
     }
 
     fn external_account(network: SccpNetworkV1) -> Vec<u8> {
@@ -724,11 +724,11 @@ mod tests {
         assert_eq!(bytes[30..34], [0; 4]);
         assert_eq!(bytes[34..40], [1, 0, 3, b'x', b'o', b'r']);
         assert_eq!(bytes[40..56], 1_000_000_000_u128.to_be_bytes());
-        assert_eq!(bytes[56..59], [3, 0, 5]);
-        assert_eq!(bytes[59..64], [1, 2, 3, 4, 5]);
-        assert_eq!(bytes[64..67], [2, 0, 20]);
-        assert_eq!(bytes[87..90], [1, 0, 13]);
-        assert_eq!(&bytes[90..], b"taira_eth_xor");
+        assert_eq!(bytes[56..59], [3, 0, 50]);
+        assert_eq!(bytes[59..109], taira_account());
+        assert_eq!(bytes[109..112], [2, 0, 20]);
+        assert_eq!(bytes[132..135], [1, 0, 13]);
+        assert_eq!(&bytes[135..], b"taira_eth_xor");
     }
 
     #[test]
@@ -758,10 +758,10 @@ mod tests {
         assert_eq!(mutate(34, 0x02), Err(PayloadError::BadAsset));
         assert_eq!(mutate(39, b's'), Err(PayloadError::BadAsset));
         assert_eq!(mutate(56, 0x02), Err(PayloadError::WrongSenderCodec));
-        assert_eq!(mutate(64, 0x05), Err(PayloadError::WrongRecipientCodec));
-        assert_eq!(mutate(87, 0x02), Err(PayloadError::BadRouteId));
-        assert_eq!(mutate(90, b' '), Err(PayloadError::BadRouteId));
-        assert_eq!(mutate(96, b'b'), Err(PayloadError::RouteMismatch));
+        assert_eq!(mutate(109, 0x05), Err(PayloadError::WrongRecipientCodec));
+        assert_eq!(mutate(132, 0x02), Err(PayloadError::BadRouteId));
+        assert_eq!(mutate(135, b' '), Err(PayloadError::BadRouteId));
+        assert_eq!(mutate(141, b'b'), Err(PayloadError::RouteMismatch));
         // Deadline zeroed on an outbound payload.
         let mut bytes = valid.clone();
         bytes[22..30].copy_from_slice(&[0; 8]);
@@ -772,7 +772,7 @@ mod tests {
         assert_eq!(decode(&bytes), Err(PayloadError::ZeroAmount));
         // Zero recipient address.
         let mut bytes = valid;
-        bytes[67..87].copy_from_slice(&[0; 20]);
+        bytes[112..132].copy_from_slice(&[0; 20]);
         assert_eq!(decode(&bytes), Err(PayloadError::BadRecipient));
     }
 
@@ -853,16 +853,16 @@ mod tests {
                 1,
                 1,
                 1,
-                vec![0xab; len],
+                vec![0x04; len],
                 vec![0x22; 20],
             )
         };
         assert_eq!(make(0), Err(PayloadError::BadSender));
-        assert!(make(1).is_ok());
-        let max = make(1024).expect("1024-byte account");
+        assert_eq!(make(49), Err(PayloadError::BadSender));
+        let max = make(50).expect("commitment");
         assert!(max.encode().is_ok());
-        assert_eq!(make(1025), Err(PayloadError::BadSender));
-        // Codec 3 is at most 1024 bytes, so a valid payload stays far below 4096 bytes; a
+        assert_eq!(make(51), Err(PayloadError::BadSender));
+        // Codec 3 is 50 bytes, so a valid payload stays far below 4096 bytes; a
         // longer input is rejected before parsing.
         let mut long = max.encode().unwrap();
         long.resize(4097, 0);
@@ -882,7 +882,20 @@ mod tests {
         assert!(!is_valid_account(2, &[0; 20]));
         assert!(!is_valid_account(2, &[1; 21]));
         assert!(!is_valid_account(3, &[]));
-        assert!(is_valid_account(3, &[0; 1024]));
+        for header in 0..=u8::MAX {
+            for curve in 0..=u8::MAX {
+                let mut id = [0; 50];
+                id[..2].copy_from_slice(&[header, curve]);
+                assert_eq!(
+                    is_valid_account(3, &id),
+                    match header {
+                        0x04 => curve != 0,
+                        0x0c | 0x14 => curve == 0,
+                        _ => false,
+                    }
+                );
+            }
+        }
         let mut ton_account = vec![0; 36];
         assert!(!is_valid_account(7, &ton_account));
         ton_account[35] = 1;

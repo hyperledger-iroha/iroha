@@ -44,7 +44,7 @@ const DAY_MS = 86400000
 const HOUR_MS = 3600000
 const TEST_REVISION = 1
 const TEST_MAX_SUPPLY = 1000000000000000000
-const TEST_SENDER_LEN = 35
+const TEST_SENDER_LEN = 50
 /// Pin of the default test deployment: generation, start height and validity.
 const TEST_GENERATION = 7
 const TEST_START_HEIGHT = 1000
@@ -540,7 +540,7 @@ fun historyLeaves(blocks: int, index: int, height: int, root: int, count: int): 
 // ---------------------------------------------------------------------------
 // Payloads.
 
-/// Taira→`ton-mainnet` payload (§3.2) with a 35-byte sender.
+/// Taira→`ton-mainnet` payload (§3.2) with a 50-byte sender.
 fun inboundPayloadCell(
     nonce: int,
     revision: int,
@@ -558,8 +558,7 @@ fun inboundPayloadCell(
     );
 }
 
-/// Taira→`ton-mainnet` payload (§3.2) with a `senderLen`-byte sender
-/// (1..=1024).
+/// Taira→`ton-mainnet` payload (§3.2) with a `senderLen`-byte sender.
 fun inboundPayloadWithSender(
     nonce: int,
     revision: int,
@@ -580,7 +579,7 @@ fun inboundPayloadWithSender(
 }
 
 /// Taira→TON payload (§3.2) of the lane to `profile` with a `senderLen`-byte
-/// sender (1..=1024). The profile is written from its constants, not through
+/// sender. The profile is written from its constants, not through
 /// the contract's accessors.
 fun inboundPayloadFor(
     profile: SccpTonProfile,
@@ -636,7 +635,7 @@ fun inboundPayloadOfRoute(
     w.writeUint(senderLen, 2);
     var i = 1;
     while (i <= senderLen) {
-        w.writeUint(i & 0xFF, 1);
+        w.writeUint(i == 1 ? 4 : (i & 0xFF), 1);
         i += 1;
     }
     w.writeUint(SCCP_CODEC_TON_ACCOUNT36, 1);
@@ -658,6 +657,11 @@ fun snakeFromPieces(pieces: array<slice>): cell {
         i += 1;
     }
     return sccpSnakeCellFromChunks(w.chunks());
+}
+
+/// A codec-3 commitment with a controllable header and curve.
+fun tairaAccount(prefix: int = 0x0402): cell {
+    return beginCell().storeUint(prefix, 16).storeUint(0, 256).storeUint(0, 128).endCell();
 }
 
 /// Snake cell of `len` bytes `0x5A`.

@@ -1,4 +1,4 @@
-import { explorerAccountQrPath, normalizeExplorerAccountQr } from "./explorerAccountQr.js";
+import { explorerAccountQrRequest, normalizeExplorerAccountQr } from "./explorerAccountQr.js";
 import { requireMultisigId, requireMultisigNonce } from "./multisigIdentifiers.js";
 import { requireNetworkPrefix } from "./networkPrefix.js";
 import { rejectError, rejectRange, rejectType } from "./validationThrow.js";
@@ -2625,10 +2625,11 @@ export class ToriiBrowserClient {
   /** Fetch the share-ready QR for an exact account ID, admitted by Torii. */
   getExplorerAccountQr(accountId, options = {}) {
     const opts = signalOnlyOptions(options, "getExplorerAccountQr options");
-    return this._json("GET", explorerAccountQrPath(accountId), {
+    const request = explorerAccountQrRequest(accountId, this.#networkPrefix);
+    return this._json("GET", request.path, {
       dataspaceVisible: true,
       signal: signalFrom(opts),
-    }).then((payload) => normalizeExplorerAccountQr(payload, accountId, this.#networkPrefix));
+    }).then((payload) => normalizeExplorerAccountQr(payload, request));
   }
 
   getExplorerDomain(domainId, options = {}) {

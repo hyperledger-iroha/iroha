@@ -119,8 +119,8 @@ fun replayBocRotation(index: int, keys: int) {
     expect(state.root).toEqual(sccpCommitteeRoot(4, sccpLoadKeys(vecBocCell(keys), 4).parts));
 }
 
-get fun `test all 28 Rust wallet BoCs match native Tolk graphs`() {
-    expect(VEC_BOC_COUNT).toEqual(28);
+get fun `test all 25 Rust wallet BoCs match native Tolk graphs`() {
+    expect(VEC_BOC_COUNT).toEqual(25);
     var i = 0;
     repeat (VEC_BOC_COUNT) {
         val imported = vecBocCell(i);
@@ -259,41 +259,37 @@ get fun `test Rust frozen range BoC consumes a complete bucket`() {
     expect(env.minter.getSccpState().opCount).toEqual(1);
 }
 
-get fun `test Rust burn BoCs preserve every canonical snake boundary`() {
+get fun `test Rust burn BoC carries the 50-byte account unchanged`() {
     val env = bocEnv(true);
     expectOutcome(sendBoc(env, VEC_BOC_FINALIZE_DIRECT_INLINE), 0);
     val owner = address.fromWorkchainAndHash(0, VEC_BOC_RECIPIENT);
-    val lengths = [1, 127, 128, 1024];
-    var i = 0;
-    repeat (4) {
-        val body = vecBocCell(VEC_BOC_BURN_1 + i);
-        val (_, length) = sccpParseBurnToTaira(body);
-        expect(length).toEqual(lengths.get(i));
-        val res = net.send(
-            owner,
-            createMessage({
-                bounce: BounceMode.Only256BitsOfBody,
-                value: REPLAY_VALUE,
-                dest: walletOf(env, owner).address,
-                body: AskToBurn {
-                    queryId: 7,
-                    jettonAmount: 10,
-                    sendExcessesTo: owner,
-                    customPayload: body,
-                },
-            }),
-        );
-        expect(res).toHaveSuccessfulTx<AskToBurn>({ to: walletOf(env, owner).address });
-        expect(res).toHaveSuccessfulTx<BurnNotificationForMinter>({ to: env.minter.address });
-        expect(jettonBalanceOf(env, owner)).toEqual(990 - 10 * i);
-        expect(env.minter.getSccpState().outboundNonce).toEqual(i + 1);
-        i += 1;
-    }
-    expect(env.minter.getSccpState().totalSupply).toEqual(960);
+    val body = vecBocCell(VEC_BOC_BURN_50);
+    val recipient = sccpParseBurnToTaira(body);
+    expect(recipient.remainingBitsCount()).toEqual(400);
+    expect(recipient.preloadUint(16)).toEqual(0x0404);
+    val res = net.send(
+        owner,
+        createMessage({
+            bounce: BounceMode.Only256BitsOfBody,
+            value: REPLAY_VALUE,
+            dest: walletOf(env, owner).address,
+            body: AskToBurn {
+                queryId: 7,
+                jettonAmount: 10,
+                sendExcessesTo: owner,
+                customPayload: body,
+            },
+        }),
+    );
+    expect(res).toHaveSuccessfulTx<AskToBurn>({ to: walletOf(env, owner).address });
+    expect(res).toHaveSuccessfulTx<BurnNotificationForMinter>({ to: env.minter.address });
+    expect(jettonBalanceOf(env, owner)).toEqual(990);
+    expect(env.minter.getSccpState().outboundNonce).toEqual(1);
+    expect(env.minter.getSccpState().totalSupply).toEqual(990);
 }
 
-get fun `test all five Rust rejected snake graphs fail before wallet debit`() {
-    expect(VEC_BOC_NEGATIVE_COUNT).toEqual(5);
+get fun `test Rust invalid burn commitments fail before debit`() {
+    expect(VEC_BOC_NEGATIVE_COUNT).toEqual(8);
     val env = bocEnv(true);
     expectOutcome(sendBoc(env, VEC_BOC_FINALIZE_DIRECT_INLINE), 0);
     val owner = address.fromWorkchainAndHash(0, VEC_BOC_RECIPIENT);

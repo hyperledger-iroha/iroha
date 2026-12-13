@@ -473,7 +473,7 @@ mod tests {
             1,
             1,
             sender,
-            vec![3; 34],
+            vec![4; 50],
         )
         .unwrap()
         .encode()

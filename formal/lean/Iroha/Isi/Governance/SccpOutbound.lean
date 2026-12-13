@@ -73,7 +73,7 @@ def checks (e : Env P) (a : AccountId) (n r q recipient : Nat) (w : World (State
   let x := rev s n r
   [(s.params.isSome, .notFound), (enabled s, .policy), (x.isSome, .notFound), (x.any (canRecord s n r), .policy),
    (s.degraded == 0, .policy), (s.params.all (fun p => decide (p.minOutbound ≤ q)), .policy),
-   (e.laneAmount q n, .policy), (e.validSender a, .malformed),
+   (e.laneAmount q n, .policy),
    (e.validRecipient n ((x.map Rev.deployment).getD 0) recipient, .malformed),
    (x.all (fun x => decide (x.liability + q ≤ u128Max ∧ x.liability + q ≤ x.cap)), .policy),
    (decide (s.leaves < e.maxLeaves), .policy), (outboundOk e s n r q a recipient, .policy)]

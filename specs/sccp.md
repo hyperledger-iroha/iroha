@@ -269,14 +269,13 @@ destination contract (§4.14). `asset_id` text is `xor`.
 |---|---|---|---|
 | 1 | `canonical_text` | 1..=256 | printable ASCII `0x21..=0x7e`; used for `asset_id` and `route_id` only |
 | 2 | `evm_address20` | 20 | nonzero |
-| 3 | `taira_account` | 1..=1024 | canonical Iroha `AccountAddress` payload bytes (header ‖ controller; the I105 payload without discriminant or checksum). Contracts check only the length; Taira decodes (§4.12.3) |
+| 3 | `taira_account` | 50 | Account commitment. Header `04` requires a nonzero curve. Headers `0c` and `14` require curve zero. Other headers are invalid. |
 | 7 | `ton_account36` | 36 | `i32` workchain (big-endian) = 0, then a nonzero 32-byte account id |
 
 Codecs 4, 5 and 6 are unassigned; codec 5 belonged to the removed TRON profile
-and every decoder rejects it. The 1024-byte bound admits Taira multisig
-controllers with many members. A Taira authority whose `AccountAddress` exceeds
-it cannot send (§4.4), and wallets refuse such recipients before burning
-(§7.2).
+and every decoder rejects it. Codec 3 carries the commitment without a discriminant
+or checksum. The account controller and member count do not affect its
+size. Both contract families check the header and curve before any debit.
 
 ### 3.2 Transfer payload
 
@@ -1065,7 +1064,7 @@ sender. Execution runs these steps in order:
    `X` would cover.
 3. `a = taira_units(amount)` is exact (§0), `a ≥ min_outbound_amount`, and `a <
    2^96` for TON.
-4. The authority's `AccountAddress` bytes are at most 1024 bytes.
+4. The authority has a canonical 50-byte account commitment.
 5. `recipient` is valid for the target codec (§3.1) and passes every recipient
    rule the destination enforces (§5.1.5): EVM, nonzero and not the revision's
    contract address; TON, workchain 0, nonzero account id and not the minter
@@ -4271,13 +4270,13 @@ Burns wrapped XOR from the caller and emits the source event:
 
 - **Canonical calldata** (EVM): the contract reverts with
   `NonCanonicalCalldata()` unless `msg.data.length = 4 + 0x80 + ceil32(len)`,
-  the offset word of `tairaRecipient` is `0x60`, `len` is in 1..=1024, and the
+  the offset word of `tairaRecipient` is `0x60`, `len` is 50, and the
   padding after the recipient bytes is zero. Solidity's own decoder accepts
   other encodings; this rule keeps exactly one accepted encoding, which the
   shared `calldata_conformance` table pins together with the Rust decoder
   (§5.2.2). A dirty `expectedNonce` word already reverts in Solidity's ABI
   decoder.
-- recipient: `taira_account` bytes, 1..=1024.
+- recipient: a canonical 50-byte `taira_account`.
 - `tokenAmount > 0` and `tokenAmount < 2^128` (units are Taira units).
 - **EVM:** `nonce = transferNonces[msg.sender]` MUST equal the caller-supplied
   `expectedNonce`, else `BadNonce(nonce)`; it then increments. Per-sender
@@ -4908,18 +4907,16 @@ the flags and result available for permissionless recovery.
    opens it as an ordinary cell containing exactly 32 bits (opcode
    `0x53434254`) and one reference. A missing payload or wrong opcode is
    `BadBurnPayload`; an exotic wrapper or any extra/missing bits or references
-   is `BadSnake`. It traverses the **entire** referenced recipient as ordinary
-   canonical `SnakeBytes` (§5.3.2): 127 bytes in every nonterminal chunk,
-   1..=127 bytes in the final chunk, exactly one continuation reference when
-   present and no extra bits or references. The total MUST be 1..=1024 bytes;
-   an oversized recipient is `BadRecipient`, and an empty, noncanonical or
-   exotic snake is `BadSnake`. Only after these checks and the required-value
+   is `BadSnake`. The recipient must be one ordinary, reference-free
+   400-bit cell with a valid codec-3 header and curve. A malformed snake
+   gives `BadSnake`. A structurally valid snake with the wrong account
+   length or invalid prefix gives `BadRecipient`. Only after these checks and the required-value
    check does the wallet debit and send the extended `burn_notification`.
    This admission bound makes the maximal notification size priced by
    `burn_required_value()` a real upper bound on the forwarded body.
 3. The minter verifies the wallet address; requires the owner to be `addr_std`
    in workchain 0 without anycast; repeats the same ordinary, exact wrapper
-   and full canonical 1..=1024-byte recipient checks;
+   and canonical 50-byte recipient checks;
    applies `total_supply −= amount` and `nonce = outbound_nonce++`; builds the
    payload (`sender_codec 7` = owner) and computes `message_id`; sets `op_count
    += 1`; reserves only its prior balance (a burn never pays toward
@@ -5073,7 +5070,7 @@ baseline or from the run fails too.
 **EVM (measured on the locked EDR runtime under the Prague and the Osaka
 rules; BSC prices the precompiles identically).** A cell reads Prague / Osaka,
 or one value when both agree. Values are the gas used by the whole transaction
-under the Ethereum profile; the BSC profile differs by at most 70 gas, from
+under the Ethereum profile; the BSC profile differs by at most 43 gas, from
 calldata bytes. The certificate core is hash-to-G2 (54 036 / 55 236), the
 pairing (103 124) and one `G1ADD` per signer (591 each with its call
 overhead), plus encoding checks, parsing, hashing and memory. The `MODEXP`
@@ -5082,31 +5079,32 @@ hash-to-G2 from 200 to 500 gas, so every full-path certificate costs exactly
 1 200 gas more under Osaka and nothing else differs. The `submitCheckpoints`
 calldata of one certificate is 1 316 bytes at `n = 4` (35 096 intrinsic gas)
 and 3 492 bytes at `n = 31` (69 696). The EIP-7623 floor binds on one measured
-row only: an inline `finalizeFromTaira` on the cheap path at `n = 31` (155 110).
+row only: an inline `finalizeFromTaira` on the cheap path at `n = 31` (155 620).
 
 | Operation | n = 4 | n = 31 |
 |---|---|---|
 | `submitCheckpoints`, 1 certificate (checkpoint SSTORE, `high`) | 253 265 / 254 465 | 316 706 / 317 906 |
 | … with rotation (root and slot B) | heartbeat (slot B) 256 908 / 258 108; key change (root and slot B) 259 660 / 260 860 | heartbeat 320 337 / 321 537; key change 323 149 / 324 349 |
 | … each extra certificate | 221 999 / 223 199 (16 = 3 583 256 / 3 602 456) | 285 735 / 286 935 (16 = 4 602 731 / 4 621 931, below the EIP-7825 cap of 2^24) |
-| `finalizeFromCheckpoint` / `voidExpiredFromCheckpoint` / `applyControlFromCheckpoint` | 71 400–148 843 / 58 374–118 642 / 51 196–94 377 | same |
-| `finalizeFromTaira` inline | 288 866–356 192 / 290 066–357 392; cheap path 92 578 | 352 284–419 646 / 353 484–420 846; cheap path 155 110 |
-| `applyControl` inline | 267 508 / 268 708 | 330 986 / 332 186 |
-| `voidFrozen`, 256 nonces | 450 206 in one bitmap word, 472 836 across two (1 nonce: 54 458; ≈ 1.55k per further nonce) | same |
-| `transferToTaira` | 51 558–75 829 | same |
+| `finalizeFromCheckpoint` / `voidExpiredFromCheckpoint` / `applyControlFromCheckpoint` | 71 873–149 337 / 58 847–119 136 / 51 217–94 398 | same |
+| `finalizeFromTaira` inline | 289 312–356 662 / 290 512–357 862; cheap path 93 024 | 352 778–420 116 / 353 978–421 316; cheap path 155 620 |
+| `applyControl` inline | 267 541 / 268 741 | 331 019 / 332 219 |
+| `voidFrozen`, 256 nonces | 450 227 in one bitmap word, 472 857 across two (1 nonce: 54 479; ≈ 1.55k per further nonce) | same |
+| `transferToTaira` | 51 961–69 049 | same |
 
 - The ranges are the measured cases of each row. `*FromCheckpoint`: the low
   end is a 1-leaf block, and the high end a 512-leaf block proved through a
   32-sibling history path; for a finalization the low end also has an
-  existing balance and a used bitmap word (139 788 as the destination's first
+  existing balance and a used bitmap word (140 249 as the destination's first
   operation, which also initializes the balance, the bitmap word and slot C).
   `finalizeFromTaira` inline: an existing balance and a used bitmap word, up to
-  the first operation. `transferToTaira`: a later burn with a 34-byte
-  recipient (68 646 for a sender's first burn), up to a 1 024-byte recipient.
-- An inline `voidExpired` costs 274 694 / 275 894 at `n = 4` and 338 172 /
-  339 372 at `n = 31`. Sixteen key-changing rotations in one call cost
+  the first operation. `transferToTaira`: a later burn with a 50-byte single-key
+  recipient costs 51 961, a later burn with a protocol recipient costs
+  51 965 and a sender's first burn costs 69 049.
+- An inline `voidExpired` costs 275 200 / 276 400 at `n = 4` and 338 642 /
+  339 842 at `n = 31`. Sixteen key-changing rotations in one call cost
   3 641 232 / 3 660 432 at `n = 4` and 4 660 695 / 4 679 895 at `n = 31`.
-  Deployment through `SCCP_EVM_DEPLOYER` costs 3 811 293.
+  Deployment through `SCCP_EVM_DEPLOYER` costs 3 827 974.
 - One checkpoint serves every proof at or below its height while the
   destination is `Live` and the checkpoint is usable (§5.1.3, U1 and U2).
   After a rotation, the handoff that installed the current generation serves
@@ -5147,11 +5145,11 @@ genuinely signed checkpoints overtake it, for committees of 4, 7 and 31.
 Zero through two overtakes finalize once; three or four return
 `UnknownCheckpoint` without changing minter state or allocating child custody.
 One funded inline retry then finalizes once. The measured minter gas is
-50,907–51,192 for the retained reference, 19,430 for eviction refusal, and
-128,002 / 135,106 / 192,082 for inline recovery at `n = 4 / 7 / 31`.
+50,776–51,061 for the retained reference, 19,247 for eviction refusal, and
+127,871 / 134,975 / 191,951 for inline recovery at `n = 4 / 7 / 31`.
 After the original generation retires, its inline certificate is refused
-(21,655 gas); a current-generation signed history proof recovers the message
-(200,804 gas at `n = 31`). Duplicate recovery cannot mint again. Each row
+(21,472 gas); a current-generation signed history proof recovers the message
+(200,573 gas at `n = 31`). Duplicate recovery cannot mint again. Each row
 records the full trace's gas, transaction fees and returned value; durable
 contract reserves are not transaction fees. These deterministic orderings
 measure the two/three-overtake boundary and recovery cost. They establish no
@@ -5503,7 +5501,7 @@ the control step of step 5.
    client is not frozen, has at least 25 % of its weak-subjectivity bound left,
    and is not within 7 days of `supported_until` (`GET
    /v1/sccp/light-clients/{network}`). The recipient literal decodes (checksum
-   verified) to `AccountAddress` bytes of at most 1024 bytes whose controller
+   verified) to a canonical 50-byte commitment whose controller
    account admission allows. Admission is the `crypto_admission_policy_v1`
    parameter of the cut's own `world.parameters` cell: the wallet reads
    `FindParameters` and authenticates the complete value against the cut,

@@ -61,7 +61,9 @@ fn highest_boundary_survives_reload_and_an_older_configured_anchor() {
 fn certified_publication_persists_a_ratified_anchor_without_node_configuration() {
     run(|| {
         use iroha_data_model::{
-            isi::runtime_boundary::RatifyRuntimeAdoptionAnchorV1,
+            account::{Account, AccountId},
+            isi::{Grant, Register, SetParameter, runtime_boundary::RatifyRuntimeAdoptionAnchorV1},
+            parameter::Parameter,
             runtime::{
                 checkpoint::RuntimeAdoptionAnchorV1,
                 lifecycle::{AdoptionRecordV1, committee_digest},
@@ -77,9 +79,25 @@ fn certified_publication_persists_a_ratified_anchor_without_node_configuration()
         .unwrap();
         let mut config = TestChainConfig::new(world, 1_000);
         config.validator_keys = Some(keys.clone());
+        // Only the governance account can approve a checkpoint. A separate,
+        // unprivileged account can relay the fully attested anchor.
         let submitter = config.genesis_key.clone();
+        let governor =
+            iroha_crypto::KeyPair::from_seed(vec![0x78; 32], iroha_crypto::Algorithm::Ed25519);
+        let governor_id = AccountId::new(governor.public_key().clone());
+        config
+            .genesis_instructions
+            .push(Register::account(Account::new(governor_id.clone())).into());
+        config.genesis_instructions.push(
+            Grant::account_permission(
+                iroha_executor_data_model::permission::parameter::CanSetParameters,
+                governor_id,
+            )
+            .into(),
+        );
         let mut chain = CertifiedTestChain::start(config).unwrap();
-        let checkpoint = boundary(chain.kura(), 1);
+        chain.commit(Vec::new());
+        let checkpoint = boundary(chain.kura(), 2);
         let record = AdoptionRecordV1 {
             network: chain.network_id(),
             height: checkpoint.height,
@@ -96,8 +114,14 @@ fn certified_publication_persists_a_ratified_anchor_without_node_configuration()
             )
             .unwrap(),
             selection: crate::runtime::release_catalog().unwrap().baseline_id,
-            authorization: [0; 32],
+            authorization: [8; 32],
         };
+        let approval = SetParameter::new(Parameter::Custom(record.approval_parameter().unwrap()));
+        let refused = chain.sign(&submitter, [approval.clone().into()], 1_001);
+        assert_eq!(chain.commit(vec![refused]), [false]);
+        assert_eq!(chain.kura().history_boundary(), None);
+        let authorize = chain.sign(&governor, [approval.into()], 1_002);
+        assert_eq!(chain.commit(vec![authorize]), [true]);
         let anchor = RuntimeAdoptionAnchorV1 {
             attestations: keys
                 .iter()
@@ -113,7 +137,7 @@ fn certified_publication_persists_a_ratified_anchor_without_node_configuration()
         let transaction = chain.sign(
             &submitter,
             [RatifyRuntimeAdoptionAnchorV1 { anchor }.into()],
-            1_001,
+            1_003,
         );
         assert_eq!(chain.commit(vec![transaction]), [true]);
         assert_eq!(chain.kura().upgrade_checkpoint(), None);

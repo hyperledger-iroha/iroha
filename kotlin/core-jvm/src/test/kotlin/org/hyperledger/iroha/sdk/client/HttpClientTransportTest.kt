@@ -87,6 +87,76 @@ class HttpClientTransportTest {
             .toByteArray(StandardCharsets.UTF_8)
 
     @Test
+    fun explorerAccountQrBindsExactAccountNetworkAndMetadata() {
+        val config = ClientConfig.builder().setBaseUri(URI.create("https://torii.example/api")).build()
+        val address = AccountAddress.parseEncoded(testAccountId(0x33), null)
+        for (prefix in listOf(0, 369, 753, 65535)) {
+            val account = address.toI105(prefix)
+            val body = """{"canonical_id":"$account","literal":"$account","network_prefix":$prefix,"modules":192,"qr_version":8,"error_correction":"M","svg":"<svg/>"}"""
+            val executor = StubResponseExecutor(200, body.toByteArray(), "application/json")
+            val transport = HttpClientTransport(executor = executor, config = config)
+            val qr = transport.getExplorerAccountQr(account).join()
+            assertEquals("/api/v1/explorer/accounts/$account/qr", executor.lastRequest.uri.path)
+            assertEquals(account, qr.canonicalId)
+            assertEquals(account, qr.literal)
+            assertEquals(prefix, qr.networkPrefix)
+            assertEquals("M", qr.errorCorrection)
+            assertEquals(192, qr.modules)
+            assertEquals(8, qr.qrVersion)
+            assertEquals("<svg/>", qr.svg)
+            for (invalid in listOf("operator@public", "$account ", account.dropLast(1))) {
+                assertFailsWith<IllegalArgumentException> { transport.getExplorerAccountQr(invalid) }
+            }
+            assertEquals(1, executor.requestCount)
+        }
+    }
+
+    @Test
+    fun explorerAccountQrPreservesSharedMldsaSvg() {
+        val fixture = loadSharedFixture("fixtures/account/id_commitment_qr_vectors.json")
+        val sample = fixture["svg_sample"] as Map<*, *>
+        assertEquals("V3", sample["case_id"])
+        val symbol = (fixture["symbols"] as List<*>).filterIsInstance<Map<*, *>>().single {
+            it["case_id"] == sample["case_id"] && it["sentinel"] == sample["sentinel"]
+        }
+        val account = symbol["literal"] as String
+        val svg = sample["svg"] as String
+        val version = (symbol["version"] as Long).toInt()
+        val body = JsonEncoder.encode(mapOf(
+            "canonical_id" to account, "literal" to account, "network_prefix" to 753,
+            "modules" to 192, "qr_version" to version, "error_correction" to "M", "svg" to svg,
+        ))
+        val executor = StubResponseExecutor(200, body.toByteArray(), "application/json")
+        val config = ClientConfig.builder().setBaseUri(URI.create("https://torii.example")).build()
+        val qr = HttpClientTransport(executor = executor, config = config).getExplorerAccountQr(account).join()
+        assertEquals(account, qr.literal)
+        assertEquals(svg, qr.svg)
+        assertEquals(version, qr.qrVersion)
+    }
+
+    @Test
+    fun explorerAccountQrRefusesInconsistentResponses() {
+        val account = testAccountId(0x33)
+        val config = ClientConfig.builder().setBaseUri(URI.create("https://torii.example")).build()
+        val body = """{"canonical_id":"$account","literal":"$account","network_prefix":753,"modules":192,"qr_version":8,"error_correction":"M","svg":"<svg/>"}"""
+        for (invalid in listOf(
+            body.replaceFirst(account, testAccountId(0x34)),
+            body.replace(account, testAccountId(0x34)),
+            body.replace(":753", ":369"),
+            body.replace(":192", ":192.0"),
+            body.replace(":8,", ":41,"),
+            body.replace("\"M\"", "\"L\""),
+            body.replace("<svg/>", "<svgx/>"),
+            body.replace("network_prefix", "networkPrefix"),
+            body.replaceFirst("{", """{"address_format":"i105","""),
+        )) {
+            val executor = StubResponseExecutor(200, invalid.toByteArray(), "application/json")
+            val transport = HttpClientTransport(executor = executor, config = config)
+            assertFailsWith<CompletionException> { transport.getExplorerAccountQr(account).join() }
+        }
+    }
+
+    @Test
     fun issueIdentifierClaimReceiptBindsCanonicalPathAccount() {
         val executor = CapturingExecutor()
         val accountId = testAccountId(0x33)

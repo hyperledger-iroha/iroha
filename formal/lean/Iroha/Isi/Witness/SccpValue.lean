@@ -29,7 +29,6 @@ def e : Env Unit where
   classifyRefundSender := fun _ _ a => some (.creditable a true)
   refused := fun _ _ _ _ => none
   validRecipient := fun _ _ _ => true
-  validSender := fun _ => true
   laneAmount := fun _ _ => true
 
 def ledger : Ledger :=

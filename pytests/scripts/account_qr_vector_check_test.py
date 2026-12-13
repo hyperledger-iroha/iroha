@@ -121,6 +121,8 @@ def test_the_capacity_table_agrees_with_the_reader_block_tables():
         count_bits = 8 if version <= 9 else 16
         capacity = (data * 8 - 4 - count_bits) // 8
         assert check.reference.QR_M_BYTES[version - 1] == capacity
+        # Account text includes 12 ECI bits in addition to the raw byte header.
+        capacity = (data * 8 - 12 - 4 - count_bits) // 8
         assert check.capacity_version(capacity) == version
         if version < 40:
             assert check.capacity_version(capacity + 1) == version + 1

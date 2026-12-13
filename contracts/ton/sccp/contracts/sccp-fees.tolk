@@ -41,7 +41,7 @@ const SCCP_STORAGE_GRACE_SECONDS = 604800
 //
 // The four steps that verify a certificate are measured at n = 31 with the
 // 21 highest signers, full checkpoint slots, the last leaf of a 512-leaf
-// block under a history of 2^32 blocks, a 1024-byte sender and four bucket
+// block under a history of 2^32 blocks, a 50-byte sender and four bucket
 // activations. Exact current measurements belong to gas-baseline.json.
 const SCCP_GAS_MINTER_CHECKPOINT = 250000
 const SCCP_GAS_MINTER_FINALIZE = 550000
@@ -52,13 +52,13 @@ const SCCP_GAS_MINTER_DEPLOY_BUCKETS = 800000
 const SCCP_GAS_MINTER_RETRY = 80000
 /// Bounded dictionary work and one outgoing action per recovery transition.
 const SCCP_GAS_RECOVERY = 80000
-const SCCP_GAS_MINTER_BURN = 48000
+const SCCP_GAS_MINTER_BURN = 26000
 /// The minter's minimal authenticated original-dispatch bounce handler.
 const SCCP_GAS_MINTER_BOUNCE = 60000
 const SCCP_GAS_WALLET_RECEIVE = 10000
 const SCCP_GAS_WALLET_TRANSFER = 8000
-/// Includes full 1024-byte recipient validation at the wallet.
-const SCCP_GAS_WALLET_BURN = 15000
+/// Includes full 50-byte recipient validation at the wallet.
+const SCCP_GAS_WALLET_BURN = 10000
 
 // Account state sizes including code, data and the account's own cell.
 // The maximum minter includes 31 keys, all checkpoints and 512 operation rows
@@ -92,12 +92,12 @@ const SCCP_MSG_EXT_EVENT_CELLS = 2
 /// certificate cells it references (800 + 896 + 872 + 896 bits).
 const SCCP_MSG_EXT_CERTIFICATE_BITS = 4200
 const SCCP_MSG_EXT_CERTIFICATE_CELLS = 6
-/// `sccp_transfer_to_taira` with a 1138-byte payload in 10 snake cells.
-const SCCP_MSG_EXT_TRANSFER_BITS = 11000
-const SCCP_MSG_EXT_TRANSFER_CELLS = 13
-/// `burn_notification` with a 1024-byte recipient in 9 snake cells.
-const SCCP_MSG_BURN_NOTIFICATION_BITS = 10000
-const SCCP_MSG_BURN_NOTIFICATION_CELLS = 13
+/// `sccp_transfer_to_taira` with a 172-byte testnet payload in two snake cells.
+const SCCP_MSG_EXT_TRANSFER_BITS = 2500
+const SCCP_MSG_EXT_TRANSFER_CELLS = 4
+/// `burn_notification` with a 50-byte commitment in one ordinary cell.
+const SCCP_MSG_BURN_NOTIFICATION_BITS = 2000
+const SCCP_MSG_BURN_NOTIFICATION_CELLS = 4
 
 @inline
 fun sccpGasFee(gas: int): coins {

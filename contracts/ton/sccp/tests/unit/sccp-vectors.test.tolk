@@ -798,20 +798,14 @@ get fun `test the inbound payload vector parses to its fields, hash and message 
 
 get fun `test the outbound payload vector is what the minter builds for a burn`() {
     val recipient = snakeFromPieces(vecOutboundRecipientPieces());
-    val (chunks, len) = sccpParseSnakeBytes(
-        recipient,
-        SCCP_MAX_TAIRA_ACCOUNT_BYTES,
-        SccpErrors.BadRecipient,
-    );
-    expect(len).toEqual(35);
+    expect(recipient.beginParse().remainingBitsCount()).toEqual(50 * 8);
     val built = sccpBuildOutboundPayload(
         mainnetProfile(),
         VEC_OUTBOUND_NONCE,
         VEC_OUTBOUND_REVISION,
         VEC_OUTBOUND_AMOUNT,
         VEC_OUTBOUND_SENDER,
-        chunks,
-        len,
+        recipient.beginParse(),
     );
     expect(built.payloadHash).toEqual(VEC_OUTBOUND_PAYLOAD_HASH);
     expect(built.cell.hash()).toEqual(snakeFromPieces(vecOutboundPayloadPieces()).hash());
@@ -826,17 +820,11 @@ get fun `test the outbound payload vector is what the minter builds for a burn`(
             VEC_OUTBOUND_REVISION,
             VEC_OUTBOUND_AMOUNT,
             VEC_OUTBOUND_SENDER,
-            chunks,
-            len,
+            recipient.beginParse(),
         ).payloadHash ==
             VEC_OUTBOUND_PAYLOAD_HASH,
     ).toBeFalse();
-    // the largest payload: a 1024-byte recipient gives 1138 bytes in 9 chunks
-    val (largest, largestLen) = sccpParseSnakeBytes(
-        snakeOfLength(SCCP_MAX_TAIRA_ACCOUNT_BYTES),
-        SCCP_MAX_TAIRA_ACCOUNT_BYTES,
-        SccpErrors.BadRecipient,
-    );
+    // Both profiles carry the same fixed-size commitment.
     val (payloadChunks, payloadLen) = sccpParseSnakeBytes(
         sccpBuildOutboundPayload(
             mainnetProfile(),
@@ -844,14 +832,13 @@ get fun `test the outbound payload vector is what the minter builds for a burn`(
             0xFFFFFFFF,
             SCCP_TON_AMOUNT_LIMIT - 1,
             VEC_OUTBOUND_SENDER,
-            largest,
-            largestLen,
+            tairaAccount(0x0C00).beginParse(),
         ).cell,
         SCCP_MAX_PAYLOAD_BYTES,
         SccpErrors.BadPayload,
     );
-    expect(payloadLen).toEqual(1138);
-    expect(payloadChunks.size()).toEqual(9);
+    expect(payloadLen).toEqual(164);
+    expect(payloadChunks.size()).toEqual(2);
 }
 
 get fun `test the ton-testnet payload vectors parse and build under the ton-testnet profile only`() {
@@ -923,20 +910,14 @@ get fun `test the ton-testnet payload vectors parse and build under the ton-test
 
     // ton-testnet→Taira: what the minter builds for a burn
     val recipient = snakeFromPieces(vecTestnetOutboundRecipientPieces());
-    val (chunks, len) = sccpParseSnakeBytes(
-        recipient,
-        SCCP_MAX_TAIRA_ACCOUNT_BYTES,
-        SccpErrors.BadRecipient,
-    );
-    expect(len).toEqual(35);
+    expect(recipient.beginParse().remainingBitsCount()).toEqual(50 * 8);
     val built = sccpBuildOutboundPayload(
         testnetProfile(),
         VEC_TESTNET_OUTBOUND_NONCE,
         VEC_TESTNET_OUTBOUND_REVISION,
         VEC_TESTNET_OUTBOUND_AMOUNT,
         VEC_TESTNET_OUTBOUND_SENDER,
-        chunks,
-        len,
+        recipient.beginParse(),
     );
     expect(built.payloadHash).toEqual(VEC_TESTNET_OUTBOUND_PAYLOAD_HASH);
     expect(built.cell.hash()).toEqual(snakeFromPieces(vecTestnetOutboundPayloadPieces()).hash());
@@ -951,17 +932,11 @@ get fun `test the ton-testnet payload vectors parse and build under the ton-test
             VEC_TESTNET_OUTBOUND_REVISION,
             VEC_TESTNET_OUTBOUND_AMOUNT,
             VEC_TESTNET_OUTBOUND_SENDER,
-            chunks,
-            len,
+            recipient.beginParse(),
         ).payloadHash ==
             VEC_TESTNET_OUTBOUND_PAYLOAD_HASH,
     ).toBeFalse();
-    // the largest payload: a 1024-byte recipient gives 1146 bytes in 10 chunks
-    val (largest, largestLen) = sccpParseSnakeBytes(
-        snakeOfLength(SCCP_MAX_TAIRA_ACCOUNT_BYTES),
-        SCCP_MAX_TAIRA_ACCOUNT_BYTES,
-        SccpErrors.BadRecipient,
-    );
+    // Both profiles carry the same fixed-size commitment.
     val (payloadChunks, payloadLen) = sccpParseSnakeBytes(
         sccpBuildOutboundPayload(
             testnetProfile(),
@@ -969,68 +944,52 @@ get fun `test the ton-testnet payload vectors parse and build under the ton-test
             0xFFFFFFFF,
             SCCP_TON_AMOUNT_LIMIT - 1,
             VEC_TESTNET_OUTBOUND_SENDER,
-            largest,
-            largestLen,
+            tairaAccount(0x0C00).beginParse(),
         ).cell,
         SCCP_MAX_PAYLOAD_BYTES,
         SccpErrors.BadPayload,
     );
-    expect(payloadLen).toEqual(1146);
-    expect(payloadChunks.size()).toEqual(10);
+    expect(payloadLen).toEqual(172);
+    expect(payloadChunks.size()).toEqual(2);
 }
 
-get fun `test the inbound payload suffix is read across every chunk boundary on both profiles`() {
-    // The suffix after the sender (recipient and route id) is 55 bytes on
-    // ton-mainnet and 63 on ton-testnet. Sender lengths 1..=258 move its
-    // start over two chunk boundaries of the 127-byte snake, through every
-    // split of the suffix between two chunks.
+get fun `test the inbound payload suffix crosses the chunk boundary on both profiles`() {
     val minter = 0x77;
-    var senderLen = 1;
-    var splits = 0;
-    while (senderLen <= 258) {
-        val recipient = 0x1000 + senderLen;
-        val onMainnet = inboundPayloadFor(
-            mainnetProfile(),
-            senderLen,
-            1,
-            5,
-            10,
-            recipient,
-            senderLen,
-        );
-        val onTestnet = inboundPayloadFor(
-            testnetProfile(),
-            senderLen,
-            1,
-            5,
-            10,
-            recipient,
-            senderLen,
-        );
-        val a = sccpParseInboundPayload(mainnetProfile(), onMainnet, 1, minter);
-        val b = sccpParseInboundPayload(testnetProfile(), onTestnet, 1, minter);
-        expect(a.nonce).toEqual(senderLen);
-        expect(b.nonce).toEqual(senderLen);
-        expect(a.recipientHash).toEqual(recipient);
-        expect(b.recipientHash).toEqual(recipient);
-        expect(a.amount + b.amount).toEqual(20);
-        // the same fields are two payloads, and neither parses under the other profile
-        expect(a.payloadHash == b.payloadHash).toBeFalse();
-        expect(parseInboundExit(testnetProfile(), onMainnet, 1, minter)).toEqual(
-            SccpErrors.BadPayload as int,
-        );
-        expect(parseInboundExit(mainnetProfile(), onTestnet, 1, minter)).toEqual(
-            SccpErrors.BadPayload as int,
-        );
-        // the ton-testnet suffix starts in one chunk and ends in the next
-        val start = (59 + senderLen) % 127;
-        if (start + 63 > 127) {
-            splits += 1;
-        }
-        senderLen += 1;
-    }
-    // 62 split positions at each of the two boundaries crossed
-    expect(splits).toEqual(124);
+    val senderLen = TEST_SENDER_LEN;
+    val recipient = 0x1000 + senderLen;
+    val onMainnet = inboundPayloadFor(
+        mainnetProfile(),
+        senderLen,
+        1,
+        5,
+        10,
+        recipient,
+        senderLen,
+    );
+    val onTestnet = inboundPayloadFor(
+        testnetProfile(),
+        senderLen,
+        1,
+        5,
+        10,
+        recipient,
+        senderLen,
+    );
+    val a = sccpParseInboundPayload(mainnetProfile(), onMainnet, 1, minter);
+    val b = sccpParseInboundPayload(testnetProfile(), onTestnet, 1, minter);
+    expect(a.nonce).toEqual(senderLen);
+    expect(b.nonce).toEqual(senderLen);
+    expect(a.recipientHash).toEqual(recipient);
+    expect(b.recipientHash).toEqual(recipient);
+    expect(a.amount + b.amount).toEqual(20);
+    // the same fields are two payloads, and neither parses under the other profile
+    expect(a.payloadHash == b.payloadHash).toBeFalse();
+    expect(parseInboundExit(testnetProfile(), onMainnet, 1, minter)).toEqual(
+        SccpErrors.BadPayload as int,
+    );
+    expect(parseInboundExit(mainnetProfile(), onTestnet, 1, minter)).toEqual(
+        SccpErrors.BadPayload as int,
+    );
     // one profile field of the other network alone is BadPayload
     expect(
         parseInboundExit(
@@ -1377,12 +1336,12 @@ get fun `test snake bytes accept only the canonical shape`() {
     }
     // the length bound uses the caller's error
     try {
-        sccpParseSnakeBytes(snakeOfLength(1025), 1024, SccpErrors.BadRecipient);
+        sccpParseSnakeBytes(snakeOfLength(51), 50, SccpErrors.BadRecipient);
         expect(false).toBeTrue();
     } catch (e) {
         expect(e).toEqual(SccpErrors.BadRecipient as int);
     }
-    expect(sccpParseSnakeBytes(snakeOfLength(1024), 1024, SccpErrors.BadRecipient).1).toEqual(1024);
+    expect(sccpParseSnakeBytes(snakeOfLength(50), 50, SccpErrors.BadRecipient).1).toEqual(50);
 }
 
 get fun `test inbound payload rules`() {
@@ -1408,7 +1367,7 @@ get fun `test inbound payload rules`() {
         [inboundPayloadCell(1, 1, 5, 10, minter), SccpErrors.BadRecipient as int],
         // a payload that breaks a §3.2 rule and names a bad recipient is BadPayload
         [inboundPayloadCell(1, 2, 5, 10, 0), SccpErrors.BadPayload as int],
-        // senders of 0 and of 1025 bytes
+        // senders one byte short or long
         [
             inboundPayloadWithSender(
                 1,
@@ -1416,7 +1375,7 @@ get fun `test inbound payload rules`() {
                 5,
                 10,
                 0x33,
-                0,
+                49,
             ),
             SccpErrors.BadPayload as int,
         ],
@@ -1427,7 +1386,7 @@ get fun `test inbound payload rules`() {
                 5,
                 10,
                 0x33,
-                1025,
+                51,
             ),
             SccpErrors.BadPayload as int,
         ],
@@ -1441,7 +1400,7 @@ get fun `test inbound payload rules`() {
                 5,
                 10,
                 0x33,
-                1024,
+                TEST_SENDER_LEN,
             ),
             1,
             minter,

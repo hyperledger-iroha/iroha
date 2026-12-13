@@ -670,7 +670,7 @@ fn maximal_codec3_multisig_recipient_releases_without_decoder_deferral() {
         isi::Register,
         sccp::events::SccpInboundProvenV1,
     };
-    use iroha_sccp::v1::constants::MAX_TAIRA_ACCOUNT_BYTES;
+    use iroha_sccp::v1::constants::TAIRA_ACCOUNT_BYTES;
 
     let members = (1_u8..=27)
         .map(|seed| {
@@ -701,9 +701,9 @@ fn maximal_codec3_multisig_recipient_releases_without_decoder_deferral() {
     }
     let recipient = AccountId::new_multisig(multisig.clone());
     let recipient_bytes = address_bytes(&recipient);
-    // Seven fixed bytes plus five framing bytes and the key bytes per member.
-    assert_eq!(recipient_bytes.len(), 7 + 9 * (5 + 32) + 18 * (5 + 33));
-    assert_eq!(recipient_bytes.len(), MAX_TAIRA_ACCOUNT_BYTES);
+    // Policy size does not change the codec-3 wire length.
+    assert_eq!(recipient_bytes[..2], [0x0c, 0]);
+    assert_eq!(recipient_bytes.len(), TAIRA_ACCOUNT_BYTES);
 
     let state = state();
     let mut block = state.block(header(5));

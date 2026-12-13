@@ -5,7 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 from .common import SccpError
-from .payload import MAX_TAIRA_ACCOUNT_BYTES
+from .payload import is_taira_account
 
 TON_SNAKE_CHUNK_BYTES = 127
 TON_BURN_TO_TAIRA_OP = 0x53434254
@@ -33,30 +33,24 @@ def snake_bytes(data: bytes) -> TonCell:
 
 
 def parse_taira_recipient(root: TonCell) -> bytes:
-    """Admit every ordinary canonical chunk, with the wallet/minter error order."""
-    data = bytearray()
-    cell = root
-    while True:
-        bits, refs = len(cell.bits), len(cell.refs)
-        if cell.exotic or set(cell.bits) - {"0", "1"}:
-            raise SccpError("BadSnake")
-        if refs == 1:
-            if bits != TON_SNAKE_CHUNK_BYTES * 8:
-                raise SccpError("BadSnake")
-            if len(data) + TON_SNAKE_CHUNK_BYTES >= MAX_TAIRA_ACCOUNT_BYTES:
-                raise SccpError("BadRecipient")
-        elif refs != 0 or not 8 <= bits <= TON_SNAKE_CHUNK_BYTES * 8 or bits % 8:
-            raise SccpError("BadSnake")
-        elif len(data) + bits // 8 > MAX_TAIRA_ACCOUNT_BYTES:
-            raise SccpError("BadRecipient")
-        data.extend(int(cell.bits[i:i + 8], 2) for i in range(0, bits, 8))
-        if refs == 0:
-            return bytes(data)
-        cell = cell.refs[0]
+    """A commitment occupies exactly one ordinary cell with no references."""
+    bits = len(root.bits)
+    if root.exotic or set(root.bits) - {"0", "1"}:
+        raise SccpError("BadSnake")
+    if len(root.refs) == 1 and bits == TON_SNAKE_CHUNK_BYTES * 8:
+        raise SccpError("BadRecipient")
+    if root.refs or not 8 <= bits <= TON_SNAKE_CHUNK_BYTES * 8 or bits % 8:
+        raise SccpError("BadSnake")
+    data = int(root.bits, 2).to_bytes(bits // 8, "big")
+    if not is_taira_account(data):
+        raise SccpError("BadRecipient")
+    return data
 
 
 def burn_to_taira_payload(recipient: bytes) -> TonCell:
-    """Build the exact ordinary wrapper and its admitted 1..=1024-byte recipient."""
-    if len(recipient) > MAX_TAIRA_ACCOUNT_BYTES:
+    """Build an ordinary wrapper and its 50-byte recipient."""
+    if not recipient:
+        raise SccpError("BadSnake")
+    if not is_taira_account(recipient):
         raise SccpError("BadRecipient")
     return TonCell(f"{TON_BURN_TO_TAIRA_OP:032b}", (snake_bytes(recipient),))

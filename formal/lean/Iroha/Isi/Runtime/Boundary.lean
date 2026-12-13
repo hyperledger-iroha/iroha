@@ -5,11 +5,12 @@ height-ordered table. Canonical record identities and statement signatures are p
 
 namespace Iroha.Isi.Runtime.Boundary
 
-/-- `AdoptionRecordV1`; the roots, committee, selection and authorization only enter its identity. -/
+/-- `AdoptionRecordV1`; the roots, committee and selection enter the remaining identity. -/
 structure Record where
   network : Nat
   height : Nat
   blockHash : Nat
+  authorization : Nat
   rest : Nat
   deriving DecidableEq
 
@@ -58,6 +59,8 @@ structure State where
   installed : Bool
   /-- A committed and well-formed `RuntimeCheckpointPolicyV1` parameter. -/
   policy : Option Policy
+  /-- Exact record from the bounded, canonical governance parameter. -/
+  approval : Option Record
   boundaries : List Boundary
 
 /-- `SignedAdoptionAttestationV1::verify_for` and `SignedStartupFloorAttestationV1::verify_for`. -/
@@ -81,7 +84,8 @@ def insertB (b : Boundary) (l : List Boundary) : List Boundary :=
 def anchorGuards (c : Crypto) (r : Record) (ss : List Statement) (w : World State) : Guards :=
   [(w.fam.boundaries.isEmpty, .policy), (r.network == w.fam.network, .policy)] ++
   committedBlock w.fam r.height r.blockHash ++
-  coverage w.fam.committee Statement.validator (c.anchorOk r) ss
+  coverage w.fam.committee Statement.validator (c.anchorOk r) ss ++
+  [(decide (r.authorization ≠ 0), .policy), (w.fam.approval == some r, .policy)]
 
 def ratify (c : Crypto) (_ : AccountId) (r : Record) (ss : List Statement) : Prog State Unit :=
   update (anchorGuards c r ss)
@@ -92,19 +96,27 @@ theorem ratify_ok (c a r ss) (w w' : World State) :
       w.fam.boundaries = [] ∧ r.network = w.fam.network ∧
       (r.height ≠ 0 ∧ r.height ≤ w.fam.height - 1) ∧ hashAt w.fam r.height = some r.blockHash ∧
       (∀ g ∈ coverage w.fam.committee Statement.validator (c.anchorOk r) ss, g.1 = true) ∧
+      r.authorization ≠ 0 ∧ w.fam.approval = some r ∧
       w' = { w with fam := { w.fam with boundaries := [.anchor r ss] } } := by
   simp only [ratify, update_ok, anchorGuards, committedBlock, List.forall_mem_append,
     List.forall_mem_cons, List.not_mem_nil, false_implies, implies_true, and_true, beq_iff_eq,
     decide_eq_true_eq, List.isEmpty_iff, and_assoc]
   constructor
-  · rintro ⟨h1, h2, h3, h4, h5, h6, rfl⟩
-    exact ⟨h1, h2, h3, h4, h5, h6, by simp [h1, insertB]⟩
-  · rintro ⟨h1, h2, h3, h4, h5, h6, rfl⟩
-    exact ⟨h1, h2, h3, h4, h5, h6, by simp [h1, insertB]⟩
+  · rintro ⟨h1, h2, h3, h4, h5, h6, ha, hp, rfl⟩
+    exact ⟨h1, h2, h3, h4, h5, h6, ha, hp, by simp [h1, insertB]⟩
+  · rintro ⟨h1, h2, h3, h4, h5, h6, ha, hp, rfl⟩
+    exact ⟨h1, h2, h3, h4, h5, h6, ha, hp, by simp [h1, insertB]⟩
 
 theorem ratify_within (c a r ss) : (ratify c a r ss).Within Effects.tables := update_within _ _
 
-/-- The authority is the unanimous committee: each current member signed this exact record. -/
+/-- Unanimous attestations cannot substitute for governance approval. -/
+theorem ratify_approved {c a r ss} {w w' : World State}
+    (h : (ratify c a r ss).run w = .ok ((), w')) :
+    r.authorization ≠ 0 ∧ w.fam.approval = some r := by
+  obtain ⟨_, _, _, _, _, ha, hp, _⟩ := (ratify_ok ..).1 h
+  exact ⟨ha, hp⟩
+
+/-- Every current committee member signed this exact record. -/
 theorem ratify_authority {c a r ss} {w w' : World State}
     (h : (ratify c a r ss).run w = .ok ((), w')) :
     committeeSize w.fam.committee.length = true ∧ w.fam.committee.Nodup ∧
@@ -120,7 +132,7 @@ theorem ratify_permissionless (c : Crypto) (a b : AccountId) (r ss) (w : World S
 /-- One-shot: no anchor is ratified twice. -/
 theorem ratify_once {c a r ss} {w w' : World State} (h : (ratify c a r ss).run w = .ok ((), w'))
     (b r' ss') : (ratify c b r' ss').run w' = .error .policy := by
-  obtain ⟨_, _, _, _, _, rfl⟩ := (ratify_ok ..).1 h
+  obtain ⟨_, _, _, _, _, _, _, rfl⟩ := (ratify_ok ..).1 h
   simp [ratify, update, anchorGuards, enforce]
 
 /-! ## Floor -/

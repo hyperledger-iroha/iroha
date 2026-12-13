@@ -77,7 +77,7 @@ mod tests {
             imported_state_root: [3; 32],
             committee: [4; 32],
             selection: SelectionId([5; 32]),
-            authorization: [0; 32],
+            authorization: [8; 32],
         };
         let ratify = RatifyRuntimeAdoptionAnchorV1 {
             anchor: RuntimeAdoptionAnchorV1 {

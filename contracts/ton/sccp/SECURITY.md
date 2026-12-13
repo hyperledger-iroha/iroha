@@ -113,8 +113,9 @@ absent receipt, and activation chains explicitly wait for completion.
 
 Burns require the canonical SCCP burn payload. Before debiting or forwarding,
 the wallet validates the ordinary wrapper's exact opcode and single reference,
-then the entire ordinary recipient snake: maximal 127-byte chunks, no extra
-bits or references, and 1..=1024 bytes in total. The minter repeats these checks
+then the ordinary recipient cell. It contains exactly 50 bytes and no
+references. Its prefix is 0x04 with a nonzero curve, 0x0C00 or 0x1400.
+The remaining 48 bytes are opaque. The minter repeats these checks
 and accepts notifications only from the owner's canonical wallet. A rejected
 burn restores the wallet balance. Frozen-range voids consume their bounded range
 atomically without minting.

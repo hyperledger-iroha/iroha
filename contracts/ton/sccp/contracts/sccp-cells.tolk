@@ -22,22 +22,30 @@ fun sccpBeginParseOrdinary(c: cell): slice {
     return cs;
 }
 
-/// Parses the complete SCCP burn payload before a wallet may debit or forward.
-/// The wrapper is ordinary, exactly the opcode and one reference; its recipient
-/// is an ordinary canonical snake of 1..=1024 bytes. Shape failures are
-/// `BadSnake`, a foreign opcode is `BadBurnPayload`, and excess recipient
-/// length is `BadRecipient`.
-fun sccpParseBurnToTaira(wrapper: cell): (array<slice>, int) {
+/// Codec 3 checks structure only. The 48-byte commitment stays opaque and
+/// algorithm assignment is decided by Taira.
+@inline
+fun sccpIsTairaAccountPrefix(prefix: int): bool {
+    return ((prefix > 0x0400) & (prefix <= 0x04FF)) | (prefix == 0x0C00) | (prefix == 0x1400);
+}
+
+/// The ordinary wrapper references exactly one ordinary, byte-aligned 50-byte
+/// account cell. Both the wallet and the minter enforce this before mutation.
+fun sccpParseBurnToTaira(wrapper: cell): slice {
     var s = sccpBeginParseOrdinary(wrapper);
     assert (
         (s.remainingBitsCount() == 32) & (s.remainingRefsCount() == 1)
     ) throw SccpErrors.BadSnake;
     assert (s.loadUint(32) == 0x53434254) throw SccpErrors.BadBurnPayload;
-    return sccpParseSnakeBytes(
-        s.loadRef(),
-        SCCP_MAX_TAIRA_ACCOUNT_BYTES,
-        SccpErrors.BadRecipient,
-    );
+    val recipient = sccpBeginParseOrdinary(s.loadRef());
+    val bits = recipient.remainingBitsCount();
+    val refs = recipient.remainingRefsCount();
+    // A full continuation chunk already exceeds the account length.
+    assert ((refs != 1) | (bits != SCCP_SNAKE_CHUNK_BITS)) throw SccpErrors.BadRecipient;
+    assert ((refs == 0) & (bits > 0) & (bits % 8 == 0)) throw SccpErrors.BadSnake;
+    assert (bits == SCCP_TAIRA_ACCOUNT_BYTES * 8) throw SccpErrors.BadRecipient;
+    assert (sccpIsTairaAccountPrefix(recipient.preloadUint(16))) throw SccpErrors.BadRecipient;
+    return recipient;
 }
 
 /// Opens the bounded tail echoed by a consumption bucket. Authentication of

@@ -941,7 +941,7 @@ fun sendEveryOperation(
             10,
             user,
             user,
-            { recipient: snakeOfLength(8) },
+            { recipient: tairaAccount() },
             value,
         ),
     ];

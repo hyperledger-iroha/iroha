@@ -6,8 +6,11 @@
 //! request to describe a burn nor issues a payment. It checks the target
 //! holdings and claim inventory independently before the issuer resumes.
 
+pub mod publication;
+
 use std::{collections::BTreeMap, num::NonZeroU64};
 
+use iroha_claim_issuer::CLAIM_CHAIN_DISCRIMINANT;
 use iroha_data_model::{
     Identifiable,
     account::{AccountController, AccountIdBytes},
@@ -19,9 +22,9 @@ use thiserror::Error;
 use crate::{
     AccountTable, AdoptionRekey, RekeyRefusal, retired_controller,
     sora2_claim::{
-        CLAIM_CHAIN_DISCRIMINANT, ClaimRekey, ClaimStoreRecord, CommittedClaim, ConsumedBurns,
-        DerivedInventory, DerivedInventoryMismatch, PaymentExclusions, RecipientTableEntry,
-        VerifiedBurns, recipient_table,
+        ClaimRekey, ClaimStoreRecord, CommittedClaim, ConsumedBurns, DerivedInventory,
+        DerivedInventoryMismatch, PaymentExclusions, RecipientTableEntry, VerifiedBurns,
+        recipient_table,
     },
     xor_balances::{RetiredXorBalance, XorBalanceError, XorBalances, remap_xor_balances},
 };
@@ -159,25 +162,7 @@ impl XorCheckpoint {
         // A normalized hash alone cannot establish that the rightful recipient
         // was paid. Keep all such hashes excluded, but refuse a checkpoint that
         // cannot account for the exact mint behind every exclusion.
-        let mut matched = 0;
-        for row in recipients.iter().filter(|row| row.consumed) {
-            let [paid] = exclusions.consumed().claims(&row.burn.sora2_tx_hash) else {
-                return Err(XorCheckpointError::UnresolvedPayment);
-            };
-            let recipient = row
-                .resolution
-                .as_ref()
-                .map_err(|_| XorCheckpointError::UnresolvedPayment)?;
-            if paid.carried_destination != Some(recipient.recipient.id())
-                || paid.amount != row.burn.amount
-            {
-                return Err(XorCheckpointError::UnresolvedPayment);
-            }
-            matched += 1;
-        }
-        // The table contains only verified burns. An applied hash missing
-        // from that history would otherwise escape the comparisons above.
-        if matched != exclusions.consumed().len() {
+        if !crate::sora2_claim::verify_consumed(&recipients, &exclusions) {
             return Err(XorCheckpointError::UnresolvedPayment);
         }
         let holders = source.holdings.iter().map(|row| &row.retired);

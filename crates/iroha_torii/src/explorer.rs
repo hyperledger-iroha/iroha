@@ -561,7 +561,7 @@ impl ExplorerAccountQrDto {
     }
 }
 fn render_account_qr_svg(input: &str) -> Result<(String, u8), QrError> {
-    let code = QrCode::with_error_correction_level(input.as_bytes(), ACCOUNT_QR_ERROR_CORRECTION)?;
+    let code = QrCode::utf8(input, ACCOUNT_QR_ERROR_CORRECTION)?;
     let version = code.version();
     let svg = code.to_svg(ACCOUNT_QR_DIMENSION_PX, "#000000", "#FFFFFF");
     Ok((svg, version))

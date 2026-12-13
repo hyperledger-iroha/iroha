@@ -27,6 +27,29 @@ internal static class ToriiExplorerSnapshotJson
         ValidatePositiveInt32(response.Modules, $"{context}.modules");
         ValidatePositiveInt32(response.QrVersion, $"{context}.qr_version");
         RequireExactNonEmptyText(response.Svg, $"{context}.svg");
+        if (!string.Equals(response.CanonicalId, response.Literal, StringComparison.Ordinal))
+        {
+            throw new JsonException($"{context}.literal must match canonical_id.");
+        }
+
+        if (!AccountAddress.TryGetI105Discriminant(response.CanonicalId, out var prefix)
+            || response.NetworkPrefix != prefix)
+        {
+            throw new JsonException($"{context}.network_prefix must match the canonical account.");
+        }
+
+        if (response.ErrorCorrection != "M" || response.Modules != 192 || response.QrVersion > 40)
+        {
+            throw new JsonException($"{context} has invalid QR parameters.");
+        }
+
+        if (!response.Svg.StartsWith("<svg", StringComparison.Ordinal)
+            || response.Svg.Length <= 4
+            || (response.Svg[4] is not (' ' or '\t' or '\r' or '\n' or '>')
+                && !response.Svg.AsSpan(4).StartsWith("/>", StringComparison.Ordinal)))
+        {
+            throw new JsonException($"{context}.svg must start with an SVG root element.");
+        }
     }
 
     private static string RequireCanonicalAccountId(string? value, string field)
@@ -210,7 +233,7 @@ internal static class ToriiExplorerSnapshotJson
                     break;
                 default:
                     ToriiIdentifierJson.SkipRejectingDuplicateProperties(ref reader, $"{context}.{propertyName}");
-                    break;
+                    throw new JsonException($"{context}.{propertyName} is not an account QR field.");
             }
         }
 

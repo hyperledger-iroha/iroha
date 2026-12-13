@@ -127,7 +127,7 @@ impl From<TonCellError> for TonError {
 /// The mandatory `sccp_burn_to_taira` custom payload of a Jetton burn.
 ///
 /// The ordinary wrapper has exactly its opcode and one reference. The complete ordinary
-/// recipient snake uses canonical 127-byte chunks and holds 1..=1024 bytes, matching the
+/// recipient cell holds one canonical 50-byte commitment, matching the
 /// wallet and minter admission before any debit or forwarding (§5.3.4).
 ///
 /// # Errors
@@ -1044,12 +1044,11 @@ mod tests {
 
     #[test]
     fn burn_payloads_match_wallet_and_minter_admission() {
-        use iroha_sccp::v1::{
-            constants::MAX_TAIRA_ACCOUNT_BYTES, destination::check_ton_burn_payload,
-        };
+        use iroha_sccp::v1::{constants::TAIRA_ACCOUNT_BYTES, destination::check_ton_burn_payload};
 
-        for len in [1, 127, 128, MAX_TAIRA_ACCOUNT_BYTES] {
-            let recipient = vec![0x42; len];
+        for prefix in [[4, 1], [12, 0], [20, 0]] {
+            let mut recipient = vec![0x42; TAIRA_ACCOUNT_BYTES];
+            recipient[..2].copy_from_slice(&prefix);
             let payload = burn_payload_cell(&recipient).expect("admitted recipient");
             let imported = cell_from_boc(&payload.to_boc().unwrap()).unwrap();
             assert_eq!(check_ton_burn_payload(Some(&imported)), Ok(recipient));
@@ -1059,7 +1058,7 @@ mod tests {
             Err(TonError::Cell(TonCellError::BadSnake))
         );
         assert_eq!(
-            burn_payload_cell(&[0x42; MAX_TAIRA_ACCOUNT_BYTES + 1]),
+            burn_payload_cell(&[0x42; TAIRA_ACCOUNT_BYTES + 1]),
             Err(TonError::Cell(TonCellError::SnakeTooLong))
         );
     }

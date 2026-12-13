@@ -314,12 +314,13 @@ genesis generation, signing and all four configuration checks passed. The
 Release qualification remains open. The candidate cannot run on Taira's
 existing history.
 
-Minamoto uses a separate governed checkpoint. The isolated
-[XOR import](crates/iroha_adoption_import/src/xor_checkpoint.rs) checks
-scoped balances, signing controllers and paid, held and unpaid SORA 2 claims.
-Adoption requires authenticated holdings, supply and custody evidence, the
-claim application's payment records and a governed checkpoint rehearsal.
-The local vectors establish no live balances or claim status.
+Minamoto requires a committed checkpoint approval and all adopting validators’
+statements. The isolated [XOR import](crates/iroha_adoption_import/src/xor_checkpoint.rs)
+checks exact scoped balances, supply, the proposed definition, controllers,
+custody references and paid, held and unpaid SORA 2 claims. The issuer journal
+binds retries to the same signed payment. Release still requires authenticated
+exports, verified signing and escrow access, reconciliation with the deployed
+claim database and a governed rehearsal against the restored State.
 
 Its World held 122,025 entries at height 12563. Complete-World reads and proofs carry every
 entry, so `MAX_WORLD_STATE_SNAPSHOT_ENTRIES_V1` is now 262,144. Nodes and readers built before

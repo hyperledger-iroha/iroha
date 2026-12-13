@@ -14,7 +14,7 @@
   }
  ],
  "totals": {
-  "proved": 3668,
+  "proved": 3669,
   "refuted": 0,
   "unknown": 0,
   "unsupported": 0
@@ -41494,6 +41494,9 @@
    "model": "Iroha.Isi.Runtime.Boundary.ratify",
    "rust": [
     "crates/iroha_core/src/smartcontracts/isi/runtime_boundary.rs::impl Execute for RatifyRuntimeAdoptionAnchorV1 {",
+    "crates/iroha_core/src/runtime/checkpoint.rs::fn approved_record(",
+    "crates/iroha_data_model/src/runtime/adoption.rs::pub fn from_approval_parameter(",
+    "crates/iroha_data_model/src/runtime/adoption.rs::pub fn approval_parameter(",
     "crates/iroha_core/src/runtime/checkpoint.rs::pub(crate) fn ratify_anchor(",
     "crates/iroha_core/src/runtime/checkpoint.rs::fn committed_chain<'a>(",
     "crates/iroha_data_model/src/runtime/checkpoint.rs::pub fn check_ratification(",
@@ -41505,7 +41508,7 @@
      "id": "Iroha.Isi.Runtime.Boundary.ratify_ok",
      "kind": "characterization",
      "status": "proved",
-     "title": "∀ (c : Iroha.Isi.Runtime.Boundary.Crypto) (a : Iroha.AccountId) (r : Iroha.Isi.Runtime.Boundary.Record)\n  (ss : List Iroha.Isi.Runtime.Boundary.Statement) (w w' : Iroha.World Iroha.Isi.Runtime.Boundary.State),\n  (Iroha.Isi.Runtime.Boundary.ratify c a r ss).run w = Except.ok ((), w') ↔\n    w.fam.boundaries = [] ∧\n      r.network = w.fam.network ∧\n        (r.height ≠ 0 ∧ r.height ≤ w.fam.height - 1) ∧\n          Iroha.Isi.Runtime.Boundary.hashAt w.fam r.height = some r.blockHash ∧\n            (∀ (g : Bool × Iroha.Err),\n                g ∈\n                    Iroha.Isi.Runtime.coverage w.fam.committee Iroha.Isi.Runtime.Boundary.Statement.validator\n                      (c.anchorOk r) ss →\n                  g.fst = true) ∧\n              w' =\n                { ledger := w.ledger, authz := w.authz,\n                  fam :=\n                    have __src := w.fam;\n                    { network := __src.network, height := __src.height, nowMs := __src.nowMs, hashes := __src.hashes,\n                      committee := __src.committee, installed := __src.installed, policy := __src.policy,\n                      boundaries := [Iroha.Isi.Runtime.Boundary.Boundary.anchor r ss] } }",
+     "title": "∀ (c : Iroha.Isi.Runtime.Boundary.Crypto) (a : Iroha.AccountId) (r : Iroha.Isi.Runtime.Boundary.Record)\n  (ss : List Iroha.Isi.Runtime.Boundary.Statement) (w w' : Iroha.World Iroha.Isi.Runtime.Boundary.State),\n  (Iroha.Isi.Runtime.Boundary.ratify c a r ss).run w = Except.ok ((), w') ↔\n    w.fam.boundaries = [] ∧\n      r.network = w.fam.network ∧\n        (r.height ≠ 0 ∧ r.height ≤ w.fam.height - 1) ∧\n          Iroha.Isi.Runtime.Boundary.hashAt w.fam r.height = some r.blockHash ∧\n            (∀ (g : Bool × Iroha.Err),\n                g ∈\n                    Iroha.Isi.Runtime.coverage w.fam.committee Iroha.Isi.Runtime.Boundary.Statement.validator\n                      (c.anchorOk r) ss →\n                  g.fst = true) ∧\n              r.authorization ≠ 0 ∧\n                w.fam.approval = some r ∧\n                  w' =\n                    { ledger := w.ledger, authz := w.authz,\n                      fam :=\n                        have __src := w.fam;\n                        { network := __src.network, height := __src.height, nowMs := __src.nowMs,\n                          hashes := __src.hashes, committee := __src.committee, installed := __src.installed,\n                          policy := __src.policy, approval := __src.approval,\n                          boundaries := [Iroha.Isi.Runtime.Boundary.Boundary.anchor r ss] } }",
      "location": null,
      "axioms": [
       "Quot.sound",
@@ -41521,6 +41524,19 @@
      "title": "∀ (c : Iroha.Isi.Runtime.Boundary.Crypto) (a : Iroha.AccountId) (r : Iroha.Isi.Runtime.Boundary.Record)\n  (ss : List Iroha.Isi.Runtime.Boundary.Statement),\n  Iroha.Prog.Within Iroha.Effects.tables (Iroha.Isi.Runtime.Boundary.ratify c a r ss)",
      "location": null,
      "axioms": [
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.Runtime.Boundary.ratify_approved",
+     "kind": "authority",
+     "status": "proved",
+     "title": "∀ {c : Iroha.Isi.Runtime.Boundary.Crypto} {a : Iroha.AccountId} {r : Iroha.Isi.Runtime.Boundary.Record}\n  {ss : List Iroha.Isi.Runtime.Boundary.Statement} {w w' : Iroha.World Iroha.Isi.Runtime.Boundary.State},\n  (Iroha.Isi.Runtime.Boundary.ratify c a r ss).run w = Except.ok ((), w') →\n    r.authorization ≠ 0 ∧ w.fam.approval = some r",
+     "location": null,
+     "axioms": [
+      "Quot.sound",
       "propext"
      ],
      "counterexample": null,

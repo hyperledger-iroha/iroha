@@ -14,14 +14,24 @@ def crypto : Crypto := ⟨fun _ _ => true, fun _ _ => true⟩
 
 def statements : List Statement := [⟨1, 0⟩, ⟨2, 0⟩, ⟨3, 0⟩, ⟨4, 0⟩]
 
+def record : Record := ⟨7, 3, 12, 27, 99⟩
+
 /-- Five committed blocks, a committee of four, no boundary yet. -/
 def fresh : World State :=
   ⟨emptyLedger, emptyAuthz,
-    ⟨7, 6, 1000, [10, 11, 12, 13, 14], [1, 2, 3, 4], true, some ⟨100, 50⟩, []⟩⟩
-
-def record : Record := ⟨7, 3, 12, 99⟩
+    ⟨7, 6, 1000, [10, 11, 12, 13, 14], [1, 2, 3, 4], true, some ⟨100, 50⟩, some record, []⟩⟩
 
 theorem ratify_succeeds : (ratify crypto ⟨1⟩ record statements).succeeds fresh = true := by
+  decide +kernel
+
+theorem absent_approval_refuses :
+    (ratify crypto ⟨1⟩ record statements).succeeds
+      { fresh with fam := { fresh.fam with approval := none } } = false := by
+  decide +kernel
+
+theorem replaced_approval_refuses :
+    (ratify crypto ⟨1⟩ record statements).succeeds
+      { fresh with fam := { fresh.fam with approval := some { record with rest := 98 } } } = false := by
   decide +kernel
 
 witness "iroha.runtime.boundary.anchor.v1" := ratify_succeeds

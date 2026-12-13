@@ -228,7 +228,7 @@ contract SccpTairaXor {
     uint256 private constant TRACK_FAST_PAUSE = 2;
     uint256 private constant MAX_VOID_FROZEN_RANGE = 256;
     uint256 private constant VOID_FROZEN_CALLDATA_BYTES = 0x44; // 4 + 2 * 0x20
-    uint256 private constant MAX_TAIRA_ACCOUNT_BYTES = 1024;
+    uint256 private constant TAIRA_ACCOUNT_BYTES = 50;
     uint256 private constant MAX_PAYLOAD_BYTES = 4096;
     uint256 private constant MIN_PAYLOAD_BYTES = 59;
     uint256 private constant PAYLOAD_KIND_TRANSFER = 0x02;
@@ -1286,19 +1286,23 @@ contract SccpTairaXor {
         returns (uint64 nonce, uint256 deadlineMs, uint256 amount, address recipient)
     {
         uint256 length = payload.length;
-        if (length < MIN_PAYLOAD_BYTES || length > MAX_PAYLOAD_BYTES) revert BadPayload();
+        if (length < MIN_PAYLOAD_BYTES + TAIRA_ACCOUNT_BYTES || length > MAX_PAYLOAD_BYTES) revert BadPayload();
         uint256 o = _offset(payload);
-        uint256 senderLength;
-        (nonce, deadlineMs, amount, senderLength) = _parsePayloadHead(o);
-        recipient = _parsePayloadTail(o + MIN_PAYLOAD_BYTES + senderLength, o + length);
+        (nonce, deadlineMs, amount) = _parsePayloadHead(o);
+        recipient = _parsePayloadTail(o + MIN_PAYLOAD_BYTES + TAIRA_ACCOUNT_BYTES, o + length);
     }
 
-    /// @dev Fixed-layout head up to the sender length: kind, version, domains, nonce, revision,
-    /// deadline, asset and amount.
+    /// @dev Codec 3 commits to an opaque 48-byte digest. Curve assignment belongs to Taira.
+    function _isTairaAccount(uint256 offset) private pure returns (bool) {
+        uint256 prefix = _be(offset, 2);
+        return (prefix > 0x0400 && prefix <= 0x04ff) || prefix == 0x0c00 || prefix == 0x1400;
+    }
+
+    /// @dev Fixed-layout head through the complete sender commitment.
     function _parsePayloadHead(uint256 o)
         private
         view
-        returns (uint64 nonce, uint256 deadlineMs, uint256 amount, uint256 senderLength)
+        returns (uint64 nonce, uint256 deadlineMs, uint256 amount)
     {
         if (
             _be(o, 1) != PAYLOAD_KIND_TRANSFER || _be(o + 1, 1) != PAYLOAD_VERSION || _be(o + 2, 4) != 0
@@ -1311,8 +1315,7 @@ contract SccpTairaXor {
             deadlineMs == 0 || _be(o + 30, 4) != 0 || _be(o + 34, 1) != CODEC_CANONICAL_TEXT || _be(o + 35, 2) != 3
                 || _be(o + 37, 3) != ASSET_ID_XOR || amount == 0 || _be(o + 56, 1) != CODEC_TAIRA_ACCOUNT
         ) revert BadPayload();
-        senderLength = _be(o + 57, 2);
-        if (senderLength == 0 || senderLength > MAX_TAIRA_ACCOUNT_BYTES) revert BadPayload();
+        if (_be(o + 57, 2) != TAIRA_ACCOUNT_BYTES || !_isTairaAccount(o + MIN_PAYLOAD_BYTES)) revert BadPayload();
     }
 
     /// @dev Recipient and route id from calldata offset `r` to the exact payload end `end`.
@@ -1336,7 +1339,7 @@ contract SccpTairaXor {
         returns (bytes memory payload)
     {
         (bytes32 routeId, uint256 routeIdLength) = _routeIdOf(NETWORK_TAG);
-        payload = new bytes(MIN_PAYLOAD_BYTES + EVM_ADDRESS_BYTES + 3 + tairaRecipient.length + 3 + routeIdLength);
+        payload = new bytes(MIN_PAYLOAD_BYTES + EVM_ADDRESS_BYTES + 3 + TAIRA_ACCOUNT_BYTES + 3 + routeIdLength);
         uint256 head = (0x0201 << 32 | _domainOf(NETWORK_TAG)) << 208;
         uint256 revision = ROUTE_REVISION;
         assembly ("memory-safe") {
@@ -1353,7 +1356,7 @@ contract SccpTairaXor {
             c := add(c, 59)
             mstore(c, shl(96, caller()))
             c := add(c, 20)
-            let recipientLength := tairaRecipient.length
+            let recipientLength := TAIRA_ACCOUNT_BYTES
             mstore(c, or(shl(248, CODEC_TAIRA_ACCOUNT), shl(232, recipientLength)))
             calldatacopy(add(c, 3), tairaRecipient.offset, recipientLength)
             c := add(c, add(3, recipientLength))
@@ -1365,22 +1368,12 @@ contract SccpTairaXor {
 
     /// @dev `NonCanonicalCalldata()` unless the §5.1.7 canonical encoding holds exactly.
     function _requireCanonicalTransferCalldata() private pure {
-        bool canonical;
-        assembly ("memory-safe") {
-            let size := calldatasize()
-            let length := calldataload(0x64)
-            let padded := and(add(length, 31), not(31))
-            canonical := and(
-                and(eq(calldataload(4), 0x60), and(gt(length, 0), iszero(gt(length, MAX_TAIRA_ACCOUNT_BYTES)))),
-                eq(size, add(CANONICAL_TRANSFER_HEAD, padded))
-            )
-            let tail := and(length, 31)
-            if and(canonical, gt(tail, 0)) {
-                let last := calldataload(add(CANONICAL_TRANSFER_HEAD, sub(padded, 32)))
-                canonical := iszero(shl(mul(tail, 8), last))
-            }
-        }
-        if (!canonical) revert NonCanonicalCalldata();
+        // Three head words, the dynamic length, then 50 bytes and 14 zero bytes.
+        if (
+            msg.data.length != CANONICAL_TRANSFER_HEAD + 64 || _be(4, 32) != 0x60
+                || _be(0x64, 32) != TAIRA_ACCOUNT_BYTES || !_isTairaAccount(CANONICAL_TRANSFER_HEAD)
+                || _be(CANONICAL_TRANSFER_HEAD + TAIRA_ACCOUNT_BYTES, 14) != 0
+        ) revert NonCanonicalCalldata();
     }
 
     // ---------------------------------------------------------------------

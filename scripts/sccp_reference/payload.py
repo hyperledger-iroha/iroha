@@ -10,7 +10,7 @@ from .keccak import keccak256
 PAYLOAD_TAG = b"SCCP/PAYLOAD/V1"
 MESSAGE_TAG = b"SCCP/MESSAGE/V1"
 MAX_PAYLOAD_BYTES = 4096
-MAX_TAIRA_ACCOUNT_BYTES = 1024
+TAIRA_ACCOUNT_BYTES = 50
 
 
 @dataclass(frozen=True)
@@ -94,6 +94,14 @@ def _codec_for(source: Profile, dest: Profile) -> tuple[int, int]:
     return source.account_codec, CODEC_TAIRA_ACCOUNT
 
 
+def is_taira_account(data: bytes) -> bool:
+    """Structural account parsing, independent of the supported signer set."""
+    return len(data) == TAIRA_ACCOUNT_BYTES and (
+        (data[0] == 4 and data[1] != 0)
+        or (data[0] in (12, 20) and data[1] == 0)
+    )
+
+
 def validate_account(codec: int, data: bytes) -> None:
     """Codec validity of §3.1 (`BadPayload` otherwise)."""
     if codec == CODEC_CANONICAL_TEXT:
@@ -101,7 +109,7 @@ def validate_account(codec: int, data: bytes) -> None:
     elif codec == CODEC_EVM_ADDRESS20:
         ok = len(data) == 20 and any(data)
     elif codec == CODEC_TAIRA_ACCOUNT:
-        ok = 1 <= len(data) <= MAX_TAIRA_ACCOUNT_BYTES
+        ok = is_taira_account(data)
     elif codec == CODEC_TON_ACCOUNT36:
         ok = len(data) == 36 and data[:4] == bytes(4) and any(data[4:])
     else:
@@ -203,11 +211,9 @@ def decode_payload(data: bytes, *, check_recipient: bool = True) -> Payload:
     if (sender_codec, recipient_codec) != _codec_for(source, dest):
         raise fail("codecs")
     validate_account(sender_codec, sender)
-    if check_recipient:
+    if check_recipient or recipient_codec == CODEC_TAIRA_ACCOUNT:
         validate_account(recipient_codec, recipient)
-    elif len(recipient) != {CODEC_EVM_ADDRESS20: 20, CODEC_TON_ACCOUNT36: 36}.get(recipient_codec, len(recipient)) or not (
-        1 <= len(recipient) <= MAX_TAIRA_ACCOUNT_BYTES
-    ):
+    elif len(recipient) != {CODEC_EVM_ADDRESS20: 20, CODEC_TON_ACCOUNT36: 36}[recipient_codec]:
         raise fail("recipient length")
     external = dest if source is TAIRA else source
     if route_id.decode("ascii") != external.route_id:

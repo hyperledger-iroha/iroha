@@ -1,4 +1,4 @@
-import { explorerAccountQrPath, normalizeExplorerAccountQr } from "./explorerAccountQr.js";
+import { explorerAccountQrRequest, normalizeExplorerAccountQr } from "./explorerAccountQr.js";
 import { kagemushaWalletReadSelection, requireKagemushaWalletReadEndpoint, validateKagemushaWalletOriginalResponse } from "./kagemushaWalletRead.js";
 import { requireMultisigId, requireMultisigNonce } from "./multisigIdentifiers.js";
 import { normalizeMultisigSpecPayload } from "./multisigSpecResponse.js";
@@ -6351,9 +6351,12 @@ export class ToriiClient {
    */
   async getExplorerAccountQr(accountId, options = {}) {
     const { signal } = normalizeExplorerRequestOptions(options);
+    const request = explorerAccountQrRequest(
+      accountId, this._localSigningContext?.chainDiscriminant,
+    );
     const response = await this._request(
       "GET",
-      explorerAccountQrPath(accountId),
+      request.path,
       {
         headers: JSON_ACCEPT_HEADERS,
         signal,
@@ -6365,7 +6368,7 @@ export class ToriiClient {
     if (!payload) {
       rejectError("explorer account QR endpoint returned no payload");
     }
-    return normalizeExplorerAccountQr(payload, accountId);
+    return normalizeExplorerAccountQr(payload, request);
   }
 
   async _vpnRequest(method, path, options = {}) {

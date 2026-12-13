@@ -1076,8 +1076,8 @@ function requireReproduction() {
 // Taira simulator
 // ---------------------------------------------------------------------------
 
-/** Default Taira sender of model transfers: 34 opaque `taira_account` bytes. */
-const DEFAULT_TAIRA_SENDER = `0x01${"5a".repeat(33)}`;
+/** Default Taira sender of model transfers: a structurally valid 50-byte single-key commitment. */
+const DEFAULT_TAIRA_SENDER = `0x0401${"5a".repeat(48)}`;
 
 /**
  * Minimal Taira for one destination route: numbered blocks with their

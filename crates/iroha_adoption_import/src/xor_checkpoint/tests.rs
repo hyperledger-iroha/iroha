@@ -2,12 +2,10 @@
 
 use super::*;
 use crate::{
-    sora2_claim::{
-        BurnRemark, ClaimDecision, ClaimRefusal, ClaimRequest, RESERVATION_START_BLOCK,
-        Sora2TxHash, decide_claims,
-    },
+    sora2_claim::{ClaimDecision, ClaimRefusal, decide_claims},
     tests::{bytes, list, nested, rekey_with_derived, vectors},
 };
+use iroha_claim_issuer::{BurnRemark, ClaimRequest, RESERVATION_START_BLOCK, Sora2TxHash};
 use iroha_data_model::{
     Registrable,
     account::AccountId,
@@ -15,8 +13,17 @@ use iroha_data_model::{
 };
 
 fn target_definition(id: &AssetDefinitionId, total: &Quantity) -> AssetDefinition {
+    target_definition_with_owner(id, total, 0)
+}
+
+fn target_definition_with_owner(
+    id: &AssetDefinitionId,
+    total: &Quantity,
+    index: usize,
+) -> AssetDefinition {
     let root = vectors();
-    let owner = AccountIdBytes::parse(&bytes(&list(&root, "positive")[0], "new_id_hex")).unwrap();
+    let owner =
+        AccountIdBytes::parse(&bytes(&list(&root, "positive")[index], "new_id_hex")).unwrap();
     let asset = AssetDefinition::numeric(id.clone(), "XOR", AssetBalancePolicy::Global, None)
         .build(&AccountId::from_id_bytes(owner));
     // Registration initializes the total to zero. Read back a persisted
@@ -407,4 +414,261 @@ fn empty_ledger_still_requires_the_certified_xor_definition() {
             ))
         ));
     });
+}
+
+#[test]
+fn signed_checkpoint_publication_restarts_without_double_issuance_or_balance_drift() {
+    use super::publication::{Access, Export, ExportPin, Target};
+    use iroha_claim_issuer::{
+        CertifiedHistory, ClaimService, FinalizedHeads, FreezeAnchor, HistoryView, Lookup, Outcome,
+        Reservation, ServiceError,
+    };
+    use iroha_crypto::{Algorithm, Hash, HashOf, KeyPair};
+    use iroha_data_model::{
+        NetworkId,
+        runtime::{checkpoint::RuntimeAdoptionAnchorV1, definition::SelectionId},
+    };
+    exercise(|source, rekey| {
+        let network =
+            NetworkId::from_genesis_hash(HashOf::from_untyped_unchecked(Hash::prehashed([7; 32])));
+        let anchor = FreezeAnchor {
+            network: *network.as_bytes(),
+            checkpoint: 100,
+            checkpoint_hash: [9; 32],
+            cutoff: RESERVATION_START_BLOCK + 2,
+            cutoff_hash: [8; 32],
+        };
+        let definition = target_definition(source.definition, source.total.as_quantity());
+        let proofs = BTreeMap::from([(
+            (source.holdings[0].retired.clone(), source.holdings[0].scope),
+            Access {
+                control: [1; 32],
+                release: None,
+            },
+        )]);
+        let export = Export::encode_source(anchor, [2; 32], source, definition, proofs).unwrap();
+        let pin = ExportPin::of(&export);
+        let mut damaged = export.clone();
+        damaged[5] ^= 1;
+        assert!(Export::read(damaged.as_slice(), pin, rekey).is_err());
+        assert!(Export::read(&export[1..], pin, rekey).is_err());
+        assert!(Export::read(export.as_slice(), pin, &AdoptionRekey::new()).is_err());
+        let candidate = Export::read(export.as_slice(), pin, rekey).unwrap();
+        let target = candidate.target().unwrap();
+        let keys = (1..=4)
+            .map(|n| KeyPair::from_seed(vec![n; 32], Algorithm::Ed25519))
+            .collect::<Vec<_>>();
+        let committee = keys
+            .iter()
+            .map(|key| key.public_key().clone())
+            .collect::<Vec<_>>();
+        let path = std::env::temp_dir().join(format!(
+            "iroha-xor-{}-{}",
+            std::process::id(),
+            hex::encode(pin.digest)
+        ));
+        std::fs::create_dir(&path).unwrap();
+        // The requested name can match a naive first staging candidate.
+        // Publication must still leave it in place after cleaning up.
+        let file = path.join(format!(".xor-stage-{}-0", std::process::id()));
+        target.publish(&file).unwrap();
+        target.publish(&file).unwrap();
+        let mut restored: Target =
+            norito::decode_canonical(&std::fs::read(&file).unwrap()).unwrap();
+        let reconcile = |value: &Target| {
+            candidate.reconcile(value, network, [3; 32], SelectionId([4; 32]), &committee)
+        };
+        let record = reconcile(&restored).unwrap();
+        let approved = record.approval_parameter().unwrap();
+        let statements = keys
+            .iter()
+            .map(|key| {
+                RuntimeAdoptionAnchorV1::statement(&record, key.public_key().clone())
+                    .unwrap()
+                    .sign(key.private_key())
+                    .unwrap()
+            })
+            .collect::<Vec<_>>();
+        assert!(
+            candidate
+                .reopen(&file, &approved, &committee, &statements[..3])
+                .is_err()
+        );
+        let restarted = Export::read(export.as_slice(), pin, rekey).unwrap();
+        let verified = restarted
+            .reopen(&file, &approved, &committee, &statements)
+            .unwrap();
+        assert_eq!(verified.target().balances, target.balances);
+        assert_eq!(verified.target().controllers.len(), 3);
+        assert_eq!(verified.target().claims, target.claims);
+        let approved_digest = verified.recipients().digest();
+        assert_eq!(verified.recipients().anchor(), anchor);
+        assert!(matches!(
+            verified
+                .recipients()
+                .lookup(Sora2TxHash::from_bytes([1; 32])),
+            Lookup::Consumed
+        ));
+        let definition = verified.target().definition.id().clone();
+        let issuer = AccountId::new(keys[0].public_key().clone());
+        let directory = path.join("issuer");
+        let service = verified
+            .initialize_issuer(&directory, issuer.clone())
+            .unwrap();
+        assert!(service.pending().unwrap().is_empty());
+        struct Paused;
+        impl CertifiedHistory for Paused {
+            fn verify_extension(
+                &self,
+                _: FreezeAnchor,
+                previous: FinalizedHeads,
+                _: Sora2TxHash,
+            ) -> Result<HistoryView, ServiceError> {
+                Ok(HistoryView {
+                    heads: previous,
+                    subsequent_burns: vec![],
+                    receipts: vec![],
+                    reservation: Reservation::Free,
+                })
+            }
+        }
+        let check = |service: &ClaimService, hash: u8| {
+            let request = ClaimRequest {
+                sora2_tx_hash: &format!("{hash:02x}").repeat(32),
+                stated_recipient: None,
+            };
+            service.process(request, &Paused, |_| Err(ServiceError::Transaction))
+        };
+        assert_eq!(check(&service, 1).unwrap(), Outcome::Paid);
+        assert_eq!(check(&service, 2).unwrap(), Outcome::Held);
+        // The eligible unpaid burn is reserved before the signer is called.
+        assert!(matches!(check(&service, 3), Err(ServiceError::Transaction)));
+        drop(service);
+        let reopen =
+            |digest| ClaimService::open(&directory, digest, definition.clone(), issuer.clone());
+        assert!(reopen([0; 32]).is_err());
+        let service = reopen(approved_digest).unwrap();
+        assert_eq!(
+            service.pending().unwrap(),
+            vec![
+                Sora2TxHash::from_bytes([2; 32]),
+                Sora2TxHash::from_bytes([3; 32])
+            ]
+        );
+        assert_eq!(check(&service, 1).unwrap(), Outcome::Paid);
+        assert_eq!(check(&service, 2).unwrap(), Outcome::Held);
+        drop(service);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{PermissionsExt as _, symlink};
+            for item in [
+                file.clone(),
+                directory.join("journal.nrt"),
+                directory.join("recipients.nrt"),
+                directory.join("issuer.lock"),
+            ] {
+                assert_eq!(
+                    std::fs::metadata(item).unwrap().permissions().mode() & 0o077,
+                    0
+                );
+            }
+            let link = path.join("link");
+            symlink(&file, &link).unwrap();
+            assert!(target.publish(&link).is_err());
+            assert!(
+                restarted
+                    .reopen(&link, &approved, &committee, &statements)
+                    .is_err()
+            );
+            std::fs::remove_file(link).unwrap();
+            std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).unwrap();
+            assert!(target.publish(&file).is_err());
+            assert!(
+                restarted
+                    .reopen(&file, &approved, &committee, &statements)
+                    .is_err()
+            );
+            std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        std::fs::remove_dir_all(directory).unwrap();
+        let swapped = target_definition_with_owner(
+            target.definition.id(),
+            target.definition.total_quantity(),
+            1,
+        );
+        assert_ne!(swapped.owned_by(), target.definition.owned_by());
+        assert_eq!(swapped.id(), target.definition.id());
+        assert_eq!(swapped.total_quantity(), target.definition.total_quantity());
+        restored.definition = swapped;
+        assert!(reconcile(&restored).is_err());
+        restored.definition = target.definition.clone();
+        restored.access[0].1.control[0] ^= 1;
+        assert!(reconcile(&restored).is_err());
+        assert!(restored.publish(&file).is_err());
+        restored.access[0].1.control[0] ^= 1;
+        restored.claims[0] ^= 1;
+        assert!(reconcile(&restored).is_err());
+        restored.claims[0] ^= 1;
+        restored.balances[0].1 = "15".parse::<XorQuantity>().unwrap().as_quantity().clone();
+        assert!(reconcile(&restored).is_err());
+        std::fs::write(&file, norito::encode_canonical(&restored).unwrap()).unwrap();
+        assert!(
+            restarted
+                .reopen(&file, &approved, &committee, &statements)
+                .is_err()
+        );
+        // Oversized sparse files fail at the metadata check, before allocation.
+        let oversized = norito::core::max_archive_len().checked_add(4096).unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&file)
+            .unwrap()
+            .set_len(oversized)
+            .unwrap();
+        assert!(
+            matches!(restarted.reopen(&file, &approved, &committee, &statements),
+            Err(super::publication::ExchangeError::Storage(error)) if error.kind() == std::io::ErrorKind::InvalidData)
+        );
+        std::fs::remove_file(file).unwrap();
+        std::fs::remove_dir(path).unwrap();
+    });
+}
+
+#[test]
+fn no_publication_without_exact_holder_proof_coverage() {
+    use super::publication::{Access, Export, ExportPin};
+    use iroha_claim_issuer::FreezeAnchor;
+    let anchor = FreezeAnchor {
+        network: [5; 32],
+        checkpoint: 100,
+        checkpoint_hash: [6; 32],
+        cutoff: RESERVATION_START_BLOCK + 2,
+        cutoff_hash: [7; 32],
+    };
+    exercise(|source, _| {
+        let definition = target_definition(source.definition, source.total.as_quantity());
+        assert!(
+            Export::encode_source(anchor, [8; 32], source, definition, BTreeMap::new()).is_err()
+        );
+    });
+    for proof in [
+        Access {
+            control: [0; 32],
+            release: None,
+        },
+        Access {
+            control: [5; 32],
+            release: Some([9; 32]),
+        },
+    ] {
+        exercise(|source, rekey| {
+            let access = BTreeMap::from([(
+                (source.holdings[0].retired.clone(), source.holdings[0].scope),
+                proof,
+            )]);
+            let definition = target_definition(source.definition, source.total.as_quantity());
+            let bytes = Export::encode_source(anchor, [8; 32], source, definition, access).unwrap();
+            assert!(Export::read(bytes.as_slice(), ExportPin::of(&bytes), rekey).is_err());
+        });
+    }
 }

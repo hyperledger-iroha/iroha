@@ -7769,85 +7769,85 @@ final class ToriiClientTests: XCTestCase {
 
     @available(iOS 15.0, macOS 12.0, *)
     func testGetExplorerAccountQrDecodesResponse() async throws {
+        let path = repositoryRootURL().appendingPathComponent("fixtures/account/id_commitment_qr_vectors.json")
+        let fixture = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: path)) as? [String: Any])
+        let sample = try XCTUnwrap(fixture["svg_sample"] as? [String: String])
+        XCTAssertEqual(sample["case_id"], "V3")
+        XCTAssertEqual(sample["sentinel"], "sora")
+        let symbols = try XCTUnwrap(fixture["symbols"] as? [[String: Any]])
+        let symbol = try XCTUnwrap(symbols.first {
+            $0["case_id"] as? String == "V3" && $0["sentinel"] as? String == "sora"
+        })
+        let account = try XCTUnwrap(symbol["literal"] as? String)
+        let svg = try XCTUnwrap(sample["svg"])
+        let version = try XCTUnwrap(symbol["version"] as? Int)
+        let body = try JSONSerialization.data(withJSONObject: [
+            "canonical_id": account, "literal": account, "network_prefix": 753,
+            "error_correction": "M", "modules": 192, "qr_version": version, "svg": svg
+        ])
         StubURLProtocol.handler = { request in
-            self.assertDecodedPath(request, contains: "/v1/explorer/accounts/soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ/qr")
-            let components = URLComponents(url: request.url!, resolvingAgainstBaseURL: false)
-            XCTAssertNil(components?.queryItems)
-            let response = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: ["Content-Type": "application/json"])!
-            let body = """
-            {
-                "canonical_id":"i105example",
-                "literal":"i105example",
-                "network_prefix":0,
-                "error_correction":"M",
-                "modules":192,
-                "qr_version":5,
-                "svg":"<svg viewBox=\\"0 0 192 192\\"></svg>"
-            }
-            """.data(using: .utf8)!
-            return (response, body)
-        }
-
-        let qr = try await makeClient().getExplorerAccountQr(accountId: "soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ")
-        XCTAssertEqual(qr.canonicalId, "i105example")
-        XCTAssertEqual(qr.literal, "i105example")
-        XCTAssertEqual(qr.networkPrefix, 0)
-        XCTAssertEqual(qr.modules, 192)
-        XCTAssertEqual(qr.qrVersion, 5)
-        XCTAssertTrue(qr.svg.contains("<svg"))
-    }
-
-    @available(iOS 15.0, macOS 12.0, *)
-    func testGetExplorerAccountQrAcceptsAccountAliasPathLiteral() async throws {
-        let alias = "operator@banka.universal"
-        StubURLProtocol.handler = { request in
-            self.assertDecodedPath(request, contains: "/v1/explorer/accounts/operator@banka.universal/qr")
-            let response = HTTPURLResponse(url: request.url!,
-                                           statusCode: 200,
-                                           httpVersion: nil,
+            self.assertDecodedPath(request, contains: "/v1/explorer/accounts/\(account)/qr")
+            XCTAssertNil(request.url?.query)
+            let response = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil,
                                            headerFields: ["Content-Type": "application/json"])!
-            let body = """
-            {
-                "canonical_id":"i105example",
-                "literal":"operator@banka.universal",
-                "network_prefix":0,
-                "error_correction":"M",
-                "modules":192,
-                "qr_version":5,
-                "svg":"<svg viewBox=\\"0 0 192 192\\"></svg>"
-            }
-            """.data(using: .utf8)!
             return (response, body)
         }
 
-        let qr = try await makeClient().getExplorerAccountQr(accountId: alias)
-        XCTAssertEqual(qr.literal, alias)
+        let qr = try await makeClient().getExplorerAccountQr(accountId: account)
+        XCTAssertEqual(qr.canonicalId, account)
+        XCTAssertEqual(qr.literal, account)
+        XCTAssertEqual(qr.networkPrefix, 753)
+        XCTAssertEqual(qr.modules, 192)
+        XCTAssertEqual(Int(qr.qrVersion), version)
+        XCTAssertEqual(qr.errorCorrection, "M")
+        XCTAssertEqual(qr.svg, svg)
     }
 
     @available(iOS 15.0, macOS 12.0, *)
-    func testGetExplorerAccountQrDecodesAlternativeLiteral() async throws {
-        StubURLProtocol.handler = { request in
-            self.assertDecodedPath(request, contains: "/v1/explorer/accounts/soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ/qr")
-            let components = URLComponents(url: request.url!, resolvingAgainstBaseURL: false)
-            XCTAssertNil(components?.queryItems)
-            let response = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: ["Content-Type": "application/json"])!
-            let body = """
-            {
-                "canonical_id":"i105example",
-                "literal":"soraexample",
-                "network_prefix":1206,
-                "error_correction":"M",
-                "modules":192,
-                "qr_version":6,
-                "svg":"<svg class=\\"qr\\"></svg>"
-            }
-            """.data(using: .utf8)!
-            return (response, body)
+    func testGetExplorerAccountQrRejectsInvalidSelectorsBeforeDispatch() async throws {
+        StubURLProtocol.handler = { _ in
+            XCTFail("Invalid account selector sent")
+            throw ToriiClientError.invalidResponse
         }
+        let client = makeClient(operatorSigningContext: nil, includeCanonicalReadAuth: false)
+        for selector in ["operator@banka.universal", "soraexample"] {
+            do {
+                _ = try await client.getExplorerAccountQr(accountId: selector)
+                XCTFail("Invalid account selector admitted")
+            } catch is AccountAddressError {}
+        }
+    }
 
-        let qr = try await makeClient().getExplorerAccountQr(accountId: "soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ")
-        XCTAssertEqual(qr.literal, "soraexample")
-        XCTAssertEqual(qr.qrVersion, 6)
+    @available(iOS 15.0, macOS 12.0, *)
+    func testGetExplorerAccountQrRejectsOtherAccountsAndInvalidMetadata() async throws {
+        let requested = "soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ"
+        let other = "soraQｺ6cﾌn8ﾋjagKｼヱﾄｸEﾒﾍCaｳ4ﾕiX9dﾆhiﾗcﾏn4CxKcnP7ﾋ8ﾚｻ9ｵtｿﾅｸYﾏtK1ｼEDA664"
+        let client = makeClient(operatorSigningContext: nil, includeCanonicalReadAuth: false)
+        let payload: [String: Any] = [
+            "canonical_id": requested, "literal": requested, "network_prefix": 753,
+            "error_correction": "M", "modules": 192, "qr_version": 8, "svg": "<svg/>"
+        ]
+        let changes: [[String: Any]] = [
+            ["canonical_id": other, "literal": other], ["literal": other], ["network_prefix": 369],
+            ["error_correction": "L"], ["modules": 193], ["qr_version": 41], ["svg": "<svgx/>"],
+            ["address_format": "i105"]
+        ]
+        for (index, change) in changes.enumerated() {
+            let body = try JSONSerialization.data(withJSONObject: payload.merging(change) { _, new in new })
+            StubURLProtocol.handler = { request in
+                let response = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil,
+                                               headerFields: ["Content-Type": "application/json"])!
+                return (response, body)
+            }
+            do {
+                _ = try await client.getExplorerAccountQr(accountId: requested)
+                XCTFail("Inconsistent QR admitted for \(change)")
+            } catch ToriiClientError.invalidPayload where index == 0 {
+                // A valid QR projection for a different account.
+            } catch ToriiClientError.decoding where index != 0 {
+                // The projection itself must be refused.
+            }
+        }
     }
 
     @available(iOS 15.0, macOS 12.0, *)

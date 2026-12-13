@@ -48,7 +48,7 @@ fn message(f: &Fixture, historical: bool) -> SccpMessageProofBundleV1 {
         f.destination.route_revision,
         DEADLINE,
         1_000,
-        vec![1, 2, 3],
+        vec![4; 50],
         recipient,
     )
     .unwrap();
@@ -226,13 +226,11 @@ fn fixture() -> Value {
             &checkpoint_body(&plan.steps()[0], 7, &RESPONSE).unwrap(),
         ));
     }
-    for size in [1, 127, 128, 1024] {
-        rows.push(row(
-            &format!("burn_{size}"),
-            "SccpBurnToTaira",
-            &burn_payload_cell(&vec![0x42; size]).unwrap(),
-        ));
-    }
+    rows.push(row(
+        "burn_50",
+        "SccpBurnToTaira",
+        &burn_payload_cell(&[4; 50]).unwrap(),
+    ));
     let mut negatives = Vec::new();
     for (label, snake) in [
         ("empty", CellBuilder::new().build()),
@@ -260,7 +258,10 @@ fn fixture() -> Value {
                 .unwrap()
                 .build(),
         ),
-        ("oversized", snake_bytes(&[0x42; 1025]).unwrap()),
+        ("oversized", snake_bytes(&[4; 51]).unwrap()),
+        ("short", snake_bytes(&[4; 49]).unwrap()),
+        ("invalid_header", snake_bytes(&[0x42; 50]).unwrap()),
+        ("invalid_curve", snake_bytes(&[12; 50]).unwrap()),
     ] {
         let cell = CellBuilder::new()
             .store_uint(0x5343_4254, 32)

@@ -67,10 +67,6 @@ fn require_controller(
     policy: &CryptoAdmissionPolicyV1,
     controller_record: impl FnOnce(&AccountId) -> Result<AccountController>,
 ) -> Result<AccountId> {
-    ensure!(
-        recipient.len() <= 1024,
-        "recipient exceeds the SCCP 1024-byte bound"
-    );
     let address = AccountAddress::from_canonical_bytes(recipient)?;
     let account = address.to_account_id()?;
     ensure!(

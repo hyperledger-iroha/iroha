@@ -169,9 +169,8 @@ structure Env (P : Type) where
   classifyRefundSender : P → Ledger → AccountId → Option Class
   /-- `PreparedReleases::check`: the index of the first refused credit. -/
   refused : P → Ledger → (escrow : AccountId) → List (AccountId × Nat) → Option Nat
-  /-- The escrow account's address as a remote recipient never appears: sender codec checks. -/
+  /-- Check the remote recipient codec and exclude the destination deployment. -/
   validRecipient : (network deployment recipient : Nat) → Bool
-  validSender : AccountId → Bool
   laneAmount : (amount network : Nat) → Bool
 
 def rev (s : State P) (n r : Nat) : Option Rev := (s.routes.get n).bind (·.revs.get r)
