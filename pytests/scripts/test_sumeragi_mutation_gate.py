@@ -10692,7 +10692,14 @@ def test_norito_json_mutations_keep_single_test_allocator_and_shipping_guards():
     for mid in range(9, 14):
         assert lib.count(f'sumeragi_norito_mutation = "NC{mid}"') == 1
     fast = lib[lib.index("pub fn from_json_fast<'a, T>"):lib.index("pub fn from_json_fast_smart<'a, T>")]
-    assert fast.index('sumeragi_norito_mutation = "NC7"') < fast.index("TapeWalker::new(s)") < fast.index("w.ensure_document_depth()?")
+    assert fast.count("document_json_value_depth(s)") == 1
+    assert (
+        fast.index("let depth = document_json_value_depth(s)")
+        < fast.index('sumeragi_norito_mutation = "NC7"')
+        < fast.index("ensure_json_value_depth(depth)?")
+        < fast.index("TapeWalker::with_document_depth(s, depth)")
+        < fast.index("w.ensure_document_depth()?")
+    )
     depth = lib[lib.index("fn ensure_json_value_depth("):lib.index("fn try_decode_vec_with_capacity")]
     assert depth.index("depth > MAX_JSON_VALUE_NESTING_DEPTH") < depth.index('sumeragi_norito_mutation = "NC6"') < depth.index("checked_decode_depth")
     gate_owner = gate.index_mutations(gate.NORITO_MUTATIONS)["NC7"]

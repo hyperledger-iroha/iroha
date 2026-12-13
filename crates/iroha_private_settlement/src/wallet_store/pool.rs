@@ -263,8 +263,7 @@ impl Pool {
         let pool = &mut self.frontier;
         if pool.route != delta.route
             || pool.pool_id != delta.pool_id
-            || pool.root != delta.old_root
-            || pool.epoch != delta.old_epoch
+            || (pool.root, pool.epoch) != (delta.old_root, delta.old_epoch)
             || pool.epoch.checked_add(1) != Some(delta.new_epoch)
             || delta.encrypted_outputs.len() != PRIVATE_SETTLEMENT_OUTPUT_SLOTS_V1
             || delta.output_commitments.len() != PRIVATE_SETTLEMENT_OUTPUT_SLOTS_V1

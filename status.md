@@ -126,9 +126,10 @@ qualification remain open.
 The runtime and trigger permission guards reject malformed recognized payloads before
 delegation; decoder refusals preserve local deferral. Recorded upstream-source checks
 passed strict workspace Clippy with default and supported features, and strict Clippy
-for the standalone daemon. The November Core findings in native escrow capture,
-the Parliament world pass and checkpoint capture apply to the recorded source.
-The merged tree also required private-swap and pacemaker-vector lint repairs.
+for the standalone daemon. The November findings in native escrow capture, the
+Parliament world pass and checkpoint capture did not recur in the merged Core
+library and unit-test lint run. That run found eleven comparison-grouping
+errors elsewhere in Core. The repairs need strict workspace validation.
 Strict all-target validation on one frozen candidate remains open.
 The repaired Rust SDK client source
 passes its unit suite and strict lint. The [signed RS16 daemon runs](docs/validation/sumeragi_rs16_daemon/README.md)
@@ -353,8 +354,10 @@ require the explicitly approved OVH target.
 
 ## Build and release qualification
 
-The current `optimizations` checkout includes uncommitted handoff repairs.
 Fresh combined Core, node, workspace and SDK qualification remains open.
+The data-model library still fails the eleven pinned fixture checks listed in
+[account ID commitment](specs/account_id_commitment.md) after the transaction
+witness change. Coordinated regeneration follows the account ID cutover.
 The repaired daemon and Nexus harness build with the original optimized compiler
 settings. Their observed Core compiler invocations stay below the unchanged 13 GiB
 kernel-measured ceiling, but both builds exceed the 20-minute target. Other feature
@@ -422,7 +425,7 @@ Core source storage carries one resource session through file/buffer lifetimes w
 
 The current X509 profile `694620f9` binds every verifier-derived fixed table by digest on top of `82e3b93f`, which joins each document's strict-DER signature scalars to its P-256 binding sink on top of `a7d5eaa2`, which anchored every `FixedByte` address on top of `dd803a10`, which forced minimal SHA-256 padding on top of `cbf1bd12`, which added the Projection input join and the serial comparison census to `f5d2b994`, which bound Projection-to-SHA products and the authoritative CRL digest and validity interval. Focused component validation has closed the identified binding and test-accounting defects. The full-batch CPU joined transform admits AVX2 for registered eight-column shapes with a deterministic scalar fallback; maximum-proof qualification of the combined source remains open.
 
-A 2026-11-01 report records the maximum-shape X509 diagnostic verifying independently within the unchanged 300-second proving and 12 GiB RSS limits on the M1 Ultra under concurrent load, but no numeric source-bound receipt of that run is retained, so it is not independently reproduced. The last retained macOS record of the f5d2 maximum ([task graph](specs/zk_delivery_graph.json), X.3) verifies its 9,435,984-byte proof within the RSS limit and fails at 764.491644 seconds proving. The retained Linux f5d2 maximum independently verifies its 9,435,984-byte proof and passes native lifecycle certification, final source/executable custody, independent 12 GiB RSS checks and enforced hard/soft 32 GiB address-space limits. It remains rejected at 1,349.733843 seconds proving and 1,360.171020488 seconds whole-child time against 300; the requested phase-detail bound also fails. These measurements apply to their recorded source candidates and do not establish complete platform or delivery qualification. The [Linux maximum record](docs/validation/maximum_x509_intel.md) retains the current diagnostic and earlier failures.
+The retained [macOS maximum](docs/validation/maximum_x509_macos.md) for X509 profile `694620f9` independently replays 9,436,144 bytes within 12 GiB RSS on a loaded M1 Ultra. Proving exceeds 300 seconds and phase detail fails. Darwin supplies no Linux address-space evidence. The [Linux maximum](docs/validation/maximum_x509_intel.md) for the earlier `f5d2b994` profile met the RSS and enforced hard/soft 32 GiB address-space limits but failed the proving deadline and phase detail. Current platform qualification remains open.
 
 Holder release remains refused when its deadline expires; a retained proof does not authorize submission. The joint round-by-round/Fiat-Shamir reduction, correlated-opening hiding and whole-prover side-channel review remain incomplete, and consensus verification retains `JointSecurityReductionIncomplete`. A constraint-coverage read ([ledger](specs/zk_x509_relation_coverage.md)) found two soundness defects, closed in source by the Projection input join and the serial comparison census. A second read covered the DER, SHA-256, P-256, calendar and lookup sections and found that non-minimal SHA-256 padding was accepted, which let one certificate publish up to 29 different nullifiers; that gap is closed by a minimal-padding residue (committed), `FixedByte` addresses are now anchored, which also masks the BIT STRING unused-bit gap, and each certificate's and the CRL's `r` and `s` are parsed from the document's strict-DER `signatureValue` and joined to their P-256 sink. A third read found the fixed-schedule evaluators equal to the prover's tables and their binding incomplete; that gap is closed in source. Unconstrained sibling ordinals and forged-proof controls remain open. Shipping holder/SDK integration, physical platform and device checks, integrated resource qualification and four-validator delivery remain open. q=136 and the 9 MiB proof, 300-second proving and 12 GiB RSS limits are unchanged. Earlier profile timings do not qualify the current candidate.
 

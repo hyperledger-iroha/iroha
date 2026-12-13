@@ -71,42 +71,48 @@ fn lane_policy(topology: &[GenesisTopologyEntry]) -> SumeragiLanePolicy {
     }
 }
 
-fn builder() -> NetworkBuilder {
+/// Keep the disposable network local, including every subsequent validator boot.
+fn lane_network_builder() -> NetworkBuilder {
     NetworkBuilder::new()
         .with_peers(4)
         .with_auto_populated_trusted_peers()
-        .with_genesis_instruction(iroha_data_model::isi::SetParameter::new(
-            iroha_data_model::parameter::Parameter::Custom({
-                let mut fees = iroha_config::parameters::defaults::nexus::fees::genesis_policy();
-                fees.fee_sink_account_id = iroha_test_samples::ALICE_ID.clone();
-                fees.base_fee = ("0").parse().expect("explicit fixture fee quantity");
-                fees.per_byte_fee = ("0").parse().expect("explicit fixture fee quantity");
-                fees.per_instruction_fee = ("0").parse().expect("explicit fixture fee quantity");
-                fees.per_gas_unit_fee = ("0").parse().expect("explicit fixture fee quantity");
-                fees.into_custom_parameter()
-                    .expect("explicit signed fixture fee policy")
-            }),
-        ))
         .with_config_layer(|layer| {
             layer
                 .write(
                     ["nexus", "storage", "local_budget_bytes"],
                     TEST_NEXUS_LOCAL_STORAGE_BUDGET_BYTES,
                 )
-                // Isolate consensus from fee funding: keep the fee asset, quote zero charges.
-
-
-
-                ;
+                // These networks have no cross-chain duties or external RPC dependencies.
+                .write(["sccp", "keeper", "enabled"], false);
         })
-        .with_genesis_post_topology_isi_from(|topology| {
-            vec![
-                SetParameter::new(Parameter::Custom(
-                    lane_policy(topology).into_custom_parameter(),
-                ))
-                .into(),
-            ]
-        })
+}
+
+/// Fixed and elastic lifecycle fixtures isolate consensus from payer funding.
+/// Disjoint paid recovery uses the original signed fee schedule instead.
+fn zero_fee_lane_network_builder() -> NetworkBuilder {
+    lane_network_builder().with_genesis_instruction(iroha_data_model::isi::SetParameter::new(
+        iroha_data_model::parameter::Parameter::Custom({
+            let mut fees = iroha_config::parameters::defaults::nexus::fees::genesis_policy();
+            fees.fee_sink_account_id = iroha_test_samples::ALICE_ID.clone();
+            fees.base_fee = ("0").parse().expect("explicit fixture fee quantity");
+            fees.per_byte_fee = ("0").parse().expect("explicit fixture fee quantity");
+            fees.per_instruction_fee = ("0").parse().expect("explicit fixture fee quantity");
+            fees.per_gas_unit_fee = ("0").parse().expect("explicit fixture fee quantity");
+            fees.into_custom_parameter()
+                .expect("explicit signed fixture fee policy")
+        }),
+    ))
+}
+
+fn builder() -> NetworkBuilder {
+    zero_fee_lane_network_builder().with_genesis_post_topology_isi_from(|topology| {
+        vec![
+            SetParameter::new(Parameter::Custom(
+                lane_policy(topology).into_custom_parameter(),
+            ))
+            .into(),
+        ]
+    })
 }
 
 fn start(name: &str) -> Result<Option<(SerializedNetwork, Runtime)>> {

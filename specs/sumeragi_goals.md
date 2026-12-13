@@ -205,7 +205,9 @@ CI sweeps clear inherited single-seed and seed-base overrides. The nightly
 simulator explicitly runs 10,000 seeds; PR simulator and driver controls clear
 the inherited count as well to preserve each scenario's default coverage.
 The nightly receipt matches the release libtest inventory against individual
-test results, ignored cases and the final summary. Each §13.3 scenario
+test results, ignored cases, the list of successes and the final summary.
+Captured output must appear once per reporting test between the last terminal
+and the list of successes. Each §13.3 scenario
 (`exact-quorum` is F37) and additional sweep (`F9r`, `F21+O3`, `F32s`) must
 report 10,000 successful seeds in its own captured output. Fixed regressions
 do not contribute to that count. The 100,000-interval F22 control and the

@@ -265,8 +265,8 @@ impl WaitArgs {
                 // The app decoder already rejects duplicate names and verifies manifest hashes.
                 Some(apps.apps.iter().any(|app| {
                     app.app_name == expected.app_name
-                        && app.current_manifest_hash == expected.manifest_hash
-                        && app.current_app_version == expected.app_version
+                        && (app.current_manifest_hash, &app.current_app_version)
+                            == (expected.manifest_hash, &expected.app_version)
                 }))
             } else {
                 None

@@ -992,9 +992,11 @@ active `max_field_bytes` limit.
 Escapes count their decoded bytes, including object keys and hexadecimal string
 fields; quoting and escape spelling do not add field bytes. The original scope
 and error provenance are retained. Existing owned-string allocation charges
-remain single charges. Arena and inline tape string readers validate/count their
-own escape grammar before allocating scratch, then emit admitted bytes through
-the same kernel. This field check does not replace arena allocation accounting
+remain single charges. Arena and inline tape string readers borrow plain text.
+For escaped text they count decoded bytes before reserving space, then write
+directly into the reusable arena. Key hashing and exact field matching consume
+the same decoded UTF-8 chunks without allocating a string. This field check does
+not replace arena allocation accounting
 or add a field policy to lexical-only skipping APIs or raw `Reader` token slices.
 
 Owned JSON cleanup threads parent ownership through existing child slots and

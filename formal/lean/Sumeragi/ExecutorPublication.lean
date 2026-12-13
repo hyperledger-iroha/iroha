@@ -558,7 +558,7 @@ def rustRules : List (String × String) := [
         if (state_events.is_none() && live.publication_queue.is_none())
             || cfg!(all(test, sumeragi_core_mutation = "HC871"))
         {
-            live.publication_queue = self.queue.clone();
+            live.publication_queue.clone_from(&self.queue);
         }
         if state_events.is_none() {
             // A normal authorization refusal retains the same original and can retry

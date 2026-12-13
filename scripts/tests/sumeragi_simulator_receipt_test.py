@@ -25,12 +25,14 @@ def transcript(signing=False):
     for name in sorted(selected):
         status = "ignored, heavy" if name in ignored else "ok"
         lines.append(f"test {name} ... {status}")
+    lines.append("successes:")
     if not signing:
-        lines.append("successes:")
         for label, name in receipt.SWEEPS.items():
             lines.extend([f"---- {name} stdout ----", f"{label}: 10000 seeds passed, 0 failed"])
         lines.extend(["---- sim::tests::f35_sparse_local_work_regression_seeds stdout ----",
                       "F35 regressions: 4 seeds passed, 0 failed; heights 9"])
+    lines.append("successes:")
+    lines.extend(f"    {name}" for name in sorted(selected - ignored))
     lines.append(
         f"test result: ok. {len(selected - ignored)} passed; 0 failed; {len(ignored)} ignored; "
         f"0 measured; {len(sim | signers) - len(selected)} filtered out; finished in 0.76s"
@@ -84,7 +86,8 @@ def test_idle_requires_the_exact_heavy_case_and_its_observation(fault):
     "short", "failed", "duplicate", "missing", "unfinished", "substitute", "filtered",
     "extra-ignored", "ambiguous", "wrong-owner", "unknown", "missing-names",
     "missing-regression", "conflicting-terminal", "unexpected-skip", "extra-inventory",
-    "duplicate-discovery", "duplicate-terminal", "orphan", "reordered",
+    "duplicate-discovery", "duplicate-terminal", "orphan", "reordered", "before-run",
+    "after-summary", "inside-listing", "duplicate-owner", "missing-success", "wrong-success",
 ])
 def test_nightly_seed_receipt(fault):
     lines, inventory = transcript()
@@ -130,6 +133,17 @@ def test_nightly_seed_receipt(fault):
         lines.insert(2, "FAILED")
     elif fault == "reordered":
         lines.append(lines.pop(2))
+    elif fault in {"before-run", "after-summary", "inside-listing"}:
+        block = lines[target - 1:target + 1]
+        del lines[target - 1:target + 1]
+        position = {"before-run": 0, "after-summary": len(lines), "inside-listing": len(lines) - 1}[fault]
+        lines[position:position] = block
+    elif fault == "duplicate-owner":
+        lines.insert(target - 1, lines[target - 1])
+    elif fault == "missing-success":
+        lines.pop(-2)
+    elif fault == "wrong-success":
+        lines[-2] = lines[-3]
     with pytest.raises(SystemExit, match="incomplete"):
         receipt.check_receipt("\n".join(lines), inventory)
 

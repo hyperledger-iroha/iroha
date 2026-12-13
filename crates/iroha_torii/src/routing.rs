@@ -57789,19 +57789,26 @@ pub async fn handle_v1_explorer_asset_definition_snapshot(
             (value.is_finite() && value >= 0.0).then_some(value)
         })
     };
+    // Holder ranks are bounded by the snapshot cap. All u32 counts, including
+    // the Lorenz grid indices, have an exact f64 representation.
+    let count_as_f64 = |count: usize| {
+        u32::try_from(count)
+            .map(f64::from)
+            .map_err(|_| conversion_error("explorer snapshot count exceeds u32".into()))
+    };
     let distribution_value_count = distribution_values().count();
+    let population = count_as_f64(distribution_value_count)?;
     let total_f64: f64 = distribution_values().sum();
     let has_total = total_f64.is_finite() && total_f64 > 0.0;
     // Distribution metrics (among holders in the snapshot).
     let gini = if distribution_value_count == 0 || !has_total {
         0.0
     } else {
-        let n = distribution_value_count as f64;
         let mut weighted_sum = 0.0;
         for (idx, value) in distribution_values().enumerate() {
-            weighted_sum += value * (idx as f64 + 1.0);
+            weighted_sum += value * (count_as_f64(idx)? + 1.0);
         }
-        let g = (2.0 * weighted_sum) / (total_f64 * n) - (n + 1.0) / n;
+        let g = (2.0 * weighted_sum) / (total_f64 * population) - (population + 1.0) / population;
         g.clamp(0.0, 1.0)
     };
     let hhi = if distribution_value_count == 0 || !has_total {
@@ -57815,11 +57822,9 @@ pub async fn handle_v1_explorer_asset_definition_snapshot(
             0.0
         }
     };
-    let n = distribution_value_count;
-    let theil = if n <= 1 || !has_total {
+    let theil = if distribution_value_count <= 1 || !has_total {
         0.0
     } else {
-        let n_f64 = n as f64;
         let mut t = 0.0;
         for value in distribution_values() {
             if value <= 0.0 {
@@ -57829,7 +57834,7 @@ pub async fn handle_v1_explorer_asset_definition_snapshot(
             if !share.is_finite() || share <= 0.0 {
                 continue;
             }
-            t += share * (share * n_f64).ln();
+            t += share * (share * population).ln();
         }
         t.max(0.0)
     };
@@ -57853,7 +57858,7 @@ pub async fn handle_v1_explorer_asset_definition_snapshot(
     let entropy_normalized = if positive_count <= 1 {
         0.0
     } else {
-        let denom = (positive_count as f64).ln();
+        let denom = count_as_f64(positive_count)?.ln();
         if denom.is_finite() && denom > 0.0 {
             (entropy / denom).clamp(0.0, 1.0)
         } else {
@@ -57944,13 +57949,14 @@ pub async fn handle_v1_explorer_asset_definition_snapshot(
                 },
             ]
         } else {
+            let intervals = count_as_f64(LORENZ_POINTS)?;
             (0..=LORENZ_POINTS)
                 .map(|i| {
-                    let p = (i as f64) / (LORENZ_POINTS as f64);
+                    let p = count_as_f64(i)? / intervals;
                     let partial = (distribution_value_count % LORENZ_POINTS) * i;
                     let base = (distribution_value_count / LORENZ_POINTS) * i
                         + partial / LORENZ_POINTS;
-                    let frac = ((partial % LORENZ_POINTS) as f64) / (LORENZ_POINTS as f64);
+                    let frac = count_as_f64(partial % LORENZ_POINTS)? / intervals;
                     let mut values = distribution_values();
                     let base_sum = values.by_ref().take(base).sum::<f64>();
                     let interpolated = if base < distribution_value_count && frac > 0.0 {
@@ -57963,12 +57969,12 @@ pub async fn handle_v1_explorer_asset_definition_snapshot(
                     } else {
                         0.0
                     };
-                    crate::explorer::ExplorerEconometricsLorenzPointDto {
+                    Ok(crate::explorer::ExplorerEconometricsLorenzPointDto {
                         population: p.clamp(0.0, 1.0),
                         share,
-                    }
+                    })
                 })
-                .collect()
+                .collect::<Result<Vec<_>>>()?
         };
     let distribution = crate::explorer::ExplorerEconometricsDistributionSnapshotDto {
         gini,
@@ -58918,6 +58924,10 @@ mod explorer_asset_definition_snapshot_tests {
         };
         assert!(parse_point(first, "population").abs() < 1e-9);
         assert!(parse_point(first, "share").abs() < 1e-9);
+        assert_eq!(lorenz.len(), 33);
+        let interior = lorenz[17].as_object().unwrap();
+        assert!((parse_point(interior, "population") - 17.0 / 32.0).abs() < 1e-9);
+        assert!((parse_point(interior, "share") - 17.0 / 32.0).abs() < 1e-9);
         assert!((parse_point(last, "population") - 1.0).abs() < 1e-9);
         assert!((parse_point(last, "share") - 1.0).abs() < 1e-9);
         let top_holders = doc

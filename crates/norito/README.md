@@ -503,14 +503,16 @@ For hot typed decoding paths, Norito provides a structural‑tape powered fast p
 
 - Derive `FastJson` and `FastJsonWrite` on your types.
 - Decode with `norito::json::from_json_fast::<T>(input)` and encode with `T::write_json(&mut String)` or the `JsonSerialize` bridge.
-- Field dispatch uses a precomputed 64‑bit key hash and `TapeWalker::read_key_hash()`; on collision, `last_key()` guards with a constant‑time string check for correctness.
+- `TapeWalker::read_field_hash()` hashes the decoded key and consumes the colon. Generated code confirms each hash hit with `last_key_matches()`, so colliding fields remain distinct and escaped spellings select the same field. `last_key()` retains the original spelling for diagnostics.
+- Each field's storage also tracks whether the field occurred, including explicit `null`. The decoder rejects duplicate known fields, missing or trailing separators, and fractional or exponent suffixes on integers.
 
 Example:
 
 ```rust
 use norito::json::{from_json_fast, JsonSerialize};
 
-#[derive(norito::derive::FastJson, norito::derive::FastJsonWrite, PartialEq, Debug)]
+#[derive(norito::derive::FastJson, norito::derive::FastJsonWrite, norito::derive::JsonDeserialize, PartialEq, Debug)]
+#[norito(no_fast_from_json)]
 struct Item { id: u64, name: String, tags: Vec<String> }
 
 let input = r#"{"id":7,"name":"alice","tags":["a","b"]}"#;
@@ -518,14 +520,20 @@ let v: Item = from_json_fast(input)?; // fast typed decode
 
 let mut out = String::new();
 JsonSerialize::json_serialize(&v, &mut out); // fast typed encode
+assert_eq!(out, input);
 ```
 
-Enable feature `crc-key-hash` to use CRC32C for key hashing on supported CPUs; a portable software fallback ensures determinism across hardware.
+Both compile-time and runtime key hashes use decoded UTF-8 bytes. The default
+`node-codec` feature selects CRC32C via `crc-key-hash`, with identical results
+from software and hardware. Builds without `crc-key-hash` use FNV-1a.
 
 
 ### Reader & Tokens (zero-copy)
 
-Norito includes a lightweight structural tape and a token `Reader` for fast, zero‑copy JSON scanning. It yields tokens that borrow from the input slice. Strings are not unescaped automatically; use the helper below if you need an owned, unescaped string.
+`Reader` scans the input directly with a bounded stack of closing delimiters.
+String and number tokens borrow their original spelling, including escapes.
+The iterator stops after its first error. Use a typed decoder or `from_str`
+for full document validation. Use `unescape_json_string` for owned string text.
 
 ```rust
 use norito::json::{Reader, Token, unescape_json_string};
@@ -536,18 +544,16 @@ while let Some(tok) = rdr.next().unwrap() {
     match tok {
         Token::KeyBorrowed(k) => {
             let key = unescape_json_string(k).unwrap();
-            // use key
+            assert!(matches!(key.as_str(), "name" | "tags"));
         }
         Token::StringBorrowed(s) => {
             let val = unescape_json_string(s).unwrap();
-            // use val
+            assert!(matches!(val.as_str(), "alice" | "a" | "b"));
         }
         _ => {}
     }
 }
 ```
-
-Key hashing utilities (`read_key_hash`) operate on the logical characters of keys (including `\uXXXX` sequences and surrogate pairs), hashing the resulting UTF‑8 bytes with FNV‑1a for stable map key matching.
 
 #### Supported Escapes
 

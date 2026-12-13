@@ -81,6 +81,27 @@ where
 {
     parse_exact_value_via_tape(parser, T::parse)
 }
+
+/// Decode each field name once. The callback consumes its value and decides
+/// how this record handles unknown fields.
+fn visit_fields<'a>(
+    w: &mut TapeWalker<'a>,
+    mut visit: impl FnMut(&mut TapeWalker<'a>, &str) -> Result<(), NoritoError>,
+) -> Result<(), NoritoError> {
+    w.expect_object_start()?;
+    // Escaped keys need scratch space independent of nested value decoding.
+    let mut keys = Arena::new();
+    while !w.peek_object_end()? {
+        keys.clear();
+        let field = w.parse_string_ref_inline(&mut keys)?;
+        w.expect_colon()?;
+        visit(w, field.as_ref())?;
+        w.finish_object_field()?;
+    }
+    w.expect_object_end()?;
+    Ok(())
+}
+
 // Manual Norito fast JSON writers for small DTOs used on the client path
 impl FastJsonWrite for Logger {
     fn write_json(&self, out: &mut String) {
@@ -338,37 +359,30 @@ impl FastJsonWrite for NetworkUpdate {
 }
 impl<'a> FastFromJson<'a> for NetworkUpdate {
     fn parse(w: &mut TapeWalker<'a>, arena: &mut Arena) -> Result<Self, NoritoError> {
-        w.expect_object_start()?;
-        let kh_require = norito::json::key_hash_const("require_sm_handshake_match");
-        let kh_preview = norito::json::key_hash_const("require_sm_openssl_preview_match");
-        let kh_lane_profile = norito::json::key_hash_const("lane_profile");
         let mut require_sm_handshake_match = None;
         let mut require_sm_openssl_preview_match = None;
         let mut lane_profile = None;
-        while !w.peek_object_end()? {
-            let kh = w.read_key_hash()?;
-            w.expect_colon_resync()?;
-            match kh {
-                x if x == kh_lane_profile && w.last_key() == "lane_profile" => {
+        visit_fields(w, |w, field| {
+            match field {
+                "lane_profile" => {
                     let label = w.parse_string_ref_inline(arena)?;
-                    let label = match label {
-                        json::StrRef::Borrowed(label) | json::StrRef::Owned(label) => label,
-                    };
-                    lane_profile = Some(LaneProfile::parse_label(label).ok_or_else(|| {
-                        NoritoError::Message("lane_profile must be exactly `core` or `home`".into())
-                    })?);
+                    lane_profile =
+                        Some(LaneProfile::parse_label(label.as_ref()).ok_or_else(|| {
+                            NoritoError::Message(
+                                "lane_profile must be exactly `core` or `home`".into(),
+                            )
+                        })?);
                 }
-                x if x == kh_require && w.last_key() == "require_sm_handshake_match" => {
+                "require_sm_handshake_match" => {
                     require_sm_handshake_match = Some(w.parse_bool_inline()?);
                 }
-                x if x == kh_preview && w.last_key() == "require_sm_openssl_preview_match" => {
+                "require_sm_openssl_preview_match" => {
                     require_sm_openssl_preview_match = Some(w.parse_bool_inline()?);
                 }
                 _ => w.skip_value()?,
             }
-            let _ = w.consume_comma_if_present()?;
-        }
-        w.expect_object_end()?;
+            Ok(())
+        })?;
         Ok(Self {
             require_sm_handshake_match,
             require_sm_openssl_preview_match,
@@ -378,61 +392,37 @@ impl<'a> FastFromJson<'a> for NetworkUpdate {
 }
 impl<'a> FastFromJson<'a> for TransportUpdate {
     fn parse(w: &mut TapeWalker<'a>, arena: &mut Arena) -> Result<Self, NoritoError> {
-        w.expect_object_start()?;
-        let kh_nr = norito::json::key_hash_const("norito_rpc");
         let mut norito_rpc = None;
-        while !w.peek_object_end()? {
-            let kh = w.read_key_hash()?;
-            w.expect_colon_resync()?;
-            if kh == kh_nr && w.last_key() == "norito_rpc" {
+        visit_fields(w, |w, field| {
+            if field == "norito_rpc" {
                 norito_rpc = Some(NoritoRpcUpdate::parse(w, arena)?);
             } else {
                 w.skip_value()?;
             }
-            let _ = w.consume_comma_if_present()?;
-        }
-        w.expect_object_end()?;
+            Ok(())
+        })?;
         Ok(Self { norito_rpc })
     }
 }
 impl<'a> FastFromJson<'a> for NoritoRpcUpdate {
     fn parse(w: &mut TapeWalker<'a>, arena: &mut Arena) -> Result<Self, NoritoError> {
-        w.expect_object_start()?;
-        let kh_enabled = norito::json::key_hash_const("enabled");
-        let kh_mtls = norito::json::key_hash_const("require_mtls");
-        let kh_allowed = norito::json::key_hash_const("allowed_clients");
-        let kh_stage = norito::json::key_hash_const("stage");
         let mut enabled = None;
         let mut require_mtls = None;
         let mut allowed_clients = None;
         let mut stage = None;
-        while !w.peek_object_end()? {
-            let kh = w.read_key_hash()?;
-            w.expect_colon_resync()?;
-            match kh {
-                x if x == kh_enabled && w.last_key() == "enabled" => {
-                    enabled = Some(w.parse_bool_inline()?);
-                }
-                x if x == kh_mtls && w.last_key() == "require_mtls" => {
-                    require_mtls = Some(w.parse_bool_inline()?);
-                }
-                x if x == kh_allowed && w.last_key() == "allowed_clients" => {
-                    let s_in = w.input();
-                    let mut parser = norito::json::Parser::new_at(s_in, w.raw_pos());
-                    let vec: Vec<String> =
-                        norito::json::JsonDeserialize::json_deserialize(&mut parser)?;
-                    w.sync_to_raw(parser.position());
-                    allowed_clients = Some(vec);
-                }
-                x if x == kh_stage && w.last_key() == "stage" => {
+        visit_fields(w, |w, field| {
+            match field {
+                "enabled" => enabled = Some(w.parse_bool_inline()?),
+                "require_mtls" => require_mtls = Some(w.parse_bool_inline()?),
+                "allowed_clients" => allowed_clients = Some(w.deserialize_value()?),
+                "stage" => {
                     let sref = w.parse_string_ref_inline(arena)?;
                     stage = Some(sref.to_string());
                 }
                 _ => w.skip_value()?,
             }
-            let _ = w.consume_comma_if_present()?;
-        }
-        w.expect_object_end()?;
+            Ok(())
+        })?;
         Ok(Self {
             enabled,
             require_mtls,
@@ -965,78 +955,48 @@ impl FastJsonWrite for NoritoRpcSummary {
 // ---------- FastFromJson (typed, tape-first) implementations ----------
 impl<'a> FastFromJson<'a> for Logger {
     fn parse(w: &mut TapeWalker<'a>, arena: &mut Arena) -> Result<Self, NoritoError> {
-        w.expect_object_start()?;
         let mut level: Option<Level> = None;
-        let mut filter: Option<Option<String>> = None;
-        let kh_level = norito::json::key_hash_const("level");
-        let kh_filter = norito::json::key_hash_const("filter");
-        while !w.peek_object_end()? {
-            let kh = w.read_key_hash()?;
-            w.expect_colon_resync()?;
-            match kh {
-                x if x == kh_level => {
-                    if w.last_key() == "level" {
-                        let sref = w.parse_string_ref_inline(arena)?;
-                        let s = sref.to_string();
-                        let lv = match s.as_str() {
-                            "TRACE" => Level::TRACE,
-                            "DEBUG" => Level::DEBUG,
-                            "INFO" => Level::INFO,
-                            "WARN" => Level::WARN,
-                            "ERROR" => Level::ERROR,
-                            _ => return Err(NoritoError::Message("invalid level".into())),
-                        };
-                        level = Some(lv);
-                    } else {
-                        w.skip_value()?;
-                    }
+        let mut filter = None;
+        visit_fields(w, |w, field| {
+            match field {
+                "level" => {
+                    let label = w.parse_string_ref_inline(arena)?;
+                    level = Some(match label.as_ref() {
+                        "TRACE" => Level::TRACE,
+                        "DEBUG" => Level::DEBUG,
+                        "INFO" => Level::INFO,
+                        "WARN" => Level::WARN,
+                        "ERROR" => Level::ERROR,
+                        _ => return Err(NoritoError::Message("invalid level".into())),
+                    });
                 }
-                x if x == kh_filter => {
-                    if w.last_key() == "filter" {
-                        // null => None; else parse string
-                        w.skip_ws();
-                        let bytes = w.input().as_bytes();
-                        let pos = w.raw_pos();
-                        if pos + 4 <= bytes.len() && &bytes[pos..pos + 4] == b"null" {
-                            w.sync_to_raw(pos + 4);
-                            filter = Some(None);
-                        } else {
-                            let sref = w.parse_string_ref_inline(arena)?;
-                            let s = sref.to_string();
-                            filter = Some(Some(s));
-                        }
+                "filter" => {
+                    filter = if w.try_consume_null()? {
+                        None
                     } else {
-                        w.skip_value()?;
-                    }
+                        Some(w.parse_string_ref_inline(arena)?.to_string())
+                    };
                 }
                 _ => w.skip_value()?,
             }
-            let _ = w.consume_comma_if_present()?;
-        }
-        w.expect_object_end()?;
+            Ok(())
+        })?;
         Ok(Logger {
             level: level.ok_or_else(|| NoritoError::Message("missing level".into()))?,
-            filter: filter.unwrap_or(None),
+            filter,
         })
     }
 }
 impl<'a> FastFromJson<'a> for Transport {
     fn parse(w: &mut TapeWalker<'a>, arena: &mut Arena) -> Result<Self, NoritoError> {
-        w.expect_object_start()?;
-        let kh_nr = norito::json::key_hash_const("norito_rpc");
         let mut norito_rpc: Option<NoritoRpcSummary> = None;
-        while !w.peek_object_end()? {
-            let kh = w.read_key_hash()?;
-            w.expect_colon_resync()?;
-            match kh {
-                x if x == kh_nr && w.last_key() == "norito_rpc" => {
-                    norito_rpc = Some(NoritoRpcSummary::parse(w, arena)?);
-                }
+        visit_fields(w, |w, field| {
+            match field {
+                "norito_rpc" => norito_rpc = Some(NoritoRpcSummary::parse(w, arena)?),
                 _ => w.skip_value()?,
             }
-            let _ = w.consume_comma_if_present()?;
-        }
-        w.expect_object_end()?;
+            Ok(())
+        })?;
         Ok(Self {
             norito_rpc: norito_rpc
                 .ok_or_else(|| NoritoError::Message("missing norito_rpc".into()))?,
@@ -1045,30 +1005,19 @@ impl<'a> FastFromJson<'a> for Transport {
 }
 impl<'a> FastFromJson<'a> for NoritoRpcSummary {
     fn parse(w: &mut TapeWalker<'a>, arena: &mut Arena) -> Result<Self, NoritoError> {
-        w.expect_object_start()?;
-        let kh_enabled = norito::json::key_hash_const("enabled");
-        let kh_stage = norito::json::key_hash_const("stage");
-        let kh_mtls = norito::json::key_hash_const("require_mtls");
-        let kh_allow = norito::json::key_hash_const("canary_allowlist_size");
         let mut enabled = None;
         let mut stage = None;
         let mut require_mtls = None;
         let mut allow_size = None;
-        while !w.peek_object_end()? {
-            let kh = w.read_key_hash()?;
-            w.expect_colon_resync()?;
-            match kh {
-                x if x == kh_enabled && w.last_key() == "enabled" => {
-                    enabled = Some(w.parse_bool_inline()?);
-                }
-                x if x == kh_stage && w.last_key() == "stage" => {
+        visit_fields(w, |w, field| {
+            match field {
+                "enabled" => enabled = Some(w.parse_bool_inline()?),
+                "stage" => {
                     let sref = w.parse_string_ref_inline(arena)?;
                     stage = Some(sref.to_string());
                 }
-                x if x == kh_mtls && w.last_key() == "require_mtls" => {
-                    require_mtls = Some(w.parse_bool_inline()?);
-                }
-                x if x == kh_allow && w.last_key() == "canary_allowlist_size" => {
+                "require_mtls" => require_mtls = Some(w.parse_bool_inline()?),
+                "canary_allowlist_size" => {
                     let raw = w.parse_u64_inline()?;
                     let converted = usize::try_from(raw).map_err(|_| {
                         NoritoError::Message(
@@ -1079,9 +1028,8 @@ impl<'a> FastFromJson<'a> for NoritoRpcSummary {
                 }
                 _ => w.skip_value()?,
             }
-            let _ = w.consume_comma_if_present()?;
-        }
-        w.expect_object_end()?;
+            Ok(())
+        })?;
         Ok(Self {
             enabled: enabled.ok_or_else(|| NoritoError::Message("missing enabled".into()))?,
             stage: stage.ok_or_else(|| NoritoError::Message("missing stage".into()))?,
@@ -1097,28 +1045,20 @@ impl JsonDeserialize for Logger {
 }
 impl<'a> FastFromJson<'a> for Queue {
     fn parse(w: &mut TapeWalker<'a>, _arena: &mut Arena) -> Result<Self, NoritoError> {
-        w.expect_object_start()?;
         let mut capacity: Option<NonZero<usize>> = None;
         let mut max_retained_bytes: Option<NonZeroU64> = None;
-        let capacity_key = norito::json::key_hash_const("capacity");
-        let max_retained_bytes_key = norito::json::key_hash_const("max_retained_bytes");
-        while !w.peek_object_end()? {
-            let kh = w.read_key_hash()?;
-            w.expect_colon_resync()?;
-            match kh {
-                key if key == capacity_key && w.last_key() == "capacity" => {
+        visit_fields(w, |w, field| {
+            match field {
+                "capacity" => {
                     let value = usize::try_from(w.parse_u64_inline()?)
                         .map_err(|_| NoritoError::Message("usize overflow".into()))?;
                     capacity = NonZero::new(value);
                 }
-                key if key == max_retained_bytes_key && w.last_key() == "max_retained_bytes" => {
-                    max_retained_bytes = NonZeroU64::new(w.parse_u64_inline()?);
-                }
+                "max_retained_bytes" => max_retained_bytes = NonZeroU64::new(w.parse_u64_inline()?),
                 _ => w.skip_value()?,
             }
-            let _ = w.consume_comma_if_present()?;
-        }
-        w.expect_object_end()?;
+            Ok(())
+        })?;
         Ok(Queue {
             capacity: capacity.ok_or_else(|| NoritoError::Message("missing capacity".into()))?,
             max_retained_bytes: max_retained_bytes
@@ -1192,7 +1132,6 @@ fn finalize_network(
 }
 impl<'a> FastFromJson<'a> for Network {
     fn parse(w: &mut TapeWalker<'a>, arena: &mut Arena) -> Result<Self, NoritoError> {
-        w.expect_object_start()?;
         let mut chain_discriminant: Option<u16> = None;
         let mut block_gossip_size: Option<NonZero<u32>> = None;
         let mut block_gossip_period_ms: Option<u32> = None;
@@ -1212,143 +1151,107 @@ impl<'a> FastFromJson<'a> for Network {
         let mut lane_profile: Option<LaneProfile> = None;
         let mut require_sm_handshake_match: Option<bool> = None;
         let mut require_sm_openssl_preview_match: Option<bool> = None;
-        let kh_chain_discriminant = norito::json::key_hash_const("chain_discriminant");
-        let kh_block_gossip_size = norito::json::key_hash_const("block_gossip_size");
-        let kh_block_gossip_period = norito::json::key_hash_const("block_gossip_period_ms");
-        let kh_peer_gossip_period = norito::json::key_hash_const("peer_gossip_period_ms");
-        let kh_trust_decay_half_life = norito::json::key_hash_const("trust_decay_half_life_ms");
-        let kh_trust_penalty = norito::json::key_hash_const("trust_penalty_bad_gossip");
-        let kh_trust_penalty_unknown = norito::json::key_hash_const("trust_penalty_unknown_peer");
-        let kh_trust_min_score = norito::json::key_hash_const("trust_min_score");
-        let kh_trust_gossip = norito::json::key_hash_const("trust_gossip");
-        let kh_relay_ttl = norito::json::key_hash_const("relay_ttl");
-        let kh_tx_gossip_size = norito::json::key_hash_const("transaction_gossip_size");
-        let kh_tx_gossip_period = norito::json::key_hash_const("transaction_gossip_period_ms");
-        let kh_tx_gossip_resend_ticks =
-            norito::json::key_hash_const("transaction_gossip_resend_ticks");
-        let kh_handshake = norito::json::key_hash_const("soranet_handshake");
-        let kh_privacy = norito::json::key_hash_const("soranet_privacy");
-        let kh_vpn = norito::json::key_hash_const("soranet_vpn");
-        let kh_lane_profile = norito::json::key_hash_const("lane_profile");
-        let kh_require_sm_match = norito::json::key_hash_const("require_sm_handshake_match");
-        let kh_require_sm_openssl_match =
-            norito::json::key_hash_const("require_sm_openssl_preview_match");
-        while !w.peek_object_end()? {
-            let kh = w.read_key_hash()?;
-            w.expect_colon_resync()?;
-            match kh {
-                x if x == kh_chain_discriminant && w.last_key() == "chain_discriminant" => {
+        visit_fields(w, |w, field| {
+            match field {
+                "chain_discriminant" => {
                     chain_discriminant = Some(
                         u16::try_from(w.parse_u64_inline()?)
                             .map_err(|_| NoritoError::Message("u16 overflow".into()))?,
                     );
                 }
-                x if x == kh_block_gossip_size && w.last_key() == "block_gossip_size" => {
+                "block_gossip_size" => {
                     block_gossip_size = NonZeroU32::new(
                         u32::try_from(w.parse_u64_inline()?)
                             .map_err(|_| NoritoError::Message("u32 overflow".into()))?,
                     );
                 }
-                x if x == kh_block_gossip_period && w.last_key() == "block_gossip_period_ms" => {
+                "block_gossip_period_ms" => {
                     block_gossip_period_ms = Some(
                         u32::try_from(w.parse_u64_inline()?)
                             .map_err(|_| NoritoError::Message("u32 overflow".into()))?,
                     );
                 }
-                x if x == kh_peer_gossip_period && w.last_key() == "peer_gossip_period_ms" => {
+                "peer_gossip_period_ms" => {
                     peer_gossip_period_ms = Some(
                         u32::try_from(w.parse_u64_inline()?)
                             .map_err(|_| NoritoError::Message("u32 overflow".into()))?,
                     );
                 }
-                x if x == kh_trust_decay_half_life
-                    && w.last_key() == "trust_decay_half_life_ms" =>
-                {
+                "trust_decay_half_life_ms" => {
                     trust_decay_half_life_ms = Some(
                         u32::try_from(w.parse_u64_inline()?)
                             .map_err(|_| NoritoError::Message("u32 overflow".into()))?,
                     );
                 }
-                x if x == kh_trust_penalty && w.last_key() == "trust_penalty_bad_gossip" => {
+                "trust_penalty_bad_gossip" => {
                     trust_penalty_bad_gossip = Some(
                         i32::try_from(w.parse_i64_inline()?)
                             .map_err(|_| NoritoError::Message("i32 overflow".into()))?,
                     );
                 }
-                x if x == kh_trust_penalty_unknown
-                    && w.last_key() == "trust_penalty_unknown_peer" =>
-                {
+                "trust_penalty_unknown_peer" => {
                     trust_penalty_unknown_peer = Some(
                         i32::try_from(w.parse_i64_inline()?)
                             .map_err(|_| NoritoError::Message("i32 overflow".into()))?,
                     );
                 }
-                x if x == kh_trust_min_score && w.last_key() == "trust_min_score" => {
+                "trust_min_score" => {
                     trust_min_score = Some(
                         i32::try_from(w.parse_i64_inline()?)
                             .map_err(|_| NoritoError::Message("i32 overflow".into()))?,
                     );
                 }
-                x if x == kh_trust_gossip && w.last_key() == "trust_gossip" => {
-                    trust_gossip = Some(w.parse_bool_inline()?);
-                }
-                x if x == kh_relay_ttl && w.last_key() == "relay_ttl" => {
+                "trust_gossip" => trust_gossip = Some(w.parse_bool_inline()?),
+                "relay_ttl" => {
                     relay_ttl = Some(
                         u8::try_from(w.parse_u64_inline()?)
                             .map_err(|_| NoritoError::Message("u8 overflow".into()))?,
                     );
                 }
-                x if x == kh_tx_gossip_size && w.last_key() == "transaction_gossip_size" => {
+                "transaction_gossip_size" => {
                     tx_gossip_size = NonZeroU32::new(
                         u32::try_from(w.parse_u64_inline()?)
                             .map_err(|_| NoritoError::Message("u32 overflow".into()))?,
                     );
                 }
-                x if x == kh_tx_gossip_period && w.last_key() == "transaction_gossip_period_ms" => {
+                "transaction_gossip_period_ms" => {
                     tx_gossip_period_ms = Some(
                         u32::try_from(w.parse_u64_inline()?)
                             .map_err(|_| NoritoError::Message("u32 overflow".into()))?,
                     );
                 }
-                x if x == kh_tx_gossip_resend_ticks
-                    && w.last_key() == "transaction_gossip_resend_ticks" =>
-                {
+                "transaction_gossip_resend_ticks" => {
                     tx_gossip_resend_ticks = NonZeroU32::new(
                         u32::try_from(w.parse_u64_inline()?)
                             .map_err(|_| NoritoError::Message("u32 overflow".into()))?,
                     );
                 }
-                x if x == kh_handshake && w.last_key() == "soranet_handshake" => {
+                "soranet_handshake" => {
                     soranet_handshake = Some(SoranetHandshakeSummary::parse(w, arena)?);
                 }
-                x if x == kh_privacy && w.last_key() == "soranet_privacy" => {
+                "soranet_privacy" => {
                     soranet_privacy_summary = Some(SoranetPrivacySummary::parse(w, arena)?);
                 }
-                x if x == kh_vpn && w.last_key() == "soranet_vpn" => {
-                    soranet_vpn_summary = Some(SoranetVpnSummary::parse(w, arena)?);
-                }
-                x if x == kh_lane_profile && w.last_key() == "lane_profile" => {
+                "soranet_vpn" => soranet_vpn_summary = Some(SoranetVpnSummary::parse(w, arena)?),
+                "lane_profile" => {
                     let label = w.parse_string_ref_inline(arena)?;
-                    let label = match label {
-                        json::StrRef::Borrowed(label) | json::StrRef::Owned(label) => label,
-                    };
-                    lane_profile = Some(LaneProfile::parse_label(label).ok_or_else(|| {
-                        NoritoError::Message("lane_profile must be exactly `core` or `home`".into())
-                    })?);
+                    lane_profile =
+                        Some(LaneProfile::parse_label(label.as_ref()).ok_or_else(|| {
+                            NoritoError::Message(
+                                "lane_profile must be exactly `core` or `home`".into(),
+                            )
+                        })?);
                 }
-                x if x == kh_require_sm_match && w.last_key() == "require_sm_handshake_match" => {
+                "require_sm_handshake_match" => {
                     require_sm_handshake_match = Some(w.parse_bool_inline()?);
                 }
-                x if x == kh_require_sm_openssl_match
-                    && w.last_key() == "require_sm_openssl_preview_match" =>
-                {
+                "require_sm_openssl_preview_match" => {
                     require_sm_openssl_preview_match = Some(w.parse_bool_inline()?);
                 }
                 _ => w.skip_value()?,
             }
-            let _ = w.consume_comma_if_present()?;
-        }
-        w.expect_object_end()?;
+            Ok(())
+        })?;
         finalize_network(
             chain_discriminant,
             block_gossip_size,
@@ -1379,7 +1282,6 @@ impl JsonDeserialize for Network {
 }
 impl<'a> FastFromJson<'a> for SoranetPrivacySummary {
     fn parse(w: &mut TapeWalker<'a>, _arena: &mut Arena) -> Result<Self, NoritoError> {
-        w.expect_object_start()?;
         let mut bucket_secs = None;
         let mut min_handshakes = None;
         let mut flush_delay_buckets = None;
@@ -1388,46 +1290,26 @@ impl<'a> FastFromJson<'a> for SoranetPrivacySummary {
         let mut max_share_lag_buckets = None;
         let mut expected_shares = None;
         let mut event_buffer_capacity = None;
-        let kh_bucket = norito::json::key_hash_const("bucket_secs");
-        let kh_min = norito::json::key_hash_const("min_handshakes");
-        let kh_delay = norito::json::key_hash_const("flush_delay_buckets");
-        let kh_force = norito::json::key_hash_const("force_flush_buckets");
-        let kh_max = norito::json::key_hash_const("max_completed_buckets");
-        let kh_share_lag = norito::json::key_hash_const("max_share_lag_buckets");
-        let kh_shares = norito::json::key_hash_const("expected_shares");
-        let kh_capacity = norito::json::key_hash_const("event_buffer_capacity");
-        while !w.peek_object_end()? {
-            let kh = w.read_key_hash()?;
-            w.expect_colon_resync()?;
-            match kh {
-                x if x == kh_bucket && w.last_key() == "bucket_secs" => {
-                    bucket_secs = Some(w.parse_u64_inline()?);
-                }
-                x if x == kh_min && w.last_key() == "min_handshakes" => {
-                    min_handshakes = Some(w.parse_u64_inline()?);
-                }
-                x if x == kh_delay && w.last_key() == "flush_delay_buckets" => {
-                    flush_delay_buckets = Some(w.parse_u64_inline()?);
-                }
-                x if x == kh_force && w.last_key() == "force_flush_buckets" => {
-                    force_flush_buckets = Some(w.parse_u64_inline()?);
-                }
-                x if x == kh_max && w.last_key() == "max_completed_buckets" => {
+        visit_fields(w, |w, field| {
+            match field {
+                "bucket_secs" => bucket_secs = Some(w.parse_u64_inline()?),
+                "min_handshakes" => min_handshakes = Some(w.parse_u64_inline()?),
+                "flush_delay_buckets" => flush_delay_buckets = Some(w.parse_u64_inline()?),
+                "force_flush_buckets" => force_flush_buckets = Some(w.parse_u64_inline()?),
+                "max_completed_buckets" => {
                     max_completed_buckets = Some(
                         usize::try_from(w.parse_u64_inline()?)
                             .map_err(|_| NoritoError::Message("usize overflow".into()))?,
                     );
                 }
-                x if x == kh_share_lag && w.last_key() == "max_share_lag_buckets" => {
-                    max_share_lag_buckets = Some(w.parse_u64_inline()?);
-                }
-                x if x == kh_shares && w.last_key() == "expected_shares" => {
+                "max_share_lag_buckets" => max_share_lag_buckets = Some(w.parse_u64_inline()?),
+                "expected_shares" => {
                     expected_shares = Some(
                         u16::try_from(w.parse_u64_inline()?)
                             .map_err(|_| NoritoError::Message("u16 overflow".into()))?,
                     );
                 }
-                x if x == kh_capacity && w.last_key() == "event_buffer_capacity" => {
+                "event_buffer_capacity" => {
                     event_buffer_capacity = Some(
                         usize::try_from(w.parse_u64_inline()?)
                             .map_err(|_| NoritoError::Message("usize overflow".into()))?,
@@ -1435,9 +1317,8 @@ impl<'a> FastFromJson<'a> for SoranetPrivacySummary {
                 }
                 _ => w.skip_value()?,
             }
-            let _ = w.consume_comma_if_present()?;
-        }
-        w.expect_object_end()?;
+            Ok(())
+        })?;
         Ok(Self {
             bucket_secs: required(bucket_secs, "bucket_secs")?,
             min_handshakes: required(min_handshakes, "min_handshakes")?,
@@ -1452,7 +1333,6 @@ impl<'a> FastFromJson<'a> for SoranetPrivacySummary {
 }
 impl<'a> FastFromJson<'a> for SoranetVpnSummary {
     fn parse(w: &mut TapeWalker<'a>, arena: &mut Arena) -> Result<Self, NoritoError> {
-        w.expect_object_start()?;
         let mut enabled = None;
         let mut cell_size_bytes = None;
         let mut flow_label_bits = None;
@@ -1472,130 +1352,70 @@ impl<'a> FastFromJson<'a> for SoranetVpnSummary {
         let mut route_pushes = None;
         let mut excluded_routes = None;
         let mut dns_servers = None;
-        let kh_enabled = norito::json::key_hash_const("enabled");
-        let kh_cell = norito::json::key_hash_const("cell_size_bytes");
-        let kh_flow = norito::json::key_hash_const("flow_label_bits");
-        let kh_cover = norito::json::key_hash_const("cover_to_data_per_mille");
-        let kh_burst = norito::json::key_hash_const("max_cover_burst");
-        let kh_heartbeat = norito::json::key_hash_const("heartbeat_ms");
-        let kh_jitter = norito::json::key_hash_const("jitter_ms");
-        let kh_padding = norito::json::key_hash_const("padding_budget_ms");
-        let kh_guard = norito::json::key_hash_const("guard_refresh_secs");
-        let kh_lease = norito::json::key_hash_const("lease_secs");
-        let kh_dns = norito::json::key_hash_const("dns_push_interval_secs");
-        let kh_exit_class = norito::json::key_hash_const("exit_class");
-        let kh_meter_family = norito::json::key_hash_const("meter_family");
-        let kh_operator = norito::json::key_hash_const("operator_account_id");
-        let kh_lease_fee = norito::json::key_hash_const("lease_fee");
-        let kh_settlement_grace = norito::json::key_hash_const("settlement_grace_secs");
-        let kh_route_pushes = norito::json::key_hash_const("route_pushes");
-        let kh_excluded_routes = norito::json::key_hash_const("excluded_routes");
-        let kh_dns_servers = norito::json::key_hash_const("dns_servers");
-        while !w.peek_object_end()? {
-            let kh = w.read_key_hash()?;
-            w.expect_colon_resync()?;
-            match kh {
-                x if x == kh_enabled && w.last_key() == "enabled" => {
-                    enabled = Some(w.parse_bool_inline()?);
-                }
-                x if x == kh_cell && w.last_key() == "cell_size_bytes" => {
+        visit_fields(w, |w, field| {
+            match field {
+                "enabled" => enabled = Some(w.parse_bool_inline()?),
+                "cell_size_bytes" => {
                     cell_size_bytes = Some(
                         u16::try_from(w.parse_u64_inline()?)
                             .map_err(|_| NoritoError::Message("u16 overflow".into()))?,
                     );
                 }
-                x if x == kh_flow && w.last_key() == "flow_label_bits" => {
+                "flow_label_bits" => {
                     flow_label_bits = Some(
                         u8::try_from(w.parse_u64_inline()?)
                             .map_err(|_| NoritoError::Message("u8 overflow".into()))?,
                     );
                 }
-                x if x == kh_cover && w.last_key() == "cover_to_data_per_mille" => {
+                "cover_to_data_per_mille" => {
                     cover_to_data_per_mille = Some(
                         u16::try_from(w.parse_u64_inline()?)
                             .map_err(|_| NoritoError::Message("u16 overflow".into()))?,
                     );
                 }
-                x if x == kh_burst && w.last_key() == "max_cover_burst" => {
+                "max_cover_burst" => {
                     max_cover_burst = Some(
                         u16::try_from(w.parse_u64_inline()?)
                             .map_err(|_| NoritoError::Message("u16 overflow".into()))?,
                     );
                 }
-                x if x == kh_heartbeat && w.last_key() == "heartbeat_ms" => {
+                "heartbeat_ms" => {
                     heartbeat_ms = Some(
                         u16::try_from(w.parse_u64_inline()?)
                             .map_err(|_| NoritoError::Message("u16 overflow".into()))?,
                     );
                 }
-                x if x == kh_jitter && w.last_key() == "jitter_ms" => {
+                "jitter_ms" => {
                     jitter_ms = Some(
                         u16::try_from(w.parse_u64_inline()?)
                             .map_err(|_| NoritoError::Message("u16 overflow".into()))?,
                     );
                 }
-                x if x == kh_padding && w.last_key() == "padding_budget_ms" => {
+                "padding_budget_ms" => {
                     padding_budget_ms = Some(
                         u16::try_from(w.parse_u64_inline()?)
                             .map_err(|_| NoritoError::Message("u16 overflow".into()))?,
                     );
                 }
-                x if x == kh_guard && w.last_key() == "guard_refresh_secs" => {
-                    guard_refresh_secs = Some(w.parse_u64_inline()?);
-                }
-                x if x == kh_lease && w.last_key() == "lease_secs" => {
-                    lease_secs = Some(w.parse_u64_inline()?);
-                }
-                x if x == kh_dns && w.last_key() == "dns_push_interval_secs" => {
-                    dns_push_interval_secs = Some(w.parse_u64_inline()?);
-                }
-                x if x == kh_exit_class && w.last_key() == "exit_class" => {
-                    exit_class = Some(w.parse_string_ref_inline(arena)?.to_string());
-                }
-                x if x == kh_meter_family && w.last_key() == "meter_family" => {
+                "guard_refresh_secs" => guard_refresh_secs = Some(w.parse_u64_inline()?),
+                "lease_secs" => lease_secs = Some(w.parse_u64_inline()?),
+                "dns_push_interval_secs" => dns_push_interval_secs = Some(w.parse_u64_inline()?),
+                "exit_class" => exit_class = Some(w.parse_string_ref_inline(arena)?.to_string()),
+                "meter_family" => {
                     meter_family = Some(w.parse_string_ref_inline(arena)?.to_string());
                 }
-                x if x == kh_operator && w.last_key() == "operator_account_id" => {
+                "operator_account_id" => {
                     operator_account_id = Some(w.parse_string_ref_inline(arena)?.to_string());
                 }
-                x if x == kh_lease_fee && w.last_key() == "lease_fee" => {
-                    let s_in = w.input();
-                    let mut parser = norito::json::Parser::new_at(s_in, w.raw_pos());
-                    lease_fee = Some(Quantity::json_deserialize(&mut parser)?);
-                    w.sync_to_raw(parser.position());
-                }
-                x if x == kh_settlement_grace && w.last_key() == "settlement_grace_secs" => {
-                    settlement_grace_secs = Some(w.parse_u64_inline()?);
-                }
-                x if x == kh_route_pushes && w.last_key() == "route_pushes" => {
-                    let s_in = w.input();
-                    let mut parser = norito::json::Parser::new_at(s_in, w.raw_pos());
-                    let vec: Vec<String> =
-                        norito::json::JsonDeserialize::json_deserialize(&mut parser)?;
-                    w.sync_to_raw(parser.position());
-                    route_pushes = Some(vec);
-                }
-                x if x == kh_excluded_routes && w.last_key() == "excluded_routes" => {
-                    let s_in = w.input();
-                    let mut parser = norito::json::Parser::new_at(s_in, w.raw_pos());
-                    let vec: Vec<String> =
-                        norito::json::JsonDeserialize::json_deserialize(&mut parser)?;
-                    w.sync_to_raw(parser.position());
-                    excluded_routes = Some(vec);
-                }
-                x if x == kh_dns_servers && w.last_key() == "dns_servers" => {
-                    let s_in = w.input();
-                    let mut parser = norito::json::Parser::new_at(s_in, w.raw_pos());
-                    let vec: Vec<String> =
-                        norito::json::JsonDeserialize::json_deserialize(&mut parser)?;
-                    w.sync_to_raw(parser.position());
-                    dns_servers = Some(vec);
-                }
+                "lease_fee" => lease_fee = Some(w.deserialize_value()?),
+                "settlement_grace_secs" => settlement_grace_secs = Some(w.parse_u64_inline()?),
+                "route_pushes" => route_pushes = Some(w.deserialize_value()?),
+                "excluded_routes" => excluded_routes = Some(w.deserialize_value()?),
+                "dns_servers" => dns_servers = Some(w.deserialize_value()?),
                 _ => w.skip_value()?,
             }
-            let _ = w.consume_comma_if_present()?;
-        }
-        w.expect_object_end()?;
+            Ok(())
+        })?;
         let flow_label_bits = required(flow_label_bits, "flow_label_bits")?;
         iroha_data_model::soranet::vpn::VpnFlowLabelV1::max_value_for_bits(flow_label_bits)
             .map_err(|err| NoritoError::Message(err.to_string()))?;
@@ -1635,29 +1455,16 @@ impl JsonDeserialize for SoranetVpnSummary {
 }
 impl<'a> FastFromJson<'a> for NetworkAcl {
     fn parse(w: &mut TapeWalker<'a>, _arena: &mut Arena) -> Result<Self, NoritoError> {
-        w.expect_object_start()?;
         let mut allowlist_only: Option<bool> = None;
         let mut allow_keys: Option<Vec<iroha_crypto::PublicKey>> = None;
         let mut deny_keys: Option<Vec<iroha_crypto::PublicKey>> = None;
         let mut allow_cidrs: Option<Vec<String>> = None;
         let mut deny_cidrs: Option<Vec<String>> = None;
-        let key_allowlist_only = norito::json::key_hash_const("allowlist_only");
-        let key_allow_keys = norito::json::key_hash_const("allow_keys");
-        let key_deny_keys = norito::json::key_hash_const("deny_keys");
-        let key_allow_cidrs = norito::json::key_hash_const("allow_cidrs");
-        let key_deny_cidrs = norito::json::key_hash_const("deny_cidrs");
-        while !w.peek_object_end()? {
-            let kh = w.read_key_hash()?;
-            w.expect_colon_resync()?;
-            match kh {
-                x if x == key_allowlist_only && w.last_key() == "allowlist_only" => {
-                    allowlist_only = Some(w.parse_bool_inline()?);
-                }
-                x if x == key_allow_keys && w.last_key() == "allow_keys" => {
-                    let s_in = w.input();
-                    let mut p = norito::json::Parser::new_at(s_in, w.raw_pos());
-                    let arr: Vec<String> = norito::json::JsonDeserialize::json_deserialize(&mut p)?;
-                    w.sync_to_raw(p.position());
+        visit_fields(w, |w, field| {
+            match field {
+                "allowlist_only" => allowlist_only = Some(w.parse_bool_inline()?),
+                "allow_keys" => {
+                    let arr: Vec<String> = w.deserialize_value()?;
                     let mut parsed = Vec::with_capacity(arr.len());
                     for s in arr {
                         let pk = iroha_crypto::PublicKey::from_str(&s)
@@ -1666,11 +1473,8 @@ impl<'a> FastFromJson<'a> for NetworkAcl {
                     }
                     allow_keys = Some(parsed);
                 }
-                x if x == key_deny_keys && w.last_key() == "deny_keys" => {
-                    let s_in = w.input();
-                    let mut p = norito::json::Parser::new_at(s_in, w.raw_pos());
-                    let arr: Vec<String> = norito::json::JsonDeserialize::json_deserialize(&mut p)?;
-                    w.sync_to_raw(p.position());
+                "deny_keys" => {
+                    let arr: Vec<String> = w.deserialize_value()?;
                     let mut parsed = Vec::with_capacity(arr.len());
                     for s in arr {
                         let pk = iroha_crypto::PublicKey::from_str(&s)
@@ -1679,25 +1483,12 @@ impl<'a> FastFromJson<'a> for NetworkAcl {
                     }
                     deny_keys = Some(parsed);
                 }
-                x if x == key_allow_cidrs && w.last_key() == "allow_cidrs" => {
-                    let s_in = w.input();
-                    let mut p = norito::json::Parser::new_at(s_in, w.raw_pos());
-                    let arr: Vec<String> = norito::json::JsonDeserialize::json_deserialize(&mut p)?;
-                    w.sync_to_raw(p.position());
-                    allow_cidrs = Some(arr);
-                }
-                x if x == key_deny_cidrs && w.last_key() == "deny_cidrs" => {
-                    let s_in = w.input();
-                    let mut p = norito::json::Parser::new_at(s_in, w.raw_pos());
-                    let arr: Vec<String> = norito::json::JsonDeserialize::json_deserialize(&mut p)?;
-                    w.sync_to_raw(p.position());
-                    deny_cidrs = Some(arr);
-                }
+                "allow_cidrs" => allow_cidrs = Some(w.deserialize_value()?),
+                "deny_cidrs" => deny_cidrs = Some(w.deserialize_value()?),
                 _ => w.skip_value()?,
             }
-            let _ = w.consume_comma_if_present()?;
-        }
-        w.expect_object_end()?;
+            Ok(())
+        })?;
         Ok(Self {
             allowlist_only,
             allow_keys,
@@ -1714,52 +1505,31 @@ impl JsonDeserialize for NetworkAcl {
 }
 impl<'a> FastFromJson<'a> for ConfigurationUpdate {
     fn parse(w: &mut TapeWalker<'a>, arena: &mut Arena) -> Result<Self, NoritoError> {
-        w.expect_object_start()?;
-        let kh_logger = norito::json::key_hash_const("logger");
-        let kh_acl = norito::json::key_hash_const("network_acl");
-        let kh_network = norito::json::key_hash_const("network");
-        let kh_confidential_gas = norito::json::key_hash_const("confidential_gas");
-        let kh_handshake = norito::json::key_hash_const("soranet_handshake");
-        let kh_transport = norito::json::key_hash_const("transport");
-        let kh_compute = norito::json::key_hash_const("compute_pricing");
         let mut logger: Option<Logger> = None;
         let mut network_acl: Option<NetworkAcl> = None;
         let mut network: Option<NetworkUpdate> = None;
         let mut soranet_handshake: Option<SoranetHandshakeUpdate> = None;
         let mut transport: Option<TransportUpdate> = None;
         let mut compute_pricing: Option<ComputePricingUpdate> = None;
-        while !w.peek_object_end()? {
-            let kh = w.read_key_hash()?;
-            w.expect_colon_resync()?;
-            match kh {
-                x if x == kh_logger && w.last_key() == "logger" => {
-                    logger = Some(Logger::parse(w, arena)?);
-                }
-                x if x == kh_acl && w.last_key() == "network_acl" => {
-                    network_acl = Some(NetworkAcl::parse(w, arena)?);
-                }
-                x if x == kh_network && w.last_key() == "network" => {
-                    network = Some(<NetworkUpdate as FastFromJson>::parse(w, arena)?);
-                }
-                x if x == kh_confidential_gas && w.last_key() == "confidential_gas" => {
+        visit_fields(w, |w, field| {
+            match field {
+                "logger" => logger = Some(Logger::parse(w, arena)?),
+                "network_acl" => network_acl = Some(NetworkAcl::parse(w, arena)?),
+                "network" => network = Some(<NetworkUpdate as FastFromJson>::parse(w, arena)?),
+                "confidential_gas" => {
                     return Err(NoritoError::Message(
                         "confidential_gas is read-only and cannot be updated at runtime".into(),
                     ));
                 }
-                x if x == kh_handshake && w.last_key() == "soranet_handshake" => {
+                "soranet_handshake" => {
                     soranet_handshake = Some(SoranetHandshakeUpdate::parse(w, arena)?);
                 }
-                x if x == kh_transport && w.last_key() == "transport" => {
-                    transport = Some(TransportUpdate::parse(w, arena)?);
-                }
-                x if x == kh_compute && w.last_key() == "compute_pricing" => {
-                    compute_pricing = Some(ComputePricingUpdate::parse(w, arena)?);
-                }
+                "transport" => transport = Some(TransportUpdate::parse(w, arena)?),
+                "compute_pricing" => compute_pricing = Some(ComputePricingUpdate::parse(w, arena)?),
                 _ => w.skip_value()?,
             }
-            let _ = w.consume_comma_if_present()?;
-        }
-        w.expect_object_end()?;
+            Ok(())
+        })?;
         Ok(Self {
             logger: logger.ok_or_else(|| NoritoError::Message("missing logger".into()))?,
             network_acl,
@@ -1778,7 +1548,6 @@ impl JsonDeserialize for ConfigurationUpdate {
 impl<'a> FastFromJson<'a> for Configuration {
     fn parse(w: &mut TapeWalker<'a>, arena: &mut Arena) -> Result<Self, NoritoError> {
         use iroha_crypto::PublicKey;
-        w.expect_object_start()?;
         let mut public_key: Option<PublicKey> = None;
         let mut logger: Option<Logger> = None;
         let mut network: Option<Network> = None;
@@ -1787,51 +1556,25 @@ impl<'a> FastFromJson<'a> for Configuration {
         let mut confidential_gas: Option<ConfidentialGas> = None;
         let mut transport: Option<Transport> = None;
         let mut nexus: Option<Nexus> = None;
-        let kh_pk = norito::json::key_hash_const("public_key");
-        let kh_log = norito::json::key_hash_const("logger");
-        let kh_net = norito::json::key_hash_const("network");
-        let kh_q = norito::json::key_hash_const("queue");
-        let kh_consensus = norito::json::key_hash_const("consensus");
-        let kh_gas = norito::json::key_hash_const("confidential_gas");
-        let kh_transport = norito::json::key_hash_const("transport");
-        let kh_nexus = norito::json::key_hash_const("nexus");
-        while !w.peek_object_end()? {
-            let kh = w.read_key_hash()?;
-            w.expect_colon_resync()?;
-            match kh {
-                x if x == kh_pk && w.last_key() == "public_key" => {
-                    let sref = w.parse_string_ref_inline(arena)?;
-                    let s = sref.to_string();
-                    let pk = PublicKey::from_str(&s)
+        visit_fields(w, |w, field| {
+            match field {
+                "public_key" => {
+                    let key = w.parse_string_ref_inline(arena)?;
+                    let pk = PublicKey::from_str(key.as_ref())
                         .map_err(|_| NoritoError::Message("invalid public key".into()))?;
                     public_key = Some(pk);
                 }
-                x if x == kh_log && w.last_key() == "logger" => {
-                    logger = Some(Logger::parse(w, arena)?);
-                }
-                x if x == kh_net && w.last_key() == "network" => {
-                    network = Some(Network::parse(w, arena)?);
-                }
-                x if x == kh_q && w.last_key() == "queue" => {
-                    queue = Some(Queue::parse(w, arena)?);
-                }
-                x if x == kh_consensus && w.last_key() == "consensus" => {
-                    consensus = Some(Consensus::parse(w, arena)?);
-                }
-                x if x == kh_gas && w.last_key() == "confidential_gas" => {
-                    confidential_gas = Some(ConfidentialGas::parse(w, arena)?);
-                }
-                x if x == kh_transport && w.last_key() == "transport" => {
-                    transport = Some(Transport::parse(w, arena)?);
-                }
-                x if x == kh_nexus && w.last_key() == "nexus" => {
-                    nexus = Some(Nexus::parse(w, arena)?);
-                }
+                "logger" => logger = Some(Logger::parse(w, arena)?),
+                "network" => network = Some(Network::parse(w, arena)?),
+                "queue" => queue = Some(Queue::parse(w, arena)?),
+                "consensus" => consensus = Some(Consensus::parse(w, arena)?),
+                "confidential_gas" => confidential_gas = Some(ConfidentialGas::parse(w, arena)?),
+                "transport" => transport = Some(Transport::parse(w, arena)?),
+                "nexus" => nexus = Some(Nexus::parse(w, arena)?),
                 _ => w.skip_value()?,
             }
-            let _ = w.consume_comma_if_present()?;
-        }
-        w.expect_object_end()?;
+            Ok(())
+        })?;
         Ok(Self {
             public_key: public_key
                 .ok_or_else(|| NoritoError::Message("missing public_key".into()))?,
@@ -1854,30 +1597,24 @@ impl JsonDeserialize for Configuration {
 }
 impl<'a> FastFromJson<'a> for Consensus {
     fn parse(w: &mut TapeWalker<'a>, arena: &mut Arena) -> Result<Self, NoritoError> {
-        w.expect_object_start()?;
         let mut protocol_version: Option<u32> = None;
         let mut role: Option<String> = None;
-        let kh_protocol = norito::json::key_hash_const("protocol_version");
-        let kh_role = norito::json::key_hash_const("role");
-        while !w.peek_object_end()? {
-            let kh = w.read_key_hash()?;
-            w.expect_colon_resync()?;
-            match kh {
-                x if x == kh_protocol && w.last_key() == "protocol_version" => {
+        visit_fields(w, |w, field| {
+            match field {
+                "protocol_version" => {
                     protocol_version =
                         Some(u32::try_from(w.parse_u64_inline()?).map_err(|_| {
                             NoritoError::Message("protocol_version too large".into())
                         })?);
                 }
-                x if x == kh_role && w.last_key() == "role" => {
+                "role" => {
                     let sref = w.parse_string_ref_inline(arena)?;
                     role = Some(sref.to_string());
                 }
                 _ => w.skip_value()?,
             }
-            let _ = w.consume_comma_if_present()?;
-        }
-        w.expect_object_end()?;
+            Ok(())
+        })?;
         Ok(Self {
             protocol_version: protocol_version
                 .ok_or_else(|| NoritoError::Message("missing protocol_version".into()))?,
@@ -1892,21 +1629,14 @@ impl JsonDeserialize for Consensus {
 }
 impl<'a> FastFromJson<'a> for Nexus {
     fn parse(w: &mut TapeWalker<'a>, arena: &mut Arena) -> Result<Self, NoritoError> {
-        w.expect_object_start()?;
         let mut axt: Option<Axt> = None;
-        let kh_axt = norito::json::key_hash_const("axt");
-        while !w.peek_object_end()? {
-            let kh = w.read_key_hash()?;
-            w.expect_colon_resync()?;
-            match kh {
-                x if x == kh_axt && w.last_key() == "axt" => {
-                    axt = Some(Axt::parse(w, arena)?);
-                }
+        visit_fields(w, |w, field| {
+            match field {
+                "axt" => axt = Some(Axt::parse(w, arena)?),
                 _ => w.skip_value()?,
             }
-            let _ = w.consume_comma_if_present()?;
-        }
-        w.expect_object_end()?;
+            Ok(())
+        })?;
         Ok(Self {
             axt: axt.ok_or_else(|| NoritoError::Message("missing axt".into()))?,
         })
@@ -1919,36 +1649,24 @@ impl JsonDeserialize for Nexus {
 }
 impl<'a> FastFromJson<'a> for Axt {
     fn parse(w: &mut TapeWalker<'a>, _arena: &mut Arena) -> Result<Self, NoritoError> {
-        w.expect_object_start()?;
         let mut slot_length_ms: Option<NonZeroU64> = None;
         let mut max_clock_skew_ms: Option<u64> = None;
         let mut proof_cache_ttl_slots: Option<NonZeroU64> = None;
         let mut replay_retention_slots: Option<NonZeroU64> = None;
-        let kh_slot_length = norito::json::key_hash_const("slot_length_ms");
-        let kh_max_skew = norito::json::key_hash_const("max_clock_skew_ms");
-        let kh_proof_ttl = norito::json::key_hash_const("proof_cache_ttl_slots");
-        let kh_replay_retention = norito::json::key_hash_const("replay_retention_slots");
-        while !w.peek_object_end()? {
-            let kh = w.read_key_hash()?;
-            w.expect_colon_resync()?;
-            match kh {
-                x if x == kh_slot_length && w.last_key() == "slot_length_ms" => {
-                    slot_length_ms = NonZeroU64::new(w.parse_u64_inline()?);
-                }
-                x if x == kh_max_skew && w.last_key() == "max_clock_skew_ms" => {
-                    max_clock_skew_ms = Some(w.parse_u64_inline()?);
-                }
-                x if x == kh_proof_ttl && w.last_key() == "proof_cache_ttl_slots" => {
+        visit_fields(w, |w, field| {
+            match field {
+                "slot_length_ms" => slot_length_ms = NonZeroU64::new(w.parse_u64_inline()?),
+                "max_clock_skew_ms" => max_clock_skew_ms = Some(w.parse_u64_inline()?),
+                "proof_cache_ttl_slots" => {
                     proof_cache_ttl_slots = NonZeroU64::new(w.parse_u64_inline()?);
                 }
-                x if x == kh_replay_retention && w.last_key() == "replay_retention_slots" => {
+                "replay_retention_slots" => {
                     replay_retention_slots = NonZeroU64::new(w.parse_u64_inline()?);
                 }
                 _ => w.skip_value()?,
             }
-            let _ = w.consume_comma_if_present()?;
-        }
-        w.expect_object_end()?;
+            Ok(())
+        })?;
         Ok(Self {
             slot_length_ms: slot_length_ms
                 .ok_or_else(|| NoritoError::Message("missing slot_length_ms".into()))?,
@@ -1968,41 +1686,22 @@ impl JsonDeserialize for Axt {
 }
 impl<'a> FastFromJson<'a> for ConfidentialGas {
     fn parse(w: &mut TapeWalker<'a>, _arena: &mut Arena) -> Result<Self, NoritoError> {
-        w.expect_object_start()?;
         let mut proof_base: Option<u64> = None;
         let mut per_public_input: Option<u64> = None;
         let mut per_proof_byte: Option<u64> = None;
         let mut per_nullifier: Option<u64> = None;
         let mut per_commitment: Option<u64> = None;
-        let kh_proof_base = norito::json::key_hash_const("proof_base");
-        let kh_per_public_input = norito::json::key_hash_const("per_public_input");
-        let kh_per_proof_byte = norito::json::key_hash_const("per_proof_byte");
-        let kh_per_nullifier = norito::json::key_hash_const("per_nullifier");
-        let kh_per_commitment = norito::json::key_hash_const("per_commitment");
-        while !w.peek_object_end()? {
-            let kh = w.read_key_hash()?;
-            w.expect_colon_resync()?;
-            match kh {
-                x if x == kh_proof_base && w.last_key() == "proof_base" => {
-                    proof_base = Some(w.parse_u64_inline()?);
-                }
-                x if x == kh_per_public_input && w.last_key() == "per_public_input" => {
-                    per_public_input = Some(w.parse_u64_inline()?);
-                }
-                x if x == kh_per_proof_byte && w.last_key() == "per_proof_byte" => {
-                    per_proof_byte = Some(w.parse_u64_inline()?);
-                }
-                x if x == kh_per_nullifier && w.last_key() == "per_nullifier" => {
-                    per_nullifier = Some(w.parse_u64_inline()?);
-                }
-                x if x == kh_per_commitment && w.last_key() == "per_commitment" => {
-                    per_commitment = Some(w.parse_u64_inline()?);
-                }
+        visit_fields(w, |w, field| {
+            match field {
+                "proof_base" => proof_base = Some(w.parse_u64_inline()?),
+                "per_public_input" => per_public_input = Some(w.parse_u64_inline()?),
+                "per_proof_byte" => per_proof_byte = Some(w.parse_u64_inline()?),
+                "per_nullifier" => per_nullifier = Some(w.parse_u64_inline()?),
+                "per_commitment" => per_commitment = Some(w.parse_u64_inline()?),
                 _ => w.skip_value()?,
             }
-            let _ = w.consume_comma_if_present()?;
-        }
-        w.expect_object_end()?;
+            Ok(())
+        })?;
         Ok(Self {
             proof_base: proof_base
                 .ok_or_else(|| NoritoError::Message("missing proof_base".into()))?,
@@ -2026,31 +1725,18 @@ fn parse_price_weights(
     w: &mut TapeWalker<'_>,
     arena: &mut Arena,
 ) -> Result<ComputePriceWeights, NoritoError> {
-    w.expect_object_start()?;
-    let kh_cycles = norito::json::key_hash_const("cycles_per_unit");
-    let kh_egress = norito::json::key_hash_const("egress_bytes_per_unit");
-    let kh_unit = norito::json::key_hash_const("unit_label");
     let mut cycles = None;
     let mut egress = None;
     let mut unit_label = None;
-    while !w.peek_object_end()? {
-        let kh = w.read_key_hash()?;
-        w.expect_colon_resync()?;
-        match kh {
-            x if x == kh_cycles && w.last_key() == "cycles_per_unit" => {
-                cycles = Some(w.parse_u64_inline()?);
-            }
-            x if x == kh_egress && w.last_key() == "egress_bytes_per_unit" => {
-                egress = Some(w.parse_u64_inline()?);
-            }
-            x if x == kh_unit && w.last_key() == "unit_label" => {
-                unit_label = Some(w.parse_string_ref_inline(arena)?.to_string());
-            }
+    visit_fields(w, |w, field| {
+        match field {
+            "cycles_per_unit" => cycles = Some(w.parse_u64_inline()?),
+            "egress_bytes_per_unit" => egress = Some(w.parse_u64_inline()?),
+            "unit_label" => unit_label = Some(w.parse_string_ref_inline(arena)?.to_string()),
             _ => w.skip_value()?,
         }
-        let _ = w.consume_comma_if_present()?;
-    }
-    w.expect_object_end()?;
+        Ok(())
+    })?;
     Ok(ComputePriceWeights {
         cycles_per_unit: NonZeroU64::new(
             cycles.ok_or_else(|| NoritoError::Message("missing cycles_per_unit".into()))?,
@@ -2067,18 +1753,14 @@ fn parse_price_families(
     w: &mut TapeWalker<'_>,
     arena: &mut Arena,
 ) -> Result<BTreeMap<Name, ComputePriceWeights>, NoritoError> {
-    w.expect_object_start()?;
     let mut families = BTreeMap::new();
-    while !w.peek_object_end()? {
-        let family_label = w.parse_string_ref_inline(arena)?.to_string();
-        w.expect_colon_resync()?;
-        let name = Name::from_str(&family_label)
+    visit_fields(w, |w, family_label| {
+        let name = Name::from_str(family_label)
             .map_err(|_| NoritoError::Message("invalid price family name".into()))?;
         let weights = parse_price_weights(w, arena)?;
         families.insert(name, weights);
-        let _ = w.consume_comma_if_present()?;
-    }
-    w.expect_object_end()?;
+        Ok(())
+    })?;
     Ok(families)
 }
 /// Compute pricing update payload (price families + default family).
@@ -2125,29 +1807,21 @@ impl FastJsonWrite for ComputePricingUpdate {
 }
 impl<'a> FastFromJson<'a> for ComputePricingUpdate {
     fn parse(w: &mut TapeWalker<'a>, arena: &mut Arena) -> Result<Self, NoritoError> {
-        w.expect_object_start()?;
-        let kh_price_families = norito::json::key_hash_const("price_families");
-        let kh_default_family = norito::json::key_hash_const("default_price_family");
         let mut price_families = None;
         let mut default_price_family = None;
-        while !w.peek_object_end()? {
-            let kh = w.read_key_hash()?;
-            w.expect_colon_resync()?;
-            match kh {
-                x if x == kh_price_families && w.last_key() == "price_families" => {
-                    price_families = Some(parse_price_families(w, arena)?);
-                }
-                x if x == kh_default_family && w.last_key() == "default_price_family" => {
-                    let label = w.parse_string_ref_inline(arena)?.to_string();
-                    let name = Name::from_str(&label)
+        visit_fields(w, |w, field| {
+            match field {
+                "price_families" => price_families = Some(parse_price_families(w, arena)?),
+                "default_price_family" => {
+                    let label = w.parse_string_ref_inline(arena)?;
+                    let name = Name::from_str(label.as_ref())
                         .map_err(|_| NoritoError::Message("invalid default_price_family".into()))?;
                     default_price_family = Some(name);
                 }
                 _ => w.skip_value()?,
             }
-            let _ = w.consume_comma_if_present()?;
-        }
-        w.expect_object_end()?;
+            Ok(())
+        })?;
         Ok(Self {
             price_families: price_families.unwrap_or_default(),
             default_price_family,
@@ -2370,30 +2044,24 @@ pub struct SoranetHandshakePuzzleSummary {
 }
 impl<'a> FastFromJson<'a> for SoranetHandshakePuzzleSummary {
     fn parse(w: &mut TapeWalker<'a>, _arena: &mut Arena) -> Result<Self, NoritoError> {
-        w.expect_object_start()?;
         let mut memory_kib = None;
         let mut time_cost = None;
         let mut lanes = None;
-        let kh_memory = norito::json::key_hash_const("memory_kib");
-        let kh_time = norito::json::key_hash_const("time_cost");
-        let kh_lanes = norito::json::key_hash_const("lanes");
-        while !w.peek_object_end()? {
-            let kh = w.read_key_hash()?;
-            w.expect_colon_resync()?;
-            match kh {
-                x if x == kh_memory && w.last_key() == "memory_kib" => {
+        visit_fields(w, |w, field| {
+            match field {
+                "memory_kib" => {
                     memory_kib = Some(
                         u32::try_from(w.parse_u64_inline()?)
                             .map_err(|_| NoritoError::Message("u32 overflow".into()))?,
                     );
                 }
-                x if x == kh_time && w.last_key() == "time_cost" => {
+                "time_cost" => {
                     time_cost = Some(
                         u32::try_from(w.parse_u64_inline()?)
                             .map_err(|_| NoritoError::Message("u32 overflow".into()))?,
                     );
                 }
-                x if x == kh_lanes && w.last_key() == "lanes" => {
+                "lanes" => {
                     lanes = Some(
                         u32::try_from(w.parse_u64_inline()?)
                             .map_err(|_| NoritoError::Message("u32 overflow".into()))?,
@@ -2401,14 +2069,12 @@ impl<'a> FastFromJson<'a> for SoranetHandshakePuzzleSummary {
                 }
                 _ => {
                     return Err(NoritoError::Message(format!(
-                        "unknown field `{}` in SoraNet handshake puzzle summary",
-                        w.last_key()
+                        "unknown field `{field}` in SoraNet handshake puzzle summary"
                     )));
                 }
             }
-            let _ = w.consume_comma_if_present()?;
-        }
-        w.expect_object_end()?;
+            Ok(())
+        })?;
         Ok(Self {
             memory_kib: memory_kib.ok_or_else(|| {
                 NoritoError::Message(
@@ -2485,30 +2151,24 @@ impl SoranetHandshakePuzzleUpdate {
 fn parse_soranet_puzzle_update(
     w: &mut TapeWalker<'_>,
 ) -> Result<SoranetHandshakePuzzleUpdate, NoritoError> {
-    w.expect_object_start()?;
     let mut memory_kib = None;
     let mut time_cost = None;
     let mut lanes = None;
-    let kh_memory = norito::json::key_hash_const("memory_kib");
-    let kh_time = norito::json::key_hash_const("time_cost");
-    let kh_lanes = norito::json::key_hash_const("lanes");
-    while !w.peek_object_end()? {
-        let kh = w.read_key_hash()?;
-        w.expect_colon_resync()?;
-        match kh {
-            x if x == kh_memory && w.last_key() == "memory_kib" => {
+    visit_fields(w, |w, field| {
+        match field {
+            "memory_kib" => {
                 memory_kib = Some(
                     u32::try_from(w.parse_u64_inline()?)
                         .map_err(|_| NoritoError::Message("u32 overflow".into()))?,
                 );
             }
-            x if x == kh_time && w.last_key() == "time_cost" => {
+            "time_cost" => {
                 time_cost = Some(
                     u32::try_from(w.parse_u64_inline()?)
                         .map_err(|_| NoritoError::Message("u32 overflow".into()))?,
                 );
             }
-            x if x == kh_lanes && w.last_key() == "lanes" => {
+            "lanes" => {
                 lanes = Some(
                     u32::try_from(w.parse_u64_inline()?)
                         .map_err(|_| NoritoError::Message("u32 overflow".into()))?,
@@ -2516,14 +2176,12 @@ fn parse_soranet_puzzle_update(
             }
             _ => {
                 return Err(NoritoError::Message(format!(
-                    "unknown field `{}` in SoraNet handshake puzzle update",
-                    w.last_key()
+                    "unknown field `{field}` in SoraNet handshake puzzle update"
                 )));
             }
         }
-        let _ = w.consume_comma_if_present()?;
-    }
-    w.expect_object_end()?;
+        Ok(())
+    })?;
     Ok(SoranetHandshakePuzzleUpdate {
         memory_kib,
         time_cost,
@@ -2576,7 +2234,6 @@ pub struct SoranetHandshakePowUpdate {
 }
 impl<'a> FastFromJson<'a> for SoranetHandshakePowSummary {
     fn parse(w: &mut TapeWalker<'a>, arena: &mut Arena) -> Result<Self, NoritoError> {
-        w.expect_object_start()?;
         let mut difficulty = None;
         let mut max_future_skew = None;
         let mut min_ticket_ttl = None;
@@ -2584,59 +2241,38 @@ impl<'a> FastFromJson<'a> for SoranetHandshakePowSummary {
         let mut outbound_mint_capacity = None;
         let mut inbound_verify_capacity = None;
         let mut puzzle = None;
-        let kh_difficulty = norito::json::key_hash_const("difficulty");
-        let kh_max_future_skew = norito::json::key_hash_const("max_future_skew_secs");
-        let kh_min_ticket_ttl = norito::json::key_hash_const("min_ticket_ttl_secs");
-        let kh_ticket_ttl = norito::json::key_hash_const("ticket_ttl_secs");
-        let kh_outbound_mint_capacity = norito::json::key_hash_const("outbound_mint_capacity");
-        let kh_inbound_verify_capacity = norito::json::key_hash_const("inbound_verify_capacity");
-        let kh_puzzle = norito::json::key_hash_const("puzzle");
-        while !w.peek_object_end()? {
-            let kh = w.read_key_hash()?;
-            w.expect_colon_resync()?;
-            match kh {
-                x if x == kh_difficulty && w.last_key() == "difficulty" => {
+        visit_fields(w, |w, field| {
+            match field {
+                "difficulty" => {
                     difficulty = Some(
                         u8::try_from(w.parse_u64_inline()?)
                             .map_err(|_| NoritoError::Message("u8 overflow".into()))?,
                     );
                 }
-                x if x == kh_max_future_skew && w.last_key() == "max_future_skew_secs" => {
-                    max_future_skew = Some(w.parse_u64_inline()?);
-                }
-                x if x == kh_min_ticket_ttl && w.last_key() == "min_ticket_ttl_secs" => {
-                    min_ticket_ttl = Some(w.parse_u64_inline()?);
-                }
-                x if x == kh_ticket_ttl && w.last_key() == "ticket_ttl_secs" => {
-                    ticket_ttl = Some(w.parse_u64_inline()?);
-                }
-                x if x == kh_outbound_mint_capacity && w.last_key() == "outbound_mint_capacity" => {
+                "max_future_skew_secs" => max_future_skew = Some(w.parse_u64_inline()?),
+                "min_ticket_ttl_secs" => min_ticket_ttl = Some(w.parse_u64_inline()?),
+                "ticket_ttl_secs" => ticket_ttl = Some(w.parse_u64_inline()?),
+                "outbound_mint_capacity" => {
                     outbound_mint_capacity = Some(
                         usize::try_from(w.parse_u64_inline()?)
                             .map_err(|_| NoritoError::Message("usize overflow".into()))?,
                     );
                 }
-                x if x == kh_inbound_verify_capacity
-                    && w.last_key() == "inbound_verify_capacity" =>
-                {
+                "inbound_verify_capacity" => {
                     inbound_verify_capacity = Some(
                         usize::try_from(w.parse_u64_inline()?)
                             .map_err(|_| NoritoError::Message("usize overflow".into()))?,
                     );
                 }
-                x if x == kh_puzzle && w.last_key() == "puzzle" => {
-                    puzzle = Some(SoranetHandshakePuzzleSummary::parse(w, arena)?);
-                }
+                "puzzle" => puzzle = Some(SoranetHandshakePuzzleSummary::parse(w, arena)?),
                 _ => {
                     return Err(NoritoError::Message(format!(
-                        "unknown field `{}` in SoraNet handshake PoW summary",
-                        w.last_key()
+                        "unknown field `{field}` in SoraNet handshake PoW summary"
                     )));
                 }
             }
-            let _ = w.consume_comma_if_present()?;
-        }
-        w.expect_object_end()?;
+            Ok(())
+        })?;
         Ok(Self {
             difficulty: difficulty.ok_or_else(|| {
                 NoritoError::Message("missing difficulty in SoraNet handshake PoW summary".into())
@@ -2680,7 +2316,6 @@ impl JsonDeserialize for SoranetHandshakePowSummary {
 impl<'a> FastFromJson<'a> for SoranetHandshakePowUpdate {
     fn parse(w: &mut TapeWalker<'a>, arena: &mut Arena) -> Result<Self, NoritoError> {
         let _ = arena;
-        w.expect_object_start()?;
         let mut difficulty = None;
         let mut max_future_skew = None;
         let mut min_ticket_ttl = None;
@@ -2688,59 +2323,38 @@ impl<'a> FastFromJson<'a> for SoranetHandshakePowUpdate {
         let mut outbound_mint_capacity = None;
         let mut inbound_verify_capacity = None;
         let mut puzzle = None;
-        let kh_difficulty = norito::json::key_hash_const("difficulty");
-        let kh_max_future_skew = norito::json::key_hash_const("max_future_skew_secs");
-        let kh_min_ticket_ttl = norito::json::key_hash_const("min_ticket_ttl_secs");
-        let kh_ticket_ttl = norito::json::key_hash_const("ticket_ttl_secs");
-        let kh_outbound_mint_capacity = norito::json::key_hash_const("outbound_mint_capacity");
-        let kh_inbound_verify_capacity = norito::json::key_hash_const("inbound_verify_capacity");
-        let kh_puzzle = norito::json::key_hash_const("puzzle");
-        while !w.peek_object_end()? {
-            let kh = w.read_key_hash()?;
-            w.expect_colon_resync()?;
-            match kh {
-                x if x == kh_difficulty && w.last_key() == "difficulty" => {
+        visit_fields(w, |w, field| {
+            match field {
+                "difficulty" => {
                     difficulty = Some(
                         u8::try_from(w.parse_u64_inline()?)
                             .map_err(|_| NoritoError::Message("u8 overflow".into()))?,
                     );
                 }
-                x if x == kh_max_future_skew && w.last_key() == "max_future_skew_secs" => {
-                    max_future_skew = Some(w.parse_u64_inline()?);
-                }
-                x if x == kh_min_ticket_ttl && w.last_key() == "min_ticket_ttl_secs" => {
-                    min_ticket_ttl = Some(w.parse_u64_inline()?);
-                }
-                x if x == kh_ticket_ttl && w.last_key() == "ticket_ttl_secs" => {
-                    ticket_ttl = Some(w.parse_u64_inline()?);
-                }
-                x if x == kh_outbound_mint_capacity && w.last_key() == "outbound_mint_capacity" => {
+                "max_future_skew_secs" => max_future_skew = Some(w.parse_u64_inline()?),
+                "min_ticket_ttl_secs" => min_ticket_ttl = Some(w.parse_u64_inline()?),
+                "ticket_ttl_secs" => ticket_ttl = Some(w.parse_u64_inline()?),
+                "outbound_mint_capacity" => {
                     outbound_mint_capacity = Some(
                         usize::try_from(w.parse_u64_inline()?)
                             .map_err(|_| NoritoError::Message("usize overflow".into()))?,
                     );
                 }
-                x if x == kh_inbound_verify_capacity
-                    && w.last_key() == "inbound_verify_capacity" =>
-                {
+                "inbound_verify_capacity" => {
                     inbound_verify_capacity = Some(
                         usize::try_from(w.parse_u64_inline()?)
                             .map_err(|_| NoritoError::Message("usize overflow".into()))?,
                     );
                 }
-                x if x == kh_puzzle && w.last_key() == "puzzle" => {
-                    puzzle = Some(parse_soranet_puzzle_update(w)?);
-                }
+                "puzzle" => puzzle = Some(parse_soranet_puzzle_update(w)?),
                 _ => {
                     return Err(NoritoError::Message(format!(
-                        "unknown field `{}` in SoraNet handshake PoW update",
-                        w.last_key()
+                        "unknown field `{field}` in SoraNet handshake PoW update"
                     )));
                 }
             }
-            let _ = w.consume_comma_if_present()?;
-        }
-        w.expect_object_end()?;
+            Ok(())
+        })?;
         Ok(Self {
             difficulty,
             max_future_skew_secs: max_future_skew,
@@ -2764,7 +2378,6 @@ impl JsonDeserialize for SoranetHandshakePuzzleUpdate {
 }
 impl<'a> FastFromJson<'a> for SoranetHandshakeUpdate {
     fn parse(w: &mut TapeWalker<'a>, arena: &mut Arena) -> Result<Self, NoritoError> {
-        w.expect_object_start()?;
         let mut descriptor_commit_hex = None;
         let mut client_capabilities_hex = None;
         let mut relay_capabilities_hex = None;
@@ -2772,61 +2385,42 @@ impl<'a> FastFromJson<'a> for SoranetHandshakeUpdate {
         let mut sig_id = None;
         let mut resume_hash_hex: Option<ResumeHashDirective> = None;
         let mut pow = None;
-        let kh_descriptor = norito::json::key_hash_const("descriptor_commit_hex");
-        let kh_client = norito::json::key_hash_const("client_capabilities_hex");
-        let kh_relay = norito::json::key_hash_const("relay_capabilities_hex");
-        let kh_kem = norito::json::key_hash_const("kem_id");
-        let kh_sig = norito::json::key_hash_const("sig_id");
-        let kh_resume = norito::json::key_hash_const("resume_hash_hex");
-        let kh_pow = norito::json::key_hash_const("pow");
-        while !w.peek_object_end()? {
-            let kh = w.read_key_hash()?;
-            w.expect_colon_resync()?;
-            match kh {
-                x if x == kh_descriptor && w.last_key() == "descriptor_commit_hex" => {
-                    let value = w.parse_string_ref_inline(arena)?.to_string();
-                    descriptor_commit_hex = Some(value);
+        visit_fields(w, |w, field| {
+            match field {
+                "descriptor_commit_hex" => {
+                    descriptor_commit_hex = Some(w.parse_string_ref_inline(arena)?.to_string());
                 }
-                x if x == kh_client && w.last_key() == "client_capabilities_hex" => {
-                    let value = w.parse_string_ref_inline(arena)?.to_string();
-                    client_capabilities_hex = Some(value);
+                "client_capabilities_hex" => {
+                    client_capabilities_hex = Some(w.parse_string_ref_inline(arena)?.to_string());
                 }
-                x if x == kh_relay && w.last_key() == "relay_capabilities_hex" => {
-                    let value = w.parse_string_ref_inline(arena)?.to_string();
-                    relay_capabilities_hex = Some(value);
+                "relay_capabilities_hex" => {
+                    relay_capabilities_hex = Some(w.parse_string_ref_inline(arena)?.to_string());
                 }
-                x if x == kh_kem && w.last_key() == "kem_id" => {
+                "kem_id" => {
                     kem_id = Some(
                         u8::try_from(w.parse_u64_inline()?)
                             .map_err(|_| NoritoError::Message("u8 overflow".into()))?,
                     );
                 }
-                x if x == kh_sig && w.last_key() == "sig_id" => {
+                "sig_id" => {
                     sig_id = Some(
                         u8::try_from(w.parse_u64_inline()?)
                             .map_err(|_| NoritoError::Message("u8 overflow".into()))?,
                     );
                 }
-                x if x == kh_resume && w.last_key() == "resume_hash_hex" => {
-                    w.skip_ws();
-                    let bytes = w.input().as_bytes();
-                    let cursor = w.raw_pos();
-                    if cursor + 4 <= bytes.len() && &bytes[cursor..cursor + 4] == b"null" {
-                        w.sync_to_raw(cursor + 4);
+                "resume_hash_hex" => {
+                    if w.try_consume_null()? {
                         resume_hash_hex = Some(ResumeHashDirective::Clear);
                     } else {
                         let value = w.parse_string_ref_inline(arena)?.to_string();
                         resume_hash_hex = Some(ResumeHashDirective::Set(value));
                     }
                 }
-                x if x == kh_pow && w.last_key() == "pow" => {
-                    pow = Some(SoranetHandshakePowUpdate::parse(w, arena)?);
-                }
+                "pow" => pow = Some(SoranetHandshakePowUpdate::parse(w, arena)?),
                 _ => w.skip_value()?,
             }
-            let _ = w.consume_comma_if_present()?;
-        }
-        w.expect_object_end()?;
+            Ok(())
+        })?;
         Ok(Self {
             descriptor_commit_hex,
             client_capabilities_hex,
@@ -2845,7 +2439,6 @@ impl JsonDeserialize for SoranetHandshakeUpdate {
 }
 impl<'a> FastFromJson<'a> for SoranetHandshakeSummary {
     fn parse(w: &mut TapeWalker<'a>, arena: &mut Arena) -> Result<Self, NoritoError> {
-        w.expect_object_start()?;
         let mut descriptor_commit_hex: Option<String> = None;
         let mut client_capabilities_hex: Option<String> = None;
         let mut relay_capabilities_hex: Option<String> = None;
@@ -2853,61 +2446,42 @@ impl<'a> FastFromJson<'a> for SoranetHandshakeSummary {
         let mut sig_id: Option<u8> = None;
         let mut resume_hash_hex: Option<String> = None;
         let mut pow = None;
-        let kh_descriptor = norito::json::key_hash_const("descriptor_commit_hex");
-        let kh_client = norito::json::key_hash_const("client_capabilities_hex");
-        let kh_relay = norito::json::key_hash_const("relay_capabilities_hex");
-        let kh_kem = norito::json::key_hash_const("kem_id");
-        let kh_sig = norito::json::key_hash_const("sig_id");
-        let kh_resume = norito::json::key_hash_const("resume_hash_hex");
-        let kh_pow = norito::json::key_hash_const("pow");
-        while !w.peek_object_end()? {
-            let kh = w.read_key_hash()?;
-            w.expect_colon_resync()?;
-            match kh {
-                x if x == kh_descriptor && w.last_key() == "descriptor_commit_hex" => {
-                    let value = w.parse_string_ref_inline(arena)?.to_string();
-                    descriptor_commit_hex = Some(value);
+        visit_fields(w, |w, field| {
+            match field {
+                "descriptor_commit_hex" => {
+                    descriptor_commit_hex = Some(w.parse_string_ref_inline(arena)?.to_string());
                 }
-                x if x == kh_client && w.last_key() == "client_capabilities_hex" => {
-                    let value = w.parse_string_ref_inline(arena)?.to_string();
-                    client_capabilities_hex = Some(value);
+                "client_capabilities_hex" => {
+                    client_capabilities_hex = Some(w.parse_string_ref_inline(arena)?.to_string());
                 }
-                x if x == kh_relay && w.last_key() == "relay_capabilities_hex" => {
-                    let value = w.parse_string_ref_inline(arena)?.to_string();
-                    relay_capabilities_hex = Some(value);
+                "relay_capabilities_hex" => {
+                    relay_capabilities_hex = Some(w.parse_string_ref_inline(arena)?.to_string());
                 }
-                x if x == kh_kem && w.last_key() == "kem_id" => {
+                "kem_id" => {
                     kem_id = Some(
                         u8::try_from(w.parse_u64_inline()?)
                             .map_err(|_| NoritoError::Message("u8 overflow".into()))?,
                     );
                 }
-                x if x == kh_sig && w.last_key() == "sig_id" => {
+                "sig_id" => {
                     sig_id = Some(
                         u8::try_from(w.parse_u64_inline()?)
                             .map_err(|_| NoritoError::Message("u8 overflow".into()))?,
                     );
                 }
-                x if x == kh_resume && w.last_key() == "resume_hash_hex" => {
-                    w.skip_ws();
-                    let bytes = w.input().as_bytes();
-                    let cursor = w.raw_pos();
-                    if cursor + 4 <= bytes.len() && &bytes[cursor..cursor + 4] == b"null" {
-                        w.sync_to_raw(cursor + 4);
+                "resume_hash_hex" => {
+                    if w.try_consume_null()? {
                         resume_hash_hex = None;
                     } else {
                         let value = w.parse_string_ref_inline(arena)?.to_string();
                         resume_hash_hex = Some(value);
                     }
                 }
-                x if x == kh_pow && w.last_key() == "pow" => {
-                    pow = Some(SoranetHandshakePowSummary::parse(w, arena)?);
-                }
+                "pow" => pow = Some(SoranetHandshakePowSummary::parse(w, arena)?),
                 _ => w.skip_value()?,
             }
-            let _ = w.consume_comma_if_present()?;
-        }
-        w.expect_object_end()?;
+            Ok(())
+        })?;
         Ok(Self {
             descriptor_commit_hex: descriptor_commit_hex.ok_or_else(|| {
                 NoritoError::Message(
@@ -3068,6 +2642,82 @@ mod test {
         let network = parsed.network.expect("network update should roundtrip");
         assert_eq!(network.require_sm_handshake_match, Some(false));
         assert_eq!(network.require_sm_openssl_preview_match, Some(true));
+    }
+    #[test]
+    fn update_decodes_escaped_fields_and_price_family_names() {
+        let input = r#"{
+            "lo\u0067ger": {"\u006cevel": "INFO", "fi\u006cter": "mod\ntrace"},
+            "ex\u0074ra": {"nested": [1, {"logger": false}]},
+            "transport": {"norito_\u0072pc": {
+                "allowed_c\u006cients": ["first", "second"], "enabled": true
+            }},
+            "compute_pricing": {
+                "price_families": {"c\u0070u": {
+                    "cycles_per_unit": 7, "egress_bytes_per_unit": 2, "unit_\u006cabel": "cpu\tms"
+                }},
+                "default_price_family": "cpu"
+            }
+        }"#;
+        for parsed in [
+            json::from_json::<ConfigurationUpdate>(input),
+            json::from_json_fast::<ConfigurationUpdate>(input),
+        ] {
+            let update = parsed.expect("decode nested update");
+            assert_eq!(update.logger.level, Level::INFO);
+            assert_eq!(update.logger.filter.as_deref(), Some("mod\ntrace"));
+            let rpc = update.transport.unwrap().norito_rpc.unwrap();
+            assert_eq!(rpc.allowed_clients.unwrap(), ["first", "second"]);
+            assert_eq!(rpc.enabled, Some(true));
+            let prices = update.compute_pricing.unwrap();
+            let weights = &prices.price_families[&prices.default_price_family.unwrap()];
+            assert_eq!(weights.cycles_per_unit.get(), 7);
+            assert_eq!(weights.unit_label, "cpu\tms");
+        }
+    }
+    #[test]
+    fn escaped_fields_keep_null_and_rejection_policies() {
+        let update = json::from_json_fast::<ConfigurationUpdate>(
+            r#"{"logger":{"level":"INFO","fil\u0074er":null},
+                "soranet_handshake":{"resume_\u0068ash_hex":null}}"#,
+        )
+        .expect("decode explicit nulls");
+        assert_eq!(update.logger.filter, None);
+        assert_eq!(
+            update.soranet_handshake.unwrap().resume_hash_hex,
+            Some(ResumeHashDirective::Clear)
+        );
+        let read_only = json::from_json_fast::<ConfigurationUpdate>(
+            r#"{"logger":{"level":"INFO"},"confidential_\u0067as":{}}"#,
+        )
+        .expect_err("read-only fields must be rejected even when escaped");
+        assert!(
+            read_only
+                .to_string()
+                .contains("confidential_gas is read-only")
+        );
+        let unknown =
+            json::from_json_fast::<SoranetHandshakePowUpdate>(r#"{"req\u0075ired":false}"#)
+                .expect_err("unknown fields must be rejected in PoW updates");
+        assert!(
+            unknown
+                .to_string()
+                .contains("unknown field `required` in SoraNet handshake PoW update")
+        );
+    }
+    #[test]
+    fn fast_configuration_parser_requires_object_separators() {
+        for input in [
+            r#"{"logger" {"level":"INFO"}}"#,
+            r#"{"logger":{"level":"INFO" "filter":null}}"#,
+            r#"{"logger":{"level":"INFO",}}"#,
+            r#"{"logger":{"level":"INFO"} "network":{}}"#,
+            r#"{"logger":{"level":"INFO"},}"#,
+        ] {
+            assert!(
+                json::from_json_fast::<ConfigurationUpdate>(input).is_err(),
+                "unexpectedly accepted {input}"
+            );
+        }
     }
     fn snapshot_value() -> json::Value {
         json::from_json(include_str!("../../../fixtures/torii/configuration.json"))

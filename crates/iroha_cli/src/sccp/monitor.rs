@@ -10,7 +10,7 @@ use iroha::data_model::{
     bridge::SccpNetworkV1,
     isi::sccp::SubmitSccpForgeryEvidenceV1,
     sccp::{
-        deployment::SccpDeploymentV1,
+        deployment::{SccpCommitteePinV1, SccpDeploymentV1},
         governance::{
             SccpAttestDeploymentProgressActionV1, SccpDeploymentProgressV1, SccpGovernanceActionV1,
             SccpRouteRevisionActionV1,
@@ -153,12 +153,13 @@ fn send_warning(send_until_ms: Option<u64>, now_ms: u64) -> Option<&'static str>
 fn observes_installation(revision: &SccpRouteRevisionV1, observed: &Observation) -> bool {
     let pin = revision.initial_committee;
     let current = observed.committee;
+    let start_height = current.start;
     if current.generation == pin.generation {
-        return current.root == pin.committee_root && current.start == pin.start_height;
+        return current.root == pin.committee_root && start_height == pin.start_height;
     }
     current.generation > pin.generation
-        && current.start > pin.start_height
-        && observed.checkpoints.contains_key(&(current.start - 1))
+        && start_height > pin.start_height
+        && observed.checkpoints.contains_key(&(start_height - 1))
 }
 
 fn recommendation(
@@ -194,13 +195,16 @@ fn recommendation(
         (true, false) if progress.frozen_void => SccpDeploymentProgressV1::Frozen,
         (false, true) => {
             let pin = progress.rotation?;
+            let observed_pin = SccpCommitteePinV1 {
+                generation: current.generation,
+                committee_root: current.root,
+                start_height: current.start,
+                until_ms: current.until_ms,
+            };
             if !pin.is_well_formed()
                 || pin.generation <= maximum?
                 || pin.generation <= revision.initial_committee.generation
-                || pin.generation != current.generation
-                || pin.committee_root != current.root
-                || pin.start_height != current.start
-                || pin.until_ms != current.until_ms
+                || pin != observed_pin
             {
                 return None;
             }
@@ -612,7 +616,7 @@ mod tests {
 
     #[test]
     fn held_revision_suggestions_never_attest_divergence_or_unobserved_progress() {
-        use iroha::data_model::sccp::deployment::{SccpCommitteePinV1, SccpEvmDeploymentV1};
+        use iroha::data_model::sccp::deployment::SccpEvmDeploymentV1;
         let network = SccpNetworkV1::EthereumMainnet;
         let mut revision = SccpRouteRevisionV1::staged(
             1,
@@ -747,6 +751,9 @@ mod tests {
                 }
             ))
         ));
+        revision.initial_committee.start_height = observed.committee.start;
+        assert!(!observes_installation(&revision, &observed));
+        revision.initial_committee.start_height = 1;
         observed.committee.generation = 1;
         observed.committee.start = 1;
         observed.checkpoints.clear();

@@ -1399,8 +1399,13 @@ ownership challenge, accepts bounded owned witness inputs without a subject
 private key, and self-verifies the complete MAIN/CA proof. SDK statement builders,
 native bindings and paired-host enrollment/transport remain open. Release fixtures
 and process diagnostics remain test/evidence-only. Matching ordinary-build,
-full-proof and resource validation of this API remains required; preceding proof
-results do not qualify this source.
+full-proof and resource validation of this API remains required.
+
+The [macOS maximum diagnostic](../docs/validation/maximum_x509_macos.md)
+for `694620f9` produced and independently replayed 9,436,144 bytes on a
+loaded M1 Ultra. The retained image passed the RSS and negative controls,
+missed the proving deadline and exceeded the undivided-phase bound. There is
+no current Linux address-space or named-host pass from that run.
 
 The retained Linux CPU maximum for `f5d2b994` uses q136 and produces 9,435,984 bytes under the
 unchanged 9,437,184-byte cap. Producer self-check, independent replay,

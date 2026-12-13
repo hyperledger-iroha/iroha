@@ -49,25 +49,34 @@ pub enum PrivateSettlementAvailabilityErrorV1 {
     /// Exact provisional material could not be made durable.
     #[error("private-settlement availability storage failed")]
     Storage,
-    /// The store refused new material before writing it: the sponsor quota
-    /// or local capacity is exhausted, the same digest or leg is durable with
-    /// different material, the same upload is still being admitted, or
-    /// committed state re-read right before the write no longer entitles the
-    /// upload. Nothing was written and no share was signed.
+    /// Admission failed before writing or signing. This includes quota and
+    /// capacity refusals, conflicting or pending uploads, a failed entitlement
+    /// recheck and a retry whose durable record was pruned before publication.
     #[error("private-settlement availability admission was refused")]
     AdmissionRefused(PrivateSettlementSidecarStoreErrorV1),
 }
 
 impl From<PrivateSettlementSidecarStoreErrorV1> for PrivateSettlementAvailabilityErrorV1 {
     fn from(error: PrivateSettlementSidecarStoreErrorV1) -> Self {
+        use PrivateSettlementSidecarStoreErrorV1 as StoreError;
+
+        // Classify every publication outcome explicitly so a new refusal
+        // cannot silently become a generic storage failure at the API.
         match error {
-            PrivateSettlementSidecarStoreErrorV1::SponsorQuotaExceeded
-            | PrivateSettlementSidecarStoreErrorV1::CapacityExceeded
-            | PrivateSettlementSidecarStoreErrorV1::Conflict
-            | PrivateSettlementSidecarStoreErrorV1::AdmissionPending => {
-                Self::AdmissionRefused(error)
-            }
-            _ => Self::Storage,
+            StoreError::SponsorQuotaExceeded
+            | StoreError::CapacityExceeded
+            | StoreError::Conflict
+            | StoreError::Unavailable
+            | StoreError::AdmissionPending => Self::AdmissionRefused(error),
+            StoreError::ConfigurationInvalid
+            | StoreError::InvalidSidecar
+            | StoreError::VerificationResourceExhausted
+            | StoreError::VerificationFault
+            | StoreError::NotAdmissible
+            | StoreError::InvalidTransition
+            | StoreError::StoreAlreadyOpen
+            | StoreError::Corrupt
+            | StoreError::Backend => Self::Storage,
         }
     }
 }
@@ -635,11 +644,24 @@ mod tests {
                 .expect("retain through signed retention"),
             0
         );
+        let retry = stores[0]
+            .admit_provisional_unverified_for_tests(material, 11)
+            .expect("an exact retry can reuse the retained record");
         assert_eq!(
             stores[0]
                 .prune(retention + 1)
                 .expect("prune after retention"),
             1
+        );
+        assert_eq!(
+            member.persist_and_sign(retry, |_| Ok(())),
+            Err(PrivateSettlementAvailabilityErrorV1::AdmissionRefused(
+                PrivateSettlementSidecarStoreErrorV1::Unavailable
+            ))
+        );
+        assert!(
+            !records[0].path().exists(),
+            "a retry cannot recreate custody"
         );
     }
 
@@ -649,6 +671,7 @@ mod tests {
             PrivateSettlementSidecarStoreErrorV1::SponsorQuotaExceeded,
             PrivateSettlementSidecarStoreErrorV1::CapacityExceeded,
             PrivateSettlementSidecarStoreErrorV1::Conflict,
+            PrivateSettlementSidecarStoreErrorV1::Unavailable,
             PrivateSettlementSidecarStoreErrorV1::AdmissionPending,
         ] {
             assert_eq!(
@@ -657,8 +680,13 @@ mod tests {
             );
         }
         for error in [
+            PrivateSettlementSidecarStoreErrorV1::ConfigurationInvalid,
             PrivateSettlementSidecarStoreErrorV1::InvalidSidecar,
+            PrivateSettlementSidecarStoreErrorV1::VerificationResourceExhausted,
+            PrivateSettlementSidecarStoreErrorV1::VerificationFault,
             PrivateSettlementSidecarStoreErrorV1::NotAdmissible,
+            PrivateSettlementSidecarStoreErrorV1::InvalidTransition,
+            PrivateSettlementSidecarStoreErrorV1::StoreAlreadyOpen,
             PrivateSettlementSidecarStoreErrorV1::Corrupt,
             PrivateSettlementSidecarStoreErrorV1::Backend,
         ] {

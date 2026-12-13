@@ -897,7 +897,15 @@ fn replica_independence_rejects_cross_role_identity_reuse() {
     };
     let existing = [replica(1, ALICE_ID.clone(), BOB_ID.clone())];
     let disjoint = |owner, signer| independent(&existing, &replica(2, owner, signer));
-    assert!(disjoint(CARPENTER_ID.clone(), SAMPLE_GENESIS_ACCOUNT_ID.clone()));
+    assert!(disjoint(
+        CARPENTER_ID.clone(),
+        SAMPLE_GENESIS_ACCOUNT_ID.clone()
+    ));
+    assert!(!disjoint(
+        ALICE_ID.clone(),
+        SAMPLE_GENESIS_ACCOUNT_ID.clone()
+    ));
     assert!(!disjoint(BOB_ID.clone(), SAMPLE_GENESIS_ACCOUNT_ID.clone()));
     assert!(!disjoint(CARPENTER_ID.clone(), ALICE_ID.clone()));
+    assert!(!disjoint(CARPENTER_ID.clone(), BOB_ID.clone()));
 }

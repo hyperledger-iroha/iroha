@@ -84,6 +84,8 @@ fn inrou_readiness_requires_available_lease_slots_only_for_positive_health() {
     status
         .validate_inrou_readiness()
         .expect("awaiting first placement");
+    status.latest_revision.as_mut().unwrap().replicas = 2;
+    assert!(status.validate_inrou_readiness().is_err());
     fs::remove_dir_all(dir).unwrap();
 }
 

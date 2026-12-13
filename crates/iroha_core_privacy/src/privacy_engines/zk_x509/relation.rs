@@ -667,9 +667,10 @@ pub(crate) mod tests {
         revision.crl_record_digest.0[0] ^= 1;
         assert_eq!(nullifier(&revision), statement.certificate_nullifier);
         assert_eq!(key(&revision), statement.subject_public_key_digest);
-        revision.certificate_policy_record_digest.0[0] ^= 1;
-        assert_eq!(nullifier(&revision), statement.certificate_nullifier);
-        assert_ne!(key(&revision), statement.subject_public_key_digest);
+        let mut policy_revision = statement.clone();
+        policy_revision.certificate_policy_record_digest.0[0] ^= 1;
+        assert_eq!(nullifier(&policy_revision), statement.certificate_nullifier);
+        assert_ne!(key(&policy_revision), statement.subject_public_key_digest);
 
         let mut policy = statement.clone();
         policy.certificate_policy_id = PrivacyPolicyIdV1::new([0x53; 32]);

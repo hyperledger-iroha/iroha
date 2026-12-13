@@ -831,8 +831,7 @@ impl PublisherJournal {
                 .verify_signatures()
                 .map_err(|error| eyre!("pending Taikai request authorization failed: {error}"))?;
             eyre::ensure!(
-                request.owner == config.account
-                    && request.network_id == config.network_id
+                (&request.owner, request.network_id) == (&config.account, config.network_id)
                     && request.lane_id == options.da.lane_id
                     && request.epoch == options.da.epoch
                     && request.sequence == cursor.next_da_sequence
@@ -852,9 +851,11 @@ impl PublisherJournal {
                 prepare_publication(request, manifest.issued_at_unix, &pending.rent)?;
             eyre::ensure!(
                 canonical == manifest
-                    && envelope.event_id == options.event
-                    && envelope.stream_id == options.stream
-                    && envelope.rendition_id == options.rendition
+                    && (
+                        &envelope.event_id,
+                        &envelope.stream_id,
+                        &envelope.rendition_id
+                    ) == (&options.event, &options.stream, &options.rendition)
                     && envelope.segment_sequence == sequence
                     && envelope.segment_start_pts.as_micros() == pts,
                 "pending Taikai manifest differs from the journal or recorded rent policy"

@@ -123,7 +123,7 @@ fn wait_ignores_previous_healthy_revision_until_the_submitted_revision_is_ready(
         .save(
             &mock_soracloud_submission_receipt(&authority, &key),
             None,
-            vec![revision],
+            vec![revision.clone()],
         )
         .unwrap();
 
@@ -161,4 +161,36 @@ fn wait_ignores_previous_healthy_revision_until_the_submitted_revision_is_ready(
             .and_then(Value::as_u64),
         Some(1)
     );
+
+    // A healthy service and the right app version cannot confirm a different manifest.
+    let mut apps = app_infra_status_fixture();
+    let app_route = "/v1/soracloud/apps/status".to_owned();
+    let previous_app = MockHttpResponse::json(json::to_vec(&apps).unwrap());
+    let app = &mut apps.apps[0];
+    app.manifest.services = vec![build_app_infra_service_ref(&bundle)];
+    app.current_manifest_hash = app.manifest.manifest_hash();
+    apps.recent_audit_events[0].app_manifest_hash = app.current_manifest_hash;
+    let app_path = path.with_file_name("app.json");
+    wait::ReceiptOutput::prepare(Some(&app_path), true)
+        .unwrap()
+        .unwrap()
+        .save(
+            &mock_soracloud_submission_receipt(&authority, &key),
+            Some(&app.manifest),
+            vec![revision],
+        )
+        .unwrap();
+    let mut committed = routes(&current);
+    committed.insert(
+        app_route.clone(),
+        MockHttpResponse::json(json::to_vec(&apps).unwrap()),
+    );
+    let server = MockHttpServer::start_with_mutation_transition(
+        committed,
+        BTreeMap::from([(app_route, previous_app)]),
+        None,
+    );
+    let observed = observe_release(&server, &app_path, true);
+    assert_eq!(observed["app_revision_confirmed"], Value::from(true));
+    assert_eq!(server.requests().len(), 4);
 }

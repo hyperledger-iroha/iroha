@@ -599,7 +599,9 @@ separately, even if the prover computes the other branch first.
 | MQ, CQ | Respective terminal root and valid grinding nonce | `query_indices_v1` draws one ordered vector of 136 distinct positions per domain. |
 
 The engine's `verify_zk_x509_credential_subproofs_v1` requires both finishes.
-This schedule has 26 verifier moves. A rejection sampler's accepted scalar is
+This schedule has 26 verifier moves. The discarded MAIN history consumes
+hash calls without a separate flag or additional active coefficients.
+A rejection sampler's accepted scalar is
 uniform over its public support. Charge events on independent ideal draws
 before duplicate or other vector checks, rejecting on any exhaustion or
 validation failure. Never assume independence conditional on passing a
@@ -693,7 +695,7 @@ For word length n and weights in [0,1] with common denominator M, use
 
 ```
 agr_mu(w,P) = sum_x mu(x) [w(x)=P(x)] / n
-epsilon(n,M) = max((7/2)^7 n^2 / (3 rho^(3/2)), 7(M n + 1)/sqrt(rho)) / s .
+epsilon(n,M) = ((7/2)^7 n^2 / (3 rho^(3/2)) + 7(M n + 1)/sqrt(rho)) / s .
 ```
 
 By the contrapositive of Theorem 7.4, in the absence of a common weighted
@@ -727,7 +729,14 @@ epsilon at `n=L/2^(i+1), M=2^(i+1)`. For **every** subsequent f_(i+1),
 dead. The averaging counts passing original indices even when several
 queries share a folded position or a paired leaf.
 
-At each depth `Mn=L`. Both numerators fit `2^20 L²`, hence each flag costs
+At each depth `Mn=L`. The sum in the numerator fits `2^20 L²`. One can also
+use a strict agreement threshold without relying on a convention for ties.
+Every weighted agreement is a multiple of `1/L`. At `t=a−1/(2L)`, both
+`> t` and `≥ t` are equivalent to `≥ a`, also for correlated agreement.
+Use analytical parameter 4 in the two theorems, since
+`(3/8)(1+1/8) < a−1/L < t` on both domains. Replacing `7/2` by `9/2` and
+`7` by `9` still fits the same budget. This leaves the protocol and the
+profile's parameter 3 unchanged. Thus each flag costs
 less than `2^-188` for MAIN and `2^-200` for CA. After 12 or 6 folds
 the submitted 1,024 values must rebuild the terminal root and have degree
 at most 143. Use that polynomial itself in the invariant. The surviving
@@ -806,8 +815,11 @@ frontier consumption and a unique root at index zero finish the induction.
 This permits shared paths at different depths without assuming a fresh
 digest for each use.
 
-Let A count adversary requests. Let T count all distinct dynamic table
-entries, **including** verifier calls and any speculative continuations below.
+Fix deterministic budgets A for adversary requests and T for distinct
+dynamic table entries, **including** verifier calls and any speculative
+continuations below. Stop before exceeding either budget. Apply the result
+to an untruncated experiment only if the budgets cover every execution.
+Do not condition on the realized number of queries.
 Bad occurs if a fresh output equals an earlier output or a digest already
 named in an earlier dependency slot for which the required preimage was
 missing. Include a request's own slots to exclude self-reference. A union
@@ -829,13 +841,15 @@ attempt number queried first**, privately evaluate its entire deterministic
 sequence in a lazy table. Return only requested answers. Use the first
 canonical accepted draw at each counter, absorbing the full accepted digest.
 There are at most 16 field attempts. The rejected digests are absent from
-the chain. They need not have been requested by the adversary. Determine
-them privately and discard noncanonical branches.
+the chain. They need not have been requested by the adversary. Discard
+noncanonical transcript branches while keeping **all** oracle entries,
+including rejected attempts. Return the same digest on every repeat query.
 
 For MQ and CQ start **on insertion of the post-grinding seed**, even if the
 grinding predicate has yet to be checked. Enlarge the game by ignoring
-that predicate. Every Fisher–Yates offset has the same seed, so the last
-index can be requested first. Expand the entire vector immediately with
+that predicate. Each domain derives its own seed, shared by all 136
+Fisher–Yates offsets in that domain. The last index can be requested first.
+Expand the entire vector immediately with
 at most 256 attempts per offset, the actual carried counter and decreasing
 range b. Reject raw values at or above `floor(2^64/b)b`. This gives exact
 uniform offsets. Exhaustion rejects. Guessing any offset input before
@@ -858,8 +872,20 @@ verification. Consequently, with `epsilon = 2^-157`,
 Pr[accept false] ≤ min(A+26,T) epsilon + Pr[Bad].
 ```
 
-For illustration, if the slot audit establishes `d ≤ 2^32` and the **total**
-budget is `1 ≤ T ≤ 2^64`, the second term fits
+There is a loose slot bound independent of private payload lengths. Under
+the full-digest frame hypothesis every predecessor occupies a contiguous
+48-byte window. Count all windows, including overlapping ones and those
+inside opaque fields. The prefix, coordinates and count fit in `2^19` bytes
+by the four u16 label lengths. The count is u32 and each field has an
+eight-byte length and at most `2^64−1` bytes. Consequently
+`d ≤ 2^19 + (2^32−1)(8+2^64−1) < 2^97`, even before the checked
+`usize` arithmetic in `PrivacyOuterFrameV1::new`. A longer request still
+counts toward T and its output can still collide, but the request itself
+cannot be any valid frame. This argument requires the same literal encoding
+in the cached and paired paths. It would fail for a dependency split across
+fields or encoded using a truncated digest.
+
+For a **total** budget of `1 ≤ T ≤ 2^64`, the second term therefore fits
 `3(T²+1)/2^256`. Dividing the whole expression by T gives less than
 `2^-128`, the kind of work comparison in
 `checked_transparent_stark_work_security_v1(128,157,256,64)`. At the top
@@ -880,13 +906,12 @@ final replay, under the schedule and role hypotheses.
 | Other frames | Allow `2^20` for ordinary message and state hashes, fixed metadata on the dynamic paths, descriptors, roots, seeds and grinding checks. In particular count both passes through the 192 terminal, 26 key and 24 union coefficients' plans, both local CA-link registrations, and the global coordinates. |
 
 The sum is below `2^29`. Allowing another factor of two for the initiating
-requests gives `T ≤ 2^30(A+1)`. For `1 ≤ A ≤ 2^64` and `d ≤ 2^32`,
-`T ≤ 2^31 A`, so `Pr[Bad]/A < 2^-225` and the first term divided by A
-is at most `27·2^-157`. Counting every 48-byte window in any admissible
-frame suffices for d if each possible frame that can reference an ancestor
-fits 2^32 bytes. The verifier proof cap alone does not bound internal
-hash inputs. Audit the ordinary-frame allowance, malformed-input cutoff,
-all frame sizes, and cached and repeated inputs before using this work
+requests gives `T ≤ 2^30(A+1)`. For `1 ≤ A ≤ 2^64` and `d ≤ 2^97`,
+`T ≤ 2^31 A`, so `Pr[Bad]/A < 2^-161` and the first term divided by A
+is at most `27·2^-157`. The bound after division is increasing in A
+for the substituted Bad term. Check it at the upper endpoint and the
+first term at A=1. Audit the ordinary-frame allowance, malformed-input
+cutoff, dependency encodings, cached and repeated inputs before using this work
 comparison. No grinding gain is credited. The comparison supplies no
 absolute 128-bit bound at the top budget, qROM, multi-proof or concrete
 SHA3 theorem.
@@ -1043,7 +1068,7 @@ is nonzero and the batch is independent. Guessing the offset therefore
 has the same bound. The averages include the coins, even though the
 observer sees them before choosing an input.
 
-Let A now count classical observer requests. A prequery naming the future
+Let A now bound classical observer requests in advance. A prequery naming the future
 nonce costs at most `A/2^256` under unique framing. For postproof requests
 run the observer against the simulated table **without** stopping at hits.
 Its guesses can depend on every visible reply and on fresh table entries.
@@ -1083,7 +1108,9 @@ quantum hiding is asserted here.
 ### Implementation checks and independent review request
 
 The following checks can falsify individual implementation premises. They
-cannot certify the quantified arguments.
+cannot certify the quantified arguments. Reproduce the exact rational
+comparisons, including the strict-threshold variant and separate work
+budgets, with `python3 -m pytest -q scripts/tests/check_zk_x509_proof_geometry_test.py -k joint`.
 
 | Obligation and owner | Regression or adversarial control | Remaining review |
 |---|---|---|

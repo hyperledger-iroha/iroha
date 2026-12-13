@@ -779,6 +779,12 @@ mod request_admission_tests {
                 "private_settlement_conflict",
             ),
             (
+                PrivateSettlementSidecarStoreErrorV1::Unavailable,
+                StatusCode::NOT_FOUND,
+                None,
+                "private_settlement_unavailable",
+            ),
+            (
                 PrivateSettlementSidecarStoreErrorV1::AdmissionPending,
                 StatusCode::SERVICE_UNAVAILABLE,
                 Some("1".to_owned()),
@@ -791,10 +797,7 @@ mod request_admission_tests {
                 "the store refusal keeps its typed code"
             );
             assert_eq!(
-                refusal(map_availability_error(
-                    PrivateSettlementAvailabilityErrorV1::AdmissionRefused(inner)
-                ))
-                .await,
+                refusal(map_availability_error(inner.into())).await,
                 (status, retry_after, code.to_owned()),
                 "a refusal from persist_and_sign keeps the store's typed code"
             );

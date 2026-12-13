@@ -880,6 +880,10 @@ the certified cut before exposing any borrowed proof.
 typed preimage at the original height. An earlier digest-only cut cannot
 supply this proof. The selected wallet checks the class from the opened policy,
 and admission, Prepare and auditor access check the corresponding rows.
+For priced swaps, each committee checks its local capsule against the
+current row at availability admission, immediately before persistence and
+at Prepare. A missing row or a mismatched class refuses the request even
+when the network mask allows the class in the policy.
 Historical reads use the original class for each revision, independently of
 the current admission mask.
 

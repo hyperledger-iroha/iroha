@@ -1587,9 +1587,10 @@ def require_block_start_construction(state: str) -> None:
     # intact handoff text hidden inside a conditional. The macro pin includes the
     # matching acquired-field declaration/init cfg and original release order;
     # its invocation binds exactly the original four State Cell sources.
+    # Each new block starts with an empty, owned FASTPQ transfer digest cache.
     owners = (
         (path, "pub(super) fn construct_acquired_block<'state, R>(", "impl State", (lint,),
-         "original writers and armed continuation", "b75e1add31aafeb3f6afc4b6cfbd44ae44d94bc65c71377ba051b9c2e6958a74"),
+         "original writers and armed continuation", "b3715d6c8305190fc50508a785d1c5210006301dee10577a977b8b4041478172"),
         (path, "fn finish_state_block_construction<R>(", None, ("#[inline(never)]",),
          "bounded borrowed finish", "aa4f6e7dd39969dd98751ac40f7f1b87bd4664a960a937cd8ccadc99487831b1"),
         (acquisition_path, "macro_rules! runtime_cells", None, (),
@@ -1611,7 +1612,7 @@ def require_block_start_construction(state: str) -> None:
         (state_path, "pub struct StateBlock<'state>", None, (),
          "original armed State owner", "ee7a37d3566f8a3fad4f005953b388cb00aeb4324a49d8243cfb5c0e755b3cd9"),
         (state_path, "pub struct StateBlockFields<'state>", None, (fields_lint,),
-         "original armed State owner fields and paired cfg", "bca75572b944299dd5c5bae8e9d13b768594d1b318d39f8660d83ffeca646bfe"),
+         "original armed State owner fields and paired cfg", "51cae6d356ca2cf2c497f9ef6becd6aa2c57611c237c4e1683c907b4e1e70a30"),
         (state_path, "fn from_fields(", "impl<'state> StateBlock<'state>", (),
          "original armed State owner", "098683d5a1eef932becc2dc383c875f30a3bea4b6f2dcebb15bc3022b8cd21ce"),
         (state_path, "impl mv::BlockRetirement for StateBlock<'_>", None, (),
@@ -1634,7 +1635,7 @@ def require_block_start_construction(state: str) -> None:
     # This still trusts the surrounding Rust crate/dependency resolver/compiler;
     # it is not a complete semantic proof of arbitrary Rust programs.
     for location, expected in (
-        (path, "f229b4d21acd99b6c349a6a10bc709d20d49c0e206db9d0cb20b9363ff886a68"),
+        (path, "5544d658e69282d4507c3b7ebcbf72eaa2a689f830761456dccd20c54470d23f"),
         (runtime_path, "e41e1b591e85ae5c2388051a9dc97fbdfc4e953de9352427db6172c7b8525d85"),
         (policy_path, "cb1254ebf9560191d283805b3bd89f3f7369cd4216b56f9596648b69e6ffc00a"),
         (acquisition_path, "6a64d3d0231415fc30520a2a1d4466964e5ffd0f7470aff7f375fabc1649223c"),
@@ -2720,7 +2721,11 @@ pub(crate) fn resume_barrier(
             continue;
         };
         if entry.barrier_holds {
-            migration.code.barrier(world, held.cursor(entry))?;
+            migration.code.barrier(
+                world,
+                held.cursor(entry),
+                matches!(entry.status, MigrationStatusV1::Complete(_)),
+            )?;
         } else if matches!(
             entry.status,
             MigrationStatusV1::CutOver(_) | MigrationStatusV1::Drained(_)
@@ -2742,10 +2747,18 @@ pub(crate) fn resume_barrier(
 }
 """
 
-N14_TABLE_BARRIER = """
-    fn barrier(&self, world: &mut WorldBlock<'_>, cursor: &[u8]) -> MigrationBoundaryResult<()> {
+N14_TABLE_BARRIER_FN = """    fn barrier(
+        &self,
+        world: &mut WorldBlock<'_>,
+        cursor: &[u8],
+        copy_complete: bool,
+    ) -> MigrationBoundaryResult<()> {"""
+N14_TABLE_BARRIER = N14_TABLE_BARRIER_FN + """
         let budget = world.sccp_committee_generations.allocation_budget().clone();
         let (source, successor) = (self.pair.block)(world);
+        let writes = RowBudget(Cell::new(
+            u64::try_from(source.touched_entries().len()).ok(),
+        ));
         let mut child = successor.try_transaction().map_err(|original| {
             MigrationBoundaryError::Storage(crate::state::StateStorageAdmissionError::World(
                 mv::storage::AdmittedStorageError::Planning(original),
@@ -2753,14 +2766,23 @@ N14_TABLE_BARRIER = """
         })?;
         (self.barrier)(
             BarrierStorage {
+                copy_complete,
                 scratch: Scratch { budget: &budget },
                 source: SourceChanges { storage: source },
                 successor: BarrierSuccessor {
                     storage: &mut child,
+                    writes: &writes,
                 },
             },
             cursor,
         )?;
+        let remaining = writes.remaining()?;
+        if copy_complete && (remaining != 0 || child.len() != source.len()) {
+            return Err(crate::execution_attempt::ExecutionAttemptError::Rejected(
+                "completed migration did not mirror the full source journal".to_owned(),
+            )
+            .into());
+        }
         child.apply();
         Ok(())
     }
@@ -3073,7 +3095,7 @@ def require_publication_barrier_suspension(publication: str) -> None:
     storage_path = "crates/iroha_core/src/runtime/migration/storage.rs"
     table_barrier = compact_rust(strip_rust_comments(rust_item(
         read(storage_path),
-        "    fn barrier(&self, world: &mut WorldBlock<'_>, cursor: &[u8]) -> MigrationBoundaryResult<()> {",
+        N14_TABLE_BARRIER_FN,
         storage_path,
     )))
     if table_barrier != compact_rust(N14_TABLE_BARRIER):
@@ -3152,7 +3174,7 @@ def require_parliament_commit_publication(state: str) -> None:
         "require_body_admission(block,&self.execution_budget)?;self.call(|reply|Request::Prepare(block.clone(),commit_qc.clone(),origin,reply))",
         "Request::Prepare(block,qc,origin,reply)=>{let_=reply.send(self.prepare_with_origin(&block,&qc,origin));}",
         "Request::Replay(block,qc,reply)=>{let_=reply.send(self.replay(&block,&qc));}",
-        "pending.matches(block,qc)&&pending.telemetry_origin==origin",
+        "pending.matches(self.live.as_ref(),block,qc)&&pending.telemetry_origin==origin",
         "iflive.telemetry_origin.is_some_and(|original|original!=origin){returnErr(PublicationError::Retryable(\"preparedexecutiontelemetryorigincannotbereplaced\".into(),));}",
         "live.telemetry_origin=Some(origin);",
         'telemetry_origin:live.telemetry_origin.expect("originalpreparedtelemetryorigin")',
@@ -3547,7 +3569,8 @@ impl<'state> StateBlock<'state> {
 # certified queue fee release; its new suspension, progress and retry invariants
 # are explicit in `require_publication_barrier_suspension`, and the fee admission
 # fence and release in the ordered publication above, before this whole-owner pin.
-ORIGINAL_PUBLICATION_OWNER_DIGEST = "5ef8cf50106f3b522d7d58d12ec815506f76d586ffecca6bd16fc737871745c9"
+# The exact height/hash match now also gates the Unix release clock diagnostics.
+ORIGINAL_PUBLICATION_OWNER_DIGEST = "379cdf7a40d3b0b945b0f05ac90643b05f0e5648324ebfe55571e9f41c4b5d7b"
 
 
 EPOCH_BEACON_PATH = "crates/iroha_core/src/sumeragi/epoch_beacon.rs"

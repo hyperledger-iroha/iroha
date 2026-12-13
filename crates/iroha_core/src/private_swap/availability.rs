@@ -324,20 +324,24 @@ impl PricedAvailabilityRequestV1<'_> {
         let authority =
             priced_authority_for_leg_v1(self.authorities, &routes, slot).map_err(|_| refused)?;
         let statement = &self.local.statement;
-        let governance = view
-            .ledger
-            .note_governance(&PrivateSettlementPoolKeyV1 {
-                route: statement.route,
-                pool_id: statement.pool_id,
-            })
-            .ok_or(refused)?;
+        let pool = PrivateSettlementPoolKeyV1 {
+            route: statement.route,
+            pool_id: statement.pool_id,
+        };
+        let governance = view.ledger.note_governance(&pool).ok_or(refused)?;
         governance
             .validate_against_policy_at(self.policy, material.authority_context_height)
             .map_err(|_| refused)?;
         self.capsule
             .validate_against(self.policy)
             .map_err(|_| refused)?;
-        if !authority.validators.contains(member)
+        // A class permitted by the network mask must also match this pool's
+        // declaration when the root selects public padding.
+        if !view.ledger.0.world().private_settlement_padding_matches(
+            pool,
+            governance.current_public_revision(),
+            self.policy.body.capsule_padding,
+        ) || !authority.validators.contains(member)
             || !self.policy.signing_keys_are_disjoint_from(&authority)
             || !self.policy.is_active_at(height)
             || !self.policy.is_active_at(material.expiry_height)

@@ -1541,7 +1541,7 @@
   "crates/iroha_core/src/smartcontracts/isi/sorafs.rs::impl Execute for iroha_data_model::isi::sorafs::CompleteReplicationOrder": "84527ab344aa27eb1dbf3a7a615d1f718887f081576da9001ec111cc9682c5ae",
   "crates/iroha_core/src/smartcontracts/isi/sorafs.rs::impl Execute for iroha_data_model::isi::sorafs::ExpireReplicationOrder": "aafed748ef279bcb265f472d727afc51291c694114d7a77797e02708c83aeef3",
   "crates/iroha_core/src/smartcontracts/isi/sorafs.rs::impl Execute for iroha_data_model::isi::sorafs::IssueReplicationOrder": "4a3799065c8ff05dce144db773d917a26ecd83990ea567f54f58d0d49f30278f",
-  "crates/iroha_core/src/smartcontracts/isi/sorafs.rs::impl Execute for iroha_data_model::isi::sorafs::RecordCapacityTelemetry": "c094c3d8e70c41b7b3cfb5ece8ec13c5676e2c6ef68121b779239182b6159383",
+  "crates/iroha_core/src/smartcontracts/isi/sorafs.rs::impl Execute for iroha_data_model::isi::sorafs::RecordCapacityTelemetry": "d992f6504e6a5b6740c7a3b6944d87828d753e0e19ba36f901c31eb963dfff96",
   "crates/iroha_core/src/smartcontracts/isi/sorafs.rs::impl Execute for iroha_data_model::isi::sorafs::RegisterCapacityDeclaration": "a00ee8bde70bf5d3e6e89bb44aad52939fca1f786b8a185688acfc2b55af5b7d",
   "crates/iroha_core/src/smartcontracts/isi/sorafs.rs::impl Execute for iroha_data_model::isi::sorafs::RegisterCapacityDispute": "a19b9c418b4451c79f6343df3d3186370db53872a67fea6c5b39bfb88f6b8d7c",
   "crates/iroha_core/src/smartcontracts/isi/sorafs.rs::impl Execute for iroha_data_model::isi::sorafs::RegisterPinManifest": "ccfc4720f75dcc23449e6329c17067c198ed16f5703ef72792927fadade72f94",

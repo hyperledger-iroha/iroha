@@ -73,6 +73,23 @@ def check_receipt(text: str, inventory: str, signing: bool = False, *, idle: boo
                 for name, status, *_ in terminals)
     ):
         errors.append("discovery, terminal results and libtest summary disagree")
+    # With --show-output, the first successes section owns captured stdout.
+    # The second lists every passed test, including those that printed nothing.
+    sections = list(re.finditer(r"^successes:$", text, re.M))
+    if not (terminals and summaries and len(sections) == 2
+            and terminals[-1][3] < sections[0].start() < sections[1].start() < summaries[0].start()):
+        errors.append("missing or misplaced libtest success sections")
+    else:
+        passed = selected - ignored
+        listing = text[sections[1].end():summaries[0].start()].split()
+        if len(listing) != len(passed) or set(listing) != passed:
+            errors.append("success list disagrees with passed tests")
+        owners = set()
+        for header in re.finditer(r"^---- (\S+) stdout ----$", text, re.M):
+            if (not sections[0].end() < header.start() < sections[1].start()
+                    or header[1] not in passed or header[1] in owners):
+                errors.append(f"unexpected captured output for {header[1]}")
+            owners.add(header[1])
     if idle:
         marker = re.findall(
             r"^F22 100k: zero committed idle heights, bounded live state, signatures logged \d+$",

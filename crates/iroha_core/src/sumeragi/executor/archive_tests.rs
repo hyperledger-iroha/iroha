@@ -623,6 +623,7 @@ fn partial_archive_failure_retains_exact_decision_and_retries_without_reexecutio
     )
     .unwrap();
     queue.push(accepted, chain.state().view()).unwrap();
+    assert!(worker.live.as_ref().unwrap().publication_queue.is_none());
     worker.queue = Some(Clone::clone(&queue));
     assert!(queue.contains_entrypoint_hash(entry_hash));
     let original_contexts = prepare_and_append(&mut worker, &block, &qc);
@@ -665,6 +666,8 @@ fn partial_archive_failure_retains_exact_decision_and_retries_without_reexecutio
     ));
     assert!(queue.contains_entrypoint_hash(entry_hash));
     assert_eq!(chain.state().committed_height(), 1);
+    let captured = &worker.live.as_ref().unwrap().publication_queue;
+    assert!(Arc::ptr_eq(captured.as_ref().unwrap(), &queue));
     worker.queue = Some(Arc::new(Queue::test(
         iroha_config::parameters::actual::Queue::default(),
         &time,

@@ -60,6 +60,17 @@ The catalog characterizations describe the original instruction selection.
 The additional [pin and capacity model](Iroha/Isi/SorafsPin/Reliability.lean)
 covers atomic selection, byte reservations, fee rounding, placement independence,
 count release without orphaning successors, and independent telemetry.
+
+`selectedTelemetry` follows the root’s committed selection. With the original
+bindings, the owner reports capacity. A complete reliability selection requires
+an authorized meter distinct from both the provider owner and the completion
+signer. A partial or mixed selection fails. `recordTelemetry_ok_iff` relates
+the independent checks to the fee ledger and credit update. The report must
+cover a window within the declaration term that ends no later than the
+consensus epoch. `replay_refused` excludes a second acceptance even if a
+different authorized meter submits the report. The
+[witnesses](Iroha/Isi/Witness/SorafsPinCapacity.lean) exercise both selections.
+
 The [market model](Iroha/Isi/SorafsMarket/Reliability.lean) checks preservation
 of completed assignments, immutable recovery evidence, and the buyer and
 provider authorizations required for a single settlement. These are scoped
@@ -70,8 +81,8 @@ outside these proofs.
 
 ```sh
 cd formal/lean
-lake build Iroha.Isi.SorafsPin.Reliability Iroha.Isi.SorafsMarket.Reliability
-lake env leanchecker Iroha.Isi.SorafsPin.Reliability Iroha.Isi.SorafsMarket.Reliability
+lake build Iroha.Isi.SorafsPin.Reliability Iroha.Isi.SorafsMarket.Reliability Iroha.Isi.Witness.SorafsPinCapacity
+lake env leanchecker Iroha.Isi.SorafsPin.Reliability Iroha.Isi.SorafsMarket.Reliability Iroha.Isi.Witness.SorafsPinCapacity
 ```
 
 ## SORA Parliament and governed runtime upgrades

@@ -77,21 +77,15 @@ fn policy(entries: &[GenesisTopologyEntry]) -> SumeragiLanePolicy {
 }
 
 fn disjoint_builder() -> Result<NetworkBuilder> {
-    Ok(NetworkBuilder::new()
-        .with_peers(MEMBERS)
+    Ok(lane_network_builder()
         .with_committee_validator_p2p_bootstrap(CommitteeValidatorP2pBootstrap::new(
             LANES.len() * MEMBERS,
         )?)?
-        .with_auto_populated_trusted_peers()
         .with_config_layer(|layer| {
             // Retain the global builder's merge selection and retry reason across peer restarts.
             layer.write(
                 ["logger", "filter"],
                 "info,iroha_core::sumeragi::executor=debug,iroha_core::sumeragi::driver::exec=debug",
-            );
-            layer.write(
-                ["nexus", "storage", "local_budget_bytes"],
-                TEST_NEXUS_LOCAL_STORAGE_BUDGET_BYTES,
             );
         })
         .with_genesis_block_and_committee_validator_entries(disjoint_genesis))

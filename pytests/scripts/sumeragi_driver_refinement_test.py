@@ -55,6 +55,8 @@ def test_live_driver_correspondence(gate, live, lean):
     ("executorCommitInner", "pending.matches(self.live.as_ref(), block, qc)", "true"),
     ("executorCommitInner", "live.result != qc.result", "false"),
     ("executorCommitInner", "!certificate.admitted_to(&self.state.ivm_execution_budget())", "false"),
+    ("executorCommitInner", "live.publication_queue.clone_from(&self.queue);",
+     "live.publication_queue = None;"),
     ("executorFinish", "view.latest_block_hash() != Some(pending.state_hash)", "false"),
     ("executorFinish", "let Some(queue) = &pending.queue", "let Some(queue) = &self.queue"),
     ("kuraWrite", "original_qc != *qc", "false"),

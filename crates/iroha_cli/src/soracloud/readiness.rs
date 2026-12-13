@@ -31,9 +31,9 @@ impl ServiceStatusOutput {
                     && report.service_manifest_hash == revision.service_manifest_hash
                     && report.container_manifest_hash == revision.container_manifest_hash
                     && report.process_generation != 0
-                    && report.process_generation == revision.process_generation
                     && report.desired_replicas != 0
-                    && report.desired_replicas == revision.replicas
+                    && (report.process_generation, report.desired_replicas)
+                        == (revision.process_generation, revision.replicas)
                     && report.desired_replicas == lease.authoritative_state.replica_count.get()
                     && report.healthy_replicas <= report.desired_replicas
                     && (report.healthy_replicas == 0

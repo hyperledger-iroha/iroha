@@ -7,6 +7,14 @@ The earlier selection keeps its original instruction characterizations. These pr
 apply after the root selects the entire reliability bundle. Capacity metadata decoding,
 signature validation, committed index equality on activation and the absence of an external
 Musubi dependency are premises. A digest identifies one canonical prepaid deadline.
+
+For telemetry, the root's binding count and common implementation are computed against a
+valid compiled catalog. `pin.capacity` and `decls` project the same declaration. The latter
+exists only for canonical owner metadata. `completionSigner` projects the optional ingest
+authority's signer without filtering by validity. The meter is the authenticated sender and
+unit permissions include direct and role grants with a null payload. Report fields and
+epochs are in the Rust unsigned ranges. The model proves admission and accounting in the
+projected tables. It omits diagnostics, proof-health events and specific refusal messages.
 -/
 
 namespace Iroha.Isi.SorafsPin.Reliability
@@ -171,43 +179,150 @@ theorem sweep_bound (keys : List Nat) : (keys.take 16).length ≤ 16 := by
 
 open Capacity
 
-/-- Report checks specific to the independently metered selection. -/
-structure Metered (state : Capacity.State) (meter owner : AccountId) (signer : Option AccountId)
-    (r : Report) (row : Pin.Capacity) (permitted : Bool) : Prop where
-  permission : permitted = true
-  allowed : state.cfg.submitterOk meter r.provider = true
-  bound : state.pin.owners r.provider = some owner
-  other : meter ≠ owner
-  independentSigner : signer ≠ some meter
-  current : state.pin.capacity.get r.provider = some row
-  fresh : (state.ledger r.provider).nonce < r.nonce
-  sequence : follows state.cfg r (state.ledger r.provider) = true
+def meterPerm : Perm := unitPerm "CanSubmitSorafsTelemetry"
+
+/-- All identities and the permission come from the same pre-state as the last nonce. -/
+structure Metered (w : World Capacity.State) (meter : AccountId) (r : Report)
+    (row : Pin.Capacity) (decl : Decl) : Prop where
+  permission : w.authz.holds meter meterPerm = true
+  allowed : w.fam.cfg.submitterOk meter r.provider = true
+  current : w.fam.pin.capacity.get r.provider = some row
+  declared : w.fam.decls r.provider = some decl
+  bound : w.fam.pin.owners r.provider = some decl.ownerMeta
+  other : meter ≠ decl.ownerMeta
+  independentSigner : w.fam.completionSigner r.provider ≠ some meter
+  fresh : (w.fam.ledger r.provider).nonce < r.nonce
+  sequence : follows w.fam.cfg r (w.fam.ledger r.provider) = true
   window : row.validFrom ≤ r.windowStart ∧ r.windowStart < r.windowEnd ∧
-    r.windowEnd ≤ row.validUntil ∧ r.windowEnd ≤ state.pin.epoch
+    r.windowEnd ≤ row.validUntil ∧ r.windowEnd ≤ w.fam.pin.epoch
   committed : r.declared = row.committed
+  nonzero : w.fam.cfg.rejectZero = true → r.declared ≠ 0
   load : r.utilised ≤ r.effective ∧ r.effective ≤ r.declared
   health : r.uptimeBps ≤ 10000 ∧ r.porBps ≤ 10000
+  counts : r.pdpFailures ≤ r.pdpChallenges ∧ r.potrBreaches ≤ r.potrWindows
 
-theorem signed_measurement {st meter owner signer r row perm}
-    (h : Metered st meter owner signer r row perm) :
-    perm = true ∧ meter ≠ owner ∧ signer ≠ some meter ∧
-    r.windowEnd ≤ st.pin.epoch ∧ r.utilised ≤ row.committed := by
+/-- A successful meter check excludes both forms of provider self-reporting. -/
+theorem signed_measurement {w meter r row decl} (h : Metered w meter r row decl) :
+    w.authz.holds meter meterPerm = true ∧ meter ≠ decl.ownerMeta ∧
+    w.fam.completionSigner r.provider ≠ some meter ∧
+    r.windowEnd ≤ w.fam.pin.epoch ∧ r.utilised ≤ row.committed := by
   refine ⟨h.permission, h.other, h.independentSigner, h.window.2.2.2, ?_⟩
   rw [← h.committed]
   exact Nat.le_trans h.load.1 h.load.2
 
-/-- The existing fee/credit transition with only the demand floor disabled. -/
+/-- Disable only the demand floor for the strike calculation. The original policy stays
+in the successor state. With u64 GiB inputs the utilisation ratio fits Rust's u128. -/
 def meteringState (st : Capacity.State) : Capacity.State :=
   { st with cfg := { st.cfg with utilFloor := 0 } }
 
-theorem no_repeat_meter {st meter owner signer r row perm k x}
-    (paid : settle (meteringState st) k r = some x) :
-    ¬ Metered (recorded st r x) meter owner signer r row perm := by
+/-- `RecordCapacityTelemetry` under the reliability selection. Exact commitment and the
+load chain imply all common upper bounds. A strict nonce increase rules out zero and the
+original selection's idempotent branch. An idle provider can still be measured. -/
+def recordTelemetry (meter : AccountId) (r : Report) : Prog Capacity.State Unit := do
+  requirePerm meter meterPerm
+  let w ← view
+  let s := w.fam
+  require (decide (r.windowEnd ≤ s.pin.epoch)) .policy
+  require (decide (r.uptimeBps ≤ 10000 ∧ r.porBps ≤ 10000)) .malformed
+  require (decide (r.pdpFailures ≤ r.pdpChallenges ∧ r.potrBreaches ≤ r.potrWindows)) .malformed
+  require (s.cfg.submitterOk meter r.provider) .unauthorized
+  let row ← expect (s.pin.capacity.get r.provider) .notFound
+  let decl ← expect (s.decls r.provider) .notFound
+  require (decide (s.pin.owners r.provider = some decl.ownerMeta)) .unauthorized
+  require (decide (meter ≠ decl.ownerMeta)) .unauthorized
+  require (decide (s.completionSigner r.provider ≠ some meter)) .unauthorized
+  require (decide (r.declared = row.committed)) .policy
+  require (decide (row.validFrom ≤ r.windowStart ∧ r.windowEnd ≤ row.validUntil)) .policy
+  require (decide (s.cfg.rejectZero = true → r.declared ≠ 0)) .policy
+  require (decide (r.utilised ≤ r.effective ∧ r.effective ≤ r.declared)) .policy
+  require (decide (r.windowStart < r.windowEnd)) .policy
+  require (decide ((s.ledger r.provider).nonce < r.nonce)) .policy
+  require (follows s.cfg r (s.ledger r.provider)) .policy
+  let k ← expect row.cls .malformed
+  let x ← expect (settle (meteringState s) k r) .arithmetic
+  setFam (recorded s r x)
+
+theorem recordTelemetry_ok_iff (meter : AccountId) (r : Report) (w w' : World Capacity.State) :
+    (recordTelemetry meter r).run w = .ok ((), w') ↔
+      ∃ row decl, Metered w meter r row decl ∧
+        ∃ k x, row.cls = some k ∧ settle (meteringState w.fam) k r = some x ∧
+          w' = { w with fam := recorded w.fam r x } := by
+  isi_ok [recordTelemetry]
+  constructor
+  · rintro ⟨perm, now, up, por, pdp, potr, allowed, row, hr, decl, hd, owner, other,
+      signer, committed, start, stop, nz, used, eff, span, fresh, seq, k, hk, x, paid, post⟩
+    exact ⟨row, ⟨decl, perm, allowed, hr, hd, owner, other, signer, fresh, seq,
+      ⟨start, span, stop, now⟩, committed, nz, ⟨used, eff⟩, ⟨up, por⟩, ⟨pdp, potr⟩⟩,
+      k, hk, x, paid, post⟩
+  · rintro ⟨row, ⟨decl, m⟩, k, hk, x, paid, post⟩
+    exact ⟨m.permission, m.window.2.2.2, m.health.1, m.health.2, m.counts.1, m.counts.2,
+      m.allowed, row, m.current, decl, m.declared, m.bound, m.other, m.independentSigner,
+      m.committed, m.window.1, m.window.2.2.1, m.nonzero, m.load.1, m.load.2, m.window.2.1,
+      m.fresh, m.sequence, k, hk, x, paid, post⟩
+
+theorem recordTelemetry_within (meter : AccountId) (r : Report) :
+    (recordTelemetry meter r).Within Effects.tables := by
+  unfold recordTelemetry; effects
+
+/-- Route only by the committed binding projection. A partial or mixed rebinding refuses. -/
+def selectedTelemetry (count total : Nat) (same : Bool) (a : AccountId) (r : Report) :
+    Prog Capacity.State Unit :=
+  match selection count total same with
+  | none => fail .policy
+  | some false => Capacity.Telemetry.exec a r
+  | some true => recordTelemetry a r
+
+theorem selectedTelemetry_ok_iff (count total : Nat) (same : Bool) (a : AccountId)
+    (r : Report) (w w' : World Capacity.State) :
+    (selectedTelemetry count total same a r).run w = .ok ((), w') ↔
+      (count = 0 ∧ (Capacity.Telemetry.exec a r).run w = .ok ((), w')) ∨
+      (count ≠ 0 ∧ count = total ∧ same = true ∧ (recordTelemetry a r).run w = .ok ((), w')) := by
+  by_cases zero : count = 0
+  · simp [selectedTelemetry, selection, zero]
+  by_cases full : count = total
+  · cases same <;> simp [selectedTelemetry, selection, zero, ← full, fail, Prog.run]
+  · simp [selectedTelemetry, selection, zero, full, fail, Prog.run]
+
+theorem no_repeat_meter {w : World Capacity.State} {meter r row decl k x}
+    (paid : settle (meteringState w.fam) k r = some x) :
+    ¬ Metered { w with fam := recorded w.fam r x } meter r row decl := by
   obtain ⟨f, _, l, hl, _, _, _, _, _, _, _, nonce, _⟩ := settle_some paid
   obtain ⟨_, eq, _⟩ := accrue_some hl
   intro repeated
   have newer := repeated.fresh
   simp [recorded, State.ledger, nonce, eq] at newer
+
+/-- Even a second authorized meter cannot turn a repeated report into a successful no-op. -/
+theorem replay_refused {w w' meter r} (h : (recordTelemetry meter r).run w = .ok ((), w'))
+    (other : AccountId) (v : World Capacity.State) :
+    (recordTelemetry other r).run w' ≠ .ok ((), v) := by
+  obtain ⟨_, _, _, _, _, _, paid, rfl⟩ := (recordTelemetry_ok_iff ..).1 h
+  intro repeated
+  obtain ⟨_, _, again, _⟩ := (recordTelemetry_ok_iff ..).1 repeated
+  exact no_repeat_meter (w := w) paid again
+
+/-- One accepted report charges exactly its health-adjusted storage and egress, with the
+unmodified governance policy retained for the next report. -/
+theorem metered_fees {w w' meter r} (h : (recordTelemetry meter r).run w = .ok ((), w')) :
+    ∃ row decl k f, Metered w meter r row decl ∧ row.cls = some k ∧
+      fees w.fam.pin.schedule k r = some f ∧
+      (w'.fam.ledger r.provider).accrued =
+        (w.fam.ledger r.provider).accrued + (f.storage + f.egress) ∧
+      (w'.fam.ledger r.provider).nonce = r.nonce ∧ w'.fam.cfg = w.fam.cfg := by
+  obtain ⟨row, decl, m, k, x, hk, paid, rfl⟩ := (recordTelemetry_ok_iff ..).1 h
+  obtain ⟨f, hf, l, hl, amount, _, _, _, _, _, _, nonce, _⟩ := settle_some paid
+  obtain ⟨_, eq, _⟩ := accrue_some hl
+  have hx : (recorded w.fam r x).ledger r.provider = x.1 := by simp [recorded, State.ledger]
+  refine ⟨row, decl, k, f, m, hk, hf, ?_, ?_, rfl⟩
+  · rw [hx, amount, eq]; rfl
+  · rw [hx, nonce, eq]
+
+theorem metered_custody {w w' meter r} (h : (recordTelemetry meter r).run w = .ok ((), w'))
+    {p : Nat} {c : Credit} (hc : w.fam.credit p = some c) :
+    ∃ c', w'.fam.credit p = some c' ∧ c'.bonded + c'.slashed = c.bonded + c.slashed ∧
+      c.slashed ≤ c'.slashed := by
+  obtain ⟨_, _, _, _, _, _, paid, rfl⟩ := (recordTelemetry_ok_iff ..).1 h
+  exact recorded_custody paid hc
 
 theorem healthy_idle_no_strike (cfg : Config) (r : Report) (c : Credit)
     (pdp : r.pdpFailures ≤ cfg.maxPdp) (potr : r.potrBreaches ≤ cfg.maxPotr)

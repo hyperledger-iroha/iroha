@@ -58,7 +58,6 @@ use iroha_test_network::{Network, NetworkBuilder, NetworkPeer, init_instruction_
 use norito::json::{Map, Value};
 use tokio::runtime::Runtime;
 
-const TEST_NEXUS_LOCAL_STORAGE_BUDGET_BYTES: i64 = 1024 * 1024 * 1024;
 const FIXED_LANE: LaneId = LaneId::new(2);
 const ELASTIC_LANE: LaneId = LaneId::new(16);
 const DURATION_ENV: &str = "SUMERAGI_LANES_SOAK_SECS";
@@ -160,34 +159,12 @@ fn lane_policy(topology: &[GenesisTopologyEntry]) -> SumeragiLanePolicy {
 }
 
 fn builder() -> NetworkBuilder {
-    NetworkBuilder::new()
-        .with_peers(4)
-        .with_auto_populated_trusted_peers()
-        .with_genesis_instruction(iroha_data_model::isi::SetParameter::new(
-            iroha_data_model::parameter::Parameter::Custom({
-                let mut fees = iroha_config::parameters::defaults::nexus::fees::genesis_policy();
-                fees.fee_sink_account_id = iroha_test_samples::ALICE_ID.clone();
-                fees.base_fee = ("0").parse().expect("explicit fixture fee quantity");
-                fees.per_byte_fee = ("0").parse().expect("explicit fixture fee quantity");
-                fees.per_instruction_fee = ("0").parse().expect("explicit fixture fee quantity");
-                fees.per_gas_unit_fee = ("0").parse().expect("explicit fixture fee quantity");
-                fees.into_custom_parameter()
-                    .expect("explicit signed fixture fee policy")
-            }),
-        ))
+    super::zero_fee_lane_network_builder()
         .with_config_layer(|layer| {
+            // Preserve the driver's audit lines for independent analysis.
             layer
-                .write(
-                    ["nexus", "storage", "local_budget_bytes"],
-                    TEST_NEXUS_LOCAL_STORAGE_BUDGET_BYTES,
-                )
-                // Isolate consensus from fee funding: keep the fee asset, quote zero charges.
-                // JSON logs with the driver's audit lines, for the soak oracles.
                 .write(["logger", "format"], "json")
-                .write(["logger", "filter"], AUDIT_LOG_FILTER)
-                // No SCCP light-client keeper: it polls public Ethereum RPC endpoints by
-                // default, which a consensus soak must not depend on or contact.
-                .write(["sccp", "light_client_keeper", "enabled"], false);
+                .write(["logger", "filter"], AUDIT_LOG_FILTER);
         })
         .with_genesis_post_topology_isi_from(|topology| {
             vec![

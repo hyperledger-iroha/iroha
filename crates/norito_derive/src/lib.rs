@@ -1616,10 +1616,7 @@ fn derive_fast_json_struct_flatten(
                 _arena: &'arena mut norito::json::Arena,
             ) -> ::core::result::Result<Self, norito::Error> {
                 w.ensure_document_depth()?;
-                let mut parser = norito::json::Parser::new_at(w.input(), w.raw_pos());
-                let value = norito::json::Value::json_deserialize(&mut parser)?;
-                w.sync_to_raw(parser.position());
-                let mut __map = match value {
+                let mut __map = match w.deserialize_value::<norito::json::Value>()? {
                     norito::json::Value::Object(map) => map,
                     _ => {
                         return Err(norito::Error::Message("expected JSON object".into()));
@@ -1659,108 +1656,9 @@ fn single_type_argument(path: &syn::TypePath) -> Option<&syn::Type> {
     }
 }
 
-fn fast_json_assign_field(
-    name: &syn::Ident,
-    key: &syn::LitStr,
-    bitmask: u128,
-    value: TokenStream2,
-) -> TokenStream2 {
-    quote! {
-        let v = #value;
-        if (__seen & #bitmask) != 0 {
-            return Err(norito::Error::Message(
-                concat!("duplicate field `", #key, "`").into(),
-            ));
-        }
-        __seen |= #bitmask;
-        #name = Some(v);
-    }
-}
-
-fn fast_json_parser_field(
-    ty: &syn::Type,
-    name: &syn::Ident,
-    key: &syn::LitStr,
-    bitmask: u128,
-) -> TokenStream2 {
-    let value = quote! {{
-        let s_in = w.input();
-        let mut p = norito::json::Parser::new_at(s_in, w.raw_pos());
-        let parsed: #ty =
-            <#ty as norito::json::JsonDeserialize>::json_deserialize(&mut p)?;
-        w.sync_to_raw(p.position());
-        parsed
-    }};
-    fast_json_assign_field(name, key, bitmask, value)
-}
-
-fn fast_json_vec_field(
-    inner: &syn::Type,
-    name: &syn::Ident,
-    key: &syn::LitStr,
-    bitmask: u128,
-) -> TokenStream2 {
-    let value = match type_ident(inner).map(ToString::to_string).as_deref() {
-        Some("u64") => quote! { w.parse_u64_inline()? },
-        Some("u32") => quote! {{
-            let value = w.parse_u64_inline()?;
-            u32::try_from(value)
-                .map_err(|_| norito::Error::Message("u32 overflow".into()))?
-        }},
-        Some("u128") => quote! { w.parse_u128_inline()? },
-        Some("i64") => quote! { w.parse_i64_inline()? },
-        Some("f64") => quote! { w.parse_f64_inline()? },
-        Some("bool") => quote! { w.parse_bool_inline()? },
-        Some("String") => quote! { w.parse_string_ref_inline(arena)?.to_string() },
-        _ => quote! { <#inner as norito::json::FastFromJson>::parse(w, arena)? },
-    };
-    quote! {
-        w.skip_ws();
-        if let Some((off, b'[')) = w.peek_struct() {
-            let _ = w.next_struct();
-            w.sync_to_raw(off + 1);
-        } else {
-            return Err(norito::Error::Message("expected array".into()));
-        }
-        let mut tmp: ::std::vec::Vec<#inner> = ::std::vec::Vec::new();
-        loop {
-            w.skip_ws();
-            let __raw = w.raw_pos();
-            let __bytes = w.input().as_bytes();
-            if __raw < __bytes.len() && __bytes[__raw] == b']' {
-                if let Some((off, ch)) = w.peek_struct() {
-                    if ch == b']' && off == __raw {
-                        let _ = w.next_struct();
-                        w.sync_to_raw(off + 1);
-                    } else {
-                        w.sync_to_raw(__raw + 1);
-                    }
-                } else {
-                    w.sync_to_raw(__raw + 1);
-                }
-                break;
-            }
-            let v = #value;
-            tmp.push(v);
-            let _ = w.consume_comma_if_present()?;
-        }
-        if (__seen & #bitmask) != 0 {
-            return Err(norito::Error::Message(
-                concat!("duplicate field `", #key, "`").into(),
-            ));
-        }
-        __seen |= #bitmask;
-        #name = Some(tmp);
-    }
-}
-
-fn fast_json_option_field(
-    inner: &syn::Type,
-    name: &syn::Ident,
-    key: &syn::LitStr,
-    bitmask: u128,
-) -> Option<TokenStream2> {
-    let value = match type_ident(inner).map(ToString::to_string).as_deref()? {
+/// Emit the inline primitive reader shared by scalar and container fields.
+fn fast_json_scalar(ty: &syn::Type) -> Option<TokenStream2> {
+    Some(match type_ident(ty)?.to_string().as_str() {
         "u64" => quote! { w.parse_u64_inline()? },
         "u32" => quote! {{
             let value = w.parse_u64_inline()?;
@@ -1773,83 +1671,149 @@ fn fast_json_option_field(
         "bool" => quote! { w.parse_bool_inline()? },
         "String" => quote! { w.parse_string_ref_inline(arena)?.to_string() },
         _ => return None,
-    };
-    let option = quote! {{
-        w.skip_ws();
-        let bytes = w.input().as_bytes();
-        if w.raw_pos() + 4 <= bytes.len()
-            && &bytes[w.raw_pos()..w.raw_pos() + 4] == b"null"
-        {
-            w.sync_to_raw(w.raw_pos() + 4);
-            None
-        } else {
-            Some(#value)
-        }
-    }};
-    Some(fast_json_assign_field(name, key, bitmask, option))
+    })
 }
 
-fn fast_json_field_parser(
-    ty: &syn::Type,
-    name: &syn::Ident,
-    key: &syn::LitStr,
-    bitmask: u128,
-) -> TokenStream2 {
+fn fast_json_vec_field(inner: &syn::Type) -> TokenStream2 {
+    let value = fast_json_scalar(inner)
+        .unwrap_or_else(|| quote! { <#inner as norito::json::FastFromJson>::parse(w, arena)? });
+    quote! {{
+        w.skip_ws();
+        if w.input().as_bytes().get(w.raw_pos()) != Some(&b'[') {
+            return Err(norito::Error::Message("expected array".into()));
+        }
+        w.expect_array_start()?;
+        let mut values = ::std::vec::Vec::<#inner>::new();
+        loop {
+            w.skip_ws();
+            if w.input().as_bytes().get(w.raw_pos()) == Some(&b']') {
+                w.expect_array_end()?;
+                break;
+            }
+            values.push(#value);
+            w.finish_array_item()?;
+        }
+        values
+    }}
+}
+
+fn fast_json_option_field(inner: &syn::Type) -> Option<TokenStream2> {
+    let value = fast_json_scalar(inner)?;
+    Some(quote! {{
+        if w.try_consume_null()? {
+            ::core::option::Option::None
+        } else {
+            ::core::option::Option::Some(#value)
+        }
+    }})
+}
+
+fn fast_json_field_parser(ty: &syn::Type) -> TokenStream2 {
+    let typed = || quote! { w.deserialize_value::<#ty>()? };
     match ty {
         syn::Type::Path(path) => match type_ident(ty).map(ToString::to_string).as_deref() {
-            Some("String") => fast_json_assign_field(
-                name,
-                key,
-                bitmask,
-                quote! { w.parse_string_ref_inline(arena)?.to_string() },
-            ),
-            Some("bool") => {
-                fast_json_assign_field(name, key, bitmask, quote! { w.parse_bool_inline()? })
-            }
-            Some("u64") => {
-                fast_json_assign_field(name, key, bitmask, quote! { w.parse_u64_inline()? })
-            }
-            Some("u32") => fast_json_assign_field(
-                name,
-                key,
-                bitmask,
-                quote! {{
-                    let value = w.parse_u64_inline()?;
-                    u32::try_from(value)
-                        .map_err(|_| norito::Error::Message("u32 overflow".into()))?
-                }},
-            ),
-            Some("Vec") => single_type_argument(path).map_or_else(
-                || fast_json_parser_field(ty, name, key, bitmask),
-                |inner| fast_json_vec_field(inner, name, key, bitmask),
-            ),
-            Some("StrRef") => fast_json_assign_field(
-                name,
-                key,
-                bitmask,
-                quote! { w.parse_string_ref_inline(arena)? },
-            ),
+            Some("Vec") => single_type_argument(path).map_or_else(typed, fast_json_vec_field),
             Some("Option") => single_type_argument(path)
-                .and_then(|inner| fast_json_option_field(inner, name, key, bitmask))
-                .unwrap_or_else(|| fast_json_parser_field(ty, name, key, bitmask)),
-            _ => fast_json_parser_field(ty, name, key, bitmask),
+                .and_then(fast_json_option_field)
+                .unwrap_or_else(typed),
+            Some("StrRef") => quote! { w.parse_string_ref_inline(arena)? },
+            // Keep typed diagnostics for plain signed, wide and floating-point fields.
+            Some("String" | "bool" | "u64" | "u32") => fast_json_scalar(ty).unwrap_or_else(typed),
+            _ => typed(),
         },
-        syn::Type::Reference(reference) if matches!(&*reference.elem, syn::Type::Path(path) if path.path.is_ident("str")) => {
-            fast_json_assign_field(
-                name,
-                key,
-                bitmask,
-                quote! {{
-                    let sref = w.parse_string_ref_inline(arena)?;
-                    match sref {
-                        norito::json::StrRef::Borrowed(value) => value,
-                        norito::json::StrRef::Owned(value) => value,
-                    }
-                }},
-            )
+        syn::Type::Reference(reference) if matches!(&*reference.elem, syn::Type::Path(path) if path.path.is_ident("str")) =>
+        {
+            quote! {{
+                match w.parse_string_ref_inline(arena)? {
+                    norito::json::StrRef::Borrowed(value) => value,
+                    norito::json::StrRef::Owned(value) => value,
+                }
+            }}
         }
-        _ => fast_json_parser_field(ty, name, key, bitmask),
+        _ => typed(),
     }
+}
+
+fn derive_fast_json_struct(
+    ident: &syn::Ident,
+    named: &syn::FieldsNamed,
+    container_attrs: &ContainerAttr,
+) -> TokenStream2 {
+    let mut inits = Vec::new();
+    let mut cases = Vec::new();
+    let mut finals = Vec::new();
+    let reject_unknown_field = if container_attrs.deny_unknown_fields {
+        quote! { return Err(norito::json::Error::unknown_field(w.last_key()).into()); }
+    } else {
+        quote! { w.skip_value()?; }
+    };
+
+    for (idx, field) in named.named.iter().enumerate() {
+        let name = field.ident.as_ref().expect("named field");
+        let slot = format_ident!("__norito_field_{idx}");
+        let attrs = FieldAttr::parse_validated(&field.attrs);
+        let key = container_attrs.rename_field(name, &attrs);
+        let key = syn::LitStr::new(&key, name.span());
+        let value = fast_json_field_parser(&field.ty);
+
+        // Each field's outer Option already records presence, even when the
+        // decoded value is None. The record size is independent of word width.
+        inits.push(quote! { let mut #slot = ::core::option::Option::None; });
+        // Include the decoded key in the guard so a hash collision continues
+        // to the next candidate, including keys written with JSON escapes.
+        cases.push(quote! {
+            hash if hash == const { norito::json::key_hash_const(#key) }
+                && w.last_key_matches(#key) => {
+                if #slot.replace(#value).is_some() {
+                    return Err(norito::Error::Message(
+                        concat!("duplicate field `", #key, "`").into(),
+                    ));
+                }
+            }
+        });
+
+        let result = if let Some(path) = &attrs.default_fn {
+            quote! { #slot.unwrap_or_else(|| #path()) }
+        } else if attrs.default {
+            quote! { #slot.unwrap_or_default() }
+        } else if is_option_type(&field.ty) && !attrs.required {
+            quote! { #slot.unwrap_or(::core::option::Option::None) }
+        } else {
+            quote! { norito::json::required_field(#slot, #key)? }
+        };
+        finals.push(quote! { #name: #result });
+    }
+
+    quote! {
+        impl<'a> norito::json::FastFromJson<'a> for #ident {
+            fn parse<'arena>(
+                w: &mut norito::json::TapeWalker<'a>,
+                arena: &'arena mut norito::json::Arena,
+            ) -> ::core::result::Result<Self, norito::Error> {
+                w.ensure_document_depth()?;
+                w.expect_object_start()?;
+                #(#inits)*
+                while !w.peek_object_end()? {
+                    match w.read_field_hash()? {
+                        #(#cases,)*
+                        _ => { #reject_unknown_field }
+                    }
+                    w.finish_object_field()?;
+                }
+                w.expect_object_end()?;
+                Ok(Self { #(#finals),* })
+            }
+        }
+    }
+}
+
+#[test]
+fn fast_json_expands_records_larger_than_one_presence_word() {
+    let fields = (0..129).map(|index| format_ident!("f{index}"));
+    let named: syn::FieldsNamed = parse_quote! { { #( #fields: u64 ),* } };
+    let tokens = derive_fast_json_struct(&format_ident!("Wide"), &named, &ContainerAttr::default());
+    // In particular, expanding the 129th field must not overflow a shift.
+    syn::parse2::<syn::ItemImpl>(tokens).expect("valid FastFromJson implementation");
 }
 
 #[proc_macro_derive(FastJson, attributes(norito))]
@@ -1869,115 +1833,28 @@ pub fn derive_fast_json(input: TokenStream) -> TokenStream {
         Err(err) => return err.to_compile_error().into(),
     };
     let body = match data {
-        Data::Struct(ds) => {
-            match ds.fields {
-                Fields::Named(named) => {
-                    if named
-                        .named
-                        .iter()
-                        .any(|f| FieldAttr::parse_validated(&f.attrs).flatten)
-                    {
-                        match derive_fast_json_struct_flatten(
-                            &ident,
-                            &generics,
-                            &named,
-                            &container_attrs,
-                        ) {
-                            Ok(tokens) => tokens,
-                            Err(err) => return err.to_compile_error().into(),
-                        }
-                    } else {
-                        // Hashed-key dispatch using TapeWalker::read_key_hash with
-                        // last_key() collision guard. This avoids building a temporary
-                        // String for the key and speeds up large object decoding.
-
-                        let mut inits = Vec::new();
-                        let mut cases = Vec::new();
-                        let mut finals = Vec::new();
-                        let reject_unknown_field = if container_attrs.deny_unknown_fields {
-                            quote! {
-                                return Err(norito::json::Error::unknown_field(w.last_key()).into());
-                            }
-                        } else {
-                            quote! {
-                                w.skip_value()?;
-                            }
-                        };
-
-                        for (idx, f) in named.named.iter().enumerate() {
-                            let name = f.ident.as_ref().unwrap();
-                            let attrs = FieldAttr::parse_validated(&f.attrs);
-                            let key = container_attrs.rename_field(name, &attrs);
-                            let key_lit = syn::LitStr::new(&key, proc_macro2::Span::call_site());
-                            // Precompute 64-bit key hash at compile-time to match TapeWalker
-                            let key_hash_expr: syn::Expr =
-                                syn::parse_quote! { norito::json::key_hash_const(#key_lit) };
-
-                            inits.push(quote! { let mut #name = None; });
-
-                            let bitmask: u128 = 1u128 << idx;
-                            let parse_body = fast_json_field_parser(&f.ty, name, &key_lit, bitmask);
-
-                            let default_expr = if let Some(path) = &attrs.default_fn {
-                                quote! { #path() }
-                            } else {
-                                quote! { ::core::default::Default::default() }
-                            };
-
-                            cases.push(quote! {
-                                x if x == #key_hash_expr => {
-                                    if w.last_key() == #key_lit {
-                                        #parse_body
-                                    } else {
-                                        // A hash collision remains an unknown key after the
-                                        // exact key comparison.
-                                        #reject_unknown_field
-                                    }
-                                }
-                            });
-                            // Required vs optional: for Option<T> fields, absence should map to None
-                            let is_option = is_option_type(&f.ty);
-                            if attrs.default {
-                                finals
-                                    .push(quote! { #name: #name.unwrap_or_else(|| #default_expr) });
-                            } else if is_option && !attrs.required {
-                                finals.push(quote! { #name: #name.unwrap_or(None) });
-                            } else {
-                                finals.push(quote! {
-                                    #name: norito::json::required_field(#name, #key_lit)?
-                                });
-                            }
-                        }
-
-                        quote! {
-                            impl<'a> norito::json::FastFromJson<'a> for #ident {
-                                fn parse<'arena>(w: &mut norito::json::TapeWalker<'a>, arena: &'arena mut norito::json::Arena) -> ::core::result::Result<Self, norito::Error> {
-                                    w.ensure_document_depth()?;
-                                    w.expect_object_start()?;
-                                    #(#inits)*
-                                    let mut __seen: u128 = 0;
-                                    while !w.peek_object_end()? {
-                                        // Read hashed key via TapeWalker, then dispatch.
-                                        let __kh = w.read_key_hash()?;
-                                        w.expect_colon_resync()?;
-                                        match __kh {
-                                            #(#cases),*,
-                                            _ => {
-                                                #reject_unknown_field
-                                            }
-                                        }
-                                        let _ = w.consume_comma_if_present()?;
-                                    }
-                                    w.expect_object_end()?;
-                                    Ok(Self { #(#finals),* })
-                                }
-                            }
-                        }
+        Data::Struct(ds) => match ds.fields {
+            Fields::Named(named) => {
+                if named
+                    .named
+                    .iter()
+                    .any(|f| FieldAttr::parse_validated(&f.attrs).flatten)
+                {
+                    match derive_fast_json_struct_flatten(
+                        &ident,
+                        &generics,
+                        &named,
+                        &container_attrs,
+                    ) {
+                        Ok(tokens) => tokens,
+                        Err(err) => return err.to_compile_error().into(),
                     }
+                } else {
+                    derive_fast_json_struct(&ident, &named, &container_attrs)
                 }
-                _ => quote! { compile_error!("FastJson only supports named structs"); },
             }
-        }
+            _ => quote! { compile_error!("FastJson only supports named structs"); },
+        },
         Data::Enum(de) => {
             let enum_attr = match EnumAttr::parse(&attrs) {
                 Ok(attr) => attr,
@@ -2008,10 +1885,6 @@ pub fn derive_fast_json(input: TokenStream) -> TokenStream {
 
             let tag_lit = syn::LitStr::new(&tag, proc_macro2::Span::call_site());
             let content_lit = syn::LitStr::new(&content, proc_macro2::Span::call_site());
-            let tag_hash_expr: syn::Expr =
-                syn::parse_quote! { norito::json::key_hash_const(#tag_lit) };
-            let content_hash_expr: syn::Expr =
-                syn::parse_quote! { norito::json::key_hash_const(#content_lit) };
             let reject_unknown_variant_field = if container_attrs.deny_unknown_fields {
                 quote! {
                     return Err(norito::json::Error::unknown_field(key).into());
@@ -2308,18 +2181,15 @@ pub fn derive_fast_json(input: TokenStream) -> TokenStream {
                         let mut __result: ::core::option::Option<Self> = ::core::option::Option::None;
 
                         while !w.peek_object_end()? {
-                            let __kh = w.read_key_hash()?;
-                            w.expect_colon_resync()?;
-                            if __kh == #tag_hash_expr && w.last_key() == #tag_lit {
+                            let __kh = w.read_field_hash()?;
+                            if __kh == const { norito::json::key_hash_const(#tag_lit) }
+                                && w.last_key_matches(#tag_lit)
+                            {
                                 if __variant_idx.is_some() {
                                     return Err(norito::json::Error::duplicate_field(#tag_lit).into());
                                 }
                                 let __tag_ref = w.parse_string_ref_inline(arena)?;
-                                let __tag_str: &str = match __tag_ref {
-                                    norito::json::StrRef::Borrowed(s) => s,
-                                    norito::json::StrRef::Owned(s) => s,
-                                };
-                                let __idx = match __tag_str {
+                                let __idx = match __tag_ref.as_ref() {
                                     #(#tag_match_arms)*
                                     other => {
                                         return Err(norito::Error::Message(format!(#unknown_tag_msg, other).into()));
@@ -2334,16 +2204,15 @@ pub fn derive_fast_json(input: TokenStream) -> TokenStream {
                                     }?;
                                     __result = Some(__value);
                                 }
-                            } else if __kh == #content_hash_expr && w.last_key() == #content_lit {
+                            } else if __kh == const { norito::json::key_hash_const(#content_lit) }
+                                && w.last_key_matches(#content_lit)
+                            {
                                 if __content_slice.is_some() || __result.is_some() {
                                     return Err(norito::json::Error::duplicate_field(#content_lit).into());
                                 }
                                 let __start = w.raw_pos();
-                                let mut __parser = norito::json::Parser::new_at(__input, __start);
-                                __parser.skip_value()?;
-                                let __end = __parser.position();
-                                w.sync_to_raw(__end);
-                                let __slice = &__input[__start..__end];
+                                w.skip_value()?;
+                                let __slice = &__input[__start..w.raw_pos()];
                                 if let Some(__idx) = __variant_idx {
                                     let __norito_content_slice = __slice;
                                     let __value = {
@@ -2357,7 +2226,7 @@ pub fn derive_fast_json(input: TokenStream) -> TokenStream {
                             } else {
                                 #reject_unknown_envelope_field
                             }
-                            let _ = w.consume_comma_if_present()?;
+                            w.finish_object_field()?;
                         }
                         w.expect_object_end()?;
 

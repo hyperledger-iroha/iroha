@@ -382,6 +382,19 @@ fn interrupted_publish_recovers_exact_signed_bytes_after_source_rotation() -> Re
             .resume(&other)
             .is_err()
     );
+    // Even an already open journal must bind the signed request and its envelope.
+    let mut wrong_owner = config.clone();
+    wrong_owner
+        .account
+        .clone_from(&iroha_test_samples::ALICE_ID);
+    assert!(matches!(
+        process(&restart, &source, &layout, &options, &wrong_owner),
+        Err(error) if error.to_string().contains("pending Taikai request differs")
+    ));
+    assert!(matches!(
+        process(&restart, &source, &layout, &other, &config),
+        Err(error) if error.to_string().contains("pending Taikai manifest differs")
+    ));
     let summary = process(&restart, &source, &layout, &options, &config)?.unwrap();
     assert_eq!(fs::read(summary.da_request_path)?, expected);
     assert_eq!(

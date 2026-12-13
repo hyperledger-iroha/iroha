@@ -601,6 +601,90 @@ fn the_five_instructions_resolve_only_once_the_addition_activates() {
 }
 
 #[test]
+fn priced_availability_requires_the_selected_padding_revision() {
+    use crate::{
+        private_settlement::{
+            global_state::tests::world_with_private_settlement_state,
+            sidecar_store::tests::other_capsule_padding,
+        },
+        private_swap::committee_tests::three_proof_tests::{
+            ExchangeProofsV1, exchange_with_proofs, fixture_upload,
+        },
+        runtime::{activate_additions_for_testing, catalog::additions::PRIVATE_SETTLEMENT_PADDING},
+    };
+    use iroha_data_model::nexus::{
+        PrivateSettlementPaddingKeyV1 as Key, PrivateSettlementPaddingRevisionV1 as Row,
+    };
+    use iroha_model_base::peer::PeerId;
+
+    // Both availability and Prepare check this body before verifying the proofs.
+    let (fixture, evidence, audits) = exchange_with_proofs(ExchangeProofsV1::CustodyOnly);
+    let notes = &fixture.ledger.notes;
+    let requests = [evidence.request(0), evidence.request(1)];
+    let uploads = [0, 1].map(|index| fixture_upload(&requests[index], &audits[index]));
+    let (upload, expected) = uploads[0];
+    let member = PeerId::from(fixture.keys[0].public_key().clone());
+    let rows = [0, 1].map(|i| {
+        let pool = fixture.market.sides[i].key();
+        let governance = notes.governance[&pool].current_public_revision();
+        let key = Key {
+            pool,
+            revision: governance.lifecycle.governance_revision,
+        };
+        let capsule_padding = uploads[i].0.policy.body.capsule_padding;
+        (
+            key,
+            Row {
+                governance,
+                capsule_padding,
+            },
+        )
+    });
+
+    let with_pools = |world| {
+        let state = state_of(
+            &fixture,
+            world_with_private_settlement_state(world, notes.clone()),
+        );
+        for height in 1..=19 {
+            state.append_committed_block_header_for_tests(header(height));
+        }
+        state
+    };
+    let check = |state: &State| {
+        let snapshot = state.view();
+        let view = PricedCommitteeViewV1::read(&snapshot, 19).unwrap();
+        upload.checked_body(&view, &member).map(|(body, _)| body)
+    };
+    assert_eq!(check(&with_pools(World::default())), Ok(expected));
+
+    let mut world = World::default();
+    activate_additions_for_testing(&world, PRIVATE_SETTLEMENT_PADDING.module).unwrap();
+    for (key, row) in rows {
+        world.private_settlement_padding.insert(key, row);
+    }
+    let state = with_pools(world);
+    assert_eq!(check(&state), Ok(expected));
+    // The other leg's declaration and the authenticated policy remain intact.
+    let (key, mut row) = rows[0];
+    let mut block = state.world.private_settlement_padding.block();
+    assert_eq!(block.remove(key), Some(row));
+    block.commit();
+    assert_eq!(
+        check(&state),
+        Err(PrivateSettlementCommitteeErrorV1::Rejected)
+    );
+    row.capsule_padding = other_capsule_padding(row.capsule_padding);
+    let mut block = state.world.private_settlement_padding.block();
+    block.insert(key, row);
+    block.commit();
+    assert_eq!(
+        check(&state),
+        Err(PrivateSettlementCommitteeErrorV1::Rejected)
+    );
+}
+
+#[test]
 fn a_signed_carrier_dispatches_only_under_a_root_that_activated_the_addition() {
     let fixture = priced_state_fixture();
     let registration = fixture.market.registration();

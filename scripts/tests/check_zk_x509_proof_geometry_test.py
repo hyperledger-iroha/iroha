@@ -1,8 +1,10 @@
 """Non-Cargo source consistency tests for the blocked zk-X509 proof layout."""
 
+from fractions import Fraction
+from itertools import combinations
+from math import prod
 from pathlib import Path
 from runpy import run_path
-from itertools import combinations
 
 import pytest
 
@@ -43,6 +45,80 @@ def test_current_source_complete_relation_exact_wire_bound() -> None:
     assert result["main_frame_bytes"] == 10 + 36 * 32 == 1_162
     assert result["ca_frame_bytes"] == 10
     assert result["public_terminal_product_fields"] == 0
+
+
+def test_joint_weighted_fri_inequalities_through_both_terminal_domains() -> None:
+    """Check the conditional X.3 arithmetic exactly, including threshold ties."""
+    profile = SCREEN["PROFILE"].read_text()
+    constant = SCREEN["_constant"]
+    q = constant(profile, "ZK_X509_FRI_QUERY_COUNT_V1")
+    m = constant(profile, "ZK_X509_FRI_BATCHING_PARAMETER_M_V1")
+    assert (q, m) == (136, 3)
+    field = (2**64 - 2**32 + 1) ** 4
+    root_rate = Fraction(3, 8)
+    rate = root_rate**2
+    a = root_rate * (1 + Fraction(1, 2 * m))
+    assert (a - rate) / (a**2 - rate) == Fraction(76, 13) < 8
+    for side, log, bits in (
+        ("", constant(profile, "ZK_X509_SHARED_STARK_MAIN_LDE_LOG2_V1"), 188),
+        ("CA_", constant(profile, "ZK_X509_CA_FRI_LDE_LOG2_V1"), 200),
+    ):
+        prefix = f"ZK_X509_{side}FRI_"
+        folds = constant(profile, prefix + "ROUNDS_V1")
+        terminal = constant(profile, prefix + "TERMINAL_DEGREE_BOUND_V1") + 1
+        length = 1 << log
+        assert length >> folds == 1024
+        assert Fraction(terminal, 1024) == rate
+        for depth in range(folds + 1):
+            n = length >> depth
+            denominator = 1 << depth
+            assert n * denominator == length
+            # Also check the looser strict-threshold version at m+1. All
+            # weighted agreements lie on multiples of 1/length.
+            for parameter in (m, m + 1):
+                if parameter > m:
+                    assert root_rate * (1 + Fraction(1, 2 * parameter)) < a - Fraction(1, length)
+                first = (parameter + Fraction(1, 2)) ** 7 * n**2 / (3 * root_rate**3)
+                second = (2 * parameter + 1) * (denominator * n + 1) / root_rate
+                assert (first + second) / field < Fraction(1, 2**bits)
+        assert (a * length).denominator == 1
+        surviving = int(a * length) - 1
+        hit = prod(Fraction(surviving - i, length - i) for i in range(q))
+        assert hit < a**q < Fraction(1, 2**160)
+
+
+def test_joint_conditional_work_budget_and_hiding_terms() -> None:
+    """Arithmetic under the documented slot, schedule, entropy and AIR hypotheses."""
+    p = 2**64 - 2**32 + 1
+    d = p - 1
+    n = 2**19
+    local = 43 * n**4 + (3 * n)**4 + (2**18)**4 + 2 * (2**15)**4
+    assert 64 * Fraction(local, d**4) < Fraction(1, 2**164)
+    assert 64 * 25 * Fraction(2**20 - 1, d)**4 < Fraction(1, 2**165)
+    sha = 2 * Fraction(1_316_240, d)**4 + Fraction(10_088 + 3647, d)**4 + Fraction(440, d)**3
+    assert 64 * sha < Fraction(1, 2**158)
+    excluded = 1 + 741 * (n + 2**22) + 110 * (2**12 + 2**16)
+    degree = 32 * 589_824 + n + 4 * 9216 + 2**12
+    joint = Fraction(128, p**4) + Fraction(64 * degree, p**4 - excluded)
+    assert joint < Fraction(1, 2**219)
+    allowances = (160, 187, 160, 199, 164, 165, 158)
+    assert sum(Fraction(1, 2**b) for b in allowances) < Fraction(1, 2**157)
+
+    fields = 2 * (49 * 65535 + 350) + 2 * 272 + 1363 + 11728 + 108 + 1758 + 1 + 18
+    assert 17 * fields + 2 * 136 * 256 + 28 * 2**23 + 2**20 < 2**29
+    attempts = 2**64
+    entries = 2**31 * attempts
+    slots = 2**19 + (2**32 - 1) * (8 + 2**64 - 1)
+    assert slots < 2**97
+    bad = Fraction(entries * (entries - 1) + 2**97 * entries * (entries + 1), 2 * 2**384)
+    assert bad / attempts < Fraction(1, 2**161)
+    assert bad / attempts + Fraction(27, 2**157) < Fraction(1, 2**128)
+    # Normalizing by work matters. This upper bound cannot certify
+    # absolute 128-bit soundness for the maximum number of attempts.
+    assert Fraction(attempts + 26, 2**157) > Fraction(1, 2**128)
+    hidden = 2 * Fraction(1, p**8) + 4 * Fraction(1, p**4) + Fraction(4, 2**384)
+    first_hit = attempts * (Fraction(1, 2**256) + (2**22 + 2**16) * hidden)
+    assert first_hit < Fraction(1, 2**160)
 
 
 def test_closed_frontier_bound_matches_exhaustive_small_trees() -> None:

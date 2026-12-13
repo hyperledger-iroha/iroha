@@ -1,7 +1,11 @@
-import Iroha.Isi.SorafsPin.CapacityTelemetry
+import Iroha.Isi.SorafsPin.Reliability
 
 /-!
 # Capacity accounting over every reachable state, and its defects
+
+The induction permits any sequence of successful declarations, reports and external writes
+that leave fee ledgers intact. Both report selections preserve the same ledger invariants.
+The catalog and its counterexamples use the original owner-reporting selection.
 -/
 
 namespace Iroha.Isi.SorafsPin.Capacity
@@ -24,32 +28,48 @@ theorem Declare.preserves {a d} {w w' : World State}
   · have := ok p
     simpa [declared, State.ledger, hp, LedgerOk] using this
 
-theorem Telemetry.preserves {a r} {w w' : World State}
-    (h : (Telemetry.exec a r).run w = .ok ((), w')) (ok : Ok w.fam) : Ok w'.fam := by
-  obtain ⟨row, c, ⟨_, _, rfl⟩ | ⟨k, x, f, rfl⟩⟩ := (Telemetry.exec_ok_iff ..).1 h
-  · exact ok
+private theorem recorded_preserves {s k r x} (h : settle s k r = some x) (ok : Ok s) :
+    Ok (recorded s r x) := by
   intro p
   by_cases hp : p = r.provider
   · subst hp
-    obtain ⟨fe, _, l, hl, h1, h2, h3, h4, h5, _⟩ := settle_some f.settled
+    obtain ⟨fe, _, l, hl, h1, h2, h3, h4, h5, _⟩ := settle_some h
     obtain ⟨ha, rfl, h6, _⟩ := accrue_some hl
-    have hx : (recorded w.fam r x).ledger r.provider = x.1 := by simp [recorded, State.ledger]
+    have hx : (recorded s r x).ledger r.provider = x.1 := by simp [recorded, State.ledger]
     unfold LedgerOk
     rw [hx, h1, h2, h3, h4, h5]
     exact ⟨by simp only; omega, Or.inr h6⟩
   · have := ok p
     simpa [recorded, State.ledger, hp] using this
 
+theorem Telemetry.preserves {a r} {w w' : World State}
+    (h : (Telemetry.exec a r).run w = .ok ((), w')) (ok : Ok w.fam) : Ok w'.fam := by
+  obtain ⟨row, c, ⟨_, _, rfl⟩ | ⟨k, x, f, rfl⟩⟩ := (Telemetry.exec_ok_iff ..).1 h
+  · exact ok
+  · exact recorded_preserves f.settled ok
+
 inductive Step : World State → World State → Prop
   | declare {a d w w'} (h : (Declare.exec a d).run w = .ok ((), w')) : Step w w'
   | telemetry {a r w w'} (h : (Telemetry.exec a r).run w = .ok ((), w')) : Step w w'
+  | metered {a r w w'} (h : (Reliability.recordTelemetry a r).run w = .ok ((), w')) : Step w w'
   /-- Any write outside the fee ledgers: credit, reserve, owners, orders, pricing, time. -/
   | other {w w' : World State} (h : w'.fam.ledgers = w.fam.ledgers) : Step w w'
+
+theorem Step.selected {count total same a r w w'}
+    (h : (Reliability.selectedTelemetry count total same a r).run w = .ok ((), w')) :
+    Step w w' := by
+  rcases (Reliability.selectedTelemetry_ok_iff ..).1 h with ⟨_, owner⟩ | ⟨_, _, _, meter⟩
+  · exact .telemetry owner
+  · exact .metered meter
 
 theorem Step.preserves {w w' : World State} (h : Step w w') (ok : Ok w.fam) : Ok w'.fam := by
   cases h with
   | declare h => exact Declare.preserves h ok
   | telemetry h => exact Telemetry.preserves h ok
+  | metered h =>
+    obtain ⟨_, _, _, _, _, _, paid, rfl⟩ := (Reliability.recordTelemetry_ok_iff ..).1 h
+    have preserved := recorded_preserves (s := Reliability.meteringState w.fam) paid ok
+    exact preserved
   | other h => intro p; have := ok p; unfold State.ledger at this ⊢; rw [h]; exact this
 
 inductive Reachable (init : World State) : World State → Prop
@@ -69,6 +89,20 @@ structure Later (l m : FeeLedger) : Prop where
   utilised : l.utilised ≤ m.utilised
   penalty : l.penalty ≤ m.penalty
 
+private theorem recorded_later {s k r x} (h : settle s k r = some x) (p : Nat) :
+    Later (s.ledger p) ((recorded s r x).ledger p) := by
+  by_cases hp : p = r.provider
+  · subst hp
+    obtain ⟨fe, _, l, hl, h1, _, _, h4, _, _, h7, _, h9, _⟩ := settle_some h
+    obtain ⟨_, rfl, h6, h8, _⟩ := accrue_some hl
+    have hx : (recorded s r x).ledger r.provider = x.1 := by simp [recorded, State.ledger]
+    constructor
+    · rw [hx, h4]; simp only; rcases h8 with h8 | h8 <;> omega
+    · rw [hx, h1]; simp only; omega
+    · rw [hx, h7]; simp only; omega
+    · rw [hx]; exact h9
+  · constructor <;> simp [recorded, State.ledger, hp]
+
 theorem Step.later {w w' : World State} (h : Step w w') (p : Nat) :
     Later (w.fam.ledger p) (w'.fam.ledger p) := by
   cases h with
@@ -81,18 +115,10 @@ theorem Step.later {w w' : World State} (h : Step w w') (p : Nat) :
   | telemetry h =>
     obtain ⟨row, c, ⟨_, _, rfl⟩ | ⟨k, x, f, rfl⟩⟩ := (Telemetry.exec_ok_iff ..).1 h
     · exact ⟨Nat.le_refl _, Nat.le_refl _, Nat.le_refl _, Nat.le_refl _⟩
-    rename_i r
-    by_cases hp : p = r.provider
-    · subst hp
-      obtain ⟨fe, _, l, hl, h1, _, _, h4, _, _, h7, _, h9, _⟩ := settle_some f.settled
-      obtain ⟨_, rfl, h6, h8, _⟩ := accrue_some hl
-      have hx : (recorded w.fam r x).ledger r.provider = x.1 := by simp [recorded, State.ledger]
-      constructor
-      · rw [hx, h4]; simp only; rcases h8 with h8 | h8 <;> omega
-      · rw [hx, h1]; simp only; omega
-      · rw [hx, h7]; simp only; omega
-      · rw [hx]; exact h9
-    · constructor <;> simp [recorded, State.ledger, hp]
+    · exact recorded_later f.settled p
+  | metered h =>
+    obtain ⟨_, _, _, _, _, _, paid, rfl⟩ := (Reliability.recordTelemetry_ok_iff ..).1 h
+    exact recorded_later paid p
   | other h => unfold State.ledger; rw [h]; constructor <;> exact Nat.le_refl _
 
 theorem Reachable.later {init w : World State} (h : Reachable init w) (p : Nat) :
@@ -142,7 +168,7 @@ theorem Declare.ratio_counterexample {a : AccountId} {d : Declaration} {w w' : W
   obtain ⟨_, _, h1, h2, _⟩ := Declare.frame h
   omega
 
-/-! ## Defect: reported windows are not bound to consensus time -/
+/-! ## Original owner-reporting selection only: reported windows are not bound to consensus time -/
 
 /-- A report that succeeds at one block time succeeds at every block time: a window may lie wholly in
 the future, up to the largest second. -/
