@@ -2963,10 +2963,10 @@ checker on its drafted step; a measured row names the box and base it ran on:
 | `iroha_data_model/tests/fixtures/model_generic_identity_frames.json` and its SHA-256 in the fixture's `.md` | `generic_identity_tests.rs` `public_generic_identity_frames_match_capture` | series step 1 | the ignored `capture_current_generic_identity_frames` in the same file |
 | `iroha_data_model/tests/fixtures/query_generic_full_identity_frames.json` and its SHA-256 in `query_generic_identity_frames.md` | `query/generic_identity_tests.rs` `complete_query_frames_match_current_canonical_fixtures` | series step 1 | the ignored `capture_query_identity_frames_for_first_release_migration` in the same file |
 | `iroha_data_model/tests/fixtures/model_concrete_identity_frames.json` and `block_message_send_identity_frame.json`, with their SHA-256 in `model_concrete_identity_frames.md` | `concrete_identity_tests.rs` with `--features http`: `concrete_identity_frames_match_capture`, `concrete_stream_block_header_and_signature_match_capture` and `block_message_send_identity_projection_matches_capture` | series step 1 | the ignored `capture_current_concrete_identity_frames` (`--features http`), which prints both |
-| `fixtures/core/first_release_history/` (its block frames hold `SignedTransaction`), with the manifest's `history_sha256` | `iroha_core` `sumeragi/node/tests/history_cutover_tests.rs` `pinned_history_of_an_earlier_build_replays_to_its_pinned_state`; `iroha_data_model/tests/norito_chain_layout.rs` `independent_storage_records_restore_captured_block_wire`. Not run at step 1: `iroha_data_model/examples/block_archive.rs` `verifies_historical_records_and_rejects_gaps` (needs `--examples` and `norito/compression`) | series step 1; series step 4 moves it again: replay writes controller records, charges record gas and the World gains a table (drafted, not yet measured) | the ignored `capture_pinned_first_release_history` in the same file; the regeneration commit records the new `history_sha256` (the section 9.1 declaration) |
+| `fixtures/core/first_release_history/` and its manifest | Core replays the signed genesis and two certified successors in `pinned_history_of_an_earlier_build_replays_to_its_pinned_state`. The data model restores each signed wire in `independent_storage_records_restore_captured_block_wire` and checks archive continuity in `verifies_historical_records_and_rejects_gaps`. | The witness and account commitment change the signed frames and World root. | `capture_pinned_first_release_history` produced the four-validator test history. The manifest and `first_release_history_cutover.json` pin its `history_sha256`. |
 | The release wire identity, `release_identity::wire_schema_hash`, pinned as `6dd75f60…` | `iroha_core` `snapshot/byte_accounting_tests.rs` `snapshot_accounting_keeps_release_wire_and_abi_pins` and `state/trigger_lifecycle_tests.rs` `lifecycle_compact_wire_identity_and_unchanged_ivm_abi` | already red at HEAD, independently of this cutover (it computes `20f46b…`); series step 1 moves it again (`db734b…`), series step 2 again (block roots contain `SealedCommitment` entrypoints), and series step 4 again if `NewAccount` is reachable from the block root's schema through `InstructionBox`, which the printed value shows (drafted, not yet measured) | none: both tests print the computed value, which is re-pinned by hand in step 5's compile phase, re-derived at integration because it depends on the whole tree (section 9.4), and again in phase 4 |
 | `iroha_core/tests/fixtures/sorafs_pin_registry/snapshot.json` (I105 account literals in its alias, manifest and order records, and finalized block hashes) | `iroha_core` `iroha_core_group_04` `pin_registry::pin_registry_snapshot_matches_fixture` | already red before the series, independently of this cutover: the test chain's genesis signs `default_genesis_confidential_policy_hash`, whose SCCP input gained `ton_testnet` in f3bebe5cdd. Its account literals move again at the flip, so it is regenerated once, in phase 4 | the same test with `UPDATE_FIXTURES=1` (`--features iroha-core-tests`), which writes the file and then fails |
-| `iroha_core/tests/fixtures/taira_world_continuity/genesis.block.nrt` (historical signed bytes, never rewritten) | `iroha_core` `state/world_state_accumulator_tests.rs` `retired_schema_genesis_does_not_bind_the_current_empty_world`, which now fails at decode, before the property it tests; `iroha_data_model/tests/norito_chain_layout.rs` `independent_storage_records_restore_captured_block_wire` | series step 1 | none: the bytes are history and are not regenerated. Phase 4 resolves the readers (open item 34; provisional ruling: delete the test) |
+| `iroha_core/tests/fixtures/taira_world_continuity/genesis.block.nrt` | Historical signed bytes retained as evidence. No test or benchmark reads this file. | series step 1 | No regeneration. Section 11, item 34(c) retires the readers. |
 | `specs/references/schema.json` | `scripts/tests/consistency.sh` `check_schema` | series step 1, closed on main by the owner's merge `561cb12646`, which wrote the step 1 types into the file (`SignedTransaction.authority_witness`, `MultisigSignature.member`, `AuthorityWitness`, `AuthorityWitnessPolicy`, `AuthorityWitnessMember`; predicted green, `kagami` was not run); series step 2 moves it again (`SignedQuery` and `SignedSealedTransactionCommitment` gain a field), series step 3 again (the section 6.2 types that gain a key or policy, which its drafts edit by hand and only the generator confirms), and series step 4 again (`NewAccount`, `MultisigSpec`, `MultisigAccountState`, eight new `AccountAdmissionError` variants and `FindError::AccountController`), and series step 6 again (the `FindAccountController` query, section 6.3) (steps 3, 4 and 6 drafted, not yet measured) | `kagami advanced schema` |
 | `iroha_data_model/tests/fixtures/query_manual_identity_frames.json`, the signed-query rows, and its SHA-256 in `public_frame_owner_identities.md` (which no test checks) | `tests/manual_frame_identity/query_time.rs` `public_query_and_time_frames_match_capture` | series step 2. Step 2 turns no client test red: no client-crate test checks a step 2 row. Measured in box `low`, on step 2 with B5 and B3 (2026-12-11) and again on main `5e19589ef1` with step 2, B3's lower half and the step 3b client consumers (2026-12-12): the `iroha` library 1,511 passed and 0 failed (on 2026-12-11, 1,418 and 7, the seven step 1 reds of `prepared_transaction_signature_v1.json` that `5e19589ef1` closed); the JavaScript host 251 passed and 2 failed, the two `transaction_codec` reds of the manifest row; the JavaScript codec 135 passed (2026-12-11). The bridge's and the Python binding's step 2 tests run only where `iroha_core` compiles with step 2, in the box that integrates the step 2 commit, because both take `iroha_core` as a dev-dependency | the ignored `capture_current_query_and_time_identity_frames` |
 | `fixtures/queries/contract_artifact_query_v1.json` | C# `ContractArtifactQueryFixtureTests.cs`, its only checker, which compares it with C#'s own codec | series step 6 (the C# codec change); the file is stale from series step 2, which no test detects | `iroha_data_model/examples/contract_artifact_query_fixture.rs` |
@@ -3114,7 +3114,7 @@ the owner; one coordinator ruling is in effect (the selection pins, below).
 | Code and tests for the current chain's one-time certified steps: `iroha_core` `runtime::taira_activation`, `taira_keyed_state`, `taira_parliament_bootstrap`, `sorafs_repair` and the data-model `runtime::taira_*` and `isi::taira_*` with their CLI, irohad rehearsal and campaign counterparts | they act only on the current chain | retire, or keep as history that no test executes (open item 26) |
 | The live-selection reconstruction tests (`this_release_reconstructs_the_selection_taira_runs` in `taira_activation` and `taira_keyed_state`) and the other Taira selection pins (`taira_read_scope::{KEYED_PREDECESSOR, SCOPED_SUCCESSOR}`; 10 CLI and 12 Core tests in all, section 9.1) | they rebuild the current chain's selections from this release's catalog, so they fail from series step 4, which moves the baseline selection from `56c23286…` to `edd6e546…` (measured in box `s4`), not first at the fresh genesis | coordinator ruling (2026-12-11), in effect unless the owner decides open item 26 otherwise: they are expected reds from step 4 with their section 9.1 row, and phase 4 re-derives them from the fresh genesis once it is qualified locally, or retires them there if the owner decides item 26 that way. They are not retired at step 4, which would pre-empt item 26, and step 4's table and layout changes do not ship as release additions to keep the selection still, which would be a compatibility path for a chain the owner has decided to restart |
 | The network-identity gates: `runtime/sorafs_repair.rs` `TAIRA_NETWORK` (today's genesis hash), `taira_activation.rs` `is_taira`, `keyed_state.rs` `is_taira_time_ironwood` | a `NetworkId` is the genesis hash, so they never match the new chain | as the row above |
-| Continuity fixtures and their readers: `iroha_core/tests/fixtures/taira_world_continuity/genesis.block.nrt`, `iroha_data_model/tests/fixtures/taira_20261022_nexus_amx_context_v1.bin` | their readers decode retired-layout account bytes | keep the bytes as history that no test executes; retire or rewrite the readers (open item 34 for the World accumulator's test) |
+| Continuity fixtures `iroha_core/tests/fixtures/taira_world_continuity/genesis.block.nrt` and `iroha_data_model/tests/fixtures/taira_20261022_nexus_amx_context_v1.bin` | The signed history contains retired account layouts. | Preserve both files as evidence. Item 34(c) resolves the genesis readers. Review the Nexus context readers separately. |
 | The baseline record's gates (`runtime/ivm_baseline_and_c10_profiles.md`, phase 4 and step 6: both `taira_activation` reconstruction tests and unchanged `7531b45d…` and `d50c38a8…` goldens) | they cannot hold after the cutover | amend the baseline record |
 | `scripts/taira_constants.py`, `configs/soranexus/taira/explorer.runtime-config.json` and `taira-canary-client.example.toml` (checked by `scripts/tests/taira_public_identity_defaults_test.py`) | they already name an older genesis, `0466da18…`, not today's `4978d0bd…` | update to the new genesis |
 | Pins that hold only the chain id `fc56984b-2be7-431d-840e-21514d1883f0` (`sorafs_repair.rs` `TAIRA_CHAIN`, the BOI tenant registry) | survive only if the fresh genesis keeps the chain id | whether the chain id is kept (open item 25) |
@@ -5186,19 +5186,9 @@ list hold the evidence.
   - Recommended: none recorded.
   - Blocks: nothing in the series.
   - Meanwhile: the batch route keeps today's semantics.
-- **Item 34, the retired-schema genesis test.**
-  - Question: what becomes of
-    `retired_schema_genesis_does_not_bind_the_current_empty_world`
-    (`iroha_core` `state/world_state_accumulator_tests.rs`), whose fixture
-    `genesis.block.nrt` stops decoding at series step 1 (section 9.1).
-  - Options: (a) a regenerated retired-schema fixture; (b) assert the decode
-    refusal as the new reason the bytes do not bind; (c) delete the test with
-    the reader.
-  - Provisional ruling (spec lane, for owner review): (c), in phase 4. The
-    alternative left to the owner is (b); (a) is not available (open item 34
-    below gives the reasons).
-  - Blocks: phase 4's handling of the continuity fixture's readers.
-  - Meanwhile: the test is expected red from series step 1 (section 9.1).
+- **Item 34, the retired-schema genesis test.** Resolved with (c). Preserve
+  the original signed block as evidence and remove its test and benchmark
+  readers. The current certified genesis tests schema binding.
 - **Item 35, runtime-validity census differences (outside the cutover).**
   - Question: how the census and the code are reconciled for Parliament's
     bootstrap purpose and the KAGEMUSHA predecessor-release count.
@@ -5842,42 +5832,15 @@ Decisions and open items in detail
     leaves it unchanged. Options: leave it for the first release, or return
     the index, for example as a per-input outcome body before any dispatch,
     which changes the public API. Owner question, low.
-34. The retired-schema genesis test (found by the Core lane's full run of
-    step 1). `retired_schema_genesis_does_not_bind_the_current_empty_world`
-    decodes Taira's historical genesis block
-    (`iroha_core/tests/fixtures/taira_world_continuity/genesis.block.nrt`,
-    signed bytes that are never rewritten) with the current decoder, checks
-    that its signed parent World root is not the current empty World's root,
-    and re-encodes it byte for byte: a negative control showing that a decoded
-    retired predecessor cannot become a current World root. From series step 1
-    the frame no longer decodes, because `SignedTransaction` carries the
-    witness, so the test fails at decode and never reaches the property.
-    Section 9.2 leaves the readers of this fixture open. Options:
-    - (a) Regenerate a retired-schema fixture. Not available: the fixture's
-      point is that it is the historical signed block. A regenerated one is a
-      newly signed block in the current layout, not a retired predecessor, and
-      writing retired-layout bytes needs a retired encoder, which the
-      first-release rule deletes.
-    - (b) Assert the decode refusal as the new reason the bytes do not bind.
-      That keeps a test that executes the historical bytes. It proves only
-      that the layout changed, which the cutover's own negative vectors
-      (section 10) and the history guard's obsolete-layout rejection tests
-      already pin, by named cause.
-    - (c) Delete the test with the reader in phase 4, keep the bytes as
-      history that no test executes (section 9.2), and drop the fixture from
-      the other readers that decode it (the history loop of
-      `iroha_data_model/tests/norito_chain_layout.rs` and the
-      `iroha_data_model/benches/chain_wire.rs` bench).
-
-    Provisional ruling (spec lane, for owner review): (c). The property the
-    test guards concerns what the World accumulator does with a decoded
-    retired predecessor; once no retired frame decodes, nothing reaches the
-    accumulator, so the property holds by construction and no test can
-    exercise it. `current_certified_genesis_binds_the_current_empty_world`
-    keeps the positive side. The first-release rule (`AGENTS.md`) deletes
-    retired layouts and their readers rather than keeping them. The test is
-    not in the history inventory (`first_release_history_cutover.json`), so
-    deleting it changes no guard entry. The alternative for the owner is (b).
+34. **Resolved with (c).** The original Taira genesis remains signed historical
+    evidence. Its retired transaction layout prevents the current decoder
+    from reaching the predecessor check. The first-release rule retires that
+    reader and its test. The data-model storage test and chain benchmark
+    use the pinned synthetic first-release history from section 9.1.
+    `current_certified_genesis_binds_the_current_empty_world` checks that a
+    freshly signed genesis binds the empty World under the baseline schema.
+    The same empty World under the Ironwood selection must have a different
+    root. The successor must bind the complete finalized World.
 35. Runtime-validity census differences left unrefreshed (facts for the
     owner, no ruling; outside the cutover, listed because Taira's
     qualification touches them). The census commit 534afd3b6d left five
