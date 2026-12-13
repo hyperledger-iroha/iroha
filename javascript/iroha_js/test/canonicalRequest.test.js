@@ -26,7 +26,7 @@ const TEST_NETWORK_ID = NetworkId.fromBytes(Buffer.alloc(32, 0xa5));
 const SHARED_I105_ACCOUNT =
   "soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ";
 const SHARED_CANONICAL_ACCOUNT_HEX =
-  "0x02000120ce7fa46c9dce7ea4b125e2e36bdb63ea33073e7590ac92816ae1e861b7048b03";
+  "0x0401f21f6f4663a7d5537360bbdab215f74258c9461b7ed284a678cf12e5f953624d128951abaa77e534eafebe148a5c3745";
 
 function deterministicKeyPair(seedByte) {
   const privateKey = Buffer.alloc(32, seedByte);
