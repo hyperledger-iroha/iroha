@@ -253,6 +253,45 @@ async fn found(
 }
 
 #[tokio::test]
+async fn prefetch_charges_each_missing_height_and_warm_recovery_reads_nothing() {
+    let _files = FILE_TESTS.acquire().await.unwrap();
+    for gap in [1_u64, 4, 16] {
+        let target = 2 + gap;
+        let fixture = Fixture::new(target);
+        let ledger = fixture.reopen();
+        ledger.begin_call(2).unwrap();
+        found(&ledger, FinalityPhase::Register, fixture.register, 2).await;
+        drop(ledger);
+        fixture.reads.lock().unwrap().clear();
+        let ledger = fixture.reopen();
+        ledger.begin_call(usize::try_from(gap).unwrap()).unwrap();
+        let started = std::time::Instant::now();
+        let (block, execution) =
+            found(&ledger, FinalityPhase::Finalize, fixture.success, target).await;
+        let cold = started.elapsed();
+        assert_eq!(block.height(), target);
+        assert!(execution.result().is_ok());
+        drop(ledger);
+        let ledger = fixture.reopen();
+        ledger.begin_call(0).unwrap();
+        let started = std::time::Instant::now();
+        let (saved, execution) =
+            found(&ledger, FinalityPhase::Finalize, fixture.success, target).await;
+        let warm = started.elapsed();
+        assert_eq!(saved.height(), target);
+        assert!(execution.result().is_ok());
+        let mut reads = fixture.reads.lock().unwrap().clone();
+        reads.sort_unstable();
+        assert_eq!(reads, (3..=target).collect::<Vec<_>>());
+        eprintln!(
+            "finality_gap={gap} cold_ns={} warm_ns={}",
+            cold.as_nanos(),
+            warm.as_nanos()
+        );
+    }
+}
+
+#[tokio::test]
 async fn cold_prefix_exceeds_one_call_budget_and_keeps_register_beyond_retention() {
     let _files = FILE_TESTS.acquire().await.unwrap();
     let fixture = Fixture::new(70);

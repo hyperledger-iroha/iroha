@@ -3373,6 +3373,15 @@ impl Client {
         request: &PrivateSettlementLegUploadRequestV1,
     ) -> Result<PrivateSettlementLegUploadResponseV1> {
         validate_private_settlement_endpoint_v1(endpoint)?;
+        let body = self.encode_private_settlement_upload_v1(request)?;
+        self.send_private_settlement_upload_v1(endpoint, request, &body)
+    }
+
+    // These checks depend only on the original sponsor and leg, never the destination.
+    fn encode_private_settlement_upload_v1(
+        &self,
+        request: &PrivateSettlementLegUploadRequestV1,
+    ) -> Result<Vec<u8>> {
         request
             .manifest
             .validate()
@@ -3391,12 +3400,21 @@ impl Client {
                 "private-settlement leg upload requires the manifest sponsor"
             ));
         }
-        let body = norito::json::to_vec(request)
-            .wrap_err("failed to encode private-settlement leg upload")?;
+        norito::json::to_vec(request).wrap_err("failed to encode private-settlement leg upload")
+    }
+
+    // Both callers validate endpoints before preparing the body. Each attempt still signs
+    // its own URL and checks the reply against the leg that supplied these exact bytes.
+    fn send_private_settlement_upload_v1(
+        &self,
+        endpoint: &Url,
+        request: &PrivateSettlementLegUploadRequestV1,
+        body: &[u8],
+    ) -> Result<PrivateSettlementLegUploadResponseV1> {
         let url = join_torii_url(endpoint, "v1/nexus/private-settlements/legs");
         let response = self.send_private_settlement_builder_v1(|| {
             Ok(self
-                .account_signed_request(HttpMethod::POST, url.clone(), body.clone())?
+                .account_signed_request(HttpMethod::POST, url.clone(), body.to_vec())?
                 .header("Content-Type", APPLICATION_JSON)
                 .header("Accept", APPLICATION_JSON))
         })?;
@@ -3604,17 +3622,23 @@ impl Client {
                 &certificates[leg],
                 &committee_endpoints[leg],
             );
+            if members.is_some_and(|uploads| uploads.members.is_empty()) {
+                return Ok(());
+            }
             let request = PrivateSettlementLegUploadRequestV1 {
                 manifest: final_manifest.clone(),
                 audit_policy: material.audit_policy.clone(),
                 committee_authority: material.committee_authority.clone(),
                 payload: material.payload_with_certificate(certificate.clone()),
             };
+            // Rehydration restores the same original material. It never changes the
+            // final certificate or sponsor, so even a second attempt uses these bytes.
+            let body = self.encode_private_settlement_upload_v1(&request)?;
             let upload = |index: usize| {
                 answers.record(
                     selected,
                     index,
-                    self.upload_private_settlement_leg_to_v1(&endpoints[index], &request),
+                    self.send_private_settlement_upload_v1(&endpoints[index], &request, &body),
                 )
             };
             if let Some(uploads) = members {

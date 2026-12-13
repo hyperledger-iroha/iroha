@@ -34,7 +34,7 @@ python scripts/windows_native_consumers.py --group core --group services
 | `core` | Kura recovery, FASTPQ, archives, streaming snapshots, shard journals, Sumeragi artifact reads, geometry, pipeline, membership, private settlement and ISO storage |
 | `cli` | Transaction, billing and Taikai output, key and token custody, release inputs, deployment, host command availability, Inrou and Soracloud bundle replacement |
 | `network` | TestNetwork release selection, retained programs, port leases, process lifetime and peer shutdown |
-| `services` | Torii webhook, compliance, attachment removal, Taikai publication, ISO and Strict sidecar startup, daemon credentials and signing, full telemetry library with event and developer output |
+| `services` | Torii webhook, compliance, attachment removal, Taikai publication, ISO and Strict sidecar startup, daemon credentials, signing and stdin shutdown, full telemetry library with event and developer output |
 | `sccp` | Wallet journals, keys and private RPC headers |
 | `sdk` | JavaScript host private-file tests in the Rust library |
 | `sorafs` | CAR, manifest builder, fetch, moderation, optional QUIC bridge, CLI, Node and pin workflows |
@@ -49,6 +49,15 @@ version of the Windows Kubo 0.42.0 distribution and requires both real
 publication, restart and tamper tests to pass. Full service, independent
 artifact trust, installed SDKs, four shipping executables and physical crash
 recovery require their own evidence.
+
+The Windows package checks run under native Python and Git Bash. The
+[release file owner](../../scripts/release_artifact_windows.py) keeps the
+NTFS directory chain and the original file open through each read. A new
+output has a protected DACL. Only the owner can write. Mode `0600` creates
+a private receipt, `0644` adds public read access and `0755` adds public
+read and execute access for an `.exe`. Failure cleanup uses the creator
+handle. The Windows owner checks actual execute access and rejects unsafe
+write grants on the input, its release root and the intervening directories.
 
 ## December 2026 component checks
 
@@ -187,10 +196,23 @@ child with exit code 259. Each suite excludes its helper from the pass count
 and requires the parent test to exercise it. Direct attempts to run either
 helper without its parent fixture failed as required.
 The full Torii and TestNetwork test targets remain separate requirements.
-The consumer runner passed 35 tests on each host. It rejects a filtered CAR
+The consumer runner passed 40 tests on each host. It rejects a filtered CAR
 run even when all 38 required Windows cases are present. A native Git checkout
 of the 15 longest tracked paths under a deep NTFS directory reproduced
 `Filename too long`. With `core.longpaths=true`, all 15 matched the source bytes.
+
+Ten native release-file checks passed, including competing writers,
+directory replacement, NTFS junctions, hard links, public write grants,
+drive-relative paths and cleanup after a failed directory sync or descriptor
+allocation. Command capture waits for final validation of the original and
+the private image before publishing output. Git Bash and Windows Python 3.12.10
+packaged an MSVC executable fixture twice. Both runs captured the expected
+help, advert and bundle output. The archives, manifests and checksums
+matched byte for byte, including binary and header contents and tar metadata.
+The SoraFS candidate packager passed 30 checks on Windows using native PE
+fixtures. Two symlink fixtures failed with error 1314. All 27 applicable
+Linux controls passed. These tests exercise unsigned staging and replay.
+Shipping binaries and a signed aggregate manifest remain required.
 
 The native source-delivery helper passed eight tests. The five delivery suites
 using that executable and Windows CPython 3.12.10 passed 83 tests with six

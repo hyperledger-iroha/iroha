@@ -42,7 +42,7 @@ from urllib import request as urllib_request
 _SCRIPT_DIRECTORY = Path(os.path.abspath(__file__)).parent
 _MAX_BOOTSTRAP_MODULE_BYTES = 2 * 1024 * 1024
 _BOOTSTRAP_RELEASE_MODULE_SHA256 = {
-    "release_artifact_contract": "a0143a2face0572687547600736ed98a6b7d9d8c87b98b7da2f318390b1cecfe",
+    "release_artifact_contract": "6210cb7f51dc1c6c4975d531de12a03dcf61bb01ccaf666121860f303f9aea8c",
     "release_manifest_signing": "528d7e145be55ac512d2a9bb9269347b7ab5326963e3abc255bed80b2ebc9fb4",
     "publish_plan": "a9d15abb6eaea794f4c8fa27283667b5d75165fee60cd081a1373dab00257d70",
     # This source owns the reviewed surface seal. Its one literal digest is

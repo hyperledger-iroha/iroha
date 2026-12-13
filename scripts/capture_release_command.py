@@ -11,6 +11,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+from contextlib import ExitStack
 from pathlib import Path
 
 from release_artifact_contract import (
@@ -18,6 +19,7 @@ from release_artifact_contract import (
     exclusive_write_bytes,
     stable_hash_path,
     stable_hash_relative,
+    stable_open_relative,
     stable_read_relative,
 )
 
@@ -302,9 +304,10 @@ def main() -> int:
         with tempfile.TemporaryDirectory(
             prefix="iroha-release-command.",
             dir=temp_parent,
-        ) as private_directory_raw:
+        ) as private_directory_raw, ExitStack() as retained:
             private_executable = (
-                Path(private_directory_raw) / "release-executable"
+                Path(private_directory_raw)
+                / ("release-executable.exe" if os.name == "nt" else "release-executable")
             )
             exclusive_write_bytes(
                 private_executable,
@@ -316,6 +319,13 @@ def main() -> int:
                 raise ReleaseArtifactError(
                     "private release executable digest mismatch"
                 )
+            if os.name == "nt":
+                # Keep both Windows images locked against writes and
+                # replacement until the child exits and both digests rejoin.
+                retained.enter_context(stable_open_relative(root, relative, expected=before))
+                retained.enter_context(stable_open_relative(
+                    private_executable.parent, private_executable.name, expected=private_before,
+                ))
             command_environment = os.environ.copy()
             command_environment[
                 "IROHA_RELEASE_ORIGINAL_EXECUTABLE_ROOT"
@@ -354,7 +364,8 @@ def main() -> int:
                     expected_generated_at=expected_generated_at,
                     required_telemetry_tags=required_tags,
                 )
-            exclusive_write_bytes(Path(args.output), captured)
+        # Both retained images must pass their final checks before publication.
+        exclusive_write_bytes(Path(args.output), captured)
     except (OSError, ReleaseArtifactError, subprocess.SubprocessError) as exc:
         print(f"release command capture error: {exc}", file=sys.stderr)
         return 1

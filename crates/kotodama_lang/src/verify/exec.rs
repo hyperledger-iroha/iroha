@@ -136,6 +136,9 @@ pub(super) enum Failure {
     },
     /// The operation faults.
     Fault(String),
+    /// An imported call may propagate a nominal child rejection. Require the
+    /// same invocation on a matching failure, even if neither path returns.
+    NestedCall { binding: Vec<u8>, inputs: Vec<Poly> },
 }
 
 /// A condition without which an exact execution does not continue.
@@ -199,6 +202,12 @@ pub(super) struct Machine<'p> {
     /// Execute what the program does instead of what its specification says about it: calls are
     /// unfolded, loops unrolled, and anything with more than one possible result is refused.
     exact: bool,
+    /// In the last bytecode enumeration pass, also combine complementary
+    /// private exits with different arithmetic facts or state updates.
+    pub(super) join_exits: bool,
+    /// Keep decisions on state-changing value returns explicit while the
+    /// bytecode runner records deductions made at arithmetic branches.
+    pub(super) guarded_returns: bool,
     /// Conditions met by exact execution, in order.
     pub(super) checks: Vec<Check>,
     /// Handle of the next list this machine allocates.
@@ -238,6 +247,8 @@ impl<'p> Machine<'p> {
             observed,
             call_depth: 0,
             exact: false,
+            join_exits: false,
+            guarded_returns: false,
             checks: Vec::new(),
             next_list: 0,
             list_mutators: lists::functions_calling(program, &lists::mutates_receiver),
@@ -1254,15 +1265,13 @@ impl<'p> Machine<'p> {
                 }
                 out
             }
-            ExprKind::NumericTryCast { .. } if self.exact => {
-                return Err(Unsupported::new(
-                    "a recoverable numeric conversion is not compared with bytecode",
-                ));
-            }
             ExprKind::NumericTryCast { expr: inner } => {
                 let Type::Result(target, error) = resolve_struct_type(&expr.ty) else {
                     return Err(Unsupported::new("a recoverable cast without a Result type"));
                 };
+                if *target != Type::Quantity || !matches!(inner.ty, Type::Int | Type::Decimal) {
+                    return Err(Unsupported::new("an unmodelled recoverable conversion"));
+                }
                 let mut out = Vec::new();
                 for (state, value) in self.eval(state, inner)? {
                     let units = self.to_units(&inner.ty, value.scalar()?);
@@ -1278,7 +1287,6 @@ impl<'p> Machine<'p> {
                         .find(|variant| variant.name == "NegativeQuantity")
                         .ok_or_else(|| Unsupported::new("an unknown numeric error"))?;
                     let error = Value::Scalar(Poly::int(i64::from(negative.code)));
-                    let _ = &target;
                     out.push((
                         state,
                         Value::Result {
@@ -2006,9 +2014,33 @@ impl<'p> Machine<'p> {
     ) -> Modelled<Outcomes> {
         match target {
             CallTarget::User(name) => self.user_call(state, name, args, order),
-            CallTarget::Contract(_) if self.exact => Err(Unsupported::new(
-                "a call to another seiyaku is not compared with bytecode",
-            )),
+            CallTarget::Contract(method) if self.exact => {
+                let signature = builtins::call_signature(method)
+                    .ok_or_else(|| Unsupported::new("a nested call outside the flat ABI"))?;
+                if expr.ty != signature.result
+                    || args.len() != signature.arguments.len() + 1
+                    || args[1..]
+                        .iter()
+                        .zip(&signature.arguments)
+                        .any(|(arg, ty)| &arg.ty != ty)
+                {
+                    return Err(Unsupported::new("a nested call with a different signature"));
+                }
+                let ordered: Vec<_> = order.iter().map(|i| &args[*i]).collect();
+                let mut out = Vec::new();
+                for (mut state, values) in self.eval_all(state, &ordered)? {
+                    // Evaluate named expressions in source order, then compare
+                    // the table in declared parameter order, receiver first.
+                    let mut slots = vec![Value::Unit; args.len()];
+                    for (&slot, value) in order.iter().zip(values) {
+                        slots[slot] = value;
+                    }
+                    slots[0].scalar()?;
+                    let value = builtins::nested_call(self, &mut state, &signature, &slots)?;
+                    out.push((state, value));
+                }
+                Ok(out)
+            }
             CallTarget::Contract(method) => {
                 let ordered: Vec<&TypedExpr> = order.iter().map(|index| &args[*index]).collect();
                 let view = builtins::is_view_method(method);
@@ -2191,7 +2223,69 @@ impl<'p> Machine<'p> {
         let mut outcomes = self.returns.pop().unwrap_or_default();
         self.call_depth -= 1;
         outcomes.extend(tail?);
+        // A private scalar selector can return early from one arm and
+        // fall through the other. Collapse exactly complementary final
+        // decisions only when *all* remaining state agrees, including
+        // commit conditions and pending effects. Fault checks already
+        // carry their own prefixes and are not combined here.
+        if self.exact
+            && let [(a, Value::Scalar(x)), (b, Value::Scalar(y))] = outcomes.as_slice()
+            && let (Some((&yes, left)), Some((&no, right))) =
+                (a.path.split_last(), b.path.split_last())
+            && self.arena.not(yes) == no
+            && left == right
+        {
+            let mut a = a.clone();
+            let mut b = b.clone();
+            a.path.pop();
+            b.path.pop();
+            if a == b {
+                let selected = self.arena.ite(yes, x.clone(), y.clone());
+                return Ok(vec![(a, Value::Scalar(selected))]);
+            }
+        }
+        if self.exact && self.join_exits && outcomes.len() <= 32 {
+            self.join_private_exits(&mut outcomes);
+        }
         Self::limit(outcomes)
+    }
+
+    /// Replace disjoint outcomes by their guarded union. A common prefix
+    /// alone is insufficient: the first different facts must be opposites.
+    /// Suffix constraints still apply on their own arms, and fault checks
+    /// retain their original prefixes. Prefer the last (deepest) exits.
+    fn join_private_exits(&mut self, outcomes: &mut Outcomes) {
+        'again: while outcomes.len() > 1 {
+            for i in (0..outcomes.len() - 1).rev() {
+                let (a, x) = &outcomes[i];
+                for j in (i + 1..outcomes.len()).rev() {
+                    let (b, y) = &outcomes[j];
+                    let Some(pos) = a.path.iter().zip(&b.path).position(|(p, q)| p != q) else {
+                        continue;
+                    };
+                    let guard = a.path[pos];
+                    if self.arena.not(guard) != b.path[pos]
+                        || (self.guarded_returns
+                            && !matches!(x, Value::Unit)
+                            && a.durable != b.durable)
+                        || a.handles != b.handles
+                        || a.commit != b.commit
+                        || a.durable.ledger != b.durable.ledger
+                    {
+                        continue;
+                    }
+                    if let Ok(value) = Value::ite(&mut self.arena, guard, x, y)
+                        && let Ok(state) =
+                            State::merge(&mut self.arena, guard, (pos, a.commit.len()), a, b)
+                    {
+                        outcomes.remove(j);
+                        outcomes[i] = (state, value);
+                        continue 'again;
+                    }
+                }
+            }
+            break;
+        }
     }
 
     /// Use a private function through its clauses.
@@ -2434,6 +2528,9 @@ impl<'p> Machine<'p> {
                     .map(|(state, _)| (state, Value::Unit))
                     .collect())
             }
+            // The receiver is its address. The authenticated call binding
+            // carries the type and ordinal independently of the address.
+            I::ContractAt if self.exact && args.len() == 1 => self.eval(state, &args[0]),
             I::ContractAt => {
                 let exprs: Vec<&TypedExpr> = args.iter().collect();
                 self.opaque_call(state, "contract_at", &exprs, &expr.ty)
@@ -2658,15 +2755,26 @@ impl<'p> Machine<'p> {
                     let map = state.map(&name)?.clone();
                     let (some, payload) = map.get(&mut self.arena, &parts, &mut facts)?;
                     state.path.extend(facts);
-                    let mut removed = map.remove(&mut self.arena, &parts);
-                    // Removing an absent key changes nothing, so it leaves no position a scan
-                    // would meet either.
-                    removed.positions = match self.known(&state.path, some) {
-                        Some(true) => removed.positions,
-                        Some(false) => map.positions.clone(),
-                        None => self
-                            .arena
-                            .ite(some, removed.positions, map.positions.clone()),
+                    // An absent key already has zero presence and zero
+                    // payload. Keep the original map as well as its scan
+                    // positions when the current path decides absence.
+                    let removed = match self.known(&state.path, some) {
+                        Some(false) => map.clone(),
+                        Some(true) => map.remove(&mut self.arena, &parts),
+                        // The compiler issues a delete only on membership.
+                        // Select the entire map, including the scan position,
+                        // so later reads see precisely that branch's state.
+                        None if self.exact => {
+                            let removed = map.remove(&mut self.arena, &parts);
+                            super::state::SymMap::ite(&mut self.arena, some, &removed, &map)
+                        }
+                        None => {
+                            let mut removed = map.remove(&mut self.arena, &parts);
+                            removed.positions =
+                                self.arena
+                                    .ite(some, removed.positions, map.positions.clone());
+                            removed
+                        }
                     };
                     let durable = state.durable_name(&name);
                     state.durable.maps.insert(durable, removed);
@@ -2708,7 +2816,19 @@ pub(super) fn decided(arena: &Arena, path: &[FormulaId], formula: FormulaId) -> 
             return Some(true);
         }
         match arena.formula(fact) {
-            FormulaNode::And(parts) => pending.extend(parts.iter().copied()),
+            FormulaNode::And(parts) => {
+                pending.extend(parts.iter().copied());
+                // ite(g, b, false) is (¬g ∨ b) ∧ g. After deciding g,
+                // short-circuit evaluation may ask for b alone. Both
+                // premises must be present in this very conjunction.
+                if let [clause, guard] = parts.as_slice()
+                    && let FormulaNode::Or(terms) = arena.formula(*clause)
+                    && let [negative, consequent] = terms.as_slice()
+                    && matches!(arena.formula(*negative), FormulaNode::Not(g) if g == guard)
+                {
+                    pending.push(*consequent);
+                }
+            }
             FormulaNode::Not(inner) if *inner == formula => return Some(false),
             FormulaNode::Not(inner) if is_atom(arena, *inner) => {
                 decisions.insert(*inner, false);

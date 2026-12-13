@@ -159,7 +159,9 @@ integration targets. Deployment authenticates signed genesis on a larger
 Windows worker stack. Signed moderation records accommodate ML-DSA-87 within
 the existing byte budgets. The full telemetry library passes with exclusive
 private Windows developer output and partial-record recovery. Final-source
-selected Linux TestNetwork owners pass. Shipping pack,
+selected Linux TestNetwork owners pass. Windows CLI packaging reproduces the
+archive, manifest and checksums from an MSVC fixture. Two SoraFS candidate
+symlink checks require privilege that this host lacks. Shipping binaries,
 deployment and release qualification remain open under the
 [reliability goals](specs/sorafs/first_release_reliability_goals.md) and
 [closure ledger](specs/sorafs/v1_closure_ledger.md).
