@@ -773,7 +773,7 @@ def test_only_network_xor_quantities_are_paid() -> None:
     def only(amount):
         return tool.build_table([burn(1, literal("R1"), amount=amount)], [], H, [], [], inventory=NO_D_AT_H)["rows"][0]
 
-    for amount in ("0.000000001", "1.123456789", "123456789012345678901234567890", "0"):
+    for amount in ("0.000000001", "1.123456789", "123456789012345678901234567890"):
         assert only(amount)["payable"] is True and only(amount)["amount"] == amount, amount
     for amount, scale in (("0.0000000001", 10), ("1.1234567891", 10), ("0.000000000000000001", 18)):
         reviewed = only(amount)
@@ -785,6 +785,26 @@ def test_only_network_xor_quantities_are_paid() -> None:
     # The block and the burn count come first, as in the adoption import.
     early = {**burn(1, literal("R1"), amount="0.0000000001"), "block": tool.RESERVATION_START_BLOCK - 1}
     assert tool.build_table([early], [], H, [], [], inventory=NO_D_AT_H)["rows"][0]["review_code"] == "before_reservation_start"
+
+
+@pytest.mark.parametrize("amount", ["0", "000", "00.0000000000", "0." + "0" * 28])
+def test_zero_burn_is_reviewed_with_its_original_amount(amount) -> None:
+    burns = [burn(1, literal("R1"), amount=amount),
+             burn(2, VECTORS["V1"]["i105"]["sora"], version=2, amount=amount)]
+    table = tool.build_table(burns, [], H, [], [], inventory=NO_D_AT_H)
+    assert table["payable_rows"] == 0
+    for reviewed in table["rows"]:
+        assert reviewed["amount"] == amount
+        assert reviewed["review_code"] == "zero_amount"
+        assert "new_recipient" not in reviewed
+        assert not reviewed["payable"] and not reviewed["consumed"]
+
+    # Keep the exact burn in the audit even if an applied mint disagrees.
+    paid = claim("m", tx(1), literal("R1"), amount="0.000000001")
+    audit = tool.build_table(burns, [paid], H, [], [], inventory=NO_D_AT_H)
+    assert row(audit, 1)["consumed"] and not row(audit, 1)["payable"]
+    assert row(audit, 1)["review_code"] == "zero_amount"
+    assert [entry["burn_amount"] for entry in audit["amount_mismatches"]] == [amount]
 
 
 def test_the_consumed_lookup_is_a_set(monkeypatch) -> None:
@@ -826,6 +846,7 @@ def test_burn_row_pins_are_independent_of_the_generator() -> None:
         [(20, 0, "1", False), (21, 0, "1", False)],
         [(22, 0, "1", False)],
         [(23, 0, "1", False)],
+        [(24, 0, "0", False), (25, 0, "0", False)],
     ]
     assert [case["case_id"] for case in cases] == [f"B{i}" for i in range(1, len(expected) + 1)]
     for case, answers in zip(cases, expected):

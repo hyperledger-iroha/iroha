@@ -52,25 +52,33 @@ impl FinalizedHeads {
     }
 }
 
-/// The operator's current reservation record for this exact normalized hash.
+/// The operator's current reservation record for this network and normalized
+/// burn. Every new hold increments a durable, nonzero generation. Releasing
+/// that hold retains its generation. A later hold must never reuse it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Reservation {
     /// Neither previously reserved nor currently held.
     Free,
-    /// Outstanding, ambiguous, or not reconciled.
-    Held,
-    /// Independently reconciled release of a historical hold. The digest
-    /// identifies the operator's authenticated release evidence.
-    Released(Digest),
+    /// Latest authenticated hold, including its resolution when available.
+    Recorded {
+        /// Generation of this hold, starting at one.
+        generation: u64,
+        /// Verified release binding network, burn and generation. An absent
+        /// proof means the hold remains active.
+        release_proof: Option<Digest>,
+    },
 }
 
 /// An actual execution outcome from the verified Minamoto prefix after H.
-/// The signed transaction is rechecked locally, including the issuer,
-/// exact instruction, network, metadata, amount and signed expiry.
+/// Every receipt must name the signed intent committed at this height.
+/// Only applied outcomes prove payment and must match every issuance field.
+/// Rejections are audited even if an unrelated account attempted the claim.
 #[derive(Clone, Debug)]
 pub struct MintReceipt {
     /// Certified Minamoto block height.
     pub height: u64,
+    /// Entrypoint ID from the certified block, independent of the supplied envelope.
+    pub transaction_id: Digest,
     /// Original executed transaction including its authorization proof.
     pub transaction: SignedTransaction,
     /// Certified execution status of this transaction.
@@ -82,6 +90,14 @@ pub struct MintReceipt {
 struct Execution {
     height: u64,
     applied: bool,
+    // The entrypoint ID excludes authorization. Preserve the exact signed
+    // envelope too, so a proof substitution cannot release a reservation.
+    envelope: Digest,
+}
+
+struct TransactionIdentity {
+    intent: Digest,
+    envelope: Digest,
 }
 
 /// Exhaustive evidence for one SORA 2 hash in a verified pair of prefixes.
@@ -94,12 +110,85 @@ pub struct HistoryView {
     pub receipts: Vec<MintReceipt>,
     /// The issuing application's imported hold status, excluding this journal.
     pub reservation: Reservation,
+    /// Last envelope durably reserved for this network and normalized burn
+    /// across *all* issuers. Retain even a rejected or expired envelope until
+    /// an authenticated replacement. Absence requires a complete shared read.
+    pub pending_submission: Option<Vec<u8>>,
+}
+
+/// The only evidence permitting replacement of a reserved envelope.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Supersession {
+    /// Certified rejection of the exact prior signed envelope at this height.
+    Rejected(u64),
+    /// Signed exclusive deadline. The complete certified history through
+    /// deadline minus one contains no applied payment.
+    Expired(u64),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Disposition {
+    Live,
+    Held,
+    Replace(Supersession),
+}
+
+impl TransactionIdentity {
+    fn disposition(
+        &self,
+        seen: &BTreeMap<Digest, Execution>,
+        height: u64,
+        expiry: u64,
+    ) -> Disposition {
+        let outcome = seen.get(&self.intent);
+        if let Some(rejected) = outcome
+            && !rejected.applied
+            && rejected.envelope == self.envelope
+        {
+            return Disposition::Replace(Supersession::Rejected(rejected.height));
+        }
+        if height.saturating_add(1) >= expiry {
+            // The certified prefix includes the last possible execution height.
+            return Disposition::Replace(Supersession::Expired(expiry));
+        }
+        if outcome.is_some() {
+            // A different witness over the same intent cannot retire our envelope.
+            return Disposition::Held;
+        }
+        Disposition::Live
+    }
+}
+
+/// Atomic comparison and reservation in the operator's shared payment store.
+/// The key is always (network, burn), independent of the issuer, approval,
+/// claimant, authorization proof or local journal directory.
+#[derive(Clone, Copy, Debug)]
+#[non_exhaustive]
+pub struct SubmissionRequest<'a> {
+    /// Pinned lineage including the exact network.
+    pub anchor: FreezeAnchor,
+    /// Governance-approved recipient inventory digest.
+    pub approval: Digest,
+    /// Exact certified tips for the expected reservation and payment history.
+    pub heads: FinalizedHeads,
+    /// Normalized source transaction.
+    pub burn: Sora2TxHash,
+    /// Authenticated imported hold or release status checked at these tips.
+    pub reservation: Reservation,
+    /// Exact shared bytes observed in [`HistoryView`], or verified absence.
+    pub expected: Option<&'a [u8]>,
+    /// Required exactly when replacing different shared bytes.
+    pub supersession: Option<Supersession>,
+    /// Canonical signed bytes to reserve or reconfirm for retransmission.
+    pub signed: &'a [u8],
 }
 
 /// Trusted boundary to the operator's authenticated history readers. Implementors
 /// must check finality, network, descent from both pinned heads and completeness
 /// through current certified tips. An issuer signature alone proves none of these.
-/// The reader also authenticates each release for this hash, including
+/// The reader also authenticates the complete hold/release sequence for
+/// this hash, including changes missed by a disconnected issuer. A release
+/// must bind the latest hold generation and establish the
 /// absence of a pending or completed payment in the operator database and
 /// archived predecessor histories. Honor every authenticated recovery hold
 /// until its operator-approved recipient evidence is verified. Never infer a
@@ -116,6 +205,22 @@ pub trait CertifiedHistory {
         previous: FinalizedHeads,
         burn: Sora2TxHash,
     ) -> Result<HistoryView, ServiceError>;
+
+    /// Atomically compare the active approval, lineage, certified tips,
+    /// payment exclusions (including the hold generation and release proof)
+    /// and exact expected envelope with the authoritative
+    /// state. Refuse a competing change, an applied payment, a hold or any
+    /// unverified supersession. Commit the signed bytes durably before
+    /// returning those exact bytes, including on identical retries.
+    ///
+    /// All issuer instances must serialize on the same (network, burn) row.
+    /// Preserve prior reservations and certified outcomes for audit. Never
+    /// submit a transaction here or clear a row on timeout or transport loss.
+    ///
+    /// # Errors
+    /// Return an error on a stale read, ambiguity, or failure to establish
+    /// durable exclusivity. The issuer recovers with a new verified read.
+    fn reserve_submission(&self, request: SubmissionRequest<'_>) -> Result<Vec<u8>, ServiceError>;
 }
 
 /// The only permitted action after processing a claim request.
@@ -141,10 +246,15 @@ struct Entry {
     // post-cutoff burn on its first observation.
     later_burn: Option<Digest>,
     observed_through: u64,
-    held: bool,
+    // Generation zero means we have never observed an operator hold. A
+    // generation without its own release evidence is still outstanding.
+    hold_generation: u64,
+    releases: BTreeMap<u64, Digest>,
     signed: Vec<u8>,
+    // A local draft may lose the shared compare-and-set race. A confirmed
+    // envelope may only be displaced by independent terminal evidence.
+    confirmed: bool,
     outcomes: BTreeMap<Digest, Execution>,
-    release: Option<Digest>,
 }
 
 #[derive(Debug, Encode, Decode, norito::NoritoSchema)]
@@ -164,27 +274,48 @@ impl Entry {
         frozen_hold: bool,
     ) -> Result<bool, ServiceError> {
         match reservation {
-            Reservation::Held => {
-                self.held = true;
-                Ok(true)
-            }
-            Reservation::Free => Ok(frozen_hold || self.held || self.release.is_some()),
-            Reservation::Released(proof) => {
-                // A release must be stable across retries. If a new hold
-                // intervenes, the previous release cannot clear it.
-                if proof == [0; 32] || self.release.is_some_and(|old| (old == proof) == self.held) {
+            Reservation::Recorded {
+                generation,
+                release_proof: None,
+            } => {
+                if generation == 0
+                    || generation < self.hold_generation
+                    || self.releases.contains_key(&generation)
+                {
                     return Err(ServiceError::Evidence);
                 }
-                self.held = false;
-                self.release = Some(proof);
+                self.hold_generation = generation;
+                Ok(true)
+            }
+            Reservation::Free => Ok(frozen_hold || self.hold_generation != 0),
+            Reservation::Recorded {
+                generation,
+                release_proof: Some(proof),
+            } => {
+                if generation == 0 || generation < self.hold_generation || proof == [0; 32] {
+                    return Err(ServiceError::Evidence);
+                }
+                // A restart may skip whole hold/release cycles. Require a
+                // stable proof per generation and never recycle old evidence.
+                if let Some(previous) = self.releases.get(&generation) {
+                    if previous != &proof {
+                        return Err(ServiceError::Evidence);
+                    }
+                } else {
+                    if self.releases.values().any(|old| *old == proof) {
+                        return Err(ServiceError::Evidence);
+                    }
+                    self.releases.insert(generation, proof);
+                }
+                self.hold_generation = generation;
                 Ok(false)
             }
         }
     }
 }
 
-/// A single local issuer. Every operation locks the stable lock file and
-/// reloads the last complete journal, including when another process issued.
+/// One local issuer. Each operation locks its stable journal and reloads
+/// complete local state. Only the shared authority can reserve a submission.
 pub struct ClaimService {
     directory: PathBuf,
     frozen: FrozenRecipients,
@@ -193,10 +324,20 @@ pub struct ClaimService {
 }
 
 impl ClaimService {
+    // Core permits a multisig authority to sign only multisig envelopes.
+    // A claim transaction directly signs one ordinary network XOR mint.
+    fn check_issuer(issuer: &AccountId) -> Result<(), ServiceError> {
+        issuer
+            .id_bytes()
+            .single_key_algorithm()
+            .map(|_| ())
+            .map_err(|_| ServiceError::Transaction)
+    }
+
     /// Provision once in a **new** directory. A missing journal in an existing
     /// directory must be recovered from durable custody, never reinitialized.
     /// The operator must authenticate the digest and XOR definition against
-    /// the adopted checkpoint and the issuer against the issuance policy.
+    /// the adopted checkpoint and the single-key issuer against the issuance policy.
     /// Store the immutable recipient table here for issuer-only restarts.
     ///
     /// # Errors
@@ -208,6 +349,7 @@ impl ClaimService {
         definition: AssetDefinitionId,
         issuer: AccountId,
     ) -> Result<Self, ServiceError> {
+        Self::check_issuer(&issuer)?;
         if approved_digest != frozen.digest() {
             return Err(ServiceError::Freeze);
         }
@@ -254,13 +396,14 @@ impl ClaimService {
     /// Restart with the externally pinned approval, XOR definition and issuer.
     ///
     /// # Errors
-    /// Rejects missing or corrupt state and changed issuance context.
+    /// Rejects missing or corrupt state, unsupported issuers and changed issuance context.
     pub fn open(
         directory: &Path,
         approved_digest: Digest,
         definition: AssetDefinitionId,
         issuer: AccountId,
     ) -> Result<Self, ServiceError> {
+        Self::check_issuer(&issuer)?;
         let directory = fs::canonicalize(directory)?;
         let bytes = custody::read_frame::<Table>(&directory.join("recipients.nrt"))?;
         let frozen = FrozenRecipients::open(&bytes, approved_digest)?;
@@ -372,11 +515,7 @@ impl ClaimService {
             Lookup::Review => return Ok(Outcome::Review),
             Lookup::Resolved(payment) => payment,
         };
-        if request.stated_recipient.is_some_and(|literal| {
-            literal != payment.literal
-                && literal != payment.recipient.id().to_i105(CLAIM_CHAIN_DISCRIMINANT)
-        }) || payment.amount.as_quantity().is_zero()
-        {
+        if request.mismatched_recipient(&payment.recipient).is_some() {
             return Ok(Outcome::Review);
         }
         let destination = AssetId::new(
@@ -402,6 +541,7 @@ impl ClaimService {
         entry.outcomes.clone_from(&seen);
         if seen.values().any(|result| result.applied) {
             entry.signed.clear();
+            entry.confirmed = false;
             self.persist(&state)?;
             return Ok(Outcome::Paid);
         }
@@ -410,41 +550,101 @@ impl ClaimService {
             self.persist(&state)?;
             return Ok(Outcome::Held);
         }
-        if !entry.signed.is_empty() {
-            let tx: SignedTransaction = norito::decode_canonical(&entry.signed)?;
-            let (tx_id, expiry) = self.check_tx(&tx, &payment, &destination)?;
-            match seen.get(&tx_id) {
-                None if view.heads.minamoto.saturating_add(1) >= expiry => {
-                    // Core refuses every transaction at or after its signed
-                    // expiry height. This prefix contains every outcome up to
-                    // the latest block in which the mint could ever execute.
-                    entry.signed.clear();
-                }
-                None => {
-                    let bytes = entry.signed.clone();
-                    self.persist(&state)?;
-                    return Ok(Outcome::Submit(bytes));
-                }
-                // An applied mint returned above. The same canonical
-                // intent can only reach this branch on a certified rejection.
-                Some(_) => entry.signed.clear(),
+        let expected = view.pending_submission.as_deref();
+        let classify = |bytes: &[u8]| {
+            self.disposition(bytes, &payment, &destination, &seen, view.heads.minamoto)
+        };
+        let local = (!entry.signed.is_empty())
+            .then(|| classify(&entry.signed))
+            .transpose()?;
+        let shared = if expected == Some(entry.signed.as_slice()) && local.is_some() {
+            local
+        } else {
+            expected.map(classify).transpose()?
+        };
+        if entry.confirmed
+            && (expected.is_none()
+                || (expected != Some(entry.signed.as_slice())
+                    && !matches!(local, Some(Disposition::Replace(_)))))
+        {
+            return Err(ServiceError::Evidence);
+        }
+        let supersession = match shared {
+            Some(Disposition::Live | Disposition::Held) => {
+                // A competing issuer may have won while our local draft was
+                // being signed. Recover its exact bytes without signing again.
+                entry.signed.clone_from(
+                    view.pending_submission
+                        .as_ref()
+                        .ok_or(ServiceError::Evidence)?,
+                );
+                entry.confirmed = true;
+                None
             }
+            Some(Disposition::Replace(proof)) => Some(proof),
+            None => None,
+        };
+        if shared == Some(Disposition::Held)
+            || (shared.is_none() && local == Some(Disposition::Held))
+        {
+            self.persist(&state)?;
+            return Ok(Outcome::Held);
         }
-        self.persist(&state)?;
-        let tx = sign(&payment)?;
-        let (tx_id, expiry) = self.check_tx(&tx, &payment, &destination)?;
-        if seen.contains_key(&tx_id) || expiry <= view.heads.minamoto.saturating_add(1) {
-            return Err(ServiceError::Transaction);
+        if shared != Some(Disposition::Live) && local != Some(Disposition::Live) {
+            entry.signed.clear();
+            entry.confirmed = false;
         }
-        let bytes = norito::encode_canonical(&tx)?;
-        state
-            .records
-            .get_mut(&key)
-            .ok_or(ServiceError::Journal)?
-            .signed
-            .clone_from(&bytes);
+        let mut bytes = entry.signed.clone();
         self.persist(&state)?;
+        if bytes.is_empty() {
+            let tx = sign(&payment)?;
+            let (identity, expiry) = self.check_tx(&tx, &payment, &destination)?;
+            if seen.contains_key(&identity.intent)
+                || expiry <= view.heads.minamoto.saturating_add(1)
+            {
+                return Err(ServiceError::Transaction);
+            }
+            bytes = norito::encode_canonical(&tx)?;
+            state
+                .records
+                .get_mut(&key)
+                .ok_or(ServiceError::Journal)?
+                .signed
+                .clone_from(&bytes);
+            self.persist(&state)?;
+        }
+        let reserved = history.reserve_submission(SubmissionRequest {
+            anchor,
+            approval: state.approval,
+            heads: view.heads,
+            burn: hash,
+            reservation: view.reservation,
+            expected,
+            supersession,
+            signed: &bytes,
+        })?;
+        if reserved != bytes {
+            return Err(ServiceError::Evidence);
+        }
+        let entry = state.records.get_mut(&key).ok_or(ServiceError::Journal)?;
+        if !entry.confirmed {
+            entry.confirmed = true;
+            self.persist(&state)?;
+        }
         Ok(Outcome::Submit(bytes))
+    }
+
+    fn disposition(
+        &self,
+        bytes: &[u8],
+        payment: &Entitlement,
+        destination: &AssetId,
+        seen: &BTreeMap<Digest, Execution>,
+        height: u64,
+    ) -> Result<Disposition, ServiceError> {
+        let tx: SignedTransaction = norito::decode_canonical(bytes)?;
+        let (id, expiry) = self.check_tx(&tx, payment, destination)?;
+        Ok(id.disposition(seen, height, expiry))
     }
 
     fn outcomes(
@@ -456,21 +656,36 @@ impl ClaimService {
         let mut seen = BTreeMap::new();
         let mut paid = false;
         for receipt in &view.receipts {
-            let (id, expiry) = self
-                .check_tx(&receipt.transaction, payment, destination)
-                .map_err(|_| ServiceError::Evidence)?;
-            let result = Execution {
-                height: receipt.height,
-                applied: receipt.applied,
-            };
             if receipt.height <= self.frozen.anchor().checkpoint
                 || receipt.height > view.heads.minamoto
-                || seen.insert(id, result).is_some()
-                || (receipt.applied && (paid || receipt.height >= expiry))
             {
                 return Err(ServiceError::Evidence);
             }
-            paid |= receipt.applied;
+            let identity = if receipt.applied {
+                let (identity, expiry) = self
+                    .check_tx(&receipt.transaction, payment, destination)
+                    .map_err(|_| ServiceError::Evidence)?;
+                if paid || receipt.height >= expiry {
+                    return Err(ServiceError::Evidence);
+                }
+                paid = true;
+                identity
+            } else {
+                // A certified refusal may itself be due to the authority,
+                // mint details or expiry. It cannot consume this entitlement.
+                self.check_identity(&receipt.transaction, payment.hash)
+                    .map_err(|_| ServiceError::Evidence)?
+            };
+            let result = Execution {
+                height: receipt.height,
+                applied: receipt.applied,
+                envelope: identity.envelope,
+            };
+            if receipt.transaction_id != identity.intent
+                || seen.insert(identity.intent, result).is_some()
+            {
+                return Err(ServiceError::Evidence);
+            }
         }
         Ok(seen)
     }
@@ -524,12 +739,31 @@ impl ClaimService {
         ))
     }
 
+    fn check_identity(
+        &self,
+        tx: &SignedTransaction,
+        burn: Sora2TxHash,
+    ) -> Result<TransactionIdentity, ServiceError> {
+        let claim = metadata_text(tx, "sora_v2_claim_tx_hash");
+        if tx.network_id().map(|id| *id.as_bytes()) != Some(self.frozen.anchor().network)
+            || claim.as_deref().and_then(Sora2TxHash::normalize) != Some(burn)
+            || tx.verify_signature().is_err()
+        {
+            return Err(ServiceError::Transaction);
+        }
+        let identities = tx.canonical_identities()?;
+        Ok(TransactionIdentity {
+            intent: *identities.entrypoint.hash().as_ref(),
+            envelope: *identities.envelope_hash.as_ref(),
+        })
+    }
+
     fn check_tx(
         &self,
         tx: &SignedTransaction,
         payment: &Entitlement,
         destination: &AssetId,
-    ) -> Result<(Digest, u64), ServiceError> {
+    ) -> Result<(TransactionIdentity, u64), ServiceError> {
         let Executable::Instructions(instructions) = tx.instructions() else {
             return Err(ServiceError::Transaction);
         };
@@ -539,20 +773,53 @@ impl ClaimService {
         let Some(MintBox::Asset(mint)) = instruction.as_any().downcast_ref::<MintBox>() else {
             return Err(ServiceError::Transaction);
         };
-        let text =
-            |name: &str| norito::json::from_str::<String>(tx.metadata().get(name)?.get()).ok();
-        if tx.network_id().map(|id| *id.as_bytes()) != Some(self.frozen.anchor().network)
-            || tx.authority() != &self.issuer
+        if tx.authority() != &self.issuer
             || mint.destination() != destination
             || mint.object() != payment.amount.as_quantity()
-            || text("sora_v2_claim_tx_hash") != Some(payment.hash.to_hex())
-            || text("sora_nexus_claim_recipient")
+            || metadata_text(tx, "sora_v2_claim_tx_hash") != Some(payment.hash.to_hex())
+            || metadata_text(tx, "sora_nexus_claim_recipient")
                 != Some(payment.recipient.id().to_i105(CLAIM_CHAIN_DISCRIMINANT))
-            || tx.verify_signature().is_err()
         {
             return Err(ServiceError::Transaction);
         }
         let expiry = tx.expires_at_height()?.ok_or(ServiceError::Transaction)?;
-        Ok((*tx.try_hash_as_entrypoint()?.as_ref(), expiry))
+        Ok((self.check_identity(tx, payment.hash)?, expiry))
+    }
+}
+
+fn metadata_text(tx: &SignedTransaction, key: &str) -> Option<String> {
+    norito::json::from_str::<String>(tx.metadata().get(key)?.get()).ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rejection_retires_only_the_exact_envelope_until_expiry() {
+        let signed = TransactionIdentity {
+            intent: [1; 32],
+            envelope: [2; 32],
+        };
+        let rejected = |envelope| {
+            BTreeMap::from([(
+                signed.intent,
+                Execution {
+                    height: 102,
+                    applied: false,
+                    envelope,
+                },
+            )])
+        };
+        let alternate = rejected([3; 32]);
+        assert_eq!(signed.disposition(&alternate, 102, 110), Disposition::Held);
+        assert_eq!(
+            signed.disposition(&alternate, 109, 110),
+            Disposition::Replace(Supersession::Expired(110))
+        );
+        assert_eq!(
+            signed.disposition(&rejected(signed.envelope), 102, 110),
+            Disposition::Replace(Supersession::Rejected(102))
+        );
     }
 }

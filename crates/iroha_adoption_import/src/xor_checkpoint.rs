@@ -12,11 +12,15 @@ use std::{collections::BTreeMap, num::NonZeroU64};
 
 use iroha_claim_issuer::CLAIM_CHAIN_DISCRIMINANT;
 use iroha_data_model::{
-    Identifiable,
+    HasMetadata, Identifiable,
     account::{AccountController, AccountIdBytes},
-    asset::{AssetDefinition, AssetDefinitionId, AssetId},
+    asset::{
+        ASSET_ISSUER_USAGE_POLICY_METADATA_KEY, AssetBalancePolicy, AssetBalanceScope,
+        AssetDefinition, AssetDefinitionId, AssetId, AssetIssuerUsagePolicyV1, Mintable,
+        definition::ConfidentialPolicyMode,
+    },
 };
-use iroha_primitives::numeric::{Quantity, XorQuantity};
+use iroha_primitives::numeric::{Quantity, XOR_QUANTITY_SCALE, XorQuantity};
 use thiserror::Error;
 
 use crate::{
@@ -75,6 +79,21 @@ pub enum XorCheckpointError {
         /// Independently observed ledger supply.
         actual: Quantity,
     },
+    /// Core requires the network currency to be global and exact at scale nine.
+    #[error("network XOR requires a global definition with scale nine")]
+    CurrencyShape,
+    /// A scoped bucket would be unreachable through the global network asset.
+    #[error("scoped XOR holding cannot be activated as global network XOR")]
+    ScopedHolding,
+    /// A finite number of mint operations cannot support ongoing burn claims.
+    #[error("network XOR mint policy would strand ongoing claims")]
+    MintPolicy,
+    /// Transparent holdings or claims would be unusable at or after adoption.
+    #[error("network XOR must permit transparent holdings and mints")]
+    ConfidentialPolicy,
+    /// The issuer's rules cannot guarantee access to every mapped subject.
+    #[error("network XOR has malformed or restrictive issuer usage rules")]
+    UsagePolicy,
     /// A target controller record is absent, changed or unexpected.
     #[error("imported XOR controller records differ from the checkpoint")]
     Controllers,
@@ -93,6 +112,57 @@ pub struct XorClaimInventory {
     pub burns: VerifiedBurns,
     /// Applied mint history and unresolved payment reservations.
     pub exclusions: PaymentExclusions,
+    /// Rejected attempts retained for audit only. These never consume a burn.
+    pub rejected: Vec<CommittedClaim>,
+}
+
+// Match Core's network currency and the issuer's global AssetId. Re-keying
+// cannot change a bucket or silently grant permission to mint.
+fn validate_network_currency(
+    definition: &AssetDefinition,
+    height: u64,
+    scopes: impl IntoIterator<Item = AssetBalanceScope>,
+) -> Result<(), XorCheckpointError> {
+    if definition.spec().scale() != Some(XOR_QUANTITY_SCALE)
+        || definition.balance_scope_policy() != AssetBalancePolicy::Global
+    {
+        return Err(XorCheckpointError::CurrencyShape);
+    }
+    if definition.mintable() != Mintable::Infinitely {
+        return Err(XorCheckpointError::MintPolicy);
+    }
+    // A valid policy has at most one scheduled transition. Inspect both
+    // endpoints so a future conversion cannot strand unpaid recipients.
+    let policy = definition.confidential_policy();
+    if !policy.pending_transition_is_valid()
+        || [height, u64::MAX]
+            .into_iter()
+            .any(|at| policy.effective_mode(at) == ConfidentialPolicyMode::ShieldedOnly)
+    {
+        return Err(XorCheckpointError::ConfidentialPolicy);
+    }
+    if let Some(raw) = definition
+        .metadata()
+        .get(ASSET_ISSUER_USAGE_POLICY_METADATA_KEY)
+    {
+        let usage = raw
+            .try_into_any_norito::<AssetIssuerUsagePolicyV1>()
+            .map_err(|_| XorCheckpointError::UsagePolicy)?;
+        if usage.require_subject_binding
+            || usage.subject_bindings.values().any(|binding| {
+                !binding.allowed_domains.is_empty() || !binding.allowed_dataspaces.is_empty()
+            })
+        {
+            return Err(XorCheckpointError::UsagePolicy);
+        }
+    }
+    if scopes
+        .into_iter()
+        .any(|scope| scope != AssetBalanceScope::Global)
+    {
+        return Err(XorCheckpointError::ScopedHolding);
+    }
+    Ok(())
 }
 
 /// A checked remap. The reader must still verify the checkpoint proof and the
@@ -149,6 +219,13 @@ impl XorCheckpoint {
         {
             return Err(XorCheckpointError::ClaimHeight(invalid));
         }
+        let mut rejected: Vec<_> = source
+            .mints
+            .iter()
+            .filter(|mint| !mint.applied)
+            .cloned()
+            .collect();
+        rejected.sort();
         let consumed = ConsumedBurns::at_checkpoint(source.mints, height)
             .carry(rekey)
             .map_err(XorCheckpointError::Accounts)?;
@@ -200,6 +277,7 @@ impl XorCheckpoint {
                 derived: *source.derived,
                 burns: source.burns.clone(),
                 exclusions,
+                rejected,
             },
         })
     }
@@ -210,7 +288,8 @@ impl XorCheckpoint {
     /// conceal disagreement between those two parts of the ledger.
     ///
     /// # Errors
-    /// Rejects a different XOR definition ID, stored total, holding, controller or claim input.
+    /// Rejects an unusable network currency or a different definition ID, stored total,
+    /// holding, controller or claim input.
     pub fn reconcile(
         &self,
         definition: &AssetDefinition,
@@ -239,7 +318,11 @@ impl XorCheckpoint {
         if claims != &self.claims {
             return Err(XorCheckpointError::Claims);
         }
-        Ok(())
+        validate_network_currency(
+            definition,
+            self.claims.derived.height,
+            self.balances.balances().keys().map(|asset| *asset.scope()),
+        )
     }
 
     /// Reconstruct the claim-service table at the pause, including review rows.

@@ -902,6 +902,7 @@ fn the_recipient_table_lists_what_it_cannot_pay() {
                 Ok(_) => "pay".to_owned(),
                 Err(TableReview::SeveralBurns(count)) => format!("several {count}"),
                 Err(TableReview::UnknownVersion(version)) => format!("version {version}"),
+                Err(TableReview::ZeroAmount) => "zero amount".to_owned(),
                 Err(TableReview::AmountNotXorQuantity(scale)) => format!("amount scale {scale}"),
                 Err(TableReview::BeforeReservationStart(_)) => "before".to_owned(),
                 Err(TableReview::Recipient(RecipientReview::DerivedAccount { .. })) => {
@@ -1698,9 +1699,13 @@ fn a_transaction_without_a_burn_is_refused() {
             );
         }
     }
-    // The transactions with a burn pay it.
-    for (hash, stated) in [(OTHER_HEX, literal), (THIRD_HEX, new_literal)] {
-        for stated in [None, Some(stated)] {
+    // Both burns remain claimable using the same current recipient.
+    for hash in [OTHER_HEX, THIRD_HEX] {
+        assert!(matches!(
+            decide(hash, Some(literal)),
+            ClaimDecision::ReviewStatedRecipient { .. }
+        ));
+        for stated in [None, Some(new_literal)] {
             assert!(
                 matches!(decide(hash, stated), ClaimDecision::Pay(_)),
                 "{hash} {stated:?}"
@@ -1790,8 +1795,8 @@ fn a_version_1_policy_over_the_stored_policy_bound_is_reviewed() {
 }
 
 /// Review finding 1: a claim pays the verified burn's recipient and amount. A
-/// stated recipient other than the remark's literal or the canonical literal of
-/// the ID it resolves to goes to review and is paid to neither.
+/// stated recipient must be the canonical address of the mapped account,
+/// including when the authenticated remark predates the commitment.
 #[test]
 fn a_claim_pays_the_burns_recipient_and_amount_never_the_requests() {
     let root = vectors();
@@ -1815,7 +1820,7 @@ fn a_claim_pays_the_burns_recipient_and_amount_never_the_requests() {
     };
     let alice_canonical = alice_id.to_i105(CLAIM_CHAIN_DISCRIMINANT);
     assert_eq!(alice_canonical, nested(alice, "new_i105", "sora"));
-    for stated in [None, Some(alice_literal), Some(alice_canonical.as_str())] {
+    for stated in [None, Some(alice_canonical.as_str())] {
         match decide(stated) {
             ClaimDecision::Pay(paid) => {
                 assert_eq!(paid.recipient.recipient.id(), alice_id, "{stated:?}");
@@ -1832,6 +1837,7 @@ fn a_claim_pays_the_burns_recipient_and_amount_never_the_requests() {
     let spaced = format!(" {alice_literal}");
     let alice_on_test = alice_id.to_i105(TEST);
     for stated in [
+        alice_literal,
         nested(bob, "retired_i105", "sora"),
         nested(bob, "new_i105", "sora"),
         spaced.as_str(),
@@ -1932,7 +1938,7 @@ fn two_requests_for_one_burn_in_one_call_are_never_both_paid() {
         ask(HASH_HEX, None),
         ask(&upper, None),
         ask(OTHER_HEX, None),
-        ask(HASH_HEX, Some(alice)),
+        ask(HASH_HEX, Some(nested(&positives[0], "new_i105", "sora"))),
     ];
     let decisions = decide_claims(&requests, &burns, &none, &rekey);
     assert!(
@@ -2634,7 +2640,10 @@ fn decisions_do_not_depend_on_other_requests() {
     let rekey = attested(&rekey);
     assert!(matches!(
         &decide_claims(
-            &[ask(HASH_HEX, Some(bob)), ask(HASH_HEX, Some(alice))],
+            &[
+                ask(HASH_HEX, Some(bob)),
+                ask(HASH_HEX, Some(nested(&positives[0], "new_i105", "sora")))
+            ],
             &burns,
             &none,
             &rekey
@@ -2673,7 +2682,7 @@ fn decisions_do_not_depend_on_other_requests() {
     let requests = [
         ask(HASH_HEX, Some(bob)),
         ask(HASH_HEX, None),
-        ask(&upper, Some(alice)),
+        ask(&upper, Some(nested(&positives[0], "new_i105", "sora"))),
         ask(OTHER_HEX, Some(alice)),
         ask(OTHER_HEX, None),
         ask("0xnot", None),
@@ -3085,7 +3094,7 @@ fn claim_duplicate_choice_is_independent_of_request_order() {
     let other = format!(" 0x{}", HASH_HEX.to_ascii_uppercase());
     let requests = [
         ask(HASH_HEX, None),
-        ask(HASH_HEX, Some(literal)),
+        ask(HASH_HEX, Some(nested(first, "new_i105", "sora"))),
         ask(&other, None),
     ];
     for order in [

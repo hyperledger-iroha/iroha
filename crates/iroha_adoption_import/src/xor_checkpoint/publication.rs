@@ -182,6 +182,11 @@ impl Export {
         {
             return Err(Evidence("proposed XOR definition or supply"));
         }
+        super::validate_network_currency(
+            &target_definition,
+            anchor.checkpoint,
+            source.holdings.iter().map(|row| row.scope),
+        )?;
         let mut holdings = Vec::new();
         for row in source.holdings {
             if row.definition != *source.definition {
@@ -265,6 +270,11 @@ impl Export {
         {
             return Err(Evidence("inconsistent pinned XOR definition"));
         }
+        super::validate_network_currency(
+            &export.target_definition,
+            anchor.checkpoint,
+            export.holdings.iter().map(|row| row.scope),
+        )?;
         let derived = DerivedInventory {
             height: anchor.checkpoint,
             count: export.derived_count,
@@ -364,6 +374,8 @@ pub struct Target {
     pub access: Vec<(AssetId, Access)>,
     /// Frozen recipient and payment inventory read back from the issuer.
     pub claims: Vec<u8>,
+    /// Archived execution evidence only. Never loaded by the issuer or ledger.
+    pub rejected: Vec<CommittedClaim>,
 }
 
 /// Verified handoff from a ratified adoption record to the stopped ledger and
@@ -455,6 +467,7 @@ impl PreparedImport {
                 .map(|(id, proof)| (id.clone(), *proof))
                 .collect(),
             claims: self.frozen.as_bytes().to_vec(),
+            rejected: snapshot.claims().rejected.clone(),
         })
     }
 
@@ -588,7 +601,7 @@ impl Target {
         let parent = path
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or(Path::new("."));
+            .unwrap_or_else(|| Path::new("."));
         let mut counter = 0_u64;
         let (temp, mut file) = loop {
             let temp = parent.join(format!(".xor-stage-{}-{counter}", std::process::id()));

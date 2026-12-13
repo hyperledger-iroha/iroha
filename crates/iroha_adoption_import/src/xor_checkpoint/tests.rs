@@ -6,11 +6,9 @@ use crate::{
     tests::{bytes, list, nested, rekey_with_derived, vectors},
 };
 use iroha_claim_issuer::{BurnRemark, ClaimRequest, RESERVATION_START_BLOCK, Sora2TxHash};
-use iroha_data_model::{
-    Registrable,
-    account::AccountId,
-    asset::{AssetBalancePolicy, AssetBalanceScope},
-};
+use iroha_data_model::{Registrable, account::AccountId};
+
+use iroha_primitives::numeric::NumericSpec;
 
 fn target_definition(id: &AssetDefinitionId, total: &Quantity) -> AssetDefinition {
     target_definition_with_owner(id, total, 0)
@@ -21,10 +19,26 @@ fn target_definition_with_owner(
     total: &Quantity,
     index: usize,
 ) -> AssetDefinition {
+    definition_with_policy(
+        id,
+        total,
+        index,
+        NumericSpec::fractional(XOR_QUANTITY_SCALE),
+        AssetBalancePolicy::Global,
+    )
+}
+
+fn definition_with_policy(
+    id: &AssetDefinitionId,
+    total: &Quantity,
+    index: usize,
+    spec: NumericSpec,
+    policy: AssetBalancePolicy,
+) -> AssetDefinition {
     let root = vectors();
     let owner =
         AccountIdBytes::parse(&bytes(&list(&root, "positive")[index], "new_id_hex")).unwrap();
-    let asset = AssetDefinition::numeric(id.clone(), "XOR", AssetBalancePolicy::Global, None)
+    let asset = AssetDefinition::new(id.clone(), "XOR", spec, policy, None)
         .build(&AccountId::from_id_bytes(owner));
     // Registration initializes the total to zero. Read back a persisted
     // definition whose total is independent of the imported holding rows.
@@ -249,6 +263,7 @@ fn an_applied_hash_requires_one_matching_burn_amount_and_destination() {
         "misdirected",
         "orphan",
         "duplicate",
+        "zero",
         "ambiguous",
     ] {
         exercise(|source, rekey| {
@@ -270,6 +285,10 @@ fn an_applied_hash_requires_one_matching_burn_amount_and_destination() {
                     let mut duplicate = mints[0].clone();
                     duplicate.sora2_tx_hash = "01".repeat(32);
                     mints.push(duplicate);
+                }
+                "zero" => {
+                    burns[0].amount = 0_u32.into();
+                    mints[0].amount = 0_u32.into();
                 }
                 "ambiguous" => burns.push(BurnRemark {
                     burn_index: 1,
@@ -309,6 +328,7 @@ fn a_rejected_mint_cannot_consume_an_unpaid_burn() {
             rekey,
         )
         .unwrap();
+        assert_eq!(snapshot.claims().rejected, rejected);
         let rows = snapshot.recipients(rekey).unwrap();
         assert!(rows[0].payable().is_some());
         assert!(rows[1].payable().is_none());
@@ -336,6 +356,15 @@ fn a_scoped_protocol_holding_keeps_its_derived_owner_without_a_signing_key() {
         assert!(!snapshot.controllers().contains_key(&owner));
         assert_eq!(snapshot.accounts().rows().len(), 4);
         let claims = snapshot.claims();
+        assert!(matches!(
+            snapshot.reconcile(
+                &definition,
+                [(asset.clone(), total.as_quantity().clone())],
+                snapshot.controllers(),
+                claims,
+            ),
+            Err(XorCheckpointError::ScopedHolding)
+        ));
         let mut changed = claims.clone();
         changed.derived = DerivedInventory::of(&AdoptionRekey::new(), 100);
         assert!(matches!(
@@ -346,6 +375,137 @@ fn a_scoped_protocol_holding_keeps_its_derived_owner_without_a_signing_key() {
                 &changed,
             ),
             Err(XorCheckpointError::Claims)
+        ));
+    });
+}
+
+#[test]
+fn conservation_alone_cannot_approve_an_unusable_currency() {
+    exercise(|source, rekey| {
+        let id = source.definition;
+        let total = source.total.as_quantity();
+        let snapshot = XorCheckpoint::prepare(source, rekey).unwrap();
+        let reconcile = |definition: &AssetDefinition| {
+            let balances = snapshot
+                .balances()
+                .balances()
+                .iter()
+                .map(|(asset, amount)| (asset.clone(), amount.as_quantity().clone()));
+            snapshot.reconcile(
+                definition,
+                balances,
+                snapshot.controllers(),
+                snapshot.claims(),
+            )
+        };
+        for (spec, policy) in [
+            (NumericSpec::default(), AssetBalancePolicy::Global),
+            (NumericSpec::fractional(10), AssetBalancePolicy::Global),
+            (
+                NumericSpec::fractional(XOR_QUANTITY_SCALE),
+                AssetBalancePolicy::DataspaceRestricted,
+            ),
+        ] {
+            assert!(matches!(
+                reconcile(&definition_with_policy(id, total, 0, spec, policy)),
+                Err(XorCheckpointError::CurrencyShape)
+            ));
+        }
+        let mut definition = target_definition(id, total);
+        reconcile(&definition).unwrap();
+        for policy in [Mintable::Once, Mintable::Not] {
+            definition.set_mintable(policy);
+            assert!(matches!(
+                reconcile(&definition),
+                Err(XorCheckpointError::MintPolicy)
+            ));
+        }
+    });
+}
+
+#[test]
+fn transparent_claims_must_stay_usable_after_adoption() {
+    use iroha_data_model::asset::definition::AssetConfidentialPolicy;
+    exercise(|source, _| {
+        let mut definition = target_definition(source.definition, source.total.as_quantity());
+        let check = |asset: &AssetDefinition| {
+            validate_network_currency(asset, source.height.get(), [AssetBalanceScope::Global])
+        };
+        definition.set_confidential_policy(AssetConfidentialPolicy::convertible());
+        check(&definition).unwrap();
+        definition.set_confidential_policy(AssetConfidentialPolicy::shielded_only());
+        assert!(matches!(
+            check(&definition),
+            Err(XorCheckpointError::ConfidentialPolicy)
+        ));
+        let mut encoded = norito::json::to_value(&AssetConfidentialPolicy::convertible()).unwrap();
+        encoded.as_object_mut().unwrap().insert(
+            "pending_transition".into(),
+            norito::json::Value::Object(
+                [
+                    ("previous_mode".into(), "Convertible".into()),
+                    ("new_mode".into(), "ShieldedOnly".into()),
+                    ("effective_height".into(), 200_u64.into()),
+                    ("conversion_window".into(), 20_u64.into()),
+                    (
+                        "transition_id".into(),
+                        norito::json::to_value(&iroha_crypto::Hash::prehashed([5; 32])).unwrap(),
+                    ),
+                ]
+                .into_iter()
+                .collect(),
+            ),
+        );
+        let policy: AssetConfidentialPolicy = norito::json::from_value(encoded).unwrap();
+        assert!(policy.pending_transition_is_valid());
+        definition.set_confidential_policy(policy);
+        assert!(matches!(
+            check(&definition),
+            Err(XorCheckpointError::ConfidentialPolicy)
+        ));
+    });
+}
+
+#[test]
+fn malformed_or_restrictive_issuer_rules_prevent_claim_activation() {
+    use iroha_data_model::asset::AssetSubjectBindingV1;
+    use iroha_primitives::json::Json;
+    exercise(|source, _| {
+        let mut definition = target_definition(source.definition, source.total.as_quantity());
+        let subject = definition.owned_by().clone();
+        let mut check = |value: Json| {
+            definition.metadata_mut().insert(
+                ASSET_ISSUER_USAGE_POLICY_METADATA_KEY.parse().unwrap(),
+                value,
+            );
+            validate_network_currency(
+                &definition,
+                source.height.get(),
+                [AssetBalanceScope::Global],
+            )
+        };
+        let mut policy = AssetIssuerUsagePolicyV1::default();
+        check(Json::new(&policy)).unwrap();
+        policy.require_subject_binding = true;
+        assert!(matches!(
+            check(Json::new(&policy)),
+            Err(XorCheckpointError::UsagePolicy)
+        ));
+        policy.require_subject_binding = false;
+        policy.subject_bindings.insert(
+            subject,
+            AssetSubjectBindingV1 {
+                allowed_dataspaces: [7_u64.into()].into(),
+                ..AssetSubjectBindingV1::default()
+            },
+        );
+        assert!(matches!(
+            check(Json::new(&policy)),
+            Err(XorCheckpointError::UsagePolicy)
+        ));
+        assert!(matches!(
+            check(Json::new("invalid")),
+            Err(XorCheckpointError::UsagePolicy)
         ));
     });
 }
@@ -446,6 +606,15 @@ fn signed_checkpoint_publication_restarts_without_double_issuance_or_balance_dri
                 release: None,
             },
         )]);
+        let rejected = CommittedClaim {
+            applied: false,
+            ..source.mints[0].clone()
+        };
+        let mints = [source.mints[0].clone(), rejected.clone()];
+        let source = XorSource {
+            mints: &mints,
+            ..source
+        };
         let export = Export::encode_source(anchor, [2; 32], source, definition, proofs).unwrap();
         let pin = ExportPin::of(&export);
         let mut damaged = export.clone();
@@ -478,6 +647,10 @@ fn signed_checkpoint_publication_restarts_without_double_issuance_or_balance_dri
         let reconcile = |value: &Target| {
             candidate.reconcile(value, network, [3; 32], SelectionId([4; 32]), &committee)
         };
+        assert_eq!(restored.rejected, std::slice::from_ref(&rejected));
+        restored.rejected.clear();
+        assert!(reconcile(&restored).is_err());
+        restored.rejected.push(rejected);
         let record = reconcile(&restored).unwrap();
         let approved = record.approval_parameter().unwrap();
         let statements = keys
@@ -518,6 +691,13 @@ fn signed_checkpoint_publication_restarts_without_double_issuance_or_balance_dri
         assert!(service.pending().unwrap().is_empty());
         struct Paused;
         impl CertifiedHistory for Paused {
+            fn reserve_submission(
+                &self,
+                _: iroha_claim_issuer::SubmissionRequest<'_>,
+            ) -> Result<Vec<u8>, ServiceError> {
+                Err(ServiceError::Evidence)
+            }
+
             fn verify_extension(
                 &self,
                 _: FreezeAnchor,
@@ -529,6 +709,7 @@ fn signed_checkpoint_publication_restarts_without_double_issuance_or_balance_dri
                     subsequent_burns: vec![],
                     receipts: vec![],
                     reservation: Reservation::Free,
+                    pending_submission: None,
                 })
             }
         }
@@ -541,7 +722,22 @@ fn signed_checkpoint_publication_restarts_without_double_issuance_or_balance_dri
         };
         assert_eq!(check(&service, 1).unwrap(), Outcome::Paid);
         assert_eq!(check(&service, 2).unwrap(), Outcome::Held);
-        // The eligible unpaid burn is reserved before the signer is called.
+        // A historical burn remains payable without accepting its original
+        // spelling on a new request. Only the commitment reaches the signer.
+        let root = vectors();
+        let original = &list(&root, "positive")[2];
+        for field in ["retired_i105", "new_i105"] {
+            let request = ClaimRequest {
+                sora2_tx_hash: &"03".repeat(32),
+                stated_recipient: Some(nested(original, field, "sora")),
+            };
+            let result = service.process(request, &Paused, |_| Err(ServiceError::Transaction));
+            if field == "retired_i105" {
+                assert_eq!(result.unwrap(), Outcome::Review);
+            } else {
+                assert!(matches!(result, Err(ServiceError::Transaction)));
+            }
+        }
         assert!(matches!(check(&service, 3), Err(ServiceError::Transaction)));
         drop(service);
         let reopen =

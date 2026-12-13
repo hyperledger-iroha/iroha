@@ -854,10 +854,7 @@ fn decide_claim<'a>(
         Ok(resolved) => resolved,
         Err(review) => return ClaimDecision::ReviewBurn(review),
     };
-    if let Some(stated) = request.stated_recipient
-        && stated != burn.recipient.as_ref()
-        && stated != recipient.recipient.id().to_i105(CLAIM_CHAIN_DISCRIMINANT)
-    {
+    if let Some(stated) = request.mismatched_recipient(&recipient.recipient) {
         return ClaimDecision::ReviewStatedRecipient {
             stated,
             remark: Arc::clone(&burn.recipient),
@@ -891,7 +888,10 @@ fn burn_resolution(
     let amount = Quantity::try_from_numeric(burn.amount.clone())
         .ok()
         .and_then(|quantity| XorQuantity::try_from_quantity(quantity).ok())
-        .ok_or(TableReview::AmountNotXorQuantity(burn.amount.scale()))?;
+        .ok_or_else(|| TableReview::AmountNotXorQuantity(burn.amount.scale()))?;
+    if amount.as_quantity().is_zero() {
+        return Err(TableReview::ZeroAmount);
+    }
     let version = ClaimRemarkVersion::from_number(burn.version)
         .ok_or(TableReview::UnknownVersion(burn.version))?;
     let resolved = resolve_recipient(version, &burn.recipient, rekey.rekey)?;
@@ -919,6 +919,9 @@ pub enum TableReview {
         max = XOR_QUANTITY_SCALE
     )]
     AmountNotXorQuantity(u32),
+    /// A zero amount cannot produce a valid network XOR mint.
+    #[error("zero amount cannot be minted")]
+    ZeroAmount,
     /// No recipient parser exists for the remark's version.
     #[error("remark version {0} has no recipient parser")]
     UnknownVersion(u64),
@@ -938,6 +941,7 @@ fn review_code(review: &TableReview) -> String {
         TableReview::SeveralBurns(_) => "several_burns".to_owned(),
         TableReview::BeforeReservationStart(_) => "before_reservation_start".to_owned(),
         TableReview::AmountNotXorQuantity(_) => "amount_not_xor_quantity".to_owned(),
+        TableReview::ZeroAmount => "zero_amount".to_owned(),
         TableReview::UnknownVersion(_) => "remark".to_owned(),
         TableReview::DerivedInventoryUnattested => "derived_inventory_unattested".to_owned(),
         TableReview::Recipient(review) => match review {

@@ -3283,6 +3283,15 @@ digest and its binding to the governance authorization.
   A source with 18 decimal places must be exact at nine decimal places.
   Keep any unrepresentable amount intact for reconciliation and refuse the
   import. Never round, truncate or combine rows.
+- **Usability.** Core and the issuer use global network XOR at scale nine.
+  Keep scoped holdings in the audit and refuse activation while any such
+  holding remains. Require the approved definition to support ongoing
+  claim mints without a finite operation budget. Require transparent
+  balances and mints at adoption and after any scheduled transition.
+  Reject malformed rules, mandatory subject bindings and restrictions
+  on the domains or data spaces that owners may use. Check ownership,
+  account admission and the issuer's mint authorization independently.
+  The importer cannot change scope, relax a policy or grant permissions.
 - **Conservation.** Use checked addition. Reject a foreign definition,
   duplicate key, overflow or mismatch with the independent supply. Compare
   every key and amount on read-back, including missing or extra holdings.
@@ -3318,14 +3327,27 @@ Resolve the burn with the same table used for unpaid claims. Compare its
 exact amount and the mapped mint destination with the verified entitlement.
 An unmatched, duplicate, ambiguous or misdirected payment blocks adoption.
 Keep it excluded from payment while investigating. A rejected mint consumes
-no right. A service reservation remains on hold until reconciled.
+no right. Preserve each rejected attempt in the offline evidence and
+compare that archive on read-back. Never install predecessor envelopes
+or their decoders in the issuer. A service reservation remains on hold
+until reconciled.
 
 These checks require an authenticated source and an independently verified
 target. The offline crate never accesses a live ledger. The application adapter
-must verify finality before calling the issuer. The issuer journal persists
-the reservation and the exact signed transaction before returning it for
-broadcast. Holds require a verified resolution. An uncertain submission
-cannot be replaced on a local timeout. Preserve predecessor signatures
+must verify finality before calling the issuer. Every issuer instance uses
+the same durable reservation row keyed by network and normalized burn
+hash. Before returning any signed bytes, including a retry, compare and
+reserve the exact envelope atomically against the approved inventory,
+certified tips, payment history and previous reservation. Recover that
+envelope after restart. A competing update requires a fresh read. Local
+journal locks alone cannot establish exclusivity across instances.
+Every new hold advances the operator's durable generation for that burn.
+A release must prove resolution of that generation. A restarted issuer
+can advance past missed cycles, but rejects an earlier proof or conflicting
+evidence for the same generation. A certified rejection can retire
+only its exact signed envelope. A different witness over the same intent
+keeps the reservation until verified expiry without payment. An uncertain
+submission cannot be replaced on a local timeout. Preserve predecessor signatures
 and receipts as historical evidence. Only archived predecessor tools verify
 their original bytes. Do not rewrite signed history or replay old envelopes.
 
@@ -3363,7 +3385,10 @@ their original bytes. Do not rewrite signed history or replay old envelopes.
   - A claim names only the SORA 2 transaction hash, not a burn within it.
   - Minamoto's build (`00583776df`, open item 19) reads claims with the same
     functions as this tree.
-  - The claim application signs claims, not the recipient.
+  - The claim application directly signs one ordinary mint. Provision
+    a permitted single-key issuer. Core restricts multisig authorities to
+    multisig envelopes. Both single-key and multisig accounts may receive
+    claims.
   - The repository's Nexus genesis template lists no exempt authority
     (`configs/soranexus/nexus/genesis.template.json`). Minamoto's live list is
     not readable through its public routes (open item 19).
@@ -3401,10 +3426,14 @@ their original bytes. Do not rewrite signed history or replay old envelopes.
      (`ClaimRefusal::NoBurn`), neither paid nor reviewed.
    - `decide_claims` derives the burn count, original remark and exact amount
      from verified SORA 2 history. A request cannot supply that evidence.
+     A burn hash alone suffices. If the request states a recipient, require
+     the exact current Minamoto commitment address even for an earlier burn.
+     Keep the original remark solely as evidence.
      Normalize hashes before grouping burns and reject ambiguous evidence.
      A burn before SORA 2 block 25,867,650 requires eligibility review. Keep
-     every digit of the source amount. An amount outside `XorQuantity` goes
-     to review without rounding.
+     every digit of the source amount. A zero amount or an amount outside
+     `XorQuantity` goes to review without rounding. Neither can authorize
+     a mint or reconcile as a payment.
    - Require independently authenticated evidence of `D` at `H` before
      marking any version 1 row payable. Reject unknown remark versions and
      duplicate JSON keys. Bound work before decoding, including nested JSON.
@@ -3418,10 +3447,10 @@ their original bytes. Do not rewrite signed history or replay old envelopes.
      Preserve the historical consumed flag separately. Only eligible requests
      compete for payment within a batch. A wrong recipient cannot block a
      correct request, and a normalized hash can pay at most once.
-   - The claim service must reserve the normalized hash durably before
-     signing any mint and reconcile retries or crashes against the
-     reservation and certified history. An offline decision cannot make
-     issuance atomic across requests.
+   - Before signing, record the normalized hash durably in the local journal.
+     Before broadcast, atomically reserve the signed transaction with the
+     shared operator store as specified in section 9.3.4. Reconcile retries
+     or crashes against that reservation and certified history.
    - `scripts/sora2_claim_recipient_table.py` checks exact amounts using
      ASCII digits with an optional fraction, no sign or exponent and at
      most 1,024 characters. Rust and Python check the same recipient vectors,

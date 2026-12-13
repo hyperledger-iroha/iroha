@@ -5,11 +5,11 @@
 //! digest before decoding it. A historical request is a lookup by burn hash,
 //! never a new reading of a retired literal.
 //!
-//! The deployment supplies a [`CertifiedHistory`] reader for both chains and
-//! one operator-owned local directory on a filesystem with exclusive locks,
-//! atomic rename and durable file and directory sync. All issuance must use
-//! that directory. The signer only signs locally, without submitting. The only
-//! transaction the caller may broadcast is [`Outcome::Submit`].
+//! Every issuer uses the same [`CertifiedHistory`] authority for both chains
+//! and atomic payment reservations. Each local journal needs an operator-owned
+//! directory with exclusive locks, atomic rename and durable file and directory
+//! sync. The signer only signs locally. The caller may broadcast only the
+//! exact envelope returned by [`Outcome::Submit`].
 
 use std::collections::BTreeMap;
 
@@ -29,6 +29,7 @@ pub mod custody;
 mod journal;
 pub use journal::{
     CertifiedHistory, ClaimService, FinalizedHeads, HistoryView, MintReceipt, Outcome, Reservation,
+    SubmissionRequest, Supersession,
 };
 #[cfg(test)]
 mod tests;
@@ -109,7 +110,7 @@ pub struct FrozenBurn<'a> {
     pub block: u64,
     /// Original explicit remark version.
     pub version: u64,
-    /// Original literal retained for comparisons, never parsed on lookup.
+    /// Original literal retained for audit, never accepted as a request alias.
     pub literal: &'a str,
     /// Original exact burn amount, including unrepresentable cases.
     pub amount: &'a Numeric,
@@ -326,8 +327,6 @@ pub enum Lookup {
 pub struct Entitlement {
     /// Source hash, shared by all accepted spellings.
     pub hash: Sora2TxHash,
-    /// Original remark text for request comparison only.
-    pub literal: String,
     /// Canonical recipient and, for retired multisig recipients, their policy.
     pub recipient: ClaimRecipient,
     /// Exact amount without rounding.
@@ -355,10 +354,12 @@ impl Row {
             _ => {}
         }
         let amount = Quantity::try_from_numeric(self.amount.clone()).ok()?;
+        if amount.is_zero() {
+            return None;
+        }
         let amount = XorQuantity::try_from_quantity(amount).ok()?;
         Some(Entitlement {
             hash: Sora2TxHash::from_bytes(self.hash),
-            literal: self.literal.clone(),
             recipient,
             amount,
         })

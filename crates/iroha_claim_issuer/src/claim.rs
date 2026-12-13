@@ -196,8 +196,17 @@ pub struct BurnRemark {
 pub struct ClaimRequest<'a> {
     /// The `sora_v2_claim_tx_hash` value as given.
     pub sora2_tx_hash: &'a str,
-    /// The recipient the request names, if any: the remark's literal or the
-    /// canonical literal of the ID it resolves to, or the request goes to
-    /// review. It is never paid in place of the remark's.
+    /// Optional canonical Minamoto commitment address. Historical remarks
+    /// determine the mapping but cannot supply another request spelling.
     pub stated_recipient: Option<&'a str>,
+}
+
+impl<'a> ClaimRequest<'a> {
+    /// Return the mismatched address for review. A hash alone is sufficient
+    /// because the authenticated history always determines the destination.
+    #[must_use]
+    pub fn mismatched_recipient(self, recipient: &ClaimRecipient) -> Option<&'a str> {
+        self.stated_recipient
+            .filter(|stated| *stated != recipient.id().to_i105(CLAIM_CHAIN_DISCRIMINANT))
+    }
 }

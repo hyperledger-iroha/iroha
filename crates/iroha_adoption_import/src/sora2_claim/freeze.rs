@@ -27,9 +27,11 @@ pub fn freeze(
         || !exclusions.claimed_after.is_empty()
         || !exclusions.unreadable_later.is_empty()
         || burns.by_hash.values().any(|entries| {
-            entries.iter().any(|burn| {
-                burn.sora2_block > anchor.cutoff || burn.sora2_block != entries[0].sora2_block
-            })
+            let Some((first, rest)) = entries.split_first() else {
+                return true;
+            };
+            let block = first.sora2_block;
+            block > anchor.cutoff || rest.iter().any(|burn| burn.sora2_block != block)
         })
     {
         return Err(ServiceError::Freeze);

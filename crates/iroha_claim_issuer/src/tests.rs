@@ -3,12 +3,16 @@
 use std::{
     fs,
     path::PathBuf,
-    sync::atomic::{AtomicU64, Ordering},
+    sync::{
+        Arc, Barrier, Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
 };
 
 use iroha_crypto::{Algorithm, Hash, HashOf, KeyPair};
 use iroha_data_model::{
     NetworkId,
+    account::{AccountClass, AccountIdBytes, MultisigMember},
     asset::{AssetDefinitionId, AssetId},
     isi::mint_burn::Mint,
     transaction::{FeePaymentIntent, SignedTransaction, TransactionBuilder},
@@ -115,12 +119,25 @@ impl Drop for Fixture {
     }
 }
 
+#[derive(Default)]
+struct SharedStore {
+    approval: Option<[u8; 32]>,
+    pending: BTreeMap<([u8; 32], Sora2TxHash), Vec<u8>>,
+    writes: usize,
+    fail_before: bool,
+    fail_after: bool,
+    wrong_response: bool,
+    reservation_at_write: Option<Reservation>,
+    supersessions: Vec<Supersession>,
+}
+
 #[derive(Clone)]
 struct Certified {
     heads: FinalizedHeads,
     subsequent_burns: Vec<BurnRemark>,
     receipts: Vec<MintReceipt>,
     reservation: Reservation,
+    store: Arc<Mutex<SharedStore>>,
 }
 
 impl Default for Certified {
@@ -135,6 +152,7 @@ impl Default for Certified {
             subsequent_burns: vec![],
             receipts: vec![],
             reservation: Reservation::Free,
+            store: Arc::default(),
         }
     }
 }
@@ -144,7 +162,7 @@ impl CertifiedHistory for Certified {
         &self,
         anchor: FreezeAnchor,
         _: FinalizedHeads,
-        _: Sora2TxHash,
+        burn: Sora2TxHash,
     ) -> Result<HistoryView, ServiceError> {
         assert_eq!(anchor.network, *network().as_bytes());
         Ok(HistoryView {
@@ -152,7 +170,70 @@ impl CertifiedHistory for Certified {
             subsequent_burns: self.subsequent_burns.clone(),
             receipts: self.receipts.clone(),
             reservation: self.reservation,
+            pending_submission: self
+                .store
+                .lock()
+                .unwrap()
+                .pending
+                .get(&(anchor.network, burn))
+                .cloned(),
         })
+    }
+
+    fn reserve_submission(&self, request: SubmissionRequest<'_>) -> Result<Vec<u8>, ServiceError> {
+        let mut store = self.store.lock().unwrap();
+        store.writes += 1;
+        if std::mem::take(&mut store.fail_before) {
+            return Err(ServiceError::Evidence);
+        }
+        let key = (request.anchor.network, request.burn);
+        let current = store.reservation_at_write.unwrap_or(self.reservation);
+        let existing = store.pending.get(&key).map(Vec::as_slice);
+        if request.heads != self.heads
+            || request.anchor.network != *network().as_bytes()
+            || request.reservation != current
+            || matches!(
+                current,
+                Reservation::Recorded {
+                    release_proof: None,
+                    ..
+                }
+            )
+            || self.receipts.iter().any(|r| r.applied)
+            || store
+                .approval
+                .is_some_and(|approval| approval != request.approval)
+            || request.expected != existing
+        {
+            return Err(ServiceError::Evidence);
+        }
+        if let Some(old) = existing.filter(|bytes| *bytes != request.signed) {
+            let proof = request.supersession.ok_or(ServiceError::Evidence)?;
+            match proof {
+                Supersession::Rejected(height) => assert!(self.receipts.iter().any(|r| {
+                    !r.applied
+                        && r.height == height
+                        && norito::encode_canonical(&r.transaction).unwrap() == old
+                })),
+                Supersession::Expired(deadline) => {
+                    let prior: SignedTransaction = norito::decode_canonical(old)?;
+                    assert_eq!(prior.expires_at_height()?, Some(deadline));
+                    assert!(self.heads.minamoto.saturating_add(1) >= deadline);
+                }
+            }
+            store.supersessions.push(proof);
+        } else {
+            assert!(request.supersession.is_none());
+        }
+        store.approval = Some(request.approval);
+        store.pending.insert(key, request.signed.to_owned());
+        if std::mem::take(&mut store.fail_after) {
+            return Err(ServiceError::Evidence);
+        }
+        if std::mem::take(&mut store.wrong_response) {
+            return Ok(vec![0]);
+        }
+        Ok(request.signed.to_owned())
     }
 }
 
@@ -165,27 +246,41 @@ fn sign_as(
     nonce: u32,
     signer: &KeyPair,
 ) -> Result<SignedTransaction, ServiceError> {
+    Ok(draft(
+        payment,
+        nonce,
+        network(),
+        AccountId::new(signer.public_key().clone()),
+        &payment.hash.to_hex(),
+    )
+    .sign(signer.private_key()))
+}
+
+fn draft(
+    payment: &Entitlement,
+    nonce: u32,
+    network: NetworkId,
+    issuer: AccountId,
+    claim: &str,
+) -> TransactionBuilder {
     let destination = AssetId::new(
         definition(),
         AccountId::from_id_bytes(payment.recipient.id()),
     );
-    let mut builder = TransactionBuilder::new(
-        network(),
-        AccountId::new(signer.public_key().clone()),
-        FeePaymentIntent::authority(vec![], None),
-    )
-    .with_instructions([Mint::asset_quantity(
-        payment.amount.as_quantity().clone(),
-        destination,
-    )]);
+    let mut builder =
+        TransactionBuilder::new(network, issuer, FeePaymentIntent::authority(vec![], None))
+            .with_instructions([Mint::asset_quantity(
+                payment.amount.as_quantity().clone(),
+                destination,
+            )]);
     builder.set_nonce(nonce.try_into().unwrap());
     let metadata = norito::json::from_value(norito::json!({
         "expires_at_height": (H + 10 + u64::from(nonce)),
-        "sora_v2_claim_tx_hash": (payment.hash.to_hex()),
+        "sora_v2_claim_tx_hash": (claim),
         "sora_nexus_claim_recipient": (payment.recipient.id().to_i105(CLAIM_CHAIN_DISCRIMINANT))
     }))
     .unwrap();
-    Ok(builder.with_metadata(metadata).sign(signer.private_key()))
+    builder.with_metadata(metadata)
 }
 
 fn no_sign(_: &Entitlement) -> Result<SignedTransaction, ServiceError> {
@@ -200,9 +295,14 @@ fn request(literal: &str) -> ClaimRequest<'_> {
 }
 
 fn receipt(bytes: &[u8], applied: bool) -> MintReceipt {
+    executed(norito::decode_canonical(bytes).unwrap(), H + 2, applied)
+}
+
+fn executed(transaction: SignedTransaction, height: u64, applied: bool) -> MintReceipt {
     MintReceipt {
-        height: H + 2,
-        transaction: norito::decode_canonical(bytes).unwrap(),
+        height,
+        transaction_id: *transaction.hash_as_entrypoint().as_ref(),
+        transaction,
         applied,
     }
 }
@@ -222,6 +322,24 @@ fn restart_requires_the_authenticated_inventory_even_for_a_new_issuer_process() 
     assert!(matches!(reopen(approved), Err(ServiceError::Freeze)));
     fs::remove_file(path).unwrap();
     assert!(matches!(reopen(approved), Err(ServiceError::Storage(_))));
+}
+
+#[test]
+fn stated_recipient_must_match_the_current_minamoto_literal_exactly() {
+    let recipient = current_recipient();
+    let verified = resolve_v2(&recipient).unwrap();
+    let foreign = verified.id().to_i105(369);
+    let padded = format!(" {recipient}");
+    let spelling = hash(1).to_hex();
+    let mut claim = request(&spelling);
+    for stated in [None, Some(recipient.as_str())] {
+        claim.stated_recipient = stated;
+        assert_eq!(claim.mismatched_recipient(&verified), None);
+    }
+    for stated in [foreign.as_str(), padded.as_str(), ""] {
+        claim.stated_recipient = Some(stated);
+        assert_eq!(claim.mismatched_recipient(&verified), Some(stated));
+    }
 }
 
 #[test]
@@ -293,7 +411,10 @@ fn cutoff_exclusions_and_current_burn_history_precede_signing() {
     assert!(service.process(request(&key), &view, no_sign).is_err());
     view.subsequent_burns.clear();
     assert!(service.process(request(&key), &view, no_sign).is_err());
-    view.reservation = Reservation::Released([9; 32]);
+    view.reservation = Reservation::Recorded {
+        generation: 1,
+        release_proof: Some([9; 32]),
+    };
     assert!(matches!(
         service
             .process(request(&hash(1).to_hex()), &view, |payment| sign(
@@ -361,13 +482,11 @@ fn restart_resends_exact_signed_intent_and_replaces_it_on_final_rejection() {
     };
     let mut changed = payment.clone();
     changed.amount = "6".parse().unwrap();
-    view.receipts[1].transaction = sign(&changed, 3).unwrap();
+    view.receipts[1] = executed(sign(&changed, 3).unwrap(), applied.height, true);
     assert!(fixture.service().process(req, &view, no_sign).is_err());
     view.receipts[1] = applied.clone();
-    view.receipts.push(MintReceipt {
-        transaction: sign(&payment, 4).unwrap(),
-        ..applied
-    });
+    view.receipts
+        .push(executed(sign(&payment, 4).unwrap(), applied.height, true));
     assert!(fixture.service().process(req, &view, no_sign).is_err());
     view.receipts.clear();
     assert!(fixture.service().process(req, &view, no_sign).is_err());
@@ -379,9 +498,10 @@ fn concurrent_retries_sign_once_and_corruption_never_reinitializes() {
     let key = hash(2).to_hex();
     let service = fixture.service();
     let signs = AtomicU64::new(0);
+    let view = Certified::default();
     let issue = || {
         service
-            .process(request(&key), &Certified::default(), |payment| {
+            .process(request(&key), &view, |payment| {
                 signs.fetch_add(1, Ordering::Relaxed);
                 sign(payment, 1)
             })
@@ -428,7 +548,10 @@ fn uncertain_holds_cannot_disappear_and_expiry_needs_the_complete_finalized_pref
     let key = hash(2).to_hex();
     let req = request(&key);
     let mut view = Certified {
-        reservation: Reservation::Held,
+        reservation: Reservation::Recorded {
+            generation: 1,
+            release_proof: None,
+        },
         ..Certified::default()
     };
     assert_eq!(
@@ -440,7 +563,10 @@ fn uncertain_holds_cannot_disappear_and_expiry_needs_the_complete_finalized_pref
         fixture.service().process(req, &view, no_sign).unwrap(),
         Outcome::Held
     );
-    view.reservation = Reservation::Released([11; 32]);
+    view.reservation = Reservation::Recorded {
+        generation: 1,
+        release_proof: Some([11; 32]),
+    };
     let submitted = fixture
         .service()
         .process(req, &view, |payment| sign(payment, 1))
@@ -464,6 +590,95 @@ fn uncertain_holds_cannot_disappear_and_expiry_needs_the_complete_finalized_pref
         .process(req, &view, |payment| sign(payment, 2))
         .unwrap();
     assert_ne!(submitted, renewed);
+}
+
+#[test]
+fn missed_hold_and_release_require_a_fresh_shared_read_after_signing() {
+    let a = Fixture::new();
+    let b = Fixture::new();
+    let key = hash(1).to_hex();
+    let req = request(&key);
+    let first = Reservation::Recorded {
+        generation: 1,
+        release_proof: Some([11; 32]),
+    };
+    let second = Reservation::Recorded {
+        generation: 2,
+        release_proof: Some([12; 32]),
+    };
+    let mut view = Certified {
+        reservation: first,
+        ..Certified::default()
+    };
+    // Both tips can stay unchanged while the operator records a new hold
+    // and release. Even the first submission must compare that generation.
+    let stale = a.service().process(req, &view, |payment| {
+        view.store.lock().unwrap().reservation_at_write = Some(second);
+        sign(payment, 1)
+    });
+    assert!(matches!(stale, Err(ServiceError::Evidence)));
+    assert!(view.store.lock().unwrap().pending.is_empty());
+    view.reservation = second;
+    let result = b.service().process(req, &view, |p| sign(p, 2)).unwrap();
+    assert!(matches!(result, Outcome::Submit(_)));
+    // A never observed Held(2). Its restart must still recover B's exact
+    // envelope and reject a local rollback to the previous valid release.
+    assert_eq!(a.service().process(req, &view, no_sign).unwrap(), result);
+    view.reservation = first;
+    let writes = view.store.lock().unwrap().writes;
+    assert!(matches!(
+        a.service().process(req, &view, no_sign),
+        Err(ServiceError::Evidence)
+    ));
+    assert_eq!(view.store.lock().unwrap().writes, writes);
+    view.reservation = second;
+    assert_eq!(a.service().process(req, &view, no_sign).unwrap(), result);
+}
+
+#[test]
+fn holds_require_monotonic_generations_and_distinct_stable_release_proofs() {
+    let fixture = Fixture::new();
+    let key = hash(2).to_hex();
+    let req = request(&key);
+    let mut view = Certified::default();
+    let release = |generation, byte| Reservation::Recorded {
+        generation,
+        release_proof: Some([byte; 32]),
+    };
+    let held = |generation| Reservation::Recorded {
+        generation,
+        release_proof: None,
+    };
+    let check = |view: &Certified| fixture.service().process(req, view, no_sign);
+    for invalid in [held(0), release(0, 1), release(1, 0)] {
+        view.reservation = invalid;
+        assert!(matches!(check(&view), Err(ServiceError::Evidence)));
+    }
+    view.reservation = held(1);
+    assert_eq!(check(&view).unwrap(), Outcome::Held);
+    view.reservation = release(1, 11);
+    let first = fixture
+        .service()
+        .process(req, &view, |p| sign(p, 1))
+        .unwrap();
+    assert_eq!(check(&view).unwrap(), first);
+    for invalid in [held(1), release(1, 12)] {
+        view.reservation = invalid;
+        assert!(matches!(check(&view), Err(ServiceError::Evidence)));
+    }
+    view.reservation = held(2);
+    assert_eq!(check(&view).unwrap(), Outcome::Held);
+    assert_eq!(check(&view).unwrap(), Outcome::Held);
+    for invalid in [release(1, 11), release(2, 11), held(1)] {
+        view.reservation = invalid;
+        assert!(matches!(check(&view), Err(ServiceError::Evidence)));
+    }
+    view.reservation = release(2, 12);
+    assert_eq!(check(&view).unwrap(), first);
+    view.reservation = release(3, 11);
+    assert!(matches!(check(&view), Err(ServiceError::Evidence)));
+    view.reservation = release(3, 13);
+    assert_eq!(check(&view).unwrap(), first);
 }
 
 #[test]
@@ -541,14 +756,320 @@ fn payment_receipts_need_correct_issuer_and_cannot_apply_at_signed_expiry() {
     };
     let mut view = Certified::default();
     view.heads.minamoto = H + 11;
-    view.receipts.push(MintReceipt {
-        height: H + 11,
-        transaction: sign(&payment, 1).unwrap(),
-        applied: true,
-    });
+    view.receipts
+        .push(executed(sign(&payment, 1).unwrap(), H + 11, true));
     assert!(fixture.service().process(req, &view, no_sign).is_err());
     let other = KeyPair::try_from_seed(vec![77; 32], Algorithm::Ed25519).unwrap();
-    view.receipts[0].height = H + 10;
-    view.receipts[0].transaction = sign_as(&payment, 1, &other).unwrap();
+    view.receipts[0] = executed(sign_as(&payment, 1, &other).unwrap(), H + 10, true);
     assert!(fixture.service().process(req, &view, no_sign).is_err());
+}
+
+#[test]
+fn unrelated_rejections_neither_consume_a_burn_nor_retire_a_pending_payment() {
+    let fixture = Fixture::new();
+    let key = hash(2).to_hex();
+    let req = request(&key);
+    let Lookup::Resolved(payment) = fixture.table.lookup(hash(2)) else {
+        panic!()
+    };
+    let other = KeyPair::try_from_seed(vec![77; 32], Algorithm::Ed25519).unwrap();
+    let mut invalid = payment.clone();
+    invalid.amount = "6".parse().unwrap();
+    invalid.recipient = ClaimRecipient::SingleKey(*issuer().id_bytes());
+    let attempted = draft(
+        &invalid,
+        1,
+        network(),
+        AccountId::new(other.public_key().clone()),
+        &format!(" 0x{key} "),
+    )
+    .sign(other.private_key());
+    let mut view = Certified::default();
+    view.receipts.push(executed(attempted, H + 1, false));
+    let pending = fixture
+        .service()
+        .process(req, &view, |actual| {
+            assert_eq!(actual, payment.as_ref());
+            sign(actual, 2)
+        })
+        .unwrap();
+    assert!(matches!(pending, Outcome::Submit(_)));
+    view.heads.minamoto += 1;
+    view.heads.minamoto_hash = [23; 32];
+    view.receipts
+        .push(executed(sign(&invalid, 3).unwrap(), H + 2, false));
+    assert_eq!(
+        fixture.service().process(req, &view, no_sign).unwrap(),
+        pending
+    );
+    // Rejected attempts stay in the audit after restart. Omitting one or
+    // claiming that one applied cannot authorize submission or mark it paid.
+    let omitted = view.receipts.remove(0);
+    assert!(fixture.service().process(req, &view, no_sign).is_err());
+    view.receipts.insert(0, omitted);
+    view.receipts[1].applied = true;
+    assert!(fixture.service().process(req, &view, no_sign).is_err());
+    view.receipts[1].applied = false;
+    assert_eq!(
+        fixture.service().process(req, &view, no_sign).unwrap(),
+        pending
+    );
+}
+
+#[test]
+fn rejected_receipts_still_require_identity_network_authorization_and_finalized_height() {
+    use iroha_data_model::transaction::signed::MultisigSignatures;
+
+    let fixture = Fixture::new();
+    let key = hash(2).to_hex();
+    let req = request(&key);
+    let Lookup::Resolved(payment) = fixture.table.lookup(hash(2)) else {
+        panic!()
+    };
+    let valid = sign(&payment, 1).unwrap();
+    let mut wrong_id = executed(valid.clone(), H + 1, false);
+    wrong_id.transaction_id[0] ^= 1;
+    let mut invalid_signature = valid.clone();
+    invalid_signature.set_multisig_signatures(MultisigSignatures::new(vec![]));
+    let foreign =
+        NetworkId::from_genesis_hash(HashOf::from_untyped_unchecked(Hash::new(b"foreign")));
+    let bad_network = draft(&payment, 1, foreign, issuer(), &key).sign(keys().private_key());
+    let bad_burn =
+        draft(&payment, 1, network(), issuer(), &hash(3).to_hex()).sign(keys().private_key());
+    let valid_receipt = executed(valid, H + 1, false);
+    for receipts in [
+        vec![wrong_id],
+        vec![executed(bad_network, H + 1, false)],
+        vec![executed(bad_burn, H + 1, false)],
+        vec![executed(invalid_signature, H + 1, false)],
+        vec![MintReceipt {
+            height: H,
+            ..valid_receipt.clone()
+        }],
+        vec![MintReceipt {
+            height: H + 2,
+            ..valid_receipt.clone()
+        }],
+        vec![valid_receipt.clone(), valid_receipt],
+    ] {
+        let view = Certified {
+            receipts,
+            ..Certified::default()
+        };
+        assert!(matches!(
+            fixture.service().process(req, &view, no_sign),
+            Err(ServiceError::Evidence)
+        ));
+    }
+    assert!(fixture.service().pending().unwrap().is_empty());
+}
+
+#[test]
+fn ordinary_mint_issuer_requires_an_assigned_single_key_but_recipients_can_be_multisig() {
+    let fixture = Fixture::new();
+    let key = keys();
+    let second = KeyPair::try_from_seed(vec![77; 32], Algorithm::Ed25519).unwrap();
+    let policy = MultisigPolicy::new(
+        1,
+        [&key, &second]
+            .into_iter()
+            .map(|signer| MultisigMember::new(signer.public_key().clone(), 1).unwrap())
+            .collect(),
+    )
+    .unwrap();
+    let multisig = AccountId::new_multisig(policy);
+    let mut unassigned = issuer().id_bytes().to_array();
+    unassigned[1] = 0x06;
+    let mut protocol = unassigned;
+    protocol[..2].copy_from_slice(&[AccountClass::Protocol.header(), 0]);
+    let path = fixture.path.join("unsupported");
+    let digest = fixture.table.digest();
+    for authority in [
+        multisig.clone(),
+        AccountId::from_id_bytes(AccountIdBytes::parse(&unassigned).unwrap()),
+        AccountId::from_id_bytes(AccountIdBytes::parse(&protocol).unwrap()),
+    ] {
+        assert!(matches!(
+            ClaimService::initialize(
+                &path,
+                fixture.reopen(),
+                digest,
+                definition(),
+                authority.clone()
+            ),
+            Err(ServiceError::Transaction)
+        ));
+        assert!(!path.exists());
+        assert!(matches!(
+            ClaimService::open(&fixture.path, digest, definition(), authority),
+            Err(ServiceError::Transaction)
+        ));
+    }
+
+    let view = Certified {
+        subsequent_burns: vec![BurnRemark {
+            sora2_tx_hash: hash(4),
+            burn_index: 0,
+            sora2_block: CUT + 1,
+            amount: 1u32.into(),
+            version: 2,
+            recipient: multisig.id_bytes().to_i105(CLAIM_CHAIN_DISCRIMINANT).into(),
+        }],
+        ..Certified::default()
+    };
+    let result = fixture
+        .service()
+        .process(request(&hash(4).to_hex()), &view, |payment| {
+            assert_eq!(&payment.recipient.id(), multisig.id_bytes());
+            sign(payment, 1)
+        })
+        .unwrap();
+    assert!(matches!(result, Outcome::Submit(_)));
+}
+
+#[test]
+fn zero_amount_after_cutoff_is_reviewed_without_a_reservation() {
+    let fixture = Fixture::new();
+    let view = Certified {
+        subsequent_burns: vec![BurnRemark {
+            sora2_tx_hash: hash(4),
+            burn_index: 0,
+            sora2_block: CUT + 1,
+            amount: 0u32.into(),
+            version: 2,
+            recipient: current_recipient().into(),
+        }],
+        ..Certified::default()
+    };
+    assert_eq!(
+        fixture
+            .service()
+            .process(request(&hash(4).to_hex()), &view, no_sign)
+            .unwrap(),
+        Outcome::Review
+    );
+    assert!(fixture.service().pending().unwrap().is_empty());
+    assert_eq!(view.store.lock().unwrap().writes, 0);
+}
+
+#[test]
+fn independent_directories_racing_to_pay_one_burn_converge_on_one_envelope() {
+    let a = Fixture::new();
+    let b = Fixture::new();
+    let view = Certified::default();
+    let key = hash(2).to_hex();
+    let barrier = Barrier::new(2);
+    let issue = |fixture: &Fixture, nonce| {
+        fixture.service().process(request(&key), &view, |payment| {
+            // Both directories observed absence before either tries to reserve.
+            barrier.wait();
+            sign(payment, nonce)
+        })
+    };
+    let (left, right) = std::thread::scope(|scope| {
+        let first = scope.spawn(|| issue(&a, 1));
+        let second = issue(&b, 2);
+        (first.join().unwrap(), second)
+    });
+    let winner = match (left, right) {
+        (Ok(Outcome::Submit(bytes)), Err(ServiceError::Evidence))
+        | (Err(ServiceError::Evidence), Ok(Outcome::Submit(bytes))) => bytes,
+        _ => panic!("exactly one compare-and-set must win"),
+    };
+    for fixture in [&a, &b, &Fixture::new()] {
+        assert_eq!(
+            fixture
+                .service()
+                .process(request(&key), &view, no_sign)
+                .unwrap(),
+            Outcome::Submit(winner.clone())
+        );
+    }
+    let store = view.store.lock().unwrap();
+    assert_eq!(store.pending.len(), 1);
+    assert_eq!(store.pending[&(*network().as_bytes(), hash(2))], winner);
+    assert_eq!(store.writes, 5);
+    assert!(store.supersessions.is_empty());
+}
+
+#[test]
+fn interrupted_shared_reservation_and_failed_acknowledgement_are_recoverable() {
+    let fixture = Fixture::new();
+    let view = Certified::default();
+    let key = hash(2).to_hex();
+    let req = request(&key);
+    view.store.lock().unwrap().fail_before = true;
+    let mut draft = Vec::new();
+    assert!(
+        fixture
+            .service()
+            .process(req, &view, |payment| {
+                let tx = sign(payment, 1)?;
+                draft = norito::encode_canonical(&tx)?;
+                Ok(tx)
+            })
+            .is_err()
+    );
+    assert!(view.store.lock().unwrap().pending.is_empty());
+    view.store.lock().unwrap().fail_after = true;
+    assert!(fixture.service().process(req, &view, no_sign).is_err());
+    assert_eq!(view.store.lock().unwrap().pending.len(), 1);
+    view.store.lock().unwrap().wrong_response = true;
+    assert!(fixture.service().process(req, &view, no_sign).is_err());
+    assert_eq!(
+        fixture.service().process(req, &view, no_sign).unwrap(),
+        Outcome::Submit(draft.clone())
+    );
+    // A retry cannot bypass an unavailable shared authority even when the
+    // previous call already confirmed the exact same bytes.
+    view.store.lock().unwrap().fail_before = true;
+    assert!(fixture.service().process(req, &view, no_sign).is_err());
+    assert_eq!(
+        Fixture::new()
+            .service()
+            .process(req, &view, no_sign)
+            .unwrap(),
+        Outcome::Submit(draft)
+    );
+    view.store.lock().unwrap().pending.clear();
+    assert!(fixture.service().process(req, &view, no_sign).is_err());
+}
+
+#[test]
+fn shared_replacement_requires_exact_rejection_or_expiry_across_restarts() {
+    let a = Fixture::new();
+    let b = Fixture::new();
+    let mut view = Certified::default();
+    let key = hash(2).to_hex();
+    let req = request(&key);
+    let Outcome::Submit(original) = a.service().process(req, &view, |p| sign(p, 1)).unwrap() else {
+        panic!()
+    };
+    view.heads.minamoto = H + 2;
+    view.heads.minamoto_hash = [31; 32];
+    view.receipts.push(receipt(&original, false));
+    let Outcome::Submit(second) = b.service().process(req, &view, |p| sign(p, 2)).unwrap() else {
+        panic!()
+    };
+    assert_ne!(original, second);
+    assert_eq!(
+        a.service().process(req, &view, no_sign).unwrap(),
+        Outcome::Submit(second.clone())
+    );
+    view.heads.minamoto = H + 11;
+    view.heads.minamoto_hash = [32; 32];
+    view.store.lock().unwrap().fail_after = true;
+    assert!(a.service().process(req, &view, |p| sign(p, 3)).is_err());
+    let Outcome::Submit(third) = b.service().process(req, &view, no_sign).unwrap() else {
+        panic!()
+    };
+    assert_ne!(second, third);
+    assert_eq!(
+        a.service().process(req, &view, no_sign).unwrap(),
+        Outcome::Submit(third)
+    );
+    assert_eq!(
+        view.store.lock().unwrap().supersessions,
+        vec![Supersession::Rejected(H + 2), Supersession::Expired(H + 12)]
+    );
 }
