@@ -218,11 +218,10 @@ final class MusubiSignerPolicyV1Tests: XCTestCase {
     }
 
     /// The seed-ingress receipt keeps `signer_policy` in its exact JSON key set (`null` for the
-    /// fixture's single-key broker) and writes it back. The key is added when the fixture predates
-    /// the step-3 regeneration.
+    /// fixture's single-key broker) and writes it back.
     func testSeedIngressReceiptJSONCarriesTheSignerPolicy() throws {
         var receipt = try fixtureStagingReceipt()
-        receipt["signer_policy"] = NSNull()
+        XCTAssertTrue(receipt["signer_policy"] is NSNull)
         let decoded = try JSONDecoder().decode(
             MusubiSeedIngressReceiptV1.self, from: JSONSerialization.data(withJSONObject: receipt))
         XCTAssertNil(decoded.signerPolicy)

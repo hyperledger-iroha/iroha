@@ -328,22 +328,25 @@ class MusubiInstructionsV1FixtureTest {
                 network, authority, bytes, bytes, bytes, floor, expected,
             )
 
-        // This identity fits an Absent Check; its second occurrence in Present exceeds 4 KiB.
-        val fittingAuthority = authority(32)
-        val absent = check(fittingAuthority, MusubiPinOutboxCheckExpectationV1.Absent)
-        assertTrue(absent.concreteFrame().size in 2049..4096)
-        val row = MusubiPinOutboxHighWaterV1(
-            1, network, fittingAuthority, bytes, BigInteger.ONE, bytes, BigInteger.ONE, bytes,
-        )
-        val presentError = assertFailsWith<IllegalArgumentException> {
-            check(fittingAuthority, MusubiPinOutboxCheckExpectationV1.Present(row))
+        // Each occurrence carries one fixed-size commitment, independent of policy size.
+        fun frames(count: Int): Pair<ByteArray, ByteArray> {
+            val account = authority(count)
+            val row = MusubiPinOutboxHighWaterV1(
+                1, network, account, bytes, BigInteger.ONE, bytes, BigInteger.ONE, bytes,
+            )
+            val absent = check(account, MusubiPinOutboxCheckExpectationV1.Absent).concreteFrame()
+            val present = check(account, MusubiPinOutboxCheckExpectationV1.Present(row)).concreteFrame()
+            assertTrue(absent.size < present.size)
+            assertTrue(present.size <= 4_096)
+            return absent to present
         }
-        assertEquals("Musubi pin-outbox Check exceeds its frame bound", presentError.message)
 
-        val absentError = assertFailsWith<IllegalArgumentException> {
-            check(authority(64), MusubiPinOutboxCheckExpectationV1.Absent)
-        }
-        assertEquals("Musubi pin-outbox Check exceeds its frame bound", absentError.message)
+        val (absent32, present32) = frames(32)
+        val (absent64, present64) = frames(64)
+        assertEquals(absent32.size, absent64.size)
+        assertEquals(present32.size, present64.size)
+        assertTrue(!absent32.contentEquals(absent64))
+        assertTrue(!present32.contentEquals(present64))
     }
 
     @Test
