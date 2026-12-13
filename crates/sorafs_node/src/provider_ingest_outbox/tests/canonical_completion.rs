@@ -36,6 +36,49 @@ fn populate_canonical_completion(outbox: &ProviderIngestOutbox) -> ([u8; 32], [u
 }
 
 #[test]
+fn canonical_completion_active_observation_uses_one_owned_binding_layout() {
+    use norito::{
+        SerializePayload,
+        core::{
+            DecodeFlagsGuard, Encoder, decode_field_canonical, write_enum_tag, write_len_prefixed,
+        },
+    };
+
+    type Observation = ProviderIngestCompletionAuthorityObservationV1;
+
+    fn active_payload(binding: &dyn SerializePayload) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        let mut writer = Encoder::for_buffer(&mut bytes);
+        write_enum_tag(&mut writer, 2).unwrap();
+        write_len_prefixed(&mut writer, binding).unwrap();
+        bytes
+    }
+
+    let authority = ProviderIngestCompletionAuthorityV1::new(
+        completed_by(0xA0),
+        completed_by(0xA1),
+        signer_policy(2),
+    );
+    let active = Observation::active(authority.clone());
+    let boxed = Box::new(authority);
+    for flags in (0..=norito::core::supported_header_flags())
+        .filter(|flags| norito::core::validate_header_flags(*flags).is_ok())
+    {
+        let _layout = DecodeFlagsGuard::enter(flags);
+        let mut bytes = Vec::new();
+        active
+            .serialize(&mut Encoder::for_buffer(&mut bytes))
+            .unwrap();
+        assert_eq!(bytes, active_payload(&boxed), "layout {flags:#04x}");
+        let (decoded, used) = decode_field_canonical::<Observation>(&bytes).unwrap();
+        assert_eq!(decoded, active);
+        assert_eq!(used, bytes.len());
+        let unboxed = active_payload(boxed.as_ref());
+        assert!(decode_field_canonical::<Observation>(&unboxed).is_err());
+    }
+}
+
+#[test]
 fn canonical_completion_checkpoint_preserves_populated_state_in_every_layout() {
     let mut baseline = None;
     let mut layouts = 0;
