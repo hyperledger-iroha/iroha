@@ -16858,6 +16858,42 @@ fn kura_replay_applies_a_committed_pin_without_verifying_its_witnesses_again() {
     }
 }
 
+/// A local refusal while binding either DA tree to a certified Kura header
+/// must remain retryable. The very same body authenticates after relief.
+#[test]
+fn hydrate_da_indexes_defers_when_a_header_or_da_leaf_cannot_encode() {
+    let state = blank_test_state();
+    let keypair = crate::state::checked_keypair();
+    let pin = test_da_pin_intent(
+        *state.network_id_ref(),
+        LaneId::SINGLE,
+        1,
+        1,
+        StorageTicketId::new([0x18; 32]),
+        ManifestDigest::new([0x19; 32]),
+    );
+    let record =
+        crate::da::test_pin_commitment(&pin.authorization, pin.storage_ticket, pin.manifest_hash);
+    let block: SignedBlock = BlockBuilder::new(vec![dummy_accepted_transaction()])
+        .chain(0, None)
+        .with_da_commitments(Some(DaCommitmentBundle::new(vec![record])))
+        .with_da_pin_intents(Some(DaPinIntentBundle::new(vec![pin])))
+        .sign(keypair.private_key())
+        .unpack(|_| {})
+        .into();
+    let expected_hash = block.hash();
+    let authenticate = || {
+        da_hydration::authenticate_native_da_body(&block, block.header().height(), expected_hash)
+    };
+    crate::da::sweep_da_commitment_encode_work(|| {
+        authenticate().map_err(|error| match error {
+            DaIndexHydrationError::Deferred(original) => original.reason(),
+            verdict => panic!("a local refusal cannot establish Kura corruption: {verdict:?}"),
+        })
+    });
+    authenticate().expect("same body after relief");
+}
+
 /// Replay of DA indexes from Kura projects only the DA bundles the certified header commits
 /// to: a local body that keeps the header but carries another commitment record, or a pin
 /// intent with a substituted witness, is refused before its bundles are projected, as the

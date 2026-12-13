@@ -35,8 +35,8 @@ pub enum GenesisReadError {
     /// The original signed parameter decoder did not complete successfully.
     #[error("signed genesis JSON: {0}")]
     Json(#[from] norito::json::Error),
-    /// This build lacks the implementation that the signer's key or an original
-    /// signature needs. Not a verdict on the genesis: a node with the
+    /// This build lacks the implementation that a registered key, signer key
+    /// or original signature needs. Not a verdict on the genesis: a node with the
     /// implementation authenticates the same bytes, so a caller defers
     /// (`ExecutionDeferral::CryptoImplementationUnavailable`) and never reports
     /// the genesis invalid or foreign.
@@ -477,6 +477,30 @@ pub(super) fn genesis_wire_error(error: &norito::Error) -> super::FinalityReadEr
     }
 }
 
+/// A registered account may need a different key parser from the authority.
+/// Preserve its exact cause before reducing malformed block data to one diagnostic.
+fn genesis_block_decode_error(
+    error: norito::core::DecodeAttemptError,
+    key_parser_unavailable: impl FnOnce(
+        &norito::Error,
+    ) -> Option<iroha_crypto::UnsupportedImplementation>,
+) -> super::FinalityReadError {
+    use norito::core::DecodeAttemptErrorKind;
+    match error.kind() {
+        DecodeAttemptErrorKind::Allocator | DecodeAttemptErrorKind::EnclosingLimit => {
+            super::FinalityReadError::DecodeResource(error)
+        }
+        DecodeAttemptErrorKind::Invalid => match key_parser_unavailable(error.error()) {
+            Some(original) => super::FinalityReadError::Genesis(
+                GenesisReadError::CryptoImplementationUnavailable(original),
+            ),
+            None => super::FinalityReadError::Invalid(super::malformed(
+                "signed genesis original is not an exact canonical block",
+            )),
+        },
+    }
+}
+
 /// Authenticate one exact framed signed genesis original against independent pins.
 ///
 /// # Errors
@@ -516,6 +540,10 @@ pub fn authenticate_signed_genesis_v1(
             super::malformed("signed genesis original differs from selected raw hash").into(),
         );
     }
+    // Canonical decoding includes a streaming re-encode. Capture the first
+    // refusal around this read only: the wire error alone cannot establish
+    // that the encoder (rather than the source) ran out of work.
+    let before = norito::core::encode_work_refusal();
     let block =
         norito::core::with_decode_limits_scope(norito::canonical_decode_limits(wire.len()), || {
             crate::block::decode_framed_signed_block(wire)
@@ -530,14 +558,28 @@ pub fn authenticate_signed_genesis_v1(
                 ));
             }
             #[cfg(not(all(test, sumeragi_model_mutation = "DM11")))]
-            match error.kind() {
-                norito::core::DecodeAttemptErrorKind::Allocator
-                | norito::core::DecodeAttemptErrorKind::EnclosingLimit => {
-                    super::FinalityReadError::DecodeResource(error)
+            {
+                if before.is_none()
+                    && matches!(
+                        norito::core::encode_work_refusal(),
+                        Some(
+                            norito::core::EncodeWorkRefusal::ByteVisits
+                                | norito::core::EncodeWorkRefusal::Operations
+                                | norito::core::EncodeWorkRefusal::Depth
+                                | norito::core::EncodeWorkRefusal::FrameBytes
+                                | norito::core::EncodeWorkRefusal::NestedScope
+                        )
+                    )
+                    && !matches!(error.error(), norito::Error::NonCanonicalEncoding)
+                {
+                    return super::FinalityReadError::Genesis(GenesisReadError::MessageUnencoded(
+                        EncodeRefusal::EncodeWork,
+                    ));
                 }
-                norito::core::DecodeAttemptErrorKind::Invalid => super::FinalityReadError::Invalid(
-                    super::malformed("signed genesis original is not an exact canonical block"),
-                ),
+                genesis_block_decode_error(
+                    error,
+                    iroha_crypto::UnsupportedImplementation::from_public_key_decode_error,
+                )
             }
         })?;
     if block
@@ -716,6 +758,52 @@ mod crypto_cause_tests {
             GenesisReadError::from_transaction_signature(refused),
             GenesisReadError::Invalid(message) if message == text
         ));
+    }
+
+    #[test]
+    fn pinned_genesis_keeps_an_absent_registered_key_parser_apart_from_bad_bytes() {
+        use crate::sumeragi_finality::FinalityReadError;
+        let missing = UnsupportedImplementation {
+            algorithm: Algorithm::Gost3410_2012_256ParamSetA,
+            operation: CryptoOperation::ParsePublicKey,
+        };
+        let name = missing.algorithm.as_static_str();
+        let cause =
+            |error| norito::core::classify_decode_attempt(|| Err::<(), _>(error)).unwrap_err();
+        let absent = super::genesis_block_decode_error(
+            cause(norito::Error::UnsupportedFeature(name)),
+            |error| {
+                assert!(
+                    matches!(error, norito::Error::UnsupportedFeature(actual) if *actual == name)
+                );
+                Some(missing)
+            },
+        );
+        assert!(matches!(
+            absent,
+            FinalityReadError::Genesis(GenesisReadError::CryptoImplementationUnavailable(original))
+                if original == missing
+        ));
+        assert!(matches!(
+            super::genesis_block_decode_error(
+                cause(norito::Error::AllocationFailed { bytes: 16 }),
+                |_| panic!("allocation refusal has its own cause"),
+            ),
+            FinalityReadError::DecodeResource(original)
+                if matches!(original.error(), norito::Error::AllocationFailed { bytes: 16 })
+        ));
+        for invalid in [
+            norito::Error::LengthMismatch,
+            norito::Error::UnsupportedFeature("layout flag"),
+        ] {
+            assert!(matches!(
+                super::genesis_block_decode_error(
+                    cause(invalid),
+                    UnsupportedImplementation::from_public_key_decode_error,
+                ),
+                FinalityReadError::Invalid(_)
+            ));
+        }
     }
 
     /// The real refused input of unit B9: a valid genesis transaction whose

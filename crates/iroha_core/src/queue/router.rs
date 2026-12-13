@@ -9318,14 +9318,11 @@ fn account_matches_literal_or_encoded(
         }
     }
 }
-/// An account pattern's answer to an address error: no match, as for malformed input, unless
-/// the one Norito rule defers it (only the allocator or a live local scope does).
+/// Only a completed parse refusal rules out a match. A missing key parser or
+/// local decode refusal leaves the account pattern undecided.
 pub(crate) fn account_pattern_refusal(
     error: iroha_data_model::account::address::AccountAddressError,
 ) -> Result<bool, ExecutionDeferred> {
-    if !error.is_decode_resource_limit() {
-        return Ok(false);
-    }
     crate::execution_attempt::account_address_refusal(error).map_or(Ok(false), Err)
 }
 fn account_matches(

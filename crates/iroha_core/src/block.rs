@@ -599,15 +599,11 @@ fn expected_pipeline_dag_fingerprint(
     }
     Some(sidecar.dag.fingerprint)
 }
-/// The canonical-literal parser's answer to an address error: `Ok(())` tries the alias form,
-/// as for malformed input. Under the one Norito rule only the allocator or a live local scope
-/// defers; any other refusal belongs to the literal.
+/// Try the alias form only after a completed refusal of the canonical literal.
+/// An unavailable key parser cannot establish alias absence.
 pub(crate) fn account_literal_refusal(
     error: iroha_data_model::account::address::AccountAddressError,
 ) -> Result<(), crate::sns::SnsError> {
-    if !error.is_decode_resource_limit() {
-        return Ok(());
-    }
     crate::execution_attempt::account_address_refusal(error)
         .map_or(Ok(()), |reason| Err(crate::sns::SnsError::Deferred(reason)))
 }
@@ -2273,7 +2269,7 @@ pub enum InvalidGenesisError {
     InvalidSignature,
     /// Every genesis transaction must carry a valid authorization proof for the genesis account
     InvalidTransactionSignature,
-    /// This node could not check a genesis signature or key ({0}): a local refusal, never a verdict on the genesis
+    /// This node could not check a genesis signature, key or commitment ({0}): a local refusal, never a verdict on the genesis
     SignatureUnchecked(ivm::error::ExecutionDeferral),
     /// Genesis authority must use a single-key account controller
     GenesisAuthorityNotSingleKey,
@@ -2468,11 +2464,11 @@ pub(crate) fn authenticate_genesis_block_intents(
     genesis_account: &iroha_data_model::account::AccountId,
 ) -> Result<AuthenticatedGenesisOutputSource, InvalidGenesisError> {
     const MAX_GENESIS_TRANSACTIONS: usize = 16;
-    let signatures = block.signatures().collect::<Vec<_>>();
-    let [signature] = signatures.as_slice() else {
+    let mut signatures = block.signatures();
+    let Some(signature) = signatures.next() else {
         return Err(InvalidGenesisError::InvalidSignature);
     };
-    if signature.index() != 0 {
+    if signature.index() != 0 || signatures.next().is_some() {
         return Err(InvalidGenesisError::InvalidSignature);
     }
     if genesis_account.class() != iroha_data_model::account::AccountClass::SingleKey {
@@ -2494,9 +2490,12 @@ pub(crate) fn authenticate_genesis_block_intents(
         .map(|witness| witness.single_public_key());
     let block_signature_verified = match genesis_key {
         Some(Ok(genesis_key)) => {
+            let hash = block.header().try_hash().map_err(|error| {
+                genesis_commitment_error(&error, InvalidGenesisError::InvalidSignature)
+            })?;
             signature
                 .signature()
-                .verify_hash(&genesis_key, block.hash())
+                .verify_hash(&genesis_key, hash)
                 .map_err(genesis_block_signature_error)?;
             true
         }
@@ -2506,42 +2505,50 @@ pub(crate) fn authenticate_genesis_block_intents(
     if block.header().height().get() != 1 || block.header().prev_block_hash().is_some() {
         return Err(InvalidGenesisError::InvalidHeader);
     }
-    let transactions: Vec<_> = block.external_transactions().collect();
-    let external_entrypoints: Vec<_> = block.external_entrypoints_cloned().collect();
-    if transactions.is_empty() || transactions.len() > MAX_GENESIS_TRANSACTIONS {
-        return Err(InvalidGenesisError::BadTransactionsAmount);
-    }
-    if external_entrypoints.len() != transactions.len()
-        || external_entrypoints.iter().any(|entrypoint| {
-            !matches!(
-                entrypoint,
-                iroha_data_model::transaction::TransactionEntrypoint::External(_)
-            )
-        })
+    let entries = block.external_entrypoints_slice();
+    if entries.is_empty()
+        || entries.len() > MAX_GENESIS_TRANSACTIONS
+        || entries
+            .iter()
+            .any(|entry| !matches!(entry, TransactionEntrypoint::External(_)))
     {
         return Err(InvalidGenesisError::BadTransactionsAmount);
     }
-    let expected_merkle_root = block
-        .external_entrypoints_cloned()
-        .map(|entrypoint| entrypoint.hash())
-        .collect::<MerkleTree<_>>()
-        .root();
+    // Hash only the external intent projections. A refusal must leave the source's
+    // identity memos cold, just as hashing the previous throwaway clones did.
+    let mut leaves = [None; MAX_GENESIS_TRANSACTIONS];
+    for (slot, transaction) in leaves.iter_mut().zip(block.external_transactions()) {
+        let identity = transaction.prepare_entrypoint_identity().map_err(|error| {
+            genesis_commitment_error(&error, InvalidGenesisError::MerkleRootMismatch)
+        })?;
+        *slot = Some(identity.hash());
+    }
+    let expected_merkle_root = MerkleTree::root_from_typed_leaves(leaves.into_iter().flatten());
     if block.header().merkle_root() != expected_merkle_root {
         return Err(InvalidGenesisError::MerkleRootMismatch);
     }
-    match (
+    let (Some(policy_hash), Some(policies)) = (
         block.header().da_proof_policies_hash(),
         block.da_proof_policies(),
-    ) {
-        (Some(hash), Some(bundle))
-            if hash == HashOf::new(bundle)
-                && crate::da::validate_committed_proof_policy_bundle(bundle).is_ok() => {}
-        _ => return Err(InvalidGenesisError::DaProofPolicyMismatch),
+    ) else {
+        return Err(InvalidGenesisError::DaProofPolicyMismatch);
+    };
+    let policy_error =
+        |error| genesis_commitment_error(&error, InvalidGenesisError::DaProofPolicyMismatch);
+    if policy_hash != HashOf::try_new(policies).map_err(policy_error)?
+        || crate::da::try_validate_committed_proof_policy_bundle(policies)
+            .map_err(policy_error)?
+            .is_err()
+    {
+        return Err(InvalidGenesisError::DaProofPolicyMismatch);
     }
     match (block.header().da_commitments_hash(), block.da_commitments()) {
         (None, None) => {}
         (Some(hash), Some(bundle)) => {
-            if bundle.merkle_commitment() != Some(hash) {
+            let expected = bundle.try_merkle_commitment().map_err(|error| {
+                genesis_commitment_error(&error, InvalidGenesisError::DaCommitmentMismatch)
+            })?;
+            if expected != Some(hash) {
                 return Err(InvalidGenesisError::DaCommitmentMismatch);
             }
         }
@@ -2550,14 +2557,16 @@ pub(crate) fn authenticate_genesis_block_intents(
     match (block.header().da_pin_intents_hash(), block.da_pin_intents()) {
         (None, None) => {}
         (Some(hash), Some(bundle)) => {
-            let expected = bundle.merkle_commitment();
+            let expected = bundle.try_merkle_commitment().map_err(|error| {
+                genesis_commitment_error(&error, InvalidGenesisError::DaPinIntentMismatch)
+            })?;
             if expected != Some(hash) {
                 return Err(InvalidGenesisError::DaPinIntentMismatch);
             }
         }
         _ => return Err(InvalidGenesisError::DaPinIntentMismatch),
     }
-    for transaction in transactions {
+    for transaction in block.external_transactions() {
         if transaction.domain() != &iroha_data_model::transaction::TransactionDomain::Genesis {
             return Err(InvalidGenesisError::TransactionDomainMismatch);
         }
@@ -2582,6 +2591,16 @@ pub(crate) fn authenticate_genesis_block_intents(
         header: block.header(),
         account: genesis_account.clone(),
     })
+}
+/// Classify a commitment's encoding failure while the caller's work scope is live.
+/// A value with no canonical representation fails its own commitment check.
+fn genesis_commitment_error(
+    error: &norito::Error,
+    mismatch: InvalidGenesisError,
+) -> InvalidGenesisError {
+    let refusal = iroha_data_model::transaction::signed::EncodeRefusal::classify(error);
+    crate::tx::encode_refusal_deferral(refusal)
+        .map_or(mismatch, InvalidGenesisError::SignatureUnchecked)
 }
 /// The genesis block signature's refusal. A signature this build has no implementation to
 /// verify is no verdict on the genesis, so it defers.

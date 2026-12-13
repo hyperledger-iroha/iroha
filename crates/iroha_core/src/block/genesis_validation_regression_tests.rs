@@ -512,3 +512,85 @@ fn a_valid_genesis_whose_signed_message_this_node_cannot_encode_defers() {
         "an empty allowance cannot encode the signed message"
     );
 }
+
+/// A signed, cold genesis exercises the header and entrypoint projections,
+/// both proof-policy hashes, both DA leaves and the transaction signature.
+#[test]
+fn genesis_commitments_defer_at_every_insufficient_encode_allowance() {
+    use iroha_data_model::{
+        block::{BlockSignatures, decode_framed_signed_block},
+        da::pin_intent::DaPinIntentBundle,
+        prelude::*,
+    };
+    use iroha_test_samples::{SAMPLE_GENESIS_ACCOUNT_ID, SAMPLE_GENESIS_ACCOUNT_KEYPAIR};
+    let account = SAMPLE_GENESIS_ACCOUNT_ID.clone();
+    let key = &*SAMPLE_GENESIS_ACCOUNT_KEYPAIR;
+    let tx = TransactionBuilder::new_genesis(
+        account.clone(),
+        iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
+    )
+    .with_instructions([Log::new(Level::INFO, "genesis".to_owned())])
+    .sign(key.private_key());
+    let ticket = StorageTicketId::new([0xD8; 32]);
+    let manifest = ManifestDigest::new([0xA9; 32]);
+    let auth = crate::da::signed_test_ingest_authorization(
+        iroha_data_model::NetworkId::from_genesis_hash(HashOf::from_untyped_unchecked(Hash::new(
+            b"DA fixture",
+        ))),
+        key,
+        LaneId::SINGLE,
+        1,
+        1,
+        1,
+    );
+    let record = crate::da::test_pin_commitment(&auth, ticket, manifest);
+    let pin = crate::da::signed_test_pin_intent(auth, key, ticket, manifest, None);
+    let mut block = SignedBlock::genesis(
+        vec![tx],
+        key.private_key(),
+        None,
+        Some(DaCommitmentBundle::new(vec![record])),
+    );
+    block.set_da_pin_intents(Some(DaPinIntentBundle::new(vec![pin])));
+    let signature = checked_block_signature(key.private_key(), block.hash());
+    block
+        .replace_signatures(
+            BlockSignatures::try_from_iter([BlockSignature::new(0, signature)]).unwrap(),
+        )
+        .unwrap();
+    // The builder precomputes the transaction identity. Decode to exercise its cold path.
+    let block = decode_framed_signed_block(&block.encode_wire().unwrap()).unwrap();
+    crate::da::sweep_da_commitment_encode_work(|| {
+        authenticate_genesis_block_intents(&block, &account)
+            .map(drop)
+            .map_err(|error| match BlockValidationError::from(error) {
+                BlockValidationError::ExecutionDeferred(original) => original.reason(),
+                verdict => panic!("a refused encode is no genesis verdict: {verdict:?}"),
+            })
+    });
+    authenticate_genesis_block_intents(&block, &account).expect("same bytes after relief");
+}
+
+#[test]
+fn genesis_commitment_refusals_preserve_allocation_and_noncanonical_causes() {
+    use ivm::error::ExecutionDeferral;
+    assert_eq!(
+        genesis_commitment_error(
+            &norito::Error::AllocationFailed { bytes: 1 },
+            InvalidGenesisError::DaPinIntentMismatch
+        ),
+        InvalidGenesisError::SignatureUnchecked(ExecutionDeferral::AllocationUnavailable)
+    );
+    for mismatch in [
+        InvalidGenesisError::InvalidSignature,
+        InvalidGenesisError::MerkleRootMismatch,
+        InvalidGenesisError::DaProofPolicyMismatch,
+        InvalidGenesisError::DaCommitmentMismatch,
+        InvalidGenesisError::DaPinIntentMismatch,
+    ] {
+        assert_eq!(
+            genesis_commitment_error(&norito::Error::NonCanonicalEncoding, mismatch.clone()),
+            mismatch
+        );
+    }
+}

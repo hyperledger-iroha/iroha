@@ -559,7 +559,7 @@ pub(crate) fn norito_decode_attempt_error<E>(
     ExecutionAttemptError::Rejected(rejected(error))
 }
 
-/// Preserve a known unavailable public-key parser at a transaction decode boundary.
+/// Preserve a known unavailable public-key parser at a canonical decode boundary.
 ///
 /// Public-key codecs retain the canonical algorithm name in `UnsupportedFeature`.
 /// Only that exact identity, coupled with an actually absent parser in this build,
@@ -574,8 +574,8 @@ pub fn crypto_public_key_decode_deferred(error: &norito::Error) -> Option<Execut
 
 /// Classify an account-address parser refusal with the one Norito rule.
 ///
-/// Returns the deferral of a local refusal: an allocator refusal, or a limit of a scope that is
-/// still live here. Every other failure returns `None` and is the caller's completed outcome,
+/// A missing key parser, allocator refusal or limit of a live enclosing scope defers.
+/// Every other failure returns `None` and is the caller's completed outcome,
 /// including `DecodeResourceLimit` (checked-arithmetic overflow without recorded fields) and a
 /// limit no live scope sets, which every node reaches from the same literal.
 pub(crate) fn account_address_refusal(
@@ -583,6 +583,9 @@ pub(crate) fn account_address_refusal(
 ) -> Option<ExecutionDeferred> {
     use iroha_data_model::account::address::AccountAddressError;
     let original = match error {
+        AccountAddressError::UnsupportedImplementation(original) => {
+            return Some(ExecutionDeferral::CryptoImplementationUnavailable(original).into());
+        }
         AccountAddressError::DecodeResource(resource) => norito::Error::from(resource),
         AccountAddressError::ScopedDecodeResource(origin) => {
             norito::Error::ScopedDecodeResource(origin)
@@ -670,17 +673,15 @@ pub(crate) fn canonical_decode_control_attempt_error<E>(
 }
 
 /// Consume the canonical decoder's captured origin after its caller scopes retire.
-/// Invalid source bytes remain completed rejection; numeric error fields are not reclassified.
+/// A missing public-key parser is local even though the codec has no resource reason
+/// for it. Never format a rejection or poison a stored block on that path.
 pub(crate) fn canonical_decode_attempt_error<E>(
     error: norito::core::DecodeAttemptError,
     rejected: impl FnOnce(norito::core::DecodeAttemptError) -> E,
 ) -> ExecutionAttemptError<E> {
-    if cfg!(all(test, sumeragi_core_mutation = "HC32")) {
-        return ExecutionAttemptError::Rejected(rejected(error));
-    }
-    match error.into_local_refusal() {
-        Ok(original) => ExecutionAttemptError::Deferred(original.into()),
-        Err(error) => ExecutionAttemptError::Rejected(rejected(error)),
+    match canonical_decode_deferral(&error) {
+        Some(original) => ExecutionAttemptError::Deferred(original),
+        None => ExecutionAttemptError::Rejected(rejected(error)),
     }
 }
 
@@ -689,10 +690,22 @@ pub(crate) fn canonical_decode_attempt_error<E>(
 pub(crate) fn canonical_decode_deferral(
     error: &norito::core::DecodeAttemptError,
 ) -> Option<ExecutionDeferred> {
+    classify_canonical_decode_deferral(error, crypto_public_key_decode_deferred)
+}
+
+/// The decoder records allocator and enclosing-scope provenance. Only the
+/// crypto owner knows which public-key parsers this build has.
+fn classify_canonical_decode_deferral(
+    error: &norito::core::DecodeAttemptError,
+    key_parser_unavailable: impl FnOnce(&norito::Error) -> Option<ExecutionDeferred>,
+) -> Option<ExecutionDeferred> {
     if cfg!(all(test, sumeragi_core_mutation = "HC32")) {
         return None;
     }
-    error.local_refusal().map(Into::into)
+    error
+        .local_refusal()
+        .map(Into::into)
+        .or_else(|| key_parser_unavailable(error.error()))
 }
 
 /// Preserve an original native storage/decode refusal before its caller formats a rejection.
@@ -753,6 +766,8 @@ pub(crate) fn kura_read_attempt_error<E>(
 /// without recorded fields), malformed input, intrinsic parser bounds and recursive depth remain
 /// completed errors. Rejected scope tags remain unchanged; a saved sibling error cannot gain
 /// retry authority from a fresh refusal. Classify inside the scope that produced the refusal.
+/// A public key in JSON, including the SCCP genesis operator, may name a parser this
+/// node lacks. Preserve its exact algorithm before reporting a malformed literal.
 /// The node's runtime-checkpoint receiver classifies its transport JSON with the same rule.
 /// A completed refusal keeps its own cause. TODO(B16): Norito checks the node-configured
 /// archive cap before the input-derived checks, so for a frame declaring a length between two
@@ -761,7 +776,23 @@ pub fn json_decode_attempt_error<E>(
     error: norito::json::Error,
     rejected: impl FnOnce(norito::json::Error) -> E,
 ) -> ExecutionAttemptError<E> {
+    classify_json_decode_attempt_error(error, rejected, crypto_public_key_decode_deferred)
+}
+
+/// Recognize only a canonical key-parser refusal. An unrelated unsupported
+/// feature retains its JSON identity in the caller's completed diagnostic.
+fn classify_json_decode_attempt_error<E>(
+    error: norito::json::Error,
+    rejected: impl FnOnce(norito::json::Error) -> E,
+    key_parser_unavailable: impl FnOnce(&norito::Error) -> Option<ExecutionDeferred>,
+) -> ExecutionAttemptError<E> {
     let original = match error {
+        norito::json::Error::UnsupportedFeature(name) => {
+            return match key_parser_unavailable(&norito::Error::UnsupportedFeature(name)) {
+                Some(original) => ExecutionAttemptError::Deferred(original),
+                None => ExecutionAttemptError::Rejected(rejected(error)),
+            };
+        }
         norito::json::Error::ScopedDecodeResource(_)
         | norito::json::Error::DecodeResource(_)
         | norito::json::Error::AllocationFailed => error.into_core_error(),

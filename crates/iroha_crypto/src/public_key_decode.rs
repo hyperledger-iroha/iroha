@@ -47,21 +47,31 @@ pub fn validate(algorithm: Algorithm, payload: &[u8]) -> Result<(), Error> {
         #[cfg(feature = "sm")]
         Algorithm::Sm2 => super::sm::verification::BorrowedKey::parse(payload).is_ok(),
         #[cfg(not(feature = "bls"))]
-        Algorithm::BlsNormal | Algorithm::BlsSmall => {
-            return Err(Error::UnsupportedFeature(algorithm.as_static_str()));
-        }
+        Algorithm::BlsNormal | Algorithm::BlsSmall => return without_parser(algorithm, payload),
         #[cfg(not(feature = "gost"))]
         Algorithm::Gost3410_2012_256ParamSetA
         | Algorithm::Gost3410_2012_256ParamSetB
         | Algorithm::Gost3410_2012_256ParamSetC
         | Algorithm::Gost3410_2012_512ParamSetA
-        | Algorithm::Gost3410_2012_512ParamSetB => {
-            return Err(Error::UnsupportedFeature(algorithm.as_static_str()));
-        }
+        | Algorithm::Gost3410_2012_512ParamSetB => return without_parser(algorithm, payload),
         #[cfg(not(feature = "sm"))]
-        Algorithm::Sm2 => return Err(Error::UnsupportedFeature(algorithm.as_static_str())),
+        Algorithm::Sm2 => return without_parser(algorithm, payload),
     };
     valid.then_some(()).ok_or_else(invalid_key)
+}
+
+/// A key of an algorithm whose parser this build lacks. Every valid key fits its algorithm's
+/// protocol-fixed structural envelope (length, prefix, nonzero material), so a payload outside it
+/// is invalid in every build and is refused as such here too. Only a payload inside the envelope,
+/// which a build with the parser might accept, reports the missing parser
+/// ([`Error::UnsupportedFeature`]).
+#[cfg_attr(
+    all(feature = "bls", feature = "gost", feature = "sm", not(test)),
+    expect(dead_code, reason = "every parser is built in")
+)]
+fn without_parser(algorithm: Algorithm, payload: &[u8]) -> Result<(), Error> {
+    super::public_key_structural_envelope_reason(algorithm, payload).map_err(|_| invalid_key())?;
+    Err(Error::UnsupportedFeature(algorithm.as_static_str()))
 }
 
 /// Preserve the canonical compact owner's nominal decode-work admission even
@@ -232,5 +242,66 @@ impl PublicKey {
             decoded.payload_hex,
         )
         .map(Self)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::CryptoOperation;
+
+    #[test]
+    fn a_key_outside_its_envelope_is_invalid_without_its_parser() {
+        let sm2 = [&[0, 0, 0x04][..], &[0x51; 64]].concat();
+        let envelopes = [
+            (Algorithm::BlsNormal, vec![0x51; 48]),
+            (Algorithm::BlsSmall, vec![0x51; 96]),
+            (Algorithm::Gost3410_2012_256ParamSetA, vec![0x51; 64]),
+            (Algorithm::Gost3410_2012_256ParamSetB, vec![0x51; 64]),
+            (Algorithm::Gost3410_2012_256ParamSetC, vec![0x51; 64]),
+            (Algorithm::Gost3410_2012_512ParamSetA, vec![0x51; 128]),
+            (Algorithm::Gost3410_2012_512ParamSetB, vec![0x51; 128]),
+            (Algorithm::Sm2, sm2),
+        ];
+        for (algorithm, payload) in envelopes {
+            let mut short = payload.clone();
+            short.pop();
+            let zero = vec![0; payload.len()];
+            let mut malformed = vec![short, zero, Vec::new()];
+            if algorithm == Algorithm::Sm2 {
+                let mut prefix = payload.clone();
+                prefix[2] = 0x02;
+                malformed.push(prefix);
+            }
+            let missing = algorithm
+                .require_implementation(CryptoOperation::ParsePublicKey)
+                .is_err();
+            for bad in &malformed {
+                assert!(
+                    matches!(
+                        without_parser(algorithm, bad),
+                        Err(Error::InvalidValue { .. })
+                    ),
+                    "{algorithm}: {} bytes outside the envelope are invalid",
+                    bad.len()
+                );
+                if missing {
+                    assert!(matches!(
+                        validate(algorithm, bad),
+                        Err(Error::InvalidValue { .. })
+                    ));
+                }
+            }
+            assert!(matches!(
+                without_parser(algorithm, &payload),
+                Err(Error::UnsupportedFeature(name)) if name == algorithm.as_static_str()
+            ));
+            if missing {
+                assert!(matches!(
+                    validate(algorithm, &payload),
+                    Err(Error::UnsupportedFeature(name)) if name == algorithm.as_static_str()
+                ));
+            }
+        }
     }
 }

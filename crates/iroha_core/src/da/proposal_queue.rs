@@ -266,7 +266,7 @@ impl Loaded {
                 let limits =
                     norito::DecodeLimits::new(MAX_BYTES, MAX_BYTES, MAX_BYTES, MAX_BYTES * 8, 64);
                 let items: Vec<QueueEntry> =
-                    norito::decode_canonical_with_limits(&bytes, limits).map_err(invalid)?;
+                    norito::decode_canonical_with_limits(&bytes, limits).map_err(decode_error)?;
                 let mut missing = None;
                 if items.len() > MAX_PENDING
                     || items.iter().enumerate().any(|(index, item)| {
@@ -375,6 +375,26 @@ fn invalid(error: impl std::fmt::Display) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, error.to_string())
 }
 
+/// A missing parser says nothing about a relayed candidate or a stored journal.
+fn decode_error(error: norito::Error) -> io::Error {
+    classify_decode_error(
+        error,
+        iroha_crypto::UnsupportedImplementation::from_public_key_decode_error,
+    )
+}
+
+fn classify_decode_error(
+    error: norito::Error,
+    key_parser_unavailable: impl FnOnce(
+        &norito::Error,
+    ) -> Option<iroha_crypto::UnsupportedImplementation>,
+) -> io::Error {
+    match key_parser_unavailable(&error) {
+        Some(original) => io::Error::new(io::ErrorKind::Unsupported, original),
+        None => invalid(error),
+    }
+}
+
 #[derive(Debug, Default)]
 pub(crate) struct ProposalQueue(Mutex<Option<Loaded>>);
 
@@ -474,7 +494,7 @@ impl State {
             64,
         );
         let candidate: Candidate =
-            norito::decode_canonical_with_limits(bytes, limits).map_err(invalid)?;
+            norito::decode_canonical_with_limits(bytes, limits).map_err(decode_error)?;
         if !self
             .da_relay_authority(candidate.record.lane_id)?
             .validators()
@@ -976,6 +996,39 @@ mod tests {
             io::Error::new(io::ErrorKind::AlreadyExists, "outside producer authority"),
         ] {
             assert!(!is_refused_da_candidate(&error), "{error}");
+        }
+    }
+
+    #[test]
+    fn a_candidate_key_this_build_cannot_parse_is_unavailable_and_bad_bytes_are_invalid() {
+        use iroha_crypto::{CryptoOperation, UnsupportedImplementation};
+        let missing = UnsupportedImplementation {
+            algorithm: Algorithm::Gost3410_2012_256ParamSetA,
+            operation: CryptoOperation::ParsePublicKey,
+        };
+        let name = missing.algorithm.as_static_str();
+        let deferred = classify_decode_error(norito::Error::UnsupportedFeature(name), |cause| {
+            assert!(matches!(cause, norito::Error::UnsupportedFeature(actual) if *actual == name));
+            Some(missing)
+        });
+        assert_eq!(deferred.kind(), io::ErrorKind::Unsupported);
+        assert_eq!(
+            deferred
+                .get_ref()
+                .and_then(|cause| cause.downcast_ref::<UnsupportedImplementation>()),
+            Some(&missing)
+        );
+        assert!(!is_refused_da_candidate(&deferred));
+        let bytes = candidate(1).encode();
+        let truncated = norito::decode_canonical_with_limits::<Candidate>(
+            &bytes[..bytes.len() - 1],
+            norito::canonical_decode_limits(bytes.len()),
+        )
+        .expect_err("a truncated candidate does not decode");
+        for malformed in [truncated, norito::Error::UnsupportedFeature("layout flag")] {
+            let refused = decode_error(malformed);
+            assert_eq!(refused.kind(), io::ErrorKind::InvalidData);
+            assert!(!is_refused_da_candidate(&refused));
         }
     }
 

@@ -561,8 +561,13 @@ impl From<super::curve::CurveRegistryError> for AccountAddressError {
 }
 impl AccountAddressError {
     /// The refusal of a key decode under the active Norito decode budget:
-    /// its resource cause, or [`Self::InvalidPublicKey`].
+    /// its resource cause, missing parser, or [`Self::InvalidPublicKey`].
     pub(super) fn from_decode_error(error: ncore::Error) -> Self {
+        if let Some(original) =
+            iroha_crypto::UnsupportedImplementation::from_public_key_decode_error(&error)
+        {
+            return Self::UnsupportedImplementation(original);
+        }
         // SPEC: §13.4 DM55 erases the key decoder's original resource fields and scope.
         if cfg!(all(test, sumeragi_model_mutation = "DM55"))
             && error.decode_resource_error().is_some()

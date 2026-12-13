@@ -2224,16 +2224,38 @@ pub mod extractors {
         if let Some(decoded) = crate::decode_current_app_routed_read_json::<T>(body) {
             return decoded;
         }
-        norito::json::from_slice::<T>(body.as_ref()).map_err(|e| {
-            if let Some(response) = json_decode_resource_rejection(&e) {
-                return response;
-            }
-            typed_request_rejection(
-                StatusCode::BAD_REQUEST,
-                "request_json_invalid",
-                format!("Invalid JSON body: {e}"),
+        norito::json::from_slice::<T>(body.as_ref()).map_err(|error| {
+            json_body_decode_rejection(
+                error,
+                iroha_crypto::UnsupportedImplementation::from_public_key_decode_error,
             )
         })
+    }
+    /// A JSON request such as a DA ingest can contain a key this build cannot
+    /// parse. Only a known absent implementation makes that a local refusal.
+    fn json_body_decode_rejection(
+        error: json::Error,
+        key_parser_unavailable: impl FnOnce(
+            &norito::Error,
+        ) -> Option<iroha_crypto::UnsupportedImplementation>,
+    ) -> Response {
+        if let Some(response) = json_decode_resource_rejection(&error) {
+            return response;
+        }
+        if let json::Error::UnsupportedFeature(name) = &error
+            && let Some(original) = key_parser_unavailable(&norito::Error::UnsupportedFeature(name))
+        {
+            return typed_request_rejection(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "request_crypto_implementation_unavailable",
+                format!("This node cannot decode the request: {original}."),
+            );
+        }
+        typed_request_rejection(
+            StatusCode::BAD_REQUEST,
+            "request_json_invalid",
+            format!("Invalid JSON body: {error}"),
+        )
     }
     fn payload_kind_label<T: 'static>() -> &'static str {
         if TypeId::of::<T>() == TypeId::of::<SignedTransaction>() {
@@ -2647,6 +2669,41 @@ pub mod extractors {
         )]
 
         struct Dummy(u32);
+        #[tokio::test]
+        async fn da_ingest_json_requires_a_key_parser_and_refuses_bad_bytes() {
+            use iroha_crypto::{Algorithm, CryptoOperation, UnsupportedImplementation};
+            use iroha_data_model::da::ingest::DaIngestRequest;
+            let missing = UnsupportedImplementation {
+                algorithm: Algorithm::Gost3410_2012_256ParamSetA,
+                operation: CryptoOperation::ParsePublicKey,
+            };
+            let name = missing.algorithm.as_static_str();
+            let unavailable = json_body_decode_rejection(
+                json::Error::UnsupportedFeature(name),
+                |original| {
+                    assert!(
+                        matches!(original, norito::Error::UnsupportedFeature(actual) if *actual == name)
+                    );
+                    Some(missing)
+                },
+            );
+            assert_eq!(unavailable.status(), StatusCode::SERVICE_UNAVAILABLE);
+            let unsupported = json_body_decode_rejection(
+                json::Error::UnsupportedFeature("layout flag"),
+                UnsupportedImplementation::from_public_key_decode_error,
+            );
+            assert_eq!(unsupported.status(), StatusCode::BAD_REQUEST);
+            let request = Request::builder()
+                .header(CONTENT_TYPE, "application/json")
+                .body(Body::from("{"))
+                .unwrap();
+            let rejection = JsonOnly::<DaIngestRequest>::from_request(request, &())
+                .await
+                .err()
+                .expect("malformed DA JSON must be refused");
+            assert_eq!(rejection.status(), StatusCode::BAD_REQUEST);
+        }
+
         #[test]
         fn bounded_decode_resource_failures_are_terminal_payload_limits() {
             #[derive(Debug, norito::Encode, norito::Decode)]

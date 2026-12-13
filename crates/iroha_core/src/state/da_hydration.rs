@@ -109,6 +109,67 @@ fn completed_hydration_verdict(
     }
 }
 
+/// Authenticate one native Kura body before projecting either DA bundle.
+/// A refusal to encode a header or leaf cannot establish storage corruption.
+pub(super) fn authenticate_native_da_body(
+    block: &SignedBlock,
+    height: NonZeroU64,
+    expected_hash: HashOf<BlockHeader>,
+) -> Result<(), DaIndexHydrationError> {
+    use iroha_data_model::transaction::signed::EncodeRefusal;
+    let encoding_error = |error: norito::Error| match crate::tx::encode_refusal_deferral(
+        EncodeRefusal::classify(&error),
+    ) {
+        Some(reason) => DaIndexHydrationError::Deferred(reason.into()),
+        None => DaIndexHydrationFailure::Storage {
+            height,
+            reason: "the Kura header or a DA leaf has no canonical encoding".to_owned(),
+        }
+        .into(),
+    };
+    let header = block.header();
+    let block_hash = header.try_hash().map_err(encoding_error)?;
+    if block_hash != expected_hash {
+        return Err(DaIndexHydrationFailure::BlockHashMismatch {
+            height,
+            expected: expected_hash,
+            actual: block_hash,
+        }
+        .into());
+    }
+    if header.height() != height {
+        return Err(DaIndexHydrationFailure::BlockHeightMismatch {
+            expected: height,
+            actual: header.height(),
+        }
+        .into());
+    }
+    // Committed pins are projected without repeating the signature checks. The
+    // certified header must therefore bind both DA bundles (section 9.4).
+    if header.da_commitments_hash()
+        != block
+            .da_commitments()
+            .map(|bundle| bundle.try_merkle_commitment())
+            .transpose()
+            .map_err(encoding_error)?
+            .flatten()
+        || header.da_pin_intents_hash()
+            != block
+                .da_pin_intents()
+                .map(|bundle| bundle.try_merkle_commitment())
+                .transpose()
+                .map_err(encoding_error)?
+                .flatten()
+    {
+        return Err(DaIndexHydrationFailure::Storage {
+            height,
+            reason: "the DA bundles of the Kura body differ from its committed header".to_owned(),
+        }
+        .into());
+    }
+    Ok(())
+}
+
 /// Complete DA query projection built locally from one committed WSV hash prefix.
 struct HydratedDaIndexes {
     commitments: DaCommitmentStore,
@@ -576,43 +637,7 @@ impl State {
             else {
                 return Err(DaIndexHydrationFailure::MissingBlock { height: height_u64 }.into());
             };
-            let block_hash = block.hash();
-            if block_hash != *expected_hash {
-                return Err(DaIndexHydrationFailure::BlockHashMismatch {
-                    height: height_u64,
-                    expected: *expected_hash,
-                    actual: block_hash,
-                }
-                .into());
-            }
-            if block.header().height() != height_u64 {
-                return Err(DaIndexHydrationFailure::BlockHeightMismatch {
-                    expected: height_u64,
-                    actual: block.header().height(),
-                }
-                .into());
-            }
-            // The pin filter applies a committed intent without verifying its witnesses again
-            // (`specs/account_id_commitment.md` section 9.4), which holds only for certified
-            // bytes. The certified header commits to both DA bundles, so a local body whose
-            // bundles differ from it is refused before they are projected, as the portable
-            // replay refuses it.
-            if block.header().da_commitments_hash()
-                != block.as_ref().da_commitments().and_then(
-                    iroha_data_model::da::commitment::DaCommitmentBundle::merkle_commitment,
-                )
-                || block.header().da_pin_intents_hash()
-                    != block.as_ref().da_pin_intents().and_then(
-                        iroha_data_model::da::pin_intent::DaPinIntentBundle::merkle_commitment,
-                    )
-            {
-                return Err(DaIndexHydrationFailure::Storage {
-                    height: height_u64,
-                    reason: "the DA bundles of the Kura body differ from its committed header"
-                        .to_owned(),
-                }
-                .into());
-            }
+            authenticate_native_da_body(block.as_ref(), height_u64, *expected_hash)?;
             saw_da_commitments |= self.hydrate_da_projection(
                 &mut hydrated,
                 &nexus,

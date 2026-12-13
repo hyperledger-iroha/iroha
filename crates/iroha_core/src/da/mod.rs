@@ -569,23 +569,31 @@ pub fn enforce_committed_proof_policy(
 pub fn validate_committed_proof_policy_bundle(
     bundle: &DaProofPolicyBundle,
 ) -> Result<(), DaProofPolicyError> {
+    try_validate_committed_proof_policy_bundle(bundle).expect("DA proof policies must encode")
+}
+
+/// Validate the advertised version, internal policy hash and lane uniqueness in order.
+/// The outer result preserves the original encoding refusal for a metered caller.
+pub(crate) fn try_validate_committed_proof_policy_bundle(
+    bundle: &DaProofPolicyBundle,
+) -> Result<Result<(), DaProofPolicyError>, norito::Error> {
     if bundle.version() != DaProofPolicyBundle::VERSION_V1 {
-        return Err(DaProofPolicyError::UnsupportedPolicyBundleVersion {
+        return Ok(Err(DaProofPolicyError::UnsupportedPolicyBundleVersion {
             version: bundle.version(),
-        });
+        }));
     }
-    if DaProofPolicyBundle::new(bundle.policies().to_vec()).policy_hash() != bundle.policy_hash() {
-        return Err(DaProofPolicyError::PolicyBundleHashMismatch);
+    if bundle.try_recompute_policy_hash()? != bundle.policy_hash() {
+        return Ok(Err(DaProofPolicyError::PolicyBundleHashMismatch));
     }
     let mut lanes = BTreeSet::new();
     for policy in bundle.policies() {
         if !lanes.insert(policy.lane_id) {
-            return Err(DaProofPolicyError::DuplicateLanePolicy {
+            return Ok(Err(DaProofPolicyError::DuplicateLanePolicy {
                 lane: policy.lane_id,
-            });
+            }));
         }
     }
-    Ok(())
+    Ok(Ok(()))
 }
 #[cfg(test)]
 fn active_lane_config_entry(
@@ -1494,6 +1502,42 @@ pub fn validate_pin_intent_admission_policy(
     }
     Ok(())
 }
+#[cfg(test)]
+/// Exercise every insufficient operation allowance up to the first complete check.
+/// Keep the inner verdict separate from the outer scope's sticky refusal.
+pub(crate) fn sweep_da_commitment_encode_work(
+    check: impl Fn() -> Result<(), ivm::error::ExecutionDeferral>,
+) {
+    use ivm::error::ExecutionDeferral;
+    use norito::core::{BoundedEncodeWorkError, EncodeWorkLimits, EncodeWorkRefusal};
+    for max_operations in 0..(1 << 16) {
+        let mut observed = None;
+        let scope = norito::core::with_bounded_encode_work(
+            EncodeWorkLimits {
+                max_operations,
+                max_depth: usize::MAX,
+                max_frame_bytes: usize::MAX,
+                max_byte_visits: usize::MAX,
+            },
+            || {
+                observed = Some(check());
+                Ok(())
+            },
+        );
+        match (scope, observed) {
+            (
+                Err(BoundedEncodeWorkError::Refused(EncodeWorkRefusal::Operations)),
+                Some(Err(ExecutionDeferral::ActiveMemoryCapacity)),
+            ) => {}
+            (Ok(()), Some(Ok(()))) if max_operations > 0 => return,
+            other => panic!(
+                "unexpected DA authentication outcome at {max_operations} operations: {other:?}"
+            ),
+        }
+    }
+    panic!("the DA fixture must authenticate within a finite work allowance");
+}
+
 #[cfg(test)]
 /// Build a canonically signed DA ingest authorization for unit-test pin intents.
 pub(crate) fn signed_test_ingest_authorization(
@@ -3758,6 +3802,27 @@ mod tests {
         assert_eq!(bundle.policies().len(), 2);
         assert_ne!(bundle.policy_hash(), Hash::prehashed([0; 32]));
         assert_eq!(bundle.version(), DaProofPolicyBundle::VERSION_V1);
+    }
+    #[test]
+    fn committed_policy_bundle_preserves_version_and_internal_hash_verdicts() {
+        let wrong_hash = Hash::new(b"another policy");
+        for (version, expected) in [
+            (
+                2,
+                DaProofPolicyError::UnsupportedPolicyBundleVersion { version: 2 },
+            ),
+            (1, DaProofPolicyError::PolicyBundleHashMismatch),
+        ] {
+            let bundle = DaProofPolicyBundle::from_untrusted_parts(version, wrong_hash, Vec::new());
+            assert_eq!(
+                try_validate_committed_proof_policy_bundle(&bundle).unwrap(),
+                Err(expected)
+            );
+            assert_eq!(
+                validate_committed_proof_policy_bundle(&bundle),
+                Err(expected)
+            );
+        }
     }
     #[test]
     fn committed_policy_bundle_rejects_duplicate_lanes_globally() {

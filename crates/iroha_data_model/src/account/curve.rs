@@ -1,6 +1,6 @@
 //! Shared curve identifier registry for account controllers and address payloads.
 use super::address::AccountAddressError;
-use iroha_crypto::{Algorithm, CryptoOperation, PublicKey};
+use iroha_crypto::{Algorithm, PublicKey};
 use thiserror::Error;
 /// Stable identifier assigned to a canonical signing algorithm.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -80,10 +80,8 @@ impl CurveId {
     }
     /// Admit `key` as a public key of this curve without building an account.
     ///
-    /// The checks, their order and their errors are those that account
-    /// construction applies to a single-key controller's key (the account
-    /// codec's key decode in `account/address.rs`): the curve's algorithm must
-    /// implement public-key parsing, then the key must decode canonically.
+    /// Reject impossible lengths before requesting the algorithm's parser.
+    /// Then check that the key is canonical for that algorithm.
     /// Each algorithm's canonical relation bounds the key at
     /// [`iroha_crypto::MAX_PUBLIC_KEY_PAYLOAD_BYTES`]. Native bridges and SDKs
     /// call this in place of building an account to validate a key
@@ -109,23 +107,16 @@ impl CurveId {
 /// Admit `key` as a public key of `algorithm`: the one implementation of
 /// account key admission behind [`CurveId::admit_public_key`].
 ///
-/// The algorithm must implement public-key parsing, reported with its fixed
-/// operation cause before the key is read or anything is allocated; the key
-/// must then decode canonically under the active Norito decode budget.
+/// The shared decoder checks the envelope before parser availability.
 ///
 /// # Errors
 ///
-/// [`AccountAddressError::UnsupportedImplementation`] for a missing parser;
-/// then [`AccountAddressError::InvalidPublicKey`] for a key that is not the
-/// algorithm's canonical encoding, or a decode-resource variant when the
-/// active decode budget refuses the retained key.
+/// Returns the original missing parser or resource cause, or
+/// [`AccountAddressError::InvalidPublicKey`] for malformed material.
 pub(super) fn admit_algorithm_public_key(
     algorithm: Algorithm,
     key: &[u8],
 ) -> Result<PublicKey, AccountAddressError> {
-    algorithm
-        .require_implementation(CryptoOperation::ParsePublicKey)
-        .map_err(AccountAddressError::UnsupportedImplementation)?;
     PublicKey::from_bytes_for_decode(algorithm, key).map_err(AccountAddressError::from_decode_error)
 }
 impl TryFrom<u8> for CurveId {
@@ -300,17 +291,12 @@ mod tests {
     }
 
     #[test]
-    fn admit_public_key_reports_a_missing_parser_before_the_key() {
-        // Every parser is present in the test build, which enables each
-        // algorithm's feature; a build without one reports it first.
+    fn admit_public_key_rejects_an_impossible_width_even_without_the_parser() {
         for &algorithm in Algorithm::ALL {
-            let Err(missing) = algorithm.require_implementation(CryptoOperation::ParsePublicKey)
-            else {
-                continue;
-            };
-            let result = CurveId::from_algorithm(algorithm).admit_public_key(&[1; 48]);
+            let curve = CurveId::from_algorithm(algorithm);
+            let result = curve.admit_public_key(&[1]);
             assert!(
-                matches!(&result, Err(AccountAddressError::UnsupportedImplementation(found)) if *found == missing),
+                matches!(result, Err(AccountAddressError::InvalidPublicKey)),
                 "{algorithm}: {result:?}"
             );
         }

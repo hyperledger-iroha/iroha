@@ -44,7 +44,7 @@ pub use prepaid_validation::{
 mod encode_writers;
 pub use encode_work::{
     BoundedEncodeWorkError, EncodeWorkBudget, EncodeWorkLimits, EncodeWorkRefusal,
-    charge_encode_prewrite, refuse_encode_source,
+    charge_encode_prewrite, first_refusal as encode_work_refusal, refuse_encode_source,
     thread_accounting_active as encode_work_accounting_active, with_cumulative_encode_work,
 };
 mod fixed_frame;
