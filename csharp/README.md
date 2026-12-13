@@ -557,7 +557,7 @@ registration. Canonical I105 parsing rejects surrounding Unicode whitespace.
 Signature verification remains a separate operation.
 The C# SDK does not yet generate Kaigi proofs or expose a native Kaigi prover.
 
-The five transparent instructions and complex private-create bytes are pinned
+The nine transparent instructions and complex private-create bytes are pinned
 against the shared Rust-decoded and re-encoded fixture at
 `python/iroha_python/tests/fixtures/kaigi_instruction_wire_v1.json`. All five
 private actions also match the exact scalar fixture at
@@ -566,7 +566,7 @@ The retained
 record fixture at `tests/Hyperledger.Iroha.Sdk.Tests/Fixtures/kaigi_record_v1.json`
 was emitted and round-tripped by the final Rust data-model owner, with its
 participation ledger checked against its roster; SHA-256 is
-`0e54e88cd17476645d0bc88d307e49dc3237d0adda5c652357759ce66b65667d`.
+`26000deff01249996443c069d2e3b0d7f5e9933583679cbd23830f5a55f1f84b`.
 These are model fixtures with synthetic artifacts, not proof-generation,
 four-validator, hardware or release-qualification evidence.
 

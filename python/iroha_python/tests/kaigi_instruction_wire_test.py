@@ -201,7 +201,7 @@ def test_all_nine_builders_match_complete_instruction_box_golden_frames() -> Non
 def test_complex_create_matches_final_v1_reference_without_losing_u64_precision() -> None:
     archive = _complex_create().to_norito_bytes()
     expected = _FIXTURE["complex_create"]
-    assert len(archive) == 872
+    assert len(archive) == 767
     assert hashlib.sha256(archive).hexdigest() == expected["sha256_hex"]
     assert base64.b64encode(archive).decode("ascii") == expected["instruction_box_base64"]
 

@@ -79,7 +79,7 @@ class KaigiWirePayloadV1Test {
         )
         val expected = Base64.getDecoder().decode((fixture["complex_create"] as Map<*, *>)["instruction_box_base64"] as String)
         val actual = NoritoJavaCodecAdapter.encodeInstructionBox(create.toInstructionBox())
-        assertEquals(872, actual.size)
+        assertEquals(767, actual.size)
         assertContentEquals(expected, actual)
         val decoded = KaigiWirePayloadEncoderV1.decode(create.wireName, create.payloadBytes) as CreateKaigiInstruction
         assertContentEquals(create.commitment!!.toLeBytes(), decoded.commitment!!.toLeBytes())

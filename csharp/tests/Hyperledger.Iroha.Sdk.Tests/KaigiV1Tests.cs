@@ -218,7 +218,7 @@ public sealed class KaigiV1Tests
         var artifacts = new KaigiAuthorizationArtifactsV1(new(new(c)), new(new(n)), root, [1, 2, 3]);
         var instruction = TransactionInstruction.CreateKaigi(call, artifacts);
         var expected = Convert.FromBase64String(Fixture()["complex_create"]!["instruction_box_base64"]!.GetValue<string>());
-        Assert.Equal(872, expected.Length);
+        Assert.Equal(767, expected.Length);
         Assert.Equal(expected, instruction.EncodeInstructionBox(Accounts[0]));
         metadata["a"]!["nested"] = "changed"; call.Metadata["a"]!["nested"] = "changed again";
         root[0] = 0; artifacts.RosterRoot[0] = 0; artifacts.Proof[0] = 0; relay.Hops[0].HpkePublicKey[0] = 0;
