@@ -3055,7 +3055,7 @@ Networks:
 | Network | Foundation today | Cutover for this change | Pending |
 | --- | --- | --- | --- |
 | Taira (testnet) | adopted at its upgrade checkpoint (a660d601da) | fresh genesis, entering the foundation by genesis (section 9.2) | open items 25 and 26 |
-| Minamoto (mainnet) | not adopted | adopts the foundation and this layout together; its one-time adoption import re-keys its State, and its history up to the checkpoint stays predecessor history (section 9.3) | open items 13 to 17, 19, 20, 24, 27, 46 and 47 |
+| Minamoto (mainnet) | not adopted | adopts the foundation and this layout at its own checkpoint, preserving XOR balances and claimability (section 9.3) | items 13, 14, 17, 19, 20, 24, 27 and 47 |
 
 ### 9.2 Owner decision and Taira
 
@@ -3123,146 +3123,58 @@ the owner; one coordinator ruling is in effect (the selection pins, below).
 
 ### 9.3 Minamoto
 
-**Decision (owner, 2026-12-09):** Minamoto's State is re-keyed in its one-time
-foundation adoption import (`live_runtime_upgrades.md` §13), and version 1
-SORA 2 burn remarks resolve to the new addresses. The requirement behind it,
-also the owner's: people claim Minamoto XOR by burning XOR on SORA 2 through
-Polkaswap with their Minamoto address in the burn's remark, and the cutover must
-not lose any claim, whether already made or still unmade.
+**Owner decision, 2026-12-13**
+
+> we just need to preserve xor balances and claimability on minamoto
+
+The one-time import covers every XOR holding, access to it and every
+right to claim Minamoto XOR from a verified SORA 2 burn. It must preserve
+paid and reserved claims as payment exclusions. Other
+predecessor stores, including faucet markers, are outside this migration.
+No obligation may be silently discarded. If any balance, access condition
+or claim cannot be accounted for, stop adoption and reconcile it.
 
 #### 9.3.1 Adoption with re-keying
 
-Minamoto is a live mainnet that has not adopted the foundation. It adopts it
-once, at a checkpoint `H` of its own chain that becomes its trust anchor, and
-only after this cutover and Taira's fresh genesis for it (section 9.2,
-`live_runtime_upgrades.md` §14). Its adoption release therefore brings the
-foundation and this record's layout together: no Minamoto block or State ever
-exists in an intermediate layout, and Minamoto takes no fresh genesis.
+Minamoto adopts the foundation and the commitment layout together at a
+governed, certified checkpoint `H` of its own chain, after the Taira gates
+(`live_runtime_upgrades.md` §§13–15). It takes no fresh genesis. The
+predecessor's releases verify the history through `H`. The new release
+anchors there, accepts only the new layout and executes forward.
 
-The `fresh_genesis` declarations of section 9.1 apply to Minamoto as the
-foundation's own `fresh_genesis` declaration applies to a running network
-(`first_release_history_cutover.md`, the declared cutover of 2026-10-30 and
-"Live-upgrade foundation"). The new binary makes no claim to replay Minamoto's
-history. Blocks at or below `H` are the predecessor's history, verified only
-with the archived predecessor releases. State crosses the boundary only through
-the import.
+1. Prove the predecessor World against the certified root at `H` under the
+   predecessor's rule. Authenticate the network, selected XOR definition,
+   independent outstanding supply and completeness of the source holdings.
+   Include the source evidence for custody, controllers and applied mints.
+2. Independently derive the account table `T` and the scoped balances
+   (sections 9.3.2–3). Prove access to every balance. Reconcile the verified
+   burn history, paid mints and service reservations (sections 9.3.4–5).
+3. Read the imported holdings, controller records and claim inventory back
+   from their destinations and check them against the source before signing.
+   Each validator reproduces the import from certified evidence. The
+   `AdoptionRecordV1` binds the network, height, block hash, predecessor
+   World root and imported State root. Governance must bind the reviewed
+   account mapping and claim evidence to the same checkpoint (item 24).
+   The configuration-only zero authorization in `adoption_record` and
+   `attest_anchor` is insufficient for Minamoto.
 
-The import follows §13, with one amendment to its mapping:
+Three adoption gates remain.
 
-1. **Proof, unchanged.** The import reads the predecessor's State at `H`,
-   written by the release Minamoto runs then. It proves the World against block
-   `H`'s certified World root under that release's root rule. The proof covers
-   the retired-layout bytes.
-2. **Mapping, amended.** §13 maps every predecessor field onto a storage
-   definition of the baseline catalog. Each field still maps onto exactly one
-   baseline definition, but its values pass through the re-keying function `R`
-   (section 9.3.2):
-   - every account named in a typed key or value is replaced by its new ID;
-   - every key or digest computed from account bytes is recomputed;
-   - section 9.3.3 lists the values that are not simply carried.
-
-   The baseline is the regenerated one of section 9.1, so it already holds the
-   new `AccountId` and `world.account_controllers`.
-3. **Controller records.** The import writes a controller record (section 7.1)
-   for every single-key and multisig ID it maps, whether or not the account has
-   a row, because the old ID reveals the controller. Like genesis writes, these
-   are fee-free.
-4. **Refusals.** If any condition in sections 9.3.2 to 9.3.4 holds, the import
-   refuses and adoption does not happen. It never drops a value silently.
-
-The adoption record's imported-State root (`AdoptionRecordV1`, §13 item 2)
-commits to the re-keyed State: new IDs in every key and value, the controller
-records, and the recomputed keys and digests. Nothing under it is in the retired
-layout. The record's predecessor World root still names the State in the old
-layout, so the record binds the two. Each validator recomputes the import and
-the table `T` (section 9.3.2) from its own store before signing its statement.
-The record that authorizes Minamoto's adoption names `T`'s digest.
-
-The amendment needs three code changes beyond the mapping:
-
-- The import decodes every table that holds an account with the predecessor's
-  types, and proves the World under the predecessor's root rule, both
-  reproduced in the adoption import crate (section 9.3.6).
-- `AdoptionRecordV1.authorization` (`iroha_data_model/src/runtime/lifecycle.rs`)
-  names the governance record that authorizes Minamoto's adoption.
-  `adoption_record` (`iroha_core/src/runtime/checkpoint.rs`) sets it to zero
-  today, as a network authorized by node configuration alone (Taira) requires.
-- `attest_anchor` (same file) refuses a record whose `authorization` is not
-  zero; it must accept Minamoto's.
-
-Whether `T`'s digest is named through the authorizing record or through a new
-`AdoptionRecordV1` field is open (open item 24).
-
-§13 says accounts, assets, contracts and block history survive. On Minamoto:
-
-- **Accounts** keep their controllers, balances, permissions, roles, aliases,
-  metadata and sequence numbers, but their IDs change. An alias
-  (`merchant@banka.paynet`) keeps resolving, now to the new ID.
-- **Assets** keep their definitions and balances. Each asset ID changes with
-  its account.
-- **Contracts** do not survive as executable code. The `abi` surface changes
-  (section 9.1), so contracts are redeployed (section 9.3.3, I10).
-- **Block history** survives as evidence. Blocks at or below `H` keep their
-  certificates and their retired-layout literals, and only archived predecessor
-  releases verify them.
-- **Signed transactions** do not carry. Every transaction signed before
-  adoption names a retired authority, so it is refused at decode. Queued
-  transactions are dropped, and pre-signed envelopes must be signed again.
-- **Signed queries** under a retired ID read nothing: the ID is refused at
-  decode (section 2.1); every Torii signed-query path refuses a 50-byte ID
-  without an account row (Core query validation, `executor.rs`
-  `validate_builtin_native_query_permission`, repeated for a stored cursor on
-  every continuation, and the transaction-details read,
-  `lib_pipeline_handlers.rs` `pipeline_transaction_details_response`); and the
-  key of a retired single-key ID binds only that key's commitment, the
-  account's new ID (section 9.3.2), except for a derived account, whose key no
-  one can sign with.
-- **Node-local Musubi stores** do not carry: release intents in flight and
-  software custody directories written by the predecessor no longer decode, so
-  operators discard the intents and re-provision custody with the adoption
-  release, and adapter digests and native approval pins take their new values
-  (section 9.2 inventory).
-
-Adoption is blocked by three separate things. Each must be cleared before
-adoption, and none stands in for another:
-
-1. **Access to the claim application** (open items 13 and 20). Its source and
-   consumed-burn store, how it verifies a burn against SORA 2, whether it can
-   stop at an announced height and load a consumed set, who operates it and
-   holds its signing key, Minamoto's live
-   `successful_claim_fee_exempt_authorities`, and the claim transactions
-   themselves. Public routes do not expose them; they need operator access, with
-   blocks 1 to `H` read by the archived `00583776df` release to produce the
-   consumed set and reconcile it with the application's store (section 9.3.5,
-   plan step 3). The application must also durably reserve a burn's normalized
-   hash before it signs the mint that pays it, and reconcile a retried request
-   against that reservation before it issues another mint; the claim path's
-   reference decision decides a request but cannot make paying it atomic (the
-   Codex review of the Minamoto units, F1; coordinator default, 2026-12-12; the
-   owner may overturn it).
-2. **The checkpoint State inventory at `H`** (open items 14 to 17 and 19). A
-   read-only State dump at `H`, taken by the adoption owner with operator
-   access and Minamoto's build `00583776df`: the account IDs occurring
-   anywhere in State, the rows of each `D` domain, the native
-   `smart_contract_state` keys, the untyped account values of I11 and I12, and
-   whether each store of section 9.3.4 is empty. The import's reference code
-   (`iroha_data_model` `account/adoption_rekey.rs`, in the adoption import
-   crate from the flip, section 9.3.6) consumes exactly these inputs, which
-   the offline program of blocker 3 must feed it.
-3. **Unresolved owner and operator decisions** (open items 14, 17, 20, 24, 27
-   and 47, and `T`'s format, section 9.3.2): the claim pause height and the
-   version 1 issuance end; where adoption names `T`'s digest; the derived
-   accounts without a State source; the code-default accounts; what
-   `AdoptionRecordV1` carries for the readers of blocks at or below `H`; for
-   each store found non-empty, its remedy; and who writes and who runs the
-   offline program that reads blocker 2's State dump and feeds its rows to the
-   adoption import crate, which takes rows as plain bytes and has no reader of
-   its own. No file names either (open item 47). Each of the others is a
-   choice between options this record writes down (section 11).
+1. The claim operator must supply the service and its payment history, verify
+   burns, pause issuance and demonstrate durable reservation and recovery
+   before resuming (items 13 and 20). Public routes cannot supply this.
+2. The operator must produce the authenticated inventory at `H` with the
+   actual predecessor release (items 14, 19 and 27). An offline calculation
+   on supplied rows cannot establish completeness or custody.
+3. Governance and operators must approve the anchor, proof and mapping,
+   qualify the checkpoint reader, writer and startup path, and coordinate
+   Polkaswap, wallets, SDKs and the claim service (items 17, 20, 24 and 47).
+   No retired decoder enters a live node, SDK or Torii route.
 
 #### 9.3.2 Re-keying function and table
 
-`R` maps a retired-layout ID (`account_structure.md` §2.3) to a 50-byte ID.
+`R` maps a predecessor ID to a 50-byte commitment. The isolated import
+decodes the predecessor's header and controller payload (section 9.3.6).
 
 - **Derived protocol accounts, first.** For every domain in
   `protocol_domains::ALL`, the import enumerates from State at `H` the
@@ -3271,12 +3183,10 @@ adoption, and none stands in for another:
   - the old ID, as the predecessor derived it:
     `AccountId::new(derive_non_signing_ed25519_public_key(domain, fields))`,
     or, for contract subjects, the hash-to-point derivation of section 6.10;
-  - the new ID, the adoption release's owner function applied to the imported
-    row, that is, to the row's fields after `R`, encoded with the adoption
-    release's codec. The owner function calls `AccountId::protocol(domain,
-    fields)`. In today's tree `AccountId::protocol` still returns the old ID,
-    and `AccountIdBytes::protocol` (`account/commitment.rs`) computes the new
-    one.
+  - the new ID, computed by the adoption release's owner function with
+    the authenticated fields after `R` and the adoption release's codec.
+    The offline import computes the same commitment with
+    `AccountIdBytes::protocol`.
 
   These pairs form the derived table `D`, and `R(old) = D(old)` for every old ID
   in `D`. A derived ID cannot be recognized from its bytes: it is an ordinary
@@ -3343,197 +3253,67 @@ owners recompute a derived account from stored fields and refuse on mismatch:
 - `iroha_deploy` `localnet/service_authorities.rs` and
   `managed/provider_capacity.rs` (the reserve accounts).
 
-After adoption these run on the adoption release, so the imported State passes
-their checks only if `D` uses their function. The two forms differ where a
-field is a Norito encoding (NFT custody, FX corridor escrow), where a field is
-an account (the reserve accounts: `encode_canonical(R(operations))`, open item
-14) and for contract subjects (the new domain). The reserve accounts' field
-needs `R` of the operations account, the single-key or multisig step, which
-reads no State, so the import computes it inline and derived accounts still
-come first.
+Reconstruct each relevant derivation with the adoption release's codec,
+including embedded IDs. The reserve custody accounts depend on the original
+operations authority and its commitment. A missing input, a stored ID that
+differs from its derivation or conflicting derivations stop adoption. Verify
+the complete derived inventory against the authenticated evidence at `H`
+before resolving a version 1 recipient, even one without an XOR balance.
 
-The import refuses adoption, and lists each case, when:
-
-- an old ID's controller fails the validation of section 3.2;
-- an owner cannot recover from State the derivation fields of an account it
-  derived (open item 14);
-- a row's stored derived account differs from the old ID derived from its
-  fields;
-- `R` is not injective over the IDs in State, meaning two old IDs map to one new
-  ID. Once the first condition has refused every controller that fails
-  validation, distinct old IDs have distinct preimages (headers `0x02` and
-  `0x0A` map one-to-one to `0x04` and `0x0C` over the same remaining bytes), so
-  only a BLAKE2b-384 collision, or a `D` entry whose old ID an owner enumerates
-  with two different field sets, can cause this. The import keeps the check.
-
-The table `T` lists:
-
-- for every ID in the predecessor State, its old literal, new literal and class,
-  and, for a derived account, its owner, domain and fields;
-- for every value recomputed under section 9.3.4, its old and new digest;
-- the free-form values of I12.
-
-Its account rows are in the byte order of the new ID, as the import's reference
-code emits them (`AdoptionRekey::account_table`), which also makes the
-injectivity check. `T`'s serialization and digest are not fixed yet; they go
-with open item 24, because the record that names the digest fixes its type.
-Proposed (spec lane, for owner review): `T` is one canonical Norito value of a
-versioned table type whose sections (accounts, recomputed digests, free-form
-values) appear in that order, each sorted by its key, and its digest is
-`H(<T domain> ‖ canonical bytes)` under a new domain, as
-`AdoptionRecordV1`'s own identity is computed.
-
-`T` is a pure function of the predecessor State at `H`, computed by the import's
-own code. It is published with the adoption release: first for an announced
-height below `H`, for review, then for `H`. Anyone can recompute it from a
-node's store, using the archived predecessor release and the adoption release,
-and the validators check it as described in section 9.3.1.
+`T` covers all holders, applied mint destinations and successfully resolved
+version 1 recipients. It records old and new literals, class and any derived
+owner, domain and fields. `AdoptionRekey::account_table` orders rows by new ID
+bytes and checks injectivity. Refuse any missing or invalid mapping or
+collision. Publish `T` for rehearsal and for `H` with the evidence needed to
+reproduce it. Item 24 covers canonical Norito serialization, a domain-separated
+digest and its binding to the governance authorization.
 
 #### 9.3.3 What the import maps
 
-Normative. "Typed" means that the predecessor schema decodes the value as
-`AccountId` or as a type containing one: `AssetId`, instructions, event filters,
-parameters and records. In today's code, 42 `WorldData` fields are typed with
-`AccountId` and 6 with `AssetId`. Occurrences nested inside record types count
-as well.
+- **XOR holdings.** Keep each `AssetId`'s authenticated network XOR definition
+  and original `AssetBalanceScope`. Replace only the holder through `T`.
+  Global and individual data space balances remain distinct. Preserve each
+  strictly positive canonical `Numeric` exactly in `Quantity` and `XorQuantity`.
+  A source with 18 decimal places must be exact at nine decimal places.
+  Keep any unrepresentable amount intact for reconciliation and refuse the
+  import. Never round, truncate or combine rows.
+- **Conservation.** Use checked addition. Reject a foreign definition,
+  duplicate key, overflow or mismatch with the independent supply. Compare
+  every key and amount on read-back, including missing or extra holdings.
+  An equal aggregate can hide a transfer between holders or scopes.
+- **I6. Signing access.** Write and verify the controller record for each
+  mapped single-key or multisig account. Preserve the keys, weights and
+  quorum. Reject a mapped policy above `MULTISIG_POLICY_MAX_ENCODED_BYTES_V1`
+  (262,144 bytes, section 7.1). An unresolved burn stays in the review
+  inventory under section 9.3.5.
+- **I10. Custody.** For derived accounts, prove the authority, release
+  conditions and beneficiary access after adoption. An escrow or contract
+  balance cannot become an ordinary signing account or an inaccessible
+  protocol balance. Settle obligations before `H` or establish an equivalent
+  authorized path, redeploying any required contract under the new ABI.
+  A derived ID alone proves no right to move funds.
 
-- **I1. Account rows and keyed tables.** These tables map their keys through
-  `R` and are rebuilt in the new key order (section 7.2):
-  - `world.accounts`;
-  - every table keyed by an account or asset: assets and asset metadata,
-    `tx_sequences`, `account_permissions`, role grants, `account_signing_keys`
-    and their reservations, and custody and reference-count tables;
-  - ownership indexes (domains, asset definitions, NFTs, RWAs, escrows, repo
-    agreements), staking and validator tables, and citizenship and Parliament
-    records.
-- **I2. Asset IDs.** `AssetId { account, definition, scope }` maps its account.
-  Asset definition IDs are not derived from accounts and keep their values;
-  their owners map.
-- **I3. Permissions and roles.** A permission payload is JSON whose structure
-  the executor data model defines. The import decodes each payload with that
-  type and maps its account and asset fields. A permission with no type in the
-  executor data model refuses adoption. Role definitions and grants map the same
-  way.
-- **I4. Aliases and UAIDs.** These map their account values:
-  - alias bindings and `account_aliases_by_account`;
-  - the account scope directory;
-  - SNS leases;
-  - `uaid_accounts`.
+#### 9.3.4 Evidence and reconciliation
 
-  Alias names, SNS names and UAIDs keep their values.
-- **I5. Triggers.** A trigger's authority, instruction executables and event
-  filters map. A trigger whose executable is IVM bytecode follows I10.
-- **I6. Multisig.** For every multisig ID, the policy decoded from the old ID
-  becomes its controller record. The policy fields of the predecessor's
-  `MultisigAccountState` and `MultisigSpec` must equal that policy, or adoption
-  is refused. Those fields are then dropped (section 7.3). A policy whose
-  canonical encoding exceeds `MULTISIG_POLICY_MAX_ENCODED_BYTES_V1` (section
-  7.1) is not imported: adoption is refused, and the import lists every such
-  account with its encoded length, an adoption blocker for the owner (open item
-  45).
+`iroha_adoption_import::xor_checkpoint::XorCheckpoint::prepare` checks the
+supplied rows and constructs the balances, controllers and claim inventory.
+`reconcile` checks an independent read-back. Include verified SORA 2 burns,
+the attested derived inventory and current payment exclusions even for
+recipients without a balance. Separate unpaid rights from issued supply.
+Never mint an unpaid claim as part of the balance import.
 
-  Pending proposals carry. Their instructions and approver sets map, and their
-  state keys, which hash account frames, are recomputed. Approvals are recorded
-  by account, not as stored signatures, so nothing signed breaks.
+For each consumed hash, require one applied mint and one verified burn.
+Resolve the burn with the same table used for unpaid claims. Compare its
+exact amount and the mapped mint destination with the verified entitlement.
+An unmatched, duplicate, ambiguous or misdirected payment blocks adoption.
+Keep it excluded from payment while investigating. A rejected mint consumes
+no right. A service reservation remains on hold until reconciled.
 
-  Multisig signatory role IDs embed the member's canonical I105 literal, or its
-  hash when the literal is longer than 128 characters (`isi/multisig.rs`
-  `multisig_role_for`). They are keys computed from account bytes, so the
-  import recomputes them with that function, with the roles' grants.
-- **I7. Rekey records.** Both IDs of each `AccountRekeyRecord`, and of its
-  by-account index, map. The old ID's controller record (section 9.3.1, step 3)
-  keeps its controller resolvable (section 6.10).
-- **I8. Derived protocol accounts.** Every record that names a derived account
-  maps it through `D`, so these accounts keep their balances under their
-  protocol IDs:
-  - escrow custody and VPN lease custody;
-  - bond vaults;
-  - profile custody and keyless-role accounts;
-  - game, NFT and native AMX custody;
-  - FX corridor escrow and SCCP route escrow;
-  - deployment gas custody;
-  - contract subjects.
-- **I9. Parameters.** Chain parameters that name accounts map, for example the
-  root fee policy's fee sink, its sponsor vault custody and its
-  `successful_claim_fee_exempt_authorities`, and the staking and governance
-  parameters. A parameter that names a derived account maps through `D`.
-- **I10. Contracts and IVM bytecode.** Contract code, manifests and instances
-  are not carried as executable, and neither is IVM bytecode held by triggers.
-  Their ABI hash and pointer-ABI payloads change (`abi`, section 9.1), and
-  contracts are redeployed after adoption. Contract state is not carried.
-
-  Adoption is refused while any contract instance, or its protocol subject
-  account, holds a balance or non-empty state, so nothing is stranded. Owners
-  drain and export these before `H` (open item 19).
-
-  A contract's state is its rows under `sc/<hex(H(contract address text))>/`
-  (`ivm/host.rs` `durable_state_scope_prefix`) that are not native rows of
-  I11. Validation-fee reward rows are native rows under a contract's prefix,
-  `sc/<digest>/ValidationFeeRewards/<scope>/<leaf>`, where `<scope>` hashes
-  the treasury and reward-pool accounts (`validation_fee_rewards.rs`
-  `validation_fee_reward_state_key`). They follow I11, not I10.
-- **I11. Native rows in `smart_contract_state`.** Native subsystems keep typed
-  rows under their own path prefixes in this opaque table. Examples are oracle
-  reference observations, multisig, the stream-token gateway, retail fees and
-  asset-UID enrollments.
-  - Each row is decoded with its owner's types and mapped.
-  - Its path is re-derived wherever the path hashes account bytes.
-
-  Telling native rows from contract rows needs a registry of native prefixes,
-  which the code does not have (open item 15). The import refuses any row that
-  is neither a registered native row nor contract state.
-- **I12. Free-form values.** Metadata (the `Json` values on accounts, assets,
-  definitions, domains, NFTs and triggers) and other untyped bytes are carried
-  unchanged. The import never searches untyped data for account literals,
-  because that would be a heuristic decoder. Instead, `T` lists every free-form
-  JSON string that is exactly a valid retired literal, with its mapped ID. Owners
-  then update those values with ordinary transactions after adoption. Some
-  untyped values cannot wait for that, because execution decodes them as
-  accounts and snapshot load checks them; open item 15 lists them.
-
-#### 9.3.4 Signed and digested records
-
-Re-keying changes the bytes under every signature or digest that covers an
-account. The import keeps each such record verifiable, re-derives it, drains it
-before `H`, or keeps it as predecessor evidence. Predecessor evidence is carried
-re-keyed, and nothing after `H` verifies its signature. Where this record
-proposes a separate storage definition for such evidence, no verifier reads that
-definition, so no verifier gains a branch.
-
-| Record (State) | Account bytes under a signature or digest | After re-keying | Import |
-| --- | --- | --- | --- |
-| Oracle observations: open windows (`oracle_observations`), history (`oracle_history`), retained reference observations (`smart_contract_state` oracle rows, `ValidationFeeRewardAllocation`) | `ObservationBody.provider_id` under the provider's signature; the oracle row keys hash the account text | Not verifiable. Every conversion attempt and allocation after `H` copies the retained reference observations of its binding's providers (`validation_fee_rewards.rs` `reference_observations`), and `FeeEvidenceWindowProofV1::verify` checks each copy's signature (`fee_evidence.rs` `verify_reference_observation`), so a re-keyed retained observation makes every window that holds such an attempt unprovable. A carried `provider_key` taken from the old single-key ID binds the new ID, but the signature still covers the old body | Drain the open windows: adoption waits until every window has aggregated (`isi/oracle.rs`). Retained allocations become predecessor evidence. Proposed: the retained reference observations (the `Oracle/` rows) are not carried; the import deletes them, and `reference_minimum` yields no minimum until providers resubmit. Until the owner authorizes that deletion, a checkpoint that holds such rows refuses the import (the Codex review of the Minamoto units, F8; coordinator default, 2026-12-12; the owner may overturn it); on main the data model's `store_verdict` lists them for deletion and proceeds. Window proofs are built from Kura's native-context archive (`query/native_receipts.rs`), and `fee_evidence_window_proof` reads every block from the opening checkpoint, so windows ending at or below `H` are proved only with the archived release, and a window that contains `H` by neither. Open item 16 |
-| `AliasAttestation` | attester and record | Not in State | Nothing to import: `AliasStorage` (Core `alias/mod.rs`) is in memory, and only tests construct it. Alias bindings follow I4 |
-| Musubi provider-bundle attestations (`musubi_provider_bundle_attestations`, immutable) | the signed binding's `completed_by`, `provider_owner` and `completion_signer` | Not verifiable. Snapshot load recomputes each record's digest (`iroha_data_model` `musubi/archive_validation.rs`), and its live phase (`state/deserialize_world_musubi_live.rs`) verifies the signatures of the attestations at non-retired locations, as the instruction (`isi/musubi.rs`, through `isi/musubi/attestation_records.rs`) and the query (`isi/musubi/query_execution.rs`) do | Cannot be drained: nothing removes the rows. Proposed: predecessor evidence in its own storage definition, with provider owners re-attesting under their new IDs. On Minamoto's build, rows need a provider owner, which only bootstrap configuration (`governance.sorafs_provider_owners`) or a provider-governance proposal sets, because `RegisterProviderOwner` is retired. Open item 16 |
-| Musubi seed-ingress receipts (`musubi_archives`, `staging_receipt`) | `publisher`, `ingress_broker` | Verifiable as used | The signature is checked only at registration. Later checks are on shape and on `publisher == registered_by`, which still hold once both fields are re-keyed by `R`. Carried |
-| Musubi namespace delegations | owner, delegate | Not in State | These are instruction arguments only |
-| Stream-token gateway policies (`smart_contract_state`, gateway scope: policy record, head, mutation chain) | `operators`, `observers`; `instruction_digest` covers the authority | Verifiable after re-derivation | Re-keyed. The policy, record and chain digests are recomputed in order. `instruction_digest` values are kept, because nothing recomputes them. `T` publishes the new policy digests, and `iroha_deploy` (`managed/service_policies.rs`) and every client that pins `expected_policy_digest` re-pin |
-| Private-settlement receipts (`private_settlement_receipts`, permanent) and staged bundles | the manifest's `sponsor`; `bundle_id` (the table key) hashes it; committee certificates sign it | Not verifiable. Snapshot load verifies every receipt and checks that the finalization references held by nullifiers, outputs and the recipient index name an existing receipt by `bundle_id` and `receipt_digest` (`private_settlement/global_state.rs` `validate_private_settlement_persisted_state_v1`) | Drain: adoption waits until `private_settlement_staged_locks` is empty. Finalized receipts are permanent, and predecessor evidence in a separate storage definition does not work: the references that load checks would no longer resolve. The recipient index's keys (`PrivacyRecipientIdV1`) and note commitments hold no account bytes. Open item 16 |
-| KAGEMUSHA wallet (`kagemusha_wallet_ledger`; credentials held by wallets) | `kagemusha_wallet_account_digest_v1` (Norito `AccountId`) in issuer-signed credentials, ZK statements and ledger records | Not verifiable. Snapshot load recomputes each row's account digests and compares them with the signed bodies (`iroha_core` `kagemusha_wallet_v1/storage.rs` `validate_snapshot`, `validate_row`), as `ledger.rs` does | No production path removes ledger rows, so under today's load validation any row at `H` blocks adoption, whatever is drained. Outstanding offline value must be unloaded before `H` in any case, and issuers re-issue credentials for the new IDs. Open item 16 |
-| VPN leases (`vpn_leases`, permanent) | the stored `VpnSignedQuoteV1` body's `client_account_id` and `operator_account_id` under the operator's signature; `lease_id` and `session_id` hash the client's ID (`derive_vpn_lease_id_v1`, `derive_vpn_session_id_v1`), and the custody account hashes the lease ID | Not verifiable. `put_vpn_lease` and snapshot load (`rebuild_vpn_lease_indexes`, called from `state/deserialize_world.rs`) re-check each lease's static quote and operator signature (`state/vpn_lease_validation.rs` `validate_vpn_lease_quote_projection`) | No production path removes rows, so under today's load validation any lease at `H` blocks adoption, whatever is drained. Open item 16 |
-| Asset-UID enrollments, multisig state, retail fees (`smart_contract_state`) | keys from the account's text digest or `HashOf<AccountId>`; no signature | Verifiable after re-derivation | Re-keyed, and their keys re-derived (`state/asset_uid_enrollment.rs` `validate_persistence` rebuilds them from the stored account) |
-| DA pin intents (`da_pin_intents_by_ticket`) | the `DaIngestAuthorizationV1` signing digest covers the owner | Not re-verified in State | Verified only when an intent enters a block (`da/mod.rs`). Carried re-keyed, with the stored signatures kept as predecessor evidence. Exported State no longer verifies them offline |
-| FASTPQ balance keys and transfer digests | `transfer_balance_key(asset, account)` | Not in State | Per-block proofs in Kura's sidecar are predecessor history |
-| Rows checked against transactions in pre-`H` blocks | final promotion authority rows compare a digest over the source transaction's authority (`query/final_promotion_authority/observation/reserved_source.rs`, `completed_source.rs`), as do the stream-token sources (`query/stream_token_gateway/observation/history.rs`, `query/stream_token_authority/historical_execution.rs`); provider admission re-reads the genesis block (`query/provider_admission/originals.rs`, `provider_admission.rs`) | Not verifiable: the foundation release does not decode predecessor blocks | Open item 17 |
-| SCCP outbound records (`sccp_outbound_messages`) and the SCCP history (`sccp_block_leaves`, `sccp_block_commitments`, `sccp_history`, `sccp_history_leaves`) | `SccpOutboundMessageRecordV1.sender`: `sender_bytes` (`isi/sccp/outbound.rs`) puts its canonical account bytes into the transfer payload (`iroha_sccp` `v1/payload.rs`), whose hash reaches the message ID, the transfer leaf, the block commitment (`isi/sccp/commitment.rs`) and the `history_root` of signed certified results | Not verifiable: past certified results sign the history root | Refused unless the outbound and leaf tables are empty and the history is at its initial value. On Minamoto's build, `RegisterRoute` is refused (`parliament_binding_ballot_available` and `sccp_reconciliation_available` are `const false`) and an outbound message needs a route, so the tables are expected empty (open item 19) |
-| Parliament anonymous-ballot records (`state/parliament_anonymous_tables.rs`) | `AssignmentId::derive_v1` hashes the member's `AccountId` (`governance/types.rs`); the roster root hashes the members, and the board record's `roster_root`, `body_instance_id` and `registration_mapping_digest` carry it (`anonymous_ballot/board_record.rs`); the credential's `auth` binds the member's account (`iroha_parliament_ballot_proof`) | Not verifiable. `auth` and the nullifier need the member's secret key, so the import cannot recompute them | Refused unless empty. Expected empty on Minamoto, which has no proposal and no citizen (open item 19) |
-| Validation-fee policy registry (custom parameter `iroha:validation_fee_policy_registry_v1`, canonical JSON of `ValidationFeePolicyRegistryV1`) | each entry's `parliament_authorization.proposal_fingerprint` hashes `proposal_operator` and the policy, which names accounts (`iroha_data_model` `validation_fee.rs`) | Not verifiable. Snapshot load re-checks every fingerprint (`validation_fee.rs` `validate_persisted_policy_registry_governance_v1`) | The registry is typed and maps under I9, but its fingerprints and the Parliament records they bind stop matching. An entry needs an enacted Parliament proposal, so a chain with no proposal has no entry. The validation-fee reward rows are reported to need one too (unconfirmed). Open item 16 |
-| Retail DAY identity attestations (`smart_contract_state`, `retail_daily_limit_state.rs`) | the issuer-signed body's `account_id`; the row key is derived from it | Not verifiable. Snapshot load verifies each attestation against its policy (`validate_persistence`) | Open item 16 |
-| SoraFS orderbook orders (`sorafs_orderbook.rs`) | the owner-signed canonical order, which carries the owner's literal | Not verifiable. `read_order` verifies the stored signature and compares the signed literal with the record's owner | Proposed: drain; orders expire. Open item 16 |
-| SoraFS repair certificate (`smart_contract_state` `sorafs/repair/certificate`) | four committee signatures over the repair plan, whose bootstrap payload names `compliance_operators` (`runtime/sorafs_repair.rs`, `sorafs/bootstrap.rs`) | Not verifiable | Open item 16 |
-| Pending sealed transaction commitments (`smart_contract_state` `sealed_tx_commitment_`) | the stored payload's `authority`; the commitment hashes a sealed transaction that names its authority | Not revealable: the reveal is a transaction signed before adoption, which section 9.3.1 refuses | Proposed: drain; adoption waits until every pending commitment's `reveal_deadline_height` has passed. Open item 16 |
-| Further records reported and not yet re-read: retail fee receipts (`intent_hash`), FI receipts (`uid_policy_hash`), SoraFS moderation commitments and PoP bindings, multisig terminal-execution and approval-outcome keys (`tx_call_hash`), fee-sponsor allocations, reward exposure archives and journals | reported to hash account bytes | Unconfirmed | Open item 16 |
-| Faucet claim markers (`smart_contract_state` `faucet_claim_consumed_v1/<hex(H(domain ‖ Norito(authority) ‖ semantic hash))>`, domain `iroha.faucet.claim.consumed.key.v1\0`; `iroha_core` `tx.rs` `faucet_claim_consumption_marker`, the same in Minamoto's `00583776df`) | the row key hashes the authority's Norito bytes, and the value `FaucetClaimConsumptionRecordV1` carries `authority` | Verifiable after re-derivation. A row carried with its old key no longer matches its account, so the faucet claim it records could be made once more | Re-keyed: the value's `authority` maps through `R` and the key is re-derived from the re-keyed authority (I11), the coordinator's ruling (2026-12-12); two markers that re-derive to the same key make the import refuse. Dropping the rows instead, which lets each consumed faucet claim be replayed once, stays an owner option (open item 46) |
-| Settlement receipts, Soracloud runtime receipts, citizenship records | no signature or digest over account bytes | Unaffected | Re-keyed |
-
-Accumulators:
-
-- The World root is recomputed as the imported-State root.
-- Private-settlement note commitments and nullifier keys do not contain account
-  bytes. The finalization references stored with nullifiers name receipts by
-  `bundle_id` and `receipt_digest`, which do (see the table).
-- KAGEMUSHA circuit shapes stay unchanged; their statements bind the new
-  account digests (section 6.5).
+These checks require an authenticated source and an independently verified
+target. The offline crate neither reads the live ledger nor certifies roots,
+proves custody access or issues payments. Preserve predecessor signatures
+and receipts as historical evidence. Only archived predecessor tools verify
+their original bytes. Do not rewrite signed history or replay old envelopes.
 
 #### 9.3.5 SORA 2 burn claims
 
@@ -3597,8 +3377,8 @@ only):
    `R` maps it, so the same keys control the new ID.
    - The claim path resolves a version 1 remark with a parser of that remark
      format. The parser is selected by the remark's explicit `version` and used
-     for nothing else. It decodes the literal as `account_structure.md` §2.3
-     defines it, validates the controller and applies `R`.
+     for nothing else. It decodes the predecessor literal, validates the
+     controller and applies `R` (section 9.3.2).
    - These are listed for manual review and not paid automatically:
      - a recipient in `D`, which is a derived account and maps to a protocol ID
        that nobody can spend from;
@@ -3613,79 +3393,41 @@ only):
        admits about 53 KiB of ID bytes, a policy of about twenty ML-DSA-87
        members;
      - a multisig recipient whose policy's canonical encoding exceeds
-       `MULTISIG_POLICY_MAX_ENCODED_BYTES_V1` (section 7.1, open item 45): from
-       series step 4 its ID cannot be registered, so it is never paid. Its
-       literal is longer than the bound above, so that bound already sends it
-       to review;
+       `MULTISIG_POLICY_MAX_ENCODED_BYTES_V1` (section 7.1, item 45).
+       Its policy cannot be registered, so withhold automatic payment and
+       retain the original claim for review;
      - a SORA 2 transaction with several burns, because a claim names only the
        transaction hash.
    - A claim request whose SORA 2 transaction holds no burn is refused
      (`ClaimRefusal::NoBurn`), neither paid nor reviewed.
-   - The literal bound, the review of an oversize multisig recipient and the
-     refusal of a request with no burn are the coordinator's rulings
-     (2026-12-12, open item 20). Unit `minamoto-claim-properties` adds the
-     bound, in the data model's claim path and in
-     `scripts/sora2_claim_recipient_table.py`, and the refusal; on main neither
-     path bounds a literal with a named sentinel. `decide_claim` takes the
-     burn count and recipient from its caller and can pay a zero-count request
-     if the hash is unconsumed and the recipient resolves. Unit A
-     (`minamoto-claim-properties`) must address the first review's F1 to F5
-     and F9 (coordinator default of 2026-12-12, which the owner may overturn).
-
-     - F1: `decide_claims` derives the burn count, the recipient and the amount
-       from the verified burns, indexed by normalized hash, and from the
-       consumed set;
-     - F2: a burn before SORA 2 block 25,867,650, where the one-for-one
-       reservation starts, is not paid automatically until its eligibility and
-       amount are established;
-     - F3: the Python table publishes no payable version 1 row without the
-       complete derived-account set `D`;
-     - F4: a claim applied after the checkpoint, or a discrepancy with the claim
-       application's store that is not yet resolved, makes the row ineligible
-       for payment, and the historical consumed flag is kept;
-     - F5: reconciliation reads the mint's destination, as the Rust path does,
-       and amounts are written from exact digits, independently of decimal
-       context;
-     - F9: the Rust path, the Python mirror and the import agree on every
-       literal through one shared vector file.
-   - **Second review of unit A.** F1 for well-formed history and F2 are closed.
-     All remaining findings are required in `minamoto-claim-properties`, with
-     a third review before landing (coordinator default of 2026-12-12, which
-     the owner may overturn).
-
-     - Require evidence that `D` matches the complete inventory at `H` before
-       marking a version 1 row payable (F3). For reconciliation decode mint
-       destinations in the predecessor layout through `H` and the adopted
-       layout thereafter (F4). Keep the comparison ID even on a row held for
-       review, so a wrong destination is reported (F5). The Python resolver
-       itself must refuse unknown remark versions (F9).
-     - Require typed transaction hashes in verified SORA 2 burn history or
-       withhold decisions until unreadable burn records are reconciled. Two
-       spellings of one hash must never hide a second burn.
-       Reject duplicate JSON evidence keys, so a second `claimed` field
-       cannot erase a hold.
-     - Both `decide_claims` and Python's `claim_refusal` require current
-       payment exclusions. Preserve the consumed set at `H` as history and
-       also exclude later payments and unresolved store holds. Only eligible
-       requests reserve a burn within a batch. A wrong recipient cannot block
-       a correct request in either order, repeated missing burns still give
-       `NoBurn`, and at most one request can pay a given burn. The external
-       reservation of section 9.3.1 still applies across calls.
-     - Preserve the exact source amount. Payment requires a nonnegative
-       `XorQuantity` representable at nine decimal places. Python checks the
-       range after stripping leading zeros, independently of the interpreter's
-       integer digit limit. Document its narrower syntax (ASCII digits with
-       an optional fraction, no sign or exponent, at most 1,024 characters)
-       and correct the unit message's baseline claims about `NoBurn` and the
-       bound for named sentinels.
-     - Python uses a set for consumed lookups, bounds JSON nesting and sends
-       an excessively nested remark to review. Python checks lengths before
-       copying numeric-sentinel suffixes. Both Rust and Python check version 1
-       length before whitespace.
-     - Pin row identities, exact amounts and eligibility independently of the
-       Python generator. A resolved destination alone cannot establish
-       eligibility. Order rows sharing a hash by burn index in both languages.
-       The zero-burn test varies the request itself.
+   - `decide_claims` derives the burn count, original remark and exact amount
+     from verified SORA 2 history. A request cannot supply that evidence.
+     Normalize hashes before grouping burns and reject ambiguous evidence.
+     A burn before SORA 2 block 25,867,650 requires eligibility review. Keep
+     every digit of the source amount. An amount outside `XorQuantity` goes
+     to review without rounding.
+   - Require independently authenticated evidence of `D` at `H` before
+     marking any version 1 row payable. Reject unknown remark versions and
+     duplicate JSON keys. Bound work before decoding, including nested JSON.
+     Compare the original and new recipients against the mint destination
+     under the layout at its height. Keep comparison IDs on review rows.
+   - Both `decide_claims` and the Python table's `claim_refusal` require
+     current payment exclusions. A payment after `H` or unresolved store
+     reservation prevents another payment of that burn. If an applied
+     mint or a claimed reservation has an unreadable hash, hold all
+     payments pending reconciliation.
+     Preserve the historical consumed flag separately. Only eligible requests
+     compete for payment within a batch. A wrong recipient cannot block a
+     correct request, and a normalized hash can pay at most once.
+   - The claim service must reserve the normalized hash durably before
+     signing any mint and reconcile retries or crashes against the
+     reservation and certified history. An offline decision cannot make
+     issuance atomic across requests.
+   - `scripts/sora2_claim_recipient_table.py` checks exact amounts using
+     ASCII digits with an optional fraction, no sign or exponent and at
+     most 1,024 characters. Rust and Python check the same recipient vectors,
+     row identities, amounts and eligibility, ordering burns within one
+     transaction by burn index.
    - A multisig recipient without a controller record is first registered with
      its policy (permissionless, section 7.3). This needs its own transaction,
      because the claim exemption covers exactly one mint.
@@ -3702,8 +3444,8 @@ only):
    - In either version, a recipient with surrounding whitespace goes to manual
      review. The burn page never writes one, and the claim path's own trimming
      of transaction metadata (`str::trim`) does not apply to a remark.
-3. **Consumed burns carry over.** Claims committed at or below `H` are in
-   predecessor history, which the import does not read.
+3. **Consumed burns carry over.** The archived predecessor release extracts
+   mints and execution outcomes from certified history through `H`.
    - Before adoption, the claim application stops submitting claims at an
      announced Minamoto height below `H`.
    - The consumed set is every applied claim transaction at or below `H` with
@@ -3722,19 +3464,19 @@ only):
      executor did not treat it as a claim, so it paid fees. It is listed for
      reconciliation with the claim application's store, never dropped
      (`ConsumedBurns::unreadable_claims`).
-   - The consumed set is reconciled with the claim application's own store, and
-     any SORA 2 hash claimed twice is listed.
+   - Reconcile the consumed set with verified burns and the claim application's
+     own store. List any SORA 2 hash claimed twice and refuse adoption until
+     the discrepancy is resolved (section 9.3.4).
    - After adoption, the claim application refuses any hash in that set or
      claimed after `H`.
    - An unclaimed burn retains its claim after `H`, subject to eligibility,
      reconciliation and the current payment exclusions in plan step 1.
-4. **Recipient table.** The remarks are public and finite. The table of every
-   version 1 remark is produced from SORA 2's and Minamoto's histories and
-   checked before adoption, like `T`. Each entry gives:
-   - the SORA 2 hash, block and amount;
-   - the old recipient;
-   - the new recipient or the reason for review;
-   - whether the burn is consumed.
+4. **Recipient table.** Reconstruct all verified burns from finalized SORA 2
+   history and compare them with Minamoto's certified payments and the claim
+   service's reservations. Publish and check the snapshot with `T` and
+   refresh the exclusions before each payment. Record the SORA 2 hash,
+   block, burn index, exact amount, original recipient, new recipient or
+   review reason, consumed status, holds and current eligibility.
 5. **Polkaswap.** Before adoption, Polkaswap ships the following, tested against
    section 10's vectors:
    - a commitment-form validator in `soraNexusAccount.ts`: header `0x04` with a
@@ -3742,12 +3484,10 @@ only):
    - creation and parsing of version 2 remarks;
    - version 2 in the indexer's `parseSoraNexusRecipient`.
 
-   From adoption, the page writes version 2 for a commitment-form literal. For
-   a retired literal it keeps writing version 1 until an announced SORA 2
-   height, the version 1 issuance end. After that height it refuses retired
-   literals and points to the address lookup. Between adoption and that height
-   the page writes both versions, and the claim path accepts both from adoption
-   on. A version 2 burn made before adoption becomes claimable at adoption.
+   At cutover the page writes version 2 with a commitment address. Announce
+   the last SORA 2 height for version 1 issuance and direct retired address
+   holders to the verified lookup (item 20). A version 2 burn made before
+   adoption remains eligible for resolution at adoption.
 6. **Ending the parser.** At the version 1 issuance end, after SORA 2
    finality, the recipient table is frozen with every version 1 remark up to
    that height.
@@ -3756,78 +3496,26 @@ only):
    - The version 1 parser is deleted, and those burns stay claimable without it.
    - A version 1 remark made after the issuance end is possible only outside the
      page. It goes to manual review (open item 20).
-7. **Users.** Every published `sora…` address of a Minamoto account changes. A
-   user can learn the new one in three ways:
-   - from an updated wallet, which computes it from the keys it holds
-     (`AccountId::new`, `AccountId::new_multisig`);
-   - from the published `T`, which Polkaswap's burn page, the claim application
-     and explorers can show as old address to new;
-   - from an alias, which keeps resolving.
-
-   After adoption, no Minamoto node, Torii route or SDK accepts a retired
-   literal (`ERR_INVALID_NORM_VERSION`), so the lookup is static published data.
-   Exchanges and services re-publish their deposit addresses and QR codes, and
-   holders of pre-signed transactions sign them again.
+7. **Users.** Updated wallets derive commitment addresses from the original
+   keys or multisig policy. Publish the verified mapping for address lookup.
+   Exchanges and services update deposit addresses and QR codes, and users
+   sign any outstanding transactions again. No live node, Torii route or SDK
+   accepts a retired literal.
 
 #### 9.3.6 Policy fit
 
-- The flip deletes the data model's retired-layout decoder, its adoption module
-  (`account/adoption_rekey.rs` with `sora2_claim`, its `remark_v1` parser, and
-  `stores`) and `tests/account_rekey_vectors.rs`, and in the same commit moves
-  that code into the adoption import crate (open item 38). The Minamoto lane has
-  drafted that crate as `iroha_adoption_import`
-  (`crates/iroha_adoption_import`); it lands in the flip commit, as the move,
-  and never before. The move keeps the tested re-keying and claim code in the
-  repository from the flip to Minamoto's adoption, and only one Rust
-  implementation exists at any time: the review of the lane's drafts found the
-  crate and the data model already disagreeing on numeric sentinels (F10;
-  coordinator default, 2026-12-12; the owner may overturn it). The crate's draft
-  for the flip must also contain the review's F6 to F8: the import builds the
-  complete validated account table before it rebuilds any store, refuses
-  collisions across stores and maps nested account fields; it refuses adoption
-  for an existing account whose policy exceeds 262,144 encoded bytes, as section
-  9.3.3 I6 requires, with a test on an actual oversized policy; and it refuses a
-  checkpoint that holds retained `Oracle/` rows until the owner authorizes their
-  deletion (section 9.3.4, open item 16).
-- The crate is self-contained. It carries its own decoder of retired-layout
-  bytes, under `predecessor_…` names; the claim path; and the re-keying vectors
-  test against `fixtures/account/rekey_vectors.json`
-  (`scripts/account_rekey_vectors.py`), generated before the cutover. The
-  retired-name pattern `COMPATIBILITY_NAME` of
-  `scripts/check_first_release_history.py` does not match the `predecessor_…`
-  names. No node, Torii route, SDK or other workspace crate depends on it. That
-  decoder, the import's old derivation functions (for example `protocol_key.rs`
-  and the contract-subject hash-to-point) and the predecessor types exist only
-  in that crate and the adoption release built with it. They are deleted after
-  adoption, as `AGENTS.md` requires of every bridge or import used up to and
-  including adoption.
-- The version 1 remark parser decodes the retired layout after adoption. The
-  rule against fallback decoders (`first_release_history_cutover.md`,
-  "Deliberately incompatible change", rule 1, and `AGENTS.md`) is why it is
-  fenced in:
-  - it is selected by the remark's explicit version, never by inspecting bytes;
-  - it reads a SORA 2 record, not a Minamoto address;
-  - no node, Torii route or SDK resolves a retired literal through it, so it is
-    neither an alias nor a fallback;
-  - it lives in the claim path, outside the node, and only until the version 1
-    issuance end (plan step 6). The frozen table then replaces it.
+`iroha_adoption_import` isolates predecessor decoding, account remapping,
+XOR reconciliation and the reference claim checks. Its retired account
+vectors come from `fixtures/account/rekey_vectors.json`. No node, Torii
+route, SDK or other workspace crate depends on the import. Delete it and
+its predecessor types after adoption.
 
-  If the claim path ever moves into this repository, the parser is one module
-  named for the remark version and called only by the claim path. It carries a
-  deletion `TODO:` tied to step 6.
-- Until the flip the parser's only Rust home is the data model, next to the
-  retired-layout decoder it needs: `account/adoption_rekey/sora2_claim/remark_v1.rs`,
-  private to the claim module, which is the claim path's reference
-  implementation over the data model's codecs. No node, Torii route or SDK calls
-  it, and `scripts/sora2_claim_recipient_table.py` mirrors it. At the flip it
-  moves with the retired decoder into the adoption import crate (first bullet).
-  Keeping a retired-layout decoder in this repository after adoption needs the
-  owner to amend `AGENTS.md`, whose first-release rule removes retired layouts
-  and fallback decoders. The claim path needs the parser until the version 1
-  issuance end (section 9.3.5, plan step 6), so after adoption it lives in the
-  claim tool outside this repository unless the owner amends `AGENTS.md`.
-- The frozen table maps literals that appear in SORA 2 records. It is not an
-  account alias, and no Minamoto component reads it.
+Version 1 names a SORA 2 historical remark format. Only its explicit
+version selects that parser. Until the issuance end the external claim
+service may need to process such records. Freeze verified mappings as
+claim evidence, then delete the parser (section 9.3.5, step 6). No
+compatibility decoder, fallback, alias or parallel account implementation
+enters Iroha.
 
 ### 9.4 Landing order
 
@@ -4106,17 +3794,19 @@ admission order with W2b on every path (5.3), the fee basis and record gas (5.8,
 registration and the record as the single policy source (7.3), the refusal of
 implicit protocol creation (7.3) and the negative vectors (10).
 
-Closed by the owner's Minamoto decision of 2026-12-09: 12, Minamoto's State is
-re-keyed in its adoption import (section 9.3).
+Closed by the owner's Minamoto decision of 2026-12-13. Item 12 preserves
+XOR holdings and claimability at the governed checkpoint. Items 15, 16
+and 46 no longer require general store or faucet migration (section 9.3).
 
 Closed by the 2026-12-10 code reading: 18, SCCP outbound records and
 Parliament anonymous-ballot records commit to account bytes, in the SCCP
 history leaves behind the signed history root and in the assignment IDs, roster
-root and credential authorization (section 9.3.4).
+root and credential authorization. Their original signatures remain historical
+evidence.
 
 Owner decisions are recorded where they apply, in the owner's words: the
 scoping and Taira's fresh genesis (section 9.2, 2026-12-09) and Minamoto's
-re-keying with its claim requirement (section 9.3, 2026-12-09). Everything in
+XOR holdings and claimability (section 9.3, 2026-12-13). Everything in
 the "Decided during implementation" lists below was ruled by the coordinator, a
 lane or this record's spec lane, is applied provisionally, and awaits the
 owner's review; where Codex was consulted, its answer is recorded as a
@@ -4174,18 +3864,9 @@ Decided during implementation (2026-12-10), for owner review:
   costs 4 bytes per key, so 4 bytes for a single-key transaction and 4 per
   member for a multisig one, which section 5.8's per-byte fee bills.
 - `D`'s new ID is the adoption release's owner function applied to the
-  imported row, and a row whose stored derived account differs from the
-  predecessor derivation of its fields refuses adoption. Domains with no State
-  source enter the code-constant candidates whose old ID occurs in State
-  (section 9.3.2).
-- Native rows under a contract's prefix, such as validation-fee reward rows,
-  are not that contract's state for I10, and the import refuses a
-  `smart_contract_state` row that is neither a registered native row nor
-  contract state (section 9.3.3).
-- Multisig signatory role IDs are recomputed as keys computed from account
-  bytes (section 9.3.3, I6).
-- The SCCP outbound and history tables and the Parliament anonymous-ballot
-  tables must be empty at `H` (section 9.3.4).
+  authenticated fields. A stored account that differs from the predecessor
+  derivation blocks adoption. For a domain with no State source, check
+  each candidate against the authenticated inventory (section 9.3.2).
 - The multisig read-permission exports take the bound policy and no separate
   signer key; the signer is the policy's member at index 0, as the builder
   admits only 1-of-1 policies, and a wider builder takes a member index, not a
@@ -4970,28 +4651,9 @@ was asked:
   open item 45), so it admits every policy a record can hold.
 - A finish retry of a promoted KAGEMUSHA runtime reads no key, because it
   authorizes nothing (section 6.5).
-- Minamoto, from the Minamoto lane's choices (commit `d8bac65972`): `T`'s
-  account rows are in new-ID order; a version 2 recipient that is not the
-  canonical spelling, a protocol ID or a single-key ID with an unassigned
-  curve goes to review; so does a recipient with surrounding whitespace; an
-  applied claim with an unreadable hash is listed, never dropped; only applied
-  claims count as consumed (open item 20 keeps the question); the adoption
-  release builds with `pqc`, `bls`, `gost` and `sm`; the contract-subject field
-  is the address text; the version 1 parser lives in the data model until the
-  flip (sections 6.10 and 9.3).
-- Minamoto, from the Codex Astra 6.2 review of the Minamoto lane's two units
-  (2026-12-12, ten findings; neither lands as exported) and the coordinator's
-  rulings on it (coordinator default, 2026-12-12; the owner may overturn it):
-  the adoption import crate lands only in the flip commit, as the move of
-  section 9.3.6, never on main before it; unit `minamoto-claim-properties` must
-  also contain the review's F1 to F5 and F9 (section 9.3.5). The crate's
-  draft for the flip must contain F6 to F8 (sections 9.3.4 and 9.3.6). The
-  claim application must durably reserve a burn before it pays it (section
-  9.3.1, blocker 1). The second review of
-  `minamoto-claim-properties` requires all fixes in section 9.3.5, plan step
-  1, including current exclusions in both claim paths, and a third review
-  before landing (coordinator default of 2026-12-12, which the owner may
-  overturn).
+- Minamoto's account mapping uses new-ID order. Apply the eligibility
+  checks and current payment exclusions of section 9.3.5. The claim service
+  must durably reserve a burn before signing the payment.
 - Corrections that record behaviour the design already required: section
   6.6's lowering, trap and C10 carrier statements; section 9.1's gas schedule
   wording; section 7.3's signatory index and `Register<Account>` order; and
@@ -5058,38 +4720,9 @@ list hold the evidence.
   - Quote and charge: ruled in section 7.1 (spec lane, at the coordinator's
     request, 2026-12-11); the declared gas limit is the bound for writes made by
     contract code.
-- **Item 14, derived accounts without a State source.**
-  - Question: gas custody's field (the genesis key), the reserve accounts'
-    field, and the oracle reward pool and slash receiver.
-  - Options: gas custody (a) the key from block 1, authenticated against the
-    predecessor's trust anchor, or (b) adoption blocked; reserve field
-    `encode_canonical(R(operations))` or the predecessor encoding; oracle
-    accounts (A) stay unsignable single-key IDs or (B) become protocol
-    accounts of two new domains.
-  - Recommended: the reserve field `encode_canonical(R(operations))`, by the
-    spec lane, because section 9.3.2's rule and the owners that recompute it
-    after adoption use it. None recorded for gas custody or the oracle
-    accounts.
-  - Blocks: `D`'s entries, so adoption (section 9.3.1, blocker 3).
-  - Meanwhile: the import's reference code enters State-sourced and candidate
-    rows.
-- **Item 15, untyped account values and native rows.**
-  - Question: for each value set at `H`, how it crosses.
-  - Options: decode it with its owner's type and re-key it, as a named
-    exception to I12; or remove it before `H` and set it again after adoption.
-  - Recommended: none until the State inventory (item 19) shows which are set.
-  - Blocks: adoption.
-  - Meanwhile: nothing depends on it before the State dump.
-- **Item 16, stored records that stop verifying.**
-  - Question: the remedy for every class of section 9.3.4 found non-empty.
-  - Options: the remedies section 9.3.4's table proposes per class.
-  - Recommended: those proposals, by the spec lane.
-  - Blocks: adoption. The import refuses while a remedy is open, and it refuses
-    a checkpoint that holds retained `Oracle/` rows until the owner authorizes
-    their deletion (the ruling on the Codex review's F8, section 9.3.4); on main
-    the data model's `store_verdict` refuses the classes whose rule is open and
-    lists the `Oracle/` rows for deletion.
-  - Meanwhile: the State inventory.
+- **Item 14, derived accounts.** Authenticate the derivation and control
+  evidence for XOR custody and rule out derived recipients before payment
+  (sections 9.3.2 and 9.3.5). Missing evidence blocks adoption.
 - **Item 17, readers of blocks at or below `H`.**
   - Question: what `AdoptionRecordV1` carries for them.
   - Options: the record carries the epoch context, instance, root scope,
@@ -5113,8 +4746,8 @@ list hold the evidence.
     request whose SORA 2 transaction holds no burn is refused (section 9.3.5,
     plan step 1).
   - Blocks: adoption (blockers 1 and 3) and Polkaswap's release timing.
-  - Meanwhile: the claim tool, the recipient table and the module; unit
-    `minamoto-claim-properties` (not landed) adds the bound and the refusal.
+  - The offline claim checks enforce these refusals. Service integration and
+    reconciliation remain open.
 - **Item 22, DA ingest by an off-chain key for a multisig owner.**
   - Options: Torii reads the owner's record from committed State; the request
     carries the policy; or such ingest is refused.
@@ -5138,8 +4771,8 @@ list hold the evidence.
 - **Item 24, `T`'s digest and format.**
   - Options: the digest named through the authorizing governance record, or a
     new `AdoptionRecordV1` field; `T`'s serialization with it.
-  - Recommended: none recorded for the place; the spec lane proposes the
-    format in section 9.3.2.
+  - Section 9.3.2 sets the ordering. The digest and its placement remain
+    open.
   - Blocks: adoption; `adoption_record` and `attest_anchor` change either way.
   - Meanwhile: `T`'s computation, in new-ID order.
 - **Item 26, code that exists only for the current Taira chain.**
@@ -5157,9 +4790,9 @@ list hold the evidence.
   - Options: they stay single-key IDs, or become protocol or profile accounts;
     and the sponsor-vault key's provenance.
   - Recommended: none recorded.
-  - Blocks: phase 4's genesis files, and adoption if Minamoto's genesis
-    committed them.
-  - Meanwhile: the retired literals keep named readers (section 9.1).
+  - Blocks phase 4's genesis files and adoption for any such account that
+    controls XOR or affects claims.
+  - Use the isolated import for any required predecessor evidence.
 - **Item 28, large canonical-request witnesses.**
   - Options: specify a body form, or require deployments to size proxies and
     Torii's head budget for the largest witness they admit.
@@ -5205,14 +4838,8 @@ list hold the evidence.
   - Recommended: none recorded.
   - Blocks: nothing in the series.
   - Meanwhile: both tests can fail on a loaded host.
-- **Item 38, where the adoption code lives from the flip to adoption.**
-  - Options: (a) the flip commit moves it into the fenced adoption import
-    crate; (b) the flip deletes it and the adoption release recreates it from
-    the module as of `add50b9816`.
-  - Ruling: (a), by the coordinator (2026-12-11), in effect unless the owner
-    decides otherwise.
-  - Blocks: the flip commit's data-model deletions.
-  - Meanwhile: the code stays in the data model until the flip.
+- **Item 38, adoption code.** The isolated offline crate is removed after
+  Minamoto adopts (section 9.3.6).
 - **Item 39, `AccountAddress` after the flip.**
   - Question: whether `AccountAddress` keeps a JSON form of its own, canonical
     hex, now that it and `AccountId` hold the same 50 bytes with the same Norito
@@ -5269,25 +4896,9 @@ list hold the evidence.
     commit returned and needs no new stored state (section 7.3).
   - Blocks: series step 4.
   - Meanwhile: nothing has landed.
-- **Item 44, the baseline storage layouts already drifting on main.**
-  - Question: `baseline_storage_layouts_stay_frozen` is red on main (135 rows)
-    before series step 4 and the flip move it again, and its own text forbids
-    regenerating it to conceal drift, so item 41's ruling does not reach it.
-  - Options: accept the drift already on main into the baseline; or preserve
-    each drifting row's codec, or publish a governed storage successor and
-    migration for it.
-  - Ruling: for the local candidate only, by the coordinator (2026-12-11): the
-    regeneration phase re-derives the baseline from source and lists moved rows
-    in two tables; the second table, the drift already on main, is the owner's
-    decision.
-  - Blocks: adoption by any network that keeps State (Minamoto's checkpoint
-    State inventory); not a fresh genesis.
-  - Meanwhile: the test stays red. Its 135 drifting rows are exactly the layouts
-    that reach `Algorithm`, which gained `MlDsa87` (`c4fcdb2710`) and
-    `AigisSig2Sm3` (`0c4b976d5e`) after the pin; one of them, the
-    `world.asset_definitions` value, also reaches `MintabilityTokens`, whose
-    count became a `NonZeroU32` (`51ca3d92fe`). The printer that lists them
-    landed (`2dad89d8a1`, item 44).
+- **Item 44, baseline storage layouts.** The local capture records earlier
+  drift separately. Retaining a changed storage definition still requires
+  an explicit decision. See the evidence in item 44.
 - **Item 45, the stored multisig policy bound.**
   - Question: a policy built from State (`AddSignatory`,
     `FinalizeAccountRecovery`) had no byte bound below 65,535 members (about 170
@@ -5303,37 +4914,11 @@ list hold the evidence.
   - Blocks: series step 4, which must land with it.
   - Meanwhile: nothing has landed; the largest multisig falls from 65,535
     members to about 3,318 for Ed25519 and 50 for ML-DSA-87.
-- **Item 46, Minamoto's faucet claim markers.**
-  - Question: each marker's State key hashes the authority's Norito bytes, so
-    re-keying changes it (section 9.3.4).
-  - Options: re-derive each key from the re-keyed authority at adoption; or
-    drop the rows and accept that each consumed faucet claim can be made once
-    more.
-  - Ruling: the first, by the coordinator (2026-12-12), in effect unless the
-    owner decides otherwise; two markers that re-derive to the same key make
-    the import refuse. Dropping the rows stays an owner option.
-  - Blocks: nothing under the ruling; the import re-derives the keys.
-  - Meanwhile: nothing to land before the import is written.
-- **Item 47, the program that feeds checkpoint State to the import.**
-  - Question: who writes, and who runs, the offline program that reads the
-    State dump of adoption blocker 2 and feeds its rows to the adoption
-    import crate, which takes rows as plain bytes and reads no State itself.
-  - Options: none written down; no file names an owner.
-  - Ruling: none. The coordinator (2026-12-12) records it as an adoption
-    blocker under operator decisions (section 9.3.1, blocker 3).
-  - Blocks: adoption.
-  - Meanwhile: the import crate is drafted (section 9.3.6).
-- **Item 49, downloads for the SDK suites.**
-  - Question: whether this machine may download the .NET SDK 10.0.403 that
-    `csharp/global.json` pins, and the Android SDK with the Maven artifacts that
-    `:client-android` and `:kagemusha-wallet-android` need. Every download needs
-    the owner's yes.
-  - Options: allow either download, both or neither.
-  - Ruling: none; it is the owner's.
-  - Blocks: the C# suites under the pinned SDK and the Android modules' builds
-    and tests, for series steps 2 to 6 and the flip; not the Rust series.
-  - Meanwhile: the installed SDK (10.0.203) runs the C# suites under a scratch
-    `global.json`, and the Kotlin JVM modules run without a native library.
+- **Item 47, checkpoint tooling.** Assign an operator and author for the
+  authenticated export, target import and independent read-back of section
+  9.3.1. The offline checks operate on supplied rows.
+- **Item 49, SDK downloads.** Approved. See the scope of the SDK checks in
+  item 49.
 - **Item 50, the configured archive ceiling in consensus decoding.**
   - Question: how a refusal at the node-configured Norito archive ceiling is
     classified, given that two nodes with different ceilings complete different
@@ -5371,7 +4956,7 @@ list hold the evidence.
 
 Open work and evidence that need no owner decision: items 7 (SCCP workstream),
 10 (Norito frame vectors), 13 (access to the claim application, adoption blocker
-1) and 19 (the State inventory at `H`, adoption blocker 2). Item 48 (a
+1) and 19 (the authenticated XOR inventory at `H`, adoption blocker 2). Item 48 (a
 decode-scope question from lane ivm) stays open for the coordinator: B13 fixes
 the instance the B10 review found, lane ivm sizes the rest after B13, and the
 coordinator decides it before any network qualification.
@@ -5422,139 +5007,16 @@ Decisions and open items in detail
     set (section 9.3.5). The read-only inventory of 2026-12-10T02:52Z (open
     item 19) could not read the exempt-authority list or the claim
     transactions: they need operator access.
-14. Derived accounts (section 9.3.2). Settled from the tree: the owner function,
-    fields and State source of every domain (the table in section 9.3.2), and
-    the owners that recompute a derived account and compare it.
-    Needs Minamoto's State (open item 19): which domains have instances
-    (escrows, VPN leases, bonds, game sessions, NFT custody, FX corridor
-    policies, SCCP initialisation, the native AMX participant, the reserve
-    policy, contract subject bindings, profile and keyless-role accounts, gas
-    custody), and whether the current reserve policy's `operations_authority`
-    is the account its custody and treasury accounts derive from. Native AMX
-    custody exists only on a private data space root, and Minamoto reports only
-    `universal` and `nexus`, so none is expected (unconfirmed until State is
-    read). Decisions needed:
-    - Gas custody (`LOCALNET_GAS_CUSTODY`): its field, the genesis public key,
-      is not in State. Block 1 carries it as the genesis signer, and node
-      configuration as `genesis.public_key`; Minamoto's build authenticates
-      block 1 in `CertifiedChain` (`authenticate_genesis`). In State the
-      account appears as values, for example the staking policy's
-      `stake_escrow_account_id` and `slash_sink_account_id` (`sora_network.rs`).
-      Options: (a) the import takes the key from block 1, authenticated
-      against the predecessor's trust anchor, and enters gas custody in `D`
-      only if the derived old ID occurs in State; (b) gas custody blocks
-      adoption. Unconfirmed: whether the genesis account,
-      `AccountId::new(<genesis public key>)` at that build, occurs in State, in
-      which case `R` already reads the key from its old ID.
-    - Reserve custody and treasury: whether the new ID's field is
-      `encode_canonical(R(operations))`, the re-keyed operations account, as
-      section 9.3.2's rule gives and as `iroha_deploy` recomputes after
-      adoption (`localnet/service_authorities.rs`,
-      `managed/provider_capacity.rs`), or the predecessor's encoding. Core
-      stores these accounts in the policy and never derives them. If a policy
-      revision changed `operations_authority`, State no longer holds the field
-      and the import refuses (unconfirmed).
-    - Oracle reward pool and slash receiver
-      (`iroha_config/src/parameters/defaults.rs` `oracle`): each is
-      `AccountId::new` of a public-only key, the first canonical prime-order
-      Ed25519 point of `SHA-256(<tag> || counter_le_u32)` (counter 12 for
-      `REWARD_POOL_PUBLIC_KEY`, 0 for `SLASH_RECEIVER_PUBLIC_KEY`). That is not
-      the `derive_non_signing_ed25519_public_key` transcript, so `D`'s old-ID
-      formula does not produce them. They reach State as
-      `state.oracle.economics` (`OracleEconomicsV1`, part of
-      `execution_policy_digest_v1`), and the oracle and asset instructions
-      move value through them. (A) They stay single-key IDs that no one can
-      sign for: no code change, `R` maps them by the single-key rule, W1 and
-      `ProtocolAccountNotCreated` do not apply, and they are an explicit
-      exception to section 2.2, resting on the discrete-log assumption that
-      section 2.2 gives as the reason for the protocol class. (B) They become
-      protocol accounts of two new domains with no fields, owned by
-      `defaults.rs` `oracle`: the two `*_PUBLIC_KEY` constants and their test
-      go, `D` needs two named entries whose old IDs are the predecessor's
-      `AccountId::new(<constant>)`, the accounts must exist before value moves
-      into them (section 7.3), and operator configurations that set either key
-      change. `execution_policy_digest_v1` changes under both.
-15. Native `smart_contract_state` rows and untyped account values (I11, I12).
-    Settled from the tree:
-    - No registry of native prefixes exists. Partial lists are `ivm/host.rs`
-      `OPAQUE_SYSTEM_CONTRACT_STATE_PREFIXES`, `contract_state_namespace.rs`,
-      `validation_fee.rs` `is_consensus_fee_state_key` and
-      `state_table_inventory_domains.rs`. Reported, not re-read: the native
-      families and owners are multisig (`isi/multisig.rs`), validation-fee
-      rewards (under a contract's prefix, section 9.3.3 I10), retail fees and
-      retail DAY limits, asset UID, FI, escrow and lock keys
-      (`state/asset_context_keys.rs`), the SoraFS market, authority and
-      custody rows, and `faucet_claim_consumed_v1`, `sealed_tx_commitment_`,
-      `da_ingest_quota_v1`, fee-sponsor allocations, `sns/records/`, `lc/` and
-      `runtime/taira_*` certificates; several prefixes are reserved with no
-      writer.
-    - Untyped stored values that execution reads as accounts. The first three
-      make snapshot restore fail after a re-key, not only execution:
-      - Data-trigger scope grantee: a JSON string with the I105 literal under
-        trigger metadata `__data_scope_authorization_grantee_v1`, beside the
-        mode key `__data_scope_authorization_v1`. `isi/triggers/mod.rs`
-        `decode_data_trigger_scope_authorization` decodes it with
-        `.try_into_any_norito::<AccountId>().ok()?`, so a retired ID makes the
-        whole authorization absent. The trigger then never
-        fires, snapshot load refuses it in both the current and the
-        predecessor trigger images (`isi/triggers/set.rs`,
-        `state/deserialize_world.rs`), and a re-key must rewrite both images.
-      - IVM gas technical account: custom parameter `ivm_gas_tech_account_id`,
-        a JSON string, parsed at parameter ingress
-        (`pipeline_gas_policy/gas_admission.rs`), which snapshot restore runs
-        (`state/deserialize_core.rs` `take_parameters_cell`). When the
-        parameter is absent, ingress uses the code default
-        `GAS_TECH_ACCOUNT_ID` (open item 27).
-      - SoraFS provider owner: `sorafs.owner_account_id` in the capacity
-        declaration record's metadata and in its canonical
-        `CapacityDeclarationV1` entry, which must stay equal
-        (`isi/sorafs.rs` `validate_stored_capacity_declaration`). Restore
-        compares it as a string with the typed `provider_owners` entry
-        (`state/deserialize_core.rs` `validate_capacity_declarations`).
-        `RecordCapacityTelemetry` is refused; `RegisterCapacityDeclaration`
-        builds a fresh record from the new declaration's metadata and is not.
-      - Further values that the import would carry unchanged as strings or
-        free-form metadata, read: the lane policy's `routes[].account`
-        (`SumeragiLanePolicy`, a custom parameter; a pattern that does not
-        parse never matches, `queue/router.rs`
-        `account_matches_literal_or_encoded`, so routing changes silently),
-        the account metadata `multisig/spec` (a JSON copy of `MultisigSpec`,
-        `isi/multisig.rs` `spec_key`), asset metadata
-        `iroha:asset_issuer_usage_policy_v1` (`AssetIssuerUsagePolicyV1`,
-        keyed by account) and the subscription metadata keys
-        (`subscription_plan`, `subscription`, `subscription_invoice`,
-        `subscription_ref`; `iroha_data_model` `subscription.rs`).
-    - The validation-fee policy registry is not untyped: it is canonical JSON
-      of `ValidationFeePolicyRegistryV1` and maps under I9. Its Parliament fingerprints are a digested record (section 9.3.4).
-
-    Needs Minamoto's State (open item 19): whether any of these values is set.
-    Decision needed for each value: the import decodes it with its owner's
-    type and re-keys it, as a named exception to I12, or it is removed before
-    `H` and set again after adoption. Before `H` the chain parses only retired
-    literals, so removal is the only rewrite available then.
-16. Stored records that stop verifying (section 9.3.4). Settled from the tree:
-    what load and read verify for each class and which account bytes they
-    cover (the table in section 9.3.4). Musubi attestations, KAGEMUSHA
-    ledger rows and VPN leases are permanent; private-settlement predecessor
-    evidence does not work without changing load validation; KAGEMUSHA value
-    must be unloaded before `H` in any case; retained oracle reference
-    observations are re-verified by every later window proof that copies
-    them, so the table proposes deleting them at import. Reported, not re-read: `ActivatePrivateSettlementPoolV1`
-    needs genesis or `CanEnactGovernance` rather than a proposal, and
-    `CanManageKagemushaWallet` is granted by an asset definition's owner, so
-    both classes are reachable without Parliament.
-    Needs Minamoto's State (open item 19): whether each class is empty. The
-    reads are `musubi_archives`, `musubi_provider_bundle_attestations`,
-    `private_settlement_governance` (no pool implies no receipts),
-    `private_settlement_staged_locks`, `governance_proposals`,
-    `parliament_attempts`, the validation-fee registry parameter and any
-    `ValidationFeeRewards` keys, `kagemusha_wallet_ledger`, `vpn_leases`, the
-    retail DAY identity rows, orderbook orders, `sorafs/repair/certificate`
-    and pending sealed commitments. Bound: at 2026-12-10T02:52Z Minamoto had 44 blocks
-    and 54 approved transactions, so at most 54 signed inputs created any of
-    these rows; Musubi rows can also come from bootstrap configuration.
-    Decision needed for every class found non-empty: its remedy. The
-    unconfirmed row of the section 9.3.4 table needs re-reading first.
+14. For the independently attested `D` at `H`, verify the derivation fields
+    and owner for every relevant account. Authenticate any missing source
+    from the predecessor history, including the genesis key for gas custody
+    and the operations account for reserve custody. Account for public-only
+    keys such as the oracle reward pool. No unresolved custody account may
+    be treated as an ordinary signing account.
+15. General untyped values and native stores are outside the XOR import.
+    Extract any evidence needed to prove access or a claim before adoption.
+16. Keep signed records as evidence. Settle or preserve the authority and
+    release conditions of every outstanding XOR obligation before adoption.
 17. Readers of blocks at or below `H` and of the signed genesis. Section 9.3.1
     keeps those blocks in the retired layout, so an adoption-release reader
     that decodes one fails. Settled from the tree:
@@ -5582,55 +5044,26 @@ Decisions and open items in detail
       `require_authenticated_genesis_crypto_implementations`) and the replay
       check.
 
-    Needs Minamoto's State (open item 19): pending final-promotion and
-    stream-token rows at `H`, and whether Minamoto's genesis ran
-    `InitializeSorafsProviderAdmissionV1`.
-    Decision needed, with open item 24: what `AdoptionRecordV1` carries. It
-    has `network`, `height`, `block_hash`, `predecessor_world_root`,
-    `imported_state_root`, `committee`, `selection` and `authorization`. It
-    lacks the epoch context, instance and root scope that
-    `authenticate_genesis` returns, and the schedule, crypto policy and
-    consensus mode. Either it carries them, or each reader takes them from
-    State. Proposed, not decided: `CertifiedChain` authenticates the adoption
-    record against the configured trust anchor in place of block 1, and its
-    certificate prefix starts at `H`; Kura does not decode bodies at or below
-    `H`; startup compares the durable hash of block 1 with
-    `genesis.expected_hash` and reads the crypto policy from State; adoption
-    waits until no final-promotion or stream-token row references a block at
-    or below `H`; providers are re-admitted before `H`, or the record carries
-    the provider-admission projection.
-19. Minamoto's inventory at `H`, taken read-only by the adoption owner: the
-    release Minamoto runs (the import is written against its types and root
-    rule); its contract instances, their balances and state (I10; typed atoms
-    in `ivm_abi/src/state_value.rs`, map keys from `ivm/src/host.rs`
-    `canonical_state_map_path` and `canonical_typed_state_map_path`); IVM
-    triggers; whether it runs a user-provided executor;
-    and which classes of section 9.3.4 are non-empty. A read-only inventory at
-    2026-12-10T02:52Z established from `GET https://minamoto.sora.org/status`:
-    release `2.0.0-rc.2.0`, commit `00583776dff70713c1549aec1233cbb96f7eff01`
-    (an ancestor of this branch, with the same claim path as this tree), 44
-    blocks, 54 approved and 0 rejected transactions, last block
-    2026-12-08T04:06:28Z, data spaces `universal` and `nexus`, and zero
-    governance proposals and manifest admissions. `/v1/mcp` and
-    `/v1/sumeragi/status` return 404, so the exempt-authority list, contracts,
-    triggers, the executor and the claim transactions were not readable and
-    need operator access. Open items 14 to 17 list the further reads they
-    need, and section 9.3.4 expects the SCCP and anonymous-ballot tables to be
-    empty.
+    The adoption release must authenticate the checkpoint without decoding
+    predecessor blocks. Decide with item 24 which epoch, instance, scope,
+    schedule, crypto policy and consensus inputs the anchor commits to and
+    which are read from authenticated State. Prove that startup, recovery
+    and every required history read work from that boundary.
+19. The operator must supply a verified export at `H` with the actual
+    predecessor release, its World proof, XOR definition, complete scoped
+    holdings, independent supply, custody evidence, derived inventory and
+    applied mint history. Compare it with the target and the independently
+    verified burns and payment records (section 9.3). Public status at
+    2026-12-10T02:52Z identified build `00583776df`. It did not establish
+    any of these balances or claim rights.
 20. Owner decisions for the claim plan (section 9.3.5): the claim pause height,
     the version 1 issuance end, how manual review is carried out, the
     treatment of version 1 remarks made after the issuance end, and whether
     claim consumption becomes consensus state (a registry keyed by SORA 2
-    transaction hash). Also the four calls the claim tool
-    (`scripts/sora2_claim_recipient_table.py`) makes conservatively until the
-    owner decides: only applied claim transactions at or below `H` count as
-    consumed, and rejected ones are listed separately; malformed remarks always
-    go to review; BLS, GOST and SM2 recipients went to review until their keys
-    were confirmed with the Rust codec, which the data model's reference code
-    now does (`adoption_rekey` maps every positive re-keying vector's
-    controller, BLS, GOST and SM2 included, in a build with all four
-    algorithm features), so the tool can follow it; and how alias recipients
-    are resolved at `H`.
+    transaction hash). Until then distinguish applied mints from rejected
+    transactions, reconcile the actual mint destination and alias evidence,
+    keep every unresolved hold and require an atomic reservation in the claim
+    service (section 9.3.5).
 21. Write-4 gas for instructions that compute the new controller from State:
     `AddSignatory`, `RemoveSignatory` and `SetAccountQuorum` (from the record)
     and `FinalizeAccountRecovery` (from the stored proposal). Section 7.1's
@@ -5710,8 +5143,8 @@ Decisions and open items in detail
     `AdoptionRecordV1` field. Either way `adoption_record` and `attest_anchor`
     (`iroha_core/src/runtime/checkpoint.rs`) change, because both require
     `authorization` to be zero today. `T`'s serialization and digest function
-    are decided with it; section 9.3.2 fixes the row order and records the spec
-    lane's proposal.
+    are decided with it. Bind the scoped inventory, custody evidence and
+    claim reconciliation to the same checkpoint (section 9.3.1).
 25. **Decided by the owner.** Preserve the original 499-case `baseline_v1`
     capture at anchor `77600a4840`. Replay by case ID. Record only reviewed
     differences and their provenance, including ABI-dependent hashes,
@@ -5750,8 +5183,8 @@ Decisions and open items in detail
     `configs/soranexus/nexus/genesis.template.json`. None of these equals a
     profile protocol custody or keyless-role account. Questions: should these
     defaults become protocol or profile accounts, and what is the sponsor-vault
-    key's provenance? Which of them Minamoto's genesis committed needs State
-    (open item 19).
+    key's provenance? On Minamoto check which control XOR or affect
+    claimability (item 19).
 28. The body form of the canonical-request witness (section 6.3) is not
     specified, and Torii has none: `app_auth.rs` reads the witness only from
     `X-Iroha-Witness`, and the canonical request hash covers the body. A witness
@@ -5872,28 +5305,9 @@ Decisions and open items in detail
     Torii checks binding to the payload authority before metering. The
     HTTP authentication key may be an off-chain key, so it cannot stand
     in for that witness (section 5.8).
-38. Where the adoption code lives from the flip to Minamoto's adoption (found by
-    the flip lane). The flip deletes the data model's `account/adoption_rekey`
-    module (with `sora2_claim`, its `remark_v1` parser, and `stores`), the
-    retired-layout decoder it uses and `tests/account_rekey_vectors.rs`; until
-    this ruling no file or crate was named to receive them, and none existed.
-    Options: (a) the flip commit moves the code into the adoption import crate,
-    which the Minamoto lane creates and names: self-contained, with its own
-    `predecessor_…` decoder over bytes, the claim path and the re-keying vectors
-    test, and depended on by no node, Torii route, SDK or other workspace crate.
-    The tested code never leaves the repository before adoption. Taira's
-    fresh-genesis candidate then builds from a workspace that carries a crate no
-    Taira binary links, so no Taira component can reach a retired layout through
-    it, and the history guard sees only `predecessor_…` names there. (b) the
-    flip deletes the code, and the adoption release recreates it from the module
-    as of `add50b9816`. Taira's candidate then carries no adoption code, but the
-    code is untested from the flip until it is recreated, and the recreation
-    must be checked against the re-keying vectors again. Ruling (coordinator,
-    2026-12-11), in effect unless the owner decides otherwise: (a). Under either
-    option the code is deleted after adoption, as `AGENTS.md` requires. The
-    claim path's version 1 parser, which the claim path needs until the version
-    1 issuance end, then lives outside this repository unless the owner amends
-    `AGENTS.md` (section 9.3.6).
+38. The one-time `iroha_adoption_import` crate owns the predecessor
+    decoder and checks the re-keying vectors. No production path links it.
+    Remove the crate after adoption (section 9.3.6).
 39. `AccountAddress` after the flip (found by the flip lane). The flip makes
     `AccountAddress` a wrapper of the same `AccountIdBytes` as `AccountId`, with
     the same Norito payload (`Vec<u8>` of the 50 bytes), but the two keep
@@ -6024,12 +5438,11 @@ Decisions and open items in detail
     (`c7086ce3e9`) affected two of those values and one further position,
     the key of `world.private_settlement_staged_locks`.
 
-    The capture is local evidence for a fresh genesis. A network retaining
-    State, including Minamoto at its adoption checkpoint (item 19), still
-    needs the owner's decision on each of the 136 positions. The owner may
-    accept the change, require the original codec or require a governed
-    storage successor and migration. Regenerating a capture cannot approve
-    adoption or replace that decision.
+    The local capture approves no prior drift or network adoption. For
+    each changed definition a network retains, the owner must accept the
+    change, require the original codec or require a governed successor and
+    migration. Minamoto must verify the definitions and proofs used by the
+    XOR import (item 19). Unrelated predecessor stores are outside its scope.
 45. The stored multisig policy bound (section 7.1; the above-Core lane's finding
     on series step 4). Creation carries the controller in the transaction, so
     `max_tx_bytes` (committed, 10 MiB by default) bounds it, but `AddSignatory`
@@ -6061,29 +5474,12 @@ Decisions and open items in detail
     product limit: the largest multisig falls from 65,535 members to about 3,318
     for Ed25519, 66 for ML-DSA-65 and 50 for ML-DSA-87. It must land with series
     step 4. Owner decision: confirm, or choose (b) with its stored constant.
-46. Minamoto's faucet claim markers (section 9.3.4; the Minamoto lane,
-    2026-12-12). `iroha_core` `tx.rs` records each consumed faucet claim in
-    `smart_contract_state` under the prefix `faucet_claim_consumed_v1/` followed
-    by the hex of H(domain ‖ Norito(authority) ‖ semantic hash), with the domain
-    `iroha.faucet.claim.consumed.key.v1\0` and the value
-    `FaucetClaimConsumptionRecordV1 { authority, .. }`; Minamoto's release
-    `00583776df` has the same marker code. The key changes with the authority's
-    bytes, so a row carried with its old key no longer matches its account, and
-    the claim it records could be made once more. Options: (a) re-derive each
-    key from the re-keyed authority at adoption (I11) and map the value's
-    `authority` through `R`; (b) drop the rows and accept one replay of each
-    consumed faucet claim. Ruling (coordinator, 2026-12-12), in effect unless
-    the owner decides otherwise: (a); two markers that re-derive to the same key
-    make the import refuse. Owner decision: confirm (a), or choose (b).
-47. The offline program that feeds checkpoint State to the adoption import (the
-    Minamoto lane, 2026-12-12). The adoption import crate (section 9.3.6) takes
-    State rows as plain bytes and reads no store itself, so a separate offline
-    program must read the State dump that adoption blocker 2 calls for and
-    hand the crate its rows. No file names who writes that program or who runs
-    it. The coordinator (2026-12-12) records it as an adoption blocker under
-    outstanding operator decisions (section 9.3.1, blocker 3), separate from
-    access to the claim application (blocker 1) and from the State inventory
-    itself (blocker 2). Decision needed: an author and an operator.
+46. Faucet markers are outside the owner's Minamoto scope. The SORA 2
+    consumed set, holds and reservations remain mandatory (section 9.3.5).
+47. The offline checks require an authenticated checkpoint reader, target
+    writer and independent read-back. Assign their implementation and
+    operation, verify source completeness and rehearse against the
+    predecessor's root rule before adoption (section 9.3.1).
 48. An unobserved parse under a node-local outer decode scope (lane ivm,
     2026-12-12, while re-cutting B8; section 11). Where no observer watches a
     parse, and a node-local outer scope has the same ceiling as an inner scope
@@ -6099,10 +5495,11 @@ Decisions and open items in detail
     equal-ceiling control. Lane ivm then lists every unobserved parse under a
     node-local outer scope that installs an inner scope derived from its input,
     and the coordinator decides the rest before any network qualification.
-49. Downloads for the SDK suites (the sdk-ks lane, 2026-12-12).
-    The host now has the .NET SDK 10.0.403 pinned by `csharp/global.json`
-    and the Android SDK. The Android sample still requires missing Gradle
-    dependencies for its offline build. Download approval remains open.
+49. The owner approved the Android downloads. Both `:client-android` and
+    `:kagemusha-wallet-android` passed `testDebugUnitTest` and
+    `testDebugHostNative`. The host has the pinned .NET SDK 10.0.403.
+    The external BOI activation corpus belongs to BOI and is outside the
+    Iroha cutover. These checks do not qualify physical devices.
 50. The configured archive ceiling in consensus decoding (the B10 review's F1,
     section 11). Norito's slice decoders check the node-configured archive
     ceiling before they check that a declared payload exists, so a short frame

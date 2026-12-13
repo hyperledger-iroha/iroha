@@ -440,12 +440,16 @@ Two networks take the cutover. Taira takes a fresh genesis and enters the
 live-upgrade foundation by genesis, the one exception to its no-reset rule
 (`live_runtime_upgrades.md` §13, `account_id_commitment.md` section 9.2). Its
 current history, adoption record and checkpoint become an obsolete history kept
-as evidence, never as input. Minamoto, which has not adopted the foundation,
-adopts it and this layout together at one governed checkpoint (section 9.3 of
-that spec). Its one-time adoption import re-keys its State, and its blocks up
-to the checkpoint stay predecessor history, verified only with the archived
-release. Contracts are recompiled and redeployed on both networks. No claim is
-made that a previous history replays in the new binary. The inventory records
+as evidence, never as input.
+
+Minamoto adopts the foundation and this layout together at one governed
+checkpoint without resetting its chain (`account_id_commitment.md` section
+9.3). Its one-time import preserves XOR balances, access to those balances
+and SORA 2 claim rights. Authenticate and reconcile every scoped holding
+and the total exactly. Check derived custody, verified burns and current
+payment exclusions. Only the archived release verifies predecessor history
+through the checkpoint. Redeploy any contracts needed for access under the
+new ABI. Delete the import after adoption. The inventory records
 this declaration under `declared_cutovers`, which the guard does not check.
 This declaration changes no live network.
 

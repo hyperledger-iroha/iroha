@@ -1198,7 +1198,7 @@
         {
           "surface": "abi",
           "cutover": "contract_redeployment",
-          "change": "Pointer-ABI AccountId and AssetId payloads, Kotodama literals and the ACCOUNT_RECOVERY_PROPOSE signature, and so the ABI V1 hash; native bridge ABI 33 to 34. Contracts are redeployed inside Taira's fresh genesis and Minamoto's adoption."
+          "change": "Pointer-ABI AccountId and AssetId payloads, Kotodama literals and the ACCOUNT_RECOVERY_PROPOSE signature, and so the ABI V1 hash; native bridge ABI 33 to 34. Redeploy contracts under the new ABI at Taira's fresh genesis and any contracts needed for XOR access at Minamoto's adoption."
         },
         {
           "surface": "proof",
@@ -1242,7 +1242,7 @@
         {
           "network": "Minamoto",
           "path": "foundation_adoption",
-          "statement": "Minamoto, which has not adopted the foundation, adopts it and this layout together at one governed checkpoint. Its one-time adoption import re-keys its State, its blocks up to the checkpoint stay predecessor history verified only with the archived release, and the import is deleted after the adoption (specs/account_id_commitment.md section 9.3)."
+          "statement": "Minamoto adopts the foundation and this layout at one governed checkpoint without a reset. The one-time import preserves XOR balances, access and SORA 2 claim rights. Verify each scoped holding and total exactly, including derived custody, and reconcile verified burns and payment exclusions. The archived release verifies history through the checkpoint. Delete the import after adoption (specs/account_id_commitment.md section 9.3)."
         }
       ],
       "fresh_genesis": true,
