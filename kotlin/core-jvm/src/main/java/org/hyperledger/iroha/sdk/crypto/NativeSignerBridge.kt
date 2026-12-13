@@ -96,6 +96,37 @@ class NativeSignerBridge private constructor() {
             check(admitted.contentEquals(owned)) { "native account public key admission changed the key bytes" }
         }
 
+        // Connect owns the output arrays so it can clear secret scratch space on every exit.
+        // An older library can report the same ABI while lacking these newly named exports.
+        private inline fun connectOperation(call: () -> Boolean): Boolean {
+            check(nativeAvailable) { "$LIBRARY_NAME is not available in this runtime" }
+            return try {
+                call()
+            } catch (ex: UnsatisfiedLinkError) {
+                throw IllegalStateException("Native Connect ML-KEM-768 support is unavailable", ex)
+            }
+        }
+
+        internal fun connectMlKemKeyPair(publicKey: ByteArray, privateKey: ByteArray): Boolean =
+            connectOperation { nativeConnectMlKemKeyPair(publicKey, privateKey) }
+
+        internal fun validateConnectAppPublicKey(publicKey: ByteArray): Boolean =
+            connectOperation { nativeValidateConnectAppPublicKey(publicKey) }
+
+        internal fun connectMlKemEncapsulate(
+            publicKey: ByteArray, sessionId: ByteArray, ciphertext: ByteArray,
+            appToWallet: ByteArray, walletToApp: ByteArray,
+        ): Boolean = connectOperation {
+            nativeConnectMlKemEncapsulate(publicKey, sessionId, ciphertext, appToWallet, walletToApp)
+        }
+
+        internal fun connectMlKemDecapsulate(
+            privateKey: ByteArray, ciphertext: ByteArray, sessionId: ByteArray,
+            appToWallet: ByteArray, walletToApp: ByteArray,
+        ): Boolean = connectOperation {
+            nativeConnectMlKemDecapsulate(privateKey, ciphertext, sessionId, appToWallet, walletToApp)
+        }
+
         /** Native occurrence identity; the instruction commitment remains separate. */
         @JvmStatic
         fun deriveMultisigProposalId(networkId: NetworkId, accountId: String, proposalNonce: String): String {
@@ -340,6 +371,24 @@ class NativeSignerBridge private constructor() {
 
         @JvmStatic
         private external fun nativeSignerContractRevision(): Int
+
+        @JvmStatic
+        private external fun nativeConnectMlKemKeyPair(publicKey: ByteArray, privateKey: ByteArray): Boolean
+
+        @JvmStatic
+        private external fun nativeValidateConnectAppPublicKey(publicKey: ByteArray): Boolean
+
+        @JvmStatic
+        private external fun nativeConnectMlKemEncapsulate(
+            publicKey: ByteArray, sessionId: ByteArray, ciphertext: ByteArray,
+            appToWallet: ByteArray, walletToApp: ByteArray,
+        ): Boolean
+
+        @JvmStatic
+        private external fun nativeConnectMlKemDecapsulate(
+            privateKey: ByteArray, ciphertext: ByteArray, sessionId: ByteArray,
+            appToWallet: ByteArray, walletToApp: ByteArray,
+        ): Boolean
 
         @JvmStatic
         private external fun nativeValidateAccountAddressCanonical(canonical: ByteArray): ByteArray?

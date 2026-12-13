@@ -3,22 +3,11 @@ package org.hyperledger.iroha.sdk.connect
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.nio.charset.StandardCharsets
-import java.security.SecureRandom
-import java.util.Arrays
-import org.bouncycastle.crypto.generators.MLKEMKeyPairGenerator
-import org.bouncycastle.crypto.kems.MLKEMGenerator
-import org.bouncycastle.crypto.kems.MLKEMExtractor
-import org.bouncycastle.crypto.params.MLKEMKeyGenerationParameters
-import org.bouncycastle.crypto.params.MLKEMParameters
-import org.bouncycastle.crypto.params.MLKEMPrivateKeyParameters
-import org.bouncycastle.crypto.params.MLKEMPublicKeyParameters
 import org.bouncycastle.crypto.InvalidCipherTextException
 import org.bouncycastle.crypto.digests.Blake2bDigest
 import org.bouncycastle.crypto.digests.SHA256Digest
-import org.bouncycastle.crypto.generators.HKDFBytesGenerator
 import org.bouncycastle.crypto.modes.ChaCha20Poly1305
 import org.bouncycastle.crypto.params.AEADParameters
-import org.bouncycastle.crypto.params.HKDFParameters
 import org.bouncycastle.crypto.params.KeyParameter
 import org.bouncycastle.crypto.params.Ed25519PublicKeyParameters
 import org.bouncycastle.crypto.signers.Ed25519Signer
@@ -38,16 +27,18 @@ import org.hyperledger.iroha.sdk.core.model.NetworkId
 import org.hyperledger.iroha.sdk.crypto.Ed25519PublicKeyAdmission
 import org.hyperledger.iroha.sdk.tx.AuthorityWitness
 
-/** Cryptographic helpers for the wallet-role Connect session. */
+/**
+ * Cryptographic helpers for Connect. The native bridge owns ML-KEM-768 key admission,
+ * key exchange and session-bound key derivation. The shared secret stays in Rust.
+ */
 object ConnectCrypto {
 
     private const val KEY_LENGTH = 32
     private const val NONCE_LENGTH = 12
     private const val AEAD_TAG_BITS = 128
     internal const val APP_KEY_BYTES = 1184
-    private const val PKE_SECRET_BYTES = 1152
+    private const val PRIVATE_KEY_BYTES = 2400
     internal const val WALLET_CT_BYTES = 1088
-    private val suite = MLKEMParameters.ml_kem_768
     private val SESSION_ID_DOMAIN = "iroha-connect|sid|ml-kem-768|".toByteArray(StandardCharsets.UTF_8)
     private val RELAY_AUTH_DOMAIN = "iroha-connect|relay-auth|v1".toByteArray(StandardCharsets.UTF_8)
 
@@ -70,27 +61,39 @@ object ConnectCrypto {
             if (direction == ConnectDirection.APP_TO_WALLET) appToWallet() else walletToApp()
     }
 
+    /** Generate the ephemeral application key pair through the ABI-checked native bridge. */
     @JvmStatic
     fun generateKeyPair(): KeyPair {
-        val generator = MLKEMKeyPairGenerator()
-        generator.init(MLKEMKeyGenerationParameters(SecureRandom(), suite))
-        val pair = generator.generateKeyPair()
-        val privateKey = pair.private as MLKEMPrivateKeyParameters
+        val publicKey = ByteArray(APP_KEY_BYTES)
+        val privateKey = ByteArray(PRIVATE_KEY_BYTES)
         return try {
-            KeyPair((pair.public as MLKEMPublicKeyParameters).encoded, privateKey.encoded)
+            check(NativeSignerBridge.connectMlKemKeyPair(publicKey, privateKey)) {
+                "Native Connect ML-KEM-768 key generation failed"
+            }
+            KeyPair(publicKey, privateKey)
         } finally {
-            privateKey.destroy()
+            privateKey.fill(0)
         }
     }
 
-    internal fun parseAppPublicKey(bytes: ByteArray): MLKEMPublicKeyParameters {
-        requireLength(bytes, APP_KEY_BYTES, "appPublicKey")
-        if (isAllZero(bytes)) throw ConnectProtocolException("all-zero appPublicKey")
-        return try {
-            MLKEMPublicKeyParameters(suite, bytes)
-        } catch (ex: IllegalArgumentException) {
-            throw ConnectProtocolException("invalid ML-KEM-768 appPublicKey", ex)
+    private inline fun requireNativeOperation(message: String, operation: () -> Boolean) {
+        val accepted = try {
+            operation()
+        } catch (ex: RuntimeException) {
+            throw ConnectProtocolException("Native Connect ML-KEM-768 operation failed", ex)
         }
+        if (!accepted) throw ConnectProtocolException(message)
+    }
+
+    /** Return the very bytes admitted by the native key owner for use in the transcript. */
+    internal fun parseAppPublicKey(bytes: ByteArray): ByteArray {
+        requireLength(bytes, APP_KEY_BYTES, "appPublicKey")
+        val key = bytes.copyOf()
+        if (isAllZero(key)) throw ConnectProtocolException("all-zero appPublicKey")
+        requireNativeOperation("invalid ML-KEM-768 appPublicKey") {
+            NativeSignerBridge.validateConnectAppPublicKey(key)
+        }
+        return key
     }
 
     /** Derives the canonical session identifier bound to one exact deployment and launch nonce. */
@@ -101,73 +104,51 @@ object ConnectCrypto {
         appPublicKey: ByteArray,
         nonce: ByteArray,
     ): ByteArray {
-        parseAppPublicKey(appPublicKey)
+        val key = parseAppPublicKey(appPublicKey)
         requireLength(nonce, 16, "nonce")
         if (isAllZero(nonce)) {
             throw ConnectProtocolException("nonce must not be all-zero")
         }
-        return blake2b32(SESSION_ID_DOMAIN, networkId.bytes(), appPublicKey, nonce)
+        return blake2b32(SESSION_ID_DOMAIN, networkId.bytes(), key, nonce)
     }
 
     @JvmStatic
     @Throws(ConnectProtocolException::class)
     fun encapsulate(appPublicKey: ByteArray, sessionId: ByteArray): Pair<ByteArray, DirectionKeys> {
         requireLength(sessionId, KEY_LENGTH, "sessionId")
-        val encapsulated = MLKEMGenerator(SecureRandom()).generateEncapsulated(parseAppPublicKey(appPublicKey))
-        return try {
-            Pair(encapsulated.encapsulation, directionKeys(encapsulated.secret, sessionId))
-        } finally {
-            encapsulated.destroy()
+        val key = parseAppPublicKey(appPublicKey)
+        val ciphertext = ByteArray(WALLET_CT_BYTES)
+        val keys = directionKeys("ML-KEM-768 encapsulation failed") { app, wallet ->
+            NativeSignerBridge.connectMlKemEncapsulate(key, sessionId, ciphertext, app, wallet)
         }
+        return ciphertext to keys
     }
 
     @JvmStatic
     @Throws(ConnectProtocolException::class)
     fun decapsulate(privateKey: ByteArray, walletCiphertext: ByteArray, sessionId: ByteArray): DirectionKeys {
-        requireLength(privateKey, 2400, "privateKey")
+        requireLength(privateKey, PRIVATE_KEY_BYTES, "privateKey")
         requireLength(walletCiphertext, WALLET_CT_BYTES, "walletCiphertext")
         requireLength(sessionId, KEY_LENGTH, "sessionId")
         if (isAllZero(walletCiphertext)) throw ConnectProtocolException("all-zero walletCiphertext")
-        // The expanded key is dkPKE || ek || H(ek) || z. The provider checks H(ek).
-        parseAppPublicKey(privateKey.copyOfRange(PKE_SECRET_BYTES, PKE_SECRET_BYTES + APP_KEY_BYTES))
-        if ((privateKey.size - 32 until privateKey.size).all { privateKey[it] == 0.toByte() }) {
-            throw ConnectProtocolException("all-zero ML-KEM-768 rejection seed")
-        }
-        for (i in 0 until PKE_SECRET_BYTES step 3) {
-            val middle = privateKey[i + 1].toInt() and 0xff
-            val first = (privateKey[i].toInt() and 0xff) or ((middle and 0x0f) shl 8)
-            val second = (middle ushr 4) or ((privateKey[i + 2].toInt() and 0xff) shl 4)
-            if (first >= 3329 || second >= 3329) {
-                throw ConnectProtocolException("noncanonical ML-KEM-768 decapsulation key")
-            }
-        }
-        return try {
-            val key = MLKEMPrivateKeyParameters(suite, privateKey)
-            try {
-                directionKeys(MLKEMExtractor(key).extractSecret(walletCiphertext), sessionId)
-            } finally {
-                key.destroy()
-            }
-        } catch (ex: IllegalArgumentException) {
-            throw ConnectProtocolException("invalid ML-KEM-768 decapsulation key", ex)
+        return directionKeys("invalid ML-KEM-768 decapsulation key") { app, wallet ->
+            NativeSignerBridge.connectMlKemDecapsulate(privateKey, walletCiphertext, sessionId, app, wallet)
         }
     }
 
-    private fun directionKeys(shared: ByteArray, sessionId: ByteArray): DirectionKeys {
-        val salt = blake2b32(
-            "iroha-connect|salt|ml-kem-768|".toByteArray(StandardCharsets.UTF_8),
-            sessionId,
-        )
-        val appKey = hkdfExpand(
-            shared, salt,
-            "iroha-connect|k_app".toByteArray(StandardCharsets.UTF_8),
-        )
-        val walletKey = hkdfExpand(
-            shared, salt,
-            "iroha-connect|k_wallet".toByteArray(StandardCharsets.UTF_8),
-        )
-        Arrays.fill(shared, 0.toByte())
-        return DirectionKeys(appKey, walletKey)
+    private inline fun directionKeys(
+        failure: String,
+        derive: (ByteArray, ByteArray) -> Boolean,
+    ): DirectionKeys {
+        val app = ByteArray(KEY_LENGTH)
+        val wallet = ByteArray(KEY_LENGTH)
+        return try {
+            requireNativeOperation(failure) { derive(app, wallet) }
+            DirectionKeys(app, wallet)
+        } finally {
+            app.fill(0)
+            wallet.fill(0)
+        }
     }
 
     @JvmStatic
@@ -271,7 +252,7 @@ object ConnectCrypto {
         relayAuthHash: ByteArray,
     ): ByteArray {
         requireLength(sessionId, KEY_LENGTH, "sessionId")
-        parseAppPublicKey(appPublicKey)
+        val appKey = parseAppPublicKey(appPublicKey)
         requireLength(walletCiphertext, WALLET_CT_BYTES, "walletCiphertext")
         if (permissionsHash != null) requireLength(permissionsHash, KEY_LENGTH, "permissionsHash")
         if (proofHash != null) requireLength(proofHash, KEY_LENGTH, "proofHash")
@@ -290,7 +271,7 @@ object ConnectCrypto {
             "network_id" to networkId.bytes(),
             "constraints" to blake2b32(encodeConstraints(networkId)),
             "sid" to sessionId,
-            "app_pk" to appPublicKey,
+            "app_pk" to appKey,
             "wallet_ct" to walletCiphertext,
             "account_id" to accountBytes,
             "account_public_key" to keyFrame,
@@ -340,8 +321,6 @@ object ConnectCrypto {
                 return false
             }
             val key = decodeCanonicalPublicKeyFrame(accountPublicKey) ?: return false
-            parseAppPublicKey(appPublicKey)
-            requireLength(walletCiphertext, WALLET_CT_BYTES, "walletCiphertext")
             if (algorithmForCurveId(key.curveId) != suite.wireName) return false
             val preimage = buildApprovePreimage(
                 networkId,
@@ -436,19 +415,6 @@ object ConnectCrypto {
             )
         } catch (ex: RuntimeException) {
             throw ConnectProtocolException("Connect AEAD failure", ex)
-        }
-    }
-
-    @Throws(ConnectProtocolException::class)
-    private fun hkdfExpand(ikm: ByteArray, salt: ByteArray, info: ByteArray): ByteArray {
-        try {
-            val hkdf = HKDFBytesGenerator(SHA256Digest())
-            hkdf.init(HKDFParameters(ikm, salt, info))
-            val out = ByteArray(KEY_LENGTH)
-            hkdf.generateBytes(out, 0, out.size)
-            return out
-        } catch (ex: RuntimeException) {
-            throw ConnectProtocolException("Connect HKDF expansion failed", ex)
         }
     }
 

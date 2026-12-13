@@ -228,13 +228,13 @@ object ConnectFrameCodec {
         appPublicKey: ByteArray,
         networkId: NetworkId,
     ): ByteArray {
-        ConnectCrypto.parseAppPublicKey(appPublicKey)
+        val appKey = ConnectCrypto.parseAppPublicKey(appPublicKey)
         val appMetaField = encodeField(Optional.empty(), OPTIONAL_PLACEHOLDER, "open.app_meta")
         val constraintsField = encodeField(Constraints(networkId), CONSTRAINTS_ADAPTER, "open.constraints")
         val permissionsField = encodeField(Optional.empty(), OPTIONAL_PLACEHOLDER, "open.permissions")
 
         val body = ByteArrayOutputStream()
-        writeLengthPrefixed(body, appPublicKey)
+        writeLengthPrefixed(body, appKey)
         writeLengthPrefixed(body, appMetaField)
         writeLengthPrefixed(body, constraintsField)
         writeLengthPrefixed(body, permissionsField)
@@ -381,8 +381,7 @@ object ConnectFrameCodec {
         if (cursor.readU64() != ConnectCrypto.APP_KEY_BYTES.toLong()) {
             throw ConnectProtocolException("Invalid open.app_pk length")
         }
-        val appPk = cursor.readBytes(ConnectCrypto.APP_KEY_BYTES)
-        ConnectCrypto.parseAppPublicKey(appPk)
+        val appPk = ConnectCrypto.parseAppPublicKey(cursor.readBytes(ConnectCrypto.APP_KEY_BYTES))
         skipLengthPrefixedField(cursor, "open.app_meta")
         val constraints = decodeLengthPrefixedField(cursor, CONSTRAINTS_ADAPTER, "open.constraints")
         skipLengthPrefixedField(cursor, "open.permissions")

@@ -8375,7 +8375,7 @@
   },
   "sdk_manifests_with_pq_library": [],
   "jvm_bouncycastle": {
-   "finding": "The JVM SDKs depend on BouncyCastle bcprov 1.78.1 for classical digests and ciphers. That release also ships CRYSTALS-Kyber and CRYSTALS-Dilithium classes that predate the final standards. No SDK source imports a BouncyCastle post-quantum class, and the check fails if one does.",
+   "finding": "The JVM SDKs pin BouncyCastle bcprov 1.86 for classical digests and ciphers. Kotlin Connect uses the native ML-KEM-768 key exchange and session key derivation shared with the C bridge. The check refuses BouncyCastle post-quantum classes in SDK sources.",
    "manifests": [
     {
      "path": "kotlin/gradle/libs.versions.toml",

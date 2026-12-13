@@ -14,6 +14,7 @@ import org.hyperledger.iroha.sdk.address.MultisigPolicyPayload
 import org.hyperledger.iroha.sdk.client.JsonParser
 import org.hyperledger.iroha.sdk.core.model.NetworkId
 import org.hyperledger.iroha.sdk.crypto.Blake2b
+import org.hyperledger.iroha.sdk.crypto.NativeSignerBridge
 import org.hyperledger.iroha.sdk.crypto.SigningAlgorithm
 import org.hyperledger.iroha.sdk.testing.TestEd25519Keys
 import org.hyperledger.iroha.sdk.testing.TestNetworkIds
@@ -21,6 +22,7 @@ import kotlin.test.Test
 import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
+import kotlin.test.assertFalse
 import kotlin.test.assertTrue
 
 class ConnectCryptoTest {
@@ -86,6 +88,15 @@ class ConnectCryptoTest {
         val recovered = ConnectCrypto.decapsulate(app.privateKey(), ct, sid)
         assertContentEquals(wallet.appToWallet(), recovered.appToWallet())
         assertContentEquals(wallet.walletToApp(), recovered.walletToApp())
+        assertFalse(wallet.appToWallet().contentEquals(wallet.walletToApp()))
+        val other = ConnectCrypto.decapsulate(app.privateKey(), ct, ByteArray(32) { 3 })
+        assertFalse(wallet.appToWallet().contentEquals(other.appToWallet()))
+        assertFalse(wallet.walletToApp().contentEquals(other.walletToApp()))
+        val badHash = app.privateKey().also { it[it.size - 64] = (it[it.size - 64].toInt() xor 1).toByte() }
+        assertFailsWith<ConnectProtocolException> { ConnectCrypto.decapsulate(badHash, ct, sid) }
+        assertFailsWith<ConnectProtocolException> {
+            ConnectCrypto.decapsulate(app.privateKey(), ByteArray(ConnectCrypto.WALLET_CT_BYTES), sid)
+        }
         assertFailsWith<ConnectProtocolException> { ConnectCrypto.encapsulate(ByteArray(32), sid) }
         val badPublic = app.publicKey().also { it[0] = -1; it[1] = -1 }
         assertFailsWith<ConnectProtocolException> { ConnectCrypto.encapsulate(badPublic, sid) }
@@ -95,6 +106,65 @@ class ConnectCryptoTest {
         assertFailsWith<ConnectProtocolException> { ConnectCrypto.decapsulate(missingSeed, ct, sid) }
         ct[0] = (ct[0].toInt() xor 1).toByte()
         assertTrue(!wallet.appToWallet().contentEquals(ConnectCrypto.decapsulate(app.privateKey(), ct, sid).appToWallet()))
+    }
+
+    @Test
+    fun nativeMlKemRejectsWrongWidthsBeforeDerivingDirectionKeys() {
+        val app = ConnectCrypto.generateKeyPair()
+        val sid = ByteArray(32) { 7 }
+        val ct = ConnectCrypto.encapsulate(app.publicKey(), sid).first
+        val appKey = ByteArray(32)
+        val walletKey = ByteArray(32)
+        val secret = app.privateKey()
+        try {
+            assertFalse(NativeSignerBridge.validateConnectAppPublicKey(ByteArray(ConnectCrypto.APP_KEY_BYTES)))
+            assertFalse(NativeSignerBridge.validateConnectAppPublicKey(app.publicKey() + 0.toByte()))
+            assertFalse(NativeSignerBridge.connectMlKemEncapsulate(
+                app.publicKey(), sid.copyOf(31), ct, appKey, walletKey,
+            ))
+            assertFalse(NativeSignerBridge.connectMlKemDecapsulate(
+                secret, ct, sid.copyOf(33), appKey, walletKey,
+            ))
+            assertFalse(NativeSignerBridge.connectMlKemDecapsulate(
+                secret, ct.copyOf(ct.size - 1), sid, appKey, walletKey,
+            ))
+            assertFalse(NativeSignerBridge.connectMlKemDecapsulate(
+                secret, ct, sid, ByteArray(31), walletKey,
+            ))
+            assertContentEquals(ByteArray(32), appKey)
+            assertContentEquals(ByteArray(32), walletKey)
+        } finally {
+            secret.fill(0)
+            appKey.fill(0)
+            walletKey.fill(0)
+        }
+    }
+
+    @Test
+    fun invalidEncapsulationKeyIsRejectedAcrossSessionOpenAndApproval() {
+        val network = TestNetworkIds.canonical()
+        val sid = ByteArray(32) { 9 }
+        val key = ConnectCrypto.generateKeyPair().publicKey()
+        val invalid = key.copyOf().also { it[0] = -1; it[1] = -1 }
+        val open = ConnectFrameCodec.encodeOpenFrame(sid, key, network)
+        val offset = (0..open.size - key.size).single { start ->
+            open.copyOfRange(start, start + key.size).contentEquals(key)
+        }
+        invalid.copyInto(open, offset)
+        assertFailsWith<ConnectProtocolException> { ConnectFrameCodec.decode(open) }
+        assertFailsWith<ConnectProtocolException> { ConnectFrameCodec.encodeOpenFrame(sid, invalid, network) }
+        assertFailsWith<ConnectProtocolException> {
+            ConnectCrypto.deriveSessionId(network, invalid, ByteArray(16) { 1 })
+        }
+        val accountKey = ConnectCrypto.accountPublicKeyFrame(
+            SigningAlgorithm.ED25519, TestEd25519Keys.publicKey(0x44),
+        )
+        assertFailsWith<ConnectProtocolException> {
+            ConnectCrypto.buildApprovePreimage(
+                network, sid, invalid, ByteArray(ConnectCrypto.WALLET_CT_BYTES) { 1 },
+                sampleI105(0x44), accountKey, null, null, ByteArray(32) { 4 },
+            )
+        }
     }
 
     @Test

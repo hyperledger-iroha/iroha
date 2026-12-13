@@ -44,7 +44,7 @@ selected through platform discovery or a process-global client:
 - **`sdk.client`** — Torii HTTP/WS/SSE client, JSON, transport, queue
 - **`sdk.offline`** — KAGEMUSHA wallet V1 wire (`KagemushaWalletWireV1`,
   `KagemushaP256Codec`) and the `IrohaPeer` QR/NFC/Nearby carriers
-- **`sdk.connect`** — connect protocol (BouncyCastle)
+- **`sdk.connect`** — Connect protocol (native ML-KEM and session keys, BouncyCastle for classical ciphers and digests)
 - **`sdk.telemetry`** — telemetry sink, options, providers
 - **`sdk.multisig`**, **`sdk.subscriptions`**, **`sdk.sorafs`**, **`sdk.nexus`** — feature packages
 
