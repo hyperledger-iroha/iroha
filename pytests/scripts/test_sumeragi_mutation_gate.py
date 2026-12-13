@@ -1066,10 +1066,10 @@ def test_native_execution_rollback_credit_mutation_requires_worker_owned_repeat_
     assert not gate.has_switch("HC983")
 
 
-def test_core_decode_refusal_classifier_gate_retains_global_and_inner_format_rejections():
+def test_core_decode_refusal_classifier_gate_retains_stream_and_inner_format_rejections():
     rule = gate.index_mutations(gate.CORE_MUTATIONS)["HC33"]
     assert rule.tests == (
-        "execution_attempt::tests::norito_global_archive_cap_is_terminal_inside_an_outer_decode_scope",
+        "execution_attempt::tests::norito_stream_archive_cap_is_terminal_inside_an_outer_decode_scope",
         "execution_attempt::tests::norito_inner_format_limits_are_terminal_under_a_wider_outer_scope",
     )
     assert not rule.scenarios
