@@ -110,6 +110,9 @@ tasks.test {
     inputs.file(rootProject.layout.projectDirectory.dir("..").file("crates/iroha_aigis/tests/fixtures/empty-context.bin"))
     inputs.file(rootProject.layout.projectDirectory.dir("..").file("fixtures/account/multisig_wire_v1.json"))
     inputs.file(rootProject.layout.projectDirectory.dir("..").file("fixtures/account/id_commitment_vectors.json"))
+    inputs.file(rootProject.layout.projectDirectory.dir("..").file("fixtures/account/address_vectors.json"))
+    inputs.file(rootProject.layout.projectDirectory.dir("..").file("fixtures/account/id_commitment_qr_vectors.json"))
+    inputs.file(rootProject.layout.projectDirectory.dir("..").file("fixtures/account/read_permission_policy_v1.hex"))
     inputs.file(rootProject.layout.projectDirectory.dir("..").file("fixtures/multisig/instruction_batch_hash_v1.json"))
     inputs.file(rootProject.layout.projectDirectory.dir("..").file("fixtures/sumeragi/native_status_v1.tsv"))
     inputs.file(rootProject.layout.projectDirectory.dir("..").file("fixtures/sumeragi/native_lanes_v1.tsv"))
@@ -179,6 +182,9 @@ tasks.test {
     } else {
         file(configuredNativeDir)
     }
+    // Rebuilding in place must invalidate test results even when the path is unchanged.
+    inputs.files(hostNativeDir.resolve(System.mapLibraryName("connect_norito_bridge")))
+        .withPropertyName("hostNativeBridge")
     systemProperty("java.library.path", hostNativeDir.absolutePath)
 }
 
