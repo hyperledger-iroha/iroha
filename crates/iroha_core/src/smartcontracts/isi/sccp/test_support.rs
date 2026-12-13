@@ -557,17 +557,42 @@ pub fn populate_every_sccp_map(
 /// EVM contract address of the outbound fixture's Ethereum revision 1.
 pub const OUTBOUND_FIXTURE_CONTRACT: [u8; 20] = [0xc0; 20];
 
+/// Materialize the route and account rows that would already exist at the
+/// start of a post-genesis component test. Only the initial genesis may
+/// execute protocol account registration. Keep the actual genesis path in
+/// the initialization and escrow tests.
+pub(crate) fn seed_route_escrows(stx: &mut crate::state::StateTransaction<'_, '_>) {
+    use super::{escrow, store};
+    use crate::state::StateReadOnly as _;
+    use iroha_data_model::{
+        IntoKeyValue as _, Registrable as _, account::Account,
+        sccp::registry::SCCP_ROUTE_NETWORKS_V1,
+    };
+
+    let network_id = *stx.network_id();
+    for network in SCCP_ROUTE_NETWORKS_V1 {
+        let account = escrow::escrow_account(&network_id, network).expect("route account");
+        let (id, value) = Account::new(account.clone())
+            .build(&account)
+            .into_key_value();
+        assert!(stx.world.insert_account_for_testing(id, value).is_none());
+        assert!(!store::routes::contains(&*stx.world, &network));
+        let route = SccpRouteV1::empty(network, account).expect("route");
+        store::routes::insert(stx, network, route).expect("seed route");
+    }
+}
+
 /// Install live SCCP for an outbound record (§4.4): Taira default parameters, the route
 /// escrows, and Ethereum revision 1 in `Bidirectional` with `max_wrapped_supply`.
 pub fn install_outbound_route(
     state_transaction: &mut crate::state::StateTransaction<'_, '_>,
     max_wrapped_supply: u128,
 ) {
-    use super::{escrow, store};
+    use super::store;
     use iroha_data_model::sccp::registry::SccpRouteActivationV1;
 
     store::parameters::set(state_transaction, Some(SccpParametersV1::taira_default()));
-    escrow::create_route_escrows(state_transaction).expect("route escrows");
+    seed_route_escrows(state_transaction);
     let mut route = store::routes::get(&*state_transaction.world, &SccpNetworkV1::EthereumMainnet)
         .cloned()
         .expect("route");
@@ -707,10 +732,10 @@ pub fn install_value_route(
     activation: iroha_data_model::sccp::registry::SccpRouteActivationV1,
     max_wrapped_supply: u128,
 ) {
-    use super::{escrow, store};
+    use super::store;
     if store::parameters::get(&*stx.world).is_none() {
         store::parameters::set(stx, Some(SccpParametersV1::taira_default()));
-        escrow::create_route_escrows(stx).expect("escrows");
+        seed_route_escrows(stx);
     }
     let mut route = store::routes::get(&*stx.world, &network)
         .cloned()

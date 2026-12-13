@@ -59,7 +59,7 @@ fn chain_and_header_with_operator(
 
 fn initialize(stx: &mut StateTransaction<'_, '_>, instance: [u8; 32]) -> SccpRegisterRouteActionV1 {
     store::parameters::set(stx, Some(SccpParametersV1::taira_default()));
-    escrow::create_route_escrows(stx).expect("empty route escrows");
+    crate::smartcontracts::isi::sccp::test_support::seed_route_escrows(stx);
     let mut generation = sample_generation_at(1, 1);
     generation.members = (1..=4)
         .map(|seed| {

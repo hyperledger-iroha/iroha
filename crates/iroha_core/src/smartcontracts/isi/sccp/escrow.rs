@@ -359,6 +359,24 @@ mod tests {
     }
 
     #[test]
+    fn protocol_escrows_cannot_be_created_after_genesis() {
+        let state = blank_state();
+        let mut block = state.block(header(2));
+        let mut stx = block.transaction();
+        assert!(matches!(
+            create_route_escrows(&mut stx),
+            Err(Error::AccountAdmission(
+                iroha_data_model::isi::error::AccountAdmissionError::ProtocolAccountRegistration
+            ))
+        ));
+        for network in SCCP_ROUTE_NETWORKS_V1 {
+            assert!(!store::routes::contains(&*stx.world, &network));
+            let id = escrow_account(stx.network_id(), network).unwrap();
+            assert!(stx.world.account(&id).is_err());
+        }
+    }
+
+    #[test]
     fn escrow_accounts_cannot_be_registered_or_unregistered_ordinarily() {
         let state = blank_state();
         let mut block = state.block(header(1));

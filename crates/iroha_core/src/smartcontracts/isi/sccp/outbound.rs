@@ -411,7 +411,7 @@ mod tests {
     /// This does not establish the currently blocked `RegisterRoute` or launch requirements.
     fn setup(stx: &mut StateTransaction<'_, '_>, max_wrapped_supply: u128) {
         store::parameters::set(stx, Some(SccpParametersV1::taira_default()));
-        escrow::create_route_escrows(stx).expect("escrows");
+        crate::smartcontracts::isi::sccp::test_support::seed_route_escrows(stx);
         crate::smartcontracts::isi::sccp::test_support::install_generation(
             stx,
             1,

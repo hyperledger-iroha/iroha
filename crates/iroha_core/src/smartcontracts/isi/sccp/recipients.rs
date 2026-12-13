@@ -346,7 +346,7 @@ mod tests {
                 registered: false
             }
         );
-        escrow::create_route_escrows(&mut stx).expect("escrows");
+        crate::smartcontracts::isi::sccp::test_support::seed_route_escrows(&mut stx);
         let escrow = escrow::escrow_account(
             &stx.network_id,
             iroha_data_model::bridge::SccpNetworkV1::EthereumMainnet,

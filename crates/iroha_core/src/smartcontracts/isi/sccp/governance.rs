@@ -878,7 +878,7 @@ mod tests {
     /// Initialize SCCP with generation 1 current.
     fn setup(stx: &mut StateTransaction<'_, '_>) {
         store::parameters::set(stx, Some(SccpParametersV1::taira_default()));
-        escrow::create_route_escrows(stx).expect("escrows");
+        crate::smartcontracts::isi::sccp::test_support::seed_route_escrows(stx);
         crate::smartcontracts::isi::sccp::test_support::install_generation(
             stx,
             1,

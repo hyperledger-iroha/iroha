@@ -553,7 +553,7 @@ fn evm_deployment_refuses_another_creation_code_proxy_or_salt() {
 
 #[test]
 fn validated_deployments_do_not_open_missing_launch_authority() {
-    use crate::smartcontracts::isi::sccp::{escrow, governance};
+    use crate::smartcontracts::isi::sccp::governance;
     use iroha_data_model::sccp::{
         governance::{SccpGovernanceActionV1, SccpGovernanceProposalV1, SccpGovernanceSubjectV1},
         params::SccpParametersV1,
@@ -564,7 +564,7 @@ fn validated_deployments_do_not_open_missing_launch_authority() {
     // The tip is genuine; SCCP records below are pre-enactment component DATA, not a
     // certified generation or evidence that RegisterRoute has ever succeeded.
     store::parameters::set(&mut stx, Some(SccpParametersV1::taira_default()));
-    escrow::create_route_escrows(&mut stx).unwrap();
+    crate::smartcontracts::isi::sccp::test_support::seed_route_escrows(&mut stx);
     let record = resolved(1, 1);
     install(&mut stx, std::slice::from_ref(&record));
     let identity = original_identity(&stx).unwrap();
