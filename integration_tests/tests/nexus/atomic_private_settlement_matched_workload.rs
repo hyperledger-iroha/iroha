@@ -678,29 +678,102 @@ pub(super) fn transparent_control_balance_expectations(
         .collect())
 }
 
+/// Only the signed query's typed absence for this exact scoped holding can
+/// denote zero. Its owner must already exist in the same committed state.
+fn exact_control_balance(
+    id: &AssetId,
+    holding: Result<iroha::data_model::asset::Asset, iroha::query::QueryError>,
+    registered_owner: impl FnOnce() -> Result<AccountId>,
+) -> Result<Quantity> {
+    use iroha::data_model::{
+        ValidationFail,
+        query::error::{FindError, QueryExecutionFail},
+    };
+    use iroha::query::QueryError;
+    match holding {
+        Ok(asset) => {
+            ensure!(
+                &asset.id == id,
+                "transparent control returned a different balance bucket"
+            );
+            Ok(asset.value)
+        }
+        Err(QueryError::Validation(ValidationFail::QueryFailed(QueryExecutionFail::Find(
+            FindError::Asset(missing),
+        )))) if missing.as_ref() == id => {
+            ensure!(
+                &registered_owner()? == id.account(),
+                "absent holding has a different owner"
+            );
+            Ok(Quantity::zero())
+        }
+        Err(error) => {
+            Err(eyre::Report::new(error).wrap_err("read exact transparent control balance"))
+        }
+    }
+}
+
+fn stable_control_balances(
+    ids: &[AssetId],
+    mut height: impl FnMut() -> Result<u64>,
+    mut read: impl FnMut(&AssetId) -> Result<Quantity>,
+) -> Result<Vec<TransparentControlBalanceExpectation>> {
+    ensure!(
+        !ids.is_empty() && ids.windows(2).all(|pair| pair[0] < pair[1]),
+        "transparent control requires a nonempty canonical bucket inventory"
+    );
+    let started = Instant::now();
+    loop {
+        let before = height()?;
+        ensure!(before > 0, "transparent control has no committed genesis");
+        let sample = ids
+            .iter()
+            .map(|id| {
+                Ok(TransparentControlBalanceExpectation {
+                    asset_id: id.clone(),
+                    amount: read(id)?,
+                })
+            })
+            .collect::<Result<Vec<_>>>();
+        let after = height()?;
+        ensure!(after >= before, "transparent control tip regressed");
+        if before == after {
+            return sample;
+        }
+        // Discard the entire observation if a commit raced the point reads,
+        // including any route disagreement observed while the tip advanced.
+        ensure!(
+            started.elapsed() < FINALITY_TIMEOUT,
+            "transparent control tip did not stabilize"
+        );
+    }
+}
+
 pub(super) fn coherent_control_balances(
     client: &Client,
     ids: &[AssetId],
 ) -> Result<Vec<TransparentControlBalanceExpectation>> {
-    let assets = client.client().query(FindAssets::new()).execute_all()?;
-    let mut values = BTreeMap::new();
-    for asset in assets {
-        ensure!(
-            values
-                .insert(asset.id.clone(), asset.value().clone())
-                .is_none(),
-            "duplicate coherent asset row"
-        );
-    }
-    // FindAssets is a complete coherent WSV snapshot. Absent exact buckets have
-    // zero quantity; we do not interpret a failed point query as a zero balance.
-    Ok(ids
-        .iter()
-        .map(|id| TransparentControlBalanceExpectation {
-            asset_id: id.clone(),
-            amount: values.get(id).cloned().unwrap_or_else(Quantity::zero),
-        })
-        .collect())
+    use iroha::data_model::query::account::prelude::FindAccountById;
+    // Torii supports singular signed reads across data spaces. The capability
+    // manifest checks the genesis network and reports this peer's committed tip.
+    let client = client
+        .client()
+        .with_request_deadline(Instant::now() + FINALITY_TIMEOUT);
+    stable_control_balances(
+        ids,
+        || Ok(client.get_privacy_capabilities()?.committed_height),
+        |id| {
+            exact_control_balance(
+                id,
+                client.query_single(FindAssetById::new(id.clone())),
+                || {
+                    Ok(client
+                        .query_single(FindAccountById::new(id.account().clone()))?
+                        .id)
+                },
+            )
+        },
+    )
 }
 
 pub(super) fn read_matched_control_prestate(
@@ -867,20 +940,14 @@ pub(super) fn wait_for_matched_replay_rejection(
                 }
             };
             validate_matched_replay_details(&details, replay, settlement)?;
-            let blocks = client.client().query(FindBlocks::new()).execute_all()?;
-            let matching = blocks
-                .iter()
-                .filter(|block| &block.hash() == details.transaction.block_hash())
-                .collect::<Vec<_>>();
-            ensure!(
-                matching.len() <= 1,
-                "replay containing block was duplicated"
-            );
-            let Some(block) = matching.first() else {
+            let history = authenticated_native_history(network, &client)?;
+            let Some(block) = canonical_carrier_in_history(&history, replay.hash_as_entrypoint())?
+            else {
                 continue;
             };
             ensure!(
-                details.transaction.verify_inclusion_in_block(block),
+                &block.hash() == details.transaction.block_hash()
+                    && details.transaction.verify_inclusion_in_block(block),
                 "replay failure lacks exact entrypoint/result inclusion in canonical block"
             );
             retained.push(norito::encode_canonical(&details.transaction)?);
@@ -1057,6 +1124,101 @@ mod tests {
                     .all(|p| (&p[0].source, &p[0].recipient) < (&p[1].source, &p[1].recipient))
             );
         }
+    }
+
+    #[test]
+    fn matched_balance_accepts_only_exact_registered_bucket_or_typed_absence() {
+        use iroha::data_model::{
+            ValidationFail,
+            asset::Asset,
+            query::error::{FindError, QueryExecutionFail},
+        };
+        use iroha::query::QueryError;
+        let workload = MatchedBenchmarkWorkloadV1::new(3, 8, 9, false).unwrap();
+        let id = &workload.payments[0].source;
+        let other_scope = AssetId::new(id.definition().clone(), id.account().clone());
+        let absent = |asset: &AssetId| {
+            Err(QueryError::Validation(ValidationFail::QueryFailed(
+                QueryExecutionFail::Find(FindError::Asset(Box::new(asset.clone()))),
+            )))
+        };
+        let owner = || Ok(id.account().clone());
+        assert_eq!(
+            exact_control_balance(id, Ok(Asset::new(id.clone(), 7_u64)), || panic!("present"))
+                .unwrap(),
+            Quantity::from(7_u64)
+        );
+        assert_eq!(
+            exact_control_balance(id, absent(id), owner).unwrap(),
+            Quantity::zero()
+        );
+        assert!(exact_control_balance(id, absent(id), || Err(eyre!("unregistered"))).is_err());
+        assert!(exact_control_balance(id, absent(id), || Ok(ALICE_ID.clone())).is_err());
+        assert!(exact_control_balance(id, absent(&other_scope), owner).is_err());
+        assert!(exact_control_balance(id, Ok(Asset::new(other_scope, 7_u64)), owner).is_err());
+        for failure in [
+            QueryExecutionFail::NotFound,
+            QueryExecutionFail::CapacityLimit,
+        ] {
+            assert!(
+                exact_control_balance(
+                    id,
+                    Err(QueryError::Validation(ValidationFail::QueryFailed(failure))),
+                    owner
+                )
+                .is_err()
+            );
+        }
+    }
+
+    #[test]
+    fn matched_balance_retries_whole_vector_on_tip_change_and_fails_closed() {
+        let workload = MatchedBenchmarkWorkloadV1::new(3, 8, 9, false).unwrap();
+        let ids = prestate(&workload, 1000)
+            .into_iter()
+            .map(|row| row.asset_id)
+            .collect::<Vec<_>>();
+        let mut heights = [13, 14, 14, 14].into_iter();
+        let mut reads = 0;
+        let sample = stable_control_balances(
+            &ids,
+            || Ok(heights.next().unwrap()),
+            |_| {
+                reads += 1;
+                Ok(Quantity::from(if reads <= ids.len() {
+                    1_u64
+                } else {
+                    2_u64
+                }))
+            },
+        )
+        .unwrap();
+        assert_eq!(reads, 2 * ids.len());
+        assert_eq!(sample.len(), ids.len());
+        assert!(
+            sample
+                .iter()
+                .zip(&ids)
+                .all(|(row, id)| &row.asset_id == id && row.amount == Quantity::from(2_u64))
+        );
+        let mut heights = [14, 13].into_iter();
+        assert!(
+            stable_control_balances(
+                &ids,
+                || Ok(heights.next().unwrap()),
+                |_| Ok(Quantity::zero())
+            )
+            .is_err()
+        );
+        assert!(stable_control_balances(&ids, || Ok(14), |_| Err(eyre!("read refused"))).is_err());
+        assert!(
+            stable_control_balances(
+                &[ids[0].clone(), ids[0].clone()],
+                || Ok(14),
+                |_| Ok(Quantity::zero())
+            )
+            .is_err()
+        );
     }
 
     #[test]

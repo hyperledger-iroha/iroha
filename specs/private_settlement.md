@@ -3468,10 +3468,25 @@ reads, checks each view against the original durable wallet material, then
 runs the three approval requests concurrently. Both phases join every worker
 and report errors in leg order. Approval remains a prerequisite for Prepare.
 
+The ignored `atomic_private_settlement_n3_benchmark_cadence` test runs the
+same three-leg happy-day workflow with the protocol-default one-second
+cadence signed in genesis and in each participant policy. The original
+correctness and restart tests retain four seconds. Both paths require all
+sixteen validator observations, original carrier verification and replay
+checks. Record the cadence and exact entrypoint with every observation.
+
 Separate ignored tests in `atomic_private_settlement_latency.rs` compare
 matched transparent and private transfers, vary the number of data spaces
 (2, 3, 4 or 8), and dispatch up to eight private bundles together. They use
-fresh networks at the one-second benchmark cadence. Concurrent bundles have
+fresh networks at the one-second benchmark cadence. The two- and three-party
+matched fixtures need public home data spaces for direct asset registration.
+They record their economic vectors. The larger and concurrent cases keep
+mixed visibility, pay for CBDC registration and record separate case digests.
+The transparent control checks owner grants through the sponsor's signed
+effective permissions, reads exact scoped balances at a stable committed
+height and checks transaction inclusion in each peer's authenticated history.
+A missing balance counts as zero only for typed absence of the requested
+holding and a matching registered account. Concurrent bundles have
 disjoint pools and wallets, a shared payer for carrier fees, and one proving
 pool. Each registration balance must reflect whole carrier charges within
 the pending batch. The final debit must cover exactly two carriers per bundle.

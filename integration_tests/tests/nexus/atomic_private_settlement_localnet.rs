@@ -80,7 +80,7 @@ use iroha::{
         },
         parameter::{FastpqSourcePolicyV1, Parameter, system::SumeragiParameters},
         permission::Permission,
-        prelude::{FindAssetById, FindAssets, FindPermissionsByAccountId},
+        prelude::FindAssetById,
         privacy::{
             IVM_PRIVATE_NOTE_MAX_INPUTS_V1, IVM_PRIVATE_NOTE_MAX_OUTPUTS_V1,
             IvmPrivateNoteLimitsV1, PRIVACY_IVM_PRIVATE_ENCRYPTED_OUTPUT_BYTES_V1,
@@ -90,7 +90,6 @@ use iroha::{
             PrivacyRuntimeProtocolIdV1, PrivacyRuntimeProtocolLimitsV1,
             PrivateSettlementPolicyUpdateV1, PrivateSettlementPolicyV1,
         },
-        query::block::prelude::FindBlocks,
         sumeragi_lanes::{SumeragiFixedLane, SumeragiLaneMember, SumeragiLanePolicy},
         transaction::{
             FeeChargeKind, FeeChargeLimit, FeePaymentIntent, SignedTransaction,
@@ -125,7 +124,6 @@ use iroha_core_privacy::{
     privacy_profiles::compiled_privacy_profile_v1,
 };
 use iroha_crypto::{Algorithm, Hash, HashOf, HybridKeyPair, KeyPair, SignatureOf};
-use iroha_data_model::prelude::QueryBuilderExt;
 use iroha_executor_data_model::permission::{
     governance::CanEnactGovernance, settlement::CanExecuteSettlement,
 };
@@ -930,10 +928,20 @@ fn n3_smoke_builder_with_genesis(
     // sixteen independent validators has enough time to validate and relay the
     // mandatory DA payload before the view deadline. Native protocol defaults
     // require no registration; pool-policy notice remains independent.
+    n3_experiment_builder(shape, REAL_PROCESS_BLOCK_CADENCE, extra_genesis)
+}
+
+/// Change only the cadence signed at genesis. Keep the same mixed visibility,
+/// instrumentation, proof requirements, fees and exact process inventory.
+fn n3_experiment_builder(
+    shape: TopologyShape,
+    cadence: Duration,
+    extra_genesis: Vec<Vec<InstructionBox>>,
+) -> NetworkBuilder {
     // The authenticated test controller exposes the same financial-state
     // observation route used by the release fault campaign. No fault rule is
     // installed by the positive smoke test.
-    localnet_builder_with_genesis(shape, REAL_PROCESS_BLOCK_CADENCE, extra_genesis)
+    localnet_builder_with_genesis(shape, cadence, extra_genesis)
         .with_private_settlement_route_control()
         .with_config_layer(|layer| {
             // This diagnostic-only smoke retains the shared admission filter.
@@ -3667,6 +3675,7 @@ fn smoke_diagnostic_partial_and_interrupted_sinks_preserve_complete_record() {
 #[cfg(unix)]
 enum N3SettlementExperimentV1 {
     HappyDay,
+    BenchmarkCadence,
     RestartRecovery,
     ColdRestartRecovery,
 }
@@ -3680,7 +3689,9 @@ fn run_n3_real_process_experiment(experiment: N3SettlementExperimentV1) -> Resul
         return Err(eyre!("positive smoke received a non-smoke request"));
     };
     let expected_kind = match experiment {
-        N3SettlementExperimentV1::HappyDay => "happy_day",
+        N3SettlementExperimentV1::HappyDay | N3SettlementExperimentV1::BenchmarkCadence => {
+            "happy_day"
+        }
         N3SettlementExperimentV1::RestartRecovery => "smoke",
         N3SettlementExperimentV1::ColdRestartRecovery => "cold_one_call",
     };
@@ -3712,7 +3723,16 @@ fn run_n3_real_process_experiment(experiment: N3SettlementExperimentV1) -> Resul
         "primary N=3 must mix one public and two restricted participant dataspaces"
     );
     let context = "atomic_private_settlement_n3_real_process_smoke";
-    let builder = n3_smoke_builder(shape).with_base_seed(format!(
+    let builder = if experiment == N3SettlementExperimentV1::BenchmarkCadence {
+        n3_experiment_builder(shape, REAL_PROCESS_BENCHMARK_BLOCK_CADENCE, Vec::new())
+    } else {
+        n3_smoke_builder(shape)
+    };
+    let cadence = builder
+        .configured_block_cadence()
+        .ok_or_else(|| eyre!("missing signed cadence"))?;
+    eprintln!("APS_N3_CADENCE_MS {}", cadence.as_millis());
+    let builder = builder.with_base_seed(format!(
         "aps-smoke:{}:{}:{}",
         smoke_request.seed, smoke_request.run, smoke_request.invocation_nonce
     ));
@@ -4186,7 +4206,10 @@ fn run_n3_real_process_experiment(experiment: N3SettlementExperimentV1) -> Resul
             )?);
         }
         replay_timing.complete();
-        if experiment == N3SettlementExperimentV1::HappyDay {
+        if matches!(
+            experiment,
+            N3SettlementExperimentV1::HappyDay | N3SettlementExperimentV1::BenchmarkCadence
+        ) {
             let final_inventory = smoke_process_inventory(
                 &network,
                 &runtime,
@@ -4425,6 +4448,21 @@ fn atomic_private_settlement_n3_happy_day() -> Result<()> {
         .stack_size(TEST_STACK_BYTES)
         .spawn(|| run_n3_real_process_experiment(N3SettlementExperimentV1::HappyDay))
         .expect("spawn happy-day settlement thread");
+    match handle.join() {
+        Ok(result) => result,
+        Err(panic) => std::panic::resume_unwind(panic),
+    }
+}
+
+#[cfg(feature = "atomic-private-settlement-smoke")]
+#[test]
+#[ignore = "exploratory: full N=3 payment with the signed protocol-default cadence"]
+#[cfg(unix)]
+fn atomic_private_settlement_n3_benchmark_cadence() -> Result<()> {
+    let handle = thread::Builder::new()
+        .name("atomic-private-settlement-n3-benchmark".to_owned())
+        .stack_size(TEST_STACK_BYTES)
+        .spawn(|| run_n3_real_process_experiment(N3SettlementExperimentV1::BenchmarkCadence))?;
     match handle.join() {
         Ok(result) => result,
         Err(panic) => std::panic::resume_unwind(panic),
@@ -6936,6 +6974,11 @@ fn benchmark_network_and_lane_policy_sign_the_protocol_default_cadence() {
     let default_cadence =
         Duration::from_millis(SumeragiParameters::default().block_cadence_ms.get());
     assert_eq!(REAL_PROCESS_BENCHMARK_BLOCK_CADENCE, default_cadence);
+    assert_eq!(
+        n3_experiment_builder(shape, REAL_PROCESS_BENCHMARK_BLOCK_CADENCE, Vec::new())
+            .configured_block_cadence(),
+        Some(default_cadence)
+    );
     assert_eq!(
         localnet_builder_with_cadence(shape, REAL_PROCESS_BENCHMARK_BLOCK_CADENCE)
             .configured_block_cadence(),
