@@ -277,29 +277,34 @@ mod tests {
         .expect("networkless ClaimIdentifier negative controls");
         let frames = rejected.get("frames").unwrap().as_array().unwrap();
         assert_eq!(frames.len(), 2, "preserve both original account cases");
+        // The two rejected frames predate both signed network IDs and account commitments.
+        // Keep the original Ed25519 public keys in capture order. Each digest identifies
+        // the source frame without decoding a retired account or receipt layout.
+        let claimants = [
+            (
+                "ed0120379BD5B7D1494939AFE9F87B3587A50A96BDE608F695E759DAF3A3F106173E76",
+                "ba0ee41540c44c5bc8f26467977bf5fb5f7c689139b0b51bad5c7b36e79db7e9",
+            ),
+            (
+                "ed01203E37E8F0CEEAA3B787D5FD9BF6A4ED5922AFE71F92C4443FD59940F73026B9C2",
+                "e119f30dcf773a2bf48d07a140a38d0900aa72162b3805c98cc9125ed7fd81c3",
+            ),
+        ];
         frames
             .iter()
-            .map(|frame| {
+            .zip(claimants)
+            .map(|(frame, (key, digest))| {
+                use sha2::{Digest as _, Sha256};
+
                 let retired = hex::decode(frame.as_str().unwrap()).unwrap();
-                assert!(norito::decode_from_bytes::<ClaimIdentifier>(&retired).is_err());
-                // Inspect only the unchanged outer account field through its
-                // current codec; no networkless receipt decoder is introduced.
+                assert_eq!(hex::encode(Sha256::digest(&retired)), digest);
                 let view = norito::core::from_bytes_view(&retired).unwrap();
                 assert_eq!(
                     view.schema(),
                     norito::schema::identity::frame_hash::<ClaimIdentifier>()
                 );
-                let mut offset = 0;
-                let original_account =
-                    super::super::read_aos_field(view.as_bytes(), &mut offset, view.flags())
-                        .unwrap();
-                let account = super::super::decode_aos_canonical_field::<AccountId>(
-                    original_account,
-                    view.flags(),
-                )
-                .unwrap();
-                // Preserve the captured account itself, rather than assuming
-                // a historical keypair generator reproduces its bytes.
+                assert!(norito::decode_from_bytes::<ClaimIdentifier>(&retired).is_err());
+                let account = AccountId::new(key.parse().expect("original claimant key"));
                 super::super::generated_record_identity_tests::capture(ClaimIdentifier {
                     account,
                     receipt: receipt(),
