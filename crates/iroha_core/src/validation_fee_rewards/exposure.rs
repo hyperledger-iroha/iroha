@@ -23,28 +23,8 @@ use iroha_data_model::validation_fee_rewards::{
     MAX_REWARD_EXPOSURE_BYTES, MAX_REWARD_EXPOSURE_COHORTS, MAX_REWARD_EXPOSURE_ENTRIES,
     MAX_REWARD_RECIPIENTS, MAX_REWARD_VALIDATORS, ValidationFeeExposureArchive,
     ValidationFeeExposureArchiveRef, ValidationFeeExposureHead, ValidationFeeExposurePage,
-    ValidationFeeRewardExposure, validate_reward_identity,
+    ValidationFeeRewardExposure,
 };
-
-/// Validate optional staking and reward recovery before creating historical obligations.
-pub fn ensure_reward_identity(account: &AccountId) -> Result<(), Error> {
-    validate_reward_identity(account).map_err(fail)
-}
-
-/// Admission audit before enabling funded reward service on existing stake.
-pub fn ensure_existing_reward_identities(world: &impl WorldReadOnly) -> Result<(), Error> {
-    for ((_, validator), row) in world.public_lane_validators().iter() {
-        ensure_reward_identity(validator)?;
-        ensure_reward_identity(&row.validator)?;
-    }
-    for ((_, validator, staker), row) in world.public_lane_stake_shares().iter() {
-        ensure_reward_identity(validator)?;
-        ensure_reward_identity(staker)?;
-        ensure_reward_identity(&row.validator)?;
-        ensure_reward_identity(&row.staker)?;
-    }
-    Ok(())
-}
 
 /// Parent-block bonded stake keyed by its canonical staking owner and validator.
 pub type HistoricalStake = BTreeMap<(LaneId, AccountId), BTreeMap<AccountId, Quantity>>;
@@ -467,9 +447,6 @@ fn append(
             "reward exposure requires bounded positive eligible stakes",
         ));
     }
-    for account in stakes.keys() {
-        ensure_reward_identity(account)?;
-    }
     if let Some(last) = page.exposure.last_mut()
         && last.stakes == *stakes
     {
@@ -521,7 +498,6 @@ pub(super) fn record_service(
     validator: &AccountId,
     mut stakes: BTreeMap<AccountId, Quantity>,
 ) -> Result<(), Error> {
-    ensure_reward_identity(validator)?;
     // A retained committee member can still supply service after every bonded
     // unit was unbonded or slashed. Its zero-stake gross remains its own reward.
     if stakes.is_empty() {
@@ -662,9 +638,7 @@ mod tests {
 
     #[test]
     fn encoded_byte_capacity_rolls_over_before_entry_capacity() {
-        let member_count = (1..16)
-            .rfind(|count| ensure_reward_identity(&multisig(0, *count)).is_ok())
-            .unwrap();
+        let member_count = 16;
         let mut stakes = (0..MAX_REWARD_RECIPIENTS)
             .map(|index| {
                 (
@@ -763,31 +737,21 @@ mod tests {
     }
 
     #[test]
-    fn oversized_reward_identities_are_refused_before_activation_or_recovery() {
-        let oversized = multisig(99, 16);
-        assert!(ensure_reward_identity(&oversized).is_err());
+    fn multisig_beneficiary_recovery_preserves_lineage_and_refuses_reuse() {
+        let multisig = multisig(99, 16);
         crate::retail_fee_tests::fixture(1_793_451_600_000, |stx, _| {
-            ensure_existing_reward_identities(&stx.world).unwrap();
-            assert!(beneficiary::rekey_beneficiary(stx, &ALICE_ID, &oversized).is_err());
-            assert!(beneficiary::rekey_beneficiary(stx, &oversized, &ALICE_ID).is_err());
             let binding = active_bindings(stx).unwrap().remove(0);
-            assert_eq!(binding.invariant_error(), None);
-            let mut oversized_binding = binding.clone();
-            oversized_binding.reward_pool_account_id = oversized.clone();
-            assert!(oversized_binding.invariant_error().is_some());
-            let lane = binding.validator_lane_id;
-            stx.world.public_lane_stake_shares.insert(
-                (lane, ALICE_ID.clone(), oversized.clone()),
-                PublicLaneStakeShare {
-                    lane_id: lane,
-                    validator: ALICE_ID.clone(),
-                    staker: oversized,
-                    bonded: Quantity::one(),
-                    pending_unbonds: BTreeMap::new(),
-                    metadata: iroha_model_base::metadata::Metadata::default(),
-                },
+            beneficiary::rekey_beneficiary(stx, &ALICE_ID, &multisig).unwrap();
+            assert_eq!(
+                beneficiary::root(stx, &binding, &multisig).unwrap(),
+                *ALICE_ID
             );
-            assert!(ensure_existing_reward_identities(&stx.world).is_err());
+            let owner = beneficiary::owner(stx, &binding, &ALICE_ID)
+                .unwrap()
+                .unwrap();
+            assert_eq!(owner.account_id, multisig);
+            assert_eq!(owner.previous_account_id.as_ref(), Some(&*ALICE_ID));
+            assert!(beneficiary::rekey_beneficiary(stx, &multisig, &ALICE_ID).is_err());
         });
     }
 

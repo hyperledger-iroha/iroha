@@ -245,11 +245,6 @@ impl FeeEvidenceRecordV1 {
             }
             FeeEvidencePayloadV1::RewardBeneficiaryAlias(r) => {
                 self.key.as_ref().contains("/ValidationFeeRewards/")
-                    && [&r.account_id, &r.beneficiary_id]
-                        .into_iter()
-                        .all(|account| {
-                            crate::validation_fee_rewards::validate_reward_identity(account).is_ok()
-                        })
                     && self.key.as_ref().ends_with(&format!(
                         "/BeneficiaryAlias/{}",
                         hex::encode(Hash::new(r.account_id.to_string().as_bytes()).as_ref())
@@ -257,12 +252,6 @@ impl FeeEvidenceRecordV1 {
             }
             FeeEvidencePayloadV1::RewardBeneficiaryRevision(r) => {
                 r.authorized_at_height > 0
-                    && [&r.account_id, &r.beneficiary_id]
-                        .into_iter()
-                        .chain(r.previous_account_id.iter())
-                        .all(|account| {
-                            crate::validation_fee_rewards::validate_reward_identity(account).is_ok()
-                        })
                     && r.authorized_at_height <= self.recorded_at_height
                     && ((r.revision == 0
                         && r.account_id == r.beneficiary_id

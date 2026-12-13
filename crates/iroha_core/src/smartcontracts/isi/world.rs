@@ -6737,7 +6737,6 @@ pub mod isi {
         binding: &iroha_data_model::validation_fee::ValidationFeeTreasuryPayoutBindingV1,
         state_transaction: &StateTransaction<'_, '_>,
     ) -> Result<(), crate::execution_attempt::ExecutionAttemptError<Error>> {
-        crate::validation_fee_rewards::ensure_existing_reward_identities(&state_transaction.world)?;
         validate_validation_fee_payout_lifecycle_runtime_with_effect(
             binding,
             state_transaction,

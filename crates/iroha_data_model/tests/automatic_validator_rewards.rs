@@ -361,15 +361,8 @@ fn maximum_single_cohort_fits_archive_page_without_stake_narrowing() {
             .enumerate()
             .all(|(index, share)| *share == base + u128::from(index < remainder))
     );
-    // Replace every measured identity payload by its largest admitted encoded
-    // size and include conservative per-entry framing growth. This upper bound
-    // covers variable-length controllers without inventing invalid accounts.
-    let extra_identity_bytes: usize = stakes
-        .keys()
-        .chain(std::iter::once(&validator))
-        .map(|identity| MAX_REWARD_IDENTITY_BYTES - norito::to_bytes(identity).unwrap().len() + 16)
-        .sum();
-    let worst_case = norito::to_bytes(&source).unwrap().len() + extra_identity_bytes;
+    // Every admitted ID has the same length, regardless of its controller.
+    let worst_case = norito::to_bytes(&source).unwrap().len();
     assert!(
         worst_case <= MAX_REWARD_EXPOSURE_BYTES,
         "full-width cohort requires at most {worst_case} bytes"
@@ -384,10 +377,7 @@ fn maximum_single_cohort_fits_archive_page_without_stake_narrowing() {
         }),
     };
     validate_exposure_archive(&archive).unwrap();
-    assert!(
-        norito::to_bytes(&archive).unwrap().len() + extra_identity_bytes
-            <= MAX_REWARD_EXPOSURE_ARCHIVE_BYTES
-    );
+    assert!(norito::to_bytes(&archive).unwrap().len() <= MAX_REWARD_EXPOSURE_ARCHIVE_BYTES);
     assert_eq!(MAX_REWARD_RECIPIENTS, 256);
     assert_eq!(MAX_REWARD_EXPOSURE_BYTES, 128 * 1024);
 }
@@ -528,11 +518,6 @@ fn exact_wide_stakes_and_reward_products_do_not_narrow() {
 
 #[test]
 fn many_member_account_identity_is_a_fixed_size_reward_identity() {
-    // Every account ID is a 50-byte commitment (`specs/account_id_commitment.md`
-    // section 2), so a 16-member multisig account is as small as any other and
-    // the reward identity bound admits it.
-    // TODO(account-id cutover): the bound no longer refuses any account; it is
-    // deleted in phase 4 (flip open point 12).
     use iroha_data_model::account::{MultisigMember, MultisigPolicy};
     let members = (0..16)
         .map(|seed: u32| {
@@ -553,9 +538,6 @@ fn many_member_account_identity_is_a_fixed_size_reward_identity() {
         norito::to_bytes(&many_member).unwrap().len(),
         norito::to_bytes(&account(1)).unwrap().len()
     );
-    assert!(norito::to_bytes(&many_member).unwrap().len() <= MAX_REWARD_IDENTITY_BYTES);
-    validate_reward_identity(&account(1)).unwrap();
-    validate_reward_identity(&many_member).unwrap();
     assert_eq!(
         allocate(1, &BTreeMap::from([(many_member.clone(), 1)])).unwrap(),
         BTreeMap::from([(many_member.clone(), 1)])

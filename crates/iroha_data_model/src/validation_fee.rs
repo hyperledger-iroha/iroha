@@ -1193,17 +1193,6 @@ impl ValidationFeeTreasuryPayoutBindingV1 {
     /// Return a stable policy invariant violation, if any.
     #[must_use]
     pub fn invariant_error(&self) -> Option<&'static str> {
-        if [
-            &self.treasury_account_id,
-            &self.pool_vault_account_id,
-            &self.reward_pool_account_id,
-        ]
-        .into_iter()
-        .chain(self.reference_provider_accounts.iter())
-        .any(|account| crate::validation_fee_rewards::validate_reward_identity(account).is_err())
-        {
-            return Some("payout account identity exceeds the canonical reward byte bound");
-        }
         if self.code_hash == [0; 32] || self.pool_code_hash == [0; 32] {
             return Some("conversion wrapper and pool code hashes must be non-zero");
         }
@@ -2098,10 +2087,7 @@ mod parliament_tests {
         }
     }
     #[test]
-    fn payout_binding_admits_every_fixed_size_reward_custody_and_provider_identity() {
-        // TODO(account-id cutover): every account ID is 50 bytes, so the reward
-        // identity bound (`MAX_REWARD_IDENTITY_BYTES`) no longer refuses any
-        // account; phase 4 deletes the bound (`flip-open-points.md` item 12).
+    fn multisig_reward_custody_is_valid_but_reference_providers_require_single_keys() {
         use crate::account::{MultisigMember, MultisigPolicy};
         let mut binding = payout_binding();
         assert_eq!(binding.invariant_error(), None);
@@ -2125,18 +2111,14 @@ mod parliament_tests {
             )
             .unwrap(),
         );
-        assert!(crate::validation_fee_rewards::validate_reward_identity(&many_members).is_ok());
         binding.reward_pool_account_id = many_members.clone();
         assert_eq!(binding.invariant_error(), None);
         binding = payout_binding();
         binding.reference_provider_accounts[0] = many_members;
-        // A changed provider account may break another invariant (order, for
-        // one), but never the identity byte bound.
-        assert_ne!(
+        assert_eq!(
             binding.invariant_error(),
-            Some("payout account identity exceeds the canonical reward byte bound")
+            Some("reference providers must use single-signature controllers")
         );
-        assert_eq!(payout_binding().invariant_error(), None);
     }
     #[test]
     fn complete_registry_byte_limit_reserves_automatic_reward_evidence_capacity() {

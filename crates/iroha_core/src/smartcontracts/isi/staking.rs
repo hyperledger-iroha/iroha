@@ -1551,7 +1551,6 @@ fn register_public_lane_validator(
         &registration.stake_account,
         "register_public_lane_validator",
     )?;
-    crate::validation_fee_rewards::ensure_reward_identity(&registration.validator)?;
     crate::validation_fee_rewards::ensure_reward_validator_capacity(
         state_transaction,
         registration.lane_id,
@@ -2133,8 +2132,6 @@ impl Execute for BondPublicLaneStake {
         ensure_lane_allows_staking(state_transaction, self.lane_id, "bond_public_lane_stake")?;
         ensure_canonical_staking_owner(state_transaction, self.lane_id, "bond_public_lane_stake")?;
         ensure_staker_authority(authority, &self.staker, "bond_public_lane_stake")?;
-        crate::validation_fee_rewards::ensure_reward_identity(&self.validator)?;
-        crate::validation_fee_rewards::ensure_reward_identity(&self.staker)?;
         finalize_validator_lifecycle(state_transaction)?;
         ensure_positive_amount(&self.amount, "stake amount")?;
         let stake_ctx = stake_context(
