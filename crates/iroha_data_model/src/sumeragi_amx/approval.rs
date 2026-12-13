@@ -122,34 +122,12 @@ impl AmxDebitApprovalV1 {
         .map_err(super::encoding)
     }
 
-    /// Exact live component scratch needed by one [`Self::matches_permission`] call:
-    /// zero, since the account's I105 key is streamed from its 50 inline ID bytes.
-    ///
-    /// Physical producers reserve these bytes before comparison and retain the reservation
-    /// until it returns. The context's own control backing must be admitted separately.
-    ///
-    /// TODO(account-id cutover): phase 4 can drop this accessor and its consumers'
-    /// reservations, which are empty for every account.
-    ///
-    /// # Errors
-    /// Rejects malformed expected consent or impossible canonical account geometry.
-    pub fn permission_match_scratch_bytes(&self) -> Result<usize, AmxError> {
-        self.validate()?;
-        norito::core::classify_decode_attempt(|| {
-            self.debited_asset
-                .account()
-                .checked_json_key_scratch_bytes()
-                .map_err(norito::json::BoundedJsonError::into_core_error)
-        })
-        .map_err(super::encoding)
-    }
-
     /// Compare one original direct permission without allocating a replacement token.
     ///
     /// The canonical JSON keys are written in their lexical order into a borrowed byte
     /// comparator. The account's I105 text is streamed from its inline ID bytes;
     /// neither a JSON value nor a serialized permission is constructed, and nothing
-    /// is allocated ([`Self::permission_match_scratch_bytes`] is zero).
+    /// is allocated.
     /// Extra fields and changed terms fail this exact comparison.
     ///
     /// # Errors
@@ -354,7 +332,6 @@ mod tests {
             AccountId::new_multisig(MultisigPolicy::new(1, members).unwrap());
         for expected in [single, multisig] {
             let permission = expected.permission().unwrap();
-            assert_eq!(expected.permission_match_scratch_bytes().unwrap(), 0);
             // A zero allocation limit admits the comparison: it allocates nothing.
             let limits = norito::DecodeLimits::new(usize::MAX, usize::MAX, usize::MAX, 0, 64);
             let (result, usage) = norito::core::with_decode_limits_measured(limits, || {
