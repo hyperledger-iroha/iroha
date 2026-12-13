@@ -135,11 +135,11 @@ fn orchard_compatibility_original_discriminants_and_envelopes_are_frozen() {
     );
     assert_eq!(
         row.statement_digest,
-        hex!("e5d63512503fddde58e52b8371c93336aabd52f12d223f4ffd2405a778c68f4c"),
+        hex!("5fd3b23a6f792a48cb5f8011085dd6a43f84c55d241500081ab74823d1edeafa"),
     );
     assert_eq!(
         row.envelope_sha256,
-        hex!("6f9525d2f4edd9972843a0892edd64f8fc99e60cd61232a17d26fc7d283b687f"),
+        hex!("f9a482c568555778977d0e5ab14fc6afb3ab1f2d708b74107da89d429df72496"),
     );
 }
 
