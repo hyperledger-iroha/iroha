@@ -25,10 +25,10 @@ const signingPublicKey = Buffer.from(
   "hex",
 );
 const walletSignature = Buffer.from(
-  "f0facd1407187402d6d3de380e44bdc157fa81601ea057df525f2284fbb29a65e7b0f9c237339dd64057503f679e733ea44f74fc277f02eaec60b7604b103607",
+  "b3133ec472f0366035be10781e2428d5d046afb7a003bb35a18e9787653b79d8be3ed45aecc706b8d35239ea10406bf2bbc5df3f0d3bfcf4323b4e9de984f80b",
   "hex",
 );
-const signedTransactionHashHex = "ef1e1042fb07356fa96d6d51898837f5d2030b8e6286acb1c31076501360aad5";
+const signedTransactionHashHex = "0bd7c63ccd1f14af0c7f7aa808601d59bdc1449b3f15207d6e346dd8f8f766cb";
 
 const connectTransport = {
   async startConnect() {
