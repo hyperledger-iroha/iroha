@@ -9,6 +9,7 @@ import pytest
 from iroha_python import ExplorerAccountQr, ToriiClient
 from iroha_torii_client.client import ExplorerAccountQr as ToriiQr
 
+from .client_expensive_query_test_support import authenticated_query_client
 from .helpers import RecordingSession, StubResponse
 
 
@@ -37,6 +38,15 @@ def test_account_qr_clients_bind_the_same_wire_contract() -> None:
     assert client.get_explorer_account_qr_typed(account) == ExplorerAccountQr(**payload)
     assert len(session.calls) == 2
     assert all(call["url"].endswith(f"/accounts/{quote(account, safe='')}/qr") for call in session.calls)
+
+
+def test_account_qr_uses_configured_account_auth() -> None:
+    payload = _sample()
+    session = RecordingSession(StubResponse(payload=payload))
+    client = authenticated_query_client(session)
+    assert client.get_explorer_account_qr_typed(payload["canonical_id"]) == ExplorerAccountQr(**payload)
+    assert len(session.calls) == 1
+    assert "X-Iroha-Signature" in session.calls[0]["headers"]
 
 
 def test_account_qr_rejects_alias_network_and_response_mismatch() -> None:

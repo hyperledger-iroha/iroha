@@ -4481,6 +4481,23 @@ def test_get_explorer_account_qr_rejects_inconsistent_payload(change: Dict[str, 
         client.get_explorer_account_qr(CANONICAL_OWNER)
 
 
+@pytest.mark.parametrize(
+    ("content_type", "extra_field"),
+    [("application/json", '{"literal":"other",'), ("text/html", "{")],
+)
+def test_get_explorer_account_qr_rejects_invalid_json_wire(
+    content_type: str, extra_field: str
+) -> None:
+    raw = json.dumps(_account_qr_response()).replace("{", extra_field, 1).encode("utf-8")
+    response = StubResponse(raw=raw, headers={"Content-Type": content_type})
+    session = RecordingSession()
+    session.queue(response)
+    client = ToriiClient("https://node.test", session=session)
+    with pytest.raises(RuntimeError, match="explorer account QR response"):
+        client.get_explorer_account_qr(CANONICAL_OWNER)
+    assert response.was_closed
+
+
 def test_get_node_capabilities_parses_snapshot() -> None:
     session = RecordingSession()
     session.queue(

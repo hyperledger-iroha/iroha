@@ -2,6 +2,9 @@ import { AccountIdBytes } from "./accountIdCommitment.js";
 import { requireNetworkPrefix } from "./networkPrefix.js";
 import { rejectType } from "./validationThrow.js";
 
+// The renderer emits at most 177² short path commands for a version-40 QR.
+export const EXPLORER_ACCOUNT_QR_MAX_BYTES = 1024 * 1024;
+
 const RESPONSE_FIELDS = [
   "canonical_id", "literal", "network_prefix", "error_correction", "modules", "qr_version", "svg",
 ];

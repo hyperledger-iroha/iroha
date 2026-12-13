@@ -94,6 +94,20 @@ test("browser QR preserves HTTP errors and rejects invalid paths and inconsisten
   }
 });
 
+test("browser QR rejects duplicate keys, fractional spellings and incorrect media types", async () => {
+  const body = JSON.stringify(qr);
+  for (const [text, type] of [
+    [body.replace("{", '{"literal":"other",'), "application/json"],
+    [body.replace('"modules":192', '"modules":192.0'), "application/json"],
+    [body, "text/html"],
+  ]) {
+    const client = new ToriiBrowserClient("https://torii.example", {
+      fetchImpl: async () => new Response(text, { headers: { "content-type": type } }),
+    });
+    await assert.rejects(() => client.getExplorerAccountQr(account), /explorer account QR response/);
+  }
+});
+
 test("browser Explorer asset detail and collection use the same full row and support projections", async () => {
   const client = new ToriiBrowserClient("https://torii.example", {
     fetchImpl: async (url, init) => {

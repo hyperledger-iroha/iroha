@@ -1024,21 +1024,24 @@ mod tests {
 
     #[test]
     fn standard_burn_body_retains_exact_query_amount_owner_and_recipient() {
-        let body = burn_body(19, 1, &[0x42; 32], &[0x07; 34]).unwrap();
+        let mut recipient = [0x07; iroha_sccp::v1::constants::TAIRA_ACCOUNT_BYTES];
+        recipient[..2].copy_from_slice(&[0x04, 0x02]);
+        let body = burn_body(19, 1, &[0x42; 32], &recipient).unwrap();
         assert_eq!(&body.data()[..4], &0x595f_07bcu32.to_be_bytes());
         assert_eq!(&body.data()[4..12], &19u64.to_be_bytes());
         assert_eq!(body.bit_len(), 32 + 64 + 4 + 8 + 267 + 1);
         assert_eq!(body.refs().len(), 1);
         assert_eq!(
             body.refs()[0].hash(),
-            burn_payload_cell(&[0x07; 34]).unwrap().hash()
+            burn_payload_cell(&recipient).unwrap().hash()
         );
-        assert!(burn_body(1, 0, &[1; 32], &[2; 34]).is_err());
-        assert!(burn_body(1, 1u128 << 96, &[1; 32], &[2; 34]).is_err());
+        assert!(burn_body(1, 0, &[1; 32], &recipient).is_err());
+        assert!(burn_body(1, 1u128 << 96, &[1; 32], &recipient).is_err());
         assert!(burn_body(1, 1, &[1; 32], &[]).is_err());
+        assert!(burn_body(1, 1, &[1; 32], &recipient[..34]).is_err());
         assert_ne!(
             body.hash(),
-            burn_body(20, 1, &[0x42; 32], &[0x07; 34]).unwrap().hash()
+            burn_body(20, 1, &[0x42; 32], &recipient).unwrap().hash()
         );
     }
 

@@ -1,4 +1,6 @@
-import { explorerAccountQrRequest, normalizeExplorerAccountQr } from "./explorerAccountQr.js";
+import {
+  EXPLORER_ACCOUNT_QR_MAX_BYTES, explorerAccountQrRequest, normalizeExplorerAccountQr,
+} from "./explorerAccountQr.js";
 import { kagemushaWalletReadSelection, requireKagemushaWalletReadEndpoint, validateKagemushaWalletOriginalResponse } from "./kagemushaWalletRead.js";
 import { requireMultisigId, requireMultisigNonce } from "./multisigIdentifiers.js";
 import { normalizeMultisigSpecPayload } from "./multisigSpecResponse.js";
@@ -6364,10 +6366,9 @@ export class ToriiClient {
       },
     );
     await this._expectStatus(response, [200]);
-    const payload = await this._maybeJson(response);
-    if (!payload) {
-      rejectError("explorer account QR endpoint returned no payload");
-    }
+    const payload = await this._readBoundedLosslessIntegerJson(
+      response, EXPLORER_ACCOUNT_QR_MAX_BYTES, "explorer account QR response", { signal },
+    );
     return normalizeExplorerAccountQr(payload, request);
   }
 

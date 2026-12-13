@@ -20770,6 +20770,17 @@ test("getExplorerAccountQr rejects another signing network before transport", as
   await assert.rejects(() => client.getExplorerAccountQr(FIXTURE_ALICE_ID), /network prefix/);
 });
 
+test("getExplorerAccountQr rejects duplicate JSON keys before normalization", async () => {
+  const body = JSON.stringify({
+    canonical_id: FIXTURE_ALICE_ID, literal: FIXTURE_ALICE_ID, network_prefix: 753,
+    error_correction: "M", modules: 192, qr_version: 7, svg: "<svg/>",
+  }).replace("{", '{"literal":"other",');
+  const client = new ToriiClient(BASE_URL, {
+    fetchImpl: async () => new Response(body, { headers: { "content-type": "application/json" } }),
+  });
+  await assert.rejects(() => client.getExplorerAccountQr(FIXTURE_ALICE_ID), /duplicate object key/);
+});
+
 test("getExplorerAccountQr rejects non-object options", async () => {
   const client = new ToriiClient(BASE_URL, {
     fetchImpl: async () => {

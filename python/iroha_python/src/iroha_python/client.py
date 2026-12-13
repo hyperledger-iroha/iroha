@@ -12969,14 +12969,9 @@ class ToriiClient(
         account = _normalize_exact_i105_account_id(
             account_id, "account_id", expected_discriminant=prefix
         )
-        response = self._get_explorer_response(
-            f"/v1/explorer/accounts/{quote(account, safe='')}/qr"
+        return super().get_explorer_account_qr(
+            account, canonical_auth=self._canonical_request_auth
         )
-        self._expect_status(response, (200,))
-        payload = self._maybe_json(response)
-        if not isinstance(payload, Mapping):
-            raise TypeError("explorer account QR response must be a JSON object")
-        return self._parse_explorer_account_qr(payload, account, prefix)
 
     def get_explorer_rwa_detail(self, rwa_id: str) -> Mapping[str, Any]:
         """Fetch a single explorer RWA detail via `GET /v1/explorer/rwas/{rwa_id}`."""

@@ -3903,11 +3903,14 @@ class ToriiClient(
 
         prefix = inspect_i105_network_prefix(account_id).chain_discriminant
         path = f"/v1/explorer/accounts/{quote(account_id, safe='')}/qr"
+        # At most 177² short SVG path commands in a version-40 account QR.
+        maximum_body_bytes = 1024 * 1024
         if canonical_auth is None:
             response = self._request(
                 "GET",
                 path,
                 headers={"Accept": "application/json"},
+                stream=True,
             )
         else:
             response = self._account_request(
@@ -3915,14 +3918,15 @@ class ToriiClient(
                 path,
                 canonical_auth=canonical_auth,
                 headers={"Accept": "application/json"},
+                stream=True,
                 context="explorer account QR",
             )
-        self._expect_status(response, {200})
-        payload = self._maybe_json(response)
+        context = "explorer account QR response"
+        self._expect_status(response, {200}, maximum_body_bytes=maximum_body_bytes, context=context)
+        payload = self._bounded_strict_json_object_response(response, maximum_body_bytes, context)
         if payload is None:
             raise RuntimeError("explorer account QR endpoint returned no payload")
-        mapping = self._ensure_mapping(payload, "explorer account QR response")
-        return self._parse_explorer_account_qr(mapping, account_id, prefix)
+        return self._parse_explorer_account_qr(payload, account_id, prefix)
 
     # ------------------------------------------------------------------
     # Configuration & time surfaces

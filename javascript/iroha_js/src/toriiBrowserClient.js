@@ -1,4 +1,6 @@
-import { explorerAccountQrRequest, normalizeExplorerAccountQr } from "./explorerAccountQr.js";
+import {
+  EXPLORER_ACCOUNT_QR_MAX_BYTES, explorerAccountQrRequest, normalizeExplorerAccountQr,
+} from "./explorerAccountQr.js";
 import { requireMultisigId, requireMultisigNonce } from "./multisigIdentifiers.js";
 import { requireNetworkPrefix } from "./networkPrefix.js";
 import { rejectError, rejectRange, rejectType } from "./validationThrow.js";
@@ -2629,6 +2631,14 @@ export class ToriiBrowserClient {
     return this._json("GET", request.path, {
       dataspaceVisible: true,
       signal: signalFrom(opts),
+      successStatuses: [200],
+      maximumBodyBytes: EXPLORER_ACCOUNT_QR_MAX_BYTES,
+      responseObserver: (response) => {
+        if (!isExactJsonMediaType(response.headers.get("content-type"))) {
+          rejectType("explorer account QR response must use application/json");
+        }
+      },
+      jsonParser: (text) => parseStrictLosslessIntegerJson(text, "explorer account QR response"),
     }).then((payload) => normalizeExplorerAccountQr(payload, request));
   }
 

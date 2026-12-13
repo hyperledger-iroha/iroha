@@ -1043,7 +1043,12 @@ impl SyntheticTonChainV1 {
     ) -> (Vec<u8>, [u8; 32]) {
         let mut arena = CellArenaV1::new();
         let root = Self::transaction(&mut arena, minter, lt, event, succeed);
-        let recipient = arena.cell(BitsV1::new().bytes(&[3; 34]), &[]);
+        let SyntheticTonEventV1::Transfer { payload, .. } = event else {
+            panic!("a burn notification requires a transfer event");
+        };
+        let transfer = crate::v1::payload::SccpTransferPayloadRefV1::decode(payload)
+            .expect("a burn event carries a canonical transfer");
+        let recipient = arena.cell(BitsV1::new().bytes(transfer.recipient.bytes), &[]);
         let custom = arena.cell(BitsV1::new().uint(0x5343_4254, 32), &[recipient]);
         let body = arena.cell(
             BitsV1::new()
