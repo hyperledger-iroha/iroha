@@ -977,7 +977,7 @@
     }
    ],
    "pinned_value": {
-    "words": ["0xdab6bea523d03bb2", "0x28feb001a773041e", "0x0399b013dbe5a2f9", "0x89dd062dc106f3ac"],
+    "words": ["0x691eadf53a3e5a06", "0x1d377d0740a644cb", "0x270188da824577eb", "0xdd99110094517034"],
     "encoding": "Four full 64-bit little-endian words of the fixed external host identity vector; all 32 bytes are preserved.",
     "forms_scanned": "As for the catalog commitment.",
     "carriers": {
@@ -3754,10 +3754,6 @@
     "sha2-256": {
      "class": "test-or-tooling",
      "note": "The test-only authority registry hashes each baseline storage key and value schema to detect changes to the pinned layout fixture."
-    },
-    "sm3": {
-     "class": "label-only",
-     "note": "The storage layout test names the AigisSig2Sm3 enum variant when recording a schema change."
     }
    }
   },
@@ -5165,7 +5161,7 @@
    "crates/iroha_core/src/state/authority_registry/policy_borrowed.rs": ["iroha-hash"],
    "crates/iroha_core/src/state/authority_registry/runtime_codec_tests.rs": ["iroha-hash"],
    "crates/iroha_core/src/state/authority_registry/state.rs": ["iroha-hash"],
-   "crates/iroha_core/src/state/authority_registry/storage_layout.rs": ["sha2-256", "sm3"],
+   "crates/iroha_core/src/state/authority_registry/storage_layout.rs": ["sha2-256"],
    "crates/iroha_core/src/state/authority_registry/storage_layout/structure.rs": ["sha2-256"],
    "crates/iroha_core/src/state/authority_registry/tests.rs": ["iroha-hash"],
    "crates/iroha_core/src/state/authority_registry/world.rs": ["iroha-hash", "lthash", "pedersen", "poseidon"],
