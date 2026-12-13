@@ -14,7 +14,7 @@ final class DetachedTransactionNativeBridgeTests: XCTestCase {
             {
               "schema":"iroha.detached_transaction_scaffold.v1",
               "payload_signing_hash_hex":"\(hashA)","payload_hash_hex":"\(hashC)","fee_payment":{"payer":"authority","value":{"charge_limits":[],"gas_limit":null}},
-              "authority":"sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV",
+              "authority":"soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ",
               "network_id":"\(networkId.literal)",
               "creation_time_ms":18446744073709551615,
               "time_to_live_ms":60000,

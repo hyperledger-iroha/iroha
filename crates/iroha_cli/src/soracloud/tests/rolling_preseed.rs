@@ -171,7 +171,9 @@ fn exercise_online_host(
             let challenge = [0x38_u8; 32];
             channel.send(&challenge).unwrap();
             let request: LivePreseedRequestV1 = channel.receive().unwrap();
-            let (expected, files) = request.verify(&challenge, network, public_key).unwrap();
+            let (expected, files) = request
+                .verify(&challenge, network, |signer| signer == public_key)
+                .unwrap();
             assert_eq!(expected.targets.len(), 1);
             assert_eq!(expected.targets[0].store_root, root.to_str().unwrap());
             assert_eq!(files.len(), expected.artifacts.len());

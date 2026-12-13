@@ -31,6 +31,9 @@ pub(super) struct TerminalInventory {
     #[norito(required)]
     pub(super) inrou_canary: Option<InrouCanaryV1>,
     pub(super) canary_onboarding_request: AccountOnboardingPlanRequestV1,
+    /// Canonical public key of the canary account. The account ID is a commitment and carries
+    /// no key; every reader binds this key to the account (`specs/account_id_commitment.md`).
+    pub(super) canary_public_key: String,
     pub(super) faucet_policy: FaucetPolicyV1,
     pub(super) fee_intent: FeeIntentV1,
     /// Original beacon execution data, authenticated but never replayed.
@@ -293,7 +296,10 @@ fn validate_inventory_custody(inventory: &TerminalInventory) -> Result<()> {
     validate_revision_source_fields(&inventory.revision)?;
     validate_revision_build_fields(&inventory.revision)?;
     validate_timeouts(&inventory.timeouts)?;
-    validate_canary_onboarding_request(&inventory.canary_onboarding_request)?;
+    validate_canary_onboarding_request(
+        &inventory.canary_onboarding_request,
+        &inventory.canary_public_key,
+    )?;
     validate_faucet_policy(&inventory.faucet_policy)?;
     validate_fee_intent(&inventory.fee_intent)?;
     validate_cleanup(&inventory.cleanup)?;

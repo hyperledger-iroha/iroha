@@ -26,7 +26,7 @@ mod structure;
 
 const HEADER: &str = "# Baseline installed storage; local structural evidence only. Never a definition or commitment input.\n# namespace\tposition\tdeclared_codec\tsha256_recursive_structure\n";
 
-/// A type whose structure changed after `PINNED` was captured (f3bebe5cdd).
+/// A type whose structure changed after the current local capture of `PINNED`.
 struct ChangedSincePin {
     /// The Rust path of the type, for messages.
     name: &'static str,
@@ -53,18 +53,6 @@ const CHANGED_SINCE_PIN: &[ChangedSincePin] = &[
         name: "iroha_data_model::nexus::staking::PublicLaneValidatorStatus",
         reached_by: iroha_schema::MetaMap::contains_key::<
             iroha_data_model::nexus::PublicLaneValidatorStatus,
-        >,
-    },
-    ChangedSincePin {
-        // Variants MlDsa87 (c4fcdb2710) and AigisSig2Sm3 (0c4b976d5e).
-        name: "iroha_crypto::algorithm::Algorithm",
-        reached_by: iroha_schema::MetaMap::contains_key::<iroha_crypto::Algorithm>,
-    },
-    ChangedSincePin {
-        // Its count became a `NonZeroU32` (51ca3d92fe).
-        name: "iroha_data_model::asset::definition::MintabilityTokens",
-        reached_by: iroha_schema::MetaMap::contains_key::<
-            iroha_data_model::asset::definition::MintabilityTokens,
         >,
     },
 ];

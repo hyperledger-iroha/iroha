@@ -30,8 +30,9 @@ public sealed class AccountAddressRustParityTests
         var publicKey = VectorPublicKey("V4");
         var address = AccountAddress.FromPublicKey(publicKey, CurveId.MlDsa87);
 
-        Assert.Equal("ml-dsa-87", address.Algorithm);
         Assert.Equal(CurveId.MlDsa87, address.CurveIdentifier);
+        Assert.Equal("ml-dsa-87", AccountIdCommitment.AlgorithmName(address.CurveIdentifier!.Value));
+        Assert.Equal(VectorId("V4"), address);
         var literal = address.ToI105();
         Assert.Equal(address, AccountAddress.Parse(literal));
     }
@@ -57,7 +58,8 @@ public sealed class AccountAddressRustParityTests
     [InlineData(4242)]
     public void NumericSentinelIsReadWhenThePayloadStartsWithADigit(int discriminant)
     {
-        var address = AccountAddress.FromPublicKey(VectorPublicKey("V2"), CurveId.Secp256k1);
+        // A protocol ID's payload always starts with the digit symbol `2` (section 2.4).
+        var address = VectorId("V7");
         var literal = address.ToI105((ushort)discriminant);
         var sentinel = $"n{discriminant}";
         Assert.StartsWith(sentinel, literal, StringComparison.Ordinal);
@@ -73,22 +75,6 @@ public sealed class AccountAddressRustParityTests
         Assert.EndsWith($"found {discriminant}", exception.Message, StringComparison.Ordinal);
     }
 
-    [Fact]
-    public void LiteralWithTwoChecksumReadingsIsReadUnderTheOneThatParses()
-    {
-        // Under n4 the payload decodes to 0x00 followed by this account with a matching checksum;
-        // the header byte 0x00 does not parse, so Rust reads chain 41.
-        const string literal = "n412QHHｴﾐeUVGﾎQBXﾃ8cｼiﾉﾏｳｸﾊabvｷﾈJﾀ2ﾀxﾙﾆVNDﾂ6ｹtM28FD3Q";
-        var account = Convert.FromHexString("02000421" + "02c540b8a4eeaa3c32a3240bf42617e5befbf2be970929823b65b72864062fde88");
-
-        var address = AccountAddress.Parse(literal);
-
-        Assert.Equal(account, address.CanonicalBytes());
-        Assert.Equal(literal, address.ToI105(41));
-        var exception = Assert.Throws<AccountAddressException>(() => AccountAddress.Parse(literal, 4));
-        Assert.Equal(AccountAddressErrorCode.UnexpectedNetworkPrefix, exception.Code);
-    }
-
     [Theory]
     [InlineData("n05")]
     [InlineData("n0")]
@@ -98,7 +84,7 @@ public sealed class AccountAddressRustParityTests
     [InlineData("n123456")]
     public void SentinelThatIsNotCanonicalIsRefused(string sentinel)
     {
-        var address = AccountAddress.FromPublicKey(VectorPublicKey("V2"), CurveId.Secp256k1);
+        var address = VectorId("V2");
         var literal = sentinel + address.ToI105(5)[2..];
 
         Assert.Throws<AccountAddressException>(() => AccountAddress.Parse(literal));
@@ -111,6 +97,14 @@ public sealed class AccountAddressRustParityTests
         Assert.NotNull(directory);
         return JsonDocument.Parse(File.ReadAllBytes(
             Path.Combine(directory.FullName, "fixtures/account/id_commitment_vectors.json")));
+    }
+
+    private static AccountAddress VectorId(string caseId)
+    {
+        using var vectors = LoadCommitmentVectors();
+        var vector = vectors.RootElement.GetProperty("positive").EnumerateArray()
+            .Single(entry => entry.GetProperty("case_id").GetString() == caseId);
+        return AccountAddress.FromCanonicalHex(vector.GetProperty("canonical_hex").GetString()!);
     }
 
     private static byte[] VectorPublicKey(string caseId)

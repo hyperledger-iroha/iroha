@@ -22,7 +22,6 @@ from .address import (
     AccountAddressError,
     CurveId,
     MultisigMember,
-    MultisigControllerPayload,
 )
 from .numeric_v1 import (
     INT_MAX,
@@ -460,6 +459,8 @@ from .connect import (
     encapsulate_connect_keys,
     decapsulate_connect_keys,
     build_connect_approve_preimage,
+    encode_connect_account_public_key,
+    decode_connect_account_public_key,
     create_connect_session_preview,
     bootstrap_connect_preview_session,
     parse_connect_uri,
@@ -564,7 +565,6 @@ _BASE_EXPORTS = [
     "AccountAddressError",
     "CurveId",
     "MultisigMember",
-    "MultisigControllerPayload",
     "CREATE_KAIGI_WIRE_ID_V1",
     "END_KAIGI_WIRE_ID_V1",
     "JOIN_KAIGI_WIRE_ID_V1",
@@ -925,6 +925,8 @@ _BASE_EXPORTS = [
     "encapsulate_connect_keys",
     "decapsulate_connect_keys",
     "build_connect_approve_preimage",
+    "encode_connect_account_public_key",
+    "decode_connect_account_public_key",
     "ConnectKeyPair",
     "PrivacyMode",
     "PrivacyHandshakeFailureReason",

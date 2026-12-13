@@ -400,6 +400,8 @@ mod app_routed_read_http_admission_tests {
             value["account_id"].as_str(),
             Some(account.to_string().as_str())
         );
+        // The handler reads the committed State: this account has no record.
+        assert_eq!(value["controller"], norito::json!({ "status": "absent" }));
         assert!(app.query_fanout_inflight.available_bytes() < before);
         drop(bytes);
         assert_eq!(app.query_fanout_inflight.available_bytes(), before);

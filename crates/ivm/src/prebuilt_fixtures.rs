@@ -275,10 +275,12 @@ mod tests {
     #[test]
     fn raw_trigger_program_is_the_anchor_trigger_artifact_and_runs() {
         let program = build_raw_trigger_program();
-        // The anchor's `artifact_v1_1_mode03_vlen8_cycles1000_abi1.to`, byte for byte.
+        // The anchor's `artifact_v1_1_mode03_vlen8_cycles1000_abi1.to`, byte for byte except
+        // the header's ABI hash, which the account-ID commitment cutover moved
+        // (`specs/account_id_commitment.md` §6.6).
         let anchor = [
-            "49564d0001010308e803000000000000017531b45dd9d79aabc3a0f64ab30a05",
-            "3af847dfe248078cff839ab2e14e3261a7020103010504060208070905020101",
+            "49564d0001010308e803000000000000019efc1799b241b87b11ae2a8670a13a",
+            "e62ae56fefb47efdb3dd51c1c553963623020103010504060208070905020101",
             "40000f0f0100000049",
         ]
         .concat();

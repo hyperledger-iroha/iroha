@@ -142,8 +142,10 @@ def rotate (c : Crypto) (a : AccountId) (e : Nat) (payload : Governance) (pad : 
   let cur ← expect (s.base.governance g.key) .notFound
   let pool ← expect (s.base.pools g.key) .notFound
   let next ← expect (rotationBody c s.base e g cur pool) .policy
-  require (exactRetry cur g pool || covered s cur) .policy
-  setFam (← expect (publish s next g pad (exactRetry cur g pool)) .policy)
+  -- The original planner's retry branch compares only the replacement.
+  let retry := exactRetry cur g pool
+  require (if retry then cur.prior.getLast?.map Revision.digest == some e else covered s cur) .policy
+  setFam (← expect (publish s next g pad retry) .policy)
 
 theorem rotate_ok (c a e g pad w w') :
     (rotate c a e g pad).run w = .ok ((), w') ↔
@@ -153,7 +155,8 @@ theorem rotate_ok (c a e g pad w w') :
       ∃ cur, w.fam.base.governance g.key = some cur ∧
       ∃ pool, w.fam.base.pools g.key = some pool ∧
       ∃ next, rotationBody c w.fam.base e {g with prior := []} cur pool = some next ∧
-      (exactRetry cur {g with prior := []} pool || covered w.fam cur) = true ∧
+      (if exactRetry cur {g with prior := []} pool then
+        cur.prior.getLast?.map Revision.digest == some e else covered w.fam cur) = true ∧
       ∃ out, publish w.fam next {g with prior := []} pad
         (exactRetry cur {g with prior := []} pool) = some out ∧ w' = {w with fam := out} := by
   isi_ok [rotate, governed_ok, checkAll_ok]
@@ -170,13 +173,15 @@ theorem rotate_idempotent (h : (rotate c a e g pad).run w = .ok ((), w'))
     (current : w.fam.base.governance g.key = some cur)
     (head : w.fam.base.pools g.key = some pool)
     (retry : exactRetry cur {g with prior := []} pool = true) :
-    w' = w ∧ w.fam.rows (g.key, g.current.number) = some ⟨g.current, pad⟩ := by
-  obtain ⟨_, _, _, _, hc, _, hp, _, _, _, out, pub, rfl⟩ := (rotate_ok ..).1 h
+    w' = w ∧ w.fam.rows (g.key, g.current.number) = some ⟨g.current, pad⟩ ∧
+    cur.prior.getLast?.map Revision.digest = some e := by
+  obtain ⟨_, _, _, _, hc, _, hp, _, _, prior, out, pub, rfl⟩ := (rotate_ok ..).1 h
   cases Option.some.inj (current.symm.trans hc)
   cases Option.some.inj (head.symm.trans hp)
+  simp only [retry, ↓reduceIte, beq_iff_eq] at prior
   rw [retry] at pub
   obtain ⟨rfl, row⟩ := publish_idempotent pub
-  exact ⟨rfl, row⟩
+  exact ⟨rfl, row, prior⟩
 
 theorem rotate_applied (h : (rotate c a e g pad).run w = .ok ((), w'))
     (current : w.fam.base.governance g.key = some cur)
@@ -212,7 +217,7 @@ theorem rotate_archive (h : (rotate c a e g pad).run w = .ok ((), w'))
   obtain ⟨_, _, _, _, hc, _, hp, _, _, coverage, _⟩ := (rotate_ok ..).1 h
   cases Option.some.inj (current.symm.trans hc)
   cases Option.some.inj (head.symm.trans hp)
-  simp only [fresh, Bool.false_or] at coverage
+  simp only [fresh, Bool.false_eq_true, ↓reduceIte] at coverage
   have found := List.all_eq_true.mp coverage cur.current (by simp)
   simp only [Option.any_eq_true, beq_iff_eq] at found
   obtain ⟨⟨r, old⟩, hr, rfl⟩ := found

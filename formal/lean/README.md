@@ -38,6 +38,7 @@ The [padding model](Iroha/Isi/Privacy/SettlementPadding.lean) covers the two
 governed successor instructions. For each handler, an applied transition
 requires the executing height's mask to permit the newly recorded class.
 An exact retry preserves the entire state and requires the original class.
+A rotation retry also requires the digest of the immediately preceding revision.
 Rotation preserves every earlier row, including the replaced revision and
 its class. The model checks the selection result and assumes correct
 resolution of the selection and mask from authenticated block-start state.

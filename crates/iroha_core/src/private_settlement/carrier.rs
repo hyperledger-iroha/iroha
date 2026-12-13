@@ -233,9 +233,8 @@ pub fn signed_private_settlement_carrier_binding_v1(
     };
     if transaction.signature_count()
         > iroha_data_model::privacy::PRIVATE_SETTLEMENT_MAX_CARRIER_SIGNERS_V1
-        || iroha_data_model::privacy::validate_private_settlement_sponsor_v1(&manifest.sponsor)
-            .is_err()
-        || transaction.authority() != &manifest.sponsor
+        || manifest.validate_sponsor().is_err()
+        || transaction.authority() != manifest.sponsor()
         || transaction.fee_payment_intent() != &manifest.public_fee_intent
     {
         return Err(not_permitted());
@@ -316,10 +315,37 @@ mod tests {
     use crate::private_settlement::coordinator::tests::certified_commit_bundle_fixture;
     use iroha_crypto::{Algorithm, HashOf, KeyPair};
     use iroha_data_model::{
-        NetworkId, account::AccountId, block::BlockHeader, nexus::AtomicPrivateSettlementV1,
+        NetworkId,
+        account::{AccountId, MultisigPolicy},
+        block::BlockHeader,
+        nexus::AtomicPrivateSettlementV1,
         transaction::TransactionBuilder,
     };
     use std::num::{NonZeroU32, NonZeroU64};
+
+    /// `manifest` with another sponsor and carried policy. `AtomicPrivateSettlementV1::new` is
+    /// the only way to set the pair, always together (`specs/account_id_commitment.md` section
+    /// 6.2); the caller recomputes the bundle ID.
+    fn with_sponsor(
+        manifest: &AtomicPrivateSettlementV1,
+        sponsor: AccountId,
+        sponsor_policy: Option<MultisigPolicy>,
+    ) -> AtomicPrivateSettlementV1 {
+        AtomicPrivateSettlementV1::new(
+            manifest.version,
+            manifest.network_id,
+            manifest.bundle_id,
+            manifest.authority_context_height,
+            manifest.expiry_height,
+            sponsor,
+            sponsor_policy,
+            manifest.public_fee_intent.clone(),
+            manifest.fee_intent_digest,
+            manifest.reimbursement_terms_commitment,
+            manifest.reimbursement_leg_ordinal,
+            manifest.legs.clone(),
+        )
+    }
 
     fn original_carrier_instructions(
         bundle: &PrivateSettlementCommitBundleV1,
@@ -357,7 +383,7 @@ mod tests {
         for instruction in original_carrier_instructions(&bundle) {
             let signed = TransactionBuilder::new(
                 bundle.manifest.network_id,
-                bundle.manifest.sponsor.clone(),
+                bundle.manifest.sponsor().clone(),
                 bundle.manifest.public_fee_intent.clone(),
             )
             .with_instructions([instruction])
@@ -400,7 +426,7 @@ mod tests {
         use iroha_data_model::{Registrable as _, account::Account};
         let (bundle, sponsor) = certified_commit_bundle_fixture();
         for instruction in original_carrier_instructions(&bundle) {
-            let authority = bundle.manifest.sponsor.clone();
+            let authority = bundle.manifest.sponsor().clone();
             let world = World::with([], [Account::new(authority.clone()).build(&authority)], []);
             let mut config = TestChainConfig::new(world, 0);
             config.genesis_key = sponsor.clone();
@@ -417,8 +443,7 @@ mod tests {
     #[test]
     fn original_multisig_roster_keeps_sixteen_signer_boundary_and_refuses_seventeen() {
         use iroha_data_model::{
-            account::{MultisigMember, MultisigPolicy},
-            nexus::PrivateSettlementAbortReasonV1,
+            account::MultisigMember, nexus::PrivateSettlementAbortReasonV1,
             privacy::PRIVATE_SETTLEMENT_MAX_CARRIER_SIGNERS_V1,
         };
         let (bundle, _) = certified_commit_bundle_fixture();
@@ -438,9 +463,31 @@ mod tests {
         )
         .unwrap();
         let sponsor = AccountId::new_multisig(policy.clone());
-        let mut manifest = bundle.manifest;
-        manifest.sponsor = sponsor.clone();
+        let mut manifest = with_sponsor(&bundle.manifest, sponsor.clone(), Some(policy.clone()));
         manifest.bundle_id = manifest.computed_bundle_id().unwrap();
+        // The manifest's carried policy must bind the sponsor before any signature counts.
+        let mut unbound = with_sponsor(&manifest, sponsor.clone(), None);
+        unbound.bundle_id = unbound.computed_bundle_id().unwrap();
+        let unbound_carrier = TransactionBuilder::new(
+            unbound.network_id,
+            sponsor.clone(),
+            unbound.public_fee_intent.clone(),
+        )
+        .with_instructions([AbortAtomicPrivateSettlementV1::new(
+            unbound,
+            PrivateSettlementAbortReasonV1::Expired,
+        )])
+        .sign_multisig_with_policy(
+            &policy,
+            keys[..PRIVATE_SETTLEMENT_MAX_CARRIER_SIGNERS_V1]
+                .iter()
+                .map(iroha_crypto::KeyPair::private_key),
+        );
+        unbound_carrier.verify_signature().unwrap();
+        assert!(matches!(
+            signed_private_settlement_carrier_binding_v1(&unbound_carrier),
+            Err(ValidationFail::NotPermitted(_))
+        ));
         for count in [
             PRIVATE_SETTLEMENT_MAX_CARRIER_SIGNERS_V1,
             PRIVATE_SETTLEMENT_MAX_CARRIER_SIGNERS_V1 + 1,
@@ -508,7 +555,7 @@ mod tests {
         .expect("fixture instruction length fits u64");
         let mut builder = TransactionBuilder::new(
             bundle.manifest.network_id,
-            bundle.manifest.sponsor.clone(),
+            bundle.manifest.sponsor().clone(),
             bundle.manifest.public_fee_intent.clone(),
         )
         .with_instructions([instruction.clone()]);
@@ -564,7 +611,7 @@ mod tests {
         let instruction = RegisterAtomicPrivateSettlementPrepareV1::new(barrier.clone());
         let transaction = TransactionBuilder::new(
             barrier.manifest.network_id,
-            barrier.manifest.sponsor.clone(),
+            barrier.manifest.sponsor().clone(),
             barrier.manifest.public_fee_intent.clone(),
         )
         .with_instructions([instruction.clone()])
@@ -602,7 +649,7 @@ mod tests {
         }
         let mut finalize = TransactionBuilder::new(
             bundle.manifest.network_id,
-            bundle.manifest.sponsor.clone(),
+            bundle.manifest.sponsor().clone(),
             bundle.manifest.public_fee_intent.clone(),
         )
         .with_metadata(metadata)
@@ -613,7 +660,8 @@ mod tests {
         actual_finalize.verify_signature().unwrap();
         assert_eq!(
             required,
-            norito::encode_canonical(&actual_finalize).unwrap().len() as u64 + 16 * 17_085,
+            norito::encode_canonical(&actual_finalize).unwrap().len() as u64
+                + 16 * iroha_data_model::parameter::system::resource_coherence::MAX_TRANSACTION_SIGNER_BYTES,
             "reserve all ML-DSA-87 signer slots exactly once"
         );
         assert_eq!(
@@ -653,7 +701,7 @@ mod tests {
         let sign = |carrier: RegisterAtomicPrivateSettlementPrepareV1| {
             TransactionBuilder::new(
                 barrier.manifest.network_id,
-                barrier.manifest.sponsor.clone(),
+                barrier.manifest.sponsor().clone(),
                 barrier.manifest.public_fee_intent.clone(),
             )
             .with_instructions([carrier])
@@ -674,7 +722,7 @@ mod tests {
         );
         let row = |ticket: u8| PrivateSettlementAccountRowV1 {
             ticket: [ticket; 32],
-            bucket: AssetId::new(definition.clone(), barrier.manifest.sponsor.clone()),
+            bucket: AssetId::new(definition.clone(), barrier.manifest.sponsor().clone()),
             atomic_scale: 0,
             quantity: Quantity::from(1_u32),
         };
@@ -705,7 +753,7 @@ mod tests {
         );
         let transaction = TransactionBuilder::new(
             manifest.network_id,
-            manifest.sponsor.clone(),
+            manifest.sponsor().clone(),
             manifest.public_fee_intent.clone(),
         )
         .with_instructions([instruction.clone()])
@@ -759,7 +807,7 @@ mod tests {
         ];
         let transaction = TransactionBuilder::new(
             manifest.network_id,
-            manifest.sponsor,
+            manifest.sponsor().clone(),
             manifest.public_fee_intent,
         )
         .with_instructions(instructions)
@@ -798,7 +846,7 @@ mod tests {
 
         let wrong_fee = TransactionBuilder::new(
             manifest.network_id,
-            manifest.sponsor,
+            manifest.sponsor().clone(),
             FeePaymentIntent::authority(Vec::new(), NonZeroU64::new(1)),
         )
         .with_instructions([instruction])
@@ -813,28 +861,26 @@ mod tests {
     fn commit_bundle_digest_is_domain_separated_and_deterministic() {
         let bundle = PrivateSettlementCommitBundleV1 {
             version: 1,
-            manifest: AtomicPrivateSettlementV1 {
-                version: 1,
-                network_id: NetworkId::from_genesis_hash(
-                    HashOf::<BlockHeader>::from_untyped_unchecked(Hash::new(b"network")),
-                ),
-                bundle_id: Hash::new(b"invalid-fixture-bundle"),
-                authority_context_height: 1,
-                expiry_height: 2,
-                sponsor: AccountId::new(
+            manifest: AtomicPrivateSettlementV1::new(
+                1,
+                NetworkId::from_genesis_hash(HashOf::<BlockHeader>::from_untyped_unchecked(
+                    Hash::new(b"network"),
+                )),
+                Hash::new(b"invalid-fixture-bundle"),
+                1,
+                2,
+                AccountId::new(
                     KeyPair::from_seed(vec![0x51; 32], Algorithm::Ed25519)
                         .public_key()
                         .clone(),
                 ),
-                public_fee_intent: iroha_data_model::transaction::FeePaymentIntent::authority(
-                    Vec::new(),
-                    None,
-                ),
-                fee_intent_digest: Hash::new(b"fee"),
-                reimbursement_terms_commitment: Hash::new(b"reimbursement"),
-                reimbursement_leg_ordinal: 0,
-                legs: Vec::new(),
-            },
+                None,
+                iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
+                Hash::new(b"fee"),
+                Hash::new(b"reimbursement"),
+                0,
+                Vec::new(),
+            ),
             authority_catalog:
                 iroha_data_model::nexus::PrivateSettlementAuthorityCatalogV1::default(),
             legs: Vec::new(),

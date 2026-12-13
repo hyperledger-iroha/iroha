@@ -523,7 +523,11 @@ mod signature_custody {
         namespace: MusubiNamespaceBindingV1,
     }
 
-    fn fixtures(owner: AccountId, keys: &[KeyPair]) -> Fixtures {
+    fn fixtures(
+        owner: AccountId,
+        keys: &[KeyPair],
+        signer_policy: Option<MultisigPolicy>,
+    ) -> Fixtures {
         let network_id = NetworkId::from_genesis_hash(
             HashOf::<BlockHeader>::from_untyped_unchecked(Hash::new([0x23; 32])),
         );
@@ -559,20 +563,22 @@ mod signature_custody {
             version: 1,
             binding: provider_binding,
         };
-        let mut provider = MusubiProviderBundleVerificationAttestationV1 {
-            approvals: keys
-                .iter()
-                .map(|key| MusubiProviderBundleVerificationApprovalV1 {
-                    public_key: key.public_key().clone(),
-                    signature: SignatureOf::try_from_hash(
-                        key.private_key(),
-                        provider_payload.signing_hash(),
-                    )
-                    .unwrap(),
-                })
-                .collect(),
-            payload: provider_payload,
-        };
+        let approvals = keys
+            .iter()
+            .map(|key| MusubiProviderBundleVerificationApprovalV1 {
+                public_key: key.public_key().clone(),
+                signature: SignatureOf::try_from_hash(
+                    key.private_key(),
+                    provider_payload.signing_hash(),
+                )
+                .unwrap(),
+            })
+            .collect();
+        let mut provider = MusubiProviderBundleVerificationAttestationV1::new(
+            provider_payload,
+            approvals,
+            signer_policy.clone(),
+        );
         provider
             .approvals
             .sort_by(|a, b| a.public_key.cmp(&b.public_key));
@@ -592,20 +598,19 @@ mod signature_custody {
                 nonce: [0x35; 32],
             },
         };
-        let mut ingress = MusubiSeedIngressReceiptV1 {
-            approvals: keys
-                .iter()
-                .map(|key| MusubiSeedIngressReceiptApprovalV1 {
-                    public_key: key.public_key().clone(),
-                    signature: SignatureOf::try_from_hash(
-                        key.private_key(),
-                        ingress_payload.signing_hash(),
-                    )
-                    .unwrap(),
-                })
-                .collect(),
-            payload: ingress_payload,
-        };
+        let approvals = keys
+            .iter()
+            .map(|key| MusubiSeedIngressReceiptApprovalV1 {
+                public_key: key.public_key().clone(),
+                signature: SignatureOf::try_from_hash(
+                    key.private_key(),
+                    ingress_payload.signing_hash(),
+                )
+                .unwrap(),
+            })
+            .collect();
+        let mut ingress =
+            MusubiSeedIngressReceiptV1::new(ingress_payload, approvals, signer_policy.clone());
         ingress
             .approvals
             .sort_by(|a, b| a.public_key.cmp(&b.public_key));
@@ -623,20 +628,19 @@ mod signature_custody {
             delegate: owner,
             expires_at_height: 100,
         };
-        let mut delegation = MusubiNamespaceDelegationV1 {
-            approvals: keys
-                .iter()
-                .map(|key| MusubiNamespaceDelegationApprovalV1 {
-                    public_key: key.public_key().clone(),
-                    signature: SignatureOf::try_from_hash(
-                        key.private_key(),
-                        delegation_payload.signing_hash(),
-                    )
-                    .unwrap(),
-                })
-                .collect(),
-            payload: delegation_payload,
-        };
+        let approvals = keys
+            .iter()
+            .map(|key| MusubiNamespaceDelegationApprovalV1 {
+                public_key: key.public_key().clone(),
+                signature: SignatureOf::try_from_hash(
+                    key.private_key(),
+                    delegation_payload.signing_hash(),
+                )
+                .unwrap(),
+            })
+            .collect();
+        let mut delegation =
+            MusubiNamespaceDelegationV1::new(delegation_payload, approvals, signer_policy);
         delegation
             .approvals
             .sort_by(|a, b| a.public_key.cmp(&b.public_key));
@@ -687,7 +691,7 @@ mod signature_custody {
     #[test]
     fn mldsa87_approval_exceeds_the_musubi_v1_signature_bound() {
         let pair = KeyPair::try_from_seed(vec![0x87; 32], Algorithm::MlDsa87).unwrap();
-        let fixture = fixtures(AccountId::new(pair.public_key().clone()), &[pair]);
+        let fixture = fixtures(AccountId::new(pair.public_key().clone()), &[pair], None);
         assert_measured(
             &fixture,
             [Err("Musubi approval signature payload length is invalid"); 3],
@@ -698,7 +702,7 @@ mod signature_custody {
     fn every_shipping_algorithm_uses_uncached_borrowed_musubi_signature_validation() {
         for algorithm in algorithms() {
             let pair = KeyPair::try_from_seed(vec![algorithm as u8 + 0x31; 32], algorithm).unwrap();
-            let fixture = fixtures(AccountId::new(pair.public_key().clone()), &[pair]);
+            let fixture = fixtures(AccountId::new(pair.public_key().clone()), &[pair], None);
             // Construct and sign off-thread. The measured thread has never
             // parsed a key or populated an ordinary positive-verdict cache.
             std::thread::spawn(move || {
@@ -758,16 +762,15 @@ mod signature_custody {
             .into_iter()
             .map(|seed| KeyPair::try_from_seed(vec![seed; 32], Algorithm::Ed25519).unwrap())
             .collect();
-        let owner = AccountId::new_multisig(
-            MultisigPolicy::new(
-                2,
-                keys.iter()
-                    .map(|k| MultisigMember::new(k.public_key().clone(), 1).unwrap())
-                    .collect(),
-            )
-            .unwrap(),
-        );
-        let mut f = fixtures(owner, &keys);
+        let policy = MultisigPolicy::new(
+            2,
+            keys.iter()
+                .map(|k| MultisigMember::new(k.public_key().clone(), 1).unwrap())
+                .collect(),
+        )
+        .unwrap();
+        let owner = AccountId::new_multisig(policy.clone());
+        let mut f = fixtures(owner, &keys, Some(policy));
         assert_measured(&f, [Ok(()); 3]);
         f.provider.approvals.pop();
         f.ingress.approvals.pop();

@@ -115,7 +115,10 @@ fn native_pair_comparison_funds_both_exact_outputs_and_preserves_wire_order() {
         assert_eq!(pool.reserved_bytes(), 1);
     }
     drop(blocker);
-    assert_eq!(Evidence::from_native_in(&reversed, &pool).unwrap(), proof);
+    let frame = Evidence::from_native_in(&reversed, &pool).unwrap();
+    assert_eq!(frame.as_slice(), proof.native_frame());
+    assert_eq!(pool.reserved_bytes(), proof.native_frame().len());
+    drop(frame);
     assert_eq!(
         Evidence::decode_native_frame_in(proof.native_frame(), &pool).unwrap(),
         ordered
@@ -126,6 +129,155 @@ fn native_pair_comparison_funds_both_exact_outputs_and_preserves_wire_order() {
     ));
     assert_eq!(pool.peak_reserved_bytes(), left + right);
     assert_eq!(pool.reserved_bytes(), 0);
+}
+
+#[test]
+fn single_observation_funds_the_exact_final_wire_and_refunds_on_drop() {
+    use iroha_sumeragi::message::Defect;
+
+    let native = NativeEvidence::InvalidProposal {
+        proposal: Box::new(proposal(3)),
+        defect: Defect::MissingParentQc,
+    };
+    let original = native.encode().unwrap();
+    let size = original.len();
+    let pool = AllocationBudget::new(size);
+    let other = AllocationBudget::new(size);
+    let occupied = pool.try_reserve_bytes(1).unwrap();
+    assert!(matches!(
+        Evidence::from_native_in(&native, &pool),
+        Err(EvidenceFrameError::Admission(AllocationRefusal::Capacity {
+            requested_bytes, reserved_bytes: 1, release, ..
+        })) if requested_bytes == size && pool.is_source_of(&release)
+    ));
+    assert_eq!(pool.reserved_bytes(), 1);
+    drop(occupied);
+
+    let limits = norito::DecodeLimits::new(usize::MAX, usize::MAX, usize::MAX, size - 1, 64);
+    let refused =
+        norito::with_decode_limits_scope(limits, || Evidence::from_native_in(&native, &pool));
+    assert!(matches!(
+        refused,
+        Err(EvidenceFrameError::Codec(CodecError::Resource(original)))
+            if original.resource_error() == (norito::core::DecodeResourceError::TotalAllocationExceeded {
+                attempted: size as u64, limit: (size - 1) as u64
+            })
+    ));
+    assert_eq!(pool.reserved_bytes(), 0);
+    assert_eq!(pool.peak_reserved_bytes(), 1);
+    let frame = Evidence::from_native_in(&native, &pool).unwrap();
+    assert!(frame.belongs_to(&pool));
+    assert!(!frame.belongs_to(&other));
+    assert_eq!(frame.as_slice(), original);
+    assert_eq!(pool.reserved_bytes(), size);
+    assert_eq!(pool.peak_reserved_bytes(), size);
+    let address = frame.as_slice().as_ptr();
+    let moved = frame;
+    assert_eq!(moved.as_slice().as_ptr(), address);
+    assert_eq!(
+        Evidence::decode_native_frame(moved.as_slice()).unwrap(),
+        native
+    );
+    assert!(format!("{moved:?}").contains(&format!("bytes: {size}")));
+    drop(moved);
+    assert_eq!(pool.reserved_bytes(), 0);
+}
+
+fn proposal(byte: u8) -> iroha_sumeragi::message::Proposal {
+    use iroha_sumeragi::{
+        message::{BlockHeader, Proposal},
+        types::ControlWitness,
+    };
+
+    let NativeEvidence::VoteEquivocation(vote, _) = native() else {
+        unreachable!()
+    };
+    Proposal {
+        instance: vote.instance,
+        height: vote.height,
+        view: 0,
+        header: BlockHeader {
+            instance: vote.instance,
+            epoch: vote.epoch,
+            height: vote.height,
+            origin_view: 0,
+            parent_hash: Hash32([7; 32]),
+            parent_result: Hash32([8; 32]),
+            payload_hash: Hash32([byte; 32]),
+            availability_digest: Hash32([10; 32]),
+            payload_len: 1,
+            proposer: vote.signer,
+            skipped_leaders: Vec::new(),
+            control_witness: ControlWitness::empty(),
+        },
+        justify: None,
+        parent_qc: None,
+        sig: vote.sig,
+    }
+}
+
+#[test]
+fn nested_pairs_preserve_each_exact_canonical_wire_in_both_orders() {
+    use iroha_sumeragi::{
+        message::{Qc, TimeoutVote},
+        types::{AggregateSignature, Bitmap},
+    };
+
+    let NativeEvidence::VoteEquivocation(first, second) = native() else {
+        unreachable!()
+    };
+    let qc = |vote: Vote| Qc {
+        kind: vote.kind,
+        instance: vote.instance,
+        epoch: vote.epoch,
+        height: vote.height,
+        view: vote.view,
+        block_hash: vote.block_hash,
+        result: vote.result,
+        signers: Bitmap::from_indices(4, [1, 2, 3]).unwrap(),
+        agg_sig: AggregateSignature([17; SIGNATURE_LEN]),
+    };
+    let timeout = |high_pqc| {
+        Box::new(TimeoutVote {
+            instance: first.instance,
+            epoch: first.epoch,
+            height: first.height,
+            view: first.view,
+            high_pqc,
+            signer: first.signer,
+            sig: first.sig,
+        })
+    };
+    let pool = AllocationBudget::new(MAX_EVIDENCE_FRAME_BYTES);
+    for (pair, reversed) in [
+        (
+            NativeEvidence::ProposalEquivocation(Box::new(proposal(1)), Box::new(proposal(2))),
+            NativeEvidence::ProposalEquivocation(Box::new(proposal(2)), Box::new(proposal(1))),
+        ),
+        (
+            NativeEvidence::TimeoutEquivocation(timeout(None), timeout(Some(qc(first)))),
+            NativeEvidence::TimeoutEquivocation(timeout(Some(qc(first))), timeout(None)),
+        ),
+        (
+            NativeEvidence::ConflictingCertificates(qc(first), qc(second)),
+            NativeEvidence::ConflictingCertificates(qc(second), qc(first)),
+        ),
+    ] {
+        let expected = Evidence::from_native(&pair).unwrap();
+        let canonical = expected.decode_native().unwrap();
+        assert!(canonical == pair || canonical == reversed);
+        assert_eq!(canonical.encode().unwrap(), expected.native_frame());
+        for input in [&pair, &reversed] {
+            let frame = Evidence::from_native_in(input, &pool).unwrap();
+            assert_eq!(frame.as_slice(), expected.native_frame());
+            assert_eq!(pool.reserved_bytes(), frame.as_slice().len());
+            assert_eq!(
+                Evidence::decode_native_frame_in(frame.as_slice(), &pool).unwrap(),
+                canonical
+            );
+        }
+        assert_eq!(pool.reserved_bytes(), 0);
+    }
 }
 
 #[test]

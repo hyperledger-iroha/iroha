@@ -7,6 +7,8 @@ import {
 } from "./crypto.js";
 import { ToriiClient } from "./toriiClient.js";
 import { isIdempotentSubmissionRejection } from "./toriiErrors.js";
+import { authorityWitnessJson, singleAuthorityWitness } from "./authorityWitness.js";
+import { CRYPTO_ALGORITHMS } from "./cryptoAlgorithms.js";
 import {
   _createNoritoInstructionApi,
   exactFinalizeElectionTallyJson,
@@ -1165,10 +1167,25 @@ export async function quoteAndSignTransaction(client, input, options = {}) {
     accountId: draftInput.authority,
     privateKey,
   };
+  // The signed transaction carries the signer's single-key witness; the quote
+  // bills those bytes (specs/account_id_commitment.md section 5.8).
+  const signerAlgorithm = normalizePrivateKeyAlgorithm(
+    privateKeyAlgorithm,
+    "input.privateKeyAlgorithm",
+    CRYPTO_ALGORITHMS.ED25519,
+  );
+  const authorityWitness = authorityWitnessJson(singleAuthorityWitness(
+    signerAlgorithm,
+    transactionContext(this).crypto.publicKeyFromPrivate(
+      toBuffer(privateKey, "input.privateKey"),
+      { algorithm: signerAlgorithm },
+    ),
+  ));
   const quote = ToriiClient._validateFeeQuoteForDraft(
     draft,
     await client.quoteFees(draft, {
       canonicalAuth,
+      authorityWitness,
       signal: options.signal,
     }),
     "quoteAndSignTransaction fee quote",
@@ -1320,29 +1337,28 @@ export function feePaymentFromQuote(quote, options = {}) {
 /**
  * Build an unsigned payload for an external wallet whose key the caller does not hold.
  *
- * Torii quotes only payloads whose authority signs the quote request, and
- * admission only requires each computed fee charge to be covered by a signed
- * limit of the same kind and asset whose maximum is at least the computed
- * amount (only the computed amount is debited). This quotes an otherwise
- * identical payload authored by `options.canonicalAuth.accountId`, keeps every
- * quoted charge kind and asset, multiplies each maximum by
- * `options.feeLimitMarginBps / 10000` (default 20000, i.e. 2x, rounded up) and
- * builds the wallet-authored payload with those limits and the quoted gas
- * bound. The wallet signs `signingHash`; pass its signature to
- * {@link finalizeSignedTransaction}. The wallet account pays the fee.
+ * Authenticate the quote as the wallet, using its registered off-chain signing
+ * key when applicable. The wallet's transaction witness must bind the draft
+ * authority. Scale the quoted maxima by feeLimitMarginBps / 10000 (default
+ * 20000, rounded up) before asking the wallet to sign signingHash.
  *
  * @param {ToriiClient} client
- * @param {object} input {@link buildTransactionPayload} fields; `authority` is the wallet account
- * @param {{canonicalAuth: {accountId: string, privateKey: ArrayBufferView | ArrayBuffer | Buffer}, feeLimitMarginBps?: number, signal?: AbortSignal}} options
+ * @param {object} input {@link buildTransactionPayload} fields with the wallet as authority
+ * @param {{canonicalAuth: object, authorityWitness: object, feeLimitMarginBps?: number, signal?: AbortSignal}} options
  * @returns {Promise<{payload: object, payloadJson: string, payloadBytes: Buffer, payloadHash: Buffer, signingHash: Buffer, feePayment: object, quote: object}>}
  */
 export async function prepareExternalSignerTransactionPayload(client, input, options = {}) {
   if (!client || typeof client.quoteFees !== "function") {
     throw new TypeError("client must provide quoteFees(payload, options)");
   }
-  const { canonicalAuth, feeLimitMarginBps = FEE_LIMIT_MARGIN_BPS_DEFAULT, signal } = options;
+  const {
+    canonicalAuth, authorityWitness, feeLimitMarginBps = FEE_LIMIT_MARGIN_BPS_DEFAULT, signal,
+  } = options;
   if (!canonicalAuth || typeof canonicalAuth !== "object") {
-    throw new TypeError("options.canonicalAuth is required to quote the service-authored twin");
+    throw new TypeError("options.canonicalAuth is required to quote the wallet payload");
+  }
+  if (authorityWitness === undefined) {
+    throw new TypeError("options.authorityWitness (the wallet's witness) is required to quote its bytes");
   }
   if (!Number.isSafeInteger(feeLimitMarginBps) || feeLimitMarginBps < 10_000) {
     throw new RangeError("options.feeLimitMarginBps must be a safe integer >= 10000");
@@ -1350,13 +1366,10 @@ export async function prepareExternalSignerTransactionPayload(client, input, opt
   if (input?.feePayment?.payer !== "authority") {
     throw new TypeError("input.feePayment must use payer authority for an external signer");
   }
-  const twin = buildTransactionPayload.call(this, {
-    ...input,
-    authority: canonicalAuth.accountId,
-  });
+  const walletDraft = buildTransactionPayload.call(this, input);
   const quote = ToriiClient._validateFeeQuoteForDraft(
-    twin,
-    await client.quoteFees(twin, { canonicalAuth, signal }),
+    walletDraft,
+    await client.quoteFees(walletDraft, { canonicalAuth, authorityWitness, signal }),
     "prepareExternalSignerTransactionPayload fee quote",
   );
   if (quote.intent?.payer !== "authority") {

@@ -43,7 +43,8 @@ composite build. Run both local unit suites with:
 Native account tests require `IROHA_NATIVE_LIBRARY_PATH` to point to the rebuilt
 host bridge directory. These local JVM tests do not qualify physical devices.
 The signed POS fixture is shared at `fixtures/sdk/pos/manifest_v1.json`; display
-fields come exclusively from its signed payload. Offline transaction previews
+fields come exclusively from its signed payload, which is verified under the
+operator key the envelope carries once that key's account is the operator. Offline transaction previews
 derive the authority from the actual signer and use an explicit synthetic
 network identity; the samples never submit those previews.
 

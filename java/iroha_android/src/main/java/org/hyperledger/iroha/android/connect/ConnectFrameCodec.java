@@ -478,10 +478,11 @@ public final class ConnectFrameCodec {
       final long sequence,
       final byte[] walletCiphertext,
       final String accountId,
+      final byte[] accountPublicKey,
       final byte[] walletSignature)
       throws ConnectProtocolException {
     return ConnectCrypto.checked(() -> org.hyperledger.iroha.sdk.connect.ConnectFrameCodec.encodeApproveFrame(
-        sessionId, sequence, walletCiphertext, accountId, walletSignature));
+        sessionId, sequence, walletCiphertext, accountId, accountPublicKey, walletSignature));
   }
 
   public static byte[] encodeRejectFrame(

@@ -10,7 +10,9 @@ import {
   validateSorafsReplicationOrderPayloadV1,
 } from "./norito.js";
 import { ensureCanonicalAccountId, normalizeAccountAliasLiteral, normalizeAccountId, normalizeAssetDefinitionId, normalizeAssetId, normalizeAssetHoldingId, normalizeRwaId } from "./normalizers.js";
-import { MultisigSpec, MultisigSpecBuilder } from "./multisig.js";
+import { MultisigSpec, MultisigSpecBuilder, parseMultisigMemberPublicKey } from "./multisig.js";
+import { AccountAddress } from "./address.js";
+import { accountIdBindsSingleKey } from "./accountId.js";
 import { normalizeSettlementId } from "./settlementId.js";
 
 
@@ -568,27 +570,47 @@ function normalizeMergeRwasPayload(value, path = "merge") {
   };
 }
 
-function normalizeMultisigSpecPayload(spec, path) {
+// The data model's `MultisigSpec` JSON: `{policy: {version: 1, threshold,
+// members: [{public_key, weight}]}, transaction_ttl_ms}`, members in the
+// policy's canonical order (specs/account_id_commitment.md section 7.3). The
+// retired `{signatories, quorum}` shape is refused.
+function normalizeMultisigSpec(spec, path) {
   if (spec instanceof MultisigSpec) {
-    return spec.toPayload();
+    return spec;
   }
   const source = assertPlainObject(spec, path);
-  const builder = new MultisigSpecBuilder();
-  const quorum = source.quorum ?? source.quorumRaw;
-  if (quorum === undefined || quorum === null) {
+  if (source.signatories !== undefined || source.quorum !== undefined) {
     fail(
-      V_CODE_INVALID_NUMERIC,
-      `${path}.quorum${TEXT_IS_REQUIRED}`,
-      `${path}.quorum`,
+      V_CODE_INVALID_OBJECT,
+      `${path} uses the retired signatories and quorum fields; give policy {version, threshold, members}`,
+      path,
     );
   }
-  builder.setQuorum(quorum);
-
-  const ttl =
-    source.transaction_ttl_ms ??
-    source.transactionTtlMs ??
-    source.transaction_ttl ??
-    source.transactionTtl;
+  const extra = Object.keys(source).filter((key) => key !== "policy" && key !== "transaction_ttl_ms");
+  if (extra.length > 0) {
+    fail(V_CODE_INVALID_OBJECT, `${path} contains unsupported fields: ${extra.join(", ")}`, path);
+  }
+  if (source.policy === undefined || source.policy === null) {
+    fail(V_CODE_INVALID_OBJECT, `${path}.policy${TEXT_IS_REQUIRED}`, `${path}.policy`);
+  }
+  const policy = assertPlainObject(source.policy, `${path}.policy`);
+  const policyExtra = Object.keys(policy).filter(
+    (key) => key !== "version" && key !== "threshold" && key !== "members",
+  );
+  if (policyExtra.length > 0) {
+    fail(
+      V_CODE_INVALID_OBJECT,
+      `${path}.policy contains unsupported fields: ${policyExtra.join(", ")}`,
+      `${path}.policy`,
+    );
+  }
+  if (policy.version !== 1) {
+    fail(V_CODE_INVALID_NUMERIC, `${path}.policy.version must be 1`, `${path}.policy.version`);
+  }
+  if (policy.threshold === undefined || policy.threshold === null) {
+    fail(V_CODE_INVALID_NUMERIC, `${path}.policy.threshold${TEXT_IS_REQUIRED}`, `${path}.policy.threshold`);
+  }
+  const ttl = source.transaction_ttl_ms;
   if (ttl === undefined || ttl === null) {
     fail(
       V_CODE_INVALID_NUMERIC,
@@ -596,25 +618,33 @@ function normalizeMultisigSpecPayload(spec, path) {
       `${path}.transaction_ttl_ms`,
     );
   }
-  builder.setTransactionTtlMs(ttl);
-
-  const rawSignatories = source.signatories ?? source.members;
-  const signatories = assertPlainObject(
-    rawSignatories,
-    `${path}.signatories`,
-  );
-  const entries = Object.entries(signatories);
-  if (entries.length === 0) {
+  if (!Array.isArray(policy.members) || policy.members.length === 0) {
     fail(
       V_CODE_INVALID_OBJECT,
-      `${path}.signatories${TEXT_MUST_CONTAIN}at least one entry`,
-      `${path}.signatories`,
+      `${path}.policy.members${TEXT_MUST_CONTAIN}at least one entry`,
+      `${path}.policy.members`,
     );
   }
-  for (const [accountId, weight] of entries) {
-    builder.addSignatory(accountId, weight);
-  }
-  return builder.build().toPayload();
+  const builder = new MultisigSpecBuilder()
+    .setThreshold(policy.threshold)
+    .setTransactionTtlMs(ttl);
+  policy.members.forEach((member, index) => {
+    const memberPath = `${path}.policy.members[${index}]`;
+    const entry = assertPlainObject(member, memberPath);
+    const memberExtra = Object.keys(entry).filter((key) => key !== "public_key" && key !== "weight");
+    if (memberExtra.length > 0) {
+      fail(V_CODE_INVALID_OBJECT, `${memberPath} contains unsupported fields: ${memberExtra.join(", ")}`, memberPath);
+    }
+    if (builder.hasMember(entry.public_key)) {
+      fail(V_CODE_INVALID_OBJECT, `${memberPath}.public_key repeats a member key`, `${memberPath}.public_key`);
+    }
+    builder.addMember(entry.public_key, entry.weight);
+  });
+  return builder.build();
+}
+
+function normalizeMultisigSpecPayload(spec, path) {
+  return normalizeMultisigSpec(spec, path).toPayload();
 }
 
 function normalizeSafeIntegerJson(value, name, { allowNegative = false } = {}) {
@@ -731,7 +761,7 @@ function normalizeMultisigExecuteTriggerOptions(options, context) {
     if (!isMultisigSignerAuthorized(normalized.multisigSpec, normalized.signerAccountId)) {
       fail(
         V_CODE_INVALID_ACCOUNT_ID,
-        `${context}.signerAccountId is not present in multisigSpec.signatories`,
+        `${context}.signerAccountId is not a member of multisigSpec.policy`,
         `${context}.${TEXT_SIGNER_ACCOUNT_ID}`,
       );
     }
@@ -3591,9 +3621,12 @@ export function buildRegisterDomainInstruction({ domainId, logo = null, metadata
 }
 
 /**
- * Build a `Register::Account` instruction payload.
+ * Build a `Register::Account` instruction payload. It reveals no controller
+ * (`controller: null`): a single-key account's key is recorded when it first
+ * signs; a multisig account registers with `buildRegisterMultisigInstruction`
+ * (specs/account_id_commitment.md section 7.3).
  * @param {{ accountId: string, metadata?: object | null }} options
- * @returns {{Register: {Account: {id: string, label: null, uaid: null, opaque_ids: [], metadata: object}}}}
+ * @returns {{Register: {Account: {id: string, controller: null, label: null, uaid: null, opaque_ids: [], metadata: object}}}}
  */
 export function buildRegisterAccountInstruction({
   accountId,
@@ -3610,6 +3643,7 @@ export function buildRegisterAccountInstruction({
     Register: {
       Account: {
         id,
+        controller: null,
         label: null,
         uaid: null,
         opaque_ids: [],
@@ -3955,7 +3989,9 @@ export function buildMultisigTriggerArgs(preset, input = {}) {
 }
 
 /**
- * Check whether a signer is present in a multisig spec.
+ * Check whether a signer's account is a member of a multisig spec's policy:
+ * whether some member key's single-key account is the signer
+ * (Rust `AccountId::new(key) == signer`).
  * @param {MultisigSpec | object} spec
  * @param {string} signerAccountId
  * @returns {boolean}
@@ -3963,10 +3999,11 @@ export function buildMultisigTriggerArgs(preset, input = {}) {
 export function isMultisigSignerAuthorized(spec, signerAccountId) {
   const normalizedSpec = normalizeMultisigSpecPayload(spec, "spec");
   const normalizedSigner = normalizeAccountId(signerAccountId, TEXT_SIGNER_ACCOUNT_ID);
-  return Object.prototype.hasOwnProperty.call(
-    normalizedSpec.signatories,
-    normalizedSigner,
-  );
+  const signer = AccountAddress.parseEncoded(normalizedSigner).address.canonicalBytes();
+  return normalizedSpec.policy.members.some(({ public_key: publicKey }) => {
+    const member = parseMultisigMemberPublicKey(publicKey, "spec member");
+    return accountIdBindsSingleKey(signer, member.curve, member.payload);
+  });
 }
 
 /**
@@ -3992,13 +4029,26 @@ export function buildMultisigExecuteTriggerNorito(options, networkPrefix) {
 }
 
 /**
- * Build a multisig registration instruction payload.
+ * Build a multisig registration instruction payload. `accountId` must be the
+ * account the spec's policy commits to (`spec.accountAddress()`); any other is
+ * refused here, as the executor refuses it (specs/account_id_commitment.md
+ * section 7.3).
  * @param {{ accountId: string, spec: MultisigSpec | object }} options
  * @returns {{Custom: {payload: {Register: {account: string, spec: object, uaid: null}}}}}
  */
 export function buildRegisterMultisigInstruction({ accountId, spec }) {
   const controller = normalizeAccountId(accountId, TEXT_ACCOUNT_ID);
-  const normalizedSpec = normalizeMultisigSpecPayload(spec, "spec");
+  const multisigSpec = normalizeMultisigSpec(spec, "spec");
+  const given = AccountAddress.parseEncoded(controller).address.canonicalBytes();
+  const committed = multisigSpec.accountAddress().canonicalBytes();
+  if (!Buffer.from(given).equals(Buffer.from(committed))) {
+    fail(
+      V_CODE_INVALID_ACCOUNT_ID,
+      `${TEXT_ACCOUNT_ID} is not the account the spec's policy commits to`,
+      TEXT_ACCOUNT_ID,
+    );
+  }
+  const normalizedSpec = multisigSpec.toPayload();
   return {
     Custom: {
       payload: {

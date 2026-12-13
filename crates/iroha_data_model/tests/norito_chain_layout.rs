@@ -74,8 +74,6 @@ fn independent_storage_records_restore_captured_block_wire() {
         include_bytes!("../../../fixtures/core/first_release_history/block-1.wire").as_slice(),
         include_bytes!("../../../fixtures/core/first_release_history/block-2.wire").as_slice(),
         include_bytes!("../../../fixtures/core/first_release_history/block-3.wire").as_slice(),
-        include_bytes!("../../iroha_core/tests/fixtures/taira_world_continuity/genesis.block.nrt")
-            .as_slice(),
     ];
     for wire in history {
         let block = decode_framed_signed_block(wire).unwrap();

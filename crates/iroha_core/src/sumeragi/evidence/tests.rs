@@ -116,6 +116,89 @@ fn original_native_history_authenticates_every_certificate_intersection_signer()
     );
 }
 #[test]
+fn observation_retains_the_exact_original_wire_through_pending_custody() {
+    use iroha_allocation::AllocationRefusal;
+    use std::alloc::Layout;
+
+    let chain = chain();
+    let proof = vote_pair(&chain, 2, 0);
+    let canonical = Evidence::from_native(&proof).unwrap();
+    let bytes = canonical.native_frame().len();
+    let descriptor = Layout::array::<LocalEvidence>(MAX_COMMITTED_EVIDENCE_RECORDS).unwrap();
+    let budget = AllocationBudget::new(descriptor.size() + bytes);
+    let foreign = AllocationBudget::new(budget.limit_bytes());
+    let view = chain.state().view();
+    let mut pending = NativeEvidencePool::default();
+    let wrong = Evidence::from_native_in(&proof, &foreign).unwrap();
+    assert!(
+        matches!(
+            pending.retain(view.world(), wrong, 2, None, &budget),
+            Err(EvidenceAdmissionError::Preparation(
+                EvidencePreparationError::Invariant
+            ))
+        ),
+        "HC990 a foreign frame must not enter original pending evidence custody"
+    );
+    assert!(pending.entries.is_none());
+    assert_eq!(pending.bytes, 0);
+    assert_eq!(foreign.reserved_bytes(), 0);
+    assert_eq!(budget.reserved_bytes(), 0);
+
+    let layout = Layout::array::<u8>(bytes).unwrap();
+    let (refused, injected) = crate::test_allocations::refuse_one_layout_during(layout, || {
+        Evidence::from_native_in(&proof, &budget)
+    });
+    assert!(injected);
+    assert!(matches!(
+        EvidenceAdmissionError::from(refused.unwrap_err()),
+        EvidenceAdmissionError::Preparation(EvidencePreparationError::DecodeResource(local))
+            if local.resource_error() == (norito::core::DecodeResourceError::AllocationFailed {
+                bytes: bytes as u64
+            })
+    ));
+    assert_eq!(budget.reserved_bytes(), 0);
+
+    // Admission of the descriptor backing can still fail after encoding the frame.
+    let occupied = budget.try_reserve_bytes(1).unwrap();
+    let frame = Evidence::from_native_in(&proof, &budget).unwrap();
+    assert_eq!(budget.reserved_bytes(), bytes + 1);
+    assert!(matches!(
+        pending.retain(view.world(), frame, 2, None, &budget),
+        Err(EvidenceAdmissionError::Preparation(EvidencePreparationError::Admission(
+            AllocationRefusal::Capacity { requested_bytes, reserved_bytes, release, .. }
+        ))) if requested_bytes == descriptor.size() && reserved_bytes == bytes + 1
+            && budget.is_source_of(&release)
+    ));
+    assert_eq!(budget.reserved_bytes(), 1);
+    assert!(pending.entries.is_none());
+    drop(occupied);
+
+    let frame = Evidence::from_native_in(&proof, &budget).unwrap();
+    let original = frame.as_slice().as_ptr();
+    assert!(
+        pending
+            .retain(view.world(), frame, 2, None, &budget)
+            .unwrap()
+    );
+    let entry = &pending.entries.as_ref().unwrap().as_slice()[0];
+    assert_eq!(entry.frame.as_slice().as_ptr(), original);
+    assert_eq!(entry.frame.as_slice(), canonical.native_frame());
+    assert_eq!(entry.key, evidence_key(&canonical));
+    assert_eq!(pending.bytes, bytes);
+    assert_eq!(budget.reserved_bytes(), budget.limit_bytes());
+    let other = Evidence::from_native_in(&proof, &foreign).unwrap();
+    assert!(matches!(
+        pending.retain(view.world(), other, 2, None, &foreign),
+        Err(EvidenceAdmissionError::Preparation(
+            EvidencePreparationError::Invariant
+        ))
+    ));
+    assert_eq!(foreign.reserved_bytes(), 0);
+    drop(pending);
+    assert_eq!(budget.reserved_bytes(), 0);
+}
+
+#[test]
 fn observer_pool_is_charged_and_refusal_preserves_original_source() {
     let mut chain = chain();
     chain.commit(Vec::new());
@@ -870,7 +953,7 @@ fn local_lane_observations_use_inclusive_retirement_and_never_a_native_height_cl
         SumeragiLaneCustody, SumeragiLaneCustodySigners, SumeragiLaneFrontier,
     };
     use iroha_model_base::topology::LaneId;
-    // Local queue predicates only: these deliberately raw frames grant no proposal authority.
+    // Canonical syntax alone grants no proposal authority.
     let source = World::new();
     let mut world = source.block();
     world
@@ -904,11 +987,30 @@ fn local_lane_observations_use_inclusive_retirement_and_never_a_native_height_cl
     world.sumeragi_lanes.get_mut().custody.push(row);
     let budget = AllocationBudget::new(1 << 20);
     let mut pool = NativeEvidencePool::default();
-    for (subject, byte) in [(1, 1), (u64::MAX, 2)] {
+    for subject in [1, u64::MAX] {
+        let first = Vote {
+            kind: VoteKind::Prepare,
+            instance: Hash32(lane.instance),
+            epoch: iroha_sumeragi::types::EpochId {
+                epoch: 1,
+                context: Hash32([41; 32]),
+            },
+            height: subject,
+            view: 0,
+            block_hash: Hash32([42; 32]),
+            result: Hash32([43; 32]),
+            signer: 2,
+            sig: Signature([0; iroha_sumeragi::types::SIGNATURE_LEN]),
+        };
+        let second = Vote {
+            block_hash: Hash32([44; 32]),
+            ..first
+        };
+        let pair = NativeEvidence::VoteEquivocation(first, second);
         assert!(
             pool.retain(
                 &world,
-                &Evidence { native: vec![byte] },
+                Evidence::from_native_in(&pair, &budget).unwrap(),
                 subject,
                 Some(lane),
                 &budget
@@ -917,6 +1019,8 @@ fn local_lane_observations_use_inclusive_retirement_and_never_a_native_height_cl
         );
     }
     let retained = budget.reserved_bytes();
+    let frame_bytes = pool.bytes;
+    assert!(frame_bytes > 0);
     pool.prune(&world, u64::MAX).unwrap();
     assert_eq!(pool.entries.as_ref().unwrap().as_slice().len(), 2);
     assert_eq!(
@@ -936,7 +1040,7 @@ fn local_lane_observations_use_inclusive_retirement_and_never_a_native_height_cl
     assert_eq!(pool.bytes, 0);
     assert_eq!(
         budget.reserved_bytes(),
-        retained - 2,
+        retained - frame_bytes,
         "frame bytes refund exactly; descriptor backing remains owned"
     );
     world.sumeragi_lanes.get_mut().custody[0].incarnation = [99; 32];
@@ -1197,10 +1301,15 @@ fn original_root_observation_refusal_keeps_pending_bytes_and_same_state_retry() 
         usize::try_from(attempted).unwrap() - ceiling - 1
     });
     assert!(policy_bytes > 0);
-    // Observation first canonicalizes the native pair through counted output. Admit
-    // exactly that and the policy read, so the routing read is the refused operation.
+    // Admit both ordered artifacts, the final frame and the policy read, so that
+    // the routing read is the refused operation.
     let canonical_bytes = norito::with_decode_limits_scope(limits(ceiling), || {
-        assert_eq!(Evidence::from_native(&native).unwrap(), original);
+        assert_eq!(
+            Evidence::from_native_in(&native, budget)
+                .unwrap()
+                .as_slice(),
+            original.native_frame()
+        );
         let norito::Error::TotalAllocationExceeded { attempted, .. } =
             norito::core::reserve_decode_allocation(ceiling + 1).unwrap_err()
         else {
@@ -1210,7 +1319,8 @@ fn original_root_observation_refusal_keeps_pending_bytes_and_same_state_retry() 
     });
     let admitted = canonical_bytes + policy_bytes;
     let expected = norito::with_decode_limits_scope(limits(admitted), || {
-        assert_eq!(Evidence::from_native(&native).unwrap(), original);
+        let frame = Evidence::from_native_in(&native, budget).unwrap();
+        assert_eq!(frame.as_slice(), original.native_frame());
         assert!(horizon(view.world()).unwrap().is_some());
         routing::read_routing_root_scope(view.world()).unwrap_err()
     });

@@ -8605,6 +8605,10 @@ fn validate_domain_endorsement_index(world: &World) -> Result<(), json::Error> {
 #[path = "deserialize_world_domain_endorsement_tests.rs"]
 mod domain_endorsement_persistence_tests;
 
+#[cfg(test)]
+#[path = "deserialize_world_controller_record_tests.rs"]
+mod controller_record_persistence_tests;
+
 /// A decoded snapshot is quarantined canonical data until same-pool admission and the
 /// separately authenticated current/revert chain cuts validate its authority graph.
 #[derive(norito::derive::JsonSerialize, norito::derive::JsonDeserialize)]
@@ -8879,6 +8883,8 @@ fn decode_world_fields(
         take_required(&mut map, "domain_endorsements_by_domain")?;
     let domains: Storage<DomainId, Domain> = take_required(&mut map, "domains")?;
     let accounts: Storage<AccountId, AccountValue> = take_required(&mut map, "accounts")?;
+    let account_controllers: Storage<AccountId, iroha_data_model::account::AccountController> =
+        take_required(&mut map, "account_controllers")?;
     let account_aliases = take_required(&mut map, "account_aliases")?;
     let ram_lfe_program_policies = take_ram_lfe_program_policies(&mut map)?;
     validate_ram_lfe_program_policies(&ram_lfe_program_policies)?;
@@ -9282,11 +9288,20 @@ fn decode_world_fields(
         PrivateSettlementPaddingRevisionV1,
     > = take_required(&mut map, "private_settlement_padding")?;
     for valid in [
-        super::private_settlement_padding::valid_padding_cut(
-            runtime_selection.view().get(),
-            &private_settlement_governance.view(),
-            &private_settlement_padding.view(),
-        ),
+        private_settlement_padding
+            .try_committed_view()
+            .is_ok_and(|rows| {
+                // The digest alone cannot reveal a class change. Every padding row
+                // present before this block must still be present byte-for-byte.
+                rows.undo()
+                    .iter()
+                    .all(|(key, prior)| prior.as_ref().is_none_or(|old| rows.get(key) == Some(old)))
+                    && super::private_settlement_padding::valid_padding_cut(
+                        runtime_selection.view().get(),
+                        &private_settlement_governance.view(),
+                        &rows,
+                    )
+            }),
         super::private_settlement_padding::valid_padding_cut(
             runtime_selection.block_and_revert().get(),
             &private_settlement_governance.block_and_revert(),
@@ -9759,6 +9774,7 @@ fn decode_world_fields(
         kaigi_relay_registry: Storage::default(),
         kaigi_account_dependencies: Storage::default(),
         accounts,
+        account_controllers,
         uaid_accounts: Storage::default(),
         account_aliases,
         account_aliases_by_account: Storage::default(),
@@ -10605,6 +10621,12 @@ fn parse_world(
         .rebuild_account_identity_indexes()
         .map_err(|message| json::Error::InvalidField {
             field: "uaid_accounts".into(),
+            message,
+        })?;
+    world
+        .validate_account_controller_records()
+        .map_err(|message| json::Error::InvalidField {
+            field: "account_controllers".into(),
             message,
         })?;
     world
@@ -13011,16 +13033,16 @@ mod decode_tests {
             issued_at_ms: 1,
             expires_at_ms: 2,
         };
-        let receipt = MusubiSeedIngressReceiptV1 {
-            approvals: vec![MusubiSeedIngressReceiptApprovalV1 {
+        let receipt = {
+            let approvals = vec![MusubiSeedIngressReceiptApprovalV1 {
                 public_key: broker_keypair.public_key().clone(),
                 signature: SignatureOf::try_from_hash(
                     broker_keypair.private_key(),
                     receipt_payload.signing_hash(),
                 )
                 .expect("sign ingress receipt"),
-            }],
-            payload: receipt_payload,
+            }];
+            MusubiSeedIngressReceiptV1::new(receipt_payload, approvals, None)
         };
         let archive = MusubiArchiveRecordV1 {
             archive_id,
@@ -13840,6 +13862,21 @@ mod decode_tests {
                 .block_and_revert()
                 .is_empty()
         );
+        // Both cuts still match the pool projection. Only the class differs.
+        let changed = PrivateSettlementPaddingRevisionV1 {
+            capsule_padding: crate::private_settlement::sidecar_store::tests::other_capsule_padding(
+                row.capsule_padding,
+            ),
+            ..row
+        };
+        for replacement in [changed, row] {
+            let mut block = world.block();
+            block.private_settlement_padding.insert(key, replacement);
+            block.commit();
+            assert!(restore(&world).is_err());
+        }
+        world.block().commit();
+        restore(&world).expect("identical retained rows across both cuts");
         let mut block = world.block();
         block.private_settlement_padding.remove(key);
         block.commit();

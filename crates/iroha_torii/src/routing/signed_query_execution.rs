@@ -259,6 +259,12 @@ fn verify_signed_query_request_at(
     consume_signed_query_nonce(&payload, admission)?;
     Ok(payload)
 }
+/// The fixed `NotPermitted` reason for a signed query whose carried `authority_key` is not a
+/// single key or does not bind the query's authority (`AuthorityKeyMismatch`,
+/// `specs/account_id_commitment.md` section 5.5). A bound key whose signature fails stays
+/// "query signature failed verification".
+const SIGNED_QUERY_AUTHORITY_KEY_MISMATCH: &str =
+    "signed query authority key does not bind the query authority";
 fn authenticate_signed_query_request_at(
     query: SignedQuery,
     admission: &SignedQueryAdmission,
@@ -274,6 +280,9 @@ fn authenticate_signed_query_request_at(
         let reason = match error {
             SignedQueryValidationError::AuthorityNotSingleKey => {
                 "signed query authority must use a single-key controller".to_owned()
+            }
+            SignedQueryValidationError::AuthorityKeyMismatch => {
+                SIGNED_QUERY_AUTHORITY_KEY_MISMATCH.to_owned()
             }
             SignedQueryValidationError::InvalidSignatureMaterial => {
                 "query signature material failed admission".to_owned()
@@ -415,7 +424,26 @@ mod signed_query_verification_tests {
         let admission = admission_for(network_id);
         let mut signed_payload = fresh_signed_find_abi_version(&signer, network_id, 2);
         signed_payload.payload.authority = AccountId::new(other.public_key().clone());
-        assert!(verify_signed_query_request_at(signed_payload, &admission, NOW_MS).is_err());
+        // The carried key is the signer's and does not bind `other`: the binding refusal
+        // (`AuthorityKeyMismatch`), not a failed signature.
+        match verify_signed_query_request_at(signed_payload, &admission, NOW_MS) {
+            Err(Error::Query(ValidationFail::NotPermitted(reason))) => {
+                assert_eq!(reason, SIGNED_QUERY_AUTHORITY_KEY_MISMATCH);
+            }
+            Err(error) => {
+                panic!("a key that does not bind the authority must be NotPermitted: {error:?}")
+            }
+            Ok(_) => {
+                panic!("a key that does not bind the authority must be NotPermitted, not admitted")
+            }
+        }
+        // Positive control: the same signer's bound query is admitted.
+        verify_signed_query_request_at(
+            fresh_signed_find_abi_version(&signer, network_id, 5),
+            &admission,
+            NOW_MS,
+        )
+        .expect("a query signed by its authority's bound key is admitted");
     }
     #[test]
     fn verify_signed_query_rejects_multisig_authority_without_panicking() {

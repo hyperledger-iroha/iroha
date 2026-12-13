@@ -4192,7 +4192,7 @@ fn gar_enforcement_receipt_fixture(
         policy_version: Some("2026-q2".to_string()),
         policy_digest: Some([0xAB; 32]),
         operator: iroha_data_model::account::AccountId::parse_encoded(
-            "sorauﾛ1NﾗhBUd2BﾂｦﾄiﾔﾆﾂﾇKSﾃaﾘﾒﾓQﾗrﾒoﾘﾅnｳﾘbQｳQJﾆLJ5HSE",
+            "soraQﾌﾛﾇ5ﾊ1r8LﾋNyZﾎtヰEﾈﾀﾜヰﾍﾚﾜｹｸ3kDNBﾏﾊ3wﾘﾘpﾄﾈﾆBAﾜEbtﾔﾐDTﾗpnｳ3ｴDSWJ6B3",
         )
         .expect("account id"),
         reason: "Guardian freeze window".to_string(),

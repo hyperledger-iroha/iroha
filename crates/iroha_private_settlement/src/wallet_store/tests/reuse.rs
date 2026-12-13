@@ -134,7 +134,12 @@ pub(super) fn reopen_and_spend() {
             first.intent.network_id,
             height,
             expiry,
-            first.intent.sponsor.clone(),
+            first.intent.sponsor().clone(),
+            first
+                .intent
+                .sponsor_policy()
+                .expect("bound sponsor")
+                .cloned(),
             first.intent.public_fee_intent.clone(),
             reimbursement,
             first.intent.reimbursement_leg_ordinal,
@@ -143,6 +148,11 @@ pub(super) fn reopen_and_spend() {
         .unwrap()
     };
     let second = make_intent(head.height(), plaintext.settlement_expiry_height);
+    assert_eq!(second.sponsor(), first.intent.sponsor());
+    assert_eq!(
+        second.sponsor_policy().unwrap(),
+        first.intent.sponsor_policy().unwrap()
+    );
     plaintext.bundle_id = second.bundle_id;
     let commitment = original.legs[0].delta.output_commitments[0];
     let before_signing = index(&reopened);

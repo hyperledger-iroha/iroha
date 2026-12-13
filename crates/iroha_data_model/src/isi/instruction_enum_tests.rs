@@ -1323,3 +1323,30 @@ pub mod sccp_instruction_enum {
         );
     }
 }
+
+#[test]
+fn controller_record_admission_errors_roundtrip_in_norito_and_json() {
+    use crate::isi::error::{AccountAdmissionError, InstructionExecutionError};
+    use norito::codec::{DecodeAll, Encode};
+    for error in [
+        AccountAdmissionError::MultisigRegistrationRequired,
+        AccountAdmissionError::AccountControllerConflict,
+        AccountAdmissionError::AccountControllerMismatch,
+        AccountAdmissionError::AccountControllerRequired,
+        AccountAdmissionError::InvalidAccountController("threshold above total weight".into()),
+        AccountAdmissionError::ProtocolAccountRegistration,
+        AccountAdmissionError::ProtocolAccountNotCreated,
+        AccountAdmissionError::UnassignedCurve(0),
+    ] {
+        let wrapped = InstructionExecutionError::AccountAdmission(error.clone());
+        let bytes = Encode::encode(&wrapped);
+        let decoded = InstructionExecutionError::decode_all(&mut bytes.as_slice())
+            .expect("decode admission error");
+        assert_eq!(decoded, wrapped);
+        let json = norito::json::to_json(&error).expect("serialize admission error");
+        let decoded: AccountAdmissionError =
+            norito::json::from_json(&json).expect("deserialize admission error");
+        assert_eq!(decoded, error);
+        assert!(!error.to_string().is_empty());
+    }
+}

@@ -2,7 +2,8 @@
 #[cfg(test)]
 mod finalized_admission_tests;
 use super::admission::{
-    AdmissionRegistry, ProviderAdmissionAdvertError, verify_advert_against_envelope,
+    AdmissionRegistry, AdmissionUnavailable, ProviderAdmissionAdvertError,
+    verify_advert_against_envelope,
 };
 use crate::secure_file_metadata::{self, SecureMetadata};
 use blake3::hash as blake3_hash;
@@ -187,6 +188,7 @@ impl ProviderAdvertValidationPolicy {
         let admission_entry = self
             .admission
             .entry(&provider_id)
+            .map_err(|_| AdvertError::AdmissionUnavailable)?
             .ok_or(AdvertError::AdmissionMissing { provider_id })?;
         verify_advert_against_envelope(&advert, &admission_entry).map_err(|error| {
             AdvertError::AdmissionFailed {
@@ -210,6 +212,9 @@ impl ProviderAdvertValidationPolicy {
 /// advert replay checkpoint.
 #[derive(Debug, Error)]
 pub enum ReplayCheckpointError {
+    /// The local native provider read could not finish.
+    #[error("provider admission unavailable")]
+    AdmissionUnavailable,
     /// The admitted provider registry exceeds the configured checkpoint bound.
     #[error(
         "admission registry contains {admitted} providers, exceeding replay checkpoint limit {max_entries}"
@@ -317,6 +322,9 @@ pub enum ReplayCheckpointError {
 /// Errors surfaced while processing provider adverts.
 #[derive(Debug, Error)]
 pub enum AdvertError {
+    /// The local native provider read could not finish.
+    #[error("provider admission unavailable")]
+    AdmissionUnavailable,
     /// Provider advert could not be decoded with the Norito codec.
     #[error("decode provider advert: {0}")]
     Decode(#[from] norito::Error),
@@ -443,7 +451,10 @@ impl ReplayCheckpointStore {
                     provided: entry.network_id,
                 });
             }
-            if !admission.retains_identity(&entry.provider_id) {
+            if !admission
+                .retains_identity(&entry.provider_id)
+                .map_err(|_| ReplayCheckpointError::AdmissionUnavailable)?
+            {
                 return Err(ReplayCheckpointError::ProviderNotAdmitted {
                     provider_id: entry.provider_id,
                 });
@@ -1125,6 +1136,7 @@ impl ProviderAdvertCache {
         let admission_entry = self
             .admission
             .entry(&provider_id)
+            .map_err(|_| AdvertError::AdmissionUnavailable)?
             .ok_or(AdvertError::AdmissionMissing { provider_id })?;
         verify_advert_against_envelope(&advert, &admission_entry).map_err(|error| {
             AdvertError::AdmissionFailed {
@@ -1267,7 +1279,8 @@ impl ProviderAdvertCache {
         }
         let record = self.record_by_provider(provider_id)?;
         let advert = record.advert();
-        let admission = self.admission.entry(provider_id)?;
+        // This accessor signals availability only. It never mutates the cache.
+        let admission = self.admission.entry(provider_id).ok()??;
         // The registry selects current native authority, including signed-genesis
         // admissions. Council signature presence is not a substitute for that source.
         (valid_signed_advert(advert, now_unix_seconds)
@@ -1282,14 +1295,17 @@ impl ProviderAdvertCache {
     ///
     /// Provider issuance high-water marks are retained so pruning cannot reopen
     /// a replay window for older adverts.
-    pub fn prune_stale(&mut self, now: u64) -> usize {
+    ///
+    /// # Errors
+    /// If a local read is unavailable, leave all cached records unchanged.
+    pub fn prune_stale(&mut self, now: u64) -> Result<usize, AdmissionUnavailable> {
         let mut to_remove = Vec::new();
         for (&fingerprint, record) in &self.records {
             let advert = record.advert();
             let provider_id = advert.body.provider_id;
             let mut drop = advert.validate_with_body(now).is_err();
             if !drop {
-                match self.admission.entry(&provider_id) {
+                match self.admission.entry(&provider_id)? {
                     Some(entry) => {
                         if verify_advert_against_envelope(advert, &entry).is_err() {
                             drop = true;
@@ -1308,7 +1324,7 @@ impl ProviderAdvertCache {
             self.records.remove(fingerprint);
             self.by_provider.remove(provider_id);
         }
-        to_remove.len()
+        Ok(to_remove.len())
     }
 }
 fn fingerprint(advert: &ProviderAdvertV1) -> Result<[u8; FINGERPRINT_LEN], AdvertError> {

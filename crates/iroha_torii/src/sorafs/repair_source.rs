@@ -8,11 +8,20 @@ use axum::{
     http::StatusCode,
     response::{IntoResponse, Response},
 };
-use iroha_core::query::repair_source::authorize_repair_source_v1;
+use iroha_core::query::repair_source::{
+    RepairSourceAuthorizationErrorV1, authorize_repair_source_v1,
+};
 use iroha_data_model::sorafs::repair_source::{
     REPAIR_SOURCE_REQUEST_MAX_BYTES_V1, RepairSourceRequestV1,
 };
 use std::time::{SystemTime, UNIX_EPOCH};
+
+fn repair_authorization_status(error: RepairSourceAuthorizationErrorV1) -> StatusCode {
+    match error {
+        RepairSourceAuthorizationErrorV1::Rejected => StatusCode::FORBIDDEN,
+        RepairSourceAuthorizationErrorV1::Deferred => StatusCode::SERVICE_UNAVAILABLE,
+    }
+}
 
 fn now_ms() -> Result<u64, StatusCode> {
     u64::try_from(
@@ -53,7 +62,7 @@ pub async fn read_chunk(
                 return Err(StatusCode::FORBIDDEN);
             }
             authorize_repair_source_v1(&state.state.view(), &authority, &request, now_ms()?)
-                .map_err(|_| StatusCode::FORBIDDEN)?;
+                .map_err(repair_authorization_status)?;
             let storage = state
                 .sorafs_node
                 .storage()
@@ -69,7 +78,7 @@ pub async fn read_chunk(
                 .read_chunk(&manifest_id, &request.chunk_digest)
                 .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
             authorize_repair_source_v1(&state.state.view(), &authority, &request, now_ms()?)
-                .map_err(|_| StatusCode::FORBIDDEN)?;
+                .map_err(repair_authorization_status)?;
             Ok::<_, StatusCode>(bytes)
         }),
     )
@@ -83,7 +92,20 @@ pub async fn read_chunk(
             bytes,
         )
             .into_response(),
+        Ok(Err(StatusCode::SERVICE_UNAVAILABLE)) | Err(_) => {
+            (StatusCode::SERVICE_UNAVAILABLE, "repair source unavailable").into_response()
+        }
         Ok(Err(code)) => (code, "repair source request rejected").into_response(),
-        Err(_) => (StatusCode::SERVICE_UNAVAILABLE, "repair source unavailable").into_response(),
     }
+}
+
+#[cfg(test)]
+#[test]
+fn deferred_repair_source_is_retryable() {
+    use RepairSourceAuthorizationErrorV1::{Deferred, Rejected};
+    assert_eq!(
+        repair_authorization_status(Deferred),
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    assert_eq!(repair_authorization_status(Rejected), StatusCode::FORBIDDEN);
 }

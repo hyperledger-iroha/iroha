@@ -441,7 +441,7 @@ clauses and invariants are not used. Then the kernel proves, for every path:
 | the bytecode returns only where the source returns | where the bytecode returns, no `require`, `expect` or checked operation of the source fails |
 | the bytecode rejects with the error of the source | nominal rejections have the same error type and code, and a fault stands for a fault |
 | the result is the source result | the decoded result table is the returned value |
-| `x` is left as the source leaves it | equality of every durable scalar, and of every map at an arbitrary key |
+| `x` is left as the source leaves it | equality of every durable scalar, each map's membership and values at an arbitrary key, and its scan positions at return |
 | the queued ledger effects are those of the source | the same sequence of instructions and events, with the same arguments |
 | every number the bytecode uses as a machine word is enumerated | no input reaches the path a split on a number leaves out (only when there is one) |
 
@@ -469,17 +469,113 @@ with the machine's checks (on the heap, the declared capacity, a length within i
 only) and compared by contents, as the source compares them. Each symbolic list length, like each
 sum tag, is decided before such a list is laid out: one path per length up to the capacity.
 
-If path enumeration exceeds the limit before comparison, execution restarts once at the public
-entry and may join the two outcomes of a StateMap read. Both attempts share the two million
-instruction budget. The executor follows both arms for at most 96 instructions each, through
-local operations, state decoding, allocation and pointer publication. Joins require a common
-instruction, unchanged durable state and facts, and agreement on frames and existing memory.
-The arms use disjoint new allocations. A pair of numeric envelopes with the same type can be
-selected by the membership formula. Registers and local stack spills may retain both representations
+In exact source execution a private scalar helper with two exits may combine its results
+when the final path decisions are complementary and the states after removing those
+decisions are identical. This includes all other facts, local values, durable writes and
+queued effects. Checks retain their own prefixes. Removing a key known to be absent
+preserves the original map, including its scan positions.
+
+If path enumeration exceeds the limit before comparison, execution restarts at the public
+entry and may join the two outcomes of a StateMap read. All attempts share one budget of
+two million instructions. The executor follows both arms for at most 96 instructions each, through
+local operations, state decoding, map deletion, allocation and pointer publication. Joins require
+a common instruction, unchanged facts and agreement on non-map state, caller frames, frame
+metadata, result tables, initialized slots and existing heap memory. The arms use disjoint new
+allocations. For a conditional removal the source selects between the deleted and original
+maps. The executor selects between the actual maps left by the two instruction traces.
+Both selections include membership, all payload leaves and the positions used by subsequent
+scans. The deletion key need not be the lookup key. The verifier compares scan positions even
+if the invocation never reads a page. Positions start from the input map's position state and
+record the keys set and deleted in order. A deleted key can affect paging until the block ends.
+The model is conservative. Different write histories can leave equal host positions without the
+verifier being able to establish their equality.
+Registers and initialized slots in the current frame can select between numeric envelopes
+of the same type using the membership formula. A slot initialized on just one path prevents
+the join. Registers and local stack spills may retain both representations
 through word copies. Consuming a conditional word, including in an argument or syscall table,
-forces the corresponding decision. Heap and result writes still resolve it immediately.
+forces the corresponding decision. A private getter may join just before both paths write
+the same result slot. The store runs on the joined path with its original validation and
+forces any unresolved choice. Heap writes also resolve the word immediately.
 A trap, additional check or fork during speculation preserves the
-original split. This restart never follows a failed proof or a counterexample.
+original split for a read.
+
+If enumeration still exceeds the path limit, the next attempt can also join
+short branches containing copies or guarded arithmetic. A static walk of at
+most 48 instructions per side proposes a common instruction. Both sides must
+reach it by executing the actual code. Stores, calls, divergent memory, traps
+and unsupported operations prevent a join. At a nested guard the second
+path re-enters the work queue at the original instruction. Its end, including
+any rejection code and identity, is checked in the usual way. Arithmetic
+checks retain their path prefixes. Subsequent facts from either side are
+conditional on its guard. The prover may first try a guarded disjunction
+and the premises excluding its other alternatives. Every successful
+implication still needs a kernel proof. No restart follows a failed proof or
+a counterexample.
+
+After another path overflow, the next attempt can join a conditional state
+update. A test among the next seven instructions or the instruction after
+a nearby state write (112-instruction window) proposes a meeting point.
+Both arms must reach it under opposite assumptions. This search allows
+five levels of splits and charges up to 400 local steps per proposal,
+including abandoned arms. Nested read joins retain their own 96-step
+limits. All of these steps count against the shared instruction budget.
+Calls, ledger operations, result writes, traps, new fault checks and
+incompatible frames or memory force ordinary exploration. The join keeps
+the actual state of each arm under its guard, including map keys, values,
+scan positions and path facts. Initialized local spills and registers
+retain both alternatives. Only actual Boolean words and constants zero
+or one can combine as a Boolean at the next test. When a true guard has
+the form `(¬g ∨ b) ∧ g`, the path also decides `b`. Neither clause alone
+is sufficient.
+
+The final retry can also join a group of conditional writes at the
+destination of the jump around them, with the same restrictions. For
+private calls returning one word it can instead follow both arms through
+the actual return instructions, including nested calls. This search has
+eight levels and 4,096 direct steps per attempt. All steps, including
+nested read and store searches, still count toward the entry's instruction
+budget. Only numeric, state, encoding, allocation and input publication
+syscalls are eligible. Each path independently checks the return address,
+frame, result table, value and restored stack pointer. Both must reach the
+same caller instruction. A differing result must be a numeric envelope of
+the same type. The remaining caller frames, existing regions, scalar presence
+and pending query must agree. The ledger and commit conditions must be
+unchanged. Registers and durable state retain the guarded alternatives.
+Every arithmetic check keeps the path decisions preceding its instruction.
+An abandoned attempt discards its deferred checks and alternate paths.
+Ordinary splitting re-executes the branch.
+
+For this retry the exact source comparison may combine up to 32 private
+exits pairwise. Their first different path facts must be complementary,
+with equal handles, commit conditions and queued ledger state. The returned
+value and state are conditional on that fact. Subsequent facts are guarded
+and each check still uses its original prefix. This does not relax the
+source outcome bound or bypass the initial source execution.
+
+If the short arithmetic pass overflows the path limit after at least half
+of the instruction budget is spent, the verifier goes directly to the final
+retry. In this case it may use the block height and checked word-to-integer
+conversions in a state update. It keeps distinct value-returning paths with
+different durable updates separate. An apparent error stub inside a private
+return join schedules the alternate for execution from the original branch.
+The alternate must be compared even if it returns successfully. A short
+arithmetic block with a deferred guard instead splits normally.
+
+On that retry a comparison against a bound can follow from an earlier
+signed comparison of the same polynomial, including with its sides reversed.
+The verifier records the decision in the path used for source replay. Every
+such decision requires a separate implication from the single earlier fact,
+including proposals made during an abandoned join. The first 32 instructions
+of a value-returning private function keep the ordinary branching rule to
+allow short selectors to retain the same conditional result across calls.
+Where two guarded clauses differ by complementary alternatives, the prover
+can try their original premises together. The kernel still checks the
+implication before it counts toward comparison.
+
+On each retry the 1,024 path budget counts unfinished paths, returns, traps
+and unreachable endpoints. Completed nominal rejections are retained separately
+with their full path, code and identity for comparison. At most 4,096 paths,
+including rejections, are permitted.
 
 Address arithmetic checks offsets against the allocation or active stack. A temporary
 base beyond the stack top has no nonzero guarantee. A load or store using that base needs
@@ -529,9 +625,12 @@ optional dataspace. This includes definitions changed by an earlier registration
 child invocation. Admission of a positive transfer and sufficient funds at settlement
 are separate from the scope lookup.
 
-The comparison supports one imported view or kotoage per execution path. The caller's
-durable maps and scalars must still match their initial values. Only ordinary four-argument
-asset transfers may precede the call in the effect trace. The comparison checks the exact
+The comparison supports imported views followed by at most one imported kotoage on
+each execution path. Only ordinary four-argument asset transfers and rolled-back views
+may precede a call in the effect trace. Caller-local storage can change before dispatch.
+This requires distinct contract state namespaces, no child visibility of uncommitted
+caller writes and no reentry. These assumptions correspond to the host's address-scoped
+state and active-address guard. The caller's final maps and scalars are still compared. The comparison checks the exact
 literal binding to the admitted code hash and entrypoint ordinal, destination address,
 argument and result widths, parameter order and typed values. Arguments are absent or
 occupy a heap table. The result must fit the current stack frame. The supported fields are
@@ -539,7 +638,7 @@ accounts, asset definitions, names, bytes, integers, decimals, quantities and Bo
 A result may also be a nonempty tuple of those fields.
 
 The child's acceptance and typed result are opaque functions of the complete ordered
-transfer prefix, binding, receiver and arguments at a fixed invocation context. Even a
+transfer and view prefix, binding, receiver and arguments at a fixed invocation context. Even a
 failed call must match all these inputs on the source failure path, so a local trap or
 a call with different prefunding cannot stand in for a child error. A successful call
 enters the effect trace at that position. A kotoage invalidates the projected principal
@@ -554,7 +653,7 @@ numbers that become machine words outside `0..=64`; other calls to another seiya
 other recoverable numeric operations; private (`Secret`)
 values and the zero-knowledge host calls; other ledger operations and queries; other JSON readers
 and generic encodings; raw state paths; bytes accessed as words; loops whose bound is not constant;
-functions still exceeding 1,024 bytecode paths, 256 joined source outcomes or 4,096 iterations of one
+functions still exceeding the bytecode path budgets, 256 joined source outcomes or 4,096 iterations of one
 loop.
 
 The result relies on the symbolic executor (`kotodama_lang::verify::bytecode`) describing the

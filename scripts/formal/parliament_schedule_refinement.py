@@ -239,13 +239,48 @@ RULES = {
             error: norito::core::DecodeAttemptError,
             rejected: impl FnOnce(norito::core::DecodeAttemptError) -> E,
         ) -> ExecutionAttemptError<E> {
+            match canonical_decode_deferral(&error) {
+                Some(original) => ExecutionAttemptError::Deferred(original),
+                None => ExecutionAttemptError::Rejected(rejected(error)),
+            }
+        }"""),
+    "decode_deferral": (CODEC, None, 'pub(crate) fn canonical_decode_deferral(', """
+        pub(crate) fn canonical_decode_deferral(
+            error: &norito::core::DecodeAttemptError,
+        ) -> Option<ExecutionDeferred> {
+            classify_canonical_decode_deferral(error, crypto_public_key_decode_deferred)
+        }"""),
+    "classify": (CODEC, None, 'fn classify_canonical_decode_deferral(', """
+        fn classify_canonical_decode_deferral(
+            error: &norito::core::DecodeAttemptError,
+            key_parser_unavailable: impl FnOnce(&norito::Error) -> Option<ExecutionDeferred>,
+        ) -> Option<ExecutionDeferred> {
             if cfg!(all(test, sumeragi_core_mutation = "HC32")) {
-                return ExecutionAttemptError::Rejected(rejected(error));
+                return None;
             }
-            match error.into_local_refusal() {
-                Ok(original) => ExecutionAttemptError::Deferred(original.into()),
-                Err(error) => ExecutionAttemptError::Rejected(rejected(error)),
-            }
+            error.local_refusal().map(Into::into)
+                .or_else(|| key_parser_unavailable(error.error()))
+        }"""),
+    "missing_parser": (CODEC, None, '#[must_use] pub fn crypto_public_key_decode_deferred(', """
+        #[must_use]
+        pub fn crypto_public_key_decode_deferred(error: &norito::Error) -> Option<ExecutionDeferred> {
+            iroha_crypto::UnsupportedImplementation::from_public_key_decode_error(error)
+                .map(|original| ExecutionDeferral::CryptoImplementationUnavailable(original).into())
+        }"""),
+    "parser_error": ("crates/iroha_crypto/src/implementation.rs", "UnsupportedImplementation",
+                     '#[must_use] pub fn from_public_key_decode_error(', """
+        #[must_use]
+        pub fn from_public_key_decode_error(error: &norito::Error) -> Option<Self> {
+            let norito::Error::UnsupportedFeature(name) = error else {
+                return None;
+            };
+            let algorithm = Algorithm::ALL
+                .iter()
+                .copied()
+                .find(|algorithm| algorithm.as_static_str() == *name)?;
+            algorithm
+                .require_implementation(CryptoOperation::ParsePublicKey)
+                .err()
         }"""),
     "native": (CORE, None, 'fn check_transition_support_after_keyed(', """
         fn check_transition_support_after_keyed(
@@ -375,7 +410,8 @@ def generate(items=None):
     compare = {"<": "<", "<=": "≤", ">": ">", ">=": "≥"}
     equality = {"==": "==", "!=": "!="}
     option = {"is_some": "isSome", "is_none": "isNone"}
-    anchors = "\n".join(f"-- Rust: {path}::{decl}" for path, _, decl, _ in RULES.values())
+    anchors = "\n".join(f"-- Rust: {path}::{decl.removeprefix('#[must_use] ')}"
+                        for path, _, decl, _ in RULES.values())
     blocks = int(result["blocks"])
     integer = f"({blocks} : Nat)"
     return f'''import ParliamentUpgrade.G3Rust
@@ -383,7 +419,8 @@ import ParliamentUpgrade.ActivationRust
 
 /-! Generated from G3's actual schedule admission, staged native transition validation
 and row/event writes. An identity on successful encoding projects to the ID of its
-canonical bytes. The private failure projection carries the original local refusal. -/
+canonical bytes. The private failure projection preserves a captured resource refusal first,
+then a missing parser for a recognized public-key algorithm. Other failures reject. -/
 {anchors}
 
 namespace ParliamentUpgrade.ScheduleAdmission

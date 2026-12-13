@@ -51,7 +51,10 @@ theorem settle_permissionless {e : Env P} {v : Wire} {a b : AccountId} {t} {w w'
     exact this
 
 isi "iroha.instruction.v1::sccp::SettleSccpV1" where
-  rust := ["crates/iroha_core/src/smartcontracts/isi/sccp/mod.rs::    SettleSccpV1 => settle::execute_settle,", "crates/iroha_core/src/smartcontracts/isi/sccp/settle.rs::pub fn execute_settle(", "crates/iroha_core/src/smartcontracts/isi/sccp/settle.rs::pub fn settle_inbound(", "crates/iroha_core/src/smartcontracts/isi/sccp/settle.rs::pub(super) fn refund(", "crates/iroha_core/src/smartcontracts/isi/sccp/inbound.rs::pub fn charge_self_claim_fee(", "crates/iroha_core/src/smartcontracts/isi/sccp/conservation.rs::    pub fn verify(self, world: &(impl WorldReadOnly + ?Sized)) -> Result<(), Error> {",
+  rust := ["crates/iroha_core/src/smartcontracts/isi/sccp/mod.rs::    SettleSccpV1 => settle::execute_settle,", "crates/iroha_core/src/smartcontracts/isi/sccp/settle.rs::pub fn execute_settle(", "crates/iroha_core/src/smartcontracts/isi/sccp/settle.rs::pub fn settle_inbound(", "crates/iroha_core/src/smartcontracts/isi/sccp/settle.rs::pub(super) fn refund(",
+    "crates/iroha_core/src/smartcontracts/isi/sccp/recipients.rs::pub fn classify_refund_sender(",
+    "crates/iroha_core/src/smartcontracts/isi/sccp/recipients.rs::pub fn ensure_refund_sender_registered(",
+    "crates/iroha_core/src/smartcontracts/isi/sccp/inbound.rs::pub fn charge_self_claim_fee(", "crates/iroha_core/src/smartcontracts/isi/sccp/conservation.rs::    pub fn verify(self, world: &(impl WorldReadOnly + ?Sized)) -> Result<(), Error> {",
     "crates/iroha_core/src/smartcontracts/isi/sccp/risk.rs::pub(super) fn release_allowed(",
     "crates/iroha_core/src/smartcontracts/isi/sccp/risk.rs::pub(super) fn permits(",
     "crates/iroha_core/src/smartcontracts/isi/sccp/risk.rs::pub(super) fn record_release(",

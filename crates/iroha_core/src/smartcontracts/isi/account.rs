@@ -2,6 +2,7 @@
 //! and implementations for account queries.
 use super::prelude::*;
 use iroha_data_model::{prelude::*, query::error::FindError};
+#[cfg(test)]
 use iroha_model_base::name::Name;
 use iroha_telemetry::metrics;
 
@@ -40,7 +41,6 @@ pub mod isi {
         InstructionType,
         error::{InvalidParameterError, MintabilityError, RepetitionError},
     };
-    use iroha_executor_data_model::isi::multisig::MultisigSpec;
     use std::num::NonZeroU64;
     fn is_idempotent_alias_permission(permission: &Permission) -> bool {
         iroha_executor_data_model::permission::account::CanManageAccountAlias::try_from(permission)
@@ -68,64 +68,6 @@ pub mod isi {
             )));
         }
         Ok(())
-    }
-    fn multisig_spec_key() -> Name {
-        "multisig/spec"
-            .parse()
-            .expect("multisig spec key must be a valid name")
-    }
-    fn validate_multisig_spec_ttl_update(
-        state_transaction: &StateTransaction<'_, '_>,
-        authority: &AccountId,
-        account_id: &AccountId,
-        key: &Name,
-        value: &Json,
-    ) -> Result<bool, Error> {
-        if key != &multisig_spec_key() {
-            return Ok(false);
-        }
-        if authority != account_id {
-            return Err(Error::InvariantViolation(
-                format!(
-                    "account metadata key `{key}` may only be updated by the native multisig account itself"
-                )
-                .into(),
-            ));
-        }
-        let account = state_transaction
-            .world
-            .account(account_id)
-            .map_err(Error::from)?;
-        let current_value = account.metadata().get(key).ok_or_else(|| {
-            Error::InvariantViolation(
-                format!("account metadata key `{key}` is missing native multisig state").into(),
-            )
-        })?;
-        let current_spec = MultisigSpec::try_from(current_value).map_err(|err| {
-            Error::InvariantViolation(
-                format!(
-                    "account metadata key `{key}` contains invalid native multisig state: {err}"
-                )
-                .into(),
-            )
-        })?;
-        let next_spec = MultisigSpec::try_from(value).map_err(|err| {
-            Error::InvariantViolation(
-                format!("account metadata key `{key}` update contains invalid native multisig state: {err}")
-                    .into(),
-            )
-        })?;
-        if current_spec.signatories != next_spec.signatories
-            || current_spec.quorum != next_spec.quorum
-        {
-            return Err(Error::InvariantViolation(
-                format!(
-                    "account metadata key `{key}` update may only change native multisig transaction_ttl_ms"
-                )
-                .into(),
-            ));
-        }
-        Ok(true)
     }
     fn stable_recovery_alias(
         state_transaction: &StateTransaction<'_, '_>,
@@ -292,22 +234,15 @@ pub mod isi {
                     .into(),
                 ));
             }
+            // The policy lives in the controller record and the transaction TTL in the
+            // native state, which `MultisigRegister` re-registration changes
+            // (`specs/account_id_commitment.md` section 7.3): no metadata write reaches
+            // either.
             if crate::smartcontracts::isi::multisig::is_reserved_multisig_metadata_key(&key) {
-                let ttl_only_update = validate_multisig_spec_ttl_update(
-                    state_transaction,
-                    authority,
-                    &account_id,
-                    &key,
-                    &value,
-                )?;
-                if !ttl_only_update {
-                    return Err(Error::InvariantViolation(
-                        format!(
-                            "account metadata key `{key}` is reserved for native multisig state"
-                        )
+                return Err(Error::InvariantViolation(
+                    format!("account metadata key `{key}` is reserved for native multisig state")
                         .into(),
-                    ));
-                }
+                ));
             }
             // Enforce metadata value size limit (custom parameter or default)
             crate::smartcontracts::limits::enforce_json_size(
@@ -413,17 +348,22 @@ pub mod isi {
                 .map_err(Error::from)?;
             // `replace_account_controller` moves the account to `new_controller.account_id()`,
             // the new account the event derives.
+            // Write 4 for a controller the payload carries: its record gas is instruction
+            // gas (`crate::gas`).
             crate::smartcontracts::isi::multisig::replace_account_controller(
                 authority,
                 state_transaction,
                 &account,
                 new_controller.clone(),
+                false,
             )?;
+            // `replace_account_controller` already committed to `new_controller`,
+            // so the event's own commitment cannot refuse it.
+            let event = AccountControllerReplaced::new(account, new_controller)
+                .map_err(|error| Error::InvariantViolation(error.to_string().into()))?;
             state_transaction
                 .world
-                .emit_events(Some(AccountEvent::ControllerReplaced(
-                    AccountControllerReplaced::new(account, new_controller),
-                )));
+                .emit_events(Some(AccountEvent::ControllerReplaced(event)));
             Ok(())
         }
     }
@@ -826,25 +766,28 @@ pub mod isi {
                         "failed to invalidate outstanding multisig proposals for `{alias:?}`: {error}"
                     ))
                 })?.into_iter().map(|id| *id.as_bytes()).collect();
+            // Write 4 for a controller State supplies (the stored request): a
+            // transaction-level charge (open item 21).
             let new_account = crate::smartcontracts::isi::multisig::replace_account_controller(
                 authority,
                 state_transaction,
                 &current_account,
                 request.proposed_controller.clone(),
+                true,
             )?;
             request.finalize();
             state_transaction
                 .world
                 .account_recovery_requests
                 .insert(alias.clone(), request.clone());
+            let replaced = AccountControllerReplaced::new(
+                current_account.clone(),
+                request.proposed_controller.clone(),
+            )
+            .map_err(|error| Error::InvariantViolation(error.to_string().into()))?;
             state_transaction
                 .world
-                .emit_events(Some(AccountEvent::ControllerReplaced(
-                    AccountControllerReplaced::new(
-                        current_account.clone(),
-                        request.proposed_controller.clone(),
-                    ),
-                )));
+                .emit_events(Some(AccountEvent::ControllerReplaced(replaced)));
             state_transaction
                 .world
                 .emit_events(Some(AccountEvent::Recovery(
@@ -2015,6 +1958,23 @@ pub mod query {
             singular_account_from_entry(world, account_id, account_value)
         }
     }
+    impl ValidSingularQuery for FindAccountController {
+        /// The account's controller record (`specs/account_id_commitment.md`
+        /// section 7.1). An account without one, or an ID never seen, is
+        /// refused with `FindError::AccountController`; no controller is
+        /// derived from the ID or defaulted.
+        #[metrics(+"find_account_controller")]
+        fn execute(
+            &self,
+            state_ro: &impl StateReadOnly,
+        ) -> Result<iroha_data_model::account::AccountController, Error> {
+            state_ro
+                .world()
+                .account_controller(self.account_id())
+                .cloned()
+                .ok_or_else(|| Error::Find(FindError::AccountController(self.account_id().clone())))
+        }
+    }
     impl ValidSingularQuery for FindAccountByAlias {
         #[metrics(+"find_account_by_alias")]
         fn execute(&self, state_ro: &impl StateReadOnly) -> Result<Account, Error> {
@@ -2488,7 +2448,6 @@ pub mod query {
                 vec![AccountControllerReplaced {
                     account: AccountId::new(replacement_key.public_key().clone()),
                     previous_account: account_id.clone(),
-                    previous_controller: account_id.controller().clone(),
                     new_controller,
                 }]
             );
@@ -2679,7 +2638,6 @@ pub mod query {
                 vec![AccountControllerReplaced {
                     account: replacement_account.clone(),
                     previous_account: owner_id.clone(),
-                    previous_controller: owner_id.controller().clone(),
                     new_controller: AccountController::single(replacement_key.public_key().clone()),
                 }]
             );

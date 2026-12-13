@@ -102,10 +102,12 @@ pub(crate) const BASELINE_COMMITMENT_SCHEME: &str = "iroha.world.lthash16.v1";
 const BASELINE_METERING: &str = "native.baseline";
 /// ABI descriptor hash of the installed baseline host profile `abi.v1`: the frozen baseline
 /// engine's descriptor (`ivm::syscalls::compute_baseline_abi_hash`), captured at the anchor
-/// `77600a4840` (`specs/runtime/ivm_baseline_and_c10_profiles.md`).
+/// `77600a4840` (`specs/runtime/ivm_baseline_and_c10_profiles.md`) and moved once by the
+/// account-ID commitment cutover, whose `ACCOUNT_RECOVERY_PROPOSE` takes
+/// `r11=&NoritoBytes(AccountController)` (`specs/account_id_commitment.md` §6.6).
 pub(crate) const BASELINE_HOST_PROFILE_ABI_HASH: [u8; 32] = [
-    0x75, 0x31, 0xb4, 0x5d, 0xd9, 0xd7, 0x9a, 0xab, 0xc3, 0xa0, 0xf6, 0x4a, 0xb3, 0x0a, 0x05, 0x3a,
-    0xf8, 0x47, 0xdf, 0xe2, 0x48, 0x07, 0x8c, 0xff, 0x83, 0x9a, 0xb2, 0xe1, 0x4e, 0x32, 0x61, 0xa7,
+    0x9e, 0xfc, 0x17, 0x99, 0xb2, 0x41, 0xb8, 0x7b, 0x11, 0xae, 0x2a, 0x86, 0x70, 0xa1, 0x3a, 0xe6,
+    0x2a, 0xe5, 0x6f, 0xef, 0xb4, 0x7e, 0xfd, 0xb3, 0xdd, 0x51, 0xc1, 0xc5, 0x53, 0x96, 0x36, 0x23,
 ];
 /// Gas-schedule hash of the installed baseline host profile `abi.v1`: the frozen baseline
 /// engine's schedule (`ivm::gas::baseline::schedule_hash`), captured at the anchor.

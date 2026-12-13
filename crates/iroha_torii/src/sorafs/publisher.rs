@@ -83,7 +83,7 @@ pub async fn stage_source(
                     &binding,
                     publication_now()?,
                 )
-                .map_err(|_| StatusCode::FORBIDDEN)?;
+                .map_err(super::provider_source::source_authorization_status)?;
                 if let Some(manifest) = &manifest {
                     let pin = view
                         .world()
@@ -128,12 +128,12 @@ pub async fn stage_source(
     .await;
     match result {
         Ok(Ok(())) => StatusCode::NO_CONTENT.into_response(),
-        Ok(Err(status)) => (status, "publisher source staging rejected").into_response(),
-        Err(_) => (
+        Ok(Err(StatusCode::SERVICE_UNAVAILABLE)) | Err(_) => (
             StatusCode::SERVICE_UNAVAILABLE,
             "publisher source staging unavailable",
         )
             .into_response(),
+        Ok(Err(status)) => (status, "publisher source staging rejected").into_response(),
     }
 }
 

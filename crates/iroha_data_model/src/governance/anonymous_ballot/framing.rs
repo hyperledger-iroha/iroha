@@ -609,6 +609,10 @@ mod tests {
         );
         assert_eq!(flags(enc(&Digest512::new([1; 64])).expect("enc")), 0x00);
         assert_eq!(flags(enc(&BallotChoiceV1::Aye).expect("enc")), 0x00);
+        // An account ID is the payload of a byte vector: a fixed count and the
+        // raw ID bytes, with no length prefix (`specs/account_id_commitment.md`
+        // section 2.3).
+        assert_eq!(flags(enc(&account()).expect("enc")), 0x00);
         // Records and the 32-byte hash-wire identifiers frame their fields.
         assert_eq!(flags(enc(&context).expect("enc")), 0x02);
         assert_eq!(
@@ -616,7 +620,6 @@ mod tests {
             0x02
         );
         assert_eq!(flags(enc(&assignment(1)).expect("enc")), 0x02);
-        assert_eq!(flags(enc(&account()).expect("enc")), 0x02);
         assert_eq!(flags(enc(&proposal()).expect("enc")), 0x02);
         assert_eq!(flags(enc(&sealed_list(3)).expect("enc")), 0x02);
         assert_eq!(

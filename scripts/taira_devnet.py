@@ -595,6 +595,7 @@ INROU_CANARY_CLI_SURFACES: tuple[
             "--public-root",
             "--onboarding-token-file",
             "--faucet-authority",
+            "--faucet-authority-public-key",
             "--faucet-asset-id",
             "--faucet-amount",
             "--authorization-sha256",
@@ -674,7 +675,7 @@ def _decode_canonical_i105_account_id(
 
     global _I105_ACCOUNT_DECODER
     if _I105_ACCOUNT_DECODER is None:
-        codec_path = REPO_ROOT / "python" / "iroha_torii_client" / "_account_id.py"
+        codec_path = REPO_ROOT / "python" / "iroha_torii_client" / "account_id_commitment.py"
         spec = importlib.util.spec_from_file_location(
             "taira_devnet_account_id_codec", codec_path
         )
@@ -685,9 +686,13 @@ def _decode_canonical_i105_account_id(
         # their module up in sys.modules while the class is created.
         sys.modules[spec.name] = codec
         spec.loader.exec_module(codec)
-        decoder = getattr(codec, "decode_canonical_i105_account_id", None)
-        if not callable(decoder):
-            fail("canonical I105 AccountId codec omits its decoder")
+        account = codec.AccountIdBytes
+
+        def decoder(text: str, *, expected_discriminant: int | None) -> bytes:
+            if expected_discriminant is None:
+                return account.from_i105(text)[1].bytes
+            return account.from_i105_for_discriminant(text, expected_discriminant).bytes
+
         _I105_ACCOUNT_DECODER = decoder
     return _I105_ACCOUNT_DECODER(
         value,
@@ -6982,8 +6987,13 @@ def _validate_alias_frame_v1(value: Any, context: str) -> None:
 
 
 def _validate_onboarding_receipt_v1(value: Any, context: str) -> None:
+    # The receipt carries its authority's key outside the signed bytes; the Rust
+    # verifier binds it to `body.authority` before the signature
+    # (`specs/account_id_commitment.md` sections 6.2 and 6.7).
     receipt = _exact_v1_object(
-        value, frozenset({"body", "plan_hash", "signature"}), context
+        value,
+        frozenset({"body", "plan_hash", "signature", "authority_public_key"}),
+        context,
     )
     body = _exact_v1_object(
         receipt["body"],
@@ -7079,6 +7089,9 @@ def _validate_onboarding_receipt_v1(value: Any, context: str) -> None:
     )
     _validate_hash_literal_v1(receipt["plan_hash"], f"{context}.plan_hash")
     _validate_signature_v1(receipt["signature"], f"{context}.signature")
+    _exact_v1_string(
+        receipt["authority_public_key"], f"{context}.authority_public_key"
+    )
 
 
 def _validate_faucet_claim_v1(value: Any, context: str) -> None:
@@ -7816,10 +7829,15 @@ def _base_write_canary_command(
         )
     if kind == "faucet":
         faucet_policy = require_trusted_localnet_faucet_policy(target)
+        # The generated faucet authority is the localnet operator, whose key the
+        # generated client config carries; the child refuses a key that does not
+        # bind the authority.
         command.extend(
             [
                 "--faucet-authority",
                 faucet_policy.authority,
+                "--faucet-authority-public-key",
+                _client_public_key(target),
                 "--faucet-asset-id",
                 faucet_policy.asset_definition_id,
                 "--faucet-amount",

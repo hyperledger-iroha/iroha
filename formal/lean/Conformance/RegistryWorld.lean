@@ -183,7 +183,7 @@ def Base.domainRegistration (b : Base) (genesis : Bool) : World LifecycleDomain.
 def Base.creation (b : Base) : World AccountCreation.State :=
   let bindings := Iroha.Isi.Witness.Registry.emptyCreation.dir.bindings
   ⟨b.nft.ledger,b.nft.authz,{ Iroha.Isi.Witness.Registry.emptyCreation with
-    ctx := b.nft.fam.ctx, beforePolicy := some [0], controller := fun _ => [some 0]
+    ctx := b.nft.fam.ctx, beforePolicy := some [0], accountClass := fun _ => .singleKey (some 0)
     codec := ⟨fun _ => true⟩
     dir := {Iroha.Isi.Witness.Registry.emptyCreation.dir with accounts := b.nft.ledger.account, bindings :=
       {bindings with directory := {bindings.directory with catalog := [("universal",⟨0⟩)]}}}
@@ -209,7 +209,7 @@ def Base.removal (b : Base) : World AccountRemoval.State :=
   ⟨b.nft.ledger,b.nft.authz,state⟩
 
 def AccountInput.payload (i : AccountInput) : AccountCreation.Payload :=
-  ⟨⟨⟨i.account⟩,i.metadata,i.uaid,i.opaqueIds⟩,i.label.map fun s => ⟨s,none,⟨0⟩⟩⟩
+  ⟨⟨⟨i.account⟩,i.metadata,i.uaid,i.opaqueIds⟩,i.label.map fun s => ⟨s,none,⟨0⟩⟩,none⟩
 
 /-- The registry-specific parts of a successor and the shared tables the operation can write. -/
 structure Image where
@@ -266,7 +266,7 @@ def Call.eval (c : Call) (a : AccountId) (b : Base) : List LedgerEvent × Except
      rows := w.fam.world.quantity.metadata
      nft := fun n => (w.fam.world.objects.nfts (nftId n)).bind fun (owner,_) =>
        (b.nft.fam.rows ⟨0,n⟩).map fun row => {row with owner}}
-  | .registerAccount i => evaluate (AccountCreation.exec a i.payload) b.creation fun w =>
+  | .registerAccount i => evaluate (AccountCreation.exec (fun _ _ _ => pure ()) a i.payload) b.creation fun w =>
     let identity := w.fam.details ⟨i.account⟩
     let identityRows := (identity.map fun row =>
       s!"account {i.account} uaid={row.uaid.map toString |>.getD "-"} opaque={",".intercalate (row.opaqueIds.map toString)}").toList

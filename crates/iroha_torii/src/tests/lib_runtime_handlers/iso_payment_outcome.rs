@@ -209,7 +209,8 @@ impl IsoPaymentOutcomeFixture {
         };
         payload.creation_time_ms = 1_001;
         if paid {
-            payload.fee_payment = crate::quote_internal_fee_payment(&app, &payload)
+            let witness = runtime.authority_witness().expect("ISO carrier witness");
+            payload.fee_payment = crate::quote_internal_fee_payment(&app, &payload, &witness)
                 .expect("quote the original ISO carrier against the committed policy");
         }
         let transaction = runtime
@@ -953,7 +954,10 @@ impl IsoPaymentOutcomeFixture {
             )
             .unwrap();
         payload.creation_time_ms = 1_002;
-        payload.fee_payment = crate::quote_internal_fee_payment(&app, &payload)
+        let witness = runtime
+            .authority_witness()
+            .expect("gateway carrier witness");
+        payload.fee_payment = crate::quote_internal_fee_payment(&app, &payload, &witness)
             .expect("quote a distinct signed gateway carrier");
         assert!(runtime.update_message_context("other-gateway-payment", context));
         let transaction = runtime.sign_transaction_payload(payload).unwrap();

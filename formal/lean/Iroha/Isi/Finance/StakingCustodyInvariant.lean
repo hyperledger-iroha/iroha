@@ -98,7 +98,7 @@ theorem exitAfter_custody (s t : State) (k v d bh) (h : exitAfter s k bh v d = .
 
 theorem registerWith_positive (a x ca) {w v : World State} (h : RegistrationGuards a x ca w v)
     (hw : PositiveCustody w.fam) : PositiveCustody v.fam := by
-  obtain ⟨_,_,_,_,_,s,r,m,hs,_,ht,rfl⟩ := h
+  obtain ⟨_,_,_,_,s,r,m,hs,_,ht,rfl⟩ := h
   have hpos : PositiveCustody s := by unfold PositiveCustody; rw [lifecycle_custody _ _ hs]; exact hw
   unfold PositiveCustody
   rw [publishReg_custody]
@@ -124,7 +124,7 @@ theorem Step.positive_custody (h : Step w v) (hw : PositiveCustody w.fam) : Posi
     unfold PositiveCustody
     rw [exitAfter_custody _ _ _ _ _ _ ht]; exact hw
   | bond x =>
-    obtain ⟨_,_,_,_,s,b,m,hs,_,ht,rfl⟩ := (bond_ok ..).mp h
+    obtain ⟨_,_,s,b,m,hs,_,ht,rfl⟩ := (bond_ok ..).mp h
     have hpos : PositiveCustody s := by unfold PositiveCustody; rw [lifecycle_custody _ _ hs]; exact hw
     unfold PositiveCustody bondAfter
     rw [storeShare_custody]

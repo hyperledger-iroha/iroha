@@ -81,7 +81,7 @@ function acceptedSubmission(hash) {
 
 const NODE_CAPABILITIES = {
   abi_version: 1,
-  data_model_version: 4,
+  data_model_version: 5,
   crypto: {
     sm: {
       enabled: false,
@@ -906,6 +906,7 @@ test("buildRegisterAccountAndTransferTransaction expands registration and transf
     Register: {
       Account: {
         id: NEW_ACCOUNT_ID,
+        controller: null,
         label: null,
         uaid: null,
         opaque_ids: [],

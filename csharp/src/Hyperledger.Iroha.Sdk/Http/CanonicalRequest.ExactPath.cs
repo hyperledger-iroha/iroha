@@ -33,7 +33,9 @@ public static partial class CanonicalRequest
             ? GenerateNonce()
             : RequireCanonicalNonce(nonce, nameof(nonce));
 
-        EnsureAccountMatchesPrivateKey(canonicalAccountId, privateKeySeed, nameof(accountId));
+        // One derivation serves the account check and the X-Iroha-Public-Key header.
+        var publicKey = Hyperledger.Iroha.Crypto.Ed25519Signer.GetPublicKey(privateKeySeed);
+        EnsureAccountMatchesPublicKey(canonicalAccountId, publicKey, nameof(accountId));
         var signatureMessage = BuildSignatureMessageForExactPath(
             networkId,
             exactMethod,
@@ -49,7 +51,8 @@ public static partial class CanonicalRequest
             canonicalAccountId,
             Convert.ToBase64String(signature),
             effectiveTimestamp,
-            effectiveNonce);
+            effectiveNonce,
+            Convert.ToBase64String(publicKey));
     }
 
     private static string RequireCallerValidatedExactPath(string? value, string paramName)

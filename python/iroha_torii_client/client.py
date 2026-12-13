@@ -11,7 +11,7 @@ import re
 import secrets
 import time
 import unicodedata
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from decimal import Decimal
 from itertools import pairwise
 from typing import (
@@ -52,6 +52,7 @@ from ._canonical_values import (
     _offline_canonical_asset_definition_id,
     _offline_exact_string,
 )
+from ._authority_witness import normalize_authority_witness_json
 from ._public_key_multihash import decode_canonical_public_key_multihash
 from .attachment_client import authenticated_attachment_request
 from .canonical_request_v1 import (
@@ -1198,9 +1199,10 @@ class ToriiCanonicalRequestAuth:
     """Signer configuration for app-facing Torii endpoints.
 
     ``signer`` only signs; it may be a remote or hardware signer that cannot name its
-    key. ``public_key`` is the signer's canonical public-key bytes without an algorithm
-    tag; when set, requests also send it in ``X-Iroha-Public-Key``. It is never read
-    from ``account_id``.
+    key. ``public_key`` (required, keyword-only) is the signer's canonical public-key
+    bytes without an algorithm tag; requests send it in ``X-Iroha-Public-Key``, because
+    Torii never derives the key from ``account_id``
+    (``specs/account_id_commitment.md`` sections 6.3 and 6.7).
     """
 
     network_id: str
@@ -1208,9 +1210,7 @@ class ToriiCanonicalRequestAuth:
     signer: Callable[[bytes], Union[bytes, bytearray, memoryview]]
     timestamp_ms: Optional[int] = None
     nonce: Optional[str] = None
-    # TODO(account-id cutover): required for single-key requests once Torii requires
-    # X-Iroha-Public-Key (specs/account_id_commitment.md section 6.3).
-    public_key: Optional[bytes] = None
+    public_key: bytes = field(kw_only=True)
 
     def __post_init__(self) -> None:
         _offline_hash_literal(self.network_id, "ToriiCanonicalRequestAuth.network_id")
@@ -1230,15 +1230,14 @@ class ToriiCanonicalRequestAuth:
                 self.nonce,
                 "ToriiCanonicalRequestAuth.nonce",
             )
-        if self.public_key is not None:
-            object.__setattr__(
-                self,
-                "public_key",
-                _require_canonical_public_key_bytes(
-                    self.public_key,
-                    "ToriiCanonicalRequestAuth.public_key",
-                ),
-            )
+        object.__setattr__(
+            self,
+            "public_key",
+            _require_canonical_public_key_bytes(
+                self.public_key,
+                "ToriiCanonicalRequestAuth.public_key",
+            ),
+        )
 
 
 @dataclass(frozen=True)
@@ -1346,22 +1345,18 @@ def build_canonical_request_headers(
     network_id: str,
     timestamp_ms: Optional[int] = None,
     nonce: Optional[str] = None,
-    public_key: Optional[Union[bytes, bytearray, memoryview]] = None,
+    public_key: Union[bytes, bytearray, memoryview],
 ) -> Dict[str, str]:
     """Build exact-network headers for the target spelling Requests will send.
 
-    With ``public_key`` (the signer's canonical key bytes) the headers also carry
-    ``X-Iroha-Public-Key``; the signed message is the same either way.
+    ``public_key`` is the signer's canonical key bytes, sent unsigned in
+    ``X-Iroha-Public-Key``; it is not part of the signed message.
     """
 
     account = _require_canonical_account_literal(account_id, "account_id")
     if not callable(signer):
         raise TypeError("signer must be callable")
-    public_key_header = (
-        canonical_request_public_key_header_value(public_key, "public_key")
-        if public_key is not None
-        else None
-    )
+    public_key_header = canonical_request_public_key_header_value(public_key, "public_key")
     effective_timestamp = _require_u64(
         timestamp_ms if timestamp_ms is not None else int(time.time() * 1000),
         "timestamp_ms",
@@ -1392,9 +1387,8 @@ def build_canonical_request_headers(
         HEADER_SIGNATURE: base64.b64encode(signature).decode("ascii"),
         HEADER_TIMESTAMP_MS: str(effective_timestamp),
         HEADER_NONCE: effective_nonce,
+        HEADER_PUBLIC_KEY: public_key_header,
     }
-    if public_key_header is not None:
-        headers[HEADER_PUBLIC_KEY] = public_key_header
     return headers
 
 
@@ -1917,44 +1911,9 @@ _RUNTIME_CHANGE_SET_HEIGHT_STATUSES = ("Activated", "Lapsed", "Cancelled")
 
 
 
-_OFFLINE_MAX_U64 = (1 << 64) - 1
 _SUMERAGI_EVIDENCE_COUNT_JSON_MAX_BYTES = 1 * 1024
 _SUMERAGI_EVIDENCE_LIST_JSON_MAX_BYTES = 1 * 1024 * 1024
 _OFFLINE_HASH_LITERAL_RE = re.compile(r"^hash:([0-9A-F]{64})#([0-9A-F]{4})$")
-
-
-def _offline_canonical_account_id_bytes(value: Any, context: str) -> bytes:
-    account_id = _offline_exact_string(value, context)
-    try:
-        return _account_id_codec.decode_canonical_i105_account_id(account_id)
-    except ValueError as error:
-        raise RuntimeError(f"{context} must be a canonical I105 AccountId") from error
-
-
-def _offline_asset_id_components(
-    value: Any,
-    context: str,
-) -> Tuple[str, bytes]:
-    asset_id = _offline_exact_string(value, context)
-    parts = asset_id.split("#")
-    if len(parts) not in (2, 3) or not all(parts):
-        raise RuntimeError(
-            f"{context} must use <asset-definition>#<account> with an optional "
-            "#dataspace:<u64> suffix"
-        )
-    definition = _offline_canonical_asset_definition_id(
-        parts[0], f"{context}.definition"
-    )
-    account = _offline_canonical_account_id_bytes(parts[1], f"{context}.account")
-    if len(parts) == 3:
-        scope = parts[2]
-        if re.fullmatch(r"dataspace:(?:0|[1-9][0-9]*)", scope) is None:
-            raise RuntimeError(
-                f"{context}.scope must use canonical dataspace:<u64> syntax"
-            )
-        if int(scope.removeprefix("dataspace:")) > _OFFLINE_MAX_U64:
-            raise RuntimeError(f"{context}.scope dataspace id must fit u64")
-    return definition, account
 
 
 def _fee_quote_asset_sort_key(asset_definition_id: str) -> bytes:
@@ -2054,7 +2013,7 @@ def _multisig_account_id_archive(account_id: str) -> bytes:
     try:
         return _account_id_codec.encode_account_id_norito(canonical)
     except _account_id_codec.AccountIdLayoutError as error:
-        raise RuntimeError(f"invalid canonical account controller: {error}") from error
+        raise RuntimeError(f"invalid canonical account ID: {error}") from error
 
 
 def _multisig_fee_payment_archive(intent: Mapping[str, Any]) -> bytes:
@@ -5465,16 +5424,27 @@ class ToriiClient(
         unsigned_payload: Mapping[str, Any],
         *,
         canonical_auth: ToriiCanonicalRequestAuth,
+        authority_witness: Any,
     ) -> Dict[str, Any]:
         """Quote the exact unsigned transaction via ``POST /v1/fees/quote``.
 
         The returned ``intent`` may replace only the draft's fee maxima before
         the exact payload is signed. It must not change the selected payer,
         sponsor-program revision, or executable gas bound.
+
+        ``authority_witness`` is the witness the signed transaction will carry, in
+        its JSON form (``{"kind": "Single", "payload": "<key multihash>"}`` or
+        ``{"kind": "Multisig", "payload": {"version", "threshold", "members"}}``):
+        the fee basis counts its bytes (``specs/account_id_commitment.md`` section
+        5.8). Torii refuses a witness that does not bind the payload authority,
+        even if an off-chain signing key authenticates the request.
         """
 
         if not isinstance(unsigned_payload, Mapping):
             raise TypeError("quote_fees.unsigned_payload must be an object")
+        witness_json = normalize_authority_witness_json(
+            authority_witness, "quote_fees.authority_witness"
+        )
         authority = self._require_exact_i105_account_id(
             unsigned_payload.get("authority"),
             "quote_fees.unsigned_payload.authority",
@@ -5505,7 +5475,8 @@ class ToriiClient(
                 "payload": self._clone_json_value(
                     unsigned_payload,
                     context="quote_fees.unsigned_payload",
-                )
+                ),
+                "authority_witness": witness_json,
             }
         )
         headers = self._canonical_request_headers(

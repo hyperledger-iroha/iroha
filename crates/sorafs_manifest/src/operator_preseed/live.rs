@@ -109,7 +109,9 @@ impl LivePreseedRequestV1 {
         })
     }
 
-    /// Verify the exact network, challenge and configured host key before accepting any bytes.
+    /// Verify the network and challenge under the request's own signer key.
+    /// The host must bind that key to its configured validator independently
+    /// of any identity in the submitted inventory.
     ///
     /// # Errors
     /// Rejects malformed inventories, wrong authority, a stale challenge or any substitution.
@@ -117,7 +119,7 @@ impl LivePreseedRequestV1 {
         self,
         challenge: &[u8; 32],
         network_id: &str,
-        validator_key: &PublicKey,
+        is_validator_key: impl FnOnce(&PublicKey) -> bool,
     ) -> Result<
         (
             OperatorPreseedSessionReceiptV1,
@@ -125,12 +127,12 @@ impl LivePreseedRequestV1 {
         ),
         String,
     > {
-        if self.inventory.network_id != network_id || &self.signer != validator_key {
+        if self.inventory.network_id != network_id || !is_validator_key(&self.signer) {
             return Err("live preseed network or validator key mismatch".into());
         }
         self.inventory.validate()?;
         self.signature
-            .verify(validator_key, &self.inventory.signing_bytes(challenge)?)
+            .verify(&self.signer, &self.inventory.signing_bytes(challenge)?)
             .map_err(|_| "invalid live preseed signature or stale challenge".to_owned())?;
         Ok((self.inventory.receipt, self.inventory.files))
     }

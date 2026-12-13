@@ -11,7 +11,7 @@ use crate::{
 use iroha_crypto::{Algorithm, Hash, KeyPair};
 use iroha_data_model::{
     IntoKeyValue, Registrable,
-    account::Account,
+    account::{Account, AccountController},
     isi::{Grant, InstructionBox, Revoke, sorafs::SetSorafsReputationJournalAuthorityPolicy},
     permission::Permission,
     sorafs::{
@@ -35,7 +35,7 @@ use iroha_executor_data_model::permission::sorafs::{
     CanManageSorafsStreamTokenGateway, CanOperateSorafsStreamTokenGateway,
     CanRecordSorafsReputationJournal,
 };
-use std::{collections::BTreeSet, time::Duration};
+use std::{collections::BTreeMap, time::Duration};
 
 const START: u64 = 1_700_000_000_000;
 
@@ -45,6 +45,17 @@ fn key(seed: u8) -> KeyPair {
 
 fn account(seed: u8) -> AccountId {
     AccountId::new(key(seed).public_key().clone())
+}
+
+/// A gateway policy map entry: the account of `seed` with its single-key controller.
+fn member(seed: u8) -> (AccountId, AccountController) {
+    let controller = AccountController::single(key(seed).public_key().clone());
+    (
+        controller
+            .account_id()
+            .expect("a test controller has its commitment"),
+        controller,
+    )
 }
 
 struct Fixture {
@@ -114,8 +125,8 @@ impl Fixture {
                 max_tracked_tokens: 64,
                 lease_ttl_ms: 120_000,
             },
-            operators: BTreeSet::from([account(2)]),
-            observers: BTreeSet::from([account(3)]),
+            operators: BTreeMap::from([member(2)]),
+            observers: BTreeMap::from([member(3)]),
             valid_from_unix_ms: START,
             valid_until_unix_ms: START + 3_600_000,
             max_observation_age_ms: 300_000,

@@ -378,6 +378,16 @@ fn path_facts_decide_what_they_imply_propositionally() {
     assert_eq!(decided(&arena, &[both], either), Some(true));
     assert_eq!(decided(&arena, &[a], b), None);
     assert_eq!(decided(&arena, &[either], either), Some(true));
+    let zero = arena.falsity();
+    let guard = arena.ite_formula(a, b, zero);
+    let missing = arena.not(guard);
+    let clause = arena.implies(a, b);
+    let c = arena.bool_var("c");
+    let unrelated = arena.and(vec![clause, c]);
+    assert_eq!(decided(&arena, &[guard], b), Some(true));
+    assert_eq!(decided(&arena, &[missing], b), None);
+    assert_eq!(decided(&arena, &[clause], b), None);
+    assert_eq!(decided(&arena, &[unrelated], b), None);
 }
 
 #[test]
@@ -820,10 +830,31 @@ fn imported_calls_authenticate_target_binding_arguments_prefix_and_failures() {
             "{}",
             explain(&changed)
         );
-        // No second child, local state changes or non-transfer prefixes.
+        // The view precedes the write to the caller's isolated cache.
+        // Dropping a view or using another method must fail even though
+        // its result has no effect on the later dispatch.
+        let cached = route.replace(
+            "let result =",
+            "let _ = Pool::at(address: addr).owner(); N[2] = 2; let result =",
+        );
+        let (spec, artifact) = compile(&cached, pool);
+        let valid = compare_with(&spec, &artifact);
+        assert_eq!(valid.validated, 1, "{}", explain(&valid));
+        for altered in [
+            cached.replace("let _ = Pool::at(address: addr).owner();", ""),
+            cached.replace(".owner()", ".alternative()"),
+            cached.replace("N[2] = 2;", "N[2] = 3;"),
+            cached.replace(
+                "let _ = Pool::at(address: addr).owner();",
+                "let _ = Pool::at(address: addr).owner(); let _ = Pool::at(address: addr).owner();",
+            ),
+        ] {
+            let (_, artifact) = compile(&altered, pool);
+            assert_eq!(compare_with(&spec, &artifact).validated, 0, "{altered}");
+        }
+        // Neither another mutating child nor a mint may precede the call.
         for prior in [
             "let _ = Pool::at(address: addr).change();",
-            "N[1] = 2;",
             "ledger::asset::mint(account: b, asset_definition: asset, amount: amount);",
         ] {
             let unsupported = route.replace("let result =", &format!("{prior} let result ="));
@@ -836,6 +867,168 @@ fn imported_calls_authenticate_target_binding_arguments_prefix_and_failures() {
         let (_, rebound) = compile(caller, &pool.replace("alternative", "new_view"));
         assert_eq!(compare_with(&program, &rebound).validated, 0);
     }
+}
+
+#[test]
+fn guarded_arithmetic_keeps_failures_and_updates_on_their_own_arm() {
+    // Even without the guard failures there are 2^11 paths. Each short
+    // update has an overflow check and a nominal rejection.
+    let source = r#"
+seiyaku Guarded {
+    error enum GuardError { TooLarge = 1, Other = 2 }
+    view fn count(int bits, int initial, int cap) authorize(anyone) -> int {
+        var n = bits;
+        var total = initial;
+        for _i in range(11) {
+            if n % 2 == 1 {
+                total = total + 1;
+                require(total <= cap, GuardError::TooLarge);
+            }
+            n = n / 2;
+        }
+        return total;
+    }
+}"#;
+    let (spec, artifact) = compiled(source, CompilerOptions::default());
+    let good = compare_with(&spec, &artifact);
+    assert_eq!(good.validated, 1, "{}", explain(&good));
+    for changed in [
+        source.replace("GuardError::TooLarge", "GuardError::Other"),
+        source.replace("total + 1", "total + 2"),
+        source.replace("total <= cap", "total < cap"),
+    ] {
+        let (_, bad) = compiled(&changed, CompilerOptions::default());
+        let result = compare_with(&spec, &bad);
+        assert!(
+            matches!(
+                worst(&result, None),
+                ObligationStatus::Refuted | ObligationStatus::Unknown
+            ),
+            "{changed}: {}",
+            explain(&result)
+        );
+    }
+}
+
+// Even after joining all the reads there are 2^11 combinations of
+// conditional writes. The final guard reads a second map lazily.
+const CONDITIONAL_STORES: &str = r#"
+seiyaku Maturity {
+    permission Operator;
+    state StateMap<int, int> live;
+    state StateMap<int, int> unlock;
+    state StateMap<int, int> closed;
+    kotoage fn advance(int now, int key, int other) authorize(Operator) -> int {
+        var i = 0;
+        for _step in range(10) {
+            if live.get(i).unwrap_or(0) == 1 {
+                closed[i] = 1;
+            }
+            i = i + 1;
+        }
+        if live.get(key).unwrap_or(0) == 1 && now >= unlock.get(key).unwrap_or(0) {
+            closed[key] = 2;
+        }
+        return closed.get(0).unwrap_or(7);
+    }
+}"#;
+
+#[test]
+fn conditional_stores_keep_the_guard_key_and_value() {
+    let source = CONDITIONAL_STORES;
+    for options in engines() {
+        let (spec, artifact) = compiled(source, options.clone());
+        let good = compare_with(&spec, &artifact);
+        assert_eq!(good.validated, 1, "{}", explain(&good));
+        for changed in [
+            source.replace("now >=", "now >"),
+            source.replace("closed[key]", "closed[other]"),
+            source.replace("closed[key] = 2", "closed[key] = 3"),
+            source.replace("unlock.get(key)", "unlock.get(other)"),
+        ] {
+            let (_, bad) = compiled(&changed, options.clone());
+            let result = compare_with(&spec, &bad);
+            assert!(
+                matches!(
+                    worst(&result, None),
+                    ObligationStatus::Refuted | ObligationStatus::Unknown
+                ),
+                "{changed}: {}",
+                explain(&result)
+            );
+        }
+    }
+    // The first iteration may leave the old value in place or replace it.
+    // The final store may alias that same key. Observe the actual result.
+    for changed in [
+        source.replace("closed[i] = 1", "closed[i] = 3"),
+        source.replace("closed.get(0)", "closed.get(other)"),
+        source.replace("unwrap_or(7)", "unwrap_or(8)"),
+    ] {
+        differs(
+            source,
+            &changed,
+            "advance",
+            "the result is the source result",
+        );
+    }
+}
+
+#[test]
+fn conditional_stores_preserve_a_fault_on_the_writing_arm() {
+    // The raw instruction mutation helper operates on the baseline engine.
+    let artifact = Mutable::new(CONDITIONAL_STORES);
+    let stores = artifact.calls(syscalls::SYSCALL_STATE_SET);
+    assert!(stores.len() >= 2);
+    // Also fault the final write so that all ten independent choices in
+    // the loop still precede the failure and force the store join pass.
+    for index in [stores[0], *stores.last().unwrap()] {
+        let result = artifact.with(index, call(syscalls::SYSCALL_ABORT));
+        assert!(
+            result
+                .units
+                .iter()
+                .flat_map(|unit| &unit.obligations)
+                .any(|item| {
+                    item.title
+                        .contains("the bytecode returns wherever the source returns")
+                        && matches!(
+                            item.status,
+                            ObligationStatus::Refuted | ObligationStatus::Unknown
+                        )
+                }),
+            "aborting conditional store {index}: {}",
+            explain(&result)
+        );
+        assert_eq!(result.validated, 0);
+    }
+}
+
+#[test]
+fn conditional_stores_keep_nested_word_decisions_independent() {
+    use super::word::{Space, Word};
+    use kotodama_verify::term::Arena;
+    use std::rc::Rc;
+
+    let mut arena = Arena::new();
+    let (outer, inner) = (arena.bool_var("outer"), arena.bool_var("inner"));
+    let (skip, absent) = (arena.not(outer), arena.not(inner));
+    let pointer = Word::Address(Space::Region(1), 0);
+    let nested = Word::Choice {
+        yes: inner,
+        no: absent,
+        arms: Rc::new((pointer.clone(), Word::Const(0))),
+    };
+    let spill = Word::Choice {
+        yes: outer,
+        no: skip,
+        arms: Rc::new((nested, Word::Const(1))),
+    };
+    assert_eq!(spill.resolve(&[inner]), Err(outer));
+    assert_eq!(spill.resolve(&[outer]), Err(inner));
+    assert_eq!(spill.resolve(&[inner, outer]), Ok(&pointer));
+    assert_eq!(spill.resolve(&[outer, absent]), Ok(&Word::Const(0)));
+    assert_eq!(spill.resolve(&[inner, skip]), Ok(&Word::Const(1)));
 }
 
 #[test]
@@ -878,6 +1071,562 @@ fn independent_optional_reads_preserve_each_key_and_default() {
     let calls = artifact.calls(syscalls::SYSCALL_STATE_VALUE_DECODE);
     assert_eq!(calls.len(), 12);
     artifact.does_not_survive(calls[0], call(syscalls::SYSCALL_ABORT));
+}
+
+#[test]
+fn complementary_scalar_returns_keep_both_answers() {
+    // Nine independent early returns would produce 512 source outcomes.
+    let values = (0..9)
+        .map(|i| format!("smaller(v{i}, limit: cap)"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let args = (0..9)
+        .map(|i| format!("int v{i}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let types = ["int"; 9].join(", ");
+    let source = format!(
+        r#"
+seiyaku Selectors {{
+    fn smaller(int _ value, int limit) -> int {{
+        if value <= limit {{ return value; }}
+        return limit;
+    }}
+    view fn read({args}, int cap) authorize(anyone) -> ({types}) {{
+        return ({values});
+    }}
+}}"#
+    );
+    let (spec, artifact) = compiled(&source, CompilerOptions::default());
+    let good = compare_with(&spec, &artifact);
+    assert_eq!(good.validated, 1, "{}", explain(&good));
+    for other in [
+        source.replace("return value;", "return limit;"),
+        source.replace("return limit;", "return value;"),
+    ] {
+        let (_, bad) = compiled(&other, CompilerOptions::default());
+        let result = compare_with(&spec, &bad);
+        assert!(
+            matches!(
+                worst(&result, None),
+                ObligationStatus::Refuted | ObligationStatus::Unknown
+            ),
+            "{}",
+            explain(&result)
+        );
+    }
+}
+
+/// Compare the production last pass on a small example so a negative
+/// control need not first consume a million instructions. A bad proposed
+/// sign reduction is injected only into the finished list of implications.
+fn compare_guarded(spec: &TypedProgram, bytes: &[u8], corrupt: bool) -> Vec<ObligationReport> {
+    run_with_compiler_stack(|| {
+        let image = Image::load(bytes).expect("admitted");
+        let TypedItem::Function(entry) = spec
+            .items
+            .iter()
+            .find(|TypedItem::Function(f)| f.name == "apply")
+            .expect("declared");
+        let mut machine = Machine::new(spec, effectful_functions(spec));
+        machine.execute_exactly();
+        machine.guarded_returns = true;
+        let (initial, mut run) = prepare(&mut machine, &image, entry)
+            .unwrap_or_else(|error| panic!("{}", error.0))
+            .expect("declared");
+        assert!(!run.reductions.is_empty(), "no arithmetic branch decision");
+        if corrupt {
+            let (&(fact, decision), &pc) = run.reductions.iter().next().expect("a reduction");
+            run.reductions
+                .insert((fact, machine.arena.not(decision)), pc);
+        }
+        let options = VerificationOptions {
+            emit_lean: true,
+            ..VerificationOptions::default()
+        };
+        Sides::new(entry, &initial, &run)
+            .aspects(&mut machine)
+            .unwrap_or_else(|reason| panic!("{}", reason.0))
+            .into_iter()
+            .enumerate()
+            .map(|(n, aspect)| {
+                discharge(&mut machine, entry, aspect, &format!("guard_{n}"), &options)
+            })
+            .collect()
+    })
+    .expect("a worker is available")
+}
+
+#[test]
+fn guarded_returns_prove_sign_decisions_and_replay_rejections() {
+    let source = r#"
+seiyaku GuardedReturns {
+    permission Operator;
+    error enum ApplyError { OutOfRange = 1, Other = 2 }
+    state int total;
+    hajimari() { total = 0; }
+    fn checked(int _ x, int limit) {
+        if x == 0 { return; }
+        require(x <= limit, ApplyError::OutOfRange);
+        total = x;
+    }
+    kotoage fn apply(int change, int x, int limit) authorize(Operator) -> int {
+        checked(x, limit: limit);
+        if change > 0 {
+            if change < 0 { return 9; }
+            return 1;
+        }
+        if change < 0 {
+            if change > 0 { return 8; }
+            return -1;
+        }
+        return 0;
+    }
+}"#;
+    for options in engines() {
+        let (spec, artifact) = compiled(source, options.clone());
+        let good = compare_guarded(&spec, &artifact, false);
+        for report in &good {
+            assert_eq!(
+                report.status,
+                ObligationStatus::Proved,
+                "{} {:?}",
+                report.title,
+                report.detail
+            );
+        }
+        let decisions = good
+            .iter()
+            .find(|o| o.title.contains("arithmetic branch decision"))
+            .expect("decisions are checked");
+        assert!(decisions.lean.as_ref().is_some_and(|s| !s.is_empty()));
+        let corrupt = compare_guarded(&spec, &artifact, true);
+        assert!(
+            corrupt
+                .iter()
+                .any(|o| o.title.contains("arithmetic branch decision")
+                    && o.status == ObligationStatus::Refuted)
+        );
+        for changed in [
+            source.replace("ApplyError::OutOfRange", "ApplyError::Other"),
+            source.replace("x <= limit", "x < limit"),
+            source.replace("total = x;", "total = limit;"),
+            source.replace("return -1;", "return 0;"),
+        ] {
+            let (_, bytes) = compiled(&changed, options.clone());
+            let bad = compare_guarded(&spec, &bytes, false);
+            assert!(
+                bad.iter().any(|o| matches!(
+                    o.status,
+                    ObligationStatus::Refuted | ObligationStatus::Unknown
+                )),
+                "{changed}"
+            );
+        }
+        // On one arm an arithmetic fault can precede both the nominal
+        // rejection and a later branch on the sign of change.
+        let altered = source
+            .replace("require(x <= limit", "require(x + (0 / change) <= limit")
+            .replace(
+                "fn checked(int _ x, int limit)",
+                "fn checked(int _ x, int limit, int change)",
+            )
+            .replace(
+                "checked(x, limit: limit)",
+                "checked(x, limit: limit, change: change)",
+            );
+        let (other, bytes) = compiled(&altered, options.clone());
+        for (program, code, title) in [
+            (
+                &spec,
+                &bytes,
+                "the bytecode returns wherever the source returns",
+            ),
+            (
+                &other,
+                &artifact,
+                "the bytecode returns only where the source returns",
+            ),
+        ] {
+            let bad = compare_guarded(program, code, false);
+            assert!(
+                bad.iter().any(|o| o.title.contains(title)
+                    && matches!(
+                        o.status,
+                        ObligationStatus::Refuted | ObligationStatus::Unknown
+                    )),
+                "{title}"
+            );
+        }
+    }
+}
+
+#[test]
+fn private_returns_preserve_numeric_results_guarded_faults_and_both_index_writes() {
+    // Eleven separate calls have 2^11 return paths. The update helper
+    // has early exits, a nested call and two correlated map updates.
+    let args = (0..11)
+        .map(|i| format!("int v{i}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let values = (0..11)
+        .map(|i| format!("cap(v{i}, bound: limit)"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let types = ["int"; 11].join(", ");
+    let source = format!(
+        r#"
+seiyaku Index {{
+    permission Operator;
+    state StateMap<int, int> by_slot;
+    state StateMap<int, int> by_id;
+    fn cap(int _ x, int bound) -> int {{
+        if x <= bound {{ return x; }}
+        return bound;
+    }}
+    fn update(int _ slot, int id, int bound) {{
+        if slot < 0 {{
+            by_id[id] = -1;
+            return;
+        }}
+        let next = cap(slot, bound: bound) + 1;
+        if slot != bound {{
+            by_slot[slot] = id;
+            by_id[id] = slot;
+        }}
+        by_slot[next] = 0;
+    }}
+    kotoage fn apply({args}, int limit) authorize(Operator) -> ({types}) {{
+        update(v0, id: v1, bound: limit);
+        return ({values});
+    }}
+}}"#
+    );
+    for options in engines() {
+        let (spec, artifact) = compiled(&source, options.clone());
+        let good = compare_with(&spec, &artifact);
+        assert_eq!(good.validated, 1, "{}", explain(&good));
+        run_with_compiler_stack(|| {
+            let image = Image::load(&artifact).expect("admitted");
+            let TypedItem::Function(entry) = spec
+                .items
+                .iter()
+                .find(|TypedItem::Function(f)| f.name == "apply")
+                .expect("declared");
+            let mut machine = Machine::new(&spec, effectful_functions(&spec));
+            machine.execute_exactly();
+            let (initial, run) = prepare(&mut machine, &image, entry)
+                .unwrap_or_else(|error| panic!("{}", error.0))
+                .expect("declared");
+            assert!(
+                machine.join_exits,
+                "the fixture must exercise private returns"
+            );
+            assert!(
+                Sides::new(entry, &initial, &run)
+                    .possible(&mut machine)
+                    .unwrap_or_else(|error| panic!("{}", error.0))
+            );
+        })
+        .expect("a worker is available");
+        // An extra fault on just one arm. The value is unchanged
+        // wherever the division succeeds. Compare in both directions.
+        let changed = source.replace("by_id[id] = -1", "by_id[id] = -1 + (0 / id)");
+        let (faulty, altered) = compiled(&changed, options.clone());
+        for (result, title) in [
+            (
+                compare_with(&spec, &altered),
+                "the bytecode returns wherever the source returns",
+            ),
+            (
+                compare_with(&faulty, &artifact),
+                "the bytecode returns only where the source returns",
+            ),
+        ] {
+            assert!(
+                result
+                    .units
+                    .iter()
+                    .flat_map(|unit| &unit.obligations)
+                    .any(|item| item.title.contains(title)
+                        && matches!(
+                            item.status,
+                            ObligationStatus::Refuted | ObligationStatus::Unknown
+                        )),
+                "{title}: {}",
+                explain(&result)
+            );
+        }
+        for changed in [
+            source.replace("return x;", "return bound;"),
+            source.replace("return bound;", "return x;"),
+            source.replace("by_id[id] = -1", "by_id[id] = 0"),
+            source.replace("by_slot[slot]", "by_slot[id]"),
+            source.replace("by_id[id] = slot", "by_id[id] = bound"),
+            source.replace("bound: bound) + 1", "bound: bound) + 2"),
+        ] {
+            let (_, altered) = compiled(&changed, options.clone());
+            let bad = compare_with(&spec, &altered);
+            assert!(
+                matches!(
+                    worst(&bad, None),
+                    ObligationStatus::Refuted | ObligationStatus::Unknown
+                ),
+                "{changed}: {}",
+                explain(&bad),
+            );
+        }
+    }
+    let artifact = Mutable::new(&source);
+    let writes = artifact.calls(syscalls::SYSCALL_STATE_SET);
+    assert_eq!(writes.len(), 4);
+    for at in writes {
+        let result = artifact.with(at, call(syscalls::SYSCALL_ABORT));
+        assert!(
+            result
+                .units
+                .iter()
+                .flat_map(|unit| &unit.obligations)
+                .any(|item| {
+                    item.title
+                        .contains("the bytecode returns wherever the source returns")
+                        && matches!(
+                            item.status,
+                            ObligationStatus::Refuted | ObligationStatus::Unknown
+                        )
+                }),
+            "aborting private write {at}: {}",
+            explain(&result)
+        );
+    }
+}
+
+#[test]
+fn joined_removals_preserve_keys_values_and_subsequent_pages() {
+    // A delete is conditional on membership. Independent removals exceed
+    // the path budget. The page after them observes the scan position,
+    // while the return and durable checks observe old and new contents.
+    let maps = (0..11)
+        .map(|i| format!("state StateMap<int, int> M{i};"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let drops = (1..11)
+        .map(|i| format!("let _ = M{i}.remove(k);"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let source = format!(
+        r#"
+seiyaku Shrink {{
+    permission Operator;
+    {maps}
+    kotoage fn shrink(int k) authorize(Operator) -> (int, int, Option<StateCursor<int>>) {{
+        let old = M0.remove(k).unwrap_or(7);
+        {drops}
+        let page = M0.page(after: Option::none, limit: 1);
+        return (old, page.items.len(), page.next);
+    }}
+}}"#
+    );
+    let (spec, artifact) = compiled(&source, CompilerOptions::default());
+    let good = compare_with(&spec, &artifact);
+    assert_eq!(good.validated, 1, "{}", explain(&good));
+    for other in [
+        source.replace("M0.remove(k)", "M0.get(k)"),
+        source.replace("M4.remove(k)", "M4.remove(k + 1)"),
+        source.replace("unwrap_or(7)", "unwrap_or(8)"),
+        source.replace("M0.page(", "M1.page("),
+    ] {
+        let (_, changed) = compiled(&other, CompilerOptions::default());
+        let result = compare_with(&spec, &changed);
+        assert!(
+            matches!(
+                worst(&result, None),
+                ObligationStatus::Refuted | ObligationStatus::Unknown
+            ),
+            "{}",
+            explain(&result)
+        );
+    }
+}
+
+#[test]
+fn map_positions_are_compared_at_return_without_a_scan() {
+    let source = r#"
+seiyaku Writes {
+    permission Operator;
+    state StateMap<int, int> values;
+    kotoage fn update(int key) authorize(Operator) {
+        values[key] = 1;
+        values[key] = 2;
+    }
+}"#;
+    // Every version leaves the same membership and value for every key.
+    // An overwritten value can vary while the two positions still agree.
+    let changed = source.replace("values[key] = 1;", "values[key] = 3;");
+    let omitted = source.replace("values[key] = 1;", "");
+    for options in engines() {
+        let (spec, _) = compiled(source, options.clone());
+        let (_, same) = compiled(&changed, options.clone());
+        let good = compare_with(&spec, &same);
+        assert_eq!(good.validated, 1, "{}", explain(&good));
+
+        // The host's position update is uninterpreted. With just one
+        // write the two final position histories cannot be proved equal.
+        let (_, shorter) = compiled(&omitted, options);
+        let result = compare_with(&spec, &shorter);
+        assert_eq!(result.validated, 0, "{}", explain(&result));
+        let open = result
+            .units
+            .iter()
+            .flat_map(|unit| &unit.obligations)
+            .filter(|item| item.status != ObligationStatus::Proved)
+            .collect::<Vec<_>>();
+        assert_eq!(open.len(), 1, "{}", explain(&result));
+        assert_eq!(open[0].status, ObligationStatus::Unknown);
+        assert!(open[0].title.contains("`values`"));
+        assert!(
+            open[0]
+                .detail
+                .as_deref()
+                .is_some_and(|s| s.contains("map scan positions at return")),
+            "{}",
+            explain(&result)
+        );
+    }
+}
+
+#[test]
+fn absent_removal_preserves_the_map_and_present_removal_is_observable() {
+    let source = r#"
+seiyaku Dropper {
+    permission Operator;
+    state StateMap<int, int> Values;
+    fn drop(int _ k) -> int {
+        if Values.contains(k) {
+            let _ = Values.remove(k);
+            return 1;
+        }
+        let _ = Values.remove(k);
+        return 0;
+    }
+    kotoage fn apply(int k) authorize(Operator) -> int { return drop(k); }
+}"#;
+    let (spec, artifact) = compiled(source, CompilerOptions::default());
+    let good = compare_with(&spec, &artifact);
+    assert_eq!(good.validated, 1, "{}", explain(&good));
+    for other in [
+        source.replacen("let _ = Values.remove(k);", "", 1),
+        source.replace("return 0;", "Values[k] = 1; return 0;"),
+    ] {
+        let (_, bad) = compiled(&other, CompilerOptions::default());
+        let result = compare_with(&spec, &bad);
+        assert!(
+            matches!(
+                worst(&result, None),
+                ObligationStatus::Refuted | ObligationStatus::Unknown
+            ),
+            "{}",
+            explain(&result)
+        );
+    }
+}
+
+#[test]
+fn numeric_spills_select_the_matching_read_or_default() {
+    // Keep all results live. The two arms spill early reads at distinct
+    // instructions, then reload them after the remaining StateMap lookups.
+    let calls = (0..24)
+        .map(|k| format!("V.get(key: {k}).unwrap_or(default: 0)"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let types = ["quantity"; 24].join(", ");
+    let source = format!(
+        r#"
+seiyaku Spill {{
+    state StateMap<int, quantity> V;
+    view fn read() authorize(anyone) -> ({types}) {{
+        return ({calls});
+    }}
+}}"#
+    );
+    let (spec, artifact) = compiled(&source, CompilerOptions::default());
+    let image = Image::load(&artifact).expect("admitted");
+    assert!(
+        image
+            .code
+            .iter()
+            .filter(|op| matches!(op, Op::Store { base: 31, .. }))
+            .count()
+            >= 22
+    );
+    let good = compare_with(&spec, &artifact);
+    assert_eq!(good.validated, 1, "{}", explain(&good));
+    for changed in [
+        source.replacen("default: 0", "default: 1", 1),
+        source.replace("key: 0)", "key: 1)"),
+    ] {
+        let (_, other) = compiled(&changed, CompilerOptions::default());
+        let result = compare_with(&spec, &other);
+        assert!(
+            matches!(
+                worst(&result, None),
+                ObligationStatus::Refuted | ObligationStatus::Unknown
+            ),
+            "{}",
+            explain(&result)
+        );
+    }
+}
+
+#[test]
+fn a_private_read_joins_before_writing_its_result() {
+    // Each helper invocation stores either the retrieved or the default
+    // scalar in its caller's result table. Splitting all eleven calls
+    // independently would exceed the path budget.
+    let calls = (0..11)
+        .map(|k| format!("fetch({k})"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let types = ["int"; 11].join(", ");
+    let source = format!(
+        r#"
+seiyaku Returned {{
+    state StateMap<int, int> Values;
+    fn fetch(int _ index) -> int {{
+        return Values.get(key: index).unwrap_or(default: 0);
+    }}
+    view fn read() authorize(anyone) -> ({types}) {{
+        return ({calls});
+    }}
+}}"#
+    );
+    let (spec, artifact) = compiled(&source, CompilerOptions::default());
+    let image = Image::load(&artifact).expect("admitted");
+    assert!(
+        image
+            .code
+            .iter()
+            .filter(|op| matches!(op, Op::Jump { link: 1, .. }))
+            .count()
+            >= 11
+    );
+    let good = compare_with(&spec, &artifact);
+    assert_eq!(good.validated, 1, "{}", explain(&good));
+    for changed in [
+        source.replace("default: 0", "default: 1"),
+        source.replace("fetch(10)", "fetch(0)"),
+    ] {
+        let (_, other) = compiled(&changed, CompilerOptions::default());
+        let result = compare_with(&spec, &other);
+        assert!(
+            matches!(
+                worst(&result, None),
+                ObligationStatus::Refuted | ObligationStatus::Unknown
+            ),
+            "{}",
+            explain(&result)
+        );
+    }
 }
 
 #[test]

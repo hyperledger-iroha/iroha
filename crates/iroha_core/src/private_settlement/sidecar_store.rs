@@ -883,6 +883,34 @@ struct PrivateSettlementRestrictedSidecarWireV1 {
     stored_at_height: u64,
 }
 
+impl PrivateSettlementRestrictedSidecarWireV1 {
+    /// Bind a request to this validated record, its exact leg and the
+    /// committee member serving it. Both Prepare and QC handoff require it.
+    fn phase_member_index_v1(
+        &self,
+        digest: Hash,
+        validator: &PeerId,
+        manifest: &AtomicPrivateSettlementV1,
+    ) -> Result<u8, PrivateSettlementSidecarStoreErrorV1> {
+        let ordinal = usize::from(self.payload.statement.leg_ordinal);
+        let validator_index = self
+            .authority
+            .validators
+            .iter()
+            .position(|candidate| candidate == validator)
+            .ok_or(PrivateSettlementSidecarStoreErrorV1::Unavailable)?;
+        if &self.manifest != manifest
+            || manifest
+                .legs
+                .get(ordinal)
+                .is_none_or(|leg| leg.payload_digest != digest)
+        {
+            return Err(PrivateSettlementSidecarStoreErrorV1::Unavailable);
+        }
+        u8::try_from(validator_index).map_err(|_| PrivateSettlementSidecarStoreErrorV1::Corrupt)
+    }
+}
+
 #[derive(Clone, PartialEq, Eq, Decode, Encode, norito::NoritoSchema)]
 #[norito_schema(
     name = "iroha_core::private_settlement::sidecar_store::DurablePrivateSettlementProvisionalSidecarV1"
@@ -1890,7 +1918,7 @@ impl PrivateSettlementFileSidecarStoreV1 {
         admit_new_record_v1(
             &state,
             self.config,
-            &candidate.material.manifest.sponsor,
+            candidate.material.manifest.sponsor(),
             encoded_len,
         )?;
         let next_bytes = state
@@ -2043,7 +2071,7 @@ impl PrivateSettlementFileSidecarStoreV1 {
         admit_new_record_v1(
             &state,
             self.config,
-            &candidate.sidecar.manifest.sponsor,
+            candidate.sidecar.manifest.sponsor(),
             encoded_len,
         )?;
         let next_bytes = state
@@ -2101,7 +2129,12 @@ impl PrivateSettlementFileSidecarStoreV1 {
         if growth > PRIVATE_SETTLEMENT_SIDECAR_GROWTH_RESERVE_BYTES_V1 {
             return Err(PrivateSettlementSidecarStoreErrorV1::CapacityExceeded);
         }
-        admit_new_record_v1(&state, self.config, &material.manifest.sponsor, encoded_len)?;
+        admit_new_record_v1(
+            &state,
+            self.config,
+            material.manifest.sponsor(),
+            encoded_len,
+        )?;
         let ticket = state.next_pending_ticket;
         state.next_pending_ticket = ticket
             .checked_add(1)
@@ -2110,7 +2143,7 @@ impl PrivateSettlementFileSidecarStoreV1 {
             digest,
             PendingProvisionalAdmissionV1 {
                 leg_key,
-                sponsor: material.manifest.sponsor.clone(),
+                sponsor: material.manifest.sponsor().clone(),
                 canonical_bytes: encoded_len,
                 ticket,
             },
@@ -2266,7 +2299,7 @@ impl PrivateSettlementFileSidecarStoreV1 {
             return Err(PrivateSettlementSidecarStoreErrorV1::Unavailable);
         }
         let durable = self.read_record_v1(digest)?;
-        if &durable.sidecar.manifest.sponsor != sponsor {
+        if durable.sidecar.manifest.sponsor() != sponsor {
             return Err(PrivateSettlementSidecarStoreErrorV1::Unavailable);
         }
         Ok(PrivateSettlementSponsorPhaseCertificatesV1 {
@@ -2550,6 +2583,7 @@ impl PrivateSettlementFileSidecarStoreV1 {
         &self,
         digest: Hash,
         validator: &PeerId,
+        manifest: &AtomicPrivateSettlementV1,
         authoritative_height: u64,
     ) -> Result<PrivateSettlementCommitteeValidationMaterialV1, PrivateSettlementSidecarStoreErrorV1>
     {
@@ -2575,9 +2609,9 @@ impl PrivateSettlementFileSidecarStoreV1 {
             return Err(PrivateSettlementSidecarStoreErrorV1::Unavailable);
         }
         let durable = self.read_record_v1(digest)?;
-        if !durable.sidecar.authority.validators.contains(validator) {
-            return Err(PrivateSettlementSidecarStoreErrorV1::Unavailable);
-        }
+        durable
+            .sidecar
+            .phase_member_index_v1(digest, validator, manifest)?;
         let availability = durable_availability_evidence_for_wire_v1(&durable.sidecar)?;
         Ok(PrivateSettlementCommitteeValidationMaterialV1 {
             manifest: durable.sidecar.manifest,
@@ -2921,24 +2955,9 @@ impl PrivateSettlementFileSidecarStoreV1 {
             return Err(PrivateSettlementSidecarStoreErrorV1::Unavailable);
         }
         let durable = self.read_record_v1(digest)?;
-        let ordinal = usize::from(durable.sidecar.payload.statement.leg_ordinal);
         let validator_index = durable
             .sidecar
-            .authority
-            .validators
-            .iter()
-            .position(|candidate| candidate == validator)
-            .ok_or(PrivateSettlementSidecarStoreErrorV1::Unavailable)?;
-        if &durable.sidecar.manifest != manifest
-            || manifest
-                .legs
-                .get(ordinal)
-                .is_none_or(|leg| leg.payload_digest != digest)
-        {
-            return Err(PrivateSettlementSidecarStoreErrorV1::Unavailable);
-        }
-        let validator_index = u8::try_from(validator_index)
-            .map_err(|_| PrivateSettlementSidecarStoreErrorV1::Corrupt)?;
+            .phase_member_index_v1(digest, validator, manifest)?;
         Ok((validator_index, durable.sidecar.authority))
     }
 
@@ -4358,7 +4377,7 @@ fn insert_provisional_index_v1(
     {
         return Err(PrivateSettlementSidecarStoreErrorV1::Corrupt);
     }
-    let sponsor = &record.material.manifest.sponsor;
+    let sponsor = record.material.manifest.sponsor();
     let manifest_digest = projected_manifest_digest_v1(&record.material.manifest)
         .map_err(|_| PrivateSettlementSidecarStoreErrorV1::Corrupt)?;
     // Provisional material is live, and unbound until a committed receipt
@@ -4613,7 +4632,7 @@ fn indexed_metadata_v1(
         canonical_bytes,
         bundle_id: record.sidecar.manifest.bundle_id,
         leg_ordinal: record.sidecar.payload.statement.leg_ordinal,
-        sponsor: record.sidecar.manifest.sponsor.clone(),
+        sponsor: record.sidecar.manifest.sponsor().clone(),
         expiry_height: record.sidecar.manifest.expiry_height,
         retention_until_height: record
             .sidecar
@@ -6493,7 +6512,7 @@ pub(crate) mod tests {
         let commit_certified_record =
             fs::read(&record_path).expect("read Commit-certified journal");
         let sponsor_recovery = store
-            .sponsor_phase_certificates(digest, &fixture.sidecar.manifest.sponsor, 15)
+            .sponsor_phase_certificates(digest, fixture.sidecar.manifest.sponsor(), 15)
             .expect("exact sponsor recovers both durable QCs");
         assert_eq!(
             sponsor_recovery.prepare_certificate,
@@ -6519,7 +6538,7 @@ pub(crate) mod tests {
         assert_eq!(
             store.sponsor_phase_certificates(
                 digest,
-                &fixture.sidecar.manifest.sponsor,
+                fixture.sidecar.manifest.sponsor(),
                 fixture
                     .sidecar
                     .payload
@@ -7036,7 +7055,7 @@ pub(crate) mod tests {
     fn sponsor_recovery_refuses_another_account_from_the_index_before_reading_the_record() {
         let fixture = sidecar_fixture();
         let digest = fixture.sidecar.payload_digest();
-        let sponsor = fixture.sidecar.manifest.sponsor.clone();
+        let sponsor = fixture.sidecar.manifest.sponsor().clone();
         let temp = tempfile::tempdir().expect("tempdir");
         let root = temp.path().join("sponsor-index-sidecars");
         let store = PrivateSettlementFileSidecarStoreV1::open(
@@ -7140,7 +7159,7 @@ pub(crate) mod tests {
         let fixture = sidecar_fixture();
         let material = provisional_material_fixture(&fixture);
         let digest = material.availability_body.payload_digest;
-        let sponsor = material.manifest.sponsor.clone();
+        let sponsor = material.manifest.sponsor().clone();
         let retention = material.availability_body.retention_until_height;
         let receipt = global_receipt_fixture(&fixture);
         let temp = tempfile::tempdir().expect("temporary parent");
@@ -7270,7 +7289,7 @@ pub(crate) mod tests {
         let fixture = sidecar_fixture();
         let material = provisional_material_fixture(&fixture);
         let digest = material.availability_body.payload_digest;
-        let sponsor = material.manifest.sponsor.clone();
+        let sponsor = material.manifest.sponsor().clone();
         let expiry = material.manifest.expiry_height;
         let receipt = global_receipt_fixture(&fixture);
         let alternate = recertified_sidecar(&fixture, 0b1110);
@@ -7281,7 +7300,7 @@ pub(crate) mod tests {
         assert_ne!(alternate.manifest, receipt.manifest);
         let other_leg =
             provisional_material_fixture(&sidecar_fixture_with_threshold_and_ordinal(1, 1));
-        assert_eq!(other_leg.manifest.sponsor, sponsor);
+        assert_eq!(other_leg.manifest.sponsor(), &sponsor);
         let config = PrivateSettlementSidecarStoreConfigV1::default()
             .with_sponsor_quota(1, 1 << 30)
             .expect("one-record sponsor quota");
@@ -7372,7 +7391,7 @@ pub(crate) mod tests {
         let fixture = sidecar_fixture();
         let material = provisional_material_fixture(&fixture);
         let digest = material.availability_body.payload_digest;
-        let sponsor = material.manifest.sponsor.clone();
+        let sponsor = material.manifest.sponsor().clone();
         let expiry = material.manifest.expiry_height;
         let retention = material.availability_body.retention_until_height;
         // The network finalized the manifest certified by validators 0, 1

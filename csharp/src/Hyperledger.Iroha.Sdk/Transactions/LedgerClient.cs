@@ -1,3 +1,4 @@
+using Hyperledger.Iroha.Crypto;
 using Hyperledger.Iroha.Torii;
 
 namespace Hyperledger.Iroha.Transactions;
@@ -20,7 +21,8 @@ public sealed class LedgerClient
     }
 
     /// <summary>
-    /// Quotes the exact unsigned payload, verifies payer/revision/gas invariants, and signs it.
+    /// Quotes the exact unsigned payload and the transaction signer's witness, verifies
+    /// payer/revision/gas invariants, and signs the frozen draft with that same key.
     /// </summary>
     public async Task<QuotedSignedTransaction> QuoteAndSignAsync(
         TransactionBuilder transaction,
@@ -31,9 +33,10 @@ public sealed class LedgerClient
         ArgumentNullException.ThrowIfNull(privateKeySeed);
         var signingSnapshot = transaction.CreateSigningSnapshot();
         var payload = signingSnapshot.BuildUnsignedPayload();
-        var quote = await torii.QuoteFeesAsync(payload, cancellationToken);
+        using var signer = Ed25519KeyPair.FromSeed(privateKeySeed);
+        var quote = await torii.QuoteFeesAsync(payload, signer.PublicKey, cancellationToken);
         signingSnapshot.ApplyFeeQuote(quote.Intent);
-        return new QuotedSignedTransaction(signingSnapshot.BuildSigned(privateKeySeed), quote);
+        return new QuotedSignedTransaction(signingSnapshot.BuildSigned(signer.PrivateKeySeedSpan), quote);
     }
 
     /// <summary>
@@ -84,8 +87,8 @@ public sealed class LedgerClient
             throw new ArgumentOutOfRangeException(nameof(options), "Pipeline poll interval must be positive.");
         }
 
-        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-        timeout.CancelAfter(effective.Timeout);
+        using var deadline = new CancellationTokenSource(effective.Timeout, effective.TimeProvider);
+        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, deadline.Token);
 
         try
         {
@@ -107,11 +110,11 @@ public sealed class LedgerClient
                         $"Pipeline transaction {transactionHashHex} failed with exact state {status.RawKind}.");
                 }
 
-                await Task.Delay(effective.PollInterval, timeout.Token);
+                await Task.Delay(effective.PollInterval, effective.TimeProvider, timeout.Token);
             }
         }
         catch (OperationCanceledException error)
-            when (!cancellationToken.IsCancellationRequested && timeout.IsCancellationRequested)
+            when (!cancellationToken.IsCancellationRequested && deadline.IsCancellationRequested)
         {
             throw new TimeoutException(
                 $"Pipeline transaction {transactionHashHex} did not reach authoritative finality within {effective.Timeout}.",

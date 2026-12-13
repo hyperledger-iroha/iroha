@@ -19,6 +19,7 @@ import org.hyperledger.iroha.sdk.client.transport.RequestReplayPolicy
 import org.hyperledger.iroha.sdk.client.transport.TransportRequest
 import org.hyperledger.iroha.sdk.client.transport.TransportResponse
 import org.hyperledger.iroha.sdk.core.model.NetworkId
+import org.hyperledger.iroha.sdk.testing.TestEd25519Keys
 
 /** Exact V1 standalone-election tally query and lossless JSON tests. */
 class ElectionTallyV1Test {
@@ -45,7 +46,7 @@ class ElectionTallyV1Test {
             "alice@universal",
             RequestSigner.ed25519(keyPair.private),
             1_700_000_000_100L,
-            "election-tally-1",
+            "election-tally-1", TestEd25519Keys.rawPublicKey(keyPair.public),
         )
         val result = HttpClientTransport(executor, config).getElectionTally("election-1", auth).join()
 
@@ -126,7 +127,7 @@ class ElectionTallyV1Test {
         fun auth() = ToriiCanonicalRequestAuth(
             "alice@universal", RequestSigner.ed25519(
                 KeyPairGenerator.getInstance("Ed25519").generateKeyPair().private,
-            ), 1_700_000_000_100L, "election-tally-2",
+            ), 1_700_000_000_100L, "election-tally-2", TestEd25519Keys.publicKey(0x01),
         )
         val executor = CapturingExecutor(json("7", "[1,2]"))
         val client = HttpClientTransport(executor, config)

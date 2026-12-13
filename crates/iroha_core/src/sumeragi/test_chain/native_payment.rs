@@ -393,6 +393,42 @@ pub(crate) fn assert_single_effect(
     );
 }
 
+// Construct a fresh H0 on the Strict copy itself. Only the independently prepared
+// bootstrap World and its policy cross this boundary, never a forward execution.
+#[inline(never)]
+fn payment_replay_state(
+    bootstrap: Arc<crate::state::State>,
+    strict: Arc<crate::kura::Kura>,
+) -> Arc<crate::state::State> {
+    let pristine = Arc::try_unwrap(bootstrap).unwrap_or_else(|_| panic!("exclusive H0 fixture"));
+    let nexus = pristine.nexus_snapshot();
+    let manifests = pristine.lane_manifests.read().clone();
+    let chain = pristine.chain_id_ref().clone();
+    let network = *pristine.network_id_ref();
+    let pipeline = pristine.installed_pipeline().clone();
+    let mut state = crate::state::State::try_new_for_isolated_replay(
+        pristine.ivm_execution_budget(),
+        pristine.world,
+        strict,
+        crate::query::store::LiveQueryStore::start_test(),
+        chain,
+        network,
+        pipeline,
+    )
+    .unwrap();
+    state.set_gov(pristine.gov);
+    state.install_node_fraud_monitoring(pristine.fraud_monitoring);
+    state.install_lane_manifests_for_testing(&manifests);
+    state
+        .prepare_configured_primary_geometry_anchor(&nexus.configured_lane_catalog)
+        .unwrap();
+    state
+        .restore_kura_lane_segments_before_startup_replay()
+        .unwrap();
+    state.set_nexus_from_config(nexus).unwrap();
+    Arc::new(state)
+}
+
 /// Independently reopen the durable journals while Core still awaits application feedback.
 /// A fresh State and allocation pool replay the canonical genesis and paid block from disk.
 /// The returned node is ready to start a new Core without any in-memory acknowledgement.
@@ -409,7 +445,7 @@ pub fn assert_single_payment_replay(
         sumeragi::node,
     };
     use iroha_config::parameters::defaults::kura as defaults;
-    use iroha_data_model::block::{SharedSignedBlock, decode_framed_signed_block};
+    use iroha_data_model::block::decode_framed_signed_block;
 
     let committed = chain.committed(2);
     let block = committed.block();
@@ -477,27 +513,23 @@ pub fn assert_single_payment_replay(
         let decoded = decode_framed_signed_block(bytes).unwrap();
         assert_eq!(decoded.hash(), *expected);
         assert_eq!(decoded.encode_wire().unwrap(), bytes);
-        let restored = SharedSignedBlock::reserve(&restarted.state.ivm_execution_budget())
-            .unwrap()
-            .initialize(decoded);
-        restarted.kura.store_block(restored).unwrap();
     }
-    assert_eq!(restarted.kura.exact_replay_boundary().unwrap(), boundary);
-    drop((disk, strict));
+    drop(disk);
+    let state = payment_replay_state(restarted.state, Arc::clone(&strict));
+    assert!(Arc::ptr_eq(&state.kura_handle(), &strict));
+    assert_eq!(state.view().height(), 0);
     let node = node::prepare(node::PrepareInputs {
-        state: Arc::clone(&restarted.state),
+        state: Arc::clone(&state),
         events: tokio::sync::broadcast::channel(1024).0,
         genesis: None,
         genesis_account,
         consensus_mode: iroha_data_model::parameter::system::ConsensusMode::Permissioned,
     })
     .unwrap();
-    assert_single_effect(&restarted.state, original, 2);
-    assert_eq!(
-        restarted.state.verify_replayed_state_commitment().unwrap(),
-        published
-    );
-    assert_eq!(restarted.state.view().native_execution_tip(), Some(tip));
+    assert_eq!(strict.exact_replay_boundary().unwrap(), boundary);
+    assert_single_effect(&state, original, 2);
+    assert_eq!(state.verify_replayed_state_commitment().unwrap(), published);
+    assert_eq!(state.view().native_execution_tip(), Some(tip));
     node
 }
 

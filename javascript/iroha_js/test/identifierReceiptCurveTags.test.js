@@ -1,53 +1,40 @@
 // The identifier-receipt payload re-encodes the receipt's account as the Rust
-// `AccountId`, whose `PublicKey` starts with the `iroha_crypto::Algorithm` wire
-// tag. Account curve identifiers and wire tags are different numberings
-// (specs/account_id_commitment.md section 3.2), so every curve needs its row.
+// `AccountId`: the 50-byte commitment as a byte string, an 8-byte count then the
+// ID, for every account class (specs/account_id_commitment.md section 2.3). The
+// ID carries no key, so the payload carries no algorithm wire tag.
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
 
-import { ACCOUNT_CURVE_WIRE_TAGS } from "../src/accountId.js";
-import { CurveId } from "../src/curveRegistry.js";
+import { encodeIdentifierResolutionReceiptPayload } from "../src/toriiClient.js";
 
 const repo = new URL("../../../", import.meta.url);
 const read = (path) => readFileSync(new URL(path, repo), "utf8");
+const vectors = JSON.parse(read("fixtures/account/id_commitment_vectors.json")).positive;
+const receipt = JSON.parse(read("fixtures/soracloud/identifier_receipt_vectors_v1.json")).receipt;
 
-function rustCurveWireTags() {
-  const algorithms = /pub enum Algorithm \{([\s\S]*?)\n\}/.exec(
-    read("crates/iroha_crypto/src/algorithm.rs"),
-  );
-  assert.ok(algorithms, "algorithm.rs no longer defines `pub enum Algorithm`");
-  const tags = new Map(
-    [...algorithms[1].matchAll(/^\s*(\w+) = (\d+),/gm)].map(([, name, tag]) => [name, Number(tag)]),
-  );
-  const curveSource = read("crates/iroha_data_model/src/account/curve.rs");
-  const curveIds = new Map(
-    [...curveSource.matchAll(/pub const (\w+): Self = Self\((\d+)\);/g)].map(([, name, id]) => [
-      name,
-      Number(id),
-    ]),
-  );
-  const body = /pub const fn from_algorithm\(algorithm: Algorithm\) -> Self \{([\s\S]*?)\n {4}\}/.exec(
-    curveSource,
-  );
-  assert.ok(body, "curve.rs no longer defines `CurveId::from_algorithm`");
-  const expected = new Map();
-  for (const [, variant, constant] of body[1].matchAll(/Algorithm::(\w+) => Self::(\w+),/g)) {
-    expected.set(curveIds.get(constant), tags.get(variant));
+test("identifier receipt payloads end with the Norito AccountId of every account class", () => {
+  const classes = new Set();
+  for (const vector of vectors) {
+    const id = Buffer.from(vector.id_hex, "hex");
+    assert.equal(id.length, 50, vector.case_id);
+    const encoded = encodeIdentifierResolutionReceiptPayload({ ...receipt.payload, account_id: vector.i105.sora });
+    const count = Buffer.alloc(8);
+    count.writeBigUInt64LE(50n);
+    // The last field: its compact length (58), then the count and the ID.
+    const expected = Buffer.concat([Buffer.of(58), count, id]);
+    assert.deepEqual(encoded.subarray(encoded.length - expected.length), expected, vector.case_id);
+    classes.add(vector.class);
   }
-  assert.equal(expected.size, tags.size);
-  return expected;
-}
+  assert.deepEqual([...classes].sort(), ["multisig", "protocol", "single"]);
+});
 
-test("identifier receipt payloads take wire tags from the owner table, which covers every Rust curve", () => {
-  const expected = rustCurveWireTags();
-  assert.equal(expected.size, Object.keys(CurveId).length);
-  const sorted = (map) => new Map([...map].sort(([a], [b]) => a - b));
-  assert.deepEqual(sorted(ACCOUNT_CURVE_WIRE_TAGS), sorted(expected));
-  assert.equal(ACCOUNT_CURVE_WIRE_TAGS.get(CurveId.MLDSA87), 11);
-  assert.equal(ACCOUNT_CURVE_WIRE_TAGS.get(CurveId.AIGIS_SIG2_SM3), 12);
+test("identifier receipt payloads write the account through the account-ID owner only", () => {
   const source = read("javascript/iroha_js/src/toriiClient.js");
-  const start = source.indexOf("function identifierAlgorithmTagForCurveId(");
-  assert.ok(start >= 0, "toriiClient.js no longer defines identifierAlgorithmTagForCurveId");
-  assert.match(source.slice(start, source.indexOf("\n}\n", start)), /accountCurveWireTag\(curve\)/);
+  const start = source.indexOf("function identifierAccountIdPayload(");
+  assert.ok(start >= 0, "toriiClient.js no longer defines identifierAccountIdPayload");
+  assert.match(source.slice(start, source.indexOf("\n}\n", start)), /encodeAccountIdNorito\(/);
+  for (const retired of ["identifierAlgorithmTagForCurveId", "identifierPublicKeyPayload", "identifierMultisigPolicyPayload"]) {
+    assert.ok(!source.includes(retired), `${retired} reads a key out of an account ID`);
+  }
 });

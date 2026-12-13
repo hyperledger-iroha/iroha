@@ -305,7 +305,7 @@ MANIFEST_TYPE_TABLES: dict[str, dict] = {
             {
                 "name": "read_keys",
                 "type": "Vec<String>",
-                "description": "Canonical keys (e.g., `account:sorauﾛ1PaQｽGh1ｴ6pAﾜnqｸfJuｿMﾑVqﾏvQﾐﾚｼｾﾋaﾈｳﾊc1ｺﾊ1GGM2D`) the contract expects to read.",
+                "description": "Canonical keys (e.g., `account:soraQﾌbﾏUｴﾙNﾆcNｶ3a4ヱ7ｺuｳMpRﾃBﾑﾈｼｻGxｵﾄEG9pXi7ﾂﾓｱｸUUﾙJﾛKyFﾛヰjWKNﾋ8N74X8`) the contract expects to read.",
             },
             {
                 "name": "write_keys",

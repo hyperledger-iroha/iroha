@@ -1095,3 +1095,187 @@ fn route_refresh_keeps_admitted_quote_and_missing_cache_faults_before_teu_public
         "an internal fault cannot evict accepted original work"
     );
 }
+
+/// Admission state for an external transaction whose authority is absent from world state.
+/// Admission stops at the SCCP exemption step that follows the absent-authority row.
+struct AbsentAuthorityAccess;
+
+const PAST_THE_ABSENT_AUTHORITY_ROW: &str = "admission passed the absent-authority row";
+
+impl QueueAdmissionStateAccess for AbsentAuthorityAccess {
+    fn runtime_selection(&self) -> &iroha_data_model::runtime::definition::RootSelectionV1 {
+        &crate::runtime::release_catalog().unwrap().baseline
+    }
+    fn check_runtime_payload(&mut self, _: &AcceptedTransaction<'_>) -> Result<(), Error> {
+        Ok(())
+    }
+    fn execution_budget(&self) -> iroha_allocation::AllocationBudget {
+        panic!("admission continued past the absent-authority row")
+    }
+    fn authority_exists(&mut self, _authority: &AccountId) -> bool {
+        false
+    }
+    fn verification_gas(&mut self) -> iroha_config::parameters::actual::ConfidentialGas {
+        panic!("admission continued past the absent-authority row")
+    }
+    fn check_includable_transaction(
+        &mut self,
+        _transaction: &AcceptedTransaction<'_>,
+    ) -> Result<
+        (),
+        crate::execution_attempt::ExecutionAttemptError<
+            iroha_data_model::parameter::system::TransactionNeverIncludable,
+        >,
+    > {
+        Ok(())
+    }
+    fn first_inactive_envelope(
+        &mut self,
+        _transaction: &AcceptedTransaction<'_>,
+    ) -> Result<Option<iroha_data_model::runtime::lifecycle::RuntimeRejectionV1>, Error> {
+        Ok(None)
+    }
+    fn sccp_exempt_admission(
+        &mut self,
+        _queue: &Queue,
+        _transaction: &SignedTransaction,
+    ) -> Result<Option<SccpAdmissionKeysV1>, Error> {
+        Err(Error::AdmissionInvariant {
+            reason: PAST_THE_ABSENT_AUTHORITY_ROW.to_owned(),
+        })
+    }
+    fn manifest_authority_eligible_lanes(
+        &mut self,
+        _lane_id: LaneId,
+        _dataspace_id: DataSpaceId,
+    ) -> BTreeSet<LaneId> {
+        panic!("admission continued past the absent-authority row")
+    }
+    fn recheck_external_nexus_fee_admission(
+        &mut self,
+        _queue: &Queue,
+        _tx: &AcceptedTransaction<'static>,
+        _route_dataspace_id: Option<DataSpaceId>,
+    ) -> Result<Option<FeeAdmissionReservation>, Error> {
+        panic!("admission continued past the absent-authority row")
+    }
+    fn extract_lane_identity_metadata(
+        &mut self,
+        _authority: &AccountId,
+        _dataspace_id: DataSpaceId,
+        _lane_alias: &str,
+    ) -> Result<(Option<UniversalAccountId>, Vec<String>), Error> {
+        panic!("admission continued past the absent-authority row")
+    }
+    fn extract_lane_authority_domains(
+        &mut self,
+        _authority: &AccountId,
+        _lane_alias: &str,
+    ) -> Result<Vec<iroha_model_base::domain::DomainId>, Error> {
+        panic!("admission continued past the absent-authority row")
+    }
+}
+
+/// A signed transaction of one multisig proposal, with `metadata`.
+fn multisig_envelope_transaction(
+    time: &TimeSource,
+    metadata: Metadata,
+) -> AcceptedTransaction<'static> {
+    let authority = AccountId::new(ALICE_KEYPAIR.public_key().clone());
+    let signed = TransactionBuilder::new_with_time_source(
+        queue_test_network_id(),
+        authority.clone(),
+        time,
+        iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
+    )
+    .with_metadata(metadata)
+    .with_instructions(vec![crate::tx::parse_fixtures::proposal(
+        authority,
+        vec![InstructionBox::from(iroha_data_model::isi::Log::new(
+            iroha_data_model::level::Level::INFO,
+            "envelope".to_owned(),
+        ))],
+    )])
+    .sign(ALICE_KEYPAIR.private_key());
+    resource_contract_accept(signed, TransactionParameters::default(), time)
+        .expect("accepted under the default cap")
+}
+
+/// B15: queue admission defers a local refusal while it recognizes the multisig envelope that
+/// exempts an absent authority, instead of refusing the signer as unregistered. Before, the
+/// recognizer's error counted as "not an envelope".
+#[test]
+fn absent_authority_envelope_refusal_defers_queue_admission() {
+    let (_, time) = TimeSource::new_mock(Duration::default());
+    let transaction = multisig_envelope_transaction(&time, Metadata::default());
+    let mut state = State::new(
+        world_with_test_domains(),
+        Kura::blank_kura_for_testing(),
+        LiveQueryStore::start_test(),
+    );
+    install_single_validator_topology_for_queue_test(&mut state, 0xB8);
+    let queue = Queue::test(config_factory(), &time);
+    let view = state.view();
+    // The route is computed outside the scope: only admission runs under it.
+    let plan = || {
+        queue
+            .route_plan_with_state(&transaction, &state)
+            .expect("the fixture transaction has a route")
+    };
+    let admit = |plan: RoutingPlan| {
+        queue
+            .prepare_checked_for_enqueue(
+                CheckedTransaction::new_unchecked(transaction.clone()),
+                plan,
+                &mut AbsentAuthorityAccess,
+                &mut QueuePrivacyRetirements::default(),
+                #[cfg(feature = "telemetry")]
+                view.telemetry,
+            )
+            .map(|_| ())
+            .map_err(|failure| failure.err)
+    };
+    let zero = norito::DecodeLimits::new(usize::MAX, usize::MAX, usize::MAX, 0, usize::MAX);
+    let zero_plan = plan();
+    let refused = norito::with_decode_limits_scope(zero, || admit(zero_plan));
+    assert!(matches!(refused, Err(Error::Deferred(_))), "{refused:?}");
+    let admitted = admit(plan());
+    assert!(
+        matches!(&admitted, Err(Error::AdmissionInvariant { reason })
+            if reason == PAST_THE_ABSENT_AUTHORITY_ROW),
+        "{admitted:?}"
+    );
+    assert_eq!(queue.active_len(), 0);
+}
+
+/// B15: the multisig envelope exemption from validator gating and the lane quorum is
+/// unreachable in queue admission today: every governance-sensitive shape has a typed top-level
+/// instruction, a contract call, or IVM bytecode with contract metadata, so an all-envelope
+/// transaction is never governance sensitive, whatever its metadata or the lane's protected
+/// namespaces. The exemption stays; its rows need regressions only once this premise fails.
+#[test]
+fn an_all_envelope_transaction_is_never_governance_sensitive_in_the_queue() {
+    let (_, time) = TimeSource::new_mock(Duration::default());
+    let mut metadata = Metadata::default();
+    metadata.insert(
+        (*GOV_CONTRACT_ADDRESS_METADATA_KEY).clone(),
+        Json::new("governance contract".to_owned()),
+    );
+    metadata.insert(
+        (*CONTRACT_ADDRESS_METADATA_KEY).clone(),
+        Json::new("contract".to_owned()),
+    );
+    let transaction = multisig_envelope_transaction(&time, metadata);
+    let mut rules = crate::governance::manifest::GovernanceRules::default();
+    rules.protected_namespaces.insert("apps".parse().unwrap());
+    assert!(
+        !Queue::tx_requires_manifest_validator_gating(
+            &rules,
+            &CheckedTransaction::new_unchecked(transaction),
+        ),
+        "an all-envelope transaction became governance sensitive: the multisig envelope \
+         exemption in the queue's `governance_sensitive` branch (validator gating and the guarded \
+         `enforce_manifest_quorum`) is now live and needs regressions for a local refusal while \
+         it recognizes the envelope"
+    );
+}

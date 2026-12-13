@@ -2607,20 +2607,14 @@ mod tests {
             .unwrap()
             .1
             .as_ptr();
-        // TODO(account-id cutover): the validator ID's retained bytes are its embedded key
-        // until then; a commitment ID retains none, and this accounting term goes.
-        let original_account = validator
-            .expect_single_signatory()
-            .try_to_bytes()
-            .unwrap()
-            .1
-            .as_ptr();
         let index =
             PublicLaneStakeIndex::from_world(view.world(), 16, 16, state.stake_index_budget())
                 .unwrap();
         let demand = ValidatorMapDemand::from_world(&view).unwrap();
         assert_eq!(demand.rows, 1);
-        assert_eq!(demand.account_charges, 1);
+        // The validator ID is 50 bytes inline and retains no allocation. The
+        // vacuous account ledger is deleted in phase 4 (spec ruling point 12).
+        assert_eq!(demand.account_charges, 0);
         let required = demand.retained_bytes().unwrap();
         assert_eq!(
             required,
@@ -2629,10 +2623,6 @@ mod tests {
                 + original
                     .peer_id
                     .public_key()
-                    .retained_allocation_layout()
-                    .size()
-                + validator
-                    .expect_single_signatory()
                     .retained_allocation_layout()
                     .size()
         );
@@ -2665,15 +2655,6 @@ mod tests {
                 .1
                 .as_ptr(),
             original_peer
-        );
-        assert_eq!(
-            validator
-                .expect_single_signatory()
-                .try_to_bytes()
-                .unwrap()
-                .1
-                .as_ptr(),
-            original_account
         );
         drop(held);
         let map = ValidatorMap::from_world(&view, &index, &budget).unwrap();
@@ -2839,187 +2820,6 @@ mod tests {
         assert_eq!(map.get(peers[0].public_key()).unwrap().len(), 1);
         drop(map);
         assert_eq!(budget.reserved_bytes(), 0);
-    }
-
-    #[test]
-    fn validator_map_multisig_partial_clone_refusal_preserves_exact_nested_custody() {
-        use iroha_data_model::account::{MultisigMember, MultisigPolicy};
-
-        let first = KeyPair::try_from_seed(vec![0x91; 32], Algorithm::Ed25519).unwrap();
-        let second = KeyPair::try_from_seed(vec![0x92; 32], Algorithm::Ed25519).unwrap();
-        let account = AccountId::new_multisig(
-            MultisigPolicy::new(
-                2,
-                vec![
-                    MultisigMember::new(first.public_key().clone(), 1).unwrap(),
-                    MultisigMember::new(second.public_key().clone(), 1).unwrap(),
-                ],
-            )
-            .unwrap(),
-        );
-        let source_members = account.multisig_policy().unwrap().members().as_ptr();
-        let mut demand = ValidatorMapDemand::default();
-        demand.add(first.public_key(), &account).unwrap();
-        assert_eq!(demand.account_charges, 3);
-        let account_bytes =
-            demand.nested_bytes - first.public_key().retained_allocation_layout().size();
-        let ledger_bytes = Layout::array::<AllocationCharge>(demand.account_charges)
-            .unwrap()
-            .size();
-        let budget = AllocationBudget::new(account_bytes + ledger_bytes);
-        let mut reservation = budget.try_reserve_bytes(budget.limit_bytes()).unwrap();
-        let mut charges =
-            ChargedBuffer::from_reservation(demand.account_charges, &mut reservation).unwrap();
-        // The members backing and first key exist before the second key's active
-        // decoder scope refuses. All matching original credit remains in the ledger.
-        let limits =
-            norito::core::DecodeLimits::new(usize::MAX, usize::MAX, usize::MAX, 33, usize::MAX);
-        let error = norito::core::with_decode_limits_scope(limits, || {
-            clone_locator_account(&account, &mut reservation, &mut charges)
-        })
-        .err()
-        .unwrap();
-        assert!(
-            matches!(&error, EvidencePreparationError::DecodeResource(original)
-            if original.kind() == norito::core::DecodeLocalRefusalKind::EnclosingLimit
-            && original.resource_error() == norito::core::DecodeResourceError::TotalAllocationExceeded { attempted: 66, limit: 33 })
-        );
-        assert_eq!(
-            account.multisig_policy().unwrap().members().as_ptr(),
-            source_members
-        );
-        assert_eq!(charges.as_slice().len(), demand.account_charges);
-        assert_eq!(reservation.remaining_bytes(), 0);
-        assert_eq!(budget.reserved_bytes(), budget.limit_bytes());
-        drop(charges);
-        drop(reservation);
-        assert_eq!(budget.reserved_bytes(), 0);
-        let mut reservation = budget.try_reserve_bytes(budget.limit_bytes()).unwrap();
-        let mut charges =
-            ChargedBuffer::from_reservation(demand.account_charges, &mut reservation).unwrap();
-        let cloned = clone_locator_account(&account, &mut reservation, &mut charges).unwrap();
-        assert_eq!(cloned, account);
-        assert_ne!(
-            cloned.multisig_policy().unwrap().members().as_ptr(),
-            source_members
-        );
-        assert_eq!(budget.reserved_bytes(), budget.limit_bytes());
-        drop(cloned);
-        drop(charges);
-        drop(reservation);
-        assert_eq!(budget.reserved_bytes(), 0);
-    }
-
-    #[test]
-    fn validator_map_account_clone_refusal_keeps_counter_custody_and_original_slash_outcome() {
-        use norito::core::{DecodeLocalRefusalKind, PreparedDecodeWorkspace};
-        let mut state = native_penalty_state();
-        install_one_block_delay_npos(&mut state);
-        let peer = roster().remove(1);
-        let validator = add_validator_record(&state, &peer);
-        let due = insert_evidence(&state, fixture_vote_evidence(1, 0), 1);
-        let view = state.view();
-        let source = view
-            .world()
-            .public_lane_validators()
-            .get(&(LaneId::SINGLE, validator.clone()))
-            .unwrap();
-        // TODO(account-id cutover): the validator ID's retained bytes are its embedded key
-        // until then; a commitment ID retains none, and this accounting term goes.
-        let source_key = source
-            .validator
-            .expect_single_signatory()
-            .borrowed_parts()
-            .unwrap()
-            .1
-            .as_ptr();
-        let evidence = view.world().consensus_evidence().get(&due).unwrap().clone();
-        let (definition, escrow, _) = penalty_staking_ids();
-        let asset = AssetId::new(definition, escrow);
-        let balance = view.world().assets().get(&asset).unwrap().as_ref().clone();
-        let index =
-            PublicLaneStakeIndex::from_world(view.world(), 16, 16, state.stake_index_budget())
-                .unwrap();
-        let demand = ValidatorMapDemand::from_world(&view).unwrap();
-        let required = demand.retained_bytes().unwrap();
-        let original_pool = AllocationBudget::new(required);
-        let counter_pool = AllocationBudget::new(4096);
-        let mut counters = PreparedDecodeWorkspace::from_reservation(
-            &counter_pool,
-            &mut counter_pool
-                .try_reserve_layouts(PreparedDecodeWorkspace::allocation_layouts())
-                .unwrap(),
-        )
-        .unwrap();
-        let narrow = norito::DecodeLimits::new(usize::MAX, usize::MAX, usize::MAX, 0, usize::MAX);
-        let failure = counters
-            .with_limits(narrow, narrow, || {
-                ValidatorMap::from_world(&view, &index, &original_pool)
-            })
-            .unwrap()
-            .err()
-            .expect("actual validator account clone exceeds caller ceiling");
-        let EvidencePreparationError::DecodeResource(original) =
-            failure.downcast::<EvidencePreparationError>().unwrap()
-        else {
-            panic!("actual locator account clone retains original refusal")
-        };
-        assert_eq!(original.kind(), DecodeLocalRefusalKind::EnclosingLimit);
-        assert!(
-            matches!(original.resource_error(), norito::core::DecodeResourceError::TotalAllocationExceeded { attempted, limit: 0 } if attempted == validator.expect_single_signatory().retained_allocation_layout().size() as u64)
-        );
-        assert_eq!(original_pool.reserved_bytes(), 0);
-        assert_eq!(
-            source
-                .validator
-                .expect_single_signatory()
-                .borrowed_parts()
-                .unwrap()
-                .1
-                .as_ptr(),
-            source_key
-        );
-        assert_eq!(view.world().consensus_evidence().get(&due), Some(&evidence));
-        assert_eq!(
-            view.world().assets().get(&asset).unwrap().as_ref(),
-            &balance
-        );
-        let retry = ValidatorMap::from_world(&view, &index, &original_pool).unwrap();
-        assert_eq!(
-            retry.get(peer.public_key()).unwrap()[0].validator(),
-            &validator
-        );
-        assert_eq!(
-            original_slashable_exposure(&index, LaneId::SINGLE, &validator).unwrap(),
-            &Quantity::from(10_000_u64)
-        );
-        let last = original.clone();
-        drop(original);
-        drop(counters);
-        assert_eq!(
-            counter_pool.reserved_bytes(),
-            PreparedDecodeWorkspace::allocation_layouts()[0].size()
-        );
-        drop(last);
-        assert_eq!(counter_pool.reserved_bytes(), 0);
-        drop(retry);
-        assert_eq!(original_pool.reserved_bytes(), 0);
-        drop(index);
-        drop(view);
-        let (actions, index) = PenaltyApplier::new(&state, None)
-            .derive_npos_penalty_actions(&penalty_header(2))
-            .unwrap();
-        assert!(actions.iter().any(|action| matches!(action, NposPenaltyAction::ConsensusSlash(slash) if slash.evidence_key == due && slash.validator == validator && slash.amount == Quantity::from(10_000_u64))));
-        assert!(actions.iter().any(|action| matches!(action, NposPenaltyAction::MarkConsensusEvidenceApplied(mark) if mark.evidence_key == due && mark.height == 2)));
-        assert_eq!(
-            state.world.consensus_evidence.view().get(&due),
-            Some(&evidence)
-        );
-        assert_eq!(
-            state.world.assets.view().get(&asset).unwrap().as_ref(),
-            &balance
-        );
-        drop(index);
     }
 
     #[test]

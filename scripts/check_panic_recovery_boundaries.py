@@ -207,6 +207,7 @@ CORE_RECOVERY_SUPPORT_PATHS = tuple(
         "executor_fee_quote_tests.rs",
         "executor_initial_batch_authorization_tests.rs",
         "executor_initial_permission_authority.rs",
+        "executor_controller_record.rs",
         "executor_execution_fee.rs",
         "executor_execution_effects.rs",
         "executor_contract_dispatch_tests.rs",

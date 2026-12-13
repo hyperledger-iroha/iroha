@@ -39,6 +39,8 @@ import {
   pollPipelineTransactionStatus,
 } from "./pipelineTransactionStatus.js";
 import { isExactJsonMediaType } from "./toriiBoundedResponse.js";
+import { requireAccountRowController } from "./accountControllerRead.js";
+import { normalizeMultisigSpecPayload } from "./multisigSpecResponse.js";
 import { inspectToriiAccountIdentityViaNativeTransport, requireToriiNativeIdentity } from "./nativeAccountInspection.js";
 import {
   noritoDecodeBlockProofs,
@@ -49,6 +51,7 @@ import {
   requireSubmissionReceiptHeaders,
 } from "./transactionSubmissionReceipt.js";
 import { buildCanonicalJsonRequest } from "./canonicalRequest.js";
+import { canonicalRequestPublicKeyHeaderValue } from "./canonicalPublicKeyHeader.js";
 import { requireCanonicalAuthAccount } from "./canonicalAccount.js";
 import { rejectPrecomputedCanonicalHeaders } from "./applicationPostAuth.js";
 import { networkIdBytes } from "./networkId.js";
@@ -367,11 +370,13 @@ function normalizeBrowserCanonicalRequestAuth(value, networkId, baseUrl) {
     rejectType((TEXT_TORII_BROWSER_CLIENT + "options.canonicalRequestAuth" + TEXT_MUST_BE_A_2 + "plain object"));
   }
   const keys = Object.keys(value).sort();
+  // `publicKey` is the canonical bytes of the key `sign` uses; Torii never
+  // derives it from the account (specs/account_id_commitment.md section 6.7).
   if (
-    !keys.includes(FIELD_ACCOUNT_ID) || !keys.includes("sign")
-    || keys.some((key) => ![FIELD_ACCOUNT_ID, "sign", "nativeIdentity"].includes(key))
+    !keys.includes(FIELD_ACCOUNT_ID) || !keys.includes("sign") || !keys.includes("publicKey")
+    || keys.some((key) => ![FIELD_ACCOUNT_ID, "sign", "publicKey", "nativeIdentity"].includes(key))
   ) {
-    rejectType((TEXT_TORII_BROWSER_CLIENT + "options.canonicalRequestAuth requires accountId and sign, with optional nativeIdentity"));
+    rejectType((TEXT_TORII_BROWSER_CLIENT + "options.canonicalRequestAuth requires accountId, sign and publicKey, with optional nativeIdentity"));
   }
   if (networkId === null) {
     rejectType((TEXT_TORII_BROWSER_CLIENT + "options.canonicalRequestAuth requires options.networkId"));
@@ -385,7 +390,13 @@ function normalizeBrowserCanonicalRequestAuth(value, networkId, baseUrl) {
   if (typeof value.sign !== FIELD_FUNCTION) {
     rejectType((TEXT_TORII_BROWSER_CLIENT + "options.canonicalRequestAuth.sign" + TEXT_MUST_BE_A_2 + "function"));
   }
-  return Object.freeze({ accountId, sign: value.sign, nativeIdentity: value.nativeIdentity });
+  let publicKey;
+  try {
+    publicKey = Uint8Array.from(Buffer.from(canonicalRequestPublicKeyHeaderValue(value.publicKey), "base64"));
+  } catch (error) {
+    rejectType(`${TEXT_TORII_BROWSER_CLIENT}options.canonicalRequestAuth.publicKey is invalid: ${error.message}`);
+  }
+  return Object.freeze({ accountId, sign: value.sign, publicKey, nativeIdentity: value.nativeIdentity });
 }
 
 function normalizeContractDeploymentStateRequest(value) {
@@ -1790,6 +1801,8 @@ export class ToriiBrowserClient {
         explorerAssets: (row) => normalizeExplorerAsset(row, "explorer asset row"),
         explorerRwas: (row) => normalizeQuantityRecord(row, "explorer rwa row", ["quantity", "held_quantity"]),
         assetMovement: (row) => decodeAssetMovementRow(row, "asset movement row"),
+        accounts: (row) => requireAccountRowController(row, "account row"),
+        explorerAccounts: (row) => requireAccountRowController(row, "explorer account row"),
       },
     );
   }
@@ -1948,6 +1961,7 @@ export class ToriiBrowserClient {
         bodyText,
         headers: opts.headers,
         sign: this.#canonicalRequestAuth.sign,
+        publicKey: this.#canonicalRequestAuth.publicKey,
       });
       headers = signed.headers;
       oneShot = true;
@@ -2037,6 +2051,7 @@ export class ToriiBrowserClient {
       query: url.search.startsWith("?") ? url.search.slice(1) : url.search,
       headers: init.headers,
       sign: canonicalRequestAuth.sign,
+      publicKey: canonicalRequestAuth.publicKey,
     });
     init.headers = signed.headers;
     init.redirect = "error";
@@ -2216,6 +2231,7 @@ export class ToriiBrowserClient {
       body,
       headers: opts.headers,
       sign: opts.sign,
+      publicKey: opts.publicKey,
       timestampMs: opts.timestampMs,
       nonce: opts.nonce,
     });
@@ -2542,6 +2558,7 @@ export class ToriiBrowserClient {
         body,
         headers: opts.headers,
         sign: opts.sign,
+        publicKey: opts.publicKey,
         timestampMs: opts.timestampMs,
         nonce: opts.nonce,
       });
@@ -2574,7 +2591,7 @@ export class ToriiBrowserClient {
         dataspaceVisible: true,
         signal: signalFrom(opts),
       },
-    );
+    ).then((body) => requireAccountRowController(body, "account read response"));
   }
 
 
@@ -2584,7 +2601,7 @@ export class ToriiBrowserClient {
       params: { address_format: opts.addressFormat ?? opts.address_format },
       dataspaceVisible: true,
       signal: signalFrom(opts),
-    });
+    }).then((body) => requireAccountRowController(body, "explorer account response"));
   }
 
 
@@ -2920,7 +2937,16 @@ export class ToriiBrowserClient {
 
   getMultisigSpec(selector, options) {
     return this._canonicalJson("POST", "/v1/multisig/spec",
-      normalizeMultisigSelectorBody(selector, "getMultisigSpec selector"), options);
+      normalizeMultisigSelectorBody(selector, "getMultisigSpec selector"), options).then((body) => {
+      if (!body || typeof body !== "object" || Array.isArray(body)
+          || Object.keys(body).length !== 2 || typeof body.resolved_multisig_account_id !== "string") {
+        throw new TypeError("multisig spec response must carry resolved_multisig_account_id and spec");
+      }
+      return {
+        resolved_multisig_account_id: body.resolved_multisig_account_id,
+        spec: normalizeMultisigSpecPayload(body.spec, "multisig spec response.spec"),
+      };
+    });
   }
 
   queryMultisigProposals(selector, options) {

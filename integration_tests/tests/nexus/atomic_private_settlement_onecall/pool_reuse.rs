@@ -149,6 +149,14 @@ impl Drop for Input {
     }
 }
 
+fn distinct_payment_roles(
+    terms: &PrivateSettlementBusinessTerms,
+    intent: &PrivateSettlementProofIntentV1,
+) -> bool {
+    let sponsor = intent.sponsor();
+    terms.payer != terms.recipient && &terms.payer != sponsor && &terms.recipient != sponsor
+}
+
 fn execute(input: &Input) -> Result<()> {
     let intent = &input.intent;
     let height = intent.authority_context_height;
@@ -320,11 +328,7 @@ fn execute(input: &Input) -> Result<()> {
                 let terms = terms(payment);
                 let governance = &original.governance;
                 let destinations = &input.destinations[i];
-                ensure!(
-                    terms.payer != terms.recipient
-                        && terms.payer != intent.sponsor
-                        && terms.recipient != intent.sponsor
-                );
+                ensure!(distinct_payment_roles(&terms, intent));
                 ensure!(input.keys[i].address()?.view == destinations[1].view);
                 if let Some((row, slot)) = payment.source() {
                     ensure!(row < start && cursor.spendable == 1);
@@ -838,6 +842,20 @@ fn pool_reuse_authorizations_bind_distinct_roles_and_conserve_inputs() -> Result
         ensure!(plaintext.outputs[1].note.value == 7);
         ensure!(plaintext.outputs[2].note.active == (i == 0));
         let terms = Payment::Fund.terms(i, governance.body.asset_definition_id.clone());
+        ensure!(&plaintext.sponsor == intent.sponsor());
+        ensure!(distinct_payment_roles(&terms, &intent));
+        for (payer, recipient) in [
+            (intent.sponsor(), &terms.recipient),
+            (&terms.payer, intent.sponsor()),
+            (&terms.payer, &terms.payer),
+        ] {
+            let collision = PrivateSettlementBusinessTerms {
+                payer: payer.clone(),
+                recipient: recipient.clone(),
+                ..terms.clone()
+            };
+            ensure!(!distinct_payment_roles(&collision, &intent));
+        }
         wallet.stage_authorized(
             &intent,
             ordinal,

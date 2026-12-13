@@ -8,16 +8,22 @@ this module (class, curve, key, multisig policy, I105 text) and the Norito
 that writes or reads an ``AccountId`` by hand calls them
 (``specs/account_id_commitment.md`` section 6.7).
 
-TODO(account-id flip): until the flip an ``AccountId`` embeds its controller
-(header ``0x02`` single key, ``0x0A`` multisig). At the flip this module moves
-to the 50-byte commitment codec in ``account_id_commitment.py``: the class
-accessor tests header ``0x04``, the key and policy readers are deleted, and the
-Norito codec writes the 50 bytes as one byte-string field.
+An ``AccountId`` is the 50-byte commitment of ``account_id_commitment.py``: it
+carries no key or policy, so this module reads only its class and curve, binds
+a carried key by recomputing the ID, and writes the Norito ``AccountId`` as the
+50 bytes of one byte string.
 """
 from __future__ import annotations
 
-from dataclasses import dataclass
-from typing import Callable, Optional, Tuple, Union
+from typing import Optional, Tuple
+
+from .account_id_commitment import (
+    AccountIdBytes,
+    AccountIdClass,
+    AccountIdCommitmentError,
+    AccountIdCommitmentInputError,
+    algorithm_of_curve_id,
+)
 
 BASE58_ALPHABET = tuple(
     "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"
@@ -174,7 +180,7 @@ def _native_account_codec():
         from iroha_native import require_account_codec_v1
     except ImportError as error:
         raise RuntimeError(
-            "account identities require the installed ABI-33 iroha-native wheel"
+            "account identities require the installed ABI-34 iroha-native wheel"
         ) from error
     return require_account_codec_v1()
 
@@ -186,14 +192,14 @@ def _discriminant(value: int) -> int:
 
 
 def validate_canonical_account_id_bytes(canonical: bytes) -> None:
-    """Admit full controller bytes with complete Rust key and policy validation."""
+    """Admit one canonical 50-byte account ID through the Rust owner."""
     if not isinstance(canonical, bytes):
         raise TypeError("canonical account-address bytes must be bytes")
     _native_account_codec()._validate_account_address_v1(canonical)
 
 
 def encode_i105_account_id(canonical: bytes, discriminant: int) -> str:
-    """Render an admitted full controller with its exact canonical I105 sentinel."""
+    """Render an admitted account ID with its exact canonical I105 sentinel."""
     if not isinstance(canonical, bytes):
         raise TypeError("canonical account-address bytes must be bytes")
     return _native_account_codec()._render_account_address_v1(canonical, _discriminant(discriminant))
@@ -209,15 +215,19 @@ def decode_i105_account_id(encoded: str, *, expected_discriminant: Optional[int]
 
 
 def decode_canonical_i105_account_id(encoded: str, *, expected_discriminant: Optional[int] = None) -> bytes:
-    """Admit an exact canonical I105 identity and return its full controller."""
+    """Admit an exact canonical I105 identity and return its 50 ID bytes."""
     return decode_i105_account_id(encoded, expected_discriminant=expected_discriminant)
 
 
 # --- Structural readers over admitted canonical bytes -------------------------------
+#
+# An account ID is the 50-byte commitment of specs/account_id_commitment.md section
+# 2: a header byte, a curve byte and a 48-byte digest. It carries no key and no
+# policy; a carried key is bound by recomputing the ID from it.
 
-ACCOUNT_CLASS_SINGLE_KEY = 0
-ACCOUNT_CLASS_MULTISIG = 1
-_ACCOUNT_HEADER_CLASSES = {0x02: ACCOUNT_CLASS_SINGLE_KEY, 0x0A: ACCOUNT_CLASS_MULTISIG}
+ACCOUNT_CLASS_SINGLE_KEY = int(AccountIdClass.SINGLE_KEY)
+ACCOUNT_CLASS_MULTISIG = int(AccountIdClass.MULTISIG)
+ACCOUNT_CLASS_PROTOCOL = int(AccountIdClass.PROTOCOL)
 
 # Account curve identifier -> ``iroha_crypto::Algorithm`` wire tag, the first byte of a
 # Norito ``PublicKey``. The two numberings differ (specs/account_id_commitment.md
@@ -238,51 +248,17 @@ ACCOUNT_CURVE_WIRE_TAGS = {
     0x11: 12,  # AIGIS-sig2-SM3
 }
 _ACCOUNT_CURVE_BY_WIRE_TAG = {tag: curve for curve, tag in ACCOUNT_CURVE_WIRE_TAGS.items()}
-# Longest public-key payload any algorithm admits, plus its wire tag byte.
-_PUBLIC_KEY_NORITO_MAX_ELEMENTS = 8259
-_MULTISIG_MAX_MEMBERS = 0xFFFF
 
 
 class AccountIdLayoutError(ValueError):
-    """The bytes are not a well-formed account ID of the current layout.
+    """The bytes are not one well-formed account ID (section 2.3).
 
-    ``reason`` names a controller layout fault (``"truncated"``, ``"trailing"``,
-    ``"short-extended"`` or ``"unknown-tag"``) so callers can report it as Rust
-    does; every other fault has ``"header"``.
+    ``code`` is the parser's stable ``ERR_*`` code.
     """
 
-    def __init__(self, message: str, reason: str = "header") -> None:
+    def __init__(self, message: str, code: str = "ERR_INVALID_LENGTH") -> None:
         super().__init__(message)
-        self.reason = reason
-
-
-@dataclass(frozen=True)
-class AccountKey:
-    """A single key read out of an account ID: curve identifier and key payload."""
-
-    curve: int
-    public_key: bytes
-
-
-@dataclass(frozen=True)
-class AccountMultisigMember:
-    """One member of a multisig policy read out of an account ID."""
-
-    curve: int
-    weight: int
-    public_key: bytes
-
-
-@dataclass(frozen=True)
-class AccountMultisigPolicy:
-    """The multisig policy read out of an account ID, members in encoded order."""
-
-    version: int
-    threshold: int
-    members: Tuple[AccountMultisigMember, ...]
-
-
-AccountController = Union[AccountKey, AccountMultisigPolicy]
+        self.code = code
 
 
 def account_curve_wire_tag(curve: int) -> int:
@@ -303,16 +279,22 @@ def account_curve_for_wire_tag(tag: int) -> int:
         raise AccountIdLayoutError(f"unknown public-key algorithm tag {tag}") from error
 
 
-def account_id_class(canonical: bytes) -> int:
-    """``ACCOUNT_CLASS_SINGLE_KEY`` or ``ACCOUNT_CLASS_MULTISIG``, read from the header.
+def _parsed(canonical: bytes) -> AccountIdBytes:
+    if not isinstance(canonical, (bytes, bytearray, memoryview)):
+        raise TypeError("canonical account-ID bytes must be bytes")
+    try:
+        return AccountIdBytes.parse(bytes(canonical))
+    except AccountIdCommitmentError as error:
+        raise AccountIdLayoutError(str(error), error.code) from error
 
-    Every single-key account is single-key whatever its curve or key length; the
-    controller tag (compact or extended) is a width detail, not a class.
+
+def account_id_class(canonical: bytes) -> int:
+    """``ACCOUNT_CLASS_SINGLE_KEY``, ``ACCOUNT_CLASS_MULTISIG`` or ``ACCOUNT_CLASS_PROTOCOL``.
+
+    The whole ID is parsed (section 2.3), so any malformed input is refused.
     """
 
-    if not canonical or canonical[0] not in _ACCOUNT_HEADER_CLASSES:
-        raise AccountIdLayoutError("unsupported account id header")
-    return _ACCOUNT_HEADER_CLASSES[canonical[0]]
+    return int(_parsed(canonical).account_class)
 
 
 def account_id_is_single_key(canonical: bytes) -> bool:
@@ -321,245 +303,70 @@ def account_id_is_single_key(canonical: bytes) -> bool:
     return account_id_class(canonical) == ACCOUNT_CLASS_SINGLE_KEY
 
 
-_PAYLOAD_FAULT = "invalid account address payload"
-_SINGLE_KEY_FAULT = "invalid single-key controller"
-_MULTISIG_FAULT = "invalid multisig account width"
+def single_key_account_curve(canonical: bytes) -> int:
+    """The clear curve byte of a single-key account ID.
 
-
-def read_account_controller_prefix(
-    canonical: bytes, check_curve: Optional[Callable[[int], object]] = None
-) -> Tuple[AccountController, int]:
-    """Read the controller after the header in the order Rust's ``decode::controller`` does.
-
-    A missing byte or an unknown tag is reported where the walk meets it, and
-    ``check_curve`` runs as each curve byte is read, before any later byte is
-    checked. Bytes after the controller are not a fault here: the second value is
-    where the controller ends, so a caller can check keys and the policy before
-    trailing bytes, as Rust does. The controller tag after the header is 0 for a
-    key with a u8 length, 2 for a key longer than 255 bytes with a big-endian u16
-    length, and 1 for a multisig policy (``account/address.rs``).
+    Raises :class:`AccountIdLayoutError` for any other account.
     """
 
-    data = bytes(canonical)
-    if len(data) < 2:
-        raise AccountIdLayoutError(_PAYLOAD_FAULT, "truncated")
-    tag = data[1]
-    if tag not in (0, 1, 2):
-        raise AccountIdLayoutError(_PAYLOAD_FAULT, "unknown-tag")
-    if tag == 1:
-        return _read_multisig_controller(data, check_curve)
-    if len(data) < 3:
-        raise AccountIdLayoutError(_PAYLOAD_FAULT, "truncated")
-    if check_curve is not None:
-        check_curve(data[2])
-    if tag == 0:
-        if len(data) < 4:
-            raise AccountIdLayoutError(_PAYLOAD_FAULT, "truncated")
-        length, cursor = data[3], 4
-    else:
-        if len(data) < 5:
-            raise AccountIdLayoutError(_PAYLOAD_FAULT, "truncated")
-        length, cursor = int.from_bytes(data[3:5], "big"), 5
-        if length <= 0xFF:
-            raise AccountIdLayoutError(
-                "invalid single-key controller: short public keys must use the compact"
-                " controller tag",
-                "short-extended",
-            )
-    if len(data) - cursor < length:
-        raise AccountIdLayoutError(_SINGLE_KEY_FAULT, "truncated")
-    return AccountKey(data[2], data[cursor : cursor + length]), cursor + length
+    parsed = _parsed(canonical)
+    if parsed.account_class != AccountIdClass.SINGLE_KEY or parsed.curve_id is None:
+        raise AccountIdLayoutError("account id is not single-key", "ERR_UNEXPECTED_ACCOUNT_CLASS")
+    return parsed.curve_id
 
 
-def _read_multisig_controller(
-    data: bytes, check_curve: Optional[Callable[[int], object]]
-) -> Tuple[AccountMultisigPolicy, int]:
-    if len(data) < 4:
-        raise AccountIdLayoutError(_PAYLOAD_FAULT, "truncated")
-    if len(data) < 7:
-        raise AccountIdLayoutError(_MULTISIG_FAULT, "truncated")
-    version = data[2]
-    threshold = int.from_bytes(data[3:5], "big")
-    count = int.from_bytes(data[5:7], "big")
-    cursor = 7
-    members = []
-    for _ in range(count):
-        if cursor >= len(data):
-            raise AccountIdLayoutError(_MULTISIG_FAULT, "truncated")
-        if check_curve is not None:
-            check_curve(data[cursor])
-        if cursor + 5 > len(data):
-            raise AccountIdLayoutError(_MULTISIG_FAULT, "truncated")
-        curve = data[cursor]
-        weight = int.from_bytes(data[cursor + 1 : cursor + 3], "big")
-        length = int.from_bytes(data[cursor + 3 : cursor + 5], "big")
-        cursor += 5
-        if cursor + length > len(data):
-            raise AccountIdLayoutError(_MULTISIG_FAULT, "truncated")
-        members.append(AccountMultisigMember(curve, weight, data[cursor : cursor + length]))
-        cursor += length
-    return AccountMultisigPolicy(version, threshold, tuple(members)), cursor
+def account_id_binds_single_key(canonical: bytes, curve: int, public_key: bytes) -> bool:
+    """Whether one key of ``curve`` controls the account.
 
-
-def read_account_controller(canonical: bytes) -> AccountController:
-    """Read the key or multisig policy out of admitted canonical account-ID bytes.
-
-    The whole input after the header must be the controller
-    (:func:`read_account_controller_prefix`).
+    This is Rust ``AccountId::new(key) == account``: the ID recomputed from the
+    key equals the given bytes. Step W4 and every carried-key check use it
+    (``specs/account_id_commitment.md`` sections 5.3 and 6.2). Any input that is
+    not exactly that ID is ``False``; admitting the key is the caller's.
     """
 
-    data = bytes(canonical)
-    controller, end = read_account_controller_prefix(data)
-    if end != len(data):
-        raise AccountIdLayoutError(
-            _SINGLE_KEY_FAULT if isinstance(controller, AccountKey) else _MULTISIG_FAULT,
-            "trailing",
-        )
-    return controller
+    algorithm = (
+        algorithm_of_curve_id(curve)
+        if isinstance(curve, int) and not isinstance(curve, bool)
+        else None
+    )
+    if algorithm is None or not isinstance(canonical, (bytes, bytearray, memoryview)):
+        return False
+    try:
+        bound = AccountIdBytes.single_key(algorithm, bytes(public_key))
+    except (AccountIdCommitmentError, AccountIdCommitmentInputError, TypeError):
+        return False
+    return bound.bytes == bytes(canonical)
 
 
-# --- Norito ``AccountId`` (compact-length layout) ----------------------------------
-
-
-def _norito_compact_length(value: int) -> bytes:
-    out = bytearray()
-    while True:
-        byte = value & 0x7F
-        value >>= 7
-        if value:
-            byte |= 0x80
-        out.append(byte)
-        if not value:
-            return bytes(out)
-
-
-def _norito_field(value: bytes) -> bytes:
-    return _norito_compact_length(len(value)) + value
-
-
-def encode_account_public_key_norito(curve: int, public_key: bytes) -> bytes:
-    """A Norito ``PublicKey``: ``ConstVec<u8>`` of the wire tag and the key payload."""
-
-    raw = bytes((account_curve_wire_tag(curve),)) + bytes(public_key)
-    encoded = bytearray(8 + 2 * len(raw))
-    encoded[:8] = len(raw).to_bytes(8, "little")
-    encoded[8::2] = b"\x01" * len(raw)
-    encoded[9::2] = raw
-    return bytes(encoded)
+# --- Norito ``AccountId`` -----------------------------------------------------------
+#
+# The payload of a ``Vec<u8>`` holding the 50 ID bytes (section 2.3): in both minor-0
+# layouts an 8-byte little-endian count of 50, then the bytes. A containing value
+# frames it like any other child (its per-value length prefix comes first).
 
 
 def encode_account_id_norito(canonical: bytes) -> bytes:
-    """The Norito encoding of the Rust ``AccountId`` with these canonical bytes.
+    """The Norito encoding of the Rust ``AccountId`` with these canonical bytes."""
 
-    Until the flip that is the controller enum: variant 0 a ``PublicKey``, variant 1 a
-    ``MultisigPolicy {version: u8, threshold: u16, members: Vec<{PublicKey, u16}>}``.
-    """
-
-    controller = read_account_controller(canonical)
-    if isinstance(controller, AccountKey):
-        body = encode_account_public_key_norito(controller.curve, controller.public_key)
-        return (0).to_bytes(4, "little") + _norito_field(body)
-    members = b"".join(
-        _norito_field(
-            _norito_field(encode_account_public_key_norito(member.curve, member.public_key))
-            + _norito_field(member.weight.to_bytes(2, "little"))
-        )
-        for member in controller.members
-    )
-    policy = (
-        _norito_field(bytes((controller.version,)))
-        + _norito_field(controller.threshold.to_bytes(2, "little"))
-        + _norito_field(len(controller.members).to_bytes(8, "little") + members)
-    )
-    return (1).to_bytes(4, "little") + _norito_field(policy)
-
-
-class _NoritoReader:
-    def __init__(self, data: bytes) -> None:
-        self.data = bytes(data)
-        self.cursor = 0
-
-    def take(self, count: int) -> bytes:
-        if count < 0 or self.cursor + count > len(self.data):
-            raise AccountIdLayoutError("truncated Norito account id")
-        chunk = self.data[self.cursor : self.cursor + count]
-        self.cursor += count
-        return chunk
-
-    def compact_length(self) -> int:
-        # The compact-length reader of ``norito.varint.decode_varint``, which the SDK's
-        # Norito decoders use for this layout.
-        value = shift = 0
-        while True:
-            byte = self.take(1)[0]
-            value |= (byte & 0x7F) << shift
-            if not byte & 0x80:
-                return value
-            shift += 7
-            if shift >= 64:
-                raise AccountIdLayoutError("Norito length exceeds 64 bits")
-
-    def field(self) -> bytes:
-        return self.take(self.compact_length())
-
-    def end(self) -> None:
-        if self.cursor != len(self.data):
-            raise AccountIdLayoutError("trailing Norito account id bytes")
-
-
-def _decode_public_key_norito(payload: bytes) -> AccountKey:
-    reader = _NoritoReader(payload)
-    count = int.from_bytes(reader.take(8), "little")
-    if not 1 <= count <= _PUBLIC_KEY_NORITO_MAX_ELEMENTS or count > len(payload) - 8:
-        raise AccountIdLayoutError("invalid public key byte geometry")
-    raw = bytearray()
-    for _ in range(count):
-        element = reader.field()
-        if len(element) != 1:
-            raise AccountIdLayoutError("invalid public key byte geometry")
-        raw += element
-    reader.end()
-    return AccountKey(account_curve_for_wire_tag(raw[0]), bytes(raw[1:]))
+    data = _parsed(canonical).bytes
+    return len(data).to_bytes(8, "little") + data
 
 
 def decode_account_id_norito(payload: bytes) -> bytes:
     """Canonical account-ID bytes of a Norito ``AccountId``; the whole input is read.
 
-    The bytes are structural only: the caller admits them through the Rust owner
-    before treating them as an account.
+    The counted bytes go to the section 2.3 parser, so any count other than 50
+    gets the parser's error for those bytes. There is no other form.
     """
 
-    reader = _NoritoReader(payload)
-    variant = int.from_bytes(reader.take(4), "little")
-    body = _NoritoReader(reader.field())
-    reader.end()
-    if variant == 0:
-        key = _decode_public_key_norito(body.data)
-        if len(key.public_key) <= 0xFF:
-            return bytes((0x02, 0x00, key.curve, len(key.public_key))) + key.public_key
-        if len(key.public_key) > 0xFFFF:
-            raise AccountIdLayoutError("public key exceeds the account id width")
-        return bytes((0x02, 0x02, key.curve)) + len(key.public_key).to_bytes(2, "big") + key.public_key
-    if variant != 1:
-        raise AccountIdLayoutError("unknown account controller")
-    version = body.field()
-    threshold = body.field()
-    member_vector = _NoritoReader(body.field())
-    body.end()
-    if len(version) != 1 or len(threshold) != 2:
-        raise AccountIdLayoutError("invalid multisig policy field width")
-    count = int.from_bytes(member_vector.take(8), "little")
-    if count > _MULTISIG_MAX_MEMBERS or count > len(member_vector.data) - 8:
-        raise AccountIdLayoutError("multisig member vector exceeds bound or source geometry")
-    out = bytearray((0x0A, 0x01)) + version + int.from_bytes(threshold, "little").to_bytes(2, "big")
-    out += count.to_bytes(2, "big")
-    for _ in range(count):
-        member = _NoritoReader(member_vector.field())
-        key = _decode_public_key_norito(member.field())
-        weight = member.field()
-        member.end()
-        if len(weight) != 2 or len(key.public_key) > 0xFFFF:
-            raise AccountIdLayoutError("invalid multisig member width")
-        out += bytes((key.curve,)) + weight[::-1] + len(key.public_key).to_bytes(2, "big") + key.public_key
-    member_vector.end()
-    return bytes(out)
+    if not isinstance(payload, (bytes, bytearray, memoryview)):
+        raise TypeError("Norito AccountId payload must be bytes")
+    data = bytes(payload)
+    if len(data) < 8:
+        raise AccountIdLayoutError("Norito AccountId count is truncated", "ERR_INVALID_LENGTH")
+    count = int.from_bytes(data[:8], "little")
+    if count != len(data) - 8:
+        raise AccountIdLayoutError(
+            "Norito AccountId count does not match its bytes", "ERR_INVALID_LENGTH"
+        )
+    return _parsed(data[8:]).bytes

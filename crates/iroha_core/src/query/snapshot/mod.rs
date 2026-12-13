@@ -136,10 +136,10 @@ pub fn run_on_snapshot_with_mode(
     let response = match mode {
         CursorMode::Ephemeral => validated
             .execute_ephemeral(live_query_store, &view, authority)
-            .map_err(SnapshotQueryError::Execution)?,
+            .map_err(crate::smartcontracts::isi::query::query_transport_error)?,
         CursorMode::Stored => validated
             .execute(live_query_store, &view, authority)
-            .map_err(SnapshotQueryError::Execution)?,
+            .map_err(crate::smartcontracts::isi::query::query_transport_error)?,
     };
     #[cfg(feature = "telemetry")]
     {
@@ -407,8 +407,7 @@ fn run_on_snapshot_with_mode_arc_inner(
         CursorMode::Ephemeral => validated
             .execute_ephemeral_with_stats(live_query_store, &view, authority, execution_budget)
             .map(|(response, _)| response)
-            .map_err(crate::smartcontracts::isi::query::query_transport_error)
-            .map_err(SnapshotQueryError::Execution)?,
+            .map_err(crate::smartcontracts::isi::query::query_transport_error)?,
         CursorMode::Stored => validated
             .execute_with_replay_state_and_start_budget(
                 live_query_store,
@@ -417,7 +416,7 @@ fn run_on_snapshot_with_mode_arc_inner(
                 &(Arc::downgrade(state)),
                 stored_start_budget,
             )
-            .map_err(SnapshotQueryError::Execution)?,
+            .map_err(crate::smartcontracts::isi::query::query_transport_error)?,
     };
     #[cfg(feature = "telemetry")]
     {

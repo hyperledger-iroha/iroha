@@ -1,5 +1,5 @@
 //! JNI projections of the same authenticated experimental native owner.
-use super::kagemusha_wallet_advance::{read, response_class};
+use super::kagemusha_wallet_advance::{fixed, read, response_class};
 use crate::kagemusha_wallet_ffi::{
     self as wallet,
     spartan::{self, Action},
@@ -16,11 +16,6 @@ fn reply(env: &mut Env<'_>, result: wallet::Result<wallet::Response>) -> jobject
         result,
         jni::jni_str!("org/hyperledger/iroha/sdk/offline/wallet/KagemushaSpartanReplyV1"),
     )
-}
-fn fixed(env: &mut Env<'_>, bytes: &JByteArray<'_>) -> wallet::Result<[u8; 32]> {
-    read(env, bytes, 32)?
-        .try_into()
-        .map_err(|_| wallet::Failure::code(wallet::INVALID))
 }
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_org_hyperledger_iroha_sdk_offline_wallet_NativeSpartanBridge_install(
@@ -141,13 +136,14 @@ pub extern "system" fn Java_org_hyperledger_iroha_sdk_offline_wallet_NativeSpart
 }
 
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_org_hyperledger_iroha_sdk_offline_wallet_NativeSpartanBridge_beginAccount(
+pub extern "system" fn Java_org_hyperledger_iroha_sdk_offline_wallet_NativeSpartanBridge_beginAccountWithAccountKey__J_3B_3B_3B_3B_3B(
     env: jni::EnvUnowned<'_>,
     _class: JClass<'_>,
     handle: jlong,
     credential: JByteArray<'_>,
     certificate: JByteArray<'_>,
     account: JByteArray<'_>,
+    account_public_key: JByteArray<'_>,
     asset: JByteArray<'_>,
 ) -> jobject {
     crate::platform_jni::with_java_env(env, |env| {
@@ -159,6 +155,8 @@ pub extern "system" fn Java_org_hyperledger_iroha_sdk_offline_wallet_NativeSpart
             // refuses every other tuple before any owner is looked up.
             let certificate = read(env, &certificate, 172)?;
             let account = read(env, &account, wallet::open::BOUNDS[2])?;
+            // Both forms take the account's 32-byte key; Native runs the section 6.5 checks.
+            let account_public_key = fixed(env, &account_public_key)?;
             let asset = read(env, &asset, wallet::open::BOUNDS[3])?;
             let credential = read(
                 env,
@@ -167,23 +165,31 @@ pub extern "system" fn Java_org_hyperledger_iroha_sdk_offline_wallet_NativeSpart
             )?;
             spartan::call(
                 handle as u64,
-                spartan::begin_account_action([&credential, &certificate, &account, &asset])?,
+                spartan::begin_account_action(
+                    [&credential, &certificate, &account, &asset],
+                    &account_public_key,
+                )?,
             )
         });
         reply(env, result)
     })
 }
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_org_hyperledger_iroha_sdk_offline_wallet_NativeSpartanBridge_authorizeAccount(
+pub extern "system" fn Java_org_hyperledger_iroha_sdk_offline_wallet_NativeSpartanBridge_authorizeAccountWithAccountKey__J_3B_3B(
     env: jni::EnvUnowned<'_>,
     _class: JClass<'_>,
     handle: jlong,
+    account_public_key: JByteArray<'_>,
     signature: JByteArray<'_>,
 ) -> jobject {
     crate::platform_jni::with_java_env(env, |env| {
         let result = wallet::run(|| {
+            let account_public_key = fixed(env, &account_public_key)?;
             let signature = read(env, &signature, 4096)?;
-            spartan::call(handle as u64, Action::AuthorizeAccount(&signature))
+            spartan::call(
+                handle as u64,
+                Action::AuthorizeAccount(&account_public_key, &signature),
+            )
         });
         reply(env, result)
     })

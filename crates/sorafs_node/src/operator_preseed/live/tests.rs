@@ -7,7 +7,6 @@ use crate::operator_preseed::{
     validate_operator_preseed_store_receipts,
 };
 use iroha_crypto::{Algorithm, KeyPair};
-use iroha_data_model::account::AccountId;
 use sorafs_manifest::operator_preseed::{
     OperatorPreseedArtifactReceiptV1, OperatorPreseedFileV1,
     live::{LivePreseedPayload, submit_session},
@@ -21,7 +20,7 @@ const PAYLOAD: &[u8] = b"replacement application";
 struct Host {
     backend: StorageBackend,
     key: KeyPair,
-    validator: String,
+    validator: AccountId,
     manifest: Vec<u8>,
     expected: OperatorPreseedSessionReceiptV1,
     _temp: tempfile::TempDir,
@@ -33,12 +32,10 @@ impl Host {
         let backend = test_store(&temp);
         fs::set_permissions(backend.root_dir(), fs::Permissions::from_mode(0o700)).unwrap();
         let key = KeyPair::from_seed(vec![0x44; 32], Algorithm::Ed25519);
-        let validator = AccountId::new(key.public_key().clone()).to_string();
+        let validator = AccountId::new(key.public_key().clone());
         let seed = ingest_fixture(&backend, b"trusted guest");
         let mut initial = receipt(backend.root_dir(), PEER, CAPACITY, vec![seed]);
-        initial.targets[0]
-            .validator_account_id
-            .clone_from(&validator);
+        initial.targets[0].validator_account_id = validator.to_string();
         retain_receipt(backend.root_dir(), &initial);
         let (plan, unsigned) = fixture_manifest(PAYLOAD);
         let manifest = sign(unsigned);
@@ -60,8 +57,13 @@ impl Host {
     }
 
     fn qualified(&self) -> BTreeSet<[u8; 32]> {
-        validate_operator_preseed_store_receipts(&self.backend, CAPACITY, &self.validator, PEER)
-            .unwrap()
+        validate_operator_preseed_store_receipts(
+            &self.backend,
+            CAPACITY,
+            &self.validator.to_string(),
+            PEER,
+        )
+        .unwrap()
     }
 
     fn submit(
@@ -145,14 +147,42 @@ fn live_upload_keeps_ownership_and_retries_a_lost_publication_before_ack() {
 }
 
 #[test]
+fn live_upload_refuses_a_multisig_validator_before_issuing_a_challenge() {
+    use iroha_data_model::account::{MultisigMember, MultisigPolicy};
+
+    let mut host = Host::new();
+    let member = MultisigMember::new(host.key.public_key().clone(), 1).unwrap();
+    host.validator = AccountId::new_multisig(MultisigPolicy::new(1, vec![member]).unwrap());
+    let (server, mut client) = UnixStream::pair().unwrap();
+    client.shutdown(Shutdown::Write).unwrap();
+    let error = host
+        .serve(server, |_| panic!("published under a multisig account"))
+        .unwrap_err();
+    assert!(error.contains("invalid live preseed validator"));
+    assert_eq!(client.read(&mut [0]).unwrap(), 0);
+}
+
+#[test]
 fn live_upload_rejects_the_wrong_signer_peer_store_or_capacity_before_transfer() {
     let host = Host::new();
     let other = KeyPair::from_seed(vec![9; 32], Algorithm::Ed25519);
-    for field in ["key", "validator", "peer", "root", "capacity"] {
+    for field in [
+        "key",
+        "self-selected validator",
+        "validator",
+        "peer",
+        "root",
+        "capacity",
+    ] {
         let mut expected = host.expected.clone();
         let mut key = &host.key;
         match field {
             "key" => key = &other,
+            "self-selected validator" => {
+                key = &other;
+                expected.targets[0].validator_account_id =
+                    AccountId::new(other.public_key().clone()).to_string();
+            }
             "validator" => expected.targets[0].validator_account_id.push('x'),
             "peer" => expected.targets[0].peer_id.push('x'),
             "root" => expected.targets[0].store_root.push('x'),
@@ -165,7 +195,7 @@ fn live_upload_rejects_the_wrong_signer_peer_store_or_capacity_before_transfer()
                 .serve(server, |_| panic!("published a misbound batch"))
                 .unwrap_err();
             assert!(
-                error.contains(if field == "key" {
+                error.contains(if matches!(field, "key" | "self-selected validator") {
                     "key mismatch"
                 } else {
                     "destination"

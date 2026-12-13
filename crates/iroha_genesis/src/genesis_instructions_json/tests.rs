@@ -653,6 +653,40 @@ fn deserialize_structured_register_account_with_label() {
     };
     assert_eq!(account.object().id(), &account_id);
     assert_eq!(account.object().label(), Some(&expected_label));
+    assert_eq!(account.object().controller(), None);
+}
+#[test]
+fn deserialize_register_account_reads_the_revealed_controller() {
+    use iroha_data_model::account::{AccountController, MultisigMember, MultisigPolicy};
+    let second = iroha_crypto::KeyPair::from_seed(vec![0x5A; 32], iroha_crypto::Algorithm::Ed25519);
+    let policy = MultisigPolicy::new(
+        2,
+        vec![
+            MultisigMember::new(ALICE_KEYPAIR.public_key().clone(), 1).expect("member"),
+            MultisigMember::new(second.public_key().clone(), 1).expect("member"),
+        ],
+    )
+    .expect("policy");
+    let controller = AccountController::multisig(policy.clone());
+    let account_id = AccountId::new_multisig(policy);
+    let account_literal = account_literal(&account_id).expect("account literal");
+    let controller_json = norito::json::to_json(&controller).expect("controller JSON");
+    let register_json = format!(
+        r#"{{"Register":{{"Account":{{"id":"{account_literal}","controller":{controller_json}}}}}}}"#
+    );
+    let register_value =
+        norito::json::from_str(&register_json).expect("parse register instruction");
+    let instruction =
+        super::value_to_instruction(register_value).expect("structured account decodes");
+    let RegisterBox::Account(account) = instruction
+        .as_any()
+        .downcast_ref::<RegisterBox>()
+        .expect("RegisterBox variant")
+    else {
+        panic!("expected account registration");
+    };
+    assert_eq!(account.object().id(), &account_id);
+    assert_eq!(account.object().controller(), Some(&controller));
 }
 #[test]
 fn structured_account_alias_roundtrips_full_width_data_space_id() {

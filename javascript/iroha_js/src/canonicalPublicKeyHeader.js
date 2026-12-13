@@ -42,3 +42,32 @@ export function canonicalRequestPublicKeyHeaderValue(publicKey) {
   }
   return bytes.toString("base64");
 }
+
+/**
+ * Read one canonical V1 `X-Iroha-Public-Key` value: exact padded standard
+ * base64 of 1 to 8,258 key bytes, as Torii admits it (section 6.3). Whether
+ * the bytes are a key of the account's algorithm is Torii's check.
+ *
+ * @param {string} value
+ * @param {string} [context]
+ * @returns {Buffer} the key bytes
+ */
+export function parseCanonicalRequestPublicKeyHeaderValue(value, context = "X-Iroha-Public-Key") {
+  if (
+    typeof value !== "string" ||
+    value.length === 0 ||
+    value.length > CANONICAL_REQUEST_MAX_PUBLIC_KEY_HEADER_CHARS_V1 ||
+    value.length % 4 !== 0 ||
+    !/^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/u.test(value)
+  ) {
+    throw new TypeError(`${context} must be exact padded standard base64`);
+  }
+  const bytes = Buffer.from(value, "base64");
+  if (bytes.toString("base64") !== value) {
+    throw new TypeError(`${context} must be exact padded standard base64`);
+  }
+  if (bytes.length === 0 || bytes.length > CANONICAL_REQUEST_MAX_PUBLIC_KEY_BYTES_V1) {
+    throw new RangeError(`${context} must carry 1...${CANONICAL_REQUEST_MAX_PUBLIC_KEY_BYTES_V1} key bytes`);
+  }
+  return bytes;
+}

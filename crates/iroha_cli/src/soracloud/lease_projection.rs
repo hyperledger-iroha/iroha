@@ -1,4 +1,5 @@
 //! Check the proposed lease against the committed view used for placement.
+use iroha::data_model::isi::error::{InstructionExecutionError, InvalidParameterError};
 use iroha_core::smartcontracts::isi::soracloud::project_http_service_lease_state;
 
 use super::*;
@@ -42,7 +43,16 @@ pub(super) fn check_upgrade(
         .ok_or_else(|| eyre!("Inrou upgrade `{name}` has no possible next block height"))?;
     let next =
         project_http_service_lease_state(bundle, Some((lease, storage)), earliest_height, true)
-            .map_err(|error| eyre!("Inrou upgrade `{name}` cannot extend this lease. {error}"))?
+            .map_err(|error| {
+                // The outer instruction error only names the error category.
+                let reason = match error {
+                    InstructionExecutionError::InvalidParameter(
+                        InvalidParameterError::SmartContract(reason),
+                    ) => reason,
+                    other => other.to_string(),
+                };
+                eyre!("Inrou upgrade `{name}` cannot extend this lease. {reason}")
+            })?
             .ok_or_else(|| eyre!("Inrou upgrade `{name}` requires a hosted-service lease"))?;
     if next.status != SoraServiceLeaseStatusV1::Active {
         return Err(eyre!(

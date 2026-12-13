@@ -12,7 +12,9 @@
 use ivm_abi::error::VmTrap;
 mod authority_admission;
 mod signature_evidence;
-use crate::execution_attempt::{ExecutionAttemptError, ExecutionDeferred};
+use crate::execution_attempt::{
+    ExecutionAttemptError, ExecutionDeferred, metadata_field, metadata_hint,
+};
 #[cfg(any(test, feature = "iroha-core-tests"))]
 use crate::queue::evaluate_policy_plan_with_nexus_and_world_at_block_height;
 use crate::state::network_policy_routes::CapturedNetworkPolicyRoute;
@@ -34,10 +36,15 @@ use crate::{
         StateBlock, StateReadOnly, StateReadOnlyWithTransactions, StateTransaction, WorldReadOnly,
     },
 };
-pub(crate) use authority_admission::instructions_allow_multisig_envelope_authority_with_selection;
+#[cfg(test)]
+pub(crate) use authority_admission::parse_fixtures;
 pub use authority_admission::{
     allows_unregistered_authority, allows_unregistered_authority_with_selection,
     executable_self_registers_authority,
+};
+pub(crate) use authority_admission::{
+    instructions_allow_multisig_envelope_authority_with_selection, multisig_envelope_attempt,
+    multisig_instruction_attempt,
 };
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64_STANDARD};
 use core::{fmt, str::FromStr as _};
@@ -139,16 +146,24 @@ pub(crate) fn canonical_replay_alias_hashes(
 ///
 /// Every entrypoint commits its outer carrier identity. A sealed reveal commits
 /// the enclosed signed identity only when it exactly authenticates a pending
-/// commitment from the pre-block state at this block's height. Re-reading the
-/// pre-block value keeps the classification stable after successful removal,
-/// rejected execution rollback, or end-of-block expiry pruning.
+/// commitment from the pre-block state at this block's height. Production retains
+/// the original identities through execution, rollback and expiry pruning.
 #[cfg(test)]
 pub(crate) fn canonical_carrier_membership_hashes(
     state_block: &StateBlock<'_>,
     entrypoints: &[TransactionEntrypoint],
 ) -> Vec<HashOf<TransactionEntrypoint>> {
     let mut hashes = Vec::with_capacity(entrypoints.len().saturating_mul(2));
-    for_each_canonical_carrier_membership_hash(state_block, entrypoints, |hash| hashes.push(hash));
+    for_each_canonical_carrier_membership_hash(
+        &state_block.world,
+        state_block._curr_block.height().get(),
+        entrypoints,
+        |carrier, alias| {
+            hashes.push(carrier);
+            hashes.extend(alias);
+        },
+    )
+    .expect("fixture pending records are readable");
     hashes
 }
 /// Visit the exact canonical carrier identities without allocating an intermediate collection.
@@ -156,39 +171,65 @@ pub(crate) fn canonical_carrier_membership_hashes(
 /// The caller owns any storage needed to retain these hashes. This keeps the
 /// ordinary carrier's pre-effect source buffer on its original charged owner.
 pub(crate) fn for_each_canonical_carrier_membership_hash(
-    state_block: &StateBlock<'_>,
+    world: &crate::state::WorldBlock<'_>,
+    height: u64,
     entrypoints: &[TransactionEntrypoint],
-    mut visit: impl FnMut(HashOf<TransactionEntrypoint>),
-) {
+    mut visit: impl FnMut(HashOf<TransactionEntrypoint>, Option<HashOf<TransactionEntrypoint>>),
+) -> Result<(), ExecutionDeferred> {
     for entrypoint in entrypoints {
-        // A signerless ballot is identified by `(scope, nullifier)`, never by its carrier
-        // hash: the same bytes may be relayed by anyone and may reach a later block, where
-        // the casting window and the corpus decide them again
-        // (`specs/parliament_private_ballot_design.md` §3.5, §5 item 3). Its carrier
-        // therefore joins no committed replay membership.
-        if matches!(entrypoint, TransactionEntrypoint::AnonymousBallot(_)) {
+        let Some(carrier) = carrier_outer_identity(entrypoint)? else {
             continue;
-        }
-        let carrier_hash = entrypoint.hash();
-        visit(carrier_hash);
-        if let Some(execution_hash) = authenticated_signed_replay_alias(state_block, entrypoint)
-            && execution_hash != carrier_hash
-        {
-            visit(execution_hash);
-        }
+        };
+        let alias = authenticated_signed_replay_alias(world, height, entrypoint)?
+            .filter(|hash| *hash != carrier);
+        visit(carrier, alias);
     }
+    Ok(())
+}
+/// These identities belong to an already encoded canonical carrier. If this
+/// owner cannot reproduce its encoding, keep the local cause for the caller.
+fn carrier_encoding_refusal(error: norito::Error) -> ExecutionDeferred {
+    encode_refusal_deferral(EncodeRefusal::classify(&error))
+        .unwrap_or(ivm::error::ExecutionDeferral::LocalInvariantViolation)
+        .into()
+}
+/// Compute the canonical carrier identity without panicking on local encode refusal.
+pub(crate) fn carrier_outer_identity(
+    entrypoint: &TransactionEntrypoint,
+) -> Result<Option<HashOf<TransactionEntrypoint>>, ExecutionDeferred> {
+    match entrypoint {
+        // A signerless ballot is identified by (scope, nullifier). Its carrier
+        // joins no committed replay membership (parliament ballot spec §3.5).
+        TransactionEntrypoint::AnonymousBallot(_) => return Ok(None),
+        TransactionEntrypoint::External(signed) => signed.try_hash_as_entrypoint(),
+        _ => HashOf::try_new(entrypoint),
+    }
+    .map(Some)
+    .map_err(carrier_encoding_refusal)
 }
 /// Return the signed replay alias authenticated by the pre-block state, if any.
-#[must_use]
 pub(crate) fn authenticated_signed_replay_alias(
-    state_block: &StateBlock<'_>,
+    world: &crate::state::WorldBlock<'_>,
+    height: u64,
     entrypoint: &TransactionEntrypoint,
-) -> Option<HashOf<TransactionEntrypoint>> {
+) -> Result<Option<HashOf<TransactionEntrypoint>>, ExecutionDeferred> {
     let TransactionEntrypoint::SealedReveal(reveal) = entrypoint else {
-        return None;
+        return Ok(None);
     };
-    sealed_reveal_authenticated_at_block_start(state_block, reveal)
-        .then(|| reveal.signed_transaction().hash_as_entrypoint())
+    let key = sealed_commitment_state_key(&reveal.commitment);
+    let Some(record) = pending_sealed_record(world.smart_contract_state.get_before_block(&key))?
+    else {
+        return Ok(None);
+    };
+    match validate_sealed_reveal_authentication(reveal, &record, height) {
+        Ok(()) => reveal
+            .signed_transaction()
+            .try_hash_as_entrypoint()
+            .map(Some)
+            .map_err(carrier_encoding_refusal),
+        Err(ExecutionAttemptError::Rejected(_)) => Ok(None),
+        Err(ExecutionAttemptError::Deferred(original)) => Err(original),
+    }
 }
 /// Signed metadata key selecting restricted quarantine admission.
 pub(crate) const QUARANTINE_METADATA_KEY: &str = "quarantine";
@@ -275,6 +316,9 @@ pub(crate) fn execution_attempt_from_admission_failure(
             return ExecutionAttemptError::Deferred(
                 ivm::error::ExecutionDeferral::CryptoImplementationUnavailable(original).into(),
             );
+        }
+        AcceptTransactionFail::MetadataDecode(original) => {
+            return ExecutionAttemptError::Deferred(original.into());
         }
         AcceptTransactionFail::LengthUnmeasured(deferral)
         | AcceptTransactionFail::MessageUnencoded(deferral) => {
@@ -414,27 +458,29 @@ fn validate_faucet_claim_executable_shape(tx: &SignedTransaction) -> Result<(), 
 /// Parse the signature-bound consensus faucet marker and derive its authority-scoped state key.
 pub(crate) fn faucet_claim_consumption_marker(
     tx: &SignedTransaction,
-) -> Result<Option<(StatePath, [u8; 32])>, ValidationFail> {
+) -> Result<Option<(StatePath, [u8; 32])>, ExecutionAttemptError<ValidationFail>> {
     let Some(version) = tx
         .metadata()
         .get(iroha_data_model::transaction::FAUCET_CLAIM_MARKER_VERSION_METADATA_KEY)
     else {
-        let prepared_faucet_without_marker = tx
-            .metadata()
-            .get(iroha_data_model::transaction::PREPARED_OPERATION_METADATA_KEY)
-            .and_then(|operation| operation.clone().try_into_any_norito::<String>().ok())
-            .is_some_and(|operation| {
-                operation == iroha_data_model::transaction::PREPARED_FAUCET_OPERATION
-            });
+        let prepared_faucet_without_marker = metadata_hint::<String>(
+            tx.metadata()
+                .get(iroha_data_model::transaction::PREPARED_OPERATION_METADATA_KEY),
+        )
+        .map_err(ExecutionAttemptError::Deferred)?
+        .is_some_and(|operation| {
+            operation == iroha_data_model::transaction::PREPARED_FAUCET_OPERATION
+        });
         if prepared_faucet_without_marker {
             return Err(ValidationFail::NotPermitted(
                 "prepared faucet operation requires faucet claim marker version metadata"
                     .to_owned(),
-            ));
+            )
+            .into());
         }
         return Ok(None);
     };
-    let version = version.clone().try_into_any_norito::<u64>().map_err(|_| {
+    let version = metadata_field::<u64, _>(version, |_| {
         ValidationFail::NotPermitted(
             "faucet claim marker version must be an unsigned integer".to_owned(),
         )
@@ -442,43 +488,43 @@ pub(crate) fn faucet_claim_consumption_marker(
     if version != iroha_data_model::transaction::FAUCET_CLAIM_MARKER_VERSION_V1 {
         return Err(ValidationFail::NotPermitted(format!(
             "unsupported faucet claim marker version {version}"
-        )));
+        ))
+        .into());
     }
-    let operation = tx
-        .metadata()
-        .get(iroha_data_model::transaction::PREPARED_OPERATION_METADATA_KEY)
-        .ok_or_else(|| {
-            ValidationFail::NotPermitted(
-                "faucet claim marker requires prepared-operation metadata".to_owned(),
-            )
-        })?
-        .clone()
-        .try_into_any_norito::<String>()
-        .map_err(|_| {
+    let operation = metadata_field::<String, _>(
+        tx.metadata()
+            .get(iroha_data_model::transaction::PREPARED_OPERATION_METADATA_KEY)
+            .ok_or_else(|| {
+                ValidationFail::NotPermitted(
+                    "faucet claim marker requires prepared-operation metadata".to_owned(),
+                )
+            })?,
+        |_| {
             ValidationFail::NotPermitted(
                 "faucet claim prepared-operation metadata must be a string".to_owned(),
             )
-        })?;
+        },
+    )?;
     if operation != iroha_data_model::transaction::PREPARED_FAUCET_OPERATION {
         return Err(ValidationFail::NotPermitted(
             "faucet claim marker belongs to a non-faucet prepared operation".to_owned(),
-        ));
+        )
+        .into());
     }
-    let semantic_hash = tx
-        .metadata()
-        .get(iroha_data_model::transaction::PREPARED_SEMANTIC_HASH_METADATA_KEY)
-        .ok_or_else(|| {
-            ValidationFail::NotPermitted(
-                "faucet claim marker requires semantic-hash metadata".to_owned(),
-            )
-        })?
-        .clone()
-        .try_into_any_norito::<String>()
-        .map_err(|_| {
+    let semantic_hash = metadata_field::<String, _>(
+        tx.metadata()
+            .get(iroha_data_model::transaction::PREPARED_SEMANTIC_HASH_METADATA_KEY)
+            .ok_or_else(|| {
+                ValidationFail::NotPermitted(
+                    "faucet claim marker requires semantic-hash metadata".to_owned(),
+                )
+            })?,
+        |_| {
             ValidationFail::NotPermitted(
                 "faucet claim semantic-hash metadata must be a string".to_owned(),
             )
-        })?;
+        },
+    )?;
     if semantic_hash.len() != Hash::LENGTH * 2
         || !semantic_hash
             .bytes()
@@ -486,7 +532,8 @@ pub(crate) fn faucet_claim_consumption_marker(
     {
         return Err(ValidationFail::NotPermitted(
             "faucet claim semantic hash must be canonical lowercase hexadecimal".to_owned(),
-        ));
+        )
+        .into());
     }
     let semantic_hash: [u8; 32] = hex::decode(semantic_hash)
         .map_err(|_| {
@@ -514,9 +561,11 @@ pub(crate) fn faucet_claim_consumption_marker(
 
 fn staged_faucet_claim_consumption(
     tx: &SignedTransaction,
-    state_transaction: &StateTransaction<'_, '_>,
+    state_transaction: &mut StateTransaction<'_, '_>,
 ) -> Result<Option<(StatePath, Vec<u8>)>, ValidationFail> {
-    let Some((path, semantic_hash)) = faucet_claim_consumption_marker(tx)? else {
+    let Some((path, semantic_hash)) = faucet_claim_consumption_marker(tx)
+        .map_err(|error| state_transaction.attempt_error_to_validation_fail(error))?
+    else {
         return Ok(None);
     };
     if state_transaction
@@ -565,10 +614,26 @@ fn sealed_commitment_state_key(commitment: &iroha_crypto::Hash) -> StatePath {
     ))
     .expect("sealed transaction commitment key is a valid state path")
 }
-fn sealed_state_decode_error(error: impl fmt::Display) -> TransactionRejectionReason {
-    TransactionRejectionReason::Validation(ValidationFail::InternalError(format!(
-        "sealed transaction commitment state decode failed: {error}"
-    )))
+/// The caller selects the pre-block or current overlay value. Only a missing key
+/// means absent. A malformed native-owned record requires local recovery, and a
+/// refused read retains its original cause through replay, ordering and execution.
+fn pending_sealed_record(
+    bytes: Option<&Vec<u8>>,
+) -> Result<Option<PendingSealedTransactionCommitment>, ExecutionDeferred> {
+    let Some(bytes) = bytes else {
+        return Ok(None);
+    };
+    norito::core::classify_decode_attempt(|| norito::decode_from_bytes(bytes))
+        .map(Some)
+        .map_err(|error| match error.into_local_refusal() {
+            Ok(original) => original.into(),
+            Err(error) => {
+                crate::execution_attempt::crypto_public_key_decode_deferred(error.error())
+                    .unwrap_or_else(|| {
+                        ivm::error::ExecutionDeferral::LocalInvariantViolation.into()
+                    })
+            }
+        })
 }
 fn sealed_state_encode_error(error: impl fmt::Display) -> TransactionRejectionReason {
     TransactionRejectionReason::Validation(ValidationFail::InternalError(format!(
@@ -629,41 +694,19 @@ fn validate_sealed_reveal_authentication(
     }
     Ok(())
 }
-fn sealed_reveal_authenticated_at_block_start(
-    state_block: &StateBlock<'_>,
-    reveal: &SealedTransactionReveal,
-) -> bool {
-    let key = sealed_commitment_state_key(&reveal.commitment);
-    let Some(bytes) = state_block
-        .world
-        .smart_contract_state
-        .get_before_block(&key)
-    else {
-        return false;
-    };
-    let Ok(record) = norito::decode_from_bytes::<PendingSealedTransactionCommitment>(bytes) else {
-        return false;
-    };
-    match validate_sealed_reveal_authentication(
-        reveal,
-        &record,
-        state_block._curr_block.height().get(),
-    ) {
-        Ok(()) => true,
-        Err(ExecutionAttemptError::Rejected(_)) => false,
-        // Reading this node's encode refusal as an unauthenticated reveal would commit a
-        // membership other nodes do not, so it stops here, as the membership's funded append
-        // does. TODO(account-id cutover): give replay membership a deferral so a refusal here
-        // defers the block as step S does.
-        Err(ExecutionAttemptError::Deferred(cause)) => {
-            panic!("sealed reveal membership could not recompute its commitment: {cause:?}")
-        }
-    }
+fn sealed_commitment_key_malformed(error: &dyn core::fmt::Display) -> AcceptTransactionFail {
+    AcceptTransactionFail::TransactionLimit(TransactionLimitError {
+        reason: format!("sealed commitment authority key is malformed: {error}"),
+    })
 }
-pub(crate) fn validate_sealed_commitment_stateless(
+/// A sealed commitment's stateless checks before its authority key is decoded, in the order of
+/// `specs/account_id_commitment.md` section 5.6: the network, the deadline order, the key's
+/// class, structure and binding, the algorithm policy and the implementation. Gossip runs them
+/// before it hashes the commitment (section 9.4, D3); stateless validation continues with the
+/// key decode and the signature ([`validate_sealed_commitment_stateless`]).
+fn sealed_commitment_checks_before_decode(
     commitment: &SignedSealedTransactionCommitment,
     expected_network_id: &NetworkId,
-    _limits: TransactionParameters,
     admission_policy: &iroha_data_model::crypto_admission_policy::CryptoAdmissionPolicyV1,
 ) -> Result<(), AcceptTransactionFail> {
     let payload = commitment.payload();
@@ -692,11 +735,7 @@ pub(crate) fn validate_sealed_commitment_stateless(
         }
         Ok(algorithm)
     };
-    let malformed = |error: &dyn core::fmt::Display| {
-        AcceptTransactionFail::TransactionLimit(TransactionLimitError {
-            reason: format!("sealed commitment authority key is malformed: {error}"),
-        })
-    };
+    let malformed = sealed_commitment_key_malformed;
     // The authority key is read through its section 6.2 accessor, which checks the class, the
     // key's structure and its binding before any decoding (`specs/account_id_commitment.md`
     // section 5.6).
@@ -715,53 +754,51 @@ pub(crate) fn validate_sealed_commitment_stateless(
             admitted(algorithm)?
                 .require_implementation(iroha_crypto::CryptoOperation::VerifySignature)
                 .map_err(AcceptTransactionFail::CryptoImplementationUnavailable)?;
-            // Decoding the admitted key costs one key decode that the signature check below
-            // repeats until the cutover, when `verify_signature` verifies under this key.
-            witness.single_public_key().map_err(|error| match error {
-                iroha_data_model::account::WitnessKeyError::UnsupportedImplementation(original) => {
-                    AcceptTransactionFail::CryptoImplementationUnavailable(original)
-                }
-                error => malformed(&error),
-            })?;
+            Ok(())
         }
-        Err(iroha_data_model::account::SignerKeyError::NotSingleKey(_)) => {
-            // TODO(account-id cutover): refuse a multisig authority by its class
-            // (`UnsupportedMultisigAuthority`) and a protocol one with `ProtocolAuthority`,
-            // before any member is read. Until then every embedded member is checked before
-            // the unsupported-envelope verdict, as before. This carrier contains a single
-            // signature and grants no multisig threshold authority.
-            if let iroha_data_model::account::AccountController::Multisig(controller) =
-                payload.authority.controller()
-            {
-                for member in controller.members() {
-                    admitted(
-                        member
-                            .public_key()
-                            .try_algorithm()
-                            .map_err(|error| malformed(&error))?,
-                    )?;
+        // The class refuses a multisig or protocol authority before any member is read: this
+        // carrier contains a single signature and grants no multisig threshold authority.
+        Err(iroha_data_model::account::SignerKeyError::NotSingleKey(class)) => {
+            let error = match class {
+                iroha_data_model::account::AccountClass::Protocol => {
+                    TransactionSignatureError::ProtocolAuthority
                 }
-            }
+                _ => TransactionSignatureError::UnsupportedMultisigAuthority,
+            };
             return Err(AcceptTransactionFail::TransactionLimit(
                 TransactionLimitError {
-                    reason: "sealed commitment carrier does not support multisig signatures".into(),
+                    reason: format!("sealed commitment carrier refuses its authority: {error}"),
                 },
             ));
         }
-        // TODO(account-id cutover): `MalformedAuthorityWitness` and `AuthorityWitnessMismatch`
-        // for carried bytes. Until then the bytes are the embedded key's: a decoded key is
-        // always well formed and a wiped one cannot be encoded to sign, so neither occurs.
-        Err(
-            error @ (iroha_data_model::account::SignerKeyError::MalformedKey
-            | iroha_data_model::account::SignerKeyError::KeyMismatch),
-        ) => return Err(malformed(&error)),
+        Err(error @ iroha_data_model::account::SignerKeyError::MalformedKey) => {
+            Err(malformed(&error))
+        }
+        // A multisig witness or another account's key fails binding before algorithm admission.
+        Err(iroha_data_model::account::SignerKeyError::KeyMismatch) => Err(
+            AcceptTransactionFail::TransactionLimit(TransactionLimitError {
+                reason: TransactionSignatureError::AuthorityWitnessMismatch.to_string(),
+            }),
+        ),
     }
+}
+pub(crate) fn validate_sealed_commitment_stateless(
+    commitment: &SignedSealedTransactionCommitment,
+    expected_network_id: &NetworkId,
+    _limits: TransactionParameters,
+    admission_policy: &iroha_data_model::crypto_admission_policy::CryptoAdmissionPolicyV1,
+) -> Result<(), AcceptTransactionFail> {
+    sealed_commitment_checks_before_decode(commitment, expected_network_id, admission_policy)?;
     let refused = |error: &TransactionSignatureError| {
         AcceptTransactionFail::TransactionLimit(TransactionLimitError {
             reason: format!("sealed transaction commitment signature verification failed: {error}"),
         })
     };
+    // The verifier decodes the carried key once, after the policy check above.
     commitment.verify_signature().map_err(|err| match err {
+        TransactionSignatureError::MalformedAuthorityWitness(detail) => {
+            sealed_commitment_key_malformed(&detail)
+        }
         TransactionSignatureError::UnsupportedImplementation(original) => {
             AcceptTransactionFail::CryptoImplementationUnavailable(original)
         }
@@ -772,48 +809,51 @@ pub(crate) fn validate_sealed_commitment_stateless(
         error => refused(&error),
     })
 }
+/// A sealed commitment's checks before its key is decoded
+/// ([`sealed_commitment_checks_before_decode`]), for the lane merge, which runs them before it
+/// identifies a merged commitment (`specs/account_id_commitment.md` section 9.4, D2).
+pub(crate) fn sealed_commitment_checks_before_identity(
+    commitment: &SignedSealedTransactionCommitment,
+    expected_network_id: &NetworkId,
+    admission_policy: &iroha_data_model::crypto_admission_policy::CryptoAdmissionPolicyV1,
+) -> Result<(), AcceptTransactionFail> {
+    sealed_commitment_checks_before_decode(commitment, expected_network_id, admission_policy)
+        .map(drop)
+}
 pub(crate) fn sealed_reveal_execution_key(
     state_block: &StateBlock<'_>,
     reveal: &SealedTransactionReveal,
-) -> (u64, iroha_crypto::Hash, u64) {
+) -> Result<(u64, iroha_crypto::Hash, u64), ExecutionDeferred> {
     let key = sealed_commitment_state_key(&reveal.commitment);
-    let Some(bytes) = state_block.world.smart_contract_state.get(&key) else {
-        return (u64::MAX, reveal.commitment, u64::MAX);
+    let Some(record) = pending_sealed_record(state_block.world.smart_contract_state.get(&key))?
+    else {
+        return Ok((u64::MAX, reveal.commitment, u64::MAX));
     };
-    let Ok(record) = norito::decode_from_bytes::<PendingSealedTransactionCommitment>(bytes) else {
-        return (u64::MAX, reveal.commitment, u64::MAX);
-    };
-    (record.commit_height, reveal.commitment, record.commit_index)
+    Ok((record.commit_height, reveal.commitment, record.commit_index))
 }
-pub(crate) fn prune_expired_sealed_commitments(state_block: &mut StateBlock<'_>) -> usize {
+/// Complete every pending read before changing the World. Even an unrelated
+/// block must defer when its post-execution expiry set cannot be established.
+pub(crate) fn prune_expired_sealed_commitments(
+    state_block: &mut StateBlock<'_>,
+) -> Result<usize, ExecutionDeferred> {
     let height = state_block._curr_block.height().get();
-    let expired_keys: Vec<_> = state_block
-        .world
-        .smart_contract_state
-        .iter()
-        .filter_map(|(key, bytes)| {
-            if !key.as_ref().starts_with(SEALED_TRANSACTION_STATE_PREFIX) {
-                return None;
-            }
-            let record: PendingSealedTransactionCommitment = match norito::decode_from_bytes(bytes)
-            {
-                Ok(record) => record,
-                Err(error) => {
-                    warn!(
-                        %key,
-                        %error,
-                        "skipping invalid sealed transaction commitment state during expiry pruning"
-                    );
-                    return None;
-                }
-            };
-            (height > record.payload.reveal_deadline_height).then(|| key.clone())
-        })
-        .collect();
-    for key in &expired_keys {
-        state_block.world.smart_contract_state.remove(key.clone());
+    let mut expired = Vec::new();
+    for (key, bytes) in state_block.world.smart_contract_state.iter() {
+        if key.as_ref().starts_with(SEALED_TRANSACTION_STATE_PREFIX)
+            && let Some(record) = pending_sealed_record(Some(bytes))?
+            && height > record.payload.reveal_deadline_height
+        {
+            expired
+                .try_reserve(1)
+                .map_err(|_| ivm::error::ExecutionDeferral::AllocationUnavailable)?;
+            expired.push(key.clone());
+        }
     }
-    expired_keys.len()
+    let count = expired.len();
+    for key in expired {
+        state_block.world.smart_contract_state.remove(key);
+    }
+    Ok(count)
 }
 macro_rules! metadata_names {
     ($($name:ident => $value:expr),+ $(,)?) => {
@@ -851,14 +891,13 @@ pub const SIGNATURE_LIMIT_REASON_PREFIX: &str = "Too many signatures in payload"
 pub(crate) enum SignatureCheck {
     /// Verify it.
     Verify,
-    /// An Ed25519 batch or the exact-envelope cache verified it; honoured only for a bound
-    /// single Ed25519 key.
-    PrecheckedSingleEd25519,
+    /// A block verifier established step S for the exact signed envelope.
+    Verified(crate::block::valid::VerifiedSignature),
     /// Core's batch established this equation; honoured only if it is the transaction's own
     /// ([`Ed25519EquationReceipt`]).
     Ed25519Receipt(Ed25519EquationReceipt),
-    /// A batch decided it for exactly this transaction.
-    Override(Result<(), TransactionSignatureError>),
+    /// The original failure of this transaction's own signature check.
+    Failed(TransactionSignatureError),
 }
 #[cfg(feature = "telemetry")]
 #[allow(clippy::module_name_repetitions)]
@@ -933,6 +972,8 @@ impl std::error::Error for TransactionAlreadyCommitted {}
 pub(crate) struct StatelessValidationCacheKey(HashOf<SignedTransaction>);
 impl StatelessValidationCacheKey {
     pub(crate) fn new(transaction: &SignedTransaction) -> Self {
+        #[cfg(any(test, feature = "iroha-core-tests"))]
+        admission_work::note(transaction, |work| work.identity_hashes += 1);
         Self(HashOf::new(transaction))
     }
     #[cfg(test)]
@@ -940,9 +981,39 @@ impl StatelessValidationCacheKey {
         Self(hash)
     }
 }
-/// Reusable stateless transaction metadata derived once for block validation.
+/// Reusable stateless metadata of one signed envelope (`specs/account_id_commitment.md`
+/// section 5.3, "Preparation follows L and A").
+///
+/// Preparation makes only the framing step L reads: the exact framed length, a count, and the
+/// byte caches a caller already holds. The identities (envelope, intent and payload hashes)
+/// and the metadata nesting depths are derived on first use, and every ingress reads them only
+/// after the pre-signature checks (the envelope checks, L, W1 to W4 with the bundle checks, and
+/// A) have passed for the envelope, so an over-limit or policy-denied input costs no identity
+/// hash, metadata parse or evidence lookup.
+///
+/// Metadata is held by exactly one owner per candidate ([`DecodedVersionedSignedTransaction`],
+/// [`PreparedSigned`], [`PreparedGossipEntrypoint`]), and its identities, depths and key are
+/// read only through that owner or the [`PreSignatureChecked`] proof made from the owner's
+/// [`Candidate`] (`specs/account_id_commitment.md` section 9.4, D1). Outside this module it can
+/// be neither built nor paired with a transaction.
 #[derive(Debug, Clone)]
 pub(crate) struct PreparedTransactionMetadata {
+    /// Exact framed Norito length of the signed transaction (step L).
+    pub(crate) encoded_len: usize,
+    /// Canonical signed transaction bytes when a caller has already materialized them.
+    pub(crate) signed_bytes: Option<Arc<Vec<u8>>>,
+    /// Canonical external entrypoint bytes when a caller already holds them.
+    pub(crate) entrypoint_bytes: Option<Arc<Vec<u8>>>,
+    /// The single Ed25519 key, decoded only after the pre-signature checks.
+    single_ed25519_key: PreparedEd25519Key,
+    /// The envelope's identities, derived on first use.
+    identities: OnceLock<PreparedIdentities>,
+    /// Completed metadata depths, in canonical order. A local refusal leaves this empty.
+    metadata_depths: OnceLock<Vec<(String, usize)>>,
+}
+/// The identities of one signed envelope, derived once after its pre-signature checks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct PreparedIdentities {
     /// Canonical signed transaction hash.
     pub(crate) signed_hash: HashOf<SignedTransaction>,
     /// Exact envelope identity used only for reusable stateless validation.
@@ -951,16 +1022,45 @@ pub(crate) struct PreparedTransactionMetadata {
     pub(crate) entrypoint_hash: HashOf<TransactionEntrypoint>,
     /// Hash of the signed payload, used as the Ed25519 verification message.
     pub(crate) payload_hash: HashOf<iroha_data_model::transaction::signed::TransactionPayload>,
-    /// Exact framed Norito length of the signed transaction.
-    pub(crate) encoded_len: usize,
-    /// Canonical signed transaction bytes when a caller has already materialized them.
-    pub(crate) signed_bytes: Option<Arc<Vec<u8>>>,
-    /// Canonical external entrypoint bytes derived from the same signed payload.
-    pub(crate) entrypoint_bytes: Option<Arc<Vec<u8>>>,
-    /// The single Ed25519 key, decoded only after the pre-signature checks.
-    pub(crate) single_ed25519_key: PreparedEd25519Key,
-    /// Parsed transaction metadata nesting depths, in canonical metadata iteration order.
-    metadata_depths: Result<Vec<(String, usize)>, TransactionLimitError>,
+}
+impl PreparedIdentities {
+    /// Derive the identities of `tx`. Without Norito accounting the envelope digest, the signing
+    /// message and the intent identity come from one payload serialization, each equal to its
+    /// independent derivation, which a metered caller retains. Installing the intent identity
+    /// initializes the memo exactly as reading the intent hash does.
+    fn derive(tx: &SignedTransaction) -> Self {
+        #[cfg(any(test, feature = "iroha-core-tests"))]
+        admission_work::note(tx, |work| work.identity_hashes += 1);
+        if !norito::core::decode_limits_active()
+            && !norito::core::encode_work_accounting_active()
+            && let Ok(identities) = tx.canonical_identities()
+        {
+            let entrypoint_hash = identities.entrypoint.hash();
+            identities.entrypoint.install();
+            return Self::from_entrypoint_hash(
+                entrypoint_hash,
+                identities.payload_hash,
+                StatelessValidationCacheKey(identities.envelope_hash),
+            );
+        }
+        Self::from_entrypoint_hash(
+            tx.hash_as_entrypoint(),
+            HashOf::new(tx.payload()),
+            StatelessValidationCacheKey::new(tx),
+        )
+    }
+    fn from_entrypoint_hash(
+        entrypoint_hash: HashOf<TransactionEntrypoint>,
+        payload_hash: HashOf<iroha_data_model::transaction::signed::TransactionPayload>,
+        stateless_cache_key: StatelessValidationCacheKey,
+    ) -> Self {
+        Self {
+            signed_hash: HashOf::from_untyped_unchecked(iroha_crypto::Hash::from(entrypoint_hash)),
+            stateless_cache_key,
+            entrypoint_hash,
+            payload_hash,
+        }
+    }
 }
 /// The single Ed25519 key of a prepared envelope, decoded at most once and never before the
 /// pre-signature checks (`specs/account_id_commitment.md` section 5.3): the only way to decode
@@ -978,12 +1078,14 @@ impl PreparedEd25519Key {
         Self(cell)
     }
     /// The key of the envelope `checked` was made for, decoded on first use. `None` unless the
-    /// bound witness is a single Ed25519 key and the signature has the Ed25519 length.
+    /// bound witness is a single Ed25519 key and the signature has the Ed25519 length. Only
+    /// [`PreSignatureChecked::single_ed25519_key`] calls it, on the key cell of the proof's own
+    /// metadata.
     ///
     /// A retained key is returned only if its bytes are the bound witness key of `checked`'s
     /// transaction; a key retained for another envelope is never used for this one, whose own
     /// key is then decoded and not retained (review round 2, F3).
-    pub(crate) fn get(
+    fn get(
         &self,
         checked: &PreSignatureChecked<'_>,
     ) -> Option<iroha_crypto::Ed25519ParsedPublicKey> {
@@ -1007,15 +1109,62 @@ impl PreparedEd25519Key {
         self.0.get().copied().flatten()
     }
 }
-/// Proof that every check before step S passed for one transaction, with the keys its bound
+/// One candidate of the checks before step S (`specs/account_id_commitment.md` section 9.4,
+/// D1): a signed transaction and, when its owner holds them, the prepared metadata of exactly
+/// that envelope.
+///
+/// Only the owners in this module pair a transaction with metadata
+/// ([`DecodedVersionedSignedTransaction`], [`PreparedSigned`], [`PreparedGossipEntrypoint`],
+/// [`BlockInputsChecked`]), so step L reads the length, and step S the message, of the
+/// candidate that owns them. A bare candidate carries no metadata: step L counts its frame and
+/// nothing derived from it is retained.
+#[derive(Clone, Copy)]
+pub(crate) struct Candidate<'a> {
+    tx: &'a SignedTransaction,
+    prepared: Option<&'a PreparedTransactionMetadata>,
+}
+impl<'a> Candidate<'a> {
+    /// A candidate without prepared metadata.
+    pub(crate) fn bare(tx: &'a SignedTransaction) -> Self {
+        Self { tx, prepared: None }
+    }
+    /// The candidate of an owner: `prepared` is the metadata of exactly `tx`. Private to this
+    /// module, so no caller can pair one envelope with another's metadata.
+    fn owned(tx: &'a SignedTransaction, prepared: &'a PreparedTransactionMetadata) -> Self {
+        Self {
+            tx,
+            prepared: Some(prepared),
+        }
+    }
+}
+/// Lookup key for the exact replay of one expired detached transfer (section 5.3 of
+/// `specs/account_id_commitment.md`). This borrows the checked transaction and exposes
+/// only its intent. A matching intent says nothing about the submitted signature.
+#[must_use]
+pub struct ReplayLookupIdentity<'tx>(
+    iroha_data_model::transaction::signed::PreparedEntrypointIdentity<'tx>,
+);
+impl ReplayLookupIdentity<'_> {
+    /// The original intent, in the same domain as [`SignedTransaction::hash`].
+    #[must_use]
+    pub fn intent_hash(&self) -> HashOf<SignedTransaction> {
+        HashOf::from_untyped_unchecked(Hash::from(self.0.hash()))
+    }
+}
+/// Proof that every check before step S passed for one candidate, with the keys its bound
 /// witness authorizes (`specs/account_id_commitment.md` section 5.3).
 ///
-/// Only [`AcceptedTransaction::pre_signature_checks`] and the genesis checks make one, so no
-/// prepared key is decoded, and no batch verdict formed or honoured, before the envelope, L, W
-/// and A checks of that transaction have passed.
+/// Only [`AcceptedTransaction::pre_signature_checks`] makes one, from a [`Candidate`], so no
+/// prepared key is decoded, no identity derived and no batch verdict formed or honoured before
+/// the envelope, L, W and A checks of that candidate have passed. The proof holds the candidate
+/// it was produced for, and it is the only reader of that candidate's identities, metadata
+/// depths and key ([`Self::identities`], [`Self::metadata_depths`],
+/// [`Self::single_ed25519_key`]): no proof unlocks another candidate's metadata (section 9.4,
+/// D1).
 pub(crate) struct PreSignatureChecked<'a> {
     tx: &'a SignedTransaction,
     keys: iroha_data_model::transaction::AuthorizingKeys<'a>,
+    prepared: Option<&'a PreparedTransactionMetadata>,
 }
 impl<'a> PreSignatureChecked<'a> {
     /// The keys the bound witness authorizes: the single key, or the members the bundle
@@ -1023,10 +1172,50 @@ impl<'a> PreSignatureChecked<'a> {
     pub(crate) fn keys(&self) -> &iroha_data_model::transaction::AuthorizingKeys<'a> {
         &self.keys
     }
+    /// The equation a checked transaction contributes to an ingress batch.
+    pub(crate) fn batch_input(&self, now: Duration) -> Option<Ed25519BatchInput<'a>> {
+        let public_key = self.single_ed25519_key()?;
+        let identities = self.identities()?;
+        Some(Ed25519BatchInput {
+            message: identities.payload_hash.as_ref().as_slice(),
+            signature: self.tx.signature().payload().payload(),
+            public_key,
+            ticket: Ed25519BatchTicket {
+                envelope: identities.stateless_cache_key,
+                now,
+            },
+        })
+    }
     /// Whether the transaction takes the single-Ed25519 fast paths: a bound single Ed25519
     /// key and an Ed25519-length signature.
     pub(crate) fn is_single_ed25519(&self) -> bool {
         AcceptedTransaction::is_single_ed25519(self.tx, &self.keys)
+    }
+    /// The checked transaction.
+    pub(crate) fn tx(&self) -> &'a SignedTransaction {
+        self.tx
+    }
+    /// The identities of the checked candidate, derived from its own metadata on first use.
+    /// `None` for a bare candidate, which has no metadata to retain them in.
+    pub(crate) fn identities(&self) -> Option<&'a PreparedIdentities> {
+        self.prepared
+            .map(|prepared| prepared.identities_of(self.tx))
+    }
+    /// The metadata nesting depths of the checked candidate, parsed into its own metadata on
+    /// first use. `None` for a bare candidate.
+    pub(crate) fn metadata_depths(
+        &self,
+    ) -> Option<Result<&'a [(String, usize)], AcceptTransactionFail>> {
+        self.prepared.map(|prepared| prepared.depths_of(self.tx))
+    }
+    /// The checked candidate's single Ed25519 key, decoded only now: retained in its own
+    /// metadata, or for a bare candidate decoded and not retained. `None` unless the bound
+    /// witness is a single Ed25519 key and the signature has the Ed25519 length.
+    pub(crate) fn single_ed25519_key(&self) -> Option<iroha_crypto::Ed25519ParsedPublicKey> {
+        match self.prepared {
+            Some(prepared) => prepared.single_ed25519_key.get(self),
+            None => AcceptedTransaction::decode_single_ed25519_key(self),
+        }
     }
 }
 /// The pre-signature checks of one admission context and instant, as every batch precheck
@@ -1049,32 +1238,414 @@ pub(crate) struct BatchGate<'p> {
     pub(crate) now: Duration,
 }
 impl BatchGate<'_> {
-    /// The proof for `tx` if it may join a batch. A refused transaction is left to its
+    /// The proof for `candidate` if it may join a batch. A refused transaction is left to its
     /// ordinary admission, which refuses it with the same error at the same instant.
-    pub(crate) fn check<'a>(
-        &self,
-        tx: &'a SignedTransaction,
-        prepared: &PreparedTransactionMetadata,
-    ) -> Option<PreSignatureChecked<'a>> {
+    pub(crate) fn check<'a>(&self, candidate: Candidate<'a>) -> Option<PreSignatureChecked<'a>> {
         AcceptedTransaction::pre_signature_checks(
-            tx,
+            candidate,
             self.expected_network_id,
             self.max_clock_drift,
             self.limits,
             self.admission_policy?,
             self.now,
-            Some(prepared),
         )
         .ok()
+    }
+}
+/// Whether the caller runs inside an active Norito decode-limit or encode-work scope, whose
+/// thread-local budget pool workers do not inherit (`specs/account_id_commitment.md` section
+/// 9.4, D2).
+fn norito_scope_active() -> bool {
+    norito::core::decode_limits_active() || norito::core::encode_work_accounting_active()
+}
+/// The owner of one signed candidate and its prepared metadata (`specs/account_id_commitment.md`
+/// section 9.4, D1), for block validation and the shared and queue preparation paths.
+///
+/// It borrows its transaction and holds metadata derived from exactly that transaction: framing
+/// on construction, and identities, depths and key only after the candidate's checks before
+/// step S, through the proof made from [`Self::candidate`]. A block input's identities are
+/// read with the block's proof instead ([`Self::block_input_identities`]).
+#[derive(Debug)]
+pub(crate) struct PreparedSigned<'t> {
+    tx: &'t SignedTransaction,
+    metadata: PreparedTransactionMetadata,
+}
+impl<'t> PreparedSigned<'t> {
+    /// Framing only: the counted framed length step L reads. Nothing is hashed or parsed.
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn frame(tx: &'t SignedTransaction) -> Self {
+        Self {
+            tx,
+            metadata: PreparedTransactionMetadata::framed(
+                AcceptedTransaction::framed_encoded_len(tx),
+                None,
+                None,
+            ),
+        }
+    }
+    /// The owner of `tx` with the framed length `encoded_len` its block's gate counted.
+    fn gated(tx: &'t SignedTransaction, encoded_len: usize) -> Self {
+        Self {
+            tx,
+            metadata: PreparedTransactionMetadata::framed(encoded_len, None, None),
+        }
+    }
+    /// The owner of `tx` with metadata a node-local evidence record holds for exactly this
+    /// envelope (`signature_evidence`, after its digest comparison).
+    fn with_metadata(tx: &'t SignedTransaction, metadata: PreparedTransactionMetadata) -> Self {
+        Self { tx, metadata }
+    }
+    /// The owned transaction.
+    pub(crate) fn tx(&self) -> &'t SignedTransaction {
+        self.tx
+    }
+    /// The candidate of the checks before step S, carrying this owner's metadata.
+    pub(crate) fn candidate(&self) -> Candidate<'_> {
+        Candidate::owned(self.tx, &self.metadata)
+    }
+    /// The framed length step L measures.
+    pub(crate) fn encoded_len(&self) -> usize {
+        self.metadata.encoded_len
+    }
+    /// The identities of this block input, derived on first use, if `checked` covers it (it
+    /// passed the block's gate, or genesis authenticated it). `None` for any other input, which
+    /// is not hashed.
+    pub(crate) fn block_input_identities(
+        &self,
+        checked: &BlockInputsChecked<'t>,
+    ) -> Option<&PreparedIdentities> {
+        checked
+            .covers(self.tx)
+            .then(|| self.metadata.identities_of(self.tx))
+    }
+    /// The key and identities an earlier step derived after this candidate's checks, for a
+    /// speculative equation. Never decodes or derives.
+    pub(crate) fn derived_equation_inputs(
+        &self,
+    ) -> Option<(iroha_crypto::Ed25519ParsedPublicKey, PreparedIdentities)> {
+        self.metadata
+            .single_ed25519_key
+            .decoded_key()
+            .zip(self.metadata.derived_identities())
+    }
+    /// The identities if an earlier step derived them. Never derives.
+    #[cfg(test)]
+    pub(crate) fn derived_identities(&self) -> Option<PreparedIdentities> {
+        self.metadata.derived_identities()
+    }
+}
+#[cfg(test)]
+impl PreparedSigned<'_> {
+    /// The owned metadata, for tests that compare derivations.
+    pub(crate) fn metadata_for_test(&self) -> &PreparedTransactionMetadata {
+        &self.metadata
+    }
+}
+/// Refusals in signed-input order on the original proposal, before lane expansion.
+/// A refusal can only remove coverage. No permission to hash moves with the block.
+#[derive(Debug, Default)]
+pub(crate) struct HeldBlockInputs(Vec<(usize, AcceptTransactionFail)>);
+
+impl HeldBlockInputs {
+    /// A nonempty set keeps the original proposal intact through lane validation.
+    pub(crate) fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    /// The original signed prefix must still contain every refusal in this attempt.
+    pub(crate) fn fits(&self, count: usize) -> bool {
+        self.0.last().is_none_or(|(index, _)| *index < count)
+    }
+}
+
+/// Proof that the block's gate ran the checks before step S (the envelope checks, L, W1 to W4
+/// with the bundle checks, and A) over its signed inputs at the block's creation time, or that
+/// the genesis authority authenticated them (`specs/account_id_commitment.md` section 9.4, D1
+/// and D2).
+///
+/// It borrows the inputs it gated and is neither `Clone` nor `Copy`. Only [`Self::gate`], the
+/// genesis constructor (which authenticates the borrowed block itself) and tests make one. An input that passed
+/// is covered: block validation reads its identities only through its owner and this proof
+/// ([`PreparedSigned::block_input_identities`]). An input that did not pass is never hashed, and
+/// its refusal is held until its own admission position ([`Self::take_refusal`]), so a check
+/// that reads no input keeps its place before it.
+#[derive(Debug)]
+pub(crate) struct BlockInputsChecked<'b> {
+    inputs: Vec<GatedInput<'b>>,
+    /// Addresses of the covered inputs, ascending, for [`Self::covers`].
+    covered: Vec<usize>,
+}
+/// One gated block input: the framed length step L measured if it passed, or its held refusal.
+#[derive(Debug)]
+struct GatedInput<'b> {
+    tx: &'b SignedTransaction,
+    verdict: Result<usize, Option<AcceptTransactionFail>>,
+}
+impl<'b> BlockInputsChecked<'b> {
+    fn from_inputs(inputs: Vec<GatedInput<'b>>) -> Self {
+        let mut covered: Vec<usize> = inputs
+            .iter()
+            .filter(|input| input.verdict.is_ok())
+            .map(|input| core::ptr::from_ref(input.tx) as usize)
+            .collect();
+        covered.sort_unstable();
+        Self { inputs, covered }
+    }
+    /// Run the checks before step S over `inputs`, in block order, at `now`, reading the
+    /// framed length each one's step L measures.
+    ///
+    /// Without an active Norito scope the inputs are framed and checked on `pool` when one is
+    /// given, under the caller's account address profile. Inside a decode-limit or encode-work
+    /// scope they are checked on the caller's thread under its budget (D2). Only step L
+    /// measures the frame, after the envelope and signature count checks. Keep its first
+    /// result, including a local refusal, for the rest of this validation attempt.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn gate(
+        inputs: Vec<&'b SignedTransaction>,
+        expected_network_id: &NetworkId,
+        max_clock_drift: Duration,
+        limits: TransactionParameters,
+        admission_policy: &iroha_data_model::crypto_admission_policy::CryptoAdmissionPolicyV1,
+        now: Duration,
+        pool: Option<&rayon::ThreadPool>,
+    ) -> Self {
+        use rayon::prelude::*;
+        let check = |tx: &'b SignedTransaction| {
+            Self::check_input(
+                tx,
+                expected_network_id,
+                max_clock_drift,
+                limits,
+                admission_policy,
+                now,
+            )
+        };
+        let gated = match pool {
+            Some(pool) if inputs.len() > 1 && !norito_scope_active() => {
+                let profile = iroha_data_model::account::address::chain_discriminant();
+                pool.install(|| {
+                    inputs
+                        .into_par_iter()
+                        .map(|tx| {
+                            let _profile =
+                                iroha_data_model::account::address::ChainDiscriminantGuard::enter(
+                                    profile,
+                                );
+                            check(tx)
+                        })
+                        .collect()
+                })
+            }
+            _ => inputs.into_iter().map(check).collect(),
+        };
+        Self::from_inputs(gated)
+    }
+
+    /// The checks before step S for one input, keeping the framed length step L measured or
+    /// the input's refusal.
+    fn check_input(
+        tx: &'b SignedTransaction,
+        expected_network_id: &NetworkId,
+        max_clock_drift: Duration,
+        limits: TransactionParameters,
+        admission_policy: &iroha_data_model::crypto_admission_policy::CryptoAdmissionPolicyV1,
+        now: Duration,
+    ) -> GatedInput<'b> {
+        let verdict = AcceptedTransaction::pre_signature_checks_with_len(
+            Candidate::bare(tx),
+            expected_network_id,
+            max_clock_drift,
+            limits,
+            admission_policy,
+            now,
+        )
+        .map(|(_, len)| len)
+        .map_err(Some);
+        GatedInput { tx, verdict }
+    }
+
+    /// Move only the original refusals across a consuming proposal handoff.
+    pub(crate) fn into_refusals(self) -> HeldBlockInputs {
+        HeldBlockInputs(
+            self.inputs
+                .into_iter()
+                .enumerate()
+                .filter_map(|(index, input)| {
+                    input.verdict.err().flatten().map(|error| (index, error))
+                })
+                .collect(),
+        )
+    }
+
+    /// Run the gate without retrying any input already refused during this attempt.
+    ///
+    /// Return no proof if a held refusal cannot be placed at its original input index (an
+    /// index past `inputs`, or one out of order). A held refusal is never lost: even a caller
+    /// that omitted the prefix check ([`HeldBlockInputs::fits`]) must reject the handoff.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn gate_preserving(
+        inputs: Vec<&'b SignedTransaction>,
+        expected_network_id: &NetworkId,
+        max_clock_drift: Duration,
+        limits: TransactionParameters,
+        admission_policy: &iroha_data_model::crypto_admission_policy::CryptoAdmissionPolicyV1,
+        now: Duration,
+        pool: Option<&rayon::ThreadPool>,
+        held: HeldBlockInputs,
+    ) -> Option<Self> {
+        if held.is_empty() {
+            return Some(Self::gate(
+                inputs,
+                expected_network_id,
+                max_clock_drift,
+                limits,
+                admission_policy,
+                now,
+                pool,
+            ));
+        }
+        let mut held = held.0.into_iter().peekable();
+        let gated = inputs
+            .into_iter()
+            .enumerate()
+            .map(
+                |(index, tx)| match held.next_if(|(position, _)| *position == index) {
+                    Some((_, error)) => GatedInput {
+                        tx,
+                        verdict: Err(Some(error)),
+                    },
+                    None => Self::check_input(
+                        tx,
+                        expected_network_id,
+                        max_clock_drift,
+                        limits,
+                        admission_policy,
+                        now,
+                    ),
+                },
+            )
+            .collect();
+        held.next().is_none().then(|| Self::from_inputs(gated))
+    }
+    /// Authenticate and borrow exactly the configured genesis authority's inputs.
+    /// Genesis admits only external signed transactions.
+    ///
+    /// # Errors
+    /// Returns the original genesis authentication refusal.
+    pub(crate) fn genesis(
+        block: &'b iroha_data_model::block::SignedBlock,
+        genesis_account: &iroha_data_model::account::AccountId,
+    ) -> Result<Self, crate::block::InvalidGenesisError> {
+        crate::block::authenticate_genesis_block_intents(block, genesis_account)?;
+        Ok(Self::from_inputs(
+            block
+                .external_transactions()
+                .map(|tx| GatedInput {
+                    tx,
+                    verdict: tx
+                        .canonical_frame_len()
+                        .map_err(|error| Some(AcceptedTransaction::length_unmeasured(&error))),
+                })
+                .collect(),
+        ))
+    }
+    /// A proof covering every input, for a test that validates prepared inputs without the
+    /// block's gate.
+    #[cfg(test)]
+    pub(crate) fn for_test(inputs: Vec<&'b SignedTransaction>) -> Self {
+        Self::from_inputs(
+            inputs
+                .into_iter()
+                .map(|tx| GatedInput {
+                    tx,
+                    verdict: Ok(AcceptedTransaction::framed_encoded_len(tx)),
+                })
+                .collect(),
+        )
+    }
+    /// Whether `tx` is a covered input: one of the borrowed inputs, by address, that passed.
+    pub(crate) fn covers(&self, tx: &SignedTransaction) -> bool {
+        self.covered
+            .binary_search(&(core::ptr::from_ref(tx) as usize))
+            .is_ok()
+    }
+    /// Whether every one of `inputs` is covered, so a check may read each one's identity.
+    /// A proof made for another block's inputs covers none of them.
+    pub(crate) fn covers_every<'i>(
+        &self,
+        inputs: impl IntoIterator<Item = &'i SignedTransaction>,
+    ) -> bool {
+        inputs.into_iter().all(|tx| self.covers(tx))
+    }
+    /// Check that the signed inputs and prepared owners still appear in the gated order.
+    /// A held refusal has no owner. Even byte-identical inputs in another block are distinct.
+    pub(crate) fn matches_inputs<'owner>(
+        &self,
+        inputs: &[&SignedTransaction],
+        owners: impl ExactSizeIterator<Item = Option<&'owner SignedTransaction>>,
+    ) -> bool {
+        inputs.len() == self.inputs.len()
+            && owners.len() == inputs.len()
+            && self
+                .inputs
+                .iter()
+                .zip(inputs)
+                .zip(owners)
+                .all(|((gated, &tx), owner)| {
+                    core::ptr::eq(gated.tx, tx)
+                        && match owner {
+                            Some(signed) => gated.verdict.is_ok() && core::ptr::eq(tx, signed),
+                            None => gated.verdict.is_err(),
+                        }
+                })
+    }
+    /// The number of gated inputs.
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize {
+        self.inputs.len()
+    }
+    /// One owner per gated input, in block order: framed with the length the gate counted for
+    /// a covered input, `None` for an input whose refusal is held.
+    pub(crate) fn owners(&self) -> Vec<Option<PreparedSigned<'b>>> {
+        self.inputs
+            .iter()
+            .map(|input| {
+                input
+                    .verdict
+                    .as_ref()
+                    .ok()
+                    .map(|encoded_len| PreparedSigned::gated(input.tx, *encoded_len))
+            })
+            .collect()
+    }
+    /// Whether the input at `index`, in block order, is covered.
+    #[cfg(test)]
+    pub(crate) fn is_covered(&self, index: usize) -> bool {
+        self.inputs
+            .get(index)
+            .is_some_and(|input| input.verdict.is_ok())
+    }
+    /// Take the held refusal of the input at `index`, in block order: its ordinary admission's
+    /// refusal at the block's creation time. `None` for a covered input, or once taken.
+    pub(crate) fn take_refusal(&mut self, index: usize) -> Option<AcceptTransactionFail> {
+        self.inputs
+            .get_mut(index)
+            .and_then(|input| input.verdict.as_mut().err())
+            .and_then(Option::take)
     }
 }
 /// Test probe of the work admission spends on the transactions of one watched authority
 /// (`specs/account_id_commitment.md` section 5.3: the envelope checks and L precede every
 /// witness walk; L and A precede every key decoding, proof-of-possession check and signature
-/// equation). Counts are kept per watched authority, so concurrently running tests do not
-/// disturb each other, and work on any thread counts.
-#[cfg(test)]
-pub(crate) mod admission_work {
+/// equation; section 9.4, unit 1b: L and A precede every identity hash, metadata depth parse
+/// and evidence lookup). Counts are kept per watched authority in one process-wide table, so
+/// concurrently running tests do not disturb each other, and work on any thread counts,
+/// including a blocking pool or rayon worker. Exported only to test builds
+/// (`iroha-core-tests`), so a crate above Core can count the work of its real handlers; a
+/// production build has neither the probe nor its counting.
+#[cfg(any(test, feature = "iroha-core-tests"))]
+pub mod admission_work {
     use iroha_data_model::{account::AccountId, transaction::SignedTransaction};
     use std::{
         collections::BTreeMap,
@@ -1083,37 +1654,54 @@ pub(crate) mod admission_work {
 
     /// The work counted for one authority.
     #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-    pub(crate) struct Work {
+    pub struct Work {
         /// Steps W1 to W4 run by core.
-        pub(crate) witness_walks: usize,
+        pub witness_walks: usize,
         /// Ed25519 point decompressions of a prepared key.
-        pub(crate) key_parses: usize,
+        pub key_parses: usize,
         /// BLS proof-of-possession checks.
-        pub(crate) pop_checks: usize,
+        pub pop_checks: usize,
         /// Signatures put to an equation: individually, in a batch or for evidence.
-        pub(crate) signature_checks: usize,
+        pub signature_checks: usize,
         /// Owned member lists allocated from a multisig bundle's referenced members.
-        pub(crate) member_allocations: usize,
+        pub member_allocations: usize,
         /// BLS witness keys decoded into a `PublicKey`.
-        pub(crate) bls_key_decodes: usize,
+        pub bls_key_decodes: usize,
         /// Signatures copied by step A, which copies one only into a refusal.
-        pub(crate) signature_copies: usize,
+        pub signature_copies: usize,
+        /// Identity derivations of the envelope (envelope, intent and payload hashes), by
+        /// preparation, block alignment or gossip.
+        pub identity_hashes: usize,
+        /// Metadata JSON depth parses.
+        pub json_traversals: usize,
+        /// Signature-evidence cache lookups.
+        pub evidence_lookups: usize,
     }
 
     static WATCHED: LazyLock<Mutex<BTreeMap<AccountId, Work>>> = LazyLock::new(Mutex::default);
 
     /// Count one unit of work for `tx` if its authority is watched.
     pub(crate) fn note(tx: &SignedTransaction, count: fn(&mut Work)) {
+        note_authority(tx.authority(), count);
+    }
+
+    /// Count one unit of work for an entrypoint of `authority` that is not itself a signed
+    /// transaction, such as a sealed commitment, if `authority` is watched.
+    pub(crate) fn note_authority(authority: &AccountId, count: fn(&mut Work)) {
         let mut watched = WATCHED.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(work) = watched.get_mut(tx.authority()) {
+        if let Some(work) = watched.get_mut(authority) {
             count(work);
         }
     }
 
-    /// Watches one authority until dropped.
-    pub(crate) struct Watch(AccountId);
+    /// Watches one authority until dropped. Counting starts at zero when the watch is made;
+    /// a test resets it by dropping the watch and making a new one. One watch per authority at
+    /// a time: a second watch of the same authority restarts its count, and dropping either
+    /// ends it, so each test signs with its own fresh key.
+    pub struct Watch(AccountId);
     impl Watch {
-        pub(crate) fn new(authority: &AccountId) -> Self {
+        /// Start counting the work spent on transactions whose authority is `authority`.
+        pub fn new(authority: &AccountId) -> Self {
             WATCHED
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
@@ -1121,7 +1709,8 @@ pub(crate) mod admission_work {
             Self(authority.clone())
         }
         /// The work counted so far.
-        pub(crate) fn work(&self) -> Work {
+        #[must_use]
+        pub fn work(&self) -> Work {
             WATCHED
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
@@ -1139,12 +1728,15 @@ pub(crate) mod admission_work {
         }
     }
 
+    #[cfg(test)]
     static REFUSED_BATCH_KEYS: LazyLock<Mutex<Vec<[u8; 32]>>> = LazyLock::new(Mutex::default);
 
     /// Until dropped, every Ed25519 batch call with a member under this key fails as a local
     /// refusal does (a scratch allocation), although its equations hold. Keyed by public key,
     /// so it reaches worker threads and leaves concurrently running tests alone.
+    #[cfg(test)]
     pub(crate) struct RefuseBatches([u8; 32]);
+    #[cfg(test)]
     impl RefuseBatches {
         pub(crate) fn for_key(key: &iroha_crypto::Ed25519ParsedPublicKey) -> Self {
             let bytes = *key.as_bytes();
@@ -1155,6 +1747,7 @@ pub(crate) mod admission_work {
             Self(bytes)
         }
     }
+    #[cfg(test)]
     impl Drop for RefuseBatches {
         fn drop(&mut self) {
             let mut keys = REFUSED_BATCH_KEYS
@@ -1166,11 +1759,80 @@ pub(crate) mod admission_work {
         }
     }
     /// Whether a batch over these keys is refused by [`RefuseBatches`].
+    #[cfg(test)]
     pub(crate) fn batch_refused(keys: &[iroha_crypto::Ed25519ParsedPublicKey]) -> bool {
         let refused = REFUSED_BATCH_KEYS
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         !refused.is_empty() && keys.iter().any(|key| refused.contains(key.as_bytes()))
+    }
+}
+impl PreparedTransactionMetadata {
+    /// Framing only: the length step L reads and the byte caches the caller holds. Nothing is
+    /// hashed or parsed.
+    fn framed(
+        encoded_len: usize,
+        signed_bytes: Option<Arc<Vec<u8>>>,
+        entrypoint_bytes: Option<Arc<Vec<u8>>>,
+    ) -> Self {
+        Self {
+            encoded_len,
+            signed_bytes,
+            entrypoint_bytes,
+            single_ed25519_key: PreparedEd25519Key::default(),
+            identities: OnceLock::new(),
+            metadata_depths: OnceLock::new(),
+        }
+    }
+    /// Metadata whose identities, depths and key an earlier owner of exactly this envelope
+    /// derived after its own checks (a node-local evidence record, or a test fixture).
+    fn with_derivation(
+        identities: PreparedIdentities,
+        encoded_len: usize,
+        metadata_depths: Option<Vec<(String, usize)>>,
+        single_ed25519_key: PreparedEd25519Key,
+    ) -> Self {
+        let metadata = Self {
+            single_ed25519_key,
+            ..Self::framed(encoded_len, None, None)
+        };
+        let _ = metadata.identities.set(identities);
+        if let Some(depths) = metadata_depths {
+            let _ = metadata.metadata_depths.set(depths);
+        }
+        metadata
+    }
+    /// The identities of `tx`, this metadata's envelope, derived on first use. Private to this
+    /// module: callers read them through the owner or the proof that holds this metadata.
+    fn identities_of(&self, tx: &SignedTransaction) -> &PreparedIdentities {
+        self.identities
+            .get_or_init(|| PreparedIdentities::derive(tx))
+    }
+    /// The identities if an earlier step derived them. Never derives.
+    fn derived_identities(&self) -> Option<PreparedIdentities> {
+        self.identities.get().copied()
+    }
+    /// The metadata nesting depths of `tx`, this metadata's envelope, parsed on first use, for
+    /// an owner holding its decoded single Ed25519 key, which only the checks before step S
+    /// decode ([`PreSignatureChecked::single_ed25519_key`]). `None` without that key.
+    fn metadata_depths_with_decoded_key(
+        &self,
+        tx: &SignedTransaction,
+    ) -> Option<Result<&[(String, usize)], AcceptTransactionFail>> {
+        self.single_ed25519_key.decoded_key()?;
+        Some(self.depths_of(tx))
+    }
+    fn depths_of(
+        &self,
+        tx: &SignedTransaction,
+    ) -> Result<&[(String, usize)], AcceptTransactionFail> {
+        if let Some(depths) = self.metadata_depths.get() {
+            return Ok(depths);
+        }
+        #[cfg(any(test, feature = "iroha-core-tests"))]
+        admission_work::note(tx, |work| work.json_traversals += 1);
+        let depths = prepare_metadata_depths(tx.metadata())?;
+        Ok(self.metadata_depths.get_or_init(|| depths))
     }
 }
 #[cfg(test)]
@@ -1182,13 +1844,18 @@ impl PreparedTransactionMetadata {
         }
         self
     }
-    /// Require every derived identity, length, key and depth to equal `original`'s. The
-    /// optional byte caches are not derived from the envelope and are compared by callers.
-    pub(crate) fn assert_same_derivation(&self, original: &Self) {
-        assert_eq!(self.signed_hash, original.signed_hash);
-        assert_eq!(self.stateless_cache_key, original.stateless_cache_key);
-        assert_eq!(self.entrypoint_hash, original.entrypoint_hash);
-        assert_eq!(self.payload_hash, original.payload_hash);
+    /// Require every derived identity, length, key and depth to equal `original`'s, both
+    /// prepared for `tx`. The optional byte caches are not derived from the envelope and are
+    /// compared by callers.
+    pub(crate) fn assert_same_derivation(&self, original: &Self, tx: &SignedTransaction) {
+        assert_eq!(
+            self.identities_for_test(tx).stateless_cache_key,
+            StatelessValidationCacheKey::new(tx)
+        );
+        assert_eq!(
+            self.identities_for_test(tx),
+            original.identities_for_test(tx)
+        );
         assert_eq!(self.encoded_len, original.encoded_len);
         // The key is decoded lazily, after the pre-signature checks; two decoded keys agree.
         if let (Some(key), Some(original_key)) = (
@@ -1197,14 +1864,33 @@ impl PreparedTransactionMetadata {
         ) {
             assert_eq!(key, original_key);
         }
-        assert_eq!(self.metadata_depths, original.metadata_depths);
+        // Depths are parsed on first use and cached only once a parse completes, so either
+        // side may still be cold. Every cached side must equal an independent parse of
+        // `tx`'s metadata. That parse fills neither cache: the assertion leaves both
+        // preparations as it found them.
+        let derived = prepare_metadata_depths(tx.metadata()).ok();
+        for cached in [self.metadata_depths.get(), original.metadata_depths.get()]
+            .into_iter()
+            .flatten()
+        {
+            assert_eq!(Some(cached), derived.as_ref());
+        }
+    }
+    /// The identities of `tx`, this metadata's envelope, derived on first use without a proof.
+    pub(crate) fn identities_for_test(&self, tx: &SignedTransaction) -> &PreparedIdentities {
+        self.identities
+            .get_or_init(|| PreparedIdentities::derive(tx))
+    }
+    /// The key if an earlier step decoded it, for tests outside this module. Never decodes.
+    pub(crate) fn decoded_key_for_test(&self) -> Option<iroha_crypto::Ed25519ParsedPublicKey> {
+        self.single_ed25519_key.decoded_key()
     }
 }
 /// Signed transaction decoded from a versioned Torii payload with reusable admission metadata.
 ///
 /// This is public only so Torii can pass the decoded transaction across crate boundaries without
-/// redoing stateless preparation. The metadata is derived internally and cannot be supplied by
-/// callers.
+/// reframing it. It exposes framing only (`specs/account_id_commitment.md` section 9.4, D4); the
+/// metadata is derived internally and cannot be supplied by callers.
 #[doc(hidden)]
 #[derive(Debug)]
 pub struct DecodedVersionedSignedTransaction {
@@ -1276,53 +1962,77 @@ fn json_value_depth(value: &norito::json::Value) -> usize {
         _ => 1,
     }
 }
-fn ensure_metadata_depth(
-    metadata: &Metadata,
-    max_depth: usize,
-) -> Result<(), TransactionLimitError> {
-    for (key, depth) in prepare_metadata_depths(metadata)? {
-        if depth > max_depth {
-            return Err(TransactionLimitError {
-                reason: format!("Metadata `{key}` nesting depth {depth} exceeds limit {max_depth}"),
-            });
-        }
+/// Interface and debug sections can run out of the caller's allowance. The
+/// instruction scan currently only checks fixed-width words and reports traps.
+fn ivm_admission_failure(error: ivm::VMError, operation: &str) -> AcceptTransactionFail {
+    if let ivm::VMError::Deferred(ivm::error::VmDeferral::DecodeDeferred(original)) = error {
+        return AcceptTransactionFail::MetadataDecode(original);
     }
-    Ok(())
+    AcceptTransactionFail::TransactionLimit(TransactionLimitError {
+        reason: format!("Failed to {operation}: {error}"),
+    })
+}
+
+/// Capture the parser's allocator or enclosing budget refusal before the observer retires.
+/// Only a completed error can supply the diagnostic for a transaction limit verdict.
+fn read_transaction_metadata<T>(
+    read: impl FnOnce() -> Result<T, norito::Error>,
+    invalid: impl FnOnce(norito::Error) -> String,
+) -> Result<T, AcceptTransactionFail> {
+    norito::core::classify_decode_attempt(read).map_err(|error| match error.into_local_refusal() {
+        Ok(original) => AcceptTransactionFail::MetadataDecode(original),
+        Err(completed) => AcceptTransactionFail::TransactionLimit(TransactionLimitError {
+            reason: invalid(completed.into_error()),
+        }),
+    })
 }
 fn prepare_metadata_depths(
     metadata: &Metadata,
-) -> Result<Vec<(String, usize)>, TransactionLimitError> {
+) -> Result<Vec<(String, usize)>, AcceptTransactionFail> {
     let entries = metadata.iter();
     let mut depths = Vec::with_capacity(entries.len());
     for (key, value) in entries {
-        let parsed =
-            norito::json::parse_value(value.get()).map_err(|err| TransactionLimitError {
-                reason: format!("Metadata `{key}` is not valid JSON: {err}"),
-            })?;
+        let parsed = read_transaction_metadata(
+            || norito::json::parse_value(value.get()).map_err(norito::json::Error::into_core_error),
+            |error| {
+                let error = match error {
+                    norito::Error::Json(error) => error,
+                    other => norito::json::Error::from_decode_resource(other),
+                };
+                format!("Metadata `{key}` is not valid JSON: {error}")
+            },
+        )?;
         depths.push((key.to_string(), json_value_depth(&parsed)));
     }
     Ok(depths)
 }
+/// The metadata depth limit of the candidate `checked` was made for: its owner's depths, parsed
+/// once into its metadata, or for a bare candidate a direct parse.
 fn ensure_metadata_depth_with_prepared(
-    metadata: &Metadata,
+    checked: &PreSignatureChecked<'_>,
     max_depth: usize,
-    prepared: Option<&PreparedTransactionMetadata>,
-) -> Result<(), TransactionLimitError> {
-    if let Some(prepared) = prepared {
-        let depths = prepared.metadata_depths.as_ref().map_err(Clone::clone)?;
-        for (key, depth) in depths {
-            if *depth > max_depth {
-                return Err(TransactionLimitError {
+) -> Result<(), AcceptTransactionFail> {
+    let direct;
+    let depths = if let Some(depths) = checked.metadata_depths() {
+        depths?
+    } else {
+        #[cfg(any(test, feature = "iroha-core-tests"))]
+        admission_work::note(checked.tx, |work| work.json_traversals += 1);
+        direct = prepare_metadata_depths(checked.tx.metadata())?;
+        &direct
+    };
+    for (key, depth) in depths {
+        if *depth > max_depth {
+            return Err(AcceptTransactionFail::TransactionLimit(
+                TransactionLimitError {
                     reason: format!(
                         "Metadata `{key}` nesting depth {depth} exceeds limit {max_depth}"
                     ),
-                });
-            }
+                },
+            ));
         }
-        Ok(())
-    } else {
-        ensure_metadata_depth(metadata, max_depth)
     }
+    Ok(())
 }
 /// Verification failed of some signature due to following reason
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1435,6 +2145,8 @@ impl SignatureVerificationFail {
 pub enum AcceptTransactionFail {
     /// Failure during limits check
     TransactionLimit(#[source] TransactionLimitError),
+    /// This node could not finish decoding transaction or IVM metadata: {0}
+    MetadataDecode(#[source] norito::core::DecodeLocalRefusal),
     /// Signed attachment schema violation: {0}
     SignedAttachments(#[source] SignedAttachmentErrorV1),
     /// Failure during signature verification
@@ -1480,7 +2192,8 @@ impl AcceptTransactionFail {
     #[must_use]
     pub fn local_refusal(&self) -> Option<&norito::core::DecodeLocalRefusal> {
         match self {
-            Self::SignedAttachments(SignedAttachmentErrorV1::LocalResource(original)) => {
+            Self::MetadataDecode(original)
+            | Self::SignedAttachments(SignedAttachmentErrorV1::LocalResource(original)) => {
                 Some(original)
             }
             _ => None,
@@ -1493,6 +2206,7 @@ impl AcceptTransactionFail {
     /// Returns the entire unchanged admission failure when it is a completed verdict.
     pub fn into_execution_deferred(self) -> Result<ExecutionDeferred, Self> {
         match self {
+            Self::MetadataDecode(original) => Ok(original.into()),
             Self::SignedAttachments(error) => error
                 .into_local_refusal()
                 .map(ExecutionDeferred::from)
@@ -1561,7 +2275,7 @@ impl AdmissionTime {
     }
 }
 impl DecodedVersionedSignedTransaction {
-    /// Decode a versioned signed transaction and prepare admission metadata once.
+    /// Decode a versioned signed transaction and keep its canonical signed frame for admission.
     ///
     /// # Errors
     ///
@@ -1587,29 +2301,27 @@ impl DecodedVersionedSignedTransaction {
             signed_payload,
             norito::core::default_encode_flags(),
         )?;
-        let entrypoint = TransactionEntrypoint::External(tx);
-        let external_frame = norito::encode_canonical(&entrypoint)?;
-        let TransactionEntrypoint::External(tx) = entrypoint else {
-            unreachable!("the original signed transaction was wrapped above")
-        };
-        // Stateless validation binds the entire signed envelope. Replay identity
-        // binds the intent independently of its authorization proof.
-        let stateless_cache_key =
-            StatelessValidationCacheKey(HashOf::from_untyped_unchecked(Hash::new(signed_payload)));
-        let prepared = AcceptedTransaction::signed_metadata_with_caches(
-            &tx,
-            tx.hash_as_entrypoint(),
+        // Decode returns framing only (`specs/account_id_commitment.md` section 5.3,
+        // "Preparation follows L and A"): the canonical signed frame, whose length step L
+        // reads. The entrypoint frame, the identities and the metadata depths are derived after
+        // the pre-signature checks.
+        let prepared = PreparedTransactionMetadata::framed(
             signed_frame.len(),
             Some(Arc::new(signed_frame)),
-            Some(Arc::new(external_frame)),
-            stateless_cache_key,
+            None,
         );
         Ok(Self { tx, prepared })
     }
-    /// Decode an owned versioned signed transaction and prepare admission metadata once.
+    /// The candidate of the checks before step S: this decoded transaction with its own
+    /// framing.
+    fn candidate(&self) -> Candidate<'_> {
+        Candidate::owned(&self.tx, &self.prepared)
+    }
+    /// Decode an owned versioned signed transaction and keep its canonical signed frame for
+    /// admission.
     ///
-    /// The verified V1 payload supplies the two canonical frame caches before
-    /// stateless validation.
+    /// The verified V1 payload supplies the signed frame, whose length step L reads; the
+    /// identities and metadata depths are derived only after the pre-signature checks.
     ///
     /// # Errors
     ///
@@ -1631,17 +2343,9 @@ impl DecodedVersionedSignedTransaction {
     pub fn authority(&self) -> &AccountId {
         self.tx.authority()
     }
-    /// Return the prepared canonical transaction hash.
-    #[must_use]
-    pub fn hash(&self) -> HashOf<SignedTransaction> {
-        self.prepared.signed_hash
-    }
-    /// Return the prepared canonical entrypoint hash.
-    #[must_use]
-    pub fn hash_as_entrypoint(&self) -> HashOf<TransactionEntrypoint> {
-        self.prepared.entrypoint_hash
-    }
-    /// Return the prepared exact framed signed-transaction length.
+    /// Return the prepared exact framed signed-transaction length, the count step L reads.
+    /// A decoded transaction has no identity accessor: its hashes are read from the accepted
+    /// transaction, after its checks (`specs/account_id_commitment.md` section 9.4, D4).
     #[must_use]
     pub fn encoded_len(&self) -> usize {
         self.prepared.encoded_len
@@ -1667,25 +2371,15 @@ impl DecodedVersionedSignedTransaction {
         at: &AdmissionTime,
     ) -> Option<Ed25519BatchInput<'_>> {
         let checked = AcceptedTransaction::pre_signature_checks(
-            &self.tx,
+            self.candidate(),
             expected_network_id,
             max_clock_drift,
             limits,
             admission_policy,
             at.now,
-            Some(&self.prepared),
         )
         .ok()?;
-        let public_key = self.prepared.single_ed25519_key.get(&checked)?;
-        Some(Ed25519BatchInput {
-            message: self.prepared.payload_hash.as_ref().as_slice(),
-            signature: self.tx.signature().payload().payload(),
-            public_key,
-            ticket: Ed25519BatchTicket {
-                envelope: self.prepared.stateless_cache_key,
-                now: at.now,
-            },
-        })
+        checked.batch_input(at.now)
     }
     /// Validate and accept the decoded signed transaction on its own, at an instant captured
     /// now, verifying its signature. An input of a Torii batch is admitted by
@@ -1736,16 +2430,15 @@ impl DecodedVersionedSignedTransaction {
         at: AdmissionTime,
         verdict: Ed25519BatchVerdict,
     ) -> Result<AcceptedTransaction<'static>, AcceptTransactionFail> {
-        let refused = |detail: String| {
-            SignatureCheck::Override(Err(TransactionSignatureError::CryptoError(detail)))
-        };
+        let refused =
+            |detail: String| SignatureCheck::Failed(TransactionSignatureError::CryptoError(detail));
         let signature_check = match verdict {
             Ed25519BatchVerdict::NotInBatch => SignatureCheck::Verify,
             // Step S compares the receipt's equation with this transaction's own.
             Ed25519BatchVerdict::Verified(receipt) if receipt.now == at.now => {
                 SignatureCheck::Ed25519Receipt(receipt)
             }
-            Ed25519BatchVerdict::Failed(ticket, detail) if ticket.binds(&self.prepared, &at) => {
+            Ed25519BatchVerdict::Failed(ticket, detail) if ticket.binds(&self, &at) => {
                 refused(detail)
             }
             Ed25519BatchVerdict::Verified(_) | Ed25519BatchVerdict::Failed(..) => {
@@ -1753,14 +2446,13 @@ impl DecodedVersionedSignedTransaction {
             }
         };
         AcceptedTransaction::validate_with_now_and_signature_check(
-            &self.tx,
+            self.candidate(),
             expected_network_id,
             max_clock_drift,
             limits,
             admission_policy,
             at.now,
             signature_check,
-            Some(&self.prepared),
         )?;
         enforce_nts_health_for_time_sensitive(&self.tx, at.nts)?;
         Ok(
@@ -1774,9 +2466,10 @@ impl DecodedVersionedSignedTransaction {
 pub const ED25519_BATCH_TICKET_MISMATCH: &str =
     "the Ed25519 batch verdict was made for another transaction, key or admission instant";
 /// One input of a deterministic Ed25519 batch, made only by
-/// [`DecodedVersionedSignedTransaction::single_ed25519_batch_parts`] after every check before
-/// step S passed at the batch's instant: the message, signature and decoded key the batch
-/// verifies ([`verify_ed25519_batch`]).
+/// [`DecodedVersionedSignedTransaction::single_ed25519_batch_parts`] (Torii) or by
+/// `PreSignatureChecked::batch_input` (gossip), after every check before step S passed at the
+/// batch's instant: the message, signature and decoded key the batch verifies
+/// ([`verify_ed25519_batch`]).
 #[derive(Clone, Copy, Debug)]
 pub struct Ed25519BatchInput<'a> {
     message: &'a [u8],
@@ -1795,9 +2488,16 @@ pub struct Ed25519BatchTicket {
     now: Duration,
 }
 impl Ed25519BatchTicket {
-    /// Whether this ticket was made for the transaction `prepared` belongs to at `at`.
-    fn binds(&self, prepared: &PreparedTransactionMetadata, at: &AdmissionTime) -> bool {
-        (&self.envelope, self.now) == (&prepared.stateless_cache_key, at.now)
+    /// Whether this ticket was made for `decoded` at `at`. Only
+    /// [`DecodedVersionedSignedTransaction::single_ed25519_batch_parts`] makes a ticket, after
+    /// deriving the envelope identity of exactly that owner's metadata, so a ticket binds only
+    /// an owner whose identity is derived and nothing is hashed here, before the checks.
+    fn binds(&self, decoded: &DecodedVersionedSignedTransaction, at: &AdmissionTime) -> bool {
+        self.now == at.now
+            && decoded
+                .prepared
+                .derived_identities()
+                .is_some_and(|identities| identities.stateless_cache_key == self.envelope)
     }
     /// A ticket for `decoded` at `at`, made without the checks before step S: the strongest
     /// failed claim a faulty caller could present, for tests.
@@ -1807,7 +2507,10 @@ impl Ed25519BatchTicket {
         at: &AdmissionTime,
     ) -> Self {
         Self {
-            envelope: decoded.prepared.stateless_cache_key,
+            envelope: decoded
+                .prepared
+                .identities_for_test(&decoded.tx)
+                .stateless_cache_key,
             now: at.now,
         }
     }
@@ -1830,14 +2533,11 @@ pub struct Ed25519EquationReceipt {
     now: Duration,
 }
 impl Ed25519EquationReceipt {
-    /// Whether the equation this receipt names is the step S equation of the transaction
+    /// Whether the equation this receipt names is the step S equation of the candidate
     /// `checked` was made for: its bound single Ed25519 key, its signature and the payload hash
-    /// its prepared metadata (`prepared`, of the same envelope) holds.
-    fn proves(
-        &self,
-        checked: &PreSignatureChecked<'_>,
-        prepared: Option<&PreparedTransactionMetadata>,
-    ) -> bool {
+    /// its owner's metadata holds. A receipt for one candidate never proves another's
+    /// equation, and a bare candidate, which retains no payload hash, is never proved.
+    fn proves(&self, checked: &PreSignatureChecked<'_>) -> bool {
         let iroha_data_model::transaction::AuthorizingKeys::Single {
             algorithm: iroha_crypto::Algorithm::Ed25519,
             key,
@@ -1845,8 +2545,8 @@ impl Ed25519EquationReceipt {
         else {
             return false;
         };
-        prepared.is_some_and(|prepared| {
-            prepared.payload_hash.as_ref().as_slice() == self.message.as_slice()
+        checked.identities().is_some_and(|identities| {
+            identities.payload_hash.as_ref().as_slice() == self.message.as_slice()
         }) && key == self.public_key.as_slice()
             && checked.tx.signature().payload().payload() == self.signature.as_slice()
     }
@@ -1862,6 +2562,7 @@ impl Ed25519EquationReceipt {
         Self {
             message: decoded
                 .prepared
+                .identities_for_test(&decoded.tx)
                 .payload_hash
                 .as_ref()
                 .as_slice()
@@ -1879,8 +2580,9 @@ impl Ed25519EquationReceipt {
         }
     }
 }
-/// A Torii Ed25519 batch's verdict for one transaction ([`verify_ed25519_batch`]), consumed by
-/// [`DecodedVersionedSignedTransaction::into_accepted_at`].
+/// An ingress Ed25519 batch's verdict for one transaction ([`verify_ed25519_batch`]). Torii
+/// consumes it through [`DecodedVersionedSignedTransaction::into_accepted_at`]; gossip turns it
+/// into the step S input of that transaction's own admission.
 #[derive(Debug)]
 pub enum Ed25519BatchVerdict {
     /// No batch verified it: it had no batch input (refused at the batch's instant, no single
@@ -1914,10 +2616,9 @@ struct Ed25519Equation {
     signature: [u8; ED25519_SIGNATURE_LENGTH],
     public_key: [u8; 32],
 }
-/// Verify one Torii batch: `inputs[i]` is input `i`'s
-/// [`DecodedVersionedSignedTransaction::single_ed25519_batch_parts`] at the batch's
-/// [`AdmissionTime`], or `None` if it has no batch input. Returns one verdict per input, in
-/// order, for [`DecodedVersionedSignedTransaction::into_accepted_at`] at that instant.
+/// Verify one ingress batch, from Torii or gossip: `inputs[i]` is input `i`'s
+/// [`Ed25519BatchInput`] at the batch's instant, or `None` if it has no batch input. Returns
+/// one verdict per input, in order, for that input's admission at the same instant.
 ///
 /// Each distinct equation occupies one position in its deterministic chunk of `batch_cap`
 /// positions; a repeated equation before that chunk fills shares its verdict. A chunk whose
@@ -1926,7 +2627,8 @@ struct Ed25519Equation {
 /// [`Ed25519BatchVerdict::NotInBatch`]. A chunk that fails without an established failing
 /// equation (a local refusal) gives every input [`Ed25519BatchVerdict::NotInBatch`]. With `state`, chunks run on the node's pipeline pool.
 /// `issue` takes an input index and may return an independently established equation
-/// ([`DecodedVersionedSignedTransaction::record_verified_ed25519`]).
+/// ([`DecodedVersionedSignedTransaction::record_verified_ed25519`] for Torii,
+/// `PreSignatureChecked::record_verified_gossip_ed25519` for gossip).
 #[must_use]
 pub fn verify_ed25519_batch(
     state: Option<&crate::state::State>,
@@ -2276,11 +2978,13 @@ impl<'tx> AcceptedTransaction<'tx> {
     fn from_entrypoint_with_cached_entrypoint_bytes(
         tx: TransactionEntrypoint,
         entrypoint_bytes: Arc<Vec<u8>>,
-        entrypoint_hash: HashOf<TransactionEntrypoint>,
+        entrypoint_hash: Option<HashOf<TransactionEntrypoint>>,
     ) -> Self {
         let accepted = Self::from_entrypoint(Cow::Owned(tx));
         let _ = accepted.entrypoint_bytes.set(entrypoint_bytes);
-        let _ = accepted.entrypoint_hash.set(entrypoint_hash);
+        if let Some(entrypoint_hash) = entrypoint_hash {
+            let _ = accepted.entrypoint_hash.set(entrypoint_hash);
+        }
         accepted
     }
     fn from_external_with_hot_cache(tx: SignedTransaction) -> Self {
@@ -2391,7 +3095,7 @@ impl<'tx> AcceptedTransaction<'tx> {
     fn signed_encoded_len_for_limit_with_prepared(
         tx: &SignedTransaction,
         prepared: Option<&PreparedTransactionMetadata>,
-    ) -> Result<u64, AcceptTransactionFail> {
+    ) -> Result<usize, AcceptTransactionFail> {
         let encoded_len = match prepared {
             Some(metadata) => metadata
                 .signed_bytes
@@ -2401,7 +3105,7 @@ impl<'tx> AcceptedTransaction<'tx> {
                 .canonical_frame_len()
                 .map_err(|error| Self::length_unmeasured(&error))?,
         };
-        Ok(u64::try_from(encoded_len).unwrap_or(u64::MAX))
+        Ok(encoded_len)
     }
     /// The single Ed25519 key a test reads from a transaction alone, through the checked
     /// accessor (`specs/account_id_commitment.md` section 5.3, steps W1 to W4): a witness that
@@ -2428,84 +3132,14 @@ impl<'tx> AcceptedTransaction<'tx> {
         };
         iroha_crypto::ed25519_parse_public_key(public_key).ok()
     }
-    /// Build reusable stateless metadata for a signed transaction.
-    // TODO(account-id series step 1, review round 2 F1): this hashes the envelope, the
-    // entrypoint and the payload and walks the metadata before steps L and A, which
-    // `specs/account_id_commitment.md` section 5.3 orders after them ("Preparation follows L and
-    // A"). Torii and gossip read these identities for deduplication before admission, so moving
-    // them needs lazily derived identities here and a Torii change in the same step.
+    /// Prepare reusable stateless metadata for a signed transaction: framing only, the counted
+    /// framed length step L reads (`specs/account_id_commitment.md` section 5.3, "Preparation
+    /// follows L and A"). The identities and metadata depths are derived on first use, after
+    /// the pre-signature checks.
+    #[cfg(test)]
     #[must_use]
     pub(crate) fn prepare_signed_metadata(tx: &SignedTransaction) -> PreparedTransactionMetadata {
-        // Without Norito accounting, the envelope length and digest, the signing message and
-        // the intent identity come from one payload serialization. Each equals its independent
-        // derivation below, whose codec work a metered caller retains. Installing the intent
-        // identity initializes the memo exactly as reading the intent hash does.
-        if !norito::core::decode_limits_active()
-            && !norito::core::encode_work_accounting_active()
-            && let Ok(identities) = tx.canonical_identities()
-        {
-            let entrypoint_hash = identities.entrypoint.hash();
-            identities.entrypoint.install();
-            return Self::signed_metadata_with_payload_hash(
-                tx,
-                entrypoint_hash,
-                identities.payload_hash,
-                Self::framed_encoded_payload_len::<SignedTransaction>(identities.envelope_len),
-                None,
-                None,
-                StatelessValidationCacheKey(identities.envelope_hash),
-            );
-        }
-        let encoded_len = Self::framed_encoded_len(tx);
-        let entrypoint_hash = tx.hash_as_entrypoint();
-        Self::signed_metadata_with_caches(
-            tx,
-            entrypoint_hash,
-            encoded_len,
-            None,
-            None,
-            StatelessValidationCacheKey::new(tx),
-        )
-    }
-    fn signed_metadata_with_caches(
-        tx: &SignedTransaction,
-        entrypoint_hash: HashOf<TransactionEntrypoint>,
-        encoded_len: usize,
-        signed_bytes: Option<Arc<Vec<u8>>>,
-        entrypoint_bytes: Option<Arc<Vec<u8>>>,
-        stateless_cache_key: StatelessValidationCacheKey,
-    ) -> PreparedTransactionMetadata {
-        Self::signed_metadata_with_payload_hash(
-            tx,
-            entrypoint_hash,
-            HashOf::new(tx.payload()),
-            encoded_len,
-            signed_bytes,
-            entrypoint_bytes,
-            stateless_cache_key,
-        )
-    }
-    fn signed_metadata_with_payload_hash(
-        tx: &SignedTransaction,
-        entrypoint_hash: HashOf<TransactionEntrypoint>,
-        payload_hash: HashOf<iroha_data_model::transaction::signed::TransactionPayload>,
-        encoded_len: usize,
-        signed_bytes: Option<Arc<Vec<u8>>>,
-        entrypoint_bytes: Option<Arc<Vec<u8>>>,
-        stateless_cache_key: StatelessValidationCacheKey,
-    ) -> PreparedTransactionMetadata {
-        let signed_hash = HashOf::from_untyped_unchecked(iroha_crypto::Hash::from(entrypoint_hash));
-        PreparedTransactionMetadata {
-            signed_hash,
-            stateless_cache_key,
-            entrypoint_hash,
-            payload_hash,
-            encoded_len,
-            signed_bytes,
-            entrypoint_bytes,
-            single_ed25519_key: PreparedEd25519Key::default(),
-            metadata_depths: prepare_metadata_depths(tx.metadata()),
-        }
+        PreparedTransactionMetadata::framed(Self::framed_encoded_len(tx), None, None)
     }
     fn signed_encoded_len_from_external_entrypoint_frame(
         framed: &[u8],
@@ -2544,24 +3178,18 @@ impl<'tx> AcceptedTransaction<'tx> {
             signed_payload_len,
         ))
     }
-    /// Build stateless metadata for a signed transaction decoded from a canonical gossip frame.
+    /// Prepare stateless metadata for a signed transaction decoded from a canonical gossip
+    /// frame: framing only, the length read from the frame's own length prefix. The identities
+    /// are derived after the pre-signature checks.
     #[must_use]
-    pub(crate) fn prepare_gossip_signed_metadata(
+    fn prepare_gossip_signed_metadata(
         tx: &SignedTransaction,
-        entrypoint_hash: HashOf<TransactionEntrypoint>,
         entrypoint_bytes: Arc<Vec<u8>>,
     ) -> PreparedTransactionMetadata {
         let encoded_len =
             Self::signed_encoded_len_from_external_entrypoint_frame(entrypoint_bytes.as_slice())
                 .unwrap_or_else(|_| Self::signed_encoded_len(tx));
-        Self::signed_metadata_with_caches(
-            tx,
-            entrypoint_hash,
-            encoded_len,
-            None,
-            Some(entrypoint_bytes),
-            StatelessValidationCacheKey::new(tx),
-        )
+        PreparedTransactionMetadata::framed(encoded_len, None, Some(entrypoint_bytes))
     }
     fn from_external_with_prepared_metadata(
         tx: SignedTransaction,
@@ -2569,7 +3197,11 @@ impl<'tx> AcceptedTransaction<'tx> {
     ) -> Self {
         let accepted = Self::from_entrypoint(Cow::Owned(TransactionEntrypoint::External(tx)));
         let _ = accepted.encoded_len.set(prepared.encoded_len);
-        let _ = accepted.payload_hash.set(Some(prepared.payload_hash));
+        let identities = prepared.derived_identities();
+        if let Some(identities) = identities {
+            let _ = accepted.payload_hash.set(Some(identities.payload_hash));
+            let _ = accepted.entrypoint_hash.set(identities.entrypoint_hash);
+        }
         if let Some(key) = prepared.single_ed25519_key.decoded_key() {
             let _ = accepted.single_ed25519_key.set(Some(key));
         }
@@ -2579,7 +3211,6 @@ impl<'tx> AcceptedTransaction<'tx> {
         if let Some(entrypoint_bytes) = prepared.entrypoint_bytes {
             let _ = accepted.entrypoint_bytes.set(entrypoint_bytes);
         }
-        let _ = accepted.entrypoint_hash.set(prepared.entrypoint_hash);
         accepted
     }
     fn validate_common(
@@ -2620,8 +3251,8 @@ impl<'tx> AcceptedTransaction<'tx> {
     /// Steps W1 to W4 of `specs/account_id_commitment.md` section 5.3 and, for a multisig
     /// authority, the bundle checks of section 5.4, through the data model's checked accessors.
     ///
-    /// Every admission path runs this before step A, before any prechecked, overridden or
-    /// fast-path signature verdict and before any key is read. The returned keys are the only
+    /// Every admission path runs this before step A, before any signature receipt or
+    /// verdict is consumed and before any key is read. The returned keys are the only
     /// keys core reads from a transaction's witness, and they are the authority's own.
     pub(crate) fn bound_authorizing_keys(
         tx: &SignedTransaction,
@@ -2635,7 +3266,7 @@ impl<'tx> AcceptedTransaction<'tx> {
     pub(crate) fn bound_referenced_keys(
         tx: &SignedTransaction,
     ) -> Result<iroha_data_model::transaction::ReferencedKeys<'_>, AcceptTransactionFail> {
-        #[cfg(test)]
+        #[cfg(any(test, feature = "iroha-core-tests"))]
         admission_work::note(tx, |work| work.witness_walks += 1);
         tx.bound_authority_witness()
             .and_then(|bound| bound.referenced_keys())
@@ -2646,14 +3277,14 @@ impl<'tx> AcceptedTransaction<'tx> {
         tx: &SignedTransaction,
         keys: &iroha_data_model::transaction::ReferencedKeys<'a>,
     ) -> iroha_data_model::transaction::AuthorizingKeys<'a> {
-        #[cfg(test)]
+        #[cfg(any(test, feature = "iroha-core-tests"))]
         if matches!(
             keys,
             iroha_data_model::transaction::ReferencedKeys::Multisig(_)
         ) {
             admission_work::note(tx, |work| work.member_allocations += 1);
         }
-        #[cfg(not(test))]
+        #[cfg(not(any(test, feature = "iroha-core-tests")))]
         let _ = tx;
         keys.to_authorizing_keys()
     }
@@ -2663,11 +3294,11 @@ impl<'tx> AcceptedTransaction<'tx> {
         tx: &SignedTransaction,
         limits: &TransactionParameters,
         prepared: Option<&PreparedTransactionMetadata>,
-    ) -> Result<(), AcceptTransactionFail> {
+    ) -> Result<usize, AcceptTransactionFail> {
         Self::ensure_signature_limit(tx.signature_count(), limits)?;
         let tx_encoded_len = Self::signed_encoded_len_for_limit_with_prepared(tx, prepared)?;
         let max_tx_bytes = limits.max_tx_bytes().get();
-        if tx_encoded_len > max_tx_bytes {
+        if u64::try_from(tx_encoded_len).map_or(true, |len| len > max_tx_bytes) {
             return Err(AcceptTransactionFail::TransactionLimit(
                 TransactionLimitError {
                     reason: format!(
@@ -2676,13 +3307,13 @@ impl<'tx> AcceptedTransaction<'tx> {
                 },
             ));
         }
-        Ok(())
+        Ok(tx_encoded_len)
     }
     /// Every check that precedes step S, in the order of `specs/account_id_commitment.md`
     /// section 5.3: the envelope (retired metadata, network domain, clock drift, fee intent,
     /// time-to-live and expiry), then step L, then steps W1 to W4 with the bundle checks, then
     /// step A on exactly the keys the transaction uses. Step L precedes the witness walk, and
-    /// L and A precede every key decoding and signature equation, so an oversized or
+    /// L and A's algorithm checks precede every key decode and signature equation, so an oversized or
     /// policy-denied transaction costs none of them.
     ///
     /// Ordinary admission runs it before step S, and every batch precheck runs it ([`BatchGate`],
@@ -2694,16 +3325,37 @@ impl<'tx> AcceptedTransaction<'tx> {
     /// # Errors
     ///
     /// The first refusal of those steps.
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn pre_signature_checks<'a>(
-        tx: &'a SignedTransaction,
+    ///
+    /// The proof holds `candidate`: the checked transaction and its owner's metadata, whose
+    /// length step L read (`specs/account_id_commitment.md` section 9.4, D1).
+    pub(crate) fn pre_signature_checks<'c>(
+        candidate: Candidate<'c>,
         expected_network_id: &NetworkId,
         max_clock_drift: Duration,
         limits: TransactionParameters,
         admission_policy: &iroha_data_model::crypto_admission_policy::CryptoAdmissionPolicyV1,
         now: Duration,
-        prepared: Option<&PreparedTransactionMetadata>,
-    ) -> Result<PreSignatureChecked<'a>, AcceptTransactionFail> {
+    ) -> Result<PreSignatureChecked<'c>, AcceptTransactionFail> {
+        Self::pre_signature_checks_with_len(
+            candidate,
+            expected_network_id,
+            max_clock_drift,
+            limits,
+            admission_policy,
+            now,
+        )
+        .map(|(proof, _)| proof)
+    }
+    /// Keep the exact count from L for block preparation without a second serialization.
+    fn pre_signature_checks_with_len<'c>(
+        candidate: Candidate<'c>,
+        expected_network_id: &NetworkId,
+        max_clock_drift: Duration,
+        limits: TransactionParameters,
+        admission_policy: &iroha_data_model::crypto_admission_policy::CryptoAdmissionPolicyV1,
+        now: Duration,
+    ) -> Result<(PreSignatureChecked<'c>, usize), AcceptTransactionFail> {
+        let Candidate { tx, prepared } = candidate;
         reject_retired_heartbeat_metadata(tx).map_err(AcceptTransactionFail::TransactionLimit)?;
         Self::validate_common(tx, expected_network_id, max_clock_drift, now)?;
         let ttl = tx.time_to_live().ok_or_else(|| {
@@ -2736,11 +3388,49 @@ impl<'tx> AcceptedTransaction<'tx> {
                 now_ms: now.as_millis(),
             });
         }
-        Self::ensure_admission_limits(tx, &limits, prepared)?;
+        let (referenced, encoded_len) =
+            Self::admitted_referenced_keys(candidate, &limits, admission_policy)?;
+        let keys = Self::allocate_authorizing_keys(tx, &referenced);
+        Ok((PreSignatureChecked { tx, keys, prepared }, encoded_len))
+    }
+    /// Steps L, W (including bundle checks) and A, shared with the expired replay lookup.
+    /// The borrowed keys alone confer no admission or signature evidence.
+    fn admitted_referenced_keys<'a>(
+        candidate: Candidate<'a>,
+        limits: &TransactionParameters,
+        admission_policy: &iroha_data_model::crypto_admission_policy::CryptoAdmissionPolicyV1,
+    ) -> Result<(iroha_data_model::transaction::ReferencedKeys<'a>, usize), AcceptTransactionFail>
+    {
+        let Candidate { tx, prepared } = candidate;
+        let encoded_len = Self::ensure_admission_limits(tx, limits, prepared)?;
         let referenced = Self::bound_referenced_keys(tx)?;
         Self::ensure_signing_allowed(tx, &referenced, admission_policy)?;
-        let keys = Self::allocate_authorizing_keys(tx, &referenced);
-        Ok(PreSignatureChecked { tx, keys })
+        // W4 binds the commitment. Even a bound key can still fail canonical
+        // decoding at A. Use a prepared Ed25519 key only after the checks above
+        // and only for this candidate. Bare callers (including expired replay)
+        // and bundles check the referenced encodings without allocating a list.
+        if prepared.is_some()
+            && matches!(
+                &referenced,
+                iroha_data_model::transaction::ReferencedKeys::Single {
+                    algorithm: iroha_crypto::Algorithm::Ed25519,
+                    ..
+                }
+            )
+        {
+            let checked = PreSignatureChecked {
+                tx,
+                keys: referenced.to_authorizing_keys(),
+                prepared,
+            };
+            if checked.single_ed25519_key().is_some() {
+                return Ok((referenced, encoded_len));
+            }
+        }
+        referenced
+            .check_key_encodings()
+            .map_err(|error| Self::signature_admission_failure(tx, &error))?;
+        Ok((referenced, encoded_len))
     }
     /// Every check before step S ([`Self::pre_signature_checks`]) at the instant `at`, for a
     /// caller outside Core that then verifies the signature itself, such as a Torii route that
@@ -2760,15 +3450,64 @@ impl<'tx> AcceptedTransaction<'tx> {
         at: &AdmissionTime,
     ) -> Result<(), AcceptTransactionFail> {
         Self::pre_signature_checks(
-            tx,
+            Candidate::bare(tx),
             expected_network_id,
             max_clock_drift,
             limits,
             admission_policy,
             at.now,
-            None,
         )
         .map(drop)
+    }
+    /// Derive the lookup key for an expired detached transfer after
+    /// [`Self::check_before_signature`] returned [`AcceptTransactionFail::TransactionExpired`].
+    /// Pass the same admission parameters and instant. A miss must return the original
+    /// expiry. A hit still requires verifying the submitted signature before reporting
+    /// the known outcome. Never enqueue this replay.
+    ///
+    /// Recheck the envelope here so the proof is bound to this transaction. A transaction
+    /// that passes ordinary checks returns `Ok(None)`. Only expiry allows continuing through
+    /// L, W and A without making an admission proof or touching signature evidence.
+    ///
+    /// # Errors
+    ///
+    /// Returns any earlier envelope refusal unchanged. A completed refusal at L, W or A
+    /// preserves the original expiry. Local codec or implementation refusals defer lookup.
+    pub fn expired_replay_lookup(
+        tx: &'tx SignedTransaction,
+        expected_network_id: &NetworkId,
+        max_clock_drift: Duration,
+        limits: TransactionParameters,
+        admission_policy: &iroha_data_model::crypto_admission_policy::CryptoAdmissionPolicyV1,
+        at: &AdmissionTime,
+    ) -> Result<Option<ReplayLookupIdentity<'tx>>, AcceptTransactionFail> {
+        let expired = match Self::check_before_signature(
+            tx,
+            expected_network_id,
+            max_clock_drift,
+            limits,
+            admission_policy,
+            at,
+        ) {
+            Ok(()) => return Ok(None),
+            Err(error @ AcceptTransactionFail::TransactionExpired { .. }) => error,
+            Err(error) => return Err(error),
+        };
+        if let Err(error) =
+            Self::admitted_referenced_keys(Candidate::bare(tx), &limits, admission_policy)
+        {
+            return Err(match error {
+                AcceptTransactionFail::TransactionLimit(_)
+                | AcceptTransactionFail::SignatureVerification(_) => expired,
+                local => local,
+            });
+        }
+        let identity = tx.prepare_entrypoint_identity().map_err(|error| {
+            encode_refusal_deferral(EncodeRefusal::classify(&error))
+                .map_or(expired, AcceptTransactionFail::MessageUnencoded)
+        })?;
+        identity.install();
+        Ok(Some(ReplayLookupIdentity(identity)))
     }
     /// Decode the single Ed25519 key of the transaction `checked` was made for
     /// ([`PreparedEd25519Key::get`]).
@@ -2785,7 +3524,7 @@ impl<'tx> AcceptedTransaction<'tx> {
         if checked.tx.signature().payload().payload().len() != ED25519_SIGNATURE_LENGTH {
             return None;
         }
-        #[cfg(test)]
+        #[cfg(any(test, feature = "iroha-core-tests"))]
         admission_work::note(checked.tx, |work| work.key_parses += 1);
         iroha_crypto::ed25519_parse_public_key(key).ok()
     }
@@ -2812,25 +3551,40 @@ impl<'tx> AcceptedTransaction<'tx> {
             .is_ok_and(|keys| Self::is_single_ed25519(tx, &keys))
     }
     /// Step S. `keys` is what [`Self::bound_authorizing_keys`] returned for `tx`, so steps W1
-    /// to W4 and the bundle checks have run (and, outside genesis, step A): no prechecked,
-    /// overridden or fast-path verdict below can accept a witness that does not bind the
-    /// authority, or a bundle on a single-key authority (step W2b).
+    /// to W4 and the bundle checks have run (and, outside genesis, step A). No receipt
+    /// can accept a witness that does not bind the authority, or a bundle on a single-key
+    /// authority (step W2b).
     fn verify_signature_for_check(
         checked: &PreSignatureChecked<'_>,
         signature_check: SignatureCheck,
-        prepared: Option<&PreparedTransactionMetadata>,
     ) -> Result<(), AcceptTransactionFail> {
         let tx = checked.tx;
         let single_ed25519 = checked.is_single_ed25519();
         match signature_check {
-            SignatureCheck::Override(result) => {
-                return result.map_err(|error| Self::signature_admission_failure(tx, &error));
+            SignatureCheck::Failed(error) => {
+                return Err(Self::signature_admission_failure(tx, &error));
             }
-            SignatureCheck::PrecheckedSingleEd25519 if single_ed25519 => {
-                return Ok(());
+            SignatureCheck::Verified(receipt) => {
+                // For bare Network input bind the envelope after L, W and A,
+                // preserving a local encoding refusal for the execution owner.
+                let envelope = match checked.identities() {
+                    Some(identities) => identities.stateless_cache_key,
+                    None => StatelessValidationCacheKey(HashOf::try_new(tx).map_err(|error| {
+                        Self::signature_admission_failure(
+                            tx,
+                            &TransactionSignatureError::MessageUnencoded(EncodeRefusal::classify(
+                                &error,
+                            )),
+                        )
+                    })?),
+                };
+                if receipt.envelope() == envelope {
+                    return Ok(());
+                }
+                // An unrelated receipt says nothing about this signature. Verify it below.
             }
             SignatureCheck::Ed25519Receipt(receipt) => {
-                return if single_ed25519 && receipt.proves(checked, prepared) {
+                return if single_ed25519 && receipt.proves(checked) {
                     Ok(())
                 } else {
                     Err(Self::signature_admission_failure(
@@ -2841,15 +3595,18 @@ impl<'tx> AcceptedTransaction<'tx> {
                     ))
                 };
             }
-            SignatureCheck::Verify | SignatureCheck::PrecheckedSingleEd25519 => {}
+            SignatureCheck::Verify => {}
         }
-        #[cfg(test)]
+        #[cfg(any(test, feature = "iroha-core-tests"))]
         admission_work::note(tx, |work| work.signature_checks += 1);
-        if let Some(prepared) = prepared
-            && single_ed25519
-            && let Some(public_key) = prepared.single_ed25519_key.get(checked)
+        // Only an owned candidate retains a decoded key and its payload hash; a bare one is
+        // verified by the transaction itself below.
+        if single_ed25519
+            && checked.prepared.is_some()
+            && let Some(public_key) = checked.single_ed25519_key()
+            && let Some(identities) = checked.identities()
         {
-            let message = prepared.payload_hash.as_ref().as_slice();
+            let message = identities.payload_hash.as_ref().as_slice();
             let signature = tx.signature().payload().payload();
             let messages = [message];
             let signatures = [signature];
@@ -2888,7 +3645,7 @@ impl<'tx> AcceptedTransaction<'tx> {
     ) -> Result<(), AcceptTransactionFail> {
         // The variable-length signature is copied only into a refusal (review round 3A, A3).
         let not_permitted = |detail: String| {
-            #[cfg(test)]
+            #[cfg(any(test, feature = "iroha-core-tests"))]
             admission_work::note(tx, |work| work.signature_copies += 1);
             AcceptTransactionFail::SignatureVerification(SignatureVerificationFail::new(
                 tx.signature().clone(),
@@ -2999,7 +3756,7 @@ impl<'tx> AcceptedTransaction<'tx> {
                 let mut failure =
                     SignatureVerificationFail::new(tx.signature().clone(), code, err.to_string());
                 // A refusal can become a committed execution rejection
-                // (`execution_attempt_from_admission_failure`). A step W3 diagnostic names the
+                // (`execution_attempt_from_admission_failure`). A step W3 or A diagnostic names the
                 // structural rule or key decoder that failed, which another build may word
                 // differently, so the committed text is fixed; the submitter still gets the
                 // diagnostic (`specs/account_id_commitment.md` sections 4 and 5.3).
@@ -3079,9 +3836,12 @@ impl<'tx> AcceptedTransaction<'tx> {
         // signature verification remain mandatory.
         let keys = Self::bound_authorizing_keys(tx)?;
         Self::verify_signature_for_check(
-            &PreSignatureChecked { tx, keys },
+            &PreSignatureChecked {
+                tx,
+                keys,
+                prepared: None,
+            },
             SignatureCheck::Verify,
-            None,
         )?;
         Ok(())
     }
@@ -3120,121 +3880,63 @@ impl<'tx> AcceptedTransaction<'tx> {
         now: Duration,
     ) -> Result<(), AcceptTransactionFail> {
         Self::validate_with_now_and_signature_check(
-            tx,
+            Candidate::bare(tx),
             expected_network_id,
             max_clock_drift,
             limits,
             admission_policy,
             now,
             SignatureCheck::Verify,
-            None,
         )
     }
-    /// Validate a transaction with metadata prepared once by the caller.
+    #[cfg(test)]
+    /// Validate a candidate whose owner prepared its metadata once.
     ///
     /// # Errors
     ///
     /// See [`AcceptTransactionFail`].
-    #[allow(clippy::too_many_lines)]
     pub(crate) fn validate_with_now_and_prepared_metadata(
-        tx: &SignedTransaction,
+        candidate: Candidate<'_>,
         expected_network_id: &NetworkId,
         max_clock_drift: Duration,
         limits: TransactionParameters,
         admission_policy: &iroha_data_model::crypto_admission_policy::CryptoAdmissionPolicyV1,
         now: Duration,
-        prepared: &PreparedTransactionMetadata,
     ) -> Result<(), AcceptTransactionFail> {
         Self::validate_with_now_and_signature_check(
-            tx,
+            candidate,
             expected_network_id,
             max_clock_drift,
             limits,
             admission_policy,
             now,
             SignatureCheck::Verify,
-            Some(prepared),
         )
     }
-    /// Validate a transaction with metadata prepared once by the caller and a precomputed signature result.
-    ///
-    /// # Errors
-    ///
-    /// See [`AcceptTransactionFail`].
-    #[allow(clippy::too_many_lines, clippy::too_many_arguments)]
-    pub(crate) fn validate_with_now_with_signature_result_and_prepared_metadata(
-        tx: &SignedTransaction,
-        expected_network_id: &NetworkId,
-        max_clock_drift: Duration,
-        limits: TransactionParameters,
-        admission_policy: &iroha_data_model::crypto_admission_policy::CryptoAdmissionPolicyV1,
-        now: Duration,
-        prechecked_signature_result: Option<Result<(), TransactionSignatureError>>,
-        prepared: &PreparedTransactionMetadata,
-    ) -> Result<(), AcceptTransactionFail> {
-        let signature_check =
-            prechecked_signature_result.map_or(SignatureCheck::Verify, SignatureCheck::Override);
-        Self::validate_with_now_and_signature_check(
-            tx,
-            expected_network_id,
-            max_clock_drift,
-            limits,
-            admission_policy,
-            now,
-            signature_check,
-            Some(prepared),
-        )
-    }
-    /// Validate a transaction after a successful single-Ed25519 precheck with prepared metadata.
-    ///
-    /// # Errors
-    ///
-    /// See [`AcceptTransactionFail`].
+    /// Validate at the batch instant. Only step S consumes a receipt.
     #[allow(clippy::too_many_lines)]
-    pub(crate) fn validate_with_now_after_single_ed25519_precheck_and_prepared_metadata(
-        tx: &SignedTransaction,
-        expected_network_id: &NetworkId,
-        max_clock_drift: Duration,
-        limits: TransactionParameters,
-        admission_policy: &iroha_data_model::crypto_admission_policy::CryptoAdmissionPolicyV1,
-        now: Duration,
-        prepared: &PreparedTransactionMetadata,
-    ) -> Result<(), AcceptTransactionFail> {
-        Self::validate_with_now_and_signature_check(
-            tx,
-            expected_network_id,
-            max_clock_drift,
-            limits,
-            admission_policy,
-            now,
-            SignatureCheck::PrecheckedSingleEd25519,
-            Some(prepared),
-        )
-    }
-    #[allow(clippy::too_many_lines, clippy::too_many_arguments)]
-    fn validate_with_now_and_signature_check(
-        tx: &SignedTransaction,
+    pub(crate) fn validate_with_now_and_signature_check(
+        candidate: Candidate<'_>,
         expected_network_id: &NetworkId,
         max_clock_drift: Duration,
         limits: TransactionParameters,
         admission_policy: &iroha_data_model::crypto_admission_policy::CryptoAdmissionPolicyV1,
         now: Duration,
         signature_check: SignatureCheck,
-        prepared: Option<&PreparedTransactionMetadata>,
     ) -> Result<(), AcceptTransactionFail> {
+        let tx = candidate.tx;
         // The order of `specs/account_id_commitment.md` section 5.3 on every path: every check
-        // before step S, then step S, which honours a prechecked or overridden verdict only
-        // now. A batch precheck ran the same checks at the same instant before batching.
+        // before step S runs before a receipt or failure is consumed. A batch precheck ran
+        // the same checks at the same instant before batching.
         let checked = Self::pre_signature_checks(
-            tx,
+            candidate,
             expected_network_id,
             max_clock_drift,
             limits,
             admission_policy,
             now,
-            prepared,
         )?;
-        Self::verify_signature_for_check(&checked, signature_check, prepared)?;
+        Self::verify_signature_for_check(&checked, signature_check)?;
         validate_signed_attachments(tx)?;
         let decompressed_len = tx.attachments().map_or(
             0usize,
@@ -3254,13 +3956,14 @@ impl<'tx> AcceptedTransaction<'tx> {
         if let Some(error) = first_unsupported_attachment_operation(tx) {
             return Err(error.into());
         }
-        let expires_at_height_meta = tx.expires_at_height().map_err(|err| {
-            AcceptTransactionFail::TransactionLimit(TransactionLimitError {
-                reason: format!(
+        let expires_at_height_meta = read_transaction_metadata(
+            || tx.expires_at_height(),
+            |err| {
+                format!(
                     "Transaction metadata `expires_at_height` must be an unsigned integer: {err}"
-                ),
-            })
-        })?;
+                )
+            },
+        )?;
         if limits.require_height_ttl && expires_at_height_meta.is_none() {
             return Err(AcceptTransactionFail::TransactionLimit(
                 TransactionLimitError {
@@ -3269,13 +3972,10 @@ impl<'tx> AcceptedTransaction<'tx> {
                 },
             ));
         }
-        let tx_sequence_meta = tx.tx_sequence().map_err(|err| {
-            AcceptTransactionFail::TransactionLimit(TransactionLimitError {
-                reason: format!(
-                    "Transaction metadata `tx_sequence` must be an unsigned integer: {err}"
-                ),
-            })
-        })?;
+        let tx_sequence_meta = read_transaction_metadata(
+            || tx.tx_sequence(),
+            |err| format!("Transaction metadata `tx_sequence` must be an unsigned integer: {err}"),
+        )?;
         if limits.require_sequence && tx_sequence_meta.is_none() {
             return Err(AcceptTransactionFail::TransactionLimit(
                 TransactionLimitError {
@@ -3285,8 +3985,7 @@ impl<'tx> AcceptedTransaction<'tx> {
             ));
         }
         let max_metadata_depth = usize::from(limits.max_metadata_depth().get());
-        ensure_metadata_depth_with_prepared(tx.metadata(), max_metadata_depth, prepared)
-            .map_err(AcceptTransactionFail::TransactionLimit)?;
+        ensure_metadata_depth_with_prepared(&checked, max_metadata_depth)?;
         // Attachment payloads currently carry flat structures; no additional nesting cap required.
         match &tx.instructions() {
             Executable::Instructions(instructions) => {
@@ -3398,18 +4097,10 @@ impl<'tx> AcceptedTransaction<'tx> {
                     proved.bytecode.as_ref(),
                     crate::smartcontracts::ivm::profile::interface_profile_id(),
                 )
-                .map_err(|err| {
-                    AcceptTransactionFail::TransactionLimit(TransactionLimitError {
-                        reason: format!("Failed to parse IVM metadata: {err}"),
-                    })
-                })?;
+                .map_err(|err| ivm_admission_failure(err, "parse IVM metadata"))?;
                 let code = &proved.bytecode.as_ref()[parsed.code_offset..];
-                let decoded_count =
-                    ivm::ivm_cache::validate_instruction_stream(code).map_err(|err| {
-                        AcceptTransactionFail::TransactionLimit(TransactionLimitError {
-                            reason: format!("Failed to decode IVM instructions: {err}"),
-                        })
-                    })?;
+                let decoded_count = ivm::ivm_cache::validate_instruction_stream(code)
+                    .map_err(|err| ivm_admission_failure(err, "decode IVM instructions"))?;
                 let decoded_bytes = u64::try_from(code.len()).unwrap_or(u64::MAX);
                 if decoded_bytes > ivm_bytecode_size_limit {
                     return Err(AcceptTransactionFail::TransactionLimit(
@@ -3464,18 +4155,10 @@ impl<'tx> AcceptedTransaction<'tx> {
                     smart_contract.as_ref(),
                     crate::smartcontracts::ivm::profile::interface_profile_id(),
                 )
-                .map_err(|err| {
-                    AcceptTransactionFail::TransactionLimit(TransactionLimitError {
-                        reason: format!("Failed to parse IVM metadata: {err}"),
-                    })
-                })?;
+                .map_err(|err| ivm_admission_failure(err, "parse IVM metadata"))?;
                 let code = &smart_contract.as_ref()[parsed.code_offset..];
-                let decoded_count =
-                    ivm::ivm_cache::validate_instruction_stream(code).map_err(|err| {
-                        AcceptTransactionFail::TransactionLimit(TransactionLimitError {
-                            reason: format!("Failed to decode IVM instructions: {err}"),
-                        })
-                    })?;
+                let decoded_count = ivm::ivm_cache::validate_instruction_stream(code)
+                    .map_err(|err| ivm_admission_failure(err, "decode IVM instructions"))?;
                 let decoded_bytes = u64::try_from(code.len()).unwrap_or(u64::MAX);
                 if decoded_bytes > ivm_bytecode_size_limit {
                     return Err(AcceptTransactionFail::TransactionLimit(
@@ -3618,19 +4301,22 @@ impl<'tx> AcceptedTransaction<'tx> {
         let single_ed25519_key = *self
             .single_ed25519_key
             .get_or_init(|| self.external().and_then(Self::parsed_single_ed25519_key));
-        Some(PreparedTransactionMetadata {
-            signed_hash: signed.hash(),
-            stateless_cache_key: StatelessValidationCacheKey::new(signed),
-            entrypoint_hash: self.hash_as_entrypoint(),
-            payload_hash,
-            encoded_len: self.encoded_len(),
-            signed_bytes: self.signed_bytes(),
-            entrypoint_bytes: Some(self.entrypoint_bytes()),
-            single_ed25519_key: single_ed25519_key
+        let mut metadata = PreparedTransactionMetadata::with_derivation(
+            PreparedIdentities {
+                signed_hash: signed.hash(),
+                stateless_cache_key: StatelessValidationCacheKey::new(signed),
+                entrypoint_hash: self.hash_as_entrypoint(),
+                payload_hash,
+            },
+            self.encoded_len(),
+            prepare_metadata_depths(self.metadata()?).ok(),
+            single_ed25519_key
                 .map(PreparedEd25519Key::decoded)
                 .unwrap_or_default(),
-            metadata_depths: prepare_metadata_depths(self.metadata()?),
-        })
+        );
+        metadata.signed_bytes = self.signed_bytes();
+        metadata.entrypoint_bytes = Some(self.entrypoint_bytes());
+        Some(metadata)
     }
     /// Return signed cache metadata only for an original External fixture.
     #[cfg(test)]
@@ -3645,19 +4331,19 @@ impl<'tx> AcceptedTransaction<'tx> {
         let single_ed25519_key = *self
             .single_ed25519_key
             .get_or_init(|| Self::parsed_single_ed25519_key(signed));
-        Some(PreparedTransactionMetadata {
-            signed_hash: signed.hash(),
-            stateless_cache_key: StatelessValidationCacheKey::new(signed),
-            entrypoint_hash: self.hash_as_entrypoint(),
-            payload_hash,
-            encoded_len: self.encoded_len(),
-            signed_bytes: None,
-            entrypoint_bytes: None,
-            single_ed25519_key: single_ed25519_key
+        Some(PreparedTransactionMetadata::with_derivation(
+            PreparedIdentities {
+                signed_hash: signed.hash(),
+                stateless_cache_key: StatelessValidationCacheKey::new(signed),
+                entrypoint_hash: self.hash_as_entrypoint(),
+                payload_hash,
+            },
+            self.encoded_len(),
+            prepare_metadata_depths(self.metadata()?).ok(),
+            single_ed25519_key
                 .map(PreparedEd25519Key::decoded)
                 .unwrap_or_default(),
-            metadata_depths: prepare_metadata_depths(self.metadata()?),
-        })
+        ))
     }
     /// Borrow the transaction authority account identifier when present.
     #[must_use]
@@ -3690,10 +4376,11 @@ impl<'tx> AcceptedTransaction<'tx> {
     /// Borrow a source after the same explicit-time envelope/signature admission.
     /// The applying owner separately authenticates any historical time authority.
     ///
-    /// `signature_prechecked` is set only when static validation of the same block
-    /// already verified this input's signature. It skips that cryptographic check
-    /// alone; algorithm, limit, network and expiry admission still run here,
-    /// because block-start effects may change the parameters they read.
+    /// `signature_prechecked` is the receipt static validation of the same block left for
+    /// this input, if it verified the input's signature. Only a receipt for this exact signed
+    /// envelope skips the cryptographic check, and only that check: any other receipt leaves
+    /// the signature to be verified here. Algorithm, limit, network and expiry admission
+    /// still run here, because block-start effects may change the parameters they read.
     pub(crate) fn accept_borrowed_entrypoint_at_time(
         tx: &'tx TransactionEntrypoint,
         expected_network_id: &NetworkId,
@@ -3701,7 +4388,7 @@ impl<'tx> AcceptedTransaction<'tx> {
         limits: TransactionParameters,
         admission_policy: &iroha_data_model::crypto_admission_policy::CryptoAdmissionPolicyV1,
         validation_time: Duration,
-        signature_prechecked: bool,
+        signature_prechecked: Option<crate::block::valid::VerifiedSignature>,
     ) -> Result<Self, AcceptTransactionFail> {
         AcceptedTransaction::<'static>::validate_entrypoint_with_signature_check(
             tx,
@@ -3731,7 +4418,7 @@ impl AcceptedTransaction<'static> {
             limits,
             admission_policy,
             now,
-            false,
+            None,
         )
     }
     fn validate_entrypoint_with_signature_check(
@@ -3741,15 +4428,10 @@ impl AcceptedTransaction<'static> {
         limits: TransactionParameters,
         admission_policy: &iroha_data_model::crypto_admission_policy::CryptoAdmissionPolicyV1,
         now: Duration,
-        signature_prechecked: bool,
+        signature_prechecked: Option<crate::block::valid::VerifiedSignature>,
     ) -> Result<(), AcceptTransactionFail> {
-        let signature_check = || {
-            if signature_prechecked {
-                SignatureCheck::Override(Ok(()))
-            } else {
-                SignatureCheck::Verify
-            }
-        };
+        let signature_check =
+            || signature_prechecked.map_or(SignatureCheck::Verify, SignatureCheck::Verified);
         match tx {
             // A signerless ballot has no stateless verdict but its wire bound `E_wire`. Its
             // framing, network, scope, stamp and proof are decided against its scope's board:
@@ -3761,14 +4443,13 @@ impl AcceptedTransaction<'static> {
             }
             TransactionEntrypoint::External(signed) => {
                 Self::validate_with_now_and_signature_check(
-                    signed,
+                    Candidate::bare(signed),
                     expected_network_id,
                     max_clock_drift,
                     limits,
                     admission_policy,
                     now,
                     signature_check(),
-                    None,
                 )?;
             }
             TransactionEntrypoint::SealedCommitment(commitment) => {
@@ -3781,14 +4462,13 @@ impl AcceptedTransaction<'static> {
             }
             TransactionEntrypoint::SealedReveal(reveal) => {
                 Self::validate_with_now_and_signature_check(
-                    reveal.signed_transaction(),
+                    Candidate::bare(reveal.signed_transaction()),
                     expected_network_id,
                     max_clock_drift,
                     limits,
                     admission_policy,
                     now,
                     signature_check(),
-                    None,
                 )?;
             }
         }
@@ -3947,83 +4627,195 @@ impl AcceptedTransaction<'static> {
         }
         .with_validation_time(validation_time))
     }
-    /// Accept an already-decoded gossip entrypoint using caller-prepared metadata.
+}
+/// The owner of one decoded gossip entrypoint, its canonical payload frame and, for an external
+/// transaction, that transaction's prepared metadata, framing only
+/// (`specs/account_id_commitment.md` section 9.4, D1 and D3).
+#[derive(Debug)]
+pub(crate) struct PreparedGossipEntrypoint {
+    entrypoint: TransactionEntrypoint,
+    payload: Arc<Vec<u8>>,
+    signed: Option<PreparedTransactionMetadata>,
+    /// Non-external identity retained by the same owner that ran the gate.
+    outer_hash: OnceLock<HashOf<TransactionEntrypoint>>,
+    /// The checked ballot type cannot represent an over-cap frame. Supply that count to
+    /// one test owner so the actual gossip branch can exercise its defensive refusal.
+    #[cfg(test)]
+    ballot_wire_len_for_test: Option<usize>,
+}
+/// A gossip entrypoint that passed its gate ([`PreparedGossipEntrypoint::gate`]): its identity,
+/// derived only now, and for an external transaction the proof that its checks before step S
+/// passed.
+pub(crate) struct GossipChecked<'s> {
+    /// The entrypoint's identity.
+    pub(crate) entrypoint_hash: HashOf<TransactionEntrypoint>,
+    /// The external transaction's proof; `None` for every other kind.
+    pub(crate) signed: Option<PreSignatureChecked<'s>>,
+}
+impl PreparedGossipEntrypoint {
+    /// Decode one gossip item together with its own canonical frame.
     ///
-    /// This path lets gossip admission reuse deterministic single-Ed25519 batch
-    /// verification while still running every non-signature admission check.
+    /// # Errors
+    /// Propagates the original peer frame decoder refusal.
+    pub(crate) fn decode(
+        item: crate::gossiper::GossipTransaction,
+    ) -> Result<Self, norito::core::Error> {
+        let (entrypoint, payload) = item.into_entrypoint_with_payload()?;
+        Ok(Self::frame(entrypoint, payload))
+    }
+    /// Own a decoded gossip entrypoint and its canonical frame. An external transaction is
+    /// framed only, its length read from the frame's own length prefix; nothing is hashed.
+    #[must_use]
+    fn frame(entrypoint: TransactionEntrypoint, payload: Arc<Vec<u8>>) -> Self {
+        let signed = match &entrypoint {
+            TransactionEntrypoint::External(tx) => Some(
+                AcceptedTransaction::prepare_gossip_signed_metadata(tx, Arc::clone(&payload)),
+            ),
+            _ => None,
+        };
+        Self {
+            entrypoint,
+            payload,
+            signed,
+            outer_hash: OnceLock::new(),
+            #[cfg(test)]
+            ballot_wire_len_for_test: None,
+        }
+    }
+    /// Run this entrypoint kind's checks that precede its identity at `gate`'s instant
+    /// (`specs/account_id_commitment.md` section 9.4, D3), and only if they pass derive its
+    /// identity: an external transaction's checks before step S on its own framing, a sealed
+    /// reveal's inner transaction's checks before step S, a sealed commitment's checks before
+    /// its key is decoded (section 5.6), and an anonymous ballot's wire bound `E_wire`. A
+    /// refused entrypoint is never hashed here; its admission refuses it with the same error at
+    /// the same instant.
+    pub(crate) fn gate(&self, gate: &BatchGate<'_>) -> Option<GossipChecked<'_>> {
+        match &self.entrypoint {
+            TransactionEntrypoint::External(tx) => {
+                let checked = gate.check(Candidate::owned(tx, self.signed.as_ref()?))?;
+                let entrypoint_hash = checked.identities()?.entrypoint_hash;
+                Some(GossipChecked {
+                    entrypoint_hash,
+                    signed: Some(checked),
+                })
+            }
+            TransactionEntrypoint::SealedReveal(reveal) => {
+                gate.check(Candidate::bare(reveal.signed_transaction()))?;
+                Some(GossipChecked {
+                    entrypoint_hash: self.identity_after_gate(),
+                    signed: None,
+                })
+            }
+            TransactionEntrypoint::SealedCommitment(commitment) => {
+                sealed_commitment_checks_before_decode(
+                    commitment,
+                    gate.expected_network_id,
+                    gate.admission_policy?,
+                )
+                .ok()?;
+                Some(GossipChecked {
+                    entrypoint_hash: self.identity_after_gate(),
+                    signed: None,
+                })
+            }
+            TransactionEntrypoint::AnonymousBallot(_) => {
+                let wire_len = AcceptedTransaction::entrypoint_encoded_len(&self.entrypoint);
+                #[cfg(test)]
+                let wire_len = self.ballot_wire_len_for_test.unwrap_or(wire_len);
+                AcceptedTransaction::anonymous_ballot_wire_within_cap(wire_len).ok()?;
+                Some(GossipChecked {
+                    entrypoint_hash: self.identity_after_gate(),
+                    signed: None,
+                })
+            }
+        }
+    }
+    /// The identity of a sealed or ballot entrypoint whose gate passed: its canonical outer
+    /// hash, counted for its authority by the test probe.
+    fn identity_after_gate(&self) -> HashOf<TransactionEntrypoint> {
+        *self.outer_hash.get_or_init(|| {
+            #[cfg(any(test, feature = "iroha-core-tests"))]
+            if let Some(authority) = self.entrypoint.authority_opt() {
+                admission_work::note_authority(authority, |work| work.identity_hashes += 1);
+            }
+            self.entrypoint.hash()
+        })
+    }
+    /// Accept this gossip entrypoint at `at` with the step S verdict its batch reached.
+    ///
+    /// Every admission check runs again, at the batch's instant. An external transaction is
+    /// validated as its own candidate and carries the identities its gate derived into its own
+    /// metadata. Other kinds reuse only this owner's gated outer hash, when present.
     ///
     /// # Errors
     ///
     /// See [`AcceptTransactionFail`].
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn accept_gossip_entrypoint_with_payload_and_prepared_metadata(
-        tx: TransactionEntrypoint,
-        entrypoint_bytes: Arc<Vec<u8>>,
-        entrypoint_hash: HashOf<TransactionEntrypoint>,
+    pub(crate) fn accept(
+        self,
         expected_network_id: &NetworkId,
         max_clock_drift: Duration,
         limits: TransactionParameters,
         admission_policy: &iroha_data_model::crypto_admission_policy::CryptoAdmissionPolicyV1,
-        prepared: Option<&PreparedTransactionMetadata>,
         at: AdmissionTime,
         signature_check: SignatureCheck,
-    ) -> Result<Self, AcceptTransactionFail> {
+    ) -> Result<AcceptedTransaction<'static>, AcceptTransactionFail> {
+        let Self {
+            entrypoint,
+            payload,
+            signed,
+            outer_hash,
+            #[cfg(test)]
+                ballot_wire_len_for_test: _,
+        } = self;
         let (now, nts_snapshot) = (at.now, at.nts);
-        match &tx {
-            TransactionEntrypoint::External(signed) => {
-                if let Some(prepared) = prepared {
-                    // A batch verdict reaches step S only (`SignatureCheck`).
-                    Self::validate_with_now_and_signature_check(
-                        signed,
-                        expected_network_id,
-                        max_clock_drift,
-                        limits,
-                        admission_policy,
-                        now,
-                        signature_check,
-                        Some(prepared),
-                    )?;
-                } else {
-                    Self::validate_entrypoint_with_now(
-                        &tx,
-                        expected_network_id,
-                        max_clock_drift,
-                        limits,
-                        admission_policy,
-                        now,
-                    )?;
-                }
+        let entrypoint_hash = match (&entrypoint, signed.as_ref()) {
+            (TransactionEntrypoint::External(tx), Some(prepared)) => {
+                // A batch verdict reaches step S only (`SignatureCheck`).
+                AcceptedTransaction::validate_with_now_and_signature_check(
+                    Candidate::owned(tx, prepared),
+                    expected_network_id,
+                    max_clock_drift,
+                    limits,
+                    admission_policy,
+                    now,
+                    signature_check,
+                )?;
+                None
             }
             _ => {
-                Self::validate_entrypoint_with_now(
-                    &tx,
+                AcceptedTransaction::validate_entrypoint_with_now(
+                    &entrypoint,
                     expected_network_id,
                     max_clock_drift,
                     limits,
                     admission_policy,
                     now,
                 )?;
+                outer_hash.into_inner()
             }
-        }
-        enforce_nts_health_for_entrypoint(&tx, nts_snapshot)?;
-        let accepted = Self::from_entrypoint_with_cached_entrypoint_bytes(
-            tx,
-            entrypoint_bytes,
+        };
+        enforce_nts_health_for_entrypoint(&entrypoint, nts_snapshot)?;
+        let accepted = AcceptedTransaction::from_entrypoint_with_cached_entrypoint_bytes(
+            entrypoint,
+            payload,
             entrypoint_hash,
         );
-        if let Some(prepared) = prepared {
+        if let Some(prepared) = signed {
             let _ = accepted.encoded_len.set(prepared.encoded_len);
-            let _ = accepted.payload_hash.set(Some(prepared.payload_hash));
+            if let Some(identities) = prepared.derived_identities() {
+                let _ = accepted.payload_hash.set(Some(identities.payload_hash));
+                let _ = accepted.entrypoint_hash.set(identities.entrypoint_hash);
+            }
             if let Some(key) = prepared.single_ed25519_key.decoded_key() {
                 let _ = accepted.single_ed25519_key.set(Some(key));
             }
-            if let Some(signed_bytes) = prepared.signed_bytes.as_ref() {
-                let _ = accepted.signed_bytes.set(Some(Arc::clone(signed_bytes)));
+            if let Some(signed_bytes) = prepared.signed_bytes {
+                let _ = accepted.signed_bytes.set(Some(signed_bytes));
             }
-            if let Some(entrypoint_bytes) = prepared.entrypoint_bytes.as_ref() {
-                let _ = accepted.entrypoint_bytes.set(Arc::clone(entrypoint_bytes));
+            if let Some(entrypoint_bytes) = prepared.entrypoint_bytes {
+                let _ = accepted.entrypoint_bytes.set(entrypoint_bytes);
             }
-            let _ = accepted.entrypoint_hash.set(prepared.entrypoint_hash);
         }
         Ok(accepted.with_validation_time(now))
     }
@@ -4091,12 +4883,8 @@ impl StateBlock<'_> {
             ));
         }
         let authority_exists = state_transaction.world.accounts.get(&authority).is_some();
-        let allow_unregistered_authority = !authority_exists
-            && allows_unregistered_authority_with_selection(
-                tx.instructions(),
-                &authority,
-                state_transaction.world.runtime_selection.get(),
-            );
+        let allow_unregistered_authority =
+            !authority_exists && absent_authority_admitted(state_transaction, tx, &authority)?;
         // Multisig propose/approve envelopes may use an unmaterialized authority because
         // authorization is derived from multisig membership rather than account storage. All
         // other transactions must originate from an existing account.
@@ -4181,32 +4969,19 @@ impl StateBlock<'_> {
         let telemetry_handle: Option<&StateTelemetry> = Some(state_transaction.telemetry);
         #[cfg(not(feature = "telemetry"))]
         let telemetry_handle: Option<&StateTelemetry> = None;
-        if let Ok(account) = state_transaction.world.account(&authority) {
+        if state_transaction.world.account(&authority).is_ok() {
             let has_multisig_state = state_transaction
                 .world
                 .smart_contract_state
                 .get(&crate::smartcontracts::isi::multisig::multisig_account_state_key(&authority))
                 .is_some();
-            let has_multisig_metadata = account
-                .metadata()
-                .get(&crate::smartcontracts::isi::multisig::spec_key())
-                .is_some();
+            // The policy lives only in the controller record (`specs/account_id_commitment.md`
+            // section 7.3); no metadata marks an account multisig.
             let has_multisig_controller =
                 authority.class() == iroha_data_model::account::AccountClass::Multisig;
-            let allows_multisig_envelope_authority = match tx.instructions() {
-                Executable::Instructions(instructions) => {
-                    instructions_allow_multisig_envelope_authority_with_selection(
-                        instructions,
-                        state_transaction.world.runtime_selection.get(),
-                    )
-                }
-                Executable::ContractCall(_)
-                | Executable::Batch(_)
-                | Executable::IvmProved(_)
-                | Executable::Ivm(_) => false,
-            };
-            if (has_multisig_state || has_multisig_metadata || has_multisig_controller)
-                && !allows_multisig_envelope_authority
+            // Only a multisig account's transaction needs the envelope answer.
+            if (has_multisig_state || has_multisig_controller)
+                && !multisig_envelopes_only(state_transaction, tx)?
             {
                 warn!(
                     authority = %authority,
@@ -4269,12 +5044,20 @@ impl StateBlock<'_> {
             }
         }
         if genesis.is_none() {
-            enforce_fraud_policy(
+            match enforce_fraud_policy(
                 &state_transaction.fraud_monitoring,
                 tx.metadata(),
                 telemetry_handle,
                 &lane_assignment,
-            )?;
+            ) {
+                Ok(()) => {}
+                Err(ExecutionAttemptError::Rejected(error)) => return Err(error),
+                Err(ExecutionAttemptError::Deferred(original)) => {
+                    return Err(TransactionRejectionReason::Validation(
+                        state_transaction.defer_execution(original),
+                    ));
+                }
+            }
         }
         let faucet_claim_to_commit = staged_faucet_claim_consumption(tx, state_transaction)
             .map_err(TransactionRejectionReason::Validation)?;
@@ -4576,7 +5359,10 @@ impl StateBlock<'_> {
         policy_route: &CapturedNetworkPolicyRoute,
     ) -> Result<DataTriggerSequence, ExecutionAttemptError<TransactionRejectionReason>> {
         let key = sealed_commitment_state_key(&reveal.commitment);
-        let Some(bytes) = state_transaction.world.smart_contract_state.get(&key) else {
+        let Some(record) =
+            pending_sealed_record(state_transaction.world.smart_contract_state.get(&key))
+                .map_err(ExecutionAttemptError::Deferred)?
+        else {
             return Err(
                 TransactionRejectionReason::Validation(ValidationFail::NotPermitted(
                     "sealed transaction commitment is not pending".into(),
@@ -4584,8 +5370,6 @@ impl StateBlock<'_> {
                 .into(),
             );
         };
-        let record: PendingSealedTransactionCommitment =
-            norito::decode_from_bytes(bytes).map_err(sealed_state_decode_error)?;
         let height = state_transaction._curr_block.height().get();
         validate_sealed_reveal_authentication(reveal, &record, height)?;
         let signed = reveal.signed_transaction();
@@ -4655,27 +5439,25 @@ impl StateBlock<'_> {
         }
         let manifest_metadata = transaction_metadata
             .and_then(|metadata| metadata.get(&*CONTRACT_MANIFEST_METADATA_NAME))
-            .map(|json| json.clone().try_into_any_norito::<ContractManifest>())
-            .transpose()
-            .map_err(|_| {
-                TransactionRejectionReason::Validation(ValidationFail::IvmAdmission(
-                    iroha_data_model::executor::IvmAdmissionError::ManifestMalformed,
-                ))
-            })?;
+            .map(|json| {
+                metadata_field::<ContractManifest, _>(json, |_| {
+                    TransactionRejectionReason::Validation(ValidationFail::IvmAdmission(
+                        iroha_data_model::executor::IvmAdmissionError::ManifestMalformed,
+                    ))
+                })
+            })
+            .transpose()?;
+        let invalid_address = || {
+            TransactionRejectionReason::Validation(ValidationFail::NotPermitted(
+                "invalid gov_contract_address metadata".to_owned(),
+            ))
+        };
         let metadata_deploy_target = transaction_metadata
             .and_then(|metadata| metadata.get(&*GOV_CONTRACT_ADDRESS_METADATA_KEY))
-            .map(|json| {
-                json.clone()
-                    .try_into_any_norito::<String>()
-                    .map_err(|_| ())
-                    .and_then(|raw| raw.parse().map_err(|_| ()))
-            })
-            .transpose()
-            .map_err(|()| {
-                TransactionRejectionReason::Validation(ValidationFail::NotPermitted(
-                    "invalid gov_contract_address metadata".to_owned(),
-                ))
-            })?;
+            .map(|json| metadata_field::<String, _>(json, |_| invalid_address()))
+            .transpose()?
+            .map(|raw| raw.parse().map_err(|_| invalid_address()))
+            .transpose()?;
         let deploy_target = deploy_target.or(metadata_deploy_target);
         let meta = summary.metadata().clone();
         let offset = summary.code_offset();
@@ -4978,17 +5760,57 @@ fn collect_lane_privacy_proofs(
     // lane policy that requires one refuses it.
     tx.lane_privacy_proofs_v1().unwrap_or_default()
 }
+/// Whether `authority`, absent from world state, may submit `tx` (an exempt shape such as a
+/// multisig envelope).
+///
+/// A local refusal while recognizing a multisig envelope is no verdict on the authority: the
+/// deferral is recorded in `state_transaction` instead of `AccountDoesNotExist`.
+fn absent_authority_admitted(
+    state_transaction: &mut StateTransaction<'_, '_>,
+    tx: &SignedTransaction,
+    authority: &AccountId,
+) -> Result<bool, TransactionRejectionReason> {
+    allows_unregistered_authority_with_selection(
+        tx.instructions(),
+        authority,
+        state_transaction.world.runtime_selection.get(),
+    )
+    .map_err(|reason| {
+        TransactionRejectionReason::Validation(state_transaction.defer_execution(reason))
+    })
+}
+/// Whether every instruction of `tx` is a multisig envelope, the only transaction a multisig
+/// account may sign directly.
+///
+/// A local refusal while recognizing an envelope is no verdict: the deferral is recorded in
+/// `state_transaction` instead of refusing the multisig account as a direct signer.
+fn multisig_envelopes_only(
+    state_transaction: &mut StateTransaction<'_, '_>,
+    tx: &SignedTransaction,
+) -> Result<bool, TransactionRejectionReason> {
+    match tx.instructions() {
+        Executable::Instructions(instructions) => {
+            instructions_allow_multisig_envelope_authority_with_selection(
+                instructions,
+                state_transaction.world.runtime_selection.get(),
+            )
+            .map_err(|reason| {
+                TransactionRejectionReason::Validation(state_transaction.defer_execution(reason))
+            })
+        }
+        Executable::ContractCall(_)
+        | Executable::Batch(_)
+        | Executable::IvmProved(_)
+        | Executable::Ivm(_) => Ok(false),
+    }
+}
+/// The caller does not call this for a multisig envelope (and defers a local refusal while it
+/// recognizes one), so this only counts approvals.
 fn enforce_manifest_quorum(
     alias: &str,
     rules: &GovernanceRules,
     tx: &SignedTransaction,
-    selection: &iroha_data_model::runtime::definition::RootSelectionV1,
-) -> Result<(), TransactionRejectionReason> {
-    if let Executable::Instructions(instructions) = tx.instructions()
-        && instructions_allow_multisig_envelope_authority_with_selection(instructions, selection)
-    {
-        return Ok(());
-    }
+) -> Result<(), ExecutionAttemptError<TransactionRejectionReason>> {
     let Some(quorum) = rules.quorum else {
         return Ok(());
     };
@@ -5011,14 +5833,14 @@ fn enforce_manifest_quorum(
             format!(
                 "lane manifest quorum requires {quorum} validator approvals but {approved} were provided"
             ),
-        ));
+        ).into());
     }
     Ok(())
 }
 fn collect_manifest_approvals(
     alias: &str,
     tx: &SignedTransaction,
-) -> Result<BTreeSet<String>, TransactionRejectionReason> {
+) -> Result<BTreeSet<String>, ExecutionAttemptError<TransactionRejectionReason>> {
     let mut approvals = BTreeSet::new();
     let authority = tx.authority();
     let authority_i105 = authority.canonical_i105().map_err(|err| {
@@ -5032,7 +5854,7 @@ fn collect_manifest_approvals(
     let Some(raw) = metadata.get(&*GOV_APPROVERS_METADATA_KEY) else {
         return Ok(approvals);
     };
-    let entries = raw.try_into_any_norito::<Vec<String>>().map_err(|_| {
+    let entries = metadata_field::<Vec<String>, _>(raw, |_| {
         reject_lane_policy(
             alias,
             "`gov_manifest_approvers` metadata must be an array of account identifiers",
@@ -5044,7 +5866,8 @@ fn collect_manifest_approvals(
             return Err(reject_lane_policy(
                 alias,
                 "`gov_manifest_approvers` metadata entries must not be blank",
-            ));
+            )
+            .into());
         }
         let canonical = AccountId::canonicalize(trimmed).map_err(|err| {
             reject_lane_policy(
@@ -5056,7 +5879,8 @@ fn collect_manifest_approvals(
             return Err(reject_lane_policy(
                 alias,
                 "`gov_manifest_approvers` metadata must not duplicate approvers",
-            ));
+            )
+            .into());
         }
     }
     Ok(approvals)
@@ -5183,7 +6007,7 @@ fn enforce_manifest_protected_namespaces(
     rules: &GovernanceRules,
     tx: &SignedTransaction,
     world: &impl WorldReadOnly,
-) -> Result<(), TransactionRejectionReason> {
+) -> Result<(), ExecutionAttemptError<TransactionRejectionReason>> {
     if rules.protected_namespaces.is_empty() {
         return Ok(());
     }
@@ -5191,7 +6015,7 @@ fn enforce_manifest_protected_namespaces(
     let metadata_governance_contract_address = metadata
         .get(&*GOV_CONTRACT_ADDRESS_METADATA_KEY)
         .map(|value| {
-            let raw = value.try_into_any_norito::<String>().map_err(|_| {
+            let raw = metadata_field::<String, _>(value, |_| {
                 reject_lane_policy(
                     alias,
                     "`gov_contract_address` metadata must be a string value",
@@ -5202,7 +6026,7 @@ fn enforce_manifest_protected_namespaces(
                 return Err(reject_lane_policy(
                     alias,
                     "`gov_contract_address` metadata must not be blank",
-                ));
+                ).into());
             }
             trimmed.parse::<iroha_data_model::smart_contract::ContractAddress>().map_err(|err| {
                 reject_lane_policy(
@@ -5211,13 +6035,13 @@ fn enforce_manifest_protected_namespaces(
                         "`gov_contract_address` metadata `{trimmed}` is not a valid ContractAddress: {err}"
                     ),
                 )
-            })
+            }).map_err(ExecutionAttemptError::Rejected)
         })
         .transpose()?;
     let metadata_contract_address_hint = metadata
         .get(&*CONTRACT_ADDRESS_METADATA_KEY)
         .map(|value| {
-            let raw = value.try_into_any_norito::<String>().map_err(|_| {
+            let raw = metadata_field::<String, _>(value, |_| {
                 reject_lane_policy(alias, "`contract_address` metadata must be a string value")
             })?;
             let trimmed = raw.trim();
@@ -5225,7 +6049,7 @@ fn enforce_manifest_protected_namespaces(
                 return Err(reject_lane_policy(
                     alias,
                     "`contract_address` metadata must not be blank",
-                ));
+                ).into());
             }
             trimmed.parse::<iroha_data_model::smart_contract::ContractAddress>().map_err(|err| {
                 reject_lane_policy(
@@ -5234,7 +6058,7 @@ fn enforce_manifest_protected_namespaces(
                         "`contract_address` metadata `{trimmed}` is not a valid ContractAddress: {err}"
                     ),
                 )
-            })
+            }).map_err(ExecutionAttemptError::Rejected)
         })
         .transpose()?;
     let mut contract_targets = BTreeSet::new();
@@ -5332,7 +6156,7 @@ fn enforce_manifest_protected_namespaces(
         return Err(reject_lane_policy(
             alias,
             "protected contract rotations must use exactly one `CommitContractDeployment` instruction and no legacy activate/deactivate pair",
-        ));
+        ).into());
     }
     if let Some(contract_address) = metadata_governance_contract_address.clone() {
         contract_targets.insert(contract_address);
@@ -5358,7 +6182,7 @@ fn enforce_manifest_protected_namespaces(
         return Err(reject_lane_policy(
             alias,
             "transactions with contract operations must set `gov_contract_address` metadata when lane governance protects namespaces",
-        ));
+        ).into());
     }
     if let (Some(hint), Some(meta)) = (
         metadata_contract_address_hint.as_ref(),
@@ -5368,7 +6192,7 @@ fn enforce_manifest_protected_namespaces(
         return Err(reject_lane_policy(
             alias,
             "`contract_address` metadata must match `gov_contract_address` for protected operations",
-        ));
+        ).into());
     }
     if let Some(meta_contract_address) = metadata_governance_contract_address.as_ref()
         && !contract_targets.is_empty()
@@ -5379,7 +6203,7 @@ fn enforce_manifest_protected_namespaces(
         return Err(reject_lane_policy(
             alias,
             "`gov_contract_address` metadata does not match contract addresses referenced by contract instructions",
-        ));
+        ).into());
     }
     let _ = world;
     Ok(())
@@ -5388,7 +6212,7 @@ fn enforce_runtime_upgrade_hook(
     alias: &str,
     rules: &GovernanceRules,
     tx: &SignedTransaction,
-) -> Result<bool, TransactionRejectionReason> {
+) -> Result<bool, ExecutionAttemptError<TransactionRejectionReason>> {
     let contains_runtime_upgrade = contains_runtime_upgrade_instruction(tx);
     if !contains_runtime_upgrade {
         return Ok(false);
@@ -5400,23 +6224,26 @@ fn enforce_runtime_upgrade_hook(
         return Err(reject_lane_policy(
             alias,
             "runtime upgrade hook prohibits runtime upgrade instructions".to_string(),
-        ));
+        )
+        .into());
     }
     if hook.require_metadata || hook.allowed_ids.is_some() {
         let Some(key) = hook.metadata_key.as_ref() else {
             return Err(reject_lane_policy(
                 alias,
                 "runtime upgrade hook missing metadata_key despite requiring metadata".to_string(),
-            ));
+            )
+            .into());
         };
         let metadata = tx.metadata();
         let Some(raw_value) = metadata.get(key) else {
             return Err(reject_lane_policy(
                 alias,
                 format!("runtime upgrade hook requires metadata `{}`", key.as_ref()),
-            ));
+            )
+            .into());
         };
-        let value = raw_value.try_into_any_norito::<String>().map_err(|_| {
+        let value = metadata_field::<String, _>(raw_value, |_| {
             reject_lane_policy(
                 alias,
                 format!(
@@ -5433,7 +6260,8 @@ fn enforce_runtime_upgrade_hook(
                     "runtime upgrade metadata `{}` must not be blank",
                     key.as_ref()
                 ),
-            ));
+            )
+            .into());
         }
         if let Some(ids) = hook.allowed_ids.as_ref()
             && !ids.contains(trimmed)
@@ -5444,7 +6272,7 @@ fn enforce_runtime_upgrade_hook(
                     "runtime upgrade metadata `{}` value `{trimmed}` not permitted by lane manifest",
                     key.as_ref()
                 ),
-            ));
+            ).into());
         }
     }
     Ok(contains_runtime_upgrade)
@@ -5596,18 +6424,6 @@ fn enforce_lane_policies(
         || format!("lane-{}", lane_id.as_u32()),
         |status| status.alias.clone(),
     );
-    let allows_multisig_envelope_authority = match tx.instructions() {
-        Executable::Instructions(instructions) => {
-            instructions_allow_multisig_envelope_authority_with_selection(
-                instructions,
-                state_transaction.world.runtime_selection.get(),
-            )
-        }
-        Executable::ContractCall(_)
-        | Executable::Batch(_)
-        | Executable::IvmProved(_)
-        | Executable::Ivm(_) => false,
-    };
     let eligible_lanes = crate::state::nexus_manifest_authority_eligible_lanes_at_height(
         lane_id,
         dataspace_id,
@@ -5634,6 +6450,24 @@ fn enforce_lane_policies(
         let governance_sensitive =
             governance_manifest && tx_requires_manifest_validator_gating(rules, tx);
         if governance_sensitive {
+            // A multisig envelope's authority comes from multisig membership, so it is exempt
+            // from validator gating and the lane quorum. Every governance-sensitive shape has a
+            // typed top-level instruction, so no all-envelope transaction gets here today
+            // (`an_all_envelope_transaction_is_never_governance_sensitive`); the recognizer is
+            // asked only where its answer is used.
+            let allows_multisig_envelope_authority = match tx.instructions() {
+                Executable::Instructions(instructions) => {
+                    instructions_allow_multisig_envelope_authority_with_selection(
+                        instructions,
+                        state_transaction.world.runtime_selection.get(),
+                    )
+                    .map_err(ExecutionAttemptError::Deferred)?
+                }
+                Executable::ContractCall(_)
+                | Executable::Batch(_)
+                | Executable::IvmProved(_)
+                | Executable::Ivm(_) => false,
+            };
             let manifest_validators = dataspace_authority_rules
                 .map(|rules| canonical_manifest_validators(&lane_alias, rules))
                 .transpose()?;
@@ -5659,12 +6493,7 @@ fn enforce_lane_policies(
                 && let Some(authority_rules) = dataspace_authority_rules
                 && authority_rules.quorum.unwrap_or(0).saturating_sub(1) > 0
             {
-                enforce_manifest_quorum(
-                    &lane_alias,
-                    authority_rules,
-                    tx,
-                    state_transaction.world.runtime_selection.get(),
-                )?;
+                enforce_manifest_quorum(&lane_alias, authority_rules, tx)?;
             }
         }
         if governance_manifest {
@@ -6032,6 +6861,19 @@ impl FraudDisposition {
         }
     }
 }
+/// Classify the original parser error before projecting a completed invalid field
+/// onto its policy diagnostic. Enclosing limits and allocator reports leave no verdict.
+fn read_execution_metadata<T, E>(
+    read: impl FnOnce() -> Result<T, norito::Error>,
+    invalid: impl FnOnce(norito::Error) -> E,
+) -> Result<T, ExecutionAttemptError<E>> {
+    norito::core::classify_decode_attempt(read).map_err(|error| {
+        crate::execution_attempt::canonical_decode_attempt_error(error, |completed| {
+            invalid(completed.into_error())
+        })
+    })
+}
+
 #[cfg_attr(not(feature = "telemetry"), allow(unused_variables))]
 #[allow(clippy::too_many_lines)]
 /// Enforce the configured fraud monitoring policy against the transaction metadata.
@@ -6040,7 +6882,7 @@ pub(crate) fn enforce_fraud_policy(
     metadata: &iroha_model_base::metadata::Metadata,
     telemetry: Option<&StateTelemetry>,
     routing: &LaneAssignment<'_>,
-) -> Result<(), TransactionRejectionReason> {
+) -> Result<(), ExecutionAttemptError<TransactionRejectionReason>> {
     let config = &config.policy;
     if !config.enabled {
         return Ok(());
@@ -6069,11 +6911,12 @@ pub(crate) fn enforce_fraud_policy(
             ctx.record_missing(cause);
         }
         if !config.missing_assessment_permitted {
-            return Err(TransactionRejectionReason::Validation(
-                ValidationFail::NotPermitted(
+            return Err(
+                TransactionRejectionReason::Validation(ValidationFail::NotPermitted(
                     "fraud monitoring requires an attached assessment".into(),
-                ),
-            ));
+                ))
+                .into(),
+            );
         }
         warn!(
             missing_assessment_permitted = config.missing_assessment_permitted,
@@ -6084,17 +6927,18 @@ pub(crate) fn enforce_fraud_policy(
         );
         return Ok(());
     };
-    let band_str = if let Ok(s) = value.try_into_any_norito::<String>() {
-        s
-    } else {
-        #[cfg(feature = "telemetry")]
-        if let Some(ctx) = fraud_ctx.as_ref() {
-            ctx.record_invalid("band_type");
-        }
-        return Err(TransactionRejectionReason::Validation(
-            ValidationFail::NotPermitted("fraud assessment band must be a string".into()),
-        ));
-    };
+    let band_str = read_execution_metadata(
+        || value.try_into_any_norito::<String>(),
+        |_| {
+            #[cfg(feature = "telemetry")]
+            if let Some(ctx) = fraud_ctx.as_ref() {
+                ctx.record_invalid("band_type");
+            }
+            TransactionRejectionReason::Validation(ValidationFail::NotPermitted(
+                "fraud assessment band must be a string".into(),
+            ))
+        },
+    )?;
     let band = if let Ok(band) = band_str.parse::<iroha_data_model::fraud::FraudRiskBandV1>() {
         band
     } else {
@@ -6102,9 +6946,12 @@ pub(crate) fn enforce_fraud_policy(
         if let Some(ctx) = fraud_ctx.as_ref() {
             ctx.record_invalid("band_value");
         }
-        return Err(TransactionRejectionReason::Validation(
-            ValidationFail::NotPermitted(format!("fraud assessment band '{band_str}' is invalid")),
-        ));
+        return Err(
+            TransactionRejectionReason::Validation(ValidationFail::NotPermitted(format!(
+                "fraud assessment band '{band_str}' is invalid"
+            )))
+            .into(),
+        );
     };
     let tenant_value = if let Some(value) = metadata.get(FRAUD_ASSESSMENT_TENANT_NAME.as_ref()) {
         value
@@ -6119,46 +6966,51 @@ pub(crate) fn enforce_fraud_policy(
             dataspace_label = %dataspace_label,
             "fraud assessment missing tenant metadata"
         );
-        return Err(TransactionRejectionReason::Validation(
-            ValidationFail::NotPermitted(
+        return Err(
+            TransactionRejectionReason::Validation(ValidationFail::NotPermitted(
                 "fraud monitoring requires metadata field 'fraud_assessment_tenant'".into(),
-            ),
-        ));
+            ))
+            .into(),
+        );
     };
-    let tenant_raw = tenant_value.try_into_any_norito::<String>().map_err(|_| {
-        #[cfg(feature = "telemetry")]
-        if let Some(ctx) = fraud_ctx.as_ref() {
-            ctx.record_invalid("tenant");
-        }
-        TransactionRejectionReason::Validation(ValidationFail::NotPermitted(
-            "fraud assessment tenant must be a string".into(),
-        ))
-    })?;
+    let tenant_raw = read_execution_metadata(
+        || tenant_value.try_into_any_norito::<String>(),
+        |_| {
+            #[cfg(feature = "telemetry")]
+            if let Some(ctx) = fraud_ctx.as_ref() {
+                ctx.record_invalid("tenant");
+            }
+            TransactionRejectionReason::Validation(ValidationFail::NotPermitted(
+                "fraud assessment tenant must be a string".into(),
+            ))
+        },
+    )?;
     if tenant_raw.trim().is_empty() {
         #[cfg(feature = "telemetry")]
         if let Some(ctx) = fraud_ctx.as_ref() {
             ctx.record_invalid("tenant");
         }
-        return Err(TransactionRejectionReason::Validation(
-            ValidationFail::NotPermitted("fraud assessment tenant must not be empty".into()),
-        ));
+        return Err(
+            TransactionRejectionReason::Validation(ValidationFail::NotPermitted(
+                "fraud assessment tenant must not be empty".into(),
+            ))
+            .into(),
+        );
     }
     let tenant = tenant_raw;
-    if let Some(latency_value) = metadata.get(FRAUD_ASSESSMENT_LATENCY_NAME.as_ref())
-        && latency_value
-            .try_into_any_norito::<u64>()
-            .map(|_| ())
-            .is_err()
-    {
-        #[cfg(feature = "telemetry")]
-        if let Some(ctx) = fraud_ctx.as_ref() {
-            ctx.record_invalid("latency_ms");
-        }
-        return Err(TransactionRejectionReason::Validation(
-            ValidationFail::NotPermitted(
-                "fraud assessment latency must be an unsigned integer".into(),
-            ),
-        ));
+    if let Some(latency_value) = metadata.get(FRAUD_ASSESSMENT_LATENCY_NAME.as_ref()) {
+        read_execution_metadata(
+            || latency_value.try_into_any_norito::<u64>(),
+            |_| {
+                #[cfg(feature = "telemetry")]
+                if let Some(ctx) = fraud_ctx.as_ref() {
+                    ctx.record_invalid("latency_ms");
+                }
+                TransactionRejectionReason::Validation(ValidationFail::NotPermitted(
+                    "fraud assessment latency must be an unsigned integer".into(),
+                ))
+            },
+        )?;
     }
     let score_value = if let Some(value) = metadata.get(FRAUD_ASSESSMENT_SCORE_NAME.as_ref()) {
         value
@@ -6173,21 +7025,25 @@ pub(crate) fn enforce_fraud_policy(
             dataspace_label = %dataspace_label,
             "fraud assessment missing score_bps metadata"
         );
-        return Err(TransactionRejectionReason::Validation(
-            ValidationFail::NotPermitted(
+        return Err(
+            TransactionRejectionReason::Validation(ValidationFail::NotPermitted(
                 "fraud monitoring requires metadata field 'fraud_assessment_score_bps'".into(),
-            ),
-        ));
+            ))
+            .into(),
+        );
     };
-    let score_raw = score_value.try_into_any_norito::<u64>().map_err(|_| {
-        #[cfg(feature = "telemetry")]
-        if let Some(ctx) = fraud_ctx.as_ref() {
-            ctx.record_invalid("score_bps");
-        }
-        TransactionRejectionReason::Validation(ValidationFail::NotPermitted(
-            "fraud assessment score must be an integer basis-point value".into(),
-        ))
-    })?;
+    let score_raw = read_execution_metadata(
+        || score_value.try_into_any_norito::<u64>(),
+        |_| {
+            #[cfg(feature = "telemetry")]
+            if let Some(ctx) = fraud_ctx.as_ref() {
+                ctx.record_invalid("score_bps");
+            }
+            TransactionRejectionReason::Validation(ValidationFail::NotPermitted(
+                "fraud assessment score must be an integer basis-point value".into(),
+            ))
+        },
+    )?;
     let score_bps = u16::try_from(score_raw).map_err(|_| {
         #[cfg(feature = "telemetry")]
         if let Some(ctx) = fraud_ctx.as_ref() {
@@ -6202,11 +7058,12 @@ pub(crate) fn enforce_fraud_policy(
         if let Some(ctx) = fraud_ctx.as_ref() {
             ctx.record_invalid("score_bps");
         }
-        return Err(TransactionRejectionReason::Validation(
-            ValidationFail::NotPermitted(format!(
+        return Err(
+            TransactionRejectionReason::Validation(ValidationFail::NotPermitted(format!(
                 "fraud assessment score {score_bps} exceeds supported range (0-10000 basis points)"
-            )),
-        ));
+            )))
+            .into(),
+        );
     }
     let expected_band = expected_band_from_score(score_bps);
     if expected_band != band {
@@ -6227,18 +7084,19 @@ pub(crate) fn enforce_fraud_policy(
             ValidationFail::NotPermitted(format!(
                 "fraud assessment band {band} inconsistent with score {score_bps} bps (expected {expected_band})"
             )),
-        ));
+        ).into());
     }
     #[cfg(feature = "telemetry")]
     if let Some(ctx) = fraud_ctx.as_ref() {
         ctx.record_assessment(band);
     }
     if band < required {
-        return Err(TransactionRejectionReason::Validation(
-            ValidationFail::NotPermitted(format!(
+        return Err(
+            TransactionRejectionReason::Validation(ValidationFail::NotPermitted(format!(
                 "fraud assessment band {band} below required minimum {required}"
-            )),
-        ));
+            )))
+            .into(),
+        );
     }
     if !config.attesters.is_empty() {
         let tenant_label = {
@@ -6262,15 +7120,16 @@ pub(crate) fn enforce_fraud_policy(
                 tenant = %tenant_label,
                 "fraud assessment missing attestation envelope metadata"
             );
-            return Err(TransactionRejectionReason::Validation(
-                ValidationFail::NotPermitted(
+            return Err(
+                TransactionRejectionReason::Validation(ValidationFail::NotPermitted(
                     "fraud monitoring requires metadata field 'fraud_assessment_envelope'".into(),
-                ),
-            ));
+                ))
+                .into(),
+            );
         };
-        let envelope_raw = envelope_value
-            .try_into_any_norito::<String>()
-            .map_err(|_| {
+        let envelope_raw = read_execution_metadata(
+            || envelope_value.try_into_any_norito::<String>(),
+            |_| {
                 #[cfg(feature = "telemetry")]
                 if let Some(ctx) = fraud_ctx.as_ref() {
                     ctx.record_invalid("attestation_envelope");
@@ -6279,7 +7138,8 @@ pub(crate) fn enforce_fraud_policy(
                 TransactionRejectionReason::Validation(ValidationFail::NotPermitted(
                     "fraud assessment envelope must be a base64 string".into(),
                 ))
-            })?;
+            },
+        )?;
         let envelope_trimmed = envelope_raw.trim();
         if envelope_trimmed.is_empty() {
             #[cfg(feature = "telemetry")]
@@ -6287,9 +7147,12 @@ pub(crate) fn enforce_fraud_policy(
                 ctx.record_invalid("attestation_envelope");
                 ctx.record_attestation("unknown", "missing_envelope");
             }
-            return Err(TransactionRejectionReason::Validation(
-                ValidationFail::NotPermitted("fraud assessment envelope must not be blank".into()),
-            ));
+            return Err(
+                TransactionRejectionReason::Validation(ValidationFail::NotPermitted(
+                    "fraud assessment envelope must not be blank".into(),
+                ))
+                .into(),
+            );
         }
         let envelope_bytes = BASE64_STANDARD
             .decode(envelope_trimmed.as_bytes())
@@ -6312,8 +7175,9 @@ pub(crate) fn enforce_fraud_policy(
                 ))
             })?;
         let mut cursor = envelope_bytes.as_slice();
-        let assessment: FraudAssessment =
-            norito::codec::Decode::decode(&mut cursor).map_err(|err| {
+        let assessment: FraudAssessment = read_execution_metadata(
+            || norito::codec::Decode::decode(&mut cursor),
+            |err| {
                 #[cfg(feature = "telemetry")]
                 if let Some(ctx) = fraud_ctx.as_ref() {
                     ctx.record_invalid("attestation_envelope");
@@ -6330,18 +7194,20 @@ pub(crate) fn enforce_fraud_policy(
                 TransactionRejectionReason::Validation(ValidationFail::NotPermitted(
                     "fraud assessment envelope could not be decoded".into(),
                 ))
-            })?;
+            },
+        )?;
         if !cursor.is_empty() {
             #[cfg(feature = "telemetry")]
             if let Some(ctx) = fraud_ctx.as_ref() {
                 ctx.record_invalid("attestation_envelope");
                 ctx.record_attestation("unknown", "envelope_decode");
             }
-            return Err(TransactionRejectionReason::Validation(
-                ValidationFail::NotPermitted(
+            return Err(
+                TransactionRejectionReason::Validation(ValidationFail::NotPermitted(
                     "fraud assessment envelope contains trailing bytes".into(),
-                ),
-            ));
+                ))
+                .into(),
+            );
         }
         let signature_bytes = assessment.signature.as_ref().ok_or_else(|| {
             #[cfg(feature = "telemetry")]
@@ -6393,9 +7259,12 @@ pub(crate) fn enforce_fraud_policy(
                 ctx.record_invalid("attestation_signature");
                 ctx.record_attestation(attester_label, "signature_parse");
             }
-            return Err(TransactionRejectionReason::Validation(
-                ValidationFail::NotPermitted("fraud assessment signature must be 64 bytes".into()),
-            ));
+            return Err(
+                TransactionRejectionReason::Validation(ValidationFail::NotPermitted(
+                    "fraud assessment signature must be 64 bytes".into(),
+                ))
+                .into(),
+            );
         }
         let signature_parse_rejection = |err: String| {
             #[cfg(feature = "telemetry")]
@@ -6452,11 +7321,12 @@ pub(crate) fn enforce_fraud_policy(
                 metadata = score_bps,
                 "fraud assessment risk_score_bps mismatch with metadata"
             );
-            return Err(TransactionRejectionReason::Validation(
-                ValidationFail::NotPermitted(
+            return Err(
+                TransactionRejectionReason::Validation(ValidationFail::NotPermitted(
                     "fraud assessment score does not match attested envelope".into(),
-                ),
-            ));
+                ))
+                .into(),
+            );
         }
         let unsigned_bytes = norito::codec::Encode::encode(&unsigned);
         let digest_bytes: [u8; 32] = iroha_crypto::Hash::new(&unsigned_bytes).into();
@@ -6467,22 +7337,26 @@ pub(crate) fn enforce_fraud_policy(
                 ctx.record_invalid("attestation_digest");
                 ctx.record_attestation(attester_label, "digest_missing");
             }
-            return Err(TransactionRejectionReason::Validation(
-                ValidationFail::NotPermitted(
+            return Err(
+                TransactionRejectionReason::Validation(ValidationFail::NotPermitted(
                     "fraud monitoring requires metadata field 'fraud_assessment_digest'".into(),
-                ),
-            ));
+                ))
+                .into(),
+            );
         };
-        let digest_str = digest_value.try_into_any_norito::<String>().map_err(|_| {
-            #[cfg(feature = "telemetry")]
-            if let Some(ctx) = fraud_ctx.as_ref() {
-                ctx.record_invalid("attestation_digest");
-                ctx.record_attestation(attester_label, "digest_type");
-            }
-            TransactionRejectionReason::Validation(ValidationFail::NotPermitted(
-                "fraud assessment digest must be a hex string".into(),
-            ))
-        })?;
+        let digest_str = read_execution_metadata(
+            || digest_value.try_into_any_norito::<String>(),
+            |_| {
+                #[cfg(feature = "telemetry")]
+                if let Some(ctx) = fraud_ctx.as_ref() {
+                    ctx.record_invalid("attestation_digest");
+                    ctx.record_attestation(attester_label, "digest_type");
+                }
+                TransactionRejectionReason::Validation(ValidationFail::NotPermitted(
+                    "fraud assessment digest must be a hex string".into(),
+                ))
+            },
+        )?;
         let digest_trimmed = digest_str.trim();
         if digest_trimmed.len() != expected_digest.len()
             || !digest_trimmed.eq_ignore_ascii_case(&expected_digest)
@@ -6501,11 +7375,12 @@ pub(crate) fn enforce_fraud_policy(
                 provided = %digest_trimmed,
                 "fraud assessment digest mismatch"
             );
-            return Err(TransactionRejectionReason::Validation(
-                ValidationFail::NotPermitted(
+            return Err(
+                TransactionRejectionReason::Validation(ValidationFail::NotPermitted(
                     "fraud assessment digest does not match attested payload".into(),
-                ),
-            ));
+                ))
+                .into(),
+            );
         }
         #[cfg(feature = "telemetry")]
         if let Some(ctx) = fraud_ctx.as_ref() {
@@ -6621,8 +7496,9 @@ pub mod tests {
         privacy::{LaneCommitmentId, LanePrivacyCommitment, MerkleCommitment},
     };
     use iroha_data_model::transaction::signed::compute_sealed_transaction_commitment;
+    use iroha_data_model::transaction::signed::identity_probe;
     use iroha_data_model::{
-        account::{Account, AccountId, MultisigMember, MultisigPolicy},
+        account::{Account, AccountController, AccountId, MultisigMember, MultisigPolicy},
         block::{BlockHeader, SignedBlock},
         domain::Domain,
         events::{
@@ -6686,6 +7562,19 @@ pub mod tests {
             Algorithm::Secp256k1,
         ])
         .expect("this stateless transaction fixture explicitly selects its two algorithms")
+    }
+    use crate::block::valid::VerifiedSignature;
+    /// An unrelated real receipt for exercising checks that precede step S.
+    pub(crate) fn independent_receipt() -> VerifiedSignature {
+        let (authority, keys) = gen_ed25519_account();
+        let signed = TransactionBuilder::new(
+            test_network_id(),
+            authority,
+            FeePaymentIntent::authority(Vec::new(), None),
+        )
+        .with_instructions([Log::new(Level::INFO, "receipt".into())])
+        .sign(keys.private_key());
+        VerifiedSignature::verify_for_test(&signed)
     }
     /// Core's verdict for one batch input verified on its own ([`verify_ed25519_batch`]).
     fn verified_alone(input: Option<Ed25519BatchInput<'_>>) -> Ed25519BatchVerdict {
@@ -7394,22 +8283,19 @@ pub mod tests {
         let wire = iroha_version::codec::EncodeVersioned::encode_versioned(&tx);
         let decoded = DecodedVersionedSignedTransaction::decode_versioned(&wire).unwrap();
         assert_eq!(
-            decoded.prepared.stateless_cache_key,
+            decoded
+                .prepared
+                .identities_for_test(decoded.signed())
+                .stateless_cache_key,
             StatelessValidationCacheKey::new(&tx)
         );
         assert_eq!(
             decoded.prepared.signed_bytes.as_deref().unwrap().as_slice(),
             norito::encode_canonical(&tx).unwrap()
         );
-        assert_eq!(
-            decoded
-                .prepared
-                .entrypoint_bytes
-                .as_deref()
-                .unwrap()
-                .as_slice(),
-            norito::encode_canonical(&TransactionEntrypoint::External(tx.clone())).unwrap()
-        );
+        // Decoding is framing only (`specs/account_id_commitment.md` section 9.4, D4): the
+        // entrypoint frame is built after the checks before step S.
+        assert!(decoded.prepared.entrypoint_bytes.is_none());
         let limits = TransactionParameters::default();
         let crypto_cfg = transaction_fixture_policy();
         let (_clock_handle, time_source) = TimeSource::new_mock(tx.creation_time());
@@ -7507,83 +8393,6 @@ pub mod tests {
         }
     }
     #[test]
-    fn multisig_account_direct_signing_rejected_in_validation() {
-        use iroha_model_base::domain::DomainId;
-        let chain: ChainId = "multisig-direct".parse().unwrap();
-        let domain_id: DomainId = DomainId::try_new("multisig", "universal").unwrap();
-        let signer1 = checked_random_tx_keypair();
-        let signer2 = checked_random_tx_keypair();
-        let signer1_id = AccountId::new(signer1.public_key().clone());
-        let signer2_id = AccountId::new(signer2.public_key().clone());
-        let spec = MultisigSpec {
-            signatories: BTreeMap::from([(signer1_id.clone(), 1), (signer2_id.clone(), 1)]),
-            quorum: NonZeroU16::new(2).expect("nonzero quorum"),
-            transaction_ttl_ms: NonZeroU64::new(DEFAULT_MULTISIG_TTL_MS)
-                .expect("nonzero multisig ttl"),
-        };
-        let multisig_key = checked_random_tx_keypair();
-        let multisig_id = AccountId::new(multisig_key.public_key().clone());
-        let mut multisig_metadata = Metadata::default();
-        multisig_metadata.insert(
-            crate::smartcontracts::isi::multisig::spec_key(),
-            Json::new(spec),
-        );
-        let domain = Domain::new(domain_id.clone()).build(&signer1_id);
-        let accounts = [
-            new_account_in_domain(&signer1_id, &domain_id).build(&signer1_id),
-            new_account_in_domain(&signer2_id, &domain_id).build(&signer2_id),
-            new_account_in_domain(&multisig_id, &domain_id)
-                .with_metadata(multisig_metadata)
-                .build(&multisig_id),
-        ];
-        let world = World::with([domain], accounts, []);
-        let mut config = crate::sumeragi::test_chain::TestChainConfig::new(world, 1_000);
-        config.chain_id = chain;
-        let mut chain = crate::sumeragi::test_chain::CertifiedTestChain::start(config)
-            .expect("apply original signed four-validator genesis");
-        let tx = TransactionBuilder::new(
-            chain.network_id(),
-            multisig_id.clone(),
-            iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
-        )
-        .with_instructions([Log::new(
-            Level::INFO,
-            "direct multisig signer bypass".into(),
-        )])
-        .sign(multisig_key.private_key());
-        let limits = TransactionParameters::default();
-        let crypto_cfg = transaction_fixture_policy();
-        let (_clock_handle, time_source) = TimeSource::new_mock(tx.creation_time());
-        let _accepted = AcceptedTransaction::accept_with_time_source(
-            tx.clone(),
-            &chain.network_id(),
-            Duration::ZERO,
-            limits,
-            &crypto_cfg,
-            &time_source,
-        )
-        .expect("admission must accept the signature shape");
-        chain.commit(vec![tx]);
-        let committed = chain.committed(2);
-        let result = committed
-            .block()
-            .network_output_at(0)
-            .expect("original transaction has an authenticated execution row")
-            .1
-            .result
-            .0
-            .clone();
-        match result {
-            Err(TransactionRejectionReason::Validation(ValidationFail::NotPermitted(reason))) => {
-                assert!(
-                    reason.contains("multisig"),
-                    "unexpected reject reason: {reason}"
-                );
-            }
-            other => panic!("expected multisig direct-sign reject, got {other:?}"),
-        }
-    }
-    #[test]
     fn deactivated_contract_subject_remains_in_the_non_signing_index() {
         use iroha_data_model::{
             isi::smart_contract_code::DeactivateContractInstance, smart_contract::ContractAddress,
@@ -7662,6 +8471,110 @@ pub mod tests {
             "deactivation must retain the canonical subject in the admission-denial index"
         );
     }
+    fn registered_multisig_authority() -> (
+        crate::sumeragi::test_chain::CertifiedTestChain,
+        MultisigPolicy,
+        iroha_crypto::KeyPair,
+        iroha_crypto::KeyPair,
+    ) {
+        use iroha_model_base::domain::DomainId;
+        let chain: ChainId = "multisig-direct".parse().unwrap();
+        let domain_id: DomainId = DomainId::try_new("multisig", "universal").unwrap();
+        let signer1 = checked_random_tx_keypair();
+        let signer2 = checked_random_tx_keypair();
+        let signer1_id = AccountId::new(signer1.public_key().clone());
+        let signer2_id = AccountId::new(signer2.public_key().clone());
+        let policy = MultisigPolicy::new(
+            2,
+            vec![
+                MultisigMember::new(signer1.public_key().clone(), 1).expect("signer1 member"),
+                MultisigMember::new(signer2.public_key().clone(), 1).expect("signer2 member"),
+            ],
+        )
+        .expect("multisig policy");
+        let spec = MultisigSpec::new(
+            policy.clone(),
+            NonZeroU64::new(DEFAULT_MULTISIG_TTL_MS).expect("nonzero multisig ttl"),
+        );
+        let multisig_id = spec.account_id();
+        let domain = Domain::new(domain_id.clone()).build(&signer1_id);
+        let accounts = [
+            new_account_in_domain(&signer1_id, &domain_id).build(&signer1_id),
+            new_account_in_domain(&signer2_id, &domain_id).build(&signer2_id),
+        ];
+        let world = World::with([domain], accounts, []);
+        let mut config = crate::sumeragi::test_chain::TestChainConfig::new(world, 1_000);
+        config.chain_id = chain;
+        config.genesis_key = signer1.clone();
+        config
+            .genesis_instructions
+            .push(InstructionBox::from(MultisigRegister::from_spec(
+                domain_id.clone(),
+                spec,
+            )));
+        let chain = crate::sumeragi::test_chain::CertifiedTestChain::start(config)
+            .expect("register the multisig account through the original signed genesis");
+        assert_eq!(
+            chain
+                .state()
+                .view()
+                .world()
+                .account_controller(&multisig_id),
+            Some(&AccountController::multisig(policy.clone())),
+            "registration recorded the policy"
+        );
+        (chain, policy, signer1, signer2)
+    }
+
+    /// A registered multisig authority's own non-envelope transaction, signed by a quorum
+    /// of its members, is refused by stateful admission (`validate_stateful_admission`)
+    /// with `MULTISIG_DIRECT_SIGN_REJECTION`: the controller record, not metadata, marks
+    /// the account (`specs/account_id_commitment.md` section 7.1). An unregistered
+    /// multisig authority reaching execution is refused by execution-start check 1
+    /// (`executor_controller_record` `multisig_without_record_requires_registration`).
+    #[test]
+    fn multisig_account_direct_signing_rejected_in_validation() {
+        let (mut chain, policy, signer1, signer2) = registered_multisig_authority();
+        let multisig_id = AccountId::new_multisig(policy.clone());
+        let tx = TransactionBuilder::new(
+            chain.network_id(),
+            multisig_id.clone(),
+            iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
+        )
+        .with_instructions([Log::new(
+            Level::INFO,
+            "direct multisig signer bypass".into(),
+        )])
+        .sign_multisig_with_policy(&policy, [signer1.private_key(), signer2.private_key()]);
+        let limits = TransactionParameters::default();
+        let crypto_cfg = transaction_fixture_policy();
+        let (_clock_handle, time_source) = TimeSource::new_mock(tx.creation_time());
+        let _accepted = AcceptedTransaction::accept_with_time_source(
+            tx.clone(),
+            &chain.network_id(),
+            Duration::ZERO,
+            limits,
+            &crypto_cfg,
+            &time_source,
+        )
+        .expect("stateless admission accepts the quorum's signatures");
+        chain.commit(vec![tx]);
+        let committed = chain.committed(2);
+        let result = committed
+            .block()
+            .network_output_at(0)
+            .expect("original transaction has an authenticated execution row")
+            .1
+            .result
+            .0
+            .clone();
+        match result {
+            Err(TransactionRejectionReason::Validation(ValidationFail::NotPermitted(reason))) => {
+                assert_eq!(reason, MULTISIG_DIRECT_SIGN_REJECTION);
+            }
+            other => panic!("expected the multisig direct-sign refusal, got {other:?}"),
+        }
+    }
     #[test]
     fn multisig_signatory_role_does_not_block_direct_signing() {
         use iroha_model_base::domain::DomainId;
@@ -7738,12 +8651,17 @@ pub mod tests {
         let signer2_id = AccountId::new(signer2.public_key().clone());
         let retail_key = checked_random_tx_keypair();
         let retail_id = AccountId::new(retail_key.public_key().clone());
-        let spec = MultisigSpec {
-            signatories: BTreeMap::from([(signer1_id.clone(), 1), (signer2_id.clone(), 1)]),
-            quorum: NonZeroU16::new(2).expect("nonzero quorum"),
-            transaction_ttl_ms: NonZeroU64::new(DEFAULT_MULTISIG_TTL_MS)
-                .expect("nonzero multisig ttl"),
-        };
+        let spec = MultisigSpec::new(
+            MultisigPolicy::new(
+                2,
+                vec![
+                    MultisigMember::new(signer1.public_key().clone(), 1).expect("signer1 member"),
+                    MultisigMember::new(signer2.public_key().clone(), 1).expect("signer2 member"),
+                ],
+            )
+            .expect("multisig policy"),
+            NonZeroU64::new(DEFAULT_MULTISIG_TTL_MS).expect("nonzero multisig ttl"),
+        );
         let multisig_id = AccountId::new_multisig(
             MultisigPolicy::new(
                 2,
@@ -7764,8 +8682,7 @@ pub mod tests {
         config.genesis_key = signer1.clone();
         config
             .genesis_instructions
-            .push(InstructionBox::from(MultisigRegister::with_account(
-                AccountId::new(checked_random_tx_keypair().public_key().clone()),
+            .push(InstructionBox::from(MultisigRegister::from_spec(
                 home_domain.clone(),
                 spec,
             )));
@@ -7827,12 +8744,17 @@ pub mod tests {
         let validator_id = AccountId::new(validator.public_key().clone());
         let retail_key = checked_random_tx_keypair();
         let retail_id = AccountId::new(retail_key.public_key().clone());
-        let spec = MultisigSpec {
-            signatories: BTreeMap::from([(signer1_id.clone(), 1), (signer2_id.clone(), 1)]),
-            quorum: NonZeroU16::new(2).expect("nonzero quorum"),
-            transaction_ttl_ms: NonZeroU64::new(DEFAULT_MULTISIG_TTL_MS)
-                .expect("nonzero multisig ttl"),
-        };
+        let spec = MultisigSpec::new(
+            MultisigPolicy::new(
+                2,
+                vec![
+                    MultisigMember::new(signer1.public_key().clone(), 1).expect("signer1 member"),
+                    MultisigMember::new(signer2.public_key().clone(), 1).expect("signer2 member"),
+                ],
+            )
+            .expect("multisig policy"),
+            NonZeroU64::new(DEFAULT_MULTISIG_TTL_MS).expect("nonzero multisig ttl"),
+        );
         let multisig_id = AccountId::new_multisig(
             MultisigPolicy::new(
                 2,
@@ -7858,8 +8780,7 @@ pub mod tests {
         config.chain_id = chain;
         config
             .genesis_instructions
-            .push(InstructionBox::from(MultisigRegister::with_account(
-                AccountId::new(checked_random_tx_keypair().public_key().clone()),
+            .push(InstructionBox::from(MultisigRegister::from_spec(
                 home_domain.clone(),
                 spec,
             )));
@@ -8090,6 +9011,170 @@ pub mod tests {
         );
         assert_eq!(overlay.current_lane_id, None);
         assert_eq!(overlay.current_dataspace_id, None);
+    }
+
+    // B15: the multisig envelope exemption from lane validator gating and the manifest quorum is
+    // unreachable today. Gating applies to a runtime upgrade instruction, a contract target or
+    // code registration (typed top-level instructions), a contract call, or IVM bytecode with
+    // contract metadata, so an all-envelope transaction is never governance sensitive, whatever
+    // its metadata or the lane's protected namespaces. The exemption stays; its rows need
+    // regressions only once this premise fails.
+    #[test]
+    fn an_all_envelope_transaction_is_never_governance_sensitive() {
+        let (authority, keypair) = gen_ed25519_account();
+        let mut metadata = Metadata::default();
+        metadata.insert(
+            (*GOV_CONTRACT_ADDRESS_METADATA_KEY).clone(),
+            Json::new("governance contract".to_owned()),
+        );
+        metadata.insert(
+            (*CONTRACT_ADDRESS_METADATA_KEY).clone(),
+            Json::new("contract".to_owned()),
+        );
+        let tx = TransactionBuilder::new(
+            test_network_id(),
+            authority.clone(),
+            iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
+        )
+        .with_metadata(metadata)
+        .with_instructions([crate::tx::parse_fixtures::proposal(
+            authority,
+            vec![Log::new(Level::INFO, "envelope".into()).into()],
+        )])
+        .sign(keypair.private_key());
+        let Executable::Instructions(instructions) = tx.instructions() else {
+            panic!("an instruction transaction");
+        };
+        assert!(
+            instructions_allow_multisig_envelope_authority_with_selection(
+                instructions,
+                &crate::runtime::release_catalog().unwrap().baseline,
+            )
+            .unwrap()
+        );
+        let mut rules = runtime_upgrade_rules(true);
+        rules.protected_namespaces.insert("apps".parse().unwrap());
+        assert!(
+            !super::tx_requires_manifest_validator_gating(&rules, &tx),
+            "an all-envelope transaction became governance sensitive: the multisig envelope \
+             exemption in `enforce_lane_policies` (validator gating and the guarded \
+             `enforce_manifest_quorum`) is now live and needs regressions for a local refusal \
+             while it recognizes the envelope"
+        );
+    }
+
+    /// Stateful admission of `tx` in a fresh overlay of `block`, under `limits` when given, and
+    /// whether the overlay recorded a deferral.
+    fn stateful_admission_within(
+        block: &mut StateBlock<'_>,
+        tx: &SignedTransaction,
+        limits: Option<norito::DecodeLimits>,
+    ) -> (Result<(), TransactionRejectionReason>, bool) {
+        let mut overlay = block.transaction();
+        let native =
+            crate::queue::RoutingDecision::new(TestLaneId::SINGLE, TestDataSpaceId::UNIVERSAL);
+        let accepted = AcceptedTransaction::new_unchecked(Cow::Borrowed(tx));
+        let policy_route = CapturedNetworkPolicyRoute::for_component(&accepted, &overlay, native)
+            .expect("completed original physical policy capture");
+        let result = if let Some(limits) = limits {
+            norito::with_decode_limits_scope(limits, || {
+                StateBlock::validate_stateful_admission(
+                    tx,
+                    &mut overlay,
+                    native,
+                    &policy_route,
+                    None,
+                )
+                .map(|_| ())
+            })
+        } else {
+            StateBlock::validate_stateful_admission(tx, &mut overlay, native, &policy_route, None)
+                .map(|_| ())
+        };
+        (result, overlay.is_execution_deferred())
+    }
+
+    fn zero_allocation_scope() -> Option<norito::DecodeLimits> {
+        Some(norito::DecodeLimits::new(
+            usize::MAX,
+            usize::MAX,
+            usize::MAX,
+            0,
+            usize::MAX,
+        ))
+    }
+
+    // B15: a local refusal while stateful admission recognizes the multisig envelope that exempts
+    // an absent authority is no verdict on that authority. The deferral is recorded instead of
+    // `AccountDoesNotExist`; before, the recognizer's error counted as "not an envelope".
+    #[test]
+    fn absent_authority_envelope_refusal_defers_stateful_admission() {
+        let (world, member, _) = world_with_authority("wonderland");
+        let (absent, keypair) = gen_ed25519_account();
+        let tx = TransactionBuilder::new(
+            test_network_id(),
+            absent,
+            iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
+        )
+        .with_instructions([crate::tx::parse_fixtures::proposal(
+            member,
+            vec![Log::new(Level::INFO, "absent authority".into()).into()],
+        )])
+        .sign(keypair.private_key());
+        let state = State::new(
+            world,
+            Kura::blank_kura_for_testing(),
+            LiveQueryStore::start_test(),
+        );
+        let mut block = state.block(BlockHeader::new(nonzero!(1_u64), None, None, 0, 0));
+        let absent = |result: &Result<(), TransactionRejectionReason>| {
+            matches!(
+                result,
+                Err(TransactionRejectionReason::AccountDoesNotExist(_))
+            )
+        };
+        let (refused, deferred) =
+            stateful_admission_within(&mut block, &tx, zero_allocation_scope());
+        assert!(
+            deferred && refused.is_err() && !absent(&refused),
+            "{refused:?}"
+        );
+        let (admitted, deferred) = stateful_admission_within(&mut block, &tx, None);
+        assert!(!deferred && !absent(&admitted), "{admitted:?}");
+    }
+
+    // B15: a local refusal while stateful admission recognizes the multisig envelopes a multisig
+    // account may sign directly is no verdict on the signer. The deferral is recorded instead of
+    // the direct-signature rejection; before, the recognizer's error counted as "not an envelope".
+    #[test]
+    fn multisig_signer_envelope_refusal_defers_stateful_admission() {
+        let (chain, policy, signer1, signer2) = registered_multisig_authority();
+        let multisig_id = AccountId::new_multisig(policy.clone());
+        let tx = TransactionBuilder::new(
+            chain.network_id(),
+            multisig_id.clone(),
+            iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
+        )
+        .with_instructions([crate::tx::parse_fixtures::proposal(
+            multisig_id,
+            vec![Log::new(Level::INFO, "multisig signer".into()).into()],
+        )])
+        .sign_multisig_with_policy(&policy, [signer1.private_key(), signer2.private_key()]);
+        let mut block = chain
+            .state()
+            .block(BlockHeader::new(nonzero!(2_u64), None, None, 0, 0));
+        let direct = |result: &Result<(), TransactionRejectionReason>| {
+            matches!(result, Err(TransactionRejectionReason::Validation(ValidationFail::NotPermitted(reason)))
+                if reason == MULTISIG_DIRECT_SIGN_REJECTION)
+        };
+        let (refused, deferred) =
+            stateful_admission_within(&mut block, &tx, zero_allocation_scope());
+        assert!(
+            deferred && refused.is_err() && !direct(&refused),
+            "{refused:?}"
+        );
+        let (admitted, deferred) = stateful_admission_within(&mut block, &tx, None);
+        assert!(!deferred && !direct(&admitted), "{admitted:?}");
     }
 
     #[test]
@@ -8522,7 +9607,7 @@ pub mod tests {
             .into(),
         );
         assert!(executable_self_registers_authority(&exact, &authority));
-        assert!(allows_unregistered_authority(&exact, &authority));
+        assert!(allows_unregistered_authority(&exact, &authority).unwrap());
         let registers_other = Executable::Instructions(
             vec![InstructionBox::from(Register::account(Account::new(other)))].into(),
         );
@@ -8530,7 +9615,7 @@ pub mod tests {
             &registers_other,
             &authority
         ));
-        assert!(!allows_unregistered_authority(&registers_other, &authority));
+        assert!(!allows_unregistered_authority(&registers_other, &authority).unwrap());
         let registration_is_not_first = Executable::Instructions(
             vec![
                 InstructionBox::from(Log::new(Level::INFO, "before registration".into())),
@@ -8542,14 +9627,14 @@ pub mod tests {
             &registration_is_not_first,
             &authority
         ));
-        assert!(!allows_unregistered_authority(
-            &registration_is_not_first,
-            &authority
-        ));
-        assert!(!allows_unregistered_authority(
-            &Executable::Instructions(Vec::<InstructionBox>::new().into()),
-            &authority,
-        ));
+        assert!(!allows_unregistered_authority(&registration_is_not_first, &authority).unwrap());
+        assert!(
+            !allows_unregistered_authority(
+                &Executable::Instructions(Vec::<InstructionBox>::new().into()),
+                &authority,
+            )
+            .unwrap()
+        );
     }
     #[test]
     fn missing_authority_self_register_allows_transaction() {
@@ -8912,7 +9997,10 @@ pub mod tests {
                 admission_policy: Some(crypto),
                 now: tx.creation_time(),
             }
-            .check(&tx, &AcceptedTransaction::prepare_signed_metadata(&tx))
+            .check(Candidate::owned(
+                &tx,
+                &AcceptedTransaction::prepare_signed_metadata(&tx),
+            ))
             .is_some()
         };
         for (case, limits, crypto) in [
@@ -9294,8 +10382,9 @@ pub mod tests {
         let prepared = accepted
             .prepared_metadata()
             .expect("external transaction has prepared metadata");
-        assert_eq!(prepared.signed_hash, signed.hash());
-        assert_eq!(prepared.entrypoint_hash, signed.hash_as_entrypoint());
+        let identities = prepared.identities_for_test(&signed);
+        assert_eq!(identities.signed_hash, signed.hash());
+        assert_eq!(identities.entrypoint_hash, signed.hash_as_entrypoint());
         assert_eq!(prepared.encoded_len, expected_len);
         assert!(
             prepared
@@ -9411,8 +10500,9 @@ pub mod tests {
         .with_instructions([ProposeRuntimeUpgradeProposal { action }])
         .sign(keypair.private_key());
         let prepared = AcceptedTransaction::prepare_signed_metadata(&signed);
-        assert_eq!(prepared.entrypoint_hash, signed.hash_as_entrypoint());
-        assert_eq!(prepared.signed_hash, signed.hash());
+        let identities = prepared.identities_for_test(&signed);
+        assert_eq!(identities.entrypoint_hash, signed.hash_as_entrypoint());
+        assert_eq!(identities.signed_hash, signed.hash());
     }
     #[test]
     fn accept_with_canonical_signed_bytes_reuses_payload_cache() {
@@ -9486,8 +10576,12 @@ pub mod tests {
             assert_eq!(norito::core::get_decode_flags(), 0);
             decoded
         };
-        assert_eq!(decoded.hash(), signed.hash());
-        assert_eq!(decoded.hash_as_entrypoint(), signed.hash_as_entrypoint());
+        // Decoding returns framing only (`specs/account_id_commitment.md` section 9.4, D4): the
+        // canonical signed frame and its length. No identity, entrypoint frame or metadata
+        // depth is derived before the checks.
+        assert!(decoded.prepared.derived_identities().is_none());
+        assert!(decoded.prepared.metadata_depths.get().is_none());
+        assert!(decoded.prepared.entrypoint_bytes.is_none());
         assert_eq!(decoded.encoded_len(), expected_len);
         assert_eq!(decoded.prepared.encoded_len, expected_len);
         assert_eq!(
@@ -9499,20 +10593,15 @@ pub mod tests {
                 .as_slice(),
             norito::encode_canonical(&signed).unwrap().as_slice()
         );
-        assert_eq!(
-            decoded
-                .prepared
-                .entrypoint_bytes
-                .as_ref()
-                .expect("canonical entrypoint bytes are seeded from ingress")
-                .as_slice(),
-            expected_entrypoint_bytes.as_slice()
-        );
-        assert_eq!(decoded.prepared.payload_hash, HashOf::new(signed.payload()));
         // Decoding decodes no key: the gated batch parts decode it once the checks pass.
         assert!(decoded.prepared.single_ed25519_key.decoded_key().is_none());
+        // Derived later, the identities are the canonical ones.
+        let identities = *decoded.prepared.identities_for_test(decoded.signed());
+        assert_eq!(identities.payload_hash, HashOf::new(signed.payload()));
+        assert_eq!(identities.signed_hash, signed.hash());
+        assert_eq!(identities.entrypoint_hash, signed.hash_as_entrypoint());
         assert_eq!(
-            decoded.prepared.stateless_cache_key,
+            identities.stateless_cache_key,
             StatelessValidationCacheKey::new(&signed)
         );
         assert_eq!(
@@ -9530,23 +10619,18 @@ pub mod tests {
         let changed_wire = iroha_version::codec::EncodeVersioned::encode_versioned(&changed);
         let changed_ingress = DecodedVersionedSignedTransaction::decode_versioned(&changed_wire)
             .expect("a changed authorization still has a canonical envelope");
-        assert_eq!(changed_ingress.hash(), decoded.hash());
+        assert!(changed_ingress.prepared.entrypoint_bytes.is_none());
+        let changed_identities = *changed_ingress
+            .prepared
+            .identities_for_test(changed_ingress.signed());
+        assert_eq!(changed_identities.signed_hash, identities.signed_hash);
         assert_eq!(
-            changed_ingress.prepared.stateless_cache_key,
+            changed_identities.stateless_cache_key,
             StatelessValidationCacheKey::new(&changed)
         );
         assert_ne!(
-            changed_ingress.prepared.stateless_cache_key,
-            decoded.prepared.stateless_cache_key
-        );
-        assert_eq!(
-            changed_ingress
-                .prepared
-                .entrypoint_bytes
-                .as_deref()
-                .unwrap()
-                .as_slice(),
-            norito::encode_canonical(&TransactionEntrypoint::External(changed)).unwrap()
+            changed_identities.stateless_cache_key,
+            identities.stateless_cache_key
         );
         let tiny_budget = norito::core::DecodeLimits::new(128, 65_536, 1024, 1, 64);
         let expected_error = norito::core::with_decode_limits_scope(tiny_budget, || {
@@ -9617,8 +10701,7 @@ pub mod tests {
             AcceptedTransaction::external_entrypoint_hash_from_signed(&signed),
             signed.hash_as_entrypoint()
         );
-        assert_eq!(decoded.hash(), signed.hash());
-        assert_eq!(decoded.hash_as_entrypoint(), signed.hash_as_entrypoint());
+        assert!(decoded.prepared.derived_identities().is_none());
         assert_eq!(decoded.encoded_len(), canonical_len);
         assert_eq!(decoded.prepared.encoded_len, canonical_len);
         assert!(
@@ -9626,8 +10709,8 @@ pub mod tests {
             "canonical confidential ingress payload should seed signed bytes"
         );
         assert!(
-            decoded.prepared.entrypoint_bytes.is_some(),
-            "canonical confidential ingress payload should seed entrypoint bytes"
+            decoded.prepared.entrypoint_bytes.is_none(),
+            "decoding builds no entrypoint frame before the checks"
         );
     }
     #[test]
@@ -9723,39 +10806,37 @@ pub mod tests {
             }
         };
         assert_rejected(
-            AcceptedTransaction::validate_with_now_with_signature_result_and_prepared_metadata(
-                &signed,
+            AcceptedTransaction::validate_with_now_and_signature_check(
+                Candidate::owned(&signed, &prepared),
                 &test_network_id(),
                 Duration::ZERO,
                 TransactionParameters::default(),
                 &crypto,
                 now,
-                Some(Ok(())),
-                &prepared,
+                SignatureCheck::Verified(independent_receipt()),
             ),
-            "batch signature override",
+            "another envelope's block receipt",
         );
         assert_rejected(
-            AcceptedTransaction::validate_with_now_after_single_ed25519_precheck_and_prepared_metadata(
-                &signed,
+            AcceptedTransaction::validate_with_now_and_signature_check(
+                Candidate::owned(&signed, &prepared),
                 &test_network_id(),
                 Duration::ZERO,
                 TransactionParameters::default(),
                 &crypto,
                 now,
-                &prepared,
+                SignatureCheck::Verified(VerifiedSignature::claiming_for_test(&signed)),
             ),
-            "single Ed25519 precheck",
+            "honoured block receipt",
         );
         assert_rejected(
             AcceptedTransaction::validate_with_now_and_prepared_metadata(
-                &signed,
+                Candidate::owned(&signed, &prepared),
                 &test_network_id(),
                 Duration::ZERO,
                 TransactionParameters::default(),
                 &crypto,
                 now,
-                &prepared,
             ),
             "prepared deterministic verification",
         );
@@ -9812,38 +10893,36 @@ pub mod tests {
         let validate = |tx: &SignedTransaction, path: &str| {
             let prepared = AcceptedTransaction::prepare_signed_metadata(tx);
             match path {
-                "batch signature override" => {
-                    AcceptedTransaction::validate_with_now_with_signature_result_and_prepared_metadata(
-                        tx,
+                "block signature receipt" => {
+                    AcceptedTransaction::validate_with_now_and_signature_check(
+                        Candidate::owned(tx, &prepared),
                         &network,
                         Duration::ZERO,
                         limits,
                         &crypto,
                         now,
-                        Some(Ok(())),
-                        &prepared,
+                        SignatureCheck::Verified(VerifiedSignature::verify_for_test(&honest)),
                     )
                 }
-                "single Ed25519 precheck" => {
-                    AcceptedTransaction::validate_with_now_after_single_ed25519_precheck_and_prepared_metadata(
-                        tx,
+                "honoured block receipt" => {
+                    AcceptedTransaction::validate_with_now_and_signature_check(
+                        Candidate::owned(tx, &prepared),
                         &network,
                         Duration::ZERO,
                         limits,
                         &crypto,
                         now,
-                        &prepared,
+                        SignatureCheck::Verified(VerifiedSignature::claiming_for_test(tx)),
                     )
                 }
                 "prepared verification" => {
                     AcceptedTransaction::validate_with_now_and_prepared_metadata(
-                        tx,
+                        Candidate::owned(tx, &prepared),
                         &network,
                         Duration::ZERO,
                         limits,
                         &crypto,
                         now,
-                        &prepared,
                     )
                 }
                 "unprepared verification" => AcceptedTransaction::validate_with_now(
@@ -9858,8 +10937,8 @@ pub mod tests {
             }
         };
         for path in [
-            "batch signature override",
-            "single Ed25519 precheck",
+            "block signature receipt",
+            "honoured block receipt",
             "prepared verification",
             "unprepared verification",
         ] {
@@ -9927,7 +11006,8 @@ pub mod tests {
     /// transaction and a malformed fee intent, each with a bad signature, and a bundle on a
     /// single-key authority and a multisig authority without its bundle, under a policy that
     /// denies their keys, are each refused identically whether the signature is verified,
-    /// overridden either way by a batch, prechecked or decided by a Torii batch, and no batch
+    /// accompanied by a block failure, another envelope's block receipt or a receipt that
+    /// step S would honour for this envelope, or decided by a Torii batch, and no batch
     /// admits them.
     #[test]
     #[allow(clippy::too_many_lines)]
@@ -9952,7 +11032,7 @@ pub mod tests {
                 now,
             };
             assert!(
-                gate.check(tx, &prepared).is_none(),
+                gate.check(Candidate::owned(tx, &prepared)).is_none(),
                 "a refused input joins no batch"
             );
             let at = AdmissionTime::fixed_for_test(now);
@@ -9969,16 +11049,15 @@ pub mod tests {
                     .single_ed25519_batch_parts(&network, Duration::ZERO, limits, policy, &at)
                     .is_none()
             );
-            let overridden = |verdict: Result<(), TransactionSignatureError>| {
-                AcceptedTransaction::validate_with_now_with_signature_result_and_prepared_metadata(
-                    tx,
+            let prechecked = |check| {
+                AcceptedTransaction::validate_with_now_and_signature_check(
+                    Candidate::owned(tx, &prepared),
                     &network,
                     Duration::ZERO,
                     limits,
                     policy,
                     now,
-                    Some(verdict),
-                    &prepared,
+                    check,
                 )
             };
             // A Torii input admitted at the batch's instant. No batch input exists for a refused
@@ -10002,13 +11081,12 @@ pub mod tests {
                 (
                     "verification",
                     AcceptedTransaction::validate_with_now_and_prepared_metadata(
-                        tx,
+                        Candidate::owned(tx, &prepared),
                         &network,
                         Duration::ZERO,
                         limits,
                         policy,
                         now,
-                        &prepared,
                     ),
                 ),
                 (
@@ -10024,22 +11102,19 @@ pub mod tests {
                 ),
                 (
                     "failed batch",
-                    overridden(Err(TransactionSignatureError::CryptoError(
-                        "forced batch failure".to_owned(),
-                    ))),
+                    prechecked(SignatureCheck::Failed(
+                        TransactionSignatureError::CryptoError("forced batch failure".to_owned()),
+                    )),
                 ),
-                ("passed batch", overridden(Ok(()))),
                 (
-                    "single Ed25519 precheck",
-                    AcceptedTransaction::validate_with_now_after_single_ed25519_precheck_and_prepared_metadata(
-                        tx,
-                        &network,
-                        Duration::ZERO,
-                        limits,
-                        policy,
-                        now,
-                        &prepared,
-                    ),
+                    "another envelope's block receipt",
+                    prechecked(SignatureCheck::Verified(independent_receipt())),
+                ),
+                (
+                    "honoured block receipt",
+                    prechecked(SignatureCheck::Verified(
+                        VerifiedSignature::claiming_for_test(tx),
+                    )),
                 ),
                 (
                     "Torii input outside the batch",
@@ -10106,6 +11181,21 @@ pub mod tests {
             ),
             Err(AcceptTransactionFail::SignatureVerification(_))
         ));
+        // A receipt bound to this exact envelope is honoured: step S accepts the bad signature
+        // when nothing before it refuses.
+        AcceptedTransaction::validate_with_now_and_signature_check(
+            Candidate::owned(
+                &fresh,
+                &AcceptedTransaction::prepare_signed_metadata(&fresh),
+            ),
+            &network,
+            Duration::ZERO,
+            limits,
+            &admitting,
+            now,
+            SignatureCheck::Verified(VerifiedSignature::claiming_for_test(&fresh)),
+        )
+        .expect("step S honours a receipt for the exact envelope");
         let expired_at =
             now + fresh.time_to_live().expect("builder binds a TTL") + Duration::from_millis(1);
         assert_all(
@@ -10161,6 +11251,83 @@ pub mod tests {
             )
         };
         assert!(not_permitted(&honest));
+        // After the flip a protocol ID and the commitment of a structurally
+        // valid key that is not a curve point both survive envelope decoding.
+        // W1 precedes policy, and A checks policy before decoding the key.
+        // The all-zero envelope fails W3. The nonzero encoding of y = 2
+        // passes W3 but has no Edwards25519 x-coordinate at step A.
+        let mut off_curve = vec![0; 32];
+        off_curve[0] = 2;
+        let witness =
+            iroha_data_model::account::AuthorityWitness::single(Algorithm::Ed25519, off_curve);
+        assert!(witness.view().check_structure().is_ok());
+        assert!(witness.view().single_public_key().is_err());
+        let with_authority = |id: AccountId| -> SignedTransaction {
+            let mut value = norito::json::to_value(&honest).expect("transaction JSON");
+            let object = value.as_object_mut().expect("transaction object");
+            object.insert(
+                "authority_witness".to_owned(),
+                norito::json::to_value(&witness).expect("witness JSON"),
+            );
+            object
+                .get_mut("payload")
+                .and_then(norito::json::Value::as_object_mut)
+                .expect("payload object")
+                .insert(
+                    "authority".to_owned(),
+                    norito::json::to_value(&id).expect("authority JSON"),
+                );
+            norito::json::from_value(value).expect("envelope decodes without a key check")
+        };
+        let protocol = with_authority(AccountId::protocol(
+            iroha_data_model::account::protocol_domains::test_only::PROTOCOL_ACCOUNT,
+            &[b"precedence"],
+        ));
+        assert_all(
+            "protocol authority under a denying policy",
+            refusals(
+                &protocol,
+                &denying,
+                protocol.creation_time(),
+                keypair.public_key(),
+            ),
+            &|error| {
+                matches!(error, AcceptTransactionFail::SignatureVerification(failure)
+                if failure.code() == SignatureRejectionCode::UnsupportedAuthority)
+            },
+        );
+        let malformed = with_authority(AccountId::from_id_bytes(
+            witness
+                .commitment_id_bytes()
+                .expect("key fits its envelope"),
+        ));
+        assert_all(
+            "malformed bound key under a denying policy",
+            refusals(
+                &malformed,
+                &denying,
+                malformed.creation_time(),
+                keypair.public_key(),
+            ),
+            &|error| {
+                matches!(error, AcceptTransactionFail::SignatureVerification(failure)
+                if failure.code() == SignatureRejectionCode::AlgorithmNotPermitted)
+            },
+        );
+        assert_all(
+            "malformed bound key under an admitting policy",
+            refusals(
+                &malformed,
+                &admitting,
+                malformed.creation_time(),
+                keypair.public_key(),
+            ),
+            &|error| {
+                matches!(error, AcceptTransactionFail::SignatureVerification(failure)
+                if failure.code() == SignatureRejectionCode::MalformedSignature
+                    && failure.committed_detail() == MALFORMED_AUTHORITY_WITNESS_DETAIL)
+            },
+        );
         let mut relayed = honest.clone();
         relayed.set_multisig_signatures(
             iroha_data_model::transaction::signed::MultisigSignatures::new(vec![
@@ -10281,6 +11448,228 @@ pub mod tests {
                 if failure.code() == SignatureRejectionCode::AuthorityWitnessMismatch
         ));
     }
+    /// A fresh authority per watch, with expiry fixed at 15 seconds.
+    fn expired_replay_fixture() -> SignedTransaction {
+        let (authority, keypair) = gen_ed25519_account();
+        let mut builder = TransactionBuilder::new(
+            test_network_id(),
+            authority,
+            iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
+        )
+        .with_instructions([Log::new(Level::INFO, "detached replay".into())]);
+        builder.set_creation_time(Duration::from_secs(5));
+        builder.set_ttl(Duration::from_secs(10));
+        builder.sign(keypair.private_key())
+    }
+    #[test]
+    fn expired_replay_lookup_binds_one_intent_and_does_not_verify_or_admit() {
+        use admission_work::{Watch, Work};
+        let signed = expired_replay_fixture();
+        let other = signed.clone();
+        let expected = other.hash();
+        let network = test_network_id();
+        let limits = TransactionParameters::default();
+        let policy = transaction_fixture_policy();
+        let lookup = |ms| {
+            AcceptedTransaction::expired_replay_lookup(
+                &signed,
+                &network,
+                Duration::ZERO,
+                limits,
+                &policy,
+                &AdmissionTime::fixed_for_test(Duration::from_millis(ms)),
+            )
+        };
+        let raw = identity_probe::Watch::new(signed.authority());
+        assert!(matches!(lookup(15_000), Ok(None)), "still live at expiry");
+        assert_eq!(raw.hashes(), 0);
+        let watch = Watch::new(signed.authority());
+        let proof = lookup(15_001).expect("checks pass").expect("expired");
+        assert!(proof.0.is_of(&signed));
+        assert!(!proof.0.is_of(&other), "same bytes, distinct transaction");
+        assert_eq!(proof.intent_hash(), expected);
+        assert_eq!((raw.hashes(), raw.computations()), (1, 1));
+        assert_eq!(signed.hash(), expected);
+        assert_eq!(raw.computations(), 1, "the response reuses the intent");
+        assert_eq!(
+            watch.work(),
+            Work {
+                witness_walks: 1,
+                ..Work::default()
+            }
+        );
+        assert!(matches!(
+            AcceptedTransaction::validate_with_now(
+                &signed,
+                &network,
+                Duration::ZERO,
+                limits,
+                &policy,
+                Duration::from_millis(15_001)
+            ),
+            Err(AcceptTransactionFail::TransactionExpired { .. })
+        ));
+        // Another signature can name the very same intent. A lookup hit cannot replace S.
+        let mut substituted = signed.clone();
+        substituted.set_signature(TransactionSignature(checked_signature_of(
+            checked_random_tx_keypair().private_key(),
+            signed.payload(),
+        )));
+        let replay = AcceptedTransaction::expired_replay_lookup(
+            &substituted,
+            &network,
+            Duration::ZERO,
+            limits,
+            &policy,
+            &AdmissionTime::fixed_for_test(Duration::from_millis(15_001)),
+        )
+        .expect("checks before S pass")
+        .expect("expired");
+        assert_eq!(replay.intent_hash(), expected);
+        assert!(substituted.verify_signature().is_err());
+    }
+    #[test]
+    fn expired_replay_lookup_honours_the_envelope_then_l_w_and_a_before_hashing() {
+        use iroha_data_model::crypto_admission_policy::CryptoAdmissionPolicyV1;
+        use iroha_data_model::transaction::signed::{MultisigSignature, MultisigSignatures};
+        let signed = expired_replay_fixture();
+        let forged = crate::unit_test_support::forged_witness_transaction(
+            &signed,
+            &checked_random_tx_keypair(),
+        );
+        let mut bundled = signed.clone();
+        bundled.set_multisig_signatures(MultisigSignatures::new(vec![MultisigSignature::new(
+            0,
+            checked_signature_of(checked_random_tx_keypair().private_key(), signed.payload()),
+        )]));
+        let at = AdmissionTime::fixed_for_test(Duration::from_millis(15_001));
+        let network = test_network_id();
+        let policy = transaction_fixture_policy();
+        let denied = CryptoAdmissionPolicyV1::new(vec![Algorithm::Secp256k1]).expect("policy");
+        let normal = TransactionParameters::default();
+        let bytes = u64::try_from(signed.canonical_frame_len().expect("frame")).expect("length");
+        let small = TransactionParameters::with_max_signatures(
+            normal.max_signatures(),
+            normal.max_instructions(),
+            normal.ivm_bytecode_size(),
+            NonZeroU64::new(bytes - 1).expect("nonempty frame"),
+            normal.max_decompressed_bytes(),
+            normal.max_metadata_depth(),
+        );
+        let raw = identity_probe::Watch::new(signed.authority());
+        for (tx, limits, algorithms, walks, case) in [
+            (&signed, small, &policy, 0, "one byte over L"),
+            (&bundled, normal, &policy, 1, "unexpected bundle"),
+            (&forged, normal, &policy, 1, "unbound witness"),
+            (&signed, normal, &denied, 1, "denied algorithm"),
+        ] {
+            let watch = admission_work::Watch::new(tx.authority());
+            let error = AcceptedTransaction::expired_replay_lookup(
+                tx,
+                &network,
+                Duration::ZERO,
+                limits,
+                algorithms,
+                &at,
+            )
+            .err()
+            .expect(case);
+            assert_eq!(
+                error,
+                AcceptTransactionFail::TransactionExpired {
+                    expires_at_ms: 15_000,
+                    now_ms: 15_001,
+                },
+                "{case}"
+            );
+            let work = watch.work();
+            assert_eq!(work.witness_walks, walks, "{case}");
+            assert_eq!(
+                (work.signature_checks, work.evidence_lookups),
+                (0, 0),
+                "{case}"
+            );
+            assert_eq!(raw.hashes(), 0, "{case}");
+        }
+        let watch = admission_work::Watch::new(signed.authority());
+        let foreign = NetworkId::from_genesis_hash(HashOf::<BlockHeader>::from_untyped_unchecked(
+            Hash::prehashed([0x77; Hash::LENGTH]),
+        ));
+        let short = normal.with_max_time_to_live_ms(nonzero!(9_999_u64));
+        for (domain, limits) in [(&foreign, normal), (&network, short)] {
+            let expected = AcceptedTransaction::check_before_signature(
+                &signed,
+                domain,
+                Duration::ZERO,
+                limits,
+                &policy,
+                &at,
+            )
+            .expect_err("an earlier envelope check refuses the transaction");
+            assert!(!matches!(
+                expected,
+                AcceptTransactionFail::TransactionExpired { .. }
+            ));
+            let actual = AcceptedTransaction::expired_replay_lookup(
+                &signed,
+                domain,
+                Duration::ZERO,
+                limits,
+                &policy,
+                &at,
+            )
+            .err()
+            .expect("no proof");
+            assert_eq!(actual, expected);
+        }
+        assert_eq!(watch.work(), admission_work::Work::default());
+        assert_eq!(raw.hashes(), 0);
+    }
+    #[test]
+    fn expired_replay_lookup_defers_local_length_and_intent_refusals() {
+        use norito::core::{EncodeWorkBudget, with_cumulative_encode_work};
+        let signed = expired_replay_fixture();
+        let at = AdmissionTime::fixed_for_test(Duration::from_millis(15_001));
+        let policy = transaction_fixture_policy();
+        let lookup = || {
+            AcceptedTransaction::expired_replay_lookup(
+                &signed,
+                &test_network_id(),
+                Duration::ZERO,
+                TransactionParameters::default(),
+                &policy,
+                &at,
+            )
+        };
+        let mut budget = EncodeWorkBudget::new(usize::MAX, usize::MAX);
+        with_cumulative_encode_work(&mut budget, || {
+            under_an_encode_allowance(usize::MAX, || signed.canonical_frame_len())
+        })
+        .expect("measured the count")
+        .expect("canonical frame");
+        let count_only = usize::MAX - budget.remaining_operations();
+        let raw = identity_probe::Watch::new(signed.authority());
+        let local = ivm::error::ExecutionDeferral::ActiveMemoryCapacity;
+        assert_eq!(
+            under_an_encode_allowance(0, lookup).err(),
+            Some(AcceptTransactionFail::LengthUnmeasured(local))
+        );
+        assert_eq!(raw.hashes(), 0);
+        assert_eq!(
+            under_an_encode_allowance(count_only, lookup).err(),
+            Some(AcceptTransactionFail::MessageUnencoded(local))
+        );
+        assert_eq!(raw.computations(), 1);
+        let proof = lookup()
+            .expect("retry under a fresh budget")
+            .expect("expired");
+        assert_eq!(
+            raw.computations(),
+            2,
+            "the refused hash was never installed"
+        );
+        assert_eq!(proof.intent_hash(), signed.hash());
+    }
     /// Step L precedes every witness walk, and steps L and A precede every key decoding,
     /// proof-of-possession check and signature equation (`specs/account_id_commitment.md`
     /// section 5.3), from Torii decoding through the batch prechecks to admission.
@@ -10334,11 +11723,11 @@ pub mod tests {
                 now,
             };
             assert!(
-                gate.check(
+                gate.check(Candidate::owned(
                     &signed,
                     &AcceptedTransaction::prepare_signed_metadata(&signed)
-                )
-                .is_none()
+                ),)
+                    .is_none()
             );
             let after_batch = decoded
                 .into_accepted_at(
@@ -10352,13 +11741,15 @@ pub mod tests {
                 .map(drop)
                 .expect_err("a refused input");
             let verified = AcceptedTransaction::validate_with_now_and_prepared_metadata(
-                &signed,
+                Candidate::owned(
+                    &signed,
+                    &AcceptedTransaction::prepare_signed_metadata(&signed),
+                ),
                 &network,
                 Duration::ZERO,
                 limits,
                 policy,
                 now,
-                &AcceptedTransaction::prepare_signed_metadata(&signed),
             )
             .expect_err("a refused input");
             assert_eq!(after_batch, verified);
@@ -10412,17 +11803,698 @@ pub mod tests {
         );
         assert_eq!(watch.work().key_parses, 1);
         AcceptedTransaction::validate_with_now_and_prepared_metadata(
-            &signed,
+            Candidate::owned(&signed, &decoded.prepared),
             &network,
             Duration::ZERO,
             defaults,
             &admitting,
             now,
-            &decoded.prepared,
         )
         .expect("the honest input is admitted");
         let work = watch.work();
         assert_eq!((work.key_parses, work.signature_checks), (1, 1));
+    }
+    /// Preparation follows L and A (`specs/account_id_commitment.md` section 5.3; section 9.4,
+    /// unit 1b). Torii decoding with its batch precheck, evidence issue and admission (the calls
+    /// the single and batch submission handlers make), the shared admission paths without
+    /// prepared metadata, and block and gossip preparation with their gates spend no identity
+    /// hash, metadata depth parse or evidence lookup on an envelope one byte over the governed
+    /// L or on a correctly bound input with a policy-denied algorithm, and every path refuses
+    /// it with the same error. The admitted control derives its identities once, after its
+    /// checks, parses its depths once, at admission, and its accepted transaction carries the
+    /// identities.
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn over_limit_and_policy_denied_inputs_derive_no_identity_before_l_and_a() {
+        use admission_work::{Watch, Work};
+        use iroha_data_model::crypto_admission_policy::CryptoAdmissionPolicyV1;
+        let state = Arc::new(crate::state::State::new_for_testing(
+            crate::state::World::default(),
+            crate::kura::Kura::blank_kura_for_testing(),
+            crate::query::store::LiveQueryStore::start_test(),
+        ));
+        let network = *state.network_id_ref();
+        let (authority, keypair) = gen_ed25519_account();
+        let mut metadata = Metadata::default();
+        metadata.insert(
+            Name::from_str("depth").expect("name"),
+            Json::from_str_norito("[[1]]").expect("valid nested json"),
+        );
+        let signed = TransactionBuilder::new(
+            network,
+            authority.clone(),
+            iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
+        )
+        .with_instructions([Log::new(Level::INFO, "identity probe".into())])
+        .with_metadata(metadata)
+        .sign(keypair.private_key());
+        let wire =
+            <SignedTransaction as iroha_version::codec::EncodeVersioned>::encode_versioned(&signed);
+        let decode = || {
+            DecodedVersionedSignedTransaction::decode_versioned(&wire).expect("the fixture decodes")
+        };
+        let defaults = TransactionParameters::default();
+        let encoded_len = u64::try_from(decode().encoded_len()).expect("the length fits");
+        let over_limit = TransactionParameters::with_max_signatures(
+            defaults.max_signatures(),
+            defaults.max_instructions(),
+            defaults.ivm_bytecode_size(),
+            NonZeroU64::new(encoded_len - 1).expect("a nonempty envelope"),
+            defaults.max_decompressed_bytes(),
+            defaults.max_metadata_depth(),
+        );
+        let admitting = transaction_fixture_policy();
+        let denying = CryptoAdmissionPolicyV1::new(vec![Algorithm::Secp256k1])
+            .expect("a one-algorithm policy");
+        let now = signed.creation_time();
+        let at = AdmissionTime::fixed_for_test(now);
+        let preparation = |watch: &Watch| {
+            let work = watch.work();
+            (
+                work.identity_hashes,
+                work.json_traversals,
+                work.evidence_lookups,
+            )
+        };
+        for (limits, policy, case) in [
+            (over_limit, &admitting, "one byte over L"),
+            (defaults, &denying, "policy-denied algorithm"),
+        ] {
+            let watch = Watch::new(&authority);
+            // Every identity entry point call on the envelope, memo hits included, as the
+            // data model counts it (`identity_probe`).
+            let raw = identity_probe::Watch::new(&authority);
+            // Torii: decoding, the batch precheck, evidence issue and admission at the batch's
+            // instant.
+            let decoded = decode();
+            assert!(
+                decoded
+                    .single_ed25519_batch_parts(&network, Duration::ZERO, limits, policy, &at)
+                    .is_none(),
+                "{case}"
+            );
+            assert!(
+                decoded.record_verified_ed25519(&state, policy).is_none(),
+                "{case}"
+            );
+            let torii = decoded
+                .into_accepted_at(
+                    &network,
+                    Duration::ZERO,
+                    limits,
+                    policy,
+                    at,
+                    Ed25519BatchVerdict::NotInBatch,
+                )
+                .map(drop)
+                .expect_err(case);
+            // Shared admission without prepared metadata, and the entrypoint path of the queue.
+            let shared = AcceptedTransaction::validate_with_now(
+                &signed,
+                &network,
+                Duration::ZERO,
+                limits,
+                policy,
+                now,
+            )
+            .expect_err(case);
+            let entrypoint = AcceptedTransaction::accept_entrypoint_at_time(
+                TransactionEntrypoint::External(signed.clone()),
+                &network,
+                Duration::ZERO,
+                limits,
+                policy,
+                now,
+            )
+            .map(drop)
+            .expect_err(case);
+            // Block and gossip preparation are framing only; their gates refuse the input.
+            let prepared = AcceptedTransaction::prepare_signed_metadata(&signed);
+            let gate = BatchGate {
+                expected_network_id: &network,
+                max_clock_drift: Duration::ZERO,
+                limits,
+                admission_policy: Some(policy),
+                now,
+            };
+            assert!(
+                gate.check(Candidate::owned(&signed, &prepared)).is_none(),
+                "{case}"
+            );
+            let mut gated = BlockInputsChecked::gate(
+                vec![&signed],
+                &network,
+                Duration::ZERO,
+                limits,
+                policy,
+                now,
+                None,
+            );
+            assert!(!gated.covers(&signed), "{case}");
+            let block = gated.take_refusal(0).expect(case);
+            assert_eq!(torii, shared, "{case}");
+            assert_eq!(entrypoint, shared, "{case}");
+            assert_eq!(block, shared, "{case}");
+            assert!(prepared.derived_identities().is_none(), "{case}");
+            assert_eq!(preparation(&watch), (0, 0, 0), "{case}: {:?}", watch.work());
+            assert_eq!(raw.hashes(), 0, "{case}: an identity entry point ran");
+        }
+        // Watch the two shared paths separately. A positive Torii count proves nothing
+        // about a bare candidate, which does not go through PreparedIdentities.
+        let time = TimeSource::new_fixed(now);
+        for queue in [false, true] {
+            let watch = Watch::new(&authority);
+            let raw = identity_probe::Watch::new(&authority);
+            let accepted = if queue {
+                AcceptedTransaction::accept_entrypoint_at_time(
+                    TransactionEntrypoint::External(signed.clone()),
+                    &network,
+                    Duration::ZERO,
+                    defaults,
+                    &admitting,
+                    now,
+                )
+            } else {
+                AcceptedTransaction::accept_with_time_source(
+                    signed.clone(),
+                    &network,
+                    Duration::ZERO,
+                    defaults,
+                    &admitting,
+                    &time,
+                )
+            };
+            accepted.expect("the same shared input passes its limits and policy");
+            assert!(raw.hashes() > 0, "queue={queue}: the control is identified");
+            assert_eq!(watch.work().json_traversals, 1, "queue={queue}");
+        }
+        {
+            let watch = Watch::new(&authority);
+            let _ = StatelessValidationCacheKey::new(&signed);
+            assert_eq!(watch.work().identity_hashes, 1, "direct envelope digest");
+        }
+        // The control: decoding is framing only, the batch precheck derives the identities
+        // once after the checks, and admission parses the depths once and reuses the
+        // identities, which the accepted transaction carries.
+        let watch = Watch::new(&authority);
+        let raw = identity_probe::Watch::new(&authority);
+        let decoded = decode();
+        assert_eq!(watch.work(), Work::default(), "decoding is framing only");
+        assert!(
+            decoded
+                .single_ed25519_batch_parts(&network, Duration::ZERO, defaults, &admitting, &at)
+                .is_some()
+        );
+        assert_eq!(preparation(&watch), (1, 0, 0));
+        let accepted = decoded
+            .into_accepted_at(
+                &network,
+                Duration::ZERO,
+                defaults,
+                &admitting,
+                at,
+                Ed25519BatchVerdict::NotInBatch,
+            )
+            .expect("the control is admitted");
+        assert_eq!(preparation(&watch), (1, 1, 0));
+        // The positive control on the same path: the admitted envelope's identities are
+        // derived, after its checks, through the counted entry points.
+        assert!(raw.hashes() > 0, "the control derives its identities");
+        drop(raw);
+        assert_eq!(
+            accepted.payload_hash.get().copied().flatten(),
+            Some(HashOf::new(signed.payload()))
+        );
+        assert_eq!(
+            accepted.entrypoint_hash.get().copied(),
+            Some(signed.hash_as_entrypoint())
+        );
+    }
+    /// Preparation follows L and A on the Torii batch path too (`specs/account_id_commitment.md`
+    /// section 9.4, D4). A batch is decoded, every input runs its batch precheck at one
+    /// instant, Core's batch verifies the gated equations and issues evidence for its members,
+    /// and each input is admitted with its verdict. These are the Core calls of Torii's batch
+    /// handler (`precheck_transaction_batch_ed25519` and
+    /// `accept_decoded_signed_transaction_for_ingress_at`). An input one byte over the governed
+    /// L and a bound input whose algorithm the policy denies, batched with an admitted control,
+    /// cost no identity hash, metadata depth parse or evidence lookup and are refused. The
+    /// control derives its identities once and parses its depths once.
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn a_batch_derives_no_identity_for_its_over_limit_or_policy_denied_inputs() {
+        use admission_work::Watch;
+        use iroha_data_model::crypto_admission_policy::CryptoAdmissionPolicyV1;
+        let _evidence = isolate_ed25519_evidence();
+        let state = Arc::new(crate::state::State::new_for_testing(
+            crate::state::World::default(),
+            crate::kura::Kura::blank_kura_for_testing(),
+            crate::query::store::LiveQueryStore::start_test(),
+        ));
+        let network = *state.network_id_ref();
+        let sign = |keys: &KeyPair, padding: usize, created_ms: u64| {
+            let mut metadata = Metadata::default();
+            metadata.insert(
+                Name::from_str("depth").expect("name"),
+                Json::from_str_norito("[[1]]").expect("valid nested json"),
+            );
+            if padding > 0 {
+                metadata.insert(
+                    Name::from_str("padding").expect("name"),
+                    Json::new("x".repeat(padding)),
+                );
+            }
+            TransactionBuilder::new_with_time_source(
+                network,
+                AccountId::new(keys.public_key().clone()),
+                &TimeSource::new_fixed(Duration::from_millis(created_ms)),
+                iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
+            )
+            .with_instructions([Log::new(Level::INFO, "batch identity probe".into())])
+            .with_metadata(metadata)
+            .sign(keys.private_key())
+        };
+        let control_keys = KeyPair::random_with_algorithm(Algorithm::Ed25519);
+        let oversized_keys = KeyPair::random_with_algorithm(Algorithm::Ed25519);
+        let denied_keys = KeyPair::random_with_algorithm(Algorithm::Secp256k1);
+        // The last transaction is newer than the control even on a fast host. With zero
+        // drift a batch instant taken from the control would stop at the clock check.
+        let batch = [
+            sign(&oversized_keys, 256, 2_001),
+            sign(&control_keys, 0, 2_002),
+            sign(&denied_keys, 0, 2_003),
+        ];
+        let decode = |tx: &SignedTransaction| {
+            DecodedVersionedSignedTransaction::decode_versioned(
+                &<SignedTransaction as iroha_version::codec::EncodeVersioned>::encode_versioned(tx),
+            )
+            .expect("the fixture decodes")
+        };
+        // Governed L admits the control and the denied input and refuses the padded one by
+        // more than one byte; the policy admits only Ed25519.
+        let lengths: Vec<u64> = batch
+            .iter()
+            .map(|tx| u64::try_from(decode(tx).encoded_len()).expect("the length fits"))
+            .collect();
+        let max_tx_bytes = lengths[0] - 1;
+        assert!(lengths[1] <= max_tx_bytes && lengths[2] <= max_tx_bytes);
+        let defaults = TransactionParameters::default();
+        let limits = TransactionParameters::with_max_signatures(
+            defaults.max_signatures(),
+            defaults.max_instructions(),
+            defaults.ivm_bytecode_size(),
+            NonZeroU64::new(max_tx_bytes).expect("a nonempty envelope"),
+            defaults.max_decompressed_bytes(),
+            defaults.max_metadata_depth(),
+        );
+        let policy =
+            CryptoAdmissionPolicyV1::new(vec![Algorithm::Ed25519]).expect("a one-algorithm policy");
+        let at = AdmissionTime::fixed_for_test(batch[2].creation_time());
+        let watches = [
+            Watch::new(&AccountId::new(oversized_keys.public_key().clone())),
+            Watch::new(&AccountId::new(control_keys.public_key().clone())),
+            Watch::new(&AccountId::new(denied_keys.public_key().clone())),
+        ];
+        // Every identity entry point call, memo hits included (`identity_probe`).
+        let raw = [&oversized_keys, &control_keys, &denied_keys]
+            .map(|keys| identity_probe::Watch::new(&AccountId::new(keys.public_key().clone())));
+        let decoded: Vec<_> = batch.iter().map(decode).collect();
+        let inputs = decoded
+            .iter()
+            .map(|tx| tx.single_ed25519_batch_parts(&network, Duration::ZERO, limits, &policy, &at))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            inputs.iter().map(Option::is_some).collect::<Vec<_>>(),
+            [false, true, false],
+            "only the control joins the batch"
+        );
+        let issue = |input: usize| decoded[input].record_verified_ed25519(&state, &policy);
+        let issue: &(dyn Fn(usize) -> Option<iroha_crypto::Ed25519EquationEvidence> + Sync) =
+            &issue;
+        let verdicts = verify_ed25519_batch(
+            Some(&state),
+            inputs,
+            core::num::NonZeroUsize::new(64).expect("a batch size"),
+            Some(issue),
+        );
+        let results: Vec<_> = decoded
+            .into_iter()
+            .zip(verdicts)
+            .map(|(tx, verdict)| {
+                tx.into_accepted_at(&network, Duration::ZERO, limits, &policy, at, verdict)
+            })
+            .collect();
+        assert!(matches!(
+            results[0],
+            Err(AcceptTransactionFail::TransactionLimit(_))
+        ));
+        let accepted = results[1].as_ref().expect("the control is admitted");
+        assert!(matches!(
+            &results[2],
+            Err(AcceptTransactionFail::SignatureVerification(failure))
+                if failure.code() == SignatureRejectionCode::AlgorithmNotPermitted
+        ));
+        let preparation = |watch: &Watch| {
+            let work = watch.work();
+            (
+                work.identity_hashes,
+                work.json_traversals,
+                work.evidence_lookups,
+            )
+        };
+        assert_eq!(preparation(&watches[0]), (0, 0, 0), "one byte over L");
+        assert_eq!(
+            preparation(&watches[2]),
+            (0, 0, 0),
+            "policy-denied algorithm"
+        );
+        assert_eq!(preparation(&watches[1]), (1, 1, 0), "the control");
+        assert_eq!(
+            raw[0].hashes(),
+            0,
+            "one byte over L: an identity entry point ran"
+        );
+        assert_eq!(
+            raw[2].hashes(),
+            0,
+            "policy-denied algorithm: an identity entry point ran"
+        );
+        // The positive control on the same path.
+        assert!(raw[1].hashes() > 0, "the control derives its identities");
+        drop(raw);
+        assert_eq!(
+            accepted.entrypoint_hash.get().copied(),
+            Some(batch[1].hash_as_entrypoint())
+        );
+    }
+    /// A block proof can read only the identities of an input it covers. It cannot request
+    /// metadata depths, which require the input's own pre-signature checks
+    /// (`specs/account_id_commitment.md` section 9.4, D1). A's owner under
+    /// B's proof yields no identity and no depth and hashes nothing, as the data model counts
+    /// every identity entry point call; B's proof does not cover a copy of B, which is another
+    /// input; B's own owner under B's proof reads exactly B's identities.
+    #[test]
+    fn a_block_proof_reads_only_the_inputs_it_gated() {
+        use admission_work::{Watch, Work};
+        let (a_authority, a_key) = gen_ed25519_account();
+        let (b_authority, b_key) = gen_ed25519_account();
+        let sign = |authority: &AccountId, key: &KeyPair| {
+            TransactionBuilder::new_with_time_source(
+                test_network_id(),
+                authority.clone(),
+                &TimeSource::new_fixed(Duration::from_millis(2_001)),
+                iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
+            )
+            .with_instructions([Log::new(Level::INFO, "block proof pairing".into())])
+            .sign(key.private_key())
+        };
+        let (a, b) = (sign(&a_authority, &a_key), sign(&b_authority, &b_key));
+        let b_copy = b.clone();
+        let network = test_network_id();
+        let b_proof = BlockInputsChecked::gate(
+            vec![&b],
+            &network,
+            Duration::ZERO,
+            TransactionParameters::default(),
+            &transaction_fixture_policy(),
+            b.creation_time(),
+            None,
+        );
+        assert!(b_proof.covers(&b));
+        assert!(!b_proof.covers(&a));
+        assert!(!b_proof.covers(&b_copy));
+        // A's metadata with B's proof: no identity, no depth, nothing hashed or parsed.
+        let a_watch = Watch::new(&a_authority);
+        let a_raw = identity_probe::Watch::new(&a_authority);
+        let a_owner = PreparedSigned::frame(&a);
+        assert!(a_owner.block_input_identities(&b_proof).is_none());
+        assert!(a_owner.metadata.metadata_depths.get().is_none());
+        assert!(a_owner.derived_identities().is_none());
+        assert_eq!(a_raw.hashes(), 0);
+        assert_eq!(a_watch.work(), Work::default());
+        // A copy of B is another input: its owner reads nothing under B's proof.
+        let copy_owner = PreparedSigned::frame(&b_copy);
+        assert!(copy_owner.block_input_identities(&b_proof).is_none());
+        assert!(copy_owner.derived_identities().is_none());
+        // The control: B's own owner under B's proof reads B's identities, once derived.
+        let b_raw = identity_probe::Watch::new(&b_authority);
+        let b_owner = PreparedSigned::frame(&b);
+        let identities = *b_owner
+            .block_input_identities(&b_proof)
+            .expect("B's proof covers B");
+        assert!(b_raw.hashes() > 0, "the control derives its identities");
+        drop(b_raw);
+        assert_eq!(
+            identities,
+            *AcceptedTransaction::prepare_signed_metadata(&b).identities_for_test(&b)
+        );
+        assert!(b_owner.metadata.metadata_depths.get().is_none());
+        let checked = AcceptedTransaction::pre_signature_checks(
+            b_owner.candidate(),
+            &network,
+            Duration::ZERO,
+            TransactionParameters::default(),
+            &transaction_fixture_policy(),
+            b.creation_time(),
+        )
+        .unwrap();
+        checked.metadata_depths().unwrap().unwrap();
+        assert!(b_owner.metadata.metadata_depths.get().is_some());
+        assert!(a_owner.metadata.metadata_depths.get().is_none());
+    }
+    /// Under an active Norito encode-work scope the block's gate measures every input's length
+    /// on the caller's thread, under the caller's budget, also when given a worker pool
+    /// (`specs/account_id_commitment.md` section 9.4, D2; review F3). Its verdicts equal the
+    /// serial gate's: a frame the budget refuses to count is held as that input's own step L
+    /// refusal, which a pool worker outside the scope would not reach. Outside a scope the pool
+    /// and the serial gate both cover every input.
+    #[test]
+    fn the_block_gate_measures_lengths_on_the_callers_thread_under_its_budget() {
+        let (authority, keypair) = gen_ed25519_account();
+        let network = test_network_id();
+        let crypto = transaction_fixture_policy();
+        let limits = TransactionParameters::default();
+        let sign = |message: &str| {
+            TransactionBuilder::new_with_time_source(
+                network,
+                authority.clone(),
+                &TimeSource::new_fixed(Duration::from_millis(2_001)),
+                iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
+            )
+            .with_instructions([Log::new(Level::INFO, message.into())])
+            .sign(keypair.private_key())
+        };
+        let inputs = [sign("first gated input"), sign("second gated input")];
+        let now = inputs[0].creation_time().max(inputs[1].creation_time());
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(2)
+            .build()
+            .expect("a two-thread pool");
+        let verdicts = |pool: Option<&rayon::ThreadPool>| {
+            let mut gated = BlockInputsChecked::gate(
+                inputs.iter().collect(),
+                &network,
+                Duration::ZERO,
+                limits,
+                &crypto,
+                now,
+                pool,
+            );
+            (0..gated.len())
+                .map(|index| {
+                    (
+                        gated.is_covered(index),
+                        gated
+                            .take_refusal(index)
+                            .map(|refusal| format!("{refusal:?}")),
+                    )
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(verdicts(Some(&pool)), vec![(true, None), (true, None)]);
+        assert_eq!(verdicts(None), verdicts(Some(&pool)));
+        // A byte-visit budget below every input's length, which the counting pass of step L
+        // charges (`max_frame_bytes` bounds only an output frame). The scope's refusal is
+        // sticky, so each run gets its own scope.
+        let budget = norito::core::EncodeWorkLimits {
+            max_frame_bytes: 1 << 20,
+            max_byte_visits: 64,
+            max_operations: 1 << 20,
+            max_depth: 64,
+        };
+        let under_budget = |run: &dyn Fn() -> Vec<(bool, Option<String>)>| {
+            let mut out = None;
+            let _ = norito::core::with_bounded_encode_work(budget, || {
+                out = Some(run());
+                Ok(())
+            });
+            out.expect("the scope ran")
+        };
+        let serial = under_budget(&|| verdicts(None));
+        let parallel = under_budget(&|| verdicts(Some(&pool)));
+        assert_eq!(parallel, serial);
+        assert!(
+            serial
+                .iter()
+                .all(|(covered, refusal)| !covered && refusal.is_some()),
+            "{serial:?}"
+        );
+        // The held refusal is the input's own admission refusal under the same budget.
+        let mut admission = None;
+        let _ = norito::core::with_bounded_encode_work(budget, || {
+            admission = Some(
+                AcceptedTransaction::validate_with_now(
+                    &inputs[0],
+                    &network,
+                    Duration::ZERO,
+                    limits,
+                    &crypto,
+                    now,
+                )
+                .map(drop)
+                .map_err(|refusal| format!("{refusal:?}")),
+            );
+            Ok(())
+        });
+        assert_eq!(admission.expect("the scope ran").err(), serial[0].1.clone());
+    }
+    /// Gossip gates a sealed commitment and a sealed reveal before their identity
+    /// (`specs/account_id_commitment.md` section 9.4, D3; review F5): a commitment for another
+    /// network and a reveal whose inner transaction is for another network are refused by
+    /// their gates without an identity derivation, an identity entry point call on the inner
+    /// transaction, or a known-status lookup; each admitted control is identified once, after
+    /// its gate. An anonymous ballot's only check before its identity is the wire bound
+    /// `E_wire`, which its gate applies first in the same way.
+    #[test]
+    fn gossip_gates_sealed_entrypoints_before_their_identity() {
+        use admission_work::Watch;
+        let (authority, keypair) = gen_ed25519_account();
+        let network = test_network_id();
+        let other_network = NetworkId::from_genesis_hash(HashOf::from_untyped_unchecked(
+            Hash::new(b"another gossip network"),
+        ));
+        let crypto = transaction_fixture_policy();
+        let commitment = |network: NetworkId| {
+            TransactionEntrypoint::SealedCommitment(SignedSealedTransactionCommitment::sign(
+                SealedTransactionCommitmentPayload::new(
+                    network,
+                    authority.clone(),
+                    Hash::new(b"gossip gate commitment"),
+                    2,
+                    9,
+                    None,
+                ),
+                keypair.private_key(),
+            ))
+        };
+        let signed = |network: NetworkId| {
+            TransactionBuilder::new_with_time_source(
+                network,
+                authority.clone(),
+                &TimeSource::new_fixed(Duration::from_millis(2_001)),
+                iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
+            )
+            .with_instructions([Log::new(Level::INFO, "gossip gate reveal".into())])
+            .sign(keypair.private_key())
+        };
+        let reveal = |signed: SignedTransaction| {
+            let salt = [0x5a; 32];
+            TransactionEntrypoint::SealedReveal(SealedTransactionReveal::new(
+                compute_sealed_transaction_commitment(&network, &signed, salt, 9),
+                signed,
+                salt,
+            ))
+        };
+        let frame = |entrypoint: TransactionEntrypoint| {
+            let payload = Arc::new(norito::encode_canonical(&entrypoint).expect("it encodes"));
+            PreparedGossipEntrypoint::frame(entrypoint, payload)
+        };
+        let honest = signed(network);
+        let gate = BatchGate {
+            expected_network_id: &network,
+            max_clock_drift: Duration::ZERO,
+            limits: TransactionParameters::default(),
+            admission_policy: Some(&crypto),
+            now: honest.creation_time(),
+        };
+        let denying =
+            iroha_data_model::crypto_admission_policy::CryptoAdmissionPolicyV1::new(vec![
+                Algorithm::Secp256k1,
+            ])
+            .unwrap();
+        let limits = gate.limits;
+        let short = TransactionParameters::with_max_signatures(
+            limits.max_signatures(),
+            limits.max_instructions(),
+            limits.ivm_bytecode_size(),
+            NonZeroU64::new(u64::try_from(honest.canonical_frame_len().unwrap()).unwrap() - 1)
+                .unwrap(),
+            limits.max_decompressed_bytes(),
+            limits.max_metadata_depth(),
+        );
+        let inner = frame(reveal(honest.clone()));
+        let sealed = frame(commitment(network));
+        let mut ballot = frame(crate::tx::anonymous_ballot_tests::entrypoint());
+        // Canonical ballot constructors and decoders already enforce a smaller envelope
+        // cap. Simulate a measured frame one byte above E_wire, then restore its real count.
+        use iroha_data_model::governance::anonymous_ballot::ANONYMOUS_BALLOT_ENTRYPOINT_WIRE_MAX_BYTES_V1;
+        ballot.ballot_wire_len_for_test = Some(ANONYMOUS_BALLOT_ENTRYPOINT_WIRE_MAX_BYTES_V1 + 1);
+        assert!(ballot.gate(&gate).is_none());
+        assert!(ballot.outer_hash.get().is_none());
+        ballot.ballot_wire_len_for_test = None;
+        {
+            let raw = identity_probe::Watch::new(&authority);
+            let watch = Watch::new(&authority);
+            let denied = BatchGate {
+                admission_policy: Some(&denying),
+                ..gate
+            };
+            assert!(inner.gate(&denied).is_none());
+            assert!(sealed.gate(&denied).is_none());
+            assert!(
+                inner
+                    .gate(&BatchGate {
+                        limits: short,
+                        ..gate
+                    })
+                    .is_none()
+            );
+            assert!(inner.outer_hash.get().is_none());
+            assert!(sealed.outer_hash.get().is_none());
+            assert_eq!(watch.work().identity_hashes, 0);
+            assert_eq!(raw.hashes(), 0);
+            for input in [&inner, &sealed, &ballot] {
+                let passed = input.gate(&gate).expect("control passes its own gate");
+                assert_eq!(input.outer_hash.get(), Some(&passed.entrypoint_hash));
+            }
+            assert_eq!(
+                watch.work().identity_hashes,
+                2,
+                "the ballot has no authority"
+            );
+        }
+        for (case, refused, admitted) in [
+            (
+                "sealed commitment",
+                frame(commitment(other_network)),
+                frame(commitment(network)),
+            ),
+            (
+                "sealed reveal",
+                frame(reveal(signed(other_network))),
+                frame(reveal(honest.clone())),
+            ),
+        ] {
+            let watch = Watch::new(&authority);
+            let raw = identity_probe::Watch::new(&authority);
+            assert!(refused.gate(&gate).is_none(), "{case}");
+            assert_eq!(watch.work().identity_hashes, 0, "{case}");
+            assert_eq!(raw.hashes(), 0, "{case}: an identity entry point ran");
+            let passed = admitted.gate(&gate).expect(case);
+            assert_eq!(watch.work().identity_hashes, 1, "{case}");
+            drop((watch, raw));
+            assert_eq!(passed.entrypoint_hash, admitted.entrypoint.hash(), "{case}");
+            assert!(passed.signed.is_none(), "{case}");
+        }
     }
     /// A Torii batch verdict holds only for the equation Core's batch verified
     /// ([`Ed25519EquationReceipt`]) at the batch's instant (review round 2, F3). Transaction A's
@@ -10531,7 +12603,7 @@ pub mod tests {
         }
         // The same payload and witness under another key's signature, which a bare positive
         // verdict would admit, and another transaction B: A's receipt names another equation,
-        // so step S refuses each without decoding a key or running an equation.
+        // so step A decodes the copy's own key and S refuses it without an equation.
         // B carrying A's signature bytes differs from A's receipt in the message alone
         // (review round 3A, A9): the receipt's message comparison refuses it on its own.
         let mut b_with_a_signature = b.clone();
@@ -10547,7 +12619,7 @@ pub mod tests {
             let watch = Watch::new(&authority);
             assert_mismatch(admit(decode(tx), at, receipt), case);
             let work = watch.work();
-            assert_eq!((work.key_parses, work.signature_checks), (0, 0), "{case}");
+            assert_eq!((work.key_parses, work.signature_checks), (1, 0), "{case}");
         }
         // A failed verdict made for A, presented with another envelope.
         let (decoded_a, ..) = batch();
@@ -10765,13 +12837,12 @@ pub mod tests {
             crypto: &iroha_data_model::crypto_admission_policy::CryptoAdmissionPolicyV1,
         ) -> PreSignatureChecked<'t> {
             AcceptedTransaction::pre_signature_checks(
-                tx,
+                Candidate::bare(tx),
                 network,
                 Duration::ZERO,
                 limits,
                 crypto,
                 tx.creation_time(),
-                None,
             )
             .expect("an honest transaction passes the checks")
         }
@@ -10790,12 +12861,8 @@ pub mod tests {
         assert_eq!(prepared_a.single_ed25519_key.decoded_key(), Some(a_parsed));
         // B's own signature verifies under the key its own checks bound.
         let checked_b = checked(&b, &network, limits, &crypto);
-        AcceptedTransaction::verify_signature_for_check(
-            &checked_b,
-            SignatureCheck::Verify,
-            Some(&AcceptedTransaction::prepare_signed_metadata(&b)),
-        )
-        .expect("B's own signature verifies");
+        AcceptedTransaction::verify_signature_for_check(&checked_b, SignatureCheck::Verify)
+            .expect("B's own signature verifies");
     }
     /// Every input of a Torii batch is admitted at the batch's instant, including one with no
     /// batch input, so selection and admission judge clock drift and expiry at one instant
@@ -10824,13 +12891,12 @@ pub mod tests {
                 .expect("a creation time after the epoch"),
         );
         let first = AcceptedTransaction::pre_signature_checks(
-            &signed,
+            Candidate::bare(&signed),
             &network,
             Duration::ZERO,
             limits,
             &crypto,
             at.now(),
-            None,
         )
         .map(drop)
         .expect_err("ahead of the batch's instant");
@@ -11020,41 +13086,37 @@ pub mod tests {
         let validate = |tx: &SignedTransaction, path: &str| {
             let prepared = AcceptedTransaction::prepare_signed_metadata(tx);
             match path {
-                // `SignatureCheck::Override` from a block precheck verdict.
-                "batch signature override" => {
-                    AcceptedTransaction::validate_with_now_with_signature_result_and_prepared_metadata(
-                        tx,
+                "block signature receipt" => {
+                    AcceptedTransaction::validate_with_now_and_signature_check(
+                        Candidate::owned(tx, &prepared),
                         &network,
                         Duration::ZERO,
                         limits,
                         &crypto,
                         now,
-                        Some(Ok(())),
-                        &prepared,
+                        SignatureCheck::Verified(VerifiedSignature::verify_for_test(&honest)),
                     )
                 }
-                // `SignatureCheck::PrecheckedSingleEd25519` (gossip, block and Torii batches).
-                "single Ed25519 precheck" => {
-                    AcceptedTransaction::validate_with_now_after_single_ed25519_precheck_and_prepared_metadata(
-                        tx,
+                "honoured block receipt" => {
+                    AcceptedTransaction::validate_with_now_and_signature_check(
+                        Candidate::owned(tx, &prepared),
                         &network,
                         Duration::ZERO,
                         limits,
                         &crypto,
                         now,
-                        &prepared,
+                        SignatureCheck::Verified(VerifiedSignature::claiming_for_test(tx)),
                     )
                 }
                 // The prepared-key path of `verify_signature_for_check`.
                 "prepared verification" => {
                     AcceptedTransaction::validate_with_now_and_prepared_metadata(
-                        tx,
+                        Candidate::owned(tx, &prepared),
                         &network,
                         Duration::ZERO,
                         limits,
                         &crypto,
                         now,
-                        &prepared,
                     )
                 }
                 "unprepared verification" => AcceptedTransaction::validate_with_now(
@@ -11069,8 +13131,8 @@ pub mod tests {
             }
         };
         for path in [
-            "batch signature override",
-            "single Ed25519 precheck",
+            "block signature receipt",
+            "honoured block receipt",
             "prepared verification",
             "unprepared verification",
         ] {
@@ -11089,7 +13151,7 @@ pub mod tests {
         };
         let honest_prepared = AcceptedTransaction::prepare_signed_metadata(&honest);
         let honest_checked = gate
-            .check(&honest, &honest_prepared)
+            .check(Candidate::owned(&honest, &honest_prepared))
             .expect("the honest copy joins a batch");
         assert!(
             honest_prepared
@@ -11098,24 +13160,31 @@ pub mod tests {
                 .is_some()
         );
         let forged_prepared = AcceptedTransaction::prepare_signed_metadata(&forged);
-        assert!(gate.check(&forged, &forged_prepared).is_none());
+        assert!(
+            gate.check(Candidate::owned(&forged, &forged_prepared))
+                .is_none()
+        );
         assert!(forged_prepared.single_ed25519_key.decoded_key().is_none());
         assert_witness_mismatch(
             AcceptedTransaction::pre_signature_checks(
-                &forged,
+                Candidate::bare(&forged),
                 &network,
                 Duration::ZERO,
                 limits,
                 &crypto,
                 now,
-                None,
             )
             .map(drop),
             "batch admission checks",
         );
-        // A borrowed entrypoint with an attested signature precheck (`Override(Ok(()))`).
+        // Neither the honest receipt nor one step S would honour for the forged envelope can
+        // pre-empt the substituted witness failure.
         let entrypoint = TransactionEntrypoint::External(forged.clone());
-        for signature_prechecked in [false, true] {
+        for signature_prechecked in [
+            None,
+            Some(VerifiedSignature::verify_for_test(&honest)),
+            Some(VerifiedSignature::claiming_for_test(&forged)),
+        ] {
             assert_witness_mismatch(
                 AcceptedTransaction::accept_borrowed_entrypoint_at_time(
                     &entrypoint,
@@ -11335,7 +13404,7 @@ pub mod tests {
             let cached = AcceptedTransaction::from_entrypoint_with_cached_entrypoint_bytes(
                 admitted.into_entrypoint(),
                 Arc::clone(&bytes),
-                expected,
+                Some(expected),
             );
             assert_eq!(cached.hash_as_entrypoint(), expected);
             assert!(Arc::ptr_eq(&cached.entrypoint_bytes(), &bytes));
@@ -11371,13 +13440,14 @@ pub mod tests {
                     let prepared = prepared.expect("the original External has signed metadata");
                     let cache = cache.expect("the original External has signed cache metadata");
                     for metadata in [&prepared, &cache] {
-                        assert_eq!(metadata.signed_hash, signed.hash());
-                        assert_eq!(metadata.entrypoint_hash, signed.hash_as_entrypoint());
+                        let identities = metadata.identities_for_test(signed);
+                        assert_eq!(identities.signed_hash, signed.hash());
+                        assert_eq!(identities.entrypoint_hash, signed.hash_as_entrypoint());
                         assert_eq!(
-                            metadata.stateless_cache_key,
+                            identities.stateless_cache_key,
                             StatelessValidationCacheKey::new(signed)
                         );
-                        assert_eq!(metadata.payload_hash, HashOf::new(signed.payload()));
+                        assert_eq!(identities.payload_hash, HashOf::new(signed.payload()));
                         assert_eq!(
                             metadata.encoded_len,
                             norito::encode_canonical(signed).unwrap().len()
@@ -11613,27 +13683,29 @@ pub mod tests {
             ))
         };
         let (honest_reveal, forged_reveal) = (reveal(&honest), reveal(&forged));
-        let accept = |entrypoint: &TransactionEntrypoint, signature_prechecked: bool| {
-            AcceptedTransaction::accept_borrowed_entrypoint_at_time(
-                entrypoint,
-                &network,
-                Duration::ZERO,
-                TransactionParameters::default(),
-                &crypto,
-                now,
-                signature_prechecked,
-            )
-            .map(drop)
-        };
-        for signature_prechecked in [false, true] {
+        let accept =
+            |entrypoint: &TransactionEntrypoint,
+             signature_prechecked: Option<crate::block::valid::VerifiedSignature>| {
+                AcceptedTransaction::accept_borrowed_entrypoint_at_time(
+                    entrypoint,
+                    &network,
+                    Duration::ZERO,
+                    TransactionParameters::default(),
+                    &crypto,
+                    now,
+                    signature_prechecked,
+                )
+                .map(drop)
+            };
+        for signature_prechecked in [None, Some(VerifiedSignature::verify_for_test(&honest))] {
             accept(&honest_reveal, signature_prechecked).expect("the honest reveal is admitted");
             match accept(&forged_reveal, signature_prechecked) {
                 Err(AcceptTransactionFail::SignatureVerification(failure)) => assert_eq!(
                     failure.code(),
                     SignatureRejectionCode::AuthorityWitnessMismatch,
-                    "prechecked: {signature_prechecked}"
+                    "prechecked: {signature_prechecked:?}"
                 ),
-                other => panic!("prechecked {signature_prechecked}: {other:?}"),
+                other => panic!("prechecked {signature_prechecked:?}: {other:?}"),
             }
         }
     }
@@ -11707,7 +13779,12 @@ pub mod tests {
         }
         let now = honest_reveal.signed_transaction().creation_time();
         let entrypoint = TransactionEntrypoint::SealedReveal(substituted_reveal);
-        for signature_prechecked in [false, true] {
+        for signature_prechecked in [
+            None,
+            Some(VerifiedSignature::verify_for_test(
+                honest_reveal.signed_transaction(),
+            )),
+        ] {
             match AcceptedTransaction::accept_borrowed_entrypoint_at_time(
                 &entrypoint,
                 &network,
@@ -11720,9 +13797,9 @@ pub mod tests {
                 Err(AcceptTransactionFail::SignatureVerification(failure)) => assert_eq!(
                     failure.code(),
                     SignatureRejectionCode::AuthorityWitnessMismatch,
-                    "prechecked: {signature_prechecked}"
+                    "prechecked: {signature_prechecked:?}"
                 ),
-                other => panic!("prechecked {signature_prechecked}: {other:?}"),
+                other => panic!("prechecked {signature_prechecked:?}: {other:?}"),
             }
         }
     }
@@ -11759,6 +13836,146 @@ pub mod tests {
         assert_eq!(prepared.encoded_len, expected_len);
     }
     #[test]
+    fn metadata_depth_local_refusal_defers_and_retries_the_same_preparation() {
+        use norito::core::{DecodeLimits, DecodeLocalRefusalKind, with_decode_limits_scope};
+
+        let (authority, keypair) = gen_ed25519_account();
+        let mut metadata = Metadata::default();
+        metadata.insert(
+            "depth".parse().unwrap(),
+            Json::from_str_norito("[[[1]]]").unwrap(),
+        );
+        let signed = TransactionBuilder::new(
+            test_network_id(),
+            authority,
+            iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
+        )
+        .with_instructions([Log::new(Level::INFO, "depth".into())])
+        .with_metadata(metadata)
+        .sign(keypair.private_key());
+        let policy = transaction_fixture_policy();
+        let validate = |prepared: Option<&PreparedTransactionMetadata>, limits| {
+            AcceptedTransaction::validate_with_now_and_signature_check(
+                prepared.map_or_else(
+                    || Candidate::bare(&signed),
+                    |owner| Candidate::owned(&signed, owner),
+                ),
+                &test_network_id(),
+                Duration::ZERO,
+                limits,
+                &policy,
+                signed.creation_time(),
+                SignatureCheck::Verify,
+            )
+        };
+        let limits = TransactionParameters::default();
+        for (bytes, depth) in [(0, usize::MAX), (usize::MAX, 2)] {
+            let budget = DecodeLimits::new(usize::MAX, usize::MAX, usize::MAX, bytes, depth);
+            let prepared = with_decode_limits_scope(budget, || {
+                AcceptedTransaction::prepare_signed_metadata(&signed)
+            });
+            for owner in [None, Some(&prepared)] {
+                let fail =
+                    with_decode_limits_scope(budget, || validate(owner, limits)).unwrap_err();
+                let original = fail.local_refusal().expect("local parser refusal").clone();
+                assert_eq!(original.kind(), DecodeLocalRefusalKind::EnclosingLimit);
+                let ExecutionAttemptError::Deferred(deferred) =
+                    execution_attempt_from_admission_failure(fail)
+                else {
+                    panic!("a local parser refusal cannot reject a transaction")
+                };
+                assert_eq!(deferred.decode_refusal(), Some(&original));
+                assert!(prepared.metadata_depths.get().is_none());
+                validate(owner, limits).expect("retry with the same metadata");
+                if owner.is_some() {
+                    let cold = AcceptedTransaction::prepare_signed_metadata(&signed);
+                    assert!(prepared.metadata_depths.get().is_some());
+                    assert!(cold.metadata_depths.get().is_none());
+                    prepared.assert_same_derivation(&cold, &signed);
+                    assert!(cold.metadata_depths.get().is_none());
+                    cold.depths_of(&signed).expect("independent cold read");
+                    prepared.assert_same_derivation(&cold, &signed);
+                    with_decode_limits_scope(budget, || validate(owner, limits))
+                        .expect("a completed depth is reusable");
+                }
+                let strict = TransactionParameters {
+                    max_metadata_depth: core::num::NonZeroU16::new(3).unwrap(),
+                    ..limits
+                };
+                let failure = validate(owner, strict).unwrap_err();
+                assert!(matches!(
+                    execution_attempt_from_admission_failure(failure),
+                    ExecutionAttemptError::Rejected(TransactionRejectionReason::LimitCheck(error))
+                        if error.reason == "Metadata `depth` nesting depth 4 exceeds limit 3"
+                ));
+            }
+        }
+    }
+    // A real inherited refusal is exercised above. The JSON allocator has no
+    // failure switch in Core, so exercise both of its reports at the parser boundary.
+    #[test]
+    fn metadata_depth_preserves_the_parsers_allocation_report() {
+        use norito::json::Error;
+        for (error, demand) in [
+            (Error::AllocationFailed, 0),
+            (
+                Error::from_decode_resource(norito::Error::AllocationFailed { bytes: 137 }),
+                137,
+            ),
+        ] {
+            let refused = read_transaction_metadata::<()>(
+                || Err(error.into_core_error()),
+                |_| panic!("allocation cannot decide a metadata verdict"),
+            )
+            .unwrap_err();
+            let original = refused.into_execution_deferred().unwrap();
+            assert_eq!(
+                original.decode_refusal().unwrap().allocation_bytes(),
+                Some(demand)
+            );
+        }
+    }
+    #[test]
+    fn metadata_depth_refusal_precedes_the_malformed_integer_verdict() {
+        let (authority, keypair) = gen_ed25519_account();
+        for key in ["expires_at_height", "tx_sequence"] {
+            let mut metadata = Metadata::default();
+            metadata.insert(
+                key.parse().unwrap(),
+                Json::from_str_norito("[[[1]]]").unwrap(),
+            );
+            let signed = TransactionBuilder::new(
+                test_network_id(),
+                authority.clone(),
+                iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
+            )
+            .with_instructions([Log::new(Level::INFO, "typed depth".into())])
+            .with_metadata(metadata)
+            .sign(keypair.private_key());
+            let validate = || {
+                AcceptedTransaction::validate_with_now(
+                    &signed,
+                    &test_network_id(),
+                    Duration::ZERO,
+                    TransactionParameters::default(),
+                    &transaction_fixture_policy(),
+                    signed.creation_time(),
+                )
+            };
+            let budget =
+                norito::DecodeLimits::new(usize::MAX, usize::MAX, usize::MAX, usize::MAX, 2);
+            let fail = norito::with_decode_limits_scope(budget, validate).unwrap_err();
+            assert!(fail.local_refusal().is_some(), "{fail:?}");
+            assert!(matches!(
+                validate(),
+                Err(AcceptTransactionFail::TransactionLimit(error))
+                    if error.reason.starts_with(&format!(
+                        "Transaction metadata `{key}` must be an unsigned integer:"
+                    ))
+            ));
+        }
+    }
+    #[test]
     fn prepared_metadata_depth_matches_direct_depth_check() {
         let (authority, keypair) = gen_account_in("wonderland");
         let mut metadata = Metadata::default();
@@ -11775,12 +13992,30 @@ pub mod tests {
         .with_metadata(metadata)
         .sign(keypair.private_key());
         let prepared = AcceptedTransaction::prepare_signed_metadata(&signed);
-        ensure_metadata_depth_with_prepared(signed.metadata(), 4, Some(&prepared))
+        let checked = AcceptedTransaction::pre_signature_checks(
+            Candidate::owned(&signed, &prepared),
+            &test_network_id(),
+            Duration::ZERO,
+            TransactionParameters::default(),
+            &transaction_fixture_policy(),
+            signed.creation_time(),
+        )
+        .expect("the fixture passes its checks before step S");
+        let bare = AcceptedTransaction::pre_signature_checks(
+            Candidate::bare(&signed),
+            &test_network_id(),
+            Duration::ZERO,
+            TransactionParameters::default(),
+            &transaction_fixture_policy(),
+            signed.creation_time(),
+        )
+        .unwrap();
+        ensure_metadata_depth_with_prepared(&checked, 4)
             .expect("prepared metadata depth should accept equal max depth");
         assert_eq!(
-            ensure_metadata_depth_with_prepared(signed.metadata(), 3, Some(&prepared))
+            ensure_metadata_depth_with_prepared(&checked, 3)
                 .expect_err("prepared metadata depth should reject too deep metadata"),
-            ensure_metadata_depth(signed.metadata(), 3)
+            ensure_metadata_depth_with_prepared(&bare, 3)
                 .expect_err("direct metadata depth should reject too deep metadata")
         );
     }
@@ -11800,12 +14035,14 @@ pub mod tests {
         let expected = AcceptedTransaction::prepare_signed_metadata(&signed);
         let actual = AcceptedTransaction::prepare_gossip_signed_metadata(
             &signed,
-            entrypoint.hash(),
             Arc::new(entrypoint_bytes.clone()),
         );
-        assert_eq!(actual.signed_hash, expected.signed_hash);
-        assert_eq!(actual.entrypoint_hash, expected.entrypoint_hash);
-        assert_eq!(actual.payload_hash, expected.payload_hash);
+        // Both are framing only; their identities, derived later, agree.
+        assert!(actual.derived_identities().is_none() && expected.derived_identities().is_none());
+        assert_eq!(
+            actual.identities_for_test(&signed),
+            expected.identities_for_test(&signed)
+        );
         assert_eq!(actual.encoded_len, expected.encoded_len);
         assert!(actual.signed_bytes.is_none());
         assert_eq!(
@@ -11925,7 +14162,7 @@ pub mod tests {
                 &signed,
                 Some(&prepared)
             ),
-            Ok(u64::try_from(signed_bytes.len()).expect("length fits in u64"))
+            Ok(signed_bytes.len())
         );
     }
     /// Step L's failed count defers only for this node's own refusal: a refused allocation, or
@@ -12126,7 +14363,8 @@ pub mod tests {
         let metadata = iroha_model_base::metadata::Metadata::default();
         let catalog = DataSpaceCatalog::default();
         let assignment = single_lane_assignment(&catalog);
-        let result = super::enforce_fraud_policy(&cfg, &metadata, None, &assignment);
+        let result = super::enforce_fraud_policy(&cfg, &metadata, None, &assignment)
+            .map_err(crate::execution_attempt::expect_completed_rejection);
         assert!(matches!(
             result,
             Err(TransactionRejectionReason::Validation(
@@ -12279,7 +14517,101 @@ pub mod tests {
         }
     }
     #[test]
-    fn borrowed_entrypoint_signature_precheck_skips_only_the_signature() {
+    fn prepared_admission_rejects_a_receipt_for_another_signature() {
+        let (authority, keypair) = gen_ed25519_account();
+        let impostor = checked_random_tx_keypair();
+        let valid = TransactionBuilder::new(
+            test_network_id(),
+            authority,
+            iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
+        )
+        .with_instructions([Log::new(Level::INFO, "prechecked".into())])
+        .sign(keypair.private_key());
+        let mut changed = valid.clone();
+        changed.set_signature(TransactionSignature(checked_signature_of(
+            impostor.private_key(),
+            changed.payload(),
+        )));
+        let policy = transaction_fixture_policy();
+        let network = test_network_id();
+        let limits = TransactionParameters::default();
+        let now = valid.creation_time();
+        let prepared = AcceptedTransaction::prepare_signed_metadata(&changed);
+        let ordinary = AcceptedTransaction::validate_with_now_and_prepared_metadata(
+            Candidate::owned(&changed, &prepared),
+            &network,
+            Duration::ZERO,
+            limits,
+            &policy,
+            now,
+        );
+        assert!(matches!(
+            ordinary,
+            Err(AcceptTransactionFail::SignatureVerification(_))
+        ));
+        let receipt = VerifiedSignature::verify_for_test(&valid);
+        let check = |tx, metadata| {
+            AcceptedTransaction::validate_with_now_and_signature_check(
+                Candidate::owned(tx, metadata),
+                &network,
+                Duration::ZERO,
+                limits,
+                &policy,
+                now,
+                SignatureCheck::Verified(receipt),
+            )
+        };
+        let mut different = TransactionBuilder::new(
+            network,
+            valid.authority().clone(),
+            FeePaymentIntent::authority(Vec::new(), None),
+        )
+        .with_instructions([Log::new(Level::INFO, "different message".into())]);
+        different.set_creation_time(now);
+        let mut different = different.sign(keypair.private_key());
+        different.set_signature(valid.signature().clone());
+        let valid_metadata = AcceptedTransaction::prepare_signed_metadata(&valid);
+        let different_metadata = AcceptedTransaction::prepare_signed_metadata(&different);
+        let watch = admission_work::Watch::new(valid.authority());
+        check(&valid, &valid_metadata).unwrap();
+        assert_eq!(watch.work().signature_checks, 0);
+        assert_eq!(check(&changed, &prepared), ordinary);
+        assert!(matches!(
+            check(&different, &different_metadata),
+            Err(AcceptTransactionFail::SignatureVerification(_))
+        ));
+        assert_eq!(watch.work().signature_checks, 2);
+
+        // Bare Network admission has to establish its own envelope at S.
+        let checked = AcceptedTransaction::pre_signature_checks(
+            Candidate::bare(&valid),
+            &network,
+            Duration::ZERO,
+            limits,
+            &policy,
+            now,
+        )
+        .unwrap();
+        let refused = under_an_encode_allowance(0, || {
+            AcceptedTransaction::verify_signature_for_check(
+                &checked,
+                SignatureCheck::Verified(receipt),
+            )
+        })
+        .unwrap_err();
+        assert_eq!(
+            refused.into_execution_deferred().unwrap().reason(),
+            ivm::error::ExecutionDeferral::ActiveMemoryCapacity
+        );
+        AcceptedTransaction::verify_signature_for_check(
+            &checked,
+            SignatureCheck::Verified(receipt),
+        )
+        .unwrap();
+        assert_eq!(watch.work().signature_checks, 2);
+    }
+    #[test]
+    fn borrowed_entrypoint_rejects_a_receipt_for_another_signature() {
         let (authority, keypair) = gen_ed25519_account();
         let (impostor_id, impostor) = gen_ed25519_account();
         let build = |signer_id: &AccountId, signer: &KeyPair| {
@@ -12308,7 +14640,9 @@ pub mod tests {
             build(&impostor_id, &impostor).with_authority(authority.clone()),
         );
         let admission_policy = transaction_fixture_policy();
-        let accept = |entrypoint: &TransactionEntrypoint, prechecked: bool, now: Duration| {
+        let accept = |entrypoint: &TransactionEntrypoint,
+                      prechecked: Option<VerifiedSignature>,
+                      now: Duration| {
             AcceptedTransaction::accept_borrowed_entrypoint_at_time(
                 entrypoint,
                 &test_network_id(),
@@ -12324,9 +14658,10 @@ pub mod tests {
             unreachable!()
         };
         let now = signed.creation_time();
-        assert!(accept(&genuine, false, now).is_ok());
-        assert!(accept(&genuine, true, now).is_ok());
-        let unverified = accept(&forged, false, now);
+        let receipt = Some(VerifiedSignature::verify_for_test(signed));
+        assert!(accept(&genuine, None, now).is_ok());
+        assert!(accept(&genuine, receipt, now).is_ok());
+        let unverified = accept(&forged, None, now);
         assert!(
             matches!(
                 unverified,
@@ -12334,12 +14669,12 @@ pub mod tests {
             ),
             "a forged signature must fail verification: {unverified:?}"
         );
-        let prechecked = accept(&forged, true, now);
-        assert!(
-            prechecked.is_ok(),
-            "an attested precheck replaces only the signature verification: {prechecked:?}"
+        let prechecked = accept(&forged, receipt, now);
+        assert_eq!(
+            prechecked, unverified,
+            "only the verified envelope may skip step S"
         );
-        for prechecked in [false, true] {
+        for prechecked in [None, receipt] {
             assert!(
                 matches!(
                     accept(&reattributed, prechecked, now),
@@ -12352,7 +14687,7 @@ pub mod tests {
         let expired =
             now + signed.time_to_live().expect("builder binds a TTL") + Duration::from_millis(1);
         assert!(matches!(
-            accept(&genuine, true, expired),
+            accept(&genuine, receipt, expired),
             Err(AcceptTransactionFail::TransactionExpired { .. })
         ));
     }
@@ -12876,13 +15211,50 @@ pub mod tests {
         metadata.insert(latency_key, Json::new(120_u64));
         let catalog = DataSpaceCatalog::default();
         let assignment = single_lane_assignment(&catalog);
-        let result = super::enforce_fraud_policy(&cfg, &metadata, None, &assignment);
+        let result = super::enforce_fraud_policy(&cfg, &metadata, None, &assignment)
+            .map_err(crate::execution_attempt::expect_completed_rejection);
         assert!(matches!(
             result,
             Err(TransactionRejectionReason::Validation(
                 ValidationFail::NotPermitted(_)
             ))
         ));
+    }
+    #[test]
+    fn fraud_policy_local_refusal_preserves_the_original_decode_cause() {
+        use iroha_primitives::json::Json;
+        let cfg = iroha_config::parameters::actual::FraudMonitoring {
+            policy: iroha_data_model::fraud::FraudAdmissionPolicyV1 {
+                enabled: true,
+                required_minimum_band: Some(iroha_data_model::fraud::FraudRiskBandV1::Medium),
+                ..iroha_data_model::fraud::FraudAdmissionPolicyV1::protocol_default()
+            },
+            ..Default::default()
+        };
+        let mut metadata = Metadata::default();
+        let band_key = Name::from_str("fraud_assessment_band").expect("static name");
+        metadata.insert(band_key, Json::new("high"));
+        let score_key = Name::from_str("fraud_assessment_score_bps").expect("static name");
+        metadata.insert(score_key, Json::new(650_u64));
+        let tenant_key = Name::from_str("fraud_assessment_tenant").expect("static name");
+        metadata.insert(tenant_key, Json::new("tenant-eu"));
+        let latency_key = Name::from_str("fraud_assessment_latency_ms").expect("static name");
+        metadata.insert(latency_key, Json::new(95_u64));
+        let catalog = DataSpaceCatalog::default();
+        let assignment = single_lane_assignment(&catalog);
+        let read = || super::enforce_fraud_policy(&cfg, &metadata, None, &assignment);
+        for bytes in [0, "high".len()] {
+            let budget =
+                norito::DecodeLimits::new(usize::MAX, usize::MAX, usize::MAX, bytes, usize::MAX);
+            let failure = norito::with_decode_limits_scope(budget, read).unwrap_err();
+            assert!(
+                matches!(&failure, ExecutionAttemptError::Deferred(original)
+                    if original.decode_refusal().is_some_and(|refusal|
+                        refusal.kind() == norito::core::DecodeLocalRefusalKind::EnclosingLimit)),
+                "{failure:?}"
+            );
+        }
+        read().expect("sufficient allowance admits the same assessment");
     }
     #[test]
     fn fraud_policy_accepts_sufficient_band() {
@@ -12939,6 +15311,7 @@ pub mod tests {
         let catalog = DataSpaceCatalog::default();
         let assignment = single_lane_assignment(&catalog);
         let result = super::enforce_fraud_policy(&cfg, &metadata, None, &assignment)
+            .map_err(crate::execution_attempt::expect_completed_rejection)
             .expect_err("inconsistent band must be rejected");
         match result {
             TransactionRejectionReason::Validation(ValidationFail::NotPermitted(reason)) => {
@@ -13015,6 +15388,7 @@ pub mod tests {
         let catalog = DataSpaceCatalog::default();
         let assignment = single_lane_assignment(&catalog);
         let err = super::enforce_fraud_policy(&cfg, &metadata, None, &assignment)
+            .map_err(crate::execution_attempt::expect_completed_rejection)
             .expect_err("short Ed25519 attestation signature must be rejected");
         match err {
             TransactionRejectionReason::Validation(ValidationFail::NotPermitted(reason)) => {
@@ -13058,6 +15432,7 @@ pub mod tests {
         let catalog = DataSpaceCatalog::default();
         let assignment = single_lane_assignment(&catalog);
         let err = super::enforce_fraud_policy(&cfg, &metadata, None, &assignment)
+            .map_err(crate::execution_attempt::expect_completed_rejection)
             .expect_err("all-zero Ed25519 attestation signature must be rejected");
         match err {
             TransactionRejectionReason::Validation(ValidationFail::NotPermitted(reason)) => {
@@ -13121,6 +15496,7 @@ pub mod tests {
             assessment.signature = Some(signature_bytes);
             let metadata = fraud_metadata_with_assessment(&assessment);
             let err = super::enforce_fraud_policy(&cfg, &metadata, None, &assignment)
+                .map_err(crate::execution_attempt::expect_completed_rejection)
                 .expect_err("malformed Ed25519 attestation signature R must be rejected");
             match err {
                 TransactionRejectionReason::Validation(ValidationFail::NotPermitted(reason)) => {
@@ -13178,6 +15554,7 @@ pub mod tests {
             assessment.signature = Some(signature_bytes);
             let metadata = fraud_metadata_with_assessment(&assessment);
             let err = super::enforce_fraud_policy(&cfg, &metadata, None, &assignment)
+                .map_err(crate::execution_attempt::expect_completed_rejection)
                 .expect_err("malformed ML-DSA attestation signature length must be rejected");
             match err {
                 TransactionRejectionReason::Validation(ValidationFail::NotPermitted(reason)) => {
@@ -13309,7 +15686,8 @@ pub mod tests {
         })
     }
     /// Build a minimal self-describing view returning one initialized Unit table word.
-    fn minimal_ivm_contract_program() -> Vec<u8> {
+    /// Valid interface-bearing bytecode for contract and admission tests.
+    pub(crate) fn minimal_ivm_contract_program() -> Vec<u8> {
         let mut program = crate::ivm_test_support::baseline_header(ivm::ProgramMetadata {
             max_cycles: 1_000,
             ..ivm::ProgramMetadata::default()
@@ -14628,6 +17006,73 @@ pub mod tests {
             other => panic!("expected TransactionLimit failure, got {other:?}"),
         }
     }
+    /// R3 t2 (`specs/account_id_commitment.md` section 7.1, open item 45): a transaction of
+    /// the largest policy within `MULTISIG_POLICY_MAX_ENCODED_BYTES_V1`, threshold N, whose
+    /// bundle carries every member's signature, is admitted with `max_tx_bytes` at
+    /// `MAX_TX_BYTES_FLOOR_V1`: steps L, W1 to W4, A and S pass. `max_signatures` is the
+    /// separate count limit and is set to N here; a policy that needs more signers than it
+    /// allows acts through `MultisigPropose`. The flip lane re-runs this post-flip, when the
+    /// authority ID no longer embeds the policy.
+    #[test]
+    fn a_maximal_policy_signed_by_every_member_is_admitted_at_the_transaction_floor() {
+        use iroha_data_model::{
+            account::MULTISIG_POLICY_MAX_ENCODED_BYTES_V1, parameter::system::MAX_TX_BYTES_FLOOR_V1,
+        };
+        use std::time::Duration;
+        let crypto_cfg =
+            iroha_data_model::crypto_admission_policy::CryptoAdmissionPolicyV1::new(vec![
+                Algorithm::BlsNormal,
+                Algorithm::MlDsa87,
+                Algorithm::AigisSig2Sm3,
+            ])
+            .expect("the measured algorithms");
+        for (algorithm, largest) in [
+            (Algorithm::MlDsa87, 50_usize),
+            (Algorithm::AigisSig2Sm3, 99),
+            (Algorithm::BlsNormal, 2_361),
+        ] {
+            let pairs: Vec<KeyPair> = (0..largest)
+                .map(|index| {
+                    let mut seed = vec![0x3c; 32];
+                    seed[..8].copy_from_slice(&(index as u64).to_le_bytes());
+                    KeyPair::from_seed(seed, algorithm)
+                })
+                .collect();
+            let policy = MultisigPolicy::new(
+                u16::try_from(largest).expect("N fits u16"),
+                pairs
+                    .iter()
+                    .map(|pair| MultisigMember::new(pair.public_key().clone(), 1).expect("member"))
+                    .collect(),
+            )
+            .expect("the largest policy within the bound");
+            assert!(policy.canonical_encoded_len() <= MULTISIG_POLICY_MAX_ENCODED_BYTES_V1);
+            let tx = TransactionBuilder::new(
+                test_network_id(),
+                AccountId::new_multisig(policy.clone()),
+                iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
+            )
+            .with_instructions([Log::new(Level::INFO, "maximal policy".to_string())])
+            .sign_multisig_with_policy(&policy, pairs.iter().map(KeyPair::private_key));
+            let limits = TransactionParameters::with_max_signatures(
+                NonZeroU64::new(u64::try_from(largest).expect("N")).expect("N > 0"),
+                NonZeroU64::new(10).expect("instructions"),
+                NonZeroU64::new(4096).expect("bytecode"),
+                NonZeroU64::new(MAX_TX_BYTES_FLOOR_V1).expect("floor"),
+                NonZeroU64::new(MAX_TX_BYTES_FLOOR_V1).expect("decompressed"),
+                NonZeroU16::new(8).expect("metadata depth"),
+            );
+            AcceptedTransaction::validate_with_now(
+                &tx,
+                &test_network_id(),
+                Duration::from_secs(0),
+                limits,
+                &crypto_cfg,
+                tx.creation_time(),
+            )
+            .unwrap_or_else(|error| panic!("{algorithm}: admitted at the floor: {error:?}"));
+        }
+    }
     /// Wrap proof attachments as transaction-level carriers without checking them.
     fn unvalidated_proof_carriers(
         attachments: &[ProofAttachment],
@@ -15534,17 +17979,31 @@ pub mod tests {
         let ed25519_only = CryptoAdmissionPolicyV1::new(vec![Algorithm::Ed25519]).unwrap();
         let both =
             CryptoAdmissionPolicyV1::new(vec![Algorithm::Ed25519, Algorithm::Secp256k1]).unwrap();
-        let sealed = |authority: AccountId, signer: &KeyPair| {
+        let payload = |authority: AccountId| {
+            SealedTransactionCommitmentPayload::new(
+                test_network_id(),
+                authority,
+                Hash::new(b"sealed authority key"),
+                2,
+                9,
+                None,
+            )
+        };
+        let sealed = |signer: &KeyPair| {
             SignedSealedTransactionCommitment::sign(
-                SealedTransactionCommitmentPayload::new(
-                    test_network_id(),
-                    authority,
-                    Hash::new(b"sealed authority key"),
-                    2,
-                    9,
-                    None,
-                ),
+                payload(AccountId::new(signer.public_key().clone())),
                 signer.private_key(),
+            )
+        };
+        // A commitment whose carried key does not bind its authority, assembled as a decoder
+        // does: `sign` refuses to build one.
+        let unbound = |authority: AccountId, signer: &KeyPair| {
+            let payload = payload(authority);
+            SignedSealedTransactionCommitment::new(
+                iroha_crypto::SignatureOf::try_new(signer.private_key(), &payload).unwrap(),
+                payload,
+                iroha_data_model::account::AuthorityWitness::try_from_key(signer.public_key())
+                    .unwrap(),
             )
         };
         let refusal = |commitment: &SignedSealedTransactionCommitment,
@@ -15564,7 +18023,7 @@ pub mod tests {
             Algorithm::Secp256k1
         );
         // A single-key authority: the accessor's key is admitted, decoded and then verified.
-        let single = sealed(AccountId::new(ed25519.public_key().clone()), &ed25519);
+        let single = sealed(&ed25519);
         assert_eq!(
             single
                 .authority_key()
@@ -15575,10 +18034,9 @@ pub mod tests {
         );
         validate_sealed_commitment_stateless(&single, &test_network_id(), limits, &ed25519_only)
             .expect("an admitted single-key authority is accepted");
-        let secp_single = sealed(AccountId::new(secp256k1.public_key().clone()), &secp256k1);
+        let secp_single = sealed(&secp256k1);
         assert_eq!(refusal(&secp_single, &ed25519_only), not_permitted);
-        // A multisig authority: every member's algorithm is checked before the carrier refuses
-        // the multisig authority.
+        // A multisig authority is refused by its class, before any member is read.
         let multisig = AccountId::new_multisig(
             MultisigPolicy::new(
                 1,
@@ -15589,11 +18047,33 @@ pub mod tests {
             )
             .unwrap(),
         );
-        let multisig = sealed(multisig, &ed25519);
-        assert_eq!(refusal(&multisig, &ed25519_only), not_permitted);
+        let multisig = unbound(multisig, &ed25519);
+        let multisig_refusal = format!(
+            "sealed commitment carrier refuses its authority: {}",
+            TransactionSignatureError::UnsupportedMultisigAuthority
+        );
+        assert_eq!(refusal(&multisig, &ed25519_only), multisig_refusal);
+        assert_eq!(refusal(&multisig, &both), multisig_refusal);
+        // A protocol authority never signs.
+        let protocol = unbound(
+            AccountId::protocol(
+                iroha_data_model::account::protocol_domains::test_only::PROTOCOL_ACCOUNT,
+                &[b"sealed carrier"],
+            ),
+            &ed25519,
+        );
+        // A single-key authority whose carried key is another key's.
+        let mismatched = unbound(AccountId::new(secp256k1.public_key().clone()), &ed25519);
         assert_eq!(
-            refusal(&multisig, &both),
-            "sealed commitment carrier does not support multisig signatures"
+            refusal(&mismatched, &both),
+            TransactionSignatureError::AuthorityWitnessMismatch.to_string()
+        );
+        assert_eq!(
+            refusal(&protocol, &both),
+            format!(
+                "sealed commitment carrier refuses its authority: {}",
+                TransactionSignatureError::ProtocolAuthority
+            )
         );
     }
     /// A sealed commitment whose signed payload this node could not encode defers; it is
@@ -15627,6 +18107,68 @@ pub mod tests {
         check().expect("outside a scope the commitment verifies");
     }
     #[test]
+    fn sealed_commitment_refuses_a_foreign_key_or_variant_before_algorithm_admission() {
+        use iroha_data_model::{
+            account::{
+                AuthorityWitness, AuthorityWitnessMember, AuthorityWitnessPolicy, SignerKeyError,
+            },
+            crypto_admission_policy::CryptoAdmissionPolicyV1,
+        };
+        let owner = checked_fixture_keypair(vec![0x51; 32], Algorithm::Secp256k1);
+        let other = checked_fixture_keypair(vec![0x52; 32], Algorithm::Secp256k1);
+        let payload = SealedTransactionCommitmentPayload::new(
+            test_network_id(),
+            AccountId::new(owner.public_key().clone()),
+            Hash::new(b"sealed binding"),
+            2,
+            9,
+            None,
+        );
+        let (algorithm, key) = other.public_key().borrowed_parts().unwrap();
+        let foreign = AuthorityWitness::single(algorithm, key.to_vec());
+        let policy = AuthorityWitness::Multisig(AuthorityWitnessPolicy::new(
+            1,
+            1,
+            vec![AuthorityWitnessMember::new(algorithm, key.to_vec(), 1)],
+        ));
+        let malformed = AuthorityWitness::single(algorithm, Vec::new());
+        let mismatch = TransactionSignatureError::AuthorityWitnessMismatch.to_string();
+        let malformed_reason = format!(
+            "sealed commitment authority key is malformed: {}",
+            SignerKeyError::MalformedKey
+        );
+        let denied = CryptoAdmissionPolicyV1::new(vec![Algorithm::Ed25519]).unwrap();
+        let allowed = transaction_fixture_policy();
+        for (witness, reason) in [
+            (foreign, &mismatch),
+            (policy, &mismatch),
+            (malformed, &malformed_reason),
+        ] {
+            // The signature verifies under the foreign key. Binding must fail even when
+            // the algorithm would otherwise be allowed, and precede a policy refusal.
+            let commitment = SignedSealedTransactionCommitment::new(
+                checked_signature_of(other.private_key(), &payload),
+                payload.clone(),
+                witness,
+            );
+            for admission in [&allowed, &denied] {
+                assert_eq!(
+                    validate_sealed_commitment_stateless(
+                        &commitment,
+                        &test_network_id(),
+                        TransactionParameters::default(),
+                        admission,
+                    ),
+                    Err(AcceptTransactionFail::TransactionLimit(
+                        TransactionLimitError {
+                            reason: reason.clone(),
+                        }
+                    ))
+                );
+            }
+        }
+    }
+    #[test]
     fn sealed_commitment_requires_original_policy_before_real_signature_verification() {
         use iroha_data_model::crypto_admission_policy::CryptoAdmissionPolicyV1;
         let key = checked_fixture_keypair(vec![0x53; 32], Algorithm::Secp256k1);
@@ -15654,7 +18196,12 @@ pub mod tests {
         validate_sealed_commitment_stateless(&commitment, &test_network_id(), limits, &allowed)
             .unwrap();
         let other = checked_fixture_keypair(vec![0x54; 32], Algorithm::Secp256k1);
-        let forged = SignedSealedTransactionCommitment::sign(original, other.private_key());
+        // Keep the bound witness so the bad signature reaches verification.
+        let forged = SignedSealedTransactionCommitment::new(
+            checked_signature_of(other.private_key(), &original),
+            original,
+            commitment.authority_key().unwrap().to_witness(),
+        );
         assert!(
             matches!(validate_sealed_commitment_stateless(&forged, &test_network_id(), limits, &allowed),
             Err(AcceptTransactionFail::TransactionLimit(error)) if error.reason.contains("signature verification failed"))
@@ -15697,14 +18244,16 @@ pub mod tests {
         let allowed = transaction_fixture_policy();
         let validate = |policy, result| {
             AcceptedTransaction::validate_with_now_and_signature_check(
-                &signed,
+                Candidate::bare(&signed),
                 &test_network_id(),
                 Duration::ZERO,
                 TransactionParameters::default(),
                 policy,
                 signed.creation_time(),
-                SignatureCheck::Override(result),
-                None,
+                match result {
+                    Ok(()) => SignatureCheck::Verified(VerifiedSignature::verify_for_test(&signed)),
+                    Err(error) => SignatureCheck::Failed(error),
+                },
             )
         };
         assert!(
@@ -15754,10 +18303,11 @@ pub mod tests {
         signed.verify_signature().unwrap();
         let now = signed.creation_time();
         let wire = signed.encode_wire_v1().unwrap();
+        let receipt = Some(VerifiedSignature::verify_for_test(&signed));
         let entrypoint = TransactionEntrypoint::External(signed);
         let denied = CryptoAdmissionPolicyV1::new(vec![Algorithm::Ed25519]).unwrap();
         let allowed = transaction_fixture_policy();
-        for prechecked in [false, true] {
+        for prechecked in [None, receipt] {
             let accept = |policy: &CryptoAdmissionPolicyV1, network: &NetworkId| {
                 AcceptedTransaction::accept_borrowed_entrypoint_at_time(
                     &entrypoint,
@@ -16780,12 +19330,9 @@ pub mod tests {
         )
         .with_instructions([Log::new(Level::INFO, "noop".into())])
         .sign(primary_keypair.private_key());
-        match enforce_manifest_quorum(
-            lane_alias,
-            &rules,
-            &tx,
-            &crate::runtime::release_catalog().unwrap().baseline,
-        ) {
+        match enforce_manifest_quorum(lane_alias, &rules, &tx)
+            .map_err(crate::execution_attempt::expect_completed_rejection)
+        {
             Err(TransactionRejectionReason::Validation(ValidationFail::NotPermitted(msg))) => {
                 assert!(
                     msg.contains("quorum"),
@@ -16807,12 +19354,16 @@ pub mod tests {
         .with_instructions([Log::new(Level::INFO, "noop".into())])
         .with_metadata(metadata)
         .sign(primary_keypair.private_key());
-        let result = enforce_manifest_quorum(
-            lane_alias,
-            &rules,
-            &tx,
-            &crate::runtime::release_catalog().unwrap().baseline,
+        let budget = norito::DecodeLimits::new(usize::MAX, usize::MAX, usize::MAX, 0, usize::MAX);
+        let refusal = norito::with_decode_limits_scope(budget, || {
+            enforce_manifest_quorum(lane_alias, &rules, &tx)
+        });
+        assert!(
+            matches!(&refusal, Err(ExecutionAttemptError::Deferred(original))
+            if original.decode_refusal().is_some()),
+            "{refusal:?}"
         );
+        let result = enforce_manifest_quorum(lane_alias, &rules, &tx);
         assert!(result.is_ok(), "quorum satisfied should pass: {result:?}");
     }
     #[test]
@@ -16857,12 +19408,9 @@ pub mod tests {
         .with_instructions([Log::new(Level::INFO, "noop".into())])
         .with_metadata(metadata)
         .sign(primary_keypair.private_key());
-        match enforce_manifest_quorum(
-            "gov",
-            &rules,
-            &tx,
-            &crate::runtime::release_catalog().unwrap().baseline,
-        ) {
+        match enforce_manifest_quorum("gov", &rules, &tx)
+            .map_err(crate::execution_attempt::expect_completed_rejection)
+        {
             Err(TransactionRejectionReason::Validation(ValidationFail::NotPermitted(msg))) => {
                 assert!(
                     msg.contains("duplicate approvers"),
@@ -16903,6 +19451,7 @@ pub mod tests {
         let world = World::default();
         let world_view = world.view();
         let err = super::enforce_manifest_protected_namespaces("lane-0", &rules, &tx, &world_view)
+            .map_err(crate::execution_attempt::expect_completed_rejection)
             .expect_err("missing governance metadata should reject");
         match err {
             TransactionRejectionReason::Validation(ValidationFail::NotPermitted(msg)) => {
@@ -16963,6 +19512,15 @@ pub mod tests {
         .sign(keypair.private_key());
         let world = World::default();
         let world_view = world.view();
+        let budget = norito::DecodeLimits::new(usize::MAX, usize::MAX, usize::MAX, 0, usize::MAX);
+        let refusal = norito::with_decode_limits_scope(budget, || {
+            super::enforce_manifest_protected_namespaces("lane-0", &rules, &tx, &world_view)
+        });
+        assert!(
+            matches!(&refusal, Err(ExecutionAttemptError::Deferred(original))
+            if original.decode_refusal().is_some()),
+            "{refusal:?}"
+        );
         super::enforce_manifest_protected_namespaces("lane-0", &rules, &tx, &world_view)
             .expect("single atomic deployment commit should pass protected address validation");
         let legacy = vec![
@@ -16987,6 +19545,7 @@ pub mod tests {
         .sign(keypair.private_key());
         let error =
             super::enforce_manifest_protected_namespaces("lane-0", &rules, &tx, &world_view)
+                .map_err(crate::execution_attempt::expect_completed_rejection)
                 .expect_err("legacy multi-instruction rotation must be rejected");
         match error {
             TransactionRejectionReason::Validation(ValidationFail::NotPermitted(message)) => {
@@ -17393,6 +19952,7 @@ pub mod tests {
         .with_instructions([instruction.clone()])
         .sign(keypair.private_key());
         let err = super::enforce_runtime_upgrade_hook("lane-0", &rules, &tx)
+            .map_err(crate::execution_attempt::expect_completed_rejection)
             .expect_err("missing metadata should reject");
         match err {
             TransactionRejectionReason::Validation(ValidationFail::NotPermitted(msg)) => {
@@ -17413,6 +19973,15 @@ pub mod tests {
         .with_instructions([instruction])
         .with_metadata(metadata)
         .sign(keypair.private_key());
+        let budget = norito::DecodeLimits::new(usize::MAX, usize::MAX, usize::MAX, 0, usize::MAX);
+        let refusal = norito::with_decode_limits_scope(budget, || {
+            super::enforce_runtime_upgrade_hook("lane-0", &rules, &tx)
+        });
+        assert!(
+            matches!(&refusal, Err(ExecutionAttemptError::Deferred(original))
+            if original.decode_refusal().is_some()),
+            "{refusal:?}"
+        );
         let ok = super::enforce_runtime_upgrade_hook("lane-0", &rules, &tx)
             .expect("runtime upgrade hook should allow");
         assert!(ok, "runtime upgrade hook should be applied");
@@ -17978,6 +20547,42 @@ pub mod tests {
             let policy_route =
                 CapturedNetworkPolicyRoute::for_component(&accepted, &overlay, route)
                     .expect("capture the actual outer route");
+            if let TransactionEntrypoint::SealedReveal(reveal) = &entrypoint {
+                let read = |reveal: &SealedTransactionReveal,
+                            overlay: &mut StateTransaction<'_, '_>| {
+                    StateBlock::validate_sealed_transaction_reveal(
+                        reveal,
+                        overlay,
+                        &mut IvmCache::new(),
+                        route,
+                        &policy_route,
+                    )
+                };
+                let budget =
+                    norito::DecodeLimits::new(usize::MAX, 0, usize::MAX, usize::MAX, usize::MAX);
+                let refused =
+                    norito::with_decode_limits_scope(budget, || read(reveal, &mut overlay));
+                assert!(matches!(
+                    refused,
+                    Err(ExecutionAttemptError::Deferred(original))
+                        if original.decode_refusal().is_some()
+                ));
+                let mut wrong = reveal.clone();
+                wrong.salt[0] ^= 1;
+                assert!(matches!(
+                    read(&wrong, &mut overlay),
+                    Err(ExecutionAttemptError::Rejected(TransactionRejectionReason::Validation(
+                        ValidationFail::NotPermitted(reason)
+                    ))) if reason == "sealed transaction reveal does not match commitment"
+                ));
+                assert!(
+                    overlay
+                        .world
+                        .smart_contract_state
+                        .get(&pending_key)
+                        .is_some()
+                );
+            }
             StateBlock::execute_accepted_transaction_in_overlay(
                 accepted,
                 &mut overlay,
@@ -18285,6 +20890,30 @@ pub mod tests {
         drop(early_block);
 
         let open_block = state.block(BlockHeader::new(nonzero!(2_u64), None, None, 0, 0));
+        let TransactionEntrypoint::SealedReveal(pending) = &exact else {
+            unreachable!()
+        };
+        let TransactionEntrypoint::SealedReveal(absent) = &missing else {
+            unreachable!()
+        };
+        let budget = norito::DecodeLimits::new(usize::MAX, 0, usize::MAX, usize::MAX, usize::MAX);
+        norito::with_decode_limits_scope(budget, || {
+            let refused = sealed_reveal_execution_key(&open_block, pending).unwrap_err();
+            assert!(refused.decode_refusal().is_some());
+            assert_eq!(
+                sealed_reveal_execution_key(&open_block, absent).unwrap(),
+                (u64::MAX, absent.commitment, u64::MAX)
+            );
+            let refused =
+                authenticated_signed_replay_alias(&open_block.world, 2, &exact).unwrap_err();
+            assert!(refused.decode_refusal().is_some());
+        });
+        assert_eq!(
+            sealed_reveal_execution_key(&open_block, pending).unwrap(),
+            (record.commit_height, commitment, record.commit_index)
+        );
+        assert!(matches!(pending_sealed_record(Some(&wrong_owner)),
+            Err(failure) if failure.reason() == ivm::error::ExecutionDeferral::LocalInvariantViolation));
         let missing_identities =
             canonical_carrier_membership_hashes(&open_block, core::slice::from_ref(&missing));
         assert_eq!(missing_identities, vec![missing.hash()]);
@@ -18295,10 +20924,15 @@ pub mod tests {
             canonical_carrier_membership_hashes(&open_block, core::slice::from_ref(&exact));
         let mut visited = Vec::new();
         for_each_canonical_carrier_membership_hash(
-            &open_block,
+            &open_block.world,
+            2,
             core::slice::from_ref(&exact),
-            |hash| visited.push(hash),
-        );
+            |carrier, alias| {
+                visited.push(carrier);
+                visited.extend(alias);
+            },
+        )
+        .unwrap();
         assert_eq!(visited, exact_identities);
         assert_eq!(exact_identities.len(), 2);
         let alias_bytes = std::alloc::Layout::array::<HashOf<TransactionEntrypoint>>(2)
@@ -18308,12 +20942,15 @@ pub mod tests {
         let mut paid_aliases = iroha_allocation::ChargedBuffer::new(2, &alias_budget)
             .expect("exact two-identity backing admits at its capacity boundary");
         for_each_canonical_carrier_membership_hash(
-            &open_block,
+            &open_block.world,
+            2,
             core::slice::from_ref(&exact),
-            |hash| {
-                paid_aliases.append(std::slice::from_ref(&hash)).unwrap();
+            |carrier, alias| {
+                paid_aliases.append(std::slice::from_ref(&carrier)).unwrap();
+                paid_aliases.append(alias.as_slice()).unwrap();
             },
-        );
+        )
+        .unwrap();
         assert_eq!(paid_aliases.as_slice(), exact_identities);
         assert_eq!(alias_budget.reserved_bytes(), alias_bytes);
         drop(paid_aliases);
@@ -18852,7 +21489,7 @@ pub mod tests {
             );
             assert!(
                 matches!(
-                    faucet_claim_consumption_marker(&tx),
+                    faucet_claim_consumption_marker(&tx).map_err(crate::execution_attempt::expect_completed_rejection),
                     Err(ValidationFail::NotPermitted(message))
                         if message == FAUCET_CLAIM_EXECUTABLE_SHAPE_ERROR
                 ),
@@ -18869,7 +21506,7 @@ pub mod tests {
         .with_executable(Executable::Ivm(IvmBytecode::from_compiled(Vec::new())))
         .sign(keypair.private_key());
         assert!(matches!(
-            faucet_claim_consumption_marker(&indirect),
+            faucet_claim_consumption_marker(&indirect).map_err(crate::execution_attempt::expect_completed_rejection),
             Err(ValidationFail::NotPermitted(message))
                 if message == FAUCET_CLAIM_EXECUTABLE_SHAPE_ERROR
         ));
@@ -18888,7 +21525,7 @@ pub mod tests {
         .with_instructions([Log::new(Level::INFO, "malformed marker".to_owned())])
         .sign(keypair.private_key());
         assert!(matches!(
-            faucet_claim_consumption_marker(&tx),
+            faucet_claim_consumption_marker(&tx).map_err(crate::execution_attempt::expect_completed_rejection),
             Err(ValidationFail::NotPermitted(message))
                 if message.contains("canonical lowercase hexadecimal")
         ));
@@ -18919,8 +21556,16 @@ pub mod tests {
         .with_instructions([Log::new(Level::INFO, "unmarked faucet claim".to_owned())])
         .sign(keypair.private_key());
 
+        let budget = norito::DecodeLimits::new(usize::MAX, usize::MAX, usize::MAX, 0, usize::MAX);
+        let refusal =
+            norito::with_decode_limits_scope(budget, || faucet_claim_consumption_marker(&tx));
+        assert!(
+            matches!(&refusal, Err(ExecutionAttemptError::Deferred(original))
+            if original.decode_refusal().is_some()),
+            "{refusal:?}"
+        );
         assert!(matches!(
-            faucet_claim_consumption_marker(&tx),
+            faucet_claim_consumption_marker(&tx).map_err(crate::execution_attempt::expect_completed_rejection),
             Err(ValidationFail::NotPermitted(message))
                 if message
                     == "prepared faucet operation requires faucet claim marker version metadata"

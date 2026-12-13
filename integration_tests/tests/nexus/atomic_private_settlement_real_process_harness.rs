@@ -13171,6 +13171,63 @@ struct CertifiedSettlement {
     entrypoint_hash: HashOf<TransactionEntrypoint>,
 }
 
+// The public interval route returns the same complete proof at each height. Keep one
+// bounded batch in flight per peer, including the genesis carrier. The caller checks
+// each exact height and authenticates its successor against the verified prefix.
+// The independent target-height request remains a separate cross-check.
+fn native_history_reader<T>(
+    tip: u64,
+    mut fetch: impl FnMut(NonZeroU64, NonZeroU64) -> Result<Vec<T>>,
+) -> impl FnMut(NonZeroU64) -> Result<T> {
+    const WINDOW: u64 = 8;
+    let mut pending = Vec::new().into_iter();
+    let mut next = 1_u64;
+    move |at| {
+        ensure!(
+            at.get() == next && next <= tip,
+            "out-of-order history request"
+        );
+        if pending.len() == 0 {
+            let last = next.saturating_add(WINDOW - 1).min(tip);
+            let end = NonZeroU64::new(last).ok_or_else(|| eyre!("missing history tip"))?;
+            let proofs = fetch(at, end)?;
+            ensure!(
+                u64::try_from(proofs.len())? == last - next + 1,
+                "native history interval has the wrong length"
+            );
+            pending = proofs.into_iter();
+        }
+        next = next
+            .checked_add(1)
+            .ok_or_else(|| eyre!("history cursor overflow"))?;
+        pending
+            .next()
+            .ok_or_else(|| eyre!("missing native history proof"))
+    }
+}
+
+#[test]
+fn history_reader_bounds_intervals_and_rejects_gaps_or_wrong_counts() {
+    let mut ranges = Vec::new();
+    {
+        let mut read = native_history_reader(17, |first, last| {
+            ranges.push((first.get(), last.get()));
+            Ok((first.get()..=last.get()).collect::<Vec<_>>())
+        });
+        for h in 1..=17 {
+            assert_eq!(read(NonZeroU64::new(h).unwrap()).unwrap(), h);
+        }
+        assert!(read(NonZeroU64::new(18).unwrap()).is_err());
+    }
+    assert_eq!(ranges, [(1, 8), (9, 16), (17, 17)]);
+    for count in [1, 3] {
+        let mut read = native_history_reader(2, |_, _| Ok(vec![(); count]));
+        assert!(read(NonZeroU64::MIN).is_err());
+    }
+    let mut read = native_history_reader::<()>(2, |_, _| panic!("must not skip genesis"));
+    assert!(read(NonZeroU64::new(2).unwrap()).is_err());
+}
+
 fn authenticated_native_history(
     network: &Network,
     client: &Client,
@@ -13193,7 +13250,9 @@ fn authenticated_native_history(
             network.network_id(),
             height,
             deadline,
-            |at| client.get_sumeragi_finality_proof(at, root_scope),
+            native_history_reader(height, |from, to| {
+                client.get_sumeragi_finality_interval(from, to, root_scope)
+            }),
         )
     })();
     if SmokeDiagnosticScopeV1::capture().is_some() {

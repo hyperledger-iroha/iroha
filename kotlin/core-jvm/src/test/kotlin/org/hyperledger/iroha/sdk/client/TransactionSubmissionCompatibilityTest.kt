@@ -65,7 +65,7 @@ class TransactionSubmissionCompatibilityTest {
 
     @Test
     fun `data model drift fails before transaction post`() {
-        val executor = CompatibilityExecutor(listOf(capabilities(dataModelVersion = 5)))
+        val executor = CompatibilityExecutor(listOf(capabilities(dataModelVersion = 6)))
 
         val error = assertFailsWith<CompletionException> {
             transport(executor)
@@ -74,8 +74,8 @@ class TransactionSubmissionCompatibilityTest {
         }
 
         val mismatch = assertIs<ToriiDataModelMismatchException>(error.cause)
-        assertEquals(4, mismatch.expected)
-        assertEquals(5, mismatch.actual)
+        assertEquals(5, mismatch.expected)
+        assertEquals(6, mismatch.actual)
         assertEquals(listOf("GET /v1/node/capabilities"), executor.requests)
     }
 
@@ -427,7 +427,7 @@ class TransactionSubmissionCompatibilityTest {
         return SignedTransaction(
             codec.encodeTransaction(payload),
             ByteArray(64) { (seed + 1).toByte() },
-            TestEd25519Keys.publicKey(seed + 2),
+            TestEd25519Keys.witness(seed + 2),
             codec.schemaName(),
         )
     }

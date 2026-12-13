@@ -15,6 +15,8 @@ public enum CanonicalRequestError: Error, Equatable {
     case invalidMethod
     case pathTooLarge
     case invalidPath
+    /// The signer's public key is empty or longer than the `X-Iroha-Public-Key` bound.
+    case invalidPublicKey
 }
 
 enum CanonicalRequestV1TargetValidationError: Error {
@@ -366,12 +368,20 @@ public struct CanonicalRequest {
             timestampMs: timestampMs,
             nonce: nonce
         )
+        // Torii verifies the signature with the key this header names
+        // (`specs/account_id_commitment.md` section 6.3); it is not part of the signed message.
+        guard let publicKeyHeader = ToriiCanonicalRequest.publicKeyHeaderValue(
+            try signer.canonicalPublicKeyPayload()
+        ) else {
+            throw CanonicalRequestError.invalidPublicKey
+        }
         let signature = try signer.sign(message)
         return [
             "X-Iroha-Account": accountHeaderValue,
             "X-Iroha-Signature": Data(signature).base64EncodedString(),
             "X-Iroha-Timestamp-Ms": String(timestampMs),
             "X-Iroha-Nonce": nonce,
+            ToriiCanonicalRequest.headerPublicKey: publicKeyHeader,
         ]
     }
 

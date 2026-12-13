@@ -491,15 +491,18 @@ class KagemushaWalletV1 internal constructor(handle: Long) : Closeable, Kagemush
 /** JNI declarations share the current authenticated native library loader. */
 internal object KagemushaWalletNativeV1 {
     @JvmStatic external fun revision(): Int
-    @JvmStatic external fun openBegin(runtime: Long, credential: ByteArray, certificates: ByteArray, account: ByteArray, asset: ByteArray): KagemushaWalletCallV1?
-    @JvmStatic external fun openFinish(runtime: Long, signature: ByteArray): KagemushaWalletCallV1?
+    /** [accountPublicKey] is the account's 32-byte Ed25519 key; Native checks it against [account]. */
+    @JvmStatic external fun openBeginWithAccountKey(runtime: Long, credential: ByteArray, certificates: ByteArray, account: ByteArray, accountPublicKey: ByteArray, asset: ByteArray): KagemushaWalletCallV1?
+    /** Native refuses a key other than the one begin retained before verifying [signature]. */
+    @JvmStatic external fun openFinishWithAccountKey(runtime: Long, accountPublicKey: ByteArray, signature: ByteArray): KagemushaWalletCallV1?
     @JvmStatic external fun openCancel(runtime: Long): Int
     @JvmStatic external fun close(handle: Long): Int
     @JvmStatic external fun beginExchange(handle: Long): KagemushaWalletCallV1?
     @JvmStatic external fun endExchange(handle: Long, exchangeId: Long): KagemushaWalletCallV1?
     @JvmStatic external fun activity(handle: Long, foreground: Int, charging: Int): Int
     @JvmStatic external fun call(handle: Long, operation: Int, first: ByteArray, second: ByteArray): KagemushaWalletCallV1?
-    @JvmStatic external fun enrollment(runtime: Long, selector: Int, first: ByteArray, second: ByteArray, third: ByteArray, certificates: Array<ByteArray>): KagemushaWalletCallV1?
+    /** [accountPublicKey] is exactly 32 bytes for selectors 0, 1, 5, 8 and 12 and empty otherwise. */
+    @JvmStatic external fun enrollmentWithAccountKey(runtime: Long, selector: Int, first: ByteArray, second: ByteArray, accountPublicKey: ByteArray, third: ByteArray, certificates: Array<ByteArray>): KagemushaWalletCallV1?
     /** Native closed E1 refusal table: holder class 1 Phone, 2 App, 3 Attempt, 4 Account, or -1. */
     @JvmStatic external fun enrollmentRefusal(code: Int, android: Boolean): Int
     @JvmStatic external fun setup(handle: Long, exchangeId: Long, setupId: ByteArray, selector: Int, amountLow: Long, amountHigh: Long, token: Long, first: ByteArray, second: ByteArray, third: ByteArray): KagemushaWalletCallV1?

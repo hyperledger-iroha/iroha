@@ -474,11 +474,11 @@ mod tests {
         use iroha_test_samples::{ALICE_ID, ALICE_KEYPAIR};
         use std::num::NonZeroU64;
 
-        // Policy reserves 10,169 bytes of framing and 17,085 per signer beyond the
+        // Policy reserves 10,205 bytes of framing and 11,884 per signer beyond the
         // measured X.509 charge. Distinct exact caps identify each serialized cut.
-        const ACTION: u32 = 9_521_195;
-        const CURRENT: u64 = 9_804_724;
-        const UNDO: u64 = CURRENT - 17_085;
+        const ACTION: u32 = 9_438_011;
+        const CURRENT: u64 = 9_638_360;
+        const UNDO: u64 = CURRENT - 11_884;
         let limits = PrivacyConsensusLimitsV1 {
             max_action_bytes: ACTION,
             max_privacy_bytes_per_transaction: ACTION,
@@ -526,7 +526,7 @@ mod tests {
         assert_eq!(chain.commit(vec![short]), vec![false]);
         let failure = format!("{:?}", chain.committed(3).block().output_error(0));
         assert!(
-            failure.contains("requires 9804724 transaction bytes"),
+            failure.contains(&format!("requires {CURRENT} transaction bytes")),
             "{failure}"
         );
         let restored: Arc<State> =

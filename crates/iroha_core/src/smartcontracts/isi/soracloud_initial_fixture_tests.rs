@@ -142,6 +142,20 @@ fn seed_domain_name_lease_tx(
         norito::codec::Encode::encode(&record),
     );
 }
+/// Record the key of `signer`'s single-key account, as that account's first signed
+/// transaction does (write 3 of `specs/account_id_commitment.md` section 7.1). These
+/// component fixtures execute instructions as accounts that never signed a transaction, and
+/// a signer's key is read from its controller record.
+fn record_signer(state_transaction: &mut StateTransaction<'_, '_>, signer: &KeyPair) {
+    let key = signer.public_key().clone();
+    state_transaction
+        .world
+        .record_account_controller(
+            &AccountId::new(key.clone()),
+            &iroha_data_model::account::AccountController::Single(key),
+        )
+        .expect("record the signer's key");
+}
 fn state_with_soracloud_permission(kura: &Arc<Kura>) -> Result<State, eyre::Report> {
     state_with_soracloud_permission_on_chain(
         kura,
@@ -185,6 +199,7 @@ fn state_with_soracloud_permission_on_chain(
         .execute(&SAMPLE_GENESIS_ACCOUNT_ID, &mut state_transaction)?;
     Register::account(Account::new(ALICE_ID.clone()))
         .execute(&SAMPLE_GENESIS_ACCOUNT_ID, &mut state_transaction)?;
+    record_signer(&mut state_transaction, &ALICE_KEYPAIR);
     Grant::account_permission(
         Permission::new(CAN_MANAGE_SORACLOUD_PERMISSION.into(), Json::new(())),
         ALICE_ID.clone(),
@@ -528,6 +543,19 @@ fn soracloud_active_validator_authority_rejects_mismatched_public_lane_validator
     );
     Ok(())
 }
+/// The key of a sample validator account. An ID no longer holds its key, so
+/// the fixtures keep the sample key pairs that made `ALICE_ID` and `BOB_ID`.
+fn sample_validator_key(account: &AccountId) -> iroha_crypto::PublicKey {
+    [
+        &*iroha_test_samples::ALICE_KEYPAIR,
+        &*iroha_test_samples::BOB_KEYPAIR,
+    ]
+    .into_iter()
+    .map(iroha_crypto::KeyPair::public_key)
+    .find(|key| AccountId::new((*key).clone()) == *account)
+    .expect("a sample validator account")
+    .clone()
+}
 fn insert_active_public_lane_validator(
     state_transaction: &mut StateTransaction<'_, '_>,
     validator: AccountId,
@@ -539,7 +567,7 @@ fn insert_active_public_lane_validator(
         PublicLaneValidatorRecord {
             lane_id: LaneId::SINGLE,
             validator: validator.clone(),
-            peer_id: PeerId::from(validator.expect_single_signatory().clone()),
+            peer_id: PeerId::from(sample_validator_key(&validator)),
             stake_account: validator.clone(),
             total_stake: bonded.clone(),
             self_stake: bonded.clone(),
@@ -608,7 +636,7 @@ fn insert_active_public_lane_validator_on_lane(
         PublicLaneValidatorRecord {
             lane_id,
             validator: validator.clone(),
-            peer_id: PeerId::from(validator.expect_single_signatory().clone()),
+            peer_id: PeerId::from(sample_validator_key(&validator)),
             stake_account: validator.clone(),
             total_stake: bonded.clone(),
             self_stake: bonded.clone(),
@@ -807,7 +835,7 @@ fn sample_inrou_replica_runtime_state_for(
     replica_slot: u16,
     validator_account_id: AccountId,
 ) -> SoraInrouReplicaRuntimeStateV1 {
-    let peer_id = PeerId::from(validator_account_id.expect_single_signatory().clone()).to_string();
+    let peer_id = PeerId::from(sample_validator_key(&validator_account_id)).to_string();
     SoraInrouReplicaRuntimeStateV1 {
         schema_version: SORA_INROU_REPLICA_RUNTIME_STATE_VERSION_V1,
         service_name,
@@ -860,6 +888,7 @@ fn service_runtime_mutations_require_exact_validator_placement() -> Result<(), e
     let mut stx = state_block.transaction();
     Register::account(Account::new(BOB_ID.clone()))
         .execute(&SAMPLE_GENESIS_ACCOUNT_ID, &mut stx)?;
+    record_signer(&mut stx, &BOB_KEYPAIR);
     insert_active_public_lane_validator(&mut stx, BOB_ID.clone(), 500);
     let mut bundle = sample_bundle("victim_runtime", "1.0.0", 0);
     bundle.service.handlers.push(SoraServiceHandlerV1 {

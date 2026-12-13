@@ -2,12 +2,15 @@
 //! This exercises the engine offline. Consensus activation and release evidence
 //! require the separate security, resource and network checks.
 
-use std::{num::NonZeroU32, time::Duration};
+use std::{num::NonZeroU32, sync::LazyLock, time::Duration};
 
 use iroha_data_model::{
     account::{MultisigMember, MultisigPolicy},
     isi::privacy::SubmitPrivacyZkX509CertificateV1,
     parameter::{Parameters, system::resource_coherence::maximal_action_transaction_bytes},
+    privacy::{
+        PrivacyActionRoleSampleV1, PrivacyRuntimeProtocolIdV1, privacy_action_role_samples_v1,
+    },
     transaction::{
         Executable, FeePaymentIntent, SignedTransaction, TransactionBuilder,
         signed_attachments::{
@@ -26,10 +29,21 @@ use crate::privacy_engines::zk_x509::{
     },
     profile::ZK_X509_MAXIMUM_ENCODED_X5S1_BYTES_V1,
     projection_air::{
-        ZK_X509_PROJECTION_HASH_BUFFER_BYTES_V1, ZkX509ProjectionAirErrorV1,
-        compile_zk_x509_projection_fixed_trace_v1,
+        ZK_X509_PROJECTION_HASH_BUFFER_BYTES_V1, compile_zk_x509_projection_fixed_trace_v1,
     },
 };
+
+// Use the same structural profile for the prover context and the borrowed
+// admission check. This does not activate a consensus verifier.
+static X509_SAMPLE: LazyLock<PrivacyActionRoleSampleV1> = LazyLock::new(|| {
+    privacy_action_role_samples_v1()
+        .unwrap()
+        .into_iter()
+        .find(|sample| {
+            sample.envelope.protocol_id == PrivacyRuntimeProtocolIdV1::IrohaZkX509StarkP256V1
+        })
+        .expect("X.509 conformance profile")
+});
 
 fn materialize(tx: &SignedTransaction) -> (IrohaZkX509StarkP256StatementV1, &[u8], u32) {
     tx.verify_signature().unwrap();
@@ -48,15 +62,25 @@ fn materialize(tx: &SignedTransaction) -> (IrohaZkX509StarkP256StatementV1, &[u8
     let ([action], [proof]) = (attachments.actions(), attachments.occurrences()) else {
         panic!("expected exactly one action and one proof")
     };
+    let limits = PrivacyConsensusLimitsV1::taira_default();
     let statement = request
-        .materialize_statement_v1(
-            action,
-            tx.ordered_intent_digest_v1().unwrap(),
-            &PrivacyConsensusLimitsV1::taira_default(),
-        )
+        .materialize_statement_v1(action, tx.ordered_intent_digest_v1().unwrap(), &limits)
         .unwrap();
     assert_eq!(&statement.wallet_account, tx.authority());
-    let charge = norito::canonical_frame_len(request).unwrap() + proof.bytes.len();
+    let profile = &X509_SAMPLE.profile;
+    let (_, charge) = request
+        .validate_materialized_against_profile_v1(
+            &statement,
+            &proof.bytes,
+            profile,
+            &profile.protocol_limits,
+            &limits,
+        )
+        .unwrap();
+    assert_eq!(
+        charge,
+        (norito::canonical_frame_len(request).unwrap() + proof.bytes.len()) as u64
+    );
     (statement, &proof.bytes, u32::try_from(charge).unwrap())
 }
 
@@ -68,8 +92,9 @@ fn maximum_carrier(
     ZkX509ReleaseFixtureV1,
     impl Fn(Vec<u8>, NonZeroU32) -> SignedTransaction,
 ) {
-    let mut fixture = build_zk_x509_release_fixture_v1(reference_statement_context_v1(), true)
-        .expect("maximum certificate chain, disclosures and signed CRL");
+    let mut fixture =
+        build_zk_x509_release_fixture_v1(*X509_SAMPLE.envelope.statement.context(), true)
+            .expect("maximum certificate chain, disclosures and signed CRL");
     let keys: Vec<_> = (1..=16_u8)
         .map(|i| KeyPair::from_seed(vec![i; 32], algorithm))
         .collect();
@@ -166,36 +191,31 @@ fn maximum_carrier_ownership_binds_the_signed_intent() {
 }
 
 #[test]
-fn maximum_carrier_ownership_distinguishes_transport_from_projection_capacity() {
-    // Both carriers have sixteen valid signatures. The projection hashes the
-    // entire ownership message, including the canonical wallet account.
-    for algorithm in [Algorithm::MlDsa87, Algorithm::Ed25519] {
+fn maximum_carrier_ownership_uses_fixed_width_wallet_commitments() {
+    // The witness carries the keys. Only the wallet commitment enters the
+    // ownership message, even for the largest supported signer encoding.
+    let [ml_dsa, ed25519] = [Algorithm::MlDsa87, Algorithm::Ed25519].map(|algorithm| {
         let (fixture, _) = maximum_carrier(algorithm);
         let statement = &fixture.statement;
         let message = derive_ownership_signing_message_v1(statement).unwrap();
-        let projection = compile_zk_x509_projection_fixed_trace_v1(statement);
         eprintln!(
             "X509_OWNERSHIP algorithm={algorithm} message={} capacity={ZK_X509_PROJECTION_HASH_BUFFER_BYTES_V1}",
             message.len()
         );
-        if algorithm == Algorithm::MlDsa87 {
-            assert!(message.len() > ZK_X509_PROJECTION_HASH_BUFFER_BYTES_V1);
-            assert!(matches!(
-                projection,
-                Err(ZkX509ProjectionAirErrorV1::Resource)
-            ));
-        } else {
-            assert!(message.len() <= ZK_X509_PROJECTION_HASH_BUFFER_BYTES_V1);
-            projection.expect("the 16-key Ed25519 wallet fits the fixed projection");
-        }
-    }
+        assert!(message.len() <= ZK_X509_PROJECTION_HASH_BUFFER_BYTES_V1);
+        compile_zk_x509_projection_fixed_trace_v1(statement)
+            .expect("the signed wallet commitment fits the fixed ownership projection");
+        message
+    });
+    assert_eq!(ml_dsa.len(), ed25519.len());
+    assert_ne!(ml_dsa, ed25519);
 }
 
 #[test]
 #[ignore = "optimized native maximum X.509 proof and independent signed transport verification"]
-fn native_maximum_proof_roundtrips_with_sixteen_ed25519_signers() {
+fn native_maximum_proof_roundtrips_with_sixteen_mldsa87_signers() {
     crate::test_support::require_no_debug_assertions("run with --release");
-    let (fixture, sign) = maximum_carrier(Algorithm::Ed25519);
+    let (fixture, sign) = maximum_carrier(Algorithm::MlDsa87);
     let genesis = *fixture.statement.context.network_id.as_bytes();
     let limits = PrivacyConsensusLimitsV1::taira_default();
     let proof = {

@@ -590,8 +590,9 @@ pub enum TransactionSigningError {
     /// The payload's direct controller differs from the context signing key.
     #[error("signing key does not control the exact payload authority")]
     KeyMismatch {
-        /// Public key required by the payload authority.
-        expected: PublicKey,
+        /// The payload authority, whose commitment the signing key does not
+        /// match (an ID does not yield its key).
+        expected: AccountId,
         /// Public key owned by the immutable account context.
         actual: PublicKey,
     },

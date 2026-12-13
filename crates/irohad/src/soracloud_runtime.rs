@@ -802,6 +802,14 @@ impl SoracloudRuntimeMutationSink for QueuedSoracloudRuntimeMutationSink {
         let iroha_core::queue::RoutingPlan::Single(route) = route else {
             eyre::bail!("Soracloud runtime submission requires one resolved route");
         };
+        // The signed transaction carries the signer's key: quote with it.
+        let signer_key = self.signer.public_key().map_err(|error| {
+            eyre::eyre!("Soracloud runtime signer key probe failed at `{endpoint}`: {error:?}")
+        })?;
+        let witness = iroha_data_model::account::AuthorityWitness::try_from_key(&signer_key)
+            .map_err(|error| {
+                eyre::eyre!("Soracloud runtime signer key is malformed at `{endpoint}`: {error:?}")
+            })?;
         let quote_view = self.state.query_view();
         let sccp_committed_time_ms =
             iroha_core::smartcontracts::isi::sccp::hold::committed_time_ms(&quote_view)
@@ -817,6 +825,7 @@ impl SoracloudRuntimeMutationSink for QueuedSoracloudRuntimeMutationSink {
                 quote_view.pipeline(),
                 &quote_view.zk().gas,
                 &payload,
+                &witness,
                 observation_time_ms,
                 sccp_committed_time_ms,
                 next_block_height,

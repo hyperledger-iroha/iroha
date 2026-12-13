@@ -146,16 +146,16 @@ def require_fail_closed_tests(kotlin: str, java: str) -> None:
         r"if\s*\(\s*!available\s*\)\s*\{\s*return;\s*\}", java
     ) is None
     assert kotlin.count(
-        "ABI-33 connect_norito_bridge with compiled-profile catalog JNI exports is required"
+        "ABI-34 connect_norito_bridge with compiled-profile catalog JNI exports is required"
     ) == 1
     assert kotlin.count(
-        "ABI-33 connect_norito_bridge with exact-12 fixture JNI exports is required"
+        "ABI-34 connect_norito_bridge with exact-12 fixture JNI exports is required"
     ) == 1
     assert java.count(
-        "ABI-33 connect_norito_bridge with compiled-profile catalog JNI exports is required"
+        "ABI-34 connect_norito_bridge with compiled-profile catalog JNI exports is required"
     ) == 1
     assert java.count(
-        "ABI-33 connect_norito_bridge with exact-12 fixture JNI exports is required"
+        "ABI-34 connect_norito_bridge with exact-12 fixture JNI exports is required"
     ) == 1
     assert kotlin.count("assertTrue(\n            available,") == 2
     assert java.count("if (!available) {") == 2
@@ -700,7 +700,7 @@ def synthetic_jvm_native_manifest(tmp_path, monkeypatch):
     symbols = contract.REQUIRED_SYMBOLS["c-jni"] + contract.APPROVED_PRIVACY_C_EXPORTS
     manifest = contract.build_manifest(
         sdk="c-jni", target="x86_64-unknown-linux-gnu", artifact_path=artifact,
-        source_root=ROOT, probe=lambda sdk, path: 33, symbol_inventory=lambda path: symbols,
+        source_root=ROOT, probe=lambda sdk, path: 34, symbol_inventory=lambda path: symbols,
     )
     return contract, artifact, manifest, symbols
 
@@ -711,13 +711,13 @@ def synthetic_jvm_native_manifest(tmp_path, monkeypatch):
     ("dirty-source", "current clean source revision"),
     ("stale-revision", "current clean source revision"),
     ("stale-source-bytes", "current source manifest"),
-    ("wrong-abi", "33"),
+    ("wrong-abi", "34"),
     ("missing-privacy-export", "missing approved privacy C symbols"),
 ))
 def test_jvm_native_authenticator_refuses_missing_stale_wrong_prerequisites_without_native_loading(synthetic_jvm_native_manifest, monkeypatch, mutation, expected) -> None:
     contract, artifact, manifest, symbols = synthetic_jvm_native_manifest
     probes = []
-    abi = 33
+    abi = 34
     if mutation == "missing-artifact":
         artifact.unlink()
     elif mutation == "changed-artifact":

@@ -494,6 +494,14 @@ fn contract_state_tuple_keys_use_exact_records_and_shared_argument_json() {
     assert_eq!(stored, suffix);
     assert_eq!(key_json.get(), logical);
     assert_eq!(
+        key_json,
+        decode_contract_state_scalar_json(&expected, &ty).unwrap()
+    );
+    assert_eq!(
+        norito::json::from_str::<norito::json::Value>(key_json.get()).unwrap(),
+        norito::json::from_str::<norito::json::Value>(logical).unwrap()
+    );
+    assert_eq!(
         contract_state_stored_map_key_suffix(&ty, &query_key),
         Some(suffix.clone())
     );

@@ -135,6 +135,12 @@ fn fee_only_settlement_does_not_charge_completed_work_again_at_the_block_limit()
     let gas = crate::gas::meter_instructions(&body, &crate::gas::DEFAULT_ZK_GAS)
         .expect("gas quote must complete for this fixture");
     assert!(gas > 0);
+    // Alice has no controller record yet, so her first transaction also reserves write 3,
+    // which counts toward the block (`specs/account_id_commitment.md` section 7.1, open
+    // item 21).
+    let record_gas = crate::gas::account_controller_record_gas(
+        &iroha_data_model::account::AccountController::single(ALICE_KEYPAIR.public_key().clone()),
+    );
     for exact in [false, true] {
         let (state, asset) = priced_fixture(None);
         let source = carrier(
@@ -142,11 +148,14 @@ fn fee_only_settlement_does_not_charge_completed_work_again_at_the_block_limit()
             vec![input(&state, body.clone(), payment(&asset, 3), false)],
         );
         let (mut block, _recording) = recorded_network_block(&state, &source);
-        block.gas_limit_per_block = if exact { gas } else { gas - 1 };
+        block.gas_limit_per_block = gas + record_gas - u64::from(!exact);
         let fragments = block.committed_fragment_count();
         execute(&mut block, &source).unwrap();
         assert!(network_row(&block, 0).result.is_err());
-        assert_eq!(block.gas_used_in_block, if exact { gas } else { 0 });
+        assert_eq!(
+            block.gas_used_in_block,
+            if exact { gas + record_gas } else { 0 }
+        );
         assert_eq!(
             balance(&block, &asset, &ALICE_ID),
             Quantity::from(if exact { 7_u32 } else { 10 })
@@ -155,6 +164,9 @@ fn fee_only_settlement_does_not_charge_completed_work_again_at_the_block_limit()
             block.committed_fragment_count(),
             fragments + usize::from(exact)
         );
+        // Write 3 persists exactly when the rejection is charged: the settlement writes the
+        // record again, and an uncharged refusal leaves none (section 7.1, ruling 4).
+        assert_eq!(block.world.account_controller(&ALICE_ID).is_some(), exact);
         assert!(
             block
                 .world
@@ -467,7 +479,7 @@ fn actual_failed_execution_fee_authority_is_once_only_and_bound_to_its_source_co
                 .crypto_admission_policy()
                 .expect("original block fixture policy"),
             source.header().creation_time(),
-            false,
+            None,
         )
         .unwrap();
         let mut cache = IvmCache::with_prepared_contract_cache(

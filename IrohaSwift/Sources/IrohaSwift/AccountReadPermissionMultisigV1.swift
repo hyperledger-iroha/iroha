@@ -19,6 +19,7 @@ public struct AccountReadPermissionSignedTransactionV1: Sendable {
 public enum AccountReadPermissionSigningErrorV1: Error, Equatable, Sendable {
     case bridgeUnavailable
     case invalidAuthority
+    case invalidAuthorityPolicy
     case invalidReporter
     case invalidCreationTime
     case invalidFeePayment
@@ -30,9 +31,19 @@ public enum AccountReadPermissionSigningErrorV1: Error, Equatable, Sendable {
 /// Typed binding for a wallet-owned, 1-of-1 multisig CanReadAccountData grant
 /// or revoke. The reporter must be authenticated by the caller's release pin.
 /// This API never accepts a server-supplied prehash or transaction scaffold.
+///
+/// `authorityPolicy` is the authority's `MultisigPolicy` as one canonical Norito frame.
+/// The transaction carries it as its authority witness (`specs/account_id_commitment.md`
+/// section 5.3); Native refuses a policy that does not build `authority` before it reads
+/// any signature, and a policy that is not 1-of-1 with an Ed25519 member.
 public struct AccountReadPermissionMultisigV1: Sendable {
+    /// The largest admitted `authorityPolicy` frame, the bridge's
+    /// `ACCOUNT_READ_PERMISSION_POLICY_MAX_BYTES`.
+    public static let maximumAuthorityPolicyBytes = 4_096
+
     public let networkId: NetworkId
     public let authority: String
+    public let authorityPolicy: Data
     public let reportingAccount: String
     public let change: AccountReadPermissionChangeV1
     public let creationTimeMs: UInt64
@@ -42,6 +53,7 @@ public struct AccountReadPermissionMultisigV1: Sendable {
     public init(
         networkId: NetworkId,
         authority: String,
+        authorityPolicy: Data,
         reportingAccount: String,
         change: AccountReadPermissionChangeV1,
         creationTimeMs: UInt64,
@@ -49,6 +61,9 @@ public struct AccountReadPermissionMultisigV1: Sendable {
         feePaymentJSON: Data
     ) throws {
         guard creationTimeMs > 0 else { throw AccountReadPermissionSigningErrorV1.invalidCreationTime }
+        guard (1...Self.maximumAuthorityPolicyBytes).contains(authorityPolicy.count) else {
+            throw AccountReadPermissionSigningErrorV1.invalidAuthorityPolicy
+        }
         guard (1...2).contains(feePayment.chargeLimits.count),
               !feePaymentJSON.isEmpty, feePaymentJSON.count <= 16 * 1024,
               let parsed = try? JSONDecoder().decode(FeePaymentIntent.self, from: feePaymentJSON),
@@ -78,6 +93,7 @@ public struct AccountReadPermissionMultisigV1: Sendable {
         }
         self.networkId = networkId
         self.authority = authority
+        self.authorityPolicy = Data(authorityPolicy)
         self.reportingAccount = reportingAccount
         self.change = change
         self.creationTimeMs = creationTimeMs
@@ -89,6 +105,7 @@ public struct AccountReadPermissionMultisigV1: Sendable {
     private typealias PayloadHashFn = @convention(c) (
         UnsafePointer<CChar>?, UInt,
         UnsafePointer<CChar>?, UInt,
+        UnsafePointer<UInt8>?, UInt,
         UnsafePointer<CChar>?, UInt,
         UInt8, UInt64,
         UnsafePointer<UInt8>?, UInt,
@@ -97,6 +114,7 @@ public struct AccountReadPermissionMultisigV1: Sendable {
     private typealias FinalizeFn = @convention(c) (
         UnsafePointer<CChar>?, UInt,
         UnsafePointer<CChar>?, UInt,
+        UnsafePointer<UInt8>?, UInt,
         UnsafePointer<CChar>?, UInt,
         UInt8, UInt64,
         UnsafePointer<UInt8>?, UInt,
@@ -106,11 +124,15 @@ public struct AccountReadPermissionMultisigV1: Sendable {
     ) -> Int32
     private typealias FreeFn = @convention(c) (UnsafeMutableRawPointer?) -> Void
 
-    private func invoke<R>(_ body: (UnsafePointer<CChar>?, UnsafePointer<CChar>?, UnsafePointer<CChar>?) -> R) -> R {
+    private func invoke<R>(
+        _ body: (UnsafePointer<CChar>?, UnsafePointer<CChar>?, UnsafePointer<UInt8>?, UnsafePointer<CChar>?) -> R
+    ) -> R {
         networkId.literal.withCString { network in
             authority.withCString { source in
-                reportingAccount.withCString { reporter in
-                    body(network, source, reporter)
+                authorityPolicy.withUnsafeBytes { policy in
+                    reportingAccount.withCString { reporter in
+                        body(network, source, policy.bindMemory(to: UInt8.self).baseAddress, reporter)
+                    }
                 }
             }
         }
@@ -128,9 +150,10 @@ public struct AccountReadPermissionMultisigV1: Sendable {
         var hash = [UInt8](repeating: 0, count: 32)
         let status = feePaymentJSON.withUnsafeBytes { feeBuffer in
             hash.withUnsafeMutableBufferPointer { buffer in
-                invoke { network, source, reporter in
+                invoke { network, source, policy, reporter in
                     function(network, UInt(networkId.literal.utf8.count),
                              source, UInt(authority.utf8.count),
+                             policy, UInt(authorityPolicy.count),
                              reporter, UInt(reportingAccount.utf8.count),
                              change.rawValue, creationTimeMs,
                              feeBuffer.bindMemory(to: UInt8.self).baseAddress, UInt(feePaymentJSON.count),
@@ -147,8 +170,8 @@ public struct AccountReadPermissionMultisigV1: Sendable {
     }
 
     /// Finalize with a raw Ed25519 signature over `payloadHash()`. Native code
-    /// checks the key encoded in the source multisig policy and verifies the
-    /// complete canonical SignedTransaction before returning any bytes.
+    /// binds `authorityPolicy` to the authority, signs as its member 0 and verifies
+    /// the complete canonical SignedTransaction before returning any bytes.
     public func finalize(signature: Data) throws -> AccountReadPermissionSignedTransactionV1 {
         guard signature.count == 64 else { throw AccountReadPermissionSigningErrorV1.invalidSignature }
         #if canImport(Darwin)
@@ -165,9 +188,10 @@ public struct AccountReadPermissionMultisigV1: Sendable {
         let status = feePaymentJSON.withUnsafeBytes { feeBuffer in
             signature.withUnsafeBytes { signatureBuffer in
                 hash.withUnsafeMutableBufferPointer { hashBuffer in
-                    invoke { network, source, reporter in
+                    invoke { network, source, policy, reporter in
                         function(network, UInt(networkId.literal.utf8.count),
                                  source, UInt(authority.utf8.count),
+                                 policy, UInt(authorityPolicy.count),
                                  reporter, UInt(reportingAccount.utf8.count),
                                  change.rawValue, creationTimeMs,
                                  feeBuffer.bindMemory(to: UInt8.self).baseAddress, UInt(feePaymentJSON.count),

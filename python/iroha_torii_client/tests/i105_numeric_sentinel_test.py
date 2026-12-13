@@ -26,20 +26,15 @@ COMMITMENT_VECTORS = json.loads(
 )
 POSITIVE_IDS = {vector["case_id"]: vector for vector in COMMITMENT_VECTORS["positive"]}
 
-# An embedded-controller secp256k1 account (account/address.rs): header 0x02, single-key tag,
-# curve 0x04, key length, then the key of id_commitment_vectors.json V2. Its payload starts
-# with the digit symbol "2".
-SECP256K1_ACCOUNT = bytes((0x02, 0x00, 0x04, 0x21)) + bytes.fromhex(
-    POSITIVE_IDS["V2"]["controller"]["public_key_hex"]
+# Protocol IDs start with the digit symbol "2". Exercise the Rust V7 vector
+# and an independently constructed, syntactically valid 50-byte protocol ID.
+PROTOCOL_ACCOUNT = bytes((0x14, 0)) + bytes(48)
+# A synthetic ID with the same Bech32m checksum as its zero-prefixed bytes.
+# The n4 reading starts with the invalid 0x00 header. Only n41 parses.
+TWO_READING_ACCOUNT = bytes.fromhex(
+    "0404f518be6bbb69a8173171d36cff3b973785a39493868465ea03853a92cc25f79e05fcef4484e50d9dbff09b1058fcba10"
 )
-# Two readings of this literal decode to bytes whose checksum and rendering match: under n4,
-# 0x00 followed by the account below, and under n41 the account itself. Its key was chosen so
-# that the two byte strings share their Bech32m checksum. Rust's parser refuses the n4 bytes
-# (header 0x00, normalization version 0), so Rust reads chain 41.
-TWO_READING_ACCOUNT = bytes((0x02, 0x00, 0x04, 0x21)) + bytes.fromhex(
-    "02c540b8a4eeaa3c32a3240bf42617e5befbf2be970929823b65b72864062fde88"
-)
-TWO_READING_LITERAL = "n412QHHｴﾐeUVGﾎQBXﾃ8cｼiﾉﾏｳｸﾊabvｷﾈJﾀ2ﾀxﾙﾆVNDﾂ6ｹtM28FD3Q"
+TWO_READING_LITERAL = "n41QﾒﾄkﾖsﾑvmｦｾC8ﾓﾕfｵ13CｷAﾏEJeﾕvN2rｹ6rjyﾀﾆヰfｴQｱJﾌ3RVVｹVejsVejzxPXS4WB"
 DISCRIMINANTS = (5, 42, 421, 4242)
 
 
@@ -92,7 +87,7 @@ def test_payload_and_sentinel_of_every_rust_literal():
 def test_numeric_sentinel_before_a_payload_that_starts_with_a_digit(discriminant):
     protocol = bytes.fromhex(POSITIVE_IDS["V7"]["id_hex"])
     rust_payload = POSITIVE_IDS["V7"]["i105"]["sora"][len("sora") :]
-    for canonical, payload in ((protocol, rust_payload), (SECP256K1_ACCOUNT, None)):
+    for canonical, payload in ((protocol, rust_payload), (PROTOCOL_ACCOUNT, None)):
         payload = payload or _account_id.i105_payload(canonical)
         assert payload[0] == "2"
         literal = f"n{discriminant}{payload}"
@@ -112,8 +107,8 @@ def test_text_with_two_checksum_readings_is_read_from_the_decoded_bytes():
 
 
 def test_inspect_reports_the_chain_rust_decoded(monkeypatch):
-    payload = _account_id.i105_payload(SECP256K1_ACCOUNT)
-    literals = {f"n{d}{payload}": SECP256K1_ACCOUNT for d in DISCRIMINANTS}
+    payload = _account_id.i105_payload(PROTOCOL_ACCOUNT)
+    literals = {f"n{d}{payload}": PROTOCOL_ACCOUNT for d in DISCRIMINANTS}
     literals[TWO_READING_LITERAL] = TWO_READING_ACCOUNT
     first = ADDRESS_VECTORS["cases"]["positive"][0]["encodings"]
     literals[first["i105"]["string"]] = bytes.fromhex(first["canonical_hex"][2:])
@@ -143,14 +138,14 @@ def test_inspect_reports_the_chain_rust_decoded(monkeypatch):
     ["n05", "n0", "n753", "n369", "n65536", "n123456", "x", "", "sor\u0430", "n\u0665"],
 )
 def test_split_refuses_a_sentinel_that_is_not_canonical(sentinel):
-    literal = sentinel + _account_id.i105_payload(SECP256K1_ACCOUNT)
+    literal = sentinel + _account_id.i105_payload(PROTOCOL_ACCOUNT)
     with pytest.raises(ValueError, match="missing the expected chain-discriminant sentinel"):
-        _account_id.split_i105_sentinel(literal, SECP256K1_ACCOUNT)
+        _account_id.split_i105_sentinel(literal, PROTOCOL_ACCOUNT)
 
 
 def test_split_refuses_a_literal_that_does_not_spell_the_address():
-    literal = "n5" + _account_id.i105_payload(SECP256K1_ACCOUNT)
+    literal = "n5" + _account_id.i105_payload(PROTOCOL_ACCOUNT)
     with pytest.raises(ValueError, match="does not spell"):
         _account_id.split_i105_sentinel(literal, TWO_READING_ACCOUNT)
     with pytest.raises(TypeError):
-        _account_id.split_i105_sentinel(literal, bytearray(SECP256K1_ACCOUNT))
+        _account_id.split_i105_sentinel(literal, bytearray(PROTOCOL_ACCOUNT))

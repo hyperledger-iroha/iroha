@@ -838,10 +838,17 @@ pub mod isi {
         // SCCP debits are signed-only (`specs/sccp.md` §§4.4, 4.10). A trigger body is an
         // opaque deferred executable, so refuse the action before it is stored. Execution
         // re-checks every derived group, including contract outputs and multisig approvals.
-        if crate::deferred_authority::trigger_executable_derives_sccp_outbound_record(
+        // A local refusal while scanning defers: nothing is stored on this attempt.
+        let derives = crate::deferred_authority::trigger_executable_derives_sccp_outbound_record(
             action.executable,
             state_transaction.world.runtime_selection.get(),
-        ) {
+        )
+        .map_err(|reason| {
+            state_transaction.attempt_error_to_instruction_error(
+                crate::execution_attempt::ExecutionAttemptError::Deferred(reason),
+            )
+        })?;
+        if derives {
             return Err(Error::InvalidParameter(
                 InvalidParameterError::SmartContract(
                     "a trigger action cannot derive `RecordSccpMessage` or `FundSccpReconciliationV1`. SCCP debits require a signed instruction or a multisig proposal approved by signed transactions"

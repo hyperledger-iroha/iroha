@@ -271,7 +271,7 @@ fn priced_inventory_refuses_missing_untracked_and_rolled_back_records() {
     open_default(&root)
         .record_priced_registration_v1(&leg, &certificate)
         .unwrap();
-    let sponsor = &evidence.manifest.intent.material.sponsor;
+    let sponsor = evidence.manifest.intent.material.sponsor();
     assert_eq!(open_default(&root).unbound_leg_count_v1(sponsor), 0);
     with_missing_record(tmp.path(), "apq1", refuses);
     assert_ne!(fs::read(&stage).unwrap(), unregistered);
@@ -339,7 +339,7 @@ fn priced_inventory_reopens_after_every_custody_and_prune_io_cut() {
     let request = evidence.request(0);
     let (upload, body) = fixture_upload(&request, &audits[0]);
     let deadline = body.local.retention_until_height;
-    let sponsor = &evidence.manifest.intent.material.sponsor;
+    let sponsor = evidence.manifest.intent.material.sponsor();
     let bundle = leg.bundle_id().0;
     let register = |store: &PrivateSettlementFileSidecarStoreV1| {
         store.retain_priced_material_v1(&upload, body)?;

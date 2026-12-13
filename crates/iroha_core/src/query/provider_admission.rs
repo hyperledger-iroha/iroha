@@ -7,6 +7,7 @@ pub use originals::{
 };
 
 use crate::{
+    execution_attempt::{ExecutionAttemptError, canonical_decode_attempt_error},
     query::signer_finality::certified_block_v1,
     state::{StateReadOnly, WorldReadOnly},
     sumeragi::certified_chain::{CertifiedBlock, CertifiedChain, CommittedBlock, committed_block},
@@ -14,20 +15,93 @@ use crate::{
 use iroha_data_model::sorafs::{
     capacity::ProviderId,
     provider_admission::{
-        ProviderAdmissionCouncilPolicyV1,
-        governance::{PROVIDER_ADMISSION_MAX_REVISIONS_V1, decode_frame},
+        ProviderAdmissionCouncilPolicyV1, ProviderAdmissionCouncilPolicyValidationErrorV1,
+        governance::{PROVIDER_ADMISSION_MAX_REVISIONS_V1, decode_frame_detailed},
     },
 };
+use iroha_data_model::transaction::signed::{EncodeRefusal, SignedTransaction};
 use mv::storage::StorageReadOnly;
 use sorafs_manifest::{
     AdmissionRecord, ProviderAdmissionCouncilPolicy, ProviderAdmissionEnvelopeV1,
+    provider_admission::{ProviderAdmissionEnvelopeError, ProviderAdmissionValidationError},
 };
 
-/// Native admission is unavailable, malformed, stale or not finalized at this exact State cut.
+/// The result of an unsuccessful native provider lookup. Neither case grants authority.
+/// The shared history helpers also feed instruction errors, whose text stays unchanged.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
-#[error("native provider admission unavailable")]
-pub struct ProviderAdmissionErrorV1;
+pub enum ProviderAdmissionErrorV1 {
+    /// The record, policy, signature, request or binding failed a completed check.
+    #[error("native provider admission unavailable")]
+    Rejected,
+    /// This node could not finish reading or checking the original authority.
+    #[error("native provider admission unavailable")]
+    Deferred,
+}
 pub(crate) type Error = ProviderAdmissionErrorV1;
+
+impl<E> From<ExecutionAttemptError<E>> for ProviderAdmissionErrorV1 {
+    fn from(error: ExecutionAttemptError<E>) -> Self {
+        match error {
+            ExecutionAttemptError::Rejected(_) => Self::Rejected,
+            ExecutionAttemptError::Deferred(_) => Self::Deferred,
+        }
+    }
+}
+
+fn encoding_error(error: norito::Error) -> Error {
+    if EncodeRefusal::classify(&error).is_local() {
+        Error::Deferred
+    } else {
+        Error::Rejected
+    }
+}
+
+fn policy_error(error: ProviderAdmissionCouncilPolicyValidationErrorV1) -> Error {
+    // The validated policy consists entirely of bounded vectors and fixed-width fields.
+    match error {
+        ProviderAdmissionCouncilPolicyValidationErrorV1::CanonicalEncoding => Error::Deferred,
+        _ => Error::Rejected,
+    }
+}
+
+fn envelope_error(error: ProviderAdmissionEnvelopeError) -> Error {
+    match error {
+        ProviderAdmissionEnvelopeError::Serialization { source, .. }
+        | ProviderAdmissionEnvelopeError::Validation(
+            ProviderAdmissionValidationError::SerializationError { source, .. },
+        ) => encoding_error(source),
+        _ => Error::Rejected,
+    }
+}
+
+// Observe before installing the frame's own limits. Equal numerical ceilings alone
+// do not identify the refusing scope.
+pub(super) fn decode_admission<T>(
+    decode: impl FnOnce() -> Result<T, norito::Error>,
+) -> Result<T, Error> {
+    norito::core::classify_decode_attempt(decode)
+        .map_err(|error| canonical_decode_attempt_error(error, |_| ()))
+        .map_err(Error::from)
+}
+
+fn decode_frame<T>(bytes: &[u8]) -> Result<T, Error>
+where
+    T: norito::core::NoritoSerialize + for<'de> norito::core::NoritoDeserialize<'de>,
+{
+    decode_admission(|| decode_frame_detailed(bytes))
+}
+
+// Both the executed head and the original transport intent require the exact
+// initializer's signature. Only a completed signature failure is evidence against it.
+fn verify_genesis_signature(transaction: &SignedTransaction) -> Result<(), Error> {
+    transaction.verify_signature().map_err(|error| {
+        if crate::tx::signature_deferral(&error).is_some() {
+            Error::Deferred
+        } else {
+            Error::Rejected
+        }
+    })
+}
 
 pub(crate) use iroha_data_model::sorafs::provider_admission::history::{
     AdmissionHistoryPathV1, AdmissionHistoryRecordV1, GenesisAdmissionOriginV1,
@@ -36,15 +110,13 @@ pub(crate) use iroha_data_model::sorafs::provider_admission::history::{
 
 pub(crate) fn encode<T: norito::core::NoritoSerialize>(value: &T) -> Result<Vec<u8>, Error> {
     iroha_data_model::sorafs::provider_admission::history::encode_history_value(value)
-        .map_err(|_| ProviderAdmissionErrorV1)
+        .map_err(encoding_error)
 }
 pub(crate) fn digest(record: &AdmissionHistoryRecordV1) -> Result<[u8; 32], Error> {
-    record
-        .canonical_digest()
-        .map_err(|_| ProviderAdmissionErrorV1)
+    record.canonical_digest().map_err(encoding_error)
 }
 fn decode_record(bytes: &[u8]) -> Result<AdmissionHistoryRecordV1, Error> {
-    AdmissionHistoryRecordV1::decode_frame(bytes).map_err(|_| ProviderAdmissionErrorV1)
+    decode_admission(|| AdmissionHistoryRecordV1::decode_frame(bytes))
 }
 pub(crate) fn read_head(
     world: &impl WorldReadOnly,
@@ -65,7 +137,7 @@ pub(crate) fn read_head(
         || (head.genesis_origin.is_some() && (head.height != 1 || head.revision != 1))
         || (head.revision == 1) != head.predecessor.is_none()
     {
-        return Err(ProviderAdmissionErrorV1);
+        return Err(Error::Rejected);
     }
     let retained = world
         .smart_contract_state()
@@ -73,7 +145,7 @@ pub(crate) fn read_head(
             subject,
             AdmissionHistoryPathV1::Revision(head.revision),
         ))
-        .ok_or(ProviderAdmissionErrorV1)?;
+        .ok_or(Error::Rejected)?;
     if retained != bytes
         || world
             .smart_contract_state()
@@ -83,7 +155,7 @@ pub(crate) fn read_head(
             ))
             .is_some()
     {
-        return Err(ProviderAdmissionErrorV1);
+        return Err(Error::Rejected);
     }
     if head.predecessor.is_some() {
         previous_record(world, subject, &head)?;
@@ -96,7 +168,7 @@ fn previous_record(
     subject: Option<ProviderId>,
     head: &AdmissionHistoryRecordV1,
 ) -> Result<AdmissionHistoryRecordV1, Error> {
-    let invalid = ProviderAdmissionErrorV1;
+    let invalid = Error::Rejected;
     let revision = head.revision.checked_sub(1).ok_or(invalid)?;
     let previous = world
         .smart_contract_state()
@@ -118,15 +190,14 @@ fn previous_record(
 fn decode_policy(
     head: &AdmissionHistoryRecordV1,
 ) -> Result<ProviderAdmissionCouncilPolicyV1, Error> {
-    let policy: ProviderAdmissionCouncilPolicyV1 =
-        decode_frame(&head.material).map_err(|_| ProviderAdmissionErrorV1)?;
-    policy.validate().map_err(|_| ProviderAdmissionErrorV1)?;
+    let policy: ProviderAdmissionCouncilPolicyV1 = decode_frame(&head.material)?;
+    policy.validate().map_err(policy_error)?;
     if policy.revision != head.revision
         || policy.network_id != head.network_id
         || head.revoked
         || head.owner.is_some()
     {
-        return Err(ProviderAdmissionErrorV1);
+        return Err(Error::Rejected);
     }
     Ok(policy)
 }
@@ -146,7 +217,7 @@ pub(crate) fn council(
         policy.trusted_signers.iter().copied(),
         usize::from(policy.signature_threshold),
     )
-    .map_err(|_| ProviderAdmissionErrorV1)
+    .map_err(|_| Error::Rejected)
 }
 // A scan can encounter providers that have not renewed after a council rotation.
 // Walk both predecessor chains lazily, once per certified view. Each retained
@@ -162,7 +233,7 @@ impl CouncilHistory {
         provider: &AdmissionHistoryRecordV1,
         revision: u64,
     ) -> Result<&ProviderAdmissionCouncilPolicyV1, Error> {
-        let invalid = ProviderAdmissionErrorV1;
+        let invalid = Error::Rejected;
         if revision == 0 || revision >= current.revision {
             return Err(invalid);
         }
@@ -184,7 +255,7 @@ impl CouncilHistory {
                 genesis.authenticate(None, &prior)?;
             }
             let previous = decode_policy(&prior)?;
-            policy.validate_successor(&previous).map_err(|_| invalid)?;
+            policy.validate_successor(&previous).map_err(policy_error)?;
             self.0.push((prior, previous));
         }
         let (original, policy) = &self.0[index];
@@ -222,7 +293,7 @@ fn active_record(
         || head.network_id != policy.network_id
         || head.owner.is_none()
     {
-        return Err(ProviderAdmissionErrorV1);
+        return Err(Error::Rejected);
     }
     if head.revoked {
         return Ok(None);
@@ -232,14 +303,13 @@ fn active_record(
     // against that original evidence before omitting them from a batch.
     let owner_matches = head.owner.as_ref() == world.provider_owners().get(&provider);
     if !owner_matches && matches!(lookup, AdmissionLookup::Direct) {
-        return Err(ProviderAdmissionErrorV1);
+        return Err(Error::Rejected);
     }
-    let envelope: ProviderAdmissionEnvelopeV1 =
-        decode_frame(&head.material).map_err(|_| ProviderAdmissionErrorV1)?;
+    let envelope: ProviderAdmissionEnvelopeV1 = decode_frame(&head.material)?;
     if envelope.proposal.provider_id != *provider.as_bytes()
         || envelope.admission_revision != head.revision
     {
-        return Err(ProviderAdmissionErrorV1);
+        return Err(Error::Rejected);
     }
     // A fast ledger cannot activate a future local credential and a slow
     // local clock cannot extend one past its certified expiry.
@@ -252,7 +322,7 @@ fn active_record(
     // Direct reads still reject stale evidence. Scans also reject any gap or
     // substitution in the retained policy or provider history.
     let policy = match lookup {
-        AdmissionLookup::Direct if !current => return Err(ProviderAdmissionErrorV1),
+        AdmissionLookup::Direct if !current => return Err(Error::Rejected),
         AdmissionLookup::Candidate(history) if superseded => {
             history.superseded(genesis, policy, &head, envelope.policy_revision)?
         }
@@ -265,53 +335,50 @@ fn active_record(
                 Some(provider),
                 AdmissionHistoryPathV1::Revision(head.revision - 1),
             ))
-            .ok_or(ProviderAdmissionErrorV1)?;
+            .ok_or(Error::Rejected)?;
         let previous = decode_record(previous)?;
-        let previous_envelope: ProviderAdmissionEnvelopeV1 =
-            decode_frame(&previous.material).map_err(|_| ProviderAdmissionErrorV1)?;
+        let previous_envelope: ProviderAdmissionEnvelopeV1 = decode_frame(&previous.material)?;
         let previous_digest =
             sorafs_manifest::provider_admission::compute_envelope_digest(&previous_envelope)
-                .map_err(|_| ProviderAdmissionErrorV1)?;
+                .map_err(encoding_error)?;
         if envelope.expected_current_event_digest != Some(previous_digest) {
-            return Err(ProviderAdmissionErrorV1);
+            return Err(Error::Rejected);
         }
     }
     if head.genesis_origin.is_some() {
         let material = genesis
             .authenticate(Some(provider), &head)?
-            .ok_or(ProviderAdmissionErrorV1)?;
+            .ok_or(Error::Rejected)?;
+        let policy_digest = policy.canonical_digest().map_err(policy_error)?;
         if (envelope.policy_id, envelope.policy_revision) != (policy.policy_id, policy.revision)
-            || envelope.policy_digest
-                != policy
-                    .canonical_digest()
-                    .map_err(|_| ProviderAdmissionErrorV1)?
+            || envelope.policy_digest != policy_digest
         {
-            return Err(ProviderAdmissionErrorV1);
+            return Err(Error::Rejected);
         }
         return AdmissionRecord::from_genesis_material(
             &material,
             policy.network_id,
             policy.policy_id,
-            policy
-                .canonical_digest()
-                .map_err(|_| ProviderAdmissionErrorV1)?,
+            policy_digest,
         )
         .map(|record| current.then_some(record))
-        .map_err(|_| ProviderAdmissionErrorV1);
+        .map_err(envelope_error);
     }
     let verification_time = if current {
         now_secs
     } else {
         head.recorded_at_unix_ms / 1_000
     };
-    policy
-        .verify_envelope_policy_claim(&envelope, verification_time)
-        .map_err(|_| ProviderAdmissionErrorV1)?;
+    // Authenticate once under this exact policy. The record constructor verifies
+    // the envelope and preserves any canonical writer refusal for the reader.
+    let council = policy
+        .envelope_council(&envelope, verification_time)
+        .map_err(policy_error)?;
     let envelope_digest = sorafs_manifest::provider_admission::compute_envelope_digest(&envelope)
-        .map_err(|_| ProviderAdmissionErrorV1)?;
-    AdmissionRecord::from_retained_envelope(envelope, &council(policy)?, envelope_digest)
+        .map_err(encoding_error)?;
+    AdmissionRecord::from_retained_envelope(envelope, &council, envelope_digest)
         .map(|record| current.then_some(record))
-        .map_err(|_| ProviderAdmissionErrorV1)
+        .map_err(envelope_error)
 }
 
 /// Read one provider against the exact current State head and its certified Kura frame.
@@ -371,16 +438,16 @@ pub fn with_finalized_provider_admission_records<T>(
 ) -> Result<T, ProviderAdmissionErrorV1> {
     use super::signer_check::{SignerCertifiedWalkV1, with_native_check_read_limits};
 
-    let invalid = ProviderAdmissionErrorV1;
+    let invalid = Error::Rejected;
     let start = AdmissionHistoryStart::offchain();
     with_native_check_read_limits(|| {
         let height = u64::try_from(view.height()).map_err(|_| invalid)?;
-        let reader = SignerCertifiedWalkV1::new(view).map_err(|_| invalid)?;
+        let reader = SignerCertifiedWalkV1::new(view).map_err(Error::from)?;
         let current = reader
             .walk(height, height)
             .next()
-            .ok_or(invalid)?
-            .map_err(|_| invalid)?;
+            .ok_or(Error::Deferred)?
+            .map_err(Error::from)?;
         let block = current.in_view(view).map_err(|_| invalid)?;
         let ledger_ms = block.block_time_ms();
         if admission_time_secs == 0
@@ -398,10 +465,10 @@ pub fn with_finalized_provider_admission_records<T>(
             return Err(invalid);
         }
         let mut councils = CouncilHistory::default();
-        let mut failed = false;
+        let mut failure = None;
         let result = inspect(ledger_ms, &mut |provider| {
-            if failed {
-                return Err(invalid);
+            if let Some(error) = failure {
+                return Err(error);
             }
             let admission = active_record(
                 &mut genesis,
@@ -411,10 +478,10 @@ pub fn with_finalized_provider_admission_records<T>(
                 expiry_time_secs,
                 AdmissionLookup::Candidate(&mut councils),
             );
-            failed = admission.is_err();
+            failure = admission.as_ref().err().copied();
             admission
         });
-        if failed { Err(invalid) } else { Ok(result) }
+        failure.map_or(Ok(result), Err)
     })
 }
 
@@ -428,13 +495,13 @@ fn read_current_provider_admission<V: StateReadOnly>(
     authenticate_current_head(&mut genesis)?;
     let finalized_secs = view
         .authenticated_query_ledger_time_ms()
-        .ok_or(ProviderAdmissionErrorV1)?
+        .ok_or(Error::Deferred)?
         / 1_000;
     let Some(policy) = read_policy(view.world())? else {
         return Ok(None);
     };
     if policy.network_id != *view.network_id().as_bytes() || policy.paused {
-        return Err(ProviderAdmissionErrorV1);
+        return Err(Error::Rejected);
     }
     active_record(
         &mut genesis,
@@ -488,13 +555,11 @@ pub(super) fn read_at_native_current(
     now_secs: u64,
     start: AdmissionHistoryStart,
 ) -> Result<Option<AdmissionRecord>, Error> {
-    let block = current
-        .in_view(view)
-        .map_err(|_| ProviderAdmissionErrorV1)?;
+    let block = current.in_view(view).map_err(|_| Error::Rejected)?;
     if block.height() != view.height() as u64
         || Some(block.block_hash()) != view.block_hashes().last().copied()
     {
-        return Err(ProviderAdmissionErrorV1);
+        return Err(Error::Rejected);
     }
     read_current_provider_admission(GenesisRead::at_start(view, start), provider, now_secs)
 }
@@ -505,24 +570,26 @@ fn authenticate_current(view: &impl StateReadOnly) -> Result<(), Error> {
 }
 
 fn certify_current_block(view: &impl StateReadOnly) -> Result<CertifiedBlock, Error> {
-    let height = u64::try_from(view.block_hashes().len()).map_err(|_| ProviderAdmissionErrorV1)?;
+    let height = u64::try_from(view.block_hashes().len()).map_err(|_| Error::Rejected)?;
     let hash = view
         .block_hashes()
         .last()
         .map(|hash| *hash.as_ref())
-        .ok_or(ProviderAdmissionErrorV1)?;
-    let chain = CertifiedChain::new(view).map_err(|_| ProviderAdmissionErrorV1)?;
-    certified_block_v1(&chain, height, hash).map_err(|_| ProviderAdmissionErrorV1)
+        .ok_or(Error::Deferred)?;
+    // These coordinates come entirely from our own State. A missing or unreadable
+    // local certificate is not evidence that a particular provider was revoked.
+    let chain = CertifiedChain::new(view).map_err(|_| Error::Deferred)?;
+    certified_block_v1(&chain, height, hash).map_err(|_| Error::Deferred)
 }
 
 fn authenticate_current_head(
     genesis: &mut GenesisRead<'_, impl StateReadOnly>,
 ) -> Result<(), Error> {
     let view = genesis.view;
-    let height = u64::try_from(view.block_hashes().len()).map_err(|_| ProviderAdmissionErrorV1)?;
+    let height = u64::try_from(view.block_hashes().len()).map_err(|_| Error::Rejected)?;
     if let Some(head) = read_head(view.world(), None)? {
         if head.height > height {
-            return Err(ProviderAdmissionErrorV1);
+            return Err(Error::Rejected);
         }
         if head.genesis_origin.is_some() {
             genesis.authenticate(None, &head)?;
@@ -543,11 +610,10 @@ pub fn retained_provider_count_v1(view: &impl StateReadOnly) -> Result<u64, Erro
         .smart_contract_state()
         .get(&path(None, AdmissionHistoryPathV1::ProviderCount))
         .map(|bytes| decode_frame(bytes))
-        .transpose()
-        .map_err(|_| ProviderAdmissionErrorV1)?
+        .transpose()?
         .unwrap_or(0);
     if count > iroha_data_model::sorafs::provider_admission::governance::PROVIDER_ADMISSION_MAX_PROVIDERS_V1 {
-        return Err(ProviderAdmissionErrorV1);
+        return Err(Error::Rejected);
     }
     Ok(count)
 }
@@ -576,7 +642,7 @@ pub fn read_finalized_admission_council_v1(
     read_policy(view.world())?
         .map(|policy| {
             if policy.network_id != *view.network_id().as_bytes() || policy.paused {
-                return Err(ProviderAdmissionErrorV1);
+                return Err(Error::Rejected);
             }
             council(&policy)
         })
@@ -602,7 +668,7 @@ impl<'a, V: StateReadOnly> GenesisRead<'a, V> {
         Self {
             view,
             block: None,
-            read: |view| committed_block(view, 1).map_err(|_| ProviderAdmissionErrorV1),
+            read: |view| committed_block(view, 1).map_err(|_| Error::Deferred),
         }
     }
 
@@ -613,7 +679,7 @@ impl<'a, V: StateReadOnly> GenesisRead<'a, V> {
             genesis.read = |view| {
                 view.canonical_history()
                     .executed_receipt_from_checkpoints(std::num::NonZeroUsize::MIN)
-                    .map_err(|_| ProviderAdmissionErrorV1)
+                    .map_err(|_| Error::Deferred)
             };
         }
         genesis
@@ -627,7 +693,7 @@ impl<'a, V: StateReadOnly> GenesisRead<'a, V> {
         Option<sorafs_manifest::provider_admission::ProviderAdmissionGenesisMaterialV1>,
         Error,
     > {
-        let invalid = ProviderAdmissionErrorV1;
+        let invalid = Error::Rejected;
         let origin = head.genesis_origin.as_ref().ok_or(invalid)?;
         if head.height != 1 || head.revision != 1 || head.predecessor.is_some() || head.revoked {
             return Err(invalid);
@@ -665,9 +731,9 @@ fn authenticate_genesis_record(
         isi::sorafs::InitializeSorafsProviderAdmissionV1,
         transaction::{Executable, TransactionEntrypoint},
     };
-    let invalid = ProviderAdmissionErrorV1;
+    let invalid = Error::Rejected;
     let genesis = committed.block();
-    let hash = genesis.hash();
+    let hash = genesis.header().try_hash().map_err(encoding_error)?;
     if hash.as_ref() != view.network_id().as_bytes()
         || head.network_id != *view.network_id().as_bytes()
         || !genesis.header().is_genesis()
@@ -684,11 +750,12 @@ fn authenticate_genesis_record(
     if signed.network_id().is_some() {
         return Err(invalid);
     }
-    signed.verify_signature().map_err(|_| invalid)?;
-    let anchor = committed.entry_anchor(&entry.hash()).map_err(|_| invalid)?;
+    verify_genesis_signature(signed)?;
+    let hash = signed.try_hash_as_entrypoint().map_err(encoding_error)?;
+    let anchor = committed.entry_anchor(&hash).map_err(|_| invalid)?;
     if anchor.entry_index() != origin.entrypoint_index
         || !genesis
-            .network_execution_proof(&entry.hash())
+            .network_execution_proof(&hash)
             .ok_or(invalid)?
             .verify(&anchor)
         || !genesis
@@ -711,7 +778,7 @@ fn authenticate_genesis_record(
         else {
             continue;
         };
-        if *iroha_crypto::Hash::new(norito::encode_canonical(initializer).map_err(|_| invalid)?)
+        if *iroha_crypto::Hash::new(norito::encode_canonical(initializer).map_err(encoding_error)?)
             .as_ref()
             == origin.instruction_digest
         {
@@ -735,7 +802,7 @@ fn authenticate_genesis_record(
     let mut selected = None;
     for entry in &initializer.providers {
         let material: sorafs_manifest::provider_admission::ProviderAdmissionGenesisMaterialV1 =
-            decode_frame(&entry.material).map_err(|_| invalid)?;
+            decode_frame(&entry.material)?;
         if material.proposal.provider_id != *provider.as_bytes() {
             continue;
         }
@@ -746,9 +813,9 @@ fn authenticate_genesis_record(
             .project(
                 policy.network_id,
                 policy.policy_id,
-                policy.canonical_digest().map_err(|_| invalid)?,
+                policy.canonical_digest().map_err(policy_error)?,
             )
-            .map_err(|_| invalid)?;
+            .map_err(envelope_error)?;
         if head.material != encode(&projection)? {
             return Err(invalid);
         }

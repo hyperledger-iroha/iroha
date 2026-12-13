@@ -1,6 +1,6 @@
 //! Verify physical accounting against actual canonical records and independently calculated layouts.
 use super::*;
-use crate::account::{AccountController, AccountId, MultisigMember, MultisigPolicy};
+use crate::account::{AccountId, MultisigMember, MultisigPolicy};
 use crate::da::{
     ingest::{DaIngestSignatureV1, DaPinScopeSignatureV1},
     pin_intent::tests::test_intent,
@@ -95,20 +95,6 @@ fn expected_bytes(v: &DaPinIntentBundle) -> usize {
                 .alias
                 .as_ref()
                 .map_or(0, String::len);
-        for owner in [
-            &row.authorization.owner,
-            &row.pin_scope_authorization.scope.owner,
-        ] {
-            owner
-                .controller()
-                .for_each_admission_clone_layout(|layout| total += layout.size())
-                .unwrap();
-            if let AccountController::Multisig(policy) = owner.controller() {
-                total += Layout::array::<AllocationCharge>(policy.members().len())
-                    .unwrap()
-                    .size();
-            }
-        }
         let ingest = &row.authorization.signatures;
         let scope = &row.pin_scope_authorization.signatures;
         total += Layout::array::<DaIngestSignatureV1>(ingest.len())
@@ -246,8 +232,16 @@ fn prepared_scope_witness_remains_bound_to_the_external_commitment() {
             .finish(&input)
             .unwrap_or_else(|_| panic!("complete signed pin"));
         let authorization = &decoded.intents()[0].pin_scope_authorization;
-        assert!(authorization.has_valid_canonical_signatures(&BlobDigest::default()));
-        assert!(!authorization.has_valid_canonical_signatures(&BlobDigest::new([1; 32])));
+        assert!(
+            authorization
+                .verify_canonical_signatures(&BlobDigest::default())
+                .is_ok()
+        );
+        assert!(
+            authorization
+                .verify_canonical_signatures(&BlobDigest::new([1; 32]))
+                .is_err()
+        );
         assert_eq!(bytes(&decoded), bytes(&original));
     }
 }

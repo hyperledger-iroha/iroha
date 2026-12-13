@@ -60,7 +60,6 @@ def state0 : State :=
     custody := fun k => if k = (1, ⟨5⟩) then some (stakeAsset, 100 * Q) else none
     globalDefinition := fun _ => true
     numeric := numeric
-    rewardIdentityLength := fun _ => some 1
     transferBinding := fun _ _ => some [1]
     unbondHash := fun _ => some 1
     peers := [77, 88]

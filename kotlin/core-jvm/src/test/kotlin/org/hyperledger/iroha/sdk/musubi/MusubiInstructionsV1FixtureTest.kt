@@ -328,22 +328,25 @@ class MusubiInstructionsV1FixtureTest {
                 network, authority, bytes, bytes, bytes, floor, expected,
             )
 
-        // This identity fits an Absent Check; its second occurrence in Present exceeds 4 KiB.
-        val fittingAuthority = authority(32)
-        val absent = check(fittingAuthority, MusubiPinOutboxCheckExpectationV1.Absent)
-        assertTrue(absent.concreteFrame().size in 2049..4096)
-        val row = MusubiPinOutboxHighWaterV1(
-            1, network, fittingAuthority, bytes, BigInteger.ONE, bytes, BigInteger.ONE, bytes,
-        )
-        val presentError = assertFailsWith<IllegalArgumentException> {
-            check(fittingAuthority, MusubiPinOutboxCheckExpectationV1.Present(row))
+        // Each occurrence carries one fixed-size commitment, independent of policy size.
+        fun frames(count: Int): Pair<ByteArray, ByteArray> {
+            val account = authority(count)
+            val row = MusubiPinOutboxHighWaterV1(
+                1, network, account, bytes, BigInteger.ONE, bytes, BigInteger.ONE, bytes,
+            )
+            val absent = check(account, MusubiPinOutboxCheckExpectationV1.Absent).concreteFrame()
+            val present = check(account, MusubiPinOutboxCheckExpectationV1.Present(row)).concreteFrame()
+            assertTrue(absent.size < present.size)
+            assertTrue(present.size <= 4_096)
+            return absent to present
         }
-        assertEquals("Musubi pin-outbox Check exceeds its frame bound", presentError.message)
 
-        val absentError = assertFailsWith<IllegalArgumentException> {
-            check(authority(64), MusubiPinOutboxCheckExpectationV1.Absent)
-        }
-        assertEquals("Musubi pin-outbox Check exceeds its frame bound", absentError.message)
+        val (absent32, present32) = frames(32)
+        val (absent64, present64) = frames(64)
+        assertEquals(absent32.size, absent64.size)
+        assertEquals(present32.size, present64.size)
+        assertTrue(!absent32.contentEquals(absent64))
+        assertTrue(!present32.contentEquals(present64))
     }
 
     @Test
@@ -495,6 +498,7 @@ class MusubiInstructionsV1FixtureTest {
                         receipt.payload.expiresAtMs,
                     ),
                     receipt.approvals,
+                    receipt.signerPolicy,
                 ),
                 register.bigInteger("expected_policy_revision"),
             )
@@ -907,27 +911,21 @@ class MusubiInstructionsV1FixtureTest {
             .objectValue("semantic")
         val decision = parseGovernanceDecision(recover.objectValue("decision"))
         val packageId = parsePackage(recover.objectValue("package"))
-        val sortedBytes = hex(
-            "0a010100020002" +
-                "01000100205c9c6df261c9cb840475776aaefcd944b405328fab28f9b3a95ef40490d3de84" +
-                "0100020020d04ab232742bb4ab3a1368bd4615e4e6d0224ab71a016baf8520a332c9778737",
+        val first = MultisigMemberPayload(
+            0x01,
+            1,
+            hex("5c9c6df261c9cb840475776aaefcd944b405328fab28f9b3a95ef40490d3de84"),
         )
-        val reversedBytes = hex(
-            "0a010100020002" +
-                "0100020020d04ab232742bb4ab3a1368bd4615e4e6d0224ab71a016baf8520a332c9778737" +
-                "01000100205c9c6df261c9cb840475776aaefcd944b405328fab28f9b3a95ef40490d3de84",
+        val second = MultisigMemberPayload(
+            0x01,
+            2,
+            hex("d04ab232742bb4ab3a1368bd4615e4e6d0224ab71a016baf8520a332c9778737"),
         )
-        val sortedAddress = AccountAddress.fromCanonicalBytes(sortedBytes)
+        // Construction sorts member inputs, so both orders name one account.
+        val sortedAddress = AccountAddress.fromMultisigPolicy(MultisigPolicyPayload.of(1, 2, listOf(first, second)))
+        val reversedAddress = AccountAddress.fromMultisigPolicy(MultisigPolicyPayload.of(1, 2, listOf(second, first)))
+        assertContentEquals(sortedAddress.canonicalBytes, reversedAddress.canonicalBytes)
         val sortedOwner = sortedAddress.toI105(TairaTestnetProfile.I105_DISCRIMINANT)
-        // External encodings must already be canonical; construction sorts member inputs.
-        assertFailsWith<AccountAddressException> {
-            AccountAddress.fromCanonicalBytes(reversedBytes)
-        }
-        val policy = requireNotNull(sortedAddress.multisigPolicyPayload())
-        val reversedAddress = AccountAddress.fromMultisigPolicy(
-            MultisigPolicyPayload.of(policy.version, policy.threshold, policy.members.reversed()),
-        )
-        assertContentEquals(sortedBytes, reversedAddress.canonicalBytes)
         val reversedOwner = reversedAddress.toI105(TairaTestnetProfile.I105_DISCRIMINANT)
         assertEquals(sortedOwner, reversedOwner)
 
@@ -1395,7 +1393,7 @@ class MusubiInstructionsV1FixtureTest {
     private fun parseSeedIngressReceipt(
         value: MutableMap<String, Any?>,
     ): MusubiSeedIngressReceiptV1 {
-        value.requireKeys("payload", "approvals")
+        value.requireKeys("payload", "approvals", "signer_policy")
         val payload = value.objectValue("payload")
         payload.requireKeys("version", "binding", "issued_at_ms", "expires_at_ms")
         assertEquals(BigInteger.ONE, payload.bigInteger("version"))
@@ -1436,13 +1434,30 @@ class MusubiInstructionsV1FixtureTest {
                     approval.string("signature"),
                 )
             },
+            parseSignerPolicy(value["signer_policy"]),
+        )
+    }
+
+    /** The fixture's `signer_policy`: `null` for a single-key account. */
+    private fun parseSignerPolicy(value: Any?): MusubiSignerPolicyV1? {
+        if (value == null) return null
+        val policy = value.objectValue()
+        policy.requireKeys("version", "threshold", "members")
+        assertEquals(BigInteger.ONE, policy.bigInteger("version"))
+        return MusubiSignerPolicyV1(
+            policy.bigInteger("threshold").intValueExact(),
+            policy.arrayValue("members").map { raw ->
+                val member = raw.objectValue()
+                member.requireKeys("public_key", "weight")
+                MusubiSignerPolicyMemberV1(member.string("public_key"), member.bigInteger("weight").intValueExact())
+            },
         )
     }
 
     private fun parseProviderAttestation(
         value: MutableMap<String, Any?>,
     ): MusubiProviderBundleVerificationAttestationV1 {
-        value.requireKeys("payload", "approvals")
+        value.requireKeys("payload", "approvals", "signer_policy")
         val payload = value.objectValue("payload")
         payload.requireKeys("version", "binding")
         assertEquals(BigInteger.ONE, payload.bigInteger("version"))
@@ -1507,6 +1522,7 @@ class MusubiInstructionsV1FixtureTest {
                     approval.string("signature"),
                 )
             },
+            parseSignerPolicy(value["signer_policy"]),
         )
     }
 
@@ -1708,7 +1724,7 @@ class MusubiInstructionsV1FixtureTest {
     private fun parseNamespaceDelegation(
         value: MutableMap<String, Any?>,
     ): MusubiNamespaceDelegationV1 {
-        value.requireKeys("payload", "approvals")
+        value.requireKeys("payload", "approvals", "signer_policy")
         val payload = value.objectValue("payload")
         payload.requireKeys(
             "version",
@@ -1735,6 +1751,7 @@ class MusubiInstructionsV1FixtureTest {
                     approval.string("signature"),
                 )
             },
+            parseSignerPolicy(value["signer_policy"]),
         )
     }
 

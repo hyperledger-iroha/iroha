@@ -521,7 +521,8 @@ public final class AliasLifecycleClientTests {
           return signature;
         },
         1_700_000_000_000L,
-        "alias-safe-nonce");
+        "alias-safe-nonce",
+        org.hyperledger.iroha.android.testing.TestEd25519Keys.publicKey(0x01));
   }
 
   private static AccountOnboardingPlanReceiptV1 signedOnboardingReceipt(
@@ -532,7 +533,11 @@ public final class AliasLifecycleClientTests {
     signer.init(true, privateKey);
     signer.update(hash, 0, hash.length);
     return new AccountOnboardingPlanReceiptV1(
-        body, hex(hash), hex(signer.generateSignature()));
+        body,
+        hex(hash),
+        hex(signer.generateSignature()),
+        org.hyperledger.iroha.sdk.address.PublicKeyCodecKt.encodePublicKeyMultihash(
+            0x01, privateKey.generatePublicKey().getEncoded()));
   }
 
   private static String hex(final byte[] bytes) {

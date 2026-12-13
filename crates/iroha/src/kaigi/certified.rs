@@ -184,8 +184,8 @@ impl CertifiedKaigiMediaRoster {
             rows.verify(block, schema, keys)?;
             for row in rows.rows {
                 let bytes = row.value.as_deref().ok_or(CertifiedRosterError::Signer)?;
-                // AccountValue omits the controller. Its exact table key above
-                // is the canonical account identity, including the public key.
+                // The exact row key commits to the signing key supplied at
+                // handshake time. AccountValue establishes registration.
                 norito::codec::decode_adaptive::<AccountValue>(bytes)
                     .map_err(|_| CertifiedRosterError::Signer)?;
             }

@@ -245,12 +245,15 @@ async function readJson(torii, response, context, signal) {
  *
  * The prepared envelope is authenticated natively against the faucet policy
  * (`options.policy`, else the advertised policy of the selected network) before
- * it is submitted verbatim. A stale anchor or a solution invalidated by an
- * adaptive difficulty increase refetches the puzzle, up to `maxPuzzleAttempts`.
+ * it is submitted verbatim. The policy's `authorityPublicKey` is required: the
+ * native verifier binds it to `authority` before the envelope signature
+ * (`specs/account_id_commitment.md` section 6.2). A stale anchor or a solution
+ * invalidated by an adaptive difficulty increase refetches the puzzle, up to
+ * `maxPuzzleAttempts`.
  *
  * @param {import("./toriiClient.js").ToriiClient} torii
  * @param {{ accountId: string, networkId: NetworkId | string }} request
- * @param {{ signal?: AbortSignal, maxPuzzleAttempts?: number, concurrency?: number, requestId?: string, executionTtlMs?: number, timeoutMs?: number, policy?: { authority: string, assetDefinitionId: string, amount: string } }} [options]
+ * @param {{ signal?: AbortSignal, maxPuzzleAttempts?: number, concurrency?: number, requestId?: string, executionTtlMs?: number, timeoutMs?: number, policy?: { authority: string, authorityPublicKey: string, assetDefinitionId: string, amount: string } }} [options]
  * @returns {Promise<{ hash: string, blockHeight: number }>}
  */
 export async function claimFaucet(torii, request, options = {}) {
@@ -285,9 +288,14 @@ export async function claimFaucet(torii, request, options = {}) {
   }
   const policy = options.policy ?? {
     authority: advertised.authority,
+    authorityPublicKey: advertised.authority_public_key,
     assetDefinitionId: advertised.asset_definition_id,
     amount: advertised.amount,
   };
+  // The key is required; it is never derived from the authority.
+  if (typeof policy.authorityPublicKey !== "string" || policy.authorityPublicKey === "") {
+    throw new TypeError("faucet policy authority public key is required");
+  }
   const native = resolveNativeRuntimeBinding(defaultNativeRuntime);
   const expiresAt = Date.now() + executionTtlMs;
 
@@ -341,6 +349,7 @@ export async function claimFaucet(torii, request, options = {}) {
       claimJson,
       bindingJson,
       policyAuthority: policy.authority,
+      policyAuthorityPublicKey: policy.authorityPublicKey,
       policyAssetDefinitionId: policy.assetDefinitionId,
       policyAmount: policy.amount,
     });

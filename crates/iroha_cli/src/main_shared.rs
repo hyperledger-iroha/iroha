@@ -2276,7 +2276,7 @@ fn account_admission_hint(err: &(dyn std::error::Error + 'static)) -> Option<Str
                     )
                 }
                 AccountAdmissionError::AlgorithmNotAllowed(algorithm) => format!(
-                    "Signing algorithm `{algorithm}` is not permitted for implicit account creation; register the account explicitly or use an allowed key."
+                    "Signing algorithm `{algorithm}` is not permitted by the committed crypto admission policy; use a key whose algorithm the policy admits."
                 ),
                 AccountAdmissionError::GenesisDomainForbidden => {
                     "Implicit account creation in the genesis domain is forbidden; register the destination explicitly."
@@ -2289,6 +2289,32 @@ fn account_admission_hint(err: &(dyn std::error::Error + 'static)) -> Option<Str
                 AccountAdmissionError::MinInitialAmountUnsatisfied(minimum) => format!(
                     "First receipt below the minimum for `{}` (required {}, provided {}).",
                     minimum.asset_definition, minimum.required, minimum.provided
+                ),
+                AccountAdmissionError::MultisigRegistrationRequired => {
+                    "A multisig account must be registered with its policy before it can receive assets or sign; submit `multisig register` first."
+                        .to_string()
+                }
+                AccountAdmissionError::AccountControllerConflict => {
+                    "The account's recorded controller differs from the one supplied; an account's controller record is never replaced."
+                        .to_string()
+                }
+                AccountAdmissionError::AccountControllerMismatch => {
+                    "The supplied controller does not derive this account ID.".to_string()
+                }
+                AccountAdmissionError::AccountControllerRequired => {
+                    "Registering this account requires its controller (the multisig policy).".to_string()
+                }
+                AccountAdmissionError::InvalidAccountController(reason) => {
+                    format!("The supplied account controller is invalid: {reason}")
+                }
+                AccountAdmissionError::ProtocolAccountRegistration => {
+                    "Protocol accounts are created by the protocol and cannot be registered.".to_string()
+                }
+                AccountAdmissionError::ProtocolAccountNotCreated => {
+                    "This protocol account does not exist yet and cannot be created implicitly.".to_string()
+                }
+                AccountAdmissionError::UnassignedCurve(curve) => format!(
+                    "Curve id {curve} is not assigned to any signing algorithm; use an allowed key."
                 ),
             });
         }
@@ -4171,7 +4197,7 @@ mod multisig {
         Approve(Approve),
         /// Propose cancellation of an existing multisig transaction
         Cancel(Cancel),
-        /// Inspect a multisig account controller and print the CTAP2 payload + digest
+        /// Verify the controller commitment and display the multisig policy
         Inspect(Inspect),
     }
     impl Run for Command {
@@ -4189,9 +4215,10 @@ mod multisig {
     }
     #[derive(clap::Args, Debug)]
     pub struct Register {
-        /// List of signatories for the multisig account (canonical I105 literal)
+        /// Public keys of the multisig members (multihash literals). An account ID is a
+        /// commitment and does not show its key (`specs/account_id_commitment.md` section 7.3).
         #[arg(short, long, num_args(2..))]
-        pub signatories: Vec<String>,
+        pub signatories: Vec<PublicKey>,
         /// Relative weights of signatories' responsibilities
         #[arg(short, long, num_args(2..))]
         pub weights: Vec<u8>,
@@ -4212,23 +4239,27 @@ mod multisig {
             if self.signatories.len() != self.weights.len() {
                 return Err(eyre!("signatories and weights must be equal in length"));
             }
-            let mut signatories = Vec::with_capacity(self.signatories.len());
-            for literal in self.signatories {
-                let account = resolve_account_id(context, &literal)
-                    .wrap_err_with(|| format!("failed to resolve signatory `{literal}`"))?;
-                signatories.push(account);
-            }
-            let mut signatories_with_weights = BTreeMap::new();
-            for (account, weight) in signatories.into_iter().zip(self.weights) {
+            // A multisig policy's members are keys (`specs/account_id_commitment.md`
+            // section 7.3).
+            let mut seen = BTreeSet::new();
+            let mut members = Vec::with_capacity(self.signatories.len());
+            for (key, weight) in self.signatories.into_iter().zip(self.weights) {
                 if weight == 0 {
                     return Err(eyre!("signatory weights must be non-zero"));
                 }
-                if signatories_with_weights.insert(account, weight).is_some() {
+                if !seen.insert(key.clone()) {
                     return Err(eyre!("duplicate signatory entries are not allowed"));
                 }
+                let literal = key.to_string();
+                members.push(
+                    iroha::data_model::account::MultisigMember::new(key, u16::from(weight))
+                        .wrap_err_with(|| format!("invalid multisig signatory `{literal}`"))?,
+                );
             }
             let quorum =
                 NonZeroU16::new(self.quorum).ok_or_else(|| eyre!("quorum should not be 0"))?;
+            let policy = iroha::data_model::account::MultisigPolicy::new(quorum.get(), members)
+                .wrap_err("the signatories, weights and quorum form no multisig account")?;
             let transaction_ttl_ms = self
                 .transaction_ttl
                 .as_millis()
@@ -4236,9 +4267,8 @@ mod multisig {
                 .ok()
                 .and_then(NonZeroU64::new)
                 .ok_or_else(|| eyre!("ttl should be between 1 ms and 584942417 years"))?;
-            let spec = MultisigSpec::new(signatories_with_weights, quorum, transaction_ttl_ms);
-            let instruction = MultisigRegister::from_spec(None::<DomainId>, spec)
-                .wrap_err("the signatories, weights and quorum form no multisig account")?;
+            let spec = MultisigSpec::new(policy, transaction_ttl_ms);
+            let instruction = MultisigRegister::from_spec(None::<DomainId>, spec);
             if !context.output_instructions() {
                 context.println(format!("multisig account id: {}", instruction.account))?;
             }
@@ -4386,25 +4416,24 @@ mod multisig {
     }
     impl Run for Inspect {
         fn run<C: RunContext>(self, context: &mut C) -> Result<()> {
-            use iroha::data_model::prelude::FindAccountById;
+            use iroha::data_model::prelude::{FindAccountById, FindAccountController};
             let account_id = resolve_account_id(context, &self.account)
                 .wrap_err("failed to resolve --account")?;
             let client = context.client_from_config()?;
             let account: Account = client
                 .query_single(FindAccountById::new(account_id.clone()))
                 .wrap_err_with(|| format!("account `{account_id}` not found"))?;
-            // TODO(account-id cutover): the policy comes from the account's
-            // controller record, which `FindAccountById` then returns; the ID no
-            // longer embeds it.
-            let controller = account
-                .id()
-                .controller()
+            // The ID is a commitment: the policy is the account's controller record
+            // (`specs/account_id_commitment.md` section 7.1).
+            let controller_record = client
+                .query_single(FindAccountController::new(account_id.clone()))
+                .wrap_err_with(|| format!("account `{account_id}` has no controller record"))?;
+            let controller = controller_record
                 .multisig_policy()
                 .ok_or_else(|| eyre!("account `{}` is not multisig-controlled", account_id))?;
-            let ctap2 = controller.encode_ctap2();
-            let digest = controller.digest_blake2b256();
-            let ctap2_hex = hex::encode_upper(&ctap2);
-            let digest_hex = hex::encode_upper(digest);
+            if account.id() != &account_id || !account_id.is_bound_to(&controller_record) {
+                return Err(eyre!("controller does not match account `{account_id}`"));
+            }
             if self.json {
                 let members = controller
                     .members()
@@ -4445,25 +4474,15 @@ mod multisig {
                     json::Value::from(controller.total_weight()),
                 );
                 doc_map.insert("members".to_string(), json::Value::from(members));
-                doc_map.insert(
-                    "ctap2_cbor_hex".to_string(),
-                    json::Value::from(format!("0x{ctap2_hex}")),
-                );
-                doc_map.insert(
-                    "digest_blake2b256_hex".to_string(),
-                    json::Value::from(format!("0x{digest_hex}")),
-                );
                 let doc = json::Value::from(doc_map);
                 context.print_data(&doc)
             } else {
                 context.println(format!(
-                    "Account: {}\nVersion: {}\nThreshold: {}\nTotal Weight: {}\nCTAP2 CBOR: 0x{}\nDigest (BLAKE2b-256, \"iroha-ms-policy\"): 0x{}",
+                    "Account: {}\nVersion: {}\nThreshold: {}\nTotal Weight: {}",
                     account.id(),
                     controller.version(),
                     controller.threshold(),
                     controller.total_weight(),
-                    ctap2_hex,
-                    digest_hex,
                 ))?;
                 context.println("Members (algorithm, weight, public key hex):")?;
                 for member in controller.members() {
@@ -4545,10 +4564,7 @@ mod multisig {
 
     /// Only a policy that derives the resolved account can supply its cap.
     fn policy_ttl_of(response: iroha::client::MultisigSpecResponse) -> Result<NonZeroU64> {
-        let derived = response
-            .spec
-            .account_id()
-            .map_err(|error| eyre!("Invalid multisig specification: {error}"))?;
+        let derived = response.spec.account_id();
         if derived != response.resolved_multisig_account_id {
             eyre::bail!("Multisig specification does not control the resolved account");
         }
@@ -4968,7 +4984,7 @@ mod multisig {
         #[derive(Debug)]
         struct TtlTransport {
             account: AccountId,
-            spec: Option<MultisigSpec>,
+            spec: Option<Vec<u8>>,
             requests: std::sync::Mutex<Vec<iroha::http::TransportRequest>>,
         }
         impl iroha::http::HttpTransport for TtlTransport {
@@ -5001,14 +5017,7 @@ mod multisig {
                         )
                     }
                     "/v1/multisig/spec" => match &self.spec {
-                        Some(spec) => (
-                            200,
-                            json,
-                            norito::json::to_vec(&iroha::client::MultisigSpecResponse {
-                                resolved_multisig_account_id: self.account.clone(),
-                                spec: spec.clone(),
-                            })?,
-                        ),
+                        Some(bytes) => (200, json, bytes.clone()),
                         None => (
                             503,
                             json,
@@ -5047,7 +5056,13 @@ mod multisig {
                     lines: Vec::new(),
                     transport: std::sync::Arc::new(TtlTransport {
                         account: account.clone(),
-                        spec,
+                        spec: spec.map(|spec| {
+                            norito::json::to_vec(&iroha::client::MultisigSpecResponse {
+                                resolved_multisig_account_id: account.clone(),
+                                spec,
+                            })
+                            .expect("spec response")
+                        }),
                         requests: std::sync::Mutex::new(Vec::new()),
                     }),
                 }
@@ -5099,13 +5114,13 @@ mod multisig {
 
         /// Bind the response to an account derived from exactly the policy Torii serves.
         fn ttl_fixture(ttl_ms: u64) -> (AccountId, MultisigSpec) {
-            let member = AccountId::new(fixture_key_pair(0x5D).public_key().clone());
-            let spec = MultisigSpec::new(
-                BTreeMap::from([(member, 1)]),
-                NonZeroU16::MIN,
-                NonZeroU64::new(ttl_ms).unwrap(),
-            );
-            (spec.account_id().unwrap(), spec)
+            use iroha::data_model::account::{MultisigMember, MultisigPolicy};
+
+            let member = MultisigMember::new(fixture_key_pair(0x5D).public_key().clone(), 1)
+                .expect("member");
+            let policy = MultisigPolicy::new(1, vec![member]).expect("policy");
+            let spec = MultisigSpec::new(policy, NonZeroU64::new(ttl_ms).unwrap());
+            (spec.account_id(), spec)
         }
 
         /// A missing metadata copy must not hide the native TTL or its expiry preview.
@@ -5158,14 +5173,39 @@ mod multisig {
         fn native_ttl_requires_a_valid_policy_bound_to_the_resolved_account() {
             let (account, spec) = ttl_fixture(5_000);
             let unrelated = AccountId::new(fixture_key_pair(0x5C).public_key().clone());
-            let mut invalid = spec.clone();
-            invalid.quorum = NonZeroU16::new(2).unwrap();
-            assert!(invalid.account_id().is_err());
-            for (resolved, policy, reason) in [
-                (unrelated, spec, "does not control"),
-                (account, invalid, "Invalid multisig specification"),
+            // An invalid threshold is now rejected by the policy decoder.
+            // Send that response as bytes through the same recording transport.
+            let mut invalid = TtlContext::new(&account, Some(spec.clone()));
+            let bytes = std::sync::Arc::get_mut(&mut invalid.transport)
+                .unwrap()
+                .spec
+                .as_mut()
+                .unwrap();
+            let mut value: norito::json::Value = norito::json::from_slice(bytes).unwrap();
+            value
+                .as_object_mut()
+                .unwrap()
+                .get_mut("spec")
+                .unwrap()
+                .as_object_mut()
+                .unwrap()
+                .get_mut("policy")
+                .unwrap()
+                .as_object_mut()
+                .unwrap()
+                .insert("threshold".to_owned(), norito::json!(2));
+            *bytes = norito::json::to_vec(&value).unwrap();
+            assert!(
+                norito::json::from_slice::<iroha::client::MultisigSpecResponse>(bytes).is_err()
+            );
+            for (resolved, mut context, reason) in [
+                (
+                    unrelated.clone(),
+                    TtlContext::new(&unrelated, Some(spec)),
+                    "does not control",
+                ),
+                (account, invalid, "Unable to fetch multisig policy"),
             ] {
-                let mut context = TtlContext::new(&resolved, Some(policy));
                 surface_policy_ttl(&mut context, &resolved, NonZeroU64::new(6_000)).unwrap();
                 context.assert_spec_read();
                 assert_eq!(context.lines.len(), 1);
@@ -9275,8 +9315,7 @@ mod multisig_json_tests {
         DEFAULT_MULTISIG_TTL_MS, MultisigRegister, MultisigSpec,
     };
     use iroha_model_base::domain::DomainId;
-    use std::collections::BTreeMap;
-    use std::num::{NonZeroU16, NonZeroU64};
+    use std::num::NonZeroU64;
     fn fixture_key_pair(seed: u8) -> KeyPair {
         KeyPair::try_from_seed(vec![seed; 32], Algorithm::Ed25519)
             .expect("fixture seed must derive a valid keypair")
@@ -9296,11 +9335,13 @@ mod multisig_json_tests {
     #[test]
     fn multisig_register_payload_contains_account() {
         let account = multisig_account();
-        let mut signatories = BTreeMap::new();
-        signatories.insert(account.clone(), 1);
+        let member = iroha::data_model::account::MultisigMember::new(
+            fixture_key_pair(0xD6).public_key().clone(),
+            1,
+        )
+        .expect("member");
         let spec = MultisigSpec::new(
-            signatories,
-            NonZeroU16::new(1).expect("nonzero quorum"),
+            iroha::data_model::account::MultisigPolicy::new(1, vec![member]).expect("policy"),
             NonZeroU64::new(DEFAULT_MULTISIG_TTL_MS).expect("nonzero ttl"),
         );
         let register = MultisigRegister::with_account(account.clone(), None::<DomainId>, spec);

@@ -15,7 +15,12 @@ def encode_field(value: bytes) -> bytes:
 
 
 def signed_transaction(payload: bytes, signature: bytes = b"signature") -> bytes:
-    return encode_field(signature) + encode_field(payload) + encode_field(b"\x00")
+    return (
+        encode_field(signature)
+        + encode_field(payload)
+        + encode_field(b"\x00")
+        + encode_field(b"witness")
+    )
 
 
 def _crc64_xz(data: bytes) -> int:

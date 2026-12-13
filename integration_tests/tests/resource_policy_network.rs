@@ -13,9 +13,9 @@
 //! Full transaction-details checks separately fund a finite 24 MiB HTTP query phase
 //! and its derived local aggregate reservation. This includes cumulative decoding,
 //! projection and response encoding; defaults and committed byte/gas caps are unchanged.
-//! Validators restart onto the same policy, including the exact minimum transaction cap
-//! that reserves the signed X.509 context for sixteen ML-DSA-87 signers. A validator
-//! refuses to start with a local sync budget
+//! After restarting at the minimum cap for sixteen ML-DSA-87 signers, all validators
+//! must return the original 10 MiB signed transaction from its original block.
+//! A validator refuses to start with a local sync budget
 //! below the committed payload plus `FRAME_OVERHEAD`, a block-sync topic cap below the P2P frame of
 //! its largest sync response, or a control topic cap below the longest consensus control frame
 //! (`specs/zk_resource_contract.json`).
@@ -37,6 +37,7 @@ use iroha::{
     data_model::{
         Level,
         asset::{AssetBalancePolicy, AssetDefinition, AssetDefinitionId, AssetId},
+        block::BlockHeader,
         isi::{
             Grant, InstructionBox, Log, Mint, Register, SetParameter,
             privacy::SchedulePrivacyConsensusPolicyUpdateV1,
@@ -50,6 +51,7 @@ use iroha::{
         query::{CommittedTransaction, error::QueryExecutionFail},
         transaction::{
             FeeChargeKind, FeeChargeLimit, FeePaymentIntent, SignedTransaction, TransactionBuilder,
+            TransactionEntrypoint,
         },
     },
 };
@@ -156,6 +158,8 @@ fn signed(
     )
     .with_instructions(instructions);
     builder.set_creation_time(now()?);
+    // A slow maximum-frame transfer must still exercise the byte limit before expiry.
+    builder.set_ttl(CASE_TIMEOUT);
     builder.set_nonce(NonZeroU32::new(nonce).ok_or_else(|| eyre!("zero nonce"))?);
     builder
         .try_sign(client.client().key_pair().private_key())
@@ -211,9 +215,12 @@ fn committed(
     let expected = transaction.hash_as_entrypoint();
     match client.client().get_transaction_details(expected) {
         Ok(details) => {
+            // The intent hash alone does not cover the authorization witness.
             ensure!(
-                details.transaction.entrypoint_hash() == &expected,
-                "the details route returned another entrypoint"
+                details.transaction.entrypoint_hash() == &expected
+                    && matches!(details.transaction.entrypoint(),
+                        TransactionEntrypoint::External(signed) if signed == transaction),
+                "the details route returned a different signed transaction"
             );
             Ok(Some(details.transaction))
         }
@@ -372,12 +379,22 @@ fn advance_to(
 ) -> Result<Option<SignedTransaction>> {
     let mut last = None;
     loop {
-        // A restarting validator may briefly not answer; the case deadline bounds the wait.
-        let heights: Vec<u64> = network
+        // An unavailable validator may already have the target block. Never
+        // infer height zero and submit another filler during restart.
+        let heights = match network
             .validators()
             .iter()
-            .map(|peer| status_height(rt, peer).unwrap_or(0))
-            .collect();
+            .map(|peer| status_height(rt, peer))
+            .collect::<Result<Vec<_>>>()
+        {
+            Ok(heights) => heights,
+            Err(error) => {
+                deadline_left(deadline)
+                    .wrap_err_with(|| format!("read validator heights: {error}"))?;
+                std::thread::sleep(POLL);
+                continue;
+            }
+        };
         if heights.iter().all(|applied| *applied >= height) {
             return Ok(last);
         }
@@ -413,7 +430,7 @@ fn headers_agree(
     clients: &[Client],
     height: u64,
     anchor: &SignedTransaction,
-) -> Result<()> {
+) -> Result<iroha_crypto::HashOf<BlockHeader>> {
     ensure!(height > 0, "header agreement needs a committed height");
     ensure!(
         !clients.is_empty() && network.validators().len() == clients.len(),
@@ -442,16 +459,9 @@ fn headers_agree(
                 .ok_or_else(|| eyre!("validator {index} has not committed the anchor"))?,
         );
     }
-    let first = &records[0];
-    for (index, record) in records.iter().enumerate().skip(1) {
-        ensure!(
-            record.block_hash() == first.block_hash(),
-            "validator {index} holds tip {} at height {height}, validator 0 {}",
-            record.block_hash(),
-            first.block_hash()
-        );
-    }
-    Ok(())
+    let anchor = identical_result(&records)?;
+    ensure!(anchor.result().is_ok(), "anchor failed at height {height}");
+    Ok(*anchor.block_hash())
 }
 
 /// The first excess byte is a permanent signed-size refusal before admission.
@@ -744,9 +754,10 @@ fn four_validators_agree_on_resource_policy_bounds_and_coherence() -> Result<()>
         // Exact signed-transaction cap: committed by every validator in the tightest block.
         let cap = usize::try_from(TRANSACTION_CAP)?;
         let exact = sized_log(&clients[0], cap, nonces.next())?;
+        // Wait for Applied on each validator using the same case deadline.
         let hash = clients[0]
-            .submit_transaction_and_wait(&exact)
-            .wrap_err("the exact cap commits")?;
+            .submit_transaction(&exact)
+            .wrap_err("Torii admits the exact cap")?;
         for (index, client) in clients.iter().enumerate() {
             client
                 .wait_for_transaction_applied_local(
@@ -766,7 +777,7 @@ fn four_validators_agree_on_resource_policy_bounds_and_coherence() -> Result<()>
         let tip = status_height(&rt, &network.validators()[0])?;
         advance_to(&rt, &network, &clients, tip, &mut nonces, deadline)?;
         // The exact cap's block is the committed tip on every validator.
-        headers_agree(&rt, &network, &clients, tip, &exact)?;
+        let original_block = headers_agree(&rt, &network, &clients, tip, &exact)?;
 
         // All validators restart onto the same committed policy and continue.
         rt.block_on(network.shutdown());
@@ -831,10 +842,10 @@ fn four_validators_agree_on_resource_policy_bounds_and_coherence() -> Result<()>
         headers_agree(&rt, &network, &clients, tip + 2, &filler)?;
         ensure!(parameters_on_all(&clients)? == tightened);
 
-        // The signed X.509 attachment is outside the action charge. Check both ends of
+        // The signed X.509 framing is outside the action charge. Check both ends of
         // the 317-byte interval the inline-only calculation would have admitted. Pin
         // the numeric boundary independently of the policy code under test.
-        const MIN_CAP: u64 = 9_983_369;
+        const MIN_CAP: u64 = 9_900_189;
         ensure!(tight.max_action_bytes == 9_699_840);
         ensure!(tightened.transaction().max_signatures().get() == 16);
         let set_cap = |bytes| {
@@ -866,7 +877,14 @@ fn four_validators_agree_on_resource_policy_bounds_and_coherence() -> Result<()>
         headers_agree(&rt, &network, &clients, height, &exact_context)?;
         ensure!(parameters_on_all(&clients)? == minimum);
         ensure!(privacy_limits_on_all(&clients)? == tight);
-        // Recovery must also replay the earlier 10 MiB transaction at its own height.
+        // The new cap is below 10 MiB. The original signed frame must remain
+        // available with its successful result in the very same block.
+        {
+            let records = committed_on_all(&clients, &exact, deadline)?;
+            let historical = identical_result(&records)?;
+            ensure!(historical.block_hash() == &original_block);
+            ensure!(historical.result().is_ok());
+        }
         let successor = advance_to(&rt, &network, &clients, height + 1, &mut nonces, deadline)?
             .ok_or_else(|| eyre!("expected a committed successor at the exact context limit"))?;
         headers_agree(&rt, &network, &clients, height + 1, &successor)?;

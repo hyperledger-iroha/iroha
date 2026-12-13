@@ -557,10 +557,11 @@ fn checked_resultless_comparison_binds_da_pin_authorization_and_witnesses() {
     let key = KeyPair::try_from_seed(vec![0xDE; 32], Algorithm::Ed25519).unwrap();
     // The fixture's pin scope signs the digest of a default (zero) paired commitment.
     let commitment = crate::da::types::BlobDigest::default();
-    assert!(pin.authorization.has_valid_canonical_signatures());
+    assert!(pin.authorization.verify_canonical_signatures().is_ok());
     assert!(
         pin.pin_scope_authorization
-            .has_valid_canonical_signatures(&commitment)
+            .verify_canonical_signatures(&commitment)
+            .is_ok()
     );
 
     let mut changed_request = pin.clone();
@@ -584,12 +585,14 @@ fn checked_resultless_comparison_binds_da_pin_authorization_and_witnesses() {
     assert!(
         changed_request
             .authorization
-            .has_valid_canonical_signatures()
+            .verify_canonical_signatures()
+            .is_ok()
     );
     assert!(
         changed_request
             .pin_scope_authorization
-            .has_valid_canonical_signatures(&commitment)
+            .verify_canonical_signatures(&commitment)
+            .is_ok()
     );
 
     // The witness-only variants deliberately sign another message. Neither
@@ -599,16 +602,18 @@ fn checked_resultless_comparison_binds_da_pin_authorization_and_witnesses() {
     let mut changed_ingest_witness = pin.clone();
     changed_ingest_witness.authorization.signatures[0].signature = unrelated_signature.clone();
     assert!(
-        !changed_ingest_witness
+        changed_ingest_witness
             .authorization
-            .has_valid_canonical_signatures()
+            .verify_canonical_signatures()
+            .is_err()
     );
     let mut changed_scope_witness = pin.clone();
     changed_scope_witness.pin_scope_authorization.signatures[0].signature = unrelated_signature;
     assert!(
-        !changed_scope_witness
+        changed_scope_witness
             .pin_scope_authorization
-            .has_valid_canonical_signatures(&commitment)
+            .verify_canonical_signatures(&commitment)
+            .is_err()
     );
 
     for (name, changed_pin) in [

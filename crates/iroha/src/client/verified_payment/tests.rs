@@ -177,7 +177,8 @@ pub(in crate::client) fn install_payment_output_for_testing(
             fee_amount: Quantity::from(base_fee),
             settlement: NexusFeeSettlementV1::Burn,
             schedule: NexusFeeScheduleInputs {
-                tx_bytes_len: norito::canonical_frame_len(transaction.payload()).unwrap() as u64,
+                tx_bytes_len: iroha_data_model::transaction::fee_metered_bytes(transaction).unwrap()
+                    as u64,
                 instruction_count: 1,
                 gas_used: 0,
                 base_fee: Quantity::from(base_fee),
@@ -362,6 +363,10 @@ fn verified_payment_at_final_tip_binds_exact_movements_and_authenticated_fee() {
         assert_eq!(receipt.nexus_fee_receipt().is_some(), charged);
         if let Some(fee) = receipt.nexus_fee_receipt() {
             assert_eq!(fee.fee_amount, Quantity::from(2_u32));
+            let payload = norito::canonical_frame_len(fixture.transaction.payload()).unwrap();
+            let witness = fixture.transaction.carried_authority_witness().encode();
+            assert!(!witness.is_empty());
+            assert_eq!(fee.schedule.tx_bytes_len, (payload + witness.len()) as u64);
         }
         // Persisted evidence must be decoded as data and independently checked again.
         let wire = norito::encode_canonical(receipt.evidence()).unwrap();

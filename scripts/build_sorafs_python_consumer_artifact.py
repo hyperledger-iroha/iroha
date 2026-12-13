@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Execute the fixed SoraFS Python consumer against original offline wheels.
 
-Requires a clean matching source candidate, native ABI-33 manifest, independently
+Requires a clean matching source candidate, native ABI-34 manifest, independently
 pinned CPython3.12/runtime and offline dependency manifests, and prebuilt native
 and SDK wheels. Outputs are fresh below the source's target/ directory. This
 unsigned POSIX host artifact does not grant SDK parity or release promotion.

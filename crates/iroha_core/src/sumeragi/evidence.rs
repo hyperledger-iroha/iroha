@@ -17,7 +17,7 @@ use iroha_data_model::{
         BlockHeader,
         consensus::{
             Evidence, EvidenceAttribution, EvidenceFrameError, EvidenceOffender,
-            EvidencePenaltyStatus, EvidenceRecord,
+            EvidencePenaltyStatus, EvidenceRecord, FundedEvidenceFrame,
         },
     },
     consensus::NposPenaltyAction,
@@ -120,9 +120,13 @@ pub fn checked_evidence_byte_sum(
 }
 /// Domain-separated key of the sole canonical native proof. Pair ordering belongs to its codec.
 pub fn evidence_key(evidence: &Evidence) -> Hash {
+    evidence_frame_key(evidence.native_frame())
+}
+
+fn evidence_frame_key(frame: &[u8]) -> Hash {
     Hash::new_from_writer(|writer| {
         writer.write_all(KEY_DOMAIN)?;
-        writer.write_all(evidence.native_frame())
+        writer.write_all(frame)
     })
     .expect("incremental evidence hashing is infallible")
 }
@@ -714,7 +718,7 @@ struct LocalEvidence {
     key: Hash,
     subject_height: u64,
     lane: Option<LocalLane>,
-    frame: ChargedBuffer<u8>,
+    frame: FundedEvidenceFrame,
 }
 /// Finite flat local pool. Both descriptor backing and canonical frames retain original charges.
 #[derive(Default)]
@@ -726,12 +730,20 @@ impl NativeEvidencePool {
     fn retain(
         &mut self,
         committed: &impl WorldReadOnly,
-        evidence: &Evidence,
+        frame: FundedEvidenceFrame,
         subject_height: u64,
         lane: Option<LocalLane>,
         budget: &AllocationBudget,
     ) -> Result<bool, EvidenceAdmissionError> {
-        let key = evidence_key(evidence);
+        if (!cfg!(all(test, sumeragi_core_mutation = "HC990")) && !frame.belongs_to(budget))
+            || self
+                .entries
+                .as_ref()
+                .is_some_and(|entries| !entries.belongs_to(budget))
+        {
+            return Err(EvidencePreparationError::Invariant.into());
+        }
+        let key = evidence_frame_key(frame.as_slice());
         // Pruning may just have released this frame. A committed replay must not
         // reacquire it. Leave distinct signed frames for authenticated admission.
         if committed.consensus_evidence().get(&key).is_some()
@@ -744,7 +756,7 @@ impl NativeEvidencePool {
         }
         let Some(bytes) = checked_evidence_byte_sum(
             self.bytes,
-            [evidence_encoded_len(evidence)],
+            [frame.as_slice().len()],
             MAX_LOCAL_EVIDENCE_BYTES,
         ) else {
             return Ok(false);
@@ -762,11 +774,6 @@ impl NativeEvidencePool {
                     .map_err(EvidencePreparationError::from)?,
             );
         }
-        let mut frame = ChargedBuffer::new(evidence_encoded_len(evidence), budget)
-            .map_err(EvidencePreparationError::from)?;
-        frame
-            .append(evidence.native_frame())
-            .map_err(|_| EvidencePreparationError::Invariant)?;
         self.entries
             .as_mut()
             .expect("original descriptor backing exists")
@@ -850,7 +857,7 @@ pub fn observe(state: &State, native: &NativeEvidence) -> Result<bool, EvidenceA
     pending.prune(view.world(), height)?;
     pending.retain(
         view.world(),
-        &evidence,
+        evidence,
         subject_height,
         None,
         state.evidence_preparation_budget(),
@@ -905,7 +912,7 @@ pub fn observe_lane(
     pending.prune(view.world(), carrier)?;
     pending.retain(
         view.world(),
-        &evidence,
+        evidence,
         subject_height,
         Some(scope),
         state.evidence_preparation_budget(),

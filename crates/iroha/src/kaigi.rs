@@ -109,9 +109,9 @@ pub struct KaigiMediaRoster {
     // Local to one uninterrupted series of certified reads. Never transmitted
     // or mixed into the digest shared by independent endpoints.
     continuity: Option<Arc<()>>,
-    host_signer: Digest,
+    host_signer: AccountId,
     meter: receipt::Meter,
-    signers: BTreeMap<Digest, PublicKey>,
+    signers: BTreeMap<AccountId, Digest>,
     created_at_ms: u64,
     expires_at_ms: u64,
     live: bool,
@@ -201,16 +201,18 @@ impl KaigiMediaRoster {
             .map_err(|_| KaigiMediaError::Membership)?;
         let mut signers = BTreeMap::new();
         let mut bindings = Vec::new();
-        let mut bind = |owner: &AccountId| -> Result<Digest> {
+        let mut bind = |owner: &AccountId| -> Result<AccountId> {
             let signer = resolve(owner).ok_or(KaigiMediaError::Membership)?;
+            signer
+                .single_key_algorithm()
+                .map_err(|_| KaigiMediaError::Membership)?;
             let signer_id = identity(&signer)?;
-            let key = signer.try_signatory().ok_or(KaigiMediaError::Membership)?;
-            if signers.insert(signer_id, key.clone()).is_some() {
+            if signers.insert(signer.clone(), signer_id).is_some() {
                 return Err(KaigiMediaError::Membership);
             }
             bindings.extend_from_slice(&identity(owner)?);
             bindings.extend_from_slice(&signer_id);
-            Ok(signer_id)
+            Ok(signer)
         };
         let host_signer = bind(&call.host)?;
         for owner in &call.participants {
@@ -278,16 +280,17 @@ pub struct KaigiMediaView<'a> {
 }
 
 impl<'a> KaigiMediaView<'a> {
-    /// Active account keys for this snapshot, including the host. To publish
-    /// a group stream, establish a channel to each key except your own.
-    pub fn signers(self) -> impl ExactSizeIterator<Item = &'a PublicKey> {
-        self.roster.signers.values()
+    /// Active signing accounts, including the host. The handshake checks the
+    /// supplied public keys against these commitments before verifying signatures.
+    pub fn signers(self) -> impl ExactSizeIterator<Item = &'a AccountId> {
+        self.roster.signers.keys()
     }
 
-    /// Current account key of the host in this snapshot.
+    /// Current signing account of the host. To authenticate a host-specific
+    /// operation, check the supplied key with [`AccountId::bind_signer_key`].
     #[must_use]
-    pub fn host_signer(self) -> &'a PublicKey {
-        &self.roster.signers[&self.roster.host_signer]
+    pub fn host_signer(self) -> &'a AccountId {
+        &self.roster.host_signer
     }
 
     fn validate(self) -> Result<()> {
@@ -301,15 +304,21 @@ impl<'a> KaigiMediaView<'a> {
 
     fn pair(self, publisher: &PublicKey, viewer: &PublicKey) -> Result<Digest> {
         self.validate()?;
-        let sender = identity(&AccountId::new(publisher.clone()))?;
-        let receiver = identity(&AccountId::new(viewer.clone()))?;
-        if sender == receiver
-            || !self.roster.signers.contains_key(&sender)
-            || !self.roster.signers.contains_key(&receiver)
-        {
+        self.account_pair(
+            &AccountId::new(publisher.clone()),
+            &AccountId::new(viewer.clone()),
+        )
+    }
+
+    fn account_pair(self, publisher: &AccountId, viewer: &AccountId) -> Result<Digest> {
+        let signers = &self.roster.signers;
+        let (Some(sender), Some(receiver)) = (signers.get(publisher), signers.get(viewer)) else {
+            return Err(KaigiMediaError::Membership);
+        };
+        if sender == receiver {
             return Err(KaigiMediaError::Membership);
         }
-        commit(b"ordered-peers", &[&self.roster.digest, &sender, &receiver])
+        commit(b"ordered-peers", &[&self.roster.digest, sender, receiver])
     }
 }
 

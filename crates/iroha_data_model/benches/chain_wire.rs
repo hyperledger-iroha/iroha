@@ -415,19 +415,22 @@ fn bench_block_identity(c: &mut Criterion) {
 }
 
 fn bench_signed_block(c: &mut Criterion) {
-    let genesis =
-        include_bytes!("../../iroha_core/tests/fixtures/taira_world_continuity/genesis.block.nrt");
-    let archived = decode_framed_signed_block(genesis).expect("decode stored Taira genesis");
+    let genesis = include_bytes!("../../../fixtures/core/first_release_history/block-1.wire");
+    let archived =
+        decode_framed_signed_block(genesis).expect("decode pinned first-release genesis");
     assert_eq!(
         archived.encode_wire().expect("re-encode genesis"),
         genesis.as_slice()
     );
-    c.bench_function("chain_wire/signed_block/taira_genesis_wire_decode", |b| {
-        b.iter(|| {
-            decode_framed_signed_block(black_box(genesis.as_slice()))
-                .expect("decode stored genesis")
-        })
-    });
+    c.bench_function(
+        "chain_wire/signed_block/first_release_genesis_wire_decode",
+        |b| {
+            b.iter(|| {
+                decode_framed_signed_block(black_box(genesis.as_slice()))
+                    .expect("decode stored genesis")
+            })
+        },
+    );
     let block = sample_block(4, 4);
     let bare = norito::codec::encode_adaptive(&block);
     let wire = block.encode_wire().expect("encode signed block wire");
@@ -607,25 +610,16 @@ fn bench_history_archives(c: &mut Criterion) {
         include_bytes!("../../../fixtures/core/first_release_history/block-2.wire").as_slice(),
         include_bytes!("../../../fixtures/core/first_release_history/block-3.wire").as_slice(),
     ];
-    let genesis = [include_bytes!(
-        "../../iroha_core/tests/fixtures/taira_world_continuity/genesis.block.nrt"
-    )
-    .as_slice()];
-    for (name, wires) in [
-        ("first_release_history", history.as_slice()),
-        ("taira_genesis", genesis.as_slice()),
-    ] {
-        let blocks = wires
-            .iter()
-            .map(|&wire| {
-                let block = decode_framed_signed_block(wire).expect("captured signed block");
-                assert_eq!(block.encode_wire().unwrap(), wire);
-                block
-            })
-            .collect();
-        bench_archive_records(&mut group, name, blocks, |block| {
-            block.encode_wire().unwrap()
-        });
-    }
+    let blocks = history
+        .iter()
+        .map(|&wire| {
+            let block = decode_framed_signed_block(wire).expect("captured signed block");
+            assert_eq!(block.encode_wire().unwrap(), wire);
+            block
+        })
+        .collect();
+    bench_archive_records(&mut group, "first_release_history", blocks, |block| {
+        block.encode_wire().unwrap()
+    });
     group.finish();
 }

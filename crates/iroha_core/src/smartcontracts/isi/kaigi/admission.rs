@@ -467,7 +467,7 @@ mod tests {
     }
 
     #[test]
-    fn long_public_host_key_is_reserved_before_the_first_ban_in_both_roster_modes() {
+    fn first_public_ban_fits_the_exact_budget_in_both_roster_modes() {
         use iroha_crypto::Algorithm;
         use iroha_data_model::parameter::{CustomParameter, Parameter};
 
@@ -495,8 +495,20 @@ mod tests {
                 }
             };
             let encoded = Json::try_new(&joined).unwrap();
-            let limit =
-                encoded.as_ref().len() + 256 + host_bytes + ":{}".len() + BAN_JSON_BYTES - released;
+            // A private seat already reserves a departure. It can use that
+            // space for a ban instead, even when the host ID is short.
+            let departure = if mode == KaigiPrivacyMode::ZkRosterV1 {
+                256
+            } else {
+                0
+            };
+            let ban = (host_bytes + ":{}".len() + BAN_JSON_BYTES).saturating_sub(released);
+            let limit = encoded.as_ref().len() + 256 + departure.max(ban);
+            let reason = if ban > departure {
+                "every public eviction"
+            } else {
+                "every live leave"
+            };
             with_state_transaction_for_algorithms(
                 1,
                 vec![Algorithm::Ed25519, Algorithm::MlDsa],
@@ -515,10 +527,7 @@ mod tests {
                             store_kaigi_record_for_testing(stx, &joined)
                         };
                         if cap < limit {
-                            assert_smart_contract_error(
-                                result.unwrap_err(),
-                                "every public eviction",
-                            );
+                            assert_smart_contract_error(result.unwrap_err(), reason);
                             assert_eq!(load_call_record(stx, &record.id), record);
                         } else {
                             result.unwrap();

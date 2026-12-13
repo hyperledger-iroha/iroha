@@ -154,7 +154,7 @@ impl Execute for FinalizeAtomicPrivateSettlementV1 {
         authority: &AccountId,
         state_transaction: &mut StateTransaction<'_, '_>,
     ) -> Result<(), Error> {
-        if authority != &self.commit_bundle.manifest.sponsor {
+        if authority != self.commit_bundle.manifest.sponsor() {
             return Err(invalid_carrier());
         }
         let bundle_digest = private_settlement_commit_bundle_digest_v1(&self.commit_bundle)
@@ -223,7 +223,7 @@ impl Execute for RegisterAtomicPrivateSettlementPrepareV1 {
         authority: &AccountId,
         state_transaction: &mut StateTransaction<'_, '_>,
     ) -> Result<(), Error> {
-        if authority != &self.barrier.manifest.sponsor {
+        if authority != self.barrier.manifest.sponsor() {
             return Err(invalid_carrier());
         }
         // A bridge bundle registers the exact plan its Finalize will carry, and no
@@ -269,7 +269,7 @@ impl Execute for AbortAtomicPrivateSettlementV1 {
         authority: &AccountId,
         state_transaction: &mut StateTransaction<'_, '_>,
     ) -> Result<(), Error> {
-        if authority != &self.manifest.sponsor {
+        if authority != self.manifest.sponsor() {
             return Err(invalid_abort());
         }
         let manifest_digest = self
@@ -297,7 +297,7 @@ fn private_settlement_abort_receipt_v1(
     finalized_height: u64,
 ) -> Result<PrivateSettlementAbortReceiptV1, Error> {
     carrier.manifest.validate().map_err(|_| invalid_abort())?;
-    if authority != &carrier.manifest.sponsor
+    if authority != carrier.manifest.sponsor()
         || finalized_height < carrier.manifest.authority_context_height
         || (finalized_height > carrier.manifest.expiry_height)
             != (carrier.reason == PrivateSettlementAbortReasonV1::Expired)
@@ -343,7 +343,7 @@ mod tests {
     fn abort_carrier_derives_only_the_bound_public_receipt() {
         let (_, finalized, _) = fixture();
         let manifest = finalized.manifest;
-        let sponsor = manifest.sponsor.clone();
+        let sponsor = manifest.sponsor().clone();
         let height = manifest.expiry_height;
         let expected_digest = manifest.manifest_digest().expect("manifest digest");
         let receipt = private_settlement_abort_receipt_v1(
@@ -440,7 +440,7 @@ mod tests {
                     manifest.clone(),
                     PrivateSettlementAbortReasonV1::ParticipantRejected,
                 ),
-                &manifest.sponsor,
+                manifest.sponsor(),
                 manifest.expiry_height + 1,
             )
             .is_err()
@@ -451,7 +451,7 @@ mod tests {
                     manifest.clone(),
                     PrivateSettlementAbortReasonV1::Expired,
                 ),
-                &manifest.sponsor,
+                manifest.sponsor(),
                 manifest.expiry_height,
             )
             .is_err()

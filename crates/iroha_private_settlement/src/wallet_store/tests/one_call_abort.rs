@@ -306,7 +306,7 @@ impl Ledger {
         )
         .and_then(|frame| u64::try_from(frame).ok())
         .expect("the carrier frame length fits u64");
-        assert_eq!(transaction.authority(), &manifest.sponsor);
+        assert_eq!(transaction.authority(), manifest.sponsor());
         assert_eq!(
             transaction.fee_payment_intent(),
             &manifest.public_fee_intent

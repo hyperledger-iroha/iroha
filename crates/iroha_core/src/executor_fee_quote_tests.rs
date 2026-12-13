@@ -107,6 +107,7 @@ fn original_claim_metadata_refusal_defers_fee_quote_and_retries_exact_payload() 
             &pipeline,
             &crate::gas::DEFAULT_ZK_GAS,
             &payload,
+            &iroha_test_samples::sample_account_witness(&payload.authority),
             50,
             None, /* World-only pre-genesis fee fixture */
             2,
@@ -161,6 +162,7 @@ fn original_claim_alias_refusal_after_metadata_defers_fee_quote_and_retries() {
             &pipeline,
             &crate::gas::DEFAULT_ZK_GAS,
             &payload,
+            &iroha_test_samples::sample_account_witness(&payload.authority),
             50,
             None, /* World-only pre-genesis fee fixture */
             2,
@@ -359,6 +361,7 @@ fn original_network_xor_pin_refusal_defers_quote_and_retries_same_parameter() {
             &pipeline,
             &crate::gas::DEFAULT_ZK_GAS,
             &payload,
+            &iroha_test_samples::sample_account_witness(&payload.authority),
             50,
             None, /* World-only pre-genesis fee fixture */
             2,
@@ -398,6 +401,7 @@ fn fee_quote_discovers_pipeline_gas_and_matches_strict_signed_payload_quote() {
         &pipeline,
         &crate::gas::DEFAULT_ZK_GAS,
         &payload,
+        &iroha_test_samples::sample_account_witness(&payload.authority),
         0,
         None, /* World-only pre-genesis fee fixture */
         1,
@@ -420,6 +424,7 @@ fn fee_quote_discovers_pipeline_gas_and_matches_strict_signed_payload_quote() {
         &pipeline,
         &crate::gas::DEFAULT_ZK_GAS,
         &payload,
+        &iroha_test_samples::sample_account_witness(&payload.authority),
         0,
         None, /* World-only pre-genesis fee fixture */
         1,
@@ -434,6 +439,7 @@ fn fee_quote_discovers_pipeline_gas_and_matches_strict_signed_payload_quote() {
 #[test]
 fn authority_fee_limits_keep_reserved_xor_out_of_distinct_asset_capacity() {
     let (world, nexus, pipeline, mut payload) = multi_component_fee_quote_fixture();
+    let witness = iroha_test_samples::sample_account_witness(&payload.authority);
     let mut world = world.block();
     let xor = AssetId::new(nexus.fees.fee_asset_id.clone(), payload.authority.clone());
     // This component fixture has 1,000,000 of each asset and a two-XOR base fee.
@@ -447,6 +453,7 @@ fn authority_fee_limits_keep_reserved_xor_out_of_distinct_asset_capacity() {
         &pipeline,
         &crate::gas::DEFAULT_ZK_GAS,
         &payload,
+        &witness,
         0,
         None,
         1,
@@ -468,6 +475,7 @@ fn authority_fee_limits_keep_reserved_xor_out_of_distinct_asset_capacity() {
             &pipeline,
             &crate::gas::DEFAULT_ZK_GAS,
             payload,
+            &witness,
             0,
             None,
             1,
@@ -569,14 +577,15 @@ fn fee_quote_prices_a_proof_instruction_with_the_committed_gas_schedule() {
     assert_eq!(committed.per_proof_byte, policy.gas.per_proof_byte);
 
     // The fee bound meters the instructions with the schedule it is given.
+    let witness = iroha_test_samples::sample_account_witness(&payload.authority);
+    let draft = || FeeQuoteSubject::Draft {
+        payload: &payload,
+        witness: &witness,
+    };
     let (_, count, gas_committed) =
-        fee_bound_for_admission_payload(FeeQuoteSubject::Draft(&payload), &committed)
-            .expect("bound under the policy");
-    let (_, _, gas_default) = fee_bound_for_admission_payload(
-        FeeQuoteSubject::Draft(&payload),
-        &crate::gas::DEFAULT_ZK_GAS,
-    )
-    .expect("bound under the default");
+        fee_bound_for_admission_payload(draft(), &committed).expect("bound under the policy");
+    let (_, _, gas_default) = fee_bound_for_admission_payload(draft(), &crate::gas::DEFAULT_ZK_GAS)
+        .expect("bound under the default");
     assert_eq!(count, 1);
     assert_eq!(gas_committed - gas_default, delta);
 
@@ -588,6 +597,7 @@ fn fee_quote_prices_a_proof_instruction_with_the_committed_gas_schedule() {
             &pipeline,
             zk_gas,
             &payload,
+            &iroha_test_samples::sample_account_witness(&payload.authority),
             0,
             crate::smartcontracts::isi::sccp::hold::committed_time_ms(&view)
                 .expect("original committed fixture clock"),
@@ -619,11 +629,11 @@ fn fee_quote_prices_a_proof_instruction_with_the_committed_gas_schedule() {
 }
 /// A quote and the execution of the transaction it prices bill the same bytes, for a single-key
 /// and a multisig authority alike: the draft quote bills the data model's
-/// `fee_metered_draft_bytes` and every execution billing site (settlement, the execution fee
-/// meter, the Nexus fee receipt check) its `fee_metered_bytes`, the one owner of the basis.
-/// Before the account-ID cutover that basis is the payload's canonical frame length. Neither the
-/// primary signature nor the multisig bundle is billed (`specs/account_id_commitment.md`
-/// section 5.8).
+/// `fee_metered_draft_bytes` of the payload and the witness the signer attaches, and every
+/// execution billing site (settlement, the execution fee meter, the Nexus fee receipt check) its
+/// `fee_metered_bytes`, the one owner of the basis: the payload's canonical frame length plus the
+/// witness's bare encoding. Neither the primary signature nor the multisig bundle is billed
+/// (`specs/account_id_commitment.md` section 5.8).
 #[test]
 fn fee_quote_and_execution_bill_the_same_bytes_for_single_key_and_multisig_transactions() {
     let network = executor_test_network_id(b"fee-metered-bytes");
@@ -635,51 +645,50 @@ fn fee_quote_and_execution_bill_the_same_bytes_for_single_key_and_multisig_trans
         )
         .with_instructions([Log::new(Level::INFO, "metered".to_owned())])
     };
-    let assert_parity = |signed: &SignedTransaction| {
+    let assert_parity = |signed: &SignedTransaction, witness: &AuthorityWitness| {
         let payload_frame = norito::canonical_frame_len(signed.payload()).expect("payload frame");
         // Execution: settlement, the fee meter and the receipt check bill this.
+        let metered = fee_metered_bytes(signed).expect("metered bytes");
         assert_eq!(
-            fee_metered_bytes(signed).expect("metered bytes"),
-            payload_frame
+            metered,
+            payload_frame + norito::codec::encode_adaptive(witness).len(),
+            "only the bare witness value is added to the payload frame"
         );
-        // Quote of the unsigned draft.
+        // Quote of the unsigned draft with the witness its signer attaches.
         assert_eq!(
-            fee_metered_draft_bytes(signed.payload()).expect("draft bytes"),
-            payload_frame
+            fee_metered_draft_bytes(signed.payload(), witness).expect("draft bytes"),
+            metered
         );
+        let draft = || FeeQuoteSubject::Draft {
+            payload: signed.payload(),
+            witness,
+        };
         assert_eq!(
             FeeQuoteSubject::Signed(signed)
                 .metered_bytes()
                 .expect("signed subject"),
-            payload_frame
+            metered
         );
-        assert_eq!(
-            FeeQuoteSubject::Draft(signed.payload())
-                .metered_bytes()
-                .expect("draft subject"),
-            payload_frame
-        );
+        assert_eq!(draft().metered_bytes().expect("draft subject"), metered);
         let signed_bound = fee_bound_for_admission_payload(
             FeeQuoteSubject::Signed(signed),
             &crate::gas::DEFAULT_ZK_GAS,
         )
         .expect("signed fee bound");
-        assert_eq!(signed_bound.0, payload_frame);
+        assert_eq!(signed_bound.0, metered);
         assert_eq!(
             signed_bound,
-            fee_bound_for_admission_payload(
-                FeeQuoteSubject::Draft(signed.payload()),
-                &crate::gas::DEFAULT_ZK_GAS,
-            )
-            .expect("draft fee bound")
+            fee_bound_for_admission_payload(draft(), &crate::gas::DEFAULT_ZK_GAS)
+                .expect("draft fee bound")
         );
-        assert!(payload_frame < norito::canonical_frame_len(signed).expect("envelope frame"));
+        assert!(metered < norito::canonical_frame_len(signed).expect("envelope frame"));
     };
 
     let single = checked_keypair_with_algorithm(Algorithm::Ed25519);
     let single_tx = builder(AccountId::new(single.public_key().clone())).sign(single.private_key());
     assert!(single_tx.multisig_signatures().is_none());
-    assert_parity(&single_tx);
+    let single_witness = AuthorityWitness::try_from_key(single.public_key()).expect("key witness");
+    assert_parity(&single_tx, &single_witness);
 
     let first = checked_keypair_with_algorithm(Algorithm::Ed25519);
     let second = checked_keypair_with_algorithm(Algorithm::Ed25519);
@@ -700,8 +709,12 @@ fn fee_quote_and_execution_bill_the_same_bytes_for_single_key_and_multisig_trans
     let both =
         multisig.sign_multisig_with_policy(&policy, [first.private_key(), second.private_key()]);
     assert_eq!(one.payload(), both.payload());
-    assert_parity(&one);
-    assert_parity(&both);
+    let policy_witness = AuthorityWitness::try_from_controller(
+        &iroha_data_model::account::AccountController::Multisig(policy.clone()),
+    )
+    .expect("policy witness");
+    assert_parity(&one, &policy_witness);
+    assert_parity(&both, &policy_witness);
     // The bundle is not billed: two member signatures meter the bytes of one.
     assert_eq!(
         fee_metered_bytes(&one).expect("one signature"),

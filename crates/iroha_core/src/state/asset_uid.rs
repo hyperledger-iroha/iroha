@@ -239,7 +239,7 @@ mod sccp_decode_tests {
     }
 
     #[test]
-    fn sccp_uid_scratch_and_custody_lookup_fail_on_the_original_pool_before_writes() {
+    fn sccp_uid_custody_lookup_is_inline_and_scratch_refuses_before_writes() {
         let _pin = crossbeam_epoch::pin();
         let definition = policy_control_fixture().asset_definition_id;
         let source = AssetId::new(definition.clone(), authority(1));
@@ -251,47 +251,34 @@ mod sccp_decode_tests {
             amount: &amount,
             activity: MovementActivity::Payment,
         }];
-        for custody in [false, true] {
-            let state = blank_state();
-            let mut block = state.block(header(2));
-            let tx = block.transaction();
-            let world = tx.world();
-            let pool = world.sccp_committee_generations.allocation_budget();
-            let empty = Balances::new(0, pool).unwrap();
-            let baseline = pool.reserved_bytes();
-            assert_eq!(
-                custody_balance(world, &empty, &definition, source.account()).unwrap(),
-                QuantityAccumulator::zero()
-            );
-            assert_eq!(pool.reserved_bytes(), baseline);
-            let held = pool
-                .try_reserve_bytes(pool.limit_bytes() - baseline)
-                .unwrap();
-            let expected = if custody {
-                assert!(custody_balance(world, &empty, &definition, source.account()).is_err());
-                source
-                    .account()
-                    .try_signatory()
-                    .unwrap()
-                    .retained_allocation_layout()
-                    .size()
-            } else {
-                assert!(precheck_movements(&tx, &movements, 1000).is_err());
-                std::alloc::Layout::array::<(&AssetId, QuantityAccumulator)>(2)
-                    .unwrap()
-                    .size()
-            };
-            let reason = tx
-                .borrow_execution_deferral()
-                .expect("a local scratch refusal defers the transaction");
-            assert!(
-                matches!(reason.allocation_refusal(), Some(iroha_allocation::AllocationRefusal::Capacity {
+        let state = blank_state();
+        let mut block = state.block(header(2));
+        let tx = block.transaction();
+        let world = tx.world();
+        let pool = world.sccp_committee_generations.allocation_budget();
+        let empty = Balances::new(0, pool).unwrap();
+        let held = pool
+            .try_reserve_bytes(pool.limit_bytes() - pool.reserved_bytes())
+            .unwrap();
+        assert_eq!(
+            custody_balance(world, &empty, &definition, source.account()),
+            QuantityAccumulator::zero()
+        );
+        assert!(!tx.is_execution_deferred());
+        assert!(precheck_movements(&tx, &movements, 1000).is_err());
+        let expected = std::alloc::Layout::array::<(&AssetId, QuantityAccumulator)>(2)
+            .unwrap()
+            .size();
+        let reason = tx
+            .borrow_execution_deferral()
+            .expect("a local scratch refusal defers the transaction");
+        assert!(
+            matches!(reason.allocation_refusal(), Some(iroha_allocation::AllocationRefusal::Capacity {
                 requested_bytes, ..
             }) if *requested_bytes == expected)
-            );
-            assert_eq!(pool.reserved_bytes(), pool.limit_bytes());
-            drop(held);
-        }
+        );
+        assert_eq!(pool.reserved_bytes(), pool.limit_bytes());
+        drop(held);
     }
 
     #[test]
@@ -537,7 +524,7 @@ pub(super) fn decode_admitted<T>(
     })
 }
 
-/// Transaction reads keep the account graph and all quantity digits with the original pool.
+/// Transaction reads keep roster storage and quantity digits with the original pool.
 pub(super) fn member_policy_with_owner(
     world: &impl WorldReadOnly,
     definition: &AssetDefinitionId,
@@ -778,43 +765,18 @@ fn current_balance(
     }
 }
 
-/// Keep the aggregate reservation for all controller leaves until the temporary
-/// asset key has been destroyed. Only inline arithmetic leaves this function.
+/// The fixed-width account commitment and definition fit inline in the lookup key.
 fn custody_balance(
     world: &WorldTransaction<'_, '_>,
     balances: &Balances<'_>,
     definition: &AssetDefinitionId,
     account: &AccountId,
-) -> Result<QuantityAccumulator, Error> {
-    let refusal = |error| {
-        world.attempt_error_to_instruction_error(
-            crate::execution_attempt::canonical_decode_attempt_error(error, |_| {
-                reject("invalid native custody account")
-            }),
-        )
-    };
-    let mut bytes = Some(0_usize);
-    norito::core::classify_decode_attempt(|| {
-        account.for_each_admission_clone_layout(|layout| {
-            bytes = bytes.and_then(|total| total.checked_add(layout.size()));
-        })
-    })
-    .map_err(refusal)?;
-    let bytes = bytes.ok_or_else(|| {
-        allocation_error(
-            world,
-            iroha_allocation::AllocationRefusal::DemandOverflow.into(),
-        )
-    })?;
-    let _controller = world
-        .sccp_committee_generations
-        .allocation_budget()
-        .try_reserve_bytes(bytes)
-        .map_err(|error| allocation_error(world, error.into()))?;
-    let account = norito::core::classify_decode_attempt(|| account.try_clone_for_admission())
-        .map_err(refusal)?;
-    let id = AssetId::new(definition.clone(), account);
-    Ok(current_balance(world, balances, &id))
+) -> QuantityAccumulator {
+    current_balance(
+        world,
+        balances,
+        &AssetId::new(definition.clone(), account.clone()),
+    )
 }
 
 fn movement_holdings(
@@ -841,7 +803,7 @@ fn movement_holdings(
                     balances,
                     &policy.asset_definition_id,
                     &escrow.custody,
-                )?;
+                );
                 sum.try_add_accumulator(&value)
                     .map_err(|_| MathError::Overflow)?;
             }

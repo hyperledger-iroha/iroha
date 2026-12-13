@@ -2623,7 +2623,7 @@ fn priced_relayer_atomic_end_to_end() {
             ));
         });
     }
-    let charged_sponsor = &manifest.intent.material.sponsor;
+    let charged_sponsor = manifest.intent.material.sponsor();
     assert_eq!(
         open_store(stores[0].path()).unbound_leg_count_v1(charged_sponsor),
         1

@@ -86,6 +86,14 @@ def test_checked_in_manifest_exhaustively_maps_locked_workspace() -> None:
     assert len(packages) == sum(len(packages) for packages in manifest.lanes.values())
 
 
+def test_adoption_import_runs_as_standalone_tooling() -> None:
+    """The one-time importer needs coverage without launching a node."""
+
+    manifest = rust_ci.load_lane_manifest()
+    assert "iroha_adoption_import" in manifest.lanes["tooling"]
+    assert "iroha_adoption_import" not in manifest.package_binaries
+
+
 @pytest.mark.parametrize("name", ["", "-option", "nested/path", "two words", "a;b", "bad\n"])
 def test_manifest_rejects_invalid_matrix_lane_names(tmp_path: Path, name: str) -> None:
     """Names must be valid for both artifact and cache keys."""

@@ -230,7 +230,7 @@ impl SymMap {
         arena.app(function, args)
     }
 
-    fn ite(arena: &mut Arena, cond: FormulaId, then: &Self, els: &Self) -> Self {
+    pub(super) fn ite(arena: &mut Arena, cond: FormulaId, then: &Self, els: &Self) -> Self {
         let mut out = then.clone();
         out.present = arena.map_ite(cond, then.present, els.present);
         out.positions = arena.ite(cond, then.positions.clone(), els.positions.clone());
@@ -256,18 +256,36 @@ pub(super) struct Ledger {
     /// The instructions queued so far, as a term that determines the whole sequence. Balances say
     /// what a sequence does together; this says what it consists of.
     pub(super) queued: Poly,
-    /// Only an unscoped asset transfer prefix is supported before an imported call.
-    pub(super) transfers_only: bool,
+    /// Only ordinary asset transfers and rolled-back views may precede a child.
+    pub(super) dispatchable: bool,
 }
 
 impl Ledger {
-    /// Record one queued instruction.
-    pub(super) fn queue(&mut self, arena: &mut Arena, label: &str, args: &[Poly]) {
+    /// Record one effect, retaining the entire prefix even for rolled-back views.
+    fn append(&mut self, arena: &mut Arena, label: &str, args: &[Poly]) {
         let symbol = arena.function(&format!("queued:{label}/{}", args.len()), SCALAR_SORT);
         let mut all = vec![self.queued.clone()];
         all.extend_from_slice(args);
         self.queued = arena.app(symbol, all);
-        self.transfers_only &= label
+    }
+
+    /// A view does not commit a new child state. A mutating child ends
+    /// the supported dispatch prefix regardless of its return value.
+    pub(super) fn record_child(
+        &mut self,
+        arena: &mut Arena,
+        label: &str,
+        args: &[Poly],
+        view: bool,
+    ) {
+        self.append(arena, label, args);
+        self.dispatchable &= view;
+    }
+
+    /// Record one queued instruction.
+    pub(super) fn queue(&mut self, arena: &mut Arena, label: &str, args: &[Poly]) {
+        self.append(arena, label, args);
+        self.dispatchable &= label
             == kotodama_surface::builtins::Builtin::TransferAsset.source_name()
             && args.len() == 4;
     }
@@ -289,7 +307,7 @@ impl Ledger {
             balance: arena.map_var(&fresh.name("ledger.balance"), SCALAR_SORT, nonnegative),
             supply: arena.map_var(&fresh.name("ledger.supply"), SCALAR_SORT, nonnegative),
             nft_owner: arena.map_var(&fresh.name("ledger.nft_owner"), SCALAR_SORT, false),
-            transfers_only: true,
+            dispatchable: true,
             queued: Poly::term(arena.var(&fresh.name("ledger.queued"), SCALAR_SORT)),
         }
     }
@@ -299,7 +317,7 @@ impl Ledger {
             balance: arena.map_ite(cond, then.balance, els.balance),
             supply: arena.map_ite(cond, then.supply, els.supply),
             nft_owner: arena.map_ite(cond, then.nft_owner, els.nft_owner),
-            transfers_only: then.transfers_only && els.transfers_only,
+            dispatchable: then.dispatchable && els.dispatchable,
             queued: arena.ite(cond, then.queued.clone(), els.queued.clone()),
         }
     }

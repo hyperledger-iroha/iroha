@@ -798,7 +798,7 @@ fn provider_cache_prunes_expired_records() {
         matches!(ingest_result.outcome, AdvertIngest::Stored { .. }),
         "expected advert to be stored before pruning"
     );
-    let removed = cache.prune_stale(fixture.advert.expires_at + 1);
+    let removed = cache.prune_stale(fixture.advert.expires_at + 1).unwrap();
     assert_eq!(removed, 1, "stale entries must be pruned");
     assert!(
         cache
@@ -945,7 +945,7 @@ fn provider_cache_retains_replay_high_water_after_short_lived_record_is_pruned()
         .ingest(short_lived.clone(), short_lived.issued_at)
         .expect("newer short-lived advert replaces the initial record");
     let after_short_expiry = short_lived.expires_at + 1;
-    assert_eq!(cache.prune_stale(after_short_expiry), 1);
+    assert_eq!(cache.prune_stale(after_short_expiry).unwrap(), 1);
     assert!(cache.is_empty());
     assert!(after_short_expiry < fixture.advert.expires_at);
     let err = cache
@@ -3667,6 +3667,15 @@ fn sign_alias_read_request(
             .expect("signature encoding")
             .parse()
             .expect("signature header"),
+    );
+    headers.insert(
+        iroha_torii::HEADER_PUBLIC_KEY,
+        iroha_torii::canonical_public_key_header_value(&iroha_crypto::PublicKey::from(
+            authority.private_key.0.clone(),
+        ))
+        .expect("public key encoding")
+        .parse()
+        .expect("public key header"),
     );
     headers.insert(
         iroha_torii::HEADER_TIMESTAMP_MS,

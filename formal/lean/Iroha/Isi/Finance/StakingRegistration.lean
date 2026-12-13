@@ -107,7 +107,6 @@ def registerWith (a : AccountId) (x : Registration) (ca : Option CandidateAdmiss
   let w ← view
   require (bootstrap w.fam || a == x.key.2) .unauthorized
   require (x.stakeAccount == x.key.2) .unauthorized
-  require (rewardId w.fam x.key.2) .malformed
   let _ ← readResult (capacity w.fam w.ledger x.key)
   let s ← readResult (lifecycle w.fam)
   setFam s
@@ -118,7 +117,7 @@ def registerWith (a : AccountId) (x : Registration) (ca : Option CandidateAdmiss
 def RegistrationGuards (a : AccountId) (x : Registration) (ca : Option CandidateAdmission)
     (w w' : World State) : Prop :=
   eligibleLane w.fam x.key.1 ∧ (bootstrap w.fam ∨ a = x.key.2) ∧ x.stakeAccount = x.key.2 ∧
-  rewardId w.fam x.key.2 ∧ capacity w.fam w.ledger x.key = .ok () ∧ ∃ s r m,
+  capacity w.fam w.ledger x.key = .ok () ∧ ∃ s r m,
     lifecycle w.fam = .ok s ∧ registrationDelta s w.ledger w.authz a x ca = .ok r ∧
     (transfer .deposit a x.key r.src r.dst x.amount [x.stakeAccount.id] (bootstrap w.fam)).run
       {w with fam := s} = .ok ((),m) ∧ w' = {m with fam := publishRegistration m.fam x ca r}

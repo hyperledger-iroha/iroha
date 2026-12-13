@@ -408,7 +408,8 @@ fn fund_imported_return_fixture(fixture: &ImportedReturnFixture) {
                 lane_id: LaneId::SINGLE,
                 validator: authority.clone(),
                 peer_id: iroha_model_base::peer::PeerId::new(
-                    authority.expect_single_signatory().clone(),
+                    iroha_test_samples::sample_account_key(authority)
+                        .expect("the authority is a sample account"),
                 ),
                 stake_account: authority.clone(),
                 total_stake: held.clone(),

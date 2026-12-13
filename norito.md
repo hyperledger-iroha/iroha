@@ -253,9 +253,9 @@ storage on success or malformed-frame errors. They share the existing bare-frame
 header/CRC writer; the V1 bytes do not change. Validation rejects the wrong schema,
 flags, compression, length, padding, checksum, truncation or suffix. Input buffer
 alignment is irrelevant because returned bytes are borrowed without archived
-casts, typed deserialization or a decoder-budget allocation. The exact fixed
-length admitted at construction is retained; these operations do not renegotiate
-ambient flags or a later global archive limit.
+casts, typed deserialization or a decoder-budget allocation. Both operations
+retain the fixed layout and ignore ambient flags. A slice read also checks the
+current configured ceiling after validating the complete frame.
 
 The schema owner still defines and validates the fixed fields, discriminants and
 reserved bytes. This API does not infer that schema from a payload or accept a
@@ -576,6 +576,23 @@ decoded graph with `native_resource_names_state_decode_limits`, preserves strict
 enclosing budgets, and requires the decoded value to re-encode to the exact frame.
 The default archive ceiling for other readers remains 64 MiB.
 
+Slice decoders validate the envelope before refusing the configured ceiling.
+They check the schema and layout available to the reader, the payload's exact
+extent, allowed alignment padding and checksum. Compressed slices charge their
+expansion against the frame-derived allowance or the caller's explicit decode
+budget first. A zstd frame must expand to exactly the declared size, consume
+the entire compressed body and match the checksum. Above the configured
+ceiling the decoder hashes chunks in a fixed buffer without retaining the
+expanded payload. A missing payload, damaged frame or excessive expansion
+therefore has the same error at different configured ceilings.
+
+Only a verified envelope can produce `ConfiguredArchiveLimit`. This local
+refusal survives nested binary and JSON decoding and defers execution.
+The envelope check makes no claim about the payload's type-specific semantics.
+A stream cannot establish that the payload exists before admitting a read.
+It reports `ArchiveLengthExceeded` for an excessive declaration. That
+error also denotes explicit per-call bounds and encoder size checks and
+cannot authorize a local retry.
 
 Archive byte limits do not bound collection reservations: an eight-byte
 sequence header can advertise an element count far larger than the containing
@@ -639,8 +656,9 @@ original error after inner decoder scopes unwind. The hidden
 sequence, cumulative element or allocation ceiling to match a surviving scope.
 A decode-budget nesting refusal also requires an exact surviving caller depth
 that is narrower than `MAX_VALUE_NESTING_DEPTH`. An unrelated wider scope cannot
-turn an inner format limit into local pressure; the global archive cap and
-canonical nesting ceiling remain format rejections. This query
+turn an inner format limit into local pressure. A validated archive-cap
+refusal needs no surviving scope. Canonical nesting, explicit archive bounds
+and unverified stream declarations remain terminal. This query
 adds no wire data, allocation owner or release notification, and does not retry
 the decoder.
 
@@ -658,8 +676,8 @@ values are dropped by that same slot, without adding allocation charges.
 
 Canonical artifact admission uses `decode_canonical_for_admission` for the complete
 single decode and exact canonical-byte comparison. Its opaque result distinguishes
-a decoder-reported allocator failure, an original enclosing admission-budget refusal, and invalid
-input. Canonical/default/schema budgets are checked before enclosing operational budgets
+a decoder-reported allocator failure, a local ceiling refusal (an enclosing
+admission budget or a verified archive cap), and invalid input. Canonical/default/schema budgets are checked before enclosing operational budgets
 at each resource check. The original emitting layer, counter family and process-unique
 observer root/boundary are carried privately in the Rust error, so equal numeric ceilings,
 cumulative consumption and nested attempts do not guess provenance. Direct JSON parsers
@@ -684,6 +702,15 @@ category, never a substitute for an actual recorded decoder refusal. Non-resourc
 errors remain terminal JSON diagnostics and cannot become allocator refusals. JSON body,
 intrinsic nesting, and arithmetic-overflow bounds remain protocol failures.
 
+`decode_nested_attempt` runs a decoder that installs limits derived from its own input,
+such as a canonical frame carried in a base64 JSON string, under a fresh observer. A
+refusal by those limits returns scoped to that observer after it retires, so no live
+caller ceiling, equal or not, can adopt it as a local refusal: the same input is the same
+verdict on every node. A refusal by a caller scope that was live before the call keeps the
+form it has without the observer (scoped under an enclosing observer, plain otherwise);
+allocator failures and other errors pass through unchanged. Every base64 JSON form that
+keeps a nested decoder refusal typed decodes through it.
+
 `DecodeAttemptError::into_local_refusal` moves a captured local cause into
 `DecodeLocalRefusal`; `local_refusal` retains the same cause for a borrowed caller.
 The opaque owner stores either the original allocator byte demand or the original
@@ -698,6 +725,31 @@ release source. The allocator branch preserves the existing trust boundary:
 public `Error::AllocationFailed` reports are accepted by `classify_decode_attempt`,
 so retained bytes do not prove an unforgeable physical allocator origin. This
 non-wire ownership API changes no encoding, layout or protocol validity rule.
+
+`DecodeAttemptError::refused_by_enclosing_layer` reports whether the refusing
+budget layer was already live when the attempt's observer was entered: a caller's
+scope or the canonical budget of a frame that carries the attempt's input. A nested
+observer inherits the outermost observer's protocol boundary, so under an outer
+observer such a carrying frame's limit is classified `Invalid`, like the attempt's
+own protocol limits; the kind alone cannot tell the two apart. A tolerant decoder
+that keeps an invalid input opaque must propagate an attempt for which this
+accessor is true: the carrying frame failed, whether or not an outer observer
+encloses the decode. The accessor is false for the allocator and for a layer the
+attempt installed itself, and `into_local_refusal` preserves it. The answer is
+the same on every node for a limit derived from the bytes (a frame's canonical
+budget); a refusal by a caller's scope depends on the limits that caller set,
+and the kind of such a refusal is `EnclosingLimit` only below the root's
+protocol boundary.
+
+A frame's own limits judge its bytes first. When a budget walk is refused by a
+layer that was live before the current attempt began, the attempt's own layers
+that the walk has not reached are checked without charging, and the first of
+them that would refuse the same operation is reported instead. A frame invalid
+in itself is therefore the attempt's own `Invalid` refusal under any observer,
+also when the frame that carries it would refuse the same operation; only a
+refusal its own limits admit is reported as the enclosing layer's. The check
+charges nothing: the layers the walk charged before the refusal keep that
+charge, as they do without it.
 
 
 Closed named and tuple records can opt into `#[norito(decode_fields)]`. Their ordinary

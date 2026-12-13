@@ -412,6 +412,9 @@ impl Drop for OutputTransaction<'_, '_> {
 /// gas eligibility separately before accounting confidential work and settlement.
 struct CompletedOutputWork {
     gas: u64,
+    /// Controller record gas the transaction reserved (`specs/account_id_commitment.md`
+    /// section 7.1, open item 21): a separate block component, counted once with `gas`.
+    controller_record_gas: u64,
     confidential_operations: u32,
     verify_calls: u32,
     proof_bytes: u64,
@@ -422,6 +425,7 @@ impl CompletedOutputWork {
     fn capture(transaction: &StateTransaction<'_, '_>) -> Self {
         Self {
             gas: transaction.last_tx_gas_used,
+            controller_record_gas: transaction.block_controller_record_gas(),
             confidential_operations: transaction.zk_confidential_ops_in_tx,
             verify_calls: transaction.zk_verify_calls_in_tx,
             proof_bytes: transaction.zk_proof_bytes_in_tx,
@@ -430,7 +434,10 @@ impl CompletedOutputWork {
     }
 
     fn account(self, state: &mut StateBlock<'_>) {
-        state.gas_used_in_block = state.gas_used_in_block.saturating_add(self.gas);
+        state.gas_used_in_block = state
+            .gas_used_in_block
+            .saturating_add(self.gas)
+            .saturating_add(self.controller_record_gas);
         state.account_confidential_work_v1(
             self.confidential_operations,
             self.verify_calls,

@@ -29,8 +29,8 @@ SPEC.loader.exec_module(validator)
 WALLET_JNI_SYMBOLS = [
     "Java_org_hyperledger_iroha_sdk_offline_wallet_KagemushaWalletNativeV1_" + method
     for method in (
-        "revision", "openBegin", "openFinish", "openCancel", "close", "activity",
-        "beginExchange", "endExchange", "call", "setup", "enrollment",
+        "revision", "openBeginWithAccountKey__J_3B_3B_3B_3B_3B", "openFinishWithAccountKey__J_3B_3B", "openCancel", "close", "activity",
+        "beginExchange", "endExchange", "call", "setup", "enrollmentWithAccountKey__JI_3B_3B_3B_3B_3_3B",
         "enrollmentRefusal", "execute", "snapshot", "suffixUnloadStatus",
         "suffixUnloadPrepare", "suffixUnloadResume", "executeReviewedSuffixUnload",
         "suffixUnloadInstruction", "suffixUnloadAttemptOutcome",
@@ -52,7 +52,7 @@ LOAD_ORIGINAL_JNI_SYMBOLS = [
 SPARTAN_JNI_SYMBOLS = [
     "Java_org_hyperledger_iroha_sdk_offline_wallet_NativeSpartanBridge_" + method
     for method in (
-        "install", "beginAccount", "authorizeAccount", "prepare", "creditStatus",
+        "install", "beginAccountWithAccountKey__J_3B_3B_3B_3B_3B", "authorizeAccountWithAccountKey__J_3B_3B", "prepare", "creditStatus",
         "epoch", "activationSettlement", "unloadSettlement", "issueOpenRequest",
         "installBlacklist", "confirm", "time", "execute", "output", "verifyPayment",
         "discard",
@@ -185,7 +185,7 @@ class StrictNoritoBridgeValidatorTests(unittest.TestCase):
         rust_commit = "b" * 40
         self.payload = {
             "version": "1.0.0",
-            "native_bridge_abi_version": 33,
+            "native_bridge_abi_version": 34,
             "privacy_production_enabled": True,
             "cargo_features": ["privacy-production-enabled"],
             "build_environment": {
@@ -661,7 +661,7 @@ class StrictNoritoBridgeValidatorTests(unittest.TestCase):
                     self.validate()
 
     def test_every_current_review_installation_enrollment_export_is_mandatory(self) -> None:
-        for suffix in ("review", "execute_reviewed", "discard_review", "installation_begin", "installation_register", "installation_close", "enrollment"):
+        for suffix in ("review", "execute_reviewed", "discard_review", "installation_begin", "installation_register", "installation_close", "enrollment_with_account_key"):
             symbol = "connect_norito_kagemusha_wallet_" + suffix + "_v1"
             for replacement in (None, symbol + "_optional"):
                 with self.subTest(symbol=symbol, replacement=replacement):

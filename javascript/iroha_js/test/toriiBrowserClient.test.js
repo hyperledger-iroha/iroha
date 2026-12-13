@@ -38,11 +38,12 @@ const DIST_BROWSER_OPERATOR_CONTEXT = new browserDistSdk.OperatorSigningContext(
     sign: async () => Buffer.alloc(64, 0x22),
   },
 );
+const FIXTURE_ALICE_PUBLIC_KEY = Buffer.from(
+  "68F4B6017D0F876A55C80A82B8388A54AAD264D367269E2DE8BE079C935B5F96",
+  "hex",
+);
 const FIXTURE_ALICE_ID = AccountAddress.fromAccount({
-  algorithm: "ed25519", publicKey: Buffer.from(
-    "68F4B6017D0F876A55C80A82B8388A54AAD264D367269E2DE8BE079C935B5F96",
-    "hex",
-  ),
+  algorithm: "ed25519", publicKey: FIXTURE_ALICE_PUBLIC_KEY,
 }).toI105();
 const FIXTURE_BOB_ID = AccountAddress.fromAccount({
   algorithm: "ed25519", publicKey: Buffer.from(
@@ -61,6 +62,7 @@ function canonicalReadOptions() {
     timestampMs: 1_700_000_000_000,
     nonce: "browser-read-fixture",
     sign: async () => Buffer.alloc(64, 0x11),
+    publicKey: FIXTURE_ALICE_PUBLIC_KEY,
   };
 }
 
@@ -430,6 +432,9 @@ test("ToriiBrowserClient signs every scoped Explorer and contract read over its 
     if (path.endsWith("/assets") && path.startsWith("/v1/accounts/")) {
       return jsonResponse({ items: [], total: 0 });
     }
+    if (path.startsWith("/v1/accounts/") || path.startsWith("/v1/explorer/accounts/")) {
+      return jsonResponse({ id: FIXTURE_ALICE_ID, controller: { status: "absent" } });
+    }
     if (
       [
         "/v1/explorer/accounts",
@@ -461,6 +466,7 @@ test("ToriiBrowserClient signs every scoped Explorer and contract read over its 
     networkId: QUERY_NETWORK_ID,
     canonicalRequestAuth: {
       accountId: FIXTURE_ALICE_ID,
+      publicKey: FIXTURE_ALICE_PUBLIC_KEY,
       sign: async (input) => {
         signed.push(input);
         return Buffer.alloc(64, 0x31);
@@ -531,6 +537,26 @@ test("ToriiBrowserClient signs every scoped Explorer and contract read over its 
   }
 });
 
+test("ToriiBrowserClient account reads require the three-state controller", async () => {
+  for (const [read, prefix] of [["getAccount", "/v1/accounts/"], ["getExplorerAccount", "/v1/explorer/accounts/"]]) {
+    for (const controller of [{ status: "absent" }, { status: "too_large" },
+      { status: "recorded", record: { kind: "Single", payload: `ed0120${"AB".repeat(32)}` } }]) {
+      const client = new ToriiBrowserClient("https://localhost:8080", {
+        fetchImpl: async (url) => {
+          assert.ok(new URL(url).pathname.startsWith(prefix));
+          return jsonResponse({ id: FIXTURE_ALICE_ID, controller });
+        },
+      });
+      assert.deepEqual(await client[read](FIXTURE_ALICE_ID), { id: FIXTURE_ALICE_ID, controller });
+    }
+    for (const body of [{ id: FIXTURE_ALICE_ID }, { id: FIXTURE_ALICE_ID, controller: null },
+      { id: FIXTURE_ALICE_ID, controller: { status: "unknown" } }]) {
+      const client = new ToriiBrowserClient("https://localhost:8080", { fetchImpl: async () => jsonResponse(body) });
+      await assert.rejects(client[read](FIXTURE_ALICE_ID), /controller/u, `${read} ${JSON.stringify(body)}`);
+    }
+  }
+});
+
 test("ToriiBrowserClient leaves optional dataspace reads anonymous without a signer", async () => {
   const calls = [];
   const client = new ToriiBrowserClient("https://localhost:8080", {
@@ -541,6 +567,9 @@ test("ToriiBrowserClient leaves optional dataspace reads anonymous without a sig
       }
       if (new URL(url).pathname.endsWith("/query")) {
         return jsonResponse({ items: [], next_cursor: null });
+      }
+      if (new URL(url).pathname.startsWith("/v1/accounts/")) {
+        return jsonResponse({ id: FIXTURE_ALICE_ID, controller: { status: "absent" } });
       }
       return jsonResponse({});
     },
@@ -574,6 +603,7 @@ test("ToriiBrowserClient keeps Explorer health public when canonical read auth i
     networkId: QUERY_NETWORK_ID,
     canonicalRequestAuth: {
       accountId: FIXTURE_ALICE_ID,
+      publicKey: FIXTURE_ALICE_PUBLIC_KEY,
       sign: async () => {
         signCalls += 1;
         return Buffer.alloc(64, 0x32);
@@ -602,13 +632,33 @@ test("ToriiBrowserClient rejects partial, precomputed, and redirected canonical 
       canonicalRequestAuth: { accountId: FIXTURE_ALICE_ID },
       fetchImpl: noFetch,
     }),
-    /requires accountId and sign/u,
+    /requires accountId, sign and publicKey/u,
   );
+  // The signer names its key; Torii never derives it from the account.
+  assert.throws(
+    () => new ToriiBrowserClient("https://localhost:8080", {
+      networkId: QUERY_NETWORK_ID,
+      canonicalRequestAuth: { accountId: FIXTURE_ALICE_ID, sign: async () => Buffer.alloc(64, 0x33) },
+      fetchImpl: noFetch,
+    }),
+    /requires accountId, sign and publicKey/u,
+  );
+  for (const publicKey of [new Uint8Array(0), new Uint8Array(8259), "ed0120" + "68F4".repeat(16)]) {
+    assert.throws(
+      () => new ToriiBrowserClient("https://localhost:8080", {
+        networkId: QUERY_NETWORK_ID,
+        canonicalRequestAuth: { accountId: FIXTURE_ALICE_ID, sign: async () => Buffer.alloc(64, 0x33), publicKey },
+        fetchImpl: noFetch,
+      }),
+      /canonicalRequestAuth\.publicKey is invalid/u,
+    );
+  }
   assert.throws(
     () => new ToriiBrowserClient("https://localhost:8080", {
       canonicalRequestAuth: {
         accountId: FIXTURE_ALICE_ID,
         sign: async () => Buffer.alloc(64, 0x33),
+        publicKey: FIXTURE_ALICE_PUBLIC_KEY,
       },
       fetchImpl: noFetch,
     }),
@@ -627,6 +677,7 @@ test("ToriiBrowserClient rejects partial, precomputed, and redirected canonical 
     canonicalRequestAuth: {
       accountId: FIXTURE_ALICE_ID,
       sign: async () => Buffer.alloc(64, 0x34),
+      publicKey: FIXTURE_ALICE_PUBLIC_KEY,
     },
     fetchImpl: async () => ({
       status: 200,

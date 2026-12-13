@@ -1,4 +1,4 @@
-//! Single-submit admission against a Rust-signed transaction and matching receipt.
+//! Single-submit admission against a signed transaction and matching receipt.
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
@@ -8,7 +8,7 @@ import { secp256k1 } from "@noble/curves/secp256k1.js";
 import { ToriiClient, ToriiHttpError } from "../src/toriiClient.js";
 import { TORII_TEST_NATIVE_BINDING } from "../src/toriiTestHooks.js";
 
-// Rust signs the V1 log transaction and receipt with distinct Ed25519 test keys.
+// The V1 log transaction and receipt use distinct Ed25519 test seeds (32 bytes of 0x41 and 0x42).
 const vector = JSON.parse(readFileSync(
   new URL("../../../fixtures/sdk/transaction_submission_receipt_v1.json", import.meta.url), "utf8",
 ));
@@ -40,7 +40,7 @@ function transport(reply, overrides = {}, timeoutMs) {
       if (String(url).endsWith("/v1/node/capabilities")) {
         return Response.json({
           abi_version: 1,
-          data_model_version: 4,
+          data_model_version: 5,
           crypto: {
             sm: { enabled: false, allowed_signing: ["ed25519"], acceleration: { policy: "scalar" } },
             curves: { registry_version: 1, allowed_curve_ids: [1] },

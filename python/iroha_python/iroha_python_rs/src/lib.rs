@@ -806,16 +806,6 @@ fn parse_asset_id(value: &str) -> PyResult<AssetId> {
     };
     Ok(AssetId::with_scope(definition, account, scope))
 }
-// TODO(account-id cutover): an ID no longer yields a key, so its one caller,
-// `AccountId.public_key_hex`, is removed from the Python API
-// (`specs/account_id_commitment.md` section 6.7, bridge ABI 34).
-fn require_single_signatory<'a>(account: &'a AccountId, context: &str) -> PyResult<&'a PublicKey> {
-    account.try_signatory().ok_or_else(|| {
-        PyValueError::new_err(format!(
-            "{context} requires a single-key account controller"
-        ))
-    })
-}
 /// The algorithm of a single-key `account`, read from its curve rather than
 /// from a key in the ID (`specs/account_id_commitment.md` section 6.2).
 fn require_single_key_algorithm(
@@ -1471,6 +1461,102 @@ fn parse_wallet_signature(fields: &Bound<'_, PyDict>) -> PyResult<WalletSignatur
         checked_signature_from_bytes_for_algorithm(&sig_bytes, algorithm, "approve.signature")?,
     ))
 }
+#[cfg(test)]
+mod connect_approve_dict_tests {
+    use super::*;
+
+    fn approve_control<'py>(
+        py: Python<'py>,
+        account_id: &str,
+        account_public_key: Option<&PublicKey>,
+        signer: &KeyPair,
+    ) -> Bound<'py, PyDict> {
+        let algorithm = signer.public_key().algorithm();
+        let signature = iroha_crypto::Signature::new(signer.private_key(), b"approve");
+        let fields = PyDict::new(py);
+        fields
+            .set_item("wallet_ciphertext", PyBytes::new(py, &[0x11; 1088]))
+            .unwrap();
+        fields.set_item("account_id", account_id).unwrap();
+        if let Some(key) = account_public_key {
+            let frame = norito::encode_canonical(key).unwrap();
+            fields
+                .set_item("account_public_key", PyBytes::new(py, &frame))
+                .unwrap();
+        }
+        fields
+            .set_item("signature", PyBytes::new(py, signature.payload()))
+            .unwrap();
+        fields
+            .set_item("algorithm", algorithm.as_static_str())
+            .unwrap();
+        let control = PyDict::new(py);
+        control.set_item("control_type", "Approve").unwrap();
+        control.set_item("fields", fields).unwrap();
+        control
+    }
+
+    #[test]
+    fn approve_dict_carries_the_bound_account_key_both_ways() {
+        Python::initialize();
+        Python::attach(|py| {
+            let owner = KeyPair::try_from_seed(vec![0x64; 32], Algorithm::Ed25519).unwrap();
+            let other = KeyPair::try_from_seed(vec![0x73; 32], Algorithm::Ed25519).unwrap();
+            let secp = KeyPair::try_from_seed(vec![0x42; 32], Algorithm::Secp256k1).unwrap();
+            let account = AccountId::new(owner.public_key().clone())
+                .canonical_i105()
+                .unwrap();
+
+            let control = approve_control(py, &account, Some(owner.public_key()), &owner);
+            let parsed = parse_connect_control(&control).expect("bound key is admitted");
+            let ConnectControlV1::Approve {
+                account_public_key, ..
+            } = &parsed
+            else {
+                panic!("an Approve control");
+            };
+            assert_eq!(account_public_key, owner.public_key());
+
+            let mapping = encode_frame_kind(py, &FrameKind::Control(parsed.clone())).unwrap();
+            let mapping = mapping.bind(py);
+            let fields = mapping.get_item("fields").unwrap().unwrap();
+            let fields = fields.cast::<PyDict>().unwrap();
+            let carried: Vec<u8> = fields
+                .get_item("account_public_key")
+                .unwrap()
+                .unwrap()
+                .extract()
+                .unwrap();
+            assert_eq!(
+                carried,
+                norito::encode_canonical(owner.public_key()).unwrap()
+            );
+            let reparsed = parse_connect_control(mapping).expect("the decoded dict re-encodes");
+            let ConnectControlV1::Approve {
+                account_public_key, ..
+            } = &reparsed
+            else {
+                panic!("an Approve control");
+            };
+            assert_eq!(account_public_key, owner.public_key());
+
+            let missing = approve_control(py, &account, None, &owner);
+            let error = parse_connect_control(&missing).unwrap_err().to_string();
+            assert!(
+                error.contains("approve.account_public_key is required"),
+                "{error}"
+            );
+
+            let foreign = approve_control(py, &account, Some(other.public_key()), &owner);
+            let error = parse_connect_control(&foreign).unwrap_err().to_string();
+            assert!(error.contains("does not control"), "{error}");
+
+            let mismatch = approve_control(py, &account, Some(owner.public_key()), &secp);
+            let error = parse_connect_control(&mismatch).unwrap_err().to_string();
+            assert!(error.contains("not the account key's algorithm"), "{error}");
+        });
+    }
+}
 fn parse_connect_control(fields: &Bound<'_, PyDict>) -> PyResult<ConnectControlV1> {
     let control_type = dict_require(fields, "control_type", || {
         PyValueError::new_err("connect frame control requires `control_type`")
@@ -1519,6 +1605,17 @@ fn parse_connect_control(fields: &Bound<'_, PyDict>) -> PyResult<ConnectControlV
                 PyValueError::new_err("approve.account_id is required")
             })?
             .extract::<String>()?;
+            // The wallet's account key travels right after `account_id` as one
+            // canonical Norito `PublicKey` frame (`specs/account_id_commitment.md`
+            // section 6.4). As in the bridge encoder, no Approve leaves here
+            // whose key does not control `account_id`.
+            let account_public_key = dict_require(payload, "account_public_key", || {
+                PyValueError::new_err("approve.account_public_key is required")
+            })?
+            .extract::<Vec<u8>>()?;
+            let account = parse_exact_i105_account_id(&account_id, "approve.account_id")?;
+            let account_public_key =
+                connect_key_bindings::bound_connect_account_key(&account, &account_public_key)?;
             let permissions = {
                 let value = payload.get_item("permissions")?;
                 parse_permissions(value, "permissions")?
@@ -1528,9 +1625,15 @@ fn parse_connect_control(fields: &Bound<'_, PyDict>) -> PyResult<ConnectControlV
                 parse_sign_in_proof(value)?
             };
             let sig_wallet = parse_wallet_signature(payload)?;
+            if sig_wallet.algorithm != account_public_key.algorithm() {
+                return Err(PyValueError::new_err(
+                    "approve.algorithm is not the account key's algorithm",
+                ));
+            }
             Ok(ConnectControlV1::Approve {
                 wallet_ct,
                 account_id,
+                account_public_key,
                 permissions,
                 proof,
                 sig_wallet,
@@ -1926,6 +2029,7 @@ fn encode_frame_kind(py: Python<'_>, kind: &FrameKind) -> PyResult<Py<PyDict>> {
                 ConnectControlV1::Approve {
                     wallet_ct,
                     account_id,
+                    account_public_key,
                     permissions,
                     proof,
                     sig_wallet,
@@ -1934,6 +2038,13 @@ fn encode_frame_kind(py: Python<'_>, kind: &FrameKind) -> PyResult<Py<PyDict>> {
                     let fields = PyDict::new(py);
                     fields.set_item("wallet_ciphertext", PyBytes::new(py, wallet_ct))?;
                     fields.set_item("account_id", account_id)?;
+                    let account_public_key =
+                        norito::encode_canonical(account_public_key).map_err(|error| {
+                            PyRuntimeError::new_err(format!(
+                                "canonical Connect approval key encoding: {error}"
+                            ))
+                        })?;
+                    fields.set_item("account_public_key", PyBytes::new(py, &account_public_key))?;
                     fields.set_item("permissions", encode_permissions_dict(py, permissions))?;
                     fields.set_item("proof", encode_proof_dict(py, proof))?;
                     fields.set_item(
@@ -5849,7 +5960,7 @@ mod tests {
     include!("tests/python_ensure_alias_tests.rs");
     #[test]
     fn native_sdk_bridge_abi_version_is_exactly_thirty_three() {
-        assert_eq!(connect_norito_bridge_abi_version_py(), 33);
+        assert_eq!(connect_norito_bridge_abi_version_py(), 34);
     }
     #[test]
     fn attachments_json_decodes_versioned_signed_transaction() {
@@ -9645,14 +9756,6 @@ impl PyAccountId {
     #[getter]
     fn value(&self) -> String {
         self.inner.to_string()
-    }
-    // TODO(account-id cutover): removed with the embedded key; see
-    // `require_single_signatory`.
-    #[getter]
-    fn public_key_hex(&self) -> PyResult<String> {
-        let signatory = require_single_signatory(&self.inner, "AccountId")?;
-        let (_, bytes) = public_key_to_bytes(signatory, "account signatory public key")?;
-        Ok(hex::encode(bytes))
     }
     fn __str__(&self) -> String {
         self.value()
@@ -13771,6 +13874,10 @@ struct PythonAccountOnboardingPlanReceiptV1 {
     body: PythonAccountOnboardingPlanBodyV1,
     plan_hash: Hash,
     signature: Signature,
+    /// Onboarding authority's key, outside the signed bytes; bound to the
+    /// pinned authority before the signature (`specs/account_id_commitment.md`
+    /// section 6.2).
+    authority_public_key: PublicKey,
 }
 
 fn verify_python_account_onboarding_receipt_v1(
@@ -13935,13 +14042,13 @@ fn verify_python_account_onboarding_receipt_v1(
         }
     }
     let canonical_hash = body.canonical_hash();
-    // TODO(account-id cutover): the receipt carries no key, so the issuer key
-    // is read from the ID. The receipt then gains `authority_public_key`,
-    // bound with `expected_authority.bind_signer_key` before verification
-    // (`specs/account_id_commitment.md` section 6.2).
-    let signatory = expected_authority.try_signatory().ok_or_else(|| {
-        PyValueError::new_err("account onboarding authority must have one signatory")
-    })?;
+    // Section 6.2 order: `body.authority` equals the pin (checked above), the
+    // carried key binds the pinned authority, then the signature.
+    let Ok(signatory) = expected_authority.bind_signer_key(&receipt.authority_public_key) else {
+        return Err(PyValueError::new_err(
+            "account onboarding receipt authority key does not bind its authority",
+        ));
+    };
     if receipt.plan_hash != canonical_hash
         || receipt
             .signature

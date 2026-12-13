@@ -692,12 +692,9 @@ fn resolve_signing_public_key(
     account_id: &AccountId,
     explicit: Option<&PublicKey>,
 ) -> Result<PublicKey, NexusAppError> {
-    // TODO(account-id cutover): an ID no longer yields a key, so the fallback
-    // to the authority's own key goes and a missing explicit key is
-    // `MissingSigningPublicKey`.
+    // An ID does not yield its key: the caller names the signing key.
     let public_key = explicit
         .cloned()
-        .or_else(|| account_id.try_signatory().cloned())
         .ok_or(NexusAppError::MissingSigningPublicKey)?;
     public_key
         .try_algorithm()

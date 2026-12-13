@@ -85,9 +85,13 @@ def test_header_value_is_bounded_at_8258_key_bytes() -> None:
             canonical_request_public_key_header_value(value)
 
 
-def test_auth_carries_an_optional_defensively_copied_key() -> None:
+def test_auth_requires_a_defensively_copied_key() -> None:
     signer = lambda message: b"signature"  # noqa: E731
-    assert ToriiCanonicalRequestAuth(NETWORK_ID, ACCOUNT, signer).public_key is None
+    # Series step 6: the key is required and keyword-only (spec section 6.7, item 6).
+    with pytest.raises(TypeError, match="public_key"):
+        ToriiCanonicalRequestAuth(NETWORK_ID, ACCOUNT, signer)  # type: ignore[call-arg]
+    with pytest.raises(TypeError):
+        ToriiCanonicalRequestAuth(NETWORK_ID, ACCOUNT, signer, None, None, PUBLIC_KEY)  # type: ignore[call-arg,misc]
     source = bytearray(PUBLIC_KEY)
     auth = ToriiCanonicalRequestAuth(NETWORK_ID, ACCOUNT, signer, public_key=source)
     source[0] ^= 0xFF
@@ -95,7 +99,12 @@ def test_auth_carries_an_optional_defensively_copied_key() -> None:
     assert auth.public_key == PUBLIC_KEY
     viewed = ToriiCanonicalRequestAuth(NETWORK_ID, ACCOUNT, signer, public_key=memoryview(PUBLIC_KEY))
     assert viewed.public_key == PUBLIC_KEY
-    for invalid, error in ((b"", ValueError), (bytes(8_259), ValueError), (PUBLIC_KEY_HEADER, TypeError)):
+    for invalid, error in (
+        (b"", ValueError),
+        (bytes(8_259), ValueError),
+        (PUBLIC_KEY_HEADER, TypeError),
+        (None, TypeError),
+    ):
         with pytest.raises(error, match="ToriiCanonicalRequestAuth.public_key"):
             ToriiCanonicalRequestAuth(NETWORK_ID, ACCOUNT, signer, public_key=invalid)
 
@@ -117,18 +126,23 @@ def test_headers_name_the_key_outside_the_signed_message() -> None:
         "timestamp_ms": 1_700_000_000_000,
         "nonce": "python-public-key-header",
     }
-    without_key = build_canonical_request_headers(**request)
     with_key = build_canonical_request_headers(**request, public_key=bytearray(PUBLIC_KEY))
-    assert tuple(without_key) == SIGNED_HEADERS
+    other_key = build_canonical_request_headers(**request, public_key=bytes(32))
     assert tuple(with_key) == (*SIGNED_HEADERS, HEADER_PUBLIC_KEY)
     assert with_key[HEADER_PUBLIC_KEY] == PUBLIC_KEY_HEADER
-    assert {name: with_key[name] for name in SIGNED_HEADERS} == without_key
+    # The key does not enter the signed message.
+    assert {name: with_key[name] for name in SIGNED_HEADERS} == {
+        name: other_key[name] for name in SIGNED_HEADERS
+    }
     assert len(messages) == 2 and messages[0] == messages[1]
     assert PUBLIC_KEY not in messages[0]
     assert PUBLIC_KEY_HEADER.encode("ascii") not in messages[0]
-    # An invalid key is refused before anything is signed.
-    with pytest.raises(ValueError, match="public_key"):
-        build_canonical_request_headers(**request, public_key=b"")
+    # A missing or invalid key is refused before anything is signed.
+    with pytest.raises(TypeError, match="public_key"):
+        build_canonical_request_headers(**request)  # type: ignore[call-arg]
+    for invalid, error in ((b"", ValueError), (None, TypeError)):
+        with pytest.raises(error, match="public_key"):
+            build_canonical_request_headers(**request, public_key=invalid)
     assert len(messages) == 2
 
 
@@ -145,7 +159,7 @@ class _PreparedRecordingSession(requests.Session):
         return response
 
 
-def _send_signed(public_key: bytes | None) -> tuple[requests.PreparedRequest, list[bytes]]:
+def _send_signed(public_key: bytes) -> tuple[requests.PreparedRequest, list[bytes]]:
     messages: list[bytes] = []
     auth = ToriiCanonicalRequestAuth(
         network_id=NETWORK_ID,
@@ -172,9 +186,9 @@ def _send_signed(public_key: bytes | None) -> tuple[requests.PreparedRequest, li
 
 def test_canonical_transport_sends_the_key_from_the_auth_object() -> None:
     with_key, signed_with_key = _send_signed(PUBLIC_KEY)
-    without_key, signed_without_key = _send_signed(None)
+    other_key, signed_other_key = _send_signed(bytes(32))
     assert with_key.headers[HEADER_PUBLIC_KEY] == PUBLIC_KEY_HEADER
-    assert HEADER_PUBLIC_KEY not in without_key.headers
+    assert other_key.headers[HEADER_PUBLIC_KEY] == base64.b64encode(bytes(32)).decode("ascii")
     expected = canonical_network_request_signature_message(
         NETWORK_ID,
         "GET",
@@ -183,9 +197,9 @@ def test_canonical_transport_sends_the_key_from_the_auth_object() -> None:
         timestamp_ms=1,
         nonce="public-key-transport",
     )
-    assert signed_with_key == signed_without_key == [expected]
+    assert signed_with_key == signed_other_key == [expected]
     for name in SIGNED_HEADERS:
-        assert with_key.headers[name] == without_key.headers[name]
+        assert with_key.headers[name] == other_key.headers[name]
 
 
 def test_operator_and_parliament_requests_refuse_a_caller_supplied_key() -> None:

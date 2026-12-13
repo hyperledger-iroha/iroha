@@ -15,7 +15,7 @@ namespace Hyperledger.Iroha.Sdk.Tests;
 public sealed class SoraFsReputationClientTests
 {
     private const string AccountId =
-        "sorauﾛ1NｲﾘｳdPBeｼRoｸQ2ﾔgｼQqeｶﾍｽﾁhRW2ｺｿZ9ﾕｦUﾅRX5NJYH53";
+        "soraQｹPﾁEﾁGﾁojﾖEzｲnNﾚqYnR5ﾘ1ﾘWVｺ4ヰkｶｲﾙﾎﾁWdｷﾕaﾇﾂZHｿｿｵbﾎaspﾓヰhaﾑdGV6P6E";
     private const string ProviderId = "provider:alpha";
     private const string SnapshotId = "11111111111111111111111111111111";
     private const string SecondSnapshotId = "22222222222222222222222222222222";

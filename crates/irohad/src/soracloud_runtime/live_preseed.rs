@@ -135,11 +135,7 @@ impl Worker {
         let backend = Arc::clone(&view.snapshot().backend);
         let root = backend.root_dir().to_owned();
         let network = manager.state.network_id_ref().to_string();
-        let validator = manager
-            .config
-            .local_validator_account_id
-            .as_ref()?
-            .to_string();
+        let validator = manager.config.local_validator_account_id.clone()?;
         let peer = manager.config.local_peer_id.clone()?;
         Self::spawn(
             shutdown,

@@ -8,15 +8,8 @@
 //! owner, and only this module can construct a [`ProtocolDomain`], so a
 //! protocol account cannot be derived from an unregistered domain.
 //!
-//! The strings are today's derivation domains byte for byte. Until the cutover
-//! a protocol account is still
-//! `AccountId::new(derive_non_signing_ed25519_public_key(domain, fields))`
-//! (`AccountId::protocol`), and changing a string would change a live ID.
-//!
-//! TODO(account-id cutover): the owners in this crate and in `iroha_config`
-//! derive through `AccountId::protocol`; the owners in `iroha_deploy`,
-//! `iroha_core` and the client still define their own copies of these strings,
-//! and each consumer package replaces its copy with the registry constant.
+//! Use the registry constants in every owner. Domain strings are part of the
+//! commitment preimage, so changing one changes the derived account ID.
 
 /// A registered protocol-account domain and the owner that derives accounts
 /// from it.
@@ -109,8 +102,6 @@ pub const LOCALNET_STREAM_TOKEN_RESERVE_TREASURY: ProtocolDomain = ProtocolDomai
 );
 /// Contract subjects (`ContractAddress::subject_id`, section 6.10).
 ///
-/// Used from the cutover only: until then a contract subject keeps its
-/// hash-to-point derivation.
 pub const CONTRACT_SUBJECT: ProtocolDomain = ProtocolDomain::new(
     b"iroha:contract-subject:v1",
     "iroha_data_model smart_contract.rs",

@@ -11,23 +11,23 @@
 
 use core::num::{NonZeroU32, NonZeroU64};
 
-use super::BLOCK_PAYLOAD_NON_TRANSACTION_RESERVE_BYTES;
+use super::{BLOCK_PAYLOAD_NON_TRANSACTION_RESERVE_BYTES, MAX_TX_BYTES_FLOOR_V1};
 use crate::privacy::{
     PrivacyConsensusLimitsV1, PrivacyConsensusLimitsValidationError, PrivacyConsensusPolicyV1,
     PrivacyPolicyValidationErrorV1, PrivateSettlementPolicyV1,
     PrivateSettlementPolicyValidationErrorV1, PrivateSettlementValidityLimitsV1,
 };
 
-/// Maximum canonical signing context per signer, independent of local crypto backends.
-/// ML-DSA-87 sets the bound. The multisig authority uses two bytes per key byte, the
-/// witness carries the raw key, and the indexed bundle uses two bytes per signature byte.
-/// The measured step is `3 × 2,592 + 2 × 4,627 + 52`, plus up to three prefix bytes.
+/// Canonical bytes one more signer can add to a signed transaction. Only the
+/// authority witness carries the member key. The signature entry carries the
+/// member index and signature. This includes their framing and length-prefix
+/// growth for the largest supported signature algorithm (ML-DSA-87).
 ///
 /// Derived from actual signed transactions of every supported algorithm and pinned by
 /// `maximal_action_context_constants_are_the_measured_worst_case` in
 /// `tests/maximum_proof_transport_v1.rs`; a change to the signature or account encoding
 /// changes the measurement and must change this value.
-pub const MAX_TRANSACTION_SIGNER_BYTES: u64 = 17_085;
+pub const MAX_TRANSACTION_SIGNER_BYTES: u64 = 11_884;
 
 /// Canonical bytes beyond one charged privacy action and [`MAX_TRANSACTION_SIGNER_BYTES`]
 /// per signer in a direct transaction authorized by the transaction authority.
@@ -37,15 +37,22 @@ pub const MAX_TRANSACTION_SIGNER_BYTES: u64 = 17_085;
 /// limits at their largest amounts and an executable gas bound, the `tx_sequence` and
 /// `expires_at_height` metadata that the governed `require_sequence` and `require_height_ttl`
 /// flags make mandatory (both at `u64::MAX`, so the relation holds whatever the flags say),
-/// and the primary signature and authority framing. Subtracting one signer allowance
-/// from the 26,937-byte inline one-signer context leaves 9,852 bytes. X.509 charges the
-/// request frame and raw proof, leaving up to 317 more bytes of signed attachment and
-/// executable framing outside the action. The same canonical test pins both terms.
-pub const MAXIMAL_ACTION_TRANSACTION_FRAMING_BYTES: u64 = 9_852 + 317;
+/// and the primary signature and authority framing. X.509 charges the request and
+/// raw proof separately, leaving additional signed attachment and executable framing.
+/// The same canonical test pins both the inline and attachment terms.
+pub const MAXIMAL_ACTION_TRANSACTION_FRAMING_BYTES: u64 = 9_888 + 317;
 
 /// A concrete incompatibility between byte limits selected for the same height.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum ResourceCoherenceError {
+    /// The transaction cap is below [`MAX_TX_BYTES_FLOOR_V1`].
+    #[error("transaction cap {max_transaction_bytes} is below the floor {floor_bytes}")]
+    TransactionBelowFloor {
+        /// Prospective framed transaction cap.
+        max_transaction_bytes: u64,
+        /// [`MAX_TX_BYTES_FLOOR_V1`].
+        floor_bytes: u64,
+    },
     /// Adding the mandatory block reserve to the transaction cap overflowed.
     #[error(
         "transaction cap {max_transaction_bytes} plus block reserve {reserve_bytes} overflows u64"
@@ -255,6 +262,12 @@ pub fn validate_successor_resource_limits(
     let next = committed_height
         .checked_add(1)
         .ok_or(SuccessorResourceCoherenceError::HeightOverflow { committed_height })?;
+    validate_transaction_floor(max_transaction_bytes).map_err(|error| {
+        SuccessorResourceCoherenceError::AtHeight {
+            effective_height: next,
+            error,
+        }
+    })?;
     let after_next = next
         .checked_add(1)
         .ok_or(SuccessorResourceCoherenceError::HeightOverflow { committed_height })?;
@@ -314,6 +327,25 @@ pub fn validate_successor_resource_limits(
                 effective_height,
                 error,
             })?;
+    }
+    Ok(())
+}
+
+/// Refuse a committed transaction cap below [`MAX_TX_BYTES_FLOOR_V1`]
+/// (`specs/account_id_commitment.md` section 7.1). Genesis and every committed
+/// parameter set pass it ([`validate_successor_resource_limits`]).
+///
+/// # Errors
+/// [`ResourceCoherenceError::TransactionBelowFloor`] below the floor; the floor
+/// itself is accepted.
+pub fn validate_transaction_floor(
+    max_transaction_bytes: NonZeroU64,
+) -> Result<(), ResourceCoherenceError> {
+    if max_transaction_bytes.get() < MAX_TX_BYTES_FLOOR_V1 {
+        return Err(ResourceCoherenceError::TransactionBelowFloor {
+            max_transaction_bytes: max_transaction_bytes.get(),
+            floor_bytes: MAX_TX_BYTES_FLOOR_V1,
+        });
     }
     Ok(())
 }
@@ -507,6 +539,66 @@ pub fn validate_privacy_chain_limits(
 
 #[cfg(test)]
 mod tests {
+    /// R3 t3: the transaction floor refuses 1,048,575 and admits 1,048,576 at every
+    /// successor validation, and the coherence rule then needs a 1,114,112-byte block.
+    #[test]
+    fn the_transaction_floor_and_the_block_it_implies_are_enforced() {
+        assert_eq!(MAX_TX_BYTES_FLOOR_V1, 1_048_576);
+        let floor_block = u32::try_from(MAX_TX_BYTES_FLOOR_V1).unwrap()
+            + BLOCK_PAYLOAD_NON_TRANSACTION_RESERVE_BYTES;
+        assert_eq!(floor_block, 1_114_112);
+        let privacy = PrivacyConsensusPolicyV1 {
+            current_limits: privacy_limits(1, 1, 1),
+            pending_update: None,
+        };
+        let validate = |max_tx_bytes: u64, max_block_bytes: u32| {
+            validate_successor_resource_limits(
+                2,
+                tx(max_tx_bytes),
+                tx(1),
+                block(max_block_bytes),
+                block(max_block_bytes),
+                &privacy,
+                None,
+                false,
+            )
+        };
+        assert_eq!(validate(MAX_TX_BYTES_FLOOR_V1, floor_block), Ok(()));
+        assert_eq!(
+            validate(MAX_TX_BYTES_FLOOR_V1 - 1, u32::MAX),
+            Err(SuccessorResourceCoherenceError::AtHeight {
+                effective_height: 3,
+                error: ResourceCoherenceError::TransactionBelowFloor {
+                    max_transaction_bytes: MAX_TX_BYTES_FLOOR_V1 - 1,
+                    floor_bytes: MAX_TX_BYTES_FLOOR_V1,
+                },
+            })
+        );
+        assert!(
+            validate(MAX_TX_BYTES_FLOOR_V1 - 1, u32::MAX)
+                .unwrap_err()
+                .to_string()
+                .contains("below the floor 1048576")
+        );
+        assert_eq!(
+            validate(MAX_TX_BYTES_FLOOR_V1, floor_block - 1),
+            Err(SuccessorResourceCoherenceError::AtHeight {
+                effective_height: 3,
+                error: ResourceCoherenceError::TransactionExceedsBlock {
+                    max_transaction_bytes: MAX_TX_BYTES_FLOOR_V1,
+                    reserve_bytes: BLOCK_PAYLOAD_NON_TRANSACTION_RESERVE_BYTES,
+                    required_block_bytes: u64::from(floor_block),
+                    max_block_bytes: floor_block - 1,
+                },
+            })
+        );
+        assert_eq!(
+            validate_transaction_floor(tx(MAX_TX_BYTES_FLOOR_V1)),
+            Ok(())
+        );
+        assert!(validate_transaction_floor(tx(MAX_TX_BYTES_FLOOR_V1 - 1)).is_err());
+    }
+
     #[test]
     fn original_generic_caps_remain_valid_without_private_obligations() {
         let privacy = PrivacyConsensusPolicyV1 {
@@ -1257,9 +1349,12 @@ mod tests {
 
     #[test]
     fn signer_reservation_counts_the_authority_witness_and_checks_both_overflows() {
-        let per_signer = 3 * iroha_crypto::ML_DSA_87_PUBLIC_KEY_BYTES as u64
+        // Each witness member has one raw key. The indexed bundle uses two
+        // bytes per signature byte, with 35 bytes of combined member/entry
+        // framing and up to three more bytes when vector prefixes grow.
+        let per_signer = iroha_crypto::ML_DSA_87_PUBLIC_KEY_BYTES as u64
             + 2 * iroha_crypto::ML_DSA_87_SIGNATURE_BYTES as u64
-            + 52
+            + 35
             + 3;
         assert_eq!(transaction_bytes_with_signers(0, 1), Some(per_signer));
         let base = u64::MAX - 16 * per_signer;
@@ -1275,7 +1370,7 @@ mod tests {
         let transaction_cap = defaults.transaction().max_tx_bytes();
         let required =
             maximal_action_transaction_bytes(limits.max_action_bytes, signatures()).unwrap();
-        assert_eq!(required, 9_983_369);
+        assert_eq!(required, 9_900_189);
         assert_eq!(
             validate_privacy_action_context(transaction_cap, signatures(), &limits),
             Ok(())
@@ -1301,7 +1396,7 @@ mod tests {
             - u64::from(limits.max_action_bytes)
             - MAXIMAL_ACTION_TRANSACTION_FRAMING_BYTES;
         let largest = spare / MAX_TRANSACTION_SIGNER_BYTES;
-        assert_eq!(largest, 45);
+        assert_eq!(largest, 65);
         let largest = NonZeroU64::new(largest).unwrap();
         assert_eq!(
             validate_privacy_action_context(transaction_cap, largest, &limits),

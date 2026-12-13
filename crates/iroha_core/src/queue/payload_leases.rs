@@ -44,6 +44,26 @@ impl PendingPayloadLease {
 }
 
 impl Queue {
+    /// Nonblocking final check after asynchronous authoring. A busy writer cannot
+    /// lend custody, and equal signed bytes cannot revive a retired incarnation.
+    /// Core already binds the parent and height, so this needs no State read.
+    pub(crate) fn admits_first_proposal(&self, lease: &PendingPayloadLease) -> bool {
+        let Some(_guard) = self.push_remove_lock.try_lock() else {
+            return false;
+        };
+        lease.queue_address == std::ptr::from_ref(self).addr()
+            && !self.admission_faulted()
+            && !lease.admissions.as_slice().is_empty()
+            && lease.admissions.as_slice().iter().all(|admission| {
+                matches!(
+                    self.txs.try_get(&admission.hash),
+                    dashmap::try_result::TryResult::Present(row)
+                        if row.incarnation() == admission.incarnation
+                )
+            })
+            && self.time_source.get_unix_time() < lease.expires_at
+    }
+
     /// Probe the exact paid selected-admission row layout in native refusal controls.
     #[cfg(test)]
     pub(crate) fn pending_payload_lease_layout_for_test(count: usize) -> std::alloc::Layout {
@@ -703,7 +723,15 @@ mod tests {
         );
         assert!(queue.pending_payload_lease_is_current(chain.state(), &view, &original));
         assert!(!foreign.pending_payload_lease_is_current(chain.state(), &view, &original));
+        assert!(queue.admits_first_proposal(&original));
+        assert!(!foreign.admits_first_proposal(&original));
+        {
+            let _busy = queue.push_remove_lock.lock();
+            assert!(!queue.admits_first_proposal(&original));
+        }
+        assert!(queue.admits_first_proposal(&original));
         clock.advance(queue.tx_time_to_live + Duration::from_secs(1));
+        assert!(!queue.admits_first_proposal(&original));
         assert!(!queue.pending_payload_lease_is_current(chain.state(), &view, &original));
         queue.cull_expired_entries_if_due();
         assert!(
@@ -712,6 +740,7 @@ mod tests {
         );
         clock.set(Duration::from_millis(2_001));
         queue.push(accepted.clone(), chain.state().view()).unwrap();
+        assert!(!queue.admits_first_proposal(&original));
         assert!(
             !queue.pending_payload_lease_is_current(chain.state(), &view, &original),
             "same hash cannot revive withdrawn original custody"

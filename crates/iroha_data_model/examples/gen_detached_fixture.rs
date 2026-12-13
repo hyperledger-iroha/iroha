@@ -32,7 +32,7 @@ fn main() {
     let contract_address =
         ContractAddress::from_str("irohac1qyqqqqqqqqqqqqputuv64zhf0a0a4hhlqdj2lhnwuzq4xjq3qexfh")
             .expect("fixture contract address");
-    let merchant = "sorauﾛ1PaQｽGh1ｴ6pAﾜnqｸfJuｿMﾑVqﾏvQﾐﾚｼｾﾋaﾈｳﾊc1ｺﾊ1GGM2D";
+    let merchant = "soraQﾌbﾏUｴﾙNﾆcNｶ3a4ヱ7ｺuｳMpRﾃBﾑﾈｼｻGxｵﾄEG9pXi7ﾂﾓｱｸUUﾙJﾛKyFﾛヰjWKNﾋ8N74X8";
     let expected_code_hash = Hash::new(b"detached-fixture-contract-code");
     let payload = format!(r#"{{"amount":"750","merchant_account_id":"{merchant}"}}"#);
     let mut metadata = Metadata::default();

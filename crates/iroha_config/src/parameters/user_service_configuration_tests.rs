@@ -1140,7 +1140,7 @@ fn execution_proof_transport_overlay_preserves_ordinary_defaults() {
     assert_eq!(default.network.max_frame_bytes_health, 32_768);
     assert_eq!(default.network.max_frame_bytes_connect, 131_072);
     assert_eq!(default.network.max_frame_bytes_tx_gossip, 17 * 1024 * 1024);
-    assert_eq!(default.torii.connect.frame_max_bytes, 64_000);
+    assert_eq!(default.torii.connect.frame_max_bytes, 96_000);
     let overlay: Table = toml::from_str(include_str!(
         "../../../../configs/soranexus/execution-proof-transport.toml"
     ))
@@ -1173,6 +1173,51 @@ fn execution_proof_transport_overlay_preserves_ordinary_defaults() {
         8 * 1024 * 1024
     );
     assert_eq!(configured.torii.connect.ws_max_sessions, 16);
+}
+/// A relaying Connect node's frame bound plus the relay overhead must fit the
+/// P2P Connect topic cap; a node that does not relay is not bound by it.
+#[test]
+fn connect_relay_frame_bound_must_fit_the_p2p_connect_cap() {
+    let configure = |frame_max_bytes: usize, relay_strategy: &str| {
+        let mut table = base_table();
+        let torii = table
+            .entry("torii")
+            .or_insert_with(|| Value::Table(Table::new()))
+            .as_table_mut()
+            .expect("torii table");
+        let connect = torii
+            .entry("connect")
+            .or_insert_with(|| Value::Table(Table::new()))
+            .as_table_mut()
+            .expect("connect table");
+        connect.insert(
+            "frame_max_bytes".into(),
+            Value::Integer(i64::try_from(frame_max_bytes).expect("fixture bound fits TOML")),
+        );
+        connect.insert(
+            "relay_strategy".into(),
+            Value::String(relay_strategy.to_owned()),
+        );
+        table
+    };
+    let cap = defaults::network::MAX_FRAME_BYTES_CONNECT.get();
+    let largest = cap - defaults::connect::RELAY_P2P_OVERHEAD_MAX_BYTES;
+    let admitted = load_root(configure(largest, "broadcast"));
+    assert_eq!(admitted.torii.connect.frame_max_bytes, largest);
+    let error =
+        actual::Root::from_toml_source(TomlSource::inline(configure(largest + 1, "broadcast")))
+            .expect_err("a relayed frame at the bound would exceed the P2P Connect cap");
+    let report = format!("{error:?}");
+    assert!(
+        report.contains(&format!(
+            "torii.connect.frame_max_bytes ({}) plus the {} bytes a relayed Connect frame gains exceeds network.max_frame_bytes_connect ({cap})",
+            largest + 1,
+            defaults::connect::RELAY_P2P_OVERHEAD_MAX_BYTES,
+        )),
+        "{report}",
+    );
+    let local = load_root(configure(largest + 1, "local_only"));
+    assert_eq!(local.torii.connect.frame_max_bytes, largest + 1);
 }
 #[test]
 fn trusted_peer_full_fanout_must_fit_the_effective_network_capacity() {

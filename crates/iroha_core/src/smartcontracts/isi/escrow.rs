@@ -11,7 +11,6 @@ use crate::{
     state::{StateReadOnly, StateTransaction, WorldReadOnly},
 };
 use eyre::Result;
-use iroha_crypto::derive_non_signing_ed25519_public_key;
 #[cfg(test)]
 use iroha_crypto::{Algorithm, Hash, HashOf, KeyPair};
 #[cfg(test)]
@@ -165,7 +164,6 @@ impl VerifiedNativeEscrowMovement {
 }
 /// Permission name required to resolve disputed native escrows.
 pub const CAN_RESOLVE_ESCROW_DISPUTE: &str = "CanResolveEscrowDispute";
-const ESCROW_CUSTODY_ACCOUNT_DOMAIN: &str = "iroha-native-asset-escrow-v1";
 const ORDERBOOK_ORDER_LOCK_MARKER_KEY_PREFIX: &str = "sorafs_orderbook_order_lock_marker_v1_";
 const ORDERBOOK_ORDER_LOCK_MARKER_VALUE: &[u8] = b"v1";
 const ORDERBOOK_CHANNEL_LOCK_MARKER_KEY_PREFIX: &str = "sorafs_orderbook_channel_lock_marker_v1_";
@@ -408,15 +406,14 @@ pub fn escrow_custody_account_id(
     asset_definition: &AssetDefinitionId,
 ) -> AccountId {
     let asset_definition = asset_definition.to_string();
-    let public_key = derive_non_signing_ed25519_public_key(
-        ESCROW_CUSTODY_ACCOUNT_DOMAIN.as_bytes(),
+    AccountId::protocol(
+        iroha_data_model::account::protocol_domains::ESCROW_CUSTODY,
         &[
             network_id.as_bytes(),
             escrow_id.as_hash().as_ref(),
             asset_definition.as_bytes(),
         ],
-    );
-    AccountId::new(public_key)
+    )
 }
 fn has_permission(
     state_transaction: &StateTransaction<'_, '_>,
@@ -2877,12 +2874,15 @@ mod tests {
     use iroha_model_base::domain::DomainId;
     use iroha_primitives::{json::Json, numeric::Numeric};
     use std::{collections::BTreeMap, sync::Arc};
-    fn fixture_account(label: &str) -> AccountId {
+    fn fixture_key(label: &str) -> iroha_crypto::PublicKey {
         let seed: Vec<u8> = label.as_bytes().iter().copied().cycle().take(32).collect();
         let (public_key, _) = KeyPair::try_from_seed(seed, Algorithm::Ed25519)
             .expect("derive escrow fixture account key")
             .into_parts();
-        AccountId::new(public_key)
+        public_key
+    }
+    fn fixture_account(label: &str) -> AccountId {
+        AccountId::new(fixture_key(label))
     }
     fn fixture_asset_definition_domain() -> DomainId {
         DomainId::try_new("aitai", "universal").expect("domain id")
@@ -3453,7 +3453,9 @@ mod tests {
             "same-label deployments with different genesis hashes need disjoint custody",
         );
         let mut public_seed_material = Vec::new();
-        public_seed_material.extend_from_slice(ESCROW_CUSTODY_ACCOUNT_DOMAIN.as_bytes());
+        public_seed_material.extend_from_slice(
+            iroha_data_model::account::protocol_domains::ESCROW_CUSTODY.as_bytes(),
+        );
         public_seed_material.extend_from_slice(network_id.as_bytes());
         public_seed_material.extend_from_slice(escrow_id.as_hash().as_ref());
         public_seed_material.extend_from_slice(asset_definition.to_string().as_bytes());
@@ -5768,10 +5770,11 @@ mod tests {
         let record = escrow_record(&tx, &escrow_id);
         let custody = record.custody.clone();
         let custody_asset = AssetId::of(asset_definition.clone(), record.custody.clone());
-        let replacement = fixture_account("custody-controller-replacement");
         let rekey_error = ReplaceAccountController {
             account: custody.clone(),
-            new_controller: replacement.controller().clone(),
+            new_controller: iroha_data_model::account::AccountController::single(fixture_key(
+                "custody-controller-replacement",
+            )),
         }
         .execute(&custody, &mut tx)
         .expect_err("protocol custody account must not be rekeyed");

@@ -303,12 +303,12 @@ fn bound_order<'a>(
         .pin_manifests()
         .get(&record.manifest_digest)
         .ok_or_else(|| eyre!("missing recovery pin"))?;
+    let matches_scope =
+        record.issued_by == scope.authority && record.manifest_digest.as_bytes() == &scope.manifest;
     ensure!(
-        record.order_id == order.order_id
-            && record.issued_by == scope.authority
-            && record.manifest_digest.as_bytes() == &scope.manifest
-            && record.issued_epoch == order.issued_epoch
-            && record.deadline_epoch == order.deadline_epoch
+        matches_scope
+            && (record.order_id, record.issued_epoch, record.deadline_epoch)
+                == (order.order_id, order.issued_epoch, order.deadline_epoch)
             && record.canonical_order == order.order_payload,
         "unbound recovery record"
     );

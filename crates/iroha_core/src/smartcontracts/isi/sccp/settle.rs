@@ -770,7 +770,7 @@ pub(super) fn refund(
     let target = if amount == 0 || escrow::is_escrow(world, &record.sender) {
         None
     } else {
-        match recipients::classify_account(state_transaction, record.sender.clone())? {
+        match recipients::classify_refund_sender(state_transaction, record.sender.clone())? {
             SccpRecipientClassV1::Creditable {
                 account,
                 registered,
@@ -795,8 +795,8 @@ pub(super) fn refund(
             &[Some((&account, amount)), None],
         )
         .map_err(|(_, error)| error)?;
-        let registered_now =
-            !registered && recipients::ensure_registered(state_transaction, &account)?;
+        let registered_now = !registered
+            && recipients::ensure_refund_sender_registered(state_transaction, &account)?;
         if registered_now {
             events.push(SccpEvent::RecipientRegistered(SccpRecipientRegisteredV1 {
                 account: account.clone(),

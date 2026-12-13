@@ -149,6 +149,8 @@ description = "Code generators, developer tools, samples, benchmarks, and Python
 packages = [
   "oss-scanner-build-features",
   "executor_custom_data_model",
+  # One-time checkpoint importer, isolated from every runtime dependency graph.
+  "iroha_adoption_import",
   "iroha_native_source_delivery",
   "iroha_process_bridge",
   "iroha_python_rs",

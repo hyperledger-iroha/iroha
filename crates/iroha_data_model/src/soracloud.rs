@@ -10,7 +10,7 @@
 
 use crate::{DeriveJsonDeserialize, DeriveJsonSerialize};
 use crate::{
-    account::AccountId,
+    account::{AccountId, MultisigPolicy},
     asset::AssetDefinitionId,
     proof::ProofAttachment,
     sorafs::pin_registry::{

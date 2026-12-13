@@ -3,9 +3,10 @@
 pub mod reward_tests;
 use super::*;
 use crate::{
-    executor::ContractEntrypointAuthorizationSnapshot, smartcontracts::ivm::host::CoreHostImpl,
+    executor::ContractEntrypointAuthorizationSnapshot,
+    smartcontracts::{Execute as _, ivm::host::CoreHostImpl},
 };
-use iroha_data_model::{IntoKeyValue, smart_contract::ContractAddress};
+use iroha_data_model::{isi::Mint, smart_contract::ContractAddress};
 use iroha_model_base::{name::Name, topology::DataSpaceId};
 
 const WRAPPER_BLOCK_GAS_LIMIT: u64 = 4_000_000;
@@ -51,6 +52,28 @@ struct WrapperFixture {
     wrapper_code: Vec<u8>,
     wrapper_hash: Hash,
     treasury_sbd: AssetId,
+}
+
+impl WrapperFixture {
+    /// Count all holders, including stakers and both contract vaults.
+    fn reconciled_supply(&self, world: &impl WorldReadOnly) -> [Quantity; 2] {
+        [&self.xor, self.treasury_sbd.definition()].map(|id| {
+            let holdings = world
+                .assets()
+                .iter()
+                .filter(|(asset, _)| asset.definition() == id)
+                .try_fold(Quantity::zero(), |sum, (_, balance)| {
+                    sum.checked_add(balance.as_ref())
+                })
+                .expect("fixture balances sum exactly");
+            let issued = world.asset_total_amount(id).unwrap();
+            assert_eq!(
+                issued, holdings,
+                "recorded supply differs from holdings for {id}"
+            );
+            issued
+        })
+    }
 }
 
 struct WrapperPreview {
@@ -242,9 +265,11 @@ seiyaku FullFillPool { permission SwapQuotePublic;
     } else {
         vec![(AssetId::new(xor.clone(), pool.subject_id()), 20u64)]
     };
+    // Fund the component prestate through the same balance and supply owner as stake.
     for (id, amount) in std::iter::once((treasury_sbd.clone(), 10u64)).chain(pool_funding) {
-        let (id, value) = Asset::new(id, Quantity::from(amount)).into_key_value();
-        stx.world.assets.insert(id, value);
+        Mint::asset_quantity(Quantity::from(amount), id)
+            .execute(deployer, stx)
+            .expect("mint the component treasury credit and pool liquidity");
     }
     if production_pool {
         for entrypoint in ["hajimari", "seed_bin"] {
@@ -510,6 +535,7 @@ fn nested_pool_authorities_and_actual_output_case() {
     for production_pool in [false, true] {
         with_wrapper_block(|block, deployer| {
             let fixture = install_wrapper_fixture(block, deployer, production_pool);
+            let issued = fixture.reconciled_supply(&block.world);
             let WrapperPreview {
                 ordered,
                 trigger_id,
@@ -549,6 +575,7 @@ fn nested_pool_authorities_and_actual_output_case() {
             );
             let snapshot = block.transaction();
             let stx = &snapshot;
+            assert_eq!(fixture.reconciled_supply(&stx.world), issued);
             assert!(
                 stx.world
                     .triggers

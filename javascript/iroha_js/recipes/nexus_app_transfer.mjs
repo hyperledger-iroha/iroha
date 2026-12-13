@@ -14,8 +14,8 @@ import {
 } from "@iroha/iroha-js/transaction-codec";
 
 const accountChainDiscriminant = 369;
-const accountId = "testuﾛ1PﾀR2LBﾃﾋQ8ﾅﾚHｱﾍmtX5Aﾉｽ2ｽヱﾙVｳﾁoJXWpﾄﾖFｸｼ8RC99U";
-const destinationAccountId = "testuﾛ1Nﾛ5ﾃPefCWUﾆﾔaxCRﾈﾅｶubGPﾘｼX9hﾀ8vHGVﾗsﾒJｼF7HF5W";
+const accountId = "testQﾌﾆﾋｽﾊｼNｴmﾓｲbRDﾇﾜｲﾖｦimﾅMｸﾒRﾚVﾚCsQﾇｳobe614mﾈEｶCxﾘqVｳfﾄｱｴｲﾘﾓﾘYEQ51U";
+const destinationAccountId = "testQﾌ8gdGﾜ1ﾛﾚﾇ2ﾅeｷMﾎｸEggeJv3ﾇｼmﾐﾏzrJｾiMqﾋbﾛﾐﾕｷﾃﾋﾗヱXekﾁ2E4ｲﾜmJｸX661YE";
 const sourceAssetId = `53SSUt68Qn5PdKMMrViDK57X6DG2#${accountId}`;
 const networkId = NetworkId.parse(
   "hash:32C903E5B3497E34C2B844EBFE8A39C19E6CF8F95D44C1FFB8BA9DCB42F91149#A2F0",
@@ -25,10 +25,10 @@ const signingPublicKey = Buffer.from(
   "hex",
 );
 const walletSignature = Buffer.from(
-  "f0facd1407187402d6d3de380e44bdc157fa81601ea057df525f2284fbb29a65e7b0f9c237339dd64057503f679e733ea44f74fc277f02eaec60b7604b103607",
+  "b3133ec472f0366035be10781e2428d5d046afb7a003bb35a18e9787653b79d8be3ed45aecc706b8d35239ea10406bf2bbc5df3f0d3bfcf4323b4e9de984f80b",
   "hex",
 );
-const signedTransactionHashHex = "ef1e1042fb07356fa96d6d51898837f5d2030b8e6286acb1c31076501360aad5";
+const signedTransactionHashHex = "0bd7c63ccd1f14af0c7f7aa808601d59bdc1449b3f15207d6e346dd8f8f766cb";
 
 const connectTransport = {
   async startConnect() {

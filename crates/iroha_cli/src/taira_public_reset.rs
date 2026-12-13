@@ -854,6 +854,9 @@ struct InventoryRecordV1<Beacon> {
     #[norito(required)]
     inrou_canary: Option<InrouCanaryV1>,
     canary_onboarding_request: AccountOnboardingPlanRequestV1,
+    /// Canonical public key of the canary account. The account ID is a commitment and carries
+    /// no key; every reader binds this key to the account (`specs/account_id_commitment.md`).
+    canary_public_key: String,
     faucet_policy: FaucetPolicyV1,
     fee_intent: FeeIntentV1,
     /// Exact fresh ceremony and final provider units authorized before execution.
@@ -905,6 +908,9 @@ impl<Beacon> InventoryRecordV1<Beacon> {
 #[norito(deny_unknown_fields)]
 struct FaucetPolicyV1 {
     authority: String,
+    /// The authority's canonical public key; admission binds it to `authority`
+    /// (`specs/account_id_commitment.md` section 6.2).
+    authority_public_key: String,
     asset_definition_id: String,
     amount: Quantity,
 }
@@ -1912,7 +1918,10 @@ fn validate_inventory_custody_with_revision<Beacon>(
     validate_nonce(&inventory.authorization_nonce)?;
     validate_revision(&inventory.revision)?;
     validate_timeouts(&inventory.timeouts)?;
-    validate_canary_onboarding_request(&inventory.canary_onboarding_request)?;
+    validate_canary_onboarding_request(
+        &inventory.canary_onboarding_request,
+        &inventory.canary_public_key,
+    )?;
     validate_faucet_policy(&inventory.faucet_policy)?;
     validate_fee_intent(&inventory.fee_intent)?;
     validate_cleanup(&inventory.cleanup)?;
@@ -2836,7 +2845,10 @@ fn validate_inrou(canary: &InrouCanaryV1) -> Result<()> {
     Ok(())
 }
 
-fn validate_canary_onboarding_request(request: &AccountOnboardingPlanRequestV1) -> Result<()> {
+fn validate_canary_onboarding_request(
+    request: &AccountOnboardingPlanRequestV1,
+    canary_public_key: &str,
+) -> Result<()> {
     let account = AccountId::parse_encoded(&request.account_id)
         .wrap_err("public-reset canary account is not a canonical I105 identity")?;
     let canonical = AccountOnboardingPlanRequestV1::try_new(
@@ -2844,12 +2856,15 @@ fn validate_canary_onboarding_request(request: &AccountOnboardingPlanRequestV1) 
         &account,
         request.permissions.clone(),
     )?;
-    // TODO(account-id cutover): the canary alias is derived from the account's
-    // public key, which the ID no longer carries; the onboarding request (or the
-    // canary public key file) must then supply it, bound with `bind_signer_key`.
+    // The canary alias is derived from the canary key, which the inventory carries: the ID is
+    // a commitment and carries no key. Binding refuses any other key and any multisig account.
+    let key = PublicKey::from_str(canary_public_key)
+        .ok()
+        .filter(|key| key.to_string() == canary_public_key)
+        .ok_or_else(|| eyre!("public-reset canary public key is not canonical"))?;
     let signatory = account
-        .try_signatory()
-        .ok_or_else(|| eyre!("public-reset canary account must be a single-signatory identity"))?;
+        .bind_signer_key(&key)
+        .map_err(|_| eyre!("public-reset canary public key does not bind the canary account"))?;
     let expected_alias = crate::taira::canary_alias(signatory);
     if request != &canonical || request.alias != expected_alias || !request.permissions.is_empty() {
         return Err(eyre!(
@@ -2869,6 +2884,16 @@ fn validate_faucet_policy(policy: &FaucetPolicyV1) -> Result<()> {
             "public-reset faucet authority must be one canonical single-signatory AccountId"
         ));
     }
+    let authority_public_key = iroha_crypto::PublicKey::from_str(&policy.authority_public_key)
+        .wrap_err("public-reset faucet authority key is invalid")?;
+    if authority_public_key.to_string() != policy.authority_public_key {
+        return Err(eyre!(
+            "public-reset faucet authority key must use its exact canonical representation"
+        ));
+    }
+    authority
+        .bind_signer_key(&authority_public_key)
+        .map_err(|error| eyre!("public-reset faucet authority key is invalid: {error}"))?;
     let asset_definition_id = AssetDefinitionId::from_str(&policy.asset_definition_id)
         .wrap_err("public-reset faucet asset definition is invalid")?;
     if asset_definition_id.to_string() != policy.asset_definition_id
@@ -7176,17 +7201,23 @@ mod executor_model {
             let inventory = sample_inventory();
             let _chain_guard = enter_inventory_chain_discriminant(&inventory)
                 .expect("admitted Taira address context");
+            let key = inventory.canary_public_key;
             let request = inventory.canary_onboarding_request;
-            validate_canary_onboarding_request(&request).expect("canonical canary request");
+            validate_canary_onboarding_request(&request, &key).expect("canonical canary request");
 
             let mut permissions = request.clone();
             permissions.permissions.push("CanReadAccounts".to_owned());
-            let _ = validate_canary_onboarding_request(&permissions)
+            let _ = validate_canary_onboarding_request(&permissions, &key)
                 .expect_err("public reset must not accept a permission-substituted request");
+
+            let other = iroha_crypto::KeyPair::try_from_seed(vec![0x44; 32], Algorithm::Ed25519)
+                .expect("deterministic other key");
+            let _ = validate_canary_onboarding_request(&request, &other.public_key().to_string())
+                .expect_err("public reset must not accept a key that does not bind the canary");
 
             let mut alias = request;
             alias.alias = "other@universal".to_owned();
-            let _ = validate_canary_onboarding_request(&alias)
+            let _ = validate_canary_onboarding_request(&alias, &key)
                 .expect_err("public reset must not accept an alias-substituted request");
         }
 
@@ -7502,6 +7533,21 @@ mod executor_model {
                     .expect_err("a multisig faucet authority must fail closed")
                     .to_string(),
                 "public-reset faucet authority must be one canonical single-signatory AccountId"
+            );
+
+            // A key that does not bind the authority is refused.
+            let mut forged_key = inventory.faucet_policy.clone();
+            forged_key.authority_public_key =
+                iroha_crypto::KeyPair::from_seed(vec![0x6c; 32], iroha_crypto::Algorithm::Ed25519)
+                    .public_key()
+                    .to_string();
+            let error = validate_faucet_policy(&forged_key)
+                .expect_err("a forged faucet authority key must fail closed");
+            assert!(
+                error
+                    .to_string()
+                    .starts_with("public-reset faucet authority key is invalid: "),
+                "{error:#}"
             );
 
             let mut invalid_asset = inventory.faucet_policy.clone();
@@ -10094,8 +10140,10 @@ mod executor_model {
                     discovery_manifest_sha256: "2".repeat(64),
                 }),
                 canary_onboarding_request,
+                canary_public_key: canary_key_pair.public_key().to_string(),
                 faucet_policy: FaucetPolicyV1 {
                     authority: AccountId::new(faucet_key_pair.public_key().clone()).to_string(),
+                    authority_public_key: faucet_key_pair.public_key().to_string(),
                     asset_definition_id: crate::taira::DEFAULT_GAS_ASSET_ID.to_owned(),
                     amount: Quantity::from(25_000_u32),
                 },

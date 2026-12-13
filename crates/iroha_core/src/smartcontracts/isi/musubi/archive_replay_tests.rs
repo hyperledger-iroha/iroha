@@ -707,16 +707,16 @@ fn archive_registration_replay_requires_the_exact_original_receipt() {
                 issued_at_ms,
                 expires_at_ms,
             };
-            MusubiSeedIngressReceiptV1 {
-                approvals: vec![MusubiSeedIngressReceiptApprovalV1 {
+            {
+                let approvals = vec![MusubiSeedIngressReceiptApprovalV1 {
                     public_key: broker_key.public_key().clone(),
                     signature: SignatureOf::try_from_hash(
                         broker_key.private_key(),
                         payload.signing_hash(),
                     )
                     .expect("receipt signature"),
-                }],
-                payload,
+                }];
+                MusubiSeedIngressReceiptV1::new(payload, approvals, None)
             }
         };
     let registered_receipt = signed_receipt(binding.clone(), 500, 1_000);
@@ -970,10 +970,11 @@ fn retention_archive(seed: u8) -> MusubiArchiveRecordV1 {
     MusubiArchiveRecordV1 {
         archive_id,
         commitment: commitment.clone(),
-        staging_receipt: MusubiSeedIngressReceiptV1 {
-            payload: receipt_payload,
-            approvals: vec![receipt_approval],
-        },
+        staging_receipt: MusubiSeedIngressReceiptV1::new(
+            receipt_payload,
+            vec![receipt_approval],
+            None,
+        ),
         registered_by: publisher,
         registered_at_height: 1,
         location_revision: 1,
@@ -1260,16 +1261,16 @@ fn archive_location_replay_fixture(
         version: MUSUBI_REGISTRY_VERSION_V1,
         binding: binding.clone(),
     };
-    let attestation = MusubiProviderBundleVerificationAttestationV1 {
-        approvals: vec![MusubiProviderBundleVerificationApprovalV1 {
+    let attestation = {
+        let approvals = vec![MusubiProviderBundleVerificationApprovalV1 {
             public_key: provider_keypair.public_key().clone(),
             signature: SignatureOf::try_from_hash(
                 provider_keypair.private_key(),
                 payload.signing_hash(),
             )
             .expect("sign fixture provider attestation"),
-        }],
-        payload,
+        }];
+        MusubiProviderBundleVerificationAttestationV1::new(payload, approvals, None)
     };
     attestation
         .verify(&binding)

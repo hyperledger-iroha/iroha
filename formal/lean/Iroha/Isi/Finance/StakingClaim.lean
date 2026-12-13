@@ -109,12 +109,11 @@ def claimSources (s : State) (b : Binding) (acc : List EncodedEvidence) (k : Nat
   let acc ← appendSource r acc 0 [k.1,k.2]
     [c.original.id,c.revision,c.sequence,c.account.id,c.minor,c.height,c.timeMs,c.lifecycleSeal] false
   let (a,id) ← get (← r.aliases (b.coordinates,c.account))
-  check (a == c.account && rewardId s a && rewardId s id)
+  check (a == c.account)
   let acc ← appendSource r acc 1 [b.coordinates,c.account.id] [a.id,id.id] true
   let v ← get (← r.owners (b.coordinates,c.original,c.revision))
   check (v.original == c.original && v.revision == c.revision && v.authorized > 0 &&
-    v.authorized <= s.height && rewardId s v.original && rewardId s v.account &&
-    v.previous.all (rewardId s) && (if v.revision == 0 then v.account == v.original && v.previous.isNone
+    v.authorized <= s.height && (if v.revision == 0 then v.account == v.original && v.previous.isNone
     else v.previous.any (· != v.account)))
   appendSource r acc 2 [b.coordinates,v.original.id,v.revision]
     [v.original.id,v.revision,v.account.id,if v.previous.isSome then 1 else 0,

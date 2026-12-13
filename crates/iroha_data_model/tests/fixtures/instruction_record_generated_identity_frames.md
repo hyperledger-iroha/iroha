@@ -6,7 +6,7 @@ type rows preserve 397 populated values and 1,588 complete root, vector, option
 and map frames.
 
 The current fixture SHA-256 is
-`bd6487c04fbcf247753be49a829f517dff32b59e4903c80508f8e7f5fff8771c`.
+`3080c0aa2aab287067cc8c292ae56f23196708234be16da2b60a5e45a1aeff58`.
 The populated `FinalizePublicLaneUnbond` instruction commits to the original
 liability starts and retained principal in every pending lot. Its four frame
 forms are produced by `print_staking_monetary_record_fixture_rows`.
@@ -120,13 +120,11 @@ forms changed with the current source payload; the other 354 cases and all
 nominal and directional identities remain unchanged. The permanent roundtrip
 tests decode and re-encode every frame.
 
-The combined 2026-09-27 native capture validates all 324 instantiated records,
-360 populated cases and 1,440 frames with the current compiled codec. Among the
-existing cases only the five Kaigi private values changed. Their exact retired
-bytes and all four rejection assertions are retained solely in
-`kaigi_retired_scalar_rejections.json` and its dedicated test owner. The separate
-positive Kaigi fixture is removed; populated typed constructors remain the sole
-authority for generating positive private values.
+The five Kaigi private cases use the current typed constructors.
+`kaigi_retired_scalar_rejections.json` replaces the commitment or usage scalar
+in each matching frame with the original noncanonical scalar and updates the
+frame checksum. The root, vector, option and map decoders must all reach the
+specific scalar rejection with the account commitments intact.
 
 The same native test binary captured 1,776 codec identities: eight current
 KAGEMUSHA identities were added and the FASTPQ transition frame changed. The

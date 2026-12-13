@@ -141,7 +141,11 @@ fn remote_ingest_final_authority_refusal_leaves_no_index_and_releases_capacity()
         &node,
         &authorization,
         None,
-        VerifiedProviderIngestPayloadV1::new(manifest, plan, Box::new(io::Cursor::new(payload))),
+        VerifiedProviderIngestPayloadV1::new(
+            manifest,
+            plan,
+            Box::new(io::Cursor::new(payload.clone())),
+        ),
         Instant::now() + Duration::from_secs(30),
         &mut || Ok(()),
     )
@@ -150,6 +154,15 @@ fn remote_ingest_final_authority_refusal_leaves_no_index_and_releases_capacity()
     drop(node);
     let reopened = NodeHandle::try_new(config).unwrap();
     assert_eq!(reopened.stored_manifests().unwrap().len(), 1);
+    assert_eq!(
+        reopened
+            .storage()
+            .unwrap()
+            .read_chunk_at(stored.manifest_id(), 0)
+            .unwrap()
+            .unwrap(),
+        payload
+    );
     assert_eq!(
         verify_existing_manifest(&reopened, &authorization, None).unwrap(),
         Some(stored)

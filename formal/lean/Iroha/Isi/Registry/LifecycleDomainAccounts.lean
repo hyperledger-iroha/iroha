@@ -70,7 +70,7 @@ def relayBindings (t : Tables) (s : LifecycleDomainLabels.State) : Bindings := {
   byOwner := fun a => ((s.reverse a).getD []).map asLabel
   byHistory := fun a => ((s.historyReverse a).getD []).map asLabel
   history := fun k => (s.history (asDomainLabel k)).map fun h =>
-    ⟨asLabel h.storedLabel,h.active,h.signatory,h.previous,h.keys,h.provenance⟩
+    ⟨asLabel h.storedLabel,h.active,h.previous,h.provenance⟩
   domainExists := fun d => (s.domains d).isSome}
 
 def readCheck : Except Err Unit → Guards

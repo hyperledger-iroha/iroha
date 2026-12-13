@@ -3844,6 +3844,12 @@ Taira observing an absence.
     stays `Voided` with its refund pending for `SettleSccpV1::Refund`;
   - otherwise the sender is credited and the status becomes `Refunded`.
 
+  If the multisig sender's account is absent, SCCP registers it using the
+  controller record retained after account removal
+  (`specs/account_id_commitment.md` §7.1). The checks of §4.12.3 step 3
+  apply. Registration charges no implicit-creation fee and reuses the
+  existing controller record.
+
   A refund or strand reduces liability by the actual payment and pending
   refund face by the original amount. No refusal of one nonce
   aborts the other nonces of a void range or the frozen transition. A

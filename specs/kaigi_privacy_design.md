@@ -20,17 +20,11 @@ with the shared native BLAKE3-256 canonical frame owner and frozen
 `native.commitment.blake3-256.frame-v1` semantic profile. The identity type
 retains exactly 32 raw bytes as four full u64 words, without field reduction
 or a ledger Hash marker. The Kaigi protocol and distinct account/call roles are
-explicit frame fields. It includes every multisig
-member, weight and threshold; display prefixes, aliases, low-word projections
-and field reduction are not identity adapters.
-
-Multisig construction orders complete public keys by canonical algorithm name
-and unsigned key bytes. External I105, Norito and JSON policies must already
-carry that exact order, V1, distinct members with nonzero weights, and a
-reachable nonzero threshold. Decoders reject malformed policies instead of
-normalizing them into another identity. The canonical member-count capacity
-is 65,535 (u16); the shared `multisig-accounts-v1` fixture generator includes
-all eleven signing algorithms and a 256-member account.
+explicit frame fields. The account frame contains the canonical Norito
+encoding of the [50-byte account commitment](account_id_commitment.md).
+Changing a multisig member, weight or threshold changes that commitment.
+Controller witnesses travel separately. The Kaigi digest alone establishes
+neither control of the account nor permission to join a call.
 
 ## Wire and circuit catalog
 
@@ -216,12 +210,12 @@ route. The public status route omits rejection reasons.
 V1 allows at most 4,096 concurrent participants, 4,096 retained private subjects,
 8,194 action nullifiers, and 4,096 usage commitments. Counts are upper bounds:
 the encoded record must also fit the 1-MiB protocol JSON ceiling and configured
-metadata limit, and for a private call that ceiling comes first. Each participant's
-commitment, ledger entry, join nullifier and departure reservation take about 770 JSON
-bytes with an Ed25519 account, so a private call fills at about 1,350 live participants,
-or about 200 with ML-DSA accounts, whose literals are far longer. Rejoining and recorded
-usage lower that further. A join past that point is rejected with "Kaigi call record is
-full". History is never evicted to permit proof replay.
+metadata limit. A private join adds a roster commitment, a participation
+entry, a nullifier and a departure reservation. The record stores the account
+ID, so the public key's length does not determine capacity. I105 literals vary
+in UTF-8 length. Rejoins and usage reports also consume space. Core rejects a
+join that would exhaust the budget with "Kaigi call record is full" and retains
+the history needed to reject replay.
 
 Private admission reserves one nullifier for every live departure and one for
 host end. Every active record reserves 256 JSON bytes for end and an additional
@@ -233,7 +227,7 @@ Active public rooms also reserve space for all potential ban entries. A compact
 entry costs at most 91 bytes including its separator. Removing a transparent seat
 frees its quoted I105 account literal. A private eviction frees the 256-byte
 departure reservation, writes no nullifier and removes a commitment. If the host
-has no metadata map, the first ban also needs the quoted host key and three bytes
+has no metadata map, the first ban also needs the quoted host ID and three bytes
 for the colon and braces. The first entry's unused separator covers a possible
 outer map comma. The reserve sums each seat's uncovered cost and the part of the
 first map insertion that even the smallest released seat cannot cover. A large

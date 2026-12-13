@@ -664,7 +664,11 @@ fn late_sccp_preflight_refusal_cannot_publish_tentative_recipient_registration()
 #[test]
 fn maximal_codec3_multisig_recipient_releases_without_decoder_deferral() {
     use iroha_data_model::{
-        account::controller::{MultisigMember, MultisigPolicy},
+        account::{
+            NewAccount,
+            controller::{AccountController, MultisigMember, MultisigPolicy},
+        },
+        isi::Register,
         sccp::events::SccpInboundProvenV1,
     };
     use iroha_sccp::v1::constants::MAX_TAIRA_ACCOUNT_BYTES;
@@ -696,7 +700,7 @@ fn maximal_codec3_multisig_recipient_releases_without_decoder_deferral() {
             expected
         );
     }
-    let recipient = AccountId::new_multisig(multisig);
+    let recipient = AccountId::new_multisig(multisig.clone());
     let recipient_bytes = address_bytes(&recipient);
     // Seven fixed bytes plus five framing bytes and the key bytes per member.
     assert_eq!(recipient_bytes.len(), 7 + 9 * (5 + 32) + 18 * (5 + 33));
@@ -712,11 +716,20 @@ fn maximal_codec3_multisig_recipient_releases_without_decoder_deferral() {
     assert!(original_policy.allows(Algorithm::Ed25519));
     assert!(original_policy.allows(Algorithm::Secp256k1));
     install(&mut stx);
+    // An unregistered multisig recipient is refused, never created
+    // (`specs/account_id_commitment.md` section 7.3), so the maximal recipient registers
+    // with its policy first.
+    Register::account(
+        NewAccount::with_revealed_controller(AccountController::multisig(multisig))
+            .expect("fixture controller commits"),
+    )
+    .execute(&holder(), &mut stx)
+    .expect("register the maximal multisig recipient with its policy");
     fund(&mut stx, ETH, 1, 10 * ONE_XOR);
     let escrow = escrow_of(&stx, ETH);
     let holder_after_lock = xor_balance(&*stx.world, &holder());
     assert_eq!(xor_balance(&*stx.world, &escrow), 10 * ONE_XOR);
-    assert!(stx.world.account(&recipient).is_err());
+    assert!(stx.world.account(&recipient).is_ok());
     assert!(!stx.is_execution_deferred());
     assert!(stx.borrow_execution_deferral().is_none());
     let events_before = sccp_events(&stx).len();
@@ -732,7 +745,7 @@ fn maximal_codec3_multisig_recipient_releases_without_decoder_deferral() {
     );
     assert!(
         stx.world.account(&recipient).is_ok(),
-        "registered exact identity"
+        "the registered recipient stays registered"
     );
     assert_eq!(xor_balance(&*stx.world, &recipient), 3 * ONE_XOR);
     assert_eq!(xor_balance(&*stx.world, &escrow), 7 * ONE_XOR);
@@ -767,11 +780,6 @@ fn maximal_codec3_multisig_recipient_releases_without_decoder_deferral() {
                     index_in_block: 0,
                 },
                 fee_due: 0,
-            }),
-            SccpEvent::RecipientRegistered(SccpRecipientRegisteredV1 {
-                account: recipient.clone(),
-                network: ETH,
-                message_id: Some(id),
             }),
             SccpEvent::InboundReleased(SccpInboundReleasedV1 {
                 message_id: id,
@@ -1580,7 +1588,13 @@ fn void_ranges_and_message_ids_are_checked_before_any_effect() {
 
 #[test]
 fn a_void_never_releases_a_multisig_sender_inline() {
-    use iroha_data_model::account::controller::{MultisigMember, MultisigPolicy};
+    use iroha_data_model::{
+        account::{
+            NewAccount,
+            controller::{AccountController, MultisigMember, MultisigPolicy},
+        },
+        isi::Register,
+    };
     let state = state();
     let mut block = state.block(header(5));
     let mut stx = block.transaction_for_fastpq_testing(Hash::new(b"multisig-void"));
@@ -1592,15 +1606,26 @@ fn a_void_never_releases_a_multisig_sender_inline() {
             MultisigMember::new(key.public_key().clone(), 1).expect("member")
         })
         .collect();
-    let multisig = AccountId::new_multisig(MultisigPolicy::new(1, members).expect("policy"));
+    let policy = MultisigPolicy::new(1, members).expect("policy");
+    let multisig = AccountId::new_multisig(policy.clone());
+    // A multisig sender exists with its controller record: a multisig account is registered
+    // with its policy and never created implicitly (`specs/account_id_commitment.md`
+    // section 7.3).
+    Register::account(
+        NewAccount::with_revealed_controller(AccountController::multisig(policy))
+            .expect("fixture controller commits"),
+    )
+    .execute(&holder(), &mut stx)
+    .expect("register the multisig sender with its policy");
     let by_multisig = seed_outbound(&mut stx, ETH, 0, &multisig, ONE_XOR);
     let by_holder = seed_outbound(&mut stx, ETH, 1, &holder(), ONE_XOR);
     void_frozen(&mut stx, ETH, 0, 2).expect("frozen void");
     // The multisig sender's refund waits for SettleSccpV1::Refund and spends no inline budget.
     assert!(outbound_status(&stx, &by_multisig).is_refund_pending());
-    assert!(
-        stx.world.account(&multisig).is_err(),
-        "nothing was registered"
+    assert_eq!(
+        xor_balance(&*stx.world, &multisig),
+        0,
+        "nothing was released inline"
     );
     assert!(matches!(
         outbound_status(&stx, &by_holder),
@@ -2524,6 +2549,7 @@ fn large_inbound_release_waits_for_original_grace_and_discharges_once() {
     assert_escrow_invariant(&*stx.world, "large release");
 }
 
+mod multisig_refund;
 mod sorafs;
 mod source_controls;
 mod ton_testnet;

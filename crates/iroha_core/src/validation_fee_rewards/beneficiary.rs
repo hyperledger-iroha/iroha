@@ -127,9 +127,7 @@ pub(super) fn ensure(
     binding: &ValidationFeeTreasuryPayoutBindingV1,
     account: &AccountId,
 ) -> Result<AccountId, Error> {
-    ensure_reward_identity(account)?;
     let original = root(stx, binding, account)?;
-    ensure_reward_identity(&original)?;
     if owner(stx, binding, &original)?.is_none() {
         if original != *account {
             return Err(fail("reward alias has no authorized owner"));
@@ -170,7 +168,6 @@ pub fn rekey_beneficiary(
     if let Some(binding) = crate::validation_fee::retained_payout_custody_binding(&stx.world)
         .map_err(|error| string_attempt_instruction_error(stx, error))?
     {
-        ensure_reward_identity(new)?;
         if read::<Alias>(stx, &alias_key(&binding, new).map_err(fail)?)?.is_some() {
             return Err(fail(
                 "new account is already a retained reward beneficiary identity",

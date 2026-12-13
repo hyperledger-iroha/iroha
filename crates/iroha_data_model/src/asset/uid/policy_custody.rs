@@ -1,13 +1,10 @@
-//! Canonical UID policy and calendar reads with original-pool account and quantity custody.
+//! Canonical UID policy and calendar reads with original-pool roster and quantity custody.
 
 use super::{
     AccountId, AssetDefinitionId, AssetId, AssetUidBindingDecodeError as Error,
     AssetUidDailyWindowV1, AssetUidPolicyV1, AssetUidUsageV1, BTreeSet, Quantity,
 };
-use crate::{
-    account::prepared_decode::{AccountDestination, ChargedAccount, ControllerCustody},
-    asset::{fi_link::AssetFiV1, uid_enrollment::AssetUidSystemAccountV1},
-};
+use crate::asset::{fi_link::AssetFiV1, uid_enrollment::AssetUidSystemAccountV1};
 use iroha_allocation::{AllocationBudget, ChargedBuffer};
 use iroha_primitives::numeric::{
     ChargedQuantity, PreparedQuantityDecode, QuantityDecodeAdmissionError,
@@ -20,13 +17,6 @@ use norito::core::{
 
 type Refusal = OwnedPreparedDecodeError<Error>;
 type Leaf = DecodeIntoError<Error>;
-
-fn leaf(error: Error) -> Leaf {
-    match error {
-        Error::Codec(error) => Leaf::Codec(error),
-        error => Leaf::Destination(error),
-    }
-}
 
 fn quantity(
     field: CanonicalField<'_, Quantity>,
@@ -77,10 +67,8 @@ where
 }
 
 struct Member {
-    // Build the exact Global lookup key once, moving the funded account rather
-    // than cloning it every time aggregate holdings are checked.
+    // The Global lookup key contains the fixed-width account commitment inline.
     id: AssetId,
-    _custody: ControllerCustody,
 }
 impl std::borrow::Borrow<AccountId> for Member {
     fn borrow(&self) -> &AccountId {
@@ -250,8 +238,8 @@ impl AllocatedAssetUidUsageV1 {
 // These fixed leaves are the declared wire types. Byte arrays use the derive's
 // raw-array field specialization. No heap-backed controller or amount uses it.
 macro_rules! scalar {
-    ($name:ident, $i:literal, $field:ident, $ty:ty) => {
-        impl DecodeField<$i, $ty> for $name<'_> {
+    ($name:ty, $i:literal, $field:ident, $ty:ty) => {
+        impl DecodeField<$i, $ty> for $name {
             type Value = ();
             fn decode_field(&mut self, field: CanonicalField<'_, $ty>) -> Result<(), Leaf> {
                 self.$field = field.decode_owned()?.into();
@@ -270,16 +258,16 @@ macro_rules! record {
                 self.complete = false;
             }
         }
-        scalar!($name, 0, definition, AssetDefinitionId);
-        scalar!($name, 1, uid, [u8; 32]);
+        scalar!($name<'_>, 0, definition, AssetDefinitionId);
+        scalar!($name<'_>, 1, uid, [u8; 32]);
     };
 }
 record!(Policy, AssetUidPolicyV1);
 record!(Usage, AssetUidUsageV1);
-scalar!(Policy, 2, revision, u64);
-scalar!(Policy, 5, window, AssetUidDailyWindowV1);
-scalar!(Usage, 2, window, AssetUidDailyWindowV1);
-scalar!(Usage, 3, day, u64);
+scalar!(Policy<'_>, 2, revision, u64);
+scalar!(Policy<'_>, 5, window, AssetUidDailyWindowV1);
+scalar!(Usage<'_>, 2, window, AssetUidDailyWindowV1);
+scalar!(Usage<'_>, 3, day, u64);
 
 impl DecodeField<3, BTreeSet<AccountId>> for Policy<'_> {
     type Value = ();
@@ -289,10 +277,8 @@ impl DecodeField<3, BTreeSet<AccountId>> for Policy<'_> {
             .as_ref()
             .ok_or(norito::Error::LengthMismatch)?;
         let roster = field.decode_ordered_set(self.pool, |element| {
-            let account = controller(element, self.pool)?;
             Ok(Member {
-                id: AssetId::new(definition.clone(), account.value),
-                _custody: account.custody,
+                id: AssetId::new(definition.clone(), element.decode_owned()?),
             })
         })?;
         self.accounts = Some(Roster(roster));
@@ -411,21 +397,6 @@ impl SerializePayload for Usage<'_> {
     }
 }
 
-fn controller(
-    field: CanonicalField<'_, AccountId>,
-    pool: &AllocationBudget,
-) -> Result<ChargedAccount, Leaf> {
-    let mut account = AccountDestination::new(pool);
-    field.with_payload(|bytes| {
-        account
-            .decode(bytes, pool, None)
-            .map_err(|error| leaf(error.into()))
-    })?;
-    account.complete.ok_or(Leaf::Destination(Error::Invariant(
-        "unfinished UID controller",
-    )))
-}
-
 /// Institutional enrollment projection for the native beneficial-ownership check.
 ///
 /// Each entry authenticates exactly one declared schema. An FI record cannot
@@ -433,35 +404,28 @@ fn controller(
 pub struct AllocatedAssetEnrollmentV1 {
     /// Definition carried by the original enrollment.
     pub asset_definition_id: AssetDefinitionId,
-    /// Institutional account with its original controller charges.
-    pub account: ChargedAccount,
+    /// Fixed-width institutional account commitment.
+    pub account: AccountId,
     /// Installed enrollment revision.
     pub revision: u64,
     /// Whether this institutional enrollment is currently enabled.
     pub enabled: bool,
 }
 
-struct Enrollment<'a> {
-    pool: &'a AllocationBudget,
+struct Enrollment {
     definition: Option<AssetDefinitionId>,
-    account: Option<ChargedAccount>,
+    account: Option<AccountId>,
     revision: u64,
     enabled: Option<bool>,
 }
-impl FieldDestination for Enrollment<'_> {
+impl FieldDestination for Enrollment {
     type Error = Error;
 }
 scalar!(Enrollment, 0, definition, AssetDefinitionId);
+scalar!(Enrollment, 1, account, AccountId);
 scalar!(Enrollment, 2, revision, u64);
 scalar!(Enrollment, 3, enabled, bool);
-impl DecodeField<1, AccountId> for Enrollment<'_> {
-    type Value = ();
-    fn decode_field(&mut self, field: CanonicalField<'_, AccountId>) -> Result<(), Leaf> {
-        self.account = Some(controller(field, self.pool)?);
-        Ok(())
-    }
-}
-impl SerializePayload for Enrollment<'_> {
+impl SerializePayload for Enrollment {
     fn serialize(&self, writer: &mut nc::Encoder<'_>) -> Result<(), norito::Error> {
         #[derive(norito::NoritoSerialize)]
         struct View<'a> {
@@ -476,12 +440,7 @@ impl SerializePayload for Enrollment<'_> {
                     .as_ref()
                     .ok_or(norito::Error::LengthMismatch)?,
             ),
-            account: PayloadRef(
-                self.account
-                    .as_ref()
-                    .ok_or(norito::Error::LengthMismatch)?
-                    .get(),
-            ),
+            account: PayloadRef(self.account.as_ref().ok_or(norito::Error::LengthMismatch)?),
             revision: self.revision,
             enabled: self.enabled.ok_or(norito::Error::LengthMismatch)?,
         }
@@ -490,16 +449,16 @@ impl SerializePayload for Enrollment<'_> {
 }
 macro_rules! enrollment {
     ($method:ident, $wire:ty) => {
-        impl PreparedRecordDestination<$wire> for Enrollment<'_> {
+        impl PreparedRecordDestination<$wire> for Enrollment {
             fn reset(&mut self) { self.enabled = None; }
         }
         impl AllocatedAssetEnrollmentV1 {
-            #[doc = concat!("Authenticate the original ", stringify!($wire), " frame and account graph.")]
+            #[doc = concat!("Authenticate the original ", stringify!($wire), " frame and account commitment.")]
             ///
             /// # Errors
             /// Preserves schema, parser, pool and physical allocator failures.
             pub fn $method(bytes: &[u8], pool: &AllocationBudget, workspace: Option<&mut PreparedDecodeWorkspace>) -> Result<Self, Refusal> {
-                let mut d = Enrollment { pool, definition: None, account: None, revision: 0, enabled: None };
+                let mut d = Enrollment { definition: None, account: None, revision: 0, enabled: None };
                 decode::<$wire, _>(bytes, pool, workspace, &mut d)?;
                 Ok(Self {
                     asset_definition_id: d.definition.ok_or_else(unfinished)?,

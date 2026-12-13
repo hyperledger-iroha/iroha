@@ -446,6 +446,13 @@ pub(in crate::taira_public_reset) trait CoreWriteTransport {
             args.extend([
                 OsString::from("--faucet-authority"),
                 OsString::from(identity.faucet_policy.faucet_authority().to_string()),
+                OsString::from("--faucet-authority-public-key"),
+                OsString::from(
+                    identity
+                        .faucet_policy
+                        .faucet_authority_public_key()
+                        .to_string(),
+                ),
                 OsString::from("--faucet-asset-id"),
                 OsString::from(identity.faucet_policy.asset_definition_id().to_string()),
                 OsString::from("--faucet-amount"),
@@ -456,6 +463,13 @@ pub(in crate::taira_public_reset) trait CoreWriteTransport {
             args.extend([
                 OsString::from("--predecessor-faucet-authority"),
                 OsString::from(identity.faucet_policy.faucet_authority().to_string()),
+                OsString::from("--predecessor-faucet-authority-public-key"),
+                OsString::from(
+                    identity
+                        .faucet_policy
+                        .faucet_authority_public_key()
+                        .to_string(),
+                ),
                 OsString::from("--predecessor-faucet-asset-id"),
                 OsString::from(identity.faucet_policy.asset_definition_id().to_string()),
                 OsString::from("--predecessor-faucet-amount"),
@@ -543,6 +557,7 @@ mod tests {
             fee_payment: FeePaymentIntent::authority(Vec::new(), None),
             faucet_policy: AccountFaucetPolicyV1::try_new(
                 account,
+                key.public_key().clone(),
                 crate::taira::DEFAULT_GAS_ASSET_ID.parse().expect("asset"),
                 "1".parse().expect("amount"),
             )

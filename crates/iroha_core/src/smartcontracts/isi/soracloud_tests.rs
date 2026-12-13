@@ -18002,6 +18002,7 @@ fn inrou_reconciliation_keeps_same_lease_host_sticky_and_reassigns_only_new_leas
     permissioned_soracloud_transaction!(kura, state, state_block, stx);
     Register::account(Account::new(BOB_ID.clone()))
         .execute(&SAMPLE_GENESIS_ACCOUNT_ID, &mut stx)?;
+    record_signer(&mut stx, &BOB_KEYPAIR);
     insert_active_public_lane_validator(&mut stx, BOB_ID.clone(), 500);
     set_current_transaction_hash(&mut stx, b"inrou-sticky-lease-placement");
 
@@ -18480,6 +18481,7 @@ fn set_inrou_replica_runtime_state_rejects_non_assigned_validator() -> Result<()
     soracloud_transaction!(state, block_header, state_block, stx);
     Register::account(Account::new(BOB_ID.clone()))
         .execute(&SAMPLE_GENESIS_ACCOUNT_ID, &mut stx)?;
+    record_signer(&mut stx, &BOB_KEYPAIR);
     insert_active_public_lane_validator(&mut stx, BOB_ID.clone(), 500);
     let service_version = "2026.04.28.075015";
     let (_admitted_bundle, assigned_runtime_state) =
@@ -18552,6 +18554,7 @@ fn clear_inrou_replica_runtime_state_rejects_non_assigned_validator() -> Result<
     soracloud_transaction!(state, block_header, state_block, stx);
     Register::account(Account::new(BOB_ID.clone()))
         .execute(&SAMPLE_GENESIS_ACCOUNT_ID, &mut stx)?;
+    record_signer(&mut stx, &BOB_KEYPAIR);
     insert_active_public_lane_validator(&mut stx, BOB_ID.clone(), 500);
     let service_version = "2026.04.28.075015";
     let (_admitted_bundle, assigned_runtime_state) =
@@ -19658,6 +19661,7 @@ fn inrou_reconciliation_counts_only_allowlisted_capable_validators() -> Result<(
     soracloud_transaction_at!(state, header, block, stx, 100);
     Register::account(Account::new(BOB_ID.clone()))
         .execute(&SAMPLE_GENESIS_ACCOUNT_ID, &mut stx)?;
+    record_signer(&mut stx, &BOB_KEYPAIR);
     insert_active_public_lane_validator(&mut stx, BOB_ID.clone(), 500);
 
     let mut bundle = sample_hosted_http_service_bundle("allowlisted_portal", "1.0.0", 0);
@@ -25629,3 +25633,44 @@ fn soracloud_uploaded_model_finalize_rejects_pin_metadata_changed_after_register
 include!("soracloud_uploaded_model_finalize_tail_tests.rs");
 
 include!("soracloud_initial_executor_tests.rs");
+
+/// Review F3 (`specs/account_id_commitment.md` section 7.1 reader table): the signing key of a
+/// single-key authority comes from its controller record, and an authority without one, such
+/// as a trigger or contract authority that never signed, is refused with
+/// `FindError::AccountController`.
+#[test]
+fn single_signatory_key_reads_the_record_and_refuses_a_missing_one() {
+    use iroha_data_model::{
+        account::AccountController, block::BlockHeader, query::error::FindError,
+    };
+    let state = State::new_with_chain(
+        World::new(),
+        Kura::blank_kura_for_testing(),
+        LiveQueryStore::start_test(),
+        iroha_model_base::chain::ChainId::from("soracloud-signatory-record"),
+    );
+    let mut block = state.block(BlockHeader::new(
+        core::num::NonZeroU64::new(1).expect("height"),
+        None,
+        None,
+        0,
+        0,
+    ));
+    let mut tx = block.transaction();
+    let key = KeyPair::from_seed(vec![0x72; 32], Algorithm::Ed25519);
+    let account = AccountId::new(key.public_key().clone());
+    assert!(matches!(
+        single_signatory_key(&tx, &account),
+        Err(InstructionExecutionError::Find(FindError::AccountController(id))) if id == account
+    ));
+    tx.world
+        .record_account_controller(
+            &account,
+            &AccountController::Single(key.public_key().clone()),
+        )
+        .expect("record");
+    assert_eq!(
+        single_signatory_key(&tx, &account).expect("recorded key"),
+        *key.public_key()
+    );
+}

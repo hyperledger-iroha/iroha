@@ -56,7 +56,8 @@ final class TransferPayloadTests: XCTestCase {
                 ttlMs: 60_000, nonce: 9)
             let unsigned = try IrohaSDK.buildTransferPayload(transfer: transfer, creationTimeMs: time)
             let draft = try InstructionTransactionV1.envelope(payload: unsigned,
-                signature: keypair.sign(InstructionTransactionV1.signingMessage(payload: unsigned)))
+                signature: keypair.sign(InstructionTransactionV1.signingMessage(payload: unsigned)),
+                ed25519PublicKey: keypair.publicKey)
             let quotePayload = try XCTUnwrap(InstructionTransactionV1.unsignedPayloadJSON(draft, chainDiscriminant: AccountId.defaultNetworkPrefix))
             let signed = try sdk.buildSignedTransfer(transfer: transfer, keypair: keypair)
             XCTAssertEqual(InstructionTransactionV1.unsignedPayloadJSON(signed, chainDiscriminant: AccountId.defaultNetworkPrefix), quotePayload)

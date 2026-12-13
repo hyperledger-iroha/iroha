@@ -733,6 +733,8 @@ impl PublicationSink for InterruptedPublication<'_> {
 
 #[test]
 fn even_a_signed_operator_receipt_cannot_renegotiate_the_taikai_manifest() -> Result<()> {
+    use iroha_data_model::da::ingest::{DaIngestSignatureV1, DaPinScopeSignatureV1};
+
     let tmp = tempdir();
     let config = crate::fallback_config();
     let args = signed_args(tmp.path(), "main");
@@ -755,12 +757,23 @@ fn even_a_signed_operator_receipt_cannot_renegotiate_the_taikai_manifest() -> Re
     };
     let mut pin = sink.proposal(&request)?;
     let mut wrong_key = request.clone();
-    wrong_key.try_add_pin_scope_signature(&pin.scope, &sink.operator)?;
     assert!(
         wrong_key
-            .pin_scope_authorization(pin.scope.scope())
-            .has_valid_canonical_signatures(&pin.scope.commitment_digest)
+            .try_add_pin_scope_signature(&pin.scope, &sink.operator)
+            .is_err()
     );
+    // Construct the unbound witnesses an external sender could submit even
+    // though the signing helpers reject the operator as a publisher.
+    wrong_key.pin_scope_signatures.push(DaPinScopeSignatureV1 {
+        signer: sink.operator.public_key().clone(),
+        signature: iroha_crypto::Signature::try_new(
+            sink.operator.private_key(),
+            &pin.scope.signing_digest(),
+        )?,
+    });
+    wrong_key
+        .pin_scope_authorization(pin.scope.scope())
+        .verify_canonical_signatures(&pin.scope.commitment_digest)?;
     assert!(
         da::verify_da_pin_receipt(
             &wrong_key,
@@ -772,7 +785,15 @@ fn even_a_signed_operator_receipt_cannot_renegotiate_the_taikai_manifest() -> Re
     );
     let mut other = request.clone();
     other.signatures.clear();
-    other.try_add_signature(&sink.operator)?;
+    assert!(other.try_add_signature(&sink.operator).is_err());
+    other.signatures.push(DaIngestSignatureV1 {
+        signer: sink.operator.public_key().clone(),
+        signature: iroha_crypto::Signature::try_new(
+            sink.operator.private_key(),
+            &other.signing_digest(),
+        )?,
+    });
+    other.verify_signatures()?;
     let unrelated = sink.proposal(&other)?;
     assert!(
         da::verify_da_pin_receipt(

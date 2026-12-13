@@ -40,7 +40,7 @@ use iroha_data_model::musubi::{
 };
 use iroha_data_model::{
     NetworkId,
-    account::AccountId,
+    account::{AccountId, AuthorityWitness},
     isi::sorafs::CompleteReplicationOrder,
     musubi::MusubiArchiveCommitmentV1,
     sorafs::{
@@ -107,7 +107,6 @@ use sorafs_node::{
     MusubiProviderAttestationSignerErrorV1, MusubiProviderAttestationSignerQualificationV1,
     MusubiProviderAttestationSignerV1, ProviderIngestCompletedMusubiAttestationDriverV1,
     ProviderIngestMusubiAttestationApprovalRequestV1,
-    musubi_provider_attestation_controller_policy_digest_v1,
     validate_musubi_provider_attestation_inventory_binding_v1,
 };
 use std::{
@@ -854,16 +853,12 @@ impl GovernedMusubiProviderAttestationSignerV1 {
             return Err(MusubiProviderAttestationSignerErrorV1::Rejected);
         }
         let qualification = self.signer.qualification()?;
-        let expected_controller_policy_digest =
-            musubi_provider_attestation_controller_policy_digest_v1(&qualification.authority)
-                .map_err(|_| MusubiProviderAttestationSignerErrorV1::Rejected)?;
         if self.signer.runtime_handle() != handle_before
             || qualification.validate().is_err()
             || qualification.adapter_revision() != self.configured_binding.revision
             || qualification.adapter_policy_digest() != self.configured_binding.policy_digest
             || self.signer.authority() != &qualification.authority
             || self.signer.signer_policy() != qualification.signer_policy
-            || qualification.controller_policy_digest != expected_controller_policy_digest
         {
             return Err(MusubiProviderAttestationSignerErrorV1::Rejected);
         }
@@ -896,14 +891,12 @@ impl GovernedMusubiProviderAttestationSignerV1 {
         }
         let qualification = self.qualification()?;
         let eligibility = self.current_eligibility()?;
-        let expected_controller_policy_digest =
-            musubi_provider_attestation_controller_policy_digest_v1(&binding.completed_by)
-                .map_err(|_| MusubiProviderAttestationSignerErrorV1::Rejected)?;
+        // The qualified authority is the completion evidence's signer, byte for byte; the account
+        // identity commits to the controller whose quorum the adapter represents.
         let qualification_matches_completion_authority =
             qualification.authority == binding.completed_by;
         if !qualification_matches_completion_authority
             || qualification.signer_policy != request.signer_policy
-            || qualification.controller_policy_digest != expected_controller_policy_digest
             || self.signer.authority() != &binding.completed_by
             || self.signer.signer_policy() != request.signer_policy
             || eligibility != request.signer_policy
@@ -1365,6 +1358,33 @@ fn provider_ingest_authority_rejected_v1() -> StorageError {
         "provider ingest current native authority unavailable",
     ))
 }
+fn publisher_source_failure(
+    error: iroha_core::query::provider_ingest_source::ProviderSourceAuthorizationErrorV1,
+) -> StorageError {
+    use iroha_core::query::provider_ingest_source::ProviderSourceAuthorizationErrorV1;
+    match error {
+        ProviderSourceAuthorizationErrorV1::Rejected => provider_ingest_authority_rejected_v1(),
+        ProviderSourceAuthorizationErrorV1::Deferred => {
+            StorageError::Io(io::Error::new(io::ErrorKind::WouldBlock, error))
+        }
+    }
+}
+
+#[test]
+fn publisher_authority_preserves_a_local_refusal_at_the_storage_boundary() {
+    use iroha_core::query::provider_ingest_source::ProviderSourceAuthorizationErrorV1::{
+        Deferred, Rejected,
+    };
+    for (cause, expected) in [
+        (Rejected, io::ErrorKind::PermissionDenied),
+        (Deferred, io::ErrorKind::WouldBlock),
+    ] {
+        assert!(
+            matches!(publisher_source_failure(cause), StorageError::Io(error) if error.kind() == expected)
+        );
+    }
+}
+
 fn provider_ingest_unix_now_v1() -> std::result::Result<u64, StorageError> {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -1459,7 +1479,7 @@ fn current_provider_ingest_assignment_v1(
         },
         now,
     )
-    .map_err(|_| rejected())?;
+    .map_err(publisher_source_failure)?;
     Ok(CurrentProviderIngestAssignmentV1 {
         revision: order.assignment_revision,
         completion: completion.clone(),
@@ -2154,9 +2174,35 @@ fn validate_completion_order_binding(
     }
     Ok(())
 }
+/// Count the same bare witness as the fee meter within the reserved envelope.
+fn validate_completion_witness(
+    authority: &AccountId,
+    witness: &AuthorityWitness,
+) -> std::result::Result<(), ProviderIngestCompletionPayloadErrorV1> {
+    if !witness.binds(authority) {
+        return Err(ProviderIngestCompletionPayloadErrorV1::Rejected);
+    }
+    let bytes = witness.try_encoded_len().map_err(completion_encode_error)?;
+    let bytes =
+        u64::try_from(bytes).map_err(|_| ProviderIngestCompletionPayloadErrorV1::Rejected)?;
+    if bytes > provider_ingest_outbox_defaults::COMPLETION_ACCOUNT_ID_MAX_CANONICAL_BYTES_V1 {
+        return Err(ProviderIngestCompletionPayloadErrorV1::Rejected);
+    }
+    Ok(())
+}
+
+fn completion_encode_error(error: norito::Error) -> ProviderIngestCompletionPayloadErrorV1 {
+    if iroha_data_model::transaction::signed::EncodeRefusal::classify(&error).is_local() {
+        ProviderIngestCompletionPayloadErrorV1::Unavailable
+    } else {
+        ProviderIngestCompletionPayloadErrorV1::Rejected
+    }
+}
+
 #[derive(Clone)]
 struct NativeCompletionPayloadBuilderV1 {
     network_id: NetworkId,
+    completion_witness: Arc<AuthorityWitness>,
     state: Arc<State>,
     queue: Arc<Queue>,
     ttl: Duration,
@@ -2280,22 +2326,33 @@ impl NativeCompletionPayloadBuilderV1 {
         let next_height = height
             .checked_add(1)
             .ok_or(ProviderIngestCompletionPayloadErrorV1::Rejected)?;
+        // The qualified signer supplies its public key even on first use,
+        // before the completion authority has published a controller record.
+        let witness = self.completion_witness.as_ref();
+        validate_completion_witness(&payload.authority, witness)?;
         let quote = iroha_core::executor::quote_nexus_fee_admission_draft(
             view.world(),
             &view.nexus,
             &view.pipeline,
             &view.zk.gas,
             &payload,
+            witness,
             payload.creation_time_ms,
             iroha_core::smartcontracts::isi::sccp::hold::committed_time_ms(&view)
                 .map_err(|_| ProviderIngestCompletionPayloadErrorV1::Unavailable)?,
             next_height,
             Some(route.route.dataspace_id),
         )
-        .map_err(|_| ProviderIngestCompletionPayloadErrorV1::Rejected)?;
+        .map_err(|error| match error {
+            iroha_core::execution_attempt::ExecutionAttemptError::Deferred(_) => {
+                ProviderIngestCompletionPayloadErrorV1::Unavailable
+            }
+            iroha_core::execution_attempt::ExecutionAttemptError::Rejected(_) => {
+                ProviderIngestCompletionPayloadErrorV1::Rejected
+            }
+        })?;
         payload.fee_payment = quote.recommended_intent;
-        let encoded = norito::to_bytes(&payload)
-            .map_err(|_| ProviderIngestCompletionPayloadErrorV1::Rejected)?;
+        let encoded = norito::to_bytes(&payload).map_err(completion_encode_error)?;
         let encoded_len = u64::try_from(encoded.len())
             .map_err(|_| ProviderIngestCompletionPayloadErrorV1::Rejected)?;
         if encoded_len
@@ -3382,8 +3439,16 @@ fn assemble_native_provider_ingest_runtime(
         Arc::clone(&context.state),
         Duration::from_millis(config.source_operation_timeout_ms),
     ));
+    let completion_witness = AuthorityWitness::try_from_key(
+        &qualification
+            .expected_signer_binding
+            .qualification
+            .public_key,
+    )
+    .wrap_err("read the qualified completion signer's public key")?;
     let payload_builder = Arc::new(NativeCompletionPayloadBuilderV1 {
         network_id: context.network_id,
+        completion_witness: Arc::new(completion_witness),
         state: Arc::clone(&context.state),
         queue: Arc::clone(&context.queue),
         ttl: Duration::from_millis(config.completion_transaction_ttl_ms),

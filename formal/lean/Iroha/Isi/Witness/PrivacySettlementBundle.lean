@@ -48,7 +48,7 @@ def delta1 : Delta := delta key2 1 [211, 212, 213] [311, 312, 313]
 def leg (k : PoolKey) (i : Nat) : Leg := ⟨i, k, 7, 2, 2, 17, 2⟩
 
 def bundleManifest : Manifest :=
-  ⟨1, 1, 55, 6, 20, gov, ⟨none, [], none⟩, 7, 2, 0, [leg key1 0, leg key2 1]⟩
+  ⟨1, 1, 55, 6, 20, gov, none, ⟨none, [], none⟩, 7, 2, 0, [leg key1 0, leg key2 1]⟩
 
 def roster : Roster := ⟨0, [1, 2, 3, 4], List.replicate 4 (List.replicate 96 1)⟩
 def catalog : Catalog := ⟨[roster], [0, 0]⟩
@@ -70,7 +70,7 @@ def bundleMaterial : Material :=
 def bundleCarrier : CarrierState :=
   ⟨pools.fam, 1, none, policy, some ⟨70, 80, 100, 100, true, false⟩, [], fun _ => none, fun _ => none,
     fun _ => none, fun _ => none, fun _ => none, fun _ => if true then roster.validators.zip roster.pops else [],
-    fun peer => [(true, peer)], fun _ => some ⟨false, 1, none⟩, fun _ => none, fun _ => none, 0⟩
+    fun peer => [(true, peer)], fun _ => some ⟨false, 1, none⟩, fun _ p => p.isNone, fun _ => (0, []), fun _ => none, 0⟩
 
 def bundleWorld : World CarrierState := ⟨emptyLedger, govAuthz, bundleCarrier⟩
 

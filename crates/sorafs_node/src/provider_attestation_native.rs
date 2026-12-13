@@ -7,7 +7,8 @@
 
 use crate::{provider_attestation_journal::*, provider_ingest_runtime::ProviderIngestFutureV1};
 use iroha_data_model::{
-    NetworkId, musubi::MusubiProviderBundleAttestationKeyV1, sorafs::capacity::ProviderId,
+    NetworkId, account::AccountId, musubi::MusubiProviderBundleAttestationKeyV1,
+    sorafs::capacity::ProviderId,
 };
 use iroha_fs::{FileIdentity, FileSnapshot, OwnerDirectory, PrivateDirectory, PublishMode};
 use norito::{
@@ -36,6 +37,42 @@ pub const NATIVE_PROVIDER_ATTESTATION_CLOCK_HANDLE_V1: &str =
 /// Fixed purpose of native dedicated completion-key approval; it signs no transaction.
 pub const NATIVE_PROVIDER_ATTESTATION_APPROVAL_HANDLE_V1: &str =
     "software://sorafs/provider-attestation-approval";
+const APPROVAL_POLICY_DIGEST_DOMAIN_V1: &[u8] =
+    b"sorafs.musubi.provider-attestation.native-approval-policy.v1\0";
+
+/// Adapter-policy digest of native dedicated-key approval for `completion_signer`.
+///
+/// The native adapter's whole public configuration is its completion-signing account, so a
+/// deployment pins this digest as `approval_signer.policy_digest` and the adapter reports it as
+/// its qualification's `adapter_policy_digest`. It hashes the canonical account identity, never a
+/// controller: the identity commits to its controller (`specs/account_id_commitment.md`
+/// section 6.2). The pin names the approver the deployment trusts, so a change of completion
+/// signer changes it; the clock and inventory handles keep the journal policy digest, and the
+/// coordinator separately compares the qualification's authority byte for byte with the
+/// completion evidence's signer.
+///
+/// # Errors
+///
+/// [`MusubiProviderAttestationSignerBindingErrorV1::InvalidQualification`] if canonical
+/// encoding fails or yields the forbidden all-zero sentinel.
+pub fn native_provider_attestation_approval_policy_digest_v1(
+    completion_signer: &AccountId,
+) -> Result<[u8; 32], MusubiProviderAttestationSignerBindingErrorV1> {
+    checked_approval_policy_digest(crate::provider_attestation_journal::domain_hash_norito(
+        APPROVAL_POLICY_DIGEST_DOMAIN_V1,
+        completion_signer,
+    ))
+}
+/// The refusals of [`native_provider_attestation_approval_policy_digest_v1`]: an encoding failure
+/// (`None`) or the all-zero sentinel is `InvalidQualification`.
+fn checked_approval_policy_digest(
+    digest: Option<[u8; 32]>,
+) -> Result<[u8; 32], MusubiProviderAttestationSignerBindingErrorV1> {
+    match digest {
+        Some(digest) if digest != [0; 32] => Ok(digest),
+        _ => Err(MusubiProviderAttestationSignerBindingErrorV1::InvalidQualification),
+    }
+}
 const FRAME_OVERHEAD: usize = 4096;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, NoritoSerialize, NoritoDeserialize, NoritoSchema)]

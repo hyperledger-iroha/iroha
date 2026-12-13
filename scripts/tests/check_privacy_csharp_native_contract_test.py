@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Freeze the fail-closed ABI-33 C# privacy test and workflow contract."""
+"""Freeze the fail-closed ABI-34 C# privacy test and workflow contract."""
 
 from __future__ import annotations
 
@@ -48,7 +48,7 @@ class PrivacyCsharpNativeContractTests(unittest.TestCase):
         self.assertIn(
             "Assert.True(\n"
             "            PrivacyNative.IsAvailable(),\n"
-            "            \"ABI-33 connect_norito_bridge with exact-12 fixture "
+            "            \"ABI-34 connect_norito_bridge with exact-12 fixture "
             "symbols is required.\");",
             preflight,
         )
@@ -62,7 +62,7 @@ class PrivacyCsharpNativeContractTests(unittest.TestCase):
         self.assertIn(
             "Assert.True(\n"
             "            PrivacyNative.IsAvailable(),\n"
-            "            \"ABI-33 connect_norito_bridge with compiled-profile "
+            "            \"ABI-34 connect_norito_bridge with compiled-profile "
             "catalog symbols is required.\");",
             catalog_preflight,
         )

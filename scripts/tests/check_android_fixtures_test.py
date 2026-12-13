@@ -199,7 +199,7 @@ def _payload_entry(name: str = "alpha") -> dict:
             _transaction_payload(f"{name}-payload".encode())
         ).decode(),
         "network_id": TEST_NETWORK_ID,
-        "authority": "sorauﾛ1NｲﾘｳdPBeｼRoｸQ2ﾔgｼQqeｶﾍｽﾁhRW2ｺｿZ9ﾕｦUﾅRX5NJYH53",
+        "authority": "soraQｹPﾁEﾁGﾁojﾖEzｲnNﾚqYnR5ﾘ1ﾘWVｺ4ヰkｶｲﾙﾎﾁWdｷﾕaﾇﾂZHｿｿｵbﾎaspﾓヰhaﾑdGV6P6E",
         "creation_time_ms": 1,
         "time_to_live_ms": 100_000,
         "nonce": None,
@@ -277,7 +277,7 @@ def test_fixture_schemas_reject_all_legacy_chain_fields(
         b"signed",
         1,
         TEST_NETWORK_ID,
-        "sorauﾛ1NｲﾘｳdPBeｼRoｸQ2ﾔgｼQqeｶﾍｽﾁhRW2ｺｿZ9ﾕｦUﾅRX5NJYH53",
+        "soraQｹPﾁEﾁGﾁojﾖEzｲnNﾚqYnR5ﾘ1ﾘWVｺ4ヰkｶｲﾙﾎﾁWdｷﾕaﾇﾂZHｿｿｵbﾎaspﾓヰhaﾑdGV6P6E",
         100_000,
         None,
     )
@@ -492,7 +492,7 @@ def test_manifest_requires_exact_schema_and_canonical_encoded_file(
         b"signed",
         1,
         TEST_NETWORK_ID,
-        "sorauﾛ1NｲﾘｳdPBeｼRoｸQ2ﾔgｼQqeｶﾍｽﾁhRW2ｺｿZ9ﾕｦUﾅRX5NJYH53",
+        "soraQｹPﾁEﾁGﾁojﾖEzｲnNﾚqYnR5ﾘ1ﾘWVｺ4ヰkｶｲﾙﾎﾁWdｷﾕaﾇﾂZHｿｿｵbﾎaspﾓヰhaﾑdGV6P6E",
         100_000,
         None,
     )
@@ -557,7 +557,7 @@ def test_payload_loader_rejects_nonce_outside_nonzero_u32_range(
         "name": "invalid-nonce",
         "payload_base64": base64.b64encode(_transaction_payload(b"payload")).decode(),
         "network_id": TEST_NETWORK_ID,
-        "authority": "sorauﾛ1NｲﾘｳdPBeｼRoｸQ2ﾔgｼQqeｶﾍｽﾁhRW2ｺｿZ9ﾕｦUﾅRX5NJYH53",
+        "authority": "soraQｹPﾁEﾁGﾁojﾖEzｲnNﾚqYnR5ﾘ1ﾘWVｺ4ヰkｶｲﾙﾎﾁWdｷﾕaﾇﾂZHｿｿｵbﾎaspﾓヰhaﾑdGV6P6E",
         "creation_time_ms": 1,
         "time_to_live_ms": 100_000,
         "nonce": nonce,
@@ -580,7 +580,7 @@ def test_payload_loader_rejects_non_positive_integer_ttl(
         "name": "invalid-ttl",
         "payload_base64": base64.b64encode(_transaction_payload(b"payload")).decode(),
         "network_id": TEST_NETWORK_ID,
-        "authority": "sorauﾛ1NｲﾘｳdPBeｼRoｸQ2ﾔgｼQqeｶﾍｽﾁhRW2ｺｿZ9ﾕｦUﾅRX5NJYH53",
+        "authority": "soraQｹPﾁEﾁGﾁojﾖEzｲnNﾚqYnR5ﾘ1ﾘWVｺ4ヰkｶｲﾙﾎﾁWdｷﾕaﾇﾂZHｿｿｵbﾎaspﾓヰhaﾑdGV6P6E",
         "creation_time_ms": 1,
         "time_to_live_ms": ttl,
         "nonce": None,
@@ -596,7 +596,7 @@ def test_payload_loader_rejects_missing_ttl(tmp_path: Path) -> None:
         "name": "missing-ttl",
         "payload_base64": base64.b64encode(_transaction_payload(b"payload")).decode(),
         "network_id": TEST_NETWORK_ID,
-        "authority": "sorauﾛ1NｲﾘｳdPBeｼRoｸQ2ﾔgｼQqeｶﾍｽﾁhRW2ｺｿZ9ﾕｦUﾅRX5NJYH53",
+        "authority": "soraQｹPﾁEﾁGﾁojﾖEzｲnNﾚqYnR5ﾘ1ﾘWVｺ4ヰkｶｲﾙﾎﾁWdｷﾕaﾇﾂZHｿｿｵbﾎaspﾓヰhaﾑdGV6P6E",
         "creation_time_ms": 1,
         "nonce": None,
     }
@@ -613,7 +613,7 @@ def test_payload_loader_rejects_retired_encoded_alias(tmp_path: Path) -> None:
         "payload_base64": payload_base64,
         "encoded": payload_base64,
         "network_id": TEST_NETWORK_ID,
-        "authority": "sorauﾛ1NｲﾘｳdPBeｼRoｸQ2ﾔgｼQqeｶﾍｽﾁhRW2ｺｿZ9ﾕｦUﾅRX5NJYH53",
+        "authority": "soraQｹPﾁEﾁGﾁojﾖEzｲnNﾚqYnR5ﾘ1ﾘWVｺ4ヰkｶｲﾙﾎﾁWdｷﾕaﾇﾂZHｿｿｵbﾎaspﾓヰhaﾑdGV6P6E",
         "creation_time_ms": 1,
         "time_to_live_ms": 100_000,
         "nonce": None,
@@ -629,7 +629,7 @@ def test_payload_loader_rejects_duplicate_fixture_names(tmp_path: Path) -> None:
         "name": "duplicate",
         "payload_base64": base64.b64encode(_transaction_payload(b"payload")).decode(),
         "network_id": TEST_NETWORK_ID,
-        "authority": "sorauﾛ1NｲﾘｳdPBeｼRoｸQ2ﾔgｼQqeｶﾍｽﾁhRW2ｺｿZ9ﾕｦUﾅRX5NJYH53",
+        "authority": "soraQｹPﾁEﾁGﾁojﾖEzｲnNﾚqYnR5ﾘ1ﾘWVｺ4ヰkｶｲﾙﾎﾁWdｷﾕaﾇﾂZHｿｿｵbﾎaspﾓヰhaﾑdGV6P6E",
         "creation_time_ms": 1,
         "time_to_live_ms": 100_000,
         "nonce": None,
@@ -645,7 +645,7 @@ def test_payload_loader_rejects_renamed_cloned_payloads(tmp_path: Path) -> None:
         "name": "first",
         "payload_base64": base64.b64encode(_transaction_payload(b"payload")).decode(),
         "network_id": TEST_NETWORK_ID,
-        "authority": "sorauﾛ1NｲﾘｳdPBeｼRoｸQ2ﾔgｼQqeｶﾍｽﾁhRW2ｺｿZ9ﾕｦUﾅRX5NJYH53",
+        "authority": "soraQｹPﾁEﾁGﾁojﾖEzｲnNﾚqYnR5ﾘ1ﾘWVｺ4ヰkｶｲﾙﾎﾁWdｷﾕaﾇﾂZHｿｿｵbﾎaspﾓヰhaﾑdGV6P6E",
         "creation_time_ms": 1,
         "time_to_live_ms": 100_000,
         "nonce": None,
@@ -665,7 +665,7 @@ def test_manifest_checker_rejects_duplicate_names_and_files(tmp_path: Path) -> N
         b"signed",
         1,
         TEST_NETWORK_ID,
-        "sorauﾛ1NｲﾘｳdPBeｼRoｸQ2ﾔgｼQqeｶﾍｽﾁhRW2ｺｿZ9ﾕｦUﾅRX5NJYH53",
+        "soraQｹPﾁEﾁGﾁojﾖEzｲnNﾚqYnR5ﾘ1ﾘWVｺ4ヰkｶｲﾙﾎﾁWdｷﾕaﾇﾂZHｿｿｵbﾎaspﾓヰhaﾑdGV6P6E",
         100_000,
         None,
     )
@@ -684,7 +684,7 @@ def test_manifest_checker_rejects_renamed_cloned_payloads(tmp_path: Path) -> Non
         b"signed",
         1,
         TEST_NETWORK_ID,
-        "sorauﾛ1NｲﾘｳdPBeｼRoｸQ2ﾔgｼQqeｶﾍｽﾁhRW2ｺｿZ9ﾕｦUﾅRX5NJYH53",
+        "soraQｹPﾁEﾁGﾁojﾖEzｲnNﾚqYnR5ﾘ1ﾘWVｺ4ヰkｶｲﾙﾎﾁWdｷﾕaﾇﾂZHｿｿｵbﾎaspﾓヰhaﾑdGV6P6E",
         100_000,
         None,
     )
@@ -710,7 +710,7 @@ def test_manifest_checker_rejects_nonce_outside_nonzero_u32_range(
         b"signed",
         1,
         TEST_NETWORK_ID,
-        "sorauﾛ1NｲﾘｳdPBeｼRoｸQ2ﾔgｼQqeｶﾍｽﾁhRW2ｺｿZ9ﾕｦUﾅRX5NJYH53",
+        "soraQｹPﾁEﾁGﾁojﾖEzｲnNﾚqYnR5ﾘ1ﾘWVｺ4ヰkｶｲﾙﾎﾁWdｷﾕaﾇﾂZHｿｿｵbﾎaspﾓヰhaﾑdGV6P6E",
         100_000,
         nonce,  # type: ignore[arg-type]
     )
@@ -735,7 +735,7 @@ def test_manifest_checker_rejects_non_positive_integer_ttl(
         b"signed",
         1,
         TEST_NETWORK_ID,
-        "sorauﾛ1NｲﾘｳdPBeｼRoｸQ2ﾔgｼQqeｶﾍｽﾁhRW2ｺｿZ9ﾕｦUﾅRX5NJYH53",
+        "soraQｹPﾁEﾁGﾁojﾖEzｲnNﾚqYnR5ﾘ1ﾘWVｺ4ヰkｶｲﾙﾎﾁWdｷﾕaﾇﾂZHｿｿｵbﾎaspﾓヰhaﾑdGV6P6E",
         100_000,
         None,
     )
@@ -756,7 +756,7 @@ def test_manifest_checker_rejects_missing_ttl(tmp_path: Path) -> None:
         b"signed",
         1,
         TEST_NETWORK_ID,
-        "sorauﾛ1NｲﾘｳdPBeｼRoｸQ2ﾔgｼQqeｶﾍｽﾁhRW2ｺｿZ9ﾕｦUﾅRX5NJYH53",
+        "soraQｹPﾁEﾁGﾁojﾖEzｲnNﾚqYnR5ﾘ1ﾘWVｺ4ヰkｶｲﾙﾎﾁWdｷﾕaﾇﾂZHｿｿｵbﾎaspﾓヰhaﾑdGV6P6E",
         100_000,
         None,
     )
@@ -777,7 +777,7 @@ def test_summary_includes_artifact_metadata(tmp_path: Path) -> None:
 
     creation_time_ms = 1_735_000_000_123
     network_id = TEST_NETWORK_ID
-    authority = "sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV"
+    authority = "soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ"
     time_to_live_ms = 5000
     nonce = 42
     payloads_path = _write_payloads(
@@ -877,7 +877,7 @@ def test_signed_envelope_must_embed_exact_declared_payload(tmp_path: Path) -> No
         b"declared-signature",
         1,
         TEST_NETWORK_ID,
-        "sorauﾛ1NｲﾘｳdPBeｼRoｸQ2ﾔgｼQqeｶﾍｽﾁhRW2ｺｿZ9ﾕｦUﾅRX5NJYH53",
+        "soraQｹPﾁEﾁGﾁojﾖEzｲnNﾚqYnR5ﾘ1ﾘWVｺ4ヰkｶｲﾙﾎﾁWdｷﾕaﾇﾂZHｿｿｵbﾎaspﾓヰhaﾑdGV6P6E",
         100_000,
         None,
     )
@@ -907,7 +907,7 @@ def test_errors_propagate_into_summary(tmp_path: Path) -> None:
 
     creation_time_ms = 1_735_000_000_222
     network_id = TEST_NETWORK_ID
-    authority = "sorauﾛ1NfｷgﾉﾓﾉBｦKﾌﾘﾒoﾇﾂﾛrG81ﾋjWﾎﾕVncwﾌSｱ3pﾘﾋﾉhUS9Q76"
+    authority = "soraQﾌaHｲﾇｷﾀZQMｻDA6aﾔｸ7ｹｾBCBwL87ﾂﾋyﾙ8vDﾚAmrbXP4QﾙｻSｹｦﾗxﾅS56rVb7KCP25P"
     time_to_live_ms = 100_000
     nonce = None
     payloads_path = _write_payloads(
@@ -971,7 +971,7 @@ def test_creation_time_mismatch_triggers_error(tmp_path: Path) -> None:
     (resources / "charlie.norito").write_bytes(_payload_frame(payload_bytes))
 
     network_id = TEST_NETWORK_ID
-    authority = "sorauﾛ1NｲﾘｳdPBeｼRoｸQ2ﾔgｼQqeｶﾍｽﾁhRW2ｺｿZ9ﾕｦUﾅRX5NJYH53"
+    authority = "soraQｹPﾁEﾁGﾁojﾖEzｲnNﾚqYnR5ﾘ1ﾘWVｺ4ヰkｶｲﾙﾎﾁWdｷﾕaﾇﾂZHｿｿｵbﾎaspﾓヰhaﾑdGV6P6E"
     payloads_path = _write_payloads(
         tmp_path / "transaction_payloads.json",
         [
@@ -1033,7 +1033,7 @@ def test_network_id_mismatch_triggers_error(tmp_path: Path) -> None:
                 "payload_base64": base64.b64encode(payload_bytes).decode(),
                 "creation_time_ms": 1_735_000_000_444,
                 "network_id": TEST_NETWORK_ID,
-                "authority": "sorauﾛ1PyXﾉspjg6gnvｴ1ﾒﾑLﾈｵBﾄEwtﾃD8Rｸﾇgｦﾎｾﾚｶ7ｴvWUJA5A",
+                "authority": "soraQｹCﾓLKVgﾈMﾀgeﾉｽPｽzJR5wdsｿﾂﾐｼﾊｹﾑWﾙouﾀﾚWｶij9ﾄUm5ｾcTUSGVｴﾛburvENA316",
                 "time_to_live_ms": 100_000,
                 "nonce": None,
             }
@@ -1049,7 +1049,7 @@ def test_network_id_mismatch_triggers_error(tmp_path: Path) -> None:
                 signed_bytes,
                 creation_time_ms=1_735_000_000_444,
                 network_id=TEST_OTHER_NETWORK_ID,
-                authority="sorauﾛ1PyXﾉspjg6gnvｴ1ﾒﾑLﾈｵBﾄEwtﾃD8Rｸﾇgｦﾎｾﾚｶ7ｴvWUJA5A",
+                authority="soraQｹCﾓLKVgﾈMﾀgeﾉｽPｽzJR5wdsｿﾂﾐｼﾊｹﾑWﾙouﾀﾚWｶij9ﾄUm5ｾcTUSGVｴﾛburvENA316",
                 time_to_live_ms=100_000,
                 nonce=None,
             )
@@ -1086,7 +1086,7 @@ def test_authority_mismatch_triggers_error(tmp_path: Path) -> None:
                 "payload_base64": base64.b64encode(payload_bytes).decode(),
                 "creation_time_ms": 1_735_000_000_777,
                 "network_id": TEST_NETWORK_ID,
-                "authority": "sorauﾛ1NcMBm2dﾌBokヱDﾑﾅekAbｶﾍﾜﾇﾐMFｽヱﾋZﾘ2u4WGUMMS63EY6",
+                "authority": "soraQｹﾔｹﾕｱｲﾙS1ﾂｶﾆﾁﾆｳrSX7ｾｿﾖAmSjﾉﾇDCﾇﾁﾉﾃｺyvﾋmﾕﾙ5TyﾘRBﾜﾎﾁﾁkt46RUEUMVMBD",
                 "time_to_live_ms": 100_000,
                 "nonce": None,
             }
@@ -1102,7 +1102,7 @@ def test_authority_mismatch_triggers_error(tmp_path: Path) -> None:
                 signed_bytes,
                 creation_time_ms=1_735_000_000_777,
                 network_id=TEST_NETWORK_ID,
-                authority="sorauﾛ1NcﾐuﾛﾀKﾓhﾈgｽXｦDTﾏｴtﾔﾐ8PJPfSﾕPuﾃ884ｳﾇヰ4ﾇJKTL36",
+                authority="soraQﾌemcAsbﾑﾙﾀXAﾆﾍTﾈs29JxﾖtJﾗｷgt4CRiﾒｦDﾈﾎ7gﾃyoﾛ9ｿZGbｵdﾏｶｺjﾙﾗCwX32QNS",
                 time_to_live_ms=100_000,
                 nonce=None,
             )
@@ -1139,7 +1139,7 @@ def test_time_to_live_mismatch_triggers_error(tmp_path: Path) -> None:
                 "payload_base64": base64.b64encode(payload_bytes).decode(),
                 "creation_time_ms": 1_735_000_000_888,
                 "network_id": TEST_NETWORK_ID,
-                "authority": "sorauﾛ1NcﾐuﾛﾀKﾓhﾈgｽXｦDTﾏｴtﾔﾐ8PJPfSﾕPuﾃ884ｳﾇヰ4ﾇJKTL36",
+                "authority": "soraQﾌemcAsbﾑﾙﾀXAﾆﾍTﾈs29JxﾖtJﾗｷgt4CRiﾒｦDﾈﾎ7gﾃyoﾛ9ｿZGbｵdﾏｶｺjﾙﾗCwX32QNS",
                 "time_to_live_ms": 5000,
                 "nonce": 7,
             }
@@ -1155,7 +1155,7 @@ def test_time_to_live_mismatch_triggers_error(tmp_path: Path) -> None:
                 signed_bytes,
                 creation_time_ms=1_735_000_000_888,
                 network_id=TEST_NETWORK_ID,
-                authority="sorauﾛ1NcﾐuﾛﾀKﾓhﾈgｽXｦDTﾏｴtﾔﾐ8PJPfSﾕPuﾃ884ｳﾇヰ4ﾇJKTL36",
+                authority="soraQﾌemcAsbﾑﾙﾀXAﾆﾍTﾈs29JxﾖtJﾗｷgt4CRiﾒｦDﾈﾎ7gﾃyoﾛ9ｿZGbｵdﾏｶｺjﾙﾗCwX32QNS",
                 time_to_live_ms=6000,
                 nonce=7,
             )
@@ -1192,7 +1192,7 @@ def test_nonce_mismatch_triggers_error(tmp_path: Path) -> None:
                 "payload_base64": base64.b64encode(payload_bytes).decode(),
                 "creation_time_ms": 1_735_000_000_999,
                 "network_id": TEST_NETWORK_ID,
-                "authority": "sorauﾛ1NfｺｷﾘcﾙｦEﾑgsKti4Zﾘ6HKｳZCﾅｸｼ16fvSｲymｶｻﾘﾎ29JNWE",
+                "authority": "soraQﾌﾔfowﾐﾘｼﾈsLehﾓﾜﾎﾘciｴEﾀU2EﾎｱﾙPXwﾙ8HxｴﾍｹRyPGﾖeBtb3RﾉHﾁUﾂﾀXuE3PKN5E",
                 "time_to_live_ms": 100_000,
                 "nonce": 9,
             }
@@ -1208,7 +1208,7 @@ def test_nonce_mismatch_triggers_error(tmp_path: Path) -> None:
                 signed_bytes,
                 creation_time_ms=1_735_000_000_999,
                 network_id=TEST_NETWORK_ID,
-                authority="sorauﾛ1NfｺｷﾘcﾙｦEﾑgsKti4Zﾘ6HKｳZCﾅｸｼ16fvSｲymｶｻﾘﾎ29JNWE",
+                authority="soraQﾌﾔfowﾐﾘｼﾈsLehﾓﾜﾎﾘciｴEﾀU2EﾎｱﾙPXwﾙ8HxｴﾍｹRyPGﾖeBtb3RﾉHﾁUﾂﾀXuE3PKN5E",
                 time_to_live_ms=100_000,
                 nonce=11,
             )
@@ -1245,7 +1245,7 @@ def test_missing_nonce_field_fails(tmp_path: Path) -> None:
                 "payload_base64": base64.b64encode(payload_bytes).decode(),
                 "creation_time_ms": 1_735_000_000_555,
                 "network_id": TEST_NETWORK_ID,
-                "authority": "sorauﾛ1PaQｽGh1ｴ6pAﾜnqｸfJuｿMﾑVqﾏvQﾐﾚｼｾﾋaﾈｳﾊc1ｺﾊ1GGM2D",
+                "authority": "soraQﾌbﾏUｴﾙNﾆcNｶ3a4ヱ7ｺuｳMpRﾃBﾑﾈｼｻGxｵﾄEG9pXi7ﾂﾓｱｸUUﾙJﾛKyFﾛヰjWKNﾋ8N74X8",
                 "time_to_live_ms": 100_000,
             }
         ],
@@ -1260,7 +1260,7 @@ def test_missing_nonce_field_fails(tmp_path: Path) -> None:
                 signed_bytes,
                 creation_time_ms=1_735_000_000_555,
                 network_id=TEST_NETWORK_ID,
-                authority="sorauﾛ1PaQｽGh1ｴ6pAﾜnqｸfJuｿMﾑVqﾏvQﾐﾚｼｾﾋaﾈｳﾊc1ｺﾊ1GGM2D",
+                authority="soraQﾌbﾏUｴﾙNﾆcNｶ3a4ヱ7ｺuｳMpRﾃBﾑﾈｼｻGxｵﾄEG9pXi7ﾂﾓｱｸUUﾙJﾛKyFﾛヰjWKNﾋ8N74X8",
                 time_to_live_ms=100_000,
                 nonce=None,
             )
@@ -1297,7 +1297,7 @@ def test_missing_time_to_live_field_fails(tmp_path: Path) -> None:
                 "payload_base64": base64.b64encode(payload_bytes).decode(),
                 "creation_time_ms": 1_735_000_000_666,
                 "network_id": TEST_NETWORK_ID,
-                "authority": "sorauﾛ1PｸCｶrﾑhyﾜｴﾄhｳﾔSqP2GFGﾗヱﾐｹﾇﾏzﾍｵﾐMﾇﾖﾄksJヱRRJXVB",
+                "authority": "soraQｺ6cﾌn8ﾋjagKｼヱﾄｸEﾒﾍCaｳ4ﾕiX9dﾆhiﾗcﾏn4CxKcnP7ﾋ8ﾚｻ9ｵtｿﾅｸYﾏtK1ｼEDA664",
                 "nonce": None,
             }
         ],
@@ -1312,7 +1312,7 @@ def test_missing_time_to_live_field_fails(tmp_path: Path) -> None:
                 signed_bytes,
                 creation_time_ms=1_735_000_000_666,
                 network_id=TEST_NETWORK_ID,
-                authority="sorauﾛ1PｸCｶrﾑhyﾜｴﾄhｳﾔSqP2GFGﾗヱﾐｹﾇﾏzﾍｵﾐMﾇﾖﾄksJヱRRJXVB",
+                authority="soraQｺ6cﾌn8ﾋjagKｼヱﾄｸEﾒﾍCaｳ4ﾕiX9dﾆhiﾗcﾏn4CxKcnP7ﾋ8ﾚｻ9ｵtｿﾅｸYﾏtK1ｼEDA664",
                 time_to_live_ms=100_000,
                 nonce=None,
             )

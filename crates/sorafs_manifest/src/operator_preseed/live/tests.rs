@@ -37,26 +37,35 @@ fn live_authorization_binds_challenge_network_host_and_inventory() {
     let other = KeyPair::from_seed(vec![6; 32], Algorithm::Ed25519);
     let nonce = [7; 32];
     let request = || LivePreseedRequestV1::signed(inventory(), &nonce, &key).unwrap();
+    let is_validator = |signer: &PublicKey| signer == key.public_key();
     let check =
-        |request: LivePreseedRequestV1| request.verify(&nonce, "test-network", key.public_key());
+        |request: LivePreseedRequestV1| request.verify(&nonce, "test-network", is_validator);
     let wire = json::to_vec(&request()).unwrap();
     let (receipt, files) = check(json::from_slice(&wire).unwrap()).unwrap();
     assert_eq!(receipt, inventory().receipt);
     assert_eq!(files, inventory().files);
     assert!(
         request()
-            .verify(&[8; 32], "test-network", key.public_key())
+            .verify(&[8; 32], "test-network", is_validator)
             .is_err()
     );
     assert!(
         request()
-            .verify(&nonce, "another-network", key.public_key())
+            .verify(&nonce, "another-network", is_validator)
             .is_err()
     );
+    let other_key = other.public_key();
     assert!(
         request()
-            .verify(&nonce, "test-network", other.public_key())
+            .verify(&nonce, "test-network", |signer| signer == other_key)
             .is_err()
+    );
+    let mut forged = LivePreseedRequestV1::signed(inventory(), &nonce, &other).unwrap();
+    forged.signer = key.public_key().clone();
+    assert!(
+        check(forged)
+            .unwrap_err()
+            .contains("invalid live preseed signature")
     );
     let mut changed = request();
     changed.inventory.receipt.targets[0].peer_id = "other".into();

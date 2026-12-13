@@ -169,7 +169,7 @@ def Gw.stamp (g0 g : Gw) (e : Exec) : Head :=
 /-- `prepare_delta`: one adjacent head revision, or nothing for a replay. -/
 def Gw.settle (o : Opaque) (g0 : Gw) (r : PolicyRec) (e : Exec) (instr : Nat) (g : Option Gw) :
     Option Gw := do
-  chk (instr != 0 && r.policy.operators.contains e.by_ && g0.precedes r e)
+  chk (instr != 0 && (r.policy.operators.map Prod.fst).contains e.by_ && g0.precedes r e)
   match g with
   | none => some g0
   | some g => do

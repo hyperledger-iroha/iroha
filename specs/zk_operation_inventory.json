@@ -3552,7 +3552,7 @@
    ],
    "relation": "settlement.committee_certificates",
    "authority": [
-    {"path": "crates/iroha_core/src/smartcontracts/isi/private_settlement.rs", "symbol": "authority != &"}
+    {"path": "crates/iroha_core/src/smartcontracts/isi/private_settlement.rs", "symbol": "authority !="}
    ],
    "kotodama": {"binding": "none"},
    "routes": ["private_settlement.bundle.submit"],
@@ -3596,7 +3596,7 @@
    },
    "handler": {"path": "crates/iroha_core/src/smartcontracts/isi/private_settlement.rs", "symbol": "impl Execute for AbortAtomicPrivateSettlementV1"},
    "authority": [
-    {"path": "crates/iroha_core/src/smartcontracts/isi/private_settlement.rs", "symbol": "authority != &"}
+    {"path": "crates/iroha_core/src/smartcontracts/isi/private_settlement.rs", "symbol": "authority !="}
    ],
    "kotodama": {"binding": "none"},
    "routes": ["private_settlement.bundle.submit"],
@@ -3645,7 +3645,7 @@
    ],
    "relation": "settlement.committee_certificates",
    "authority": [
-    {"path": "crates/iroha_core/src/smartcontracts/isi/private_settlement.rs", "symbol": "authority != &"}
+    {"path": "crates/iroha_core/src/smartcontracts/isi/private_settlement.rs", "symbol": "authority !="}
    ],
    "kotodama": {"binding": "none"},
    "routes": ["private_settlement.bundle.receipt", "private_settlement.bundle.status", "private_settlement.bundle.submit"],
@@ -3813,7 +3813,7 @@
      "symbol": "apply_priced_prepare_registration_v1",
      "what": "The signer must be the sponsor named by the barrier's ordinary material."
     },
-    {"path": "crates/iroha_core/src/smartcontracts/isi/private_swap.rs", "symbol": "authority != &"}
+    {"path": "crates/iroha_core/src/smartcontracts/isi/private_swap.rs", "symbol": "authority !="}
    ],
    "tests": [
     {"path": "crates/iroha_core/src/private_swap/tests.rs", "test": "prepare_barrier_verification_checks_structure_and_both_certificates"},
@@ -13771,6 +13771,7 @@
      "decode_private_settlement_response_v1",
      "decode_private_settlement_response_with_status_v1",
      "encode_private_settlement_availability_request_v1",
+     "encode_private_settlement_upload_v1",
      "exact_private_settlement_carrier_v1",
      "persist_private_settlement_phase_certificate_v1",
      "prepare_private_settlement_bundle_v1",
@@ -13808,6 +13809,7 @@
      "request_private_settlement_prepare_vote_v1",
      "select_private_settlement_authenticated_quorum_v1",
      "send_private_settlement_availability_request_v1",
+     "send_private_settlement_upload_v1",
      "submit_private_settlement_audit_approval_quorum_for_authority_v1",
      "submit_private_settlement_audit_approval_quorum_inner_v1",
      "submit_private_settlement_audit_approval_quorum_v1",
@@ -15056,6 +15058,7 @@
      "normalizePrivacyExact12FixtureBundleInputV1",
      "normalizePrivacyExact12InputBytesV1",
      "preflightPrivacyExact12FixtureBundleInputV1",
+     "validatePrivacyExact12AuthorityWitnessV1",
      "validatePrivacyExact12FixtureRowBindingsCompactV1",
      "validatePrivacyExact12FixtureRowBindingsV1",
      "validatePrivacyExact12NestedFrameV1",

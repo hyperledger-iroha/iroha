@@ -653,26 +653,26 @@ final class MusubiSdkV1Tests: XCTestCase {
         }
         let singlePayload = try CanonicalNorito.encodeCompactAccountId(accepted.account)
         XCTAssertTrue(
-            AccountAddress.isCanonicalCompactNoritoAccountControllerPayload(singlePayload)
+            AccountIdCodec.isCanonical(singlePayload)
         )
         let multisigPayload = try CanonicalNorito.encodeCompactAccountId(
             firstMultisigAccountFixture()
         )
         XCTAssertTrue(
-            AccountAddress.isCanonicalCompactNoritoAccountControllerPayload(multisigPayload)
+            AccountIdCodec.isCanonical(multisigPayload)
         )
         XCTAssertFalse(
-            AccountAddress.isCanonicalCompactNoritoAccountControllerPayload(Data([0]))
+            AccountIdCodec.isCanonical(Data([0]))
         )
         XCTAssertFalse(
-            AccountAddress.isCanonicalCompactNoritoAccountControllerPayload(
+            AccountIdCodec.isCanonical(
                 Data(singlePayload.dropLast())
             )
         )
         var trailingPayload = singlePayload
         trailingPayload.append(0)
         XCTAssertFalse(
-            AccountAddress.isCanonicalCompactNoritoAccountControllerPayload(trailingPayload)
+            AccountIdCodec.isCanonical(trailingPayload)
         )
 
         let opaqueAccepted = try response(
@@ -765,115 +765,9 @@ final class MusubiSdkV1Tests: XCTestCase {
         )
     }
 
-    func testCompactAccountControllerRejectsInvalidKeyAndMultisigSemantics() throws {
-        let fixtureRoute = try route(MusubiToriiClientV1.maintainersPath)
-        let page = try JSONDecoder().decode(
-            MusubiPageV1<MusubiMaintainerDirectoryEntryV1>.self,
-            from: jsonData(fixtureRoute["response"])
-        )
-        guard case .accepted(let accepted) = page.items[0] else {
-            return XCTFail("First maintainer-directory entry must be accepted.")
-        }
-        let singleAddress = try AccountAddress.parseEncoded(accepted.account)
-        let single = try XCTUnwrap(singleAddress.singleControllerInfo())
-        XCTAssertFalse(
-            AccountAddress.isCanonicalCompactNoritoAccountControllerPayload(
-                compactSingleAccountControllerPayload(
-                    algorithm: single.algorithm,
-                    publicKey: Data(single.publicKey.dropLast())
-                )
-            )
-        )
-        XCTAssertFalse(
-            AccountAddress.isCanonicalCompactNoritoAccountControllerPayload(
-                compactSingleAccountControllerPayload(
-                    algorithm: .ed25519,
-                    publicKey: Data(repeating: 0, count: 32)
-                )
-            )
-        )
-
-        let multisigFixture = try firstMultisigAccountFixture()
-        let multisigAddress = try AccountAddress.parseEncoded(multisigFixture)
-        let policy = try XCTUnwrap(try multisigAddress.multisigPolicyInfo())
-        let members = try compactMultisigTestMembers(policy.members)
-        let canonical = compactMultisigAccountControllerPayload(
-            version: policy.version,
-            threshold: policy.threshold,
-            members: members
-        )
-        XCTAssertEqual(
-            canonical,
-            try CanonicalNorito.encodeCompactAccountId(multisigFixture)
-        )
-        XCTAssertTrue(
-            AccountAddress.isCanonicalCompactNoritoAccountControllerPayload(canonical)
-        )
-
-        XCTAssertFalse(
-            AccountAddress.isCanonicalCompactNoritoAccountControllerPayload(
-                compactMultisigAccountControllerPayload(
-                    version: 2,
-                    threshold: policy.threshold,
-                    members: members
-                )
-            )
-        )
-        XCTAssertFalse(
-            AccountAddress.isCanonicalCompactNoritoAccountControllerPayload(
-                compactMultisigAccountControllerPayload(
-                    version: 1,
-                    threshold: policy.threshold,
-                    members: []
-                )
-            )
-        )
-
-        var zeroWeight = members
-        zeroWeight[0].weight = 0
-        XCTAssertFalse(
-            AccountAddress.isCanonicalCompactNoritoAccountControllerPayload(
-                compactMultisigAccountControllerPayload(
-                    version: 1,
-                    threshold: policy.threshold,
-                    members: zeroWeight
-                )
-            )
-        )
-        XCTAssertFalse(
-            AccountAddress.isCanonicalCompactNoritoAccountControllerPayload(
-                compactMultisigAccountControllerPayload(
-                    version: 1,
-                    threshold: UInt16.max,
-                    members: members
-                )
-            )
-        )
-
-        var duplicate = members
-        duplicate.append(members[0])
-        XCTAssertFalse(
-            AccountAddress.isCanonicalCompactNoritoAccountControllerPayload(
-                compactMultisigAccountControllerPayload(
-                    version: 1,
-                    threshold: policy.threshold,
-                    members: duplicate
-                )
-            )
-        )
-        XCTAssertGreaterThan(members.count, 1)
-        XCTAssertFalse(
-            AccountAddress.isCanonicalCompactNoritoAccountControllerPayload(
-                compactMultisigAccountControllerPayload(
-                    version: 1,
-                    threshold: policy.threshold,
-                    members: Array(members.reversed())
-                )
-            )
-        )
-    }
-
-    func testMaintainerOrderingUsesStructuralMultisigAccountOrder() throws {
+    /// Maintainer accounts sort by their 50 ID bytes: a single-key ID (header `0x04`) before a
+    /// multisig one (header `0x0C`).
+    func testMaintainerOrderingUsesAccountIdByteOrder() throws {
         let fixtureRoute = try route(MusubiToriiClientV1.maintainersPath)
         let multisigAccount = try firstMultisigAccountFixture()
 
@@ -2656,94 +2550,6 @@ final class MusubiSdkV1Tests: XCTestCase {
         let encodings = try object(multisig["encodings"])
         let i105 = try object(encodings["i105"])
         return try XCTUnwrap(i105["string"] as? String)
-    }
-
-    private struct CompactMultisigTestMember {
-        let algorithm: SigningAlgorithm
-        var weight: UInt16
-        let publicKey: Data
-    }
-
-    private func compactMultisigTestMembers(
-        _ members: [AccountAddress.MultisigPolicyInfo.Member]
-    ) throws -> [CompactMultisigTestMember] {
-        try members.map { member in
-            let algorithm = try XCTUnwrap(
-                SigningAlgorithm.allCases.first {
-                    $0.wireName == member.algorithm
-                        || ($0 == .mlDsa && member.algorithm == "mldsa")
-                }
-            )
-            guard member.publicKeyHex.hasPrefix("0x"),
-                  let publicKey = Data(hexString: String(member.publicKeyHex.dropFirst(2))) else {
-                throw NSError(
-                    domain: "MusubiSdkV1Tests",
-                    code: 1,
-                    userInfo: [NSLocalizedDescriptionKey: "Invalid multisig fixture public key"]
-                )
-            }
-            return CompactMultisigTestMember(
-                algorithm: algorithm,
-                weight: member.weight,
-                publicKey: publicKey
-            )
-        }
-    }
-
-    private func compactSingleAccountControllerPayload(
-        algorithm: SigningAlgorithm,
-        publicKey: Data
-    ) -> Data {
-        var controller = CompactNoritoWriter()
-        controller.writeUInt32LE(0)
-        controller.writeField(
-            compactAccountPublicKeyPayload(algorithm: algorithm, publicKey: publicKey)
-        )
-        return controller.data
-    }
-
-    private func compactMultisigAccountControllerPayload(
-        version: UInt8,
-        threshold: UInt16,
-        members: [CompactMultisigTestMember]
-    ) -> Data {
-        var encodedMembers = CompactNoritoWriter()
-        encodedMembers.writeUInt64LE(UInt64(members.count))
-        for member in members {
-            var encodedMember = CompactNoritoWriter()
-            encodedMember.writeField(
-                compactAccountPublicKeyPayload(
-                    algorithm: member.algorithm,
-                    publicKey: member.publicKey
-                )
-            )
-            encodedMember.writeField(CompactNorito.encodeUInt16(member.weight))
-            encodedMembers.writeField(encodedMember.data)
-        }
-
-        var policy = CompactNoritoWriter()
-        policy.writeField(CompactNorito.encodeUInt8(version))
-        policy.writeField(CompactNorito.encodeUInt16(threshold))
-        policy.writeField(encodedMembers.data)
-
-        var controller = CompactNoritoWriter()
-        controller.writeUInt32LE(1)
-        controller.writeField(policy.data)
-        return controller.data
-    }
-
-    private func compactAccountPublicKeyPayload(
-        algorithm: SigningAlgorithm,
-        publicKey: Data
-    ) -> Data {
-        var bytes = Data([algorithm.noritoDiscriminant])
-        bytes.append(publicKey)
-        var encoded = CompactNoritoWriter()
-        encoded.writeUInt64LE(UInt64(bytes.count))
-        for byte in bytes {
-            encoded.writeField(Data([byte]))
-        }
-        return encoded.data
     }
 
     private var expectedPaths: Set<String> {

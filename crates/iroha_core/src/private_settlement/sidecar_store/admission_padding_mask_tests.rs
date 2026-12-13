@@ -859,6 +859,15 @@ fn private_settlement_padding_requires_the_selected_writers_and_governance_permi
         tx.world
             .add_account_permission(&ALICE_ID, Permission::from(CanEnactGovernance));
         execute_borrowed_instruction(&instruction, &ALICE_ID, &mut tx).unwrap();
+        if height == 2 {
+            // An activation has no predecessor, even at its own inclusion height.
+            let fake_retry = RotatePaddedPrivateSettlementPoolPolicyV1 {
+                rotation: rotation(&second, &first),
+                capsule_padding: KIB4,
+            };
+            fake_retry.rotation.validate().unwrap();
+            assert!(fake_retry.execute(&ALICE_ID, &mut tx).is_err());
+        }
         assert_eq!(tx.world.private_settlement_padding.len(), before + 1);
         tx.apply();
         block.commit_world_overlay_for_testing().unwrap();
@@ -981,6 +990,13 @@ fn private_settlement_padding_rotation_keeps_archive_and_refusals_are_atomic() {
         capsule_padding: KIB16,
     };
     request.clone().execute(&ALICE_ID, &mut tx).unwrap();
+    request.clone().execute(&ALICE_ID, &mut tx).unwrap();
+    let stale_retry = RotatePaddedPrivateSettlementPoolPolicyV1 {
+        rotation: rotation(&origin, &permitted),
+        capsule_padding: KIB16,
+    };
+    stale_retry.rotation.validate().unwrap();
+    assert!(stale_retry.execute(&ALICE_ID, &mut tx).is_err());
     request.clone().execute(&ALICE_ID, &mut tx).unwrap();
     request.capsule_padding = KIB4;
     assert!(request.execute(&ALICE_ID, &mut tx).is_err());

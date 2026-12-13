@@ -6,8 +6,8 @@ export const ISO_PAYMENT_INTENT = Object.freeze({
   nexusSettlement: Object.freeze({
     networkId: NetworkId.parse("hash:32C903E5B3497E34C2B844EBFE8A39C19E6CF8F95D44C1FFB8BA9DCB42F91149#A2F0"),
     expiresAtHeight: 100n,
-    sourceAccountId: "sorauﾛ1P5ﾁXEｴﾕGjgﾕﾚﾎﾕｸﾁEtﾀ3ﾂｺ2gALｺﾒefﾍ8DLgｾoCVGUYHS5",
-    targetAccountId: "sorauﾛ1PﾜdﾎｼﾋﾉNｸdﾁﾑkiﾇ3ｵﾓaPBQDTｲKqｼqｵrﾗｶwSQ1ﾌﾅQU61Y7",
+    sourceAccountId: "soraQｹnﾒﾏﾏﾉDm5ﾇ5ﾎｱ8E2vﾄkﾜ7LﾅｻpXﾎBﾄｲt8ヰ2s3LfcｺﾘmtKz9ﾏｴoFﾀｻﾉﾅRK7ﾍPS9FST",
+    targetAccountId: "soraQﾏｽkVmvTHﾂﾇwｱ4ヱﾌﾌFFﾒHkﾂnﾏWﾆﾍsG9fiﾑﾒmﾑuﾇ82ｴSetxhﾜjﾑeXｵcSjﾁLU8K1YRT",
     assetDefinitionId: "62Fk4FPcMuLvW5QjDGNF2a4jAmjM",
   }),
 });

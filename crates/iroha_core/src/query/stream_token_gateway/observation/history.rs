@@ -642,7 +642,7 @@ fn exact_source(
         && (request.expected_policy_revision != target.policy_revision
             || request.expected_policy_digest != policy.qualification.policy_digest
             || (!matches!(target.action, ExpectedAction::ReputationCancellation { .. })
-                && !policy.operators.contains(&execution.authority)))
+                && !policy.operators.contains_key(&execution.authority)))
     {
         return Err(Error::Execution.into());
     }

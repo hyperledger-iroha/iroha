@@ -208,7 +208,7 @@ public enum PrivacyExact12FixtureValidationStatusV1: Int32, CaseIterable, Sendab
 /// establishes network availability. Fetch a fresh authoritative
 /// `PrivacyExact12CapabilityManifestV1` from live Torii before submitting a privacy proof.
 public enum PrivacyNativeBridge {
-    public static let requiredBridgeABIVersion: UInt32 = 33
+    public static let requiredBridgeABIVersion: UInt32 = 34
     public static let compiledProfileCatalogArchiveMaximumBytes = 256 * 1024
     public static let exact12CapabilityManifestArchiveMaximumBytes = 256 * 1024
     public static let exact12FixtureBundleMaximumBytes = 2 * 1024 * 1024

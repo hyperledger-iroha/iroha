@@ -30,6 +30,26 @@ fn asset_field_set(inventory: &str) -> BTreeSet<&'static str> {
     contract_strings(inventory).into_iter().collect()
 }
 #[test]
+fn fee_quote_requires_the_transaction_witness() {
+    let schemas = openapi_schemas();
+    assert_exact_closed_required_schema_fields(&schemas, "FeeQuoteRequest", &["payload", "authority_witness"]);
+    let witness = contract_property(&schemas, "FeeQuoteRequest", "authority_witness");
+    let forms = schema_fields(witness, "oneOf", "authority_witness");
+    assert_eq!(forms.len(), 2);
+    for (form, kind, payload) in [
+        (&forms[0], "Single", "#/components/schemas/NativePublicKeyV1"),
+        (&forms[1], "Multisig", "#/components/schemas/MultisigPolicy"),
+    ] {
+        let form = form.as_object().expect("closed witness schema");
+        let properties = contract_object(form.get("properties"), "witness fields");
+        scalar_contracts! {
+            form.get("additionalProperties") => Flag(false);
+            contract_object(properties.get("kind"), "witness kind").get("const") => Text(kind);
+            contract_object(properties.get("payload"), "witness payload").get("$ref") => Text(payload);
+        }
+    }
+}
+#[test]
 fn inrou_guest_image_schema_requires_one_concrete_published_artifact() {
     let schemas = openapi_schemas();
     assert_exact_closed_required_schema_fields(&schemas, "SoraInrouGuestImageV1", &contract_words("initrd_image_path kernel_image_path published_artifact rootfs_image_path"));

@@ -9,7 +9,7 @@ public integration guidance.
 
 The pure `iroha-python` wheel depends on the separate `iroha-native` wheel,
 whose `iroha_native._crypto` extension owns all cryptographic identity admission.
-Account constructors and exact I105 parsers require ABI 33 and preserve all eleven
+Account constructors and exact I105 parsers require ABI 34 and preserve all eleven
 key algorithms and complete weighted multisig policies. `AccountId` is always
 domainless. Missing native validation fails explicitly, and canonical parsers
 reject surrounding whitespace.
@@ -607,7 +607,7 @@ bucket.
 from iroha_python import ToriiClient, account_faucet_claim_hash_v1, authority_fee_payment
 
 client = ToriiClient("https://taira.sora.org")
-account_id = "testuﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV"
+account_id = "testQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ"
 
 exists = client.account_exists(account_id)
 balance = client.asset_balance(account_id, "ds#wonderland.is")
@@ -842,6 +842,7 @@ client = ToriiClient(
         network_id=network_id.literal,
         account_id="<authority-account>",
         signer=wallet.sign,
+        public_key=wallet.public_key,
     ),
 )
 status = client.smoke_dataspace("boi")
@@ -1038,7 +1039,7 @@ plan_draft = client.create_subscription_plan(
 # transaction through the normal transaction pipeline.
 
 subscription = client.create_subscription(
-    authority="sorauﾛ1NﾗhBUd2BﾂｦﾄiﾔﾆﾂﾇKSﾃaﾘﾒﾓQﾗrﾒoﾘﾅnｳﾘbQｳQJﾆLJ5HSE",
+    authority="soraQﾌﾛﾇ5ﾊ1r8LﾋNyZﾎtヰEﾈﾀﾜヰﾍﾚﾜｹｸ3kDNBﾏﾊ3wﾘﾘpﾄﾈﾆBAﾜEbtﾔﾐDTﾗpnｳ3ｴDSWJ6B3",
     private_key="subscriber-private-key-hex",
     subscription_id="sub-001",
     plan_id="aws_compute#commerce",
@@ -1198,6 +1199,7 @@ billing_auth = ToriiCanonicalRequestAuth(
     network_id=NetworkId.parse(os.environ["IROHA_NETWORK_ID"]).literal,
     account_id=os.environ["IROHA_ACCOUNT_ID"],
     signer=external_request_signer,
+    public_key=external_request_signer_public_key,
 )
 checkpoint = os.environ["SORAFS_BILLING_CHECKPOINT_HEX"]
 statements = client.list_sorafs_billing_statements(
@@ -1340,7 +1342,7 @@ print(order_outcome["status"], pdp_outcome["code"])
 # Account listings (collection queries; see "Collection queries" above)
 from iroha_python import F
 
-account = "sorauﾛ1NcMBm2dﾌBokヱDﾑﾅekAbｶﾍﾜﾇﾐMFｽヱﾋZﾘ2u4WGUMMS63EY6"
+account = "soraQｹﾔｹﾕｱｲﾙS1ﾂｶﾆﾁﾆｳrSX7ｾｿﾖAmSjﾉﾇDCﾇﾁﾉﾃｺyvﾋmﾕﾙ5TyﾘRBﾜﾎﾁﾁkt46RUEUMVMBD"
 assets = client.accounts.assets(account).list(filter=F.asset_alias == "xor#wonderland", limit=10)
 # History is newest first; a page may hold fewer rows than `limit` while next_cursor continues.
 txs = client.accounts.transactions(account).list(filter=F.result_ok == True, limit=5)
@@ -1414,6 +1416,7 @@ auth = ToriiCanonicalRequestAuth(
     network_id=NetworkId.parse(os.environ["IROHA_NETWORK_ID"]).literal,
     account_id="merchant@paynet",
     signer=wallet_key.sign,
+    public_key=wallet_key.public_key,
 )
 
 quote = client.create_vpn_quote(
@@ -1469,7 +1472,7 @@ config = TransactionConfig(
     network_id=NetworkId.parse(
         "hash:A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5#95D7"
     ),
-    authority="sorauﾛ1NcMBm2dﾌBokヱDﾑﾅekAbｶﾍﾜﾇﾐMFｽヱﾋZﾘ2u4WGUMMS63EY6",
+    authority="soraQｹﾔｹﾕｱｲﾙS1ﾂｶﾆﾁﾆｳrSX7ｾｿﾖAmSjﾉﾇDCﾇﾁﾉﾃｺyvﾋmﾕﾙ5TyﾘRBﾜﾎﾁﾁkt46RUEUMVMBD",
     fee_payment=authority_fee_payment(charge_limits=[]),
     ttl_ms=120_000,
 )
@@ -1480,7 +1483,7 @@ client = ToriiClient(
 )
 draft = TransactionDraft(config)
 draft.register_domain("wonderland") \
-     .register_account("sorauﾛ1NcMBm2dﾌBokヱDﾑﾅekAbｶﾍﾜﾇﾐMFｽヱﾋZﾘ2u4WGUMMS63EY6", metadata={"role": "admin"}) \
+     .register_account("soraQｹﾔｹﾕｱｲﾙS1ﾂｶﾆﾁﾆｳrSX7ｾｿﾖAmSjﾉﾇDCﾇﾁﾉﾃｺyvﾋmﾕﾙ5TyﾘRBﾜﾎﾁﾁkt46RUEUMVMBD", metadata={"role": "admin"}) \
      .register_asset_definition(
         "62Fk4FPcMuLvW5QjDGNF2a4jAmjM",
         owning_domain="wonderland",
@@ -1492,7 +1495,7 @@ draft.register_domain("wonderland") \
      ) \
      .mint_asset_quantity(
         # Balance buckets are `<base58-definition-id>#<i105-account-id>[#dataspace:<id>]`.
-        "62Fk4FPcMuLvW5QjDGNF2a4jAmjM#sorauﾛ1NcMBm2dﾌBokヱDﾑﾅekAbｶﾍﾜﾇﾐMFｽヱﾋZﾘ2u4WGUMMS63EY6",
+        "62Fk4FPcMuLvW5QjDGNF2a4jAmjM#soraQｹﾔｹﾕｱｲﾙS1ﾂｶﾆﾁﾆｳrSX7ｾｿﾖAmSjﾉﾇDCﾇﾁﾉﾃｺyvﾋmﾕﾙ5TyﾘRBﾜﾎﾁﾁkt46RUEUMVMBD",
         10,
      )
 
@@ -1592,7 +1595,7 @@ atomically with the accepted application result. The low-level
 inputs with exact committed-query response bytes for offline consumers. Both
 helpers authenticate rejected results; check `result_ok` before treating an
 operation as successful. Header signatures alone do not authenticate outputs.
-The ABI-33 native call returns projection JSON and checkpoint bytes separately.
+The ABI-34 native call returns projection JSON and checkpoint bytes separately.
 An authenticated contract rejection includes a nullable `message` from the
 contract's static error catalog, preserving its exact Unicode text and spacing.
 
@@ -1678,9 +1681,11 @@ envelope, quote = TransactionDraft(config).register_domain("payments").quote_and
 )
 ```
 
-`quote_and_sign` calls account-signed `POST /v1/fees/quote`, verifies that the
-returned intent retained the payer, exact program/revision, and gas bound, and
-replaces only the charge maxima. Use
+`quote_and_sign` calls account-signed `POST /v1/fees/quote` with the signer's
+single-key `authority_witness` (the fee basis counts the witness bytes the
+signed transaction carries), verifies that the returned intent retained the
+payer, exact program/revision, and gas bound, and replaces only the charge
+maxima. Use
 `client.get_fee_sponsor_program(program_id, canonical_auth=auth)` to inspect the
 exact lifecycle record before constructing a sponsored draft. Metadata keys
 named `fee_sponsor`, `gas_asset_id`, or `gas_limit` are retired and rejected;
@@ -1690,13 +1695,13 @@ Apply metadata updates or transfer ownership without dropping to raw Norito:
 
 ```python
 draft.set_account_key_value("nickname", "Queen Alice")
-draft.transfer_domain("wonderland", destination="sorauﾛ1NﾗhBUd2BﾂｦﾄiﾔﾆﾂﾇKSﾃaﾘﾒﾓQﾗrﾒoﾘﾅnｳﾘbQｳQJﾆLJ5HSE")
-draft.transfer_asset_definition("62Fk4FPcMuLvW5QjDGNF2a4jAmjM", destination="sorauﾛ1NﾗhBUd2BﾂｦﾄiﾔﾆﾂﾇKSﾃaﾘﾒﾓQﾗrﾒoﾘﾅnｳﾘbQｳQJﾆLJ5HSE")
-draft.transfer_nft("nft#dataspace", destination="sorauﾛ1NﾗhBUd2BﾂｦﾄiﾔﾆﾂﾇKSﾃaﾘﾒﾓQﾗrﾒoﾘﾅnｳﾘbQｳQJﾆLJ5HSE")
+draft.transfer_domain("wonderland", destination="soraQﾌﾛﾇ5ﾊ1r8LﾋNyZﾎtヰEﾈﾀﾜヰﾍﾚﾜｹｸ3kDNBﾏﾊ3wﾘﾘpﾄﾈﾆBAﾜEbtﾔﾐDTﾗpnｳ3ｴDSWJ6B3")
+draft.transfer_asset_definition("62Fk4FPcMuLvW5QjDGNF2a4jAmjM", destination="soraQﾌﾛﾇ5ﾊ1r8LﾋNyZﾎtヰEﾈﾀﾜヰﾍﾚﾜｹｸ3kDNBﾏﾊ3wﾘﾘpﾄﾈﾆBAﾜEbtﾔﾐDTﾗpnｳ3ｴDSWJ6B3")
+draft.transfer_nft("nft#dataspace", destination="soraQﾌﾛﾇ5ﾊ1r8LﾋNyZﾎtヰEﾈﾀﾜヰﾍﾚﾜｹｸ3kDNBﾏﾊ3wﾘﾘpﾄﾈﾆBAﾜEbtﾔﾐDTﾗpnｳ3ｴDSWJ6B3")
 draft.transfer_rwa(
     "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef$commodities",
     quantity="2.5",
-    destination="sorauﾛ1NﾗhBUd2BﾂｦﾄiﾔﾆﾂﾇKSﾃaﾘﾒﾓQﾗrﾒoﾘﾅnｳﾘbQｳQJﾆLJ5HSE",
+    destination="soraQﾌﾛﾇ5ﾊ1r8LﾋNyZﾎtヰEﾈﾀﾜヰﾍﾚﾜｹｸ3kDNBﾏﾊ3wﾘﾘpﾄﾈﾆBAﾜEbtﾔﾐDTﾗpnｳ3ｴDSWJ6B3",
 )
 ```
 
@@ -1790,8 +1795,8 @@ governance = RepoGovernance(
 
 draft.repo_initiate(
     agreement_id="daily_repo",
-    initiator="sorauﾛ1NcMBm2dﾌBokヱDﾑﾅekAbｶﾍﾜﾇﾐMFｽヱﾋZﾘ2u4WGUMMS63EY6",
-    counterparty="sorauﾛ1NﾗhBUd2BﾂｦﾄiﾔﾆﾂﾇKSﾃaﾘﾒﾓQﾗrﾒoﾘﾅnｳﾘbQｳQJﾆLJ5HSE",
+    initiator="soraQｹﾔｹﾕｱｲﾙS1ﾂｶﾆﾁﾆｳrSX7ｾｿﾖAmSjﾉﾇDCﾇﾁﾉﾃｺyvﾋmﾕﾙ5TyﾘRBﾜﾎﾁﾁkt46RUEUMVMBD",
+    counterparty="soraQﾌﾛﾇ5ﾊ1r8LﾋNyZﾎtヰEﾈﾀﾜヰﾍﾚﾜｹｸ3kDNBﾏﾊ3wﾘﾘpﾄﾈﾆBAﾜEbtﾔﾐDTﾗpnｳ3ｴDSWJ6B3",
     cash_leg=cash,
     collateral_leg=collateral,
     rate_bps=250,
@@ -1845,15 +1850,15 @@ from iroha_python import (
 delivery_leg = SettlementLeg(
     asset_definition_id="<bond_asset_definition_base58>",
     quantity="10",
-    from_account="sorauﾛ1NcMBm2dﾌBokヱDﾑﾅekAbｶﾍﾜﾇﾐMFｽヱﾋZﾘ2u4WGUMMS63EY6",
-    to_account="sorauﾛ1NﾗhBUd2BﾂｦﾄiﾔﾆﾂﾇKSﾃaﾘﾒﾓQﾗrﾒoﾘﾅnｳﾘbQｳQJﾆLJ5HSE",
+    from_account="soraQｹﾔｹﾕｱｲﾙS1ﾂｶﾆﾁﾆｳrSX7ｾｿﾖAmSjﾉﾇDCﾇﾁﾉﾃｺyvﾋmﾕﾙ5TyﾘRBﾜﾎﾁﾁkt46RUEUMVMBD",
+    to_account="soraQﾌﾛﾇ5ﾊ1r8LﾋNyZﾎtヰEﾈﾀﾜヰﾍﾚﾜｹｸ3kDNBﾏﾊ3wﾘﾘpﾄﾈﾆBAﾜEbtﾔﾐDTﾗpnｳ3ｴDSWJ6B3",
     metadata={"isin": "ABC123"},
 )
 payment_leg = SettlementLeg(
     asset_definition_id="<cash_asset_definition_base58>",
     quantity="1000",
-    from_account="sorauﾛ1NﾗhBUd2BﾂｦﾄiﾔﾆﾂﾇKSﾃaﾘﾒﾓQﾗrﾒoﾘﾅnｳﾘbQｳQJﾆLJ5HSE",
-    to_account="sorauﾛ1NcMBm2dﾌBokヱDﾑﾅekAbｶﾍﾜﾇﾐMFｽヱﾋZﾘ2u4WGUMMS63EY6",
+    from_account="soraQﾌﾛﾇ5ﾊ1r8LﾋNyZﾎtヰEﾈﾀﾜヰﾍﾚﾜｹｸ3kDNBﾏﾊ3wﾘﾘpﾄﾈﾆBAﾜEbtﾔﾐDTﾗpnｳ3ｴDSWJ6B3",
+    to_account="soraQｹﾔｹﾕｱｲﾙS1ﾂｶﾆﾁﾆｳrSX7ｾｿﾖAmSjﾉﾇDCﾇﾁﾉﾃｺyvﾋmﾕﾙ5TyﾘRBﾜﾎﾁﾁkt46RUEUMVMBD",
 )
 plan = SettlementPlan(
     order=SettlementExecutionOrder.PAYMENT_THEN_DELIVERY,
@@ -1871,8 +1876,8 @@ draft.settlement_dvp(
 counter_leg = SettlementLeg(
     asset_definition_id="<counter_asset_definition_base58>",
     quantity="900",
-    from_account="sorauﾛ1NﾗhBUd2BﾂｦﾄiﾔﾆﾂﾇKSﾃaﾘﾒﾓQﾗrﾒoﾘﾅnｳﾘbQｳQJﾆLJ5HSE",
-    to_account="sorauﾛ1NcMBm2dﾌBokヱDﾑﾅekAbｶﾍﾜﾇﾐMFｽヱﾋZﾘ2u4WGUMMS63EY6",
+    from_account="soraQﾌﾛﾇ5ﾊ1r8LﾋNyZﾎtヰEﾈﾀﾜヰﾍﾚﾜｹｸ3kDNBﾏﾊ3wﾘﾘpﾄﾈﾆBAﾜEbtﾔﾐDTﾗpnｳ3ｴDSWJ6B3",
+    to_account="soraQｹﾔｹﾕｱｲﾙS1ﾂｶﾆﾁﾆｳrSX7ｾｿﾖAmSjﾉﾇDCﾇﾁﾉﾃｺyvﾋmﾕﾙ5TyﾘRBﾜﾎﾁﾁkt46RUEUMVMBD",
 )
 draft.settlement_pvp(
     settlement_id=f"trade_pvp${payment_leg.from_account}",
@@ -2052,7 +2057,7 @@ preimage = build_connect_approve_preimage(
     app_public_key=preview.app_key_pair.public_key,
     nonce=preview.nonce,
     wallet_ciphertext=wallet_ct,
-    account_id="sorauﾛ1NﾗhBUd2BﾂｦﾄiﾔﾆﾂﾇKSﾃaﾘﾒﾓQﾗrﾒoﾘﾅnｳﾘbQｳQJﾆLJ5HSE",
+    account_id="soraQﾌﾛﾇ5ﾊ1r8LﾋNyZﾎtヰEﾈﾀﾜヰﾍﾚﾜｹｸ3kDNBﾏﾊ3wﾘﾘpﾄﾈﾆBAﾜEbtﾔﾐDTﾗpnｳ3ｴDSWJ6B3",
     permissions=ConnectPermissions(methods=["SIGN_REQUEST_TX"], events=[]),
     proof=ConnectSignInProof(
         domain="example.org",
@@ -2147,6 +2152,7 @@ canonical_auth = ToriiCanonicalRequestAuth(
     network_id=exact_network_id,
     account_id=canonical_i105_account_id,
     signer=wallet.sign,
+    public_key=wallet.public_key,
 )
 
 client.set_protected_namespaces(["apps", "system"])
@@ -2221,6 +2227,7 @@ canonical_auth = ToriiCanonicalRequestAuth(
     network_id=exact_network_id,
     account_id=canonical_i105_account_id,
     signer=wallet.sign,
+    public_key=wallet.public_key,
 )
 
 # ABI policy and change-set counters advertised by the node
@@ -2472,7 +2479,7 @@ for record in manifests.items:
 # immutable LocalSigningContext and matching canonical_request_auth configured.
 publish_draft = client.publish_space_directory_manifest(
     {
-        "authority": "sorauﾛ1NcMBm2dﾌBokヱDﾑﾅekAbｶﾍﾜﾇﾐMFｽヱﾋZﾘ2u4WGUMMS63EY6",
+        "authority": "soraQｹﾔｹﾕｱｲﾙS1ﾂｶﾆﾁﾆｳrSX7ｾｿﾖAmSjﾉﾇDCﾇﾁﾉﾃｺyvﾋmﾕﾙ5TyﾘRBﾜﾎﾁﾁkt46RUEUMVMBD",
         # Exact AssetPermissionManifest JSON: numeric version 1, mandatory
         # issued_ms/activation_epoch, and omitted (never null) optional fields.
         "manifest": manifest_payload,
@@ -2481,7 +2488,7 @@ publish_draft = client.publish_space_directory_manifest(
 )
 revoke_draft = client.revoke_space_directory_manifest(
     {
-        "authority": "sorauﾛ1NcMBm2dﾌBokヱDﾑﾅekAbｶﾍﾜﾇﾐMFｽヱﾋZﾘ2u4WGUMMS63EY6",
+        "authority": "soraQｹﾔｹﾕｱｲﾙS1ﾂｶﾆﾁﾆｳrSX7ｾｿﾖAmSjﾉﾇDCﾇﾁﾉﾃｺyvﾋmﾕﾙ5TyﾘRBﾜﾎﾁﾁkt46RUEUMVMBD",
         "uaid": uaid_literal,
         "dataspace": 11,
         "revoked_epoch": 9216,
@@ -2506,10 +2513,10 @@ trigger_id = "hourly-reward"
 # 1) Build the instruction with the high-level helper.
 register = Instruction.register_time_trigger(
     trigger_id=trigger_id,
-    authority="sorauﾛ1NcMBm2dﾌBokヱDﾑﾅekAbｶﾍﾜﾇﾐMFｽヱﾋZﾘ2u4WGUMMS63EY6",
+    authority="soraQｹﾔｹﾕｱｲﾙS1ﾂｶﾆﾁﾆｳrSX7ｾｿﾖAmSjﾉﾇDCﾇﾁﾉﾃｺyvﾋmﾕﾙ5TyﾘRBﾜﾎﾁﾁkt46RUEUMVMBD",
     action=Instruction.mint_asset(
         asset_id="<base58-asset-definition-id>#<i105-account-id>",
-        account_id="sorauﾛ1NﾗhBUd2BﾂｦﾄiﾔﾆﾂﾇKSﾃaﾘﾒﾓQﾗrﾒoﾘﾅnｳﾘbQｳQJﾆLJ5HSE",
+        account_id="soraQﾌﾛﾇ5ﾊ1r8LﾋNyZﾎtヰEﾈﾀﾜヰﾍﾚﾜｹｸ3kDNBﾏﾊ3wﾘﾘpﾄﾈﾆBAﾜEbtﾔﾐDTﾗpnｳ3ｴDSWJ6B3",
         value=1,
     ),
     interval_ms=3_600_000,
@@ -2521,7 +2528,7 @@ envelope, status = client.build_and_submit_transaction(
     network_id=NetworkId.parse(
         "hash:A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5#95D7"
     ),
-    authority="sorauﾛ1NcMBm2dﾌBokヱDﾑﾅekAbｶﾍﾜﾇﾐMFｽヱﾋZﾘ2u4WGUMMS63EY6",
+    authority="soraQｹﾔｹﾕｱｲﾙS1ﾂｶﾆﾁﾆｳrSX7ｾｿﾖAmSjﾉﾇDCﾇﾁﾉﾃｺyvﾋmﾕﾙ5TyﾘRBﾜﾎﾁﾁkt46RUEUMVMBD",
     private_key=bytes.fromhex("11" * 32),
     fee_payment=authority_fee_payment(charge_limits=[]),
     instructions=[register],
@@ -2583,7 +2590,7 @@ Connect frame encoding and crypto helpers require the compiled
 `iroha-native` wheel from `../iroha_native` before running tests that exercise Connect payloads.
 
 From the repository root, the SoraFS V1 native parity lane uses exact Python
-3.12 and rebuilds the ABI-33 extension from the current clean source revision:
+3.12 and rebuilds the ABI-34 extension from the current clean source revision:
 
 ```bash
 SORAFS_PYTHON_SDK_PYTHON_BIN=/path/to/python3.12 \
@@ -2763,7 +2770,7 @@ The workflow now:
 
 1. Builds exactly one wheel candidate with `python -m build` and seals and structurally preflights it before installation.
 2. Installs the wheel into a fresh virtualenv, authenticates the complete installed package and native-extension provenance against that seal, and rejects path or file aliases.
-3. Requires the installed native extension to expose bridge ABI 33 and a non-empty compiled-profile catalog accepted by its native validator, then runs the Norito RPC parity suite.
+3. Requires the installed native extension to expose bridge ABI 34 and a non-empty compiled-profile catalog accepted by its native validator, then runs the Norito RPC parity suite.
 4. Runs `twine check` followed by a `twine upload --dry-run` call so PyPI metadata and credentials are validated ahead of time.
 
 The smoke harness accepts no signing, provenance, key, or manifest-output

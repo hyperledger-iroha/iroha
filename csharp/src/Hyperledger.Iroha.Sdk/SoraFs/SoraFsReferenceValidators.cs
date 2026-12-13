@@ -214,7 +214,7 @@ public static class SoraFsReferenceValidators
     /// <summary>
     /// Exact bridge ABI required for the V1 SoraFS reference entrypoints.
     /// </summary>
-    public const uint RequiredBridgeAbiVersion = 33;
+    public const uint RequiredBridgeAbiVersion = 34;
 
     /// <summary>
     /// Bridge error code reserved for SoraFS reference operations.
@@ -296,7 +296,7 @@ public static class SoraFsReferenceValidators
     };
 
     /// <summary>
-    /// Reports whether the current native bridge exposes the complete ABI-33
+    /// Reports whether the current native bridge exposes the complete ABI-34
     /// governance and appeal-finance reference surface.
     /// </summary>
     public static bool IsAvailable()

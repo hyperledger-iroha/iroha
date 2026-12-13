@@ -133,7 +133,7 @@ impl ResolvedIvmProfile {
     /// The interface profile, the frozen baseline, keeps its original admission rule: it is not
     /// looked up in the selection, exactly as the anchor admitted it. C10's own ABI V1 surface
     /// uses the same version number and requires its selected C10 host and governed service.
-    // TODO: binding the interface profile to its frozen catalog definition (`d50c38a8…`) instead
+    // TODO: binding the interface profile to its frozen catalog definition (`2bbf19c2…`) instead
     // of this implicit case changes admission for a root whose selection drops that definition;
     // it is left to the governed retirement plan of the baseline.
     pub(crate) fn is_implicit(&self) -> bool {
@@ -283,7 +283,7 @@ mod tests {
         );
         assert_eq!(
             hex::encode(interface.definition_id().0),
-            "d50c38a8d0d0a229f54a43f9f7568fd45561774cb58f40668eb703ae79611b99",
+            "2bbf19c2da8be6ff3ccc8ef7a275dc35b5be40684abd5efa03f5fee5e693ad05",
             "the interface profile is the installed baseline host profile"
         );
         assert!(interface.is_implicit());

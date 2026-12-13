@@ -152,7 +152,7 @@ fn exercise(network: &Network, output: &Path, evidence: &[u8]) -> Result<Certifi
             // Hold the chain at the activated cut while every seat publishes. The stopped
             // daemon authenticates these claims against the signed successor below.
             let deadline = Instant::now() + Duration::from_secs(180);
-            for peer in network.validators() {
+            for (seat, peer) in network.validators().iter().enumerate() {
                 let snapshots = peer.kura_store_dir().join("snapshot");
                 while published_snapshot_height(&snapshots)? != Some(cutover) {
                     ensure!(
@@ -161,6 +161,11 @@ fn exercise(network: &Network, output: &Path, evidence: &[u8]) -> Result<Certifi
                     );
                     std::thread::sleep(Duration::from_millis(200));
                 }
+                replay::retain_generation(
+                    &snapshots,
+                    &output.join(format!("keyed-seat-{seat}")),
+                    cutover,
+                )?;
             }
             let height = cutover + 1;
             harness::carry_to_height(network, &client, height, "certified snapshot successor")?;
@@ -326,17 +331,26 @@ fn check_stopped(
             continue;
         };
         let check = |name: &str| -> Result<()> {
-            // Disable restoration explicitly for the independent cold control.
-            // The ordinary snapshot diagnostic keeps the original node configuration.
-            let cold_config;
-            let path = if name == "cold" {
-                cold_config = tempfile::NamedTempFile::new_in(directory)?;
+            // Pin the snapshot control to the retained cut. Only the path changes,
+            // leaving this validator's verification key and resource limits intact.
+            let replay_config;
+            let path = if name != "storage" {
+                replay_config = tempfile::NamedTempFile::new_in(directory)?;
                 let base = toml::Value::String(config.display().to_string());
+                let setting = if name == "cold" {
+                    "mode = \"disabled\"".to_owned()
+                } else {
+                    let saved = output.join(format!("keyed-seat-{seat}")).canonicalize()?;
+                    format!(
+                        "store_dir = {}",
+                        toml::Value::String(saved.display().to_string())
+                    )
+                };
                 fs::write(
-                    cold_config.path(),
-                    format!("extends = [{base}]\n[snapshot]\nmode = \"disabled\"\n"),
+                    replay_config.path(),
+                    format!("extends = [{base}]\n[snapshot]\n{setting}\n"),
                 )?;
-                cold_config.path()
+                replay_config.path()
             } else {
                 config.as_path()
             };
@@ -453,6 +467,11 @@ fn main() -> Result<()> {
         .collect();
     runtime.block_on(network.shutdown());
     let diagnostics = check_stopped(&network, output, result.as_ref().ok(), &mut exits);
+    if let (Err(exercise), Err(stopped)) = (&result, &diagnostics) {
+        return Err(eyre!(
+            "governed exercise failed ({exercise}). Stopped diagnostics failed ({stopped})"
+        ));
+    }
     result?;
     diagnostics
 }

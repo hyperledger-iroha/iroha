@@ -95,7 +95,7 @@ impl ValidQueryRequest {
         live_query_store: &LiveQueryStoreHandle,
         state: &impl StateReadOnly,
         authority: &AccountId,
-    ) -> Result<QueryResponse, Error> {
+    ) -> Result<QueryResponse, QueryAttemptError> {
         self.execute_stored_and_bind_revalidation(live_query_store, state, authority, None, None)
     }
     /// Execute a validated query request with an optional state handle for
@@ -111,7 +111,7 @@ impl ValidQueryRequest {
         state: &impl StateReadOnly,
         authority: &AccountId,
         replay_state: &Weak<State>,
-    ) -> Result<QueryResponse, Error> {
+    ) -> Result<QueryResponse, QueryAttemptError> {
         self.execute_stored_and_bind_revalidation(
             live_query_store,
             state,
@@ -133,7 +133,7 @@ impl ValidQueryRequest {
         authority: &AccountId,
         replay_state: &Weak<State>,
         stored_start_budget: Option<u64>,
-    ) -> Result<QueryResponse, Error> {
+    ) -> Result<QueryResponse, QueryAttemptError> {
         self.execute_stored_and_bind_revalidation(
             live_query_store,
             state,
@@ -149,7 +149,7 @@ impl ValidQueryRequest {
         authority: &AccountId,
         replay_state: Option<&Weak<State>>,
         stored_start_budget: Option<u64>,
-    ) -> Result<QueryResponse, Error> {
+    ) -> Result<QueryResponse, QueryAttemptError> {
         if let Some(ordinary_limits) = self.limits.ordinary_execution_limits {
             ordinary_memory::ensure_request_admitted(
                 &self.request,
@@ -183,7 +183,7 @@ impl ValidQueryRequest {
                 live_query_store.bind_revalidation_request(cursor, authority, archive)
         {
             live_query_store.drop_query(&cursor.query);
-            return Err(error);
+            return Err(error.into());
         }
         Ok(response)
     }
@@ -195,13 +195,11 @@ impl ValidQueryRequest {
         authority: &AccountId,
         replay_state: Option<&Weak<State>>,
         stored_start_budget: Option<u64>,
-    ) -> Result<QueryResponse, Error> {
+    ) -> Result<QueryResponse, QueryAttemptError> {
         let Self { request, limits } = self;
         match request {
             QueryRequest::Singular(singular_query) => {
-                let output = singular_query
-                    .execute(state)
-                    .map_err(query_transport_error)?;
+                let output = singular_query.execute(state)?;
                 Ok(QueryResponse::Singular(output))
             }
             QueryRequest::Start(iter_query) => {
@@ -233,8 +231,7 @@ impl ValidQueryRequest {
                                 limits,
                                 ordinary_memory::OrdinaryCursorMode::Stored,
                                 state,
-                            )
-                            .map_err(query_transport_error)?;
+                            )?;
                             let output = handle_iter_start_stored_replayable(
                                 iter,
                                 sel,
@@ -515,8 +512,7 @@ impl ValidQueryRequest {
                                         limits,
                                         ordinary_memory::OrdinaryCursorMode::Stored,
                                         state,
-                                    )
-                                    .map_err(query_transport_error)?;
+                                    )?;
                                     let output = handle_iter_start_stored_replayable(
                                         iter,
                                         $sel,
@@ -545,7 +541,7 @@ impl ValidQueryRequest {
                             );
                             return Err(Error::Conversion(
                                 "failed to decode proof query payload".into(),
-                            ));
+                            ).into());
                         }
                         let concrete = decoder
                             .decode::<iroha_data_model::query::proof::prelude::FindProofRecords>(
@@ -558,8 +554,7 @@ impl ValidQueryRequest {
                             limits,
                             ordinary_memory::OrdinaryCursorMode::Stored,
                             state,
-                        )
-                        .map_err(query_transport_error)?;
+                        )?;
                         let output = handle_iter_start_stored_replayable(
                             iter,
                             sel,
@@ -798,10 +793,9 @@ impl ValidQueryRequest {
         live_query_store: &LiveQueryStoreHandle,
         state: &impl StateReadOnly,
         authority: &AccountId,
-    ) -> Result<QueryResponse, Error> {
+    ) -> Result<QueryResponse, QueryAttemptError> {
         self.execute_ephemeral_with_stats(live_query_store, state, authority, None)
             .map(|(response, _)| response)
-            .map_err(query_transport_error)
     }
     pub(crate) fn execute_ephemeral_with_stats(
         self,

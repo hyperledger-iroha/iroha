@@ -258,7 +258,7 @@ pub fn consensus_configuration_fingerprint(
     let metadata = signed_genesis_consensus_metadata(genesis)?;
     let parameters = explicit_genesis_chain_parameters(genesis, metadata.block_cadence_ms)?;
     let encoded = norito::encode_canonical(&(crate::sumeragi::PROTOCOL_VERSION, epoch, parameters))
-        .map_err(|error| error.to_string())?;
+        .map_err(GenesisReadError::from_encoding)?;
     Ok(Hash::new_from_chunks(&[
         b"iroha:native-config:v1",
         &encoded,

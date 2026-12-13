@@ -301,7 +301,7 @@ through a hash-only proof reference. Redesign an oversized envelope or explicitl
 document a parameter change rather than silently relaxing a limit.
 
 For a direct transaction-authority submission, each effective policy must reserve
-`max_action_bytes + 10,169 + 17,085 × max_signatures` transaction bytes. The
+`max_action_bytes + 10,205 + 11,884 × max_signatures` transaction bytes. The
 X.509 request and raw proof count toward the action. Its signed attachment and
 executable add 317 bytes to the fixed context. Private settlement uses its own
 projected continuation frame and the same signer allowance. Actual frames and
@@ -309,21 +309,20 @@ decompressed attachments remain subject to their separate limits. An explicit
 account binding that repeats the transaction authority consumes additional
 frame space outside this minimum reservation.
 
-The X.509 ownership projection hashes the complete wallet account within a
-2,048-byte message buffer. A sixteen-key ML-DSA-87 account alone occupies 83,279
-bytes in the fixture. The signed transport tests cover this worst-case carrier
-with proof-sized bytes. The fixed projection rejects that wallet before proving.
+The X.509 ownership projection hashes the fixed-width wallet account commitment.
+The transaction witness carries the multisig policy. The signed transport tests
+cover the largest supported signer encoding with proof-sized bytes.
 For an offline native proof with the maximum certificate, CRL and disclosure
-shape and sixteen signers whose ownership message fits, run
-`cargo test --locked --release -p iroha_core_privacy --lib native_maximum_proof_roundtrips_with_sixteen_ed25519_signers -- --ignored --nocapture`.
+shape and sixteen ML-DSA-87 signers, run
+`cargo test --locked --release -p iroha_core_privacy --lib native_maximum_proof_roundtrips_with_sixteen_mldsa87_signers -- --ignored --nocapture`.
 It derives the ordered intent before proving and verifies the decoded attachment
 against that intent. Consensus activation, resource qualification and network
 finality have separate gates. The four-validator policy test funds the local
 HTTP read of full transaction details with the same finite 24 MiB query phase
 as the X.509 network test. This leaves the signed byte limits unchanged.
 
-This changes consensus validation. At the default action cap and 16 signers,
-transaction caps from 9,983,052 through 9,983,368 bytes now fail. Check current,
+At the default action cap and 16 signers the transaction cap must be at least
+9,900,189 bytes. Check current,
 pending and snapshot undo policies at their original heights. A previously
 rejected proposal can also change its committed error message. Before adopting
 the change on a running root, follow the [governed upgrade rules](live_runtime_upgrades.md)

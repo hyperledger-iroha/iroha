@@ -106,7 +106,8 @@ fn next_payment(
     let mut fee = network.result.nexus_fee_receipt().unwrap().clone();
     fee.block_height = header.height().get();
     fee.source_id = *Hash::from(transaction.hash_as_entrypoint()).as_ref();
-    fee.schedule.tx_bytes_len = norito::canonical_frame_len(transaction.payload()).unwrap() as u64;
+    fee.schedule.tx_bytes_len =
+        iroha_data_model::transaction::fee_metered_bytes(&transaction).unwrap() as u64;
     network.result.set_nexus_fee_receipt(Some(fee));
     let mut builder = BlockBuilder::new(header);
     builder.push_transaction(transaction.clone());

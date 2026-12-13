@@ -11,7 +11,6 @@ import struct
 import sys
 import tempfile
 import unittest
-from unittest import mock
 from pathlib import Path
 from typing import Any, Callable
 
@@ -295,7 +294,7 @@ class PrivateSettlementLeakageAuditTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             account = (
-                "sorauﾛ1PｺfMﾇﾘｾﾄoﾂﾊﾔH7ZdﾘhﾚmAｸdnｳu1ｱﾄ1ｺﾋuSﾑﾀﾇﾐuHEB5DP"
+                "soraQｺK1ｽevヰhﾄヰKｱCﾀpFﾊsｾW3mヱSPJﾚqｦﾖｾB2ﾉｿWeﾔﾊhpﾒfQqﾓｷScｺｽｶdﾜﾖｽﾇﾂYQFBX1"
             )
             asset = "7ZepsJTHCVLKsrFFNZGSRGZgvBhv"
             manifest = root / "canaries.json"
@@ -343,7 +342,7 @@ class PrivateSettlementLeakageAuditTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             account = (
-                "sorauﾛ1PｺfMﾇﾘｾﾄoﾂﾊﾔH7ZdﾘhﾚmAｸdnｳu1ｱﾄ1ｺﾋuSﾑﾀﾇﾐuHEB5DP"
+                "soraQｺK1ｽevヰhﾄヰKｱCﾀpFﾊsｾW3mヱSPJﾚqｦﾖｾB2ﾉｿWeﾔﾊhpﾒfQqﾓｷScｺｽｶdﾜﾖｽﾇﾂYQFBX1"
             )
             manifest = root / "canaries.json"
             manifest.write_text(
@@ -357,13 +356,13 @@ class PrivateSettlementLeakageAuditTests(unittest.TestCase):
                 ),
                 encoding="utf-8",
             )
-            # The canonical I105 decoder needs the native wheel; this test fixes its
-            # output so it checks only the derived printable form and the scan.
-            canonical = bytes.fromhex("0002" + "a5" * 32)
-            with mock.patch.object(
-                MODULE, "_account_id_decoder", return_value=lambda value: canonical
-            ):
-                canaries = MODULE.load_canaries(manifest)
+            # The left canary is the 50-byte commitment of the first RFC 8032
+            # Ed25519 test vector's public key.
+            canonical = bytes.fromhex(
+                "0401e8e885793cf8f8c9b48b2c06414ccadc8ca9490abe2fad79"
+                "7c796e0104e177536156d6a62d923013882c2307bc486e10"
+            )
+            canaries = MODULE.load_canaries(manifest)
             by_encoding = {(item.name, item.encoding): item.value for item in canaries}
             self.assertEqual(
                 by_encoding[("account_id", "canonical_account_bytes")], canonical
@@ -411,12 +410,12 @@ class PrivateSettlementLeakageAuditTests(unittest.TestCase):
         values = (
             (
                 "account_id",
-                "sorauﾛ1PｺfMﾇﾘｾﾄoﾂﾊﾔH7ZdﾘhﾚmAｸdnｳu1ｱﾄ1ｺﾋuSﾑﾀﾇﾐuHEB5DP",
+                "soraQｺK1ｽevヰhﾄヰKｱCﾀpFﾊsｾW3mヱSPJﾚqｦﾖｾB2ﾉｿWeﾔﾊhpﾒfQqﾓｷScｺｽｶdﾜﾖｽﾇﾂYQFBX1",
                 "canonical_account_bytes",
             ),
             (
                 "account_id_variant_b",
-                "sorauﾛ1NﾑﾅpﾐTm5Yfﾕ3ｦSヰﾏBｶA5ｻﾔｽｱｼDkDｸkVZBｳﾈyｽﾜヰ9NA1NP",
+                "soraQｺGSﾜjﾐﾆｷQｼsLﾘKmﾚeUdｿｴﾉﾋﾁﾑﾆﾉﾂﾎR5EU9yﾁC6ｶNKdﾅUﾚﾘﾂunヱKwfxhﾌ8nJBLCRB",
                 "canonical_account_bytes",
             ),
             ("asset_id", "4Zust3cNxfvUrJRuFjSMmNXho9rF", "asset_uuid_bytes"),
@@ -999,6 +998,33 @@ class SettlementStateStructureTests(unittest.TestCase):
         self.assertEqual(report["generations_compared"], 1)
         self.assertEqual(report["rows_compared"], 8)
 
+    def test_single_key_private_note_fields_are_explicit_in_receipt_and_barrier(self) -> None:
+        world = _sample_world()
+        receipt = next(iter(world["private_settlement_receipts"]["blocks"].values()))  # type: ignore[index]
+        locks = world["private_settlement_staged_locks"]["blocks"]  # type: ignore[index]
+        bundle = next(row for row in locks.values() if row["kind"] == "Bundle")
+        barrier = bundle["record"]["barrier"]
+        policies = (False, {}, {"version": 1, "threshold": 1, "members": []})
+        digests = (False, _SAMPLE_CANONICAL["hash_literal"])
+        for name, row, field, expected, substitutions in (
+            ("receipt", receipt["manifest"], "sponsor_policy", None, policies),
+            ("barrier", barrier["manifest"], "sponsor_policy", None, policies),
+            ("receipt", receipt["legs"][0]["delta"], "account_batch_digest", None, digests),
+            ("barrier", barrier["deltas"][0], "account_batch_digest", None, digests),
+            ("bundle", bundle["record"], "pinned_locks", [], (None, ["escrow"])),
+        ):
+            with self.subTest(record=name, field=field):
+                row[field] = expected
+                self.assertTrue(self.compare(world, world)["passed"])
+                del row[field]
+                with self.assertRaisesRegex(MODULE.AuditInputError, "does not hold exactly its fields"):
+                    self.compare(world, world)
+                for substitute in substitutions:
+                    row[field] = substitute
+                    with self.assertRaisesRegex(MODULE.AuditInputError, field):
+                        self.compare(world, world)
+                row[field] = expected
+
     def test_no_compared_generation_fails(self) -> None:
         report = MODULE.compare_settlement_state_structure(
             {"peer-000.json": []}, {"peer-000.json": []}
@@ -1107,12 +1133,14 @@ class SettlementStateStructureTests(unittest.TestCase):
         output["reference"]["extra"] = 1
         with self.assertRaisesRegex(MODULE.AuditInputError, "exactly its fields"):
             self.compare(_sample_world(), right)
-        locks = _sample_world()
-        locks["private_settlement_staged_locks"]["blocks"][  # type: ignore[index]
-            "00" * 40 + "07000000"
-        ] = {"kind": "Resource", "record": {}}
-        with self.assertRaisesRegex(MODULE.AuditInputError, "discriminant"):
-            self.compare(_sample_world(), locks)
+        for name, discriminant in (("AccountLock", 5), ("unknown", 7)):
+            with self.subTest(variant=name):
+                locks = _sample_world()
+                blocks = locks["private_settlement_staged_locks"]["blocks"]  # type: ignore[index]
+                resource = next(row for row in blocks.values() if row["kind"] == "Resource")
+                blocks["00" * 40 + struct.pack("<I", discriminant).hex() + "CD" * 32] = resource
+                with self.assertRaisesRegex(MODULE.AuditInputError, "discriminant"):
+                    self.compare(locks, locks)
 
 
 
@@ -1131,7 +1159,7 @@ def _field(body: bytes) -> bytes:
 
 
 def _transaction(signature: int = 4, instructions: int = 20, fill: bytes = b"x") -> list[bytes]:
-    """The three field bodies of a schema-valid external `SignedTransaction`."""
+    """Synthetic framing of an external transaction with an opaque Ed25519 witness."""
 
     payload = [
         fill * 5,  # domain
@@ -1144,7 +1172,7 @@ def _transaction(signature: int = 4, instructions: int = 20, fill: bytes = b"x")
         bytes(8),  # metadata
         b"\x00",  # attachments: None
     ]
-    return [_field(fill * signature), b"".join(_field(body) for body in payload), b"\x00"]
+    return [_field(fill * signature), b"".join(_field(body) for body in payload), b"\x00", fill * 50]
 
 
 def _transaction_bytes(fields: list[bytes]) -> int:
@@ -1224,11 +1252,25 @@ class CarrierShapeTests(unittest.TestCase):
         )
         report = MODULE.compare_carrier_shape(record, record, left_wire, right_wire)
         self.assertTrue(report["passed"], report)
-        self.assertEqual(left_wire["transactions"][0]["field_bytes"], [9, 95, 1])
+        self.assertEqual(left_wire["transactions"][0]["field_bytes"], [9, 95, 1, 50])
         self.assertEqual(
             left_wire["transactions"][0]["nested_field_bytes"],
-            [[8], [5, 6, 8, 40, 10, 1, 7, 8, 1], [0]],
+            [[8], [5, 6, 8, 40, 10, 1, 7, 8, 1], [0], []],
         )
+
+    def test_signed_pool_frames_include_the_authority_witness(self) -> None:
+        fixtures = ROOT / "crates/iroha_data_model/tests/fixtures"
+        for operation in ("activate_pool", "rotate_pool_policy"):
+            with self.subTest(operation=operation):
+                wire = (fixtures / f"private_settlement_{operation}_v1_signed_transaction.bin").read_bytes()
+                self.assertEqual(wire[0], 1)
+                # The external entrypoint carries the transaction body without
+                # the standalone signed transaction's version byte.
+                lengths = MODULE._carrier_layout_shape(
+                    wire, 1, len(wire), MODULE.CARRIER_TRANSACTION_LAYOUT, "transaction"
+                )
+                self.assertEqual(len(lengths), 4)
+                self.assertEqual(lengths[2:], [1, 50])
 
     def test_equally_malformed_records_are_refused(self) -> None:
         # The reviewer's case: JSON `true` as the version, no bundle and an unexpected field,
@@ -1258,15 +1300,17 @@ class CarrierShapeTests(unittest.TestCase):
             return b"".join(_field(item) for item in changed)
 
         cases = {
-            "signature body": [b"\xff", valid[1], valid[2]],
+            "signature body": [b"\xff", *valid[1:]],
             "eight payload fields": [
-                valid[0], b"".join(_field(item) for item in bodies[:8]), valid[2]
+                valid[0], b"".join(_field(item) for item in bodies[:8]), *valid[2:]
             ],
-            "seven-byte creation time": [valid[0], payload(2, bytes(7)), valid[2]],
-            "option tag": [valid[0], payload(5, b"\x02"), valid[2]],
-            "None with a body": [valid[0], valid[1], b"\x00\x00"],
-            "short time to live": [valid[0], payload(4, b"\x01" + _field(bytes(7))), valid[2]],
-            "missing multisig field": [valid[0], valid[1]],
+            "seven-byte creation time": [valid[0], payload(2, bytes(7)), *valid[2:]],
+            "option tag": [valid[0], payload(5, b"\x02"), *valid[2:]],
+            "None with a body": [*valid[:2], b"\x00\x00", valid[3]],
+            "short time to live": [valid[0], payload(4, b"\x01" + _field(bytes(7))), *valid[2:]],
+            "missing multisig field": [*valid[:2], valid[3]],
+            "missing authority witness": valid[:3],
+            "extra authority witness": [*valid, valid[3]],
         }
         with tempfile.TemporaryDirectory() as temporary:
             for name, fields in cases.items():
@@ -1281,7 +1325,7 @@ class CarrierShapeTests(unittest.TestCase):
                         MODULE.carrier_block_wire_shape(wire)
 
     def test_recorded_size_disagreeing_with_the_wire_fails(self) -> None:
-        # Both records claim a 120-byte carrier transaction; both wires hold a shorter one.
+        # Both records claim 120 bytes while the wires hold a different length.
         record = _carrier_record(transaction_encoded_bytes=120)
         with tempfile.TemporaryDirectory() as temporary:
             left_wire, right_wire = self.wires(Path(temporary), [_transaction()], [_transaction()])

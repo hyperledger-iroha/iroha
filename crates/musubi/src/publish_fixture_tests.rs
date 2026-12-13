@@ -7,9 +7,9 @@ use iroha::{
         account::{MultisigMember, MultisigPolicy},
         block::BlockHeader,
         musubi::{
-            MUSUBI_MAX_ACCOUNT_ID_CANONICAL_BYTES_V1, MUSUBI_MAX_ARCHIVE_LOCATIONS_V1,
-            MUSUBI_MAX_LOCATION_PROVIDERS_V1, MUSUBI_REGISTRY_VERSION_V1, MusubiAbiBindingV1,
-            MusubiArchiveAvailabilityV1, MusubiArtifactGovernanceStateV1, MusubiArtifactTakedownV1,
+            MUSUBI_MAX_ARCHIVE_LOCATIONS_V1, MUSUBI_MAX_LOCATION_PROVIDERS_V1,
+            MUSUBI_REGISTRY_VERSION_V1, MusubiAbiBindingV1, MusubiArchiveAvailabilityV1,
+            MusubiArtifactGovernanceStateV1, MusubiArtifactTakedownV1,
             MusubiGovernanceActionDigestV1, MusubiKotodamaEditionV1, MusubiPackageIdV1,
             MusubiPackageScopeV1, MusubiPageRequestV1, MusubiProviderBundleVerificationApprovalV1,
             MusubiProviderBundleVerificationAttestationV1,
@@ -19,14 +19,14 @@ use iroha::{
             MusubiResolutionProofV1, MusubiResolverIndexQueryV1,
             MusubiSeedIngressReceiptApprovalV1, MusubiSeedIngressReceiptPayloadV1,
             MusubiStorageAvailabilityV1, MusubiVerificationLockV1, MusubiVersionV1,
-            musubi_provider_bundle_attestation_set_digest_v1, validate_musubi_account_id_v1,
+            musubi_provider_bundle_attestation_set_digest_v1,
         },
         proof::{ProofAttachment, ProofBox, VerifyingKeyId},
         sorafs::pin_registry::{
             ChunkerProfileHandle, ManifestRootCid, ProviderIngestCompletionAuthorityV1,
             ProviderIngestCompletionSignerPolicyV1, ProviderIngestFinalizedAnchorV1,
         },
-        transaction::{FeePaymentIntent, TransactionBuilder},
+        transaction::{FeePaymentIntent, TransactionBuilder, signed::TransactionSignatureError},
     },
 };
 use iroha_model_base::topology::DataSpaceId;
@@ -829,24 +829,236 @@ fn compact_release_envelope_authority_witness_is_the_bound_witness_of_the_publis
         witness.single_public_key(),
         Ok(publisher_keypair.public_key().clone())
     );
-
-    let member =
-        KeyPair::try_from_seed(vec![0xA1; 32], Algorithm::Ed25519).expect("multisig fixture key");
-    let policy = MultisigPolicy::new(
-        1,
-        vec![MultisigMember::new(member.public_key().clone(), 1).expect("multisig member")],
-    )
-    .expect("one-of-one multisig policy");
-    request.publisher = AccountId::new_multisig(policy.clone());
-    let witness = envelope
-        .authority_witness(&request)
-        .expect("multisig publisher witness");
-    assert!(witness.binds(&request.publisher));
-    let controller = iroha::data_model::account::AccountController::Multisig(policy);
+    // The envelope keeps the witness byte for byte as the transaction carries it.
     assert_eq!(
-        witness,
-        AuthorityWitnessRef::try_from_controller(&controller).expect("policy witness")
+        envelope.authority_witness.encode(),
+        signed.carried_authority_witness().encode()
     );
+
+    // A multisig release carries the publisher's policy.
+    let (multisig_request, multisig_signed) = maximum_multisig_release_transaction(request.clone());
+    let multisig_envelope = PublicationReleaseSignedEnvelopeV1::try_from_signed_transaction(
+        &multisig_request,
+        &multisig_signed,
+    )
+    .expect("extract multisig release envelope");
+    let multisig_witness = multisig_envelope
+        .authority_witness(&multisig_request)
+        .expect("multisig publisher witness");
+    assert!(matches!(multisig_witness, AuthorityWitnessRef::Multisig(_)));
+    assert!(multisig_witness.binds(&multisig_request.publisher));
+    assert_eq!(
+        multisig_witness,
+        multisig_signed
+            .bound_authority_witness()
+            .expect("bound multisig release witness")
+            .view()
+    );
+
+    // Naming another publisher, the carried witness does not bind: nothing is read from the
+    // other publisher's ID instead.
+    request.publisher = multisig_request.publisher.clone();
+    assert!(matches!(
+        envelope.authority_witness(&request),
+        Err(PublicationError::InvalidEvidence {
+            phase: PublicationPhaseV1::ReleaseSubmission,
+            ..
+        })
+    ));
+    assert!(envelope.reconstruct_signed_transaction(&request).is_err());
+}
+fn ed25519_non_point() -> [u8; 32] {
+    (0_u8..=u8::MAX)
+        .map(|byte| [byte; 32])
+        .find(|bytes| {
+            iroha::crypto::validate_public_key_structure(Algorithm::Ed25519, bytes).is_ok()
+                && iroha::crypto::PublicKey::from_bytes(Algorithm::Ed25519, bytes).is_err()
+        })
+        .expect("some repeated byte is no Ed25519 point")
+}
+#[test]
+fn compact_release_envelope_decodes_only_referenced_policy_members() {
+    use iroha::data_model::{
+        account::{AuthorityWitnessMember, AuthorityWitnessPolicy},
+        transaction::signed::MultisigSignature,
+    };
+
+    let (mut request, _) = request();
+    let (_, signer) = account(20);
+    let valid = signer.public_key().to_bytes().1.to_vec();
+    let invalid = ed25519_non_point().to_vec();
+    let member = u16::from(valid > invalid);
+    let mut keys = [valid, invalid];
+    keys.sort();
+    let witness = AuthorityWitness::Multisig(AuthorityWitnessPolicy::new(
+        1,
+        1,
+        keys.into_iter()
+            .map(|key| AuthorityWitnessMember::new(Algorithm::Ed25519, key, 1))
+            .collect(),
+    ));
+    request.publisher = AccountId::from_id_bytes(witness.commitment_id_bytes().unwrap());
+    let mut builder = TransactionBuilder::new(
+        request.network_id(),
+        request.publisher.clone(),
+        FeePaymentIntent::authority(Vec::new(), None),
+    )
+    .with_instructions([request.publish_instruction()]);
+    builder.set_creation_time(std::time::Duration::from_millis(2_000));
+    let signature = SignatureOf::new(signer.private_key(), builder.payload());
+    let signed = builder
+        .with_multisig_signatures(MultisigSignatures::new(vec![MultisigSignature::new(
+            member,
+            signature.clone(),
+        )]))
+        .try_build_with_carried_witness(signature.into(), witness)
+        .expect("the commitment includes both keys, but only the signer must decode");
+    let mut envelope =
+        PublicationReleaseSignedEnvelopeV1::try_from_signed_transaction(&request, &signed)
+            .expect("the signer alone meets the threshold");
+    assert_eq!(
+        envelope.reconstruct_signed_transaction(&request).unwrap(),
+        signed
+    );
+
+    // The same witness still binds, but now the bundle names the undecodable member.
+    envelope.multisig_signatures.as_mut().unwrap().signatures[0].member = 1 - member;
+    assert!(envelope.authority_witness(&request).is_ok());
+    assert!(envelope.reconstruct_signed_transaction(&request).is_err());
+}
+#[test]
+fn compact_release_envelope_refuses_a_witness_that_does_not_bind_before_decoding_it() {
+    let refused_with = |result: Result<SignedTransaction, PublicationError>, expected: &str| {
+        matches!(
+            result,
+            Err(PublicationError::InvalidEvidence {
+                phase: PublicationPhaseV1::ReleaseSubmission,
+                reason,
+            }) if reason == expected
+        )
+    };
+    const UNBOUND: &str = "compact release envelope witness does not bind the publisher";
+    let (request, _) = request();
+    let signed = signed_release_transaction(&request, 1);
+    let envelope =
+        PublicationReleaseSignedEnvelopeV1::try_from_signed_transaction(&request, &signed)
+            .expect("extract compact release envelope");
+    assert_eq!(
+        envelope
+            .reconstruct_signed_transaction(&request)
+            .expect("the publisher's own witness rebuilds"),
+        signed
+    );
+
+    // Forgery: the envelope names single-key publisher V but carries the forger's own key as its
+    // witness and the forger's valid signature over V's release payload.
+    let forger = KeyPair::try_from_seed(vec![0xF0; 32], Algorithm::Ed25519).expect("forger key");
+    let (algorithm, forger_key) = forger.public_key().to_bytes();
+    let mut forged = envelope.clone();
+    forged.signature =
+        TransactionSignature(SignatureOf::new(forger.private_key(), signed.payload()));
+    forged
+        .signature
+        .0
+        .verify(forger.public_key(), signed.payload())
+        .expect("the forger's signature over V's payload is valid");
+    forged.authority_witness = AuthorityWitness::single(algorithm, forger_key.to_vec());
+    assert!(forged.authority_witness(&request).is_err());
+    assert!(refused_with(
+        forged.reconstruct_signed_transaction(&request),
+        UNBOUND
+    ));
+
+    // No key of a witness is decoded before it binds: a structurally valid Ed25519 value that is
+    // no curve point reports the binding, not the decoding; a structurally invalid one likewise.
+    let not_a_point = ed25519_non_point();
+    for key in [not_a_point.to_vec(), vec![0x11; 31]] {
+        let mut unbound = envelope.clone();
+        unbound.authority_witness = AuthorityWitness::single(Algorithm::Ed25519, key);
+        assert!(refused_with(
+            unbound.reconstruct_signed_transaction(&request),
+            UNBOUND
+        ));
+    }
+
+    // Forgery against a multisig publisher A: the forgers' own 2-of-2 policy as the witness and
+    // their valid bundle over A's release payload, meeting that policy's threshold.
+    let (multisig_request, multisig_signed) = maximum_multisig_release_transaction(request.clone());
+    let multisig_envelope = PublicationReleaseSignedEnvelopeV1::try_from_signed_transaction(
+        &multisig_request,
+        &multisig_signed,
+    )
+    .expect("extract multisig release envelope");
+    let forgers: Vec<_> = (0xF1_u8..=0xF2)
+        .map(|seed| KeyPair::try_from_seed(vec![seed; 32], Algorithm::Ed25519).expect("forger key"))
+        .collect();
+    let forged_policy = MultisigPolicy::new(
+        2,
+        forgers
+            .iter()
+            .map(|forger| {
+                MultisigMember::new(forger.public_key().clone(), 1).expect("forger member")
+            })
+            .collect(),
+    )
+    .expect("forger policy");
+    let forged_bundle = MultisigSignatures::from_signers(
+        multisig_signed.payload(),
+        &forged_policy,
+        forgers.iter().map(KeyPair::private_key),
+    )
+    .expect("forger bundle");
+    let mut forged_multisig = multisig_envelope.clone();
+    forged_multisig.signature = TransactionSignature(forged_bundle.signatures[0].signature.clone());
+    forged_multisig.multisig_signatures = Some(forged_bundle);
+    forged_multisig.authority_witness = AuthorityWitness::try_from_controller(
+        &iroha::data_model::account::AccountController::Multisig(forged_policy),
+    )
+    .expect("forger policy witness");
+    assert!(refused_with(
+        forged_multisig.reconstruct_signed_transaction(&multisig_request),
+        UNBOUND
+    ));
+
+    // Once the witness binds, the carried-witness builder runs the bundle checks of section 5.4
+    // in admission's order: bundle presence must match the bound witness, and the primary
+    // signature must be the first entry's (an envelope is refused rather than repaired).
+    let rebuild_refused = |error: TransactionSignatureError| {
+        format!("compact release envelope cannot rebuild the transaction: {error}")
+    };
+    let mut stray_bundle = envelope.clone();
+    stray_bundle.multisig_signatures = multisig_envelope.multisig_signatures.clone();
+    assert!(refused_with(
+        stray_bundle.reconstruct_signed_transaction(&request),
+        &rebuild_refused(TransactionSignatureError::UnexpectedMultisigSignatures)
+    ));
+    let mut missing_bundle = multisig_envelope.clone();
+    missing_bundle.multisig_signatures = None;
+    assert!(refused_with(
+        missing_bundle.reconstruct_signed_transaction(&multisig_request),
+        &rebuild_refused(TransactionSignatureError::MissingMultisigSignatures)
+    ));
+    // A forged witness with a stray bundle still reports the binding first.
+    let mut forged_stray = forged.clone();
+    forged_stray.multisig_signatures = multisig_envelope.multisig_signatures.clone();
+    assert!(refused_with(
+        forged_stray.reconstruct_signed_transaction(&request),
+        UNBOUND
+    ));
+    let mut wrong_primary = multisig_envelope.clone();
+    wrong_primary.signature = TransactionSignature(
+        multisig_envelope
+            .multisig_signatures
+            .as_ref()
+            .expect("multisig bundle")
+            .signatures[1]
+            .signature
+            .clone(),
+    );
+    assert!(refused_with(
+        wrong_primary.reconstruct_signed_transaction(&multisig_request),
+        &rebuild_refused(TransactionSignatureError::NonCanonicalMultisigSignatures)
+    ));
 }
 #[test]
 fn compact_release_envelope_rejects_omitted_and_noncanonical_payload_fields() {
@@ -1048,7 +1260,7 @@ fn compact_final_checkpoint_accepts_later_paired_yank_and_storage_projection() {
         .expect("compact checkpoint remains request-bound");
 }
 #[test]
-fn compact_final_checkpoint_decouples_near_limit_governance_account() {
+fn compact_final_checkpoint_decouples_many_member_governance_account() {
     let (request, _) = request();
     let submission = PublicationAmxSubmissionV1::new(
         request.operation_id(),
@@ -1060,13 +1272,14 @@ fn compact_final_checkpoint_decouples_near_limit_governance_account() {
     let ordinary_checkpoint =
         PublicationFinalCheckpointV1::from_verified(&request, &submission, &ordinary_evidence)
             .expect("ordinary compact checkpoint");
-    let changed_by = maximum_legal_musubi_account();
+    let changed_by = many_member_musubi_account();
     let changed_by_size = norito::to_bytes(&changed_by)
-        .expect("near-limit account has canonical Norito bytes")
+        .expect("many-member account has canonical Norito bytes")
         .len();
-    assert!(changed_by_size <= MUSUBI_MAX_ACCOUNT_ID_CANONICAL_BYTES_V1);
-    assert!(changed_by_size > MUSUBI_MAX_ACCOUNT_ID_CANONICAL_BYTES_V1 - 256);
-    validate_musubi_account_id_v1(&changed_by).expect("near-limit account is legal in Musubi");
+    assert_eq!(
+        changed_by_size,
+        norito::to_bytes(&account(1).0).unwrap().len()
+    );
     let mut large_evidence = ordinary_evidence.clone();
     let yank = MusubiReleaseYankV1 {
         release: request.publication.manifest.release.clone(),
@@ -1081,16 +1294,15 @@ fn compact_final_checkpoint_decouples_near_limit_governance_account() {
     large_evidence.universal_release.selection.yank = yank;
     let large_checkpoint =
         PublicationFinalCheckpointV1::from_verified(&request, &submission, &large_evidence)
-            .expect("near-limit governance projection compacts");
-    let ordinary_evidence_size =
-        canonical_encoded_len(&ordinary_evidence).expect("ordinary final evidence size");
-    let large_evidence_size =
-        canonical_encoded_len(&large_evidence).expect("large final evidence size");
+            .expect("many-member governance projection compacts");
     let ordinary_checkpoint_size =
         canonical_encoded_len(&ordinary_checkpoint).expect("ordinary final checkpoint size");
     let large_checkpoint_size =
         canonical_encoded_len(&large_checkpoint).expect("large final checkpoint size");
-    assert!(large_evidence_size > ordinary_evidence_size + changed_by_size);
+    assert_ne!(
+        ordinary_evidence.home_release.yank,
+        large_evidence.home_release.yank
+    );
     assert_eq!(large_checkpoint_size, ordinary_checkpoint_size);
     assert!(large_checkpoint_size <= MAX_RELEASE_FINAL_CHECKPOINT_CANONICAL_BYTES);
     assert_ne!(

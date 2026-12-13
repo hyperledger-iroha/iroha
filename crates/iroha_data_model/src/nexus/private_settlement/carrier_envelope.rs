@@ -105,9 +105,11 @@ pub fn private_settlement_required_continuation_bytes_v1(
             builder.set_creation_time(Duration::from_millis(u64::MAX - 1));
             builder.set_ttl(Duration::from_millis(1));
             // This value is a private sizing projection, not a signed continuation. The original
-            // signature is reused only to retain its canonical framing. Reserve every future
-            // signer on top of this projection, without adding privacy submission framing.
-            let projection = builder.build_with_signature(original.signature().payload().clone());
+            // signature and witness are reused only to retain their canonical framing (the sponsor
+            // is the same authority, so its witness is the same). The full signer reserve below
+            // covers the future authorization bundle, independently of this original proof.
+            let projection =
+                builder.build_with_witness_of(original.signature().payload().clone(), original);
             let bytes = u64::try_from(
                 SignedTransaction::canonical_frame_len_from_wire_len_v1(
                     projection.wire_plan_v1()?.wire_length(),

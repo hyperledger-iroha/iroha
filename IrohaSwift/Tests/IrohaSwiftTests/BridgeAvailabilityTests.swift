@@ -23,12 +23,11 @@ final class BridgeAvailabilityTests: XCTestCase {
         }
     }
 
-    func testTransactionEncoderUnavailableWhenBridgeDisabled() throws {
+    func testSigningKeyTransferBindsWitnessWithBridgeAvailabilityDisabled() throws {
         let privateKey = Data(repeating: 1, count: 32)
         let keypair = try Keypair(privateKeyBytes: privateKey)
         let authority = try AccountId.make(publicKey: keypair.publicKey, algorithm: "ed25519")
         let signingKey = try SigningKey.ed25519(privateKey: privateKey)
-        NoritoNativeBridge.shared.overrideBridgeAvailabilityForTests(false)
         let request = TransferRequest(networkId: TestNetworkIds.canonical,
                                       authority: authority,
                                       assetDefinitionId: canonicalAssetDefinitionId,
@@ -40,17 +39,19 @@ final class BridgeAvailabilityTests: XCTestCase {
 
         NoritoNativeBridge.shared.overrideBridgeAvailabilityForTests(false)
 
-        XCTAssertThrowsError(
-            try SwiftTransactionEncoder.encodeTransfer(
-                transfer: request,
-                signingKey: signingKey,
-                creationTimeMs: 123
-            )
-        ) { error in
-            if case SwiftTransactionEncoderError.nativeBridgeUnavailable = error {
-                return
-            }
-            XCTFail("expected nativeBridgeUnavailable, got \(error)")
-        }
+        XCTAssertFalse(NoritoNativeBridge.shared.isAvailable)
+        let envelope = try SwiftTransactionEncoder.encodeTransfer(
+            transfer: request,
+            signingKey: signingKey,
+            creationTimeMs: 123
+        )
+        let inspected = try ToriiCanonicalTransactionDraft.inspectVersionedSignedTransaction(
+            envelope.norito, context: "signing key transfer"
+        )
+        XCTAssertEqual(inspected.signerPublicKey, keypair.publicKey)
+        XCTAssertEqual(inspected.transactionPayload,
+                       try SwiftTransactionEncoder.transferPayload(transfer: request, creationTimeMs: 123))
+        XCTAssertEqual(envelope.signedTransaction, Data(envelope.norito.dropFirst()))
+        XCTAssertCanonicalExternalEntrypointHash(envelope)
     }
 }

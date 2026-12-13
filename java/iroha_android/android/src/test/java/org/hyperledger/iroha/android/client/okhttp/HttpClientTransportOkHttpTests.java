@@ -27,15 +27,17 @@ import org.hyperledger.iroha.android.client.WireFormatPreference;
 import org.hyperledger.iroha.android.client.transport.TransportRequest;
 import org.hyperledger.iroha.android.model.TransactionPayload;
 import org.hyperledger.iroha.android.norito.NoritoJavaCodecAdapter;
-import org.hyperledger.iroha.android.norito.SignedTransactionEncoder;
-import org.hyperledger.iroha.android.tx.SignedTransaction;
-import org.hyperledger.iroha.android.tx.SignedTransactionHasher;
+import org.hyperledger.iroha.sdk.crypto.SigningAlgorithm;
+import org.hyperledger.iroha.sdk.tx.norito.SignedTransactionEncoder;
+import org.hyperledger.iroha.sdk.tx.AuthorityWitness;
+import org.hyperledger.iroha.sdk.tx.SignedTransaction;
+import org.hyperledger.iroha.sdk.tx.SignedTransactionHasher;
 import org.junit.Test;
 
 /** OkHttp-backed submission/parity tests for {@link org.hyperledger.iroha.android.client.HttpClientTransport}. */
 public final class HttpClientTransportOkHttpTests {
   private static final String CANONICAL_ALICE_ACCOUNT_ID =
-      "sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV";
+      "soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ";
 
   @Test
   public void submitsTransactionWithOkHttpExecutorAndNotifiesObservers() throws Exception {
@@ -64,7 +66,7 @@ public final class HttpClientTransportOkHttpTests {
                       java.util.Collections.emptyList(), 1L))
               .setNetworkId(
                   org.hyperledger.iroha.android.testing.TestNetworkIds.canonical())
-              .setAuthority("sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV")
+              .setAuthority("soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ")
               .setCreationTimeMs(1_700_000_000_000L)
               .setInstructionBytes("payload".getBytes(StandardCharsets.UTF_8))
               .setTimeToLiveMs(5_000L)
@@ -86,7 +88,7 @@ public final class HttpClientTransportOkHttpTests {
           SignedTransaction.builder()
               .setEncodedPayload(encodedPayload)
               .setSignature(signature)
-              .setPublicKey(publicKey)
+              .setAuthorityWitness(AuthorityWitness.single(SigningAlgorithm.ED25519, publicKey))
               .setSchemaName(codec.schemaName())
               .build();
 

@@ -76,6 +76,7 @@ test("deployment-state client signs the exact body and validates the exact DTO",
       timestampMs,
       nonce,
       sign: ({ message }) => ed25519.sign(message, PRIVATE_KEY),
+      publicKey: ed25519.getPublicKey(PRIVATE_KEY),
     },
   );
 

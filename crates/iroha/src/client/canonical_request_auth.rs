@@ -207,63 +207,11 @@ pub fn canonical_network_request_signature_message(
 /// Returns an error when canonical address conversion fails or the resulting
 /// literal exceeds the V1 account bound.
 pub fn canonical_request_account_header_value(account: &AccountId) -> Result<String> {
-    validate_canonical_request_account_encoded_size(account)?;
     let value = account
         .to_canonical_hex()
         .wrap_err("failed to encode canonical request account header")?;
     validate_canonical_request_account_literal(&value)?;
     Ok(value)
-}
-
-fn validate_canonical_request_account_encoded_size(account: &AccountId) -> Result<()> {
-    const MAX_CANONICAL_BYTES: usize =
-        (CANONICAL_REQUEST_MAX_ACCOUNT_LITERAL_BYTES_V1 - "0x".len()) / 2;
-    let add = |total: &mut usize, bytes: usize| -> Result<()> {
-        *total = total
-            .checked_add(bytes)
-            .ok_or_else(canonical_request_capacity_error)?;
-        if *total > MAX_CANONICAL_BYTES {
-            return Err(eyre!(
-                "canonical request account exceeds the V1 limit of {CANONICAL_REQUEST_MAX_ACCOUNT_LITERAL_BYTES_V1} bytes"
-            ));
-        }
-        Ok(())
-    };
-    // One byte is the address-class/domain header. The remaining lengths are
-    // the exact `AccountAddress` controller wire prefixes.
-    //
-    // TODO(account-id cutover): an ID has a fixed size and no controller, so
-    // this walk is deleted (`specs/account_id_commitment.md` section 6.3); the
-    // literal check below remains.
-    let mut canonical_bytes = 1_usize;
-    match account.controller() {
-        iroha_data_model::account::AccountController::Single(public_key) => {
-            let (_, payload) = public_key
-                .try_to_bytes()
-                .wrap_err("canonical request account contains a malformed public key")?;
-            add(
-                &mut canonical_bytes,
-                if u8::try_from(payload.len()).is_ok() {
-                    3
-                } else {
-                    4
-                },
-            )?;
-            add(&mut canonical_bytes, payload.len())?;
-        }
-        iroha_data_model::account::AccountController::Multisig(policy) => {
-            add(&mut canonical_bytes, 6)?;
-            for member in policy.members() {
-                let (_, payload) = member
-                    .public_key()
-                    .try_to_bytes()
-                    .wrap_err("canonical request account contains a malformed multisig key")?;
-                add(&mut canonical_bytes, 5)?;
-                add(&mut canonical_bytes, payload.len())?;
-            }
-        }
-    }
-    Ok(())
 }
 
 fn validate_canonical_request_account_literal(value: &str) -> Result<()> {
@@ -330,8 +278,8 @@ fn encode_bounded_canonical_base64_value(
     String::from_utf8(encoded).map_err(|_| eyre!("canonical base64 for {context} is not UTF-8"))
 }
 
-/// Encode a single-key signer for the canonical V1 `X-Iroha-Public-Key`
-/// header: strict padded base64 of the algorithm's canonical public-key bytes
+/// Encode the signing key for the canonical V1 `X-Iroha-Public-Key` header,
+/// which every request carrying `X-Iroha-Signature` sends: strict padded base64 of the algorithm's canonical public-key bytes
 /// without the algorithm tag (`specs/account_id_commitment.md` section 6.3).
 ///
 /// The value is at most 11,012 characters, the base64 length of
@@ -396,14 +344,18 @@ fn validate_canonical_request_witness_for_encoding(
             return Err(eyre!("invalid canonical request witness signature"));
         }
     }
+    // The policy needs no check here: no `MultisigPolicy` over
+    // `MULTISIG_POLICY_MAX_ENCODED_BYTES_V1` can be built or decoded.
     Ok(())
 }
 
 /// Construct the exact canonical V1 payload signed by every request-witness member.
 ///
-/// The signature vector is intentionally excluded: each detached signer binds the
-/// subject, freshness fields, and exact canonical request hash, then an assembler
-/// may add the independently produced signatures to the witness header.
+/// The signature vector and the trailing policy are excluded: each detached
+/// signer binds the subject, freshness fields, and exact canonical request hash,
+/// then an assembler adds the independently produced signatures and the subject
+/// account's policy to the witness header (`specs/account_id_commitment.md`
+/// section 6.3).
 ///
 /// # Errors
 /// Returns an error for an invalid witness envelope or a failed bounded encoding.
@@ -419,8 +371,9 @@ pub fn canonical_request_witness_message(witness: &CanonicalRequestWitnessV1) ->
 /// Encode one bounded canonical V1 multisignature witness header.
 ///
 /// # Errors
-/// Returns an error for invalid nonce, schema, signature-count, or signature
-/// payload bounds, an excessive encoded witness, or a failed exact allocation.
+/// Returns an error for invalid nonce, schema, signature-count, signature
+/// payload or policy bounds, an excessive encoded witness, or a failed exact
+/// allocation.
 pub fn canonical_request_witness_header_value(
     witness: &CanonicalRequestWitnessV1,
 ) -> Result<String> {

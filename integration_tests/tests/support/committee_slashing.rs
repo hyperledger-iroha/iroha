@@ -497,7 +497,7 @@ mod tests {
     fn paid_burn_requires_the_original_signed_fee_limit_and_output() -> Result<()> {
         use iroha::data_model::{
             block::{BlockHeader, consensus::NexusFeeScheduleInputs},
-            transaction::{FeeChargeKind, FeeChargeLimit, TransactionBuilder},
+            transaction::{FeeChargeKind, FeeChargeLimit, TransactionBuilder, fee_metered_bytes},
         };
         let xor: AssetDefinitionId = TAIRA_XOR.parse()?;
         let network = NetworkId::from_genesis_hash(
@@ -512,7 +512,12 @@ mod tests {
             FeePaymentIntent::authority(vec![limit], None),
         )
         .sign(iroha_test_samples::ALICE_KEYPAIR.private_key());
-        let tx_bytes_len = u64::try_from(norito::canonical_frame_len(tx.payload())?)?;
+        let payload_bytes = u64::try_from(norito::canonical_frame_len(tx.payload())?)?;
+        let tx_bytes_len = u64::try_from(fee_metered_bytes(&tx)?)?;
+        assert!(
+            tx_bytes_len > payload_bytes,
+            "the authority witness is billed"
+        );
         let input = TransactionEntrypoint::External(tx);
         let mut receipt = NexusFeeReceipt {
             version: NexusFeeReceipt::VERSION,
@@ -542,6 +547,9 @@ mod tests {
         );
         assert!(paid_burn(&input, None, 4, &xor).is_err());
         assert!(paid_burn(&input, Some(&receipt), 5, &xor).is_err());
+        receipt.schedule.tx_bytes_len = payload_bytes;
+        assert!(paid_burn(&input, Some(&receipt), 4, &xor).is_err());
+        receipt.schedule.tx_bytes_len = tx_bytes_len;
         for amount in [0_u64, 3] {
             receipt.fee_amount = amount.into();
             receipt.schedule.base_fee = amount.into();

@@ -18,7 +18,7 @@ final class SccpGovernanceProposalTests: XCTestCase {
         "attest_deployment_progress": "forgery_hold", "quarantine_revision": "forgery_hold",
         "open_reconciliation": "forgery_hold", "set_fast_pause_suspended": "fast_pause_control",
     ]
-    private let owner = "sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV"
+    private let owner = "soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ"
 
     private func network(_ name: String) -> [String: Any] {
         ["network": name, "profile": NSNull()]

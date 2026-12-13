@@ -28,8 +28,11 @@ rekeying, a missing original row stops delivery because these proofs alone
 cannot establish the complete successor lineage.
 
 Keep one reader per local endpoint and call. Use the verified view's
-`host_signer()` and `signers()` to obtain the host key and the full set of
-active signer keys. A successful read establishes membership at that block.
+`host_signer()` and `signers()` to obtain the host's signing account ID and
+the full set of active signer IDs. A successful read establishes membership
+at that block. The handshake checks each supplied key against those IDs.
+To require the host, bind the publisher key with
+`view.host_signer().bind_signer_key(publisher)` before accepting the offer.
 The application tracks finality and restores its checkpoint across restarts.
 
 Polling `refresh` invalidates the previous view. A successful refresh with

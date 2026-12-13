@@ -105,7 +105,7 @@ pub(crate) fn policy_violation(violation: PolicyViolation) -> Response {
         )
             .into_response(),
         PolicyViolation::AdmissionUnavailable => (
-            StatusCode::PRECONDITION_FAILED,
+            StatusCode::SERVICE_UNAVAILABLE,
             JsonBody(ErrorEnvelope::new(
                 "admission_unavailable",
                 "gateway admission registry is unavailable",

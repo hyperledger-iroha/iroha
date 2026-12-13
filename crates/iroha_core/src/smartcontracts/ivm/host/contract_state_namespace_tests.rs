@@ -874,3 +874,27 @@ fn fi_receipt_physical_namespace_is_opaque_without_reserving_old_logical_keys() 
         assert_eq!(host.durable_state_overlay.get(&path), Some(&None));
     }
 }
+
+#[test]
+fn sealed_commitment_namespace_refuses_generic_set_and_delete() {
+    let mut host = local_contract_host(fixture_account("alice"));
+    let mut vm = IVM::new(10_000);
+    let path: StatePath = format!("sealed_tx_commitment_{}", "ab".repeat(32))
+        .parse()
+        .unwrap();
+    let path_ptr = store_state_path_tlv(&mut vm, &path);
+    let value_ptr = store_tlv(
+        &mut vm,
+        PointerType::NoritoBytes,
+        &norito::to_bytes(&7_u64).unwrap(),
+    );
+    for syscall in [ivm_sys::SYSCALL_STATE_SET, ivm_sys::SYSCALL_STATE_DEL] {
+        vm.set_register(10, path_ptr);
+        vm.set_register(11, value_ptr);
+        assert!(matches!(
+            host.syscall(syscall, &mut vm),
+            Err(ivm::VMError::Trap(VmTrap::PermissionDenied))
+        ));
+        assert!(host.durable_state_overlay.is_empty());
+    }
+}

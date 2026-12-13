@@ -3921,6 +3921,16 @@ impl Iso20022BridgeRuntime {
             .map_err(|_| MsgError::ValidationFailed)?;
         Ok((payload, context))
     }
+    /// The witness the transactions this runtime signs carry: its signing
+    /// key's. Torii quotes their fees with it.
+    pub(crate) fn authority_witness(
+        &self,
+    ) -> Result<iroha_data_model::account::AuthorityWitness, MsgError> {
+        let public_key = iroha_crypto::PublicKey::from_private_key(&self.signer_private_key)
+            .map_err(|_| MsgError::ValidationFailed)?;
+        iroha_data_model::account::AuthorityWitness::try_from_key(&public_key)
+            .map_err(|_| MsgError::ValidationFailed)
+    }
     /// Sign the exact payload after Torii has inserted its fixed-point fee quote.
     pub(crate) fn sign_transaction_payload(
         &self,

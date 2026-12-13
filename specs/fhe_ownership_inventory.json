@@ -12266,12 +12266,6 @@
      "literals": ["hkdf-sha3-512-prf-v1"]
     },
     {
-     "path": "java/iroha_android/src/test/java/org/hyperledger/iroha/android/address/AccountAddressTests.java",
-     "kind": "test",
-     "literals": ["hkdf-sha3-512-prf-v1"],
-     "test_only": true
-    },
-    {
      "path": "java/iroha_android/src/test/java/org/hyperledger/iroha/android/client/HttpClientTransportTests.java",
      "kind": "test",
      "literals": ["hkdf-sha3-512-prf-v1"],
@@ -12618,10 +12612,6 @@
     {
      "path": "kotlin/client-android/src/main/java/org/hyperledger/iroha/sdk/IrohaKeyManager.kt",
      "purpose": "Deterministic software key export wrapping."
-    },
-    {
-     "path": "kotlin/core-jvm/src/main/java/org/hyperledger/iroha/sdk/connect/ConnectCrypto.kt",
-     "purpose": "Connect session direction keys and their dependency."
     },
     {
      "path": "kotlin/core-jvm/src/main/java/org/hyperledger/iroha/sdk/crypto/export/DeterministicKeyExporter.kt",
@@ -13342,7 +13332,6 @@
     {"path": "javascript/iroha_js/src/connect.browser.js", "patterns": ["hkdf"]},
     {"path": "javascript/iroha_js/test/connect.browser.test.js", "patterns": ["hkdf"], "test_only": true},
     {"path": "kotlin/client-android/src/main/java/org/hyperledger/iroha/sdk/IrohaKeyManager.kt", "patterns": ["hkdf"]},
-    {"path": "kotlin/core-jvm/src/main/java/org/hyperledger/iroha/sdk/connect/ConnectCrypto.kt", "patterns": ["hkdf"]},
     {"path": "kotlin/core-jvm/src/main/java/org/hyperledger/iroha/sdk/crypto/export/DeterministicKeyExporter.kt", "patterns": ["hkdf"]},
     {"path": "kotlin/core-jvm/src/main/java/org/hyperledger/iroha/sdk/offline/IrohaPeerNearbyV1.kt", "patterns": ["hkdf"]},
     {"path": "kotlin/core-jvm/src/main/java/org/hyperledger/iroha/sdk/privacy/ConfidentialNote.kt", "patterns": ["hkdf"]},
@@ -16032,11 +16021,6 @@
     {"path": "java/iroha_android/src/main/java/org/hyperledger/iroha/android/client/RamLfeProofVerifierMetadata.java", "patterns": ["ram_lfe"]},
     {"path": "java/iroha_android/src/main/java/org/hyperledger/iroha/android/client/RamLfeReceiptVerifyRequest.java", "patterns": ["ram_lfe"]},
     {"path": "java/iroha_android/src/main/java/org/hyperledger/iroha/android/client/RamLfeReceiptVerifyResponse.java", "patterns": ["ram_lfe"]},
-    {
-     "path": "java/iroha_android/src/test/java/org/hyperledger/iroha/android/address/AccountAddressTests.java",
-     "patterns": ["hkdf", "hkdf_ram_lfe", "ram_lfe"],
-     "test_only": true
-    },
     {
      "path": "java/iroha_android/src/test/java/org/hyperledger/iroha/android/client/DiagnosticIdentifierBfvEnvelopeBuilder.java",
      "patterns": ["bfv", "fhe", "ram_lfe"],

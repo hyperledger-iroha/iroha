@@ -204,6 +204,7 @@ def test_exact12_capability_transport_surfaces_the_norito_error_envelope_once(mo
         signer=lambda _message: bytes([0x44]) * 64,
         timestamp_ms=4_102_444_801_000,
         nonce="privacy-capability-envelope-test",
+        public_key=public_key,
     )
     code, message = "privacy_capabilities_forbidden", "the signing account may not read privacy capabilities"
     for body, typed in (

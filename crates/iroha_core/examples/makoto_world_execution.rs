@@ -308,7 +308,7 @@ fn main() -> Result<()> {
         let params = block.world().parameters.get();
         let policy = params.root_fees().ok_or("missing root fee policy")?;
         let quote = iroha_data_model::block::consensus::NexusFeeScheduleInputs {
-            tx_bytes_len: norito::canonical_frame_len(tx.payload())? as u64,
+            tx_bytes_len: iroha_data_model::transaction::fee_metered_bytes(&tx)? as u64,
             instruction_count: count,
             gas_used: gas,
             base_fee: policy.base_fee.clone(),

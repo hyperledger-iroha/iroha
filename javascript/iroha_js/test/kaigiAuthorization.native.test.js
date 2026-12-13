@@ -107,7 +107,7 @@ nativeTest("packaged Kaigi authorization and usage construct Core-verified final
 
   const membership = {
     networkId: network, callId: {domainId: "wonderland.sora", callName: "native-authorization"},
-    hostId: host, subjectId: "sorauﾛ1PｸCｶrﾑhyﾜｴﾄhｳﾔSqP2GFGﾗヱﾐｹﾇﾏzﾍｵﾐMﾇﾖﾄksJヱRRJXVB",
+    hostId: host, subjectId: "soraQｺ6cﾌn8ﾋjagKｼヱﾄｸEﾒﾍCaｳ4ﾕiX9dﾆhiﾗcﾏn4CxKcnP7ﾋ8ﾚｻ9ｵtｿﾅｸYﾏtK1ｼEDA664",
     participationSequence: 1n,
   };
   const join = buildKaigiAuthorizationProofV1({...membership, action: "join", blinding: Buffer.alloc(32, 0x11)});

@@ -578,14 +578,12 @@ fn completed_attestation_inventory_item(
     }
     let owner_key = KeyPair::try_from_seed(vec![8; 32], Algorithm::Ed25519)
         .expect("derive completed-attestation owner key");
-    let attestation = MusubiProviderBundleVerificationAttestationV1 {
-        approvals: vec![MusubiProviderBundleVerificationApprovalV1 {
-            public_key: owner_key.public_key().clone(),
-            signature: SignatureOf::try_from_hash(owner_key.private_key(), payload.signing_hash())
-                .expect("sign completed-attestation inventory payload"),
-        }],
-        payload,
-    };
+    let approvals = vec![MusubiProviderBundleVerificationApprovalV1 {
+        public_key: owner_key.public_key().clone(),
+        signature: SignatureOf::try_from_hash(owner_key.private_key(), payload.signing_hash())
+            .expect("sign completed-attestation inventory payload"),
+    }];
+    let attestation = MusubiProviderBundleVerificationAttestationV1::new(payload, approvals, None);
     MusubiProviderAttestationInventoryItemV1::new(attestation)
         .expect("construct completed-attestation inventory item")
 }

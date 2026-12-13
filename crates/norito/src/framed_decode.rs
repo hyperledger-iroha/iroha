@@ -2,7 +2,7 @@
 ///
 /// Structural limits must cover the uncompressed payload, while the cumulative allocation limit
 /// stays anchored to the bytes supplied by the caller. The latter keeps a small compressed frame
-/// from authorizing arbitrary expansion; [`deserialize_stream`] charges the complete declared
+/// from authorizing arbitrary expansion. The decoder charges the complete declared
 /// payload before it allocates or decompresses it.
 fn framed_decode_limits(frame_len: usize, uncompressed_payload_len: usize) -> DecodeLimits {
     let frame_limits = canonical_decode_limits(frame_len);
@@ -34,7 +34,7 @@ where
     if header.schema != norito::schema::identity::frame_hash::<T>() {
         return Err(Error::SchemaMismatch);
     }
-    let payload_len = core::payload_len_to_usize(header.length)?;
+    let payload_len = core::len_u64_to_usize(header.length)?;
     with_decode_limits(framed_decode_limits(bytes.len(), payload_len), || {
         decode_from_bytes_inner(bytes)
     })
@@ -76,7 +76,7 @@ where
             limit,
         });
     }
-    let payload_len = core::payload_len_to_usize(header.length)?;
+    let payload_len = core::len_u64_to_usize(header.length)?;
     let window_log = max_window_bytes
         .checked_ilog2()
         .filter(|&log| log >= 10)
@@ -85,9 +85,42 @@ where
         framed_decode_limits(bytes.len(), payload_len),
         || match header.compression {
             Compression::None => decode_from_uncompressed_bytes::<T>(bytes, header),
-            Compression::Zstd => deserialize_stream_with_window(bytes, Some(window_log.min(27))),
+            Compression::Zstd => {
+                decode_from_zstd_slice::<T>(bytes, header, Some(window_log.min(27)))
+            }
         },
     )
+}
+
+fn decode_from_zstd_slice<T>(
+    bytes: &[u8],
+    header: core::Header,
+    window_log_max: Option<u32>,
+) -> Result<T, Error>
+where
+    T: NoritoSerialize,
+    for<'de> T: NoritoDeserialize<'de>,
+{
+    core::prepare_header_decode(header.layout_code(), false)?;
+    if header.schema != schema::identity::frame_hash::<T>() {
+        return Err(Error::SchemaMismatch);
+    }
+    let _guard = core::DecodeFlagsGuard::enter(header.layout_code());
+    core::reserve_decode_allocation(core::len_u64_to_usize(header.length)?)?;
+    #[cfg(feature = "compression")]
+    {
+        let compressed = bytes
+            .get(core::Header::SIZE..)
+            .ok_or(Error::LengthMismatch)?;
+        let payload =
+            core::read_zstd_payload(compressed, &header, window_log_max, core::max_archive_len())?;
+        decode_payload_exact(&payload)
+    }
+    #[cfg(not(feature = "compression"))]
+    {
+        let _ = (bytes, window_log_max);
+        Err(std::io::Error::other("compression support disabled").into())
+    }
 }
 
 #[cfg(all(test, feature = "compression"))]

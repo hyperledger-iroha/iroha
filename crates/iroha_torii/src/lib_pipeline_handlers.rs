@@ -95,7 +95,6 @@ async fn handler_post_transactions_batch(
             // Authenticate the entire batch before any route selection or mutation.
             // Every input retains its signature-bound original expiry and limits.
             for (transaction, verdict) in transactions.into_iter().zip(verdicts) {
-                let hash = transaction.hash();
                 let transaction = routing::accept_decoded_signed_transaction_for_ingress_at(
                     &(worker_app.state),
                     transaction,
@@ -103,6 +102,17 @@ async fn handler_post_transactions_batch(
                     admission.as_ref(),
                     verdict,
                 )?;
+                // Only an accepted input is hashed: identities are read after the checks
+                // before step S (`specs/account_id_commitment.md` section 9.4, D4).
+                let hash = transaction
+                    .external()
+                    .map(SignedTransaction::hash)
+                    .ok_or_else(|| Error::AppServiceUnavailable {
+                        code: "transaction_identity_changed",
+                        message:
+                            "transaction admission changed the caller-signed transaction identity"
+                                .to_owned(),
+                    })?;
                 accepted.push((hash, transaction));
             }
             // Keep route/policy preflight before the first queue mutation. Ordinary

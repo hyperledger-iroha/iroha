@@ -356,7 +356,7 @@ impl IvmProfileId {
         Self::C10_GENERIC_CARRIER,
     ];
 
-    /// The frozen baseline profile: ABI V1 on the baseline engine (ABI hash `7531b45d…`), the
+    /// The frozen baseline profile: ABI V1 on the baseline engine (ABI hash `9efc1799…`), the
     /// profile of [`SyscallPolicy::AbiV1`] and of the installed baseline selection.
     pub const BASELINE_ABI_V1: Self = Self {
         engine: IvmEngine::Baseline,
@@ -965,7 +965,7 @@ mod tests {
         assert_eq!(baseline.abi_hash(), crate::baseline::abi_hash());
         assert_eq!(
             hex::encode(baseline.abi_hash()),
-            "7531b45dd9d79aabc3a0f64ab30a053af847dfe248078cff839ab2e14e3261a7"
+            "9efc1799b241b87b11ae2a8670a13ae62ae56fefb47efdb3dd51c1c553963623"
         );
         assert_eq!(
             IvmProfileId::for_abi_hash(IvmEngine::Baseline, &baseline.abi_hash()),

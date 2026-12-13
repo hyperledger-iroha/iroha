@@ -31,7 +31,7 @@ pub(super) fn decode_attempt(error: DecodeError) -> ExecutionAttemptError<Error>
             }
             original @ ChargedBufferError::Allocator { .. } => ExecutionAttemptError::Deferred(
                 AllocatorRefusal::try_from(original)
-                    .expect("matched physical UID binding refusal")
+                    .expect("matched physical UID policy refusal")
                     .into(),
             ),
         },
@@ -87,9 +87,9 @@ pub(super) fn binding_uid_with_owner(
         budget,
     )
     .map_err(|error| owner.attempt_error_to_instruction_error(decode_attempt(error)))?;
-    // Only this fixed-size commitment escapes; the actual account drops while its
-    // original charges are still retained.
-    validate_binding(binding.canonical(), definition, account).map(Some)
+    // Only this fixed-size commitment escapes. The binding's account is a 50-byte
+    // ID that retains no allocation of its own.
+    validate_binding(&binding, definition, account).map(Some)
 }
 
 #[cfg(test)]

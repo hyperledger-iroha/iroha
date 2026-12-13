@@ -72,8 +72,10 @@ the full preparation interval and authenticate paid progress through the first
 successor. Include same-peer readiness renewal and its replay after retention,
 the separate nomination exit, expired-plan rejection and the withdrawal of the
 slashed self-bond remainder. Keep [funded reward evidence](staking_validator_completion.md#real-network-reward-gate)
-on an authentically aged network. Proposal penalty actions and signed evidence retain the original
-allocations. Semantic proof decoding and mutable State graphs remain open.
+on an authentically aged network. Proposal penalty actions, pending observation
+frames and signed evidence retain their original allocations. Root evidence
+reserves the complete demotion array before reading history. Semantic proof
+and nested header decoding and mutable State graphs remain open.
 
 ### Current validation contract (2026-10-12)
 

@@ -1352,6 +1352,7 @@ impl Root {
         let (torii, live_query_store) =
             self.torii
                 .parse_with_file_source(files, &mut emitter, parsed_sorafs);
+        validate_connect_relay_frame_bound(&torii.connect, &network, &mut emitter);
         let soracloud_runtime = self.soracloud_runtime.parse(&mut emitter);
         let musubi_publication = self.musubi_publication.parse(&mut emitter);
         let telemetry = self.telemetry.map(actual::Telemetry::from);
@@ -16852,6 +16853,35 @@ fn is_http_token(value: &str) -> bool {
 fn emit_torii_config_error(emitter: &mut Emitter<ParseError>, message: impl Into<String>) {
     emitter.emit(Report::new(ParseError::InvalidToriiConfig).attach(message.into()));
 }
+/// Refuse a relaying Connect configuration whose largest admitted frame could
+/// not reach peers: Torii relays a frame inside a sealed envelope and a P2P
+/// broadcast frame, which add at most
+/// [`defaults::connect::RELAY_P2P_OVERHEAD_MAX_BYTES`] to its bare encoding,
+/// and the P2P layer refuses Connect frames above
+/// `network.max_frame_bytes_connect`. A node that does not relay is not bound.
+fn validate_connect_relay_frame_bound(
+    connect: &actual::Connect,
+    network: &actual::Network,
+    emitter: &mut Emitter<ParseError>,
+) {
+    let relays = connect.enabled
+        && connect.relay_enabled
+        && connect.relay_strategy == actual::ConnectRelayStrategy::Broadcast;
+    let relayed = connect
+        .frame_max_bytes
+        .checked_add(defaults::connect::RELAY_P2P_OVERHEAD_MAX_BYTES);
+    if relays && relayed.is_none_or(|relayed| relayed > network.max_frame_bytes_connect) {
+        emit_torii_config_error(
+            emitter,
+            format!(
+                "torii.connect.frame_max_bytes ({}) plus the {} bytes a relayed Connect frame gains exceeds network.max_frame_bytes_connect ({}): a frame at the bound could not be relayed to peers; lower the frame bound, raise the P2P Connect cap, or set torii.connect.relay_strategy = \"local_only\"",
+                connect.frame_max_bytes,
+                defaults::connect::RELAY_P2P_OVERHEAD_MAX_BYTES,
+                network.max_frame_bytes_connect,
+            ),
+        );
+    }
+}
 fn validate_torii_api_tokens(config: &Torii, emitter: &mut Emitter<ParseError>) {
     let tokens = config.api_tokens.as_deref().unwrap_or_default();
     if config.require_api_token && tokens.is_empty() {
@@ -17426,23 +17456,30 @@ impl AccountOnboarding {
         let (Some(authority), Some(private_key)) = (authority, private_key) else {
             return None;
         };
-        // TODO(account-id cutover): derive the public key from `private_key`
-        // and check it with `authority.bind_signer_key`; a mismatch is then
-        // reported without the `KeyPair::new` error text, which needs the key
-        // embedded in the ID. Until then the message stays as it is.
-        let public_key = authority.try_signatory()?;
-        match KeyPair::new(public_key.clone(), private_key) {
-            Ok(signer) => Some(signer),
+        let signer = match KeyPair::from_private_key(private_key) {
+            Ok(signer) => signer,
             Err(err) => {
                 emit_torii_config_error(
                     emitter,
                     format!(
-                        "torii.account_onboarding.private_key_file signer does not match authority: {err}"
+                        "torii.account_onboarding.private_key_file is not a valid private key: {err}"
                     ),
                 );
-                None
+                return None;
             }
+        };
+        // The derived key signs for the authority (`specs/account_id_commitment.md`
+        // section 6.2): `AccountId::new(key) == authority`, never a key read out of
+        // the ID. The class is checked by `parse_authority`; a non-single-key
+        // authority that reaches here is a mismatch as well.
+        if authority.bind_signer_key(signer.public_key()).is_err() {
+            emit_torii_config_error(
+                emitter,
+                "torii.account_onboarding.private_key_file signer does not match authority",
+            );
+            return None;
         }
+        Some(signer)
     }
     fn parse_token_hash(
         raw: &str,
@@ -18085,21 +18122,28 @@ impl ToriiFaucet {
         let (Some(authority), Some(private_key)) = (authority, private_key) else {
             return None;
         };
-        // TODO(account-id cutover): derive the public key from `private_key`
-        // and check it with `authority.bind_signer_key`; a mismatch is then
-        // reported without the `KeyPair::new` error text, which needs the key
-        // embedded in the ID. Until then the message stays as it is.
-        let public_key = authority.try_signatory()?;
-        match KeyPair::new(public_key.clone(), private_key) {
-            Ok(signer) => Some(signer),
+        let signer = match KeyPair::from_private_key(private_key) {
+            Ok(signer) => signer,
             Err(err) => {
                 emit_torii_config_error(
                     emitter,
-                    format!("torii.faucet.private_key_file signer does not match authority: {err}"),
+                    format!("torii.faucet.private_key_file is not a valid private key: {err}"),
                 );
-                None
+                return None;
             }
+        };
+        // The derived key signs for the authority (`specs/account_id_commitment.md`
+        // section 6.2): `AccountId::new(key) == authority`, never a key read out of
+        // the ID. The class is checked by `parse_authority`; a non-single-key
+        // authority that reaches here is a mismatch as well.
+        if authority.bind_signer_key(signer.public_key()).is_err() {
+            emit_torii_config_error(
+                emitter,
+                "torii.faucet.private_key_file signer does not match authority",
+            );
+            return None;
         }
+        Some(signer)
     }
     #[cfg(test)]
     fn parse(self, emitter: &mut Emitter<ParseError>) -> Option<actual::ToriiFaucet> {
@@ -33536,11 +33580,11 @@ mod configuration_regression_tests {
             "audit_export_dir": null,
             "embedded_signature_policy": null,
             "signer": {
-                "account_id": "sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV",
+                "account_id": "soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ",
                 "private_key": "802620282ED9F3CF92811C3818DBC4AE594ED59DC1A2F78E4241E31924E101D6B1FB83"
             },
             "account_aliases": [
-                {"iban": "DE137017", "account_id": "sorauﾛ1NfｷgﾉﾓﾉBｦKﾌﾘﾒoﾇﾂﾛrG81ﾋjWﾎﾕVncwﾌSｱ3pﾘﾋﾉhUS9Q76"}
+                {"iban": "DE137017", "account_id": "soraQﾌaHｲﾇｷﾀZQMｻDA6aﾔｸ7ｹｾBCBwL87ﾂﾋyﾙ8vDﾚAmrbXP4QﾙｻSｹｦﾗxﾅS56rVb7KCP25P"}
             ],
             "currency_assets": [
                 {
@@ -33583,7 +33627,7 @@ mod configuration_regression_tests {
         let signer = parsed.signer.expect("signer present");
         assert_eq!(
             signer.account_id,
-            "sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV"
+            "soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ"
         );
         assert_eq!(parsed.account_aliases[0].iban, "DE137017");
         assert_eq!(parsed.currency_assets[0].currency, "USD");

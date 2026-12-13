@@ -1,6 +1,6 @@
 //! Canonical identity validation and framed encoding for Python instruction codecs.
 
-use iroha_data_model::account::AccountAddress;
+use iroha_data_model::account::{AccountAddress, AccountAddressError, curve::CurveId};
 use iroha_model_base::domain::DomainId;
 use iroha_model_base::name::Name;
 use pyo3::{
@@ -20,6 +20,7 @@ pub(super) fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_function(wrap_pyfunction!(validate_account_address_v1, module)?)?;
     module.add_function(wrap_pyfunction!(parse_account_address_v1, module)?)?;
     module.add_function(wrap_pyfunction!(render_account_address_v1, module)?)?;
+    module.add_function(wrap_pyfunction!(admit_account_public_key_v1, module)?)?;
     Ok(())
 }
 
@@ -64,6 +65,24 @@ fn parse_account_address_v1(
     })?)
     .map_err(|error| PyRuntimeError::new_err(format!("Rust account address hex: {error}")))?;
     Ok(Py::from(PyBytes::new(py, &bytes)))
+}
+
+/// Admit one account public key of `curve_id` with the Rust key owner
+/// (`CurveId::admit_public_key`), without building an account: an account ID
+/// no longer carries its key (`specs/account_id_commitment.md` section 6.7).
+#[pyo3::pyfunction]
+#[pyo3(name = "_admit_account_public_key_v1")]
+fn admit_account_public_key_v1(curve_id: i64, key: &[u8]) -> PyResult<()> {
+    let curve_id = u8::try_from(curve_id).map_err(|_| {
+        PyValueError::new_err(format!(
+            "invalid account public key: curve identifier {curve_id} is outside 0..=255"
+        ))
+    })?;
+    CurveId::try_from(curve_id)
+        .map_err(AccountAddressError::from)
+        .and_then(|curve| curve.admit_public_key(key))
+        .map(|_| ())
+        .map_err(|error| PyValueError::new_err(format!("invalid account public key: {error}")))
 }
 
 /// Render admitted canonical controller bytes using an exact chain discriminant.
@@ -170,6 +189,35 @@ mod tests {
             assert!(error.to_string().contains("67108864-byte V1 limit"));
             assert_eq!(value.serialization_passes.get(), 1);
         });
+    }
+
+    #[test]
+    fn account_public_key_admission_checks_the_key_without_an_account() {
+        Python::initialize();
+        Python::attach(|py| {
+            let module = PyModule::new(py, "key_admission_test").unwrap();
+            register(&module).unwrap();
+            assert!(module.hasattr("_admit_account_public_key_v1").unwrap());
+        });
+        let key = KeyPair::try_from_seed(vec![0x21; 32], Algorithm::Ed25519).unwrap();
+        let (algorithm, payload) = key.public_key().to_bytes();
+        assert_eq!(algorithm, Algorithm::Ed25519);
+        let ed25519 = i64::from(u8::from(CurveId::ED25519));
+        admit_account_public_key_v1(ed25519, &payload).expect("a canonical Ed25519 key");
+        for (curve_id, key, expected) in [
+            (
+                ed25519,
+                &[0_u8; 32][..],
+                "invalid public key payload for declared curve",
+            ),
+            (0xFF, &payload[..], "unknown curve identifier: 255"),
+            (256, &payload[..], "curve identifier 256 is outside 0..=255"),
+            (-1, &payload[..], "curve identifier -1 is outside 0..=255"),
+        ] {
+            let error = admit_account_public_key_v1(curve_id, key).unwrap_err();
+            Python::attach(|py| assert!(error.is_instance_of::<PyValueError>(py)));
+            assert!(error.to_string().contains(expected), "{error}");
+        }
     }
 
     #[test]

@@ -99,7 +99,7 @@ pub(super) struct IncomingLaneReads {
 /// One original charged payload and selected-input table; shared lends reuse their same backing.
 pub(super) struct CompletedPayload {
     pub(super) scope: OriginalPayloadScope,
-    pub(super) pending_inputs: crate::queue::PendingPayloadLease,
+    pub(super) pending_inputs: ProposalInputs,
     pub(super) payload: PayloadBytes,
     /// The original source's canonical time, used only for local publication pacing.
     pub(super) creation_time: Duration,
@@ -401,7 +401,7 @@ impl Worker<'_> {
     pub(super) fn retain_completed_payload(
         &mut self,
         scope: OriginalPayloadScope,
-        pending_inputs: Option<crate::queue::PendingPayloadLease>,
+        pending_inputs: Option<ProposalInputs>,
         payload: &PayloadBytes,
         creation_time: Duration,
     ) {
@@ -898,7 +898,7 @@ mod tests {
                 GlobalPayloadSource {
                     block,
 
-                    pending_inputs: Some(lease),
+                    pending_inputs: Some(ProposalInputs::retain(queue, lease, &budget).unwrap()),
                 },
                 budget.clone(),
                 1 << 20,
@@ -1855,7 +1855,14 @@ mod tests {
                     GlobalPayloadSource {
                         block,
 
-                        pending_inputs: Some(lease),
+                        pending_inputs: Some(
+                            ProposalInputs::retain(
+                                &queue,
+                                lease,
+                                &worker.state.ivm_execution_budget(),
+                            )
+                            .unwrap(),
+                        ),
                     },
                     worker.state.ivm_execution_budget(),
                     1 << 20,
@@ -2027,7 +2034,9 @@ mod tests {
                         GlobalPayloadSource {
                             block,
 
-                            pending_inputs: Some(lease),
+                            pending_inputs: Some(
+                                ProposalInputs::retain(&queue, lease, &budget).unwrap(),
+                            ),
                         },
                         budget.clone(),
                         1 << 20,

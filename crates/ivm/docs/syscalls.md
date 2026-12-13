@@ -21,7 +21,7 @@ ABI policy
   It also binds the generic-program discriminator, reserved transaction metadata,
   and exact sorted list of syscalls unavailable without an authenticated contract identity.
   Display names and gas prices are not part of this digest. This is the frozen baseline digest
-  (`ivm::syscalls::compute_abi_hash`, `7531b45d…`). The C10 profile's digest
+  (`ivm::syscalls::compute_abi_hash`, `9efc1799…`). The C10 profile's digest
   (`compute_c10_abi_hash`), which no root selects yet, also binds the 48-byte program header
   layout and the instruction-set section: the word layout, the operand format of every admitted
   opcode, the 32-register file, the ZK privacy-tag join rule and the instruction fault mapping
@@ -311,11 +311,15 @@ Accounts
 - 0x1A SET_ACCOUNT_DETAIL — Args: `r10=&AccountId, r11=&Name, r12=&Json` → 0 — Gas: G_set_detail + bytes(val)
 
 Notes:
-- Signatory/quorum syscalls update the multisig spec stored in account metadata key `multisig/spec`.
-  The target account is selected by canonical `AccountId`; signatory accounts must exist and the
-  resulting spec must remain acyclic with quorum reachable.
-- These syscalls update multisig roles and metadata and rekey the account controller to the
-  canonical multisig id derived from the spec (signatories must be single-key accounts).
+- Signatory/quorum syscalls queue `AddSignatory`, `RemoveSignatory` and `SetAccountQuorum` for
+  the multisig account named by its canonical `AccountId`. The handler reads the account's
+  policy from its controller record, never from account metadata: an added key joins at
+  weight 1, a removed key leaves, and the quorum becomes the new threshold. The new policy
+  must be valid (threshold reachable), admitted by the committed crypto policy, and keep the
+  multisig membership graph acyclic, and the account must have no outstanding proposals.
+- A changed policy rekeys the account to the ID that policy derives and writes that ID's
+  controller record; the old ID keeps its record (`specs/account_id_commitment.md` sections 7.1
+  and 7.3). The record write is charged as transaction-level record gas.
 
 Assets (FT)
 - 0x20 REGISTER_ASSET — Args: `r10=&AssetDefinitionId, r11=&Blob(UTF-8 display name), r12=numeric_spec:u64, r13=mintability:u64, r14=&DomainId(owning domain)` → 0 — Gas: G_reg_asset
@@ -486,7 +490,7 @@ Extended query/sysvar surface (numbers above `0xFF`: `SYSTEM` / SCALLX in the ba
 - 0x010200 SET_ASSET_TRANSFER_AVAILABILITY — Args: `r10=&AccountId, r11=&AssetDefinitionId, r12=expected_revision:u64, r13=availability_flags:u64 (bit 0 incoming, bit 1 outgoing; reserved bits zero), r14=&Option<String>` → 0 — Gas: G_sci + bytes
 - 0x010201 SET_ASSET_TRANSFER_DAILY_LIMIT — Args: `r10=&AccountId, r11=&AssetDefinitionId, r12=&Option<Quantity>` → 0 — Gas: G_sci + bytes
 - 0x010202 SET_ASSET_HOLDING_LIMIT — Args: `r10=&AccountId, r11=&AssetDefinitionId, r12=&Option<Quantity>` → 0 — Gas: G_sci + bytes
-- 0x010210 ACCOUNT_RECOVERY_PROPOSE — Args: `r10=&Blob(alias), r11=&AccountId(replacement), r12=request_generation` → 0 — Gas: G_sci + bytes
+- 0x010210 ACCOUNT_RECOVERY_PROPOSE — Args: `r10=&Blob(alias), r11=&NoritoBytes(AccountController), r12=request_generation` → 0 — Gas: G_sci + bytes
 - 0x010211 ACCOUNT_RECOVERY_APPROVE — Args: `r10=&Blob(alias), r11=request_generation` → 0 — Gas: G_sci + bytes
 - 0x010212 ACCOUNT_RECOVERY_CANCEL — Args: `r10=&Blob(alias), r11=request_generation` → 0 — Gas: G_sci + bytes
 - 0x010213 ACCOUNT_RECOVERY_FINALIZE — Args: `r10=&Blob(alias), r11=request_generation` → 0 — Gas: G_sci + bytes
@@ -868,6 +872,13 @@ exact host profile each contract requires.
   scalar and legacy `NoritoBytes(Numeric)` amount arguments remain invalid.
 - Compiler transport normalizes semantic request bytes to `NoritoBytes` before strict VRF
   verification, while typed durable `bytes` values persist only canonical `Blob` atoms.
+- `ACCOUNT_RECOVERY_PROPOSE` takes its replacement controller in r11 as
+  `&NoritoBytes(AccountController)`, one canonical Norito controller frame. Kotodama's
+  `ledger::account::recovery::propose(alias, replacement: bytes, request_generation)` passes
+  the bytes through `NORMALIZE_NORITO_BYTES` immediately before the call. The host refuses any
+  other pointer type in r11, `&AccountId` and `&Blob` included, with `NoritoInvalid`, and a
+  payload that is not one canonical controller with `DecodeError`; the instruction's handler
+  validates the controller.
 - Every `abi_syscall_list()` entry, with its `syscall_name`, is mapped to its proof-relation
   obligations in [`proof_coverage/syscalls.rs`](../src/proof_coverage/syscalls.rs). There is no
   default exclusion list: an added, removed or renamed syscall fails the inventory tests until
@@ -1107,7 +1118,7 @@ exact host profile each contract requires.
 | 0x10200 | SET_ASSET_TRANSFER_AVAILABILITY | r10=&AccountId, r11=&AssetDefinitionId, r12=expected_revision:u64, r13=availability_flags:u64 (bit 0 incoming, bit 1 outgoing; reserved bits zero), r14=&Option<string> | u64=0 | asset:gas/G_sci@ivm.core/v2 + bytes |
 | 0x10201 | SET_ASSET_TRANSFER_DAILY_LIMIT | r10=&AccountId, r11=&AssetDefinitionId, r12=&Option<Quantity> | u64=0 | asset:gas/G_sci@ivm.core/v2 + bytes |
 | 0x10202 | SET_ASSET_HOLDING_LIMIT | r10=&AccountId, r11=&AssetDefinitionId, r12=&Option<Quantity> | u64=0 | asset:gas/G_sci@ivm.core/v2 + bytes |
-| 0x10210 | ACCOUNT_RECOVERY_PROPOSE | r10=&Blob(alias), r11=&AccountId(replacement), r12=request_generation | u64=0 | asset:gas/G_sci@ivm.core/v2 + bytes |
+| 0x10210 | ACCOUNT_RECOVERY_PROPOSE | r10=&Blob(alias), r11=&NoritoBytes(AccountController), r12=request_generation | u64=0 | asset:gas/G_sci@ivm.core/v2 + bytes |
 | 0x10211 | ACCOUNT_RECOVERY_APPROVE | r10=&Blob(alias), r11=request_generation | u64=0 | asset:gas/G_sci@ivm.core/v2 + bytes |
 | 0x10212 | ACCOUNT_RECOVERY_CANCEL | r10=&Blob(alias), r11=request_generation | u64=0 | asset:gas/G_sci@ivm.core/v2 + bytes |
 | 0x10213 | ACCOUNT_RECOVERY_FINALIZE | r10=&Blob(alias), r11=request_generation | u64=0 | asset:gas/G_sci@ivm.core/v2 + bytes |

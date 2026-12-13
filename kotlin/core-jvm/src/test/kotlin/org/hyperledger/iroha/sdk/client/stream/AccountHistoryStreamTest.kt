@@ -20,7 +20,7 @@ import org.hyperledger.iroha.sdk.client.transport.TransportResponse
 import org.hyperledger.iroha.sdk.query.Filter
 
 class AccountHistoryStreamTest {
-    private val account = "testuﾛ1PiiHﾛWﾔﾋADｼoQﾏ22AｷﾒﾅﾗRﾋﾂｿrDSHVVmRTﾅﾋtｸS5GJ593"
+    private val account = "testQｹﾗxF7ｦｱﾐmnFMﾇﾔヱﾗｷdfu7BｵrﾂﾒjﾚeｴﾈUｵｱNﾅhﾙﾚｵbLeGﾕnopﾜﾚiPｷﾛDZ88HDL2JS"
 
     private fun row(height: Long, movement: Long, direction: String = "incoming"): String =
         """{"id":"h$height-m$movement","block_height":$height,"block_index":0,""" +
@@ -74,7 +74,7 @@ class AccountHistoryStreamTest {
         assertEquals(listOf(0L, 1L), recorder.rows.map { it.movementIndex })
         assertEquals(listOf("incoming", "outgoing"), recorder.rows.map { it.direction })
         val request = assertNotNull(recorded)
-        assertTrue(request.uri.rawPath.startsWith("/v1/accounts/testu%EF%BE%9B"), request.uri.toString())
+        assertTrue(request.uri.rawPath.startsWith("/v1/accounts/testQ%EF%BD%B9"), request.uri.toString())
         assertTrue(request.uri.rawPath.endsWith("/history/sse"))
         assertEquals(account, java.net.URLDecoder.decode(request.uri.rawPath.removePrefix("/v1/accounts/").removeSuffix("/history/sse"), "UTF-8"))
         assertEquals("filter=" + java.net.URLEncoder.encode("direction = \"incoming\"", "UTF-8"), request.uri.rawQuery)

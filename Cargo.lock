@@ -4228,6 +4228,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "iroha_adoption_import"
+version = "2.0.0-rc.2.0"
+dependencies = [
+ "hex",
+ "iroha_crypto",
+ "iroha_data_model",
+ "iroha_primitives",
+ "norito",
+ "sha2 0.11.1",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "iroha_aigis"
 version = "2.0.0-rc.2.0"
 dependencies = [

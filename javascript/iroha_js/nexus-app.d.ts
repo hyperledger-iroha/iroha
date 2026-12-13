@@ -54,6 +54,11 @@ export interface NexusConnectSession {
 
 export interface NexusApprovedAccount {
   accountId: string;
+  /**
+   * The wallet approval's signing key. It must control `accountId`
+   * (`AccountId::new(key) == accountId`, specs/account_id_commitment.md
+   * section 6.4); an approval that names no key or another key is refused.
+   */
   signingPublicKey: Buffer;
   session: NexusConnectSession;
 }

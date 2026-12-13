@@ -46,6 +46,37 @@ private func musubiSigningAlgorithmV1(_ code: UInt64) -> SigningAlgorithm? {
     }
 }
 
+/// The algorithm and `PublicKey` payload of a canonical public-key multihash, as Musubi approvals
+/// and signer-policy members spell keys. `subject` names the value in refusals.
+private func musubiCanonicalPublicKeyV1(
+    _ publicKey: String,
+    subject: String
+) throws -> (SigningAlgorithm, Data) {
+    guard publicKey == publicKey.trimmingCharacters(in: .whitespacesAndNewlines),
+          let encodedKey = Data(hexString: publicKey) else {
+        throw MusubiV1Error.invalidValue("\(subject) public key is not canonical hex.")
+    }
+    let keyBytes = [UInt8](encodedKey)
+    let (code, codeEnd) = try musubiDecodeVarintV1(keyBytes, from: 0)
+    let (length, payloadStart) = try musubiDecodeVarintV1(keyBytes, from: codeEnd)
+    guard let algorithm = musubiSigningAlgorithmV1(code),
+          length <= UInt64(Int.max),
+          keyBytes.count - payloadStart == Int(length) else {
+        throw MusubiV1Error.invalidValue("\(subject) public key has an invalid multihash.")
+    }
+    let keyPayload = Data(keyBytes[payloadStart...])
+    guard CanonicalNorito.publicKeyMultihash(
+        algorithm: algorithm,
+        payload: keyPayload
+    ) == publicKey else {
+        throw MusubiV1Error.invalidValue("\(subject) public key is noncanonical.")
+    }
+    if algorithm == .ed25519, !Ed25519PublicKeyAdmission.isValidPublicKey(keyPayload) {
+        throw MusubiV1Error.invalidValue("\(subject) Ed25519 public key is invalid.")
+    }
+    return (algorithm, keyPayload)
+}
+
 /// Canonical controller key and typed-signature bytes used by Musubi signed proofs.
 public struct MusubiControllerApprovalV1: Codable, Hashable, Sendable, Comparable {
     public let publicKey: String
@@ -55,28 +86,10 @@ public struct MusubiControllerApprovalV1: Codable, Hashable, Sendable, Comparabl
     let signaturePayload: [UInt8]
 
     public init(publicKey: String, signature: String) throws {
-        guard publicKey == publicKey.trimmingCharacters(in: .whitespacesAndNewlines),
-              let encodedKey = Data(hexString: publicKey) else {
-            throw MusubiV1Error.invalidValue("Musubi approval public key is not canonical hex.")
-        }
-        let keyBytes = [UInt8](encodedKey)
-        let (code, codeEnd) = try musubiDecodeVarintV1(keyBytes, from: 0)
-        let (length, payloadStart) = try musubiDecodeVarintV1(keyBytes, from: codeEnd)
-        guard let algorithm = musubiSigningAlgorithmV1(code),
-              length <= UInt64(Int.max),
-              keyBytes.count - payloadStart == Int(length) else {
-            throw MusubiV1Error.invalidValue("Musubi approval public key has an invalid multihash.")
-        }
-        let keyPayload = Data(keyBytes[payloadStart...])
-        guard CanonicalNorito.publicKeyMultihash(
-            algorithm: algorithm,
-            payload: keyPayload
-        ) == publicKey else {
-            throw MusubiV1Error.invalidValue("Musubi approval public key is noncanonical.")
-        }
-        if algorithm == .ed25519, !Ed25519PublicKeyAdmission.isValidPublicKey(keyPayload) {
-            throw MusubiV1Error.invalidValue("Musubi approval Ed25519 public key is invalid.")
-        }
+        let (algorithm, keyPayload) = try musubiCanonicalPublicKeyV1(
+            publicKey,
+            subject: "Musubi approval"
+        )
 
         guard signature == signature.uppercased(), !signature.hasPrefix("0X"),
               let signatureBytes = Data(hexString: signature),
@@ -121,6 +134,141 @@ public struct MusubiControllerApprovalV1: Codable, Hashable, Sendable, Comparabl
         case publicKey = "public_key"
         case signature
     }
+}
+
+/// One member of a `MusubiSignerPolicyV1`: a canonical public-key multihash and its approval
+/// weight (Rust `MultisigMember`).
+public struct MusubiSignerPolicyMemberV1: Codable, Hashable, Sendable {
+    public let publicKey: String
+    public let weight: UInt16
+    let algorithm: SigningAlgorithm
+    let publicKeyPayload: [UInt8]
+
+    public init(publicKey: String, weight: UInt16) throws {
+        guard weight > 0 else {
+            throw MusubiV1Error.invalidValue("Musubi signer-policy member weight must be non-zero.")
+        }
+        let (algorithm, keyPayload) = try musubiCanonicalPublicKeyV1(
+            publicKey,
+            subject: "Musubi signer-policy member"
+        )
+        self.publicKey = publicKey
+        self.weight = weight
+        self.algorithm = algorithm
+        self.publicKeyPayload = [UInt8](keyPayload)
+    }
+
+    public init(from decoder: Decoder) throws {
+        try musubiRequireExactKeys(decoder, ["public_key", "weight"])
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        try self.init(
+            publicKey: container.decode(String.self, forKey: .publicKey),
+            weight: container.decode(UInt16.self, forKey: .weight)
+        )
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(publicKey, forKey: .publicKey)
+        try container.encode(weight, forKey: .weight)
+    }
+
+    /// Rust policy order: the canonical algorithm name, then the key bytes.
+    var canonicalOrderKey: [UInt8] { Array(algorithm.wireName.utf8) + [0] + publicKeyPayload }
+
+    var rawJSON: MusubiJSONValueV1 {
+        .object(["public_key": .string(publicKey), "weight": .unsigned(UInt64(weight))])
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case publicKey = "public_key"
+        case weight
+    }
+}
+
+/// The multisig policy of a record's approving account, carried after the record's approvals and
+/// outside its signed payload (`specs/account_id_commitment.md` section 6.2; Rust
+/// `iroha_data_model::account::controller::MultisigPolicy`). A record names it as
+/// `signer_policy`: JSON `null` and Norito `None` for a single-key account, present for a
+/// multisig one. Construction checks the policy rules: version one, a non-zero threshold within
+/// the total weight, and between 1 and 65,535 members in strictly ascending canonical key order.
+/// Binding the policy to the account is checked where the record is used
+/// (`AccountAddress` from the policy must equal the approving account).
+public struct MusubiSignerPolicyV1: Codable, Hashable, Sendable {
+    /// Closed policy version.
+    public let version: UInt8
+    public let threshold: UInt16
+    public let members: [MusubiSignerPolicyMemberV1]
+
+    public init(threshold: UInt16, members: [MusubiSignerPolicyMemberV1]) throws {
+        guard threshold > 0 else {
+            throw MusubiV1Error.invalidValue("Musubi signer-policy threshold must be non-zero.")
+        }
+        guard !members.isEmpty, members.count <= Int(UInt16.max) else {
+            throw MusubiV1Error.invalidValue(
+                "Musubi signer policy needs between 1 and 65535 members."
+            )
+        }
+        guard zip(members, members.dropFirst()).allSatisfy({
+            $0.0.canonicalOrderKey.lexicographicallyPrecedes($0.1.canonicalOrderKey)
+        }) else {
+            throw MusubiV1Error.invalidValue(
+                "Musubi signer-policy members must be in canonical key order and distinct."
+            )
+        }
+        let totalWeight = members.reduce(UInt64(0)) { $0 + UInt64($1.weight) }
+        guard totalWeight >= UInt64(threshold) else {
+            throw MusubiV1Error.invalidValue(
+                "Musubi signer-policy threshold exceeds the total member weight."
+            )
+        }
+        self.version = 1
+        self.threshold = threshold
+        self.members = members
+    }
+
+    public init(from decoder: Decoder) throws {
+        try musubiRequireExactKeys(decoder, ["version", "threshold", "members"])
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        guard try container.decode(UInt8.self, forKey: .version) == 1 else {
+            throw MusubiV1Error.unsupportedVersion("Musubi signer policy is not V1.")
+        }
+        try self.init(
+            threshold: container.decode(UInt16.self, forKey: .threshold),
+            members: container.decode([MusubiSignerPolicyMemberV1].self, forKey: .members)
+        )
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(version, forKey: .version)
+        try container.encode(threshold, forKey: .threshold)
+        try container.encode(members, forKey: .members)
+    }
+
+    /// The multisig account this policy controls, built by the account-ID owner
+    /// (`AccountId::new_multisig`): never read out of an account id.
+    func accountAddress() throws -> AccountAddress {
+        let builder = MultisigPolicyBuilder().setVersion(version).setThreshold(threshold)
+        for member in members {
+            builder.addMember(
+                algorithm: member.algorithm,
+                weight: member.weight,
+                publicKey: Data(member.publicKeyPayload)
+            )
+        }
+        return try builder.buildAccountAddress()
+    }
+
+    var rawJSON: MusubiJSONValueV1 {
+        .object([
+            "version": .unsigned(UInt64(version)),
+            "threshold": .unsigned(UInt64(threshold)),
+            "members": .array(members.map(\.rawJSON)),
+        ])
+    }
+
+    private enum CodingKeys: String, CodingKey { case version, threshold, members }
 }
 
 /// Governed identity of a provider-ingest completion signer policy.
@@ -457,10 +605,14 @@ public typealias MusubiProviderBundleVerificationApprovalV1 = MusubiControllerAp
 public struct MusubiProviderBundleVerificationAttestationV1: Codable, Hashable, Sendable {
     public let payload: MusubiProviderBundleVerificationPayloadV1
     public let approvals: [MusubiProviderBundleVerificationApprovalV1]
+    /// The completion signer's policy: `nil` for a single-key signer, present for a multisig
+    /// one (`specs/account_id_commitment.md` section 6.2). The attestation digest covers it.
+    public let signerPolicy: MusubiSignerPolicyV1?
 
     public init(
         payload: MusubiProviderBundleVerificationPayloadV1,
-        approvals: [MusubiProviderBundleVerificationApprovalV1]
+        approvals: [MusubiProviderBundleVerificationApprovalV1],
+        signerPolicy: MusubiSignerPolicyV1?
     ) throws {
         guard !approvals.isEmpty, approvals.count <= 64,
               zip(approvals, approvals.dropFirst()).allSatisfy({ $0.0 < $0.1 }) else {
@@ -470,10 +622,11 @@ public struct MusubiProviderBundleVerificationAttestationV1: Codable, Hashable, 
         }
         self.payload = payload
         self.approvals = approvals
+        self.signerPolicy = signerPolicy
     }
 
     public init(from decoder: Decoder) throws {
-        try musubiRequireExactKeys(decoder, ["payload", "approvals"])
+        try musubiRequireExactKeys(decoder, ["payload", "approvals", "signer_policy"])
         let container = try decoder.container(keyedBy: CodingKeys.self)
         try self.init(
             payload: container.decode(
@@ -483,11 +636,29 @@ public struct MusubiProviderBundleVerificationAttestationV1: Codable, Hashable, 
             approvals: container.decode(
                 [MusubiProviderBundleVerificationApprovalV1].self,
                 forKey: .approvals
-            )
+            ),
+            signerPolicy: container.decodeNil(forKey: .signerPolicy)
+                ? nil
+                : container.decode(MusubiSignerPolicyV1.self, forKey: .signerPolicy)
         )
     }
 
-    private enum CodingKeys: String, CodingKey { case payload, approvals }
+    /// Writes `signer_policy` as JSON `null` for a single-key signer: the key is always present.
+    public func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(payload, forKey: .payload)
+        try container.encode(approvals, forKey: .approvals)
+        if let signerPolicy {
+            try container.encode(signerPolicy, forKey: .signerPolicy)
+        } else {
+            try container.encodeNil(forKey: .signerPolicy)
+        }
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case payload, approvals
+        case signerPolicy = "signer_policy"
+    }
 }
 
 /// Immutable archive/order/provider identity of one registered provider proof.
@@ -992,10 +1163,14 @@ public typealias MusubiNamespaceDelegationApprovalV1 = MusubiControllerApprovalV
 public struct MusubiNamespaceDelegationV1: Hashable, Sendable {
     public let payload: MusubiNamespaceDelegationPayloadV1
     public let approvals: [MusubiNamespaceDelegationApprovalV1]
+    /// The owner's policy: `nil` for a single-key owner, present for a multisig one
+    /// (`specs/account_id_commitment.md` section 6.2).
+    public let signerPolicy: MusubiSignerPolicyV1?
 
     public init(
         payload: MusubiNamespaceDelegationPayloadV1,
-        approvals: [MusubiNamespaceDelegationApprovalV1]
+        approvals: [MusubiNamespaceDelegationApprovalV1],
+        signerPolicy: MusubiSignerPolicyV1?
     ) throws {
         guard !approvals.isEmpty, approvals.count <= 64,
               zip(approvals, approvals.dropFirst()).allSatisfy({ $0.0 < $0.1 }) else {
@@ -1005,6 +1180,7 @@ public struct MusubiNamespaceDelegationV1: Hashable, Sendable {
         }
         self.payload = payload
         self.approvals = approvals
+        self.signerPolicy = signerPolicy
     }
 }
 

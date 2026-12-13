@@ -926,10 +926,20 @@ public enum PrivacyExact12FixtureCodecV1 {
             label: "signed payload"
         )
         let multisig = try reader.readField(maximum: 1, label: "multisig option")
+        let witnessBytes = try reader.readField(
+            maximum: maximumSignedTransactionBytes,
+            label: "authority witness"
+        )
         try reader.requireFinished(label: "signed transaction")
+        var transaction = Exact12Reader(unsignedPayload)
+        _ = try transaction.readField(maximum: maximumUnsignedTransactionBytes, label: "network")
+        let authority = try transaction.readField(maximum: maximumUnsignedTransactionBytes, label: "authority")
         guard !signature.isEmpty,
               embeddedPayload == unsignedPayload,
-              multisig == Data([0]) else {
+              multisig == Data([0]),
+              let witness = try? AuthorityWitness.decode(witnessBytes),
+              case .single = witness,
+              AccountIdCodec.binds(witness, authorityPayload: authority) else {
             throw PrivacyExact12FixtureCodecErrorV1.invalidCrossFieldBinding(
                 row: rowIndex,
                 field: "signed-to-unsigned transaction"

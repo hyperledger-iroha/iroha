@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Record and verify fail-closed ABI-33 native SDK artifact evidence.
+"""Record and verify fail-closed ABI-34 native SDK artifact evidence.
 
 This checker is intentionally host-only.  It authenticates the exact native
 artifact exercised by a Node, Python, C/JNI, or C# test lane, calls that
@@ -56,7 +56,7 @@ else:
 
 
 SCHEMA = "iroha.native-sdk-abi-artifact.v1"
-REQUIRED_BRIDGE_ABI_VERSION = 33
+REQUIRED_BRIDGE_ABI_VERSION = 34
 MAX_MANIFEST_BYTES = 64 * 1024
 MAX_SYMBOL_TOOL_OUTPUT_BYTES = 16 * 1024 * 1024
 MAX_ABI_PROBE_OUTPUT_BYTES = 4096
@@ -83,8 +83,8 @@ APPROVED_PRIVACY_C_EXPORTS = (
 KAGEMUSHA_WALLET_C_EXPORTS = (
     "connect_norito_kagemusha_wallet_revision_v1",
     "connect_norito_kagemusha_spartan_install_v1",
-    "connect_norito_kagemusha_spartan_begin_account_v1",
-    "connect_norito_kagemusha_spartan_authorize_account_v1",
+    "connect_norito_kagemusha_spartan_begin_account_with_account_key_v1",
+    "connect_norito_kagemusha_spartan_authorize_account_with_account_key_v1",
     "connect_norito_kagemusha_spartan_prepare_v1",
     "connect_norito_kagemusha_spartan_credit_status_v1",
     "connect_norito_kagemusha_spartan_epoch_v1",
@@ -99,8 +99,8 @@ KAGEMUSHA_WALLET_C_EXPORTS = (
     "connect_norito_kagemusha_spartan_output_v1",
     "connect_norito_kagemusha_spartan_verify_payment_v1",
     "connect_norito_kagemusha_spartan_discard_v1",
-    "connect_norito_kagemusha_wallet_open_begin_v1",
-    "connect_norito_kagemusha_wallet_open_finish_v1",
+    "connect_norito_kagemusha_wallet_open_begin_with_account_key_v1",
+    "connect_norito_kagemusha_wallet_open_finish_with_account_key_v1",
     "connect_norito_kagemusha_wallet_open_cancel_v1",
     "connect_norito_kagemusha_wallet_close_v1",
     "connect_norito_kagemusha_wallet_activity_v1",
@@ -133,14 +133,14 @@ KAGEMUSHA_WALLET_C_EXPORTS = (
     "connect_norito_kagemusha_wallet_observe_v1",
     "connect_norito_kagemusha_wallet_account_original_v1",
     "connect_norito_kagemusha_wallet_account_display_v1",
-    "connect_norito_kagemusha_wallet_enrollment_v1",
+    "connect_norito_kagemusha_wallet_enrollment_with_account_key_v1",
     "connect_norito_kagemusha_wallet_enrollment_refusal_v1",
 )
 KAGEMUSHA_WALLET_JNI_EXPORTS = (
     "Java_org_hyperledger_iroha_sdk_offline_wallet_KagemushaWalletNativeV1_revision",
     "Java_org_hyperledger_iroha_sdk_offline_wallet_NativeSpartanBridge_install",
-    "Java_org_hyperledger_iroha_sdk_offline_wallet_NativeSpartanBridge_beginAccount",
-    "Java_org_hyperledger_iroha_sdk_offline_wallet_NativeSpartanBridge_authorizeAccount",
+    "Java_org_hyperledger_iroha_sdk_offline_wallet_NativeSpartanBridge_beginAccountWithAccountKey__J_3B_3B_3B_3B_3B",
+    "Java_org_hyperledger_iroha_sdk_offline_wallet_NativeSpartanBridge_authorizeAccountWithAccountKey__J_3B_3B",
     "Java_org_hyperledger_iroha_sdk_offline_wallet_NativeSpartanBridge_prepare",
     "Java_org_hyperledger_iroha_sdk_offline_wallet_NativeSpartanBridge_creditStatus",
     "Java_org_hyperledger_iroha_sdk_offline_wallet_NativeSpartanBridge_epoch",
@@ -154,8 +154,8 @@ KAGEMUSHA_WALLET_JNI_EXPORTS = (
     "Java_org_hyperledger_iroha_sdk_offline_wallet_NativeSpartanBridge_output",
     "Java_org_hyperledger_iroha_sdk_offline_wallet_NativeSpartanBridge_verifyPayment",
     "Java_org_hyperledger_iroha_sdk_offline_wallet_NativeSpartanBridge_discard",
-    "Java_org_hyperledger_iroha_sdk_offline_wallet_KagemushaWalletNativeV1_openBegin",
-    "Java_org_hyperledger_iroha_sdk_offline_wallet_KagemushaWalletNativeV1_openFinish",
+    "Java_org_hyperledger_iroha_sdk_offline_wallet_KagemushaWalletNativeV1_openBeginWithAccountKey__J_3B_3B_3B_3B_3B",
+    "Java_org_hyperledger_iroha_sdk_offline_wallet_KagemushaWalletNativeV1_openFinishWithAccountKey__J_3B_3B",
     "Java_org_hyperledger_iroha_sdk_offline_wallet_KagemushaWalletNativeV1_openCancel",
     "Java_org_hyperledger_iroha_sdk_offline_wallet_KagemushaWalletNativeV1_close",
     "Java_org_hyperledger_iroha_sdk_offline_wallet_KagemushaWalletNativeV1_activity",
@@ -163,7 +163,7 @@ KAGEMUSHA_WALLET_JNI_EXPORTS = (
     "Java_org_hyperledger_iroha_sdk_offline_wallet_KagemushaWalletNativeV1_endExchange",
     "Java_org_hyperledger_iroha_sdk_offline_wallet_KagemushaWalletNativeV1_call",
     "Java_org_hyperledger_iroha_sdk_offline_wallet_KagemushaWalletNativeV1_setup",
-    "Java_org_hyperledger_iroha_sdk_offline_wallet_KagemushaWalletNativeV1_enrollment",
+    "Java_org_hyperledger_iroha_sdk_offline_wallet_KagemushaWalletNativeV1_enrollmentWithAccountKey__JI_3B_3B_3B_3B_3_3B",
     "Java_org_hyperledger_iroha_sdk_offline_wallet_KagemushaWalletNativeV1_enrollmentRefusal",
     "Java_org_hyperledger_iroha_sdk_offline_wallet_KagemushaWalletNativeV1_execute",
     "Java_org_hyperledger_iroha_sdk_offline_wallet_KagemushaWalletNativeV1_snapshot",
@@ -375,6 +375,24 @@ RETIRED_TIMED_OVN_JNI_EXPORTS = (
     'Java_org_hyperledger_iroha_sdk_governance_ParliamentTimedOvnNativeEndpointV1_nativeBallotFromProofV1',
 )
 
+# Replaced at series step 3 by the `_with_account_key` exports and the JNI long names of
+# the `...WithAccountKey` methods (`specs/account_id_commitment.md` section 6.7): each changed
+# signature or argument layout took a new name, and the old names are never exported again.
+RETIRED_KAGEMUSHA_ACCOUNT_KEY_C_EXPORTS = (
+    "connect_norito_kagemusha_wallet_open_begin_v1",
+    "connect_norito_kagemusha_wallet_open_finish_v1",
+    "connect_norito_kagemusha_wallet_enrollment_v1",
+    "connect_norito_kagemusha_spartan_begin_account_v1",
+    "connect_norito_kagemusha_spartan_authorize_account_v1",
+)
+RETIRED_KAGEMUSHA_ACCOUNT_KEY_JNI_EXPORTS = (
+    "Java_org_hyperledger_iroha_sdk_offline_wallet_KagemushaWalletNativeV1_openBegin",
+    "Java_org_hyperledger_iroha_sdk_offline_wallet_KagemushaWalletNativeV1_openFinish",
+    "Java_org_hyperledger_iroha_sdk_offline_wallet_KagemushaWalletNativeV1_enrollment",
+    "Java_org_hyperledger_iroha_sdk_offline_wallet_NativeSpartanBridge_beginAccount",
+    "Java_org_hyperledger_iroha_sdk_offline_wallet_NativeSpartanBridge_authorizeAccount",
+)
+
 RETIRED_PROTOCOL_SYMBOLS: Mapping[str, tuple[str, ...]] = {
     "c-jni": (
         "connect_norito_validation_fee_hijiri_quote_request_v1",
@@ -388,10 +406,13 @@ RETIRED_PROTOCOL_SYMBOLS: Mapping[str, tuple[str, ...]] = {
         *RETIRED_TIMED_OVN_C_EXPORTS,
         *RETIRED_TIMED_OVN_JNI_EXPORTS,
         *RETIRED_TRANSACTION_LAYOUT_C_EXPORTS,
+        *RETIRED_KAGEMUSHA_ACCOUNT_KEY_C_EXPORTS,
+        *RETIRED_KAGEMUSHA_ACCOUNT_KEY_JNI_EXPORTS,
     ),
     "csharp": (
         *RETIRED_TIMED_OVN_C_EXPORTS,
         *RETIRED_TRANSACTION_LAYOUT_C_EXPORTS,
+        *RETIRED_KAGEMUSHA_ACCOUNT_KEY_C_EXPORTS,
         "connect_norito_validation_fee_hijiri_quote_request_v1",
         "connect_norito_validation_fee_hijiri_quote_response_verify_v1",
         "connect_norito_kagemusha_device_response_authenticator_v1_verify",
@@ -1000,7 +1021,7 @@ def probe_node_abi(
     forbidden_symbols: Sequence[str] = (),
     node: str = "node",
 ) -> int:
-    """Load one Node addon and call its exact ABI-33 probe."""
+    """Load one Node addon and call its exact ABI-34 probe."""
 
     source = r"""
 const artifact = process.argv[1];
@@ -1054,7 +1075,7 @@ def probe_python_abi(
     forbidden_symbols: Sequence[str] = (),
     python: str = sys.executable,
 ) -> int:
-    """Load one Python extension directly and call its exact ABI-33 probe."""
+    """Load one Python extension directly and call its exact ABI-34 probe."""
 
     source = r"""
 import importlib.machinery
@@ -1220,7 +1241,7 @@ def canonical_manifest_bytes(manifest: Mapping[str, object]) -> bytes:
 
 
 def validate_manifest(value: object) -> dict[str, object]:
-    """Validate the exact ABI-33 artifact evidence schema."""
+    """Validate the exact ABI-34 artifact evidence schema."""
 
     manifest = _plain_object(value, "native artifact manifest")
     expected_keys = {
@@ -1925,5 +1946,5 @@ if __name__ == "__main__":
     try:
         raise SystemExit(main())
     except ArtifactContractError as error:
-        print(f"native SDK ABI-33 artifact check failed: {error}", file=sys.stderr)
+        print(f"native SDK ABI-34 artifact check failed: {error}", file=sys.stderr)
         raise SystemExit(1) from error

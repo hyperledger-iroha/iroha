@@ -2,7 +2,9 @@ import Iroha.Isi.Registry.SignatorySafety
 
 /-! Catalog entries for AddSignatory, RemoveSignatory and SetAccountQuorum. Controller keys, key
 ordering, account derivation and canonical encodings are inputs; role and account events are
-omitted. The authority reads project the alias tables that the identity change later writes. -/
+omitted. The authority reads project the alias tables that the identity change later writes. The
+native record projects the policy of the account's controller record, its only stored copy, and the
+TTL of its native state; the identity change also records the controller of the new identity. -/
 namespace Iroha.Isi.Registry
 open Iroha.Isi.Account.Rekey
 open Iroha.Isi.Account.Rekey.Whole (Codec)
@@ -71,10 +73,11 @@ isi "iroha.instruction.v1::transparent::AddSignatory" where
   rust := ["crates/iroha_core/src/smartcontracts/isi/multisig.rs::impl Execute for AddSignatory {",
     "crates/iroha_core/src/smartcontracts/isi/multisig.rs::fn rekey_multisig_account(",
     "crates/iroha_core/src/smartcontracts/isi/multisig.rs::fn rekey_account_id(",
-    "crates/iroha_core/src/smartcontracts/isi/multisig.rs::fn multisig_policy_from_spec(",
+    "crates/iroha_core/src/smartcontracts/isi/multisig.rs::fn recorded_multisig_policy(",
+    "crates/iroha_core/src/smartcontracts/isi/multisig.rs::pub(crate) fn policy_with_signatory(",
+    "crates/iroha_data_model/src/account/controller.rs::pub fn new(threshold: u16, members: Vec<MultisigMember>)",
     "crates/iroha_core/src/smartcontracts/isi/multisig.rs::fn validate_registration(",
-    "crates/iroha_core/src/smartcontracts/isi/multisig.rs::fn ensure_quorum_reachable(",
-    "crates/iroha_core/src/smartcontracts/isi/multisig.rs::fn ensure_signatories_are_single(",
+    "crates/iroha_core/src/smartcontracts/isi/multisig.rs::fn write_rekeyed_controller_record(",
     "crates/iroha_core/src/smartcontracts/isi/multisig.rs::fn load_multisig_account_state_optional(",
     "crates/iroha_core/src/smartcontracts/isi/multisig.rs::fn persist_multisig_account_state(",
     "crates/iroha_core/src/smartcontracts/isi/multisig.rs::fn require_no_outstanding_proposals(",
@@ -155,10 +158,11 @@ isi "iroha.instruction.v1::transparent::RemoveSignatory" where
   rust := ["crates/iroha_core/src/smartcontracts/isi/multisig.rs::impl Execute for RemoveSignatory {",
     "crates/iroha_core/src/smartcontracts/isi/multisig.rs::fn rekey_multisig_account(",
     "crates/iroha_core/src/smartcontracts/isi/multisig.rs::fn rekey_account_id(",
-    "crates/iroha_core/src/smartcontracts/isi/multisig.rs::fn multisig_policy_from_spec(",
+    "crates/iroha_core/src/smartcontracts/isi/multisig.rs::fn recorded_multisig_policy(",
+    "crates/iroha_core/src/smartcontracts/isi/multisig.rs::pub(crate) fn policy_without_signatory(",
+    "crates/iroha_data_model/src/account/controller.rs::pub fn new(threshold: u16, members: Vec<MultisigMember>)",
     "crates/iroha_core/src/smartcontracts/isi/multisig.rs::fn validate_registration(",
-    "crates/iroha_core/src/smartcontracts/isi/multisig.rs::fn ensure_quorum_reachable(",
-    "crates/iroha_core/src/smartcontracts/isi/multisig.rs::fn ensure_signatories_are_single(",
+    "crates/iroha_core/src/smartcontracts/isi/multisig.rs::fn write_rekeyed_controller_record(",
     "crates/iroha_core/src/smartcontracts/isi/multisig.rs::fn load_multisig_account_state_optional(",
     "crates/iroha_core/src/smartcontracts/isi/multisig.rs::fn persist_multisig_account_state(",
     "crates/iroha_core/src/smartcontracts/isi/multisig.rs::fn require_no_outstanding_proposals(",
@@ -236,10 +240,11 @@ isi "iroha.instruction.v1::transparent::SetAccountQuorum" where
   rust := ["crates/iroha_core/src/smartcontracts/isi/multisig.rs::impl Execute for SetAccountQuorum {",
     "crates/iroha_core/src/smartcontracts/isi/multisig.rs::fn rekey_multisig_account(",
     "crates/iroha_core/src/smartcontracts/isi/multisig.rs::fn rekey_account_id(",
-    "crates/iroha_core/src/smartcontracts/isi/multisig.rs::fn multisig_policy_from_spec(",
+    "crates/iroha_core/src/smartcontracts/isi/multisig.rs::fn recorded_multisig_policy(",
+    "crates/iroha_core/src/smartcontracts/isi/multisig.rs::pub(crate) fn policy_with_threshold(",
+    "crates/iroha_data_model/src/account/controller.rs::pub fn new(threshold: u16, members: Vec<MultisigMember>)",
     "crates/iroha_core/src/smartcontracts/isi/multisig.rs::fn validate_registration(",
-    "crates/iroha_core/src/smartcontracts/isi/multisig.rs::fn ensure_quorum_reachable(",
-    "crates/iroha_core/src/smartcontracts/isi/multisig.rs::fn ensure_signatories_are_single(",
+    "crates/iroha_core/src/smartcontracts/isi/multisig.rs::fn write_rekeyed_controller_record(",
     "crates/iroha_core/src/smartcontracts/isi/multisig.rs::fn load_multisig_account_state_optional(",
     "crates/iroha_core/src/smartcontracts/isi/multisig.rs::fn persist_multisig_account_state(",
     "crates/iroha_core/src/smartcontracts/isi/multisig.rs::fn require_no_outstanding_proposals(",

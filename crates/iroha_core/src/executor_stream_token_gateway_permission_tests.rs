@@ -38,6 +38,17 @@ mod stream_token_gateway_permission_tests {
         )
     }
 
+    /// A gateway policy map entry: the account of `key` with its single-key controller.
+    fn member(key: &iroha_crypto::PublicKey) -> (AccountId, AccountController) {
+        let controller = AccountController::single(key.clone());
+        (
+            controller
+                .account_id()
+                .expect("a single key has its commitment"),
+            controller,
+        )
+    }
+
     fn initial_world() -> World {
         World::with(
             [],
@@ -108,8 +119,12 @@ mod stream_token_gateway_permission_tests {
                 max_tracked_tokens: 32,
                 lease_ttl_ms: 120_000,
             },
-            operators: BTreeSet::from([BOB_ID.clone()]),
-            observers: BTreeSet::from([account(73)]),
+            operators: BTreeMap::from([member(iroha_test_samples::BOB_KEYPAIR.public_key())]),
+            observers: BTreeMap::from([member(
+                KeyPair::try_from_seed(vec![73; 32], Algorithm::Ed25519)
+                    .expect("deterministic account")
+                    .public_key(),
+            )]),
             valid_from_unix_ms: NOW - 1_000,
             valid_until_unix_ms: if expired { NOW - 1 } else { NOW + 60_000 },
             max_observation_age_ms: 30_000,

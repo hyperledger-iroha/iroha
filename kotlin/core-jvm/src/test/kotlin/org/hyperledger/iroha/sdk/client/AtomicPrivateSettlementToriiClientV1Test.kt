@@ -25,6 +25,7 @@ import kotlin.test.assertTrue
 import org.hyperledger.iroha.sdk.client.transport.RequestReplayPolicy
 import org.hyperledger.iroha.sdk.client.transport.TransportRequest
 import org.hyperledger.iroha.sdk.client.transport.TransportResponse
+import org.hyperledger.iroha.sdk.testing.TestEd25519Keys
 import org.hyperledger.iroha.sdk.testing.TestNetworkIds
 
 class AtomicPrivateSettlementToriiClientV1Test {
@@ -75,7 +76,7 @@ class AtomicPrivateSettlementToriiClientV1Test {
             "alice@universal",
             RequestSigner.ed25519(keyPair.private),
             1_700_000_000_000L,
-            "settlement-leg-status-1",
+            "settlement-leg-status-1", TestEd25519Keys.rawPublicKey(keyPair.public),
         )
 
         val received = client.getLegStatus(payload, auth).join()
@@ -101,7 +102,7 @@ class AtomicPrivateSettlementToriiClientV1Test {
             "alice@universal",
             RequestSigner.ed25519(keyPair.private),
             1_700_000_000_000L,
-            "settlement-phase-certificate-recovery-1",
+            "settlement-phase-certificate-recovery-1", TestEd25519Keys.rawPublicKey(keyPair.public),
         )
 
         val received = client(executor).getPhaseCertificates(payload, auth()).join()
@@ -734,7 +735,7 @@ class AtomicPrivateSettlementToriiClientV1Test {
             """{"transaction":{}}""".toByteArray(StandardCharsets.UTF_8),
         )
         val keyPair = KeyPairGenerator.getInstance("Ed25519").generateKeyPair()
-        val auth = ToriiCanonicalRequestAuth("alice@universal", RequestSigner.ed25519(keyPair.private))
+        val auth = ToriiCanonicalRequestAuth("alice@universal", RequestSigner.ed25519(keyPair.private), TestEd25519Keys.rawPublicKey(keyPair.public))
         assertFailsWith<IllegalArgumentException> { client.uploadLeg(wrong, auth) }
 
         val approval = auditApprovalRequest()
@@ -884,7 +885,7 @@ class AtomicPrivateSettlementToriiClientV1Test {
     private fun sponsorAuth(): ToriiCanonicalRequestAuth =
         ToriiCanonicalRequestAuth(
             "alice@universal",
-            RequestSigner.ed25519(KeyPairGenerator.getInstance("Ed25519").generateKeyPair().private),
+            RequestSigner.ed25519(KeyPairGenerator.getInstance("Ed25519").generateKeyPair().private), TestEd25519Keys.publicKey(0x01),
         )
 
     private fun renderThrowable(error: Throwable): String {

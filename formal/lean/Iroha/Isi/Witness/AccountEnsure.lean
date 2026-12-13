@@ -33,12 +33,13 @@ def setupRent (rows : List (Key × Option Record)) : Rent.State :=
 
 /-- Keys of algorithm 1 are admitted; nothing is registered with extensions. -/
 def setupRegistration : Registration :=
-  ⟨⟨2, 1, none⟩, 0, none, some [1], some [1], none, fun _ => [some 1], ⟨[], []⟩, fun _ => false, none,
+  ⟨⟨2, 1, none⟩, 0, none, some [1], some [1], none, fun _ => .singleKey (some 1), false, ⟨[], []⟩,
+   fun _ => false, none,
    0, fun _ _ _ => ⟨0⟩, [], fun _ => none, fun _ => none, fun _ => [], fun _ => none,
    fun _ _ => false, fun _ => none⟩
 
 def setupReopen : Iroha.Isi.Account.Reopen.PolicySource :=
-  ⟨none, ⟨fun _ => alice, fun _ => none, fun _ => none⟩, fun _ => true, 2, 5⟩
+  ⟨none, ⟨fun _ => alice, fun _ => none⟩, fun _ => true, 2, 5⟩
 
 def setupBindings : Bindings := {noBindings with owner := fun _ => none, validDomain := fun _ => true}
 

@@ -138,7 +138,7 @@ pub use iroha_data_model::governance::types::MAX_PARLIAMENT_ATTEMPT_STATE_BYTES_
 use iroha_data_model::query::error::QueryExecutionFail;
 use iroha_data_model::{
     DATA_MODEL_VERSION, ValidationFail,
-    account::AccountAddress,
+    account::{AccountAddress, MultisigPolicy},
     alias::AliasIndex,
     alias_setup::{
         AccountAliasName, AliasAssetTotalV1, AliasAutoRenewPlanRequestV1, AliasFramedInstructionV1,
@@ -1482,26 +1482,37 @@ pub struct AccountOnboardingPlanReceiptV1 {
     pub plan_hash: Hash,
     /// Onboarding-authority signature over [`Self::plan_hash`].
     pub signature: Signature,
+    /// Onboarding authority's key. It is outside the signed bytes:
+    /// [`Self::bound_authority_public_key`] binds it to `body.authority`
+    /// before [`Self::signature`] is checked (`specs/account_id_commitment.md`
+    /// section 6.2).
+    pub authority_public_key: PublicKey,
 }
 impl AccountOnboardingPlanReceiptV1 {
-    /// Verify the body hash and configured-authority signature.
+    /// [`Self::authority_public_key`], once `AccountId::new` of it is
+    /// `body.authority` (`specs/account_id_commitment.md` section 6.2).
+    ///
+    /// # Errors
+    /// [`iroha_data_model::account::SignerKeyError`] when the authority is not
+    /// a single-key account or the carried key is not its key.
+    pub fn bound_authority_public_key(
+        &self,
+    ) -> core::result::Result<&PublicKey, iroha_data_model::account::SignerKeyError> {
+        self.body
+            .authority
+            .bind_signer_key(&self.authority_public_key)
+    }
+
+    /// Verify the body hash, the binding of the carried authority key, then the
+    /// authority signature under that key.
+    ///
+    /// Callers pin `body.authority` to their trusted issuer before this.
     #[must_use]
     pub fn verify(&self) -> bool {
-        // TODO(account-id cutover): the receipt carries no key, so the
-        // authority's key is read from its ID. The receipt then gains
-        // `authority_public_key` (`specs/account_id_commitment.md` section
-        // 6.2), bound with `body.authority.bind_signer_key` before the
-        // signature is checked.
         self.plan_hash == self.body.canonical_hash()
             && self
-                .body
-                .authority
-                .try_signatory()
-                .is_some_and(|signatory| {
-                    self.signature
-                        .verify(signatory, self.plan_hash.as_ref())
-                        .is_ok()
-                })
+                .bound_authority_public_key()
+                .is_ok_and(|key| self.signature.verify(key, self.plan_hash.as_ref()).is_ok())
     }
 }
 /// Deterministic sponsored-onboarding fixtures exposed only to repository tooling and tests.
@@ -1626,6 +1637,7 @@ pub mod account_onboarding_test_fixture {
             body,
             plan_hash,
             signature,
+            authority_public_key: onboarding_signer.public_key().clone(),
         };
         let instructions = decode_and_verify_account_onboarding_plan_for_request(
             network_id,
@@ -2107,17 +2119,26 @@ impl AccountFaucetPreparedTransactionV1 {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AccountFaucetPolicyV1 {
     faucet_authority: AccountId,
+    faucet_authority_public_key: PublicKey,
     asset_definition_id: AssetDefinitionId,
     amount: Quantity,
 }
 impl AccountFaucetPolicyV1 {
     /// Construct one exact first-release faucet policy.
     ///
+    /// `faucet_authority_public_key` is the faucet authority's key, taken from the retained
+    /// faucet advertisement or from the same trusted input that pins `faucet_authority`. It is
+    /// bound here, at construction, before any amount check: the policy never holds a key that
+    /// is not `faucet_authority`'s (`specs/account_id_commitment.md` sections 5.1 and 6.2).
+    /// The prepared-envelope verifier binds it again before the server signature.
+    ///
     /// # Errors
-    /// Returns an error when the authority is not a single-signatory account or the configured
+    /// Returns an error when the authority is not a single-signatory account, when the key does
+    /// not bind the authority ("faucet policy authority key is invalid"), or when the configured
     /// issuance amount is zero.
     pub fn try_new(
         faucet_authority: AccountId,
+        faucet_authority_public_key: PublicKey,
         asset_definition_id: AssetDefinitionId,
         amount: Quantity,
     ) -> Result<Self> {
@@ -2126,11 +2147,15 @@ impl AccountFaucetPolicyV1 {
                 "faucet policy authority must be a single-signatory account"
             ));
         }
+        faucet_authority
+            .bind_signer_key(&faucet_authority_public_key)
+            .map_err(|error| eyre!("faucet policy authority key is invalid: {error}"))?;
         if amount.is_zero() {
             return Err(eyre!("faucet policy amount must be positive"));
         }
         Ok(Self {
             faucet_authority,
+            faucet_authority_public_key,
             asset_definition_id,
             amount,
         })
@@ -2140,6 +2165,13 @@ impl AccountFaucetPolicyV1 {
     #[must_use]
     pub fn faucet_authority(&self) -> &AccountId {
         &self.faucet_authority
+    }
+
+    /// Return the faucet authority key, bound to [`Self::faucet_authority`] by
+    /// [`Self::try_new`]; the prepared-envelope verifier binds it again before use.
+    #[must_use]
+    pub fn faucet_authority_public_key(&self) -> &PublicKey {
+        &self.faucet_authority_public_key
     }
 
     /// Return the exact asset definition the faucet may issue.
@@ -3929,20 +3961,19 @@ trait PreparedSignatureTranscriptV1 {
     fn signature_transcript(&self) -> Result<Vec<u8>>;
 }
 
+/// Verify a prepared envelope's server signature under `authority_public_key`,
+/// the key of the plan receipt verified first or of the retained faucet
+/// advertisement, once it binds `authority` (`specs/account_id_commitment.md`
+/// section 6.2). The envelopes themselves carry no key.
 fn verify_prepared_payload_signature(
     payload: &impl PreparedSignatureTranscriptV1,
     signature: &Signature,
     authority: &AccountId,
+    authority_public_key: &PublicKey,
 ) -> Result<()> {
-    // TODO(account-id cutover): the prepared envelopes carry no key, so the
-    // server authority's key is read from its ID. They then carry
-    // `authority_public_key` next to the server signature, and the faucet
-    // policy the faucet authority's key (`specs/account_id_commitment.md`
-    // section 6.2); this takes that key and binds it with
-    // `authority.bind_signer_key` before verifying.
     let key = authority
-        .try_signatory()
-        .ok_or_else(|| eyre!("prepared transaction authority is not a single-signatory account"))?;
+        .bind_signer_key(authority_public_key)
+        .map_err(|error| eyre!("prepared transaction envelope signature is invalid: {error}"))?;
     let transcript = payload.signature_transcript()?;
     let hash = iroha_torii_shared::prepared_transaction::prepared_signature_digest_v1(&transcript);
     signature
@@ -4209,6 +4240,7 @@ pub fn verify_account_onboarding_prepared_transaction_v1(
         &AccountOnboardingPreparedSignaturePayloadV1::from(prepared),
         &prepared.server_signature,
         &receipt.body.authority,
+        &receipt.authority_public_key,
     )?;
     let transaction = decode_canonical_prepared_transaction(
         &prepared.transaction_hash_hex,
@@ -4298,6 +4330,7 @@ pub fn verify_account_faucet_prepared_transaction_v1(
         &AccountFaucetPreparedSignaturePayloadV1::from(prepared),
         &prepared.server_signature,
         policy.faucet_authority(),
+        policy.faucet_authority_public_key(),
     )?;
     let transaction = decode_canonical_prepared_transaction(
         &prepared.transaction_hash_hex,
@@ -4374,6 +4407,7 @@ pub fn verify_account_onboarding_proof_required_result_v1(
         &AccountOnboardingProofRequiredSignaturePayloadV1::from(proof_required),
         &proof_required.server_signature,
         &receipt.body.authority,
+        &receipt.authority_public_key,
     )
 }
 
@@ -7292,6 +7326,9 @@ impl TransactionDispatchOutcomeUnknownIdentity {
         let transaction = SignedTransaction::decode_all_versioned(payload.as_bytes())
             .wrap_err("prepared transaction payload is not a versioned SignedTransaction")?;
         // decode_all_versioned already validates the exact fallible canonical wire.
+        transaction.try_hash_as_entrypoint().map_err(|error| {
+            iroha_data_model::transaction::signed::EncodeRefusal::classify(&error)
+        })?;
         if transaction.hash() != payload.hash() {
             return Err(eyre!(
                 "prepared transaction payload bytes and hash are not canonical"
@@ -7355,13 +7392,6 @@ pub(crate) enum PreflightFailure {
 pub(crate) enum PreparedDispatch {
     /// Torii acknowledged admission (HTTP 200 or 202).
     Accepted,
-    /// Nothing was sent.
-    NotDispatched {
-        /// Actual cause of the local failure.
-        cause: PreflightFailure,
-        /// Original failure report.
-        report: eyre::Report,
-    },
     /// Torii proved the exact transaction is already queued or committed.
     AlreadyKnown(eyre::Report),
     /// A validated definite refusal: this dispatch did not admit the transaction.
@@ -13510,6 +13540,7 @@ mod evidence_http_tests {
             label: None,
             uaid: None,
             opaque_ids: Vec::new(),
+            controller: iroha_torii_shared::AccountControllerRead::Absent,
         };
         let body = norito::json::to_string(
             &norito::json::to_value(&payload).expect("account payload value"),
@@ -13567,6 +13598,7 @@ mod evidence_http_tests {
             label: None,
             uaid: None,
             opaque_ids: Vec::new(),
+            controller: iroha_torii_shared::AccountControllerRead::Absent,
         };
         let body = norito::json::to_string(
             &norito::json::to_value(&payload).expect("account payload value"),
@@ -14361,6 +14393,8 @@ pub struct Client {
     pub(crate) torii_request_timeout: Duration,
     /// Current account
     pub(crate) account: AccountId,
+    /// The policy of a multisig `account`, bound to it when the context was built.
+    pub(crate) account_multisig_policy: Option<MultisigPolicy>,
     /// HTTP headers which will be appended to each request.
     ///
     /// Canonical account-authenticated requests replace any configured authentication headers
@@ -14437,6 +14471,10 @@ pub enum AuthorityContextError {
     /// A multisignature account context must be bound by one of its members.
     #[error("configured signing key is not a member of the account multisignature policy")]
     AccountSigningKeyNotMultisigMember,
+    /// The configured multisig policy is missing for a multisig account, present for a
+    /// single-key account, or does not bind the account.
+    #[error("configured multisignature policy does not bind the account authority")]
+    AccountMultisigPolicyMismatch,
 }
 
 /// Local signing capability of an immutable account context.
@@ -14815,6 +14853,7 @@ impl fmt::Debug for Client {
             )
             .field("torii_request_timeout", &self.torii_request_timeout)
             .field("account", &self.account)
+            .field("account_multisig_policy", &self.account_multisig_policy)
             .field("headers", &"<redacted>")
             .field("has_configured_api_token", &self.has_configured_api_token)
             .field(
@@ -14911,7 +14950,11 @@ impl Client {
     fn validate_account_authority(
         &self,
     ) -> core::result::Result<AccountSigningCapability, AuthorityContextError> {
-        context::validate_authority(&self.account, &self.key_pair)
+        context::validate_authority(
+            &self.account,
+            self.account_multisig_policy.as_ref(),
+            &self.key_pair,
+        )
     }
 
     /// Bind this public-read client to its configured account authority.
@@ -15171,27 +15214,18 @@ impl Client {
         let account = canonical_request_account_header_value(&self.account)?;
         let signature_b64 = canonical_request_signature_header_value(&signature)?;
         let timestamp = canonical_request_timestamp_header_value(timestamp_ms)?;
-        // A single-key account names its signing key, which Torii verifies
-        // the signature with instead of deriving a key from the account
-        // (`specs/account_id_commitment.md` section 6.3). Torii treats the
-        // header as optional until the cutover. A multisig account
-        // authenticates with `X-Iroha-Witness` and sends no key.
-        let public_key =
-            if self.account.class() == iroha_data_model::account::AccountClass::SingleKey {
-                Some(canonical_request_public_key_header_value(
-                    self.key_pair.public_key(),
-                )?)
-            } else {
-                None
-            };
+        // Every signature names the key that made it: the single-key
+        // account's key, or the account's registered off-chain signing key.
+        // Torii requires the header beside `X-Iroha-Signature` and never
+        // derives a key from the account (`specs/account_id_commitment.md`
+        // section 6.3).
+        let public_key = canonical_request_public_key_header_value(self.key_pair.public_key())?;
         let mut headers = self.headers_without_canonical_account_auth();
         headers.insert(HEADER_ACCOUNT.to_owned(), account);
         headers.insert(HEADER_SIGNATURE.to_owned(), signature_b64);
         headers.insert(HEADER_TIMESTAMP_MS.to_owned(), timestamp);
         headers.insert(HEADER_NONCE.to_owned(), nonce);
-        if let Some(public_key) = public_key {
-            headers.insert(HEADER_PUBLIC_KEY.to_owned(), public_key);
-        }
+        headers.insert(HEADER_PUBLIC_KEY.to_owned(), public_key);
         Ok(headers)
     }
     fn enforce_alias_policy(&self, response: &Response<Vec<u8>>) -> Result<()> {
@@ -15525,14 +15559,10 @@ impl AccountClient {
             if let iroha_data_model::account::SignerKeyError::NotSingleKey(_) = error {
                 return Err(not_direct().into());
             }
-            // TODO(account-id cutover): an ID no longer yields a key, so
-            // `KeyMismatch` then names the expected authority instead of its
-            // key.
-            let Some(expected) = payload.authority.try_signatory() else {
-                return Err(not_direct().into());
-            };
+            // An ID does not yield its key: name the authority the key does
+            // not commit to.
             return Err(TransactionSigningError::KeyMismatch {
-                expected: expected.clone(),
+                expected: payload.authority.clone(),
                 actual: client.key_pair.public_key().clone(),
             }
             .into());
@@ -15576,16 +15606,21 @@ impl AccountClient {
                 "fee-quote witness subject differs from the payload authority"
             ));
         }
-        // TODO(account-id cutover): an ID no longer carries its policy. The
-        // witness then carries `policy` (`CanonicalRequestWitnessV1`,
-        // `specs/account_id_commitment.md` section 6.3), bound here with
-        // `payload.authority().bind_signer_policy(Some(&witness.policy))`, and
-        // its entries name members by index.
-        let AccountController::Multisig(policy) = payload.authority().controller() else {
+        // The witness carries the authority's policy, bound to the ID before
+        // any signature is checked; its entries name members by index
+        // (`specs/account_id_commitment.md` section 6.3).
+        if payload.authority().class() != iroha_data_model::account::AccountClass::Multisig {
             return Err(eyre!(
                 "multisig-witness fee quoting requires a multisig payload authority"
             ));
-        };
+        }
+        let policy = payload
+            .authority()
+            .bind_signer_policy(Some(&witness.policy))
+            .map_err(|error| {
+                eyre!("fee-quote witness policy does not bind the authority: {error}")
+            })?
+            .ok_or_else(|| eyre!("fee-quote witness policy does not bind the authority"))?;
         if witness.signatures.len() < 2 || witness.signatures.len() > policy.members().len() {
             return Err(eyre!(
                 "fee-quote witness must contain at least two and no more than the policy member count"
@@ -15594,10 +15629,10 @@ impl AccountClient {
         if witness
             .signatures
             .windows(2)
-            .any(|pair| pair[0].signer >= pair[1].signer)
+            .any(|pair| pair[0].member >= pair[1].member)
         {
             return Err(eyre!(
-                "fee-quote witness signers must be distinct and in canonical public-key order"
+                "fee-quote witness members must be distinct and in increasing member order"
             ));
         }
         let message = canonical_request_witness_message(witness)?;
@@ -15605,11 +15640,14 @@ impl AccountClient {
         for entry in &witness.signatures {
             let member = policy
                 .members()
-                .iter()
-                .find(|member| member.public_key() == &entry.signer)
-                .ok_or_else(|| eyre!("fee-quote witness includes a nonmember signer"))?;
-            iroha_crypto::verify_signature_for_admission(&entry.signature, &entry.signer, &message)
-                .wrap_err("fee-quote witness signature failed verification")?;
+                .get(usize::from(entry.member))
+                .ok_or_else(|| eyre!("fee-quote witness names a member outside the policy"))?;
+            iroha_crypto::verify_signature_for_admission(
+                &entry.signature,
+                member.public_key(),
+                &message,
+            )
+            .wrap_err("fee-quote witness signature failed verification")?;
             total_weight = total_weight
                 .checked_add(u32::from(member.weight()))
                 .ok_or_else(|| eyre!("fee-quote witness weight overflow"))?;
@@ -15698,12 +15736,23 @@ impl AccountClient {
             &client.torii_url,
             torii_routes::fees::QUOTE_PATH.trim_start_matches('/'),
         );
+        // The HTTP signature covers the body, including the transaction
+        // controller that determines the per-byte fee (section 5.8).
+        let authority_witness = match authorization {
+            Some(witness) => iroha_data_model::account::AuthorityWitness::try_from_controller(
+                &iroha_data_model::account::AccountController::multisig(witness.policy.clone()),
+            )?,
+            None => {
+                self.ensure_direct_signing_capability()?;
+                iroha_data_model::account::AuthorityWitness::try_from_key(
+                    client.key_pair.public_key(),
+                )?
+            }
+        };
         let body = norito::json::to_vec(&FeeQuoteWireRequest {
             payload: payload.clone(),
+            authority_witness,
         })?;
-        if authorization.is_none() {
-            self.ensure_direct_signing_capability()?;
-        }
         loop {
             let ensure_before_deadline = || {
                 if deadline.is_some_and(|deadline| std::time::Instant::now() >= deadline) {
@@ -16107,27 +16156,34 @@ impl AccountClient {
         &self,
         payload: &PreparedTransactionPayload,
     ) -> Result<HashOf<SignedTransaction>> {
-        match self.dispatch_prepared_transaction_payload(payload).await {
+        let send = self
+            .dispatch_prepared_transaction_payload(payload)
+            .await
+            .map_err(|(_, report)| report)?;
+        match send.await {
             PreparedDispatch::Accepted => Ok(payload.hash()),
-            PreparedDispatch::NotDispatched { report, .. }
-            | PreparedDispatch::AlreadyKnown(report)
+            PreparedDispatch::AlreadyKnown(report)
             | PreparedDispatch::Refused(report)
             | PreparedDispatch::Deferred(report)
             | PreparedDispatch::Ambiguous(report) => Err(report),
         }
     }
 
-    /// Dispatch one prepared payload at most once and classify the result.
+    /// Prepare one transaction request and defer the actual submission.
     ///
     /// This is the single submission owner behind
     /// [`Self::submit_prepared_transaction_payload`] and durable workflows. The
     /// classification is typed: it is established from the dispatch stage, the
     /// outcome-unknown evidence and the closed non-admission table, never from
     /// report text.
+    /// Complete preflight first. Poll the returned future to send once.
     pub(crate) async fn dispatch_prepared_transaction_payload(
         &self,
         payload: &PreparedTransactionPayload,
-    ) -> PreparedDispatch {
+    ) -> Result<
+        impl std::future::Future<Output = PreparedDispatch> + Send + use<>,
+        (PreflightFailure, eyre::Report),
+    > {
         let client = self.client();
         if let Err(report) = client
             .ensure_compatibility(CompatibilityRequirement::Submission, false)
@@ -16141,83 +16197,82 @@ impl AccountClient {
                         .downcast_ref::<TransactionSchemaCompatibilityError>()
                         .is_some()
             });
-            return PreparedDispatch::NotDispatched {
-                cause: if incompatible {
+            return Err((
+                if incompatible {
                     PreflightFailure::IncompatibleNode
                 } else {
                     PreflightFailure::CompatibilityProbe
                 },
                 report,
-            };
+            ));
         }
-        let expected =
-            match TransactionDispatchOutcomeUnknownIdentity::for_prepared_payload(payload) {
-                Ok(expected) => expected,
-                Err(report) => {
-                    return PreparedDispatch::NotDispatched {
-                        cause: if report.chain().any(|cause| {
-                            cause
-                                .downcast_ref::<iroha_version::error::Error>()
-                                .is_some_and(iroha_version::error::Error::is_local_resource_refusal)
-                        }) {
-                            PreflightFailure::LocalResourceRefusal
-                        } else {
-                            PreflightFailure::NonCanonicalPayload
-                        },
-                        report,
-                    };
-                }
-            };
+        let expected = TransactionDispatchOutcomeUnknownIdentity::for_prepared_payload(payload)
+            .map_err(|report| {
+                let local =
+                    report.chain().any(|cause| {
+                        cause.downcast_ref::<iroha_version::error::Error>()
+                        .is_some_and(iroha_version::error::Error::is_local_resource_refusal)
+                    || cause.downcast_ref::<iroha_data_model::transaction::signed::EncodeRefusal>()
+                        .is_some_and(|refusal| refusal.is_local())
+                    });
+                let cause = if local {
+                    PreflightFailure::LocalResourceRefusal
+                } else {
+                    PreflightFailure::NonCanonicalPayload
+                };
+                (cause, report)
+            })?;
         let hash = payload.hash();
-        tracing::trace!(%hash, "Submitting prepared transaction payload");
         let request = match client.prepare_transaction_payload_request(payload).build() {
             Ok(request) => request,
             Err(report) => {
-                return PreparedDispatch::NotDispatched {
-                    cause: PreflightFailure::RequestBuild,
-                    report,
-                };
+                return Err((PreflightFailure::RequestBuild, report));
             }
         };
-        let response = match request.send().await {
-            Ok(response) => response,
-            Err(error) => {
-                // The request left the client: a transport failure never proves non-admission.
-                let report = transaction_post_dispatch_disposition(
-                    Some(&expected),
-                    error.wrap_err(format!("Failed to send transaction with hash {hash:?}")),
-                )
-                .and_then(|disposition| {
-                    finish_nonblocking_transaction_submission(disposition, hash)
-                })
-                .err()
-                .unwrap_or_else(|| eyre!("transaction transport failed without a disposition"));
-                return PreparedDispatch::Ambiguous(report);
+        Ok(async move {
+            tracing::trace!(%hash, "Submitting prepared transaction payload");
+            let response = match request.send().await {
+                Ok(response) => response,
+                Err(error) => {
+                    // The request left the client: a transport failure never proves non-admission.
+                    let report = transaction_post_dispatch_disposition(
+                        Some(&expected),
+                        error.wrap_err(format!("Failed to send transaction with hash {hash:?}")),
+                    )
+                    .and_then(|disposition| {
+                        finish_nonblocking_transaction_submission(disposition, hash)
+                    })
+                    .err()
+                    .unwrap_or_else(|| eyre!("transaction transport failed without a disposition"));
+                    return PreparedDispatch::Ambiguous(report);
+                }
+            };
+            match TransactionResponseHandler::handle_with_transaction_identity(
+                &response,
+                Some(&expected),
+            ) {
+                Ok(disposition) => {
+                    match finish_nonblocking_transaction_submission(disposition, hash) {
+                        Ok(_) => PreparedDispatch::Accepted,
+                        Err(report) => PreparedDispatch::Ambiguous(report),
+                    }
+                }
+                Err(report) => match transaction_dispatch_error::classify_definite(&response) {
+                    Some(transaction_dispatch_error::DefiniteDispatchResult::AlreadyKnown) => {
+                        PreparedDispatch::AlreadyKnown(report)
+                    }
+                    Some(transaction_dispatch_error::DefiniteDispatchResult::Refused) => {
+                        PreparedDispatch::Refused(report)
+                    }
+                    Some(transaction_dispatch_error::DefiniteDispatchResult::Deferred) => {
+                        PreparedDispatch::Deferred(report)
+                    }
+                    // Any other non-acknowledgement (5xx, an oversized or undecodable body,
+                    // an unlisted code) proves nothing about admission.
+                    None => PreparedDispatch::Ambiguous(report),
+                },
             }
-        };
-        match TransactionResponseHandler::handle_with_transaction_identity(
-            &response,
-            Some(&expected),
-        ) {
-            Ok(disposition) => match finish_nonblocking_transaction_submission(disposition, hash) {
-                Ok(_) => PreparedDispatch::Accepted,
-                Err(report) => PreparedDispatch::Ambiguous(report),
-            },
-            Err(report) => match transaction_dispatch_error::classify_definite(&response) {
-                Some(transaction_dispatch_error::DefiniteDispatchResult::AlreadyKnown) => {
-                    PreparedDispatch::AlreadyKnown(report)
-                }
-                Some(transaction_dispatch_error::DefiniteDispatchResult::Refused) => {
-                    PreparedDispatch::Refused(report)
-                }
-                Some(transaction_dispatch_error::DefiniteDispatchResult::Deferred) => {
-                    PreparedDispatch::Deferred(report)
-                }
-                // Any other non-acknowledgement (5xx, an oversized or undecodable body,
-                // an unlisted code) proves nothing about admission.
-                None => PreparedDispatch::Ambiguous(report),
-            },
-        }
+        })
     }
     /// Submit already encoded transaction payloads with the asynchronous batched transport.
     ///
@@ -24463,8 +24518,10 @@ mod tests {
     const PASSWORD: &str = "ilovetea";
     // `mad_hatter:ilovetea` encoded with base64
     const ENCRYPTED_CREDENTIALS: &str = "bWFkX2hhdHRlcjppbG92ZXRlYQ==";
-    const TEST_WORKER_I105: &str = "sorauﾛ1NﾗhBUd2BﾂｦﾄiﾔﾆﾂﾇKSﾃaﾘﾒﾓQﾗrﾒoﾘﾅnｳﾘbQｳQJﾆLJ5HSE";
-    const TEST_AUDITOR_I105: &str = "sorauﾛ1PaQｽGh1ｴ6pAﾜnqｸfJuｿMﾑVqﾏvQﾐﾚｼｾﾋaﾈｳﾊc1ｺﾊ1GGM2D";
+    const TEST_WORKER_I105: &str =
+        "soraQﾌﾛﾇ5ﾊ1r8LﾋNyZﾎtヰEﾈﾀﾜヰﾍﾚﾜｹｸ3kDNBﾏﾊ3wﾘﾘpﾄﾈﾆBAﾜEbtﾔﾐDTﾗpnｳ3ｴDSWJ6B3";
+    const TEST_AUDITOR_I105: &str =
+        "soraQﾌbﾏUｴﾙNﾆcNｶ3a4ヱ7ｺuｳMpRﾃBﾑﾈｼｻGxｵﾄEG9pXi7ﾂﾓｱｸUUﾙJﾛKyFﾛヰjWKNﾋ8N74X8";
     #[test]
     fn http_transport_is_shared_by_clones_and_isolated_between_contexts() {
         let config = config_factory();
@@ -24618,20 +24675,54 @@ mod tests {
             ],
         )
         .expect("valid multisig policy");
-        client.account = AccountId::new_multisig(policy);
-        {
-            let actual_error = client
-                .clone()
-                .build()
-                .expect_err("nonmember account key must not bind");
+        client.account = AccountId::new_multisig(policy.clone());
+        for (case, carried, expected) in [
+            (
+                "no policy",
+                None,
+                AuthorityContextError::AccountMultisigPolicyMismatch,
+            ),
+            (
+                "foreign policy",
+                Some(
+                    MultisigPolicy::new(
+                        1,
+                        vec![
+                            MultisigMember::new(client.key_pair.public_key().clone(), 1)
+                                .expect("valid multisig member"),
+                        ],
+                    )
+                    .expect("valid multisig policy"),
+                ),
+                AuthorityContextError::AccountMultisigPolicyMismatch,
+            ),
+            (
+                "nonmember key",
+                Some(policy.clone()),
+                AuthorityContextError::AccountSigningKeyNotMultisigMember,
+            ),
+        ] {
+            let mut builder = client.clone();
+            builder.account_multisig_policy = carried;
+            let actual_error = builder.build().expect_err(case);
             let SdkError::Context(actual_source) = &actual_error else {
                 panic!("unexpected SDK error: {actual_error:?}");
             };
-            assert_eq!(
-                actual_source,
-                &(AuthorityContextError::AccountSigningKeyNotMultisigMember)
-            );
+            assert_eq!(actual_source, &expected, "{case}");
+        }
+        let mut single = client.clone();
+        single.account = AccountId::new(single.key_pair.public_key().clone());
+        single.account_multisig_policy = Some(policy);
+        let actual_error = single
+            .build()
+            .expect_err("a single-key account carries no policy");
+        let SdkError::Context(actual_source) = &actual_error else {
+            panic!("unexpected SDK error: {actual_error:?}");
         };
+        assert_eq!(
+            actual_source,
+            &(AuthorityContextError::AccountMultisigPolicyMismatch)
+        );
     }
 
     #[test]
@@ -25254,6 +25345,125 @@ mod tests {
         receipt.plan_hash = receipt.body.canonical_hash();
         assert!(!receipt.verify());
     }
+    fn onboarding_binding_test_key(seed: u8) -> KeyPair {
+        KeyPair::try_from_seed(vec![seed; 32], Algorithm::Ed25519).expect("deterministic test key")
+    }
+    #[test]
+    fn account_onboarding_receipt_refuses_a_forged_authority_key_by_its_binding() {
+        let mut receipt = deterministic_account_onboarding_receipt_vector().receipt_json;
+        assert!(receipt.verify());
+        let forged = onboarding_binding_test_key(0x7f);
+        receipt.authority_public_key = forged.public_key().clone();
+        receipt.signature = Signature::try_new(forged.private_key(), receipt.plan_hash.as_ref())
+            .expect("forged receipt signature");
+        // The forged signature verifies under the carried key, so only the
+        // binding can refuse the receipt.
+        assert!(
+            receipt
+                .signature
+                .verify(forged.public_key(), receipt.plan_hash.as_ref())
+                .is_ok()
+        );
+        assert_eq!(
+            receipt.bound_authority_public_key(),
+            Err(iroha_data_model::account::SignerKeyError::KeyMismatch)
+        );
+        assert!(!receipt.verify());
+    }
+    #[test]
+    fn account_onboarding_receipt_checks_its_signature_only_under_the_bound_key() {
+        let mut receipt = deterministic_account_onboarding_receipt_vector().receipt_json;
+        let bound = receipt.authority_public_key.clone();
+        receipt.signature = Signature::try_new(
+            onboarding_binding_test_key(0x7f).private_key(),
+            receipt.plan_hash.as_ref(),
+        )
+        .expect("another signer's signature");
+        assert_eq!(receipt.bound_authority_public_key(), Ok(&bound));
+        assert!(!receipt.verify());
+    }
+    #[test]
+    fn account_onboarding_receipt_carries_its_authority_key_after_the_signature() {
+        use norito::codec::{Decode as _, Encode as _};
+        let receipt = deterministic_account_onboarding_receipt_vector().receipt_json;
+        let json = norito::json::to_json(&receipt).expect("encode receipt JSON");
+        let signature_at = json.rfind("\"signature\"").expect("signature field");
+        let key_at = json.rfind("\"authority_public_key\"").expect("key field");
+        assert!(signature_at < key_at);
+        let decoded: AccountOnboardingPlanReceiptV1 =
+            norito::json::from_str(&json).expect("decode receipt JSON");
+        assert_eq!(decoded, receipt);
+        let without_key = json.replace(
+            &format!(
+                ",\"authority_public_key\":{}",
+                norito::json::to_json(&receipt.authority_public_key).expect("key JSON")
+            ),
+            "",
+        );
+        assert_ne!(without_key, json);
+        assert!(norito::json::from_str::<AccountOnboardingPlanReceiptV1>(&without_key).is_err());
+        let bytes = receipt.encode();
+        assert_eq!(
+            AccountOnboardingPlanReceiptV1::decode(&mut bytes.as_slice()).expect("decode receipt"),
+            receipt
+        );
+    }
+    struct FixedPreparedTranscript(Vec<u8>);
+    impl super::PreparedSignatureTranscriptV1 for FixedPreparedTranscript {
+        fn signature_transcript(&self) -> eyre::Result<Vec<u8>> {
+            Ok(self.0.clone())
+        }
+    }
+    fn sign_fixed_prepared_transcript(
+        signer: &KeyPair,
+        transcript: &FixedPreparedTranscript,
+    ) -> Signature {
+        let digest =
+            iroha_torii_shared::prepared_transaction::prepared_signature_digest_v1(&transcript.0);
+        Signature::try_new(signer.private_key(), digest.as_ref()).expect("sign transcript")
+    }
+    #[test]
+    fn prepared_payload_forged_server_key_is_refused_by_its_binding_before_the_signature() {
+        let server = onboarding_binding_test_key(0x51);
+        let forged = onboarding_binding_test_key(0x7f);
+        let authority = AccountId::new(server.public_key().clone());
+        let transcript = FixedPreparedTranscript(b"prepared transcript".to_vec());
+        let forged_signature = sign_fixed_prepared_transcript(&forged, &transcript);
+        let error = super::verify_prepared_payload_signature(
+            &transcript,
+            &forged_signature,
+            &authority,
+            forged.public_key(),
+        )
+        .expect_err("a forged server key must not bind");
+        assert!(
+            error.to_string().contains("does not match the account"),
+            "{error:#}"
+        );
+    }
+    #[test]
+    fn prepared_payload_bound_server_key_still_requires_its_signature() {
+        let server = onboarding_binding_test_key(0x51);
+        let authority = AccountId::new(server.public_key().clone());
+        let transcript = FixedPreparedTranscript(b"prepared transcript".to_vec());
+        super::verify_prepared_payload_signature(
+            &transcript,
+            &sign_fixed_prepared_transcript(&server, &transcript),
+            &authority,
+            server.public_key(),
+        )
+        .expect("the bound key and its signature verify");
+        let error = super::verify_prepared_payload_signature(
+            &transcript,
+            &sign_fixed_prepared_transcript(&onboarding_binding_test_key(0x7f), &transcript),
+            &authority,
+            server.public_key(),
+        )
+        .expect_err("another signer's signature is refused");
+        let message = error.to_string();
+        assert!(message.contains("signature is invalid"), "{error:#}");
+        assert!(!message.contains("does not match the account"), "{error:#}");
+    }
     #[test]
     fn shared_account_onboarding_receipt_vector_matches_rust_canonicalization() {
         use norito::codec::Decode as _;
@@ -25441,6 +25651,7 @@ mod tests {
                 body,
                 plan_hash,
                 signature,
+                authority_public_key: signer.public_key().clone(),
             },
         )
     }
@@ -25449,6 +25660,7 @@ mod tests {
         signer: &KeyPair,
     ) {
         receipt.body.authority = AccountId::new(signer.public_key().clone());
+        receipt.authority_public_key = signer.public_key().clone();
         receipt.plan_hash = receipt.body.canonical_hash();
         receipt.signature = Signature::try_new(signer.private_key(), receipt.plan_hash.as_ref())
             .expect("re-sign onboarding receipt fixture");
@@ -25475,6 +25687,7 @@ mod tests {
         let signer = faucet_signer_fixture();
         AccountFaucetPolicyV1::try_new(
             AccountId::new(signer.public_key().clone()),
+            signer.public_key().clone(),
             "4rPeAP6jAjiLVZThZYwwPRBuQagt"
                 .parse()
                 .expect("canonical faucet asset definition"),
@@ -25825,20 +26038,16 @@ mod tests {
             .filter(|(name, _)| name.eq_ignore_ascii_case(HEADER_PUBLIC_KEY))
             .map(|(_, value)| value.as_str())
             .collect();
-        if client.account.class() == iroha_data_model::account::AccountClass::SingleKey {
-            let expected = canonical_request_public_key_header_value(client.key_pair.public_key())
-                .expect("client signing key has a canonical header value");
-            assert_eq!(
-                public_key_headers,
-                [expected.as_str()],
-                "a single-key request names its signing key exactly once",
-            );
-        } else {
-            assert!(
-                public_key_headers.is_empty(),
-                "a multisig request sends no signing key",
-            );
-        }
+        // Every signed request names its signing key exactly once, whatever
+        // the account's class (a multisig account signs with its registered
+        // off-chain signing key).
+        let expected = canonical_request_public_key_header_value(client.key_pair.public_key())
+            .expect("client signing key has a canonical header value");
+        assert_eq!(
+            public_key_headers,
+            [expected.as_str()],
+            "a signed request names its signing key exactly once",
+        );
         assert_eq!(
             headers.get(HEADER_ACCOUNT),
             Some(
@@ -27382,6 +27591,7 @@ mod tests {
         assert!(
             AccountFaucetPolicyV1::try_new(
                 policy.faucet_authority().clone(),
+                policy.faucet_authority_public_key().clone(),
                 expected_asset.clone(),
                 Quantity::zero(),
             )
@@ -27401,6 +27611,7 @@ mod tests {
         assert!(
             AccountFaucetPolicyV1::try_new(
                 AccountId::new_multisig(multisig),
+                signer.public_key().clone(),
                 expected_asset,
                 expected_amount,
             )
@@ -27540,6 +27751,50 @@ mod tests {
     }
 
     #[test]
+    fn faucet_policy_binds_its_authority_key_at_construction() {
+        let trusted = faucet_policy_fixture();
+        // The trusted authority with a forged key: construction refuses it, so
+        // no policy, and no envelope verification, ever holds an unbound key.
+        let forged = AccountFaucetPolicyV1::try_new(
+            trusted.faucet_authority().clone(),
+            checked_random_keypair().public_key().clone(),
+            trusted.asset_definition_id().clone(),
+            trusted.amount().clone(),
+        )
+        .expect_err("a forged faucet authority key must be refused at construction");
+        let message = forged.to_string();
+        assert!(
+            message.starts_with("faucet policy authority key is invalid: ")
+                && message.contains("does not match the account"),
+            "{message}"
+        );
+        // The binding runs before the amount check: a forged key with a zero
+        // amount reports the key, not the amount.
+        let ordered = AccountFaucetPolicyV1::try_new(
+            trusted.faucet_authority().clone(),
+            checked_random_keypair().public_key().clone(),
+            trusted.asset_definition_id().clone(),
+            Quantity::zero(),
+        )
+        .expect_err("a forged key with a zero amount must be refused");
+        assert!(
+            ordered
+                .to_string()
+                .starts_with("faucet policy authority key is invalid: "),
+            "{ordered:#}"
+        );
+        // The bound key still forms the policy and is returned as given.
+        let bound = AccountFaucetPolicyV1::try_new(
+            trusted.faucet_authority().clone(),
+            trusted.faucet_authority_public_key().clone(),
+            trusted.asset_definition_id().clone(),
+            trusted.amount().clone(),
+        )
+        .expect("the bound key forms the policy");
+        assert_eq!(bound, trusted);
+    }
+
+    #[test]
     fn faucet_prepared_verifier_rejects_substituted_authority_asset_and_amount_policy() {
         let mut client = client_with_base_url(base_url());
         let faucet = faucet_prepared_signature_fixture(&mut client);
@@ -27557,9 +27812,10 @@ mod tests {
 
         assert_faucet_claim_marker_binding(&client, &faucet, &transaction, &fee_payment, &trusted);
 
-        let substituted_authority = AccountId::new(checked_random_keypair().public_key().clone());
+        let substituted_signer = checked_random_keypair();
         let authority_policy = AccountFaucetPolicyV1::try_new(
-            substituted_authority,
+            AccountId::new(substituted_signer.public_key().clone()),
+            substituted_signer.public_key().clone(),
             trusted.asset_definition_id().clone(),
             trusted.amount().clone(),
         )
@@ -27570,12 +27826,14 @@ mod tests {
         );
         let asset_policy = AccountFaucetPolicyV1::try_new(
             trusted.faucet_authority().clone(),
+            trusted.faucet_authority_public_key().clone(),
             substituted_asset,
             trusted.amount().clone(),
         )
         .expect("valid substituted asset policy");
         let amount_policy = AccountFaucetPolicyV1::try_new(
             trusted.faucet_authority().clone(),
+            trusted.faucet_authority_public_key().clone(),
             trusted.asset_definition_id().clone(),
             6_u64.into(),
         )
@@ -28280,13 +28538,10 @@ mod tests {
     }
     #[test]
     fn sponsored_onboarding_rejects_unbounded_or_misdirected_owner_follow_up() {
+        // Re-signing also carries the new authority's key, which binds it
+        // (`specs/account_id_commitment.md` section 6.2), so only the body fault is refused.
         fn resign(receipt: &mut AccountOnboardingPlanReceiptV1) {
-            let signer = checked_random_keypair();
-            receipt.body.authority = AccountId::new(signer.public_key().clone());
-            receipt.plan_hash = receipt.body.canonical_hash();
-            receipt.signature =
-                Signature::try_new(signer.private_key(), receipt.plan_hash.as_ref())
-                    .expect("re-sign onboarding receipt fixture");
+            resign_account_onboarding_receipt(receipt, &checked_random_keypair());
         }
         let client = client_with_base_url(base_url());
         let (request, mut receipt) = account_onboarding_plan_fixture(&client);
@@ -28794,6 +29049,11 @@ mod tests {
         let decoded: FeeQuoteWireRequest =
             norito::json::from_slice(&snapshot.body).expect("decode fee quote body");
         assert_eq!(decoded.payload, payload);
+        assert!(decoded.authority_witness.binds(payload.authority()));
+        assert_eq!(
+            norito::codec::encode_adaptive(&decoded.authority_witness),
+            signed.carried_authority_witness().encode()
+        );
         assert_canonical_account_signed_json_request(&client, snapshot);
     }
     fn authority_fee_quote_for_draft(payload: &TransactionPayload) -> FeeQuoteResponse {
@@ -29414,15 +29674,14 @@ mod tests {
                     .expect("valid multisig member")
             })
             .collect();
-        config.account = AccountId::new_multisig(
-            MultisigPolicy::new(3, members).expect("three-member threshold policy"),
-        );
+        let policy = MultisigPolicy::new(3, members).expect("three-member threshold policy");
+        config.account = AccountId::new_multisig(policy.clone());
         config.torii_api_url = "http://127.0.0.1:8080/"
             .parse()
             .expect("loopback fee-quote URL");
-        let client = Client::builder(config)
-            .build()
-            .expect("valid client configuration");
+        let mut builder = Client::builder(config);
+        builder.account_multisig_policy = Some(policy.clone());
+        let client = builder.build().expect("valid client configuration");
         let payload = account_context(&client)
             .prepare_transaction(AccountTransactionDraft::new(
                 Vec::<InstructionBox>::new(),
@@ -29436,6 +29695,10 @@ mod tests {
         );
         let body = norito::json::to_vec(&FeeQuoteWireRequest {
             payload: payload.clone(),
+            authority_witness: iroha_data_model::account::AuthorityWitness::try_from_controller(
+                &iroha_data_model::account::AccountController::multisig(policy.clone()),
+            )
+            .expect("transaction policy witness"),
         })
         .expect("encode exact multisig fee-quote body");
         let mut witness = CanonicalRequestWitnessV1 {
@@ -29451,6 +29714,7 @@ mod tests {
             )
             .expect("hash exact canonical fee-quote request"),
             signatures: Vec::new(),
+            policy,
         };
         let message = canonical_request_witness_message(&witness)
             .expect("encode multisig fee-quote witness message");
@@ -29458,7 +29722,7 @@ mod tests {
             .iter()
             .map(
                 |key_pair| iroha_data_model::soracloud::CanonicalRequestSignatureWitnessV1 {
-                    signer: key_pair.public_key().clone(),
+                    member: fee_quote_member_index(&witness.policy, key_pair.public_key()),
                     signature: Signature::try_new(key_pair.private_key(), &message)
                         .expect("sign multisig fee-quote witness"),
                 },
@@ -29466,7 +29730,7 @@ mod tests {
             .collect();
         witness
             .signatures
-            .sort_unstable_by(|left, right| left.signer.cmp(&right.signer));
+            .sort_unstable_by_key(|entry| entry.member);
 
         MultisigFeeQuoteFixture {
             client,
@@ -29475,6 +29739,18 @@ mod tests {
             body,
             message,
         }
+    }
+
+    /// The index of `key` in `policy`'s canonical member order.
+    fn fee_quote_member_index(policy: &MultisigPolicy, key: &iroha_crypto::PublicKey) -> u16 {
+        u16::try_from(
+            policy
+                .members()
+                .iter()
+                .position(|member| member.public_key() == key)
+                .expect("signer is a policy member"),
+        )
+        .expect("member index fits u16")
     }
 
     fn assert_multisig_fee_quote_request(requests: &SnapshotStore, body: &[u8]) {
@@ -29531,11 +29807,7 @@ mod tests {
             })
             .await
             .expect_err("noncanonical witness order must fail before transport");
-        assert!(
-            order_error
-                .to_string()
-                .contains("canonical public-key order")
-        );
+        assert!(order_error.to_string().contains("increasing member order"));
 
         let mut below_threshold = witness.clone();
         below_threshold.signatures.pop();
@@ -29550,15 +29822,13 @@ mod tests {
 
         let nonmember = checked_random_keypair();
         let mut nonmember_witness = witness.clone();
-        nonmember_witness.signatures[0] =
+        let last = nonmember_witness.signatures.len() - 1;
+        nonmember_witness.signatures[last] =
             iroha_data_model::soracloud::CanonicalRequestSignatureWitnessV1 {
-                signer: nonmember.public_key().clone(),
+                member: u16::try_from(witness.policy.members().len()).expect("member count"),
                 signature: Signature::try_new(nonmember.private_key(), &message)
                     .expect("sign nonmember witness fixture"),
             };
-        nonmember_witness
-            .signatures
-            .sort_unstable_by(|left, right| left.signer.cmp(&right.signer));
         let member_error = account
             .quote_fees(FeeQuoteRequest::MultisigWitness {
                 payload: &payload,
@@ -29566,7 +29836,26 @@ mod tests {
             })
             .await
             .expect_err("nonmember witness must fail before transport");
-        assert!(member_error.to_string().contains("nonmember signer"));
+        assert!(member_error.to_string().contains("outside the policy"));
+
+        let mut foreign_policy = witness.clone();
+        foreign_policy.policy = MultisigPolicy::new(
+            1,
+            vec![MultisigMember::new(nonmember.public_key().clone(), 1).expect("member")],
+        )
+        .expect("foreign policy");
+        let binding_error = account
+            .quote_fees(FeeQuoteRequest::MultisigWitness {
+                payload: &payload,
+                witness: &foreign_policy,
+            })
+            .await
+            .expect_err("a policy that does not bind the authority must fail before transport");
+        assert!(
+            binding_error
+                .to_string()
+                .contains("does not bind the authority")
+        );
         assert_eq!(
             requests.lock().expect("fee quote request store").len(),
             1,
@@ -32185,7 +32474,7 @@ mod tests {
     fn get_uaid_portfolio_parses_payload() {
         let client = client_with_base_url(base_url());
         let uaid_hex = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
-        let account_id = "sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV";
+        let account_id = "soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ";
         let asset_definition_id = "62Fk4FPcMuLvW5QjDGNF2a4jAmjM";
         let asset_id = format!("{asset_definition_id}#{account_id}#dataspace:7");
         let payload = format!(
@@ -32295,7 +32584,7 @@ mod tests {
     fn get_uaid_bindings_parses_payload() {
         let client = client_with_base_url(base_url());
         let uaid_hex = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaab";
-        let account_id = "sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV";
+        let account_id = "soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ";
         let payload = format!(
             r#"{{
   "uaid":"uaid:{uaid_hex}",
@@ -32344,7 +32633,7 @@ mod tests {
       "manifest_hash":"{hash}",
       "status":"Active",
       "lifecycle":{{"activated_epoch":4097,"expired_epoch":null,"revocation":null}},
-      "accounts":["sorauﾛ1NfｷgﾉﾓﾉBｦKﾌﾘﾒoﾇﾂﾛrG81ﾋjWﾎﾕVncwﾌSｱ3pﾘﾋﾉhUS9Q76"],
+      "accounts":["soraQﾌaHｲﾇｷﾀZQMｻDA6aﾔｸ7ｹｾBCBwL87ﾂﾋyﾙ8vDﾚAmrbXP4QﾙｻSｹｦﾗxﾅS56rVb7KCP25P"],
       "manifest":{manifest}
 }}"#,
             manifest = manifest_json.trim(),
@@ -32394,8 +32683,8 @@ mod tests {
     #[test]
     fn uaid_bindings_response_rejects_noncanonical_accounts_and_legacy_shapes() {
         let expected = "uaid:1111111111111111111111111111111111111111111111111111111111111111";
-        let account = "sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV";
-        let other_account = "sorauﾛ1NfｷgﾉﾓﾉBｦKﾌﾘﾒoﾇﾂﾛrG81ﾋjWﾎﾕVncwﾌSｱ3pﾘﾋﾉhUS9Q76";
+        let account = "soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ";
+        let other_account = "soraQﾌaHｲﾇｷﾀZQMｻDA6aﾔｸ7ｹｾBCBwL87ﾂﾋyﾙ8vDﾚAmrbXP4QﾙｻSｹｦﾗxﾅS56rVb7KCP25P";
         let invalid_payloads = [
             format!(r#"{{"uaid":"{expected}","dataspaces":[{{"dataspace_id":7,"accounts":[]}}]}}"#),
             format!(
@@ -32435,7 +32724,7 @@ mod tests {
     "manifest_hash":"{manifest_hash}",
     "status":"Active",
     "lifecycle":{{"activated_epoch":4097,"expired_epoch":null,"revocation":null}},
-    "accounts":["sorauﾛ1NfｷgﾉﾓﾉBｦKﾌﾘﾒoﾇﾂﾛrG81ﾋjWﾎﾕVncwﾌSｱ3pﾘﾋﾉhUS9Q76"],
+    "accounts":["soraQﾌaHｲﾇｷﾀZQMｻDA6aﾔｸ7ｹｾBCBwL87ﾂﾋyﾙ8vDﾚAmrbXP4QﾙｻSｹｦﾗxﾅS56rVb7KCP25P"],
     "manifest":{manifest}
 }}"#,
             manifest = manifest_json.trim(),
@@ -32509,7 +32798,7 @@ mod tests {
 
             client.get_public_lane_stake(
                 LaneId::new(1),
-                Some("sorauﾛ1NﾗhBUd2BﾂｦﾄiﾔﾆﾂﾇKSﾃaﾘﾒﾓQﾗrﾒoﾘﾅnｳﾘbQｳQJﾆLJ5HSE"),
+                Some("soraQﾌﾛﾇ5ﾊ1r8LﾋNyZﾎtヰEﾈﾀﾜヰﾍﾚﾜｹｸ3kDNBﾏﾊ3wﾘﾘpﾄﾈﾆBAﾜEbtﾔﾐDTﾗpnｳ3ｴDSWJ6B3"),
             )
         });
         let payload = payload.expect("request succeeds");
@@ -32518,7 +32807,7 @@ mod tests {
         assert!(snapshot.url.query_pairs().any(|pair| pair
             == (
                 "validator".into(),
-                "sorauﾛ1NﾗhBUd2BﾂｦﾄiﾔﾆﾂﾇKSﾃaﾘﾒﾓQﾗrﾒoﾘﾅnｳﾘbQｳQJﾆLJ5HSE".into()
+                "soraQﾌﾛﾇ5ﾊ1r8LﾋNyZﾎtヰEﾈﾀﾜヰﾍﾚﾜｹｸ3kDNBﾏﾊ3wﾘﾘpﾄﾈﾆBAﾜEbtﾔﾐDTﾗpnｳ3ｴDSWJ6B3".into()
             )));
     }
     #[test]
@@ -32532,7 +32821,7 @@ mod tests {
 
             client.get_public_lane_pending_rewards(
                 LaneId::new(0),
-                "sorauﾛ1NﾗhBUd2BﾂｦﾄiﾔﾆﾂﾇKSﾃaﾘﾒﾓQﾗrﾒoﾘﾅnｳﾘbQｳQJﾆLJ5HSE",
+                "soraQﾌﾛﾇ5ﾊ1r8LﾋNyZﾎtヰEﾈﾀﾜヰﾍﾚﾜｹｸ3kDNBﾏﾊ3wﾘﾘpﾄﾈﾆBAﾜEbtﾔﾐDTﾗpnｳ3ｴDSWJ6B3",
             )
         });
         let payload = payload.expect("request succeeds");
@@ -32544,7 +32833,7 @@ mod tests {
         let pairs: Vec<_> = snapshot.url.query_pairs().collect();
         assert!(pairs.contains(&(
             "account".into(),
-            "sorauﾛ1NﾗhBUd2BﾂｦﾄiﾔﾆﾂﾇKSﾃaﾘﾒﾓQﾗrﾒoﾘﾅnｳﾘbQｳQJﾆLJ5HSE".into()
+            "soraQﾌﾛﾇ5ﾊ1r8LﾋNyZﾎtヰEﾈﾀﾜヰﾍﾚﾜｹｸ3kDNBﾏﾊ3wﾘﾘpﾄﾈﾆBAﾜEbtﾔﾐDTﾗpnｳ3ｴDSWJ6B3".into()
         )));
         assert_eq!(pairs.len(), 1);
     }
@@ -33026,7 +33315,9 @@ mod tests {
                 .expect("valid multisig member");
             let policy = MultisigPolicy::new(1, vec![member]).expect("valid multisig policy");
             config.account = AccountId::new_multisig(policy.clone());
-            let client = Client::builder(config)
+            let mut builder = Client::builder(config);
+            builder.account_multisig_policy = Some(policy.clone());
+            let client = builder
                 .build()
                 .expect("valid client configuration")
                 .with_test_http_transport(mock_transport.clone());
@@ -33075,12 +33366,11 @@ mod tests {
         let mut config = config_factory();
         let member = MultisigMember::new(config.key_pair.public_key().clone(), 1)
             .expect("valid multisig member");
-        config.account = AccountId::new_multisig(
-            MultisigPolicy::new(1, vec![member]).expect("valid multisig policy"),
-        );
-        let client = Client::builder(config)
-            .build()
-            .expect("valid client configuration");
+        let policy = MultisigPolicy::new(1, vec![member]).expect("valid multisig policy");
+        config.account = AccountId::new_multisig(policy.clone());
+        let mut builder = Client::builder(config);
+        builder.account_multisig_policy = Some(policy);
+        let client = builder.build().expect("valid client configuration");
         let account = client
             .account_client()
             .expect("configured multisig member binds an account context");

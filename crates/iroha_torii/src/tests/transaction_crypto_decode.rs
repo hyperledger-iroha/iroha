@@ -333,6 +333,7 @@ async fn programmatic_redecode_matches_actual_parser_capability() {
     assert_eq!(
         super::decode_signed_transaction_for_ingress(&original)
             .unwrap()
+            .signed()
             .hash(),
         signed.hash()
     );

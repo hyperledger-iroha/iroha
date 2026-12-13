@@ -4,7 +4,7 @@
 //! tests qualify the independent verifier, not execution or a deployed network.
 #![cfg(all(feature = "test-fixtures", feature = "transparent_api"))]
 
-use iroha_crypto::{Algorithm, Hash, KeyPair, SignatureOf};
+use iroha_crypto::{Algorithm, Hash, KeyPair};
 use iroha_data_model::{
     NetworkId,
     account::AccountId,
@@ -307,10 +307,7 @@ fn vectors(binding: &ValidationFeeTreasuryPayoutBindingV1) -> Vec<Vec<FeeEvidenc
                 timestamp_ms: Some(NOW),
             };
             ValidationFeeReferenceObservation {
-                observation: Observation {
-                    signature: SignatureOf::try_new(keypair(seed).private_key(), &body).unwrap(),
-                    body,
-                },
+                observation: Observation::try_sign(body, keypair(seed).private_key()).unwrap(),
                 admitted_height: 16,
                 admitted_at_ms: NOW,
             }

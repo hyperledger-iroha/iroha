@@ -199,6 +199,23 @@ fn offers_bind_network_call_ordered_signers_epoch_and_fresh_ephemeral_keys() {
 }
 
 #[test]
+fn media_roster_requires_single_key_signers() {
+    use iroha_data_model::account::{MultisigMember, MultisigPolicy};
+
+    let (host, member) = (key(1), key(2));
+    let mut call = room(&host, &member);
+    let members = [&member, &key(3)]
+        .into_iter()
+        .map(|signer| MultisigMember::new(signer.public_key().clone(), 1).unwrap())
+        .collect();
+    call.participants[0] = AccountId::new_multisig(MultisigPolicy::new(2, members).unwrap());
+    assert!(matches!(
+        KaigiMediaRoster::from_committed(network(1), &call, NonZeroU64::MIN, |id| Some(id.clone())),
+        Err(KaigiMediaError::Membership)
+    ));
+}
+
+#[test]
 fn signer_replacement_ambiguity_and_membership_epochs_revoke_old_keys() {
     let (host, member, successor) = (key(1), key(2), key(3));
     let call = room(&host, &member);

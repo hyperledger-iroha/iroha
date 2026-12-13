@@ -270,6 +270,12 @@ impl core::ops::Deref for PrefixHeader {
     }
 }
 
+impl core::borrow::Borrow<BlockHeader> for PrefixHeader {
+    fn borrow(&self) -> &BlockHeader {
+        self
+    }
+}
+
 /// The consensus-visible receipt of a committed height: identical on every honest node, derived
 /// from the stored block, its core header and its result preimage (never from the `CommitQC`).
 #[derive(Clone, Debug)]
@@ -308,6 +314,17 @@ impl CommittedBlock {
     #[must_use]
     pub fn header(&self) -> Option<&BlockHeader> {
         self.header.as_deref()
+    }
+
+    /// Split a verified ancestor for the evidence walk. The demotion window keeps its
+    /// original header owner, and only the grandparent contributes a schedule.
+    pub(super) fn into_demotion_parts(
+        self,
+    ) -> (
+        Option<impl core::borrow::Borrow<BlockHeader>>,
+        CertifiedResultV1,
+    ) {
+        (self.header, self.certified_result)
     }
 
     /// The core block hash: the hash of the core header, or the iroha hash bytes for genesis.

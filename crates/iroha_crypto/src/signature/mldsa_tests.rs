@@ -67,18 +67,9 @@ fn canonical_mldsa_material_borrows_original_bytes_and_never_enters_cache() {
             panic!("ML-DSA must remain borrowed")
         };
         assert!(core::ptr::eq(borrowed.as_ptr(), key.to_bytes().1.as_ptr()));
-        let result = Signature::from_bytes(&[]).verify(&key, b"");
-        #[cfg(feature = "pqc")]
-        assert_eq!(result, Err(Error::BadSignature));
-        #[cfg(not(feature = "pqc"))]
         assert_eq!(
-            result,
-            Err(Error::UnsupportedImplementation(
-                UnsupportedImplementation {
-                    algorithm: Algorithm::MlDsa,
-                    operation: CryptoOperation::VerifySignature,
-                }
-            ))
+            Signature::from_bytes(&[]).verify(&key, b""),
+            Err(Error::BadSignature)
         );
         assert_eq!(
             super::super::PUBLIC_KEY_FULL_CACHE.with(|cache| cache.borrow().len()),
@@ -101,43 +92,42 @@ fn malformed_key_is_rejected_before_keypair_algorithm_mismatch() {
 fn signature_geometry_and_batch_errors_remain_deterministic() {
     let key = [0x51; ML_DSA_65_PUBLIC_KEY_BYTES];
     for signature in [&[][..], &[0x51][..], &[0; 3309][..], &[0x51; 3310][..]] {
-        #[cfg(feature = "pqc")]
-        {
-            assert_eq!(
-                verify(Parameters::Dsa65, &key, signature, b""),
-                Err(Rejection::Signature)
-            );
-            assert_eq!(
-                crate::pqc_verify_batch_deterministic(
-                    crate::MlDsaSuite::MlDsa65,
-                    &[b""],
-                    &[signature],
-                    &[&key]
-                ),
-                Err(Error::BadSignature)
-            );
-        }
-        #[cfg(not(feature = "pqc"))]
-        {
-            let original = UnsupportedImplementation {
+        assert_eq!(
+            verify(Parameters::Dsa65, &key, signature, b""),
+            Err(Rejection::Signature)
+        );
+        assert_eq!(
+            crate::pqc_verify_batch_deterministic(
+                crate::MlDsaSuite::MlDsa65,
+                &[b""],
+                &[signature],
+                &[&key]
+            ),
+            Err(Error::BadSignature)
+        );
+    }
+    // A well-formed signature reaches the relation: a build without the verifier reports it
+    // unavailable, and a build with it refuses this forged one.
+    let forged = [0x51; 3309];
+    assert_eq!(
+        verify_with_context(Parameters::Dsa65, &key, &[1; 256], &forged, b""),
+        Err(Rejection::Signature)
+    );
+    #[cfg(feature = "pqc")]
+    assert_eq!(
+        verify(Parameters::Dsa65, &key, &forged, b""),
+        Err(Rejection::Signature)
+    );
+    #[cfg(not(feature = "pqc"))]
+    assert_eq!(
+        verify(Parameters::Dsa65, &key, &forged, b""),
+        Err(Rejection::UnsupportedImplementation(
+            UnsupportedImplementation {
                 algorithm: Algorithm::MlDsa,
                 operation: CryptoOperation::VerifySignature,
-            };
-            assert_eq!(
-                verify(Parameters::Dsa65, &key, signature, b""),
-                Err(Rejection::UnsupportedImplementation(original))
-            );
-            assert_eq!(
-                crate::pqc_verify_batch_deterministic(
-                    crate::MlDsaSuite::MlDsa65,
-                    &[b""],
-                    &[signature],
-                    &[&key]
-                ),
-                Err(Error::UnsupportedImplementation(original))
-            );
-        }
-    }
+            }
+        ))
+    );
     assert!(matches!(
         crate::pqc_verify_batch_deterministic(crate::MlDsaSuite::MlDsa65, &[], &[], &[]),
         Err(Error::BadSignature)
@@ -174,15 +164,34 @@ fn batch_unavailable_reports_the_selected_suite_after_key_admission() {
     ] {
         let key = vec![1; suite.public_key_len()];
         let zeros = vec![0; key.len()];
+        let signature = vec![1; suite.signature_len()];
         for verify in [pqc_verify_batch_deterministic, pqc_verify_aggregate] {
             for invalid in [&zeros[..], &key[..key.len() - 1]] {
                 assert_eq!(
-                    verify(suite, &[b""], &[b""], &[invalid]),
+                    verify(suite, &[b""], &[&signature], &[invalid]),
+                    Err(Error::BadSignature)
+                );
+            }
+            // Every member of the batch is checked, and a signature of the wrong width is
+            // refused as a build with the verifier refuses it.
+            let zero_proof = vec![0; suite.signature_len()];
+            for invalid in [&signature[..signature.len() - 1], &[][..], &zero_proof[..]] {
+                assert_eq!(
+                    verify(suite, &[b"", b""], &[&signature, invalid], &[&key, &key]),
                     Err(Error::BadSignature)
                 );
             }
             assert_eq!(
-                verify(suite, &[b""], &[b""], &[&key]).unwrap_err(),
+                verify(
+                    suite,
+                    &[b"", b""],
+                    &[&signature, &signature],
+                    &[&key, &zeros]
+                ),
+                Err(Error::BadSignature)
+            );
+            assert_eq!(
+                verify(suite, &[b""], &[&signature], &[&key]).unwrap_err(),
                 expected
             );
         }

@@ -171,7 +171,7 @@ pub(super) fn call_signature(method: &ContractMethod) -> Option<CallSignature> {
 }
 
 /// One deterministic imported call at a fixed context. The input includes
-/// the entire ordered prefix of queued transfers, including on refusal. On
+/// the ordered transfer and view prefix, including on refusal. On
 /// success the call is itself an effect, even if its result is discarded.
 /// This is a comparison of the caller, never a summary of child balances.
 pub(super) fn nested_call(
@@ -180,15 +180,12 @@ pub(super) fn nested_call(
     signature: &CallSignature,
     values: &[Value],
 ) -> Modelled<Value> {
-    let Some(entry) = machine.call_snapshot.as_ref() else {
-        return Err(Unsupported::new("a nested call without an entry snapshot"));
-    };
-    if entry.scalars != state.durable.scalars
-        || entry.maps != state.durable.maps
-        || !state.durable.ledger.transfers_only
-    {
+    // Caller storage is checked at return. Its local updates are private to
+    // the caller under contract address scoping and the host's active-address
+    // guard. This abstraction does not apply to shared or reentrant storage.
+    if !machine.is_exact() || !state.durable.ledger.dispatchable {
         return Err(Unsupported::new(
-            "a nested call after effects other than asset transfers",
+            "a nested call after effects other than asset transfers and views",
         ));
     }
     let label = format!("nested_call:{}", hex::encode(&signature.binding));
@@ -219,11 +216,11 @@ pub(super) fn nested_call(
         state.durable.ledger = Ledger::unrestricted(&mut machine.arena, &mut machine.fresh);
         state.durable.ledger.queued = prefix;
     }
-    // queue already includes its predecessor as the first argument.
+    // record_child already includes its predecessor as the first argument.
     state
         .durable
         .ledger
-        .queue(&mut machine.arena, &label, &trace[1..]);
+        .record_child(&mut machine.arena, &label, &trace[1..], signature.view);
     Ok(result)
 }
 

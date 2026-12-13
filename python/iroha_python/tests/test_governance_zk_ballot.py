@@ -48,6 +48,7 @@ GOVERNANCE_AUTH = ToriiCanonicalRequestAuth(
     signer=lambda _message: bytes([0x44]) * 64,
     timestamp_ms=4_102_444_801_000,
     nonce="python-governance-ballot-test",
+    public_key=bytes(32),
 )
 CANONICAL_LARGE_FRACTION = "18446744073709551616.25"
 GOVERNANCE_PRIVATE_KEY_ALIASES = (
@@ -297,6 +298,7 @@ def test_governance_ballot_binds_canonical_principal_before_dispatch() -> None:
         network_id=GOVERNANCE_NETWORK_ID.literal,
         account_id=other,
         signer=lambda _message: bytes([0x55]) * 64,
+        public_key=bytes(32),
     )
     with pytest.raises(ValueError, match="must equal payload authority"):
         client.governance_submit_plain_ballot(

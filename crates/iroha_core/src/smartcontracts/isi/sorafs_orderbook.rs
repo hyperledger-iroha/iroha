@@ -974,11 +974,8 @@ fn read_order(
     }
     core::str::from_utf8(&order.owner_account)
         .map_err(|_| corrupt_state("stored order owner is not UTF-8"))?;
-    if !orderbook_current_memory::owner_literal_matches_for_current(
-        &record.owner,
-        &order.owner_account,
-        &mut current,
-    )? || order.order_id != record.order_id
+    if !orderbook_current_memory::owner_literal_matches(&record.owner, &order.owner_account)
+        || order.order_id != record.order_id
     {
         return Err(corrupt_state(
             "stored order payload does not match authoritative order metadata",
@@ -1058,11 +1055,8 @@ fn read_order(
         })?;
         core::str::from_utf8(&cancel.owner_account)
             .map_err(|_| corrupt_state("stored cancellation owner is not UTF-8"))?;
-        if !orderbook_current_memory::owner_literal_matches_for_current(
-            &record.owner,
-            &cancel.owner_account,
-            &mut current,
-        )? || cancel.order_id != record.order_id
+        if !orderbook_current_memory::owner_literal_matches(&record.owner, &cancel.owner_account)
+            || cancel.order_id != record.order_id
             || cancel.nonce <= order_nonce
             || record
                 .cancelled_at_unix

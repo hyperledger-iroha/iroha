@@ -26,7 +26,7 @@ def e : Env Unit where
   maxLeaves := 100
   messageId := fun _ nonce _ _ _ _ _ => 9000 + nonce
   classify := fun _ _ r => some (.creditable ⟨r⟩ true)
-  classifyAccount := fun _ _ a => some (.creditable a true)
+  classifyRefundSender := fun _ _ a => some (.creditable a true)
   refused := fun _ _ _ _ => none
   validRecipient := fun _ _ _ => true
   validSender := fun _ => true

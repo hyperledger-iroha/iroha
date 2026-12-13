@@ -223,6 +223,8 @@ fn archived_exposure_survives_hot_rollover_replay_and_signed_claims() {
         view.pipeline(),
         &view.zk().gas,
         draft.payload(),
+        &iroha_data_model::account::AuthorityWitness::try_from_key(signer.public_key())
+            .expect("signer witness"),
         timestamp,
         crate::smartcontracts::isi::sccp::hold::committed_time_ms(&view)
             .expect("original committed fixture time"),

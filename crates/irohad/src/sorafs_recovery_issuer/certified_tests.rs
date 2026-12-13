@@ -96,7 +96,8 @@ fn register_and_complete_placement(
     };
     offer_capacity(chain, time_ms, &[2, 3]);
     let register = RegisterPinManifest::new(manifest.encode().unwrap(), None, None);
-    let signed = chain.sign(&key(2), [register.into()], time_ms);
+    // A proposal must be at least one millisecond later than every transaction.
+    let signed = chain.sign(&key(2), [register.into()], time_ms - 1);
     assert_eq!(chain.commit_at(time_ms, vec![signed]), [true]);
 
     let anchor = ProviderIngestFinalizedAnchorV1 {
@@ -121,6 +122,7 @@ fn register_and_complete_placement(
         );
 
         let order = view.world().replication_orders().get(&id).unwrap();
+        assert_eq!(order.issued_epoch, epoch);
         assert_eq!(order.status, ReplicationOrderStatus::Pending);
         assert!(order.provider_completions.is_empty());
         [2, 3].map(|seed| {
@@ -139,7 +141,7 @@ fn register_and_complete_placement(
                 order.assignment_revision,
                 anchor,
             );
-            chain.sign(&key(seed), [completion.into()], completed_ms)
+            chain.sign(&key(seed), [completion.into()], completed_ms - 1)
         })
     };
     offer_capacity(chain, completed_ms, &[4]);
@@ -261,7 +263,9 @@ fn certified_failure() -> Fixture {
 }
 
 fn certified_failure_with_expiry(expiring: Option<ProviderId>) -> Fixture {
-    let now = wall_ms().unwrap();
+    // Exercise the last millisecond of a second. Crossing into the next second
+    // would change the retention epoch when the peer rebuilds the manifest.
+    let now = wall_ms().unwrap() / 1_000 * 1_000 - 1;
     let (issuer_key, mut scope, mut policy) = super::tests::fixture();
     let domain = DomainId::parse_fully_qualified("app.recovery-test").unwrap();
     let fee_asset =
@@ -418,7 +422,29 @@ fn certified_failure_requires_separate_grant_then_dispatches_and_reconciles_once
     assert_eq!(payload.assignments.len(), 1);
     assert_eq!(payload.assignments[0].provider_id, *spare.as_bytes());
     let deadline = replacement.deadline_epoch;
+    let same_order = IssueReplicationOrder::new(
+        id,
+        replacement.canonical_order.clone(),
+        replacement.issued_epoch,
+        deadline,
+    );
     drop(view);
+    // A valid signature over the exact order cannot replace its recorded issuer.
+    let other_scope = Scope {
+        authority: account(2),
+        ..scope.clone()
+    };
+    let other_attempt = Attempt {
+        transaction: chain.sign(&key(2), [same_order.into()], attempt.planned_at_unix_ms),
+        ..attempt.clone()
+    };
+    assert_eq!(
+        worker
+            .observe_replacement(&other_scope, &other_attempt, application, deadline)
+            .unwrap_err()
+            .to_string(),
+        "unbound recovery record"
+    );
     let wrong_receipt = RepairFinalizedCursorV1 {
         block_hash: [0; 32],
         ..application

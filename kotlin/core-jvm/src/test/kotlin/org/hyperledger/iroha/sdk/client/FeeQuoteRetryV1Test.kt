@@ -24,6 +24,9 @@ import org.hyperledger.iroha.sdk.client.transport.TransportRequest
 import org.hyperledger.iroha.sdk.client.transport.TransportResponse
 import org.hyperledger.iroha.sdk.core.model.FeePaymentIntent
 import org.hyperledger.iroha.sdk.core.model.NetworkId
+import org.hyperledger.iroha.sdk.crypto.SigningAlgorithm
+import org.hyperledger.iroha.sdk.testing.TestEd25519Keys
+import org.hyperledger.iroha.sdk.tx.AuthorityWitness
 import org.junit.jupiter.api.Test
 
 /** Real SDK request signing and cancellation against controlled HTTP responses; no ledger writes. */
@@ -31,13 +34,14 @@ class FeeQuoteRetryV1Test {
     private val key = KeyPairGenerator.getInstance("Ed25519").generateKeyPair()
     private val authority = AccountAddress.fromAccount(key.public.encoded.takeLast(32).toByteArray(), "ed25519")
         .toI105(AccountAddress.DEFAULT_I105_DISCRIMINANT)
+    private val witness = AuthorityWitness.single(SigningAlgorithm.ED25519, TestEd25519Keys.rawPublicKey(key.public))
     private val network = NetworkId.parse("hash:32C903E5B3497E34C2B844EBFE8A39C19E6CF8F95D44C1FFB8BA9DCB42F91149#A2F0")
     private val payload = mapOf("domain" to mapOf("kind" to "network", "value" to network.literal),
         "authority" to authority, "fee_payment" to FeePaymentIntent.authority(emptyList(), 9000).toJsonMap())
 
     private fun auth(explicit: Boolean = false) = if (explicit)
-        ToriiCanonicalRequestAuth(authority, RequestSigner.ed25519(key.private), 1_700_000_000_000L, "fixed-fee-quote")
-        else ToriiCanonicalRequestAuth(authority, RequestSigner.ed25519(key.private))
+        ToriiCanonicalRequestAuth(authority, RequestSigner.ed25519(key.private), 1_700_000_000_000L, "fixed-fee-quote", TestEd25519Keys.rawPublicKey(key.public))
+        else ToriiCanonicalRequestAuth(authority, RequestSigner.ed25519(key.private), TestEd25519Keys.rawPublicKey(key.public))
 
     private fun response(status: Int, retry: String? = null, typedSeconds: Int? = null): TransportResponse {
         val body = if (status == 200)
@@ -63,7 +67,7 @@ class FeeQuoteRetryV1Test {
     @Test fun `capacity retry honors typed wait and signs same payload with fresh nonces`() {
         val wire = Wire { CompletableFuture.completedFuture(if (it == 1) response(429, "0", 1) else response(200)) }
         client(wire).use { transport ->
-            transport.quoteFees(payload, auth()).get(5, TimeUnit.SECONDS)
+            transport.quoteFees(payload, witness, auth()).get(5, TimeUnit.SECONDS)
             assertEquals(2, wire.requests.size)
             assertTrue(wire.times[1] - wire.times[0] >= TimeUnit.SECONDS.toNanos(1))
             val (first, second) = wire.requests
@@ -82,7 +86,7 @@ class FeeQuoteRetryV1Test {
     @Test fun `capacity exhaustion stops after four requests preserving the last error`() {
         val wire = Wire { CompletableFuture.completedFuture(response(429)) }
         client(wire).use { transport ->
-            val error = assertFailsWith<ExecutionException> { transport.quoteFees(payload, auth()).get(5, TimeUnit.SECONDS) }
+            val error = assertFailsWith<ExecutionException> { transport.quoteFees(payload, witness, auth()).get(5, TimeUnit.SECONDS) }
             assertEquals(429, assertIs<ToriiApiException>(error.cause).status)
             assertEquals(4, wire.requests.size)
         }
@@ -92,7 +96,7 @@ class FeeQuoteRetryV1Test {
         for (close in listOf(false, true)) {
             val wire = Wire { CompletableFuture.completedFuture(response(429, "1")) }
             client(wire).use { transport ->
-                val future = transport.quoteFees(payload, auth())
+                val future = transport.quoteFees(payload, witness, auth())
                 if (close) transport.close() else future.cancel(false)
                 Thread.sleep(1200)
                 assertTrue(future.isCancelled)
@@ -106,7 +110,7 @@ class FeeQuoteRetryV1Test {
             val upstream = CompletableFuture<TransportResponse>()
             val wire = Wire { upstream }
             client(wire, Duration.ofMillis(80)).use { transport ->
-                val future = transport.quoteFees(payload, auth())
+                val future = transport.quoteFees(payload, witness, auth())
                 if (cancel) future.cancel(false)
                 else assertIs<TimeoutException>(assertFailsWith<ExecutionException> { future.get(2, TimeUnit.SECONDS) }.cause)
                 assertFailsWith<CancellationException> { upstream.get(2, TimeUnit.SECONDS) }
@@ -121,7 +125,7 @@ class FeeQuoteRetryV1Test {
             val wire = Wire { CompletableFuture.completedFuture(response(status, wait)) }
             client(wire).use { transport ->
                 assertEquals(status, assertIs<ToriiApiException>(assertFailsWith<ExecutionException> {
-                    transport.quoteFees(payload, auth(fixed)).get(2, TimeUnit.SECONDS)
+                    transport.quoteFees(payload, witness, auth(fixed)).get(2, TimeUnit.SECONDS)
                 }.cause).status)
                 assertEquals(1, wire.requests.size)
             }

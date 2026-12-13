@@ -1617,6 +1617,8 @@ fn taira_write_canary_cli_parses_defaults_and_overrides() {
         "asset",
         "--faucet-authority",
         "authority",
+        "--faucet-authority-public-key",
+        "authority-key",
         "--faucet-amount",
         "25000",
         "--onboarding-token-file",
@@ -1643,6 +1645,10 @@ fn taira_write_canary_cli_parses_defaults_and_overrides() {
     };
     assert_eq!(cmd.public_root, "https://taira.sora.org");
     assert_eq!(cmd.faucet_authority.as_deref(), Some("authority"));
+    assert_eq!(
+        cmd.faucet_authority_public_key.as_deref(),
+        Some("authority-key")
+    );
     assert_eq!(cmd.faucet_asset_id.as_deref(), Some("asset"));
     assert_eq!(cmd.faucet_amount.as_deref(), Some("25000"));
     assert_eq!(
@@ -3069,10 +3075,11 @@ fn ping_submits_single_log_instruction() {
 }
 #[test]
 fn multisig_register_run_defaults_to_domainless_home_domain() {
-    let account = AccountId::new(fixture_key_pair(0xD6).public_key().clone());
-    let mut ctx = CaptureContext::new(account.clone());
+    let key = fixture_key_pair(0xD6).public_key().clone();
+    let account = AccountId::new(key.clone());
+    let mut ctx = CaptureContext::new(account);
     let register = multisig::Register {
-        signatories: vec![account.to_string()],
+        signatories: vec![key],
         weights: vec![1],
         quorum: 1,
         transaction_ttl: std::time::Duration::from_millis(
@@ -3106,10 +3113,7 @@ fn multisig_register_run_defaults_to_domainless_home_domain() {
     );
     assert_eq!(
         register.account,
-        register
-            .spec
-            .account_id()
-            .expect("the specification derives an identity"),
+        register.spec.account_id(),
         "CLI multisig registration should name the identity its specification derives"
     );
 }
@@ -3145,6 +3149,47 @@ fn admission_hint_reports_quota_scope() {
         hint.contains("transaction"),
         "quota scope should be surfaced: {hint}"
     );
+}
+/// Every controller-record refusal (`specs/account_id_commitment.md` sections 7.1 and 7.3)
+/// maps to its own hint.
+#[test]
+fn admission_hint_maps_each_controller_record_refusal() {
+    use iroha::data_model::isi::error::AccountAdmissionError;
+    for (error, expected) in [
+        (
+            AccountAdmissionError::MultisigRegistrationRequired,
+            "submit `multisig register` first",
+        ),
+        (
+            AccountAdmissionError::AccountControllerConflict,
+            "controller record is never replaced",
+        ),
+        (
+            AccountAdmissionError::AccountControllerMismatch,
+            "does not derive this account ID",
+        ),
+        (
+            AccountAdmissionError::AccountControllerRequired,
+            "requires its controller",
+        ),
+        (
+            AccountAdmissionError::InvalidAccountController("threshold above total weight".into()),
+            "invalid: threshold above total weight",
+        ),
+        (
+            AccountAdmissionError::ProtocolAccountRegistration,
+            "created by the protocol",
+        ),
+        (
+            AccountAdmissionError::ProtocolAccountNotCreated,
+            "cannot be created implicitly",
+        ),
+        (AccountAdmissionError::UnassignedCurve(7), "Curve id 7"),
+    ] {
+        let err = eyre::Report::from(error);
+        let hint = account_admission_hint(err.as_ref()).expect("hint should be present");
+        assert!(hint.contains(expected), "unexpected hint: {hint}");
+    }
 }
 #[test]
 fn admission_rejected_message_includes_hint() {

@@ -58,6 +58,8 @@ pub fn sign_payout_fixture_work(
         view.pipeline(),
         &view.zk().gas,
         draft.payload(),
+        &iroha_data_model::account::AuthorityWitness::try_from_key(signer.public_key())
+            .expect("signer witness"),
         created_ms,
         crate::smartcontracts::isi::sccp::hold::committed_time_ms(&view)
             .expect("original committed fixture clock"),

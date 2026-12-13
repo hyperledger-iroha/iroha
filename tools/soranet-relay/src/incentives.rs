@@ -376,22 +376,28 @@ mod tests {
         verified_bytes: u128,
         confidence_per_mille: u16,
     ) -> RelayBandwidthProofV1 {
-        RelayBandwidthProofV1 {
-            relay_id: RELAY,
-            measurement_id: measurement,
-            epoch,
-            verified_bytes,
-            verifier_id: sample_account(1),
-            issued_at_unix: 12,
-            confidence: iroha_data_model::soranet::prelude::BandwidthConfidenceV1 {
-                sample_count: 16,
-                jitter_p95_ms: 8,
-                confidence_per_mille,
+        let (verifier_key, _) = KeyPair::try_from_seed(vec![1; 32], Algorithm::Ed25519)
+            .expect("derive incentive fixture verifier key")
+            .into_parts();
+        RelayBandwidthProofV1::new(
+            iroha_data_model::soranet::incentives::RelayBandwidthProofPayloadV1 {
+                relay_id: RELAY,
+                measurement_id: measurement,
+                epoch,
+                verified_bytes,
+                verifier_id: sample_account(1),
+                issued_at_unix: 12,
+                confidence: iroha_data_model::soranet::prelude::BandwidthConfidenceV1 {
+                    sample_count: 16,
+                    jitter_p95_ms: 8,
+                    confidence_per_mille,
+                },
+                metadata: Metadata::default(),
             },
-            signature: Signature::try_from_bytes(&[1_u8; 64])
+            Signature::try_from_bytes(&[1_u8; 64])
                 .expect("relay incentive fixture signature is non-empty and nonzero"),
-            metadata: Metadata::default(),
-        }
+            verifier_key,
+        )
     }
     #[test]
     fn accepts_unique_measurements() {

@@ -317,10 +317,14 @@ readers must retain actual release owners, with callbacks outside enclosing fenc
   nested charges and funded controls until the last owner drops. Validation
   checks the decoded evidence owner on lend and return. Canonical pair comparison
   charges both exact Norito frames to the active pool during observation,
-  admission, prepared block decoding and restoration. Lane restoration reads
-  the same retained bytes it later authenticates. Mutable World storage,
-  semantic proof decoding and slash application scratch still need independent
-  original-pool coverage.
+  admission, prepared block decoding and restoration. Pending root and lane
+  observations retain the final canonical wire in its original pool. Root
+  verification reserves the exact demotion interval before history I/O and
+  moves the original header owners without copying their nested fields. Pair
+  ordering borrows the signed artifacts, including boxed fields, in either
+  order. Lane restoration reads the same retained bytes it later authenticates.
+  Mutable World storage, semantic proof decoding, nested history decoding and
+  slash application scratch still need original-pool coverage.
 - Authority fee admission and debit apply the same reserve floor to each exact
   asset and scope. Bonded and pending stake, unpaid rewards and retained fee
   proceeds cannot supply available capacity for Nexus fees or pipeline gas.
@@ -344,7 +348,10 @@ readers must retain actual release owners, with callbacks outside enclosing fenc
   balances, reserves and supply.
   The history reader joins each disposition to its preceding selection. It checks
   the ordered target and beacon on activation and unchanged authority on
-  cancellation. The first paid successor remains a separate check. Following
+  cancellation. Across peers the certified result ID and block hash must agree.
+  The selecting certificate must match the reporting peer's verified history
+  byte for byte, since exact quorums can have different signers. The first
+  paid successor remains a separate check. Following
   retention and restart the missing operator renews readiness against the exact
   certified cancellation hash. Replay must fail without altering either draw.
   The connected Parliament
@@ -506,6 +513,8 @@ suites (`validation_fee/runtime_rewards_tests.rs`,
 `validation_fee_rewards/automatic_tests.rs`, `signed_claim_tests.rs`,
 `exposure_lifecycle_tests.rs`). The production pool fixture also exercises two
 validators and two nominators through certified recovery and signed claims.
+The component fixture mints its test liquidity and checks XOR and SBD issued
+supply against all holdings through conversion, claims and crash recovery.
 These tests seed the registry and historical inputs
 and are component evidence only. TODO: qualify a positive funded conversion and
 signed validator and nominator claims on an authentically aged network; this is

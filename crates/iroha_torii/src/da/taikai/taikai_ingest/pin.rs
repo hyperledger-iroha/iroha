@@ -157,7 +157,7 @@ pub(crate) fn recover_pin(
     let digest = receipt
         .commitment_record(id.sequence, assignment.proof_scheme)
         .pin_scope_digest();
-    let intent = match persistence::load_da_pin_intent(
+    let intent = match persistence::load_verified_da_pin_intent(
         root,
         id.lane_id,
         id.epoch,
@@ -165,8 +165,10 @@ pub(crate) fn recover_pin(
         &id.storage_ticket,
         &id.fingerprint,
         &digest,
+        |_| false,
     ) {
-        Ok(intent) => intent,
+        Ok(Some(intent)) => intent,
+        Ok(None) => return Err(invalid("missing verified Taikai pin")),
         Err(err) if err.kind() == ErrorKind::NotFound => {
             // No producer-authorized intent was installed. Never infer one
             // from a receipt, even when all the media artifacts are present.
@@ -175,12 +177,18 @@ pub(crate) fn recover_pin(
         }
         Err(err) => return Err(err),
     };
-    if intent.pin_scope_authorization.scope != scope
-        || intent.authorization.signatures.len() != 1
-        || intent.pin_scope_authorization.signatures.len() != 1
-        || AccountId::new(intent.authorization.signatures[0].signer.clone()) != scope.owner
-        || AccountId::new(intent.pin_scope_authorization.signatures[0].signer.clone())
-            != scope.owner
+    let pin = intent.intent();
+    if pin.pin_scope_authorization.scope != scope
+        || pin.authorization.signatures.len() != 1
+        || pin.pin_scope_authorization.signatures.len() != 1
+        || scope
+            .owner
+            .bind_signer_key(&pin.authorization.signatures[0].signer)
+            .is_err()
+        || scope
+            .owner
+            .bind_signer_key(&pin.pin_scope_authorization.signatures[0].signer)
+            .is_err()
     {
         return Err(invalid(
             "pending Taikai pin is not authorized by the publisher",
@@ -195,7 +203,7 @@ pub(crate) fn recover_pin(
         receipt.queued_at_unix,
     )?;
     let publication = Pin {
-        intent: &intent,
+        verified: &intent,
         metadata: &assignment.transformed_metadata,
         mode: Mode::Recovery {
             retained: retained.is_some(),
@@ -207,14 +215,13 @@ pub(crate) fn recover_pin(
 }
 
 struct Pin<'a> {
-    intent: &'a DaPinIntent,
+    verified: &'a persistence::VerifiedPinIntent,
     metadata: &'a ExtraMetadata,
     mode: Mode<'a>,
 }
 
 enum Mode<'a> {
     Authorize {
-        digest: &'a BlobDigest,
         metrics: (&'a MaybeTelemetry, &'a str),
     },
     Recovery {
@@ -224,27 +231,26 @@ enum Mode<'a> {
 
 /// Commit the pin only after rechecking the stream floor and every occupied
 /// slot under the lock. Early receipt preparation cannot reserve a media slot.
-pub(crate) fn publish_segment(
+pub(in crate::da) fn publish_segment(
     root: &Path,
     stream: TaikaiStreamBindingV1,
-    intent: &DaPinIntent,
-    digest: &BlobDigest,
+    intent: &persistence::VerifiedPinIntent,
     metadata: &ExtraMetadata,
     metrics: (&MaybeTelemetry, &str),
 ) -> io::Result<()> {
     let alias = stream.alias_binding();
     let mut guard = stream_guard(root, &alias)?;
     let pin = Pin {
-        intent,
+        verified: intent,
         metadata,
-        mode: Mode::Authorize { digest, metrics },
+        mode: Mode::Authorize { metrics },
     };
     pin.finish(root, &mut guard)
 }
 
 impl Pin<'_> {
     fn finish(&self, spool_dir: &Path, guard: &mut TrmLineageGuard) -> io::Result<()> {
-        let scope = &self.intent.pin_scope_authorization.scope;
+        let scope = &self.verified.intent().pin_scope_authorization.scope;
         let metadata = self.metadata;
         let invalid = |(_, msg): (StatusCode, String)| io::Error::new(ErrorKind::InvalidData, msg);
         let submitted = metadata
@@ -273,22 +279,23 @@ impl Pin<'_> {
         )?;
         let confirmed = publication.confirmed()?;
         let retired = matches!(self.mode, Mode::Recovery { retained: false });
-        if confirmed && let Mode::Authorize { digest, .. } = self.mode {
+        if confirmed && let Mode::Authorize { .. } = self.mode {
             // A concurrent request could have passed preflight before the
             // original writer stopped between confirmation and readiness.
             require_journal_cleared(spool_dir, &guard.alias_name, &base_id)?;
             // Acknowledgement may already have removed any subset of the anchor
             // files. An exact completed retry must never recreate those files.
-            let existing = persistence::load_da_pin_intent(
+            let existing = persistence::load_verified_da_pin_intent(
                 spool_dir,
                 lane_id,
                 epoch,
                 sequence,
                 storage_ticket,
                 fingerprint,
-                digest,
+                self.verified.commitment_digest(),
+                |_| false,
             )?;
-            if &existing != self.intent {
+            if existing.as_ref() != Some(self.verified) {
                 return Err(io::Error::new(
                     ErrorKind::InvalidData,
                     "confirmed Taikai pin intent changed",
@@ -402,7 +409,7 @@ impl Pin<'_> {
             None
         };
 
-        let journal = if let Mode::Authorize { digest, .. } = self.mode {
+        let journal = if let Mode::Authorize { .. } = self.mode {
             let directory = PrivateDirectory::open_or_create(dir.join(PENDING))?;
             // A racing request may have started after our preflight. Only
             // the original publication can resume its own interrupted write.
@@ -415,8 +422,8 @@ impl Pin<'_> {
             )?;
             persistence::persist_da_pin_intent(
                 spool_dir,
-                self.intent,
-                digest,
+                self.verified,
+                self.verified.commitment_digest(),
                 lane_id,
                 epoch,
                 sequence,

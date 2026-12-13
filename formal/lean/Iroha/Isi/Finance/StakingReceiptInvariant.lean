@@ -17,7 +17,7 @@ theorem transfer_keeps_rewards (leg a k src dst q ds g) {w v : World State}
 
 theorem registration_keeps_rewards (a x ca) {w v : World State} (h : RegistrationGuards a x ca w v) :
     v.fam.rewards = w.fam.rewards := by
-  obtain ⟨_,_,_,_,_,s,r,m,hs,_,ht,rfl⟩ := h
+  obtain ⟨_,_,_,_,s,r,m,hs,_,ht,rfl⟩ := h
   exact (congrArg StakingFrame.rewards (publishReg_frame ..)).trans
     ((transfer_keeps_rewards _ _ _ _ _ _ _ _ ht).trans (congrArg StakingFrame.rewards (lifecycle_frame _ _ hs)))
 
@@ -54,7 +54,7 @@ theorem Step.keeps_receipt (h : Step w v) (key : Nat × Nat) (record : ClaimRece
     have eq := exitAfter_frame _ _ _ _ _ _ ht
     rw [show out.rewards = w.fam.rewards from congrArg StakingFrame.rewards eq]; exact stored
   | bond x =>
-    obtain ⟨_,_,_,_,s,b,m,hs,_,ht,rfl⟩ := (bond_ok ..).mp h
+    obtain ⟨_,_,s,b,m,hs,_,ht,rfl⟩ := (bond_ok ..).mp h
     have frame := storeShare_frame (setValidator m.fam (validatorKey x.key) b.validator) x.key b.share
     have r : (bondAfter m.fam x b).rewards = m.fam.rewards := congrArg StakingFrame.rewards frame
     rw [r,transfer_keeps_rewards _ _ _ _ _ _ _ _ ht]

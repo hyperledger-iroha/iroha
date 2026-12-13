@@ -63,11 +63,11 @@ final class ProviderIngestCompletionAuthorityTests: XCTestCase {
         }
         let payload = try MusubiProviderBundleVerificationPayloadV1(binding: binding(signer))
         let selectedAttestation = try MusubiProviderBundleVerificationAttestationV1(
-            payload: payload, approvals: [approval(signerKey)])
+            payload: payload, approvals: [approval(signerKey)], signerPolicy: nil)
         XCTAssertNoThrow(try RegisterMusubiProviderBundleAttestationV1(
             attestation: selectedAttestation, expectedLocationRevision: 1))
         let ownerAttestation = try MusubiProviderBundleVerificationAttestationV1(
-            payload: payload, approvals: [approval(ownerKey)])
+            payload: payload, approvals: [approval(ownerKey)], signerPolicy: nil)
         XCTAssertThrowsError(try RegisterMusubiProviderBundleAttestationV1(
             attestation: ownerAttestation, expectedLocationRevision: 1))
         let replacements: [Any?] = [nil, NSNull(), "invalid"]

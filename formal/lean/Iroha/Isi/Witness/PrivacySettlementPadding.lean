@@ -44,8 +44,14 @@ def afterRotation : World Padding.State :=
 
 example : (replace 1).succeeds afterRotation = true := by decide +kernel
 example : (replace 0).succeeds afterRotation = false := by decide +kernel
+example : (Padding.rotate crypto gov 11 rotated 1).succeeds afterRotation = false := by decide +kernel
 example : afterRotation.fam.rows (key, 1) = some ⟨revision, 0⟩ := by decide +kernel
 example : afterRotation.fam.rows (key, 2) = some ⟨rotated.current, 1⟩ := by decide +kernel
+
+/-- A rotation cannot be a retry of the activation, even in the activation block. -/
+example : (match (bootstrap 0).run (initial 5) with
+  | .ok (_, w) => (Padding.rotate crypto gov 11 governance 0).succeeds w
+  | .error _ => true) = false := by decide +kernel
 
 /-- A failed parameter read authorizes no new install. An exact replay does not read the mask. -/
 def unresolved (w : World Padding.State) : World Padding.State :=

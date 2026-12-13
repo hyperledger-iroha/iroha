@@ -184,7 +184,7 @@ def _account_id_decoder() -> Any | None:
         Path(__file__).resolve().parents[1]
         / "python"
         / "iroha_torii_client"
-        / "_account_id.py"
+        / "account_id_commitment.py"
     )
     if not module_path.is_file() or module_path.is_symlink():
         return None
@@ -196,7 +196,7 @@ def _account_id_decoder() -> Any | None:
     module = importlib.util.module_from_spec(spec)
     sys.modules.setdefault(spec.name, module)
     spec.loader.exec_module(module)
-    return module.decode_canonical_i105_account_id
+    return lambda text: module.AccountIdBytes.from_i105(text)[1].bytes
 
 
 def _decode_base58(value: str) -> bytes:
@@ -1173,6 +1173,9 @@ CARRIER_TRANSACTION_LAYOUT = _struct_fields(
         ),
     ),
     ("multisig_signatures", _option_field(_OPAQUE)),
+    # SignedTransaction carries this field outside the signed payload. The
+    # structural comparison covers its framing and length (Decision 2(i)).
+    ("authority_witness", _OPAQUE),
 )
 
 
@@ -1461,6 +1464,8 @@ _ENCRYPTED_OUTPUT = {
     "ciphertext": _STR,
 }
 _DELTA = {
+    # The pinned private-note workload has no ordinary-account plan.
+    "account_batch_digest": _NULL,
     "version": _INT,
     "bundle_id": _HASH,
     "leg_ordinal": _INT,
@@ -1515,6 +1520,10 @@ _MANIFEST = {
     "authority_context_height": _INT,
     "expiry_height": _INT,
     "sponsor": _STR,
+    # The pinned leakage workload's proof_manifest uses the single-key
+    # ALICE_ID. Norito requires an explicit null for this sponsor in both
+    # the registered Prepare barrier and the final receipt.
+    "sponsor_policy": _NULL,
     "legs": _list_of(
         {
             "ordinal": _INT,
@@ -1584,11 +1593,12 @@ _STAGED_LOCK_RECORDS = {
             "prepared_bundle_digest": _HASH,
         },
         "registered_at_height": _INT,
+        "pinned_locks": _exactly(0, _STR),
     },
     "Resource": {"bundle_id": _HASH, "prepared_bundle_digest": _HASH, "leg_ordinal": _INT},
 }
-# `PrivateSettlementStagedLockKeyV1` discriminants, in declaration order
-# (`crates/iroha_core/src/private_settlement/global_state.rs:127`).
+# `PrivateSettlementStagedLockKeyV1` discriminants in declaration order.
+# The account bridge's AccountLock is outside this private-note profile.
 _STAGED_LOCK_KEY_VARIANTS = ("Bundle", "PoolHead", "Nullifier", "Output", "Recipient")
 # Map keys: Norito-framed keys in uppercase hex, and receipt keys as a checksummed hash literal.
 _STATE_KEY = re.compile(r"(?:[0-9A-F]{2})+")

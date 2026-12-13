@@ -793,7 +793,7 @@ private func jsonResponse(_ request: URLRequest, status: Int = 200, _ body: Stri
 
 final class ToriiCollectionClientTests: XCTestCase {
     private let signingSeed = Data(repeating: 0x41, count: 32)
-    private let accountId = "sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV"
+    private let accountId = "soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ"
 
     private func client(baseURL: URL,
                         signed: Bool = false,
@@ -1496,7 +1496,7 @@ final class ToriiEventStreamPolicyTests: XCTestCase {
         XCTAssertNil(event)
     }
 
-    private static let historyAccount = "testuﾛ1PiiHﾛWﾔﾋADｼoQﾏ22AｷﾒﾅﾗRﾋﾂｿrDSHVVmRTﾅﾋtｸS5GJ593"
+    private static let historyAccount = "testQｹﾗxF7ｦｱﾐmnFMﾇﾔヱﾗｷdfu7BｵrﾂﾒjﾚeｴﾈUｵｱNﾅhﾙﾚｵbLeGﾕnopﾜﾚiPｷﾛDZ88HDL2JS"
 
     private static func historyRow(height: Int, movement: Int, direction: String = "incoming") -> String {
         #"{"id":"h\#(height)-m\#(movement)","block_height":\#(height),"block_index":0,"movement_index":\#(movement),"direction":"\#(direction)","account_id":"\#(historyAccount)","amount":"20","tx_hash":"\#(String(repeating: "ab", count: 32))","type":"TRANSFER","status":"SUCCESS"}"#

@@ -10,7 +10,6 @@ open MultisigIdentity (Row Names AccountSpec)
 
 structure Codecs extends MultisigIdentity.Codecs where
   encodeRow : Row → Option Bytes
-  encodeSpec : AccountSpec → Bytes
   encodeHome : Option Nat → Bytes
   postingKey : AccountId → Nat
   decodePosting : Bytes → Option (List AccountId)
@@ -72,7 +71,6 @@ theorem sync_ok (c old next ls) (w w' : World State) {u : Unit} :
 def record (c : Codecs) (s : State) (next : Row) : State :=
   let n := s.names
   {s with names := {n with rows := put n.rows (c.stateKey next.account) (c.encodeRow next)
-                           metadataSpec := put n.metadataSpec next.account (some (c.encodeSpec next.spec))
                            metadataHome := put n.metadataHome next.account (some (c.encodeHome next.home))}}
 
 def persist (c : Codecs) (old : Option Row) (next : Row) : Prog State Unit := do

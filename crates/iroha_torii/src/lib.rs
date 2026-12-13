@@ -187,8 +187,8 @@ type SorafsPotrFinalizedReaderInputs = (
 pub use crate::app_auth::{
     HEADER_ACCOUNT, HEADER_NONCE, HEADER_PUBLIC_KEY, HEADER_SIGNATURE, HEADER_TIMESTAMP_MS,
     HEADER_WITNESS, Method, Uri, canonical_network_request_hash, canonical_network_request_message,
-    canonical_network_request_signature_message, canonical_request_message,
-    canonical_request_witness_message, signature_header_value,
+    canonical_network_request_signature_message, canonical_public_key_header_value,
+    canonical_request_message, canonical_request_witness_message, signature_header_value,
 };
 pub use crate::operator_signatures::{
     OperatorSignatureError, signed_request_headers as operator_signed_request_headers,
@@ -8786,6 +8786,9 @@ struct InternalAccountReadResponse {
     /// Opaque identifiers attached to the account.
     #[norito(default)]
     opaque_ids: Vec<iroha_data_model::account::OpaqueAccountId>,
+    /// The account's controller record, or why the response does not carry it
+    /// (`specs/account_id_commitment.md` section 7.1).
+    controller: iroha_torii_shared::AccountControllerRead,
 }
 #[cfg(feature = "app_api")]
 fn trusted_internal_read_source(app: &AppState, headers: &HeaderMap, remote_ip: IpAddr) -> bool {
@@ -16100,42 +16103,41 @@ fn torii_permission_target<T: iroha_executor_data_model::permission::Permission>
     // The checked writer also visits nested account identities fallibly. The
     // ordinary value conversion uses their infallible display serializer.
     let encoded = norito::json::to_json_bounded(token, iroha_primitives::json::MAX_JSON_BYTES)
-        .map_err(|error| match error {
-            norito::json::BoundedJsonError::DecodeResource(_)
-            | norito::json::BoundedJsonError::ScopedDecodeResource(_)
-            | norito::json::BoundedJsonError::AllocationFailed => {
-                Error::Query(iroha_data_model::ValidationFail::QueryFailed(
-                    iroha_data_model::query::error::QueryExecutionFail::GasBudgetExceeded,
-                ))
-            }
-            error => Error::Query(iroha_data_model::ValidationFail::InternalError(format!(
-                "permission encoding failed: {error}"
-            ))),
+        .map_err(|error| {
+            torii_permission_json_error(
+                "encoding",
+                norito::json::Error::from_decode_resource(error.into_core_error()),
+            )
         })?;
-    let value = norito::json::parse_value(&encoded).map_err(|error| match error {
-        norito::json::Error::DecodeResourceLimit
-        | norito::json::Error::DecodeResource(_)
-        | norito::json::Error::AllocationFailed => {
-            Error::Query(iroha_data_model::ValidationFail::QueryFailed(
-                iroha_data_model::query::error::QueryExecutionFail::GasBudgetExceeded,
-            ))
-        }
-        error => Error::Query(iroha_data_model::ValidationFail::InternalError(format!(
-            "permission encoding failed: {error}"
-        ))),
-    })?;
+    let value = norito::json::parse_value(&encoded)
+        .map_err(|error| torii_permission_json_error("encoding", error))?;
     let payload = iroha_primitives::json::Json::from_norito_value_ref(&value).map_err(|error| {
-        if norito::core::decode_error_matches_active_limits(&error) {
-            Error::Query(iroha_data_model::ValidationFail::QueryFailed(
-                iroha_data_model::query::error::QueryExecutionFail::GasBudgetExceeded,
-            ))
-        } else {
-            Error::Query(iroha_data_model::ValidationFail::InternalError(format!(
-                "permission retention failed: {error}"
-            )))
-        }
+        let original = match error {
+            norito::Error::Json(error) => error,
+            error => norito::json::Error::from_decode_resource(error),
+        };
+        torii_permission_json_error("retention", original)
     })?;
     Ok(Permission::new(T::name(), payload))
+}
+/// Ask Core while the caller's budget is live. Only a local refusal warrants a retry.
+/// Keep stored permission data and decoder diagnostics out of the client error.
+fn torii_permission_json_error(phase: &str, error: norito::json::Error) -> Error {
+    use iroha_core::execution_attempt::{ExecutionAttemptError, json_decode_attempt_error};
+    use iroha_data_model::{ValidationFail, query::error::QueryExecutionFail};
+
+    let failure = match json_decode_attempt_error(error, std::convert::identity) {
+        ExecutionAttemptError::Deferred(_) => QueryExecutionFail::GasBudgetExceeded,
+        ExecutionAttemptError::Rejected(error) if error.is_decode_resource_limit() => {
+            QueryExecutionFail::Conversion("permission exceeds a JSON decode limit".to_owned())
+        }
+        ExecutionAttemptError::Rejected(error) => {
+            return Error::Query(ValidationFail::InternalError(format!(
+                "permission {phase} failed: {error}"
+            )));
+        }
+    };
+    Error::Query(ValidationFail::QueryFailed(failure))
 }
 fn torii_account_has_permission(
     world: &impl WorldReadOnly,
@@ -16278,14 +16280,8 @@ fn torii_exact_alias_permission_matches_route(
     let permission =
         match norito::json::from_str::<CanResolveAccountAlias>(permission.payload().as_ref()) {
             Ok(value) => value,
-            Err(
-                norito::json::Error::DecodeResourceLimit
-                | norito::json::Error::DecodeResource(_)
-                | norito::json::Error::AllocationFailed,
-            ) => {
-                return Err(Error::Query(iroha_data_model::ValidationFail::QueryFailed(
-                    iroha_data_model::query::error::QueryExecutionFail::GasBudgetExceeded,
-                )));
+            Err(error) if error.is_decode_resource_limit() => {
+                return Err(torii_permission_json_error("decoding", error));
             }
             Err(_) => return Ok(false),
         };
@@ -17293,6 +17289,9 @@ fn target_scope_singular_query(
         }
         SingularQueryBox::FindParameters(_) => Some(SignedQueryScope::PublicControlPlane),
         SingularQueryBox::FindAccountById(query) => {
+            Some(SignedQueryScope::TargetAccount(query.account_id().clone()))
+        }
+        SingularQueryBox::FindAccountController(query) => {
             Some(SignedQueryScope::TargetAccount(query.account_id().clone()))
         }
         SingularQueryBox::FindAliasesByAccountId(query) => {
@@ -27828,14 +27827,18 @@ async fn handler_post_sorafs_por_vrf(
         )
             .into_response();
     }
-    let Some(admission) = app.sorafs_admission.as_ref() else {
+    let Some(Ok(record)) = app
+        .sorafs_admission
+        .as_ref()
+        .map(|admission| admission.entry(&submission.provider_id))
+    else {
         return (
             StatusCode::SERVICE_UNAVAILABLE,
             JsonBody(norito::json!({"error": "sorafs_por_admission_unavailable"})),
         )
             .into_response();
     };
-    let Some(record) = admission.entry(&submission.provider_id) else {
+    let Some(record) = record else {
         return (
             StatusCode::FORBIDDEN,
             JsonBody(norito::json!({"error": "sorafs_por_provider_not_admitted"})),
@@ -27901,6 +27904,13 @@ async fn handler_post_sorafs_por_vrf(
                 | sorafs::VrfError::Replay { .. }
                 | sorafs::VrfError::Equivocation => StatusCode::CONFLICT,
                 sorafs::VrfError::Limit { .. } => StatusCode::TOO_MANY_REQUESTS,
+                sorafs::VrfError::AdmissionUnavailable(_) => {
+                    return (
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        JsonBody(norito::json!({"error": "sorafs_por_admission_unavailable"})),
+                    )
+                        .into_response();
+                }
                 sorafs::VrfError::Persistence(_) => StatusCode::SERVICE_UNAVAILABLE,
                 sorafs::VrfError::UnadmittedProvider => StatusCode::FORBIDDEN,
                 sorafs::VrfError::InvalidSignature(_) => StatusCode::UNAUTHORIZED,
@@ -28113,7 +28123,14 @@ macro_rules! iso_payment_submission_handlers {
                         ),
                     ));
                 }
-                transaction_payload.fee_payment = match quote_internal_fee_payment(&app, &transaction_payload) {
+                let witness = match runtime.authority_witness() {
+                    Ok(witness) => witness,
+                    Err(err) => {
+                        runtime.mark_rejected(&msg_id, Some(err.to_string()), None);
+                        return Err(Error::Query(map_iso_error(err)));
+                    }
+                };
+                transaction_payload.fee_payment = match quote_internal_fee_payment(&app, &transaction_payload, &witness) {
                     Ok(intent) => intent,
                     Err(err) => {
                         runtime.mark_rejected(&msg_id, Some(err.to_string()), None);
@@ -29791,28 +29808,27 @@ async fn admit_signed_transaction_for_ingress(
         compute_permit,
         "transaction_admission_worker_failed",
         move || {
-            let submitted_signed_transaction_hash = transaction.hash();
             let transaction_bytes =
                 <SignedTransaction as iroha_version::codec::EncodeVersioned>::encode_versioned(
                     &transaction,
                 );
-            let transaction = decode_signed_transaction_for_ingress(&transaction_bytes)?;
-            if transaction.hash() != submitted_signed_transaction_hash {
+            let decoded = decode_signed_transaction_for_ingress(&transaction_bytes)?;
+            // Identities are read only after the checks before step S (spec 9.4, D4), so a
+            // decode or an admission that changed the transaction is found by comparing
+            // values over the whole envelope (signature, payload, multisig signatures and
+            // witness): this handler takes no hash of the submission.
+            if decoded.signed() != &transaction {
                 return Err(Error::AppServiceUnavailable {
                     code: "transaction_identity_changed",
-                    message: "canonical transaction decoding changed the signed transaction hash"
+                    message: "canonical transaction decoding changed the signed transaction"
                         .to_owned(),
                 });
             }
 
             let accepted_tx = routing::accept_decoded_signed_transaction_for_ingress(
-                &state,
-                transaction,
-                &telemetry,
+                &state, decoded, &telemetry,
             )?;
-            if accepted_tx.external().map(SignedTransaction::hash)
-                != Some(submitted_signed_transaction_hash)
-            {
+            if accepted_tx.external() != Some(&transaction) {
                 return Err(Error::AppServiceUnavailable {
                     code: "transaction_identity_changed",
                     message: "transaction admission changed the caller-signed transaction identity"
@@ -33417,22 +33433,29 @@ fn fee_quote_routing_decision_from_parts(
         _ => Err(FeeRejectionCode::InvalidProgramConfiguration),
     }
 }
+/// Quote the fee intent of a payload Torii builds and its runtime signer signs.
+/// `witness` is the witness that signer attaches: the fee basis is the payload
+/// frame plus its bare encoding (`specs/account_id_commitment.md` section 5.8).
 pub(crate) fn quote_internal_fee_payment(
     app: &AppState,
     payload: &TransactionPayload,
+    witness: &iroha_data_model::account::AuthorityWitness,
 ) -> Result<iroha_data_model::transaction::FeePaymentIntent, Error> {
     quote_internal_fee_payment_from_parts(
         app.state.network_id_ref(),
         app.queue.as_ref(),
         app.state.as_ref(),
         payload,
+        witness,
     )
 }
+/// [`quote_internal_fee_payment`] from its parts.
 pub(crate) fn quote_internal_fee_payment_from_parts(
     network_id: &NetworkId,
     queue: &Queue,
     state: &CoreState,
     payload: &TransactionPayload,
+    witness: &iroha_data_model::account::AuthorityWitness,
 ) -> Result<iroha_data_model::transaction::FeePaymentIntent, Error> {
     let rejected = |code: FeeRejectionCode, reason: &str| {
         Error::Query(iroha_data_model::ValidationFail::QueryFailed(
@@ -33480,6 +33503,7 @@ pub(crate) fn quote_internal_fee_payment_from_parts(
         quote_view.pipeline(),
         &quote_view.zk().gas,
         payload,
+        witness,
         ledger_time_ms,
         sccp_committed_time_ms,
         next_block_height,
@@ -33680,8 +33704,12 @@ async fn handler_fee_quote(
             ));
         }
     };
+    // HTTP authentication may use an off-chain signing key. The quote must
+    // bill the transaction's controller witness, even for an exempt payload.
     if request.payload.domain != TransactionDomain::Network(*app.state.network_id_ref())
         || request.payload.authority != *caller
+        || request.authority_witness.check_structure().is_err()
+        || !request.authority_witness.binds(&request.payload.authority)
     {
         return Ok(fee_quote_rejection_response(
             StatusCode::UNPROCESSABLE_ENTITY,
@@ -33724,6 +33752,7 @@ async fn handler_fee_quote(
             quote_view.pipeline(),
             &quote_view.zk().gas,
             &request.payload,
+            &request.authority_witness,
             ledger_time_ms,
             sccp_committed_time_ms,
             next_block_height,

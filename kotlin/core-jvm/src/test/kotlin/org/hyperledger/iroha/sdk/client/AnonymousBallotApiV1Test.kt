@@ -23,6 +23,7 @@ import okhttp3.mockwebserver.MockWebServer
 import org.hyperledger.iroha.sdk.client.transport.RequestReplayPolicy
 import org.hyperledger.iroha.sdk.client.transport.TransportRequest
 import org.hyperledger.iroha.sdk.client.transport.TransportResponse
+import org.hyperledger.iroha.sdk.testing.TestEd25519Keys
 import org.hyperledger.iroha.sdk.testing.TestNetworkIds
 
 class AnonymousBallotApiV1Test {
@@ -81,7 +82,7 @@ class AnonymousBallotApiV1Test {
         val config = ClientConfig.builder()
             .setBaseUri(base)
             .setLocalSigningContext(LocalSigningContext(TestNetworkIds.canonical()))
-            .setCanonicalAuth(ToriiCanonicalRequestAuth("alice@universal", RequestSigner.ed25519(keys.private)))
+            .setCanonicalAuth(ToriiCanonicalRequestAuth("alice@universal", RequestSigner.ed25519(keys.private), TestEd25519Keys.rawPublicKey(keys.public)))
             .setDefaultHeaders(configuredHeaders)
             .addObserver(observer)
             .build()

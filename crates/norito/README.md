@@ -122,7 +122,7 @@ compression, and columnar-layout micro-benchmarks.
   text or byte fields at 8, 64 and 1,024 rows.
 - `cargo bench -p iroha_data_model --features norito/node-codec --bench chain_wire -- history_archive`
   prints compressed archive sizes and measures adaptive encoding for the signed RPC
-  transactions, the pinned three-block history, and the archived Taira genesis.
+  transactions and the pinned three-block history.
   The benchmark also measures batching records into an ordinary Norito vector and
   checks each restored record against its original versioned wire. A batch is
   read as a unit. Kura persists the canonical `SignedBlockWire` for each block.
@@ -130,7 +130,7 @@ compression, and columnar-layout micro-benchmarks.
   The `_storage_read` and `_individual_read` cases each decode one record per
   iteration from the storage and adaptive frames respectively.
   The same benchmark accepts the filters `rpc_versioned_decode` and
-  `taira_genesis_wire_decode` for end-to-end canonical decoding.
+  `first_release_genesis_wire_decode` for end-to-end canonical decoding.
 
 `examples/codec_cpu_profile.rs` reports binary encode, decode and
 `decode_canonical` cost per operation in thread CPU time, which stays

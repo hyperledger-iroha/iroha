@@ -133,13 +133,17 @@ async fn serve(
     }
 }
 
-/// Hold both the spare and its storage directory through certified completion.
+/// Reopen the spare without a source and hold its storage through certified completion.
 pub(super) fn pull(
     chain: &CertifiedTestChain,
     expected: SorafsAssignedSourceRequestV1,
     epoch: u64,
 ) -> (NodeHandle, tempfile::TempDir) {
     let (manifest, plan) = material(epoch);
+    assert_eq!(
+        *manifest.digest().unwrap().as_bytes(),
+        expected.manifest_digest
+    );
     let header = PublisherSourceHeaderV1::new(
         expected.target_provider,
         expected.order_id,
@@ -177,7 +181,7 @@ pub(super) fn pull(
         .provider_id(Some(spare))
         .data_dir(dir.path().canonicalize().unwrap().join("spare"))
         .build();
-    let node = NodeHandle::try_new(config).unwrap();
+    let node = NodeHandle::try_new(config.clone()).unwrap();
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -187,8 +191,8 @@ pub(super) fn pull(
             let origin = format!("http://{}/", listener.local_addr().unwrap());
             let task = tokio::spawn(serve(listener, Arc::clone(&state), expected, header));
             let (source, storage) = native_ingest_for_testing(
-                state,
-                node.clone(),
+                Arc::clone(&state),
+                node,
                 spare,
                 key(4),
                 [(hex::encode(expected.source_provider), origin)].into(),
@@ -210,6 +214,18 @@ pub(super) fn pull(
                 .await
                 .unwrap();
             assert_eq!(stored.manifest_id(), hex::encode(expected.manifest_digest));
+            tokio::time::timeout(Duration::from_secs(5), task)
+                .await
+                .unwrap()
+                .unwrap();
+            drop(source);
+            drop(storage);
+
+            // Lose the live writer and all peer connections before signing. A fresh
+            // adapter with no configured origins must recover the same local receipt.
+            let node = NodeHandle::try_new(config).unwrap();
+            let (_, storage) =
+                native_ingest_for_testing(state, node.clone(), spare, key(4), Default::default());
             assert_eq!(
                 storage
                     .verify_existing(authorization, None)
@@ -226,10 +242,6 @@ pub(super) fn pull(
                     .unwrap(),
                 PAYLOAD
             );
-            tokio::time::timeout(Duration::from_secs(5), task)
-                .await
-                .unwrap()
-                .unwrap();
             (node, dir)
         })
 }

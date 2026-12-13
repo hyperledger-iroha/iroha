@@ -1948,7 +1948,7 @@ fn generated_genesis_allows_bls_signing_for_npos() {
     assert!(
         policy
             .allowed_curves()
-            .any(|curve| curve.algorithm() == iroha_crypto::Algorithm::BlsNormal)
+            .any(|curve| curve.try_algorithm() == Some(iroha_crypto::Algorithm::BlsNormal))
     );
 }
 #[test]

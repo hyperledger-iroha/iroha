@@ -19310,11 +19310,31 @@ fn build_soracloud_mutation_auth_headers_with_rng<R: TryCryptoRng>(
                 "Soracloud canonical request witness must contain at least one signature"
             ));
         }
+        // The entries name members of the witness's policy, which must bind
+        // the subject account (`specs/account_id_commitment.md` section 6.3).
+        let policy = witness
+            .subject_account
+            .bind_signer_policy(Some(&witness.policy))
+            .map_err(|error| {
+                eyre!("Soracloud witness policy does not bind the subject account: {error}")
+            })?
+            .ok_or_else(|| eyre!("Soracloud witness policy does not bind the subject account"))?;
         let expected_response_signers = witness
             .signatures
             .iter()
-            .map(|signature| signature.signer.clone())
-            .collect();
+            .map(|signature| {
+                policy
+                    .members()
+                    .get(usize::from(signature.member))
+                    .map(|member| member.public_key().clone())
+                    .ok_or_else(|| {
+                        eyre!(
+                            "Soracloud witness names member {} outside the subject account policy",
+                            signature.member
+                        )
+                    })
+            })
+            .collect::<Result<_>>()?;
         let mut headers = Vec::new();
         headers
             .try_reserve_exact(1)
@@ -19398,17 +19418,10 @@ fn build_soracloud_signature_auth_headers_with_rng<R: TryCryptoRng>(
     let account = canonical_request_account_header_value(&submission_config.account)?;
     let signature = canonical_request_signature_header_value(&signature)?;
     let timestamp = canonical_request_timestamp_header_value(timestamp_ms)?;
-    // A single-key account names its signing key (`specs/account_id_commitment.md`
-    // section 6.3), as the Rust client does; Torii treats it as optional until the cutover.
-    let public_key = if submission_config.account.class()
-        == iroha::data_model::account::AccountClass::SingleKey
-    {
-        Some(canonical_request_public_key_header_value(
-            submission_config.key_pair.public_key(),
-        )?)
-    } else {
-        None
-    };
+    // The signature names its signing key, which Torii requires and never
+    // derives from the account (`specs/account_id_commitment.md` section 6.3).
+    let public_key =
+        canonical_request_public_key_header_value(submission_config.key_pair.public_key())?;
     let mut headers = Vec::new();
     headers
         .try_reserve_exact(5)
@@ -19417,9 +19430,7 @@ fn build_soracloud_signature_auth_headers_with_rng<R: TryCryptoRng>(
     headers.push((HEADER_IROHA_SIGNATURE, signature));
     headers.push((HEADER_IROHA_TIMESTAMP_MS, timestamp));
     headers.push((HEADER_IROHA_NONCE, nonce));
-    if let Some(public_key) = public_key {
-        headers.push((HEADER_IROHA_PUBLIC_KEY, public_key));
-    }
+    headers.push((HEADER_IROHA_PUBLIC_KEY, public_key));
     Ok(headers)
 }
 const SORACLOUD_MUTATION_SUBMISSION_RECEIPT_VERSION_V1: u16 = 1;

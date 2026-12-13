@@ -596,6 +596,10 @@ pub struct WriteCanary {
     /// Independently trusted faucet authority; required for the faucet child.
     #[arg(long, required_if_eq("operation", "faucet"))]
     pub faucet_authority: Option<String>,
+    /// The faucet authority's exact public key, from the same trusted input; it must bind
+    /// `--faucet-authority`. Required for the faucet child.
+    #[arg(long, required_if_eq("operation", "faucet"))]
+    pub faucet_authority_public_key: Option<String>,
     /// Independently trusted exact faucet asset definition; required for the faucet child.
     #[arg(long, required_if_eq("operation", "faucet"))]
     pub faucet_asset_id: Option<String>,
@@ -605,6 +609,10 @@ pub struct WriteCanary {
     /// Independently trusted faucet authority for the final canary's predecessor proof.
     #[arg(long)]
     pub predecessor_faucet_authority: Option<String>,
+    /// The predecessor faucet authority's exact public key; it must bind
+    /// `--predecessor-faucet-authority`.
+    #[arg(long)]
+    pub predecessor_faucet_authority_public_key: Option<String>,
     /// Exact faucet asset definition for the final canary's predecessor proof.
     #[arg(long)]
     pub predecessor_faucet_asset_id: Option<String>,
@@ -672,6 +680,7 @@ impl WriteCanary {
         }
         parse_write_canary_faucet_policy(
             self.faucet_authority.as_deref(),
+            self.faucet_authority_public_key.as_deref(),
             self.faucet_asset_id.as_deref(),
             self.faucet_amount.as_deref(),
             "faucet",
@@ -686,6 +695,7 @@ impl WriteCanary {
         }
         parse_write_canary_faucet_policy(
             self.predecessor_faucet_authority.as_deref(),
+            self.predecessor_faucet_authority_public_key.as_deref(),
             self.predecessor_faucet_asset_id.as_deref(),
             self.predecessor_faucet_amount.as_deref(),
             "predecessor-faucet",
@@ -699,6 +709,7 @@ impl WriteCanary {
         if self.operation == WriteCanaryOperation::Faucet {
             PreparedOperationPolicyContext::Current(self).faucet_policy()?;
         } else if self.faucet_authority.is_some()
+            || self.faucet_authority_public_key.is_some()
             || self.faucet_asset_id.is_some()
             || self.faucet_amount.is_some()
         {
@@ -709,6 +720,7 @@ impl WriteCanary {
         {
             PreparedOperationPolicyContext::Predecessor(self).faucet_policy()?;
         } else if self.predecessor_faucet_authority.is_some()
+            || self.predecessor_faucet_authority_public_key.is_some()
             || self.predecessor_faucet_asset_id.is_some()
             || self.predecessor_faucet_amount.is_some()
         {
@@ -850,6 +862,7 @@ impl WriteCanary {
 
 pub fn parse_write_canary_faucet_policy(
     authority_raw: Option<&str>,
+    authority_public_key_raw: Option<&str>,
     asset_raw: Option<&str>,
     amount_raw: Option<&str>,
     flag_prefix: &str,
@@ -859,6 +872,15 @@ pub fn parse_write_canary_faucet_policy(
         .wrap_err_with(|| format!("--{flag_prefix}-authority is not a canonical AccountId"))?;
     if authority.to_string() != authority_raw {
         eyre::bail!("--{flag_prefix}-authority must use its exact canonical representation");
+    }
+    let authority_public_key_raw = authority_public_key_raw
+        .ok_or_else(|| eyre!("missing --{flag_prefix}-authority-public-key"))?;
+    let authority_public_key = iroha_crypto::PublicKey::from_str(authority_public_key_raw)
+        .wrap_err_with(|| format!("--{flag_prefix}-authority-public-key is not a public key"))?;
+    if authority_public_key.to_string() != authority_public_key_raw {
+        eyre::bail!(
+            "--{flag_prefix}-authority-public-key must use its exact canonical representation"
+        );
     }
     let asset_raw = asset_raw.ok_or_else(|| eyre!("missing --{flag_prefix}-asset-id"))?;
     let asset_definition_id = AssetDefinitionId::from_str(asset_raw).wrap_err_with(|| {
@@ -873,7 +895,8 @@ pub fn parse_write_canary_faucet_policy(
     if amount.to_string() != amount_raw {
         eyre::bail!("--{flag_prefix}-amount must use its exact canonical representation");
     }
-    AccountFaucetPolicyV1::try_new(authority, asset_definition_id, amount)
+    // Construction binds the key to the authority before the amount check.
+    AccountFaucetPolicyV1::try_new(authority, authority_public_key, asset_definition_id, amount)
         .wrap_err("invalid independently trusted faucet policy")
 }
 
@@ -8119,6 +8142,33 @@ mod tests {
             .faucet_policy()
             .expect_err("missing faucet authority must fail closed");
 
+        // The key is required: no policy derives it from the authority.
+        let mut missing_key = fixture_write_canary_args(WriteCanaryOperation::Faucet);
+        missing_key.faucet_authority_public_key = None;
+        let error = missing_key
+            .faucet_policy()
+            .expect_err("missing faucet authority key must fail closed");
+        assert_eq!(error.to_string(), "missing --faucet-authority-public-key");
+
+        // A key that does not bind the authority is refused at construction,
+        // before the amount check (here also zero).
+        let forged = KeyPair::try_from_seed(vec![0x44; 32], Algorithm::Ed25519)
+            .expect("forged key")
+            .public_key()
+            .to_string();
+        for amount in ["25000", "0"] {
+            let mut forged_key = fixture_write_canary_args(WriteCanaryOperation::Faucet);
+            forged_key.faucet_authority_public_key = Some(forged.clone());
+            forged_key.faucet_amount = Some(amount.to_owned());
+            let error = forged_key
+                .faucet_policy()
+                .expect_err("a forged faucet authority key must fail closed");
+            assert!(
+                format!("{error:#}").contains("faucet policy authority key is invalid"),
+                "{amount}: {error:#}"
+            );
+        }
+
         let mut alias_asset = fixture_write_canary_args(WriteCanaryOperation::Faucet);
         alias_asset.faucet_asset_id = Some("xor#universal".to_owned());
         let _error = alias_asset
@@ -8156,11 +8206,12 @@ mod tests {
                 .is_err()
         );
 
-        for field in ["authority", "asset", "amount"] {
+        for field in ["authority", "key", "asset", "amount"] {
             let mut missing = fixture_write_canary_args(WriteCanaryOperation::FinalCanary);
             missing.prerequisite_envelope_fd = Some(4);
             match field {
                 "authority" => missing.predecessor_faucet_authority = None,
+                "key" => missing.predecessor_faucet_authority_public_key = None,
                 "asset" => missing.predecessor_faucet_asset_id = None,
                 "amount" => missing.predecessor_faucet_amount = None,
                 _ => unreachable!(),
@@ -8214,6 +8265,7 @@ mod tests {
                     args.prepare_envelope && operation == WriteCanaryOperation::FinalCanary;
                 if !predecessor_required {
                     args.predecessor_faucet_authority = None;
+                    args.predecessor_faucet_authority_public_key = None;
                     args.predecessor_faucet_asset_id = None;
                     args.predecessor_faucet_amount = None;
                 }
@@ -8242,6 +8294,9 @@ mod tests {
                     args.faucet_amount = Some("25000".to_owned());
                     assert!(args.validated_action().is_err(), "misplaced current policy");
                     args.faucet_amount = None;
+                    args.faucet_authority_public_key = Some("key".to_owned());
+                    assert!(args.validated_action().is_err(), "misplaced current key");
+                    args.faucet_authority_public_key = None;
                 }
                 if !predecessor_required {
                     args.predecessor_faucet_amount = Some("25000".to_owned());
@@ -9630,6 +9685,7 @@ mod tests {
                         .unwrap();
                         let policy = AccountFaucetPolicyV1::try_new(
                             AccountId::new(fixture_key_pair(0x61).public_key().clone()),
+                            fixture_key_pair(0x61).public_key().clone(),
                             "4rPeAP6jAjiLVZThZYwwPRBuQagt".parse().unwrap(),
                             5_u64.into(),
                         )
@@ -9849,12 +9905,11 @@ mod tests {
     }
 
     fn fixture_write_canary_args(operation: WriteCanaryOperation) -> WriteCanary {
-        let faucet_authority = AccountId::new(
-            KeyPair::try_from_seed(vec![0x43; 32], Algorithm::Ed25519)
-                .expect("deterministic faucet policy key")
-                .public_key()
-                .clone(),
-        );
+        let faucet_key = KeyPair::try_from_seed(vec![0x43; 32], Algorithm::Ed25519)
+            .expect("deterministic faucet policy key")
+            .public_key()
+            .clone();
+        let faucet_authority = AccountId::new(faucet_key.clone());
         let authorization_nonce = "n".repeat(32);
         let mutation_phase = "pre_edge".to_owned();
         let idempotency_key = write_canary_child_idempotency_key(
@@ -9866,11 +9921,16 @@ mod tests {
             public_root: DEFAULT_PUBLIC_ROOT.to_owned(),
             faucet_authority: (operation == WriteCanaryOperation::Faucet)
                 .then(|| faucet_authority.to_string()),
+            faucet_authority_public_key: (operation == WriteCanaryOperation::Faucet)
+                .then(|| faucet_key.to_string()),
             faucet_asset_id: (operation == WriteCanaryOperation::Faucet)
                 .then(|| DEFAULT_GAS_ASSET_ID.to_owned()),
             faucet_amount: (operation == WriteCanaryOperation::Faucet).then(|| "25000".to_owned()),
             predecessor_faucet_authority: (operation == WriteCanaryOperation::FinalCanary)
                 .then(|| faucet_authority.to_string()),
+            predecessor_faucet_authority_public_key: (operation
+                == WriteCanaryOperation::FinalCanary)
+                .then(|| faucet_key.to_string()),
             predecessor_faucet_asset_id: (operation == WriteCanaryOperation::FinalCanary)
                 .then(|| DEFAULT_GAS_ASSET_ID.to_owned()),
             predecessor_faucet_amount: (operation == WriteCanaryOperation::FinalCanary)
@@ -12037,6 +12097,11 @@ mod tests {
             norito::json!({"action": "LeaseUsage", "value": null}),
         );
         event.insert("from_version".to_owned(), Value::from(version));
+        // Slot two reports its own usage. The deploy signer cannot attest to it.
+        event.insert(
+            "signed_by".to_owned(),
+            Value::from(fixture_key_pair(0x91).public_key().to_string()),
+        );
         event.insert(
             "lease_usage".to_owned(),
             norito::json!({
@@ -12060,8 +12125,12 @@ mod tests {
             .pointer_mut("/control_plane/recent_audit_events/0/signed_by")
             .expect("lease usage has a signer") =
             Value::from(fixture_key_pair(0x97).public_key().to_string());
-        validate_soracloud_status(Some(&wrong_reporter))
+        let error = validate_soracloud_status(Some(&wrong_reporter))
             .expect_err("lease-usage reporter and audit signer must be identical");
+        assert!(
+            error.contains("reporter must match the audit signer"),
+            "{error}"
+        );
 
         let mut lease_fields_on_deploy = lease_usage.clone();
         *lease_fields_on_deploy

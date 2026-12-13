@@ -1,8 +1,32 @@
 {
   "command": "python3 scripts/inventory_env_toggles.py --json specs/agents/env_var_inventory.json --md specs/agents/env_var_inventory.md",
-  "total_refs": 1299,
-  "unique_vars": 354,
+  "total_refs": 1390,
+  "unique_vars": 393,
   "variables": {
+    "ACCOUNT_QR_PROOF_CLASSES": {
+      "counts": {
+        "test": 1
+      },
+      "paths": [
+        {
+          "context": "let classes = match std::env::var(\"ACCOUNT_QR_PROOF_CLASSES\") {",
+          "path": "integration_tests/tests/account_qr_proof.rs",
+          "scope": "test"
+        }
+      ]
+    },
+    "ACCOUNT_QR_PROOF_EVIDENCE_DIR": {
+      "counts": {
+        "test": 1
+      },
+      "paths": [
+        {
+          "context": "let kept = std::env::var_os(\"ACCOUNT_QR_PROOF_EVIDENCE_DIR\").map(PathBuf::from);",
+          "path": "integration_tests/tests/account_qr_proof.rs",
+          "scope": "test"
+        }
+      ]
+    },
     "ADVICE_SCHEDULE": {
       "counts": {
         "test": 1
@@ -23,6 +47,76 @@
         {
           "context": "let workload = std::env::var(\"ADVICE_WORKLOAD\").unwrap();",
           "path": "crates/iroha_plonk_gadgets/tests/m3_gates/advice_schedule.rs",
+          "scope": "test"
+        }
+      ]
+    },
+    "APS_CERT_ORDER": {
+      "counts": {
+        "test": 1
+      },
+      "paths": [
+        {
+          "context": "certificate_batch_orders_v1(std::env::var(\"APS_CERT_ORDER\").ok().as_deref(), cohorts)",
+          "path": "crates/iroha_core/src/private_settlement/protocol.rs",
+          "scope": "test"
+        }
+      ]
+    },
+    "APS_COMPONENT_ARM": {
+      "counts": {
+        "test": 1
+      },
+      "paths": [
+        {
+          "context": "&std::env::var(\"APS_COMPONENT_ARM\").wrap_err(\"APS_COMPONENT_ARM must be set\")?,",
+          "path": "integration_tests/tests/nexus/atomic_private_settlement_localnet.rs",
+          "scope": "test"
+        }
+      ]
+    },
+    "APS_COMPONENT_FIXTURE": {
+      "counts": {
+        "test": 2
+      },
+      "paths": [
+        {
+          "context": "let path = component_fixture_path_v1(std::env::var_os(\"APS_COMPONENT_FIXTURE\"))?;",
+          "path": "integration_tests/tests/nexus/atomic_private_settlement_localnet.rs",
+          "scope": "test"
+        },
+        {
+          "context": "&component_fixture_path_v1(std::env::var_os(\"APS_COMPONENT_FIXTURE\"))?,",
+          "path": "integration_tests/tests/nexus/atomic_private_settlement_localnet.rs",
+          "scope": "test"
+        }
+      ]
+    },
+    "APS_COMPONENT_FIXTURE_SHA256": {
+      "counts": {
+        "test": 1
+      },
+      "paths": [
+        {
+          "context": "std::env::var(\"APS_COMPONENT_FIXTURE_SHA256\")",
+          "path": "integration_tests/tests/nexus/atomic_private_settlement_localnet.rs",
+          "scope": "test"
+        }
+      ]
+    },
+    "APS_COMPONENT_PAIR": {
+      "counts": {
+        "test": 2
+      },
+      "paths": [
+        {
+          "context": "let pair = component_pair_v1(std::env::var(\"APS_COMPONENT_PAIR\").ok().as_deref())?;",
+          "path": "integration_tests/tests/nexus/atomic_private_settlement_localnet.rs",
+          "scope": "test"
+        },
+        {
+          "context": "let pair = component_pair_v1(std::env::var(\"APS_COMPONENT_PAIR\").ok().as_deref())?;",
+          "path": "integration_tests/tests/nexus/atomic_private_settlement_localnet.rs",
           "scope": "test"
         }
       ]
@@ -53,9 +147,14 @@
     },
     "CARGO": {
       "counts": {
-        "test": 5
+        "test": 6
       },
       "paths": [
+        {
+          "context": "let output = Command::new(env!(\"CARGO\"))",
+          "path": "crates/iroha_adoption_import/tests/no_dependents.rs",
+          "scope": "test"
+        },
         {
           "context": "let selected = std::env::var(\"CARGO\").unwrap();",
           "path": "crates/iroha_release_bundle/src/bin/iroha_release_bundle/policy/cargo_image_tests.rs",
@@ -178,7 +277,7 @@
     },
     "CARGO_BIN_EXE_iroha": {
       "counts": {
-        "test": 2
+        "test": 3
       },
       "paths": [
         {
@@ -189,6 +288,11 @@
         {
           "context": "env!(\"CARGO_BIN_EXE_iroha\")",
           "path": "crates/iroha_cli/bins/tests/taikai_policy.rs",
+          "scope": "test"
+        },
+        {
+          "context": "let decoder = Path::new(env!(\"CARGO_BIN_EXE_iroha-verify-iso-native-payment\"));",
+          "path": "crates/iroha_torii/tests/grouped/protocols.rs",
           "scope": "test"
         }
       ]
@@ -207,12 +311,22 @@
     },
     "CARGO_BIN_EXE_kagami": {
       "counts": {
-        "test": 3
+        "test": 5
       },
       "paths": [
         {
           "context": "let output = Command::new(env!(\"CARGO_BIN_EXE_kagami\"))",
           "path": "crates/iroha_kagami/tests/common/mod.rs",
+          "scope": "test"
+        },
+        {
+          "context": "let materialized = Command::new(env!(\"CARGO_BIN_EXE_kagami\"))",
+          "path": "crates/iroha_kagami/tests/genesis_account_network.rs",
+          "scope": "test"
+        },
+        {
+          "context": "let normalized = Command::new(env!(\"CARGO_BIN_EXE_kagami\"))",
+          "path": "crates/iroha_kagami/tests/genesis_account_network.rs",
           "scope": "test"
         },
         {
@@ -650,11 +764,11 @@
     },
     "CARGO_MANIFEST_DIR": {
       "counts": {
-        "bench": 2,
+        "bench": 3,
         "build": 4,
         "example": 2,
-        "prod": 52,
-        "test": 572,
+        "prod": 53,
+        "test": 605,
         "tool": 6
       },
       "paths": [
@@ -691,6 +805,11 @@
         {
           "context": "env!(\"CARGO_MANIFEST_DIR\"),",
           "path": "crates/connect_norito_bridge/src/platform_jni/privacy_x509_request_tests.rs",
+          "scope": "test"
+        },
+        {
+          "context": "let path = std::path::Path::new(env!(\"CARGO_MANIFEST_DIR\"))",
+          "path": "crates/connect_norito_bridge/src/private_settlement_ffi.rs",
           "scope": "test"
         },
         {
@@ -834,6 +953,11 @@
           "scope": "test"
         },
         {
+          "context": "std::path::Path::new(env!(\"CARGO_MANIFEST_DIR\")).join(\"../../defaults/client.toml\");",
+          "path": "crates/iroha/examples/makoto_block_workload.rs",
+          "scope": "test"
+        },
+        {
           "context": "&Path::new(env!(\"CARGO_MANIFEST_DIR\"))",
           "path": "crates/iroha/examples/parliament_ballot_verify.rs",
           "scope": "test"
@@ -899,6 +1023,26 @@
           "scope": "test"
         },
         {
+          "context": "env!(\"CARGO_MANIFEST_DIR\"),",
+          "path": "crates/iroha_adoption_import/src/sora2_claim/tests.rs",
+          "scope": "test"
+        },
+        {
+          "context": "env!(\"CARGO_MANIFEST_DIR\"),",
+          "path": "crates/iroha_adoption_import/src/tests.rs",
+          "scope": "test"
+        },
+        {
+          "context": "Path::new(env!(\"CARGO_MANIFEST_DIR\")).join(\"../../fixtures/account/rekey_vectors.json\");",
+          "path": "crates/iroha_adoption_import/tests/account_rekey_vectors.rs",
+          "scope": "test"
+        },
+        {
+          "context": "let manifest = Path::new(env!(\"CARGO_MANIFEST_DIR\")).join(\"../../Cargo.toml\");",
+          "path": "crates/iroha_adoption_import/tests/no_dependents.rs",
+          "scope": "test"
+        },
+        {
           "context": "PathBuf::from(env!(\"CARGO_MANIFEST_DIR\"))",
           "path": "crates/iroha_cli/bins/tests/cli_smoke.rs",
           "scope": "test"
@@ -941,6 +1085,36 @@
         {
           "context": "Path::new(env!(\"CARGO_MANIFEST_DIR\"))",
           "path": "crates/iroha_cli/src/compute.rs",
+          "scope": "test"
+        },
+        {
+          "context": "env!(\"CARGO_MANIFEST_DIR\"),",
+          "path": "crates/iroha_cli/src/gov/anonymous_parliament/driver/decision.rs",
+          "scope": "test"
+        },
+        {
+          "context": "env!(\"CARGO_MANIFEST_DIR\"),",
+          "path": "crates/iroha_cli/src/gov/anonymous_parliament/driver/decision.rs",
+          "scope": "test"
+        },
+        {
+          "context": "env!(\"CARGO_MANIFEST_DIR\"),",
+          "path": "crates/iroha_cli/src/gov/anonymous_parliament/driver/plan.rs",
+          "scope": "test"
+        },
+        {
+          "context": "env!(\"CARGO_MANIFEST_DIR\"),",
+          "path": "crates/iroha_cli/src/gov/anonymous_parliament/driver/plan.rs",
+          "scope": "test"
+        },
+        {
+          "context": "Path::new(env!(\"CARGO_MANIFEST_DIR\")).join(\"../../defaults/client.toml\"),",
+          "path": "crates/iroha_cli/src/gov/anonymous_parliament/wallet.rs",
+          "scope": "test"
+        },
+        {
+          "context": "env!(\"CARGO_MANIFEST_DIR\"),",
+          "path": "crates/iroha_cli/src/gov/anonymous_parliament/wallet/voting.rs",
           "scope": "test"
         },
         {
@@ -1299,6 +1473,11 @@
           "scope": "example"
         },
         {
+          "context": "let source = Path::new(env!(\"CARGO_MANIFEST_DIR\"))",
+          "path": "crates/iroha_core/examples/makoto_peer/bootstrap.rs",
+          "scope": "test"
+        },
+        {
           "context": "let src = PathBuf::from(env!(\"CARGO_MANIFEST_DIR\")).join(\"src\");",
           "path": "crates/iroha_core/src/block.rs",
           "scope": "test"
@@ -1402,6 +1581,11 @@
           "context": "std::path::Path::new(env!(\"CARGO_MANIFEST_DIR\")).join(\"../../fixtures/sccp/fast_pause_v1.json\")",
           "path": "crates/iroha_core/src/smartcontracts/isi/sccp/fast_pause/certification/reference_fixtures.rs",
           "scope": "prod"
+        },
+        {
+          "context": "env!(\"CARGO_MANIFEST_DIR\"),",
+          "path": "crates/iroha_core/src/smartcontracts/isi/sccp/governance/installation_tests.rs",
+          "scope": "test"
         },
         {
           "context": "std::path::Path::new(env!(\"CARGO_MANIFEST_DIR\")).join(\"../../fixtures/sccp/governance_v1.json\")",
@@ -1541,6 +1725,11 @@
         {
           "context": "let crates_dir = Path::new(env!(\"CARGO_MANIFEST_DIR\"))",
           "path": "crates/iroha_core/tests/default_domain_independence.rs",
+          "scope": "test"
+        },
+        {
+          "context": "PathBuf::from(env!(\"CARGO_MANIFEST_DIR\")).join(\"../..\")",
+          "path": "crates/iroha_core/tests/isi_conformance.rs",
           "scope": "test"
         },
         {
@@ -1754,6 +1943,11 @@
           "scope": "test"
         },
         {
+          "context": "env!(\"CARGO_MANIFEST_DIR\"),",
+          "path": "crates/iroha_crypto/src/signature/ed25519/differential_tests.rs",
+          "scope": "test"
+        },
+        {
           "context": "let fixture_path = Path::new(env!(\"CARGO_MANIFEST_DIR\"))",
           "path": "crates/iroha_crypto/tests/confidential_keyset_vectors.rs",
           "scope": "test"
@@ -1766,6 +1960,11 @@
         {
           "context": "env!(\"CARGO_MANIFEST_DIR\"),",
           "path": "crates/iroha_crypto/tests/sm_cli_matrix.rs",
+          "scope": "test"
+        },
+        {
+          "context": "Path::new(env!(\"CARGO_MANIFEST_DIR\")).join(\"../../fixtures/core/first_release_history\");",
+          "path": "crates/iroha_data_model/examples/block_archive.rs",
           "scope": "test"
         },
         {
@@ -1954,8 +2153,13 @@
           "scope": "test"
         },
         {
-          "context": "let fixture_path = Path::new(env!(\"CARGO_MANIFEST_DIR\"))",
-          "path": "crates/iroha_data_model/tests/account_address_vectors.rs",
+          "context": "let path = Path::new(env!(\"CARGO_MANIFEST_DIR\"))",
+          "path": "crates/iroha_data_model/tests/account_id_commitment_vectors.rs",
+          "scope": "test"
+        },
+        {
+          "context": "Path::new(env!(\"CARGO_MANIFEST_DIR\")).join(\"../../fixtures/account/address_vectors.json\");",
+          "path": "crates/iroha_data_model/tests/account_id_commitment_vectors/frames.rs",
           "scope": "test"
         },
         {
@@ -2319,6 +2523,11 @@
           "scope": "test"
         },
         {
+          "context": "let path = std::path::Path::new(env!(\"CARGO_MANIFEST_DIR\"))",
+          "path": "crates/iroha_js_host/src/private_settlement_response.rs",
+          "scope": "test"
+        },
+        {
           "context": "env!(\"CARGO_MANIFEST_DIR\"),",
           "path": "crates/iroha_js_host/src/transaction_attachment_context/tests.rs",
           "scope": "test"
@@ -2436,6 +2645,11 @@
         {
           "context": "const SAMPLE_DIR: &str = concat!(env!(\"CARGO_MANIFEST_DIR\"), \"/samples/codec\");",
           "path": "crates/iroha_kagami/tests/codec.rs",
+          "scope": "test"
+        },
+        {
+          "context": "let template = Path::new(env!(\"CARGO_MANIFEST_DIR\"))",
+          "path": "crates/iroha_kagami/tests/genesis_account_network.rs",
           "scope": "test"
         },
         {
@@ -2699,6 +2913,11 @@
           "scope": "test"
         },
         {
+          "context": "Path::new(env!(\"CARGO_MANIFEST_DIR\")).join(\"../../fixtures/iso20022/persisted_records\");",
+          "path": "crates/iroha_torii/src/iso20022_bridge/tests/persisted_record_fixtures.rs",
+          "scope": "test"
+        },
+        {
           "context": "let base = Path::new(env!(\"CARGO_MANIFEST_DIR\"))",
           "path": "crates/iroha_torii/src/kagemusha_enrollment/observation/tests.rs",
           "scope": "test"
@@ -2789,6 +3008,11 @@
           "scope": "test"
         },
         {
+          "context": "let driver = std::path::Path::new(env!(\"CARGO_MANIFEST_DIR\"))",
+          "path": "crates/iroha_torii/src/tests/lib_runtime_handlers/makoto_keyed_cut.rs",
+          "scope": "test"
+        },
+        {
           "context": "let path = std::path::Path::new(env!(\"CARGO_MANIFEST_DIR\"))",
           "path": "crates/iroha_torii/src/zk_attachments/tests.rs",
           "scope": "test"
@@ -2799,6 +3023,11 @@
           "scope": "test"
         },
         {
+          "context": ".current_dir(Path::new(env!(\"CARGO_MANIFEST_DIR\")).join(\"../..\"))",
+          "path": "crates/iroha_torii/tests/grouped/protocols.rs",
+          "scope": "test"
+        },
+        {
           "context": "PathBuf::from(env!(\"CARGO_MANIFEST_DIR\"))",
           "path": "crates/iroha_torii/tests/sorafs_discovery.rs",
           "scope": "test"
@@ -2806,6 +3035,16 @@
         {
           "context": "PathBuf::from(env!(\"CARGO_MANIFEST_DIR\")).join(\"../../fixtures/torii/list_query/vectors.json\")",
           "path": "crates/iroha_torii_shared/src/list_query/vectors_tests.rs",
+          "scope": "test"
+        },
+        {
+          "context": "PathBuf::from(env!(\"CARGO_MANIFEST_DIR\"))",
+          "path": "crates/iroha_torii_shared/src/private_settlement_api/approval_known_answer_tests.rs",
+          "scope": "test"
+        },
+        {
+          "context": "PathBuf::from(env!(\"CARGO_MANIFEST_DIR\"))",
+          "path": "crates/iroha_torii_shared/src/qr.rs",
           "scope": "test"
         },
         {
@@ -3244,6 +3483,11 @@
           "scope": "test"
         },
         {
+          "context": "let directory = std::path::Path::new(env!(\"CARGO_MANIFEST_DIR\")).join(\"../ivm/docs/examples\");",
+          "path": "crates/kotodama_lang/src/verify/bytecode/tests.rs",
+          "scope": "test"
+        },
+        {
           "context": "Path::new(env!(\"CARGO_MANIFEST_DIR\")).join(\"../ivm/tests/fixtures/baseline_v1\")",
           "path": "crates/kotodama_lang/tests/baseline_v1_corpus.rs",
           "scope": "test"
@@ -3272,6 +3516,16 @@
           "context": "PathBuf::from(env!(\"CARGO_MANIFEST_DIR\"))",
           "path": "crates/kotodama_toolchain/tests/cli_smoke.rs",
           "scope": "test"
+        },
+        {
+          "context": "let project = Path::new(env!(\"CARGO_MANIFEST_DIR\")).join(\"../../formal/lean\");",
+          "path": "crates/kotodama_verify/tests/obligations.rs",
+          "scope": "test"
+        },
+        {
+          "context": "let dir = Path::new(env!(\"CARGO_MANIFEST_DIR\")).join(\"../../fixtures/norito_rpc\");",
+          "path": "crates/norito/benches/crc64_simd.rs",
+          "scope": "bench"
         },
         {
           "context": "PathBuf::from(env::var(\"CARGO_MANIFEST_DIR\").expect(\"CARGO_MANIFEST_DIR not set\"));",
@@ -3479,11 +3733,6 @@
           "scope": "test"
         },
         {
-          "context": "PathBuf::from(env!(\"CARGO_MANIFEST_DIR\"))",
-          "path": "crates/sorafs_orchestrator/tests/sorafs_cli.rs",
-          "scope": "test"
-        },
-        {
           "context": "let source = PathBuf::from(env!(\"CARGO_MANIFEST_DIR\"))",
           "path": "crates/sorafs_orchestrator/tests/sorafs_cli.rs",
           "scope": "test"
@@ -3565,7 +3814,17 @@
         },
         {
           "context": "env!(\"CARGO_MANIFEST_DIR\"),",
+          "path": "integration_tests/tests/nexus/atomic_private_settlement_account_payment.rs",
+          "scope": "test"
+        },
+        {
+          "context": "env!(\"CARGO_MANIFEST_DIR\"),",
           "path": "integration_tests/tests/nexus/atomic_private_settlement_localnet.rs",
+          "scope": "test"
+        },
+        {
+          "context": "Path::new(env!(\"CARGO_MANIFEST_DIR\")).join(\"../crates/iroha_core/src/state/tiered.rs\"),",
+          "path": "integration_tests/tests/nexus/atomic_private_settlement_real_process_harness.rs",
           "scope": "test"
         },
         {
@@ -3634,6 +3893,31 @@
           "scope": "test"
         },
         {
+          "context": "Path::new(env!(\"CARGO_MANIFEST_DIR\")).join(\"../fixtures/core/first_release_history\");",
+          "path": "integration_tests/tests/sumeragi.rs",
+          "scope": "test"
+        },
+        {
+          "context": "let root = std::path::Path::new(env!(\"CARGO_MANIFEST_DIR\"))",
+          "path": "integration_tests/tests/support/rs16_row_source.rs",
+          "scope": "test"
+        },
+        {
+          "context": ".unwrap_or_else(|| Path::new(env!(\"CARGO_MANIFEST_DIR\")).join(\"..\"));",
+          "path": "integration_tests/tests/taira_keyed_state_campaign/parliament/deployment.rs",
+          "scope": "test"
+        },
+        {
+          "context": "Path::new(env!(\"CARGO_MANIFEST_DIR\"))",
+          "path": "integration_tests/tests/taira_keyed_state_campaign/parliament/deployment.rs",
+          "scope": "test"
+        },
+        {
+          "context": "let program = Path::new(env!(\"CARGO_MANIFEST_DIR\"))",
+          "path": "integration_tests/tests/taira_keyed_state_campaign/parliament/witness.rs",
+          "scope": "test"
+        },
+        {
           "context": "env!(\"CARGO_MANIFEST_DIR\"),",
           "path": "integration_tests/tests/taira_time_ironwood_campaign.rs",
           "scope": "test"
@@ -3664,6 +3948,11 @@
           "scope": "test"
         },
         {
+          "context": "PathBuf::from(env!(\"CARGO_MANIFEST_DIR\")).join(\"../fixtures/proofs\")",
+          "path": "mochi/mochi-core/src/proofs.rs",
+          "scope": "test"
+        },
+        {
           "context": "Path::new(env!(\"CARGO_MANIFEST_DIR\"))",
           "path": "mochi/mochi-core/src/torii/tests/canonical_fixture_owner.rs",
           "scope": "test"
@@ -3687,6 +3976,11 @@
           "context": "let fixture_dir = PathBuf::from(env!(\"CARGO_MANIFEST_DIR\")).join(\"tests/fixtures/torii_replay\");",
           "path": "mochi/mochi-integration/tests/readiness_smoke.rs",
           "scope": "test"
+        },
+        {
+          "context": "PathBuf::from(env!(\"CARGO_MANIFEST_DIR\"))",
+          "path": "mochi/mochi-ui-egui/src/gui/proofs/samples.rs",
+          "scope": "prod"
         },
         {
           "context": "Path::new(env!(\"CARGO_MANIFEST_DIR\"))",
@@ -3737,11 +4031,6 @@
           "context": "env!(\"CARGO_MANIFEST_DIR\"),",
           "path": "xtask/src/sorafs/gateway_fixture.rs",
           "scope": "tool"
-        },
-        {
-          "context": "PathBuf::from(env!(\"CARGO_MANIFEST_DIR\"))",
-          "path": "xtask/tests/address_vectors.rs",
-          "scope": "test"
         },
         {
           "context": "PathBuf::from(env!(\"CARGO_MANIFEST_DIR\"))",
@@ -3852,9 +4141,14 @@
     },
     "CARGO_PKG_NAME": {
       "counts": {
-        "test": 1
+        "test": 2
       },
       "paths": [
+        {
+          "context": "const PACKAGE: &str = env!(\"CARGO_PKG_NAME\");",
+          "path": "crates/iroha_adoption_import/tests/no_dependents.rs",
+          "scope": "test"
+        },
         {
           "context": "let crate_name = env::var(\"CARGO_PKG_NAME\").unwrap_or_else(|_| \"norito_derive\".to_owned());",
           "path": "crates/norito_derive/tests/ui.rs",
@@ -4697,6 +4991,18 @@
         }
       ]
     },
+    "IROHA_ACCOUNT_SETTLEMENT_RESULT": {
+      "counts": {
+        "test": 1
+      },
+      "paths": [
+        {
+          "context": "let path = std::env::var_os(\"IROHA_ACCOUNT_SETTLEMENT_RESULT\")",
+          "path": "integration_tests/tests/nexus/atomic_private_settlement_account_payment.rs",
+          "scope": "test"
+        }
+      ]
+    },
     "IROHA_ALLOW_NET": {
       "counts": {
         "test": 1
@@ -4706,6 +5012,18 @@
           "context": ".or_else(|_| std::env::var(\"IROHA_ALLOW_NET\"))",
           "path": "crates/izanami/src/chaos.rs",
           "scope": "test"
+        }
+      ]
+    },
+    "IROHA_BENCH_SIGNED_BLOCK": {
+      "counts": {
+        "bench": 1
+      },
+      "paths": [
+        {
+          "context": "let (name, wire) = match std::env::var_os(\"IROHA_BENCH_SIGNED_BLOCK\") {",
+          "path": "crates/iroha_data_model/benches/chain_wire.rs",
+          "scope": "bench"
         }
       ]
     },
@@ -4792,18 +5110,6 @@
         }
       ]
     },
-    "IROHA_CONNECT_ACCOUNT_SEED_HEX": {
-      "counts": {
-        "example": 1
-      },
-      "paths": [
-        {
-          "context": "let account_seed_hex = std::env::var(\"IROHA_CONNECT_ACCOUNT_SEED_HEX\")",
-          "path": "crates/iroha_torii_shared/examples/connect_wallet.rs",
-          "scope": "example"
-        }
-      ]
-    },
     "IROHA_CONNECT_SIGNING_KEY_GENERATION": {
       "counts": {
         "example": 1
@@ -4811,18 +5117,6 @@
       "paths": [
         {
           "context": "let signing_key_generation: u32 = std::env::var(\"IROHA_CONNECT_SIGNING_KEY_GENERATION\")",
-          "path": "crates/iroha_torii_shared/examples/connect_wallet.rs",
-          "scope": "example"
-        }
-      ]
-    },
-    "IROHA_CONNECT_SIGNING_SEED_HEX": {
-      "counts": {
-        "example": 1
-      },
-      "paths": [
-        {
-          "context": "std::env::var(\"IROHA_CONNECT_SIGNING_SEED_HEX\")",
           "path": "crates/iroha_torii_shared/examples/connect_wallet.rs",
           "scope": "example"
         }
@@ -5254,12 +5548,17 @@
     },
     "IROHA_LIFECYCLE_TEST_PYTHON": {
       "counts": {
-        "test": 1
+        "test": 2
       },
       "paths": [
         {
           "context": "let python = std::env::var_os(\"IROHA_LIFECYCLE_TEST_PYTHON\").ok_or_else(|| {",
           "path": "integration_tests/tests/lifecycle_trace_activation.rs",
+          "scope": "test"
+        },
+        {
+          "context": "let python = std::env::var_os(\"IROHA_LIFECYCLE_TEST_PYTHON\").ok_or_else(|| {",
+          "path": "integration_tests/tests/taira_keyed_state_campaign/parliament/witness.rs",
           "scope": "test"
         }
       ]
@@ -5498,7 +5797,7 @@
       },
       "paths": [
         {
-          "context": "let Some(root) = std::env::var_os(\"IROHA_PORT_LEASE_TEST_ROOT\") else {",
+          "context": "let root = std::env::var_os(\"IROHA_PORT_LEASE_TEST_ROOT\")",
           "path": "crates/iroha_test_network/src/fslock_ports/port_lease.rs",
           "scope": "test"
         }
@@ -5574,6 +5873,18 @@
         {
           "context": "std::env::var(\"IROHA_REALISTIC_30TPS_LOG_LEVEL\").unwrap_or_else(|_| \"WARN\".into());",
           "path": "integration_tests/tests/sumeragi_localnet_smoke.rs",
+          "scope": "test"
+        }
+      ]
+    },
+    "IROHA_REGENERATE_ACCOUNT_QR_VECTORS": {
+      "counts": {
+        "test": 1
+      },
+      "paths": [
+        {
+          "context": "if std::env::var_os(\"IROHA_REGENERATE_ACCOUNT_QR_VECTORS\").is_some() {",
+          "path": "crates/iroha_torii_shared/src/qr.rs",
           "scope": "test"
         }
       ]
@@ -5839,6 +6150,18 @@
         {
           "context": "let configured = env::var(\"IROHA_SM_CLI\").ok().map(|value| {",
           "path": "crates/iroha_crypto/tests/sm_cli_matrix.rs",
+          "scope": "test"
+        }
+      ]
+    },
+    "IROHA_STARK_REQUIRE_METAL": {
+      "counts": {
+        "test": 1
+      },
+      "paths": [
+        {
+          "context": "std::env::var_os(\"IROHA_STARK_REQUIRE_METAL\").is_none(),",
+          "path": "crates/iroha_execution_stark/src/metal.rs",
           "scope": "test"
         }
       ]
@@ -6188,7 +6511,7 @@
       },
       "paths": [
         {
-          "context": "let Some(path) = std::env::var_os(\"IROHA_TEST_WINDOWS_REFRESH_ROOT\") else {",
+          "context": "let path = std::env::var_os(\"IROHA_TEST_WINDOWS_REFRESH_ROOT\")",
           "path": "crates/iroha_cli/src/taira_dataspace_deploy_windows_refresh_tests.rs",
           "scope": "test"
         }
@@ -6618,6 +6941,42 @@
           "context": "let output = std::env::var(\"KAGEMUSHA_CAPACITY_OUTPUT\").unwrap();",
           "path": "crates/iroha_kagemusha_proof/src/a_relation/native/receive/original/source_capacity.rs",
           "scope": "prod"
+        }
+      ]
+    },
+    "KAGEMUSHA_COEXIST_BOOTSTRAP": {
+      "counts": {
+        "test": 1
+      },
+      "paths": [
+        {
+          "context": "let prove = std::env::var_os(\"KAGEMUSHA_COEXIST_BOOTSTRAP\").is_some();",
+          "path": "crates/iroha_core_zk/src/kagemusha_wallet_enrollment_v1/tests/generation_coexistence.rs",
+          "scope": "test"
+        }
+      ]
+    },
+    "KAGEMUSHA_COEXIST_CRASH_CASES": {
+      "counts": {
+        "test": 1
+      },
+      "paths": [
+        {
+          "context": "let limit: usize = std::env::var(\"KAGEMUSHA_COEXIST_CRASH_CASES\")",
+          "path": "crates/iroha_core_zk/src/kagemusha_wallet_enrollment_v1/tests/generation_coexistence.rs",
+          "scope": "test"
+        }
+      ]
+    },
+    "KAGEMUSHA_COEXIST_CRASH_ONLY": {
+      "counts": {
+        "test": 1
+      },
+      "paths": [
+        {
+          "context": "let only: Option<usize> = std::env::var(\"KAGEMUSHA_COEXIST_CRASH_ONLY\")",
+          "path": "crates/iroha_core_zk/src/kagemusha_wallet_enrollment_v1/tests/generation_coexistence.rs",
+          "scope": "test"
         }
       ]
     },
@@ -7227,12 +7586,17 @@
     },
     "KAGEMUSHA_SPARTAN_DEVICE_ARTIFACTS": {
       "counts": {
-        "test": 4
+        "test": 5
       },
       "paths": [
         {
           "context": "std::path::PathBuf::from(std::env::var_os(\"KAGEMUSHA_SPARTAN_DEVICE_ARTIFACTS\").unwrap());",
           "path": "crates/iroha_core/src/kagemusha_wallet_v1/tests/spartan_unload.rs",
+          "scope": "test"
+        },
+        {
+          "context": "std::env::var_os(\"KAGEMUSHA_SPARTAN_DEVICE_ARTIFACTS\")",
+          "path": "crates/iroha_core_zk/src/kagemusha_wallet_enrollment_v1/tests/generation_coexistence.rs",
           "scope": "test"
         },
         {
@@ -7308,6 +7672,18 @@
         {
           "context": "let claim = std::fs::read(std::env::var_os(\"KAGEMUSHA_SPARTAN_UNLOAD_CLAIM\").unwrap()).unwrap();",
           "path": "crates/iroha_core/src/kagemusha_wallet_v1/tests/spartan_unload.rs",
+          "scope": "test"
+        }
+      ]
+    },
+    "KAGEMUSHA_SPARTAN_UNLOAD_CLAIM_DIR": {
+      "counts": {
+        "test": 1
+      },
+      "paths": [
+        {
+          "context": "std::env::var_os(\"KAGEMUSHA_SPARTAN_UNLOAD_CLAIM_DIR\")",
+          "path": "crates/iroha_torii/src/routing/asset_movements/tests.rs",
           "scope": "test"
         }
       ]
@@ -7636,13 +8012,42 @@
         }
       ]
     },
+    "MAKOTO_KEYED_PEER_BIN": {
+      "counts": {
+        "test": 1
+      },
+      "paths": [
+        {
+          "context": "let binary = std::env::var_os(\"MAKOTO_KEYED_PEER_BIN\")",
+          "path": "crates/iroha_torii/src/tests/lib_runtime_handlers/makoto_keyed_cut.rs",
+          "scope": "test"
+        }
+      ]
+    },
+    "MOCHI_BENCH_TAR": {
+      "counts": {
+        "test": 1
+      },
+      "paths": [
+        {
+          "context": "let source = File::open(env::var_os(\"MOCHI_BENCH_TAR\").expect(\"set MOCHI_BENCH_TAR\"))",
+          "path": "xtask/src/mochi/gzip.rs",
+          "scope": "test"
+        }
+      ]
+    },
     "MOCHI_PREVIEW_OUT": {
       "counts": {
-        "test": 3
+        "test": 4
       },
       "paths": [
         {
           "context": "let out = PathBuf::from(std::env::var_os(\"MOCHI_PREVIEW_OUT\").expect(\"MOCHI_PREVIEW_OUT\"));",
+          "path": "mochi/mochi-ui-egui/src/gui/preview_tests.rs",
+          "scope": "test"
+        },
+        {
+          "context": "let Some(out) = std::env::var_os(\"MOCHI_PREVIEW_OUT\").map(PathBuf::from) else {",
           "path": "mochi/mochi-ui-egui/src/gui/preview_tests.rs",
           "scope": "test"
         },
@@ -7966,7 +8371,7 @@
     "PATH": {
       "counts": {
         "prod": 2,
-        "test": 5
+        "test": 6
       },
       "paths": [
         {
@@ -7992,6 +8397,11 @@
         {
           "context": "let path = select(tool, std::env::var_os(\"PATH\").as_deref())?;",
           "path": "crates/iroha_test_network/src/development_process.rs",
+          "scope": "test"
+        },
+        {
+          "context": "let path = env::var_os(\"PATH\").unwrap_or_default();",
+          "path": "crates/iroha_torii/tests/grouped/protocols.rs",
           "scope": "test"
         },
         {
@@ -8144,7 +8554,7 @@
     },
     "RAYON_NUM_THREADS": {
       "counts": {
-        "test": 7
+        "test": 8
       },
       "paths": [
         {
@@ -8180,6 +8590,11 @@
         {
           "context": "std::env::var(\"RAYON_NUM_THREADS\").unwrap_or_else(|_| \"default\".to_owned())",
           "path": "crates/iroha_plonk_gadgets/tests/pow5_fq_lane.rs",
+          "scope": "test"
+        },
+        {
+          "context": "component_rayon_env_width_v1(std::env::var(\"RAYON_NUM_THREADS\").ok().as_deref())?;",
+          "path": "integration_tests/tests/nexus/atomic_private_settlement_localnet.rs",
           "scope": "test"
         }
       ]
@@ -8592,6 +9007,54 @@
         }
       ]
     },
+    "STREAM_BENCH_LOG": {
+      "counts": {
+        "bench": 1
+      },
+      "paths": [
+        {
+          "context": "let _log_runtime = std::env::var_os(\"STREAM_BENCH_LOG\").map(|_| {",
+          "path": "crates/iroha_torii/benches/stream_fanout.rs",
+          "scope": "bench"
+        }
+      ]
+    },
+    "STREAM_BENCH_MODE": {
+      "counts": {
+        "bench": 1
+      },
+      "paths": [
+        {
+          "context": "match std::env::var(\"STREAM_BENCH_MODE\").as_deref() {",
+          "path": "crates/iroha_torii/benches/stream_fanout.rs",
+          "scope": "bench"
+        }
+      ]
+    },
+    "STREAM_BENCH_SUBSCRIBERS": {
+      "counts": {
+        "bench": 1
+      },
+      "paths": [
+        {
+          "context": "std::env::var(\"STREAM_BENCH_SUBSCRIBERS\").map_or_else(",
+          "path": "crates/iroha_torii/benches/stream_fanout.rs",
+          "scope": "bench"
+        }
+      ]
+    },
+    "STREAM_BENCH_WEBHOOK_ROUNDS": {
+      "counts": {
+        "bench": 1
+      },
+      "paths": [
+        {
+          "context": "let rounds = std::env::var(\"STREAM_BENCH_WEBHOOK_ROUNDS\")",
+          "path": "crates/iroha_torii/benches/stream_fanout.rs",
+          "scope": "bench"
+        }
+      ]
+    },
     "SUMERAGI_BASELINE_ARTIFACT_DIR": {
       "counts": {
         "prod": 1
@@ -8624,6 +9087,90 @@
         {
           "context": "let seeds: u64 = std::env::var(\"SUMERAGI_FUZZ_SEEDS\")",
           "path": "crates/iroha_sumeragi/src/machine/tests/fuzz.rs",
+          "scope": "test"
+        }
+      ]
+    },
+    "SUMERAGI_LEAN_APPLY_TRACE": {
+      "counts": {
+        "test": 1
+      },
+      "paths": [
+        {
+          "context": "if let Some(path) = std::env::var_os(\"SUMERAGI_LEAN_APPLY_TRACE\") {",
+          "path": "crates/iroha_core/tests/sumeragi_driver_replay/apply.rs",
+          "scope": "test"
+        }
+      ]
+    },
+    "SUMERAGI_LEAN_DA_PAIRS_OUT": {
+      "counts": {
+        "prod": 1
+      },
+      "paths": [
+        {
+          "context": "if let Some(path) = std::env::var_os(\"SUMERAGI_LEAN_DA_PAIRS_OUT\") {",
+          "path": "crates/iroha_sumeragi/src/availability/artifact/acquisition/lean_trace.rs",
+          "scope": "prod"
+        }
+      ]
+    },
+    "SUMERAGI_LEAN_DA_TRACE_OUT": {
+      "counts": {
+        "prod": 1
+      },
+      "paths": [
+        {
+          "context": "if let Some(path) = std::env::var_os(\"SUMERAGI_LEAN_DA_TRACE_OUT\") {",
+          "path": "crates/iroha_sumeragi/src/availability/artifact/acquisition/lean_trace.rs",
+          "scope": "prod"
+        }
+      ]
+    },
+    "SUMERAGI_LEAN_DRIVER_TRACE": {
+      "counts": {
+        "test": 1
+      },
+      "paths": [
+        {
+          "context": "if let Some(path) = std::env::var_os(\"SUMERAGI_LEAN_DRIVER_TRACE\") {",
+          "path": "crates/iroha_core/tests/sumeragi_driver_replay.rs",
+          "scope": "test"
+        }
+      ]
+    },
+    "SUMERAGI_LEAN_JOINED_TRACE": {
+      "counts": {
+        "test": 1
+      },
+      "paths": [
+        {
+          "context": "if let Some(path) = std::env::var_os(\"SUMERAGI_LEAN_JOINED_TRACE\") {",
+          "path": "crates/iroha_core/tests/sumeragi_driver_replay/store.rs",
+          "scope": "test"
+        }
+      ]
+    },
+    "SUMERAGI_LEAN_STORE_TRACE": {
+      "counts": {
+        "test": 1
+      },
+      "paths": [
+        {
+          "context": "if let Some(path) = std::env::var_os(\"SUMERAGI_LEAN_STORE_TRACE\") {",
+          "path": "crates/iroha_core/tests/sumeragi_driver_replay/store.rs",
+          "scope": "test"
+        }
+      ]
+    },
+    "SUMERAGI_LEAN_VOTE_TRACE": {
+      "counts": {
+        "test": 1
+      },
+      "paths": [
+        {
+          "context": "if let Some(path) = std::env::var_os(\"SUMERAGI_LEAN_VOTE_TRACE\") {",
+          "path": "crates/iroha_core/tests/sumeragi_driver_replay/votes.rs",
           "scope": "test"
         }
       ]
@@ -8672,6 +9219,71 @@
           "context": "if let Some(system_root) = std::env::var_os(\"SystemRoot\") {",
           "path": "crates/irohad/src/soracloud_runtime.rs",
           "scope": "prod"
+        }
+      ]
+    },
+    "TAIRA_PARLIAMENT_CAMPAIGN_PROFILE": {
+      "counts": {
+        "test": 2
+      },
+      "paths": [
+        {
+          "context": "match std::env::var(\"TAIRA_PARLIAMENT_CAMPAIGN_PROFILE\").as_deref() {",
+          "path": "integration_tests/tests/taira_keyed_state_campaign/parliament.rs",
+          "scope": "test"
+        },
+        {
+          "context": "std::env::var(\"TAIRA_PARLIAMENT_CAMPAIGN_PROFILE\").as_deref() == Ok(\"t3\"),",
+          "path": "integration_tests/tests/taira_keyed_state_campaign/parliament/controls.rs",
+          "scope": "test"
+        }
+      ]
+    },
+    "TAIRA_PARLIAMENT_CANDIDATE_PATCHES": {
+      "counts": {
+        "test": 1
+      },
+      "paths": [
+        {
+          "context": "if let Some(patches) = std::env::var_os(\"TAIRA_PARLIAMENT_CANDIDATE_PATCHES\") {",
+          "path": "integration_tests/tests/taira_keyed_state_campaign/parliament/deployment.rs",
+          "scope": "test"
+        }
+      ]
+    },
+    "TAIRA_PARLIAMENT_SOURCE_COMMIT": {
+      "counts": {
+        "test": 1
+      },
+      "paths": [
+        {
+          "context": "let commit = std::env::var(\"TAIRA_PARLIAMENT_SOURCE_COMMIT\")",
+          "path": "integration_tests/tests/taira_keyed_state_campaign/parliament/deployment.rs",
+          "scope": "test"
+        }
+      ]
+    },
+    "TAIRA_PARLIAMENT_SOURCE_REPO": {
+      "counts": {
+        "test": 1
+      },
+      "paths": [
+        {
+          "context": "let repo = std::env::var_os(\"TAIRA_PARLIAMENT_SOURCE_REPO\")",
+          "path": "integration_tests/tests/taira_keyed_state_campaign/parliament/deployment.rs",
+          "scope": "test"
+        }
+      ]
+    },
+    "TAIRA_PARLIAMENT_SPARTAN_PROGRAMS": {
+      "counts": {
+        "test": 1
+      },
+      "paths": [
+        {
+          "context": "std::env::var_os(\"TAIRA_PARLIAMENT_SPARTAN_PROGRAMS\")",
+          "path": "integration_tests/tests/taira_keyed_state_campaign/parliament/producer.rs",
+          "scope": "test"
         }
       ]
     },
@@ -8745,6 +9357,23 @@
         }
       ]
     },
+    "TEST_NETWORK_BIN_IROHAD": {
+      "counts": {
+        "test": 2
+      },
+      "paths": [
+        {
+          "context": "std::env::var_os(\"TEST_NETWORK_BIN_IROHAD\")",
+          "path": "integration_tests/tests/taira_keyed_state_campaign.rs",
+          "scope": "test"
+        },
+        {
+          "context": "let daemon = PathBuf::from(std::env::var_os(\"TEST_NETWORK_BIN_IROHAD\").ok_or_else(|| {",
+          "path": "integration_tests/tests/taira_keyed_state_campaign/parliament/deployment.rs",
+          "scope": "test"
+        }
+      ]
+    },
     "TEST_NETWORK_BIN_SORAFS_CLI": {
       "counts": {
         "test": 1
@@ -8789,6 +9418,69 @@
           "context": "assert_eq!(std::env::var_os(\"TMPDIR\"), Some(cwd.into_os_string()));",
           "path": "crates/irohad/src/runtime_provider_broker/server_source_tests.rs",
           "scope": "test"
+        }
+      ]
+    },
+    "TORII_COLLECTION_BATCH": {
+      "counts": {
+        "bench": 1
+      },
+      "paths": [
+        {
+          "context": "std::env::var_os(\"TORII_COLLECTION_BATCH\").map(|s| {",
+          "path": "crates/iroha_torii/benches/collection_http_pages/measure.rs",
+          "scope": "bench"
+        }
+      ]
+    },
+    "TORII_COLLECTION_WIRE_DIR": {
+      "counts": {
+        "bench": 1
+      },
+      "paths": [
+        {
+          "context": "if let Some(dir) = std::env::var_os(\"TORII_COLLECTION_WIRE_DIR\") {",
+          "path": "crates/iroha_torii/benches/collection_http_pages/measure.rs",
+          "scope": "bench"
+        }
+      ]
+    },
+    "TORII_HTTP_STACK_MODE": {
+      "counts": {
+        "bench": 2
+      },
+      "paths": [
+        {
+          "context": "std::env::var(\"TORII_HTTP_STACK_MODE\").as_deref(),",
+          "path": "crates/iroha_torii/benches/torii_http_stack.rs",
+          "scope": "bench"
+        },
+        {
+          "context": "match std::env::var(\"TORII_HTTP_STACK_MODE\").as_deref() {",
+          "path": "crates/iroha_torii/benches/torii_http_stack.rs",
+          "scope": "bench"
+        }
+      ]
+    },
+    "TORII_HTTP_STACK_PROBES": {
+      "counts": {
+        "bench": 3
+      },
+      "paths": [
+        {
+          "context": "let Ok(filter) = std::env::var(\"TORII_HTTP_STACK_PROBES\") else {",
+          "path": "crates/iroha_torii/benches/torii_http_stack.rs",
+          "scope": "bench"
+        },
+        {
+          "context": "let filter = std::env::var(\"TORII_HTTP_STACK_PROBES\").ok();",
+          "path": "crates/iroha_torii/benches/torii_http_stack/mcp.rs",
+          "scope": "bench"
+        },
+        {
+          "context": "let filter = std::env::var(\"TORII_HTTP_STACK_PROBES\").unwrap_or_else(|_| \"tools/call\".into());",
+          "path": "crates/iroha_torii/benches/torii_http_stack/mcp.rs",
+          "scope": "bench"
         }
       ]
     },
@@ -8852,6 +9544,30 @@
         }
       ]
     },
+    "TORII_PAGING_BENCH_CLOCK": {
+      "counts": {
+        "bench": 1
+      },
+      "paths": [
+        {
+          "context": "|| match std::env::var(\"TORII_PAGING_BENCH_CLOCK\").as_deref() {",
+          "path": "crates/iroha_torii/benches/signed_query_paging.rs",
+          "scope": "bench"
+        }
+      ]
+    },
+    "TORII_PAGING_BENCH_REPEATS": {
+      "counts": {
+        "bench": 1
+      },
+      "paths": [
+        {
+          "context": "let repeats = std::env::var(\"TORII_PAGING_BENCH_REPEATS\").map_or(1, |value| {",
+          "path": "crates/iroha_torii/benches/signed_query_paging.rs",
+          "scope": "bench"
+        }
+      ]
+    },
     "UPDATE_FIXTURES": {
       "counts": {
         "test": 3
@@ -8870,6 +9586,18 @@
         {
           "context": "if std::env::var_os(\"UPDATE_FIXTURES\").is_some() {",
           "path": "crates/iroha_torii/src/routing/pipeline_preflight_fixture_tests.rs",
+          "scope": "test"
+        }
+      ]
+    },
+    "UPDATE_ISO_RECORD_FIXTURES": {
+      "counts": {
+        "test": 1
+      },
+      "paths": [
+        {
+          "context": "let regenerate = std::env::var(\"UPDATE_ISO_RECORD_FIXTURES\").as_deref() == Ok(\"1\");",
+          "path": "crates/iroha_torii/src/iso20022_bridge/tests/persisted_record_fixtures.rs",
           "scope": "test"
         }
       ]

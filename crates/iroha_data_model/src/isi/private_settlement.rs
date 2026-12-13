@@ -820,7 +820,7 @@ mod tests {
                 name.parse().unwrap(),
             )
         };
-        let party = receipt.manifest.sponsor.clone();
+        let party = receipt.manifest.sponsor().clone();
         let row = |ticket: u8, name: &str, amount: u32| PrivateSettlementAccountRowV1 {
             ticket: [ticket; 32],
             bucket: AssetId::new(asset(name), party.clone()),

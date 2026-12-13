@@ -1,11 +1,10 @@
 //! Canonical configuration snapshots and operator update requests for Torii.
 //!
 //! These wire records have no dependency on node configuration or runtime services.
-#![allow(clippy::too_many_lines, clippy::or_fun_call)]
-use core::{
-    fmt::Write as _,
-    num::{NonZero, NonZeroU32, NonZeroU64},
-};
+//! Field declaration order fixes JSON output order. Snapshots include nullable
+//! fields. Updates omit absent overrides and preserve explicit resets and empty lists.
+
+use core::num::{NonZero, NonZeroU32, NonZeroU64};
 use iroha_crypto::PublicKey;
 use iroha_data_model::{
     Level, compute::ComputePriceWeights, prelude::Quantity, soranet::vpn::VpnExitClassV1,
@@ -16,9 +15,32 @@ use norito::{
     json::{self, Arena, FastFromJson, FastJsonWrite, JsonDeserialize, TapeWalker},
 };
 use std::{collections::BTreeMap, str::FromStr};
+
 fn required<T>(value: Option<T>, field: &str) -> Result<T, NoritoError> {
     value.ok_or_else(|| NoritoError::Message(format!("missing {field}")))
 }
+
+fn read_u8(w: &mut TapeWalker<'_>) -> Result<u8, NoritoError> {
+    u8::try_from(w.parse_u64_inline()?).map_err(|_| NoritoError::Message("u8 overflow".into()))
+}
+
+fn read_u16(w: &mut TapeWalker<'_>) -> Result<u16, NoritoError> {
+    u16::try_from(w.parse_u64_inline()?).map_err(|_| NoritoError::Message("u16 overflow".into()))
+}
+
+fn read_u32(w: &mut TapeWalker<'_>) -> Result<u32, NoritoError> {
+    u32::try_from(w.parse_u64_inline()?).map_err(|_| NoritoError::Message("u32 overflow".into()))
+}
+
+fn read_i32(w: &mut TapeWalker<'_>) -> Result<i32, NoritoError> {
+    i32::try_from(w.parse_i64_inline()?).map_err(|_| NoritoError::Message("i32 overflow".into()))
+}
+
+fn read_usize(w: &mut TapeWalker<'_>) -> Result<usize, NoritoError> {
+    usize::try_from(w.parse_u64_inline()?)
+        .map_err(|_| NoritoError::Message("usize overflow".into()))
+}
+
 /// P2P shaping profile selected by an operator.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LaneProfile {
@@ -27,6 +49,7 @@ pub enum LaneProfile {
     /// Constrained home connection shaping profile.
     Home,
 }
+
 impl LaneProfile {
     /// Parse the canonical profile label.
     #[must_use]
@@ -46,10 +69,33 @@ impl LaneProfile {
         }
     }
 }
-fn parse_exact_value_via_tape<'input, T>(
-    parser: &mut json::Parser<'input>,
-    parse: impl FnOnce(&mut TapeWalker<'input>, &mut Arena) -> Result<T, NoritoError>,
-) -> Result<T, json::Error> {
+
+impl<'a> FastFromJson<'a> for LaneProfile {
+    fn parse(w: &mut TapeWalker<'a>, arena: &mut Arena) -> Result<Self, NoritoError> {
+        let label = w.parse_string_ref_inline(arena)?;
+        Self::parse_label(label.as_ref()).ok_or_else(|| {
+            NoritoError::Message("lane_profile must be exactly `core` or `home`".into())
+        })
+    }
+}
+
+impl FastJsonWrite for LaneProfile {
+    fn write_json(&self, out: &mut String) {
+        self.as_label().write_json(out);
+    }
+
+    fn write_json_to(
+        &self,
+        out: &mut dyn json::JsonWriteSink,
+    ) -> Result<(), json::BoundedJsonError> {
+        self.as_label().write_json_to(out)
+    }
+}
+
+fn parse_via_fast<T>(parser: &mut json::Parser<'_>) -> Result<T, json::Error>
+where
+    for<'a> T: FastFromJson<'a>,
+{
     let input = parser.input();
     let start = parser.position();
     // Bound and validate exactly the next value before building the structural
@@ -65,7 +111,7 @@ fn parse_exact_value_via_tape<'input, T>(
     walker.ensure_document_depth()?;
     let mut arena = Arena::new();
     let value =
-        parse(&mut walker, &mut arena).map_err(|err| json::Error::Message(err.to_string()))?;
+        T::parse(&mut walker, &mut arena).map_err(|err| json::Error::Message(err.to_string()))?;
     walker.skip_ws();
     if walker.raw_pos() != subtree.len() {
         return Err(json::Error::Message(
@@ -75,12 +121,39 @@ fn parse_exact_value_via_tape<'input, T>(
     *parser = boundary;
     Ok(value)
 }
-fn parse_via_fast<T>(parser: &mut json::Parser<'_>) -> Result<T, json::Error>
-where
-    for<'a> T: FastFromJson<'a>,
-{
-    parse_exact_value_via_tape(parser, T::parse)
+
+// The typed and tape entry points must enforce the same field and depth rules.
+macro_rules! deserialize_via_fast {
+    ($($record:ty),+ $(,)?) => {
+        $(
+            impl JsonDeserialize for $record {
+                fn json_deserialize(parser: &mut json::Parser<'_>) -> Result<Self, json::Error> {
+                    parse_via_fast(parser)
+                }
+            }
+        )+
+    };
 }
+
+deserialize_via_fast!(
+    Axt,
+    ConfidentialGas,
+    Configuration,
+    ConfigurationUpdate,
+    Consensus,
+    Logger,
+    Network,
+    NetworkAcl,
+    Nexus,
+    Queue,
+    SoranetHandshakePowSummary,
+    SoranetHandshakePowUpdate,
+    SoranetHandshakePuzzleSummary,
+    SoranetHandshakePuzzleUpdate,
+    SoranetHandshakeSummary,
+    SoranetHandshakeUpdate,
+    SoranetVpnSummary,
+);
 
 /// Decode each field name once. The callback consumes its value and decides
 /// how this record handles unknown fields.
@@ -102,687 +175,76 @@ fn visit_fields<'a>(
     Ok(())
 }
 
-// Manual Norito fast JSON writers for small DTOs used on the client path
-impl FastJsonWrite for Logger {
-    fn write_json(&self, out: &mut String) {
-        out.push('{');
-        // level
-        out.push('"');
-        out.push_str("level");
-        out.push_str("\":\"");
-        let _ = write!(out, "{}", self.level);
-        out.push('"');
-        // filter
-        out.push(',');
-        out.push('"');
-        out.push_str("filter");
-        out.push_str("\":");
-        if let Some(f) = &self.filter {
-            json::write_json_string(f, out);
-        } else {
-            out.push_str("null");
-        }
-        out.push('}');
-    }
-}
-impl FastJsonWrite for Queue {
-    fn write_json(&self, out: &mut String) {
-        out.push('{');
-        out.push('"');
-        out.push_str("capacity");
-        out.push_str("\":");
-        let _ = write!(out, "{}", self.capacity.get());
-        out.push(',');
-        out.push('"');
-        out.push_str("max_retained_bytes");
-        out.push_str("\":");
-        let _ = write!(out, "{}", self.max_retained_bytes.get());
-        out.push('}');
-    }
-}
-impl FastJsonWrite for SoranetPrivacySummary {
-    fn write_json(&self, out: &mut String) {
-        out.push('{');
-        out.push_str("\"bucket_secs\":");
-        let _ = write!(out, "{}", self.bucket_secs);
-        out.push(',');
-        out.push_str("\"min_handshakes\":");
-        let _ = write!(out, "{}", self.min_handshakes);
-        out.push(',');
-        out.push_str("\"flush_delay_buckets\":");
-        let _ = write!(out, "{}", self.flush_delay_buckets);
-        out.push(',');
-        out.push_str("\"force_flush_buckets\":");
-        let _ = write!(out, "{}", self.force_flush_buckets);
-        out.push(',');
-        out.push_str("\"max_completed_buckets\":");
-        let _ = write!(out, "{}", self.max_completed_buckets);
-        out.push(',');
-        out.push_str("\"max_share_lag_buckets\":");
-        let _ = write!(out, "{}", self.max_share_lag_buckets);
-        out.push(',');
-        out.push_str("\"expected_shares\":");
-        let _ = write!(out, "{}", self.expected_shares);
-        out.push(',');
-        out.push_str("\"event_buffer_capacity\":");
-        let _ = write!(out, "{}", self.event_buffer_capacity);
-        out.push('}');
-    }
-}
-impl FastJsonWrite for SoranetVpnSummary {
-    fn write_json(&self, out: &mut String) {
-        out.push('{');
-        out.push_str("\"enabled\":");
-        out.push_str(if self.enabled { "true" } else { "false" });
-        out.push(',');
-        out.push_str("\"cell_size_bytes\":");
-        let _ = write!(out, "{}", self.cell_size_bytes);
-        out.push(',');
-        out.push_str("\"flow_label_bits\":");
-        let _ = write!(out, "{}", self.flow_label_bits);
-        out.push(',');
-        out.push_str("\"cover_to_data_per_mille\":");
-        let _ = write!(out, "{}", self.cover_to_data_per_mille);
-        out.push(',');
-        out.push_str("\"max_cover_burst\":");
-        let _ = write!(out, "{}", self.max_cover_burst);
-        out.push(',');
-        out.push_str("\"heartbeat_ms\":");
-        let _ = write!(out, "{}", self.heartbeat_ms);
-        out.push(',');
-        out.push_str("\"jitter_ms\":");
-        let _ = write!(out, "{}", self.jitter_ms);
-        out.push(',');
-        out.push_str("\"padding_budget_ms\":");
-        let _ = write!(out, "{}", self.padding_budget_ms);
-        out.push(',');
-        out.push_str("\"guard_refresh_secs\":");
-        let _ = write!(out, "{}", self.guard_refresh_secs);
-        out.push(',');
-        out.push_str("\"lease_secs\":");
-        let _ = write!(out, "{}", self.lease_secs);
-        out.push(',');
-        out.push_str("\"dns_push_interval_secs\":");
-        let _ = write!(out, "{}", self.dns_push_interval_secs);
-        out.push(',');
-        out.push_str("\"exit_class\":");
-        json::write_json_string(&self.exit_class, out);
-        out.push(',');
-        out.push_str("\"meter_family\":");
-        json::write_json_string(&self.meter_family, out);
-        out.push(',');
-        out.push_str("\"operator_account_id\":");
-        json::write_json_string(&self.operator_account_id, out);
-        out.push(',');
-        out.push_str("\"lease_fee\":");
-        json::write_json_string(&self.lease_fee.to_string(), out);
-        out.push(',');
-        out.push_str("\"settlement_grace_secs\":");
-        let _ = write!(out, "{}", self.settlement_grace_secs);
-        out.push(',');
-        out.push_str("\"route_pushes\":[");
-        for (idx, route) in self.route_pushes.iter().enumerate() {
-            if idx != 0 {
-                out.push(',');
-            }
-            json::write_json_string(route, out);
-        }
-        out.push(']');
-        out.push(',');
-        out.push_str("\"excluded_routes\":[");
-        for (idx, route) in self.excluded_routes.iter().enumerate() {
-            if idx != 0 {
-                out.push(',');
-            }
-            json::write_json_string(route, out);
-        }
-        out.push(']');
-        out.push(',');
-        out.push_str("\"dns_servers\":[");
-        for (idx, server) in self.dns_servers.iter().enumerate() {
-            if idx != 0 {
-                out.push(',');
-            }
-            json::write_json_string(server, out);
-        }
-        out.push(']');
-        out.push('}');
-    }
-}
-impl FastJsonWrite for Network {
-    fn write_json(&self, out: &mut String) {
-        out.push('{');
-        out.push_str("\"chain_discriminant\":");
-        let _ = write!(out, "{}", self.chain_discriminant);
-        out.push(',');
-        out.push_str("\"block_gossip_size\":");
-        let _ = write!(out, "{}", self.block_gossip_size.get());
-        out.push(',');
-        out.push_str("\"block_gossip_period_ms\":");
-        let _ = write!(out, "{}", self.block_gossip_period_ms);
-        out.push(',');
-        out.push_str("\"peer_gossip_period_ms\":");
-        let _ = write!(out, "{}", self.peer_gossip_period_ms);
-        out.push(',');
-        out.push_str("\"trust_decay_half_life_ms\":");
-        let _ = write!(out, "{}", self.trust_decay_half_life_ms);
-        out.push(',');
-        out.push_str("\"trust_penalty_bad_gossip\":");
-        let _ = write!(out, "{}", self.trust_penalty_bad_gossip);
-        out.push(',');
-        out.push_str("\"trust_penalty_unknown_peer\":");
-        let _ = write!(out, "{}", self.trust_penalty_unknown_peer);
-        out.push(',');
-        out.push_str("\"trust_min_score\":");
-        let _ = write!(out, "{}", self.trust_min_score);
-        out.push(',');
-        out.push_str("\"trust_gossip\":");
-        out.push_str(if self.trust_gossip { "true" } else { "false" });
-        out.push(',');
-        out.push_str("\"relay_ttl\":");
-        let _ = write!(out, "{}", self.relay_ttl);
-        out.push(',');
-        out.push_str("\"transaction_gossip_size\":");
-        let _ = write!(out, "{}", self.transaction_gossip_size.get());
-        out.push(',');
-        out.push_str("\"transaction_gossip_period_ms\":");
-        let _ = write!(out, "{}", self.transaction_gossip_period_ms);
-        out.push(',');
-        out.push_str("\"transaction_gossip_resend_ticks\":");
-        let _ = write!(out, "{}", self.transaction_gossip_resend_ticks.get());
-        out.push(',');
-        out.push_str("\"soranet_handshake\":");
-        self.soranet_handshake.write_json(out);
-        out.push(',');
-        out.push_str("\"soranet_privacy\":");
-        self.soranet_privacy.write_json(out);
-        out.push(',');
-        out.push_str("\"soranet_vpn\":");
-        self.soranet_vpn.write_json(out);
-        out.push(',');
-        out.push_str("\"lane_profile\":\"");
-        out.push_str(self.lane_profile.as_label());
-        out.push('"');
-        out.push(',');
-        out.push_str("\"require_sm_handshake_match\":");
-        out.push_str(if self.require_sm_handshake_match {
-            "true"
-        } else {
-            "false"
-        });
-        out.push(',');
-        out.push_str("\"require_sm_openssl_preview_match\":");
-        out.push_str(if self.require_sm_openssl_preview_match {
-            "true"
-        } else {
-            "false"
-        });
-        out.push('}');
-    }
-}
 /// Partial network update payload.
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy, Default, norito::derive::FastJsonWrite)]
 pub struct NetworkUpdate {
+    /// Override the lane profile preset (`core` or `home`).
+    #[norito(skip_serializing_if = "Option::is_none")]
+    pub lane_profile: Option<LaneProfile>,
     /// Override whether peers must match SM helper availability.
+    #[norito(skip_serializing_if = "Option::is_none")]
     pub require_sm_handshake_match: Option<bool>,
     /// Override whether peers must match the OpenSSL preview flag.
+    #[norito(skip_serializing_if = "Option::is_none")]
     pub require_sm_openssl_preview_match: Option<bool>,
-    /// Override the lane profile preset (`core` or `home`).
-    pub lane_profile: Option<LaneProfile>,
 }
-impl FastJsonWrite for NetworkUpdate {
-    fn write_json(&self, out: &mut String) {
-        out.push('{');
-        let mut first = self.lane_profile.is_none_or(|profile| {
-            out.push_str("\"lane_profile\":\"");
-            out.push_str(profile.as_label());
-            out.push('"');
-            false
-        });
-        if let Some(value) = self.require_sm_handshake_match {
-            if !first {
-                out.push(',');
-            }
-            first = false;
-            out.push_str("\"require_sm_handshake_match\":");
-            out.push_str(if value { "true" } else { "false" });
-        }
-        if let Some(value) = self.require_sm_openssl_preview_match {
-            if !first {
-                out.push(',');
-            }
-            out.push_str("\"require_sm_openssl_preview_match\":");
-            out.push_str(if value { "true" } else { "false" });
-        }
-        out.push('}');
-    }
-}
+
 impl<'a> FastFromJson<'a> for NetworkUpdate {
     fn parse(w: &mut TapeWalker<'a>, arena: &mut Arena) -> Result<Self, NoritoError> {
-        let mut require_sm_handshake_match = None;
-        let mut require_sm_openssl_preview_match = None;
-        let mut lane_profile = None;
+        let mut update = Self::default();
         visit_fields(w, |w, field| {
             match field {
-                "lane_profile" => {
-                    let label = w.parse_string_ref_inline(arena)?;
-                    lane_profile =
-                        Some(LaneProfile::parse_label(label.as_ref()).ok_or_else(|| {
-                            NoritoError::Message(
-                                "lane_profile must be exactly `core` or `home`".into(),
-                            )
-                        })?);
-                }
+                "lane_profile" => update.lane_profile = Some(LaneProfile::parse(w, arena)?),
                 "require_sm_handshake_match" => {
-                    require_sm_handshake_match = Some(w.parse_bool_inline()?);
+                    update.require_sm_handshake_match = Some(w.parse_bool_inline()?);
                 }
                 "require_sm_openssl_preview_match" => {
-                    require_sm_openssl_preview_match = Some(w.parse_bool_inline()?);
+                    update.require_sm_openssl_preview_match = Some(w.parse_bool_inline()?);
                 }
                 _ => w.skip_value()?,
             }
             Ok(())
         })?;
-        Ok(Self {
-            require_sm_handshake_match,
-            require_sm_openssl_preview_match,
-            lane_profile,
-        })
+        Ok(update)
     }
 }
+
 impl<'a> FastFromJson<'a> for TransportUpdate {
     fn parse(w: &mut TapeWalker<'a>, arena: &mut Arena) -> Result<Self, NoritoError> {
-        let mut norito_rpc = None;
+        let mut update = Self::default();
         visit_fields(w, |w, field| {
             if field == "norito_rpc" {
-                norito_rpc = Some(NoritoRpcUpdate::parse(w, arena)?);
+                update.norito_rpc = Some(NoritoRpcUpdate::parse(w, arena)?);
             } else {
                 w.skip_value()?;
             }
             Ok(())
         })?;
-        Ok(Self { norito_rpc })
+        Ok(update)
     }
 }
+
 impl<'a> FastFromJson<'a> for NoritoRpcUpdate {
     fn parse(w: &mut TapeWalker<'a>, arena: &mut Arena) -> Result<Self, NoritoError> {
-        let mut enabled = None;
-        let mut require_mtls = None;
-        let mut allowed_clients = None;
-        let mut stage = None;
+        let mut update = Self::default();
         visit_fields(w, |w, field| {
             match field {
-                "enabled" => enabled = Some(w.parse_bool_inline()?),
-                "require_mtls" => require_mtls = Some(w.parse_bool_inline()?),
-                "allowed_clients" => allowed_clients = Some(w.deserialize_value()?),
+                "enabled" => update.enabled = Some(w.parse_bool_inline()?),
+                "require_mtls" => update.require_mtls = Some(w.parse_bool_inline()?),
+                "allowed_clients" => update.allowed_clients = Some(w.deserialize_value()?),
                 "stage" => {
-                    let sref = w.parse_string_ref_inline(arena)?;
-                    stage = Some(sref.to_string());
+                    update.stage = Some(w.parse_string_ref_inline(arena)?.to_string());
                 }
                 _ => w.skip_value()?,
             }
             Ok(())
         })?;
-        Ok(Self {
-            enabled,
-            require_mtls,
-            allowed_clients,
-            stage,
-        })
+        Ok(update)
     }
 }
-impl FastJsonWrite for SoranetHandshakeSummary {
-    fn write_json(&self, out: &mut String) {
-        out.push('{');
-        out.push_str("\"descriptor_commit_hex\":\"");
-        out.push_str(&self.descriptor_commit_hex);
-        out.push('"');
-        out.push(',');
-        out.push_str("\"client_capabilities_hex\":\"");
-        out.push_str(&self.client_capabilities_hex);
-        out.push('"');
-        out.push(',');
-        out.push_str("\"relay_capabilities_hex\":\"");
-        out.push_str(&self.relay_capabilities_hex);
-        out.push('"');
-        out.push(',');
-        out.push_str("\"kem_id\":");
-        let _ = write!(out, "{}", self.kem_id);
-        out.push(',');
-        out.push_str("\"sig_id\":");
-        let _ = write!(out, "{}", self.sig_id);
-        out.push(',');
-        out.push_str("\"resume_hash_hex\":");
-        if let Some(resume) = &self.resume_hash_hex {
-            out.push('"');
-            out.push_str(resume);
-            out.push('"');
-        } else {
-            out.push_str("null");
-        }
-        out.push(',');
-        out.push_str("\"pow\":");
-        self.pow.write_json(out);
-        out.push('}');
-    }
-}
-impl FastJsonWrite for SoranetHandshakeUpdate {
-    fn write_json(&self, out: &mut String) {
-        out.push('{');
-        let mut first = true;
-        let mut field = |out: &mut String| {
-            if first {
-                first = false;
-            } else {
-                out.push(',');
-            }
-        };
-        if let Some(value) = &self.descriptor_commit_hex {
-            field(out);
-            out.push_str("\"descriptor_commit_hex\":\"");
-            out.push_str(value);
-            out.push('"');
-        }
-        if let Some(value) = &self.client_capabilities_hex {
-            field(out);
-            out.push_str("\"client_capabilities_hex\":\"");
-            out.push_str(value);
-            out.push('"');
-        }
-        if let Some(value) = &self.relay_capabilities_hex {
-            field(out);
-            out.push_str("\"relay_capabilities_hex\":\"");
-            out.push_str(value);
-            out.push('"');
-        }
-        if let Some(value) = self.kem_id {
-            field(out);
-            out.push_str("\"kem_id\":");
-            let _ = write!(out, "{value}");
-        }
-        if let Some(value) = self.sig_id {
-            field(out);
-            out.push_str("\"sig_id\":");
-            let _ = write!(out, "{value}");
-        }
-        if let Some(resume) = &self.resume_hash_hex {
-            field(out);
-            out.push_str("\"resume_hash_hex\":");
-            match resume {
-                ResumeHashDirective::Set(hex) => {
-                    out.push('"');
-                    out.push_str(hex);
-                    out.push('"');
-                }
-                ResumeHashDirective::Clear => out.push_str("null"),
-            }
-        }
-        if let Some(pow) = &self.pow {
-            field(out);
-            out.push_str("\"pow\":");
-            pow.write_json(out);
-        }
-        out.push('}');
-    }
-}
-impl FastJsonWrite for TransportUpdate {
-    fn write_json(&self, out: &mut String) {
-        out.push('{');
-        if let Some(norito_rpc) = &self.norito_rpc {
-            out.push_str("\"norito_rpc\":");
-            norito_rpc.write_json(out);
-        }
-        out.push('}');
-    }
-}
-impl FastJsonWrite for NoritoRpcUpdate {
-    fn write_json(&self, out: &mut String) {
-        out.push('{');
-        let mut first = true;
-        if let Some(value) = self.enabled {
-            if !first {
-                out.push(',');
-            }
-            first = false;
-            out.push_str("\"enabled\":");
-            out.push_str(if value { "true" } else { "false" });
-        }
-        if let Some(value) = self.require_mtls {
-            if !first {
-                out.push(',');
-            }
-            first = false;
-            out.push_str("\"require_mtls\":");
-            out.push_str(if value { "true" } else { "false" });
-        }
-        if let Some(list) = &self.allowed_clients {
-            if !first {
-                out.push(',');
-            }
-            first = false;
-            out.push_str("\"allowed_clients\":[");
-            for (idx, client) in list.iter().enumerate() {
-                if idx != 0 {
-                    out.push(',');
-                }
-                norito::json::write_json_string(client, out);
-            }
-            out.push(']');
-        }
-        if let Some(stage) = &self.stage {
-            if !first {
-                out.push(',');
-            }
-            out.push_str("\"stage\":\"");
-            out.push_str(stage);
-            out.push('"');
-        }
-        out.push('}');
-    }
-}
-impl FastJsonWrite for SoranetHandshakePowUpdate {
-    fn write_json(&self, out: &mut String) {
-        out.push('{');
-        let mut first = true;
-        let mut field = |out: &mut String| {
-            if first {
-                first = false;
-            } else {
-                out.push(',');
-            }
-        };
-        if let Some(value) = self.difficulty {
-            field(out);
-            out.push_str("\"difficulty\":");
-            let _ = write!(out, "{value}");
-        }
-        if let Some(value) = self.max_future_skew_secs {
-            field(out);
-            out.push_str("\"max_future_skew_secs\":");
-            let _ = write!(out, "{value}");
-        }
-        if let Some(value) = self.min_ticket_ttl_secs {
-            field(out);
-            out.push_str("\"min_ticket_ttl_secs\":");
-            let _ = write!(out, "{value}");
-        }
-        if let Some(value) = self.ticket_ttl_secs {
-            field(out);
-            out.push_str("\"ticket_ttl_secs\":");
-            let _ = write!(out, "{value}");
-        }
-        if let Some(value) = self.outbound_mint_capacity {
-            field(out);
-            out.push_str("\"outbound_mint_capacity\":");
-            let _ = write!(out, "{value}");
-        }
-        if let Some(value) = self.inbound_verify_capacity {
-            field(out);
-            out.push_str("\"inbound_verify_capacity\":");
-            let _ = write!(out, "{value}");
-        }
-        if let Some(puzzle) = &self.puzzle {
-            field(out);
-            out.push_str("\"puzzle\":");
-            puzzle.write_json(out);
-        }
-        out.push('}');
-    }
-}
-impl FastJsonWrite for SoranetHandshakePowSummary {
-    fn write_json(&self, out: &mut String) {
-        out.push('{');
-        out.push_str("\"difficulty\":");
-        let _ = write!(out, "{}", self.difficulty);
-        out.push(',');
-        out.push_str("\"max_future_skew_secs\":");
-        let _ = write!(out, "{}", self.max_future_skew_secs);
-        out.push(',');
-        out.push_str("\"min_ticket_ttl_secs\":");
-        let _ = write!(out, "{}", self.min_ticket_ttl_secs);
-        out.push(',');
-        out.push_str("\"ticket_ttl_secs\":");
-        let _ = write!(out, "{}", self.ticket_ttl_secs);
-        out.push(',');
-        out.push_str("\"outbound_mint_capacity\":");
-        let _ = write!(out, "{}", self.outbound_mint_capacity);
-        out.push(',');
-        out.push_str("\"inbound_verify_capacity\":");
-        let _ = write!(out, "{}", self.inbound_verify_capacity);
-        out.push(',');
-        out.push_str("\"puzzle\":");
-        self.puzzle.write_json(out);
-        out.push('}');
-    }
-}
-impl FastJsonWrite for NetworkAcl {
-    fn write_json(&self, out: &mut String) {
-        out.push('{');
-        let mut first = true;
-        let mut comma = |out: &mut String| {
-            if first {
-                first = false;
-            } else {
-                out.push(',');
-            }
-        };
-        if let Some(b) = self.allowlist_only {
-            comma(out);
-            out.push_str("\"allowlist_only\":");
-            out.push_str(if b { "true" } else { "false" });
-        }
-        if let Some(keys) = &self.allow_keys {
-            comma(out);
-            out.push_str("\"allow_keys\":[");
-            for (i, k) in keys.iter().enumerate() {
-                if i > 0 {
-                    out.push(',');
-                }
-                out.push('"');
-                let _ = write!(out, "{k}");
-                out.push('"');
-            }
-            out.push(']');
-        }
-        if let Some(keys) = &self.deny_keys {
-            comma(out);
-            out.push_str("\"deny_keys\":[");
-            for (i, k) in keys.iter().enumerate() {
-                if i > 0 {
-                    out.push(',');
-                }
-                out.push('"');
-                let _ = write!(out, "{k}");
-                out.push('"');
-            }
-            out.push(']');
-        }
-        if let Some(cidrs) = &self.allow_cidrs {
-            comma(out);
-            out.push_str("\"allow_cidrs\":[");
-            for (i, c) in cidrs.iter().enumerate() {
-                if i > 0 {
-                    out.push(',');
-                }
-                out.push('"');
-                out.push_str(c);
-                out.push('"');
-            }
-            out.push(']');
-        }
-        if let Some(cidrs) = &self.deny_cidrs {
-            comma(out);
-            out.push_str("\"deny_cidrs\":[");
-            for (i, c) in cidrs.iter().enumerate() {
-                if i > 0 {
-                    out.push(',');
-                }
-                out.push('"');
-                out.push_str(c);
-                out.push('"');
-            }
-            out.push(']');
-        }
-        out.push('}');
-    }
-}
-impl FastJsonWrite for ConfidentialGas {
-    fn write_json(&self, out: &mut String) {
-        out.push('{');
-        out.push_str("\"proof_base\":");
-        let _ = write!(out, "{}", self.proof_base);
-        out.push(',');
-        out.push_str("\"per_public_input\":");
-        let _ = write!(out, "{}", self.per_public_input);
-        out.push(',');
-        out.push_str("\"per_proof_byte\":");
-        let _ = write!(out, "{}", self.per_proof_byte);
-        out.push(',');
-        out.push_str("\"per_nullifier\":");
-        let _ = write!(out, "{}", self.per_nullifier);
-        out.push(',');
-        out.push_str("\"per_commitment\":");
-        let _ = write!(out, "{}", self.per_commitment);
-        out.push('}');
-    }
-}
-impl FastJsonWrite for ConfigurationUpdate {
-    fn write_json(&self, out: &mut String) {
-        out.push('{');
-        // logger
-        out.push_str("\"logger\":");
-        self.logger.write_json(out);
-        // network_acl
-        if let Some(acl) = &self.network_acl {
-            out.push(',');
-            out.push_str("\"network_acl\":");
-            acl.write_json(out);
-        }
-        if let Some(network) = &self.network {
-            out.push(',');
-            out.push_str("\"network\":");
-            network.write_json(out);
-        }
-        if let Some(handshake) = &self.soranet_handshake {
-            out.push(',');
-            out.push_str("\"soranet_handshake\":");
-            handshake.write_json(out);
-        }
-        if let Some(transport) = &self.transport {
-            out.push(',');
-            out.push_str("\"transport\":");
-            transport.write_json(out);
-        }
-        if let Some(compute_pricing) = &self.compute_pricing {
-            out.push(',');
-            out.push_str("\"compute_pricing\":");
-            compute_pricing.write_json(out);
-        }
-        out.push('}');
-    }
-}
+
 /// Subset of Iroha configuration returned to clients via the API.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, norito::derive::FastJsonWrite)]
 pub struct Configuration {
     /// Peer public key.
     pub public_key: PublicKey,
@@ -801,16 +263,18 @@ pub struct Configuration {
     /// Nexus-specific configuration snapshot.
     pub nexus: Nexus,
 }
+
 /// Consensus configuration summary exposed via the client API.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, norito::derive::FastJsonWrite)]
 pub struct Consensus {
     /// Fixed live consensus protocol revision.
     pub protocol_version: u32,
     /// Node-local participation role.
     pub role: String,
 }
+
 /// Client-facing confidential gas schedule parameters.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, norito::derive::FastJsonWrite)]
 pub struct ConfidentialGas {
     /// Base verify cost for a confidential proof.
     pub proof_base: u64,
@@ -823,20 +287,23 @@ pub struct ConfidentialGas {
     /// Cost per commitment.
     pub per_commitment: u64,
 }
+
 /// Transport configuration summary exposed via the client API.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, norito::derive::FastJsonWrite)]
 pub struct Transport {
     /// Norito-RPC rollout summary.
     pub norito_rpc: NoritoRpcSummary,
 }
+
 /// Nexus configuration summary exposed via the client API.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, norito::derive::FastJsonWrite)]
 pub struct Nexus {
     /// AXT expiry/cache/replay guardrails.
     pub axt: Axt,
 }
+
 /// AXT timing/cache configuration surfaced to SDKs.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, norito::derive::FastJsonWrite)]
 pub struct Axt {
     /// Slot length used when deriving expiry slots.
     pub slot_length_ms: NonZeroU64,
@@ -847,8 +314,9 @@ pub struct Axt {
     /// Number of slots to retain handle usage for replay rejection across restarts/peers.
     pub replay_retention_slots: NonZeroU64,
 }
+
 /// Norito-RPC summary (enable flag, stage, allowlist metadata).
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, norito::derive::FastJsonWrite)]
 pub struct NoritoRpcSummary {
     /// Master enable switch for Norito-RPC decoding.
     pub enabled: bool,
@@ -859,103 +327,10 @@ pub struct NoritoRpcSummary {
     /// Number of tokens currently allowlisted for canary access.
     pub canary_allowlist_size: usize,
 }
-impl FastJsonWrite for Configuration {
-    fn write_json(&self, out: &mut String) {
-        out.push('{');
-        out.push_str("\"public_key\":\"");
-        let _ = write!(out, "{}", self.public_key);
-        out.push('"');
-        out.push(',');
-        out.push_str("\"logger\":");
-        self.logger.write_json(out);
-        out.push(',');
-        out.push_str("\"network\":");
-        self.network.write_json(out);
-        out.push(',');
-        out.push_str("\"queue\":");
-        self.queue.write_json(out);
-        out.push(',');
-        out.push_str("\"consensus\":");
-        self.consensus.write_json(out);
-        out.push(',');
-        out.push_str("\"confidential_gas\":");
-        self.confidential_gas.write_json(out);
-        out.push(',');
-        out.push_str("\"transport\":");
-        self.transport.write_json(out);
-        out.push(',');
-        out.push_str("\"nexus\":");
-        self.nexus.write_json(out);
-        out.push('}');
-    }
-}
-impl FastJsonWrite for Consensus {
-    fn write_json(&self, out: &mut String) {
-        out.push('{');
-        out.push_str("\"protocol_version\":");
-        out.push_str(&self.protocol_version.to_string());
-        out.push(',');
-        out.push_str("\"role\":\"");
-        out.push_str(&self.role);
-        out.push('"');
-        out.push('}');
-    }
-}
-impl FastJsonWrite for Transport {
-    fn write_json(&self, out: &mut String) {
-        out.push('{');
-        out.push_str("\"norito_rpc\":");
-        self.norito_rpc.write_json(out);
-        out.push('}');
-    }
-}
-impl FastJsonWrite for Nexus {
-    fn write_json(&self, out: &mut String) {
-        out.push('{');
-        out.push_str("\"axt\":");
-        self.axt.write_json(out);
-        out.push('}');
-    }
-}
-impl FastJsonWrite for Axt {
-    fn write_json(&self, out: &mut String) {
-        out.push('{');
-        out.push_str("\"slot_length_ms\":");
-        let _ = write!(out, "{}", self.slot_length_ms);
-        out.push(',');
-        out.push_str("\"max_clock_skew_ms\":");
-        let _ = write!(out, "{}", self.max_clock_skew_ms);
-        out.push(',');
-        out.push_str("\"proof_cache_ttl_slots\":");
-        let _ = write!(out, "{}", self.proof_cache_ttl_slots);
-        out.push(',');
-        out.push_str("\"replay_retention_slots\":");
-        let _ = write!(out, "{}", self.replay_retention_slots);
-        out.push('}');
-    }
-}
-impl FastJsonWrite for NoritoRpcSummary {
-    fn write_json(&self, out: &mut String) {
-        out.push('{');
-        out.push_str("\"enabled\":");
-        out.push_str(if self.enabled { "true" } else { "false" });
-        out.push(',');
-        out.push_str("\"stage\":\"");
-        out.push_str(&self.stage);
-        out.push('"');
-        out.push(',');
-        out.push_str("\"require_mtls\":");
-        out.push_str(if self.require_mtls { "true" } else { "false" });
-        out.push(',');
-        out.push_str("\"canary_allowlist_size\":");
-        let _ = write!(out, "{}", self.canary_allowlist_size);
-        out.push('}');
-    }
-}
-// ---------- FastFromJson (typed, tape-first) implementations ----------
+
 impl<'a> FastFromJson<'a> for Logger {
     fn parse(w: &mut TapeWalker<'a>, arena: &mut Arena) -> Result<Self, NoritoError> {
-        let mut level: Option<Level> = None;
+        let mut level = None;
         let mut filter = None;
         visit_fields(w, |w, field| {
             match field {
@@ -981,15 +356,16 @@ impl<'a> FastFromJson<'a> for Logger {
             }
             Ok(())
         })?;
-        Ok(Logger {
-            level: level.ok_or_else(|| NoritoError::Message("missing level".into()))?,
+        Ok(Self {
+            level: required(level, "level")?,
             filter,
         })
     }
 }
+
 impl<'a> FastFromJson<'a> for Transport {
     fn parse(w: &mut TapeWalker<'a>, arena: &mut Arena) -> Result<Self, NoritoError> {
-        let mut norito_rpc: Option<NoritoRpcSummary> = None;
+        let mut norito_rpc = None;
         visit_fields(w, |w, field| {
             match field {
                 "norito_rpc" => norito_rpc = Some(NoritoRpcSummary::parse(w, arena)?),
@@ -998,11 +374,11 @@ impl<'a> FastFromJson<'a> for Transport {
             Ok(())
         })?;
         Ok(Self {
-            norito_rpc: norito_rpc
-                .ok_or_else(|| NoritoError::Message("missing norito_rpc".into()))?,
+            norito_rpc: required(norito_rpc, "norito_rpc")?,
         })
     }
 }
+
 impl<'a> FastFromJson<'a> for NoritoRpcSummary {
     fn parse(w: &mut TapeWalker<'a>, arena: &mut Arena) -> Result<Self, NoritoError> {
         let mut enabled = None;
@@ -1013,8 +389,7 @@ impl<'a> FastFromJson<'a> for NoritoRpcSummary {
             match field {
                 "enabled" => enabled = Some(w.parse_bool_inline()?),
                 "stage" => {
-                    let sref = w.parse_string_ref_inline(arena)?;
-                    stage = Some(sref.to_string());
+                    stage = Some(w.parse_string_ref_inline(arena)?.to_string());
                 }
                 "require_mtls" => require_mtls = Some(w.parse_bool_inline()?),
                 "canary_allowlist_size" => {
@@ -1031,200 +406,70 @@ impl<'a> FastFromJson<'a> for NoritoRpcSummary {
             Ok(())
         })?;
         Ok(Self {
-            enabled: enabled.ok_or_else(|| NoritoError::Message("missing enabled".into()))?,
-            stage: stage.ok_or_else(|| NoritoError::Message("missing stage".into()))?,
+            enabled: required(enabled, "enabled")?,
+            stage: required(stage, "stage")?,
             require_mtls: required(require_mtls, "require_mtls")?,
             canary_allowlist_size: required(allow_size, "canary_allowlist_size")?,
         })
     }
 }
-impl JsonDeserialize for Logger {
-    fn json_deserialize(parser: &mut json::Parser<'_>) -> Result<Self, json::Error> {
-        parse_via_fast(parser)
-    }
-}
+
 impl<'a> FastFromJson<'a> for Queue {
     fn parse(w: &mut TapeWalker<'a>, _arena: &mut Arena) -> Result<Self, NoritoError> {
-        let mut capacity: Option<NonZero<usize>> = None;
-        let mut max_retained_bytes: Option<NonZeroU64> = None;
+        let mut capacity = None;
+        let mut max_retained_bytes = None;
         visit_fields(w, |w, field| {
             match field {
-                "capacity" => {
-                    let value = usize::try_from(w.parse_u64_inline()?)
-                        .map_err(|_| NoritoError::Message("usize overflow".into()))?;
-                    capacity = NonZero::new(value);
-                }
+                "capacity" => capacity = NonZero::new(read_usize(w)?),
                 "max_retained_bytes" => max_retained_bytes = NonZeroU64::new(w.parse_u64_inline()?),
                 _ => w.skip_value()?,
             }
             Ok(())
         })?;
-        Ok(Queue {
-            capacity: capacity.ok_or_else(|| NoritoError::Message("missing capacity".into()))?,
-            max_retained_bytes: max_retained_bytes
-                .ok_or_else(|| NoritoError::Message("missing max_retained_bytes".into()))?,
+        Ok(Self {
+            capacity: required(capacity, "capacity")?,
+            max_retained_bytes: required(max_retained_bytes, "max_retained_bytes")?,
         })
     }
 }
-impl JsonDeserialize for Queue {
-    fn json_deserialize(parser: &mut json::Parser<'_>) -> Result<Self, json::Error> {
-        parse_via_fast(parser)
-    }
-}
-#[allow(clippy::too_many_arguments)]
-fn finalize_network(
-    chain_discriminant: Option<u16>,
-    block_gossip_size: Option<NonZero<u32>>,
-    block_gossip_period_ms: Option<u32>,
-    peer_gossip_period_ms: Option<u32>,
-    trust_decay_half_life_ms: Option<u32>,
-    trust_penalty_bad_gossip: Option<i32>,
-    trust_penalty_unknown_peer: Option<i32>,
-    trust_min_score: Option<i32>,
-    trust_gossip: Option<bool>,
-    relay_ttl: Option<u8>,
-    tx_gossip_size: Option<NonZero<u32>>,
-    tx_gossip_period_ms: Option<u32>,
-    tx_gossip_resend_ticks: Option<NonZero<u32>>,
-    soranet_handshake: Option<SoranetHandshakeSummary>,
-    soranet_privacy_summary: Option<SoranetPrivacySummary>,
-    soranet_vpn_summary: Option<SoranetVpnSummary>,
-    lane_profile: Option<LaneProfile>,
-    require_sm_handshake_match: Option<bool>,
-    require_sm_openssl_preview_match: Option<bool>,
-) -> Result<Network, NoritoError> {
-    Ok(Network {
-        chain_discriminant: required(chain_discriminant, "chain_discriminant")?,
-        block_gossip_size: required(block_gossip_size, "block_gossip_size")?,
-        block_gossip_period_ms: required(block_gossip_period_ms, "block_gossip_period_ms")?,
-        peer_gossip_period_ms: required(peer_gossip_period_ms, "peer_gossip_period_ms")?,
-        trust_decay_half_life_ms: required(trust_decay_half_life_ms, "trust_decay_half_life_ms")?,
-        trust_penalty_bad_gossip: required(trust_penalty_bad_gossip, "trust_penalty_bad_gossip")?,
-        trust_penalty_unknown_peer: required(
-            trust_penalty_unknown_peer,
-            "trust_penalty_unknown_peer",
-        )?,
-        trust_min_score: required(trust_min_score, "trust_min_score")?,
-        trust_gossip: required(trust_gossip, "trust_gossip")?,
-        relay_ttl: required(relay_ttl, "relay_ttl")?,
-        lane_profile: required(lane_profile, "lane_profile")?,
-        require_sm_handshake_match: required(
-            require_sm_handshake_match,
-            "require_sm_handshake_match",
-        )?,
-        require_sm_openssl_preview_match: required(
-            require_sm_openssl_preview_match,
-            "require_sm_openssl_preview_match",
-        )?,
-        transaction_gossip_size: required(tx_gossip_size, "transaction_gossip_size")?,
-        transaction_gossip_period_ms: required(
-            tx_gossip_period_ms,
-            "transaction_gossip_period_ms",
-        )?,
-        transaction_gossip_resend_ticks: required(
-            tx_gossip_resend_ticks,
-            "transaction_gossip_resend_ticks",
-        )?,
-        soranet_handshake: required(soranet_handshake, "soranet_handshake")?,
-        soranet_privacy: required(soranet_privacy_summary, "soranet_privacy")?,
-        soranet_vpn: required(soranet_vpn_summary, "soranet_vpn")?,
-    })
-}
+
 impl<'a> FastFromJson<'a> for Network {
     fn parse(w: &mut TapeWalker<'a>, arena: &mut Arena) -> Result<Self, NoritoError> {
-        let mut chain_discriminant: Option<u16> = None;
-        let mut block_gossip_size: Option<NonZero<u32>> = None;
-        let mut block_gossip_period_ms: Option<u32> = None;
-        let mut peer_gossip_period_ms: Option<u32> = None;
-        let mut trust_decay_half_life_ms: Option<u32> = None;
-        let mut trust_penalty_bad_gossip: Option<i32> = None;
-        let mut trust_penalty_unknown_peer: Option<i32> = None;
-        let mut trust_min_score: Option<i32> = None;
-        let mut trust_gossip: Option<bool> = None;
-        let mut relay_ttl: Option<u8> = None;
-        let mut tx_gossip_size: Option<NonZero<u32>> = None;
-        let mut tx_gossip_period_ms: Option<u32> = None;
-        let mut tx_gossip_resend_ticks: Option<NonZero<u32>> = None;
-        let mut soranet_handshake: Option<SoranetHandshakeSummary> = None;
-        let mut soranet_privacy_summary: Option<SoranetPrivacySummary> = None;
-        let mut soranet_vpn_summary: Option<SoranetVpnSummary> = None;
-        let mut lane_profile: Option<LaneProfile> = None;
-        let mut require_sm_handshake_match: Option<bool> = None;
-        let mut require_sm_openssl_preview_match: Option<bool> = None;
+        let mut chain_discriminant = None;
+        let mut block_gossip_size = None;
+        let mut block_gossip_period_ms = None;
+        let mut peer_gossip_period_ms = None;
+        let mut trust_decay_half_life_ms = None;
+        let mut trust_penalty_bad_gossip = None;
+        let mut trust_penalty_unknown_peer = None;
+        let mut trust_min_score = None;
+        let mut trust_gossip = None;
+        let mut relay_ttl = None;
+        let mut tx_gossip_size = None;
+        let mut tx_gossip_period_ms = None;
+        let mut tx_gossip_resend_ticks = None;
+        let mut soranet_handshake = None;
+        let mut soranet_privacy_summary = None;
+        let mut soranet_vpn_summary = None;
+        let mut lane_profile = None;
+        let mut require_sm_handshake_match = None;
+        let mut require_sm_openssl_preview_match = None;
         visit_fields(w, |w, field| {
             match field {
-                "chain_discriminant" => {
-                    chain_discriminant = Some(
-                        u16::try_from(w.parse_u64_inline()?)
-                            .map_err(|_| NoritoError::Message("u16 overflow".into()))?,
-                    );
-                }
-                "block_gossip_size" => {
-                    block_gossip_size = NonZeroU32::new(
-                        u32::try_from(w.parse_u64_inline()?)
-                            .map_err(|_| NoritoError::Message("u32 overflow".into()))?,
-                    );
-                }
-                "block_gossip_period_ms" => {
-                    block_gossip_period_ms = Some(
-                        u32::try_from(w.parse_u64_inline()?)
-                            .map_err(|_| NoritoError::Message("u32 overflow".into()))?,
-                    );
-                }
-                "peer_gossip_period_ms" => {
-                    peer_gossip_period_ms = Some(
-                        u32::try_from(w.parse_u64_inline()?)
-                            .map_err(|_| NoritoError::Message("u32 overflow".into()))?,
-                    );
-                }
-                "trust_decay_half_life_ms" => {
-                    trust_decay_half_life_ms = Some(
-                        u32::try_from(w.parse_u64_inline()?)
-                            .map_err(|_| NoritoError::Message("u32 overflow".into()))?,
-                    );
-                }
-                "trust_penalty_bad_gossip" => {
-                    trust_penalty_bad_gossip = Some(
-                        i32::try_from(w.parse_i64_inline()?)
-                            .map_err(|_| NoritoError::Message("i32 overflow".into()))?,
-                    );
-                }
-                "trust_penalty_unknown_peer" => {
-                    trust_penalty_unknown_peer = Some(
-                        i32::try_from(w.parse_i64_inline()?)
-                            .map_err(|_| NoritoError::Message("i32 overflow".into()))?,
-                    );
-                }
-                "trust_min_score" => {
-                    trust_min_score = Some(
-                        i32::try_from(w.parse_i64_inline()?)
-                            .map_err(|_| NoritoError::Message("i32 overflow".into()))?,
-                    );
-                }
+                "chain_discriminant" => chain_discriminant = Some(read_u16(w)?),
+                "block_gossip_size" => block_gossip_size = NonZeroU32::new(read_u32(w)?),
+                "block_gossip_period_ms" => block_gossip_period_ms = Some(read_u32(w)?),
+                "peer_gossip_period_ms" => peer_gossip_period_ms = Some(read_u32(w)?),
+                "trust_decay_half_life_ms" => trust_decay_half_life_ms = Some(read_u32(w)?),
+                "trust_penalty_bad_gossip" => trust_penalty_bad_gossip = Some(read_i32(w)?),
+                "trust_penalty_unknown_peer" => trust_penalty_unknown_peer = Some(read_i32(w)?),
+                "trust_min_score" => trust_min_score = Some(read_i32(w)?),
                 "trust_gossip" => trust_gossip = Some(w.parse_bool_inline()?),
-                "relay_ttl" => {
-                    relay_ttl = Some(
-                        u8::try_from(w.parse_u64_inline()?)
-                            .map_err(|_| NoritoError::Message("u8 overflow".into()))?,
-                    );
-                }
-                "transaction_gossip_size" => {
-                    tx_gossip_size = NonZeroU32::new(
-                        u32::try_from(w.parse_u64_inline()?)
-                            .map_err(|_| NoritoError::Message("u32 overflow".into()))?,
-                    );
-                }
-                "transaction_gossip_period_ms" => {
-                    tx_gossip_period_ms = Some(
-                        u32::try_from(w.parse_u64_inline()?)
-                            .map_err(|_| NoritoError::Message("u32 overflow".into()))?,
-                    );
-                }
+                "relay_ttl" => relay_ttl = Some(read_u8(w)?),
+                "transaction_gossip_size" => tx_gossip_size = NonZeroU32::new(read_u32(w)?),
+                "transaction_gossip_period_ms" => tx_gossip_period_ms = Some(read_u32(w)?),
                 "transaction_gossip_resend_ticks" => {
-                    tx_gossip_resend_ticks = NonZeroU32::new(
-                        u32::try_from(w.parse_u64_inline()?)
-                            .map_err(|_| NoritoError::Message("u32 overflow".into()))?,
-                    );
+                    tx_gossip_resend_ticks = NonZeroU32::new(read_u32(w)?)
                 }
                 "soranet_handshake" => {
                     soranet_handshake = Some(SoranetHandshakeSummary::parse(w, arena)?);
@@ -1233,15 +478,7 @@ impl<'a> FastFromJson<'a> for Network {
                     soranet_privacy_summary = Some(SoranetPrivacySummary::parse(w, arena)?);
                 }
                 "soranet_vpn" => soranet_vpn_summary = Some(SoranetVpnSummary::parse(w, arena)?),
-                "lane_profile" => {
-                    let label = w.parse_string_ref_inline(arena)?;
-                    lane_profile =
-                        Some(LaneProfile::parse_label(label.as_ref()).ok_or_else(|| {
-                            NoritoError::Message(
-                                "lane_profile must be exactly `core` or `home`".into(),
-                            )
-                        })?);
-                }
+                "lane_profile" => lane_profile = Some(LaneProfile::parse(w, arena)?),
                 "require_sm_handshake_match" => {
                     require_sm_handshake_match = Some(w.parse_bool_inline()?);
                 }
@@ -1252,34 +489,51 @@ impl<'a> FastFromJson<'a> for Network {
             }
             Ok(())
         })?;
-        finalize_network(
-            chain_discriminant,
-            block_gossip_size,
-            block_gossip_period_ms,
-            peer_gossip_period_ms,
-            trust_decay_half_life_ms,
-            trust_penalty_bad_gossip,
-            trust_penalty_unknown_peer,
-            trust_min_score,
-            trust_gossip,
-            relay_ttl,
-            tx_gossip_size,
-            tx_gossip_period_ms,
-            tx_gossip_resend_ticks,
-            soranet_handshake,
-            soranet_privacy_summary,
-            soranet_vpn_summary,
-            lane_profile,
-            require_sm_handshake_match,
-            require_sm_openssl_preview_match,
-        )
+        Ok(Self {
+            chain_discriminant: required(chain_discriminant, "chain_discriminant")?,
+            block_gossip_size: required(block_gossip_size, "block_gossip_size")?,
+            block_gossip_period_ms: required(block_gossip_period_ms, "block_gossip_period_ms")?,
+            peer_gossip_period_ms: required(peer_gossip_period_ms, "peer_gossip_period_ms")?,
+            trust_decay_half_life_ms: required(
+                trust_decay_half_life_ms,
+                "trust_decay_half_life_ms",
+            )?,
+            trust_penalty_bad_gossip: required(
+                trust_penalty_bad_gossip,
+                "trust_penalty_bad_gossip",
+            )?,
+            trust_penalty_unknown_peer: required(
+                trust_penalty_unknown_peer,
+                "trust_penalty_unknown_peer",
+            )?,
+            trust_min_score: required(trust_min_score, "trust_min_score")?,
+            trust_gossip: required(trust_gossip, "trust_gossip")?,
+            relay_ttl: required(relay_ttl, "relay_ttl")?,
+            lane_profile: required(lane_profile, "lane_profile")?,
+            require_sm_handshake_match: required(
+                require_sm_handshake_match,
+                "require_sm_handshake_match",
+            )?,
+            require_sm_openssl_preview_match: required(
+                require_sm_openssl_preview_match,
+                "require_sm_openssl_preview_match",
+            )?,
+            transaction_gossip_size: required(tx_gossip_size, "transaction_gossip_size")?,
+            transaction_gossip_period_ms: required(
+                tx_gossip_period_ms,
+                "transaction_gossip_period_ms",
+            )?,
+            transaction_gossip_resend_ticks: required(
+                tx_gossip_resend_ticks,
+                "transaction_gossip_resend_ticks",
+            )?,
+            soranet_handshake: required(soranet_handshake, "soranet_handshake")?,
+            soranet_privacy: required(soranet_privacy_summary, "soranet_privacy")?,
+            soranet_vpn: required(soranet_vpn_summary, "soranet_vpn")?,
+        })
     }
 }
-impl JsonDeserialize for Network {
-    fn json_deserialize(parser: &mut json::Parser<'_>) -> Result<Self, json::Error> {
-        parse_via_fast(parser)
-    }
-}
+
 impl<'a> FastFromJson<'a> for SoranetPrivacySummary {
     fn parse(w: &mut TapeWalker<'a>, _arena: &mut Arena) -> Result<Self, NoritoError> {
         let mut bucket_secs = None;
@@ -1296,25 +550,10 @@ impl<'a> FastFromJson<'a> for SoranetPrivacySummary {
                 "min_handshakes" => min_handshakes = Some(w.parse_u64_inline()?),
                 "flush_delay_buckets" => flush_delay_buckets = Some(w.parse_u64_inline()?),
                 "force_flush_buckets" => force_flush_buckets = Some(w.parse_u64_inline()?),
-                "max_completed_buckets" => {
-                    max_completed_buckets = Some(
-                        usize::try_from(w.parse_u64_inline()?)
-                            .map_err(|_| NoritoError::Message("usize overflow".into()))?,
-                    );
-                }
+                "max_completed_buckets" => max_completed_buckets = Some(read_usize(w)?),
                 "max_share_lag_buckets" => max_share_lag_buckets = Some(w.parse_u64_inline()?),
-                "expected_shares" => {
-                    expected_shares = Some(
-                        u16::try_from(w.parse_u64_inline()?)
-                            .map_err(|_| NoritoError::Message("u16 overflow".into()))?,
-                    );
-                }
-                "event_buffer_capacity" => {
-                    event_buffer_capacity = Some(
-                        usize::try_from(w.parse_u64_inline()?)
-                            .map_err(|_| NoritoError::Message("usize overflow".into()))?,
-                    );
-                }
+                "expected_shares" => expected_shares = Some(read_u16(w)?),
+                "event_buffer_capacity" => event_buffer_capacity = Some(read_usize(w)?),
                 _ => w.skip_value()?,
             }
             Ok(())
@@ -1331,6 +570,7 @@ impl<'a> FastFromJson<'a> for SoranetPrivacySummary {
         })
     }
 }
+
 impl<'a> FastFromJson<'a> for SoranetVpnSummary {
     fn parse(w: &mut TapeWalker<'a>, arena: &mut Arena) -> Result<Self, NoritoError> {
         let mut enabled = None;
@@ -1355,48 +595,13 @@ impl<'a> FastFromJson<'a> for SoranetVpnSummary {
         visit_fields(w, |w, field| {
             match field {
                 "enabled" => enabled = Some(w.parse_bool_inline()?),
-                "cell_size_bytes" => {
-                    cell_size_bytes = Some(
-                        u16::try_from(w.parse_u64_inline()?)
-                            .map_err(|_| NoritoError::Message("u16 overflow".into()))?,
-                    );
-                }
-                "flow_label_bits" => {
-                    flow_label_bits = Some(
-                        u8::try_from(w.parse_u64_inline()?)
-                            .map_err(|_| NoritoError::Message("u8 overflow".into()))?,
-                    );
-                }
-                "cover_to_data_per_mille" => {
-                    cover_to_data_per_mille = Some(
-                        u16::try_from(w.parse_u64_inline()?)
-                            .map_err(|_| NoritoError::Message("u16 overflow".into()))?,
-                    );
-                }
-                "max_cover_burst" => {
-                    max_cover_burst = Some(
-                        u16::try_from(w.parse_u64_inline()?)
-                            .map_err(|_| NoritoError::Message("u16 overflow".into()))?,
-                    );
-                }
-                "heartbeat_ms" => {
-                    heartbeat_ms = Some(
-                        u16::try_from(w.parse_u64_inline()?)
-                            .map_err(|_| NoritoError::Message("u16 overflow".into()))?,
-                    );
-                }
-                "jitter_ms" => {
-                    jitter_ms = Some(
-                        u16::try_from(w.parse_u64_inline()?)
-                            .map_err(|_| NoritoError::Message("u16 overflow".into()))?,
-                    );
-                }
-                "padding_budget_ms" => {
-                    padding_budget_ms = Some(
-                        u16::try_from(w.parse_u64_inline()?)
-                            .map_err(|_| NoritoError::Message("u16 overflow".into()))?,
-                    );
-                }
+                "cell_size_bytes" => cell_size_bytes = Some(read_u16(w)?),
+                "flow_label_bits" => flow_label_bits = Some(read_u8(w)?),
+                "cover_to_data_per_mille" => cover_to_data_per_mille = Some(read_u16(w)?),
+                "max_cover_burst" => max_cover_burst = Some(read_u16(w)?),
+                "heartbeat_ms" => heartbeat_ms = Some(read_u16(w)?),
+                "jitter_ms" => jitter_ms = Some(read_u16(w)?),
+                "padding_budget_ms" => padding_budget_ms = Some(read_u16(w)?),
                 "guard_refresh_secs" => guard_refresh_secs = Some(w.parse_u64_inline()?),
                 "lease_secs" => lease_secs = Some(w.parse_u64_inline()?),
                 "dns_push_interval_secs" => dns_push_interval_secs = Some(w.parse_u64_inline()?),
@@ -1448,74 +653,47 @@ impl<'a> FastFromJson<'a> for SoranetVpnSummary {
         })
     }
 }
-impl JsonDeserialize for SoranetVpnSummary {
-    fn json_deserialize(parser: &mut json::Parser<'_>) -> Result<Self, json::Error> {
-        parse_via_fast(parser)
-    }
+
+fn parse_public_key(key: &str) -> Result<PublicKey, NoritoError> {
+    PublicKey::from_str(key).map_err(|_| NoritoError::Message("invalid public key".into()))
 }
+
+fn read_public_keys(w: &mut TapeWalker<'_>) -> Result<Vec<PublicKey>, NoritoError> {
+    let keys: Vec<String> = w.deserialize_value()?;
+    keys.iter().map(|key| parse_public_key(key)).collect()
+}
+
 impl<'a> FastFromJson<'a> for NetworkAcl {
     fn parse(w: &mut TapeWalker<'a>, _arena: &mut Arena) -> Result<Self, NoritoError> {
-        let mut allowlist_only: Option<bool> = None;
-        let mut allow_keys: Option<Vec<iroha_crypto::PublicKey>> = None;
-        let mut deny_keys: Option<Vec<iroha_crypto::PublicKey>> = None;
-        let mut allow_cidrs: Option<Vec<String>> = None;
-        let mut deny_cidrs: Option<Vec<String>> = None;
+        let mut update = Self::default();
         visit_fields(w, |w, field| {
             match field {
-                "allowlist_only" => allowlist_only = Some(w.parse_bool_inline()?),
-                "allow_keys" => {
-                    let arr: Vec<String> = w.deserialize_value()?;
-                    let mut parsed = Vec::with_capacity(arr.len());
-                    for s in arr {
-                        let pk = iroha_crypto::PublicKey::from_str(&s)
-                            .map_err(|_| NoritoError::Message("invalid public key".into()))?;
-                        parsed.push(pk);
-                    }
-                    allow_keys = Some(parsed);
-                }
-                "deny_keys" => {
-                    let arr: Vec<String> = w.deserialize_value()?;
-                    let mut parsed = Vec::with_capacity(arr.len());
-                    for s in arr {
-                        let pk = iroha_crypto::PublicKey::from_str(&s)
-                            .map_err(|_| NoritoError::Message("invalid public key".into()))?;
-                        parsed.push(pk);
-                    }
-                    deny_keys = Some(parsed);
-                }
-                "allow_cidrs" => allow_cidrs = Some(w.deserialize_value()?),
-                "deny_cidrs" => deny_cidrs = Some(w.deserialize_value()?),
+                "allowlist_only" => update.allowlist_only = Some(w.parse_bool_inline()?),
+                "allow_keys" => update.allow_keys = Some(read_public_keys(w)?),
+                "deny_keys" => update.deny_keys = Some(read_public_keys(w)?),
+                "allow_cidrs" => update.allow_cidrs = Some(w.deserialize_value()?),
+                "deny_cidrs" => update.deny_cidrs = Some(w.deserialize_value()?),
                 _ => w.skip_value()?,
             }
             Ok(())
         })?;
-        Ok(Self {
-            allowlist_only,
-            allow_keys,
-            deny_keys,
-            allow_cidrs,
-            deny_cidrs,
-        })
+        Ok(update)
     }
 }
-impl JsonDeserialize for NetworkAcl {
-    fn json_deserialize(parser: &mut json::Parser<'_>) -> Result<Self, json::Error> {
-        parse_via_fast(parser)
-    }
-}
+
 impl<'a> FastFromJson<'a> for ConfigurationUpdate {
     fn parse(w: &mut TapeWalker<'a>, arena: &mut Arena) -> Result<Self, NoritoError> {
-        let mut logger: Option<Logger> = None;
-        let mut network_acl: Option<NetworkAcl> = None;
-        let mut network: Option<NetworkUpdate> = None;
-        let mut soranet_handshake: Option<SoranetHandshakeUpdate> = None;
-        let mut transport: Option<TransportUpdate> = None;
-        let mut compute_pricing: Option<ComputePricingUpdate> = None;
+        let mut logger = None;
+        let mut network_acl = None;
+        let mut network = None;
+        let mut soranet_handshake = None;
+        let mut transport = None;
+        let mut compute_pricing = None;
         visit_fields(w, |w, field| {
             match field {
                 "logger" => logger = Some(Logger::parse(w, arena)?),
                 "network_acl" => network_acl = Some(NetworkAcl::parse(w, arena)?),
-                "network" => network = Some(<NetworkUpdate as FastFromJson>::parse(w, arena)?),
+                "network" => network = Some(NetworkUpdate::parse(w, arena)?),
                 "confidential_gas" => {
                     return Err(NoritoError::Message(
                         "confidential_gas is read-only and cannot be updated at runtime".into(),
@@ -1531,7 +709,7 @@ impl<'a> FastFromJson<'a> for ConfigurationUpdate {
             Ok(())
         })?;
         Ok(Self {
-            logger: logger.ok_or_else(|| NoritoError::Message("missing logger".into()))?,
+            logger: required(logger, "logger")?,
             network_acl,
             network,
             soranet_handshake,
@@ -1540,29 +718,22 @@ impl<'a> FastFromJson<'a> for ConfigurationUpdate {
         })
     }
 }
-impl JsonDeserialize for ConfigurationUpdate {
-    fn json_deserialize(parser: &mut json::Parser<'_>) -> Result<Self, json::Error> {
-        parse_via_fast(parser)
-    }
-}
+
 impl<'a> FastFromJson<'a> for Configuration {
     fn parse(w: &mut TapeWalker<'a>, arena: &mut Arena) -> Result<Self, NoritoError> {
-        use iroha_crypto::PublicKey;
-        let mut public_key: Option<PublicKey> = None;
-        let mut logger: Option<Logger> = None;
-        let mut network: Option<Network> = None;
-        let mut queue: Option<Queue> = None;
-        let mut consensus: Option<Consensus> = None;
-        let mut confidential_gas: Option<ConfidentialGas> = None;
-        let mut transport: Option<Transport> = None;
-        let mut nexus: Option<Nexus> = None;
+        let mut public_key = None;
+        let mut logger = None;
+        let mut network = None;
+        let mut queue = None;
+        let mut consensus = None;
+        let mut confidential_gas = None;
+        let mut transport = None;
+        let mut nexus = None;
         visit_fields(w, |w, field| {
             match field {
                 "public_key" => {
                     let key = w.parse_string_ref_inline(arena)?;
-                    let pk = PublicKey::from_str(key.as_ref())
-                        .map_err(|_| NoritoError::Message("invalid public key".into()))?;
-                    public_key = Some(pk);
+                    public_key = Some(parse_public_key(key.as_ref())?);
                 }
                 "logger" => logger = Some(Logger::parse(w, arena)?),
                 "network" => network = Some(Network::parse(w, arena)?),
@@ -1576,29 +747,22 @@ impl<'a> FastFromJson<'a> for Configuration {
             Ok(())
         })?;
         Ok(Self {
-            public_key: public_key
-                .ok_or_else(|| NoritoError::Message("missing public_key".into()))?,
-            logger: logger.ok_or_else(|| NoritoError::Message("missing logger".into()))?,
-            network: network.ok_or_else(|| NoritoError::Message("missing network".into()))?,
-            queue: queue.ok_or_else(|| NoritoError::Message("missing queue".into()))?,
-            consensus: consensus.ok_or_else(|| NoritoError::Message("missing consensus".into()))?,
-            confidential_gas: confidential_gas
-                .ok_or_else(|| NoritoError::Message("missing confidential_gas".into()))?,
-            transport: transport.ok_or_else(|| NoritoError::Message("missing transport".into()))?,
-            nexus: nexus.ok_or_else(|| NoritoError::Message("missing nexus".into()))?,
+            public_key: required(public_key, "public_key")?,
+            logger: required(logger, "logger")?,
+            network: required(network, "network")?,
+            queue: required(queue, "queue")?,
+            consensus: required(consensus, "consensus")?,
+            confidential_gas: required(confidential_gas, "confidential_gas")?,
+            transport: required(transport, "transport")?,
+            nexus: required(nexus, "nexus")?,
         })
     }
 }
-// Bridge for typed JSON parser path used by `from_json_fast_smart` on small inputs.
-impl JsonDeserialize for Configuration {
-    fn json_deserialize(parser: &mut json::Parser<'_>) -> Result<Self, json::Error> {
-        parse_via_fast(parser)
-    }
-}
+
 impl<'a> FastFromJson<'a> for Consensus {
     fn parse(w: &mut TapeWalker<'a>, arena: &mut Arena) -> Result<Self, NoritoError> {
-        let mut protocol_version: Option<u32> = None;
-        let mut role: Option<String> = None;
+        let mut protocol_version = None;
+        let mut role = None;
         visit_fields(w, |w, field| {
             match field {
                 "protocol_version" => {
@@ -1616,20 +780,15 @@ impl<'a> FastFromJson<'a> for Consensus {
             Ok(())
         })?;
         Ok(Self {
-            protocol_version: protocol_version
-                .ok_or_else(|| NoritoError::Message("missing protocol_version".into()))?,
-            role: role.ok_or_else(|| NoritoError::Message("missing role".into()))?,
+            protocol_version: required(protocol_version, "protocol_version")?,
+            role: required(role, "role")?,
         })
     }
 }
-impl JsonDeserialize for Consensus {
-    fn json_deserialize(parser: &mut json::Parser<'_>) -> Result<Self, json::Error> {
-        parse_via_fast(parser)
-    }
-}
+
 impl<'a> FastFromJson<'a> for Nexus {
     fn parse(w: &mut TapeWalker<'a>, arena: &mut Arena) -> Result<Self, NoritoError> {
-        let mut axt: Option<Axt> = None;
+        let mut axt = None;
         visit_fields(w, |w, field| {
             match field {
                 "axt" => axt = Some(Axt::parse(w, arena)?),
@@ -1638,21 +797,17 @@ impl<'a> FastFromJson<'a> for Nexus {
             Ok(())
         })?;
         Ok(Self {
-            axt: axt.ok_or_else(|| NoritoError::Message("missing axt".into()))?,
+            axt: required(axt, "axt")?,
         })
     }
 }
-impl JsonDeserialize for Nexus {
-    fn json_deserialize(parser: &mut json::Parser<'_>) -> Result<Self, json::Error> {
-        parse_via_fast(parser)
-    }
-}
+
 impl<'a> FastFromJson<'a> for Axt {
     fn parse(w: &mut TapeWalker<'a>, _arena: &mut Arena) -> Result<Self, NoritoError> {
-        let mut slot_length_ms: Option<NonZeroU64> = None;
-        let mut max_clock_skew_ms: Option<u64> = None;
-        let mut proof_cache_ttl_slots: Option<NonZeroU64> = None;
-        let mut replay_retention_slots: Option<NonZeroU64> = None;
+        let mut slot_length_ms = None;
+        let mut max_clock_skew_ms = None;
+        let mut proof_cache_ttl_slots = None;
+        let mut replay_retention_slots = None;
         visit_fields(w, |w, field| {
             match field {
                 "slot_length_ms" => slot_length_ms = NonZeroU64::new(w.parse_u64_inline()?),
@@ -1668,29 +823,21 @@ impl<'a> FastFromJson<'a> for Axt {
             Ok(())
         })?;
         Ok(Self {
-            slot_length_ms: slot_length_ms
-                .ok_or_else(|| NoritoError::Message("missing slot_length_ms".into()))?,
-            max_clock_skew_ms: max_clock_skew_ms
-                .ok_or_else(|| NoritoError::Message("missing max_clock_skew_ms".into()))?,
-            proof_cache_ttl_slots: proof_cache_ttl_slots
-                .ok_or_else(|| NoritoError::Message("missing proof_cache_ttl_slots".into()))?,
-            replay_retention_slots: replay_retention_slots
-                .ok_or_else(|| NoritoError::Message("missing replay_retention_slots".into()))?,
+            slot_length_ms: required(slot_length_ms, "slot_length_ms")?,
+            max_clock_skew_ms: required(max_clock_skew_ms, "max_clock_skew_ms")?,
+            proof_cache_ttl_slots: required(proof_cache_ttl_slots, "proof_cache_ttl_slots")?,
+            replay_retention_slots: required(replay_retention_slots, "replay_retention_slots")?,
         })
     }
 }
-impl JsonDeserialize for Axt {
-    fn json_deserialize(parser: &mut json::Parser<'_>) -> Result<Self, json::Error> {
-        parse_via_fast(parser)
-    }
-}
+
 impl<'a> FastFromJson<'a> for ConfidentialGas {
     fn parse(w: &mut TapeWalker<'a>, _arena: &mut Arena) -> Result<Self, NoritoError> {
-        let mut proof_base: Option<u64> = None;
-        let mut per_public_input: Option<u64> = None;
-        let mut per_proof_byte: Option<u64> = None;
-        let mut per_nullifier: Option<u64> = None;
-        let mut per_commitment: Option<u64> = None;
+        let mut proof_base = None;
+        let mut per_public_input = None;
+        let mut per_proof_byte = None;
+        let mut per_nullifier = None;
+        let mut per_commitment = None;
         visit_fields(w, |w, field| {
             match field {
                 "proof_base" => proof_base = Some(w.parse_u64_inline()?),
@@ -1703,24 +850,15 @@ impl<'a> FastFromJson<'a> for ConfidentialGas {
             Ok(())
         })?;
         Ok(Self {
-            proof_base: proof_base
-                .ok_or_else(|| NoritoError::Message("missing proof_base".into()))?,
-            per_public_input: per_public_input
-                .ok_or_else(|| NoritoError::Message("missing per_public_input".into()))?,
-            per_proof_byte: per_proof_byte
-                .ok_or_else(|| NoritoError::Message("missing per_proof_byte".into()))?,
-            per_nullifier: per_nullifier
-                .ok_or_else(|| NoritoError::Message("missing per_nullifier".into()))?,
-            per_commitment: per_commitment
-                .ok_or_else(|| NoritoError::Message("missing per_commitment".into()))?,
+            proof_base: required(proof_base, "proof_base")?,
+            per_public_input: required(per_public_input, "per_public_input")?,
+            per_proof_byte: required(per_proof_byte, "per_proof_byte")?,
+            per_nullifier: required(per_nullifier, "per_nullifier")?,
+            per_commitment: required(per_commitment, "per_commitment")?,
         })
     }
 }
-impl JsonDeserialize for ConfidentialGas {
-    fn json_deserialize(parser: &mut json::Parser<'_>) -> Result<Self, json::Error> {
-        parse_via_fast(parser)
-    }
-}
+
 fn parse_price_weights(
     w: &mut TapeWalker<'_>,
     arena: &mut Arena,
@@ -1738,17 +876,14 @@ fn parse_price_weights(
         Ok(())
     })?;
     Ok(ComputePriceWeights {
-        cycles_per_unit: NonZeroU64::new(
-            cycles.ok_or_else(|| NoritoError::Message("missing cycles_per_unit".into()))?,
-        )
-        .ok_or_else(|| NoritoError::Message("cycles_per_unit must be > 0".into()))?,
-        egress_bytes_per_unit: NonZeroU64::new(
-            egress.ok_or_else(|| NoritoError::Message("missing egress_bytes_per_unit".into()))?,
-        )
-        .ok_or_else(|| NoritoError::Message("egress_bytes_per_unit must be > 0".into()))?,
-        unit_label: unit_label.ok_or_else(|| NoritoError::Message("missing unit_label".into()))?,
+        cycles_per_unit: NonZeroU64::new(required(cycles, "cycles_per_unit")?)
+            .ok_or_else(|| NoritoError::Message("cycles_per_unit must be > 0".into()))?,
+        egress_bytes_per_unit: NonZeroU64::new(required(egress, "egress_bytes_per_unit")?)
+            .ok_or_else(|| NoritoError::Message("egress_bytes_per_unit must be > 0".into()))?,
+        unit_label: required(unit_label, "unit_label")?,
     })
 }
+
 fn parse_price_families(
     w: &mut TapeWalker<'_>,
     arena: &mut Arena,
@@ -1763,137 +898,125 @@ fn parse_price_families(
     })?;
     Ok(families)
 }
+
 /// Compute pricing update payload (price families + default family).
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, norito::derive::FastJsonWrite)]
 pub struct ComputePricingUpdate {
     /// Replacement price family weights (governance bounded).
+    #[norito(skip_serializing_if = "BTreeMap::is_empty")]
     pub price_families: BTreeMap<Name, ComputePriceWeights>,
     /// Optional default price family override.
+    #[norito(skip_serializing_if = "Option::is_none")]
     pub default_price_family: Option<Name>,
 }
-impl FastJsonWrite for ComputePricingUpdate {
-    fn write_json(&self, out: &mut String) {
-        out.push('{');
-        let mut first = true;
-        if !self.price_families.is_empty() {
-            first = false;
-            out.push_str("\"price_families\":{");
-            let mut iter = self.price_families.iter().peekable();
-            while let Some((name, weights)) = iter.next() {
-                out.push('"');
-                let _ = write!(out, "{name}");
-                out.push_str("\":");
-                let encoded = json::to_string(
-                    &json::to_value(weights).expect("compute price weights serialization"),
-                )
-                .expect("compute price weights serialization");
-                out.push_str(&encoded);
-                if iter.peek().is_some() {
-                    out.push(',');
-                }
-            }
-            out.push('}');
-        }
-        if let Some(default_family) = &self.default_price_family {
-            if !first {
-                out.push(',');
-            }
-            out.push_str("\"default_price_family\":\"");
-            let _ = write!(out, "{default_family}");
-            out.push('"');
-        }
-        out.push('}');
-    }
-}
+
 impl<'a> FastFromJson<'a> for ComputePricingUpdate {
     fn parse(w: &mut TapeWalker<'a>, arena: &mut Arena) -> Result<Self, NoritoError> {
-        let mut price_families = None;
-        let mut default_price_family = None;
+        let mut update = Self::default();
         visit_fields(w, |w, field| {
             match field {
-                "price_families" => price_families = Some(parse_price_families(w, arena)?),
+                "price_families" => update.price_families = parse_price_families(w, arena)?,
                 "default_price_family" => {
                     let label = w.parse_string_ref_inline(arena)?;
                     let name = Name::from_str(label.as_ref())
                         .map_err(|_| NoritoError::Message("invalid default_price_family".into()))?;
-                    default_price_family = Some(name);
+                    update.default_price_family = Some(name);
                 }
                 _ => w.skip_value()?,
             }
             Ok(())
         })?;
-        Ok(Self {
-            price_families: price_families.unwrap_or_default(),
-            default_price_family,
-        })
+        Ok(update)
     }
 }
+
 /// Subset of the configuration that clients are allowed to update.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, norito::derive::FastJsonWrite)]
 pub struct ConfigurationUpdate {
     /// Logger settings to update.
     pub logger: Logger,
     /// Optional P2P ACL update.
+    #[norito(skip_serializing_if = "Option::is_none")]
     pub network_acl: Option<NetworkAcl>,
     /// Optional network update.
+    #[norito(skip_serializing_if = "Option::is_none")]
     pub network: Option<NetworkUpdate>,
     /// Optional `SoraNet` handshake override.
+    #[norito(skip_serializing_if = "Option::is_none")]
     pub soranet_handshake: Option<SoranetHandshakeUpdate>,
     /// Optional transport configuration override.
+    #[norito(skip_serializing_if = "Option::is_none")]
     pub transport: Option<TransportUpdate>,
     /// Optional compute pricing override (governance bounded).
+    #[norito(skip_serializing_if = "Option::is_none")]
     pub compute_pricing: Option<ComputePricingUpdate>,
 }
+
 /// Partial transport update payload.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, norito::derive::FastJsonWrite)]
 pub struct TransportUpdate {
     /// Optional Norito-RPC update.
+    #[norito(skip_serializing_if = "Option::is_none")]
     pub norito_rpc: Option<NoritoRpcUpdate>,
 }
+
 /// Norito-RPC transport update payload.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, norito::derive::FastJsonWrite)]
 pub struct NoritoRpcUpdate {
     /// Optional enable toggle override.
+    #[norito(skip_serializing_if = "Option::is_none")]
     pub enabled: Option<bool>,
     /// Optional mTLS requirement flag override.
+    #[norito(skip_serializing_if = "Option::is_none")]
     pub require_mtls: Option<bool>,
     /// Optional replacement allowlist for canary access (empty vector clears the list).
+    #[norito(skip_serializing_if = "Option::is_none")]
     pub allowed_clients: Option<Vec<String>>,
     /// Optional stage label override (`disabled`, `canary`, `ga`).
+    #[norito(skip_serializing_if = "Option::is_none")]
     pub stage: Option<String>,
 }
+
 /// P2P ACL update DTO.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, norito::derive::FastJsonWrite)]
 pub struct NetworkAcl {
     /// When true, only allow peers listed in `allow_keys`.
+    #[norito(skip_serializing_if = "Option::is_none")]
     pub allowlist_only: Option<bool>,
     /// Allowlist of peer public keys.
-    pub allow_keys: Option<Vec<iroha_crypto::PublicKey>>,
+    #[norito(skip_serializing_if = "Option::is_none")]
+    pub allow_keys: Option<Vec<PublicKey>>,
     /// Denylist of peer public keys.
-    pub deny_keys: Option<Vec<iroha_crypto::PublicKey>>,
+    #[norito(skip_serializing_if = "Option::is_none")]
+    pub deny_keys: Option<Vec<PublicKey>>,
     /// CIDR allowlist.
+    #[norito(skip_serializing_if = "Option::is_none")]
     pub allow_cidrs: Option<Vec<String>>,
     /// CIDR denylist.
+    #[norito(skip_serializing_if = "Option::is_none")]
     pub deny_cidrs: Option<Vec<String>>,
 }
+
 /// Logger configuration exposed to clients.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, norito::derive::FastJsonWrite)]
 pub struct Logger {
     /// Global log level threshold.
     pub level: Level,
     /// Optional module-specific filters.
     pub filter: Option<String>,
 }
+
 /// Selected queue configuration exposed to clients.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, norito::derive::FastJsonWrite)]
 pub struct Queue {
     /// Maximum number of transactions kept in the queue.
     pub capacity: NonZero<usize>,
     /// Estimated maximum retained queue memory budget in bytes.
     pub max_retained_bytes: NonZeroU64,
 }
+
 /// Selected network configuration exposed to clients.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, norito::derive::FastJsonWrite)]
 pub struct Network {
     /// I105 chain discriminant used when encoding canonical account literals.
     pub chain_discriminant: u16,
@@ -1903,8 +1026,6 @@ pub struct Network {
     pub block_gossip_period_ms: u32,
     /// Peer gossip interval in milliseconds.
     pub peer_gossip_period_ms: u32,
-    /// Relay hop limit.
-    pub relay_ttl: u8,
     /// Peer trust decay half-life in milliseconds.
     pub trust_decay_half_life_ms: u32,
     /// Penalty applied for invalid/bad trust gossip.
@@ -1915,6 +1036,8 @@ pub struct Network {
     pub trust_min_score: i32,
     /// Whether trust gossip capability is enabled.
     pub trust_gossip: bool,
+    /// Relay hop limit.
+    pub relay_ttl: u8,
     /// Number of transactions per gossip message.
     pub transaction_gossip_size: NonZero<u32>,
     /// Transaction gossip interval in milliseconds.
@@ -1934,8 +1057,9 @@ pub struct Network {
     /// Whether peers must match the OpenSSL preview toggle during handshake.
     pub require_sm_openssl_preview_match: bool,
 }
+
 /// Client-facing view of the `SoraNet` handshake settings.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, norito::derive::FastJsonWrite)]
 pub struct SoranetHandshakeSummary {
     /// Descriptor commitment advertised by the relay (hex).
     pub descriptor_commit_hex: String,
@@ -1952,8 +1076,9 @@ pub struct SoranetHandshakeSummary {
     /// Proof-of-work admission parameters.
     pub pow: SoranetHandshakePowSummary,
 }
+
 /// Summary of the privacy telemetry configuration advertised by the relay.
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy, Default, norito::derive::FastJsonWrite)]
 pub struct SoranetPrivacySummary {
     /// Duration of each telemetry bucket in seconds.
     pub bucket_secs: u64,
@@ -1972,8 +1097,9 @@ pub struct SoranetPrivacySummary {
     /// Capacity of the in-memory privacy event buffer.
     pub event_buffer_capacity: usize,
 }
+
 /// Summary of the VPN control-plane configuration.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, norito::derive::FastJsonWrite)]
 pub struct SoranetVpnSummary {
     /// Whether the VPN surface is enabled.
     pub enabled: bool,
@@ -2014,8 +1140,9 @@ pub struct SoranetVpnSummary {
     /// DNS servers pushed to VPN clients.
     pub dns_servers: Vec<String>,
 }
+
 /// Summary of the proof-of-work admission settings.
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy, Default, norito::derive::FastJsonWrite)]
 pub struct SoranetHandshakePowSummary {
     /// Required difficulty in leading zero bits.
     pub difficulty: u8,
@@ -2032,8 +1159,9 @@ pub struct SoranetHandshakePowSummary {
     /// Mandatory Argon2 puzzle parameters.
     pub puzzle: SoranetHandshakePuzzleSummary,
 }
+
 /// Summary of the Argon2 puzzle gate.
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy, Default, norito::derive::FastJsonWrite)]
 pub struct SoranetHandshakePuzzleSummary {
     /// Memory cost in kibibytes.
     pub memory_kib: u32,
@@ -2042,6 +1170,7 @@ pub struct SoranetHandshakePuzzleSummary {
     /// Parallel lanes.
     pub lanes: u32,
 }
+
 impl<'a> FastFromJson<'a> for SoranetHandshakePuzzleSummary {
     fn parse(w: &mut TapeWalker<'a>, _arena: &mut Arena) -> Result<Self, NoritoError> {
         let mut memory_kib = None;
@@ -2049,24 +1178,9 @@ impl<'a> FastFromJson<'a> for SoranetHandshakePuzzleSummary {
         let mut lanes = None;
         visit_fields(w, |w, field| {
             match field {
-                "memory_kib" => {
-                    memory_kib = Some(
-                        u32::try_from(w.parse_u64_inline()?)
-                            .map_err(|_| NoritoError::Message("u32 overflow".into()))?,
-                    );
-                }
-                "time_cost" => {
-                    time_cost = Some(
-                        u32::try_from(w.parse_u64_inline()?)
-                            .map_err(|_| NoritoError::Message("u32 overflow".into()))?,
-                    );
-                }
-                "lanes" => {
-                    lanes = Some(
-                        u32::try_from(w.parse_u64_inline()?)
-                            .map_err(|_| NoritoError::Message("u32 overflow".into()))?,
-                    );
-                }
+                "memory_kib" => memory_kib = Some(read_u32(w)?),
+                "time_cost" => time_cost = Some(read_u32(w)?),
+                "lanes" => lanes = Some(read_u32(w)?),
                 _ => {
                     return Err(NoritoError::Message(format!(
                         "unknown field `{field}` in SoraNet handshake puzzle summary"
@@ -2076,118 +1190,47 @@ impl<'a> FastFromJson<'a> for SoranetHandshakePuzzleSummary {
             Ok(())
         })?;
         Ok(Self {
-            memory_kib: memory_kib.ok_or_else(|| {
-                NoritoError::Message(
-                    "missing memory_kib in SoraNet handshake puzzle summary".into(),
-                )
-            })?,
-            time_cost: time_cost.ok_or_else(|| {
-                NoritoError::Message("missing time_cost in SoraNet handshake puzzle summary".into())
-            })?,
-            lanes: lanes.ok_or_else(|| {
-                NoritoError::Message("missing lanes in SoraNet handshake puzzle summary".into())
-            })?,
+            memory_kib: required(memory_kib, "memory_kib in SoraNet handshake puzzle summary")?,
+            time_cost: required(time_cost, "time_cost in SoraNet handshake puzzle summary")?,
+            lanes: required(lanes, "lanes in SoraNet handshake puzzle summary")?,
         })
     }
 }
-impl JsonDeserialize for SoranetHandshakePuzzleSummary {
-    fn json_deserialize(parser: &mut json::Parser<'_>) -> Result<Self, json::Error> {
-        parse_via_fast(parser)
-    }
-}
-impl SoranetHandshakePuzzleSummary {
-    fn write_json(&self, out: &mut String) {
-        out.push('{');
-        out.push_str("\"memory_kib\":");
-        let _ = write!(out, "{}", self.memory_kib);
-        out.push(',');
-        out.push_str("\"time_cost\":");
-        let _ = write!(out, "{}", self.time_cost);
-        out.push(',');
-        out.push_str("\"lanes\":");
-        let _ = write!(out, "{}", self.lanes);
-        out.push('}');
-    }
-}
+
 /// Partial update directive for Argon2 puzzle parameters.
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy, Default, norito::derive::FastJsonWrite)]
 pub struct SoranetHandshakePuzzleUpdate {
     /// Override memory cost (KiB).
+    #[norito(skip_serializing_if = "Option::is_none")]
     pub memory_kib: Option<u32>,
     /// Override time cost (iterations).
+    #[norito(skip_serializing_if = "Option::is_none")]
     pub time_cost: Option<u32>,
     /// Override Argon2 lanes.
+    #[norito(skip_serializing_if = "Option::is_none")]
     pub lanes: Option<u32>,
 }
-impl SoranetHandshakePuzzleUpdate {
-    fn write_json(&self, out: &mut String) {
-        out.push('{');
-        let mut first = true;
-        let mut emit = |out: &mut String| {
-            if first {
-                first = false;
-            } else {
-                out.push(',');
+
+impl<'a> FastFromJson<'a> for SoranetHandshakePuzzleUpdate {
+    fn parse(w: &mut TapeWalker<'a>, _arena: &mut Arena) -> Result<Self, NoritoError> {
+        let mut update = Self::default();
+        visit_fields(w, |w, field| {
+            match field {
+                "memory_kib" => update.memory_kib = Some(read_u32(w)?),
+                "time_cost" => update.time_cost = Some(read_u32(w)?),
+                "lanes" => update.lanes = Some(read_u32(w)?),
+                _ => {
+                    return Err(NoritoError::Message(format!(
+                        "unknown field `{field}` in SoraNet handshake puzzle update"
+                    )));
+                }
             }
-        };
-        if let Some(memory) = self.memory_kib {
-            emit(out);
-            out.push_str("\"memory_kib\":");
-            let _ = write!(out, "{memory}");
-        }
-        if let Some(time) = self.time_cost {
-            emit(out);
-            out.push_str("\"time_cost\":");
-            let _ = write!(out, "{time}");
-        }
-        if let Some(lanes) = self.lanes {
-            emit(out);
-            out.push_str("\"lanes\":");
-            let _ = write!(out, "{lanes}");
-        }
-        out.push('}');
+            Ok(())
+        })?;
+        Ok(update)
     }
 }
-fn parse_soranet_puzzle_update(
-    w: &mut TapeWalker<'_>,
-) -> Result<SoranetHandshakePuzzleUpdate, NoritoError> {
-    let mut memory_kib = None;
-    let mut time_cost = None;
-    let mut lanes = None;
-    visit_fields(w, |w, field| {
-        match field {
-            "memory_kib" => {
-                memory_kib = Some(
-                    u32::try_from(w.parse_u64_inline()?)
-                        .map_err(|_| NoritoError::Message("u32 overflow".into()))?,
-                );
-            }
-            "time_cost" => {
-                time_cost = Some(
-                    u32::try_from(w.parse_u64_inline()?)
-                        .map_err(|_| NoritoError::Message("u32 overflow".into()))?,
-                );
-            }
-            "lanes" => {
-                lanes = Some(
-                    u32::try_from(w.parse_u64_inline()?)
-                        .map_err(|_| NoritoError::Message("u32 overflow".into()))?,
-                );
-            }
-            _ => {
-                return Err(NoritoError::Message(format!(
-                    "unknown field `{field}` in SoraNet handshake puzzle update"
-                )));
-            }
-        }
-        Ok(())
-    })?;
-    Ok(SoranetHandshakePuzzleUpdate {
-        memory_kib,
-        time_cost,
-        lanes,
-    })
-}
+
 /// Directive describing how to update the handshake resume hash.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ResumeHashDirective {
@@ -2196,42 +1239,75 @@ pub enum ResumeHashDirective {
     /// Set the resume hash to the provided hex string.
     Set(String),
 }
+
+impl FastJsonWrite for ResumeHashDirective {
+    fn write_json(&self, out: &mut String) {
+        json::write_json_unbounded(self, out);
+    }
+
+    fn write_json_to(
+        &self,
+        out: &mut dyn json::JsonWriteSink,
+    ) -> Result<(), json::BoundedJsonError> {
+        match self {
+            Self::Clear => out.push_str("null"),
+            Self::Set(text) => text.write_json_to(out),
+        }
+    }
+}
+
 /// Partial update DTO for the `SoraNet` handshake settings.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, norito::derive::FastJsonWrite)]
 pub struct SoranetHandshakeUpdate {
     /// Optional descriptor commitment override (hex).
+    #[norito(skip_serializing_if = "Option::is_none")]
     pub descriptor_commit_hex: Option<String>,
     /// Optional client capabilities override (hex).
+    #[norito(skip_serializing_if = "Option::is_none")]
     pub client_capabilities_hex: Option<String>,
     /// Optional relay capabilities override (hex).
+    #[norito(skip_serializing_if = "Option::is_none")]
     pub relay_capabilities_hex: Option<String>,
     /// Optional ML-KEM identifier override.
+    #[norito(skip_serializing_if = "Option::is_none")]
     pub kem_id: Option<u8>,
     /// Optional signature suite identifier override.
+    #[norito(skip_serializing_if = "Option::is_none")]
     pub sig_id: Option<u8>,
     /// Resume hash directive. `None` leaves the current value unchanged.
+    #[norito(skip_serializing_if = "Option::is_none")]
     pub resume_hash_hex: Option<ResumeHashDirective>,
     /// Optional `PoW` override.
+    #[norito(skip_serializing_if = "Option::is_none")]
     pub pow: Option<SoranetHandshakePowUpdate>,
 }
+
 /// Partial update DTO for `PoW` admission configuration.
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy, Default, norito::derive::FastJsonWrite)]
 pub struct SoranetHandshakePowUpdate {
     /// Override difficulty.
+    #[norito(skip_serializing_if = "Option::is_none")]
     pub difficulty: Option<u8>,
     /// Override future skew.
+    #[norito(skip_serializing_if = "Option::is_none")]
     pub max_future_skew_secs: Option<u64>,
     /// Override minimum ticket TTL.
+    #[norito(skip_serializing_if = "Option::is_none")]
     pub min_ticket_ttl_secs: Option<u64>,
     /// Override ticket TTL.
+    #[norito(skip_serializing_if = "Option::is_none")]
     pub ticket_ttl_secs: Option<u64>,
     /// Request a local Argon2 mint-capacity change (requires restart).
+    #[norito(skip_serializing_if = "Option::is_none")]
     pub outbound_mint_capacity: Option<usize>,
     /// Request a remote Argon2 verify-capacity change (requires restart).
+    #[norito(skip_serializing_if = "Option::is_none")]
     pub inbound_verify_capacity: Option<usize>,
     /// Override puzzle parameters.
+    #[norito(skip_serializing_if = "Option::is_none")]
     pub puzzle: Option<SoranetHandshakePuzzleUpdate>,
 }
+
 impl<'a> FastFromJson<'a> for SoranetHandshakePowSummary {
     fn parse(w: &mut TapeWalker<'a>, arena: &mut Arena) -> Result<Self, NoritoError> {
         let mut difficulty = None;
@@ -2243,27 +1319,12 @@ impl<'a> FastFromJson<'a> for SoranetHandshakePowSummary {
         let mut puzzle = None;
         visit_fields(w, |w, field| {
             match field {
-                "difficulty" => {
-                    difficulty = Some(
-                        u8::try_from(w.parse_u64_inline()?)
-                            .map_err(|_| NoritoError::Message("u8 overflow".into()))?,
-                    );
-                }
+                "difficulty" => difficulty = Some(read_u8(w)?),
                 "max_future_skew_secs" => max_future_skew = Some(w.parse_u64_inline()?),
                 "min_ticket_ttl_secs" => min_ticket_ttl = Some(w.parse_u64_inline()?),
                 "ticket_ttl_secs" => ticket_ttl = Some(w.parse_u64_inline()?),
-                "outbound_mint_capacity" => {
-                    outbound_mint_capacity = Some(
-                        usize::try_from(w.parse_u64_inline()?)
-                            .map_err(|_| NoritoError::Message("usize overflow".into()))?,
-                    );
-                }
-                "inbound_verify_capacity" => {
-                    inbound_verify_capacity = Some(
-                        usize::try_from(w.parse_u64_inline()?)
-                            .map_err(|_| NoritoError::Message("usize overflow".into()))?,
-                    );
-                }
+                "outbound_mint_capacity" => outbound_mint_capacity = Some(read_usize(w)?),
+                "inbound_verify_capacity" => inbound_verify_capacity = Some(read_usize(w)?),
                 "puzzle" => puzzle = Some(SoranetHandshakePuzzleSummary::parse(w, arena)?),
                 _ => {
                     return Err(NoritoError::Message(format!(
@@ -2274,79 +1335,46 @@ impl<'a> FastFromJson<'a> for SoranetHandshakePowSummary {
             Ok(())
         })?;
         Ok(Self {
-            difficulty: difficulty.ok_or_else(|| {
-                NoritoError::Message("missing difficulty in SoraNet handshake PoW summary".into())
-            })?,
-            max_future_skew_secs: max_future_skew.ok_or_else(|| {
-                NoritoError::Message(
-                    "missing max_future_skew_secs in SoraNet handshake PoW summary".into(),
-                )
-            })?,
-            min_ticket_ttl_secs: min_ticket_ttl.ok_or_else(|| {
-                NoritoError::Message(
-                    "missing min_ticket_ttl_secs in SoraNet handshake PoW summary".into(),
-                )
-            })?,
-            ticket_ttl_secs: ticket_ttl.ok_or_else(|| {
-                NoritoError::Message(
-                    "missing ticket_ttl_secs in SoraNet handshake PoW summary".into(),
-                )
-            })?,
-            outbound_mint_capacity: outbound_mint_capacity.ok_or_else(|| {
-                NoritoError::Message(
-                    "missing outbound_mint_capacity in SoraNet handshake PoW summary".into(),
-                )
-            })?,
-            inbound_verify_capacity: inbound_verify_capacity.ok_or_else(|| {
-                NoritoError::Message(
-                    "missing inbound_verify_capacity in SoraNet handshake PoW summary".into(),
-                )
-            })?,
+            difficulty: required(difficulty, "difficulty in SoraNet handshake PoW summary")?,
+            max_future_skew_secs: required(
+                max_future_skew,
+                "max_future_skew_secs in SoraNet handshake PoW summary",
+            )?,
+            min_ticket_ttl_secs: required(
+                min_ticket_ttl,
+                "min_ticket_ttl_secs in SoraNet handshake PoW summary",
+            )?,
+            ticket_ttl_secs: required(
+                ticket_ttl,
+                "ticket_ttl_secs in SoraNet handshake PoW summary",
+            )?,
+            outbound_mint_capacity: required(
+                outbound_mint_capacity,
+                "outbound_mint_capacity in SoraNet handshake PoW summary",
+            )?,
+            inbound_verify_capacity: required(
+                inbound_verify_capacity,
+                "inbound_verify_capacity in SoraNet handshake PoW summary",
+            )?,
             puzzle: puzzle.ok_or_else(|| {
                 NoritoError::Message("missing puzzle: mandatory SoraNet puzzle summary".into())
             })?,
         })
     }
 }
-impl JsonDeserialize for SoranetHandshakePowSummary {
-    fn json_deserialize(parser: &mut json::Parser<'_>) -> Result<Self, json::Error> {
-        parse_via_fast(parser)
-    }
-}
+
 impl<'a> FastFromJson<'a> for SoranetHandshakePowUpdate {
     fn parse(w: &mut TapeWalker<'a>, arena: &mut Arena) -> Result<Self, NoritoError> {
-        let _ = arena;
-        let mut difficulty = None;
-        let mut max_future_skew = None;
-        let mut min_ticket_ttl = None;
-        let mut ticket_ttl = None;
-        let mut outbound_mint_capacity = None;
-        let mut inbound_verify_capacity = None;
-        let mut puzzle = None;
+        let mut update = Self::default();
         visit_fields(w, |w, field| {
             match field {
-                "difficulty" => {
-                    difficulty = Some(
-                        u8::try_from(w.parse_u64_inline()?)
-                            .map_err(|_| NoritoError::Message("u8 overflow".into()))?,
-                    );
-                }
-                "max_future_skew_secs" => max_future_skew = Some(w.parse_u64_inline()?),
-                "min_ticket_ttl_secs" => min_ticket_ttl = Some(w.parse_u64_inline()?),
-                "ticket_ttl_secs" => ticket_ttl = Some(w.parse_u64_inline()?),
-                "outbound_mint_capacity" => {
-                    outbound_mint_capacity = Some(
-                        usize::try_from(w.parse_u64_inline()?)
-                            .map_err(|_| NoritoError::Message("usize overflow".into()))?,
-                    );
-                }
-                "inbound_verify_capacity" => {
-                    inbound_verify_capacity = Some(
-                        usize::try_from(w.parse_u64_inline()?)
-                            .map_err(|_| NoritoError::Message("usize overflow".into()))?,
-                    );
-                }
-                "puzzle" => puzzle = Some(parse_soranet_puzzle_update(w)?),
+                "difficulty" => update.difficulty = Some(read_u8(w)?),
+                "max_future_skew_secs" => update.max_future_skew_secs = Some(w.parse_u64_inline()?),
+                "min_ticket_ttl_secs" => update.min_ticket_ttl_secs = Some(w.parse_u64_inline()?),
+                "ticket_ttl_secs" => update.ticket_ttl_secs = Some(w.parse_u64_inline()?),
+                "outbound_mint_capacity" => update.outbound_mint_capacity = Some(read_usize(w)?),
+                "inbound_verify_capacity" => update.inbound_verify_capacity = Some(read_usize(w)?),
+                "puzzle" => update.puzzle = Some(SoranetHandshakePuzzleUpdate::parse(w, arena)?),
                 _ => {
                     return Err(NoritoError::Message(format!(
                         "unknown field `{field}` in SoraNet handshake PoW update"
@@ -2355,35 +1383,53 @@ impl<'a> FastFromJson<'a> for SoranetHandshakePowUpdate {
             }
             Ok(())
         })?;
-        Ok(Self {
-            difficulty,
-            max_future_skew_secs: max_future_skew,
-            min_ticket_ttl_secs: min_ticket_ttl,
-            ticket_ttl_secs: ticket_ttl,
-            outbound_mint_capacity,
-            inbound_verify_capacity,
-            puzzle,
-        })
+        Ok(update)
     }
 }
-impl JsonDeserialize for SoranetHandshakePowUpdate {
-    fn json_deserialize(parser: &mut json::Parser<'_>) -> Result<Self, json::Error> {
-        parse_via_fast(parser)
-    }
-}
-impl JsonDeserialize for SoranetHandshakePuzzleUpdate {
-    fn json_deserialize(parser: &mut json::Parser<'_>) -> Result<Self, json::Error> {
-        parse_exact_value_via_tape(parser, |walker, _arena| parse_soranet_puzzle_update(walker))
-    }
-}
+
 impl<'a> FastFromJson<'a> for SoranetHandshakeUpdate {
+    fn parse(w: &mut TapeWalker<'a>, arena: &mut Arena) -> Result<Self, NoritoError> {
+        let mut update = Self::default();
+        visit_fields(w, |w, field| {
+            match field {
+                "descriptor_commit_hex" => {
+                    update.descriptor_commit_hex =
+                        Some(w.parse_string_ref_inline(arena)?.to_string());
+                }
+                "client_capabilities_hex" => {
+                    update.client_capabilities_hex =
+                        Some(w.parse_string_ref_inline(arena)?.to_string());
+                }
+                "relay_capabilities_hex" => {
+                    update.relay_capabilities_hex =
+                        Some(w.parse_string_ref_inline(arena)?.to_string());
+                }
+                "kem_id" => update.kem_id = Some(read_u8(w)?),
+                "sig_id" => update.sig_id = Some(read_u8(w)?),
+                "resume_hash_hex" => {
+                    update.resume_hash_hex = Some(if w.try_consume_null()? {
+                        ResumeHashDirective::Clear
+                    } else {
+                        ResumeHashDirective::Set(w.parse_string_ref_inline(arena)?.to_string())
+                    });
+                }
+                "pow" => update.pow = Some(SoranetHandshakePowUpdate::parse(w, arena)?),
+                _ => w.skip_value()?,
+            }
+            Ok(())
+        })?;
+        Ok(update)
+    }
+}
+
+impl<'a> FastFromJson<'a> for SoranetHandshakeSummary {
     fn parse(w: &mut TapeWalker<'a>, arena: &mut Arena) -> Result<Self, NoritoError> {
         let mut descriptor_commit_hex = None;
         let mut client_capabilities_hex = None;
         let mut relay_capabilities_hex = None;
         let mut kem_id = None;
         let mut sig_id = None;
-        let mut resume_hash_hex: Option<ResumeHashDirective> = None;
+        let mut resume_hash_hex = None;
         let mut pow = None;
         visit_fields(w, |w, field| {
             match field {
@@ -2396,79 +1442,8 @@ impl<'a> FastFromJson<'a> for SoranetHandshakeUpdate {
                 "relay_capabilities_hex" => {
                     relay_capabilities_hex = Some(w.parse_string_ref_inline(arena)?.to_string());
                 }
-                "kem_id" => {
-                    kem_id = Some(
-                        u8::try_from(w.parse_u64_inline()?)
-                            .map_err(|_| NoritoError::Message("u8 overflow".into()))?,
-                    );
-                }
-                "sig_id" => {
-                    sig_id = Some(
-                        u8::try_from(w.parse_u64_inline()?)
-                            .map_err(|_| NoritoError::Message("u8 overflow".into()))?,
-                    );
-                }
-                "resume_hash_hex" => {
-                    if w.try_consume_null()? {
-                        resume_hash_hex = Some(ResumeHashDirective::Clear);
-                    } else {
-                        let value = w.parse_string_ref_inline(arena)?.to_string();
-                        resume_hash_hex = Some(ResumeHashDirective::Set(value));
-                    }
-                }
-                "pow" => pow = Some(SoranetHandshakePowUpdate::parse(w, arena)?),
-                _ => w.skip_value()?,
-            }
-            Ok(())
-        })?;
-        Ok(Self {
-            descriptor_commit_hex,
-            client_capabilities_hex,
-            relay_capabilities_hex,
-            kem_id,
-            sig_id,
-            resume_hash_hex,
-            pow,
-        })
-    }
-}
-impl JsonDeserialize for SoranetHandshakeUpdate {
-    fn json_deserialize(parser: &mut json::Parser<'_>) -> Result<Self, json::Error> {
-        parse_via_fast(parser)
-    }
-}
-impl<'a> FastFromJson<'a> for SoranetHandshakeSummary {
-    fn parse(w: &mut TapeWalker<'a>, arena: &mut Arena) -> Result<Self, NoritoError> {
-        let mut descriptor_commit_hex: Option<String> = None;
-        let mut client_capabilities_hex: Option<String> = None;
-        let mut relay_capabilities_hex: Option<String> = None;
-        let mut kem_id: Option<u8> = None;
-        let mut sig_id: Option<u8> = None;
-        let mut resume_hash_hex: Option<String> = None;
-        let mut pow = None;
-        visit_fields(w, |w, field| {
-            match field {
-                "descriptor_commit_hex" => {
-                    descriptor_commit_hex = Some(w.parse_string_ref_inline(arena)?.to_string());
-                }
-                "client_capabilities_hex" => {
-                    client_capabilities_hex = Some(w.parse_string_ref_inline(arena)?.to_string());
-                }
-                "relay_capabilities_hex" => {
-                    relay_capabilities_hex = Some(w.parse_string_ref_inline(arena)?.to_string());
-                }
-                "kem_id" => {
-                    kem_id = Some(
-                        u8::try_from(w.parse_u64_inline()?)
-                            .map_err(|_| NoritoError::Message("u8 overflow".into()))?,
-                    );
-                }
-                "sig_id" => {
-                    sig_id = Some(
-                        u8::try_from(w.parse_u64_inline()?)
-                            .map_err(|_| NoritoError::Message("u8 overflow".into()))?,
-                    );
-                }
+                "kem_id" => kem_id = Some(read_u8(w)?),
+                "sig_id" => sig_id = Some(read_u8(w)?),
                 "resume_hash_hex" => {
                     if w.try_consume_null()? {
                         resume_hash_hex = None;
@@ -2483,39 +1458,29 @@ impl<'a> FastFromJson<'a> for SoranetHandshakeSummary {
             Ok(())
         })?;
         Ok(Self {
-            descriptor_commit_hex: descriptor_commit_hex.ok_or_else(|| {
-                NoritoError::Message(
-                    "missing descriptor_commit_hex in SoraNet handshake summary".into(),
-                )
-            })?,
-            client_capabilities_hex: client_capabilities_hex.ok_or_else(|| {
-                NoritoError::Message(
-                    "missing client_capabilities_hex in SoraNet handshake summary".into(),
-                )
-            })?,
-            relay_capabilities_hex: relay_capabilities_hex.ok_or_else(|| {
-                NoritoError::Message(
-                    "missing relay_capabilities_hex in SoraNet handshake summary".into(),
-                )
-            })?,
-            kem_id: kem_id.ok_or_else(|| {
-                NoritoError::Message("missing kem_id in SoraNet handshake summary".into())
-            })?,
-            sig_id: sig_id.ok_or_else(|| {
-                NoritoError::Message("missing sig_id in SoraNet handshake summary".into())
-            })?,
+            descriptor_commit_hex: required(
+                descriptor_commit_hex,
+                "descriptor_commit_hex in SoraNet handshake summary",
+            )?,
+            client_capabilities_hex: required(
+                client_capabilities_hex,
+                "client_capabilities_hex in SoraNet handshake summary",
+            )?,
+            relay_capabilities_hex: required(
+                relay_capabilities_hex,
+                "relay_capabilities_hex in SoraNet handshake summary",
+            )?,
+            kem_id: required(kem_id, "kem_id in SoraNet handshake summary")?,
+            sig_id: required(sig_id, "sig_id in SoraNet handshake summary")?,
             resume_hash_hex,
-            pow: pow.ok_or_else(|| {
-                NoritoError::Message("missing pow in SoraNet handshake summary".into())
-            })?,
+            pow: required(pow, "pow in SoraNet handshake summary")?,
         })
     }
 }
-impl JsonDeserialize for SoranetHandshakeSummary {
-    fn json_deserialize(parser: &mut json::Parser<'_>) -> Result<Self, json::Error> {
-        parse_via_fast(parser)
-    }
-}
+
+#[cfg(test)]
+mod writer_tests;
+
 #[cfg(test)]
 mod test {
     use super::*;
@@ -2734,6 +1699,60 @@ mod test {
             );
         }
     }
+
+    #[test]
+    fn network_reports_overflow_before_missing_fields() {
+        for (input, reason) in [
+            (r#"{"relay_ttl":256}"#, "u8 overflow"),
+            (r#"{"chain_discriminant":65536}"#, "u16 overflow"),
+            (r#"{"block_gossip_period_ms":4294967296}"#, "u32 overflow"),
+            (r#"{"trust_min_score":-2147483649}"#, "i32 overflow"),
+            (r#"{"trust_penalty_bad_gossip":2147483648}"#, "i32 overflow"),
+        ] {
+            let error = json::from_json::<Network>(input).unwrap_err();
+            assert!(error.to_string().contains(reason), "{input} gave {error}");
+        }
+    }
+
+    #[test]
+    fn network_accepts_integer_limits_but_requires_nonzero_gossip_sizes() {
+        let snapshot: Configuration =
+            json::from_json(include_str!("../../../fixtures/torii/configuration.json")).unwrap();
+        let mut network = snapshot.network;
+        network.chain_discriminant = u16::MAX;
+        network.block_gossip_period_ms = u32::MAX;
+        network.trust_min_score = i32::MIN;
+        network.relay_ttl = u8::MAX;
+        let encoded = json::to_json(&network).unwrap();
+        let decoded: Network = json::from_json_fast(&encoded).unwrap();
+        assert_eq!(json::to_json(&decoded).unwrap(), encoded);
+
+        let mut value = json::to_value(&network).unwrap();
+        value
+            .as_object_mut()
+            .unwrap()
+            .insert("block_gossip_size".into(), json::Value::from(0_u32));
+        let error = json::from_json::<Network>(&json::to_json(&value).unwrap()).unwrap_err();
+        assert!(error.to_string().contains("missing block_gossip_size"));
+    }
+
+    #[test]
+    fn acl_key_lists_validate_each_key_and_preserve_empty_lists() {
+        let snapshot: Configuration =
+            json::from_json(include_str!("../../../fixtures/torii/configuration.json")).unwrap();
+        let key = json::to_json(&snapshot.public_key).unwrap();
+        for (field, other) in [("allow_keys", "deny_keys"), ("deny_keys", "allow_keys")] {
+            let input = format!(r#"{{"{field}":[{key}],"{other}":[]}}"#);
+            let acl: NetworkAcl = json::from_json_fast(&input).unwrap();
+            let encoded = json::to_json(&acl).unwrap();
+            assert!(encoded.contains(&format!(r#""{field}":[{key}]"#)));
+            assert!(encoded.contains(&format!(r#""{other}":[]"#)));
+            let invalid = format!(r#"{{"{field}":[{key},"invalid"]}}"#);
+            let error = json::from_json::<NetworkAcl>(&invalid).unwrap_err();
+            assert!(error.to_string().contains("invalid public key"));
+        }
+    }
+
     #[test]
     fn vpn_snapshot_requires_every_field() {
         let vpn = snapshot_value()
@@ -2817,6 +1836,11 @@ mod test {
         }
         for label in ["CORE", "home ", "default", ""] {
             assert_eq!(LaneProfile::parse_label(label), None);
+            let wire = format!(
+                r#"{{"logger":{{"level":"INFO"}},"network":{{"lane_profile":"{label}"}}}}"#
+            );
+            let error = json::from_json::<ConfigurationUpdate>(&wire).unwrap_err();
+            assert!(error.to_string().contains("lane_profile must be exactly"));
         }
     }
     #[test]
@@ -3046,7 +2070,7 @@ mod test {
         ));
     }
     #[test]
-    fn puzzle_update_custom_parser_rejects_globally_overdeep_documents() {
+    fn puzzle_update_rejects_globally_overdeep_documents() {
         let wrappers = norito::json::MAX_JSON_VALUE_NESTING_DEPTH - 1;
         let nested = format!("{}null{}", "[".repeat(wrappers), "]".repeat(wrappers));
         let payload = format!(r#"{{"unknown":{nested}}}"#);

@@ -73,7 +73,8 @@ public final class HttpClientTransportSubmissionContractTests {
     final ToriiCanonicalRequestAuth auth =
         new ToriiCanonicalRequestAuth(
             "alice@universal", message -> Arrays.copyOf(message, 64), 1_717_171_717_000L,
-            "canonical-one-shot-nonce");
+            "canonical-one-shot-nonce",
+            org.hyperledger.iroha.android.testing.TestEd25519Keys.publicKey(0x01));
     for (final int status : new int[] {307, 308, 503}) {
       assertCanonicalAliasFailsOnce(auth, OutcomeExecutor.forStatus(status));
     }
@@ -109,7 +110,7 @@ public final class HttpClientTransportSubmissionContractTests {
   static TransportResponse compatibleCapabilitiesResponse() {
     return new TransportResponse(
         200,
-        ("{\"data_model_version\":4,"
+        ("{\"data_model_version\":5,"
                 + "\"signed_transaction_schema_hash_hex\":"
                 + "\"7ab5ff9c572efb316deac478f19209c5\"}")
             .getBytes(StandardCharsets.UTF_8),

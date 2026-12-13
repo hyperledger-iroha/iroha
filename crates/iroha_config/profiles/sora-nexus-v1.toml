@@ -76,8 +76,8 @@ max_pending_unbonds_per_share = 8
 unbonding_delay_ms = 1814400000
 max_slash_bps = 10000
 stake_asset_id = "6TEAJqbb8oEPmLncoNiMRbLEK6tw"
-stake_escrow_account_id = "testuﾛ1PgwﾋWｦﾆﾏﾎ4ﾏjｹ2ghﾇKVｾﾓﾐﾍｵﾑVﾔｦEｼGﾐｶﾌSｽﾋﾕｸBS35S9"
-slash_sink_account_id = "testuﾛ1PgwﾋWｦﾆﾏﾎ4ﾏjｹ2ghﾇKVｾﾓﾐﾍｵﾑVﾔｦEｼGﾐｶﾌSｽﾋﾕｸBS35S9"
+stake_escrow_account_id = "test2FANｻｶ3Dﾓﾚﾘﾂﾅ4cBzﾏ4ｾヱQﾍﾏﾀﾀcgﾀrwGﾊ6ｱﾊsEｱpｺPｲUsﾔｷﾆｷdﾐuTｼﾚMﾎKﾏﾏY1VV2X"
+slash_sink_account_id = "test2FANｻｶ3Dﾓﾚﾘﾂﾅ4cBzﾏ4ｾヱQﾍﾏﾀﾀcgﾀrwGﾊ6ｱﾊsEｱpｺPｲUsﾔｷﾆｷdﾐuTｼﾚMﾎKﾏﾏY1VV2X"
 
 [genesis_recipe.root_fees]
 fee_asset_id = "6TEAJqbb8oEPmLncoNiMRbLEK6tw"
@@ -85,8 +85,8 @@ base_fee = "0"
 per_byte_fee = "0"
 per_instruction_fee = "0.001"
 per_gas_unit_fee = "0.00005"
-fee_sink_account_id = "testuﾛ1PgwﾋWｦﾆﾏﾎ4ﾏjｹ2ghﾇKVｾﾓﾐﾍｵﾑVﾔｦEｼGﾐｶﾌSｽﾋﾕｸBS35S9"
-sponsor_vault_custody_account_id = "testuﾛ1PgwﾋWｦﾆﾏﾎ4ﾏjｹ2ghﾇKVｾﾓﾐﾍｵﾑVﾔｦEｼGﾐｶﾌSｽﾋﾕｸBS35S9"
+fee_sink_account_id = "test2FANｻｶ3Dﾓﾚﾘﾂﾅ4cBzﾏ4ｾヱQﾍﾏﾀﾀcgﾀrwGﾊ6ｱﾊsEｱpｺPｲUsﾔｷﾆｷdﾐuTｼﾚMﾎKﾏﾏY1VV2X"
+sponsor_vault_custody_account_id = "test2FANｻｶ3Dﾓﾚﾘﾂﾅ4cBzﾏ4ｾヱQﾍﾏﾀﾀcgﾀrwGﾊ6ｱﾊsEｱpｺPｲUsﾔｷﾆｷdﾐuTｼﾚMﾎKﾏﾏY1VV2X"
 successful_claim_fee_exempt_authorities = []
 
 # Baseline catalog: core system lanes plus the public `nexus` lane.
@@ -136,19 +136,17 @@ lane = 2
 dataspace = "universal"
 matcher = { instruction = "smartcontract::deploy", description = "Route contract deployments to the zk lane for proof tracking" }
 
-# Governance accounts. Each role is its own keyless account,
-# `iroha_config::profile::keyless_role_account` (`derive_non_signing_ed25519_public_key(
-# "iroha:config:profile:keyless-role:v1", ["sora-nexus-v1", "<configuration key>"])`), so no key
-# can sign for the escrows, the viral pools or the SoraFS pin-fee treasury. The code defaults (and
-# Kagami's Taira) name the published sample key instead.
+# The profile ID and configuration key determine each protocol commitment
+# through iroha_config::profile::keyless_role_account. These accounts have
+# no signing keys.
 # TODO(P2): the genesis builder registers these accounts.
 [static.gov]
-citizenship_escrow_account = "testuﾛ1NﾆoｷｱRｷヰufｲ8Sヰﾙmﾛ3ｦyKg3wﾓekQUDrmﾒﾆTｱｵmｹ551654"
-bond_escrow_account = "testuﾛ1P3ｹghDXﾉqヰgﾊ1ﾌBXcNXヰd5ﾗPcXｺﾆY9ﾅﾚVｽﾈﾎﾁUa6BXFER"
-slash_receiver_account = "testuﾛ1PuUHKFﾔEqpKﾇcｲﾍﾈsﾂﾍﾄｱﾕﾍvpY7c1GLAｽﾏﾗ3ｾﾃﾆV6HMWD"
-viral_incentive_pool_account = "testuﾛ1PknｦﾚzoｱDNMtﾐUyDｻｷﾁrﾚﾜｾvMnEﾇｿGﾅaｶﾊｷcJｸQ17UUCP"
-viral_escrow_account = "testuﾛ1QFﾌ2LGﾒMｽﾜEﾑ2mﾚｽｦ1zfgWﾔﾊu4WｿﾚcHｻbcﾈyｴﾅﾋUXB6RE"
-sorafs_pin_fee_treasury_account = "testuﾛ1Pﾋ7ﾋd3ﾎｦdﾛﾈｦﾆPFJﾆKﾉL2FXhﾉｵhﾘzﾑヰﾚ9ﾋﾕGﾑEﾂDNYQ2X"
+citizenship_escrow_account = "test2F9ｸﾀｴ3ｦQヱb24AAｶｴｷtNﾍｽVｺｦﾁsﾚCqPｷzwﾃzMTｸヱUiﾔﾓｹdﾆNEmAfTkYﾉﾀｺﾙJ9UV6HW"
+bond_escrow_account = "test2FAgZﾖYWﾂWWﾏkｹ61FｴｿdｦｻmXiﾚｽLrｶpGﾔﾈDM3ﾌﾔLｿﾎnD4ckkﾍｹｻmﾈ3iSJ47ﾐMY1QKC"
+slash_receiver_account = "test2F9cKｹjｽｵｵﾘJﾃヱr6ｴdsﾌﾁｵHhｦｷｱﾌft2KXｳﾁﾚvｴFbAｹWnｷ5bﾓｦKﾋBgafPSﾃﾆﾋLT1YKG"
+viral_incentive_pool_account = "test2F9z59ヱﾈﾒrﾒｴYｸMｷNzvﾖｲZｦfﾜnﾍT3mヰ6QAnUvSpZﾇsﾏvJﾑkhﾎMﾄﾜtｹ5ngMAﾑ94A46P"
+viral_escrow_account = "test2FAﾇGﾂZﾒzxﾓﾓH3ﾚﾜｳｽｳ6uRtfyﾗgYﾌJ4ﾌaWｴeﾒｦ8BｱB5yｶﾃﾄｶｶwCmrﾉ9ヰｴﾀﾂiD3SVEY"
+sorafs_pin_fee_treasury_account = "test2FAﾍﾉmYKヱcVｦﾈヰcｦﾗヰﾔraﾏ6iｷsﾓJﾋｾLｸﾏﾀDbﾘｸヱﾎm8kﾂｾijDﾐGﾎNﾊﾗ5ﾒﾉﾐAC99EVXH"
 
 [static.gov.sorafs_telemetry]
 submitters = []
@@ -205,7 +203,7 @@ consensus_ingress_critical_bytes_burst = 536870912
 # The disabled VPN profile still parses its operator account: a keyless role account
 # (`keyless_role_account`), never the published sample key.
 [policy.network.soranet_vpn]
-operator_account_id = "testuﾛ1Nﾊｳ2p6ﾉｺﾋﾐNﾛzwB2CﾓﾉeﾚYﾆﾚ4AHﾏpDﾛﾄ3vEｷyﾊAM8GP1H"
+operator_account_id = "test2FAﾍﾐﾘEｱhkkﾗ87A4ﾗｷｶb1rZｹtｽｷFWﾜTﾂヰY95cniFﾌﾁW7ﾓczYoｷｳﾆｹﾇﾅfeｳApLQG99T"
 
 # Public ingress: finite per-IP, per-authority and per-origin budgets, no loopback bypass.
 # Rate and burst budgets inherit the canonical Torii defaults.

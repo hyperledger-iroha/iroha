@@ -16,7 +16,7 @@ use crate::{
     nexus::{FeeDebitSource, PublicLaneValidatorRecord},
 };
 use core::{fmt, num::NonZeroU64};
-use iroha_allocation::{AllocationBudget, AllocationRefusal};
+use iroha_allocation::{AllocationBudget, AllocationRefusal, AllocationReservation};
 use iroha_crypto::{Hash, HashOf};
 use iroha_model_base::{
     peer::PeerId,
@@ -24,8 +24,9 @@ use iroha_model_base::{
 };
 use iroha_primitives::numeric::{Numeric, Quantity};
 use iroha_schema::IntoSchema;
-use iroha_sumeragi::message::{CodecError, Evidence as NativeEvidence};
+use iroha_sumeragi::message::{self as native, CodecError, Evidence as NativeEvidence};
 use norito::codec::{Decode, DecodeAll, Encode};
+use norito::core::PayloadRef;
 use std::{alloc::Layout, string::String, vec::Vec};
 mod context_json;
 /// Canonical genesis/handshake fingerprint projection.
@@ -69,8 +70,8 @@ pub const MAX_EXECUTED_BLOCK_WIRE_BYTES: u64 = 256 * 1024 * 1024;
 /// Keeping the bytes here lets configuration-independent genesis builders emit
 /// a valid signed template without introducing a data-model/config cycle.
 pub const RECOMMENDED_NEXUS_AMX_CONTEXT_HASH: [u8; 32] = [
-    231, 161, 166, 216, 153, 187, 211, 62, 70, 14, 8, 105, 153, 41, 123, 52, 236, 134, 0, 253, 43,
-    129, 43, 198, 55, 143, 49, 67, 65, 188, 225, 47,
+    219, 169, 225, 70, 208, 82, 201, 12, 160, 109, 0, 174, 208, 58, 86, 51, 138, 66, 190, 128, 175,
+    60, 249, 158, 107, 35, 63, 89, 76, 57, 209, 51,
 ];
 /// Canonical V1 boot execution-policy identity emitted by the recommended genesis template.
 ///
@@ -368,7 +369,7 @@ pub struct Evidence {
     pub native: Vec<u8>,
 }
 
-/// Native evidence syntax or original pair-comparison allocation failure.
+/// Native evidence syntax or original comparison or output allocation failure.
 #[derive(Debug, thiserror::Error)]
 pub enum EvidenceFrameError {
     /// Original protocol, decoder or physical allocator verdict.
@@ -379,39 +380,130 @@ pub enum EvidenceFrameError {
     Admission(#[from] AllocationRefusal),
 }
 
+/// One canonical observation in the exact allocation admitted by its original pool.
+/// The bounded writer drops the bytes before returning their reservation.
+pub struct FundedEvidenceFrame {
+    wire: norito::core::BoundedFrame<AllocationReservation>,
+    pool: AllocationBudget,
+}
+impl FundedEvidenceFrame {
+    /// Borrow the original immutable V1 frame.
+    #[must_use]
+    pub fn as_slice(&self) -> &[u8] {
+        self.wire.as_slice()
+    }
+
+    /// Whether this frame was written under this exact allocation authority.
+    #[must_use]
+    pub fn belongs_to(&self, pool: &AllocationBudget) -> bool {
+        self.pool.same_pool(pool)
+    }
+}
+impl fmt::Debug for FundedEvidenceFrame {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("FundedEvidenceFrame")
+            .field("bytes", &self.as_slice().len())
+            .finish_non_exhaustive()
+    }
+}
+
+// This write-only projection keeps the native variant and field order. Borrow the
+// boxes themselves so Norito still emits their nested length prefixes. Swapping
+// two references never copies proposal graphs, timeout certificates or bitmaps.
+#[derive(norito::SerializePayload)]
+enum OrderedEvidence<'a> {
+    ProposalEquivocation(PayloadRef<'a, Box<native::Proposal>>, PayloadRef<'a, Box<native::Proposal>>),
+    VoteEquivocation(PayloadRef<'a, native::Vote>, PayloadRef<'a, native::Vote>),
+    TimeoutEquivocation(PayloadRef<'a, Box<native::TimeoutVote>>, PayloadRef<'a, Box<native::TimeoutVote>>),
+    InvalidProposal {
+        proposal: PayloadRef<'a, Box<native::Proposal>>,
+        defect: PayloadRef<'a, native::Defect>,
+    },
+    ConflictingCertificates(PayloadRef<'a, native::Qc>, PayloadRef<'a, native::Qc>),
+}
+const _: () = assert!(
+    core::mem::align_of::<OrderedEvidence<'static>>() == core::mem::align_of::<NativeEvidence>()
+);
+impl norito::NoritoSchema for OrderedEvidence<'_> {
+    fn nominal_name() -> String {
+        NativeEvidence::nominal_name()
+    }
+    fn static_nominal_name() -> Option<&'static str> {
+        NativeEvidence::static_nominal_name()
+    }
+    fn frame_name() -> String {
+        NativeEvidence::frame_name()
+    }
+    fn static_frame_name() -> Option<&'static str> {
+        NativeEvidence::static_frame_name()
+    }
+}
+
 impl Evidence {
     /// Canonicalize paired original artifacts and retain their bounded native frame.
     ///
     /// # Errors
     /// Native shape, bound or canonical serialization failure.
     pub fn from_native(native: &NativeEvidence) -> Result<Self, CodecError> {
-        Self::encode_ordered(native, |_| Ok(()))
+        let canonical = Self::ordered_native(native, |_| Ok::<_, CodecError>(()))?;
+        let len = norito::core::classify_decode_attempt(|| norito::canonical_frame_len(&canonical))?;
+        if len > native::MAX_EVIDENCE_FRAME_BYTES {
+            return Err(CodecError::TooLarge {
+                len,
+                max: native::MAX_EVIDENCE_FRAME_BYTES,
+            });
+        }
+        Ok(Self {
+            native: norito::core::classify_decode_attempt(|| norito::encode_canonical(&canonical))?,
+        })
     }
 
-    /// Canonicalize a native proof with the original pool funding both complete
-    /// comparison frames. The returned wire bytes require their own custody.
+    /// Fund the comparison frames and then the complete canonical observation.
+    /// The returned frame keeps its original charge across moves into local custody.
     ///
     /// # Errors
     /// Preserves the native codec verdict or original output admission refusal.
     pub fn from_native_in(
         native: &NativeEvidence,
         pool: &AllocationBudget,
-    ) -> Result<Self, EvidenceFrameError> {
-        Self::encode_ordered(native, |layout| {
-            pool.try_reserve(layout).map_err(Into::into)
+    ) -> Result<FundedEvidenceFrame, EvidenceFrameError> {
+        let admit = |layout| pool.try_reserve(layout).map_err(EvidenceFrameError::from);
+        let canonical = Self::ordered_native(native, admit)?;
+        let wire = canonical_evidence_frame(&canonical, admit)?;
+        Ok(FundedEvidenceFrame {
+            wire,
+            pool: pool.clone(),
         })
     }
 
-    fn encode_ordered<Owner, E: From<CodecError>>(
+    fn ordered_native<Owner, E: From<CodecError>>(
         native: &NativeEvidence,
         admit: impl Fn(Layout) -> Result<Owner, E>,
-    ) -> Result<Self, E> {
+    ) -> Result<OrderedEvidence<'_>, E> {
         native.check_limits()?;
-        // TODO(S8): fund the borrowed native graph's canonical copy and final wire.
-        let mut canonical = native.clone();
-        Self::canonicalize_pairs(&mut canonical, admit)?;
-        Ok(Self {
-            native: canonical.encode()?,
+        let reverse = Self::pair_reversed(native, admit)?;
+        Ok(match native {
+            NativeEvidence::ProposalEquivocation(first, second) => {
+                let (a, b) = if reverse { (second, first) } else { (first, second) };
+                OrderedEvidence::ProposalEquivocation(PayloadRef(a), PayloadRef(b))
+            }
+            NativeEvidence::VoteEquivocation(first, second) => {
+                let (a, b) = if reverse { (second, first) } else { (first, second) };
+                OrderedEvidence::VoteEquivocation(PayloadRef(a), PayloadRef(b))
+            }
+            NativeEvidence::TimeoutEquivocation(first, second) => {
+                let (a, b) = if reverse { (second, first) } else { (first, second) };
+                OrderedEvidence::TimeoutEquivocation(PayloadRef(a), PayloadRef(b))
+            }
+            NativeEvidence::ConflictingCertificates(first, second) => {
+                let (a, b) = if reverse { (second, first) } else { (first, second) };
+                OrderedEvidence::ConflictingCertificates(PayloadRef(a), PayloadRef(b))
+            }
+            NativeEvidence::InvalidProposal { proposal, defect } => OrderedEvidence::InvalidProposal {
+                proposal: PayloadRef(proposal),
+                defect: PayloadRef(defect),
+            },
         })
     }
 
@@ -456,8 +548,8 @@ impl Evidence {
         // TODO(S8): fund the complete decoded native graph and its controls.
         norito::core::classify_decode_attempt(|| {
             Ok((|| {
-                let mut native = NativeEvidence::decode(bytes)?;
-                if Self::canonicalize_pairs(&mut native, admit)? {
+                let native = NativeEvidence::decode(bytes)?;
+                if Self::pair_reversed(&native, admit)? {
                     return Err(CodecError::Norito(
                         "native evidence artifact pair is not in canonical frame order".into(),
                     )
@@ -475,41 +567,36 @@ impl Evidence {
         &self.native
     }
 
-    // Both callers have checked native artifact bounds. Return whether the
-    // input was reversed so decoding can reject it without a second graph.
-    fn canonicalize_pairs<Owner, E: From<CodecError>>(
-        native: &mut NativeEvidence,
+    // Compare immutable artifacts only after checking the native bounds.
+    fn pair_reversed<Owner, E: From<CodecError>>(
+        native: &NativeEvidence,
         admit: impl Fn(Layout) -> Result<Owner, E>,
     ) -> Result<bool, E> {
         fn order<T: norito::NoritoSerialize, Owner, E: From<CodecError>>(
-            first: &mut T,
-            second: &mut T,
+            first: &T,
+            second: &T,
             admit: impl Fn(Layout) -> Result<Owner, E>,
         ) -> Result<bool, E> {
-            let left = canonical_pair_frame(first, &admit)?;
-            let right = canonical_pair_frame(second, admit)?;
-            let reversed = left.as_slice() > right.as_slice();
-            if reversed {
-                core::mem::swap(first, second);
-            }
-            Ok(reversed)
+            let left = canonical_evidence_frame(first, &admit)?;
+            let right = canonical_evidence_frame(second, admit)?;
+            Ok(left.as_slice() > right.as_slice())
         }
         match native {
             NativeEvidence::ProposalEquivocation(first, second) => {
-                order(first.as_mut(), second.as_mut(), admit)
+                order(first.as_ref(), second.as_ref(), admit)
             }
             NativeEvidence::VoteEquivocation(first, second) => order(first, second, admit),
             NativeEvidence::TimeoutEquivocation(first, second) => {
-                order(first.as_mut(), second.as_mut(), admit)
+                order(first.as_ref(), second.as_ref(), admit)
             }
             NativeEvidence::ConflictingCertificates(first, second) => order(first, second, admit),
             NativeEvidence::InvalidProposal { .. } => Ok(false),
         }
     }
 }
-// One canonical pair-order writer. The original fixed flags, schema, header,
+// One canonical comparison and output writer. The original fixed flags, schema, header,
 // padding and checksum are unchanged; the exact counted output is fallible.
-fn canonical_pair_frame<T: norito::NoritoSerialize, Owner, E: From<CodecError>>(
+fn canonical_evidence_frame<T: norito::NoritoSerialize, Owner, E: From<CodecError>>(
     value: &T,
     admit: impl FnOnce(Layout) -> Result<Owner, E>,
 ) -> Result<norito::core::BoundedFrame<Owner>, E> {

@@ -234,6 +234,7 @@ contract_auth = ToriiCanonicalRequestAuth(
     network_id=local_signing_context.network_id,
     account_id=authority,
     signer=sign_request_locally,  # Runtime-owned signer: bytes -> signature bytes.
+    public_key=signer_public_key,  # Required: the signer's canonical key bytes.
 )
 
 draft = client.prepare_contract_call(
@@ -410,13 +411,23 @@ auth = ToriiCanonicalRequestAuth(
     network_id=os.environ["IROHA_NETWORK_ID"],
     account_id=authority,
     signer=wallet.sign,
+    public_key=wallet.public_key,
 )
 program = client.get_fee_sponsor_program(
     f"{sponsor_account}/wallet_payments",
     canonical_auth=auth,
 )
-quote = client.quote_fees(unsigned_payload, canonical_auth=auth)
+# The witness the signed transaction will carry; the fee basis counts its bytes.
+witness = {"kind": "Single", "payload": wallet_public_key_multihash}
+quote = client.quote_fees(unsigned_payload, canonical_auth=auth, authority_witness=witness)
 ```
+
+`authority_witness` is required: the witness the signed transaction will carry,
+in its JSON form (`{"kind": "Single", "payload": "<key multihash>"}` or
+`{"kind": "Multisig", "payload": {"version": 1, "threshold": ..., "members":
+[{"public_key": ..., "weight": ...}]}}`). The client checks the witness structure. Torii
+requires it to bind the draft authority, even when a separate off-chain key
+authenticates the request.
 
 For sponsorship, `unsigned_payload["fee_payment"]` must name the exact program
 and non-zero immutable revision. Verify that `quote["intent"]` preserves the
@@ -561,6 +572,6 @@ and derives the expected network from its local signing context.
 
 Account identity construction, canonical parsing, and controller checks require the
 separate `iroha-native` wheel (`pip install iroha-torii-client[native]`). These
-operations use its ABI-33 Rust owner for all eleven curves and full weighted
+operations use its ABI-34 Rust owner for all eleven curves and full weighted
 multisig policies. Missing native validation is an explicit error; anonymous HTTP
 transport can operate without loading the native package.

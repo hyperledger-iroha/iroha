@@ -408,6 +408,10 @@ fn defaults_and_actual_projection_respect_provider_broker_limits() {
     assert_eq!(outbox::CHECKPOINT_MAX_BYTES_LIMIT, 192 * 1024 * 1024);
     assert_eq!(outbox::MAX_SIGNED_TRANSACTION_BYTES_LIMIT, 64 * 1024 * 1024);
     assert_eq!(outbox::MAX_SIGNED_TRANSACTION_BYTES_MIN, 64 * 1024);
+    assert_eq!(
+        outbox::SIGNED_TRANSACTION_ENVELOPE_RESERVE_BYTES_V1,
+        12 * 1024
+    );
     const {
         assert!(
             outbox::MAX_SIGNED_TRANSACTION_BYTES_MIN

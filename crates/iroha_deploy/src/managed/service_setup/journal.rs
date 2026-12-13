@@ -187,9 +187,9 @@ impl Intent {
                     || policy.qualification.gateway_id != id
                     || policy.qualification.policy_digest != selection.policy_digest
                     || policy.operators.len() != 1
-                    || !policy.operators.contains(&selection.operator)
+                    || !policy.operators.contains_key(&selection.operator)
                     || policy.observers.len() != 1
-                    || !policy.observers.contains(&selection.observer)
+                    || !policy.observers.contains_key(&selection.observer)
                 {
                     return Err(invalid(
                         "original gateway intent differs from full policy and exact grants",

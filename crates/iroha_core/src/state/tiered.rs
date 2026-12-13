@@ -3444,11 +3444,8 @@ mod measured_bytes_impls {
     }
     impl MeasuredBytes for AccountId {
         fn measured_bytes(&self) -> usize {
-            let mut total = size_of::<AccountId>();
-            // TODO(account-id cutover): the fixed-size ID has no heap extra; this becomes
-            // `size_of::<AccountId>()` alone.
-            total = total.saturating_add(self.controller().measured_bytes_extra());
-            total
+            // The fixed-size 50-byte ID has no heap extra.
+            size_of::<AccountId>()
         }
     }
     impl MeasuredBytes for AssetDefinitionId {
@@ -3513,9 +3510,7 @@ mod measured_bytes_impls {
         fn measured_bytes(&self) -> usize {
             let mut total = size_of::<AccountRekeyRecord>();
             total = total.saturating_add(self.label.measured_bytes_extra());
-            total = total.saturating_add(self.active_signatory.measured_bytes_extra());
             total = total.saturating_add(self.previous_account_ids.measured_bytes_extra());
-            total = total.saturating_add(self.previous_signatories.measured_bytes_extra());
             total = total.saturating_add(self.transition_provenance.measured_bytes_extra());
             total
         }

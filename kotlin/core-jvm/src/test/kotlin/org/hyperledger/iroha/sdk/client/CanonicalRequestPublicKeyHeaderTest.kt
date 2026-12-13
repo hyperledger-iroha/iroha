@@ -28,11 +28,12 @@ class CanonicalRequestPublicKeyHeaderTest {
     private val account = "alice@universal"
     private val uri = URI.create("https://example.com/v1/test?b=2&a=1")
     private val body = "{\"x\":1}".toByteArray(StandardCharsets.UTF_8)
-    private val signedHeaders = listOf(
+    private val canonicalHeaders = listOf(
         CanonicalRequestSigner.HEADER_ACCOUNT,
         CanonicalRequestSigner.HEADER_SIGNATURE,
         CanonicalRequestSigner.HEADER_TIMESTAMP_MS,
         CanonicalRequestSigner.HEADER_NONCE,
+        CanonicalRequestSigner.HEADER_PUBLIC_KEY,
     )
 
     @Test
@@ -66,19 +67,18 @@ class CanonicalRequestPublicKeyHeaderTest {
     }
 
     @Test
-    fun authCarriesAnOptionalDefensivelyCopiedKey() {
+    fun authCarriesARequiredDefensivelyCopiedKey() {
         val signer = RequestSigner { ByteArray(64) { 1 } }
-        assertNull(ToriiCanonicalRequestAuth(account, signer).publicKey())
-        assertNull(ToriiCanonicalRequestAuth(account, signer, 1L, "fixed").publicKey())
         val source = RFC8032_PUBLIC_KEY.copyOf()
         val auth = ToriiCanonicalRequestAuth(account, signer, source)
         source[0] = (source[0].toInt() xor 0xFF).toByte()
-        val returned = requireNotNull(auth.publicKey())
+        val returned = auth.publicKey()
         assertContentEquals(RFC8032_PUBLIC_KEY, returned)
         returned[0] = 0
         assertContentEquals(RFC8032_PUBLIC_KEY, auth.publicKey())
         for (invalid in listOf(ByteArray(0), ByteArray(8_259))) {
             assertFailsWith<IllegalArgumentException> { ToriiCanonicalRequestAuth(account, signer, invalid) }
+            assertFailsWith<IllegalArgumentException> { ToriiCanonicalRequestAuth(account, signer, 1L, "fixed", invalid) }
         }
     }
 
@@ -91,21 +91,16 @@ class CanonicalRequestPublicKeyHeaderTest {
             signed.add(message.copyOf())
             RequestSigner.ed25519(keyPair.private).sign(message)
         }
-        fun headers(publicKey: ByteArray?) = CanonicalRequestSigner.buildHeaders(
+        fun headers(publicKey: ByteArray) = CanonicalRequestSigner.buildHeaders(
             networkId, "POST", uri, body, account, signer, 1_700_000_000_000L, "kotlin-public-key-header", publicKey,
         )
-        val withoutKey = headers(null)
         val withKey = headers(rawPublicKey)
-        assertEquals(signedHeaders, withoutKey.keys.toList())
-        assertEquals(signedHeaders + CanonicalRequestSigner.HEADER_PUBLIC_KEY, withKey.keys.toList())
+        val withOtherKey = headers(RFC8032_PUBLIC_KEY)
+        assertEquals(canonicalHeaders, withKey.keys.toList())
         assertEquals(Base64.getEncoder().encodeToString(rawPublicKey), withKey[CanonicalRequestSigner.HEADER_PUBLIC_KEY])
-        assertEquals(
-            withoutKey,
-            CanonicalRequestSigner.buildHeaders(
-                networkId, "POST", uri, body, account, signer, 1_700_000_000_000L, "kotlin-public-key-header",
-            ),
-        )
-        assertEquals(3, signed.size)
+        // The key is not signed: another key changes that header alone.
+        assertEquals(withKey - CanonicalRequestSigner.HEADER_PUBLIC_KEY, withOtherKey - CanonicalRequestSigner.HEADER_PUBLIC_KEY)
+        assertEquals(2, signed.size)
         val message = CanonicalRequestSigner.canonicalRequestSignatureMessage(
             networkId, "POST", uri, body, 1_700_000_000_000L, "kotlin-public-key-header",
         )
@@ -117,7 +112,7 @@ class CanonicalRequestPublicKeyHeaderTest {
         assertTrue(verifier.verify(Base64.getDecoder().decode(withKey[CanonicalRequestSigner.HEADER_SIGNATURE])))
         // An invalid key is refused before anything is signed.
         assertFailsWith<IllegalArgumentException> { headers(ByteArray(0)) }
-        assertEquals(3, signed.size)
+        assertEquals(2, signed.size)
     }
 
     @Test
@@ -133,8 +128,7 @@ class CanonicalRequestPublicKeyHeaderTest {
             RFC8032_PUBLIC_KEY_HEADER,
             explicit.headers(networkId, "GET", uri, null)[CanonicalRequestSigner.HEADER_PUBLIC_KEY],
         )
-        val withoutKey = ToriiCanonicalRequestAuth(account, signer).headers(networkId, "GET", uri, null)
-        assertEquals(signedHeaders, withoutKey.keys.toList())
+        assertEquals(canonicalHeaders, perRequest.headers(networkId, "GET", uri, null).keys.toList())
     }
 
     @Test

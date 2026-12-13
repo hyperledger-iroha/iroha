@@ -412,9 +412,22 @@ use std::sync::Arc;
 use thiserror::Error;
 type CommittedBlockEval = Result<CommittedBlock, (Box<ValidBlock>, Box<BlockValidationError>)>;
 type WithCommittedBlockEvents = WithEvents<CommittedBlockEval>;
-struct PreparedBlockTransaction {
-    metadata: crate::tx::PreparedTransactionMetadata,
+/// One signed block input after the block's gate (`specs/account_id_commitment.md` section 9.4,
+/// D1 and D2): the owner of a covered input and its metadata, or `None` for an input whose
+/// refusal the gate holds, which is never hashed.
+struct PreparedBlockTransaction<'b> {
+    signed: Option<crate::tx::PreparedSigned<'b>>,
     equation: Option<iroha_crypto::Ed25519EquationEvidence>,
+}
+#[cfg(test)]
+impl PreparedBlockTransaction<'_> {
+    /// The owned metadata of a covered input, for tests that compare derivations.
+    fn metadata_for_test(&self) -> &crate::tx::PreparedTransactionMetadata {
+        self.signed
+            .as_ref()
+            .expect("a covered input has an owner")
+            .metadata_for_test()
+    }
 }
 /// Canonical identities of the external entrypoints computed by context alignment, one per
 /// entrypoint (`None` unless external), each bound to the exact transaction it came from.
@@ -586,6 +599,14 @@ fn expected_pipeline_dag_fingerprint(
     }
     Some(sidecar.dag.fingerprint)
 }
+/// Try the alias form only after a completed refusal of the canonical literal.
+/// An unavailable key parser cannot establish alias absence.
+pub(crate) fn account_literal_refusal(
+    error: iroha_data_model::account::address::AccountAddressError,
+) -> Result<(), crate::sns::SnsError> {
+    crate::execution_attempt::account_address_refusal(error)
+        .map_or(Ok(()), |reason| Err(crate::sns::SnsError::Deferred(reason)))
+}
 pub(crate) fn parse_account_literal_with_world(
     world: &impl WorldReadOnly,
     dataspace_catalog: &DataSpaceCatalog,
@@ -610,15 +631,14 @@ pub(crate) fn parse_account_literal_with_world(
             });
         match parsed {
             Ok(account_id) => return Ok(Some(account_id)),
-            Err(error) if error.is_decode_resource_limit() => {
-                if cfg!(all(test, sumeragi_core_mutation = "HC37")) {
+            Err(error) => {
+                if cfg!(all(test, sumeragi_core_mutation = "HC37"))
+                    && error.is_decode_resource_limit()
+                {
                     return Ok(None);
                 }
-                return Err(crate::sns::SnsError::Deferred(
-                    ivm::error::ExecutionDeferral::ActiveMemoryCapacity.into(),
-                ));
+                account_literal_refusal(error)?;
             }
-            Err(_) => {}
         }
     }
     let Ok(alias) = AccountAlias::from_literal(literal, dataspace_catalog) else {
@@ -779,25 +799,43 @@ fn original_canonical_account_refusal_does_not_fall_through_to_alias_absence() {
     let world = crate::state::World::default();
     let account = iroha_test_samples::ALICE_ID.clone();
     let literal = account.to_string();
-    let read = || {
+    let read = |literal: &str| {
         parse_account_literal_with_world(
             &world.view(),
             world.view().dataspace_catalog(),
-            &literal,
+            literal,
             0,
         )
     };
-    assert_eq!(read().unwrap(), Some(account.clone()));
-    let refused = norito::with_decode_limits_scope(
-        norito::DecodeLimits::new(usize::MAX, usize::MAX, usize::MAX, 0, 32),
-        read,
+    assert_eq!(read(&literal).unwrap(), Some(account.clone()));
+    // The ID parser's resource refusal: a payload over the bound. The parser
+    // reads no decode-limit scope, so the bound and an allocator refusal are
+    // its only resource causes, and both report `DecodeResourceLimit`.
+    let over = format!(
+        "{literal}{}",
+        "2".repeat(iroha_data_model::account::commitment::MAX_I105_PAYLOAD_SYMBOLS)
     );
+    let refused = read(&over);
     assert!(
         matches!(refused, Err(crate::sns::SnsError::Deferred(ref reason))
         if reason.reason() == ivm::error::ExecutionDeferral::ActiveMemoryCapacity),
         "{refused:?}"
     );
-    assert_eq!(read().unwrap(), Some(account));
+    assert_eq!(read(&literal).unwrap(), Some(account.clone()));
+    // B10: the same resource refusal still defers inside a live observer scope.
+    let observed = norito::with_decode_limits_scope(
+        norito::DecodeLimits::new(usize::MAX, usize::MAX, usize::MAX, 0, 32),
+        || {
+            norito::core::classify_decode_attempt(|| Ok::<_, norito::Error>(read(&over)))
+                .expect("the observer returns the reader's own result")
+        },
+    );
+    assert!(
+        matches!(observed, Err(crate::sns::SnsError::Deferred(ref reason))
+        if reason.reason() == ivm::error::ExecutionDeferral::ActiveMemoryCapacity),
+        "{observed:?}"
+    );
+    assert_eq!(read(&literal).unwrap(), Some(account));
     assert_eq!(
         parse_account_literal_with_world(
             &world.view(),
@@ -1770,7 +1808,7 @@ pub enum BlockValidationError {
     /// Error during block signatures check
     SignatureVerification(#[from] SignatureVerificationError),
     /// Invalid genesis block: {0}
-    InvalidGenesis(#[from] InvalidGenesisError),
+    InvalidGenesis(#[source] InvalidGenesisError),
     /// Signed genesis policy mismatch: execution {expected_execution} != {actual_execution}, Nexus {expected_nexus} != {actual_nexus}; this node's consensus-bound sections (`nexus`, `gov`, `oracle`, `content`, `settlement`) differ from the configuration the genesis was signed with, so copy them from the network's reference node configuration (`iroha3d --check-config` lists the differing Nexus fields when the network's `nexus-amx-context.v1.bin` sits beside the signed genesis file)
     #[expect(
         clippy::doc_markdown,
@@ -1854,7 +1892,7 @@ pub enum BlockValidationError {
     /// DA commitment bundle failed validation: {0}
     DaCommitmentBundle(#[from] DaCommitmentValidationError),
     /// DA pin-intent bundle failed validation: {0}
-    DaPinIntentBundle(#[from] DaPinIntentValidationError),
+    DaPinIntentBundle(#[source] DaPinIntentValidationError),
     /// DA index hydration failed before block validation: {0}
     DaIndexHydration(String),
     /// DA receipt cursor gate failed: {0}
@@ -1865,6 +1903,31 @@ pub enum BlockValidationError {
     AxtEnvelopeValidationFailed(AxtEnvelopeValidationDetails),
     /// `NPoS` consensus effects are invalid: {0}
     NposEffectsInvalid(String),
+}
+impl From<InvalidGenesisError> for BlockValidationError {
+    /// A genesis signature or key this node could not check defers the block; every other
+    /// failure refuses it.
+    fn from(error: InvalidGenesisError) -> Self {
+        match error {
+            InvalidGenesisError::SignatureUnchecked(deferral) => {
+                Self::ExecutionDeferred(deferral.into())
+            }
+            completed => Self::InvalidGenesis(completed),
+        }
+    }
+}
+impl From<DaPinIntentValidationError> for BlockValidationError {
+    /// A DA witness this build cannot verify defers the block; every other failure refuses it.
+    fn from(error: DaPinIntentValidationError) -> Self {
+        match error {
+            DaPinIntentValidationError::CryptoImplementationUnavailable(original) => {
+                Self::ExecutionDeferred(
+                    ivm::error::ExecutionDeferral::CryptoImplementationUnavailable(original).into(),
+                )
+            }
+            completed => Self::DaPinIntentBundle(completed),
+        }
+    }
 }
 impl From<AcceptTransactionFail> for BlockValidationError {
     fn from(error: AcceptTransactionFail) -> Self {
@@ -2206,6 +2269,8 @@ pub enum InvalidGenesisError {
     InvalidSignature,
     /// Every genesis transaction must carry a valid authorization proof for the genesis account
     InvalidTransactionSignature,
+    /// This node could not check a genesis signature, key or commitment ({0}): a local refusal, never a verdict on the genesis
+    SignatureUnchecked(ivm::error::ExecutionDeferral),
     /// Genesis authority must use a single-key account controller
     GenesisAuthorityNotSingleKey,
     /// Genesis transaction must be authorized by genesis account
@@ -2318,7 +2383,11 @@ impl AuthenticatedGenesisOutputSource {
         &self,
         block: &SignedBlock,
         index: usize,
-    ) -> Result<AuthenticatedGenesisTransaction, String> {
+    ) -> Result<
+        AuthenticatedGenesisTransaction,
+        crate::execution_attempt::ExecutionAttemptError<String>,
+    > {
+        use crate::execution_attempt::ExecutionAttemptError;
         self.account_for(block)?;
         let input = block
             .network_entrypoint_at(index)
@@ -2329,8 +2398,14 @@ impl AuthenticatedGenesisOutputSource {
         if transaction.authority() != &self.account {
             return Err("authenticated genesis transaction has another authority".into());
         }
+        // A signature this node cannot check is no change to the authenticated genesis.
         transaction.verify_signature().map_err(|error| {
-            format!("authenticated genesis transaction signature changed: {error}")
+            match crate::tx::signature_deferral(&error) {
+                Some(deferral) => ExecutionAttemptError::Deferred(deferral.into()),
+                None => ExecutionAttemptError::Rejected(format!(
+                    "authenticated genesis transaction signature changed: {error}"
+                )),
+            }
         })?;
         Ok(AuthenticatedGenesisTransaction {
             header: self.header,
@@ -2389,11 +2464,11 @@ pub(crate) fn authenticate_genesis_block_intents(
     genesis_account: &iroha_data_model::account::AccountId,
 ) -> Result<AuthenticatedGenesisOutputSource, InvalidGenesisError> {
     const MAX_GENESIS_TRANSACTIONS: usize = 16;
-    let signatures = block.signatures().collect::<Vec<_>>();
-    let [signature] = signatures.as_slice() else {
+    let mut signatures = block.signatures();
+    let Some(signature) = signatures.next() else {
         return Err(InvalidGenesisError::InvalidSignature);
     };
-    if signature.index() != 0 {
+    if signature.index() != 0 || signatures.next().is_some() {
         return Err(InvalidGenesisError::InvalidSignature);
     }
     if genesis_account.class() != iroha_data_model::account::AccountClass::SingleKey {
@@ -2415,54 +2490,65 @@ pub(crate) fn authenticate_genesis_block_intents(
         .map(|witness| witness.single_public_key());
     let block_signature_verified = match genesis_key {
         Some(Ok(genesis_key)) => {
+            let hash = block.header().try_hash().map_err(|error| {
+                genesis_commitment_error(&error, InvalidGenesisError::InvalidSignature)
+            })?;
             signature
                 .signature()
-                .verify_hash(&genesis_key, block.hash())
-                .map_err(|_| InvalidGenesisError::InvalidSignature)?;
+                .verify_hash(&genesis_key, hash)
+                .map_err(genesis_block_signature_error)?;
             true
         }
-        Some(Err(_)) => return Err(InvalidGenesisError::InvalidSignature),
+        Some(Err(error)) => return Err(genesis_key_error(error)),
         None => false,
     };
     if block.header().height().get() != 1 || block.header().prev_block_hash().is_some() {
         return Err(InvalidGenesisError::InvalidHeader);
     }
-    let transactions: Vec<_> = block.external_transactions().collect();
-    let external_entrypoints: Vec<_> = block.external_entrypoints_cloned().collect();
-    if transactions.is_empty() || transactions.len() > MAX_GENESIS_TRANSACTIONS {
-        return Err(InvalidGenesisError::BadTransactionsAmount);
-    }
-    if external_entrypoints.len() != transactions.len()
-        || external_entrypoints.iter().any(|entrypoint| {
-            !matches!(
-                entrypoint,
-                iroha_data_model::transaction::TransactionEntrypoint::External(_)
-            )
-        })
+    let entries = block.external_entrypoints_slice();
+    if entries.is_empty()
+        || entries.len() > MAX_GENESIS_TRANSACTIONS
+        || entries
+            .iter()
+            .any(|entry| !matches!(entry, TransactionEntrypoint::External(_)))
     {
         return Err(InvalidGenesisError::BadTransactionsAmount);
     }
-    let expected_merkle_root = block
-        .external_entrypoints_cloned()
-        .map(|entrypoint| entrypoint.hash())
-        .collect::<MerkleTree<_>>()
-        .root();
+    // Hash only the external intent projections. A refusal must leave the source's
+    // identity memos cold, just as hashing the previous throwaway clones did.
+    let mut leaves = [None; MAX_GENESIS_TRANSACTIONS];
+    for (slot, transaction) in leaves.iter_mut().zip(block.external_transactions()) {
+        let identity = transaction.prepare_entrypoint_identity().map_err(|error| {
+            genesis_commitment_error(&error, InvalidGenesisError::MerkleRootMismatch)
+        })?;
+        *slot = Some(identity.hash());
+    }
+    let expected_merkle_root = MerkleTree::root_from_typed_leaves(leaves.into_iter().flatten());
     if block.header().merkle_root() != expected_merkle_root {
         return Err(InvalidGenesisError::MerkleRootMismatch);
     }
-    match (
+    let (Some(policy_hash), Some(policies)) = (
         block.header().da_proof_policies_hash(),
         block.da_proof_policies(),
-    ) {
-        (Some(hash), Some(bundle))
-            if hash == HashOf::new(bundle)
-                && crate::da::validate_committed_proof_policy_bundle(bundle).is_ok() => {}
-        _ => return Err(InvalidGenesisError::DaProofPolicyMismatch),
+    ) else {
+        return Err(InvalidGenesisError::DaProofPolicyMismatch);
+    };
+    let policy_error =
+        |error| genesis_commitment_error(&error, InvalidGenesisError::DaProofPolicyMismatch);
+    if policy_hash != HashOf::try_new(policies).map_err(policy_error)?
+        || crate::da::try_validate_committed_proof_policy_bundle(policies)
+            .map_err(policy_error)?
+            .is_err()
+    {
+        return Err(InvalidGenesisError::DaProofPolicyMismatch);
     }
     match (block.header().da_commitments_hash(), block.da_commitments()) {
         (None, None) => {}
         (Some(hash), Some(bundle)) => {
-            if bundle.merkle_commitment() != Some(hash) {
+            let expected = bundle.try_merkle_commitment().map_err(|error| {
+                genesis_commitment_error(&error, InvalidGenesisError::DaCommitmentMismatch)
+            })?;
+            if expected != Some(hash) {
                 return Err(InvalidGenesisError::DaCommitmentMismatch);
             }
         }
@@ -2471,14 +2557,16 @@ pub(crate) fn authenticate_genesis_block_intents(
     match (block.header().da_pin_intents_hash(), block.da_pin_intents()) {
         (None, None) => {}
         (Some(hash), Some(bundle)) => {
-            let expected = bundle.merkle_commitment();
+            let expected = bundle.try_merkle_commitment().map_err(|error| {
+                genesis_commitment_error(&error, InvalidGenesisError::DaPinIntentMismatch)
+            })?;
             if expected != Some(hash) {
                 return Err(InvalidGenesisError::DaPinIntentMismatch);
             }
         }
         _ => return Err(InvalidGenesisError::DaPinIntentMismatch),
     }
-    for transaction in transactions {
+    for transaction in block.external_transactions() {
         if transaction.domain() != &iroha_data_model::transaction::TransactionDomain::Genesis {
             return Err(InvalidGenesisError::TransactionDomainMismatch);
         }
@@ -2487,7 +2575,7 @@ pub(crate) fn authenticate_genesis_block_intents(
         }
         transaction
             .verify_signature()
-            .map_err(|_| InvalidGenesisError::InvalidTransactionSignature)?;
+            .map_err(|error| genesis_transaction_signature_error(&error))?;
         let iroha_data_model::transaction::Executable::Instructions(_isi) =
             transaction.instructions()
         else {
@@ -2503,6 +2591,50 @@ pub(crate) fn authenticate_genesis_block_intents(
         header: block.header(),
         account: genesis_account.clone(),
     })
+}
+/// Classify a commitment's encoding failure while the caller's work scope is live.
+/// A value with no canonical representation fails its own commitment check.
+fn genesis_commitment_error(
+    error: &norito::Error,
+    mismatch: InvalidGenesisError,
+) -> InvalidGenesisError {
+    let refusal = iroha_data_model::transaction::signed::EncodeRefusal::classify(error);
+    crate::tx::encode_refusal_deferral(refusal)
+        .map_or(mismatch, InvalidGenesisError::SignatureUnchecked)
+}
+/// The genesis block signature's refusal. A signature this build has no implementation to
+/// verify is no verdict on the genesis, so it defers.
+fn genesis_block_signature_error(error: iroha_crypto::Error) -> InvalidGenesisError {
+    match error {
+        iroha_crypto::Error::UnsupportedImplementation(original) => {
+            InvalidGenesisError::SignatureUnchecked(
+                ivm::error::ExecutionDeferral::CryptoImplementationUnavailable(original),
+            )
+        }
+        _ => InvalidGenesisError::InvalidSignature,
+    }
+}
+/// The genesis key's refusal. A key this build has no implementation to decode defers.
+fn genesis_key_error(error: iroha_data_model::account::WitnessKeyError) -> InvalidGenesisError {
+    match error {
+        iroha_data_model::account::WitnessKeyError::UnsupportedImplementation(original) => {
+            InvalidGenesisError::SignatureUnchecked(
+                ivm::error::ExecutionDeferral::CryptoImplementationUnavailable(original),
+            )
+        }
+        _ => InvalidGenesisError::InvalidSignature,
+    }
+}
+/// A genesis transaction signature's refusal. A local refusal (a missing implementation, or a
+/// signed message this node could not encode) defers; a message with no canonical encoding and
+/// every completed refusal are an invalid signature.
+fn genesis_transaction_signature_error(
+    error: &iroha_data_model::transaction::signed::TransactionSignatureError,
+) -> InvalidGenesisError {
+    crate::tx::signature_deferral(error).map_or(
+        InvalidGenesisError::InvalidTransactionSignature,
+        InvalidGenesisError::SignatureUnchecked,
+    )
 }
 fn check_genesis_execution_results(block: &SignedBlock) -> Result<(), InvalidGenesisError> {
     use iroha_data_model::block::execution_output::ExecutionOutputV1;
@@ -3228,6 +3360,32 @@ mod new {
     }
 }
 pub(crate) mod valid {
+    /// Step S succeeded for this complete signed envelope. Only the block verifier
+    /// creates these, after its own batch or ordinary admission has succeeded.
+    /// The envelope commits the payload, witness, signature and any signature bundle.
+    #[derive(Clone, Copy, Debug)]
+    pub(crate) struct VerifiedSignature(crate::tx::StatelessValidationCacheKey);
+
+    impl VerifiedSignature {
+        /// Exact signed envelope whose signature was verified.
+        pub(crate) fn envelope(self) -> crate::tx::StatelessValidationCacheKey {
+            self.0
+        }
+
+        #[cfg(test)]
+        pub(crate) fn verify_for_test(tx: &SignedTransaction) -> Self {
+            tx.verify_signature().expect("verified fixture");
+            Self(crate::tx::StatelessValidationCacheKey::new(tx))
+        }
+
+        /// A receipt for exactly `tx`'s envelope without verifying it: the strongest receipt
+        /// a faulty block caller could pass. Step S honours it for that envelope.
+        #[cfg(test)]
+        pub(crate) fn claiming_for_test(tx: &SignedTransaction) -> Self {
+            Self(crate::tx::StatelessValidationCacheKey::new(tx))
+        }
+    }
+
     #[cfg(test)]
     #[path = "admission_batching.rs"]
     mod admission_batching_tests;
@@ -3289,7 +3447,7 @@ pub(crate) mod valid {
     #[cfg(not(feature = "telemetry"))]
     type MetricsRef<'a> = ();
     #[derive(Debug)]
-    struct StaticValidationData<'policy> {
+    struct StaticValidationData<'policy, 'block> {
         expected_block_height: usize,
         max_clock_drift: Duration,
         tx_params: iroha_data_model::parameter::TransactionParameters,
@@ -3298,6 +3456,10 @@ pub(crate) mod valid {
         pipeline_cfg: iroha_config::parameters::actual::Pipeline,
         pipeline_parallelism: crate::state::PipelineParallelism,
         aggregate_lane: LaneId,
+        /// The block's gate over its signed inputs at the block's creation time (D2), or the
+        /// genesis authority's proof: which inputs are covered, and the held refusals of the
+        /// others.
+        inputs_checked: crate::tx::BlockInputsChecked<'block>,
     }
     #[derive(Debug, PartialEq, Eq)]
     #[expect(
@@ -3437,6 +3599,32 @@ pub(crate) mod valid {
             active_handle_era: None,
             next_handle_counter: None,
         })
+    }
+    /// Classify a failed AXT proof-envelope decode during block validation.
+    ///
+    /// A local decoder refusal (allocator, or an enclosing decode budget) defers validation of
+    /// the whole block, as every other local refusal does; only bytes that are not an AXT proof
+    /// envelope reject it.
+    pub(super) fn map_axt_proof_envelope_error(
+        error: ivm::VMError,
+        snapshot_version: u64,
+        dataspace: DataSpaceId,
+        lane: LaneId,
+    ) -> BlockValidationError {
+        match crate::execution_attempt::ExecutionDeferred::try_from_vm_error(error) {
+            Ok(deferred) => BlockValidationError::ExecutionDeferred(deferred),
+            Err(error) => {
+                BlockValidationError::AxtEnvelopeValidationFailed(AxtEnvelopeValidationDetails {
+                    message: format!("proof payload is not an AXT proof envelope: {error}"),
+                    reason: AxtRejectReason::Proof,
+                    snapshot_version: Some(snapshot_version),
+                    dataspace: Some(dataspace),
+                    lane: Some(lane),
+                    active_handle_era: None,
+                    next_handle_counter: None,
+                })
+            }
+        }
     }
     #[allow(clippy::too_many_lines)]
     #[expect(
@@ -3664,14 +3852,12 @@ pub(crate) mod valid {
                 }
                 let envelope =
                     ivm::codec::decode_canonical_norito::<AxtProofEnvelope>(&proof.payload)
-                        .map_err(|err| {
-                            make_axt_error_with(
-                                AxtRejectReason::Proof,
-                                &format!("proof payload is not an AXT proof envelope: {err}"),
-                                Some(dsid),
-                                Some(policy.target_lane),
-                                None,
-                                None,
+                        .map_err(|error| {
+                            map_axt_proof_envelope_error(
+                                error,
+                                snapshot_version,
+                                dsid,
+                                policy.target_lane,
                             )
                         })?;
                 if envelope.dsid != dsid || envelope.manifest_root != policy.manifest_root {
@@ -4640,11 +4826,14 @@ pub(crate) mod valid {
                     ));
                 }
                 if let Err(err) = check_genesis_block(block, genesis_account) {
-                    iroha_logger::error!(
-                        error = %err,
-                        "Invalid genesis block rejected during validation"
-                    );
-                    return Err(BlockValidationError::InvalidGenesis(err));
+                    let err = BlockValidationError::from(err);
+                    if !matches!(err, BlockValidationError::ExecutionDeferred(_)) {
+                        iroha_logger::error!(
+                            error = %err,
+                            "Invalid genesis block rejected during validation"
+                        );
+                    }
+                    return Err(err);
                 }
             }
             Ok(())
@@ -4719,6 +4908,7 @@ pub(crate) mod valid {
                     consensus_mode,
                     root_scope,
                 },
+                crate::tx::HeldBlockInputs::default(),
                 false,
                 None,
                 None,
@@ -4782,15 +4972,16 @@ pub(crate) mod valid {
                     source.generation(),
                 );
             }
-            let (block, lanes) = match expansion.apply(block, source.state(), source.generation()) {
-                Ok(expanded) => expanded,
-                Err((block, error)) => {
-                    return WithEvents::new(Err((
-                        Box::new(block),
-                        Box::new(BlockValidationError::from(error)),
-                    )));
-                }
-            };
+            let (block, lanes, held_inputs) =
+                match expansion.apply(block, source.state(), source.generation()) {
+                    Ok(expanded) => expanded,
+                    Err((block, error)) => {
+                        return WithEvents::new(Err((
+                            Box::new(block),
+                            Box::new(BlockValidationError::from(error)),
+                        )));
+                    }
+                };
             // Lane expansion changes the execution header's input and context roots. Bind
             // retained schedule custody to that exact header before acquiring World, while
             // native authority and rejection events keep the authenticated original header.
@@ -4804,14 +4995,22 @@ pub(crate) mod valid {
                     });
                 }
                 let view = state.query_view();
-                successor_context
-                    .prepare_continuation(
+                if !held_inputs.is_empty() && block.lane_merge().is_some() {
+                    successor_context.prepare_held_merge(
                         &view,
                         &block.header(),
                         source.pulse.as_ref(),
                         source.expected_context,
                     )
-                    .map_err(BlockValidationError::from)?;
+                } else {
+                    successor_context.prepare_continuation(
+                        &view,
+                        &block.header(),
+                        source.pulse.as_ref(),
+                        source.expected_context,
+                    )
+                }
+                .map_err(BlockValidationError::from)?;
                 let observed = state.state_view_generation();
                 if !crate::state::is_stable_state_view_generation(source.generation, observed) {
                     return Err(BlockValidationError::NativeSourceChanged {
@@ -4845,6 +5044,7 @@ pub(crate) mod valid {
                     expected_pulse_context: source.expected_context,
                     source_generation: source.generation,
                 },
+                held_inputs,
                 true,
                 None,
                 amx_legs,
@@ -4955,6 +5155,7 @@ pub(crate) mod valid {
             timings: Option<&mut ValidationTimings>,
             skip_block_signatures: bool,
             mut validation_profile: ConsensusValidationProfile,
+            held_inputs: crate::tx::HeldBlockInputs,
             allow_empty_block: bool,
             mut send_events: Option<&mut dyn FnMut(PipelineEventBox)>,
             amx_legs: Option<&mut crate::sumeragi::amx::NativeAmxLegPreparations>,
@@ -5028,6 +5229,7 @@ pub(crate) mod valid {
                     time_source,
                     skip_block_signatures,
                     &validation_profile,
+                    held_inputs,
                 ) {
                     Ok(data) => {
                         if let Some(timings) = timings.as_deref_mut() {
@@ -5048,6 +5250,7 @@ pub(crate) mod valid {
                     }
                 }
             };
+            let mut static_data = static_data;
             let evidence = static_data
                 .crypto_policy
                 .map(|policy| crate::tx::Ed25519EvidenceContext::new(state, policy));
@@ -5056,10 +5259,16 @@ pub(crate) mod valid {
                 evidence,
                 static_data.pipeline_parallelism.pool().as_deref(),
                 entrypoint_identities,
+                &static_data.inputs_checked,
             );
             let (committed_heights, committed_carrier_heights) = {
                 let transactions_view = state.transactions.view();
-                Self::committed_transaction_heights(&block, &prepared_txs, &transactions_view)
+                Self::committed_transaction_heights(
+                    &block,
+                    &prepared_txs,
+                    &transactions_view,
+                    &static_data.inputs_checked,
+                )
             };
             let cache_cap = static_data.pipeline_cfg.stateless_cache_cap;
             let cache_enabled = cache_cap > 0 && !block.header().is_genesis();
@@ -5085,7 +5294,7 @@ pub(crate) mod valid {
                 &block,
                 state.network_id_ref(),
                 genesis_account,
-                &static_data,
+                &mut static_data,
                 &committed_heights,
                 &committed_carrier_heights,
                 &prepared_txs,
@@ -5100,8 +5309,9 @@ pub(crate) mod valid {
                 return WithEvents::new(Err((Box::new(block), Box::new(error))));
             }
             // Stateless checks borrow the original policy until all parallel workers finish.
-            // Release its generation-fenced read owner before starting execution custody.
-            drop(static_data);
+            // Release its generation-fenced read owner before starting execution custody. The
+            // gate's proof borrows only the block, and the stateless cache below reads it.
+            let StaticValidationData { inputs_checked, .. } = static_data;
             drop(static_view);
             let consensus_effects =
                 Self::validate_sumeragi_consensus_effects(&block).and_then(|()| {
@@ -5129,10 +5339,15 @@ pub(crate) mod valid {
                 let mut cache = state.stateless_validation_cache().lock();
                 cache.set_cap(cache_cap);
                 cache.ensure_context(context);
-                for (tx, prepared) in Self::collect_external_signed_transactions(&block)
-                    .into_iter()
-                    .zip(prepared_txs.iter())
-                {
+                // Static validation admitted every input, so the gate covered each one.
+                for prepared in &prepared_txs {
+                    let Some((tx, identities)) = prepared.signed.as_ref().and_then(|signed| {
+                        signed
+                            .block_input_identities(&inputs_checked)
+                            .map(|identities| (signed.tx(), identities))
+                    }) else {
+                        continue;
+                    };
                     let expires_at_ms = tx
                         .time_to_live()
                         .and_then(|ttl| tx.creation_time().checked_add(ttl))
@@ -5141,8 +5356,8 @@ pub(crate) mod valid {
                         .creation_time()
                         .as_millis()
                         .saturating_sub(max_clock_drift_ms);
-                    cache.insert_ok(
-                        prepared.metadata.stateless_cache_key,
+                    cache.insert_verified(
+                        VerifiedSignature(identities.stateless_cache_key),
                         expires_at_ms,
                         not_before_ms,
                     );
@@ -5211,7 +5426,17 @@ pub(crate) mod valid {
             // the signature of every Network input of this exact block and rejects
             // the block on any failure, so its execution need not verify them again.
             if !block.header().is_genesis() {
-                state_block.mark_network_signatures_prechecked();
+                // Retention only saves work. If it cannot be funded execution verifies
+                // each signature by the ordinary path.
+                let mut receipts = Vec::new();
+                if receipts.try_reserve_exact(prepared_txs.len()).is_ok() {
+                    receipts.extend(prepared_txs.iter().filter_map(|prepared| {
+                        let signed = prepared.signed.as_ref()?;
+                        let identities = signed.block_input_identities(&inputs_checked)?;
+                        Some(VerifiedSignature(identities.stateless_cache_key))
+                    }));
+                    state_block.retain_network_signatures(receipts);
+                }
             }
             if let Err(error) = Self::validate_staged_execution_controls(&block) {
                 drop(state_block);
@@ -5414,8 +5639,12 @@ pub(crate) mod valid {
             time_source: &TimeSource,
             skip_block_signatures: bool,
             validation_profile: &ConsensusValidationProfile,
+            held_inputs: crate::tx::HeldBlockInputs,
         ) -> Result<
-            (StaticValidationData<'policy>, EntrypointIdentities<'block>),
+            (
+                StaticValidationData<'policy, 'block>,
+                EntrypointIdentities<'block>,
+            ),
             BlockValidationError,
         > {
             let state_height = state.block_hashes().len();
@@ -5489,15 +5718,38 @@ pub(crate) mod valid {
                     actual: actual_prev_block_hash,
                 });
             }
-            if block.header().is_genesis() {
+            let genesis_inputs = if block.header().is_genesis() {
                 // A consensus proposal is canonically resultless. Authenticate the configured
                 // genesis root and every intent it commits before any genesis-only instruction
                 // is allowed to execute against the bootstrap state.
-                authenticate_genesis_block_intents(block, genesis_account)?;
-            }
+                Some(crate::tx::BlockInputsChecked::genesis(
+                    block,
+                    genesis_account,
+                )?)
+            } else {
+                None
+            };
             Self::validate_sumeragi_consensus_effects(block)?;
             Self::validate_da_sidecar_hashes(block)?;
-            Self::validate_da_pin_intent_bundle(block, state, soft_fork)?;
+            // A pin witness this node cannot verify is held until every check below has run,
+            // so any refusal they reach (the commitment section, the pairing, the execution
+            // context, the active DA proof policy, the confidential-feature digest, the block
+            // time and the block signatures) outranks it, as on a node with the implementation.
+            // A local resource deferral keeps its place.
+            let pins_deferred = match Self::validate_da_pin_intent_bundle(block, state, soft_fork) {
+                Err(BlockValidationError::ExecutionDeferred(reason))
+                    if matches!(
+                        reason.reason(),
+                        ivm::error::ExecutionDeferral::CryptoImplementationUnavailable(_)
+                    ) =>
+                {
+                    Some(reason)
+                }
+                verdict => {
+                    verdict?;
+                    None
+                }
+            };
             if let Some(records) = block.da_commitments() {
                 crate::da::validate_commitment_bundle_against_nexus_at_height(
                     records,
@@ -5510,13 +5762,45 @@ pub(crate) mod valid {
                 block.da_commitments(),
                 block.da_pin_intents(),
             )?;
-            let entrypoint_identities = Self::validate_execution_context_with_state(
-                block,
-                topology,
-                state,
-                validation_profile,
-                pipeline_parallelism,
-            )?;
+            // The block's gate over its signed inputs (`specs/account_id_commitment.md` section
+            // 9.4, D2): the envelope checks, L, W1 to W4 with the bundle checks, and A at the
+            // block's creation time. The execution-context check runs it immediately before the
+            // first operation that reads an input's identity, its alignment hash. An input it
+            // refuses is never hashed; its refusal is held until its own admission position in
+            // `validate_static_with_snapshot`, so every check that reads no input keeps its
+            // place and its outcome. Genesis inputs are authenticated by the genesis authority
+            // instead.
+            if !held_inputs.is_empty()
+                && (genesis_inputs.is_some()
+                    || !held_inputs.fits(block.external_transactions().len()))
+            {
+                return Err(Self::execution_context_error(
+                    "held refusals differ from the original proposal",
+                ));
+            }
+            let gate = || match (crypto_policy, genesis_inputs) {
+                (Some(policy), _) => crate::tx::BlockInputsChecked::gate_preserving(
+                    Self::collect_external_signed_transactions(block),
+                    state.network_id(),
+                    max_clock_drift,
+                    tx_params,
+                    policy,
+                    block.header().creation_time(),
+                    pipeline_parallelism.pool().as_deref(),
+                    held_inputs,
+                ),
+                (None, Some(inputs)) => Some(inputs),
+                (None, None) => {
+                    unreachable!("an ordinary block always has its crypto admission policy")
+                }
+            };
+            let (entrypoint_identities, inputs_checked) =
+                Self::validate_execution_context_with_state(
+                    block,
+                    state,
+                    pipeline_parallelism,
+                    gate,
+                )?;
             let block_height = block.header().height().get();
             let nexus = state.nexus();
             let expected_policy_bundle =
@@ -5583,6 +5867,9 @@ pub(crate) mod valid {
                     Self::enforce_consensus_key_lifecycle(block, topology, state)?;
                 }
             }
+            if let Some(reason) = pins_deferred {
+                return Err(BlockValidationError::ExecutionDeferred(reason));
+            }
             let pipeline_cfg = state.pipeline().clone();
             let aggregate_lane = nexus.routing_policy.default_lane;
             Ok((
@@ -5594,6 +5881,7 @@ pub(crate) mod valid {
                     pipeline_cfg,
                     pipeline_parallelism: pipeline_parallelism.clone(),
                     aggregate_lane,
+                    inputs_checked,
                 },
                 entrypoint_identities,
             ))
@@ -5683,19 +5971,31 @@ pub(crate) mod valid {
             quotas: &iroha_data_model::nexus_quota_policy::NexusQuotaPolicyV1,
         ) -> Result<(), BlockValidationError> {
             let world = state.world();
+            // Section 9.4's order: tuple, scope, network, payload, then the owner.
             crate::da::validate_pin_intent_bundle_against_nexus_at_height(
                 bundle,
                 state.nexus(),
                 height,
+                *state.network_id(),
                 |account| world.accounts().get(account).is_some(),
             )?;
-            crate::da::validate_pin_intent_authorizations(
+            // A witness this node cannot verify is no verdict: the checks below still run, so a
+            // refusal outranks it, as on a node with the implementation.
+            let unverifiable = match crate::da::validate_pin_intent_authorizations(
                 bundle,
                 commitments,
                 *state.network_id(),
                 |account| world.accounts().get(account).is_some(),
                 |account| world.account_controller(account).cloned(),
-            )?;
+            ) {
+                Err(DaPinIntentValidationError::CryptoImplementationUnavailable(original)) => {
+                    Some(original)
+                }
+                verdict => {
+                    verdict?;
+                    None
+                }
+            };
             let admission_policy = world
                 .parameters()
                 .custom()
@@ -5775,7 +6075,9 @@ pub(crate) mod valid {
                     ));
                 }
             }
-            Ok(())
+            unverifiable.map_or(Ok(()), |original| {
+                Err(DaPinIntentValidationError::CryptoImplementationUnavailable(original).into())
+            })
         }
 
         /// Native control belongs to the authenticated header; the payload has no second
@@ -5883,30 +6185,39 @@ pub(crate) mod valid {
         /// work charges as hashing a clone; other entrypoints use their outer hash. An
         /// unmetered caller hashes on the configured workers. The first mismatching index
         /// in input order is reported either way.
+        ///
+        /// Only inputs the block's gate covers are hashed (`specs/account_id_commitment.md`
+        /// section 9.4, D2): an external input or sealed reveal whose signed transaction the
+        /// gate refused is neither hashed nor compared, and its held refusal is its verdict.
         fn validate_execution_context_alignment<'block>(
             block: &'block SignedBlock,
             bundle: &BlockExecutionContextBundle,
             pool: Option<&rayon::ThreadPool>,
+            inputs_checked: &crate::tx::BlockInputsChecked<'block>,
         ) -> Result<EntrypointIdentities<'block>, BlockValidationError> {
             use rayon::prelude::*;
-            let expected_len = block.external_entrypoint_count();
-            if bundle.external.len() != expected_len {
-                return Err(Self::execution_context_error(format!(
-                    "execution context length mismatch: expected {expected_len}, got {}",
-                    bundle.external.len()
-                )));
-            }
+            Self::validate_execution_context_length(block, bundle)?;
             let profile = chain_discriminant();
             let identity = |entrypoint: &'block TransactionEntrypoint| {
                 let _profile = ChainDiscriminantGuard::enter(profile);
                 match entrypoint {
                     TransactionEntrypoint::External(tx) => {
+                        if !inputs_checked.covers(tx) {
+                            return None;
+                        }
+                        #[cfg(any(test, feature = "iroha-core-tests"))]
+                        crate::tx::admission_work::note(tx, |work| work.identity_hashes += 1);
                         let identity = tx
                             .prepare_entrypoint_identity()
                             .expect("external transaction hash encoding should not fail");
-                        (identity.hash(), Some(identity))
+                        Some((identity.hash(), Some(identity)))
                     }
-                    other => (other.hash(), None),
+                    TransactionEntrypoint::SealedReveal(reveal)
+                        if !inputs_checked.covers(reveal.signed_transaction()) =>
+                    {
+                        None
+                    }
+                    other => Some((other.hash(), None)),
                 }
             };
             let entrypoints = block.external_entrypoints_slice();
@@ -5923,21 +6234,25 @@ pub(crate) mod valid {
                     for (idx, (entrypoint, context)) in
                         entrypoints.iter().zip(bundle.external.iter()).enumerate()
                     {
-                        let (expected, identity) = identity(entrypoint);
-                        if context.entrypoint_hash != expected {
+                        let computed = identity(entrypoint);
+                        if let Some((expected, _)) = &computed
+                            && context.entrypoint_hash != *expected
+                        {
                             return Err(Self::execution_context_error(format!(
                                 "execution context entrypoint hash mismatch at index {idx}"
                             )));
                         }
-                        identities.push((expected, identity));
+                        identities.push(computed);
                     }
                     identities
                 }
             };
-            for (idx, ((expected, _), context)) in
+            for (idx, (computed, context)) in
                 identities.iter().zip(bundle.external.iter()).enumerate()
             {
-                if context.entrypoint_hash != *expected {
+                if let Some((expected, _)) = computed
+                    && context.entrypoint_hash != *expected
+                {
                     return Err(Self::execution_context_error(format!(
                         "execution context entrypoint hash mismatch at index {idx}"
                     )));
@@ -5945,36 +6260,85 @@ pub(crate) mod valid {
             }
             Ok(identities
                 .into_iter()
-                .map(|(_, identity)| identity)
+                .map(|computed| computed.and_then(|(_, identity)| identity))
                 .collect())
         }
 
+        /// The execution context records exactly one entry per external entrypoint. It reads
+        /// the block's entrypoint count and no input.
+        #[expect(
+            clippy::result_large_err,
+            reason = "Block validation propagates original resource and execution refusal owners without allocating an error box"
+        )]
+        fn validate_execution_context_length(
+            block: &SignedBlock,
+            bundle: &BlockExecutionContextBundle,
+        ) -> Result<(), BlockValidationError> {
+            let expected_len = block.external_entrypoint_count();
+            if bundle.external.len() != expected_len {
+                return Err(Self::execution_context_error(format!(
+                    "execution context length mismatch: expected {expected_len}, got {}",
+                    bundle.external.len()
+                )));
+            }
+            Ok(())
+        }
+
+        /// Check the block's execution context and run the block's gate (`gate`) immediately
+        /// before the first operation that reads an input's identity: after the context
+        /// header, the missing-context check and the context length, which read no input, and
+        /// before the alignment hashes (`specs/account_id_commitment.md` section 9.4, D2).
+        ///
+        /// Each context entry's routing plan is read, and a native AMX plan refused, for every
+        /// input; the committed execution route that follows is derived only for an input the
+        /// gate covered, in block order.
+        /// Routing reads the input's content and derives digests from it (the default shard
+        /// hashes the authority; multisig routing derives the proposal id and hashes the
+        /// proposed instructions), so a refused input is never routed. Its held refusal is its
+        /// verdict at its own admission position.
         #[expect(
             clippy::result_large_err,
             reason = "Block validation propagates original resource and execution refusal owners without allocating an error box"
         )]
         fn validate_execution_context_with_state<'block>(
             block: &'block SignedBlock,
-            _topology: &Topology,
             state: &impl StateReadOnly,
-            _profile: &ConsensusValidationProfile,
             pipeline_parallelism: &crate::state::PipelineParallelism,
-        ) -> Result<EntrypointIdentities<'block>, BlockValidationError> {
+            gate: impl FnOnce() -> Option<crate::tx::BlockInputsChecked<'block>>,
+        ) -> Result<
+            (
+                EntrypointIdentities<'block>,
+                crate::tx::BlockInputsChecked<'block>,
+            ),
+            BlockValidationError,
+        > {
+            let gate = || {
+                gate().ok_or_else(|| {
+                    Self::execution_context_error(
+                        "missing original signed input for a held refusal",
+                    )
+                })
+            };
             let bundle = Self::checked_execution_context_header(block)?;
             let Some(bundle) = bundle else {
-                return if !block.header().is_genesis() && block.external_entrypoint_count() != 0 {
-                    Err(Self::execution_context_error(
+                if !block.header().is_genesis() && block.external_entrypoint_count() != 0 {
+                    return Err(Self::execution_context_error(
                         "missing execution context for external inputs",
-                    ))
-                } else {
-                    Ok(Vec::new())
-                };
+                    ));
+                }
+                return Ok((Vec::new(), gate()?));
             };
+            Self::validate_execution_context_length(block, bundle)?;
+            let inputs_checked = gate()?;
             let pool = pipeline_parallelism.pool();
-            let identities =
-                Self::validate_execution_context_alignment(block, bundle, pool.as_deref())?;
+            let identities = Self::validate_execution_context_alignment(
+                block,
+                bundle,
+                pool.as_deref(),
+                &inputs_checked,
+            )?;
             if block.header().is_genesis() {
-                return Ok(identities);
+                return Ok((identities, inputs_checked));
             }
             let routing = crate::sumeragi::lanes::routing::RoutingSnapshot::of(state)
                 .map_err(BlockValidationError::ExecutionDeferred)?;
@@ -5987,6 +6351,19 @@ pub(crate) mod valid {
             {
                 let plan = routing_plan_from_execution_context(context)
                     .map_err(|error| Self::execution_context_error(error.clone()))?;
+                // The committed execution route is one route, so a native AMX plan never
+                // matches it. This reads only the context entry, so it holds for every input,
+                // covered or not, before its own or a later input's route can defer locally.
+                if matches!(plan, crate::queue::RoutingPlan::NativeAmx(_)) {
+                    return Err(Self::execution_context_error(format!(
+                        "input {index} differs from its native committed execution route"
+                    )));
+                }
+                if Self::signed_transaction_from_entrypoint(entrypoint)
+                    .is_some_and(|tx| !inputs_checked.covers(tx))
+                {
+                    continue;
+                }
                 let accepted = crate::tx::AcceptedTransaction::new_unchecked_entrypoint(
                     Cow::Borrowed(entrypoint),
                 );
@@ -5998,27 +6375,34 @@ pub(crate) mod valid {
                             "committed native execution route is unavailable",
                         )
                     })?;
-                if matches!(plan, crate::queue::RoutingPlan::NativeAmx(_))
-                    || plan.coordinator_route() != expected
-                {
+                if plan.coordinator_route() != expected {
                     return Err(Self::execution_context_error(format!(
                         "input {index} differs from its native committed execution route"
                     )));
                 }
             }
-            Ok(identities)
+            Ok((identities, inputs_checked))
         }
 
         /// Both replay identities of an external input are the same. A reveal also
-        /// checks its outer carrier, independently of the inner signed transaction.
-        fn committed_transaction_heights(
-            block: &SignedBlock,
-            prepared_txs: &[PreparedBlockTransaction],
+        /// checks its outer carrier, independently of the inner signed transaction. An input
+        /// the block's gate did not cover is neither hashed nor looked up: its held refusal is
+        /// its verdict (`specs/account_id_commitment.md` section 9.4, D2).
+        fn committed_transaction_heights<'b>(
+            block: &'b SignedBlock,
+            prepared_txs: &[PreparedBlockTransaction<'b>],
             transactions: &impl TransactionsReadOnly,
+            inputs_checked: &crate::tx::BlockInputsChecked<'b>,
         ) -> (Vec<Option<NonZeroUsize>>, Vec<Option<NonZeroUsize>>) {
             let signed: Vec<_> = prepared_txs
                 .iter()
-                .map(|prepared| transactions.get(&prepared.metadata.entrypoint_hash))
+                .map(|prepared| {
+                    prepared
+                        .signed
+                        .as_ref()
+                        .and_then(|signed| signed.block_input_identities(inputs_checked))
+                        .and_then(|identities| transactions.get(&identities.entrypoint_hash))
+                })
                 .collect();
             let mut signed_heights = signed.iter();
             let carriers = block
@@ -6031,9 +6415,13 @@ pub(crate) mod valid {
                         .next()
                         .copied()
                         .unwrap_or_else(|| transactions.get(&entrypoint.hash())),
-                    TransactionEntrypoint::SealedReveal(_) => {
+                    TransactionEntrypoint::SealedReveal(reveal) => {
                         let _inner = signed_heights.next();
-                        transactions.get(&entrypoint.hash())
+                        if inputs_checked.covers(reveal.signed_transaction()) {
+                            transactions.get(&entrypoint.hash())
+                        } else {
+                            None
+                        }
                     }
                     TransactionEntrypoint::SealedCommitment(_)
                     | TransactionEntrypoint::AnonymousBallot(_) => {
@@ -6213,26 +6601,110 @@ pub(crate) mod valid {
                 .filter_map(Self::signed_transaction_from_entrypoint)
                 .collect()
         }
-        /// Prepare the signed inputs in canonical order. Every external intent memo is
-        /// initialized here, as by the original preparation: from the identity computed at
-        /// context alignment for that exact transaction, or by hashing. A record of locally
-        /// verified evidence for the exact envelope supplies its metadata; any other input is
-        /// prepared in full. A metered caller discards the early identities and retains its
-        /// original serial codec operations and their original thread-local budget.
-        fn prepare_external_transactions(
+        /// The block's gate over its signed inputs under `view`'s committed parameters, as
+        /// validation runs it, for a check on the node driver's path before validation that
+        /// reads an input's identity (`specs/account_id_commitment.md` section 9.4, D2).
+        /// `None` when the committed crypto admission policy is unreadable: validation refuses
+        /// the block at that read, and no check before it reads an input.
+        pub(crate) fn gate_inputs_before_validation<'b>(
+            block: &'b SignedBlock,
+            view: &(impl StateReadOnly + ?Sized),
+            pool: Option<&rayon::ThreadPool>,
+        ) -> Option<crate::tx::BlockInputsChecked<'b>> {
+            let params = view.world().parameters();
+            let policy = params.require_crypto_policy().ok()?;
+            Some(crate::tx::BlockInputsChecked::gate(
+                Self::collect_external_signed_transactions(block),
+                view.network_id(),
+                params.sumeragi().max_clock_drift(),
+                params.transaction(),
+                policy,
+                block.header().creation_time(),
+                pool,
+            ))
+        }
+        /// Compare the proposal header's commitments with its payload, as
+        /// [`SignedBlock::validate_proposal_commitments`] does, reading the inputs' identities
+        /// (the Merkle root over the external entrypoints) only when `inputs`, the block's gate,
+        /// covers every signed input (`specs/account_id_commitment.md` section 9.4, D2).
+        /// Otherwise no input is hashed: every other commitment is compared in place, and
+        /// validation compares the root after the held refusal of the first refused input,
+        /// once every input is covered.
+        ///
+        /// # Errors
+        /// The error `validate_proposal_commitments` returns for a commitment that differs.
+        pub(crate) fn validate_proposal_commitments_after_gate(
+            proposal: &SignedBlock,
+            inputs: Option<&crate::tx::BlockInputsChecked<'_>>,
+        ) -> Result<(), String> {
+            if inputs.is_some_and(|inputs| {
+                inputs.covers_every(Self::collect_external_signed_transactions(proposal))
+            }) {
+                return proposal.validate_proposal_commitments();
+            }
+            // TODO: read these through a data model owner shared with
+            // `validate_proposal_commitments` (every commitment but the input Merkle root), so
+            // a commitment added there cannot be missed here.
+            let header = proposal.header();
+            if header.execution_context_hash() != proposal.execution_context().map(HashOf::new)
+                || header.da_proof_policies_hash() != proposal.da_proof_policies().map(HashOf::new)
+                || header.da_commitments_hash()
+                    != proposal.da_commitments().and_then(
+                        iroha_data_model::da::commitment::DaCommitmentBundle::merkle_commitment,
+                    )
+                || header.da_pin_intents_hash()
+                    != proposal.da_pin_intents().and_then(
+                        iroha_data_model::da::pin_intent::DaPinIntentBundle::merkle_commitment,
+                    )
+                || header.npos_effects_hash() != proposal.npos_consensus_effects().map(HashOf::new)
+                || header.global_beacon_pulse_hash()
+                    != proposal.global_beacon_pulse().map(HashOf::new)
+            {
+                return Err("proposal header commitments differ from their actual payload".into());
+            }
+            Ok(())
+        }
+        /// The block proof covering every signed input of `block`, for a test that prepares
+        /// and validates inputs without the block's gate.
+        #[cfg(test)]
+        pub(crate) fn inputs_checked_for_test(
             block: &SignedBlock,
+        ) -> crate::tx::BlockInputsChecked<'_> {
+            crate::tx::BlockInputsChecked::for_test(Self::collect_external_signed_transactions(
+                block,
+            ))
+        }
+        /// Prepare the signed inputs in canonical order, after the block's gate
+        /// (`inputs_checked`, `specs/account_id_commitment.md` section 9.4, D1 and D2). Each
+        /// covered input's owner is framed with the length the gate counted; an input whose
+        /// refusal the gate holds has no owner and is never hashed. Every covered external
+        /// intent memo is initialized here, as by the original preparation: from the identity
+        /// computed at context alignment for that exact transaction. A record of locally
+        /// verified evidence for the exact envelope, looked up only now and only for a covered
+        /// input, supplies its metadata; any other covered input keeps its framing, and its
+        /// identities are derived on first use. A metered caller keeps framing only and
+        /// retains its original serial codec operations and their original thread-local
+        /// budget.
+        fn prepare_external_transactions<'b>(
+            block: &'b SignedBlock,
             evidence: Option<crate::tx::Ed25519EvidenceContext<'_>>,
             pool: Option<&rayon::ThreadPool>,
-            identities: EntrypointIdentities<'_>,
-        ) -> Vec<PreparedBlockTransaction> {
+            identities: EntrypointIdentities<'b>,
+            inputs_checked: &crate::tx::BlockInputsChecked<'b>,
+        ) -> Vec<PreparedBlockTransaction<'b>> {
             use rayon::prelude::*;
-            let txs = Self::collect_external_signed_transactions(block);
+            let owners = inputs_checked.owners();
+            debug_assert_eq!(
+                owners.len(),
+                Self::collect_external_signed_transactions(block).len(),
+                "the gate covers exactly the block's signed inputs",
+            );
             if norito::core::decode_limits_active() || norito::core::encode_work_accounting_active()
             {
-                return txs
+                return owners
                     .into_iter()
-                    .map(|tx| PreparedBlockTransaction {
-                        metadata: AcceptedTransaction::prepare_signed_metadata(tx),
+                    .map(|signed| PreparedBlockTransaction {
+                        signed,
                         equation: None,
                     })
                     .collect();
@@ -6249,37 +6721,42 @@ pub(crate) mod valid {
                 }
             }
             let profile = chain_discriminant();
-            let prepare = |tx: &SignedTransaction| {
+            let prepare = |signed: Option<crate::tx::PreparedSigned<'b>>| {
                 let _profile = ChainDiscriminantGuard::enter(profile);
-                if let Some((metadata, equation)) =
-                    evidence.as_ref().and_then(|context| context.get_single(tx))
+                let Some(signed) = signed else {
+                    return PreparedBlockTransaction {
+                        signed: None,
+                        equation: None,
+                    };
+                };
+                if let Some((owner, equation)) = evidence
+                    .as_ref()
+                    .and_then(|context| context.get_single(&signed, inputs_checked))
                 {
                     return PreparedBlockTransaction {
-                        metadata,
+                        signed: Some(owner),
                         equation: Some(equation),
                     };
                 }
                 PreparedBlockTransaction {
-                    metadata: AcceptedTransaction::prepare_signed_metadata(tx),
+                    signed: Some(signed),
                     equation: None,
                 }
             };
             match pool {
-                Some(pool) if txs.len() > 1 => {
-                    pool.install(|| txs.into_par_iter().map(prepare).collect())
+                Some(pool) if owners.len() > 1 => {
+                    pool.install(|| owners.into_par_iter().map(prepare).collect())
                 }
-                _ => txs.into_iter().map(prepare).collect(),
+                _ => owners.into_iter().map(prepare).collect(),
             }
         }
         #[cfg(feature = "bls")]
         #[allow(clippy::too_many_lines)]
         fn precheck_bls_transaction_signatures(
             signed_txs: &[&SignedTransaction],
-            prepared_txs: &[PreparedBlockTransaction],
+            prepared_txs: &[PreparedBlockTransaction<'_>],
             cap: usize,
-            prechecked_signature_results: &mut [Option<
-                Result<(), iroha_data_model::transaction::signed::TransactionSignatureError>,
-            >],
+            prechecked_signature_results: &mut [Option<crate::tx::SignatureCheck>],
             metrics: MetricsRef<'_>,
             lane_id: LaneId,
             gate: &crate::tx::BatchGate<'_>,
@@ -6287,6 +6764,7 @@ pub(crate) mod valid {
             #[derive(Clone)]
             struct BlsItem {
                 idx: usize,
+                envelope: crate::tx::StatelessValidationCacheKey,
                 pk: iroha_crypto::PublicKey,
                 pk_bytes: Vec<u8>,
                 pop: Option<Vec<u8>>,
@@ -6332,10 +6810,18 @@ pub(crate) mod valid {
             for (idx, (tx, prepared)) in signed_txs.iter().zip(prepared_txs.iter()).enumerate() {
                 // Every check before step S first (`specs/account_id_commitment.md` section
                 // 5.3, "Batch prechecks"): a refused input is left to its own admission, and
-                // costs no key decoding, proof-of-possession check or signature work.
-                let Some(checked) = gate.check(tx, &prepared.metadata) else {
+                // costs no key decoding, proof-of-possession check or signature work. An input
+                // the block's gate refused has no owner and is skipped without a check.
+                let Some(checked) = prepared
+                    .signed
+                    .as_ref()
+                    .and_then(|signed| gate.check(signed.candidate()))
+                else {
                     continue;
                 };
+                if !core::ptr::eq(*tx, checked.tx()) {
+                    continue;
+                }
                 // The signer key is the authority's single key as those checks bound it
                 // (`specs/account_id_commitment.md` section 5.3, steps W1 to W4), so the
                 // witness is walked once. A witness that does not bind the authority never
@@ -6353,7 +6839,7 @@ pub(crate) mod valid {
                     iroha_crypto::Algorithm::BlsSmall => true,
                     _ => continue,
                 };
-                #[cfg(test)]
+                #[cfg(any(test, feature = "iroha-core-tests"))]
                 crate::tx::admission_work::note(tx, |work| work.bls_key_decodes += 1);
                 let Ok(signatory) = (iroha_data_model::account::AuthorityWitnessRef::Single {
                     algorithm,
@@ -6362,7 +6848,10 @@ pub(crate) mod valid {
                 .single_public_key() else {
                     continue;
                 };
-                let h = prepared.metadata.payload_hash;
+                let Some(identities) = checked.identities() else {
+                    continue;
+                };
+                let h = identities.payload_hash;
                 let mut msg = [0_u8; 32];
                 msg.copy_from_slice(h.as_ref());
                 let sig = tx.signature().payload().payload().to_vec();
@@ -6371,7 +6860,7 @@ pub(crate) mod valid {
                     if let Some(pop_bytes) =
                         bls_small_pop_from_metadata(tx.metadata(), &BLS_POP_SMALL_KEY)
                     {
-                        #[cfg(test)]
+                        #[cfg(any(test, feature = "iroha-core-tests"))]
                         crate::tx::admission_work::note(tx, |work| work.pop_checks += 1);
                         if iroha_crypto::bls_small_pop_verify(&signatory, &pop_bytes).is_ok() {
                             pop = Some(pop_bytes);
@@ -6382,7 +6871,7 @@ pub(crate) mod valid {
                         all_small_have_pop = false;
                     }
                 } else if let Some(pop_bytes) = bls_pop_from_metadata(tx.metadata(), &BLS_POP_KEY) {
-                    #[cfg(test)]
+                    #[cfg(any(test, feature = "iroha-core-tests"))]
                     crate::tx::admission_work::note(tx, |work| work.pop_checks += 1);
                     if iroha_crypto::bls_normal_pop_verify(&signatory, &pop_bytes).is_ok() {
                         pop = Some(pop_bytes);
@@ -6392,10 +6881,11 @@ pub(crate) mod valid {
                 } else {
                     all_normal_have_pop = false;
                 }
-                #[cfg(test)]
+                #[cfg(any(test, feature = "iroha-core-tests"))]
                 crate::tx::admission_work::note(tx, |work| work.signature_checks += 1);
                 let item = BlsItem {
                     idx,
+                    envelope: identities.stateless_cache_key,
                     pk: signatory,
                     pk_bytes: pk_bytes.to_vec(),
                     pop,
@@ -6421,6 +6911,24 @@ pub(crate) mod valid {
                 }
             };
             let mut verify_set = |items: &[BlsItem], small: bool| {
+                let mut record =
+                    |members: &[&BlsItem], aggregate: Result<(), iroha_crypto::Error>| {
+                        for item in members {
+                            let verdict = if aggregate.is_ok() {
+                                Ok(())
+                            } else {
+                                crate::tx::AcceptedTransaction::signature_verification_result(
+                                    signed_txs[item.idx],
+                                )
+                            };
+                            prechecked_signature_results[item.idx] = Some(match verdict {
+                                Ok(()) => crate::tx::SignatureCheck::Verified(VerifiedSignature(
+                                    item.envelope,
+                                )),
+                                Err(error) => crate::tx::SignatureCheck::Failed(error),
+                            });
+                        }
+                    };
                 if items.is_empty() {
                     return;
                 }
@@ -6445,35 +6953,21 @@ pub(crate) mod valid {
                     let sigs: Vec<&[u8]> = group.iter().map(|item| item.sig.as_slice()).collect();
                     let pks: Vec<&iroha_crypto::PublicKey> =
                         group.iter().map(|item| &item.pk).collect();
-                    let ok = if small {
+                    let aggregate = if small {
                         iroha_crypto::bls_small_verify_aggregate_same_message(
                             msg, &sigs, &pks, &pops,
                         )
-                        .is_ok()
                     } else {
                         iroha_crypto::bls_normal_verify_aggregate_same_message(
                             msg, &sigs, &pks, &pops,
                         )
-                        .is_ok()
                     };
                     #[cfg(feature = "telemetry")]
                     {
                         same_msg_agg = same_msg_agg.saturating_add(1);
-                        record_result(true, ok);
+                        record_result(true, aggregate.is_ok());
                     }
-                    if ok {
-                        for item in group {
-                            prechecked_signature_results[item.idx] = Some(Ok(()));
-                        }
-                    } else {
-                        for item in group {
-                            prechecked_signature_results[item.idx] = Some(
-                                crate::tx::AcceptedTransaction::signature_verification_result(
-                                    signed_txs[item.idx],
-                                ),
-                            );
-                        }
-                    }
+                    record(group, aggregate);
                 }
                 if !singletons.is_empty() {
                     let msgs: Vec<&[u8]> =
@@ -6484,31 +6978,17 @@ pub(crate) mod valid {
                         .iter()
                         .map(|item| item.pk_bytes.as_slice())
                         .collect();
-                    let ok = if small {
+                    let aggregate = if small {
                         iroha_crypto::bls_small_verify_aggregate_multi_message(&msgs, &sigs, &pks)
-                            .is_ok()
                     } else {
                         iroha_crypto::bls_normal_verify_aggregate_multi_message(&msgs, &sigs, &pks)
-                            .is_ok()
                     };
                     #[cfg(feature = "telemetry")]
                     {
                         multi_msg_agg = multi_msg_agg.saturating_add(1);
-                        record_result(false, ok);
+                        record_result(false, aggregate.is_ok());
                     }
-                    if ok {
-                        for item in singletons {
-                            prechecked_signature_results[item.idx] = Some(Ok(()));
-                        }
-                    } else {
-                        for item in singletons {
-                            prechecked_signature_results[item.idx] = Some(
-                                crate::tx::AcceptedTransaction::signature_verification_result(
-                                    signed_txs[item.idx],
-                                ),
-                            );
-                        }
-                    }
+                    record(&singletons, aggregate);
                 }
             };
             if all_normal_have_pop {
@@ -6558,10 +7038,10 @@ pub(crate) mod valid {
             block: &SignedBlock,
             network_id: &NetworkId,
             genesis_account: &AccountId,
-            static_data: &StaticValidationData<'_>,
+            static_data: &mut StaticValidationData<'_, '_>,
             committed_heights: &[Option<NonZeroUsize>],
             committed_carrier_heights: &[Option<NonZeroUsize>],
-            prepared_txs: &[PreparedBlockTransaction],
+            prepared_txs: &[PreparedBlockTransaction<'_>],
             metrics: MetricsRef<'_>,
         ) -> Result<(), BlockValidationError> {
             use rayon::prelude::*;
@@ -6601,15 +7081,18 @@ pub(crate) mod valid {
                 prepared_txs.len(),
                 "prepared metadata must align with signed block transactions",
             );
-            if signed_txs.len() != prepared_txs.len() {
-                return Err(BlockValidationError::MerkleRootMismatch);
+            if !static_data.inputs_checked.matches_inputs(
+                &signed_txs,
+                prepared_txs
+                    .iter()
+                    .map(|input| input.signed.as_ref().map(crate::tx::PreparedSigned::tx)),
+            ) {
+                return Err(Self::execution_context_error(
+                    "prepared transactions differ from the gated block inputs",
+                ));
             }
             let is_genesis_block = block.header().is_genesis();
-            let mut prechecked_signature_results: Vec<
-                Option<
-                    Result<(), iroha_data_model::transaction::signed::TransactionSignatureError>,
-                >,
-            > = vec![None; prepared_txs.len()];
+            let mut prechecked_signature_results = vec![None; prepared_txs.len()];
             // Every check before step S runs, at the block's creation time that each
             // transaction's own validation below uses, before a transaction joins a batch
             // (`specs/account_id_commitment.md` section 5.3, "Batch prechecks"). Without a
@@ -6645,7 +7128,14 @@ pub(crate) mod valid {
                 .zip(prepared_txs.iter())
                 .zip(committed_heights.iter())
             {
-                let tx_hash = prepared.metadata.signed_hash;
+                // An input the block's gate refused is not hashed: it has no committed height
+                // and joins no duplicate set, and its held refusal is its verdict below
+                // (`specs/account_id_commitment.md` section 9.4, D2). Its content checks run.
+                let tx_hash = prepared
+                    .signed
+                    .as_ref()
+                    .and_then(|signed| signed.block_input_identities(&static_data.inputs_checked))
+                    .map(|identities| identities.signed_hash);
                 // In case of soft-fork transaction is check if it was added at the same height as candidate block.
                 if committed_height
                     .as_ref()
@@ -6653,7 +7143,9 @@ pub(crate) mod valid {
                 {
                     return Err(BlockValidationError::HasCommittedTransactions);
                 }
-                if !seen_hashes.insert(tx_hash) {
+                if let Some(tx_hash) = tx_hash
+                    && !seen_hashes.insert(tx_hash)
+                {
                     iroha_logger::error!(
                         %tx_hash,
                         height = %block.header().height(),
@@ -6666,6 +7158,9 @@ pub(crate) mod valid {
                 }
             }
             let mut entrypoint_hashes = Vec::with_capacity(block.external_entrypoint_count());
+            // A leaf of an input the gate refused is not computed; that input's held refusal
+            // is returned before the root is compared.
+            let mut merkle_incomplete = false;
             let mut prepared_signed_idx = 0usize;
             for entrypoint in block.external_entrypoints_slice() {
                 match entrypoint {
@@ -6682,14 +7177,26 @@ pub(crate) mod valid {
                         let prepared = prepared_txs
                             .get(prepared_signed_idx)
                             .ok_or(BlockValidationError::MerkleRootMismatch)?;
-                        entrypoint_hashes.push(prepared.metadata.entrypoint_hash);
+                        match prepared.signed.as_ref().and_then(|signed| {
+                            signed.block_input_identities(&static_data.inputs_checked)
+                        }) {
+                            Some(identities) => entrypoint_hashes.push(identities.entrypoint_hash),
+                            None => merkle_incomplete = true,
+                        }
                         prepared_signed_idx = prepared_signed_idx.saturating_add(1);
                     }
-                    TransactionEntrypoint::SealedReveal(_) => {
+                    TransactionEntrypoint::SealedReveal(reveal) => {
                         let _prepared = prepared_txs
                             .get(prepared_signed_idx)
                             .ok_or(BlockValidationError::MerkleRootMismatch)?;
-                        entrypoint_hashes.push(entrypoint.hash());
+                        if static_data
+                            .inputs_checked
+                            .covers(reveal.signed_transaction())
+                        {
+                            entrypoint_hashes.push(entrypoint.hash());
+                        } else {
+                            merkle_incomplete = true;
+                        }
                         prepared_signed_idx = prepared_signed_idx.saturating_add(1);
                     }
                     TransactionEntrypoint::SealedCommitment(commitment) => {
@@ -6722,7 +7229,7 @@ pub(crate) mod valid {
                 "signed entrypoint preparation must align with external entries",
             );
             let ed25519_batch_cap = pipeline_cfg.signature_batch_max_ed25519;
-            let ed25519_prechecked = if !is_genesis_block && ed25519_batch_cap > 0 {
+            if !is_genesis_block && ed25519_batch_cap > 0 {
                 Self::verify_ed25519_groups(
                     &signed_txs,
                     prepared_txs,
@@ -6730,16 +7237,26 @@ pub(crate) mod valid {
                     static_data.pipeline_parallelism.pool().as_deref(),
                     &batch_gate,
                     &mut prechecked_signature_results,
-                )
-            } else {
-                vec![false; prepared_txs.len()]
-            };
+                );
+            }
+            /// One input's admission verdict at the block's creation time.
+            enum InputVerdict {
+                Admitted,
+                Refused(BlockValidationError),
+                /// The block's gate refused the input; its held refusal is the verdict.
+                Held,
+            }
             let isolate_observations = crate::status::replay_observations_are_isolated();
+            let static_data_view: &StaticValidationData<'_, '_> = static_data;
             let validate_tx = |(idx, (tx, prepared)): (
                 usize,
-                (&SignedTransaction, &PreparedBlockTransaction),
+                (&SignedTransaction, &PreparedBlockTransaction<'_>),
             )|
-             -> Option<BlockValidationError> {
+             -> InputVerdict {
+                let static_data = static_data_view;
+                let Some(signed) = prepared.signed.as_ref() else {
+                    return InputVerdict::Held;
+                };
                 let _observations =
                     isolate_observations.then(crate::status::isolate_replay_observations);
                 #[cfg(test)]
@@ -6749,69 +7266,46 @@ pub(crate) mod valid {
                 if let Some(observer) = account_profile_observer.as_ref() {
                     observer.observe(idx, inherited_account_profile, chain_discriminant());
                 }
-                let prechecked_signature_result = prechecked_signature_results
-                    .get(idx)
-                    .and_then(std::clone::Clone::clone);
-                let validation_time = block_creation_time;
-                if is_genesis_block {
-                    if let Some(Err(fail)) = prechecked_signature_result {
-                        return Some(BlockValidationError::from(
-                            AcceptedTransaction::signature_admission_failure(tx, &fail),
-                        ));
-                    }
-                    return AcceptedTransaction::validate_genesis_with_now(
+                let refusal = if is_genesis_block {
+                    AcceptedTransaction::validate_genesis_with_now(
                         tx,
                         max_clock_drift,
                         genesis_account,
                         block_creation_time,
                     )
                     .err()
-                    .map(BlockValidationError::from);
-                }
-                let Some(crypto_policy) = static_data.crypto_policy else {
-                    return Some(Self::execution_context_error(
-                        "ordinary static validation has no original crypto policy",
-                    ));
-                };
-                let stateless = if let Some(prechecked_signature_result) =
-                    prechecked_signature_result
-                {
-                    AcceptedTransaction::validate_with_now_with_signature_result_and_prepared_metadata(
-                            tx,
-                            network_id,
-                            max_clock_drift,
-                            tx_params,
-                            crypto_policy,
-                            validation_time,
-                            Some(prechecked_signature_result),
-                            &prepared.metadata,
-                        )
-                } else if ed25519_prechecked[idx] {
-                    AcceptedTransaction::validate_with_now_after_single_ed25519_precheck_and_prepared_metadata(
-                            tx,
-                            network_id,
-                            max_clock_drift,
-                            tx_params,
-                            crypto_policy,
-                            validation_time,
-                            &prepared.metadata,
-                        )
-                } else {
-                    AcceptedTransaction::validate_with_now_and_prepared_metadata(
-                        tx,
+                    .map(BlockValidationError::from)
+                } else if let Some(crypto_policy) = static_data.crypto_policy {
+                    let stateless = AcceptedTransaction::validate_with_now_and_signature_check(
+                        signed.candidate(),
                         network_id,
                         max_clock_drift,
                         tx_params,
                         crypto_policy,
-                        validation_time,
-                        &prepared.metadata,
-                    )
+                        block_creation_time,
+                        prechecked_signature_results[idx]
+                            .clone()
+                            .unwrap_or(crate::tx::SignatureCheck::Verify),
+                    );
+                    stateless.err().map(BlockValidationError::from)
+                } else {
+                    Some(Self::execution_context_error(
+                        "ordinary static validation has no original crypto policy",
+                    ))
                 };
-                stateless.err().map(BlockValidationError::from)
+                refusal.map_or(InputVerdict::Admitted, InputVerdict::Refused)
             };
             let static_pool = static_data.pipeline_parallelism.pool();
-            let use_parallel = static_pool.is_some() && prepared_txs.len() > 1;
-            let tx_errors: Vec<Option<BlockValidationError>> = if use_parallel {
+            // Metadata parsing must see the caller's thread-local allowance, which a pool
+            // worker does not inherit. Only a caller that wraps validation in its own decode
+            // or encode scope (tests, an external caller of the genesis API) takes this serial
+            // loop; node block validation opens no such scope. The Ed25519 group equations
+            // above keep their workers either way.
+            let use_parallel = static_pool.is_some()
+                && prepared_txs.len() > 1
+                && !norito::core::decode_limits_active()
+                && !norito::core::encode_work_accounting_active();
+            let tx_errors: Vec<InputVerdict> = if use_parallel {
                 static_pool
                     .as_ref()
                     .expect("parallel validation requires a configured pipeline pool")
@@ -6833,10 +7327,26 @@ pub(crate) mod valid {
                     .map(validate_tx)
                     .collect()
             };
-            for maybe_err in tx_errors {
-                if let Some(err) = maybe_err {
-                    return Err(err);
+            // The first refusal in block order, as each input's ordinary admission at the block's
+            // creation time returns it: a held gate refusal is exactly that refusal.
+            for (idx, verdict) in tx_errors.into_iter().enumerate() {
+                match verdict {
+                    InputVerdict::Admitted => {}
+                    InputVerdict::Refused(err) => return Err(err),
+                    InputVerdict::Held => {
+                        return Err(static_data.inputs_checked.take_refusal(idx).map_or_else(
+                            || {
+                                Self::execution_context_error(
+                                    "the block's gate holds no refusal for an input it refused",
+                                )
+                            },
+                            BlockValidationError::from,
+                        ));
+                    }
                 }
+            }
+            if merkle_incomplete {
+                return Err(BlockValidationError::MerkleRootMismatch);
             }
             let expected_merkle_root = if let Some(pool) = static_pool.as_ref() {
                 pool.install(|| {
@@ -6857,25 +7367,23 @@ pub(crate) mod valid {
         }
 
         /// Verify every eligible single-Ed25519 input in its original ordered groups of
-        /// `batch_cap` and return which inputs were checked, or the original first refusal.
+        /// `batch_cap` and record verified envelopes or the original first refusal.
         /// With a worker pool, missing strict equations of a multi-group block are first
         /// established independently on the workers. A group whose every member then holds
         /// matching evidence skips the arithmetic its original batch necessarily accepts;
         /// every other group runs the original verifier, success cache and bisection.
         fn verify_ed25519_groups(
             signed_txs: &[&SignedTransaction],
-            prepared_txs: &[PreparedBlockTransaction],
+            prepared_txs: &[PreparedBlockTransaction<'_>],
             ed25519_batch_cap: usize,
             pool: Option<&rayon::ThreadPool>,
             gate: &crate::tx::BatchGate<'_>,
-            verdicts: &mut [Option<
-                Result<(), iroha_data_model::transaction::signed::TransactionSignatureError>,
-            >],
-        ) -> Vec<bool> {
+            verdicts: &mut [Option<crate::tx::SignatureCheck>],
+        ) {
             use rayon::prelude::*;
-            let mut ed25519_prechecked = vec![false; prepared_txs.len()];
             struct Ed25519BatchItem {
                 idx: usize,
+                envelope: crate::tx::StatelessValidationCacheKey,
             }
             let mut items = Vec::with_capacity(prepared_txs.len());
             let mut equations = Vec::with_capacity(prepared_txs.len());
@@ -6891,22 +7399,33 @@ pub(crate) mod valid {
             {
                 // Every check before step S first (`specs/account_id_commitment.md` section
                 // 5.3, "Batch prechecks"): a refused input is left to its own admission. The key
-                // is decoded only after them, and only for an input that joins the batch.
-                let Some(checked) = gate.check(tx, &prepared.metadata) else {
+                // is decoded only after them, and only for an input that joins the batch. An
+                // input the block's gate refused has no owner and is skipped without a check.
+                let Some(checked) = prepared
+                    .signed
+                    .as_ref()
+                    .and_then(|signed| gate.check(signed.candidate()))
+                else {
                     continue;
                 };
-                if !checked.is_single_ed25519() {
+                if !core::ptr::eq(tx, checked.tx()) || !checked.is_single_ed25519() {
                     continue;
                 }
-                let Some(public_key) = prepared.metadata.single_ed25519_key.get(&checked) else {
+                let Some(public_key) = checked.single_ed25519_key() else {
+                    continue;
+                };
+                let Some(identities) = checked.identities() else {
                     continue;
                 };
                 let signature = tx.signature().payload().payload();
-                #[cfg(test)]
+                #[cfg(any(test, feature = "iroha-core-tests"))]
                 crate::tx::admission_work::note(tx, |work| work.signature_checks += 1);
-                items.push(Ed25519BatchItem { idx });
+                items.push(Ed25519BatchItem {
+                    idx,
+                    envelope: identities.stateless_cache_key,
+                });
                 equations.push(prepared.equation);
-                messages.push(prepared.metadata.payload_hash.as_ref().as_slice());
+                messages.push(identities.payload_hash.as_ref().as_slice());
                 signatures.push(signature);
                 public_keys.push(public_key);
             }
@@ -6923,11 +7442,15 @@ pub(crate) mod valid {
                         .zip(items.par_iter())
                         .for_each(|(proof, item)| {
                             if proof.is_none() {
-                                let prepared = &prepared_txs[item.idx].metadata;
-                                *proof =
-                                    prepared.single_ed25519_key.decoded_key().and_then(|key| {
+                                // A batch item's key and identities were derived after its
+                                // checks, above, into its own owner's metadata.
+                                *proof = prepared_txs[item.idx]
+                                    .signed
+                                    .as_ref()
+                                    .and_then(crate::tx::PreparedSigned::derived_equation_inputs)
+                                    .and_then(|(key, identities)| {
                                         key.verify_equation_for_evidence(
-                                            prepared.payload_hash.as_ref(),
+                                            identities.payload_hash.as_ref(),
                                             signed_txs[item.idx].signature().payload().payload(),
                                         )
                                     });
@@ -6975,7 +7498,7 @@ pub(crate) mod valid {
                         continue;
                     };
                     let idx = items[range_start + relative_idx].idx;
-                    verdicts[idx] = Some(Err(
+                    verdicts[idx] = Some(crate::tx::SignatureCheck::Failed(
                         iroha_data_model::transaction::signed::TransactionSignatureError::CryptoError(
                             detail,
                         ),
@@ -6983,11 +7506,11 @@ pub(crate) mod valid {
                     continue;
                 }
                 for item in &items[range_start..range_end] {
-                    ed25519_prechecked[item.idx] = true;
+                    verdicts[item.idx] = Some(crate::tx::SignatureCheck::Verified(
+                        VerifiedSignature(item.envelope),
+                    ));
                 }
             }
-
-            ed25519_prechecked
         }
 
         #[expect(
@@ -7036,7 +7559,8 @@ pub(crate) mod valid {
                         &state_block.execution_budget(),
                     )?;
                     parent_service.prepare(&*state_block, block.header().height().get() - 1)?;
-                    parent_service.prepare_proposal_qc(&*state_block, block)
+                    let inputs = Self::gate_inputs_before_validation(&*block, &*state_block, None);
+                    parent_service.prepare_proposal_qc(&*state_block, block, inputs.as_ref())
                 })();
                 result.map_err(|error| match error {
                     crate::sumeragi::certified_chain::ParentServiceError::Deferred(original) => {
@@ -9454,8 +9978,16 @@ pub(crate) mod valid {
                 .canonical_resultless_proposal()
                 .expect("valid fixture proposal projection");
             assert!(proposal.is_resultless_proposal());
-            authenticate_genesis_block_intents(&proposal, &genesis_account)
+            let proof = crate::tx::BlockInputsChecked::genesis(&proposal, &genesis_account)
                 .expect("the configured genesis key must authenticate a resultless proposal");
+            let original = proposal.external_transactions().next().unwrap();
+            let copy = original.clone();
+            assert!(proof.covers(original));
+            assert!(!proof.covers(&copy));
+            assert!(proof.matches_inputs(&[original], [Some(original)].into_iter()));
+            assert!(!proof.matches_inputs(&[original], [Some(&copy)].into_iter()));
+            assert!(!proof.matches_inputs(&[&copy], [Some(original)].into_iter()));
+            assert!(!proof.matches_inputs(&[original], [None].into_iter()));
             let mut noncanonical_index = proposal.clone();
             noncanonical_index
                 .replace_signatures(
@@ -9487,7 +10019,7 @@ pub(crate) mod valid {
                 )
                 .expect("replace the proposal signature for the adversarial fixture");
             assert_eq!(
-                authenticate_genesis_block_intents(&forged, &genesis_account).unwrap_err(),
+                crate::tx::BlockInputsChecked::genesis(&forged, &genesis_account).unwrap_err(),
                 InvalidGenesisError::InvalidSignature
             );
         }
@@ -9924,7 +10456,8 @@ mod event {
             BlockValidationError::TransactionAccept(fail) => match fail {
                 AcceptTransactionFail::CryptoImplementationUnavailable(_)
                 | AcceptTransactionFail::LengthUnmeasured(_)
-                | AcceptTransactionFail::MessageUnencoded(_) => return None,
+                | AcceptTransactionFail::MessageUnencoded(_)
+                | AcceptTransactionFail::MetadataDecode(_) => return None,
                 AcceptTransactionFail::TransactionLimit(_)
                 | AcceptTransactionFail::SignedAttachments(_)
                 | AcceptTransactionFail::SignatureVerification(_)
@@ -10537,7 +11070,7 @@ pub(crate) mod tests {
         }
     }
 
-    fn state_with_transaction_policy(
+    pub(super) fn state_with_transaction_policy(
         chain_id: &ChainId,
         authority: &AccountId,
         require_height_ttl: bool,
@@ -12701,6 +13234,66 @@ seiyaku DynamicTarget { permission CanWriteCounters;
         );
     }
     #[test]
+    fn sealed_reveal_pending_read_defers_before_membership_and_retries() {
+        let (authority, keypair) = gen_account_in("wonderland");
+        let state =
+            state_with_transaction_policy(&ChainId::from("sealed-read"), &authority, false, false);
+        let mut chain = component_chain(state);
+        let state = Arc::clone(chain.state());
+        let (commitment, reveal) = sealed_set_key_entrypoints(
+            state.network_id,
+            &authority,
+            &keypair,
+            3,
+            4,
+            "read".parse().unwrap(),
+        );
+        chain.commit_entrypoints(vec![commitment]);
+        let height = nonzero!(3_usize);
+        let source = chain.proposal_entrypoints(vec![reveal.clone()]);
+        let start = || state.block_with_pristine_carrier_stage(&source, |_| Ok::<_, ()>(()));
+        let budget = norito::DecodeLimits::new(usize::MAX, 0, usize::MAX, usize::MAX, usize::MAX);
+        let refused = norito::with_decode_limits_scope(budget, start);
+        assert!(matches!(
+            refused,
+            Err(crate::state::StateBlockStartError::ExecutionDeferred(ref original))
+                if original.decode_refusal().is_some()
+        ));
+        drop(refused);
+        let mut retry = start().expect("the same pending record is readable");
+        // A local refusal to re-encode the outer reveal must retain the prepaid source.
+        let mut staged = None;
+        let _ = norito::core::with_bounded_encode_work(
+            norito::core::EncodeWorkLimits {
+                max_frame_bytes: usize::MAX,
+                max_byte_visits: usize::MAX,
+                max_operations: 0,
+                max_depth: usize::MAX,
+            },
+            || {
+                staged = Some(retry.stage_prepaid_ordinary_carrier_membership(&source, height));
+                Ok(())
+            },
+        );
+        assert!(matches!(
+            staged,
+            Some(Err(crate::state::MergeLedgerCommitError::ExecutionDeferred(original)))
+                if original.reason() == ivm::error::ExecutionDeferral::ActiveMemoryCapacity
+        ));
+        // Repeated staging must need no second pending-record decode.
+        norito::with_decode_limits_scope(budget, || {
+            for _ in 0..3 {
+                retry
+                    .stage_prepaid_ordinary_carrier_membership(&source, height)
+                    .unwrap();
+            }
+        });
+        let expected = [reveal.hash(), reveal.execution_call_hash()]
+            .into_iter()
+            .collect();
+        assert!(retry.transactions.has_exact_staged_block(height, &expected));
+    }
+    #[test]
     fn prune_expired_sealed_commitments_removes_pending_state_after_deadline() {
         let chain_id = ChainId::from("sealed-prune-pipeline");
         let (authority, keypair) = gen_account_in("wonderland");
@@ -12734,7 +13327,7 @@ seiyaku DynamicTarget { permission CanWriteCounters;
             initial_smart_contract_state_len + 1,
             "pending commitment should still be visible before pruning"
         );
-        let pruned = crate::tx::prune_expired_sealed_commitments(&mut prune_state_block);
+        let pruned = crate::tx::prune_expired_sealed_commitments(&mut prune_state_block).unwrap();
         assert_eq!(pruned, 1);
         assert_eq!(
             prune_state_block.world.smart_contract_state.len(),

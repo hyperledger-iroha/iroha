@@ -151,7 +151,7 @@ async fn policy_and_throttle_errors_keep_status_and_retry_contract_through_http_
             ),
             (
                 PolicyViolation::AdmissionUnavailable,
-                StatusCode::PRECONDITION_FAILED,
+                StatusCode::SERVICE_UNAVAILABLE,
                 "admission_unavailable",
                 None,
             ),

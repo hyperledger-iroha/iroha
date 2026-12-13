@@ -974,7 +974,10 @@ fn direct_payment_returns_require_the_receiver_exact_carrier_and_unambiguous_lin
 
 #[test]
 fn payment_controller_rotation_cannot_retarget_a_debit_or_rewrite_its_receipt() {
-    use iroha_data_model::isi::{Grant, ReplaceAccountController};
+    use iroha_data_model::{
+        account::AccountController,
+        isi::{Grant, ReplaceAccountController},
+    };
     use iroha_executor_data_model::permission::account::CanReplaceAccountController;
 
     let configured = || {
@@ -1000,7 +1003,7 @@ fn payment_controller_rotation_cannot_retarget_a_debit_or_rewrite_its_receipt() 
         vec![
             ReplaceAccountController {
                 account: account(),
-                new_controller: new_payer.controller().clone(),
+                new_controller: AccountController::single(new_key.public_key().clone()),
             }
             .into(),
         ],
@@ -1036,9 +1039,7 @@ fn payment_controller_rotation_cannot_retarget_a_debit_or_rewrite_its_receipt() 
         vec![
             ReplaceAccountController {
                 account: new_payer.clone(),
-                new_controller: AccountId::new(next.public_key().clone())
-                    .controller()
-                    .clone(),
+                new_controller: AccountController::single(next.public_key().clone()),
             }
             .into(),
         ],

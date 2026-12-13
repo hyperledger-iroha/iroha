@@ -257,9 +257,14 @@ async fn certified_signers_allow_media_and_any_failed_refresh_revokes_the_view()
     let view = reader.refresh(&first, &schema).await.unwrap();
     assert_eq!(view.ledger_ms, first.header().creation_time_ms);
     let (host, member) = (key(1), key(2));
-    assert_eq!(view.host_signer(), host.public_key());
+    assert_eq!(view.host_signer(), &account(&host));
+    assert!(
+        view.host_signer()
+            .bind_signer_key(member.public_key())
+            .is_err()
+    );
     assert_eq!(view.signers().len(), 2);
-    assert!(view.signers().any(|k| k == member.public_key()));
+    assert!(view.signers().any(|id| id == &account(&member)));
     let (mut tx, mut rx) = connect(view, &host, &member);
     let (pending, offer) = KaigiMediaOffer::start(view, &host, member.public_key()).unwrap();
     let (_, answer) = KaigiMediaSession::accept(view, &member, host.public_key(), &offer).unwrap();

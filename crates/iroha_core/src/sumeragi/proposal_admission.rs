@@ -1,6 +1,7 @@
 //! Paid native proposal clock admission retaining exact builder or recovered body custody.
 
 use super::driver::traits::{PublicationDeferral, PublicationError};
+use crate::queue::{PendingPayloadLease, Queue};
 use iroha_allocation::{AllocationBudget, ChargedShared};
 use iroha_primitives::time::TimeSource;
 use iroha_sumeragi::{
@@ -9,6 +10,57 @@ use iroha_sumeragi::{
     proposal_admission::{ProposalAdmission, ProposalAdmissionOwner, ProposalSigningRequest},
     types::{EpochId, Hash32},
 };
+use std::sync::{Arc, Weak};
+
+/// One paid table shared between the global builder and its first-signing owner.
+/// A pending signature must not keep a retired Queue alive.
+#[derive(Clone)]
+pub(super) struct ProposalInputs {
+    queue: Weak<Queue>,
+    lease: ChargedShared<PendingPayloadLease>,
+}
+
+impl ProposalInputs {
+    /// Share the original rows before assembly, without copying or funding them twice.
+    #[expect(
+        clippy::result_large_err,
+        reason = "Keep the original typed publication refusal."
+    )]
+    pub(super) fn retain(
+        queue: &Arc<Queue>,
+        lease: PendingPayloadLease,
+        budget: &AllocationBudget,
+    ) -> Result<Self, PublicationError> {
+        if !lease.belongs_to(budget) {
+            return Err(PublicationError::RecoveryRequired(
+                "proposal inputs changed their original allocation pool".into(),
+            ));
+        }
+        let mut reservation = budget
+            .try_reserve(ChargedShared::<PendingPayloadLease>::allocation_layout())
+            .map_err(|original| {
+                PublicationError::Deferred(
+                    crate::execution_attempt::ExecutionDeferred::from(original).into(),
+                )
+            })?;
+        let lease =
+            ChargedShared::from_reservation(lease, &mut reservation).map_err(|(_, original)| {
+                PublicationError::Deferred(PublicationDeferral::SharedControl(original))
+            })?;
+        Ok(Self {
+            queue: Arc::downgrade(queue),
+            lease,
+        })
+    }
+}
+
+impl std::ops::Deref for ProposalInputs {
+    type Target = PendingPayloadLease;
+
+    fn deref(&self) -> &Self::Target {
+        &self.lease
+    }
+}
 
 /// Original source captured before asynchronous control, authoring or signing work.
 #[derive(Clone, Copy, Debug)]
@@ -25,6 +77,7 @@ pub struct ProposalSource {
 
 struct NativeProposalAdmission {
     source: ProposalSource,
+    inputs: Option<ProposalInputs>,
     payload: PayloadBytes,
     creation_time: std::time::Duration,
     clock: TimeSource,
@@ -44,9 +97,8 @@ impl ProposalAdmissionOwner for NativeProposalAdmission {
         // A second admission of the same transaction can produce identical bytes.
         // Recovery instead binds the authenticated block hash and exact payload,
         // since the original process's allocation cannot survive a restart.
-        let fresh = source.block_hash.is_none()
-            && !request.certified()
-            && !cfg!(all(test, sumeragi_core_mutation = "HC869"));
+        let fresh = source.block_hash.is_none() && !request.certified();
+        let require_allocation = fresh && !cfg!(all(test, sumeragi_core_mutation = "HC869"));
         if request.instance() != source.instance
             || request.epoch() != source.epoch
             || request.height() != source.height
@@ -56,10 +108,21 @@ impl ProposalAdmissionOwner for NativeProposalAdmission {
             || source
                 .block_hash
                 .is_some_and(|hash| request.block_hash() != hash)
-            || (fresh && !std::ptr::eq(request.payload().as_slice(), self.payload.as_slice()))
-            || (!fresh && request.payload() != &self.payload)
+            || (require_allocation
+                && !std::ptr::eq(request.payload().as_slice(), self.payload.as_slice()))
+            || (!require_allocation && request.payload() != &self.payload)
         {
             return Err(SigningError::InvalidInput);
+        }
+        if fresh
+            && !cfg!(all(test, sumeragi_core_mutation = "HC876"))
+            && let Some(inputs) = &self.inputs
+            && !inputs
+                .queue
+                .upgrade()
+                .is_some_and(|queue| queue.admits_first_proposal(inputs))
+        {
+            return Err(SigningError::Refused);
         }
         if !request.certified() && !cfg!(all(test, sumeragi_core_mutation = "HC377")) {
             let now = self.clock.now();
@@ -82,12 +145,13 @@ impl ProposalAdmissionOwner for NativeProposalAdmission {
     clippy::result_large_err,
     reason = "Resource refusals retain their original typed cause and custody without allocating an error box."
 )]
-pub fn capture(
+pub(super) fn capture(
     source: ProposalSource,
     payload: &PayloadBytes,
     creation_time: std::time::Duration,
     clock: &TimeSource,
     budget: &AllocationBudget,
+    inputs: Option<&ProposalInputs>,
 ) -> Result<ProposalAdmission, PublicationError> {
     if !payload.admitted_to(budget) {
         return Err(PublicationError::RecoveryRequired(
@@ -104,6 +168,7 @@ pub fn capture(
     let owner = ChargedShared::from_reservation(
         NativeProposalAdmission {
             source,
+            inputs: inputs.cloned(),
             payload: payload.clone(),
             creation_time,
             clock: clock.clone(),
@@ -128,6 +193,67 @@ mod tests {
     use iroha_sumeragi::testing::proposal_signing_request;
 
     #[test]
+    fn sharing_the_original_signing_lease_preserves_refusal_and_last_reader_credit() {
+        crate::sumeragi::threads::sumeragi_thread_builder("funded-signing-lease")
+            .spawn(|| {
+                let payment = queued_payment();
+                let _pin = crossbeam_epoch::pin();
+                let queue = &payment.queue;
+                let state = payment.chain.state();
+                let view = state.view();
+                let budget = payment.chain.execution_budget();
+                let capture = || {
+                    let cut = queue
+                        .begin_pending_payload_selection(state, state.state_view_generation())
+                        .unwrap();
+                    let selected = queue
+                        .bounded_pending_inputs(&view, crate::sumeragi::payload::MAX_QUEUE_SCAN)
+                        .unwrap();
+                    queue
+                        .capture_pending_payload_lease(state, cut, &view, &selected, &budget)
+                        .unwrap()
+                        .unwrap()
+                };
+                let before = budget.reserved_bytes();
+                let foreign = AllocationBudget::new(budget.limit_bytes());
+                assert!(matches!(
+                    ProposalInputs::retain(queue, capture(), &foreign),
+                    Err(PublicationError::RecoveryRequired(_))
+                ));
+                assert_eq!(budget.reserved_bytes(), before);
+                let lease = capture();
+                let layout = ChargedShared::<PendingPayloadLease>::allocation_layout();
+                let blocker = budget
+                    .try_reserve_bytes(
+                        budget.limit_bytes() - budget.reserved_bytes() - layout.size() + 1,
+                    )
+                    .unwrap();
+                let expected = budget.try_reserve(layout).unwrap_err();
+                let Err(PublicationError::Deferred(PublicationDeferral::Execution(actual))) =
+                    ProposalInputs::retain(queue, lease, &budget)
+                else {
+                    panic!("one byte short must refuse signing custody before assembly");
+                };
+                assert_eq!(actual.allocation_refusal(), Some(&expected));
+                drop(blocker);
+                assert_eq!(budget.reserved_bytes(), before);
+                let lease = capture();
+                let rows = budget.reserved_bytes();
+                let inputs = ProposalInputs::retain(queue, lease, &budget).unwrap();
+                let reader = inputs.clone();
+                assert!(ChargedShared::ptr_eq(&inputs.lease, &reader.lease));
+                drop(inputs);
+                assert_eq!(budget.reserved_bytes(), rows + layout.size());
+                assert!(queue.admits_first_proposal(&reader));
+                drop(reader);
+                assert_eq!(budget.reserved_bytes(), before);
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    #[test]
     fn fresh_payment_receipt_cannot_sign_an_earlier_identical_payload() {
         crate::sumeragi::threads::sumeragi_thread_builder("funded-proposal-admission")
             .spawn(|| {
@@ -146,6 +272,13 @@ mod tests {
                     .unwrap();
                 queue.clear_all();
                 queue.push(selected, chain.state().view()).unwrap();
+                assert_eq!(
+                    payment.admission.check(&request),
+                    Err(SigningError::Refused),
+                    "a withdrawn receipt must not sign its own payload after same-hash readmission"
+                );
+                let certified = proposal_signing_request(body, hash, 0, Hash32::ZERO, true);
+                assert_eq!(payment.admission.check(&certified), Ok(()));
                 let ExecDone::Built(Ok(Some(fresh))) = chain.replay_worker(ExecOp::Build {
                     req: 2,
                     height: 2,

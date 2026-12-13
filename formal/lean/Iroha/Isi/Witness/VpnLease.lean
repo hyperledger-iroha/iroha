@@ -108,8 +108,6 @@ def ctx : Context where
   now := 0
   txHash := some 77
   encodeBinding _ := some [1]
-  allowedAlgorithms := some [1, 2]
-  ed25519 := 1
 
 def codec : Full.Codec := Iroha.Isi.Witness.Escrow.codec
 

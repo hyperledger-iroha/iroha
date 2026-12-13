@@ -119,7 +119,6 @@ pub(super) fn validate(
         if leaf.starts_with("HistoryBalance/") {
             let balance: history::Balance = read_from_world(world, key)?
                 .ok_or_else(|| fail("checkpoint balance disappeared"))?;
-            ensure_reward_identity(&balance.beneficiary)?;
             if balance.amount == 0
                 || *key != history::balance_key(binding, &balance.beneficiary)?
                 || beneficiary::root_in_world(world, binding, &balance.beneficiary)?
@@ -181,7 +180,6 @@ pub(super) fn validate(
             let sequence: BeneficiaryClaimSequence = read_from_world(world, key)?
                 .ok_or_else(|| fail("beneficiary claim sequence disappeared"))?;
             let original = &sequence.beneficiary_id;
-            ensure_reward_identity(original)?;
             if *key != claim_sequence_key(binding, original)?
                 || sequence.next == 0
                 || sequence.compacted > sequence.next
@@ -296,8 +294,6 @@ pub(super) fn validate(
         } else if leaf.starts_with("BeneficiaryAlias/") {
             let alias: ValidationFeeRewardBeneficiaryAlias =
                 read_from_world(world, key)?.ok_or_else(|| fail("reward alias disappeared"))?;
-            ensure_reward_identity(&alias.account_id)?;
-            ensure_reward_identity(&alias.beneficiary_id)?;
             if *key
                 != validation_fee_beneficiary_alias_key(binding, &alias.account_id).map_err(fail)?
             {
@@ -315,10 +311,7 @@ pub(super) fn validate(
         } else if leaf.starts_with("BeneficiaryHistory/") {
             let revision: ValidationFeeRewardBeneficiaryRevision =
                 read_from_world(world, key)?.ok_or_else(|| fail("reward revision disappeared"))?;
-            ensure_reward_identity(&revision.account_id)?;
-            ensure_reward_identity(&revision.beneficiary_id)?;
             if let Some(previous) = &revision.previous_account_id {
-                ensure_reward_identity(previous)?;
                 if revision.revision == 0
                     || (revision.revision == 1) != (*previous == revision.beneficiary_id)
                     || *previous == revision.account_id

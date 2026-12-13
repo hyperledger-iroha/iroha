@@ -441,6 +441,7 @@ fn recover(root: &Path, transition: Transition, boundary: Boundary) {
 
 fn assert_cut(fixture: &ScheduledRewardFixture, transition: Transition) {
     let view = fixture.chain.state().view();
+    fixture.assert_supply_preserved(&view.world);
     let key = |leaf: &str| validation_fee_reward_state_key(&fixture.binding, leaf).unwrap();
     let state: ValidationFeeRewardsState =
         norito::decode_canonical(view.world.smart_contract_state.get(&key("State")).unwrap())

@@ -8,7 +8,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use iroha_data_model::account::address::AccountAddress;
+use iroha_data_model::account::AccountId;
 use iroha_fs::PrivateDirectory;
 use sorafs_car::{FilePlan, streaming_input::MAX_STREAMING_INPUT_BYTES};
 use sorafs_manifest::{
@@ -59,10 +59,10 @@ fn preflight_space(
 
 /// Serve one same-user, single-store upload from the host's private listener.
 ///
-/// The caller authenticates the socket peer and serializes sessions. The configured
-/// validator must sign this connection's challenge. No bytes enter storage until
-/// the complete bounded batch and terminal EOF have been verified. A lost reply
-/// can be recovered by retrying the same release.
+/// The caller authenticates the socket peer and serializes sessions. The key
+/// signing this connection's challenge must match the configured validator
+/// account. No bytes enter storage until the complete bounded batch and terminal
+/// EOF have been verified. A lost reply can be recovered by retrying the same release.
 ///
 /// # Errors
 /// A framing, authority, storage or publication failure suppresses the receipt.
@@ -72,7 +72,7 @@ pub fn serve_session(
     stream: &mut UnixStream,
     backend: &StorageBackend,
     network_id: &str,
-    validator: &str,
+    validator: &AccountId,
     peer: &str,
     max_capacity_bytes: u64,
     max_manifests: usize,
@@ -83,23 +83,22 @@ pub fn serve_session(
     stream
         .set_nonblocking(false)
         .map_err(|err| err.to_string())?;
-    let account = AccountAddress::parse_encoded(validator, None)
-        .and_then(|address| address.to_account_id())
+    validator
+        .single_key_algorithm()
         .map_err(|err| format!("invalid live preseed validator: {err}"))?;
-    let key = account
-        .try_signatory()
-        .ok_or("live preseed requires a single validator key")?;
     let challenge: [u8; 32] = rand::random();
     let (receipt, members) = {
         let mut channel = LivePreseedChannel::new(stream, started + AUTHORIZE_TIMEOUT, &cancelled);
         channel.send(&challenge)?;
         let request: LivePreseedRequestV1 = channel.receive()?;
-        request.verify(&challenge, network_id, key)?
+        request.verify(&challenge, network_id, |signer| {
+            validator.bind_signer_key(signer).is_ok()
+        })?
     };
     let [target] = receipt.targets.as_slice() else {
         return Err("live preseed requires one store".into());
     };
-    if target.validator_account_id != validator
+    if target.validator_account_id != validator.to_string()
         || target.peer_id != peer
         || Some(target.store_root.as_str()) != backend.root_dir().to_str()
         || receipt.max_capacity_bytes != max_capacity_bytes

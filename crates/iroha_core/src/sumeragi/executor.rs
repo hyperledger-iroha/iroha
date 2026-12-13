@@ -103,6 +103,7 @@ use super::{
     lanes,
     network_topology::Topology,
     payload::{self, Assembly},
+    proposal_admission::ProposalInputs,
     schedule::{self, CompletedExecution, CompletedResult},
 };
 use crate::{
@@ -1040,7 +1041,7 @@ use payload_owner::{CompletedPayload, OriginalPayloadScope};
 
 struct GlobalPayloadSource {
     block: SignedBlock,
-    pending_inputs: Option<crate::queue::PendingPayloadLease>,
+    pending_inputs: Option<ProposalInputs>,
 }
 
 impl super::driver::payload_build::PayloadSourcePreparation for GlobalPayloadSource {
@@ -2226,6 +2227,7 @@ impl<'s> Worker<'s> {
         let references_lanes = iroha_block
             .lane_merge()
             .is_some_and(|section| !section.merges.is_empty());
+        let mut held_inputs = crate::tx::HeldBlockInputs::default();
         if height > 2 {
             // A leader executing at the height its own assembly prepared continues that
             // assembly's parent-service custody: the same complete parent and predecessor
@@ -2263,6 +2265,7 @@ impl<'s> Worker<'s> {
                     .parent_service = Default::default();
             }
             prepared.map_err(parent_service_preparation_error)?;
+            let pool = self.state.pipeline_parallelism().pool();
             let attempt = self
                 .signature_decode
                 .as_mut()
@@ -2271,10 +2274,23 @@ impl<'s> Worker<'s> {
                 .decoded
                 .as_ref()
                 .expect("original admitted proposal");
-            match attempt
-                .parent_service
-                .prepare_proposal_qc(&original_view, proposal)
-            {
+            // The block's gate (`specs/account_id_commitment.md` section 9.4, D2) runs
+            // immediately before this path's first read of an input's identity, the header's
+            // Merkle root that the parent-service preparation compares first. An input it
+            // refuses keeps that exact refusal through optional lane expansion and until
+            // its own admission position, even if a local cause clears in the meantime.
+            let inputs = ValidBlock::gate_inputs_before_validation(
+                proposal,
+                &original_view,
+                pool.as_deref(),
+            );
+            // The original proposal as received: one that carries merged entrypoints is refused
+            // before the parent-service projection could hash its retained prefix.
+            match attempt.parent_service.prepare_original_proposal_qc(
+                &original_view,
+                proposal,
+                inputs.as_ref(),
+            ) {
                 Ok(()) => {}
                 Err(super::certified_chain::ParentServiceError::Invalid(reason)) => {
                     return {
@@ -2283,6 +2299,9 @@ impl<'s> Worker<'s> {
                     };
                 }
                 Err(error) => return Err(parent_service_preparation_error(error)),
+            }
+            if let Some(inputs) = inputs {
+                held_inputs = inputs.into_refusals();
             }
             // Successor authentication reads the same parent frame; it adopts the body decoded
             // here rather than reading and decoding that frame a second time.
@@ -2309,7 +2328,7 @@ impl<'s> Worker<'s> {
             .expect("the same original proposal after parent preparation");
         // Merged lane blocks execute after the block's own transactions (§4.3 of
         // `specs/sumeragi_lanes.md`); the node waits for its lane stores within `E_max`.
-        let expansion = match lanes::merge::expand(
+        let expansion = match lanes::merge::expand_for_validation(
             self.state,
             iroha_block,
             &*self.context.lane_blocks,
@@ -2319,6 +2338,7 @@ impl<'s> Worker<'s> {
                 .as_mut()
                 .expect("original incoming request")
                 .scope,
+            held_inputs,
         ) {
             Ok(expansion) => expansion,
             Err(error @ lanes::merge::MergeError::SourceChanged { .. }) => {
@@ -4195,7 +4215,11 @@ impl<'s> Worker<'s> {
                         &selected,
                         &self.state.ivm_execution_budget(),
                     )
-                    .map_err(payload_owner::lease_admission_error)?,
+                    .map_err(payload_owner::lease_admission_error)?
+                    .map(|lease| {
+                        ProposalInputs::retain(queue, lease, &self.state.ivm_execution_budget())
+                    })
+                    .transpose()?,
                 None => None,
             };
             if !selected.is_empty() && pending_inputs.is_none() {

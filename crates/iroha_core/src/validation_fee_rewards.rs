@@ -24,7 +24,6 @@ pub(crate) use beneficiary::rekey_beneficiary;
 #[cfg(test)]
 pub(crate) use exposure::before_block as reward_exposure_before_block_for_testing;
 pub(crate) use exposure::ensure_validator_capacity as ensure_reward_validator_capacity;
-pub(crate) use exposure::{ensure_existing_reward_identities, ensure_reward_identity};
 pub use head_tree::receipt_head_membership;
 pub(crate) use head_tree::update_receipt_head_tree;
 use iroha_crypto::Hash;
@@ -1875,7 +1874,7 @@ mod tests {
         };
         let signature = SignatureOf::new(key(seed).private_key(), &body);
         ValidationFeeReferenceObservation {
-            observation: Observation { body, signature },
+            observation: Observation::new(body, signature, key(seed).public_key().clone()),
             admitted_height: height,
             admitted_at_ms: admitted,
         }

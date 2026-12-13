@@ -2409,7 +2409,8 @@ fn remote_hydration_provider_session_fails_closed_when_advert_expires() -> Resul
             cache
                 .try_write()
                 .expect("provider advert fixture cache is uncontended")
-                .prune_stale(old_advert.expires_at.saturating_add(1)),
+                .prune_stale(old_advert.expires_at.saturating_add(1))
+                .unwrap(),
             1
         );
         resume_sender

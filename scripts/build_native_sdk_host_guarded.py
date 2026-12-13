@@ -288,7 +288,7 @@ def _host_build_locked(root: Path, output: Path, target: Path, jobs: int | None,
     native.validate_privacy_c_exports(exports, require_exact=True)
     unit.require(set(policy["required"]) <= set(exports), "current required native exports are missing")
     abi = native.probe_c_abi(snapshot, policy["required"], forbidden_symbols=policy["forbidden"])
-    unit.require(abi == 33, "actual native library has another ABI version")
+    unit.require(abi == 34, "actual native library has another ABI version")
     inventory = output / "exports.json"
     unit.save(inventory, sorted(set(exports)))
     component = {"emitter_path": str(emitter), "emitter_sha256": emitter_sha, "qualified": True,

@@ -231,6 +231,7 @@ pub(super) fn sign_wallet_leg(
             data.payer.public_key().clone(),
             SignatureOf::try_new(data.payer.private_key(), &payer_body)?,
         )],
+        None,
     );
     let reimbursement = if ordinal == usize::from(intent.reimbursement_leg_ordinal) {
         5
@@ -300,7 +301,7 @@ pub(super) fn sign_wallet_leg(
             intent.expiry_height,
             &recipient,
             &payer,
-            &intent.sponsor,
+            intent.sponsor(),
             index,
             view,
             &opening,
@@ -314,6 +315,7 @@ pub(super) fn sign_wallet_leg(
                     signer.public_key().clone(),
                     SignatureOf::try_new(signer.private_key(), &body)?,
                 )],
+                None,
             ),
             encryption_opening: PrivateSettlementAuditEncryptionOpeningV1 {
                 ephemeral_secret: material(index, b"output-ephemeral-secret"),
@@ -332,7 +334,7 @@ pub(super) fn sign_wallet_leg(
         payer,
         payer_authorization,
         recipient,
-        sponsor: intent.sponsor.clone(),
+        sponsor: intent.sponsor().clone(),
         asset_definition_id: governance.body.asset_definition_id.clone(),
         asset_binding_salt: governance.body.asset_binding_salt,
         amount: data.amount,

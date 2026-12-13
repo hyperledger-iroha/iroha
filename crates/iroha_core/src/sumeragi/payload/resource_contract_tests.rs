@@ -33,8 +33,9 @@ use iroha_data_model::{
 use iroha_model_base::{peer::PeerId, topology::DataSpaceId};
 use std::sync::Arc;
 
-/// Transaction bytes the fixture chain's global proposer can select.
-const INCLUDABLE: u32 = 32 * 1024;
+/// Transaction bytes the fixture chain's global proposer can select: the smallest
+/// committed transaction cap (`MAX_TX_BYTES_FLOOR_V1`).
+const INCLUDABLE: u32 = 1024 * 1024;
 /// The committed payload limit of the fixture chain.
 const MAX_BLOCK_BYTES: u32 = BLOCK_PAYLOAD_NON_TRANSACTION_RESERVE_BYTES + INCLUDABLE;
 
@@ -64,7 +65,9 @@ fn bounded_config(cap: u32) -> TestChainConfig {
                 max_action_bytes: action,
                 max_privacy_bytes_per_transaction: cap,
                 max_privacy_bytes_per_block: cap,
-                max_statement_and_encrypted_output_bytes_per_transaction: action,
+                max_statement_and_encrypted_output_bytes_per_transaction: action.min(
+                    iroha_data_model::privacy::TAIRA_PRIVACY_MAX_STATEMENT_AND_ENCRYPTED_OUTPUT_BYTES_PER_TRANSACTION_V1,
+                ),
                 ..PrivacyConsensusLimitsV1::taira_default()
             },
         )
@@ -74,6 +77,10 @@ fn bounded_config(cap: u32) -> TestChainConfig {
 }
 
 fn chain() -> (CertifiedTestChain, KeyPair) {
+    assert_eq!(
+        u64::from(INCLUDABLE),
+        iroha_data_model::parameter::system::MAX_TX_BYTES_FLOOR_V1
+    );
     let prepared = CertifiedTestChain::prepare(bounded_config(INCLUDABLE)).unwrap();
     let clock = prepared.clock.clone();
     (CertifiedTestChain::from_prepared(prepared).unwrap(), clock)
@@ -316,8 +323,9 @@ fn follower_accepts_the_assembled_maximum_and_the_reserve_is_packing_policy() {
     );
 }
 
-/// Transaction bytes the lane fixture chain's global proposer can select.
-const LANE_FIXTURE_GLOBAL: u32 = 32 * 1024;
+/// Transaction bytes the lane fixture chain's global proposer can select: the smallest
+/// committed transaction cap.
+const LANE_FIXTURE_GLOBAL: u32 = 1024 * 1024;
 /// Remaining global selection bytes after other proposal contents have reserved space.
 const RESIDUAL_GLOBAL_BUDGET: u32 = 8 * 1024;
 /// Transaction bytes the fixture lane's proposer can select: below the committed global cap.

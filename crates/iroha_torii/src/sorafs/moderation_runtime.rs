@@ -704,11 +704,26 @@ impl ModerationFeeQuoterV1 for ToriiModerationFeeQuoterV1 {
         &self,
         payload: &TransactionPayload,
     ) -> Result<FeePaymentIntent, ModerationFeeQuoteFailureV1> {
+        // The moderation signer exposes no key, so the witness its transaction
+        // will carry comes from the authority's controller record.
+        // TODO(account-id cutover): an authority without a record (no transaction
+        // yet) cannot be quoted until the moderation signer exposes its key.
+        let witness = {
+            use iroha_core::state::WorldReadOnly as _;
+            let world = self.state.world_view();
+            world
+                .account_controller(&payload.authority)
+                .map(iroha_data_model::account::AuthorityWitness::try_from_controller)
+        };
+        let Some(Ok(witness)) = witness else {
+            return Err(ModerationFeeQuoteFailureV1::Unavailable);
+        };
         crate::quote_internal_fee_payment_from_parts(
             self.state.network_id_ref(),
             self.queue.as_ref(),
             self.state.as_ref(),
             payload,
+            &witness,
         )
         .map_err(|_| ModerationFeeQuoteFailureV1::Rejected)
     }

@@ -37,8 +37,6 @@ fn queue_reuses_gossip_payload_without_side_cache() {
         TimeSource::new_mock(network_now.saturating_sub(Duration::from_secs(10)));
     let queue = Queue::test(config_factory(), &time_source);
     let tx = accepted_tx_by_someone(&time_source);
-    let entrypoint = tx.entrypoint().clone();
-    let entrypoint_hash = tx.hash_as_entrypoint();
     let payload = tx.entrypoint_bytes();
     let default_limits = TransactionParameters::default();
     let tx_limits = TransactionParameters::with_max_signatures(
@@ -55,19 +53,18 @@ fn queue_reuses_gossip_payload_without_side_cache() {
             iroha_crypto::Algorithm::Secp256k1,
         ])
         .expect("explicit stateless queue fixture policy");
-    let tx = AcceptedTransaction::accept_gossip_entrypoint_with_payload_and_prepared_metadata(
-        entrypoint,
-        Arc::clone(&payload),
-        entrypoint_hash,
-        &queue_test_network_id(),
-        Duration::from_millis(10),
-        tx_limits,
-        &admission_policy,
-        None,
-        crate::tx::AdmissionTime::capture(),
-        crate::tx::SignatureCheck::Verify,
-    )
-    .expect("accept gossip entrypoint with cached payload");
+    let tx =
+        crate::tx::PreparedGossipEntrypoint::decode(crate::gossiper::GossipTransaction::new(tx))
+            .expect("the canonical queue item decodes")
+            .accept(
+                &queue_test_network_id(),
+                Duration::from_millis(10),
+                tx_limits,
+                &admission_policy,
+                crate::tx::AdmissionTime::capture(),
+                crate::tx::SignatureCheck::Verify,
+            )
+            .expect("accept gossip entrypoint with cached payload");
     let hash = tx.hash_as_entrypoint();
     assert!(
         Arc::ptr_eq(&tx.entrypoint_bytes(), &payload),

@@ -27,6 +27,8 @@ pub use crate::mldsa::{
     sign_mldsa_from_os, sign_mldsa_from_rng, sign_mldsa65_detached, validate_mldsa_public_key,
     validate_mldsa_secret_key, validate_mldsa_signature, verify_mldsa, verify_mldsa65_detached,
 };
+#[cfg(feature = "test-vectors")]
+pub use crate::mlkem::mlkem_test_vector;
 #[cfg(feature = "pqc")]
 pub use crate::mlkem::{
     MlKemCiphertext, MlKemError, MlKemKeyPair, MlKemMetadata, MlKemParameters, MlKemSharedSecret,

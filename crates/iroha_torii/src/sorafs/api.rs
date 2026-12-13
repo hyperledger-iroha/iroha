@@ -3775,7 +3775,12 @@ pub(crate) async fn handle_get_sorafs_providers(
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |duration| duration.as_secs());
-    let pruned = cache_guard.prune_stale(now);
+    let Ok(pruned) = cache_guard.prune_stale(now) else {
+        return json_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "provider admission unavailable",
+        );
+    };
     if pruned > 0 {
         warn!(removed = pruned, "pruned stale SoraFS provider adverts");
     }
@@ -15624,7 +15629,9 @@ async fn sign_sorafs_appeal_finance_delivery(
     .with_instructions([InstructionBox::from(request.operation.clone())]);
     builder.set_ttl(Duration::from_secs(300));
     let mut payload = builder.into_payload().ok()?;
-    payload.fee_payment = crate::quote_internal_fee_payment(state, &payload).ok()?;
+    let witness =
+        iroha_data_model::account::AuthorityWitness::try_from_key(signer.public_key()).ok()?;
+    payload.fee_payment = crate::quote_internal_fee_payment(state, &payload, &witness).ok()?;
     let expected_payload = payload.clone();
     let signer = signer.clone();
     let transaction = crate::panic_recovery::join_recoverable(
@@ -16477,7 +16484,10 @@ async fn sign_sorafs_proof_outcome_delivery(
     ))]);
     builder.set_ttl(Duration::from_secs(300));
     let mut payload = builder.into_payload().ok()?;
-    payload.fee_payment = crate::quote_internal_fee_payment(state, &payload).ok()?;
+    let witness =
+        iroha_data_model::account::AuthorityWitness::try_from_key(&signer.public_key().ok()?)
+            .ok()?;
+    payload.fee_payment = crate::quote_internal_fee_payment(state, &payload, &witness).ok()?;
     let expected_payload = payload.clone();
     let transaction = crate::panic_recovery::join_recoverable(
         crate::panic_recovery::spawn_blocking_recoverable(move || signer.sign(payload)),
@@ -18291,7 +18301,10 @@ async fn sign_sorafs_repair_transaction(
     .with_instructions([InstructionBox::from(request.operation.clone())]);
     builder.set_ttl(Duration::from_secs(300));
     let mut payload = builder.into_payload().ok()?;
-    payload.fee_payment = crate::quote_internal_fee_payment(state, &payload).ok()?;
+    let witness =
+        iroha_data_model::account::AuthorityWitness::try_from_key(&signer.public_key().ok()?)
+            .ok()?;
+    payload.fee_payment = crate::quote_internal_fee_payment(state, &payload, &witness).ok()?;
     let expected_payload = payload.clone();
     let transaction = crate::panic_recovery::join_recoverable(
         crate::panic_recovery::spawn_blocking_recoverable(move || signer.sign(payload)),
@@ -23963,6 +23976,12 @@ fn provider_advert_error_response(
     advert_provider_id: &[u8; 32],
 ) -> Response {
     warn!(?error, "failed to ingest provider advert");
+    if matches!(error, AdvertError::AdmissionUnavailable) {
+        return json_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "provider admission unavailable",
+        );
+    }
     let reason = admission_error_reason(&error);
     telemetry.with_metrics(|metrics| metrics.inc_torii_sorafs_admission("rejected", reason));
     match error {
@@ -26726,7 +26745,7 @@ mod gateway_policy_violation_tests {
         let response = gateway_policy_violation_response(PolicyViolation::AdmissionUnavailable);
         let status = response.status();
         let body = response_json(response);
-        assert_eq!(status, StatusCode::PRECONDITION_FAILED);
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
         assert_eq!(
             body.get("code").and_then(Value::as_str),
             Some("admission_unavailable")
@@ -28572,6 +28591,21 @@ fn render_finalized_proof_stream_response(
         .unwrap()
 }
 #[cfg(feature = "app_api")]
+fn pdp_admission(
+    registry: Option<&AdmissionRegistry>,
+    provider: &[u8; 32],
+) -> Result<Option<std::sync::Arc<sorafs_manifest::AdmissionRecord>>, Response> {
+    // Only a completed negative answer can authorize the irreversible reject_revoked handoff.
+    match registry.map(|registry| registry.entry(provider)) {
+        Some(Ok(current)) => Ok(current),
+        _ => Err(json_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "PDP provider admission unavailable",
+        )),
+    }
+}
+
+#[cfg(feature = "app_api")]
 pub(crate) async fn handle_post_sorafs_pdp_challenge(
     State(state): State<SharedAppState>,
     JsonOnly(req): JsonOnly<PdpChallengeEnqueueRequestDto>,
@@ -28590,13 +28624,10 @@ pub(crate) async fn handle_post_sorafs_pdp_challenge(
         Ok(challenge) => challenge,
         Err(response) => return response,
     };
-    let admission = match state
-        .sorafs_admission
-        .as_ref()
-        .and_then(|registry| registry.entry(&challenge.provider_id))
-    {
-        Some(admission) => admission,
-        None => {
+    let admission = match pdp_admission(state.sorafs_admission.as_deref(), &challenge.provider_id) {
+        Ok(Some(admission)) => admission,
+        Err(response) => return response,
+        Ok(None) => {
             return json_error(
                 StatusCode::FORBIDDEN,
                 "PDP provider has no active council admission",
@@ -28650,16 +28681,15 @@ pub(crate) async fn handle_post_sorafs_pdp_next(
         Ok(provider_id) => provider_id,
         Err(error) => return json_error(StatusCode::BAD_REQUEST, error),
     };
-    if state
-        .sorafs_admission
-        .as_ref()
-        .and_then(|registry| registry.entry(&provider_id))
-        .is_none()
-    {
-        return json_error(
-            StatusCode::FORBIDDEN,
-            "PDP provider has no active council admission",
-        );
+    match pdp_admission(state.sorafs_admission.as_deref(), &provider_id) {
+        Ok(Some(_)) => {}
+        Err(response) => return response,
+        Ok(None) => {
+            return json_error(
+                StatusCode::FORBIDDEN,
+                "PDP provider has no active council admission",
+            );
+        }
     }
     let Some(protocol) = state.sorafs_node.pdp_provider_protocol() else {
         return json_error(
@@ -28727,13 +28757,13 @@ pub(crate) async fn handle_post_sorafs_pdp_proof(
         Err(response) => return response,
     };
     let repair_handoff = SoraFsRepairTransactionHandoff::new(&state);
-    let admission = match state
-        .sorafs_admission
-        .as_ref()
-        .and_then(|registry| registry.entry(&challenge_status.provider_id))
-    {
-        Some(admission) => admission,
-        None => {
+    let admission = match pdp_admission(
+        state.sorafs_admission.as_deref(),
+        &challenge_status.provider_id,
+    ) {
+        Ok(Some(admission)) => admission,
+        Err(response) => return response,
+        Ok(None) => {
             return match protocol.reject_revoked(challenge_id, now_unix, &repair_handoff) {
                 Ok(_) => match protocol.challenge_status(&challenge_id) {
                     Ok(Some(status)) => {
@@ -31286,6 +31316,7 @@ fn admission_error_reason(err: &AdvertError) -> &'static str {
         AdvertError::NonMonotonicIssuedAt { .. } => "non_monotonic_issued_at",
         AdvertError::ReplayCheckpoint(_) => "replay_checkpoint",
         AdvertError::UnknownCapabilities { .. } => "unknown_capabilities",
+        AdvertError::AdmissionUnavailable => "admission_unavailable",
         AdvertError::AdmissionMissing { .. } => "admission_missing",
         AdvertError::AdmissionFailed { error, .. } => match error.as_ref() {
             Admission::NetworkMismatch { .. } => "network_mismatch",
@@ -38938,6 +38969,44 @@ mod advert_tests {
         let value = api_test_response_json_with_status(response, StatusCode::OK).await;
         assert_json_fields!(value; json_u64 ["count"] => Some(2), json_u64 ["returned_count"] => Some(1), json_u64 ["limit"] => Some(1), json_bool ["truncated"] => Some(true), json_len ["providers"] => Some(1));
     }
+    #[cfg(feature = "app_api")]
+    #[tokio::test]
+    async fn provider_admission_refusal_is_not_a_pdp_revocation_or_bad_advert() {
+        use iroha_core::smartcontracts::isi::sorafs_provider_admission::test_fixture::ProviderAdmissionTestFixtureV1;
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let mut native = ProviderAdmissionTestFixtureV1::new_at(now.saturating_sub(10));
+        native.admit();
+        let registry = AdmissionRegistry::from_state(std::sync::Arc::clone(native.state()));
+        let provider = *native.provider().as_bytes();
+        let tiny = norito::DecodeLimits::new(1 << 24, 1 << 24, 1 << 24, 0, 128);
+        let result =
+            norito::with_decode_limits_scope(tiny, || pdp_admission(Some(&registry), &provider));
+        assert!(
+            matches!(result, Err(response) if response.status() == StatusCode::SERVICE_UNAVAILABLE)
+        );
+        assert!(matches!(
+            pdp_admission(Some(&registry), &provider),
+            Ok(Some(_))
+        ));
+        native.revoke();
+        assert!(matches!(
+            pdp_admission(Some(&registry), &provider),
+            Ok(None)
+        ));
+        let (app, _storage) = app_state_with_cache(&make_signed_advert());
+        let response = provider_advert_error_response(
+            &app,
+            &app.telemetry,
+            AdvertError::AdmissionUnavailable,
+            "profile",
+            &provider,
+        );
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    }
+
     #[tokio::test]
     async fn post_provider_advert_accepts_valid_payload() {
         let fixture = make_signed_advert();
@@ -41305,7 +41374,9 @@ mod advert_tests {
             let mut guard = cache
                 .try_write()
                 .expect("expire cached provider advert entry");
-            guard.prune_stale(fixture.expires_at().saturating_add(TTL_SECS));
+            guard
+                .prune_stale(fixture.expires_at().saturating_add(TTL_SECS))
+                .unwrap();
         }
         let (unknown_nonce, unknown_port) = match kind {
             CapabilityRangeKind::Car => ("capability-car-unknown", 8090),

@@ -495,122 +495,6 @@ const FIXTURE_ASSET_ID_B = "61CtjvNd9T3THAR65GsMVHr82Bjc";
 const FIXTURE_ASSET_ID_C = "5Pz9SwdN9eXPbiXPX9HRCpzCcE3o";
 const FIXTURE_ASSET_ID_D = "7EAD8EFYUx1aVKZPUU1fyKvr8dF1";
 
-function fixtureMultisigAccountId() {
-  const members = ["multisig-a", "multisig-b", "multisig-c"].map((label) => {
-    const controller = fixtureAccountAddress(label).controllerInfo();
-    return {
-      curve: controller.curve,
-      publicKey: controller.publicKey,
-      weight: 1,
-    };
-  });
-  const address = new AccountAddress(
-    { version: 0, classId: 1, normVersion: 1, extFlag: false },
-    {
-      tag: 1,
-      version: 1,
-      threshold: 2,
-      members,
-    },
-  );
-  return address.toI105(SORA_I105_DISCRIMINANT);
-}
-
-function assertConcreteMultisigAccountUsesNativeLengths(body, label) {
-  const { flags, payload } = noritoFramePayload(body, label);
-  const compactLength = (flags & 0x02) !== 0;
-  assert.equal(compactLength, true);
-
-  const selector = readNoritoFieldPayload(
-    payload,
-    0,
-    `${label}.multisig_account_id`,
-    compactLength,
-  );
-  assert.equal(selector.payload[0], 1);
-  const accountId = readNoritoFieldPayload(
-    selector.payload,
-    1,
-    `${label}.multisig_account_id.some`,
-    compactLength,
-  );
-  assert.equal(accountId.payload.readUInt32LE(0), 1);
-
-  const policy = readNoritoFieldPayload(
-    accountId.payload,
-    4,
-    `${label}.multisig_account_id.policy`,
-    compactLength,
-  );
-  let policyOffset = 0;
-  const version = readNoritoFieldPayload(
-    policy.payload,
-    policyOffset,
-    `${label}.policy.version`,
-    compactLength,
-  );
-  policyOffset = version.offset;
-  assert.deepEqual([...version.payload], [1]);
-  const threshold = readNoritoFieldPayload(
-    policy.payload,
-    policyOffset,
-    `${label}.policy.threshold`,
-    compactLength,
-  );
-  policyOffset = threshold.offset;
-  assert.equal(threshold.payload.readUInt16LE(0), 2);
-  const members = readNoritoFieldPayload(
-    policy.payload,
-    policyOffset,
-    `${label}.policy.members`,
-    compactLength,
-  );
-  assert.equal(members.offset, policy.payload.length);
-
-  const memberCount = readU64Length(members.payload, 0, `${label}.policy.members.count`);
-  assert.equal(memberCount.length, 3);
-  const firstMemberLength = readCompactLength(
-    members.payload,
-    memberCount.bytes,
-    `${label}.policy.members[0]`,
-  );
-  assert.equal(firstMemberLength.bytes, 1);
-  const firstMember = readNoritoFieldPayload(
-    members.payload,
-    memberCount.bytes,
-    `${label}.policy.members[0]`,
-    compactLength,
-  );
-
-  const publicKey = readNoritoFieldPayload(
-    firstMember.payload,
-    0,
-    `${label}.policy.members[0].public_key`,
-    compactLength,
-  );
-  const publicKeyCount = readU64Length(
-    publicKey.payload,
-    0,
-    `${label}.policy.members[0].public_key.count`,
-  );
-  assert.equal(publicKeyCount.length, 33);
-  const algorithm = readNoritoFieldPayload(
-    publicKey.payload,
-    publicKeyCount.bytes,
-    `${label}.policy.members[0].public_key[0]`,
-    compactLength,
-  );
-  assert.equal(algorithm.payload.length, 1);
-  assert.equal(algorithm.payload[0], 0);
-  const firstKeyByte = readNoritoFieldPayload(
-    publicKey.payload,
-    algorithm.offset,
-    `${label}.policy.members[0].public_key[1]`,
-    compactLength,
-  );
-  assert.equal(firstKeyByte.payload.length, 1);
-}
-
 function expectValidationErrorFixture(error, key) {
   assert(error instanceof ValidationError);
   const fixture = validationFixtures[key];
@@ -8211,7 +8095,7 @@ test("submitTransaction posts norito payload and decodes receipt response", asyn
         status: 200,
         jsonData: {
           abi_version: 1,
-          data_model_version: 4,
+          data_model_version: 5,
           crypto: {
             sm: {
               enabled: false,
@@ -8331,7 +8215,7 @@ test("submitTransactionBatch posts a Norito transaction payload vector", async (
         status: 200,
         jsonData: {
           abi_version: 1,
-          data_model_version: 4,
+          data_model_version: 5,
           crypto: {
             sm: {
               enabled: false,
@@ -8425,7 +8309,7 @@ test("submitTransactionBatch uses native framed Norito batch encoder when availa
         status: 200,
         jsonData: {
           abi_version: 1,
-          data_model_version: 4,
+          data_model_version: 5,
           crypto: {
             sm: {
               enabled: false,
@@ -8548,7 +8432,7 @@ test("submitTransactionBatch rejects native batch encoder failures without posti
         status: 200,
         jsonData: {
           abi_version: 1,
-          data_model_version: 4,
+          data_model_version: 5,
           crypto: {
             sm: {
               enabled: false,
@@ -8598,7 +8482,7 @@ test("submitTransactionBatch rejects malformed accepted-count admission headers"
         status: 200,
         jsonData: {
           abi_version: 1,
-          data_model_version: 4,
+          data_model_version: 5,
           crypto: {
             sm: {
               enabled: false,
@@ -8941,7 +8825,7 @@ test("submitTransaction rejects unavailable pipeline submit", async () => {
         status: 200,
         jsonData: {
           abi_version: 1,
-          data_model_version: 4,
+          data_model_version: 5,
           crypto: {
             sm: {
               enabled: false,
@@ -9000,7 +8884,7 @@ test("submitTransaction posts unchanged canonical VersionedSignedTransaction V1 
         status: 200,
         jsonData: {
           abi_version: 1,
-          data_model_version: 4,
+          data_model_version: 5,
           crypto: {
             sm: {
               enabled: false,
@@ -9104,7 +8988,7 @@ test("submitTransaction validates canonical versioned transaction payload exactl
         status: 200,
         jsonData: {
           abi_version: 1,
-          data_model_version: 4,
+          data_model_version: 5,
           crypto: {
             sm: {
               enabled: false,
@@ -9186,7 +9070,7 @@ test("submitTransaction does not fall back to removed public submit route", asyn
         status: 200,
         jsonData: {
           abi_version: 1,
-          data_model_version: 4,
+          data_model_version: 5,
           crypto: {
             sm: {
               enabled: false,
@@ -9299,7 +9183,7 @@ test("submitTransaction rejects mismatched data model version", async () => {
     () => client.submitTransaction(payload),
     (error) => {
       assert(error instanceof ToriiDataModelMismatchError);
-      assert.equal(error.expected, 4);
+      assert.equal(error.expected, 5);
       assert.equal(error.actual, 9);
       return true;
     },
@@ -11780,7 +11664,7 @@ test("getNodeCapabilities normalizes runtime advert", async () => {
       status: 200,
       jsonData: {
         abi_version: 1,
-        data_model_version: 4,
+        data_model_version: 5,
         crypto: {
           sm: {
             enabled: true,
@@ -11808,7 +11692,7 @@ test("getNodeCapabilities normalizes runtime advert", async () => {
   const result = await client.getNodeCapabilities();
   assert.deepEqual(result, {
     abiVersion: 1,
-    dataModelVersion: 4,
+    dataModelVersion: 5,
     crypto: {
       sm: {
         enabled: true,
@@ -11838,7 +11722,7 @@ test("getNodeCapabilities rejects non-integer ABI version", async () => {
       status: 200,
       jsonData: {
         abi_version: 1.5,
-        data_model_version: 4,
+        data_model_version: 5,
         crypto: {
           sm: {
             enabled: true,
@@ -18414,6 +18298,19 @@ test("proposeMultisig rejects malformed success responses", async () => {
   );
 });
 
+/** A `/v1/multisig/spec` `spec`: the controller record's policy and the TTL (spec section 7.3). */
+const MULTISIG_SPEC = Object.freeze({
+  policy: {
+    version: 1,
+    threshold: 2,
+    members: [
+      { public_key: `ed0120${"A1".repeat(32)}`, weight: 1 },
+      { public_key: `ed0120${"B2".repeat(32)}`, weight: 1 },
+    ],
+  },
+  transaction_ttl_ms: 60000,
+});
+
 test("multisig response decoders reject non-exact resolved account ids", async () => {
   const paddedAccountId = `${FIXTURE_ALICE_ID} `;
   const clientWithResponse = (jsonData) =>
@@ -18449,7 +18346,7 @@ test("multisig response decoders reject non-exact resolved account ids", async (
     () =>
       clientWithResponse({
         resolved_multisig_account_id: paddedAccountId,
-        spec: { quorum: 2 },
+        spec: MULTISIG_SPEC,
       }).getMultisigSpec(selector, canonicalReadOptions()),
     pattern,
   );
@@ -18707,15 +18604,11 @@ test("getMinistryAgendaProposal rejects an unmarked transaction hash", async () 
   );
 });
 
-test("getMultisigSpec posts selector and returns raw spec payload", async () => {
+test("getMultisigSpec posts selector and returns the exact policy spec", async () => {
   let captured;
   const responsePayload = {
     resolved_multisig_account_id: FIXTURE_ALICE_ID,
-    spec: {
-      signatories: [FIXTURE_ALICE_ID, FIXTURE_BOB_ID],
-      quorum: 2,
-      transaction_ttl_ms: 60000,
-    },
+    spec: MULTISIG_SPEC,
   };
   const fetchImpl = async (url, init) => {
     captured = { url, init };
@@ -18737,6 +18630,35 @@ test("getMultisigSpec posts selector and returns raw spec payload", async () => 
     multisig_account_alias: "cbdc@bankb",
   });
   assert.deepEqual(result, responsePayload);
+});
+
+test("getMultisigSpec refuses the retired signatories/quorum shape and malformed policies", async () => {
+  const policy = MULTISIG_SPEC.policy;
+  for (const spec of [
+    { signatories: [FIXTURE_ALICE_ID], quorum: 1, transaction_ttl_ms: 60000 },
+    { ...MULTISIG_SPEC, extra: true },
+    { policy, transaction_ttl_ms: 0 },
+    { policy: { ...policy, version: 2 } , transaction_ttl_ms: 1 },
+    { policy: { ...policy, threshold: 0 }, transaction_ttl_ms: 1 },
+    { policy: { ...policy, threshold: 3 }, transaction_ttl_ms: 1 },
+    { policy: { ...policy, members: [] }, transaction_ttl_ms: 1 },
+    { policy: { ...policy, members: [{ ...policy.members[0], weight: 0x1_0000 }] }, transaction_ttl_ms: 1 },
+    { policy: { ...policy, members: [{ account_id: FIXTURE_ALICE_ID, weight: 1 }] }, transaction_ttl_ms: 1 },
+    { policy: { ...policy, members: [{ public_key: "", weight: 1 }] }, transaction_ttl_ms: 1 },
+  ]) {
+    const client = new ToriiClient(BASE_URL, {
+      fetchImpl: async () => createResponse({
+        status: 200,
+        jsonData: { resolved_multisig_account_id: FIXTURE_ALICE_ID, spec },
+        headers: { "content-type": "application/json" },
+      }),
+    });
+    await assert.rejects(
+      client.getMultisigSpec({ multisig_account_alias: "cbdc@bankb" }, canonicalReadOptions()),
+      /multisig spec response\.spec/u,
+      JSON.stringify(spec),
+    );
+  }
 });
 
 test("ToriiClient source and dist use only first-release multisig proposal routes", () => {
@@ -18780,7 +18702,7 @@ test("TypeScript declarations expose only first-release multisig proposal names"
 test("multisig read selectors reject another exact account and duplicated occurrence IDs", async () => {
   const entry = {proposal_id: "ab".repeat(32), instructions_hash: "cd".repeat(32), operation_type: "MINT",
     intent: null, proposal: {}, status: "COLLECTING_SIGNATURES", terminal_at_ms: null};
-  let payload = {resolved_multisig_account_id: FIXTURE_BOB_ID, spec: {quorum: 2}, proposals: [entry], next_cursor: null};
+  let payload = {resolved_multisig_account_id: FIXTURE_BOB_ID, spec: MULTISIG_SPEC, proposals: [entry], next_cursor: null};
   const client = new ToriiClient(BASE_URL, {fetchImpl: async () => createResponse({status: 200,
     jsonData: payload, headers: {"content-type": "application/json"}})});
   const request = {multisigAccountId: FIXTURE_ALICE_ID};
@@ -19058,7 +18980,7 @@ test("getMultisigSpec accepts domain-scoped aliases and rejects unsupported alia
         status: 200,
         jsonData: {
           resolved_multisig_account_id: FIXTURE_ALICE_ID,
-          spec: { quorum: 2, transaction_ttl_ms: 60000 },
+          spec: MULTISIG_SPEC,
         },
         headers: { "content-type": "application/json" },
       });
@@ -21453,7 +21375,7 @@ test("http errors surface reject header codes", async () => {
         status: 200,
         jsonData: {
           abi_version: 1,
-          data_model_version: 4,
+          data_model_version: 5,
           crypto: {
             sm: {
               enabled: false,
@@ -21529,7 +21451,7 @@ function requireSorafsNative() {
 function validNodeCapabilitiesPayload() {
   return {
     abi_version: 1,
-    data_model_version: 4,
+    data_model_version: 5,
     crypto: {
       sm: {
         enabled: false,

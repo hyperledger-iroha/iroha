@@ -757,11 +757,9 @@ pub(crate) fn decode_prepared(
                     | PreparedSignatureBlockError::Policy(DaProofPolicyCustodyError::Decode(_))
                     | PreparedSignatureBlockError::PenaltyActions(
                         NposPenaltyActionsCustodyError::Decode(_)
-                            | NposPenaltyActionsCustodyError::Controller(_)
                     )
                     | PreparedSignatureBlockError::PinIntents(
                         DaPinIntentCustodyError::Decode(_)
-                            | DaPinIntentCustodyError::Controller(_)
                             | DaPinIntentCustodyError::Signature(
                                 iroha_crypto::PreparedCryptoDecodeError::Signature(_)
                             )

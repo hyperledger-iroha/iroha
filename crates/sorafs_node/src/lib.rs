@@ -258,7 +258,6 @@ pub use provider_attestation_journal::{
     MusubiProviderAttestationSignerErrorV1, MusubiProviderAttestationSignerQualificationV1,
     MusubiProviderAttestationSignerV1, approve_musubi_provider_attestation_v1,
     musubi_provider_attestation_approval_id_v1,
-    musubi_provider_attestation_controller_policy_digest_v1,
     musubi_provider_attestation_inventory_handoff_id_v1,
     validate_musubi_provider_attestation_inventory_binding_v1,
 };

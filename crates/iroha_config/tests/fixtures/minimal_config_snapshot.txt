@@ -231,7 +231,7 @@ Root {
             dns_push_interval: 90s,
             exit_class: "standard",
             meter_family: "soranet.vpn.standard",
-            operator_account_id: sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV,
+            operator_account_id: soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ,
             operator_signer: None,
             lease_fee: Quantity(
                 Numeric {
@@ -876,8 +876,8 @@ Root {
                     45,
                 ],
             },
-            fee_sink_account_id: sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV,
-            sponsor_vault_custody_account_id: sorauﾛ1NｱｻｸYSafﾇｷヰc5ﾇﾄVxﾏ9jLZヱﾋzsKqurﾊﾘ9ｸ3eｴAｶD54TDT,
+            fee_sink_account_id: soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ,
+            sponsor_vault_custody_account_id: soraQﾌcｴSYLｳaPﾊRﾑT1JｸJﾊCAFdﾖpヰCdHkﾋh7ovﾔ4HｼvDPqﾋNﾃｶﾅﾈｾﾚｶPiｴｻsGｻVJSYGK,
             successful_claim_fee_exempt_authorities: RootFeeExemptions(
                 [],
             ),
@@ -1193,7 +1193,7 @@ Root {
         overlay_max_bytes: 0,
         overlay_chunk_instructions: 256,
         gas: Gas {
-            tech_account_id: "sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV",
+            tech_account_id: "soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ",
             accepted_assets: [],
             units_per_gas: [],
         },
@@ -1396,7 +1396,7 @@ Root {
                     55,
                 ],
             },
-            reward_pool: sorauﾛ1NﾜnXﾚ1ﾑVLHｦｶｼYcﾀｲｻyZpmヱDUN4bﾒRﾜ9ｲFh9ﾏｾoKX91U9,
+            reward_pool: soraQｹｴUﾍUdxｼﾋJeFYｦﾉ6ZｿYb4KFﾅﾋﾗﾜﾆﾅFﾏCﾕｲBzmdzSmﾋ5ZｶVH1BpAﾛ5ﾋｶNiｻ4HRYLP,
             reward_amount: Quantity(
                 Numeric {
                     mantissa: 1,
@@ -1423,7 +1423,7 @@ Root {
                     55,
                 ],
             },
-            slash_receiver: sorauﾛ1Prqsi3ｴﾅK8ﾔQKﾜrﾍBｳhｹQ7Xﾀﾁﾑﾆ8ﾋ8qﾆﾌｽｷwKk8UDBESD,
+            slash_receiver: soraQｺUCﾙsﾇｺﾚPｵｴ9eﾐzﾛZﾜhQCRﾐｶｷﾑﾕﾐﾔ2ﾇhｺrhEﾙｦ5wgKo8LｹﾏLrヰﾕVﾄｸﾊｵPﾜM3TN66,
             slash_outlier_amount: Quantity(
                 Numeric {
                     mantissa: 1,
@@ -1693,15 +1693,15 @@ Root {
                 scale: 0,
             },
         ),
-        citizenship_escrow_account: sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV,
+        citizenship_escrow_account: soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ,
         min_bond_amount: Quantity(
             Numeric {
                 mantissa: 150,
                 scale: 0,
             },
         ),
-        bond_escrow_account: sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV,
-        slash_receiver_account: sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV,
+        bond_escrow_account: soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ,
+        slash_receiver_account: soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ,
         slash_double_vote_bps: 2500,
         slash_invalid_proof_bps: 5000,
         slash_ineligible_proof_bps: 1500,
@@ -1717,8 +1717,8 @@ Root {
             SimpleThreshold,
         },
         viral_incentives: ViralIncentives {
-            incentive_pool_account: sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV,
-            escrow_account: sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV,
+            incentive_pool_account: soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ,
+            escrow_account: soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ,
             reward_asset_definition_id: AssetDefinitionId {
                 aid_bytes: [
                     59,
@@ -1806,7 +1806,7 @@ Root {
                 45,
             ],
         },
-        sorafs_pin_fee_treasury_account: sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV,
+        sorafs_pin_fee_treasury_account: soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ,
         sorafs_pricing: PricingScheduleRecord {
             version: 1,
             currency_code: "xor",

@@ -193,7 +193,6 @@ structure State where
   verifyRegistration : Nat → Nat → List Nat → Nat → Nat → Bool
   /-- Native peer-added events preserve their order in the event buffer. -/
   addedPeers : List Nat
-  rewardIdentityLength : AccountId → Option Nat
   transferBinding : Nat → List Nat → Option (List UInt8)
   directTransferHash : Nat → List UInt8 → AccountId → AssetKey → AssetKey → Nat → Option Nat
   unbondHash : Unbond → Option Nat

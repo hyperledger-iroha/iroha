@@ -619,6 +619,30 @@ fn verify_paid_successor(
     verify_paid_input(successor, xor, submitted, None)
 }
 
+/// Honest peers may store different exact quorums for the same certified result.
+/// Match the status attachment byte-for-byte against its own peer's verified prefix.
+fn verify_selection_attachment(
+    local_chain: &[CertifiedBlock],
+    selecting: &CertifiedBlock,
+    attachment: &NativeFinalityArtifact,
+) -> Result<()> {
+    let local = local_chain
+        .iter()
+        .find(|block| block.height() == selecting.height())
+        .ok_or_else(|| eyre!("missing local selecting certificate"))?;
+    ensure!(
+        local.id() == selecting.id() && local.block_hash() == selecting.block_hash(),
+        "committee selection differs across certified histories"
+    );
+    let artifact = NativeFinalityArtifact::from_block(local.block(), finality_limits())
+        .map_err(|error| eyre!(error))?;
+    ensure!(
+        &artifact == attachment,
+        "committee status must retain the exact local selecting certificate"
+    );
+    Ok(())
+}
+
 fn ranked_target(
     preparation: &ValidatorCommitteePreparationV1,
     pool: &BTreeSet<PeerId>,
@@ -2421,13 +2445,11 @@ async fn run_custody_or_activation_scenario(
         );
     }
     let selection_status = read_validator_committee(admin, first_preparation.target_epoch).await?;
-    ensure!(
-        selection_status.selected.as_ref().is_some_and(|selected| {
-            NativeFinalityArtifact::from_block(selection.block(), finality_limits())
-                .is_ok_and(|artifact| artifact == selected.selecting_finality)
-        }),
-        "committee status must retain the exact authenticated selecting certificate"
-    );
+    let selected = selection_status
+        .selected
+        .as_ref()
+        .ok_or_else(|| eyre!("missing first transition"))?;
+    verify_selection_attachment(&cutoff_chain, selection, &selected.selecting_finality)?;
     let cutoff = cutoff_chain
         .last()
         .ok_or_else(|| eyre!("first cutoff lacks authenticated finality"))?;
@@ -2447,7 +2469,7 @@ async fn run_custody_or_activation_scenario(
                     .map_err(|error| eyre!(error))?,
         "first cutoff does not decide the exact frozen committee attempt"
     );
-    let terminal = &selection_status.selected.as_ref().unwrap().transition;
+    let terminal = &selected.transition;
     terminal.validate().map_err(|error| eyre!(error))?;
     ensure!(
         terminal.preparation == *first_preparation
@@ -2808,6 +2830,7 @@ async fn run_custody_or_activation_scenario(
         .selected
         .as_ref()
         .ok_or_else(|| eyre!("missing return transition"))?;
+    verify_selection_attachment(&four_chain, cutoff, &selected.selecting_finality)?;
     selected
         .transition
         .validate()
@@ -2823,10 +2846,7 @@ async fn run_custody_or_activation_scenario(
                     credentials.beacon.session_id == second.dkg.public_session.record().session_id
                         && credentials.beacon.transcript_hash
                             == second.dkg.public_session.record().transcript_hash
-                })
-            && selected.selecting_finality
-                == NativeFinalityArtifact::from_block(cutoff.block(), finality_limits())
-                    .map_err(|error| eyre!(error))?,
+                }),
         "four-seat activation must reproduce the original selection and target session"
     );
     let four = four_chain
@@ -3332,6 +3352,69 @@ fn exact_quorum_uses_only_three_f_plus_one_equal_vote_geometry() {
         }
     }
     assert!(exact_quorum(usize::MAX).is_err());
+}
+
+#[test]
+fn selection_attachment_binds_local_quorum_and_common_certified_result() -> Result<()> {
+    use iroha::data_model::block::CommitCertificate;
+    use iroha_core::{
+        state::{StateReadOnly as _, World},
+        sumeragi::{
+            finality::build_proof,
+            test_chain::{CertifiedTestChain, Signers, TestChainConfig},
+        },
+    };
+
+    let mut chain = CertifiedTestChain::start(TestChainConfig::new(World::new(), 10_000))
+        .map_err(|error| eyre!("native fixture startup failed: {error:?}"))?;
+    chain.commit_at(10_001, Vec::new());
+    let view = chain.state().view();
+    let deadline = Instant::now() + WAIT;
+    let (mut journal, original) = finality_chain_from_proofs(
+        view.chain_id(),
+        chain.network_id(),
+        chain.genesis().hash(),
+        2,
+        deadline,
+        |height| Ok(build_proof(&view, height.get())?),
+        chain.root_scope(),
+    )?;
+    let retained = &original[1];
+    let original_qc = retained.commit_qc().unwrap();
+    let other = chain.commit_qc(
+        2,
+        original_qc.block_hash,
+        original_qc.result,
+        Signers::LastThree,
+    );
+    assert_ne!(other.signers, original_qc.signers);
+    let mut block = journal.blocks[1]
+        .decode_block(finality_limits())
+        .map_err(|error| eyre!(error))?;
+    let certificate = block.commit_certificate().unwrap();
+    block.set_commit_certificate(Some(CommitCertificate::from_untrusted_parts(
+        certificate.consensus_header().to_vec(),
+        norito::encode_canonical(&other)?,
+        certificate.result_preimage().to_vec(),
+        certificate.availability().to_vec(),
+    )));
+    let alternate = NativeFinalityArtifact::from_block(&block, finality_limits())
+        .map_err(|error| eyre!(error))?;
+    let first = std::mem::replace(&mut journal.blocks[1], alternate);
+    assert_ne!(first, journal.blocks[1]);
+    let local = authenticate_finality_journal(
+        &journal,
+        view.chain_id(),
+        chain.network_id(),
+        2,
+        deadline,
+        chain.root_scope(),
+    )?;
+    verify_selection_attachment(&local, retained, &journal.blocks[1])?;
+    assert!(verify_selection_attachment(&local[..1], retained, &journal.blocks[1]).is_err());
+    assert!(verify_selection_attachment(&local, retained, &first).is_err());
+    assert!(verify_selection_attachment(&original, &local[1], &journal.blocks[1]).is_err());
+    Ok(())
 }
 
 #[test]

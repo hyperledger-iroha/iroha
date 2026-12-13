@@ -4,7 +4,7 @@ use crate::{
     query::store::LiveQueryStore,
     state::{State, World},
 };
-use core::num::{NonZeroU16, NonZeroU64};
+use core::num::NonZeroU64;
 use iroha_crypto::{Algorithm, KeyPair, PrivateKey, Signature};
 use iroha_data_model::{
     Registrable,
@@ -1278,23 +1278,19 @@ fn pre_activation_appeal_retains_accounts_and_immutable_policy_asset() {
     let initial_signer = fixture.appellant_id();
     let member = MultisigMember::new(fixture.appellant.public_key().clone(), 1)
         .expect("valid pre-activation appellant member");
-    let multisig_appellant = AccountId::new_multisig(
-        MultisigPolicy::new(1, vec![member]).expect("valid pre-activation appellant policy"),
+    let policy =
+        MultisigPolicy::new(1, vec![member]).expect("valid pre-activation appellant policy");
+    let multisig_appellant = AccountId::new_multisig(policy.clone());
+    let multisig_spec = MultisigSpec::new(
+        policy,
+        NonZeroU64::new(DEFAULT_MULTISIG_TTL_MS).expect("nonzero transaction ttl"),
     );
-    let multisig_spec = MultisigSpec {
-        signatories: BTreeMap::from([(initial_signer.clone(), 1)]),
-        quorum: NonZeroU16::new(1).expect("nonzero quorum"),
-        transaction_ttl_ms: NonZeroU64::new(DEFAULT_MULTISIG_TTL_MS)
-            .expect("nonzero transaction ttl"),
-    };
-    let registration_seed = account(&keypair(0x53));
     fixture
         .run(1_001_000, |transaction| {
             crate::smartcontracts::isi::multisig::execute_multisig_instruction(
                 transaction,
                 &initial_signer,
-                MultisigInstructionBox::Register(MultisigRegister::with_account(
-                    registration_seed,
+                MultisigInstructionBox::Register(MultisigRegister::from_spec(
                     None::<iroha_model_base::domain::DomainId>,
                     multisig_spec,
                 )),

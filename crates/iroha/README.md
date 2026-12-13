@@ -433,7 +433,9 @@ For private rooms on native keyed State, keep one
 Pass a fresh independently verified Global block and the trusted selected
 schema to `refresh`. The reader needs signed access to the entire domain row
 and each active original signer's account row. Joining grants no read access.
-Use the returned view's `host_signer()` and `signers()` to discover the keys.
+The view's `host_signer()` and `signers()` return the verified signing account
+IDs. Supply the corresponding public keys at handshake time. To require a
+specific peer, check its key with `AccountId::bind_signer_key` first.
 After a failed or cancelled read, discard all offers and sessions. A later
 successful read requires new handshakes even if the same members return.
 

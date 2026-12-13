@@ -193,11 +193,13 @@ mod kaigi_membership_http {
     ) -> (KaigiGroupPublisher, Vec<KaigiGroupReceiver>) {
         let mut channels = Vec::new();
         let mut viewers = Vec::new();
+        let host_key = ALICE_KEYPAIR.public_key();
         for &(key, view) in listeners {
             let (pending, offer) =
                 KaigiMediaOffer::start(host, &ALICE_KEYPAIR, key.public_key()).unwrap();
+            let publisher = view.host_signer().bind_signer_key(host_key).unwrap();
             let (session, answer) =
-                KaigiMediaSession::accept(view, key, view.host_signer(), &offer).unwrap();
+                KaigiMediaSession::accept(view, key, publisher, &offer).unwrap();
             channels.push((
                 key.public_key().clone(),
                 pending.finish(host, &answer).unwrap(),
@@ -213,7 +215,7 @@ mod kaigi_membership_http {
                 assert_eq!(&packet.recipient, key.public_key());
                 KaigiGroupReceiver::accept(
                     view,
-                    view.host_signer(),
+                    host_key,
                     key.public_key(),
                     &mut session,
                     &packet.wire,
@@ -327,7 +329,7 @@ mod kaigi_membership_http {
         let a = host.refresh(&evicted, &ledger.schema).await.unwrap();
         let b = bob.refresh(&evicted, &ledger.schema).await.unwrap();
         assert_eq!(a.signers().len(), 2);
-        assert!(b.signers().all(|k| k != CARPENTER_KEYPAIR.public_key()));
+        assert!(b.signers().all(|id| id != &*CARPENTER_ID));
         assert!(matches!(
             KaigiMediaOffer::start(a, &ALICE_KEYPAIR, CARPENTER_KEYPAIR.public_key()),
             Err(KaigiMediaError::Membership)

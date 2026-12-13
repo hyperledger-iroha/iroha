@@ -696,10 +696,10 @@ impl Observer {
             .tip
             .as_ref()
             .ok_or_else(|| eyre!("no authenticated balance cut"))?;
-        let custody = AccountId::new(iroha_crypto::derive_non_signing_ed25519_public_key(
-            b"iroha-native-amx-custody-v1",
+        let custody = AccountId::protocol(
+            iroha_data_model::account::protocol_domains::NATIVE_AMX_CUSTODY,
             &[tip.commitment().schedule.current.network_id.as_bytes()],
-        ));
+        );
         let assets = [account(&payer(bank)), account(&payer(1 - bank)), custody].map(|owner| {
             AssetId::with_scope(
                 currency(bank),
@@ -992,10 +992,10 @@ mod balance_observation_tests {
                 },
             )
             .unwrap();
-        let custody = AccountId::new(iroha_crypto::derive_non_signing_ed25519_public_key(
-            b"iroha-native-amx-custody-v1",
+        let custody = AccountId::protocol(
+            iroha_data_model::account::protocol_domains::NATIVE_AMX_CUSTODY,
             &[chain.network_id().as_bytes()],
-        ));
+        );
         let assets = [
             approval.debited_asset.clone(),
             AssetId::with_scope(

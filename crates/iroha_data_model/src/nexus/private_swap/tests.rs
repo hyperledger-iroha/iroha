@@ -287,6 +287,7 @@ pub(crate) mod fixtures {
             10,
             expiry_height,
             account(0x51),
+            None,
             FeePaymentIntent::authority(Vec::new(), None),
             Hash::new([4]),
             0,
@@ -547,7 +548,8 @@ fn ledger_hash_is_the_ordinary_helper_convention() {
         material.network_id,
         material.authority_context_height,
         material.expiry_height,
-        material.sponsor.clone(),
+        material.sponsor().clone(),
+        material.sponsor_policy().expect("bound sponsor").cloned(),
         fixture.barrier.manifest.intent.public_fee_intent.clone(),
         material.reimbursement_terms_commitment,
         material.reimbursement_leg_ordinal,
@@ -873,63 +875,63 @@ fn priced_identity_vectors() {
 const PRICED_IDENTITY_VECTORS: [(&str, &str); 15] = [
     (
         "base_in_01.B",
-        "c5a94623f8174830f5bf457328cb8bba396e1b17042f34ac3eeed31a3a9eaf87",
+        "b7f8a57072922c69e8c416631fcb7f5a5f4bbbee8c39fbb6aa7da7863302dc17",
     ),
     (
         "base_in_01.I",
-        "5df0fb15fbcee5e7e1b5ef3d499225cb98dae57989cfcbaf043159bdec3bfaeb",
+        "0eafbf0609e4c2046b4a02fd0abb36ba058711bb8d63a919bb2475d1dbc23515",
     ),
     (
         "base_in_10.B",
-        "09de9c699b1871972d9eb48f4ed7e8943965c2394e3683b9a62913cf568bae41",
+        "65a94a570b7e24d7ad45a8f90ceb73abc06453e403e025f0d0ba71580e250eef",
     ),
     (
         "base_in_10.I",
-        "8c7e1939c3156cb08f21093046410fdd324489285351bb9f7c2f1073a29dc783",
+        "a5050ba39af742b1e2c0301767101cd3aec41299a156e7ef3995600482766415",
     ),
     (
         "quote_in_01.B",
-        "397c749a35ce8b448b4662cf158ff522e818fd6b38b05e8bb94b01ed6668c4e9",
+        "10f7eacf89d17a9f625ee5c7b425a01d850dd2eb97c3d1b6d90a63e1e9f5251d",
     ),
     (
         "quote_in_01.I",
-        "54fc8759a198097ca77c8ce71ef94fd12bbc03ac35421133bd794e03fc5827c3",
+        "ed35b24fd77896d582cdac1b798922264d701a5bb874f1008199bf25724926e7",
     ),
     (
         "quote_in_10.B",
-        "c58dd5f1e7affad46c136ca1d3559b13cd1d03e026aa3f49e072437ab22260a3",
+        "49d66e00888e26945f4befce84d4d916f912ce49cce7c081018c20cba8a6427b",
     ),
     (
         "quote_in_10.I",
-        "eb5f875b2507f54a85a926a2f1e54e41b32ea9d383483e7ddf89321a799685db",
+        "c2f535bf09c74d1dad268f694d22b55dfb9d9cefc5394916842594951b3b9d0f",
     ),
     (
         "pool_id",
-        "ac569da343384db3621dd34b1742c3fa08e3d9743a1e4df173848d050b91ba3d",
+        "89941f11f99dbbe11a865f0b0cd9ab3e2062fdbbe308a161590b4d6e6e0506bf",
     ),
     (
         "base_in_01.C",
-        "7b48b7ca81cd4206a36a995cef54aa0396404a71a9d9d80f41fe35b33c78babb",
+        "762700d1e84ed7869b38f67151fbee8b1bb5ab8cdbf39c09a8631d44fbec46a7",
     ),
     (
         "base_in_01.M",
-        "3fcb8af0eccc1e4ced63878e6476591e6674f8a7c3cd17b31539f774546bcdb1",
+        "db5a0296fa6d70d95ad901dd18ddfa01c07da9e6915bf07712066dea5ceec551",
     ),
     (
         "base_in_01.D",
-        "195216d24ff2494469852e7f06b1dd09b4eaa5c30afeca6bf1e8b57a7e9ee4b3",
+        "607ebb83faf8c24dc00ea925f2cd7c6095bfd32c76b3351fae7f7c56fb2ea1ef",
     ),
     (
         "base_in_01.R",
-        "99f0c4d713a2618e810007c77622bfc1e390f4fedf14984f59a8af30b8a0f2d5",
+        "15899a3057a3544c29de655a128ed0a18b319e8af4d07efd97ecee72131481d5",
     ),
     (
         "base_in_01.commit1.body_digest",
-        "e6e2380f884a8c5e069c9822c974bef453d8c6d1c17c514b6683a8baa6d72057",
+        "81ad80a1c4567fd7933db4f61520b4b89a2f33ac58681a01258596c92a4a7543",
     ),
     (
         "base_in_01.commit1.signature_preimage_sha256",
-        "9ca21e4965b94d85d895e661c058b96784825ea3306abb85f90346ebd526e8d9",
+        "189a69d2f5dcffa7252d44ea1dec42fa327a23489c6ff32a287a59f26a960ff0",
     ),
 ];
 
@@ -1033,7 +1035,12 @@ fn priced_identity_is_not_the_ordinary_identity() {
         intent.material.network_id,
         intent.material.authority_context_height,
         intent.material.expiry_height,
-        intent.material.sponsor.clone(),
+        intent.material.sponsor().clone(),
+        intent
+            .material
+            .sponsor_policy()
+            .expect("bound sponsor")
+            .cloned(),
         intent.public_fee_intent.clone(),
         intent.material.reimbursement_terms_commitment,
         intent.material.reimbursement_leg_ordinal,
@@ -1054,6 +1061,62 @@ fn priced_identity_is_not_the_ordinary_identity() {
         Err(PrivateSettlementValidationError::BundleIdMismatch)
     );
     assert_eq!(intent.bundle_id.as_hash(), &intent.bundle_id.0);
+}
+
+/// A priced intent carries its sponsor's controller witness in its ordinary
+/// material (`specs/account_id_commitment.md` section 6.2): the producer
+/// refuses a policy that does not bind the sponsor, and the bound intent validates.
+#[test]
+fn priced_intent_binds_the_sponsor_policy_before_deriving_its_identity() {
+    let original = fixture(BASE_IN, [0, 1]).barrier.manifest.intent;
+    let legs: [PrivateSettlementBundleLegMaterialV1; 2] = original
+        .material
+        .legs
+        .clone()
+        .try_into()
+        .expect("two priced legs");
+    let members: Vec<_> = (0xB1..=0xB2_u8)
+        .map(|seed| {
+            let keypair = KeyPair::from_seed(vec![seed; 32], Algorithm::Ed25519);
+            crate::account::MultisigMember::new(keypair.public_key().clone(), 1)
+                .expect("sponsor member")
+        })
+        .collect();
+    let policy = crate::account::MultisigPolicy::new(2, members.clone()).expect("sponsor policy");
+    let forged = crate::account::MultisigPolicy::new(1, members[..1].to_vec()).expect("forged");
+    let multisig = AccountId::new_multisig(policy.clone());
+    let construct = |sponsor: &AccountId,
+                     sponsor_policy: Option<&crate::account::MultisigPolicy>| {
+        PricedSettlementIntentV1::new(
+            original.material.network_id,
+            original.material.authority_context_height,
+            original.material.expiry_height,
+            sponsor.clone(),
+            sponsor_policy.cloned(),
+            original.public_fee_intent.clone(),
+            original.material.reimbursement_terms_commitment,
+            original.material.reimbursement_leg_ordinal,
+            legs.clone(),
+            original.swap,
+        )
+    };
+    for (sponsor, sponsor_policy) in [
+        (original.material.sponsor(), Some(&policy)),
+        (&multisig, None),
+        (&multisig, Some(&forged)),
+    ] {
+        assert_eq!(
+            construct(sponsor, sponsor_policy),
+            Err(PrivateSwapValidationErrorV1::OrdinaryIntent(
+                PrivateSettlementValidationError::SponsorWitness
+            ))
+        );
+    }
+    let bound = construct(&multisig, Some(&policy)).expect("bound multisig sponsor");
+    assert_eq!(bound.material.sponsor(), &multisig);
+    assert_eq!(bound.material.sponsor_policy(), Ok(Some(&policy)));
+    assert_eq!(bound.material.validate_sponsor(), Ok(()));
+    bound.validate().expect("bound priced intent");
 }
 
 #[test]
@@ -2111,7 +2174,14 @@ fn barrier_validation_rejects_each_misalignment() {
         barrier.manifest.intent.material.network_id,
         10,
         100,
-        barrier.manifest.intent.material.sponsor.clone(),
+        barrier.manifest.intent.material.sponsor().clone(),
+        barrier
+            .manifest
+            .intent
+            .material
+            .sponsor_policy()
+            .expect("bound sponsor")
+            .cloned(),
         barrier.manifest.intent.public_fee_intent.clone(),
         barrier
             .manifest

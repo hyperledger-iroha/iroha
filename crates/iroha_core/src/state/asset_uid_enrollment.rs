@@ -212,7 +212,7 @@ pub fn beneficial_with_owner(
             })
             .transpose()?;
         if fi.as_ref().is_some_and(|v| {
-            v.asset_definition_id != *definition || v.account.get() != account || v.revision == 0
+            v.asset_definition_id != *definition || &v.account != account || v.revision == 0
         }) {
             return Err(reject("native FI record differs from its canonical key"));
         }
@@ -229,7 +229,7 @@ pub fn beneficial_with_owner(
             })
             .transpose()?;
         if system.as_ref().is_some_and(|v| {
-            v.asset_definition_id != *definition || v.account.get() != account || v.revision == 0
+            v.asset_definition_id != *definition || &v.account != account || v.revision == 0
         }) {
             return Err(reject(
                 "native system enrollment differs from its canonical key",

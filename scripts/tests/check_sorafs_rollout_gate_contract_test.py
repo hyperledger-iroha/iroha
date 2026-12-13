@@ -2152,25 +2152,13 @@ def test_sorafs_soranet_handshake_admission_has_no_relaxation_path() -> None:
     )[0]
     client_pow_summary = client_api.split(
         "pub struct SoranetHandshakePowSummary", 1
-    )[1].split("/// Summary of the Argon2 puzzle gate.", 1)[0]
+    )[1].split("\n}", 1)[0]
     client_puzzle_update = client_api.split(
         "pub struct SoranetHandshakePuzzleUpdate", 1
-    )[1].split("impl SoranetHandshakePuzzleUpdate", 1)[0]
+    )[1].split("\n}", 1)[0]
     client_pow_update = client_api.split(
         "pub struct SoranetHandshakePowUpdate", 1
-    )[1].split("impl<'a> FastFromJson<'a> for SoranetHandshakePowSummary", 1)[0]
-    client_puzzle_summary_parser = client_api.split(
-        "impl<'a> FastFromJson<'a> for SoranetHandshakePuzzleSummary", 1
-    )[1].split("impl JsonDeserialize for SoranetHandshakePuzzleSummary", 1)[0]
-    client_puzzle_update_parser = client_api.split(
-        "fn parse_soranet_puzzle_update", 1
-    )[1].split("/// Directive describing how to update the handshake resume hash.", 1)[0]
-    client_pow_summary_parser = client_api.split(
-        "impl<'a> FastFromJson<'a> for SoranetHandshakePowSummary", 1
-    )[1].split("impl JsonDeserialize for SoranetHandshakePowSummary", 1)[0]
-    client_pow_update_parser = client_api.split(
-        "impl<'a> FastFromJson<'a> for SoranetHandshakePowUpdate", 1
-    )[1].split("impl JsonDeserialize for SoranetHandshakePowUpdate", 1)[0]
+    )[1].split("\n}", 1)[0]
 
     for stale in (
         "pow-required",
@@ -2207,14 +2195,17 @@ def test_sorafs_soranet_handshake_admission_has_no_relaxation_path() -> None:
     assert "pub puzzle: SoranetHandshakePuzzleSummary" in client_pow_summary
     assert "pub enabled:" not in client_puzzle_update
     assert "pub required:" not in client_pow_update
-    assert "unknown field" in client_puzzle_summary_parser
-    assert "unknown field" in client_puzzle_update_parser
-    assert "unknown field" in client_pow_summary_parser
-    assert "unknown field" in client_pow_update_parser
-    assert "_ => w.skip_value()?" not in client_puzzle_summary_parser
-    assert "_ => w.skip_value()?" not in client_puzzle_update_parser
-    assert "_ => w.skip_value()?" not in client_pow_summary_parser
-    assert "_ => w.skip_value()?" not in client_pow_update_parser
+    for record in (
+        "SoranetHandshakePuzzleSummary",
+        "SoranetHandshakePuzzleUpdate",
+        "SoranetHandshakePowSummary",
+        "SoranetHandshakePowUpdate",
+    ):
+        parser = client_api.split(
+            f"impl<'a> FastFromJson<'a> for {record} {{", 1
+        )[1].split("\n}", 1)[0]
+        assert "unknown field" in parser, record
+        assert "_ => w.skip_value()?" not in parser, record
     parsed_user_pow = user_config.split("impl SoranetHandshakePow", 1)[1].split(
         "/// Puzzle configuration supplied at the user level.", 1
     )[0]
@@ -20171,7 +20162,7 @@ def test_reference_sdk_release_distribution_work_stays_open_in_docs() -> None:
     normalized = re.sub(r"\s+", " ", source)
 
     required_open = (
-        "Remaining SF-11 work is native qualification, release evidence, and SDK distribution: clean five-target ABI-33 rebuilds, skip-free parity replay, published archives and bindings, signed manifests, and live operator smokes.",
+        "Remaining SF-11 work is native qualification, release evidence, and SDK distribution: clean five-target ABI-34 rebuilds, skip-free parity replay, published archives and bindings, signed manifests, and live operator smokes.",
         "Remaining downstream work is signed release packaging, publication, and live SDK smoke evidence for those bindings.",
         "Cross-target release evidence is still a production gate; archive published checksums and smoke outputs for each supported release target and require the SF-11 release evidence gate to pass before declaring those artifacts production-ready.",
         "Final release-specific URLs, signatures, and package versions remain SF-11 release evidence.",

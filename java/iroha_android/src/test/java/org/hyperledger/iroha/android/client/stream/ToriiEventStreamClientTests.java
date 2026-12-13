@@ -81,7 +81,8 @@ public final class ToriiEventStreamClientTests {
               return new byte[] {1, 2, 3};
             },
             Long.valueOf(timestampMs),
-            nonce);
+            nonce,
+            org.hyperledger.iroha.android.testing.TestEd25519Keys.publicKey(0x01));
     final ToriiEventStreamClient client =
         ToriiEventStreamClient.builder()
             .setBaseUri(URI.create("https://example.com/api"))

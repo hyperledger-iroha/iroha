@@ -42,11 +42,18 @@ struct ScheduledRewardFixture {
     chain: CertifiedTestChain,
     binding: ValidationFeeTreasuryPayoutBindingV1,
     pool: WrapperFixture,
+    issued_supply: [Quantity; 2],
     validator: AccountId,
     period: u64,
     production_pool: bool,
     two_validators: bool,
     prefix_hash: Hash,
+}
+
+impl ScheduledRewardFixture {
+    fn assert_supply_preserved(&self, world: &impl WorldReadOnly) {
+        assert_eq!(self.pool.reconciled_supply(world), self.issued_supply);
+    }
 }
 
 fn install_reference_observations(
@@ -71,11 +78,7 @@ fn install_reference_observations(
             timestamp_ms: Some(now),
         };
         let observation = ValidationFeeReferenceObservation {
-            observation: Observation {
-                signature: iroha_crypto::SignatureOf::try_new(key_pair(seed).private_key(), &body)
-                    .unwrap(),
-                body,
-            },
+            observation: Observation::try_sign(body, key_pair(seed).private_key()).unwrap(),
             admitted_height: stx.block_height() - 1,
             admitted_at_ms: now,
         };
@@ -239,6 +242,8 @@ fn prepare_scheduled_reward_fixture(
         );
         setup.apply();
     }
+    // Capture actual issuance after every validator's stake has been funded.
+    let issued_supply = pool.reconciled_supply(&setup_block.world);
     setup_block.commit_world_overlay_for_testing().unwrap();
     chain.commit_at(EARNING_TIME + 2, Vec::new());
     chain.commit_at(EARNING_TIME + 1_002, Vec::new());
@@ -281,6 +286,7 @@ fn prepare_scheduled_reward_fixture(
         chain,
         binding,
         pool,
+        issued_supply,
         validator,
         period,
         production_pool,
@@ -317,6 +323,7 @@ fn replay_scheduled_reward_fixture(source: &ScheduledRewardFixture) -> Scheduled
         .chain
         .replay_from(&source.chain)
         .expect("replaying the same original suffix is idempotent");
+    source.assert_supply_preserved(&restored.chain.state().view().world);
     assert_eq!(
         crate::snapshot::canonical_state_snapshot_hash(restored.chain.state()).unwrap(),
         original
@@ -384,6 +391,7 @@ fn scheduled_conversion_final_custody_transfer_failure_rolls_back_and_retries() 
     );
     let observe_monetary = |fixture: &ScheduledRewardFixture| {
         let view = fixture.chain.state().view();
+        fixture.assert_supply_preserved(&view.world);
         let key = |leaf: &str| validation_fee_reward_state_key(&fixture.binding, leaf).unwrap();
         let state: ValidationFeeRewardsState =
             norito::decode_from_bytes(view.world.smart_contract_state.get(&key("State")).unwrap())
@@ -647,6 +655,7 @@ fn scheduled_conversion_final_custody_transfer_failure_rolls_back_and_retries() 
         );
     }
     let view = fixture.chain.state().view();
+    fixture.assert_supply_preserved(&view.world);
     let state_key = validation_fee_reward_state_key(&fixture.binding, "State").unwrap();
     let state: ValidationFeeRewardsState =
         norito::decode_from_bytes(view.world.smart_contract_state.get(&state_key).unwrap())
@@ -983,6 +992,7 @@ fn scheduled_conversion_automatically_funds_nominator_signed_claims(
     };
     {
         let view = fixture.chain.state().view();
+        fixture.assert_supply_preserved(&view.world);
         let key = validation_fee_reward_state_key(&fixture.binding, "Allocation/0").unwrap();
         if view.world.smart_contract_state.get(&key).is_none() {
             let state_key = validation_fee_reward_state_key(&fixture.binding, "State").unwrap();
@@ -1167,6 +1177,7 @@ fn scheduled_conversion_automatically_funds_nominator_signed_claims(
         assert_eq!(fixture.chain.commit_at(timestamp, vec![signed]), vec![true]);
         {
             let view = fixture.chain.state().view();
+            fixture.assert_supply_preserved(&view.world);
             let expected_balance = expected
                 .parse::<Quantity>()
                 .unwrap()
@@ -1234,6 +1245,7 @@ fn scheduled_conversion_automatically_funds_nominator_signed_claims(
     let key = validation_fee_reward_state_key(&fixture.binding, "State").unwrap();
     let final_state: ValidationFeeRewardsState =
         norito::decode_from_bytes(view.world.smart_contract_state.get(&key).unwrap()).unwrap();
+    fixture.assert_supply_preserved(&view.world);
     assert_eq!(final_state.reserved_xor, 0);
     assert_eq!(final_state.next_allocation, 1);
     assert_eq!(

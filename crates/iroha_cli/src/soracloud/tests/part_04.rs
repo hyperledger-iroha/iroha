@@ -2628,6 +2628,17 @@ fn build_soracloud_mutation_auth_headers_rejects_witness_account_mismatch() {
         )
         .expect("bounded canonical witness request hash"),
         signatures: Vec::new(),
+        policy: iroha::data_model::account::MultisigPolicy::new(
+            1,
+            vec![
+                iroha::data_model::account::MultisigMember::new(
+                    config.key_pair.public_key().clone(),
+                    1,
+                )
+                .expect("member"),
+            ],
+        )
+        .expect("policy"),
     };
     let dir = temp_dir("witness_account_mismatch");
     let witness_path = dir.join("witness.json");
@@ -2653,6 +2664,17 @@ fn build_soracloud_mutation_auth_headers_rejects_witness_hash_mismatch() {
         nonce: "fixture-witness".to_owned(),
         canonical_request_hash: Hash::new(b"wrong-hash"),
         signatures: Vec::new(),
+        policy: iroha::data_model::account::MultisigPolicy::new(
+            1,
+            vec![
+                iroha::data_model::account::MultisigMember::new(
+                    config.key_pair.public_key().clone(),
+                    1,
+                )
+                .expect("member"),
+            ],
+        )
+        .expect("policy"),
     };
     let dir = temp_dir("witness_hash_mismatch");
     let witness_path = dir.join("witness.json");

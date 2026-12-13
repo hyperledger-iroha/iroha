@@ -16,6 +16,7 @@ from norito_fixture_frame import (
     decode_canonical_norito_frame,
     iroha_hash_hex,
     signed_transaction_entrypoint_hash_hex,
+    signed_transaction_payload,
 )
 
 TEST_NETWORK_ID = (
@@ -82,7 +83,7 @@ def _fixture_entry(
         "name": "alpha",
         "encoded_file": "alpha.norito",
         "network_id": network_id,
-        "authority": "sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV",
+        "authority": "soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ",
         "payload_base64": base64.b64encode(payload).decode("ascii"),
         "payload_hash": iroha_hash_hex(payload),
         "signed_base64": base64.b64encode(signed).decode("ascii"),
@@ -311,7 +312,7 @@ def test_compare_manifests_flags_authority_drift(tmp_path: Path) -> None:
 
     payload = json.loads(target_path.read_text(encoding="utf-8"))
     payload["fixtures"][0]["authority"] = (
-        "sorauﾛ1NfｷgﾉﾓﾉBｦKﾌﾘﾒoﾇﾂﾛrG81ﾋjWﾎﾕVncwﾌSｱ3pﾘﾋﾉhUS9Q76"
+        "soraQﾌaHｲﾇｷﾀZQMｻDA6aﾔｸ7ｹｾBCBwL87ﾂﾋyﾙ8vDﾚAmrbXP4QﾙｻSｹｦﾗxﾅS56rVb7KCP25P"
     )
     target_path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
 
@@ -566,3 +567,16 @@ def test_load_manifest_rejects_non_object_root(tmp_path: Path) -> None:
 
     with pytest.raises(SystemExit, match="must contain a JSON object"):
         MODULE.load_manifest(path)
+
+
+def test_signed_payload_requires_one_nonempty_witness_and_no_suffix() -> None:
+    fields = (
+        encode_field(b"signature") + encode_field(b"payload") + encode_field(b"\x00")
+    )
+    valid = fields + encode_field(b"witness")
+    assert signed_transaction_payload(valid) == b"payload"
+    for malformed in (
+        fields, fields + encode_field(b""), valid[:-1], valid + encode_field(b"extra")
+    ):
+        with pytest.raises(ValueError):
+            signed_transaction_payload(malformed)

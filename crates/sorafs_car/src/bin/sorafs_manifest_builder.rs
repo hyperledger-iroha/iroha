@@ -1761,7 +1761,7 @@ fn write_manifest_signatures_file(
     );
     root.insert(
         "chunk_digest_sha3_256".to_owned(),
-        Value::from(hex::encode(&manifest.chunk_digest_sha3_256)),
+        Value::from(hex::encode(manifest.chunk_digest_sha3_256)),
     );
     // Embedded signatures authenticate the manifest with its signature list removed.
     // Approval authenticates the final registered bytes, so it needs a fresh signature.
@@ -1773,10 +1773,10 @@ fn write_manifest_signatures_file(
         .to_string();
     let mut entry = Map::new();
     entry.insert("algorithm".to_owned(), Value::from("ed25519"));
-    entry.insert("signer".to_owned(), Value::from(hex::encode(&signer)));
+    entry.insert("signer".to_owned(), Value::from(hex::encode(signer)));
     entry.insert(
         "signature".to_owned(),
-        Value::from(hex::encode(&signature.to_bytes())),
+        Value::from(hex::encode(signature.to_bytes())),
     );
     entry.insert("signer_multihash".to_owned(), Value::from(signer_multihash));
     root.insert(
@@ -2376,6 +2376,20 @@ mod tests {
             envelope["manifest_blake3"].as_str(),
             Some(hex::encode(final_digest.as_bytes()).as_str())
         );
+        let signing_key = SigningKey::from_bytes(seed.as_bytes());
+        assert_eq!(
+            envelope["chunk_digest_sha3_256"].as_str(),
+            Some(hex::encode(manifest.chunk_digest_sha3_256).as_str())
+        );
+        assert_eq!(
+            envelope["signatures"][0]["signer"].as_str(),
+            Some(hex::encode(signing_key.verifying_key().to_bytes()).as_str())
+        );
+        let approval = signing_key.sign(final_digest.as_bytes());
+        assert_eq!(
+            envelope["signatures"][0]["signature"].as_str(),
+            Some(hex::encode(approval.to_bytes()).as_str())
+        );
         assert_ne!(
             envelope["signatures"][0]["signature"].as_str(),
             Some(hex::encode(&manifest.governance.council_signatures[0].signature).as_str())
@@ -2557,7 +2571,7 @@ mod tests {
                         hex::encode(&manifest.governance.council_signatures[0].signature)
                     } else {
                         hex::encode(
-                            &SigningKey::from_bytes(&[0xCD; 32])
+                            SigningKey::from_bytes(&[0xCD; 32])
                                 .verifying_key()
                                 .to_bytes(),
                         )
@@ -2565,7 +2579,7 @@ mod tests {
                     entry.insert(field.into(), Value::from(replacement));
                 }
                 _ => {
-                    object.insert(field.into(), Value::from(hex::encode(&[0xCD; 32])));
+                    object.insert(field.into(), Value::from(hex::encode([0xCD; 32])));
                 }
             }
             fs::write(&path, to_string_pretty(&envelope).unwrap()).unwrap();

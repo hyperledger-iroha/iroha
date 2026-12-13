@@ -1361,6 +1361,11 @@ pub struct VpnSignedQuoteV1 {
     pub body: VpnQuoteBodyV1,
     /// Ed25519 signature by the single-signatory operator account.
     pub signature: Signature,
+    /// The operator's Ed25519 key, carried after the signature and outside the
+    /// signed bytes (`specs/account_id_commitment.md` section 6.2). Private: it
+    /// is read only through [`Self::operator_key`], which binds it to
+    /// `body.operator_account_id`.
+    operator_key: PublicKey,
 }
 impl VpnSignedQuoteV1 {
     /// Build and sign a canonical VPN quote with its Ed25519 operator key.
@@ -1379,8 +1384,6 @@ impl VpnSignedQuoteV1 {
             ));
         }
         let public_key = PublicKey::from(private_key.clone());
-        // TODO(account-id cutover): the quote also carries the bound key as
-        // `operator_key` (`specs/account_id_commitment.md` section 6.2).
         if body
             .operator_account_id
             .bind_signer_key(&public_key)
@@ -1391,15 +1394,21 @@ impl VpnSignedQuoteV1 {
             ));
         }
         let signature = Signature::try_new(private_key, &vpn_quote_signing_bytes(&body))?;
-        Ok(Self { body, signature })
+        Ok(Self {
+            body,
+            signature,
+            operator_key: public_key,
+        })
     }
     /// Verify the Ed25519 operator signature over the canonical quote body.
     ///
     /// # Errors
     /// Returns [`VpnQuoteSignatureError`] for multisignature or non-Ed25519
-    /// operators, malformed signatures, or a failed signature check.
+    /// operators, a carried key that does not bind the operator, malformed
+    /// signatures, or a failed signature check.
     pub fn verify(&self) -> Result<(), VpnQuoteSignatureError> {
-        // Section 6.2 order: class, the clear curve byte, then the bound key.
+        // Section 6.2 order: class, the clear curve byte, the carried key's
+        // binding, then the signature.
         let operator = &self.body.operator_account_id;
         if operator.class() != AccountClass::SingleKey {
             return Err(VpnQuoteSignatureError::MultisignatureOperator);
@@ -1407,11 +1416,12 @@ impl VpnSignedQuoteV1 {
         if operator.curve_id() != Some(CurveId::ED25519.as_u8()) {
             return Err(VpnQuoteSignatureError::NonEd25519Operator);
         }
-        // TODO(account-id cutover): a key mismatch maps to `OperatorKeyMismatch`;
-        // until then only the class can fail, and it was checked above.
-        let public_key = self
-            .operator_key()
-            .map_err(|_| VpnQuoteSignatureError::MultisignatureOperator)?;
+        let public_key = self.operator_key().map_err(|error| match error {
+            SignerKeyError::NotSingleKey(_) => VpnQuoteSignatureError::MultisignatureOperator,
+            SignerKeyError::MalformedKey | SignerKeyError::KeyMismatch => {
+                VpnQuoteSignatureError::OperatorKeyMismatch
+            }
+        })?;
         let signature = match iroha_crypto::ed25519_parse_signature(self.signature.payload()) {
             Ok(signature) => signature,
             Err(iroha_crypto::Error::Parse(error)) => {
@@ -1423,26 +1433,27 @@ impl VpnSignedQuoteV1 {
             .verify(public_key, &vpn_quote_signing_bytes(&self.body))
             .map_err(VpnQuoteSignatureError::Signature)
     }
-    /// The operator's key, once it is bound to `body.operator_account_id`
-    /// (`specs/account_id_commitment.md` section 6.2).
+    /// The carried operator key, once it binds `body.operator_account_id` as
+    /// `AccountId::new(operator_key) == body.operator_account_id`
+    /// (`specs/account_id_commitment.md` section 6.2). A bound key has the
+    /// operator ID's curve.
     ///
     /// The section 6.2 order puts the curve check between class and binding,
     /// so a verifier maps a non-single-key class to `MultisignatureOperator`,
     /// checks `body.operator_account_id.curve_id() == Some(0x01)`
     /// (`NonEd25519Operator`), and only then calls this, mapping a mismatch to
-    /// `OperatorKeyMismatch` before it verifies the signature.
-    ///
-    /// TODO(account-id cutover): checks the carried `operator_key` field with
-    /// [`AccountId::bind_signer_key`]. Until then the key is the one embedded in
-    /// the operator ID, so only the class can fail.
+    /// [`VpnQuoteSignatureError::OperatorKeyMismatch`] before it verifies the
+    /// signature, as [`Self::verify`] does.
     ///
     /// # Errors
     ///
     /// [`SignerKeyError::NotSingleKey`] for a multisig or protocol operator,
-    /// and from the cutover [`SignerKeyError::KeyMismatch`] for a key that is
-    /// not the operator's.
+    /// and [`SignerKeyError::KeyMismatch`] for a key that is not the
+    /// operator's.
     pub fn operator_key(&self) -> Result<&PublicKey, SignerKeyError> {
-        self.body.operator_account_id.embedded_signer_key()
+        self.body
+            .operator_account_id
+            .bind_signer_key(&self.operator_key)
     }
 }
 fn vpn_quote_signing_bytes(body: &VpnQuoteBodyV1) -> Vec<u8> {
@@ -1461,6 +1472,11 @@ pub enum VpnQuoteSignatureError {
     /// The V1 helper-ticket issuer and its operator quote must use the same Ed25519 key.
     #[error("VPN quote operator signing key must use Ed25519")]
     NonEd25519Operator,
+    /// The carried operator key does not bind `body.operator_account_id`
+    /// (`specs/account_id_commitment.md` section 6.2). Reported before the
+    /// signature is verified.
+    #[error("VPN quote operator key does not match the operator account")]
+    OperatorKeyMismatch,
     /// The opaque Ed25519 signature payload failed admission parsing.
     #[error("VPN quote signature payload is malformed: {0}")]
     MalformedSignature(#[from] iroha_crypto::error::ParseError),
@@ -4092,7 +4108,11 @@ mod tests {
         signature
             .verify(operator.public_key(), &signing_bytes)
             .expect("secp256k1 fixture signature is otherwise valid");
-        let quote = VpnSignedQuoteV1 { body, signature };
+        let quote = VpnSignedQuoteV1 {
+            body,
+            signature,
+            operator_key: operator.public_key().clone(),
+        };
         assert!(matches!(
             quote.verify(),
             Err(VpnQuoteSignatureError::NonEd25519Operator)
@@ -4156,6 +4176,169 @@ mod tests {
             VpnSignedQuoteV1::try_sign(multisig.body, operator.private_key())
                 .expect_err("a multisig operator must not issue the quote")
         ));
+    }
+    fn quote_body_for(operator_account_id: AccountId) -> VpnQuoteBodyV1 {
+        sample_quote_body(
+            test_network_id(0x54),
+            [0x76; 32],
+            VpnAddressSlotV1::new(22).expect("fixture slot"),
+            AccountId::new(checked_random_public_key()),
+            operator_account_id,
+            checked_random_public_key(),
+        )
+    }
+    /// A quote over `body` signed by `signer` and carrying its key, whatever
+    /// account the body names.
+    fn quote_signed_by(body: VpnQuoteBodyV1, signer: &KeyPair) -> VpnSignedQuoteV1 {
+        let signature = Signature::try_new(signer.private_key(), &vpn_quote_signing_bytes(&body))
+            .expect("fixture key signs the canonical quote bytes");
+        VpnSignedQuoteV1 {
+            body,
+            signature,
+            operator_key: signer.public_key().clone(),
+        }
+    }
+    #[test]
+    fn operator_quote_carries_the_operator_key_after_the_signature() {
+        #[derive(Encode)]
+        struct ExpectedLayout {
+            body: VpnQuoteBodyV1,
+            signature: Signature,
+            operator_key: PublicKey,
+        }
+        let operator = checked_random_ed25519_keypair();
+        let quote = VpnSignedQuoteV1::try_sign(
+            quote_body_for(AccountId::new(operator.public_key().clone())),
+            operator.private_key(),
+        )
+        .expect("Ed25519 operator signs canonical quote");
+        let expected = ExpectedLayout {
+            body: quote.body.clone(),
+            signature: quote.signature.clone(),
+            operator_key: operator.public_key().clone(),
+        };
+        assert_eq!(quote.encode(), expected.encode());
+        // The signed bytes are the domain tag and the body, without the key.
+        assert_eq!(
+            quote.signature,
+            Signature::try_new(
+                operator.private_key(),
+                &vpn_quote_signing_bytes(&quote.body)
+            )
+            .expect("sign the unchanged quote bytes")
+        );
+        let text = json::to_json(&quote).expect("operator quote JSON");
+        let at = |member: &str| {
+            text.rfind(&format!("\"{member}\""))
+                .unwrap_or_else(|| panic!("operator quote JSON lacks `{member}`"))
+        };
+        assert!(at("signature") < at("operator_key"));
+    }
+    #[test]
+    fn operator_quote_refuses_a_carried_key_that_does_not_bind_the_operator() {
+        let operator = checked_random_ed25519_keypair();
+        let forger = checked_random_ed25519_keypair();
+        // The forgery: the quote names the operator but carries and is signed
+        // by another Ed25519 key, so its signature verifies under the carried
+        // key and only the binding refuses it.
+        let forged = quote_signed_by(
+            quote_body_for(AccountId::new(operator.public_key().clone())),
+            &forger,
+        );
+        forged
+            .signature
+            .verify(forger.public_key(), &vpn_quote_signing_bytes(&forged.body))
+            .expect("the forger's signature is valid under the forger's key");
+        assert_eq!(forged.operator_key(), Err(SignerKeyError::KeyMismatch));
+        assert!(matches!(
+            forged.verify(),
+            Err(VpnQuoteSignatureError::OperatorKeyMismatch)
+        ));
+        assert_eq!(
+            VpnQuoteSignatureError::OperatorKeyMismatch.to_string(),
+            "VPN quote operator key does not match the operator account"
+        );
+    }
+    #[test]
+    fn operator_quote_checks_class_then_curve_then_binding_then_signature() {
+        let operator = checked_random_ed25519_keypair();
+        let forger = checked_random_ed25519_keypair();
+        // The binding is reported before the signature: a mismatched key with
+        // a signature that is not even well formed.
+        let mut unsigned = quote_signed_by(
+            quote_body_for(AccountId::new(operator.public_key().clone())),
+            &forger,
+        );
+        unsigned.signature = Signature::from_bytes(&[0_u8; 64]);
+        assert!(matches!(
+            unsigned.verify(),
+            Err(VpnQuoteSignatureError::OperatorKeyMismatch)
+        ));
+        // The curve is reported before the binding: a secp256k1 operator ID
+        // with a carried Ed25519 key that does not bind it.
+        let secp256k1 = checked_random_keypair_with_algorithm(Algorithm::Secp256k1);
+        let wrong_curve = quote_signed_by(
+            quote_body_for(AccountId::new(secp256k1.public_key().clone())),
+            &forger,
+        );
+        assert!(matches!(
+            wrong_curve.verify(),
+            Err(VpnQuoteSignatureError::NonEd25519Operator)
+        ));
+        // The class is reported before the curve.
+        let multisig = quote_signed_by(
+            quote_body_for(AccountId::new_multisig(
+                crate::account::MultisigPolicy::new(
+                    1,
+                    vec![
+                        crate::account::MultisigMember::new(operator.public_key().clone(), 1)
+                            .expect("member"),
+                    ],
+                )
+                .expect("policy"),
+            )),
+            &forger,
+        );
+        assert!(matches!(
+            multisig.verify(),
+            Err(VpnQuoteSignatureError::MultisignatureOperator)
+        ));
+    }
+    #[test]
+    fn operator_quote_decoders_and_encoders_agree_and_require_the_operator_key() {
+        let operator = checked_random_ed25519_keypair();
+        let quote = VpnSignedQuoteV1::try_sign(
+            quote_body_for(AccountId::new(operator.public_key().clone())),
+            operator.private_key(),
+        )
+        .expect("Ed25519 operator signs canonical quote");
+        let bare = norito::codec::encode_adaptive(&quote);
+        assert_eq!(
+            norito::codec::decode_adaptive::<VpnSignedQuoteV1>(&bare).unwrap(),
+            quote
+        );
+        for cut in 0..bare.len() {
+            assert!(
+                norito::codec::decode_adaptive::<VpnSignedQuoteV1>(&bare[..cut]).is_err(),
+                "a quote cut at byte {cut} decodes"
+            );
+        }
+        let framed = norito::encode_canonical(&quote).expect("encode operator quote");
+        assert_eq!(
+            norito::decode_canonical::<VpnSignedQuoteV1>(&framed).unwrap(),
+            quote
+        );
+        let value = json::to_value(&quote).expect("operator quote JSON");
+        assert_eq!(
+            json::from_value::<VpnSignedQuoteV1>(value.clone()).unwrap(),
+            quote
+        );
+        let mut missing = value;
+        missing
+            .as_object_mut()
+            .expect("operator quote JSON object")
+            .remove("operator_key");
+        assert!(json::from_value::<VpnSignedQuoteV1>(missing).is_err());
     }
     #[test]
     fn operator_quote_reports_malformed_ed25519_signature_payload() {

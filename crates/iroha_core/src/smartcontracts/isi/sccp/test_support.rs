@@ -105,7 +105,12 @@ fn ed25519(seed: u8) -> KeyPair {
 
 /// Return a deterministic account.
 pub fn authority(seed: u8) -> AccountId {
-    AccountId::new(ed25519(seed).public_key().clone())
+    AccountId::new(authority_key(seed))
+}
+
+/// Return the key of the deterministic account [`authority`] of `seed`.
+pub fn authority_key(seed: u8) -> iroha_crypto::PublicKey {
+    ed25519(seed).public_key().clone()
 }
 
 /// Return a deterministic peer: a committee member of the consensus inputs of a height.

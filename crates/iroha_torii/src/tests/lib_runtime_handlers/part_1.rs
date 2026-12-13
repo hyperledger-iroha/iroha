@@ -2067,6 +2067,13 @@ fn signed_app_headers_for_network(
             .expect("signature header"),
     );
     headers.insert(
+        crate::HEADER_PUBLIC_KEY,
+        crate::canonical_public_key_header_value(key_pair.public_key())
+            .expect("encode valid public key header")
+            .parse()
+            .expect("public key header"),
+    );
+    headers.insert(
         crate::HEADER_TIMESTAMP_MS,
         timestamp_ms.to_string().parse().expect("timestamp header"),
     );

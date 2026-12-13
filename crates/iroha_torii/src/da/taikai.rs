@@ -1266,7 +1266,8 @@ pub(crate) mod taikai_ingest {
     }
 
     mod pin;
-    pub(crate) use pin::{publish_segment, recover_pin};
+    pub(in crate::da) use pin::publish_segment;
+    pub(crate) use pin::recover_pin;
 
     pub(crate) fn persist_anchor_ready(
         spool_dir: &Path,
@@ -1297,12 +1298,29 @@ pub(crate) mod taikai_ingest {
             marker.len(),
         )
     }
+    /// Removing the temporary hard link changes the published file's change
+    /// time. Keep same-process comparisons outside that publication window.
+    /// Stripe by the generated filename so different spellings of the spool
+    /// path share a lock. Staging and flushing temporary data stay independent.
+    fn lock_artifact_slot(path: &Path) -> parking_lot::MutexGuard<'static, ()> {
+        use std::hash::{Hash as _, Hasher as _};
+        const SLOTS: usize = 64;
+        static LOCKS: [parking_lot::Mutex<()>; SLOTS] =
+            [const { parking_lot::Mutex::new(()) }; SLOTS];
+        let mut hash = std::hash::DefaultHasher::new();
+        path.file_name().hash(&mut hash);
+        let index = usize::try_from(hash.finish() % SLOTS as u64)
+            .expect("a slot index below SLOTS fits usize");
+        LOCKS[index].lock()
+    }
+
     fn install_artifact_without_overwrite(
         tmp_path: &Path,
         target_path: &Path,
         expected: &[u8],
         prefix: &str,
     ) -> io::Result<()> {
+        let publication = lock_artifact_slot(target_path);
         match fs::hard_link(tmp_path, target_path) {
             Ok(()) => {
                 let sync_result = sync_parent_dir(target_path);
@@ -1311,6 +1329,8 @@ pub(crate) mod taikai_ingest {
                 remove_result
             }
             Err(err) if err.kind() == ErrorKind::AlreadyExists => {
+                // The comparison takes the same lock, including on a fast-path hit.
+                drop(publication);
                 let existing_result =
                     validate_existing_taikai_artifact(target_path, expected, prefix);
                 let remove_result = remove_temp_artifact(tmp_path);
@@ -1643,6 +1663,7 @@ pub(crate) mod taikai_ingest {
         expected: &[u8],
         prefix: &str,
     ) -> io::Result<Option<PathBuf>> {
+        let _comparison = lock_artifact_slot(target_path);
         let metadata = match fs::symlink_metadata(target_path) {
             Ok(metadata) => metadata,
             Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
@@ -3896,8 +3917,11 @@ pub(crate) fn validate_taikai_ssm(
                 format!("publisher signature verification failed: {err}"),
             )
         })?;
-    if signing_manifest.body.publisher_account
-        != AccountId::new(signing_manifest.body.publisher_key.clone())
+    if signing_manifest
+        .body
+        .publisher_account
+        .bind_signer_key(&signing_manifest.body.publisher_key)
+        .is_err()
     {
         return Err(taikai_ingest::bad_request(
             META_TAIKAI_SSM,

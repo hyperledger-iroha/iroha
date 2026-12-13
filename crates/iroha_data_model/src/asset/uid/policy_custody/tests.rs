@@ -69,13 +69,6 @@ fn sccp_uid_roster_usage_and_limits_replay_with_original_controls() {
     );
     assert!(policy.accounts.iter().all(|id| row.contains(id)));
     assert!(row.accounts.0.belongs_to(&pool));
-    assert!(
-        row.accounts
-            .0
-            .as_slice()
-            .iter()
-            .all(|member| member._custody.belongs_to(&pool))
-    );
     assert_eq!(
         row.holding_limit.as_ref().unwrap().get(),
         policy.holding_limit.as_ref().unwrap()
@@ -156,7 +149,7 @@ fn sccp_uid_graph_refusals_retain_exact_cause_and_cancel_partial_allocations() {
 }
 
 #[test]
-fn sccp_uid_institutional_rows_preserve_schema_and_controller_custody() {
+fn sccp_uid_institutional_rows_preserve_schema_and_inline_account() {
     let pool = AllocationBudget::new(1 << 20);
     let policy = fixture();
     for account in policy.accounts {
@@ -193,8 +186,8 @@ fn sccp_uid_institutional_rows_preserve_schema_and_controller_custody() {
                 false,
             ),
         ] {
-            assert!(row.account.belongs_to(&pool));
-            assert_eq!(row.account.get(), &account);
+            assert_eq!(pool.reserved_bytes(), 0);
+            assert_eq!(row.account, account);
             assert_eq!(row.asset_definition_id, policy.asset_definition_id);
             assert_eq!(row.revision, revision);
             assert_eq!(row.enabled, enabled);

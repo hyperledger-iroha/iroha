@@ -139,3 +139,105 @@ fn committed_contract_and_artifact_readers_preserve_distinct_actual_scopes_and_r
         "independent reads retain different opaque owners"
     );
 }
+
+// B15: the private-root review classifies a proposal's parse under one observer that covers it.
+// The proposal's tolerant envelope (a carrier staged in this root's data space) routes the
+// proposal here, and its account registration has no reviewed scope owner, so the review refuses
+// it. A local refusal inside the tolerant envelope used to count as "not a multisig instruction":
+// the review was skipped and the routed proposal admitted.
+//
+// The review routes the proposal before it parses it, and routing parses the same JSON several
+// times under its own observers, all charged to one cumulative scope. The review's own parse is
+// therefore refused only at ceilings just below the one at which the review completes (about
+// 34 KiB here, with the tolerant envelope's window a few bytes wide), past any fixed dense range.
+// The test finds that completion ceiling by bisection (below it every ceiling defers) and sweeps
+// every byte of the two parse lengths below it, which hold the review's parse and the nested
+// reviews after it.
+#[test]
+fn nested_tolerant_refusal_defers_the_private_scope_review_at_every_ceiling() {
+    use crate::tx::parse_fixtures::{ceilings, proposal, within};
+    let (state, ds) = private_state();
+    let mut block = state.block(header(2));
+    let carrier: InstructionBox =
+        iroha_data_model::isi::runtime_carrier::StageRuntimeCarrierArtifactV1 {
+            artifact_id: ContractArtifactId::new(ds, Hash::new(b"private carrier")),
+            code: vec![0; 4],
+        }
+        .into();
+    let proposal = proposal(
+        ALICE_ID.clone(),
+        vec![
+            carrier,
+            iroha_data_model::isi::Register::account(Account::new(ALICE_ID.clone())).into(),
+        ],
+    );
+    let unreviewed = |result: &Result<(), ValidationFail>| {
+        matches!(result, Err(ValidationFail::NotPermitted(reason))
+            if reason.contains("reviewed private-root scope owner"))
+    };
+    // The premise that makes a skipped review visible: the proposal itself routes to this data
+    // space, so the review's answer for "not a multisig instruction" admits it (`Ok(())`). The
+    // length of one parse bounds the sweep below.
+    let parse = {
+        let mut tx = block.transaction();
+        bind_scope(&mut tx, ds);
+        let target = crate::queue::native_instruction_execution_target(
+            &*proposal,
+            &tx.nexus.dataspace_catalog,
+            &tx.world,
+            tx.block_unix_timestamp_ms(),
+        )
+        .expect("the proposal routes");
+        assert_eq!(
+            target.dataspace,
+            Some(ds),
+            "the proposal must route to the private root"
+        );
+        let selection = tx.world.runtime_selection.get();
+        ceilings()
+            .find(|ceiling| {
+                within(*ceiling, || {
+                    crate::tx::multisig_instruction_attempt(&proposal, selection)
+                })
+                .is_ok()
+            })
+            .expect("the proposal parses")
+    };
+    // `None` while the review defers, its completed outcome otherwise. No ceiling skips it.
+    let mut review = |ceiling: usize| {
+        let mut tx = block.transaction();
+        bind_scope(&mut tx, ds);
+        let scope = execution_root_scope(&mut tx).expect("the fixture's private root");
+        let result = within(ceiling, || {
+            ensure_private_instruction(&proposal, &mut tx, scope, ds, 0)
+        });
+        assert!(
+            result.is_err(),
+            "a local refusal at allocation ceiling {ceiling} skipped the proposal's review"
+        );
+        (!tx.is_execution_deferred()).then_some(result)
+    };
+    assert!(review(0).is_none(), "an empty scope must defer the review");
+    let (mut deferring, mut completing) = (0_usize, 1_usize << 22);
+    let outcome = review(completing).expect("the review completes");
+    assert!(unreviewed(&outcome), "{outcome:?}");
+    while completing - deferring > 1 {
+        let ceiling = deferring + (completing - deferring) / 2;
+        if review(ceiling).is_some() {
+            completing = ceiling;
+        } else {
+            deferring = ceiling;
+        }
+    }
+    let mut deferred = 0_usize;
+    for ceiling in completing.saturating_sub(2 * parse)..completing {
+        assert!(
+            review(ceiling).is_none(),
+            "ceiling {ceiling} completed below the completion ceiling {completing}"
+        );
+        deferred += 1;
+    }
+    let outcome = review(completing).expect("the completion ceiling completes");
+    assert!(unreviewed(&outcome), "{outcome:?}");
+    assert!(deferred > parse, "the sweep never reached the parse");
+}

@@ -3,7 +3,7 @@ import test from "node:test";
 import { ToriiBrowserClient, ToriiHttpError } from "@iroha/iroha-js/torii-browser";
 import { NetworkId } from "../dist/networkId.js";
 
-const account = "sorauﾛ1PｸCｶrﾑhyﾜｴﾄhｳﾔSqP2GFGﾗヱﾐｹﾇﾏzﾍｵﾐMﾇﾖﾄksJヱRRJXVB";
+const account = "soraQｺ6cﾌn8ﾋjagKｼヱﾄｸEﾒﾍCaｳ4ﾕiX9dﾆhiﾗcﾏn4CxKcnP7ﾋ8ﾚｻ9ｵtｿﾅｸYﾏtK1ｼEDA664";
 const qr = {
   canonical_id: account, literal: account, network_prefix: 753,
   error_correction: "M", modules: 192, qr_version: 5, svg: "<svg />",
@@ -20,7 +20,7 @@ test("browser QR binds the returned projection to the exact account and signs th
   const client = new ToriiBrowserClient("https://torii.example/proxy", {
     networkId: NetworkId.fromBytes(Buffer.alloc(32, 0xa5)), networkPrefix: 753,
     canonicalRequestAuth: {
-      accountId: "reader@public", sign: async (request) => {
+      accountId: "reader@public", publicKey: new Uint8Array(32).fill(0x32), sign: async (request) => {
         signed = request;
         return Buffer.alloc(64, 0x31);
       },

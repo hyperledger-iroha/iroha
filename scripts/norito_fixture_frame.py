@@ -144,6 +144,9 @@ def signed_transaction_payload(data: bytes) -> bytes:
     _, offset = read_norito_field(data, 0, "SignedTransaction.signature")
     payload, offset = read_norito_field(data, offset, "SignedTransaction.payload")
     _, offset = read_norito_field(data, offset, "SignedTransaction.multisig_signatures")
+    witness, offset = read_norito_field(data, offset, "SignedTransaction.authority_witness")
+    if not witness:
+        raise ValueError("empty SignedTransaction.authority_witness")
     if offset != len(data):
         raise ValueError("SignedTransaction has trailing or legacy envelope fields")
     return payload

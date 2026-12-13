@@ -20,8 +20,7 @@ use super::{
         validate_private_settlement_prepare_lock_registration_v1,
     },
     protocol::{
-        sign_private_settlement_phase_vote_v1, validate_private_settlement_committee_authority_v1,
-        validate_private_settlement_prepare_barrier_v1,
+        sign_private_settlement_phase_vote_v1, validate_private_settlement_prepare_barrier_v1,
     },
     sidecar_store::PrivateSettlementFileSidecarStoreV1,
 };
@@ -132,28 +131,14 @@ impl PrivateSettlementPhaseSignerV1 {
         {
             return Err(PrivateSettlementCommitteeErrorV1::Rejected);
         }
-        let (_, authority) = store
-            .validate_phase_manifest(
-                payload_digest,
-                &self.peer_id,
-                manifest,
-                authoritative_height,
-            )
-            .map_err(|_| PrivateSettlementCommitteeErrorV1::Rejected)?;
-        validate_private_settlement_committee_authority_v1(
-            state,
-            manifest.authority_context_height,
-            &authority,
-        )
-        .map_err(|_| PrivateSettlementCommitteeErrorV1::Rejected)?;
-        // The committee error passes through unchanged: its verifier classes
-        // say only that the request reached proof verification.
+        // The committee authenticates the manifest and the live committee
+        // against the same sidecar it uses for verification.
         let body = prepare_private_settlement_leg_v1(
             state,
             store,
             payload_digest,
             &self.peer_id,
-            *state.network_id.as_bytes(),
+            manifest,
             authoritative_height,
         )?;
         let manifest_digest = manifest

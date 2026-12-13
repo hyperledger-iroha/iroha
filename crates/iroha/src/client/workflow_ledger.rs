@@ -231,45 +231,63 @@ impl WorkflowLedger for AccountWorkflowContext {
         identity: &'a TransactionIdentityV1,
     ) -> WorkflowFuture<'a, DispatchOutcome> {
         Box::pin(async move {
+            match self.prepare_dispatch(signed_transaction, identity).await {
+                Ok(send) => send.await,
+                Err(StepFailure { code, detail }) => DispatchOutcome::NotAdmitted { code, detail },
+            }
+        })
+    }
+
+    fn prepare_dispatch<'a>(
+        &'a self,
+        signed_transaction: &'a [u8],
+        identity: &'a TransactionIdentityV1,
+    ) -> WorkflowFuture<'a, Result<WorkflowFuture<'a, DispatchOutcome>, StepFailure>> {
+        Box::pin(async move {
             let payload = PreparedTransactionPayload {
                 bytes: Bytes::copy_from_slice(signed_transaction),
                 hash: signed_hash(identity),
             };
-            match self
+            let request = self
                 .account
                 .dispatch_prepared_transaction_payload(&payload)
                 .await
-            {
-                PreparedDispatch::Accepted => DispatchOutcome::Accepted,
-                PreparedDispatch::AlreadyKnown(_) => DispatchOutcome::AlreadyKnown,
-                PreparedDispatch::Refused(report) => DispatchOutcome::Refused {
-                    detail: format!("{report:#}"),
-                },
-                // Node backpressure: not admitted, and the same bytes may be sent again.
-                PreparedDispatch::Deferred(report) => DispatchOutcome::NotAdmitted {
-                    code: WorkflowErrorCode::LocalResourceUnavailable,
-                    detail: format!("{report:#}"),
-                },
-                PreparedDispatch::NotDispatched { cause, report } => DispatchOutcome::NotAdmitted {
-                    code: match cause {
-                        PreflightFailure::CompatibilityProbe
-                        | PreflightFailure::LocalResourceRefusal => {
-                            WorkflowErrorCode::LocalResourceUnavailable
-                        }
-                        PreflightFailure::IncompatibleNode => {
-                            WorkflowErrorCode::UnsupportedOperation
-                        }
-                        PreflightFailure::NonCanonicalPayload => {
-                            WorkflowErrorCode::NonCanonicalEncoding
-                        }
-                        PreflightFailure::RequestBuild => WorkflowErrorCode::InvalidInput,
+                .map_err(|(cause, report)| {
+                    StepFailure::new(
+                        match cause {
+                            PreflightFailure::CompatibilityProbe
+                            | PreflightFailure::LocalResourceRefusal => {
+                                WorkflowErrorCode::LocalResourceUnavailable
+                            }
+                            PreflightFailure::IncompatibleNode => {
+                                WorkflowErrorCode::UnsupportedOperation
+                            }
+                            PreflightFailure::NonCanonicalPayload => {
+                                WorkflowErrorCode::NonCanonicalEncoding
+                            }
+                            PreflightFailure::RequestBuild => WorkflowErrorCode::InvalidInput,
+                        },
+                        format!("{report:#}"),
+                    )
+                })?;
+            let send: WorkflowFuture<'a, DispatchOutcome> = Box::pin(async move {
+                match request.await {
+                    PreparedDispatch::Accepted => DispatchOutcome::Accepted,
+                    PreparedDispatch::AlreadyKnown(_) => DispatchOutcome::AlreadyKnown,
+                    PreparedDispatch::Refused(report) => DispatchOutcome::Refused {
+                        detail: format!("{report:#}"),
                     },
-                    detail: format!("{report:#}"),
-                },
-                PreparedDispatch::Ambiguous(report) => DispatchOutcome::Ambiguous {
-                    detail: format!("{report:#}"),
-                },
-            }
+                    // Node backpressure: not admitted, and the same bytes may be sent again.
+                    PreparedDispatch::Deferred(report) => DispatchOutcome::NotAdmitted {
+                        code: WorkflowErrorCode::LocalResourceUnavailable,
+                        detail: format!("{report:#}"),
+                    },
+                    PreparedDispatch::Ambiguous(report) => DispatchOutcome::Ambiguous {
+                        detail: format!("{report:#}"),
+                    },
+                }
+            });
+            Ok(send)
         })
     }
 

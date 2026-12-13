@@ -25,10 +25,13 @@ use crate::{
 use iroha_crypto::{Hash, HashOf};
 use iroha_data_model::{
     NetworkId, ValidationFail,
-    account::{AccountClass, AccountController, AccountId, MultisigMember, MultisigPolicy},
+    account::{
+        AccountClass, AccountController, AccountId, MultisigMember, MultisigPolicy,
+        MultisigPolicyError,
+    },
     isi::{
         AddSignatory, InstructionBox, RemoveSignatory, SetAccountQuorum,
-        error::{InstructionExecutionError, InvalidParameterError},
+        error::{AccountAdmissionError, InstructionExecutionError, InvalidParameterError},
     },
     permission::Permission,
     prelude::{Grant, Json, Register, Revoke},
@@ -163,30 +166,42 @@ impl Execute for AddSignatory {
         let previous_account_state =
             load_multisig_account_state_optional(state_transaction, &account)
                 .map_err(map_validation_fail)?;
-        let mut spec = multisig_spec_strict(state_transaction, &account)?;
-        let signatory_account = AccountId::new(signatory);
-        if spec_contains_signatory_subject(&spec, &signatory_account) {
+        // The record holds the policy; the new policy adds the key with weight 1
+        // (`specs/account_id_commitment.md` section 7.3).
+        let current = multisig_spec_strict(state_transaction, &account)?;
+        let signatory_account = AccountId::new(signatory.clone());
+        if spec_contains_signatory_subject(&current, &signatory_account) {
             return Err(InstructionExecutionError::InvalidParameter(
                 InvalidParameterError::SmartContract(format!(
                     "signatory `{signatory_account}` already present in multisig spec for `{account}`"
                 )),
             ));
         }
-        spec.signatories.insert(signatory_account.clone(), 1);
+        let spec = MultisigSpec::new(
+            policy_with_signatory(current.policy(), signatory).map_err(multisig_policy_refusal)?,
+            current.transaction_ttl_ms,
+        );
         validate_registration(state_transaction, &account, &spec).map_err(map_validation_fail)?;
         let updated_account =
             rekey_multisig_account(state_transaction, &account, home_domain.as_ref(), &spec)?;
         persist_multisig_account_state(
             state_transaction,
-            previous_account_state.as_ref(),
-            &MultisigAccountState::new(updated_account.clone(), home_domain.clone(), spec.clone()),
+            previous_account_state
+                .as_ref()
+                .map(|state| (state, current.policy())),
+            &MultisigAccountState::new(
+                updated_account.clone(),
+                home_domain.clone(),
+                spec.transaction_ttl_ms,
+            ),
+            spec.policy(),
         )
         .map_err(map_validation_fail)?;
         materialize_missing_signatory_accounts(
             state_transaction,
             home_domain.as_ref(),
             &updated_account,
-            &spec,
+            spec.policy(),
         )
         .map_err(map_validation_fail)?;
         let role_owner = if let Some(home_domain) = home_domain.as_ref() {
@@ -199,7 +214,7 @@ impl Execute for AddSignatory {
             &role_owner,
             home_domain.as_ref(),
             &updated_account,
-            &spec,
+            spec.policy(),
         )
         .map_err(map_validation_fail)?;
         Ok(())
@@ -221,44 +236,35 @@ impl Execute for RemoveSignatory {
         let previous_account_state =
             load_multisig_account_state_optional(state_transaction, &account)
                 .map_err(map_validation_fail)?;
-        let mut spec = multisig_spec_strict(state_transaction, &account)?;
-        let signatory_candidate = AccountId::new(signatory);
-        let Some(signatory_account) = spec
-            .signatories
-            .keys()
-            .find(|existing| existing.subject_id() == signatory_candidate.subject_id())
-            .cloned()
-        else {
+        // The record holds the policy; the new policy drops the member
+        // (`specs/account_id_commitment.md` section 7.3).
+        let current = multisig_spec_strict(state_transaction, &account)?;
+        let signatory_account = AccountId::new(signatory.clone());
+        let Some(next_policy) = policy_without_signatory(current.policy(), &signatory) else {
             return Err(InstructionExecutionError::InvalidParameter(
                 InvalidParameterError::SmartContract(format!(
-                    "signatory `{signatory_candidate}` not present in multisig spec for `{account}`"
+                    "signatory `{signatory_account}` not present in multisig spec for `{account}`"
                 )),
             ));
         };
-        let _removed = spec.signatories.remove(&signatory_account);
-        let total_weight: u32 = spec
-            .signatories
-            .values()
-            .map(|weight| u32::from(*weight))
-            .sum();
-        let quorum = u32::from(spec.quorum.get());
-        if total_weight > 0 && total_weight < quorum {
-            // Keep the quorum reachable after removing a signatory.
-            let adjusted = u16::try_from(total_weight).map_err(|_| {
-                InstructionExecutionError::InvalidParameter(InvalidParameterError::SmartContract(
-                    format!("multisig total weight {total_weight} exceeds u16"),
-                ))
-            })?;
-            spec.quorum = std::num::NonZeroU16::new(adjusted)
-                .expect("total_weight > 0 implies nonzero quorum");
-        }
+        let spec = MultisigSpec::new(
+            next_policy.map_err(multisig_policy_refusal)?,
+            current.transaction_ttl_ms,
+        );
         validate_registration(state_transaction, &account, &spec).map_err(map_validation_fail)?;
         let updated_account =
             rekey_multisig_account(state_transaction, &account, home_domain.as_ref(), &spec)?;
         persist_multisig_account_state(
             state_transaction,
-            previous_account_state.as_ref(),
-            &MultisigAccountState::new(updated_account.clone(), home_domain.clone(), spec.clone()),
+            previous_account_state
+                .as_ref()
+                .map(|state| (state, current.policy())),
+            &MultisigAccountState::new(
+                updated_account.clone(),
+                home_domain.clone(),
+                spec.transaction_ttl_ms,
+            ),
+            spec.policy(),
         )
         .map_err(map_validation_fail)?;
         let resolved_signatory_account =
@@ -302,20 +308,33 @@ impl Execute for SetAccountQuorum {
         let previous_account_state =
             load_multisig_account_state_optional(state_transaction, &account)
                 .map_err(map_validation_fail)?;
-        let mut spec = multisig_spec_strict(state_transaction, &account)?;
-        spec.quorum = quorum;
+        // The record holds the policy; the new policy changes its threshold
+        // (`specs/account_id_commitment.md` section 7.3).
+        let current = multisig_spec_strict(state_transaction, &account)?;
+        let spec = MultisigSpec::new(
+            policy_with_threshold(current.policy(), quorum.get())
+                .map_err(multisig_policy_refusal)?,
+            current.transaction_ttl_ms,
+        );
         validate_registration(state_transaction, &account, &spec).map_err(map_validation_fail)?;
         let updated_account =
             rekey_multisig_account(state_transaction, &account, home_domain.as_ref(), &spec)?;
         persist_multisig_account_state(
             state_transaction,
-            previous_account_state.as_ref(),
-            &MultisigAccountState::new(updated_account, home_domain, spec),
+            previous_account_state
+                .as_ref()
+                .map(|state| (state, current.policy())),
+            &MultisigAccountState::new(updated_account, home_domain, spec.transaction_ttl_ms),
+            spec.policy(),
         )
         .map_err(map_validation_fail)?;
         Ok(())
     }
 }
+/// The reserved account metadata key of the retired JSON copy of a multisig
+/// specification. Nothing writes it: the controller record is the policy's only stored
+/// copy (`specs/account_id_commitment.md` section 7.3), and the key stays reserved so
+/// no metadata can pose as one.
 pub(crate) fn spec_key() -> Name {
     Name::from_str(&format!("{MULTISIG}{DELIMITER}spec"))
         .expect("constant string must be a valid name")
@@ -457,9 +476,10 @@ fn rekey_multisig_account(
     home_domain: Option<&iroha_model_base::domain::DomainId>,
     spec: &MultisigSpec,
 ) -> Result<AccountId, InstructionExecutionError> {
-    ensure_signatories_are_single(spec).map_err(map_validation_fail)?;
-    let controller = AccountController::multisig(multisig_policy_from_spec(spec)?);
-    let updated_account = controller.account_id();
+    let controller = AccountController::multisig(spec.policy().clone());
+    let updated_account = controller
+        .account_id()
+        .map_err(|error| InstructionExecutionError::InvariantViolation(error.to_string().into()))?;
     ensure_controller_policy(
         &controller,
         state_transaction
@@ -484,25 +504,111 @@ fn rekey_multisig_account(
         .world
         .smart_contract_state
         .remove(multisig_account_state_key(account));
+    write_rekeyed_controller_record(state_transaction, &updated_account, &controller, true)?;
     Ok(updated_account)
 }
-fn multisig_policy_from_spec(
-    spec: &MultisigSpec,
-) -> Result<MultisigPolicy, InstructionExecutionError> {
-    let mut members = Vec::with_capacity(spec.signatories.len());
-    for (account, weight) in &spec.signatories {
-        let Some(signatory) = account.controller().single_signatory() else {
-            return Err(InstructionExecutionError::InvariantViolation(
-                format!("multisig signatory `{account}` must be a single-key account").into(),
-            ));
-        };
-        let member = MultisigMember::new(signatory.clone(), u16::from(*weight)).map_err(|err| {
-            InstructionExecutionError::InvariantViolation(format!("{err}").into())
-        })?;
-        members.push(member);
+/// Write 4 of `specs/account_id_commitment.md` section 7.1: the record of the ID a rekey
+/// moves an account to. The old ID keeps its record. A controller computed from State
+/// (`AddSignatory`, `RemoveSignatory`, `SetAccountQuorum`, `FinalizeAccountRecovery`)
+/// pays its record gas as a transaction-level charge (open item 21); a controller the
+/// instruction carries (`ReplaceAccountController`) pays it as instruction gas.
+fn write_rekeyed_controller_record(
+    state_transaction: &mut StateTransaction<'_, '_>,
+    new_account: &AccountId,
+    controller: &AccountController,
+    computed_from_state: bool,
+) -> Result<(), InstructionExecutionError> {
+    // Reserve the charge before the record is inserted (open item 21); a record that
+    // already exists (records persist) is not written and costs nothing.
+    if computed_from_state
+        && state_transaction
+            .world
+            .account_controller(new_account)
+            .is_none()
+    {
+        state_transaction
+            .reserve_controller_record_gas(crate::gas::account_controller_record_gas(controller))
+            .map_err(map_validation_fail)?;
     }
-    MultisigPolicy::new(spec.quorum.get(), members)
-        .map_err(|err| InstructionExecutionError::InvariantViolation(format!("{err}").into()))
+    state_transaction
+        .world
+        .record_account_controller(new_account, controller)?;
+    Ok(())
+}
+/// The policy `AddSignatory` makes from `policy`: `signatory` joins at weight 1
+/// (`specs/account_id_commitment.md` section 7.3). The fee quote prices the same policy.
+pub(crate) fn policy_with_signatory(
+    policy: &MultisigPolicy,
+    signatory: iroha_crypto::PublicKey,
+) -> Result<MultisigPolicy, MultisigPolicyError> {
+    let mut members = policy.members().to_vec();
+    members.push(MultisigMember::new(signatory, 1)?);
+    MultisigPolicy::new(policy.threshold(), members)
+}
+/// The policy `RemoveSignatory` makes from `policy`, or `None` when `signatory` is not a
+/// member. The threshold falls to the remaining weight when it would be unreachable.
+pub(crate) fn policy_without_signatory(
+    policy: &MultisigPolicy,
+    signatory: &iroha_crypto::PublicKey,
+) -> Option<Result<MultisigPolicy, MultisigPolicyError>> {
+    let subject = AccountId::new(signatory.clone()).subject_id();
+    let members: Vec<MultisigMember> = policy
+        .members()
+        .iter()
+        .filter(|member| AccountId::new(member.public_key().clone()).subject_id() != subject)
+        .cloned()
+        .collect();
+    if members.len() == policy.members().len() {
+        return None;
+    }
+    let total_weight: u32 = members
+        .iter()
+        .map(|member| u32::from(member.weight()))
+        .sum();
+    let mut threshold = policy.threshold();
+    if total_weight > 0 && total_weight < u32::from(threshold) {
+        // Below a u16 threshold, so it fits.
+        threshold = u16::try_from(total_weight).unwrap_or(threshold);
+    }
+    Some(MultisigPolicy::new(threshold, members))
+}
+/// The policy `SetAccountQuorum` makes from `policy`.
+pub(crate) fn policy_with_threshold(
+    policy: &MultisigPolicy,
+    threshold: u16,
+) -> Result<MultisigPolicy, MultisigPolicyError> {
+    MultisigPolicy::new(threshold, policy.members().to_vec())
+}
+/// A registration that names an ID its policy does not commit to
+/// (`specs/account_id_commitment.md` section 7.3).
+fn controller_mismatch() -> ValidationFail {
+    ValidationFail::InstructionFailed(InstructionExecutionError::AccountAdmission(
+        AccountAdmissionError::AccountControllerMismatch,
+    ))
+}
+/// A refused multisig policy edit (`AddSignatory`, `RemoveSignatory`, `SetAccountQuorum`).
+fn multisig_policy_refusal(error: MultisigPolicyError) -> InstructionExecutionError {
+    InstructionExecutionError::InvalidParameter(InvalidParameterError::SmartContract(format!(
+        "invalid multisig policy: {error}"
+    )))
+}
+/// The policy the controller record of the multisig `account` holds, its only stored
+/// copy (`specs/account_id_commitment.md` section 7.3).
+fn recorded_multisig_policy(
+    world: &impl WorldReadOnly,
+    account: &AccountId,
+) -> Result<MultisigPolicy, ValidationFail> {
+    match world.account_controller(account) {
+        Some(AccountController::Multisig(policy)) => Ok(policy.clone()),
+        Some(AccountController::Single(_)) => {
+            Err(ValidationFail::QueryFailed(QueryExecutionFail::Conversion(
+                format!("native multisig account `{account}` has a single-key controller record"),
+            )))
+        }
+        None => Err(map_find_error(FindError::AccountController(
+            account.clone(),
+        ))),
+    }
 }
 
 fn rekey_account_id(
@@ -1066,18 +1172,26 @@ fn rekey_account_id(
     state_transaction.invalidate_permission_cache_for_account(new_account);
     Ok(())
 }
+/// Rekey `old_account` to the account `new_controller` controls and write that ID's
+/// controller record (write 4 of `specs/account_id_commitment.md` section 7.1).
+/// `computed_from_state` is true when the controller comes from State rather than the
+/// instruction's payload (`FinalizeAccountRecovery` takes it from the stored proposal),
+/// so its record gas is a transaction-level charge (open item 21).
 pub(crate) fn replace_account_controller(
     authority: &AccountId,
     state_transaction: &mut StateTransaction<'_, '_>,
     old_account: &AccountId,
     new_controller: iroha_data_model::account::AccountController,
+    computed_from_state: bool,
 ) -> Result<AccountId, InstructionExecutionError> {
     // Explicit controller replacement cannot carry approvals granted to the
     // old policy into the new policy. Its owner must first invalidate them in
     // this same atomic instruction batch (as regulated recovery also does).
     require_no_outstanding_proposals(state_transaction, old_account)
         .map_err(map_validation_fail)?;
-    let new_account = new_controller.account_id();
+    let new_account = new_controller
+        .account_id()
+        .map_err(|error| InstructionExecutionError::InvariantViolation(error.to_string().into()))?;
     ensure_controller_policy(
         &new_controller,
         state_transaction
@@ -1102,6 +1216,11 @@ pub(crate) fn replace_account_controller(
     }
     let previous_state = load_multisig_account_state_optional(state_transaction, old_account)
         .map_err(map_validation_fail)?;
+    let previous_policy = previous_state
+        .as_ref()
+        .map(|state| recorded_multisig_policy(&state_transaction.world, &state.account_id))
+        .transpose()
+        .map_err(map_validation_fail)?;
     if old_account.class() == AccountClass::Multisig && previous_state.is_none() {
         return Err(InstructionExecutionError::InvariantViolation(
             format!(
@@ -1118,6 +1237,12 @@ pub(crate) fn replace_account_controller(
         old_account,
         &new_account,
         home_domain.as_ref(),
+    )?;
+    write_rekeyed_controller_record(
+        state_transaction,
+        &new_account,
+        &new_controller,
+        computed_from_state,
     )?;
     if previous_state.is_some() {
         state_transaction
@@ -1138,12 +1263,13 @@ pub(crate) fn replace_account_controller(
     } else {
         None
     };
+    let next_policy = new_controller.multisig_policy();
     reconcile_multisig_transition(
         authority,
         state_transaction,
         &new_account,
-        previous_state.as_ref(),
-        next_state.as_ref(),
+        previous_state.as_ref().zip(previous_policy.as_ref()),
+        next_state.as_ref().zip(next_policy),
     )
     .map_err(map_validation_fail)?;
     Ok(new_account)
@@ -1185,18 +1311,20 @@ fn reconcile_multisig_transition(
     authority: &AccountId,
     state_transaction: &mut StateTransaction<'_, '_>,
     active_account: &AccountId,
-    previous_state: Option<&MultisigAccountState>,
-    next_state: Option<&MultisigAccountState>,
+    previous: Option<(&MultisigAccountState, &MultisigPolicy)>,
+    next: Option<(&MultisigAccountState, &MultisigPolicy)>,
 ) -> Result<(), ValidationFail> {
+    let previous_state = previous.map(|(state, _)| state);
+    let next_state = next.map(|(state, _)| state);
     let home_domain = previous_state
         .and_then(|state| state.home_domain.clone())
         .or_else(|| next_state.and_then(|state| state.home_domain.clone()));
-    let previous_members = previous_state
-        .map(|state| resolved_signatory_accounts(state_transaction, &state.spec))
+    let previous_members = previous
+        .map(|(_, policy)| resolved_signatory_accounts(state_transaction, policy))
         .transpose()?
         .unwrap_or_default();
-    let next_members = next_state
-        .map(|state| resolved_signatory_accounts(state_transaction, &state.spec))
+    let next_members = next
+        .map(|(_, policy)| resolved_signatory_accounts(state_transaction, policy))
         .transpose()?
         .unwrap_or_default();
     if previous_state.is_some() {
@@ -1221,13 +1349,17 @@ fn reconcile_multisig_transition(
                 active_account,
                 authority,
             )?;
-            sync_multisig_signatory_index(state_transaction, previous_state, None)?;
+            sync_multisig_signatory_index(
+                state_transaction,
+                previous.map(|(state, policy)| (&state.account_id, policy)),
+                None,
+            )?;
             clear_multisig_account_metadata(state_transaction, active_account)
                 .map_err(map_find_error)?;
         }
     }
-    if let Some(next_state) = next_state {
-        persist_multisig_account_state(state_transaction, previous_state, next_state)?;
+    if let Some((next_state, next_policy)) = next {
+        persist_multisig_account_state(state_transaction, previous, next_state, next_policy)?;
         let role_owner = if let Some(home_domain) = next_state.home_domain.as_ref() {
             domain_owner(state_transaction, home_domain)?
         } else {
@@ -1238,7 +1370,7 @@ fn reconcile_multisig_transition(
             &role_owner,
             next_state.home_domain.as_ref(),
             &next_state.account_id,
-            &next_state.spec,
+            next_policy,
         )?;
     }
     Ok(())
@@ -1248,7 +1380,6 @@ fn clear_multisig_account_metadata(
     account: &AccountId,
 ) -> Result<(), FindError> {
     let account = state_transaction.world.account_mut(account)?;
-    let _ = account.remove(&spec_key());
     let _ = account.remove(&home_domain_key());
     Ok(())
 }
@@ -1271,46 +1402,19 @@ fn multisig_state_from_policy(
     home_domain: Option<iroha_model_base::domain::DomainId>,
     policy: &MultisigPolicy,
 ) -> Result<MultisigAccountState, ValidationFail> {
-    let spec = multisig_spec_from_policy(multisig_account, policy)?;
     materialize_missing_signatory_accounts(
         state_transaction,
         home_domain.as_ref(),
         multisig_account,
-        &spec,
+        policy,
     )?;
+    let transaction_ttl_ms = std::num::NonZeroU64::new(DEFAULT_MULTISIG_TTL_MS)
+        .expect("default multisig ttl must be non-zero");
     Ok(MultisigAccountState::new(
         multisig_account.clone(),
         home_domain,
-        spec,
-    ))
-}
-fn multisig_spec_from_policy(
-    multisig_account: &AccountId,
-    policy: &MultisigPolicy,
-) -> Result<MultisigSpec, ValidationFail> {
-    let mut signatories = BTreeMap::new();
-    for member in policy.members() {
-        let signatory_account = AccountId::new(member.public_key().clone());
-        let weight = u8::try_from(member.weight()).map_err(|_| {
-            ValidationFail::QueryFailed(QueryExecutionFail::Conversion(format!(
-                "multisig member weight {} exceeds u8 for `{multisig_account}`",
-                member.weight()
-            )))
-        })?;
-        signatories.insert(signatory_account, weight);
-    }
-    let quorum = std::num::NonZeroU16::new(policy.threshold()).ok_or_else(|| {
-        ValidationFail::QueryFailed(QueryExecutionFail::Conversion(format!(
-            "multisig threshold is zero for `{multisig_account}`"
-        )))
-    })?;
-    let transaction_ttl_ms = std::num::NonZeroU64::new(DEFAULT_MULTISIG_TTL_MS)
-        .expect("default multisig ttl must be non-zero");
-    Ok(MultisigSpec {
-        signatories,
-        quorum,
         transaction_ttl_ms,
-    })
+    ))
 }
 fn replace_account_id_in_public_lane(
     state_transaction: &mut StateTransaction<'_, '_>,
@@ -1704,34 +1808,18 @@ fn execute_register(
         spec,
         uaid,
     } = instruction;
+    // Binding first, under every runtime selection (`specs/account_id_commitment.md`
+    // section 7.3): the revealed policy commits to one ID, and a registration naming any
+    // other is refused before it writes anything. No registration rekeys.
+    if spec.account_id() != multisig_account_id {
+        return Err(controller_mismatch());
+    }
     validate_registration(state_transaction, &multisig_account_id, &spec)?;
-    let derived_only = crate::runtime::multisig_registration::selected(
+    // The successor selection keeps only its TTL rule (below).
+    let only_the_account_changes_ttl = crate::runtime::multisig_registration::selected(
         state_transaction.world.runtime_selection.get(),
     );
-    if derived_only {
-        // The anchor is an identity nobody has to control, and the rekey below would move
-        // everything recorded under it: only the identity the specification derives may be named.
-        let derived = AccountId::new_multisig(
-            multisig_policy_from_spec(&spec).map_err(ValidationFail::InstructionFailed)?,
-        );
-        if derived != multisig_account_id {
-            return Err(ValidationFail::NotPermitted(
-                crate::runtime::multisig_registration::foreign_anchor(
-                    &multisig_account_id,
-                    &derived,
-                ),
-            ));
-        }
-    }
     if account_exists(state_transaction, &multisig_account_id)? {
-        let expected_account = AccountId::new_multisig(
-            multisig_policy_from_spec(&spec).map_err(ValidationFail::InstructionFailed)?,
-        );
-        if expected_account != multisig_account_id {
-            return Err(ValidationFail::NotPermitted(format!(
-                "multisig account `{multisig_account_id}` already exists and cannot be rekeyed to `{expected_account}` by registration"
-            )));
-        }
         let existing_uaid = state_transaction
             .world
             .account(&multisig_account_id)
@@ -1757,47 +1845,61 @@ fn execute_register(
                 "multisig account `{multisig_account_id}` already exists with a different home domain"
             )));
         }
-        if previous_state.spec.signatories != spec.signatories
-            || previous_state.spec.quorum != spec.quorum
-        {
+        let recorded = recorded_multisig_policy(&state_transaction.world, &multisig_account_id)?;
+        if &recorded != spec.policy() {
             return Err(ValidationFail::NotPermitted(format!(
                 "multisig account `{multisig_account_id}` already exists with a different signatory policy"
             )));
         }
-        if derived_only
-            && previous_state.spec.transaction_ttl_ms != spec.transaction_ttl_ms
+        if only_the_account_changes_ttl
+            && previous_state.transaction_ttl_ms != spec.transaction_ttl_ms
             && authority.subject_id() != multisig_account_id.subject_id()
         {
             return Err(ValidationFail::NotPermitted(format!(
                 "multisig account `{multisig_account_id}` already exists with a different transaction TTL, which only the account itself may change"
             )));
         }
-        let next_state = MultisigAccountState::new(multisig_account_id.clone(), home_domain, spec);
+        let next_state = MultisigAccountState::new(
+            multisig_account_id.clone(),
+            home_domain,
+            spec.transaction_ttl_ms,
+        );
         reconcile_multisig_transition(
             authority,
             state_transaction,
             &multisig_account_id,
-            Some(&previous_state),
-            Some(&next_state),
+            Some((&previous_state, &recorded)),
+            Some((&next_state, spec.policy())),
         )?;
         return Ok(());
     }
-    let register_account =
-        iroha_data_model::account::NewAccount::new(multisig_account_id.clone()).with_uaid(uaid);
-    Register::account(register_account)
-        .execute(authority, state_transaction)
-        .map_err(ValidationFail::InstructionFailed)?;
-    let updated_account = rekey_multisig_account(
+    // Write 2 of `specs/account_id_commitment.md` section 7.1: `Register<Account>` checks the
+    // revealed policy (binding, validation, algorithms), applies the implicit-creation fee
+    // and count, and records it. `MultisigRegister` is priced by its payload bytes and
+    // whether it writes depends on State, so the record gas is a transaction-level charge
+    // (open item 21): the last check of section 7.3's list, reserved just before the
+    // record is inserted.
+    let controller = AccountController::multisig(spec.policy().clone());
+    let register_account = iroha_data_model::account::NewAccount::new(multisig_account_id.clone())
+        .with_controller(Some(controller))
+        .with_uaid(uaid);
+    crate::smartcontracts::isi::domain::isi::register_account(
+        &Register::account(register_account),
+        authority,
         state_transaction,
-        &multisig_account_id,
-        home_domain.as_ref(),
-        &spec,
+        crate::smartcontracts::isi::domain::isi::RegistrationRecordGas::Reserved,
     )
     .map_err(ValidationFail::InstructionFailed)?;
+    let updated_account = multisig_account_id;
     persist_multisig_account_state(
         state_transaction,
         None,
-        &MultisigAccountState::new(updated_account.clone(), home_domain.clone(), spec.clone()),
+        &MultisigAccountState::new(
+            updated_account.clone(),
+            home_domain.clone(),
+            spec.transaction_ttl_ms,
+        ),
+        spec.policy(),
     )?;
     let role_owner = if let Some(home_domain) = home_domain.as_ref() {
         domain_owner(state_transaction, home_domain)?
@@ -1808,14 +1910,14 @@ fn execute_register(
         state_transaction,
         home_domain.as_ref(),
         &updated_account,
-        &spec,
+        spec.policy(),
     )?;
     configure_roles(
         state_transaction,
         &role_owner,
         home_domain.as_ref(),
         &updated_account,
-        &spec,
+        spec.policy(),
     )?;
     Ok(())
 }
@@ -1859,7 +1961,6 @@ fn execute_propose_with_consent(
         ));
     }
     let spec = multisig_spec(state_transaction, &account)?;
-    ensure_signatories_are_single(&spec)?;
     let home_domain = multisig_home_domain(state_transaction, &account)?;
     let role = multisig_role_for(home_domain.as_ref(), &account);
     let proposer_role = multisig_role_for(home_domain.as_ref(), authority);
@@ -1963,10 +2064,18 @@ fn execute_approve(
         ));
     }
     let mut proposal = proposal_state(state_transaction, &account, &instruction.proposal_id)?;
-    if proposal.instructions_hash != instruction.instructions_hash {
+    // The fee quote decides with the same call (`executor_controller_record.rs`).
+    let effect = apply_approval(
+        spec.policy(),
+        &mut proposal,
+        &instruction.instructions_hash,
+        authority,
+        now_ms(state_transaction),
+    );
+    if effect == ApprovalEffect::BindingMismatch {
         return Err(invalid_proposal_binding());
     }
-    if now_ms(state_transaction) >= proposal.expires_at_ms {
+    if effect == ApprovalEffect::Expired {
         maybe_store_terminal_proposal_state(
             state_transaction,
             &proposal,
@@ -1990,8 +2099,7 @@ fn execute_approve(
         &proposal.instructions,
     )
     .map_err(ValidationFail::InstructionFailed)?;
-    upsert_subject_approval(&mut proposal.approvals, authority.clone());
-    if approved_weight_by_subject(&spec, &proposal.approvals) < u32::from(spec.quorum.get()) {
+    if effect == ApprovalEffect::Recorded {
         store_multisig_proposal_state(state_transaction, &proposal)?;
         return store_multisig_approval_outcome(
             state_transaction,
@@ -2222,39 +2330,15 @@ fn prune_down(
         .smart_contract_state
         .remove(multisig_proposal_state_key(account, proposal_id));
 }
+/// A multisig policy's threshold is reachable and its members are keys by construction
+/// (`MultisigPolicy::new`), so only the membership graph is checked here.
 fn validate_registration(
     state_transaction: &mut StateTransaction<'_, '_>,
     _multisig_account: &AccountId,
     spec: &MultisigSpec,
 ) -> Result<(), ValidationFail> {
-    ensure_quorum_reachable(spec)?;
-    ensure_signatories_are_single(spec)?;
-    let roots = spec.signatories.keys().cloned();
+    let roots = spec.member_accounts().into_keys();
     ensure_multisig_graph_is_acyclic(roots, state_transaction)?;
-    Ok(())
-}
-fn ensure_quorum_reachable(spec: &MultisigSpec) -> Result<(), ValidationFail> {
-    let total_weight: u32 = spec
-        .signatories
-        .values()
-        .map(|weight| u32::from(*weight))
-        .sum();
-    let quorum = u32::from(spec.quorum.get());
-    if total_weight < quorum {
-        return Err(ValidationFail::NotPermitted(format!(
-            "multisig quorum {quorum} exceeds total signatory weight {total_weight}"
-        )));
-    }
-    Ok(())
-}
-fn ensure_signatories_are_single(spec: &MultisigSpec) -> Result<(), ValidationFail> {
-    for account in spec.signatories.keys() {
-        if account.class() != AccountClass::SingleKey {
-            return Err(ValidationFail::NotPermitted(format!(
-                "multisig signatory `{account}` must be a single-key account"
-            )));
-        }
-    }
     Ok(())
 }
 fn ensure_multisig_graph_is_acyclic(
@@ -2266,22 +2350,70 @@ fn ensure_multisig_graph_is_acyclic(
             return Ok(Vec::new());
         }
         let spec = multisig_spec(state_transaction, &account)?;
-        Ok(spec.signatories.keys().cloned().collect())
+        Ok(spec.member_accounts().into_keys().collect())
     })
 }
+/// Whether `account` is a member: approvers and proposers are compared with the member
+/// IDs `AccountId::new(member key)` (`specs/account_id_commitment.md` section 7.3).
 fn spec_contains_signatory_subject(spec: &MultisigSpec, account: &AccountId) -> bool {
     let subject = account.subject_id();
-    spec.signatories
+    spec.member_accounts()
         .keys()
         .any(|signatory| signatory.subject_id() == subject)
 }
-fn approved_weight_by_subject(spec: &MultisigSpec, approvals: &BTreeSet<AccountId>) -> u32 {
+/// The summed weight of the members of `policy` that `approvals` name, one approval per
+/// subject. Members are compared as the IDs `AccountId::new(member key)`.
+fn approved_weight_by_subject(policy: &MultisigPolicy, approvals: &BTreeSet<AccountId>) -> u32 {
     let approved_subjects: BTreeSet<_> = approvals.iter().map(AccountId::subject_id).collect();
-    spec.signatories
+    policy
+        .members()
         .iter()
-        .filter(|(signatory, _)| approved_subjects.contains(&signatory.subject_id()))
-        .map(|(_, weight)| u32::from(*weight))
+        .filter(|member| {
+            approved_subjects.contains(&AccountId::new(member.public_key().clone()).subject_id())
+        })
+        .map(|member| u32::from(member.weight()))
         .sum()
+}
+
+/// What an authorized `MultisigApprove` does to its stored proposal, decided by
+/// `execute_approve`'s checks in their order. The fee quote reads the same decision
+/// (`specs/account_id_commitment.md` section 7.1): an approval's proposal instructions
+/// execute, and write records, only when it is [`ApprovalEffect::Executes`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ApprovalEffect {
+    /// The approval names other instructions than the proposal's: refused.
+    BindingMismatch,
+    /// The proposal expired at the block time: it closes and nothing executes.
+    Expired,
+    /// The approval is stored and the policy threshold is not reached yet.
+    Recorded,
+    /// The stored approvals and this one reach the threshold: the instructions execute.
+    Executes,
+}
+
+/// Apply an approval by `authority` naming `instructions_hash` to `proposal`, under the
+/// multisig account's `policy`, at block time `now_ms`, and decide its [`ApprovalEffect`].
+/// The approval joins `proposal.approvals` (one per subject) unless the binding differs or
+/// the proposal expired, which leave `proposal` unchanged.
+pub(crate) fn apply_approval(
+    policy: &MultisigPolicy,
+    proposal: &mut MultisigProposalState,
+    instructions_hash: &HashOf<Vec<InstructionBox>>,
+    authority: &AccountId,
+    now_ms: u64,
+) -> ApprovalEffect {
+    if proposal.instructions_hash != *instructions_hash {
+        return ApprovalEffect::BindingMismatch;
+    }
+    if now_ms >= proposal.expires_at_ms {
+        return ApprovalEffect::Expired;
+    }
+    upsert_subject_approval(&mut proposal.approvals, authority.clone());
+    if approved_weight_by_subject(policy, &proposal.approvals) < u32::from(policy.threshold()) {
+        ApprovalEffect::Recorded
+    } else {
+        ApprovalEffect::Executes
+    }
 }
 fn upsert_subject_approval(approvals: &mut BTreeSet<AccountId>, approver: AccountId) {
     let approver_subject = approver.subject_id();
@@ -2308,20 +2440,27 @@ fn materialize_missing_signatory_accounts(
     state_transaction: &mut StateTransaction<'_, '_>,
     home_domain: Option<&iroha_model_base::domain::DomainId>,
     multisig_account: &AccountId,
-    spec: &MultisigSpec,
+    policy: &MultisigPolicy,
 ) -> Result<(), ValidationFail> {
     let authority = if let Some(home_domain) = home_domain {
         domain_owner(state_transaction, home_domain)?
     } else {
         multisig_account.clone()
     };
-    for signatory in spec.signatories.keys() {
+    for signatory in policy_member_accounts(policy) {
         if signatory.subject_id() == multisig_account.subject_id() {
             continue;
         }
-        ensure_signatory_account_exists(state_transaction, signatory, &authority, home_domain)?;
+        ensure_signatory_account_exists(state_transaction, &signatory, &authority, home_domain)?;
     }
     Ok(())
+}
+/// The member IDs of `policy`, `AccountId::new(member key)`, in member order.
+fn policy_member_accounts(policy: &MultisigPolicy) -> impl Iterator<Item = AccountId> + '_ {
+    policy
+        .members()
+        .iter()
+        .map(|member| AccountId::new(member.public_key().clone()))
 }
 fn ensure_signatory_account_exists(
     state_transaction: &mut StateTransaction<'_, '_>,
@@ -2349,11 +2488,13 @@ fn ensure_signatory_account_exists(
 }
 fn resolved_signatory_accounts(
     state_transaction: &StateTransaction<'_, '_>,
-    spec: &MultisigSpec,
+    policy: &MultisigPolicy,
 ) -> Result<Vec<AccountId>, ValidationFail> {
     let mut accounts = Vec::new();
     let mut seen = BTreeSet::new();
-    for signatory in spec.signatories.keys() {
+    // Ordered as the signatory map was: by member ID.
+    let members: BTreeSet<AccountId> = policy_member_accounts(policy).collect();
+    for signatory in &members {
         let subject = signatory.subject_id();
         if !seen.insert(subject) {
             continue;
@@ -2398,11 +2539,16 @@ where
     }
     Ok(())
 }
+/// The specification of a registered multisig account, assembled from its controller
+/// record (the policy) and its native state (the transaction TTL)
+/// (`specs/account_id_commitment.md` section 7.3).
 fn multisig_spec(
     state_transaction: &StateTransaction<'_, '_>,
     multisig_account: &AccountId,
 ) -> Result<MultisigSpec, ValidationFail> {
-    Ok(load_multisig_account_state(state_transaction, multisig_account)?.spec)
+    let state = load_multisig_account_state(state_transaction, multisig_account)?;
+    let policy = recorded_multisig_policy(&state_transaction.world, &state.account_id)?;
+    Ok(MultisigSpec::new(policy, state.transaction_ttl_ms))
 }
 fn is_multisig(
     state_transaction: &StateTransaction<'_, '_>,
@@ -2448,9 +2594,9 @@ fn configure_roles(
     role_owner: &AccountId,
     home_domain: Option<&iroha_model_base::domain::DomainId>,
     multisig_account: &AccountId,
-    spec: &MultisigSpec,
+    policy: &MultisigPolicy,
 ) -> Result<(), ValidationFail> {
-    let signatories = resolved_signatory_accounts(state_transaction, spec)?;
+    let signatories = resolved_signatory_accounts(state_transaction, policy)?;
     let multisig_role_id = multisig_role_for(home_domain, multisig_account);
     ensure_role_available(
         state_transaction,
@@ -2488,9 +2634,7 @@ fn multisig_spec_strict(
     state_transaction: &StateTransaction<'_, '_>,
     multisig_account: &AccountId,
 ) -> Result<MultisigSpec, InstructionExecutionError> {
-    load_multisig_account_state(state_transaction, multisig_account)
-        .map(|state| state.spec)
-        .map_err(map_validation_fail)
+    multisig_spec(state_transaction, multisig_account).map_err(map_validation_fail)
 }
 fn multisig_home_domain(
     state_transaction: &StateTransaction<'_, '_>,
@@ -2570,10 +2714,15 @@ fn has_role(
 fn role_exists(state_transaction: &StateTransaction<'_, '_>, role_id: &RoleId) -> bool {
     state_transaction.world.roles.get(role_id).is_some()
 }
+/// Store the native state of a multisig account whose controller record holds `policy`,
+/// and derive its signatory index from `policy` in the same step
+/// (`specs/account_id_commitment.md` section 7.3). The policy itself is stored only in
+/// the record.
 fn persist_multisig_account_state(
     state_transaction: &mut StateTransaction<'_, '_>,
-    previous_account_state: Option<&MultisigAccountState>,
+    previous: Option<(&MultisigAccountState, &MultisigPolicy)>,
     account_state: &MultisigAccountState,
+    policy: &MultisigPolicy,
 ) -> Result<(), ValidationFail> {
     let account = state_transaction
         .world
@@ -2584,9 +2733,6 @@ fn persist_multisig_account_state(
                 account_state.account_id.clone(),
             )))
         })?;
-    account
-        .metadata
-        .insert(spec_key(), Json::new(account_state.spec.clone()));
     account.metadata.insert(
         home_domain_key(),
         Json::new(account_state.home_domain.clone()),
@@ -2599,17 +2745,16 @@ fn persist_multisig_account_state(
         .insert(multisig_account_state_key(&account_state.account_id), bytes);
     sync_multisig_signatory_index(
         state_transaction,
-        previous_account_state,
-        Some(account_state),
+        previous.map(|(state, policy)| (&state.account_id, policy)),
+        Some((&account_state.account_id, policy)),
     )?;
     Ok(())
 }
-fn multisig_signatory_index_members(account_state: &MultisigAccountState) -> BTreeSet<AccountId> {
-    account_state
-        .spec
-        .signatories
-        .keys()
-        .map(AccountId::subject_id)
+/// The signatory index entries of a multisig policy: the subject of each member ID
+/// `AccountId::new(member key)` (`specs/account_id_commitment.md` section 7.3).
+fn multisig_signatory_index_members(policy: &MultisigPolicy) -> BTreeSet<AccountId> {
+    policy_member_accounts(policy)
+        .map(|member| member.subject_id())
         .collect()
 }
 fn load_multisig_signatory_memberships(
@@ -2642,17 +2787,17 @@ fn store_multisig_signatory_memberships(
 }
 fn sync_multisig_signatory_index(
     state_transaction: &mut StateTransaction<'_, '_>,
-    previous_account_state: Option<&MultisigAccountState>,
-    next_account_state: Option<&MultisigAccountState>,
+    previous: Option<(&AccountId, &MultisigPolicy)>,
+    next: Option<(&AccountId, &MultisigPolicy)>,
 ) -> Result<(), ValidationFail> {
-    let removed_members = previous_account_state
-        .map(multisig_signatory_index_members)
+    let removed_members = previous
+        .map(|(_, policy)| multisig_signatory_index_members(policy))
         .unwrap_or_default();
-    let added_members = next_account_state
-        .map(multisig_signatory_index_members)
+    let added_members = next
+        .map(|(_, policy)| multisig_signatory_index_members(policy))
         .unwrap_or_default();
-    let previous_multisig_account_id = previous_account_state.map(|state| state.account_id.clone());
-    let next_multisig_account_id = next_account_state.map(|state| state.account_id.clone());
+    let previous_multisig_account_id = previous.map(|(account, _)| account.clone());
+    let next_multisig_account_id = next.map(|(account, _)| account.clone());
     let member_ids: BTreeSet<_> = removed_members
         .iter()
         .chain(added_members.iter())
@@ -2883,6 +3028,17 @@ pub(crate) fn read_proposal_state<W: WorldReadOnly>(
     account: &AccountId,
     proposal_id: &MultisigProposalId,
 ) -> Result<Option<MultisigProposalState>, Attempt<ValidationFail>> {
+    read_sized_proposal_state(world, account, proposal_id)
+        .map(|read| read.map(|(proposal, _)| proposal))
+}
+
+/// [`read_proposal_state`] with the stored proposal's byte length, which the fee quote counts
+/// as the work of decoding it.
+pub(crate) fn read_sized_proposal_state<W: WorldReadOnly>(
+    world: &W,
+    account: &AccountId,
+    proposal_id: &MultisigProposalId,
+) -> Result<Option<(MultisigProposalState, usize)>, Attempt<ValidationFail>> {
     let key = multisig_proposal_state_key(account, proposal_id);
     let Some(bytes) = world.smart_contract_state().get(&key) else {
         return Ok(None);
@@ -2891,7 +3047,7 @@ pub(crate) fn read_proposal_state<W: WorldReadOnly>(
     if proposal.multisig_account_id != *account || proposal.proposal_id != *proposal_id {
         return Err(invalid_proposal_binding().into());
     }
-    Ok(Some(proposal))
+    Ok(Some((proposal, bytes.len())))
 }
 
 fn invalid_proposal_binding() -> ValidationFail {
@@ -3024,18 +3180,16 @@ fn proposal_instruction_attempt(
     instruction: &InstructionBox,
     selection: &iroha_data_model::runtime::definition::RootSelectionV1,
 ) -> Result<Option<MultisigInstructionBox>, Attempt<ValidationFail>> {
-    match crate::runtime::ironwood::admission::multisig_instruction(instruction, selection) {
+    // One observer covers the parse and its classification (B15), so a local refusal inside a
+    // nested tolerant envelope is still recognized as local.
+    match crate::tx::multisig_instruction_attempt(instruction, selection) {
         Ok(instruction) => Ok(Some(instruction)),
-        Err(error) => match multisig_instruction_decode_attempt(error, |value| {
-            multisig_state_decode_error(&value)
-        }) {
-            Attempt::Deferred(reason) if !cfg!(all(test, sumeragi_core_mutation = "HC69")) => {
-                Err(Attempt::Deferred(reason))
-            }
-            // Non-multisig instructions are valid proposal contents. Only a completed decode
-            // can determine that; an original local refusal cannot become a nonmatch.
-            _ => Ok(None),
-        },
+        Err(Attempt::Deferred(reason)) if !cfg!(all(test, sumeragi_core_mutation = "HC69")) => {
+            Err(Attempt::Deferred(reason))
+        }
+        // Non-multisig instructions are valid proposal contents. Only a completed decode
+        // can determine that; an original local refusal cannot become a nonmatch.
+        Err(_) => Ok(None),
     }
 }
 fn proposal_state_value(proposal_state: &MultisigProposalState) -> MultisigProposalValue {
@@ -3186,7 +3340,7 @@ fn multisig_state_decode_error(err: &norito::Error) -> ValidationFail {
 fn map_find_error(err: FindError) -> ValidationFail {
     ValidationFail::InstructionFailed(InstructionExecutionError::Find(err))
 }
-fn map_validation_fail(err: ValidationFail) -> InstructionExecutionError {
+pub(crate) fn map_validation_fail(err: ValidationFail) -> InstructionExecutionError {
     match err {
         ValidationFail::InstructionFailed(err) => err,
         ValidationFail::QueryFailed(QueryExecutionFail::Find(err)) => {
@@ -3268,8 +3422,10 @@ mod tests {
         collections::{BTreeMap, BTreeSet},
         num::{NonZeroU16, NonZeroU64},
     };
+    /// The single-key account of `key_pair`, remembered so that the spec builders
+    /// below can name it as a member by its key.
     fn new_account_id(key_pair: &KeyPair) -> AccountId {
-        AccountId::new(key_pair.public_key().clone())
+        iroha_test_samples::sample_account_of(key_pair.public_key())
     }
 
     fn test_nonce(hash: &HashOf<Vec<InstructionBox>>) -> MultisigProposalNonce {
@@ -3423,12 +3579,166 @@ mod tests {
     }
     include!("multisig/parliament_rekey_tests.rs");
     include!("multisig/tests/contract_call_arguments.rs");
-    fn spec(signatories: BTreeMap<AccountId, u8>, quorum: u16) -> MultisigSpec {
-        MultisigSpec {
-            signatories,
-            quorum: NonZeroU16::new(quorum).unwrap(),
-            transaction_ttl_ms: NonZeroU64::new(DEFAULT_MULTISIG_TTL_MS).unwrap(),
+    include!("multisig/tests/fee_quote.rs");
+    include!("multisig/tests/policy_bound.rs");
+    /// The signatory index is a derivation (`specs/account_id_commitment.md` section 7.3):
+    /// each member `AccountId::new(key)` of the recorded policy of every live multisig
+    /// account (one with native state) maps to that account, and nothing else is indexed.
+    #[test]
+    fn signatory_index_equals_its_derivation_from_live_records() {
+        tx!(
+            state,
+            block,
+            tx,
+            World::new(),
+            "multisig-signatory-index-invariant"
+        );
+        let domain_id = DomainId::try_new("index", "universal").expect("domain");
+        let owner = new_account_id(&checked_keypair());
+        domain!(tx, owner, domain_id, "domain registration");
+        account!(tx, owner, domain_id, owner, "owner registration");
+        let keys: Vec<_> = (0..4).map(|_| checked_keypair()).collect();
+        let ids: Vec<AccountId> = keys.iter().map(new_account_id).collect();
+        let first = spec(
+            BTreeMap::from([(ids[0].clone(), 1), (ids[1].clone(), 1)]),
+            2,
+        );
+        let second = spec(
+            BTreeMap::from([(ids[1].clone(), 1), (ids[2].clone(), 1)]),
+            1,
+        );
+        for registered in [&first, &second] {
+            execute_register(
+                &mut tx,
+                &owner,
+                MultisigRegister::from_spec(domain_id.clone(), registered.clone()),
+            )
+            .expect("registration");
         }
+        let check = |tx: &StateTransaction<'_, '_>| {
+            let mut derived: BTreeMap<AccountId, BTreeSet<AccountId>> = BTreeMap::new();
+            let accounts: Vec<AccountId> = tx
+                .world
+                .accounts_iter()
+                .map(|account| account.id().clone())
+                .collect();
+            for account in accounts {
+                if load_multisig_account_state_optional(tx, &account)
+                    .expect("readable state")
+                    .is_none()
+                {
+                    continue;
+                }
+                let policy = recorded_multisig_policy(&tx.world, &account).expect("record");
+                for member in multisig_signatory_index_members(&policy) {
+                    derived.entry(member).or_default().insert(account.clone());
+                }
+            }
+            for id in &ids {
+                let subject = id.subject_id();
+                assert_eq!(
+                    load_multisig_signatory_memberships(tx, &subject).expect("index"),
+                    derived.get(&subject).cloned().unwrap_or_default(),
+                    "the index entry of `{id}` equals its derivation"
+                );
+            }
+        };
+        check(&tx);
+        // Rekeys move the entries to the new IDs.
+        AddSignatory::new(first.account_id(), keys[3].public_key().clone())
+            .execute(&first.account_id(), &mut tx)
+            .expect("add signatory");
+        check(&tx);
+        RemoveSignatory::new(second.account_id(), keys[1].public_key().clone())
+            .execute(&second.account_id(), &mut tx)
+            .expect("remove signatory");
+        check(&tx);
+    }
+    /// The policy edits that `AddSignatory`, `RemoveSignatory` and `SetAccountQuorum` make,
+    /// which the fee quote prices the same way.
+    #[test]
+    fn policy_edits_match_the_rekeying_instructions() {
+        let keys: Vec<_> = (0..3).map(|_| checked_keypair()).collect();
+        let base = spec(
+            BTreeMap::from([(new_account_id(&keys[0]), 1), (new_account_id(&keys[1]), 2)]),
+            3,
+        );
+        let added =
+            policy_with_signatory(base.policy(), keys[2].public_key().clone()).expect("added key");
+        assert_eq!(added.threshold(), 3);
+        assert_eq!(added.members().len(), 3);
+        assert!(policy_with_signatory(base.policy(), keys[0].public_key().clone()).is_err());
+        let removed = policy_without_signatory(base.policy(), keys[1].public_key())
+            .expect("member")
+            .expect("valid policy");
+        assert_eq!(removed.members().len(), 1);
+        assert_eq!(
+            removed.threshold(),
+            1,
+            "the threshold falls to the remaining weight"
+        );
+        assert!(policy_without_signatory(base.policy(), keys[2].public_key()).is_none());
+        assert_eq!(
+            policy_with_threshold(base.policy(), 2)
+                .expect("quorum")
+                .threshold(),
+            2
+        );
+        assert!(policy_with_threshold(base.policy(), 4).is_err());
+    }
+    /// A registration refused because it names an ID its policy does not commit to.
+    fn assert_controller_mismatch(error: &ValidationFail) {
+        assert!(
+            matches!(
+                error,
+                ValidationFail::InstructionFailed(InstructionExecutionError::AccountAdmission(
+                    AccountAdmissionError::AccountControllerMismatch
+                ))
+            ),
+            "expected AccountControllerMismatch, got {error:?}"
+        );
+    }
+    fn spec(signatories: BTreeMap<AccountId, u8>, quorum: u16) -> MultisigSpec {
+        spec_with_ttl(
+            signatories,
+            quorum,
+            NonZeroU64::new(DEFAULT_MULTISIG_TTL_MS).unwrap(),
+        )
+    }
+    /// A specification whose members are the keys of single-key `signatories`.
+    fn spec_with_ttl(
+        signatories: BTreeMap<AccountId, u8>,
+        quorum: u16,
+        transaction_ttl_ms: NonZeroU64,
+    ) -> MultisigSpec {
+        let members = signatories
+            .iter()
+            .map(|(account, weight)| {
+                let key = iroha_test_samples::sample_account_key(account)
+                    .expect("multisig test members are single-key accounts of known keys");
+                MultisigMember::new(key, u16::from(*weight)).expect("member")
+            })
+            .collect();
+        MultisigSpec::new(
+            MultisigPolicy::new(quorum, members).expect("policy"),
+            transaction_ttl_ms,
+        )
+    }
+    /// `spec` with the single-key `member` added at `weight`.
+    fn spec_with_member(spec: &MultisigSpec, member: &AccountId, weight: u16) -> MultisigSpec {
+        let mut members = spec.policy().members().to_vec();
+        members.push(
+            MultisigMember::new(
+                iroha_test_samples::sample_account_key(member)
+                    .expect("single-key member of a known key"),
+                weight,
+            )
+            .expect("member"),
+        );
+        MultisigSpec::new(
+            MultisigPolicy::new(spec.policy().threshold(), members).expect("policy"),
+            spec.transaction_ttl_ms,
+        )
     }
     struct FiRegistrationAliasFixture {
         config: TestChainConfig,
@@ -3709,15 +4019,10 @@ mod tests {
         execute_register(
             &mut tx,
             &signer1_id,
-            MultisigRegister::with_account(
-                new_account_id(&checked_keypair()),
-                hbl_domain.clone(),
-                spec.clone(),
-            ),
+            MultisigRegister::from_spec(hbl_domain.clone(), spec.clone()),
         )
         .expect("register multisig");
-        let multisig_id =
-            AccountId::new_multisig(multisig_policy_from_spec(&spec).expect("policy"));
+        let multisig_id = spec.account_id();
         tx.world.add_account_permission(
             &multisig_id,
             Permission::from(CanManageAccountAlias {
@@ -3866,20 +4171,12 @@ mod tests {
         execute_register(
             &mut tx,
             &owner_id,
-            MultisigRegister::with_account(
-                new_account_id(&checked_keypair()),
-                domain_id.clone(),
-                spec.clone(),
-            ),
+            MultisigRegister::from_spec(domain_id.clone(), spec.clone()),
         )
         .expect("initial register");
-        let registered_multisig_id =
-            AccountId::new_multisig(multisig_policy_from_spec(&spec).expect("policy"));
+        let registered_multisig_id = spec.account_id();
         let refreshed_ttl = NonZeroU64::new(86_400_000).unwrap();
-        let refreshed_spec = MultisigSpec {
-            transaction_ttl_ms: refreshed_ttl,
-            ..spec
-        };
+        let refreshed_spec = MultisigSpec::new(spec.policy().clone(), refreshed_ttl);
         execute_register(
             &mut tx,
             &owner_id,
@@ -3893,8 +4190,7 @@ mod tests {
         let stored_spec =
             multisig_spec(&tx, &registered_multisig_id).expect("refreshed spec must decode");
         assert_eq!(stored_spec.transaction_ttl_ms, refreshed_ttl);
-        assert_eq!(stored_spec.signatories, refreshed_spec.signatories);
-        assert_eq!(stored_spec.quorum, refreshed_spec.quorum);
+        assert_eq!(stored_spec.policy(), refreshed_spec.policy());
     }
     #[test]
     fn register_materializes_missing_signatory_accounts() {
@@ -3917,11 +4213,10 @@ mod tests {
             BTreeMap::from([(owner_id.clone(), 1), (missing_signer_id.clone(), 1)]),
             2,
         );
-        let multisig_seed = new_account_id(&checked_keypair());
         execute_register(
             &mut tx,
             &owner_id,
-            MultisigRegister::with_account(multisig_seed, domain_id.clone(), spec.clone()),
+            MultisigRegister::from_spec(domain_id.clone(), spec.clone()),
         )
         .expect("register should materialize missing signatories");
         let created = tx
@@ -3952,11 +4247,10 @@ mod tests {
         let registrar_id = new_account_id(&registrar);
         account!(tx, owner_id, domain_id, registrar_id, "register registrar");
         let spec = spec(BTreeMap::from([(owner_id.clone(), 1)]), 1);
-        let multisig_seed = new_account_id(&checked_keypair());
         execute_register(
             &mut tx,
             &registrar_id,
-            MultisigRegister::with_account(multisig_seed, domain_id.clone(), spec),
+            MultisigRegister::from_spec(domain_id.clone(), spec),
         )
         .expect("registrar without permission should register multisig");
     }
@@ -3979,11 +4273,10 @@ mod tests {
         let signer_id = new_account_id(&signer);
         account!(tx, owner_id, domain_id, signer_id, "register signer");
         let spec = spec(BTreeMap::from([(signer_id.clone(), 1)]), 1);
-        let multisig_seed = new_account_id(&checked_keypair());
         execute_register(
             &mut tx,
             &owner_id,
-            MultisigRegister::with_account(multisig_seed, domain_id.clone(), spec.clone()),
+            MultisigRegister::from_spec(domain_id.clone(), spec.clone()),
         )
         .expect("register multisig");
         let registered_multisig_id = tx
@@ -3996,14 +4289,10 @@ mod tests {
             .world
             .account(&registered_multisig_id)
             .expect("multisig account present");
-        let stored_spec = account
-            .metadata()
-            .get(&spec_key())
-            .cloned()
-            .expect("multisig/spec metadata");
-        let stored_spec: MultisigSpec = stored_spec
-            .try_into_any_norito()
-            .expect("multisig/spec should decode");
+        assert!(
+            account.metadata().get(&spec_key()).is_none(),
+            "the controller record is the policy's only stored copy"
+        );
         let stored_home_domain = account
             .metadata()
             .get(&home_domain_key())
@@ -4013,8 +4302,9 @@ mod tests {
             .try_into_any_norito()
             .expect("home-domain should decode");
         assert_eq!(
-            stored_spec, spec,
-            "registered authority must expose spec metadata"
+            tx.world.account_controller(&registered_multisig_id),
+            Some(&AccountController::multisig(spec.policy().clone())),
+            "registration must record the revealed policy"
         );
         assert_eq!(
             stored_home_domain,
@@ -4023,7 +4313,7 @@ mod tests {
         );
     }
     #[test]
-    fn register_invalid_spec_does_not_materialize_missing_signatory() {
+    fn register_of_a_foreign_name_is_refused_before_it_materializes_signatories() {
         tx!(
             state,
             block,
@@ -4039,21 +4329,33 @@ mod tests {
         account!(tx, owner_id, domain_id, owner_id, "register owner");
         let missing_signer = checked_keypair();
         let missing_signer_id = new_account_id(&missing_signer);
-        let invalid_spec = spec(
+        // An unreachable quorum is not a policy: the type refuses it before any
+        // registration can name it (`specs/account_id_commitment.md` section 7.3).
+        let members: Vec<MultisigMember> = [&owner, &missing_signer]
+            .into_iter()
+            .map(|key| MultisigMember::new(key.public_key().clone(), 1).expect("member"))
+            .collect();
+        assert!(matches!(
+            MultisigPolicy::new(3, members),
+            Err(MultisigPolicyError::ThresholdExceedsTotal { .. })
+        ));
+        // A valid policy under a name it does not commit to is refused before any write.
+        let spec = spec(
             BTreeMap::from([(owner_id.clone(), 1), (missing_signer_id.clone(), 1)]),
-            3,
+            2,
         );
         let multisig_seed = new_account_id(&checked_keypair());
         let err = execute_register(
             &mut tx,
             &owner_id,
-            MultisigRegister::with_account(multisig_seed, domain_id.clone(), invalid_spec),
+            MultisigRegister::with_account(multisig_seed.clone(), domain_id.clone(), spec.clone()),
         )
-        .expect_err("invalid quorum should reject registration");
-        assert!(
-            matches!(err, ValidationFail::NotPermitted(_)),
-            "unexpected validation error for invalid quorum: {err:?}"
-        );
+        .expect_err("a registration must name the ID its policy commits to");
+        assert_controller_mismatch(&err);
+        for absent in [&multisig_seed, &spec.account_id()] {
+            assert!(tx.world.accounts.get(absent).is_none());
+            assert!(tx.world.account_controller(absent).is_none());
+        }
         assert!(
             matches!(
                 tx.world.account(&missing_signer_id),
@@ -4063,7 +4365,7 @@ mod tests {
         );
     }
     #[test]
-    fn register_existing_account_does_not_materialize_missing_signatory() {
+    fn register_naming_an_existing_account_is_refused_without_a_rekey() {
         tx!(
             state,
             block,
@@ -4091,12 +4393,17 @@ mod tests {
             multisig_seed,
             "pre-register multisig seed account"
         );
-        execute_register(
+        let err = execute_register(
             &mut tx,
             &owner_id,
-            MultisigRegister::with_account(multisig_seed, domain_id.clone(), spec),
+            MultisigRegister::with_account(multisig_seed.clone(), domain_id.clone(), spec),
         )
-        .expect_err("existing multisig seed account must reject register");
+        .expect_err("no registration rekeys an existing account");
+        assert_controller_mismatch(&err);
+        assert!(
+            tx.world.account_controller(&multisig_seed).is_none(),
+            "the refused registration writes no record for the account it named"
+        );
         assert!(
             matches!(
                 tx.world.account(&missing_signer_id),
@@ -4125,14 +4432,13 @@ mod tests {
         AddSignatory::new(multisig_id.clone(), signer2.public_key().clone())
             .execute(&owner_id, &mut tx)
             .expect("add signatory");
-        let mut updated_spec = spec.clone();
-        updated_spec.signatories.insert(signer2_id.clone(), 1);
-        let updated_policy = multisig_policy_from_spec(&updated_spec).expect("policy");
+        let updated_spec = spec_with_member(&spec, &signer2_id, 1);
+        let updated_policy = updated_spec.policy().clone();
         let updated_account = AccountId::new_multisig(updated_policy);
         let updated = multisig_spec(&tx, &updated_account).expect("spec must decode after add");
         assert!(
             updated
-                .signatories
+                .member_accounts()
                 .keys()
                 .any(|account| account.subject_id() == signer2_id.subject_id()),
             "added signatory must appear in spec"
@@ -4155,21 +4461,15 @@ mod tests {
                 .any(|role| role == &signer_role),
             "multisig account should receive the signatory role"
         );
-        let updated_account_data = tx
-            .world
-            .account(&updated_account)
-            .expect("updated multisig account");
-        let metadata_spec = updated_account_data
-            .metadata()
-            .get(&spec_key())
-            .cloned()
-            .expect("updated multisig/spec metadata");
-        let metadata_spec: MultisigSpec = metadata_spec
-            .try_into_any_norito()
-            .expect("updated multisig/spec should decode");
         assert_eq!(
-            metadata_spec, updated_spec,
-            "rekeyed authority should keep metadata spec in sync"
+            tx.world.account_controller(&updated_account),
+            Some(&AccountController::multisig(updated_spec.policy().clone())),
+            "the rekey must record the new policy under the new identity"
+        );
+        assert_eq!(
+            tx.world.account_controller(&multisig_id),
+            Some(&AccountController::multisig(spec.policy().clone())),
+            "the old identity keeps its record"
         );
     }
     #[test]
@@ -4233,22 +4533,28 @@ mod tests {
             2,
         );
         let multisig_id = msig!(tx, owner_id, domain_id, spec, "register multisig account");
-        configure_roles(&mut tx, &owner_id, Some(&domain_id), &multisig_id, &spec)
-            .expect("configure roles");
+        configure_roles(
+            &mut tx,
+            &owner_id,
+            Some(&domain_id),
+            &multisig_id,
+            spec.policy(),
+        )
+        .expect("configure roles");
         RemoveSignatory::new(multisig_id.clone(), signer2.public_key().clone())
             .execute(&owner_id, &mut tx)
             .expect("remove signatory");
-        let updated_spec = MultisigSpec {
-            signatories: BTreeMap::from([(signer1_id.clone(), 1)]),
-            quorum: NonZeroU16::new(1).unwrap(),
-            transaction_ttl_ms: spec.transaction_ttl_ms,
-        };
-        let updated_policy = multisig_policy_from_spec(&updated_spec).expect("policy");
+        let updated_spec = spec_with_ttl(
+            BTreeMap::from([(signer1_id.clone(), 1)]),
+            1,
+            spec.transaction_ttl_ms,
+        );
+        let updated_policy = updated_spec.policy().clone();
         let updated_account = AccountId::new_multisig(updated_policy);
         let updated = multisig_spec(&tx, &updated_account).expect("spec must decode after remove");
         assert!(
             !updated
-                .signatories
+                .member_accounts()
                 .keys()
                 .any(|account| account.subject_id() == signer2_id.subject_id()),
             "removed signatory must be absent from spec"
@@ -4296,16 +4602,20 @@ mod tests {
         SetAccountQuorum::new(multisig_id.clone(), new_quorum)
             .execute(&owner_id, &mut tx)
             .expect("set quorum");
-        let updated_spec = MultisigSpec {
-            signatories: spec.signatories.clone(),
-            quorum: new_quorum,
-            transaction_ttl_ms: spec.transaction_ttl_ms,
-        };
-        let updated_policy = multisig_policy_from_spec(&updated_spec).expect("policy");
+        let updated_spec = MultisigSpec::new(
+            MultisigPolicy::new(new_quorum.get(), spec.policy().members().to_vec())
+                .expect("policy"),
+            spec.transaction_ttl_ms,
+        );
+        let updated_policy = updated_spec.policy().clone();
         let updated_account = AccountId::new_multisig(updated_policy);
         let updated =
             multisig_spec(&tx, &updated_account).expect("spec must decode after set quorum");
-        assert_eq!(updated.quorum, new_quorum, "quorum update should persist");
+        assert_eq!(
+            updated.policy().threshold(),
+            new_quorum.get(),
+            "quorum update should persist"
+        );
         assert!(
             matches!(tx.world.account(&multisig_id), Err(FindError::Account(_))),
             "multisig account should be rekeyed after quorum update"
@@ -4368,10 +4678,8 @@ mod tests {
         AddSignatory::new(multisig_id.clone(), signer2.public_key().clone())
             .execute(&owner_id, &mut tx)
             .expect("rekey multisig account");
-        let mut updated_spec = spec.clone();
-        updated_spec.signatories.insert(signer2_id, 1);
-        let updated_account =
-            AccountId::new_multisig(multisig_policy_from_spec(&updated_spec).expect("policy"));
+        let updated_spec = spec_with_member(&spec, &signer2_id, 1);
+        let updated_account = updated_spec.account_id();
         let action = tx
             .world
             .triggers
@@ -4477,10 +4785,8 @@ mod tests {
         AddSignatory::new(multisig_id.clone(), signer2.public_key().clone())
             .execute(&owner_id, &mut tx)
             .expect("rekey multisig account");
-        let mut updated_spec = spec.clone();
-        updated_spec.signatories.insert(signer2_id, 1);
-        let updated_account =
-            AccountId::new_multisig(multisig_policy_from_spec(&updated_spec).expect("policy"));
+        let updated_spec = spec_with_member(&spec, &signer2_id, 1);
+        let updated_account = updated_spec.account_id();
         let migrated_permission: Permission =
             iroha_executor_data_model::permission::trigger::CanRegisterGlobalDataTrigger {
                 authority: updated_account.clone(),
@@ -5302,6 +5608,7 @@ mod tests {
             &mut tx,
             &old,
             AccountController::Single(old_key.public_key().clone()),
+            false,
         )
         .unwrap_err();
         assert!(matches!(
@@ -5314,6 +5621,7 @@ mod tests {
             &mut tx,
             &old,
             AccountController::Single(occupied_key.public_key().clone()),
+            false,
         )
         .unwrap_err();
         assert!(collision.to_string().contains("already exists"));
@@ -5326,7 +5634,8 @@ mod tests {
                 &old,
                 &mut tx,
                 &old,
-                AccountController::Single(new_key.public_key().clone())
+                AccountController::Single(new_key.public_key().clone()),
+                false
             )
             .unwrap(),
             new
@@ -5901,22 +6210,18 @@ mod tests {
             DomainId::try_new("default", "universal").unwrap();
         let signer = new_account_id(&checked_keypair());
         let spec = spec(BTreeMap::from([(signer.clone(), 1)]), 1);
-        let register = MultisigRegister::with_account(
-            new_account_id(&checked_keypair()),
-            source_domain.clone(),
-            spec,
-        );
+        let register = MultisigRegister::from_spec(source_domain.clone(), spec);
         let signer_in_spec = register
             .spec
-            .signatories
-            .keys()
+            .member_accounts()
+            .into_keys()
             .next()
             .expect("signatory exists");
         assert_eq!(register.home_domain.as_ref(), Some(&source_domain));
-        assert_eq!(signer_in_spec, &signer);
+        assert_eq!(signer_in_spec, signer);
     }
     #[test]
-    fn multisig_register_uaid_rekeys_index_and_rejects_identity_changes_or_adoption() {
+    fn multisig_register_uaid_binds_the_derived_id_and_rejects_identity_changes_or_adoption() {
         use iroha_data_model::nexus::UniversalAccountId;
         tx!(state, block, tx, World::new(), "multisig-uaid-registration");
         let domain_id = DomainId::try_new("bsp", "cbsi").expect("domain");
@@ -5927,13 +6232,24 @@ mod tests {
         account!(tx, owner, domain_id, signer, "signer registration");
         let spec = spec(BTreeMap::from([(signer.clone(), 1)]), 1);
         let seed = new_account_id(&checked_keypair());
-        let canonical = AccountId::new_multisig(multisig_policy_from_spec(&spec).unwrap());
+        let canonical = spec.account_id();
+        let err = execute_register(
+            &mut tx,
+            &owner,
+            MultisigRegister::with_account(seed.clone(), domain_id.clone(), spec.clone())
+                .with_uaid(Some(UniversalAccountId::from_hash(Hash::new(
+                    b"native-multisig-uaid",
+                )))),
+        )
+        .expect_err("a foreign name is refused before the UAID is bound");
+        assert_controller_mismatch(&err);
+        assert!(tx.world.accounts.get(&seed).is_none());
+        assert!(tx.world.accounts.get(&canonical).is_none());
         let uaid = UniversalAccountId::from_hash(Hash::new(b"native-multisig-uaid"));
         execute_register(
             &mut tx,
             &owner,
-            MultisigRegister::with_account(seed.clone(), domain_id.clone(), spec.clone())
-                .with_uaid(Some(uaid)),
+            MultisigRegister::from_spec(domain_id.clone(), spec.clone()).with_uaid(Some(uaid)),
         )
         .expect("fresh bound registration");
         assert!(tx.world.accounts.get(&seed).is_none());
@@ -5980,9 +6296,12 @@ mod tests {
             other_signer,
             "other signer registration"
         );
-        let mut other_spec = spec.clone();
-        other_spec.signatories = BTreeMap::from([(other_signer, 1)]);
-        let unbound = AccountId::new_multisig(multisig_policy_from_spec(&other_spec).unwrap());
+        let other_spec = spec_with_ttl(
+            BTreeMap::from([(other_signer, 1)]),
+            1,
+            spec.transaction_ttl_ms,
+        );
+        let unbound = other_spec.account_id();
         execute_register(
             &mut tx,
             &owner,
@@ -6044,15 +6363,10 @@ mod tests {
         execute_register(
             &mut tx,
             &owner_id,
-            MultisigRegister::with_account(
-                new_account_id(&checked_keypair()),
-                domain_id.clone(),
-                spec.clone(),
-            ),
+            MultisigRegister::from_spec(domain_id.clone(), spec.clone()),
         )
         .expect("register multisig");
-        let registered_multisig_id =
-            AccountId::new_multisig(multisig_policy_from_spec(&spec).expect("policy"));
+        let registered_multisig_id = spec.account_id();
         tx.world
             .smart_contract_state
             .remove(multisig_account_state_key(&registered_multisig_id));
@@ -6098,45 +6412,17 @@ mod tests {
         execute_register(
             &mut tx,
             &owner_id,
-            MultisigRegister::with_account(
-                new_account_id(&checked_keypair()),
-                domain_id.clone(),
-                spec.clone(),
-            ),
+            MultisigRegister::from_spec(domain_id.clone(), spec.clone()),
         )
         .expect("register multisig");
-        let registered_multisig_id =
-            AccountId::new_multisig(multisig_policy_from_spec(&spec).expect("policy"));
-        let mut divergent_spec = spec.clone();
-        divergent_spec.transaction_ttl_ms = NonZeroU64::new(DEFAULT_MULTISIG_TTL_MS + 1).unwrap();
-        tx.world
-            .accounts
-            .get_mut(&registered_multisig_id)
-            .expect("multisig account")
-            .metadata
-            .insert(spec_key(), Json::new(divergent_spec));
-        let error = execute_propose(
-            &mut tx,
-            &signer_id,
-            &MultisigPropose::new(
-                registered_multisig_id.clone(),
-                test_nonce(&HashOf::new(&Vec::new())),
-                Vec::new(),
-                None,
-            ),
-        )
-        .expect_err("spec metadata disagreement must fail closed");
-        assert!(matches!(
-            error,
-            ValidationFail::QueryFailed(QueryExecutionFail::Conversion(message))
-                if message.contains("multisig/spec metadata disagrees")
-        ));
+        let registered_multisig_id = spec.account_id();
+        // The policy is read from the controller record only; the home domain is still
+        // mirrored in metadata and must agree with the native state.
         let account = tx
             .world
             .accounts
             .get_mut(&registered_multisig_id)
             .expect("multisig account");
-        account.metadata.insert(spec_key(), Json::new(spec));
         account
             .metadata
             .insert(home_domain_key(), Json::new(None::<DomainId>));
@@ -6172,15 +6458,10 @@ mod tests {
             .expect("register domainless owner");
         let signer = new_account_id(&checked_keypair());
         let spec = spec(BTreeMap::from([(signer.clone(), 1)]), 1);
-        let multisig_seed = new_account_id(&checked_keypair());
         execute_register(
             &mut tx,
             &owner_id,
-            MultisigRegister::with_account(
-                multisig_seed,
-                None::<iroha_model_base::domain::DomainId>,
-                spec,
-            ),
+            MultisigRegister::from_spec(None::<iroha_model_base::domain::DomainId>, spec),
         )
         .expect("register domainless multisig");
         let registered_multisig_id = tx
@@ -6210,7 +6491,7 @@ mod tests {
         let second = AccountId::new(shared_key);
         let spec = spec(BTreeMap::from([(first, 1), (second, 1)]), 1);
         assert_eq!(
-            spec.signatories.len(),
+            spec.policy().members().len(),
             1,
             "domainless account ids must collapse identical subjects"
         );
@@ -6273,14 +6554,11 @@ mod tests {
             BTreeMap::from([(signer1_id.clone(), 1), (signer2_id.clone(), 1)]),
             2,
         );
-        let multisig_account_key = checked_keypair();
-        let multisig_id = new_account_id(&multisig_account_key);
-        let register =
-            MultisigRegister::with_account(multisig_id.clone(), domain_id.clone(), spec.clone());
+        let register = MultisigRegister::from_spec(domain_id.clone(), spec.clone());
         Executor::Initial
             .execute_instruction(&mut tx, &signer1_id, &InstructionBox::from(register))
             .expect("multisig register");
-        let policy = multisig_policy_from_spec(&spec).expect("policy");
+        let policy = spec.policy().clone();
         let expected_id = AccountId::new_multisig(policy);
         let override_ttl =
             NonZeroU64::new(spec.transaction_ttl_ms.get().saturating_add(1)).unwrap();
@@ -6499,8 +6777,7 @@ mod tests {
             ]),
             2,
         );
-        let updated_multisig_account_id =
-            AccountId::new_multisig(multisig_policy_from_spec(&updated_spec).expect("policy"));
+        let updated_multisig_account_id = updated_spec.account_id();
         assert_ne!(initial_multisig_account_id, updated_multisig_account_id);
         assert_eq!(
             load_signatory_memberships(&tx, &signer1_id),
@@ -6564,15 +6841,10 @@ mod tests {
             BTreeMap::from([(signer1_id.clone(), 1), (signer2_id.clone(), 1)]),
             2,
         );
-        let multisig_id = new_account_id(&checked_keypair());
         execute_register(
             &mut tx,
             &owner_id,
-            MultisigRegister::with_account(
-                multisig_id.clone(),
-                None::<iroha_model_base::domain::DomainId>,
-                spec.clone(),
-            ),
+            MultisigRegister::from_spec(None::<iroha_model_base::domain::DomainId>, spec.clone()),
         )
         .expect("register multisig account");
         let multisig_id = tx
@@ -7322,12 +7594,7 @@ seiyaku TriggerDispatch { permission Admin;
             BTreeMap::from([(signer1_remote.clone(), 1), (signer2_remote.clone(), 1)]),
             2,
         );
-        let multisig_seed = new_account_id(&checked_keypair());
-        let register = MultisigRegister::with_account(
-            multisig_seed.clone(),
-            multisig_domain.clone(),
-            spec.clone(),
-        );
+        let register = MultisigRegister::from_spec(multisig_domain.clone(), spec.clone());
         execute_register(&mut tx, &owner_id, register)
             .expect("register multisig from cross-domain signatories");
         let registered_multisig_id = tx
@@ -7339,14 +7606,14 @@ seiyaku TriggerDispatch { permission Admin;
         let stored_spec = multisig_spec(&tx, &registered_multisig_id).expect("stored spec");
         assert!(
             stored_spec
-                .signatories
+                .member_accounts()
                 .keys()
                 .any(|account| account.subject_id() == signer1_remote.subject_id()),
             "remote signatory subject must be preserved in multisig spec"
         );
         assert!(
             stored_spec
-                .signatories
+                .member_accounts()
                 .keys()
                 .any(|account| account.subject_id() == signer2_remote.subject_id()),
             "remote signatory subject must be preserved in multisig spec"
@@ -7429,11 +7696,10 @@ seiyaku TriggerDispatch { permission Admin;
             ]),
             3,
         );
-        let multisig_seed = new_account_id(&checked_keypair());
         execute_register(
             &mut tx,
             &owner_id,
-            MultisigRegister::with_account(multisig_seed, home_domain.clone(), spec.clone()),
+            MultisigRegister::from_spec(home_domain.clone(), spec.clone()),
         )
         .expect("register multisig");
         let multisig_account = tx
@@ -7463,7 +7729,7 @@ seiyaku TriggerDispatch { permission Admin;
         )
         .expect("proposal exists after propose");
         assert_eq!(
-            approved_weight_by_subject(&loaded_spec, &proposed.approvals),
+            approved_weight_by_subject(loaded_spec.policy(), &proposed.approvals),
             1,
             "proposer should contribute one distinct subject weight"
         );
@@ -7484,7 +7750,7 @@ seiyaku TriggerDispatch { permission Admin;
         )
         .expect("proposal exists after first subject approval");
         assert_eq!(
-            approved_weight_by_subject(&loaded_spec, &approved_once.approvals),
+            approved_weight_by_subject(loaded_spec.policy(), &approved_once.approvals),
             2,
             "subject approval should increase distinct subject weight"
         );
@@ -7505,7 +7771,7 @@ seiyaku TriggerDispatch { permission Admin;
         )
         .expect("proposal should persist after duplicate-subject approval");
         assert_eq!(
-            approved_weight_by_subject(&loaded_spec, &approved_twice.approvals),
+            approved_weight_by_subject(loaded_spec.policy(), &approved_twice.approvals),
             2,
             "same subject with multiple domain links must not satisfy quorum twice"
         );
@@ -7530,63 +7796,6 @@ seiyaku TriggerDispatch { permission Admin;
             ),
             "proposal should be pruned after quorum is reached by distinct subjects"
         );
-    }
-    #[test]
-    fn multisig_signatories_must_be_single_accounts() {
-        runtime_tx!(
-            state,
-            block,
-            tx,
-            World::new(),
-            "multisig-signatories-single"
-        );
-        let domain_id: iroha_model_base::domain::DomainId =
-            DomainId::try_new("signatory-single", "universal").unwrap();
-        let (owner, leaf_a, leaf_b) = (checked_keypair(), checked_keypair(), checked_keypair());
-        let owner_id = new_account_id(&owner);
-        let first_leaf_account_id = new_account_id(&leaf_a);
-        let second_leaf_account_id = new_account_id(&leaf_b);
-        domain!(tx, owner_id, domain_id, "domain registration");
-        for (account_id, label) in [
-            (owner_id.clone(), "register owner"),
-            (first_leaf_account_id.clone(), "register leaf a"),
-            (second_leaf_account_id.clone(), "register leaf b"),
-        ] {
-            register_account_in_domain(&mut tx, &owner_id, &domain_id, &account_id, label);
-        }
-        let child_spec = spec(
-            BTreeMap::from([
-                (first_leaf_account_id.clone(), 1),
-                (second_leaf_account_id.clone(), 1),
-            ]),
-            2,
-        );
-        let child_id = msig!(
-            tx,
-            owner_id,
-            domain_id,
-            child_spec,
-            "register child multisig account"
-        );
-        let parent_spec = spec(
-            BTreeMap::from([(owner_id.clone(), 1), (child_id.clone(), 1)]),
-            2,
-        );
-        let parent_key = checked_keypair();
-        let parent_id = new_account_id(&parent_key);
-        let register = MultisigRegister::with_account(parent_id, domain_id.clone(), parent_spec);
-        let err = Executor::Initial
-            .execute_instruction(&mut tx, &owner_id, &InstructionBox::from(register))
-            .expect_err("multisig signatory must be single");
-        match err {
-            ValidationFail::NotPermitted(msg) => {
-                assert!(
-                    msg.contains("single-key account"),
-                    "unexpected error message: {msg}"
-                );
-            }
-            other => panic!("unexpected error: {other:?}"),
-        }
     }
     #[test]
     fn multisig_deferred_execution_reenters_active_executor_and_preserves_valid_flow() {
@@ -7614,11 +7823,11 @@ seiyaku TriggerDispatch { permission Admin;
             signer_id,
             "register deferred-execution signer"
         );
-        let spec = MultisigSpec {
-            signatories: BTreeMap::from([(signer_id.clone(), 1)]),
-            quorum: NonZeroU16::new(1).expect("non-zero quorum"),
-            transaction_ttl_ms: NonZeroU64::new(DEFAULT_MULTISIG_TTL_MS).expect("non-zero ttl"),
-        };
+        let spec = spec_with_ttl(
+            BTreeMap::from([(signer_id.clone(), 1)]),
+            1,
+            NonZeroU64::new(DEFAULT_MULTISIG_TTL_MS).expect("non-zero ttl"),
+        );
         let multisig_id = msig!(
             tx,
             signer_id,
@@ -8059,6 +8268,7 @@ seiyaku TriggerDispatch { permission Admin;
             &mut tx,
             &owner_id,
             AccountController::multisig(policy),
+            false,
         )
         .expect("replace single-key controller with multisig");
         assert!(
@@ -8130,6 +8340,7 @@ seiyaku TriggerDispatch { permission Admin;
             &mut tx,
             &multisig_id,
             AccountController::single(replacement_key.public_key().clone()),
+            false,
         )
         .expect("replace multisig controller with single-key");
         assert_eq!(updated_account, replacement_account);
@@ -8217,6 +8428,7 @@ seiyaku TriggerDispatch { permission Admin;
             &mut tx,
             &multisig_id,
             AccountController::multisig(replacement_policy.clone()),
+            false,
         )
         .expect_err("replacement must first invalidate outstanding proposals");
         assert!(
@@ -8263,6 +8475,7 @@ seiyaku TriggerDispatch { permission Admin;
             &mut tx,
             &multisig_id,
             AccountController::multisig(replacement_policy),
+            false,
         )
         .expect("replace multisig controller with new multisig policy");
         assert_eq!(
@@ -8281,7 +8494,7 @@ seiyaku TriggerDispatch { permission Admin;
             .expect("updated multisig spec should be available");
         assert_eq!(
             updated_spec
-                .signatories
+                .member_accounts()
                 .keys()
                 .cloned()
                 .collect::<BTreeSet<_>>(),

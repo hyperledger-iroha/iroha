@@ -226,6 +226,12 @@ fn result_binding(
 
 impl StreamTokenGatewayCheckV1 {
     /// Validate bounded subject relations to the surrounding current-policy request.
+    ///
+    /// The expected operator and observer must be different IDs. This check runs before any
+    /// policy is read and an ID does not yield its controller, so it does not compare their keys
+    /// (`specs/account_id_commitment.md` section 6.2, gateway Check rule): key disjointness is
+    /// carried by the current policy, whose `validate()` refuses a key shared between its
+    /// operators and observers, and Core's `roles()` admits only members of that policy.
     pub(super) fn validate_binding(
         &self,
         gateway: [u8; 32],
@@ -235,24 +241,7 @@ impl StreamTokenGatewayCheckV1 {
         use StreamTokenGatewayCheckSubjectV1 as Subject;
 
         self.floor.validate()?;
-        // TODO(account-id cutover): keep only `expected_operator !=
-        // expected_observer` and drop the key-disjointness test below with its
-        // two `controller()` reads (`specs/account_id_commitment.md` section
-        // 6.2, gateway Check rule). This check runs before any policy is read,
-        // and an ID no longer embeds its controller. Key disjointness is then
-        // carried by the stateful path: Core `roles()` refuses with
-        // `BindingMismatch` unless both expected IDs are members of the current
-        // policy's maps, and `StreamTokenGatewayPolicyV1::validate()` refuses a
-        // key shared between those maps. A shared-key pair, refused here today
-        // (`BindingMismatch`, which Core reports as `Invalid`), is then refused
-        // by `roles()` with `BindingMismatch`.
-        let operator = [(&self.expected_operator, self.expected_operator.controller())];
-        let observer = [(&self.expected_observer, self.expected_observer.controller())];
-        if self.challenge == [0; 32]
-            || self.expected_operator == self.expected_observer
-            || !super::controller_keys(operator.into_iter())
-                .is_disjoint(&super::controller_keys(observer.into_iter()))
-        {
+        if self.challenge == [0; 32] || self.expected_operator == self.expected_observer {
             return Err(Error::BindingMismatch);
         }
         match &self.subject {

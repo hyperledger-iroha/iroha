@@ -64,7 +64,7 @@ public struct PrivacyX509DirectTransactionV1: Sendable {
     }
 
     /// Recheck the original admission and sign the exact completed occurrence.
-    /// Only a single Ed25519 controller matching the retained authority is admitted.
+    /// Only a single Ed25519 key that commits to the retained authority is admitted.
     /// Proof validity, current State and replay protection remain consensus checks.
     public func sign(rawProof: Data, signingKey: SigningKey) throws -> SignedTransactionEnvelope {
         let limits = try admission.requireX509ConstructionV1(
@@ -104,14 +104,18 @@ enum PrivacyX509WireV1 {
 
     /// Exact current versioned wire length for the sole supported Ed25519 signer.
     /// Count the signature's vector, newtype and outer field, the payload field,
-    /// the absent proof field and the version byte before requesting a signature.
+    /// the absent multisig bundle field, the Ed25519 authority witness field and the
+    /// version byte before requesting a signature.
     static func signedTransactionByteCount(payloadBytes: Int) throws -> Int {
         guard payloadBytes >= 0, payloadBytes <= maximumTransactionBytes else {
             throw PrivacyX509TransactionErrorV1.transactionBounds
         }
         let signatureVectorBytes = 8 + 64 * fieldLength(1)
+        // `AuthorityWitness::Single`: the u32 variant tag, the algorithm field (its u32 tag)
+        // and the key field (a u64 count and 32 key bytes): 50 bytes.
+        let ed25519WitnessBytes = 4 + fieldLength(4) + fieldLength(8 + 32)
         return 1 + fieldLength(fieldLength(signatureVectorBytes))
-            + fieldLength(payloadBytes) + fieldLength(1)
+            + fieldLength(payloadBytes) + fieldLength(1) + fieldLength(ed25519WitnessBytes)
     }
     private static var instructionTupleLimit: Int {
         fieldLength(string(wireId).count) + fieldLength(8 + requestLimit)
@@ -157,11 +161,10 @@ enum PrivacyX509WireV1 {
         func sign(rawProof: Data, limits: PrivacyConsensusLimitsV1,
                   authority: String, signingKey: SigningKey) throws -> SignedTransactionEnvelope {
             let address = try AccountAddress.parseEncoded(authority)
+            let signerPublicKey = try signingKey.publicKey()
             guard try CanonicalNorito.encodeCompactAccountId(authority) == payloadFields[1],
                   signingKey.algorithm == .ed25519,
-                  let controller = AccountIdCodec.singleKey(of: address),
-                  controller.algorithm == .ed25519,
-                  controller.publicKey == (try signingKey.publicKey()) else {
+                  AccountIdCodec.binds(.single(algorithm: .ed25519, publicKey: signerPublicKey), account: address) else {
                 throw PrivacyX509TransactionErrorV1.authorityMismatch
             }
             let payload = try completedPayload(rawProof: rawProof, limits: limits)
@@ -171,12 +174,14 @@ enum PrivacyX509WireV1 {
             }
             let message = IrohaHash.hash(payload)
             let signature = try signingKey.sign(message)
-            guard let publicKey = try? Curve25519.Signing.PublicKey(rawRepresentation: controller.publicKey),
+            guard let publicKey = try? Curve25519.Signing.PublicKey(rawRepresentation: signerPublicKey),
                   publicKey.isValidSignature(signature, for: message) else {
                 throw PrivacyX509TransactionErrorV1.authorityMismatch
             }
-            let envelope = SingleInstructionSwiftNoritoEncoder.signedEnvelope(
-                transactionPayload: payload, signature: signature
+            let envelope = try SingleInstructionSwiftNoritoEncoder.signedEnvelope(
+                transactionPayload: payload,
+                signature: signature,
+                authorityWitness: .single(algorithm: .ed25519, publicKey: signerPublicKey)
             )
             // Charge the actual versioned signature and field framing, just as the
             // native transaction owner does; the payload alone is not the wire cap.

@@ -4,7 +4,8 @@ use super::*;
 use iroha::{
     client::{
         VerifiedPaymentReceipt, VerifiedPaymentReturn, canonical_network_request_signature_message,
-        canonical_request_account_header_value, canonical_request_signature_header_value,
+        canonical_request_account_header_value, canonical_request_public_key_header_value,
+        canonical_request_signature_header_value,
     },
     workflow::TransactionIdentityV1,
 };
@@ -66,6 +67,10 @@ async fn read_cut(
             .header(
                 "x-iroha-account",
                 canonical_request_account_header_value(&ALICE_ID)?,
+            )
+            .header(
+                "x-iroha-public-key",
+                canonical_request_public_key_header_value(ALICE_KEYPAIR.public_key())?,
             )
             .header(
                 "x-iroha-signature",

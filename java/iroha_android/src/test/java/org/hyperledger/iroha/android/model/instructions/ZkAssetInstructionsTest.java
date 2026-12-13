@@ -13,9 +13,9 @@ import org.hyperledger.iroha.android.model.FeeChargeLimit;
 import org.hyperledger.iroha.android.model.FeePaymentIntent;
 import org.hyperledger.iroha.android.model.TransactionPayload;
 import org.hyperledger.iroha.android.norito.NoritoJavaCodecAdapter;
-import org.hyperledger.iroha.android.norito.SignedTransactionEncoder;
+import org.hyperledger.iroha.sdk.tx.norito.SignedTransactionEncoder;
 import org.hyperledger.iroha.android.testing.TestNetworkIds;
-import org.hyperledger.iroha.android.tx.SignedTransaction;
+import org.hyperledger.iroha.sdk.tx.SignedTransaction;
 
 public final class ZkAssetInstructionsTest {
   private ZkAssetInstructionsTest() {}
@@ -254,11 +254,11 @@ public final class ZkAssetInstructionsTest {
 
   private static void nativeSignerZkMethodsBindFeePaymentWhenBridgeAvailable()
       throws Exception {
-    assert NativeSignerBridge.REQUIRED_BRIDGE_ABI_VERSION == 33;
+    assert NativeSignerBridge.REQUIRED_BRIDGE_ABI_VERSION == 34;
     assert NativeSignerBridge.REQUIRED_NATIVE_SIGNER_CONTRACT_REVISION == 7;
     if (!NativeSignerBridge.isNativeAvailable()) {
       throw new AssertionError(
-          "connect_norito_bridge ABI 33 native-signer contract revision 7 is required");
+          "connect_norito_bridge ABI 34 native-signer contract revision 7 is required");
     }
 
     final byte[] seed = new byte[32];

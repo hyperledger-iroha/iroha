@@ -191,6 +191,8 @@ pub(super) fn complete_replacement(
         },
     );
     let stored = loopback::pull(chain, request, original.issued_epoch);
+    // A durable local copy alone cannot advertise the spare as a certified replica.
+    assert_eq!(routes(chain), BTreeSet::from([survivor]));
     let signed = chain.sign(&key(4), [completion.into()], at_ms);
     assert_eq!(chain.commit(vec![signed]), [true]);
     assert_eq!(routes(chain), BTreeSet::from([survivor, target]));

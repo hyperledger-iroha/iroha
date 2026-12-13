@@ -382,6 +382,7 @@ impl<A: AnchorSource, C: TransactionCheck + Send, T: LaneTransactions> LaneExecu
             time,
             &self.time_source,
             &self.budget,
+            None,
         )?;
         self.payload_build
             .as_mut()
@@ -493,6 +494,7 @@ impl<A: AnchorSource, C: TransactionCheck + Send, T: LaneTransactions> LaneExecu
             time,
             &self.time_source,
             &self.budget,
+            None,
         )?;
         self.proposal_recovery
             .as_mut()

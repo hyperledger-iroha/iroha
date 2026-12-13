@@ -1466,18 +1466,21 @@ mod tests {
         ));
         let corridor = policy.corridor_id();
         let asset = &policy.destination_asset_definition_id;
-        let previous = AccountId::new(iroha_crypto::derive_non_signing_ed25519_public_key(
-            b"iroha:fx-corridor:escrow-account:v1",
+        // The protocol-class commitment of the same domain and fields
+        // (`specs/account_id_commitment.md` section 3).
+        let domain = crate::account::protocol_domains::FX_CORRIDOR_ESCROW;
+        assert_eq!(domain.as_bytes(), b"iroha:fx-corridor:escrow-account:v1");
+        let expected = AccountId::from_id_bytes(crate::account::AccountIdBytes::protocol(
+            domain,
             &[
                 network.as_bytes(),
                 corridor.encode().as_slice(),
                 asset.encode().as_slice(),
             ],
         ));
-        assert_eq!(
-            fx_corridor_escrow_account_id_v1(&network, &corridor, asset),
-            previous
-        );
+        let derived = fx_corridor_escrow_account_id_v1(&network, &corridor, asset);
+        assert_eq!(derived, expected);
+        assert_eq!(derived.class(), crate::account::AccountClass::Protocol);
     }
 
     #[test]

@@ -278,7 +278,7 @@ impl ValidatorCommitteePreparationV1 {
         // layout as Encode::encode without materializing the roster or preimage.
         Hash::new_from_writer(|mut writer| {
             writer.write_all(b"iroha:validator-committee-preparation:v1")?;
-            if cfg!(all(test, sumeragi_model_mutation = "DM55")) {
+            if cfg!(all(test, sumeragi_model_mutation = "DM59")) {
                 return writer.write_all(&self.encode());
             }
             norito::codec::encode_adaptive_into(self, &mut writer)

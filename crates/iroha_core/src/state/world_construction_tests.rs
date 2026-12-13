@@ -438,3 +438,21 @@ fn world_constructor_rejects_malformed_kaigi_without_panicking() {
         reclaim(&pool, 0);
     }
 }
+
+#[test]
+fn world_constructor_records_no_controller_and_tests_record_them_explicitly() {
+    let (id, key_pair) = iroha_test_samples::gen_account_in("wonderland");
+    let controller =
+        iroha_data_model::account::AccountController::single(key_pair.public_key().clone());
+    let mut world = World::with(
+        [],
+        [iroha_data_model::account::Account::new(id.clone()).build(&id)],
+        [],
+    );
+    assert!(world.account_controllers.view().get(&id).is_none());
+    world.record_account_controllers_for_tests([controller.clone()]);
+    assert_eq!(world.account_controllers.view().get(&id), Some(&controller));
+    world
+        .validate_account_controller_records()
+        .expect("a recorded test controller binds to its account");
+}

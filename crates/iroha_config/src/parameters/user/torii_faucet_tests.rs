@@ -183,5 +183,25 @@ fn torii_faucet_parse_rejects_signer_authority_mismatch_without_panicking() {
     .to_string();
     let mut emitter = Emitter::new();
     assert!(faucet.parse(&mut emitter).is_none());
-    assert!(emitter.into_result().is_err());
+    let error = format!("{:?}", emitter.into_result().unwrap_err());
+    // The key derived from the private-key file is compared with the authority
+    // as `AccountId::new(key) == authority`; no key is read out of the ID.
+    assert!(
+        error.contains("torii.faucet.private_key_file signer does not match authority"),
+        "{error}"
+    );
+}
+#[test]
+fn torii_faucet_parse_signer_is_the_key_bound_to_the_authority() {
+    let (faucet, _key_file) = sample_faucet();
+    let authority = AccountId::parse_encoded(&faucet.authority).expect("authority");
+    let mut emitter = Emitter::new();
+    let parsed = faucet.parse(&mut emitter).expect("enabled faucet");
+    assert!(emitter.into_result().is_ok());
+    assert_eq!(parsed.authority, authority);
+    assert!(
+        authority
+            .bind_signer_key(parsed.signer.public_key())
+            .is_ok()
+    );
 }

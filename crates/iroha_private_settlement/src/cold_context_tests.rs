@@ -295,7 +295,11 @@ fn request_at_height(
         original.network_id,
         height,
         original.expiry_height,
-        original.sponsor.clone(),
+        original.sponsor().clone(),
+        original
+            .sponsor_policy()
+            .expect("intent sponsor policy binds")
+            .cloned(),
         original.public_fee_intent.clone(),
         original.reimbursement_terms_commitment,
         original.reimbursement_leg_ordinal,
@@ -743,7 +747,12 @@ async fn private_onecall_all_public_intent_bindings_precede_every_wallet_effect(
             original.intent().network_id,
             original.intent().authority_context_height,
             original.intent().expiry_height,
-            original.intent().sponsor.clone(),
+            original.intent().sponsor().clone(),
+            original
+                .intent()
+                .sponsor_policy()
+                .expect("intent sponsor policy binds")
+                .cloned(),
             original.intent().public_fee_intent.clone(),
             original.intent().reimbursement_terms_commitment,
             original.intent().reimbursement_leg_ordinal,

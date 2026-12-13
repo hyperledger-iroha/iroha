@@ -37,10 +37,14 @@ fn install_multisig_sender(
     signatories: BTreeMap<AccountId, u8>,
     quorum: NonZeroU16,
 ) -> AccountId {
-    let spec = MultisigSpec::new(signatories, quorum, nonzero!(60_000_u64));
-    let multisig = AccountId::new_multisig(multisig_policy_from_spec(&spec).unwrap());
+    let spec = spec_with_ttl(signatories, quorum.get(), nonzero!(60_000_u64));
+    let multisig = spec.account_id();
     bind_scope(tx);
-    for account in spec.signatories.keys().chain(core::iter::once(&multisig)) {
+    for account in spec
+        .member_accounts()
+        .keys()
+        .chain(core::iter::once(&multisig))
+    {
         if tx.world.accounts.get(account).is_none() {
             tx.world.accounts.insert(
                 account.clone(),
@@ -53,10 +57,19 @@ fn install_multisig_sender(
     }
     install_outbound_route(tx, 100 * ONE_XOR);
     set_xor_balance(tx, &multisig, 10 * ONE_XOR);
+    // The policy's only stored copy is the controller record
+    // (`specs/account_id_commitment.md` section 7.3).
+    tx.world
+        .record_account_controller(
+            &multisig,
+            &AccountController::multisig(spec.policy().clone()),
+        )
+        .unwrap();
     persist_multisig_account_state(
         tx,
         None,
-        &MultisigAccountState::new(multisig.clone(), None, spec),
+        &MultisigAccountState::new(multisig.clone(), None, spec.transaction_ttl_ms),
+        spec.policy(),
     )
     .unwrap();
     multisig

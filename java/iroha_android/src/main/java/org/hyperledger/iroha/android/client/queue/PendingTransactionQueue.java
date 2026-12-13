@@ -2,7 +2,7 @@ package org.hyperledger.iroha.android.client.queue;
 
 import java.io.IOException;
 import java.util.List;
-import org.hyperledger.iroha.android.tx.SignedTransaction;
+import org.hyperledger.iroha.sdk.tx.SignedTransaction;
 
 /**
  * Explicit local staging for transactions created while a device is offline.

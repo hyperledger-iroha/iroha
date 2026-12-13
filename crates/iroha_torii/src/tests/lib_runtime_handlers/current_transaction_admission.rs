@@ -5,7 +5,6 @@ async fn current_admission_http(
     endpoint: &str,
 ) -> Response {
     use iroha_version::codec::EncodeVersioned as _;
-    use tower::ServiceExt as _;
     let body = if endpoint == route_catalog::pipeline::TRANSACTIONS_BATCH.path() {
         norito::to_bytes(&vec![transaction.encode_versioned()]).unwrap()
     } else if endpoint == route_catalog::pipeline::TRANSACTION_ENTRYPOINT.path() {
@@ -13,6 +12,17 @@ async fn current_admission_http(
     } else {
         transaction.encode_versioned()
     };
+    current_admission_http_body(app, endpoint, body).await
+}
+
+/// Send an encoded request through the same handler and extractors for every batch size.
+#[cfg(feature = "connect")]
+async fn current_admission_http_body(
+    app: SharedAppState,
+    endpoint: &str,
+    body: Vec<u8>,
+) -> Response {
+    use tower::ServiceExt as _;
     let router = axum::Router::new()
         .route(
             route_catalog::pipeline::TRANSACTION.path(),
@@ -100,6 +110,223 @@ async fn current_admission_refusal(response: Response) -> (StatusCode, Option<St
         "the header names the envelope code"
     );
     (status, code, envelope.message)
+}
+
+/// Work on a submitted envelope across Torii's blocking workers (specification section 9.4).
+#[cfg(feature = "connect")]
+pub(crate) mod current_http_admission_work {
+    use super::*;
+    use iroha_core::{
+        sumeragi::test_chain::{CertifiedTestChain, TestChainConfig},
+        tx::{SignatureRejectionCode, admission_work::Watch},
+    };
+    use iroha_data_model::{
+        isi::privacy::SchedulePrivacyConsensusPolicyUpdateV1,
+        parameter::system::{
+            BLOCK_PAYLOAD_NON_TRANSACTION_RESERVE_BYTES, SumeragiParameter, TransactionParameter,
+            resource_coherence::maximal_action_transaction_bytes,
+        },
+        privacy::PrivacyConsensusLimitsV1,
+        transaction::signed::identity_probe,
+    };
+    use iroha_version::codec::EncodeVersioned as _;
+
+    /// A committed 1 MiB limit leaves room for the outer framing under Axum's body cap.
+    const LIMIT: u32 = 1024 * 1024;
+
+    /// Install the transaction and block limits in the signed genesis. As in Core's
+    /// resource contract tests, one maximal privacy action and its signer must fit at
+    /// height two. Keep the genesis signing policy and leave the denied key unregistered.
+    pub(crate) fn bounded_app(control: &KeyPair, oversized: &KeyPair) -> SharedAppState {
+        let accounts = [control, oversized]
+            .map(|key| AccountId::new(key.public_key().clone()))
+            .map(|id| Account::new(id.clone()).build(&id));
+        let mut config = TestChainConfig::new(World::with([], accounts, []), 1_000);
+        let signatures = NonZeroU64::MIN;
+        let context = maximal_action_transaction_bytes(0, signatures).unwrap();
+        let action = u32::try_from(u64::from(LIMIT) - context).unwrap();
+        config.genesis_parameters.extend([
+            Parameter::Transaction(TransactionParameter::MaxTxBytes(
+                NonZeroU64::new(u64::from(LIMIT)).unwrap(),
+            )),
+            Parameter::Transaction(TransactionParameter::MaxSignatures(signatures)),
+            Parameter::Sumeragi(SumeragiParameter::MaxBlockBytes(
+                NonZeroU32::new(BLOCK_PAYLOAD_NON_TRANSACTION_RESERVE_BYTES + LIMIT).unwrap(),
+            )),
+        ]);
+        config.genesis_instructions.push(
+            SchedulePrivacyConsensusPolicyUpdateV1::new(
+                2,
+                PrivacyConsensusLimitsV1 {
+                    max_proof_bytes_per_action: action,
+                    max_action_bytes: action,
+                    max_privacy_bytes_per_transaction: LIMIT,
+                    max_privacy_bytes_per_block: LIMIT,
+                    ..PrivacyConsensusLimitsV1::taira_default()
+                },
+            )
+            .into(),
+        );
+        let prepared = CertifiedTestChain::prepare(config).expect("prepare bounded genesis");
+        let validator = prepared.validator_keys[0].clone();
+        let mut chain =
+            CertifiedTestChain::from_prepared(prepared).expect("execute bounded genesis");
+        assert!(chain.commit_at(2_000, Vec::new()).is_empty());
+        let app = native_ingress_app_from_chain_for_test(&chain, validator);
+        {
+            let parameters = app.state.transaction_admission_parameters();
+            assert_eq!(
+                parameters.transaction().max_tx_bytes().get(),
+                u64::from(LIMIT)
+            );
+            let policy = parameters.require_crypto_policy().unwrap();
+            assert!(policy.allows(Algorithm::Ed25519));
+            assert!(!policy.allows(Algorithm::MlDsa));
+        }
+        app
+    }
+
+    /// Give every input a real metadata value for the depth parser to traverse.
+    fn signed(app: &SharedAppState, key: &KeyPair, message_len: usize) -> SignedTransaction {
+        let mut metadata = iroha_model_base::metadata::Metadata::default();
+        metadata.insert(
+            "depth".parse().unwrap(),
+            Json::from_str_norito("[[1]]").unwrap(),
+        );
+        TransactionBuilder::new(
+            *app.state.network_id_ref(),
+            AccountId::new(key.public_key().clone()),
+            iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
+        )
+        .with_metadata(metadata)
+        .with_instructions([Log::new(Level::INFO, "x".repeat(message_len))])
+        .sign(key.private_key())
+    }
+
+    /// The bare entrypoint path hashes the admitted intent directly. Single and batch
+    /// admission derive the same identity through Core's prepared metadata.
+    fn assert_control(endpoint: &str, watch: &Watch, raw: &identity_probe::Watch) {
+        let work = watch.work();
+        let prepared =
+            usize::from(endpoint != route_catalog::pipeline::TRANSACTION_ENTRYPOINT.path());
+        assert_eq!(
+            (
+                work.identity_hashes,
+                work.json_traversals,
+                work.evidence_lookups
+            ),
+            (prepared, 1, 0),
+            "{endpoint}: {work:?}"
+        );
+        assert!(
+            raw.hashes() > 0,
+            "{endpoint}: control requests its identity"
+        );
+        assert!(
+            raw.computations() > 0,
+            "{endpoint}: control derives its identity"
+        );
+    }
+
+    /// Each refusal gets a separate request because batch authentication stops at
+    /// the first failure. An admitted prefix exercises batch preparation in both runs.
+    async fn check_handler(endpoint: &str) {
+        // Fresh authorities isolate both process-wide watches under the parallel runner.
+        let control_key = KeyPair::try_random_with_algorithm(Algorithm::Ed25519).unwrap();
+        let oversized_key = KeyPair::try_random_with_algorithm(Algorithm::Ed25519).unwrap();
+        let denied_key = KeyPair::try_random_with_algorithm(Algorithm::MlDsa).unwrap();
+        let app = bounded_app(&control_key, &oversized_key);
+        let control = signed(&app, &control_key, 16);
+        let denied = signed(&app, &denied_key, 16);
+        let target = usize::try_from(LIMIT).unwrap() + 1;
+        assert!(denied.canonical_frame_len().unwrap() < target);
+        denied
+            .bound_authority_witness()
+            .expect("bound ML-DSA witness");
+        let probe = signed(&app, &oversized_key, target);
+        let overhead = probe.canonical_frame_len().unwrap() - target;
+        let oversized = signed(&app, &oversized_key, target - overhead);
+        assert_eq!(oversized.canonical_frame_len().unwrap(), target);
+
+        let batch = endpoint == route_catalog::pipeline::TRANSACTIONS_BATCH.path();
+        for (candidate, code) in [
+            (&oversized, "transaction_rejected"),
+            (
+                &denied,
+                SignatureRejectionCode::AlgorithmNotPermitted.as_str(),
+            ),
+        ] {
+            let watch = Watch::new(candidate.authority());
+            let raw = identity_probe::Watch::new(candidate.authority());
+            let response = if batch {
+                let body = norito::to_bytes(&vec![
+                    control.encode_versioned(),
+                    candidate.encode_versioned(),
+                ])
+                .unwrap();
+                let prefix = Watch::new(control.authority());
+                let prefix_raw = identity_probe::Watch::new(control.authority());
+                let response = current_admission_http_body(app.clone(), endpoint, body).await;
+                assert_control(endpoint, &prefix, &prefix_raw);
+                response
+            } else {
+                current_admission_http(app.clone(), candidate, endpoint).await
+            };
+            assert_eq!(
+                response.status(),
+                StatusCode::BAD_REQUEST,
+                "{endpoint} {code}"
+            );
+            assert_eq!(
+                torii_response_header(&response, "x-iroha-reject-code"),
+                Some(code),
+                "{endpoint}"
+            );
+            if code == "transaction_rejected" {
+                let (_, _, message) = current_admission_refusal(response).await;
+                assert_eq!(
+                    message,
+                    format!(
+                        "failed to accept transaction: Transaction size {target} bytes exceeds limit {LIMIT} bytes"
+                    ),
+                    "{endpoint}"
+                );
+            }
+            let work = watch.work();
+            assert_eq!(
+                (
+                    work.identity_hashes,
+                    work.json_traversals,
+                    work.evidence_lookups
+                ),
+                (0, 0, 0),
+                "{endpoint} {code}: {work:?}"
+            );
+            assert_eq!(raw.hashes(), 0, "{endpoint} {code}: even memo hits count");
+            assert_eq!(raw.computations(), 0, "{endpoint} {code}");
+            assert_eq!(app.queue.active_len(), 0, "{endpoint} {code}");
+        }
+
+        let watch = Watch::new(control.authority());
+        let raw = identity_probe::Watch::new(control.authority());
+        let response = current_admission_http(app.clone(), &control, endpoint).await;
+        assert_eq!(response.status(), StatusCode::ACCEPTED, "{endpoint}");
+        assert_control(endpoint, &watch, &raw);
+        assert_eq!(app.queue.active_len(), 1, "{endpoint}");
+    }
+
+    /// Neither form of a single submission may derive identities before L and A.
+    #[tokio::test]
+    async fn single_and_entrypoint_gate_before_derivation() {
+        check_handler(route_catalog::pipeline::TRANSACTION.path()).await;
+        check_handler(route_catalog::pipeline::TRANSACTION_ENTRYPOINT.path()).await;
+    }
+
+    /// A valid prefix never licenses deriving the refused input's identities.
+    #[tokio::test]
+    async fn batch_gates_each_input_before_derivation() {
+        check_handler(route_catalog::pipeline::TRANSACTIONS_BATCH.path()).await;
+    }
 }
 
 #[cfg(feature = "connect")]

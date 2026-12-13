@@ -8,7 +8,6 @@ import org.hyperledger.iroha.sdk.core.model.JsonValue
 import org.hyperledger.iroha.sdk.core.model.NetworkId
 import org.hyperledger.iroha.sdk.core.model.instructions.RegisterAccountWirePayloadEncoder
 import org.hyperledger.iroha.sdk.core.model.instructions.TransferWirePayloadEncoder
-import org.hyperledger.iroha.sdk.crypto.IrohaHash
 import org.hyperledger.iroha.sdk.tx.SignedTransaction
 import org.hyperledger.iroha.sdk.tx.SignedTransactionHasher
 import org.hyperledger.iroha.sdk.tx.norito.SignedTransactionEncoder
@@ -52,6 +51,7 @@ object AccountFaucetPreparedVerifier {
         require(
             AccountOnboardingReceiptVerifier.verifyAuthoritySignature(
                 policy.faucetAuthority,
+                policy.faucetAuthorityPublicKey,
                 PreparedTransactionSignatureV1.digest(PreparedTransactionSignatureV1.faucetPrepared(prepared)),
                 prepared.serverSignature,
             ),
@@ -76,11 +76,7 @@ object AccountFaucetPreparedVerifier {
         val payload = TransactionPayloadAdapter.validateCanonicalPayloadBytes(transaction.encodedPayload())
         requirePreparedOperationLifetime(payload, binding)
         require(
-            AccountOnboardingReceiptVerifier.verifyAuthoritySignature(
-                payload.authority,
-                IrohaHash.prehash(transaction.encodedPayload()),
-                transaction.signature(),
-            ),
+            AccountOnboardingReceiptVerifier.verifyTransactionSignature(payload.authority, transaction),
         ) { "prepared faucet transaction signature is invalid" }
         require(
             payload.networkId == expectedNetworkId &&

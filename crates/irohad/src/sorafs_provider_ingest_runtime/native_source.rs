@@ -252,7 +252,7 @@ impl ProviderIngestAuthenticatedSourceFetchV1 for NativeAssignedSourceV1 {
                                 contributors,
                                 now()? / 1000,
                             )
-                            .map_err(|_| rejected())
+                            .map_err(authorization_error)
                         },
                     );
                     Ok(VerifiedProviderIngestPayloadV1::with_publication_check(
@@ -286,7 +286,7 @@ fn fetch_response(
         request,
         now()? / 1000,
     )
-    .map_err(|_| rejected())?;
+    .map_err(authorization_error)?;
     if Instant::now() >= deadline {
         return Err(rejected());
     }
@@ -377,7 +377,7 @@ fn fetch_response(
         request,
         now()? / 1000,
     )
-    .map_err(|_| rejected())?;
+    .map_err(authorization_error)?;
     Ok(result)
 }
 
@@ -792,6 +792,33 @@ mod tests {
             assert!(origin(source).is_err());
         }
     }
+}
+
+fn authorization_error(
+    error: iroha_core::query::provider_ingest_source::ProviderSourceAuthorizationErrorV1,
+) -> ProviderIngestSourceFetchErrorV1 {
+    use iroha_core::query::provider_ingest_source::ProviderSourceAuthorizationErrorV1;
+    match error {
+        ProviderSourceAuthorizationErrorV1::Rejected => rejected(),
+        ProviderSourceAuthorizationErrorV1::Deferred => {
+            ProviderIngestSourceFetchErrorV1::Unavailable
+        }
+    }
+}
+
+#[test]
+fn source_fetch_retains_a_local_authority_failure() {
+    use iroha_core::query::provider_ingest_source::ProviderSourceAuthorizationErrorV1::{
+        Deferred, Rejected,
+    };
+    assert!(matches!(
+        authorization_error(Deferred),
+        ProviderIngestSourceFetchErrorV1::Unavailable
+    ));
+    assert!(matches!(
+        authorization_error(Rejected),
+        ProviderIngestSourceFetchErrorV1::Rejected
+    ));
 }
 
 #[cfg(test)]

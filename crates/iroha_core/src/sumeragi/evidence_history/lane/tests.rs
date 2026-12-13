@@ -1636,6 +1636,8 @@ fn funded_original_lane_slashing_scenario(complete_replacement: bool) {
             view.pipeline(),
             &view.zk().gas,
             draft.payload(),
+            &iroha_data_model::account::AuthorityWitness::try_from_key(validator_key.public_key())
+                .expect("signer witness"),
             created_at_ms,
             crate::smartcontracts::isi::sccp::hold::committed_time_ms(&view)
                 .expect("original committed fixture time"),
@@ -2379,7 +2381,7 @@ fn original_lane_observer_late_policy_refusal_retains_observation_and_retries() 
         );
     });
     // Admission encodes the canonical evidence after the first policy read. Its
-    // exact bounded pair frames consume this same cumulative decoder allowance.
+    // exact bounded pair frames and final wire share this cumulative decoder allowance.
     // Fund that complete prefix so the intended refusal is the later prune read,
     // never an earlier canonicalization refusal accepted under the wrong label.
     let before_prune = || {
@@ -2392,8 +2394,13 @@ fn original_lane_observer_late_policy_refusal_retains_observation_and_retries() 
                 .is_some()
         );
         assert_eq!(
-            iroha_data_model::block::consensus::Evidence::from_native(&native).unwrap(),
-            original
+            iroha_data_model::block::consensus::Evidence::from_native_in(
+                &native,
+                state.evidence_preparation_budget(),
+            )
+            .unwrap()
+            .as_slice(),
+            original.native_frame()
         );
     };
     let prefix_bytes = norito::with_decode_limits_scope(limits(ceiling), || {

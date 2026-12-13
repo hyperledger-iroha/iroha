@@ -83,7 +83,7 @@ def Gw.visible (g : Gw) (r : PolicyRec) (e : Exec) : Bool :=
 
 /-- `roles`. -/
 def CheckArgs.roles (k : CheckArgs) (w : World State) (q : Req) (p : Policy) : Bool :=
-  p.observers.contains k.observer && p.operators.contains k.operator &&
+  (p.observers.map Prod.fst).contains k.observer && (p.operators.map Prod.fst).contains k.operator &&
   has w k.observer (checkGateway q.gateway) && has w k.operator (operate q.gateway)
 
 /-- `floor` and the execution binding. -/
@@ -131,9 +131,9 @@ theorem Check.spec {h b c a q k w w'} (x : (Check.exec h b c a q k).run w = .ok 
 /-- The signer is an observer of the current policy holding the Check permission; the named operator
 is an operator holding the operate permission. -/
 theorem Check.authority {h b c a q k w w'} (x : (Check.exec h b c a q k).run w = .ok ((), w')) :
-    ∃ g r, q.current w.fam = some (g, r) ∧ r.policy.observers.contains a = true ∧
+    ∃ g r, q.current w.fam = some (g, r) ∧ (r.policy.observers.map Prod.fst).contains a = true ∧
       w.authz.holds a (checkGateway q.gateway) = true ∧
-      r.policy.operators.contains k.operator = true ∧
+      (r.policy.operators.map Prod.fst).contains k.operator = true ∧
       w.authz.holds k.operator (operate q.gateway) = true := by
   obtain ⟨e, g, r, _, hg, rfl, hr, _⟩ := Check.spec x
   simp only [CheckArgs.roles, has, Bool.and_eq_true] at hr

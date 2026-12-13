@@ -820,6 +820,13 @@ mod tests {
                 .expect("signature header"),
         );
         headers.insert(
+            crate::HEADER_PUBLIC_KEY,
+            crate::canonical_public_key_header_value(key_pair.public_key())
+                .expect("encode valid public key header")
+                .parse()
+                .expect("public key header"),
+        );
+        headers.insert(
             crate::HEADER_TIMESTAMP_MS,
             timestamp_ms.to_string().parse().expect("timestamp header"),
         );
@@ -1104,9 +1111,10 @@ mod tests {
             length: 4,
             file_hash: [5; 32],
         };
-        let creator =
-            AccountId::parse_encoded("sorauﾛ1NﾗhBUd2BﾂｦﾄiﾔﾆﾂﾇKSﾃaﾘﾒﾓQﾗrﾒoﾘﾅnｳﾘbQｳQJﾆLJ5HSE")
-                .expect("valid account id");
+        let creator = AccountId::parse_encoded(
+            "soraQﾌﾛﾇ5ﾊ1r8LﾋNyZﾎtヰEﾈﾀﾜヰﾍﾚﾜｹｸ3kDNBﾏﾊ3wﾘﾘpﾄﾈﾆBAﾜEbtﾔﾐDTﾗpnｳ3ｴDSWJ6B3",
+        )
+        .expect("valid account id");
         let bundle = ContentBundleRecord {
             bundle_id: Hash::new(b"bundle"),
             manifest,

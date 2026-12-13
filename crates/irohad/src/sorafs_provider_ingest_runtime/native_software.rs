@@ -211,7 +211,7 @@ impl NativeResolverV1 {
             self.provider,
             now,
         )
-        .map_err(|_| rejected)?
+        .map_err(admission_signer_error)?
         .is_none()
         {
             return Err(rejected);
@@ -258,7 +258,7 @@ impl NativeResolverV1 {
             self.provider,
             now,
         )
-        .map_err(|_| rejected)?
+        .map_err(admission_signer_error)?
         .is_none()
         {
             return Err(rejected);
@@ -631,4 +631,28 @@ mod tests;
 pub(super) fn native_now_unix_ms()
 -> std::result::Result<u64, MusubiProviderAttestationSignerErrorV1> {
     source::now().map_err(|_| MusubiProviderAttestationSignerErrorV1::Unavailable)
+}
+
+/// A local admission read failure cannot revoke a previously eligible signer.
+pub(super) fn admission_signer_error(
+    error: iroha_core::query::provider_admission::ProviderAdmissionErrorV1,
+) -> ProviderIngestCompletionSignerErrorV1 {
+    use iroha_core::query::provider_admission::ProviderAdmissionErrorV1;
+    match error {
+        ProviderAdmissionErrorV1::Rejected => ProviderIngestCompletionSignerErrorV1::Rejected,
+        ProviderAdmissionErrorV1::Deferred => ProviderIngestCompletionSignerErrorV1::Unavailable,
+    }
+}
+
+#[test]
+fn signer_retries_only_an_incomplete_admission_read() {
+    use iroha_core::query::provider_admission::ProviderAdmissionErrorV1::{Deferred, Rejected};
+    assert!(matches!(
+        admission_signer_error(Deferred),
+        ProviderIngestCompletionSignerErrorV1::Unavailable
+    ));
+    assert!(matches!(
+        admission_signer_error(Rejected),
+        ProviderIngestCompletionSignerErrorV1::Rejected
+    ));
 }

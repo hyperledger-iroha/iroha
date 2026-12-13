@@ -1,4 +1,6 @@
-//! Exact retired scalar payloads retained solely as negative decoder tests.
+//! Noncanonical Kaigi scalars in current account and instruction frames.
+//! Each case changes only the private scalar and the Norito checksum so
+//! a different decoding failure cannot mask a regression in scalar admission.
 
 use super::{hex, unhex};
 use norito::{
@@ -15,7 +17,7 @@ fn rejected_capture() -> &'static [Value] {
             let source = include_str!("../../tests/fixtures/kaigi_retired_scalar_rejections.json");
             assert_eq!(
                 hex(&Sha256::digest(source.as_bytes())),
-                "702f638cd319d36ee645f07ae12221a499d9317055b491e33f61a35df2609e8d"
+                "8a7c11b0f7b8f2e3a060fadebba52dbae8252d6bd191a0954e36c09b462f3ad1"
             );
             let value: Value = json::from_str(source).expect("retired Kaigi rejection capture");
             let rows = value.as_array().expect("Kaigi rejection rows");

@@ -17,10 +17,7 @@
 //! coherence (`validate_privacy_action_context`) refuses any transaction cap, signature cap or
 //! privacy profile under which one maximal action and this context no longer fit, using the
 //! per-signer and framing bytes that `maximal_action_context_constants_are_the_measured_worst_case`
-//! derives here from actual signed transactions. When last measured, the largest required context
-//! at the defaults (the full statement with sixteen ML-DSA-87 signers and the largest admissible
-//! fee intent and the flag-required metadata) made a 9,982,792-byte transaction, 502,968 bytes
-//! below the cap. The tests print every
+//! derives here from actual signed transactions. The tests print every
 //! measurement (`MAXIMUM_PROOF_ENVELOPE`, `MAXIMUM_STATEMENT_ENVELOPE`, `ACTION_CONTEXT`) and
 //! assert the caps and the derived constants.
 //!
@@ -786,13 +783,13 @@ fn maximal_action_context_constants_are_the_measured_worst_case() {
             algorithm.as_static_str(),
             second - first
         );
-        // Consecutive counts with the small envelope; both ML-DSA parameter sets also cross
-        // the larger length-prefix boundaries of their signer vectors and of the whole
-        // transaction.
-        let counts: Vec<usize> = if matches!(algorithm, Algorithm::MlDsa | Algorithm::MlDsa87) {
-            (1..=6).chain([16, 17, 64, 128, 200]).collect()
-        } else {
-            (1..=6).chain([16, 17]).collect()
+        // Both ML-DSA witness vectors cross a prefix boundary before the
+        // tenth member. Include the largest homogeneous policy that section
+        // 7.1 admits for each parameter set.
+        let counts: Vec<usize> = match algorithm {
+            Algorithm::MlDsa => (1..=10).chain([16, 17, 64, 65, 66]).collect(),
+            Algorithm::MlDsa87 => (1..=10).chain([16, 17, 49, 50]).collect(),
+            _ => (1..=6).chain([16, 17]).collect(),
         };
         let mut previous: Option<(usize, u64)> = None;
         for count in counts {
@@ -814,18 +811,27 @@ fn maximal_action_context_constants_are_the_measured_worst_case() {
             previous = Some((count, measured));
         }
     }
+    println!(
+        "ACTION_CONTEXT largest_step={largest_step} largest_first={largest_first} measured_framing={}",
+        largest_first - largest_step
+    );
     assert_eq!(largest_step, signer, "the measured worst per-signer bytes");
-    // At sixteen ML-DSA-87 members the bound wallet account puts the request above
-    // 16 KiB, so its enclosing field lengths use all three bytes allowed by the
-    // statement cap. The 9 MiB proof uses four. Subtract identical signer costs.
+    // The request carries the fixed-width account commitment. Its size is
+    // independent of the signing policy in the witness. Keep the ceiling proof
+    // and the same sixteen signers on both routes to isolate attachment framing.
     let x509 = ceiling_x509_envelope(&limits);
     let (charged, signed) = multisig_transport_bytes(&x509, Algorithm::MlDsa87, 16);
-    // Core uses these measured inputs in
-    // `final_and_restored_policies_reserve_the_signed_x509_context_at_the_same_height`.
-    assert_eq!((charged, signed), (9_521_195, 9_804_688));
+    assert_eq!(charged, 9_438_011, "827-byte request and 9 MiB proof");
     let attached = signed - u64::from(charged);
     let inline = multisig_context_bytes(&ceiling, Algorithm::MlDsa87, 16);
-    let attachment_framing = attached - inline;
+    // Reserve the widest prefixes allowed by the statement cap for the
+    // instruction tuple payload, sequence element, variant and executable.
+    let flags = norito::core::default_encode_flags();
+    let prefix = |bytes| norito::core::len_prefix_len_with_flags(bytes, flags);
+    let request = (charged - limits.max_proof_bytes_per_action) as usize;
+    let maximum = SubmitPrivacyZkX509CertificateV1::canonical_frame_byte_limit_v1();
+    let prefix_growth = u64::try_from(prefix(maximum) - prefix(request)).unwrap();
+    let attachment_framing = attached - inline + 4 * prefix_growth;
     assert_eq!(attachment_framing, 317, "direct X.509 attachment framing");
     println!("ACTION_CONTEXT inline={inline} attached={attached} extra={attachment_framing}");
     assert_eq!(
@@ -847,19 +853,16 @@ fn maximal_action_context_constants_are_the_measured_worst_case() {
     );
 }
 
-/// Check actual signed X.509 frames across the request's compact-length transition
-/// and both sides of the maximum signer cap a default-sized action can reserve.
+/// Check signed X.509 frames across witness prefix boundaries and both
+/// sides of the maximum signer cap a default-sized action can reserve.
 #[test]
 fn signed_x509_mldsa87_covers_compact_prefix_and_policy_boundaries() {
     let limits = PrivacyConsensusLimitsV1::taira_default();
     let envelope = ceiling_x509_envelope(&limits);
     let cap = Parameters::default().transaction().max_tx_bytes();
-    let measure = |count: u64| {
-        let (charged, signed) = multisig_transport_bytes(
-            &envelope,
-            Algorithm::MlDsa87,
-            usize::try_from(count).unwrap(),
-        );
+    let measure = |algorithm, count: u64| {
+        let (charged, signed) =
+            multisig_transport_bytes(&envelope, algorithm, usize::try_from(count).unwrap());
         assert!(charged <= limits.max_action_bytes);
         let bound =
             maximal_action_transaction_bytes(charged, NonZeroU64::new(count).unwrap()).unwrap();
@@ -870,23 +873,17 @@ fn signed_x509_mldsa87_covers_compact_prefix_and_policy_boundaries() {
         charged - limits.max_proof_bytes_per_action
     };
 
-    // The request includes the wallet account. The proof stays at 9 MiB while
-    // the request grows across the two- to three-byte prefix boundary at 16 KiB.
-    let widths = [1, 2, 3, 4].map(|count| {
-        norito::core::len_prefix_len_with_flags(
-            measure(count) as usize,
-            norito::core::default_encode_flags(),
-        )
-    });
-    assert_eq!((widths[0], widths[3]), (2, 3));
-
-    // Even when a concrete request uses less than the statement allowance,
-    // policy must reserve the full action cap for every permitted signer count.
-    for count in [45, 46] {
-        measure(count);
+    // The witness grows across the 16 KiB boundary while the account
+    // commitment in the request stays the same width. ML-DSA-87 admits
+    // at most 50 members, so use ML-DSA for the 65/66 policy boundary.
+    for count in [1, 2, 3, 4, 16, 50] {
+        assert_eq!(measure(Algorithm::MlDsa87, count), 827);
+    }
+    for count in [65, 66] {
+        assert_eq!(measure(Algorithm::MlDsa, count), 827);
         let signers = NonZeroU64::new(count).unwrap();
         let result = validate_privacy_action_context(cap, signers, &limits);
-        if count == 45 {
+        if count == 65 {
             assert_eq!(result, Ok(()));
         } else {
             assert_eq!(
@@ -895,7 +892,7 @@ fn signed_x509_mldsa87_covers_compact_prefix_and_policy_boundaries() {
                     ResourceCoherenceError::PrivacyActionContextExceedsTransaction {
                         max_action_bytes: limits.max_action_bytes,
                         max_signatures: count,
-                        required_transaction_bytes: 10_495_919,
+                        required_transaction_bytes: 10_494_389,
                         max_transaction_bytes: cap.get(),
                     }
                 )

@@ -69,12 +69,8 @@ impl KaigiMediaSession {
         sequence: u64,
     ) -> Result<(Digest, AcknowledgedUsage, Progress)> {
         let roster = view.roster;
-        let observer = identity(&AccountId::new(viewer.clone()))?;
-        let pair = commit(
-            b"ordered-peers",
-            &[&roster.digest, &roster.host_signer, &observer],
-        )?;
-        if pair != self.pair || observer == roster.host_signer {
+        let pair = view.account_pair(view.host_signer(), &AccountId::new(viewer.clone()))?;
+        if pair != self.pair {
             return Err(KaigiMediaError::Membership);
         }
         let m = &roster.meter;

@@ -6,7 +6,7 @@ import { KotodamaQuantity } from "../src/numericV1.js";
 
 const sponsor = {
   payer: "sponsor",
-  programId: "sorauﾛ1P5ﾁXEｴﾕGjgﾕﾚﾎﾕｸﾁEtﾀ3ﾂｺ2gALｺﾒefﾍ8DLgｾoCVGUYHS5/wallet",
+  programId: "soraQｹnﾒﾏﾏﾉDm5ﾇ5ﾎｱ8E2vﾄkﾜ7LﾅｻpXﾎBﾄｲt8ヰ2s3LfcｺﾘmtKz9ﾏｴoFﾀｻﾉﾅRK7ﾍPS9FST/wallet",
   chargeLimits: [],
   programRevision: 1,
   gasLimit: 1,

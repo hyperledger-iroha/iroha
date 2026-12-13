@@ -246,7 +246,7 @@ fn penalty_action_original_partial_refusal_retains_exact_prefix_pool_and_retry()
         .unwrap();
     let error = pending.prepare(&input).unwrap_err();
     let Error::Buffer(ChargedBufferError::Admission(first)) = error else {
-        panic!("actual original account backing must refuse: {error:?}")
+        panic!("the amount's original backing must refuse: {error:?}")
     };
     assert!(
         matches!(&first,AllocationRefusal::Capacity{requested_bytes,reserved_bytes,limit_bytes,..} if *requested_bytes>0&&*reserved_bytes==pool.limit_bytes()&&*limit_bytes==pool.limit_bytes())
@@ -256,7 +256,8 @@ fn penalty_action_original_partial_refusal_retains_exact_prefix_pool_and_retry()
         &original.as_slice()[..1]
     );
     assert!(pending.current.peer.is_some());
-    assert!(pending.current.account.complete.is_none());
+    // The validator account precedes the amount and is decoded.
+    assert_eq!(pending.current.account.as_ref(), Some(&slash.validator));
     assert!(pending.current.quantity.is_none());
     let values = pending.values.as_ref().unwrap().as_slice().as_ptr();
     let custody = pending.custody.as_ref().unwrap().as_slice().as_ptr();
@@ -272,7 +273,7 @@ fn penalty_action_original_partial_refusal_retains_exact_prefix_pool_and_retry()
         .as_ptr();
     let repeat = pending.prepare(&input).unwrap_err();
     let Error::Buffer(ChargedBufferError::Admission(repeat)) = repeat else {
-        panic!("same original account backing must refuse: {repeat:?}")
+        panic!("the same original backing must refuse: {repeat:?}")
     };
     assert_eq!(
         repeat, first,

@@ -185,13 +185,8 @@ fn action_graph_retains_exact_layouts_pointers_and_original_pool_through_moves()
     // while the move allocates nothing, proves no magnitude is reconstructed.
     // Native-digit addresses themselves remain private to the primitives owner.
     let quantity = std::ptr::from_ref(&slash.amount);
-    let account_key = slash
-        .validator
-        .expect_single_signatory()
-        .borrowed_parts()
-        .unwrap()
-        .1
-        .as_ptr();
+    // The validator is a 50-byte ID inline in the action: the moved vector carries it.
+    let validator = slash.validator.clone();
     let mut moved = None;
     assert_eq!(allocations_during(|| moved = Some(graph)), 0);
     let moved = moved.unwrap();
@@ -210,16 +205,7 @@ fn action_graph_retains_exact_layouts_pointers_and_original_pool_through_moves()
         key
     );
     assert_eq!(std::ptr::from_ref(&slash.amount), quantity);
-    assert_eq!(
-        slash
-            .validator
-            .expect_single_signatory()
-            .borrowed_parts()
-            .unwrap()
-            .1
-            .as_ptr(),
-        account_key
-    );
+    assert_eq!(slash.validator, validator);
     assert_eq!(&slash.amount, &amount);
     drop(moved);
     assert_eq!(pool.reserved_bytes(), 0);

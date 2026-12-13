@@ -216,7 +216,7 @@ mod tests {
             assert!(!altered.ready(), "bound {index} must fail closed");
         }
         let ordinary_defaults = ExecutionTransportLimits {
-            connect_frame: 64_000,
+            connect_frame: iroha_config::parameters::defaults::connect::FRAME_MAX_BYTES as u64,
             connect_buffer: 262_144,
             connect_p2p: 131_072,
             transaction_gossip: 262_144,

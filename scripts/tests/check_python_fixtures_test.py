@@ -10,7 +10,7 @@ from pathlib import Path
 import pytest
 
 import check_python_fixtures as MODULE
-from norito_fixture_builders import canonical_frame
+from norito_fixture_builders import canonical_frame, signed_transaction
 from norito_fixture_frame import (
     SIGNED_TRANSACTION_SCHEMA,
     TRANSACTION_PAYLOAD_SCHEMA,
@@ -127,11 +127,6 @@ def test_cli_reports_all_mirror_differences_in_order(
         "[error] content mismatches:",
         f"    {manifest} (source={source / manifest}, target={target / manifest})",
     ]
-
-
-def _field(payload: bytes) -> bytes:
-    assert len(payload) < 128
-    return bytes((len(payload),)) + payload
 
 
 def _payload_descriptor(
@@ -281,7 +276,7 @@ def test_manifest_frame_guard_hashes_the_complete_frame_and_rejects_bare(
 ) -> None:
     payload_bare = b"payload"
     payload_frame = canonical_frame(payload_bare, TRANSACTION_PAYLOAD_SCHEMA)
-    signed_bare = _field(b"signature") + _field(payload_bare) + _field(b"")
+    signed_bare = signed_transaction(payload_bare)
     signed_frame = canonical_frame(signed_bare, SIGNED_TRANSACTION_SCHEMA)
     digest = bytearray(hashlib.blake2b(payload_frame, digest_size=32).digest())
     digest[-1] |= 1
@@ -326,7 +321,7 @@ def test_manifest_frame_guard_checks_signed_hash_and_embedded_payload(
 ) -> None:
     payload_bare = b"payload"
     payload_frame = canonical_frame(payload_bare, TRANSACTION_PAYLOAD_SCHEMA)
-    signed_bare = _field(b"signature") + _field(payload_bare) + _field(b"")
+    signed_bare = signed_transaction(payload_bare)
     signed_frame = canonical_frame(signed_bare, SIGNED_TRANSACTION_SCHEMA)
     entry = {
         "name": "fixture",
@@ -345,7 +340,7 @@ def test_manifest_frame_guard_checks_signed_hash_and_embedded_payload(
         MODULE.validate_canonical_frames(manifest)
 
     other_payload = b"other"
-    other_signed = _field(b"signature") + _field(other_payload) + _field(b"")
+    other_signed = signed_transaction(other_payload)
     entry["signed_base64"] = base64.b64encode(
         canonical_frame(other_signed, SIGNED_TRANSACTION_SCHEMA)
     ).decode("ascii")

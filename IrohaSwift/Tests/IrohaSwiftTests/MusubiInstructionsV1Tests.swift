@@ -156,6 +156,7 @@ final class MusubiInstructionsV1Tests: XCTestCase {
 
         let payload = try signedReader.readCompactField()
         XCTAssertEqual(try signedReader.readCompactField(), Data([0]))
+        try XCTAssertBoundSingleKeyWitness(try signedReader.readCompactField(), payload: payload)
         XCTAssertEqual(signedReader.remaining(), 0)
         var payloadReader = CanonicalNoritoReader(data: payload)
         var payloadFields: [Data] = []
@@ -579,7 +580,7 @@ final class MusubiInstructionsV1Tests: XCTestCase {
         )
     }
 
-    func testRecoveryRejectsNoncanonicalMultisigOwnersBeforeEncoding() throws {
+    func testRecoveryOwnersFollowAccountIdByteOrder() throws {
         let fixture = try loadFixture()
         let cases = try XCTUnwrap(fixture["cases"] as? [[String: Any]])
         let recoverCase = try XCTUnwrap(
@@ -588,45 +589,32 @@ final class MusubiInstructionsV1Tests: XCTestCase {
         let semantic = try fixtureObject(recoverCase["semantic"])
         let decision = try governanceDecision(semantic["decision"])
         let package = try packageID(semantic["package"])
-        let sortedBytes = try XCTUnwrap(
-            Data(
-                hexString:
-                    "0a010100020002" +
-                    "01000100205c9c6df261c9cb840475776aaefcd944b405328fab28f9b3a95ef40490d3de84" +
-                    "0100020020d04ab232742bb4ab3a1368bd4615e4e6d0224ab71a016baf8520a332c9778737"
+        // AccountId order is the order of the 50 ID bytes, whatever key or policy they commit to.
+        let ids = try [UInt8(0x11), 0x22].map { seed in
+            try AccountAddress.fromAdmittedKey(
+                try Keypair(privateKeyBytes: Data(repeating: seed, count: 32)).publicKey,
+                algorithm: "ed25519"
             )
-        )
-        let reversedBytes = try XCTUnwrap(
-            Data(
-                hexString:
-                    "0a010100020002" +
-                    "0100020020d04ab232742bb4ab3a1368bd4615e4e6d0224ab71a016baf8520a332c9778737" +
-                    "01000100205c9c6df261c9cb840475776aaefcd944b405328fab28f9b3a95ef40490d3de84"
-            )
-        )
-        let sortedOwner = try AccountAddress.fromCanonicalBytes(sortedBytes)
-            .toI105(networkPrefix: 753)
-        XCTAssertThrowsError(try AccountAddress.fromCanonicalBytes(reversedBytes)) { error in
-            guard case AccountAddressError.invalidMultisigPolicy = error else {
-                return XCTFail("Expected canonical multisig key ordering rejection, got \(error)")
-            }
-        }
+        }.sorted { $0.idBytes < $1.idBytes }
+        let owners = try ids.map { try $0.toI105(networkPrefix: 753) }
 
         let sorted = try RecoverMusubiPackageV1(
             decision: decision,
             package: package,
-            owners: [sortedOwner],
+            owners: owners,
             expectedGovernanceRevision: 1
         )
         XCTAssertFalse(try sorted.barePayload().isEmpty)
-        XCTAssertThrowsError(
-            try RecoverMusubiPackageV1(
-                decision: decision,
-                package: package,
-                owners: [sortedOwner, sortedOwner],
-                expectedGovernanceRevision: 1
+        for invalid in [Array(owners.reversed()), [owners[0], owners[0]]] {
+            XCTAssertThrowsError(
+                try RecoverMusubiPackageV1(
+                    decision: decision,
+                    package: package,
+                    owners: invalid,
+                    expectedGovernanceRevision: 1
+                )
             )
-        )
+        }
     }
 
     func testPinOutboxAdvanceRejectsInvalidLineageAndAuthority() throws {
@@ -798,31 +786,32 @@ final class MusubiInstructionsV1Tests: XCTestCase {
         }
     }
 
-    func testPinOutboxCheckCapsCompleteFrameWithIndividuallyValidAuthority() throws {
+    func testPinOutboxCheckFrameFitsItsBoundForTheLargestPolicy() throws {
         let keys = try (1...64).map { index in
             try Keypair(privateKeyBytes: Data(repeating: UInt8(index), count: 32)).publicKey
         }.sorted { $0.lexicographicallyPrecedes($1) }
-        // Canonical V1 account address: multisig header, threshold one, 64 sorted Ed25519 keys.
-        var canonical = Data([0x0a, 1, 1, 0, 1, 0, 64])
-        for key in keys {
-            canonical.append(contentsOf: [1, 0, 1, 0, 32])
-            canonical.append(key)
-        }
-        let authority = try AccountAddress.fromCanonicalBytes(canonical).toI105(networkPrefix: 753)
+        // A 64-member multisig authority is still one 50-byte AccountId
+        // (`specs/account_id_commitment.md` section 2.3), so the complete frame stays far below
+        // its bound; the bound check remains for the Rust-mirrored layout.
+        let authority = try AccountIdBytes.multisig(
+            version: 1,
+            threshold: 1,
+            members: keys.map { AccountIdCommitmentMember(algorithm: "ed25519", publicKey: $0, weight: 1) }
+        ).toI105(chainDiscriminant: 753)
         let digest = [UInt8](repeating: 3, count: 32)
         let row = try MusubiPinOutboxHighWaterV1(
             networkID: TestNetworkIds.canonical, pinAuthority: authority, sessionID: digest,
             revision: 1, inventoryDigest: digest, recordedAtHeight: 1, transactionHash: digest
         )
         let floor = try MusubiPinOutboxCheckFloorV1(height: 1, blockHash: digest, contextID: digest)
-        XCTAssertThrowsError(try CheckMusubiPinOutboxV1(
+        let check = try CheckMusubiPinOutboxV1(
             networkID: TestNetworkIds.canonical, pinAuthority: authority, sessionID: digest,
             inventoryDigest: digest, challenge: digest, floor: floor, expected: .present(row)
-        )) { error in
-            XCTAssertEqual(error as? MusubiV1Error, .invalidValue(
-                "Musubi pin-outbox Check frame exceeds its bound."
-            ))
-        }
+        )
+        XCTAssertLessThanOrEqual(
+            try check.transactionInstructionFrame().framedPayload.count,
+            CheckMusubiPinOutboxV1.maximumFrameBytes
+        )
     }
 
     private func instruction(
@@ -1320,7 +1309,7 @@ final class MusubiInstructionsV1Tests: XCTestCase {
         _ raw: Any
     ) throws -> MusubiProviderBundleVerificationAttestationV1 {
         let attestation = try fixtureObject(raw)
-        try requireKeys(attestation, ["payload", "approvals"])
+        try requireKeys(attestation, ["payload", "approvals", "signer_policy"])
         let payload = try fixtureObject(attestation["payload"])
         try requireKeys(payload, ["version", "binding"])
         let binding = try providerBinding(payload["binding"])
@@ -1329,7 +1318,28 @@ final class MusubiInstructionsV1Tests: XCTestCase {
                 version: try XCTUnwrap(UInt8(exactly: fixtureUInt64(payload, "version"))),
                 binding: binding
             ),
-            approvals: fixtureArray(attestation["approvals"]).map(controllerApproval)
+            approvals: fixtureArray(attestation["approvals"]).map(controllerApproval),
+            signerPolicy: signerPolicy(attestation["signer_policy"])
+        )
+    }
+
+    /// A record's `signer_policy`: JSON `null` for a single-key signer, else the Rust
+    /// `MultisigPolicy` object (`specs/account_id_commitment.md` section 6.2).
+    private func signerPolicy(_ raw: Any?) throws -> MusubiSignerPolicyV1? {
+        if raw is NSNull { return nil }
+        let policy = try fixtureObject(raw)
+        try requireKeys(policy, ["version", "threshold", "members"])
+        XCTAssertEqual(try fixtureUInt64(policy, "version"), 1)
+        return try MusubiSignerPolicyV1(
+            threshold: XCTUnwrap(UInt16(exactly: fixtureUInt64(policy, "threshold"))),
+            members: fixtureArray(policy["members"]).map { raw in
+                let member = try fixtureObject(raw)
+                try requireKeys(member, ["public_key", "weight"])
+                return try MusubiSignerPolicyMemberV1(
+                    publicKey: XCTUnwrap(member["public_key"] as? String),
+                    weight: XCTUnwrap(UInt16(exactly: fixtureUInt64(member, "weight")))
+                )
+            }
         )
     }
 
@@ -1540,7 +1550,7 @@ final class MusubiInstructionsV1Tests: XCTestCase {
 
     private func namespaceDelegation(_ raw: Any?) throws -> MusubiNamespaceDelegationV1 {
         let delegation = try fixtureObject(raw)
-        try requireKeys(delegation, ["payload", "approvals"])
+        try requireKeys(delegation, ["payload", "approvals", "signer_policy"])
         let payload = try fixtureObject(delegation["payload"])
         try requireKeys(
             payload,
@@ -1558,7 +1568,8 @@ final class MusubiInstructionsV1Tests: XCTestCase {
                 delegate: XCTUnwrap(payload["delegate"] as? String),
                 expiresAtHeight: fixtureUInt64(payload, "expires_at_height")
             ),
-            approvals: fixtureArray(delegation["approvals"]).map(controllerApproval)
+            approvals: fixtureArray(delegation["approvals"]).map(controllerApproval),
+            signerPolicy: signerPolicy(delegation["signer_policy"])
         )
     }
 

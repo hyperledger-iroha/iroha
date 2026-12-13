@@ -502,6 +502,9 @@ Regenerate them with `cargo test --locked -p iroha --lib write_native_payment_sd
 The same authenticated 250,000-unit original starts two alternative histories.
 One returns the entire principal, the other returns 150,000 and 100,000 units
 under distinct part numbers. Each carrier burns one unit in the fixture.
+The fee schedule meters the canonical payload frame plus the encoded authority
+witness. JavaScript decodes the two I105 literals into account commitments and
+checks their Norito bytes against both directions of each transfer.
 The vectors retain canonical Norito intent, receipt, fee and identity frames
 for SDK parity. Run `node --test javascript/iroha_js/test/nativePaymentVectors.test.js`
 to check them against the JavaScript SDK. The synthetic execution outputs

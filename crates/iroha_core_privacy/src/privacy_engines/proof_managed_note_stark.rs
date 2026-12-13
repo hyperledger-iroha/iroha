@@ -1609,47 +1609,49 @@ fn evaluate_base_coefficients_with_powers_v1(coefficients: &[F], powers: &[E]) -
     value.add_products(powers, coefficients);
     value.finish()
 }
-/// Evaluate the committed masked column polynomials at both DEEP points.
+/// Open both trace groups at z and zh using the same public powers.
+/// The two groups have the same mask length and native domain. Their output order
+/// is part of the transcript even if auxiliary columns finish first.
 fn evaluate_masked_coefficients_at_deep_v1(
-    coefficients: &[Vec<F>],
+    base: &[Vec<F>],
+    aux: &[Vec<F>],
     trace_log2: u8,
     point: E,
-) -> Result<(Vec<E>, Vec<E>), ProofManagedNoteStarkErrorV1> {
-    let length = coefficients
+) -> Result<[(Vec<E>, Vec<E>); 2], ProofManagedNoteStarkErrorV1> {
+    let length = base
         .first()
         .map(Vec::len)
         .ok_or(ProofManagedNoteStarkErrorV1::InvalidTrace)?;
-    if coefficients.iter().any(|column| column.len() != length) {
+    if length == 0 || aux.is_empty() || base.iter().chain(aux).any(|column| column.len() != length)
+    {
         return Err(ProofManagedNoteStarkErrorV1::InvalidTrace);
     }
     let native_root = goldilocks_primitive_root_v1(trace_log2).map_err(map_transparent_error_v1)?;
-    // Both points are public. One shared power table per point turns every Horner chain into an
-    // exact dot product that reduces once per extension coefficient.
-    let powers = [
-        fp4_powers_v1(point, length)?,
-        fp4_powers_v1(point.mul_base(native_root), length)?,
-    ];
-    let evaluations = coefficients
-        .par_iter()
-        .map(|column| {
-            (
-                evaluate_base_coefficients_with_powers_v1(column, &powers[0]),
-                evaluate_base_coefficients_with_powers_v1(column, &powers[1]),
-            )
-        })
-        .collect::<Vec<_>>();
-    let mut current = Vec::new();
-    let mut next = Vec::new();
-    current
-        .try_reserve_exact(evaluations.len())
-        .map_err(|_| ProofManagedNoteStarkErrorV1::Resource)?;
-    next.try_reserve_exact(evaluations.len())
-        .map_err(|_| ProofManagedNoteStarkErrorV1::Resource)?;
-    for (current_value, next_value) in evaluations {
-        current.push(current_value);
-        next.push(next_value);
-    }
-    Ok((current, next))
+    let (current, next) = rayon::join(
+        || fp4_powers_v1(point, length),
+        || fp4_powers_v1(point.mul_base(native_root), length),
+    );
+    let powers = [current?, next?];
+    let open = |columns: &[Vec<F>]| -> Result<_, ProofManagedNoteStarkErrorV1> {
+        let mut current = Vec::new();
+        let mut next = Vec::new();
+        for output in [&mut current, &mut next] {
+            output
+                .try_reserve_exact(columns.len())
+                .map_err(|_| ProofManagedNoteStarkErrorV1::Resource)?;
+            output.resize(columns.len(), E::ZERO);
+        }
+        columns
+            .par_iter()
+            .zip(current.par_iter_mut().zip(next.par_iter_mut()))
+            .for_each(|(column, (at_z, at_zh))| {
+                *at_z = evaluate_base_coefficients_with_powers_v1(column, &powers[0]);
+                *at_zh = evaluate_base_coefficients_with_powers_v1(column, &powers[1]);
+            });
+        Ok((current, next))
+    };
+    let (base, aux) = rayon::join(|| open(base), || open(aux));
+    Ok([base?, aux?])
 }
 fn new_note_transcript_v1(
     prepared: &PreparedNoteProfileV1,
@@ -2589,16 +2591,13 @@ fn prove_note_stark_v1<A: ProofManagedNoteStarkAdapterV1, R: TryRng>(
             &prepared.layout,
         )
         .map_err(map_aggregate_error_v1)?;
-        let (base_current, base_next) = evaluate_masked_coefficients_at_deep_v1(
-            &base_coefficients,
-            prepared.trace_log2,
-            deep_point,
-        )?;
-        let (aux_current, aux_next) = evaluate_masked_coefficients_at_deep_v1(
-            &aux_coefficients,
-            prepared.trace_log2,
-            deep_point,
-        )?;
+        let [(base_current, base_next), (aux_current, aux_next)] =
+            evaluate_masked_coefficients_at_deep_v1(
+                &base_coefficients,
+                &aux_coefficients,
+                prepared.trace_log2,
+                deep_point,
+            )?;
         let deep = aggregate::AggregateDeepProofV1 {
             trace_groups: vec![aggregate::AggregateDeepTraceGroupOpeningV1 {
                 base_current: base_current
@@ -4034,7 +4033,8 @@ mod tests {
                         .expect("masked LDE columns");
                     let fixed = fixed_lde_columns_v1(&columns, 3, 10).expect("fixed LDE columns");
                     let deep = evaluate_masked_coefficients_at_deep_v1(
-                        &coefficients,
+                        &coefficients[..1],
+                        &coefficients[1..],
                         3,
                         E::from_base(F(19)),
                     )
@@ -5038,6 +5038,23 @@ mod tests {
         }
     }
     #[test]
+    fn shared_deep_powers_reject_empty_and_mismatched_trace_columns() {
+        let base = [vec![F(1), F(2)]];
+        let short = [vec![F(3)]];
+        let empty: &[Vec<F>] = &[];
+        for (left, right) in [
+            (base.as_slice(), short.as_slice()),
+            (empty, &base),
+            (&base, empty),
+        ] {
+            assert!(matches!(
+                evaluate_masked_coefficients_at_deep_v1(left, right, 3, E::from_base(F(19))),
+                Err(ProofManagedNoteStarkErrorV1::InvalidTrace)
+            ));
+        }
+    }
+
+    #[test]
     fn retained_masked_coefficients_match_materialized_lde_at_both_deep_points() {
         // Match the valid, bounded differential geometry used immediately
         // above to check the retained coefficients against both materialized openings.
@@ -5077,9 +5094,13 @@ mod tests {
             aggregate::deep_point_is_admissible_v1(deep_point, parameters, &layout)
                 .expect("DEEP admissibility")
         );
-        let (current, next) =
-            evaluate_masked_coefficients_at_deep_v1(&coefficients, trace_log2, deep_point)
-                .expect("retained masked coefficients");
+        let openings = evaluate_masked_coefficients_at_deep_v1(
+            &coefficients[..1],
+            &coefficients[1..],
+            trace_log2,
+            deep_point,
+        )
+        .expect("retained masked coefficients");
         let native_root = goldilocks_primitive_root_v1(trace_log2).expect("native root");
         let next_point = deep_point.mul_base(native_root);
         for (column_index, codeword) in lde.iter().enumerate() {
@@ -5089,8 +5110,8 @@ mod tests {
                 &[deep_point, next_point],
             )
             .expect("materialized LDE interpolation");
-            assert_eq!(current[column_index], materialized[0]);
-            assert_eq!(next[column_index], materialized[1]);
+            assert_eq!(openings[column_index].0, [materialized[0]]);
+            assert_eq!(openings[column_index].1, [materialized[1]]);
         }
     }
     // Frozen pre-optimization row-matrix algorithm, kept only as an equivalence oracle.

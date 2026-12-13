@@ -166,7 +166,7 @@ class PublicContractSchemaTests(unittest.TestCase):
         operation = self.spec['paths']['/v1/contracts/call']['post']
         self.assertEqual(operation['responses']['200']['content']['application/json']['schema']['$ref'], '#/components/schemas/ContractCallResponse')
         self.assertEqual(operation['x-iroha-route-auth']['authentication'], 'canonical_account_signature')
-        self.assertEqual(set(operation['security'][0]), {'IrohaCanonicalAccount', 'IrohaCanonicalNonce', 'IrohaCanonicalSignature', 'IrohaCanonicalTimestampMs'})
+        self.assertEqual(set(operation['security'][0]), {'IrohaCanonicalAccount', 'IrohaCanonicalNonce', 'IrohaCanonicalPublicKey', 'IrohaCanonicalSignature', 'IrohaCanonicalTimestampMs'})
         for phrase in ['Ordinary admission', 'one actual resolved route', 'never re-quoted',
                        'durable single-route queue admission', 'Applied finality',
                        'multi-route work is rejected before any durable pending promise']:

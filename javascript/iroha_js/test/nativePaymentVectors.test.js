@@ -4,12 +4,13 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
 
+import { AccountIdBytes } from "../src/accountIdCommitment.js";
 import { blake2b256 } from "../src/blake2b.js";
 import { canonicalHashLiteral } from "../src/instructionBuilderPrimitives.js";
 import { encodeAssetDefinitionIdNoritoValue, encodeQuantityNoritoValue } from "../src/norito.js";
 import {
   COMPACT_LEN_FLAG, decodeMetadataValue, decodeStructFields,
-  encodeNameValue, encodeNoritoEnumTag, encodeNoritoField, encodeNoritoVec,
+  encodeNameValue, encodeNoritoByteVec, encodeNoritoEnumTag, encodeNoritoField, encodeNoritoVec,
   encodeTupleValue, u64ToLittleEndianBuffer, validateNoritoFrame, withNoritoWireLayout,
 } from "../src/noritoValueCodecs.js";
 
@@ -20,6 +21,13 @@ const { payment, full_return: full, partial_returns: parts } = vectors;
 const bytes = (hex) => Buffer.from(hex, "hex");
 const quantity = (value) => Buffer.from(encodeQuantityNoritoValue(value));
 const asset = (id) => Buffer.from(encodeAssetDefinitionIdNoritoValue(id));
+
+function account(literal) {
+  const sora = 0x02f1;
+  const id = AccountIdBytes.fromI105ForDiscriminant(literal, sora);
+  assert.equal(id.toI105(sora), literal);
+  return encodeNoritoByteVec(id.bytes);
+}
 
 function hash(domain, frame) {
   const digest = Buffer.from(blake2b256(Buffer.concat([Buffer.from(domain), frame])));
@@ -81,9 +89,9 @@ test("native payment, paid full return and split return share the original signe
   withNoritoWireLayout("current", () => {
     assert.equal(vectors.version, 1);
     assert.equal(payment.quantity, "250000");
-    // Join exact Norito identities, without interpreting or re-rendering address strings.
-    const payer = receiptFields(payment).authority;
-    const receiver = receiptFields(full.effect).authority;
+    // Derive both authorities from the independently decoded account commitments.
+    const payer = account(payment.source);
+    const receiver = account(payment.recipient);
     assert.notDeepEqual(payer, receiver);
     const original = checkEffect(payment, 2, payer, receiver);
     assert.deepEqual(decodeMetadataValue(original.metadata, "payment metadata"), {

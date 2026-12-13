@@ -373,6 +373,7 @@ EXPECTED_TEST_INVENTORY = (
     (('#[test]',), 'soracloud_uploaded_model_finalize_rejects_malformed_identifiers'),
     (('#[test]',), 'soracloud_uploaded_model_finalize_rejects_duplicate_release_across_model_names'),
     (('#[test]',), 'soracloud_uploaded_model_finalize_rejects_pin_metadata_changed_after_register'),
+    (('#[test]',), 'single_signatory_key_reads_the_record_and_refuses_a_missing_one'),
 )
 
 REQUIRED_HELPER_TOKENS = (

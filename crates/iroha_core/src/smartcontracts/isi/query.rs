@@ -67,9 +67,10 @@ pub use singular_memory::SingularQueryOutputLimits;
 pub(crate) use singular_memory::encode_singular_query_source_for_test;
 pub(crate) use singular_memory::{
     BorrowedSingularOption, BorrowedSingularStruct, SingularQueryCurrentAllocation,
-    SingularQueryRetainedVec, SingularQueryVecBuilder, own_singular_query_serialized_source,
-    own_singular_query_struct, own_singular_query_value, own_singular_query_values,
-    singular_query_decode_limits, singular_query_frame_limit, singular_query_limits_active,
+    SingularQueryRetainedVec, SingularQueryVecBuilder, decode_singular_query_json,
+    own_singular_query_serialized_source, own_singular_query_struct, own_singular_query_value,
+    own_singular_query_values, singular_query_decode_limits, singular_query_frame_limit,
+    singular_query_limits_active,
 };
 use std::{
     cell::Cell,
@@ -782,10 +783,83 @@ impl SortableQueryOutput for iroha_data_model::asset::uid::AssetUidPolicyViewV1 
         bounded_bare_encoded_len(&self.policy.uid, limit)
     }
 }
-type QueryAttemptError = crate::execution_attempt::ExecutionAttemptError<Error>;
+/// Query outcomes before choosing the client or VM projection.
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum QueryAttemptError {
+    /// A completed query rejection.
+    #[error("{0}")]
+    Rejected(#[from] Error),
+    /// A node-local refusal, retaining its owner until projection.
+    #[error("{0}")]
+    Deferred(crate::execution_attempt::ExecutionDeferred),
+    /// A committed row cannot be decoded. Never carry its bytes or diagnostics.
+    #[error("stored query row failed to decode in {table}")]
+    StoredRowDecode {
+        /// Static source name, for node diagnostics only.
+        table: &'static str,
+    },
+}
 
-// Transport projection is used only after leaving consensus execution.
-pub(crate) fn query_transport_error(error: QueryAttemptError) -> Error {
+impl From<crate::execution_attempt::ExecutionAttemptError<Error>> for QueryAttemptError {
+    fn from(error: crate::execution_attempt::ExecutionAttemptError<Error>) -> Self {
+        use crate::execution_attempt::ExecutionAttemptError;
+        match error {
+            ExecutionAttemptError::Rejected(error) => Self::Rejected(error),
+            ExecutionAttemptError::Deferred(owner) => Self::Deferred(owner),
+        }
+    }
+}
+
+impl QueryAttemptError {
+    /// A stored-state fault cannot determine a contract's result on this node.
+    pub(crate) fn into_execution(self) -> crate::execution_attempt::ExecutionAttemptError<Error> {
+        use crate::execution_attempt::ExecutionAttemptError;
+        match self {
+            Self::Rejected(error) => ExecutionAttemptError::Rejected(error),
+            Self::Deferred(owner) => ExecutionAttemptError::Deferred(owner),
+            Self::StoredRowDecode { .. } => ExecutionAttemptError::Deferred(
+                ivm::error::ExecutionDeferral::LocalInvariantViolation.into(),
+            ),
+        }
+    }
+}
+
+/// Keep the observer's original refusal owner. An inner protocol limit is a
+/// completed failure even if its numerical ceiling equals the query's.
+pub(crate) fn stored_decode_error(
+    error: norito::core::DecodeAttemptError,
+    table: &'static str,
+) -> QueryAttemptError {
+    match error.into_local_refusal() {
+        Ok(original) => QueryAttemptError::Deferred(original.into()),
+        Err(_) => QueryAttemptError::StoredRowDecode { table },
+    }
+}
+
+/// At the client boundary only, retain execution errors or report a fixed internal failure.
+pub(crate) fn query_transport_error(
+    error: QueryAttemptError,
+) -> crate::query::snapshot::SnapshotQueryError {
+    use crate::query::snapshot::SnapshotQueryError;
+    match error {
+        QueryAttemptError::Rejected(error) => SnapshotQueryError::Execution(error),
+        QueryAttemptError::Deferred(owner) if owner.decode_refusal().is_some() => {
+            SnapshotQueryError::Execution(Error::CapacityLimit)
+        }
+        QueryAttemptError::Deferred(_) => SnapshotQueryError::Execution(Error::GasBudgetExceeded),
+        QueryAttemptError::StoredRowDecode { table } => {
+            iroha_logger::error!(table, "stored query row failed to decode");
+            SnapshotQueryError::Validation(ValidationFail::InternalError(
+                "stored query row failed to decode".to_owned(),
+            ))
+        }
+    }
+}
+
+/// History reads do not decode the bounded native tables. Keep their narrower contract.
+pub(crate) fn history_transport_error(
+    error: crate::execution_attempt::ExecutionAttemptError<Error>,
+) -> Error {
     match error {
         crate::execution_attempt::ExecutionAttemptError::Rejected(error) => error,
         crate::execution_attempt::ExecutionAttemptError::Deferred(_) => Error::GasBudgetExceeded,
@@ -798,6 +872,36 @@ pub(crate) fn query_transport_error(error: QueryAttemptError) -> Error {
 #[inline(never)]
 fn execute_query_variant<T, E>(execute: impl FnOnce() -> Result<T, E>) -> Result<T, E> {
     execute()
+}
+
+/// Verify the failure at the last typed boundary before Torii maps it to HTTP.
+#[cfg(test)]
+fn assert_stored_row_projection(table: &'static str, read: impl Fn() -> QueryAttemptError) {
+    use crate::query::snapshot::SnapshotQueryError;
+    let invalid = read();
+    assert!(
+        matches!(&invalid, QueryAttemptError::StoredRowDecode { table: name } if *name == table)
+    );
+    assert!(matches!(
+        query_transport_error(invalid),
+        SnapshotQueryError::Validation(ValidationFail::InternalError(message))
+        if message == "stored query row failed to decode"
+    ));
+    let local =
+        norito::core::with_decode_limits_scope(norito::DecodeLimits::new(0, 0, 0, 0, 0), &read);
+    assert!(
+        matches!(&local, QueryAttemptError::Deferred(owner) if owner.decode_refusal().is_some())
+            || matches!(&local, QueryAttemptError::Rejected(Error::CapacityLimit)),
+        "{local:?}"
+    );
+    assert!(matches!(
+        query_transport_error(local),
+        SnapshotQueryError::Execution(Error::CapacityLimit)
+    ));
+    assert!(matches!(
+        read().into_execution(),
+        crate::execution_attempt::ExecutionAttemptError::Deferred(_)
+    ));
 }
 
 trait ExecuteSingularQuery {
@@ -836,6 +940,7 @@ impl ExecuteSingularQuery for SingularQueryBox {
             FindExecutorDataModel,
             FindParameters,
             FindAccountById,
+            FindAccountController,
             FindAccountByAlias,
             FindAliasesByAccountId,
             FindAccountRecoveryPolicyByAlias,
@@ -2415,7 +2520,7 @@ where
     I::Item: HasProjection<SelectorMarker, AtomType = ()> + Send + Sync + 'static,
     QueryOutputBatchBox: From<Vec<I::Item>>,
     Q: ValidQuery<E, Item = I::Item> + Clone + Send + Sync + 'static,
-    E: Into<QueryAttemptError>,
+    E: Into<crate::execution_attempt::ExecutionAttemptError<Error>>,
 {
     let (first_batch, batch_len, has_more) =
         collect_unsorted_bounded_page(iter, selector.clone(), params, limits, 0)?;
@@ -2433,7 +2538,7 @@ where
         let view = state.query_view();
         let iter = ValidQuery::execute(query.clone(), predicate.clone(), &view)
             .map_err(Into::into)
-            .map_err(query_transport_error)?;
+            .map_err(history_transport_error)?;
         let (batch, batch_len, has_more) = collect_unsorted_bounded_page(
             iter,
             selector.clone(),
@@ -3746,7 +3851,10 @@ mod tests {
         let error = request
             .execute_ephemeral(&handle, &state_view, &ALICE_ID)
             .expect_err("trailing escrow payload bytes must fail closed");
-        assert!(matches!(error, Error::Conversion(_)));
+        assert!(matches!(
+            query_transport_error(error),
+            crate::query::snapshot::SnapshotQueryError::Execution(Error::Conversion(_))
+        ));
     }
     #[test]
     fn fresh_client_facade_rejects_bare_continue_before_store_lookup() {
@@ -4133,7 +4241,9 @@ mod tests {
             );
             assert_eq!(
                 crate::execution_attempt::expect_completed_rejection(
-                    (query.execute(&view)).expect_err("completed rejection")
+                    (query.execute(&view))
+                        .expect_err("completed rejection")
+                        .into_execution()
                 ),
                 Error::Find(expected)
             );
@@ -4172,6 +4282,177 @@ mod tests {
             error,
             QueryAttemptError::Rejected(Error::NotFound)
         ));
+    }
+    fn multisig_policy_of(
+        members: impl IntoIterator<Item = KeyPair>,
+        threshold: u16,
+    ) -> iroha_data_model::account::MultisigPolicy {
+        iroha_data_model::account::MultisigPolicy::new(
+            threshold,
+            members
+                .into_iter()
+                .map(|pair| {
+                    iroha_data_model::account::MultisigMember::new(pair.public_key().clone(), 1)
+                        .expect("member")
+                })
+                .collect(),
+        )
+        .expect("policy")
+    }
+    #[test]
+    fn find_account_controller_returns_the_record_and_refuses_without_one() {
+        use iroha_data_model::{
+            account::{AccountController, prelude::Account},
+            query::{account::prelude::FindAccountController, error::FindError},
+        };
+        let policy = multisig_policy_of(
+            [0x51_u8, 0x52].map(|seed| KeyPair::from_seed(vec![seed; 32], Algorithm::Ed25519)),
+            2,
+        );
+        let multisig = AccountId::new_multisig(policy.clone());
+        let world = World::with(
+            [],
+            [
+                Account::new(ALICE_ID.clone()).build(&ALICE_ID),
+                Account::new(multisig.clone()).build(&ALICE_ID),
+            ],
+            [],
+        );
+        let state = State::new_for_testing(
+            world,
+            Kura::blank_kura_for_testing(),
+            LiveQueryStore::start_test(),
+        );
+        let view = state.view();
+        assert_eq!(
+            FindAccountController::new(ALICE_ID.clone())
+                .execute(&view)
+                .expect("single-key record"),
+            AccountController::Single(ALICE_KEYPAIR.public_key().clone())
+        );
+        assert_eq!(
+            FindAccountController::new(multisig.clone())
+                .execute(&view)
+                .expect("multisig record"),
+            AccountController::Multisig(policy)
+        );
+        // No record: an ID that never registered or signed. Nothing is
+        // derived from the ID or defaulted.
+        assert_eq!(
+            FindAccountController::new(BOB_ID.clone())
+                .execute(&view)
+                .expect_err("no record"),
+            Error::Find(FindError::AccountController(BOB_ID.clone()))
+        );
+        // The boxed query routes to the same handler and output variant.
+        let boxed =
+            SingularQueryBox::FindAccountController(FindAccountController::new(ALICE_ID.clone()));
+        let budget = QueryExecutionBudget::from_weighted_limit(u64::MAX, 0, 1);
+        let record = view
+            .world()
+            .account_controller(&ALICE_ID)
+            .expect("stored record");
+        assert_eq!(
+            ordinary_memory::preflight_server_singular_source_materialization(
+                &boxed, &view, budget, false,
+            )
+            .expect("the record is a proven-bounded source"),
+            bounded_bare_encoded_len(record, u64::MAX).expect("record length"),
+        );
+        let absent =
+            SingularQueryBox::FindAccountController(FindAccountController::new(BOB_ID.clone()));
+        assert_eq!(
+            ordinary_memory::preflight_server_singular_source_materialization(
+                &absent, &view, budget, false,
+            )
+            .expect("an absent record charges nothing"),
+            0,
+        );
+    }
+    /// No policy record is longer than its policy bound
+    /// (`MULTISIG_POLICY_MAX_ENCODED_BYTES_V1`, open item 45), which keeps
+    /// every record under the transaction floor. The largest ML-DSA-87 record
+    /// (50 members) materializes under a budget of its own length, and of the
+    /// default transaction cap, and is refused one byte below its length.
+    #[test]
+    fn find_account_controller_admits_the_largest_record_the_policy_bound_allows() {
+        use iroha_data_model::{
+            account::{
+                AccountController, MULTISIG_POLICY_MAX_ENCODED_BYTES_V1, MultisigMember,
+                MultisigPolicy, MultisigPolicyError, prelude::Account,
+            },
+            query::account::prelude::FindAccountController,
+        };
+        let cap = iroha_data_model::parameter::system::TransactionParameters::default()
+            .max_tx_bytes()
+            .get();
+        // ML-DSA-87 members, the largest keys: add members until the policy
+        // bound refuses one more.
+        let members: Vec<MultisigMember> = (0_u32..=50)
+            .map(|index| {
+                let mut seed = vec![0x87; 32];
+                seed[..4].copy_from_slice(&index.to_le_bytes());
+                let pair = KeyPair::from_seed(seed, Algorithm::MlDsa87);
+                MultisigMember::new(pair.public_key().clone(), 1).expect("member")
+            })
+            .collect();
+        let policy_of = |count: usize| MultisigPolicy::new(1, members[..count].to_vec());
+        let count = (1..=members.len())
+            .take_while(|&count| policy_of(count).is_ok())
+            .last()
+            .expect("one member fits");
+        assert_eq!(
+            count, 50,
+            "50 ML-DSA-87 members fit the bound (section 7.1)"
+        );
+        assert!(matches!(
+            policy_of(count + 1),
+            Err(MultisigPolicyError::PolicyTooLarge { max_bytes, .. })
+                if max_bytes == MULTISIG_POLICY_MAX_ENCODED_BYTES_V1
+        ));
+        let policy = policy_of(count).expect("the largest policy");
+        assert!(policy.canonical_encoded_len() <= MULTISIG_POLICY_MAX_ENCODED_BYTES_V1);
+        let controller = AccountController::Multisig(policy.clone());
+        let record_len = bounded_bare_encoded_len(&controller, u64::MAX).expect("record length");
+        assert!(
+            record_len < cap,
+            "{record_len} bytes under the transaction cap {cap}"
+        );
+        let multisig = AccountId::new_multisig(policy);
+        let world = World::with([], [Account::new(multisig.clone()).build(&ALICE_ID)], []);
+        let state = State::new_for_testing(
+            world,
+            Kura::blank_kura_for_testing(),
+            LiveQueryStore::start_test(),
+        );
+        let view = state.view();
+        let query =
+            SingularQueryBox::FindAccountController(FindAccountController::new(multisig.clone()));
+        for budget in [cap, record_len] {
+            assert_eq!(
+                ordinary_memory::preflight_server_singular_source_materialization(
+                    &query,
+                    &view,
+                    QueryExecutionBudget::from_weighted_limit(budget, 0, 1),
+                    false,
+                )
+                .expect("the largest record materializes"),
+                record_len,
+            );
+        }
+        ordinary_memory::preflight_server_singular_source_materialization(
+            &query,
+            &view,
+            QueryExecutionBudget::from_weighted_limit(record_len - 1, 0, 1),
+            false,
+        )
+        .expect_err("one byte below the record refuses before materialization");
+        assert_eq!(
+            FindAccountController::new(multisig)
+                .execute(&view)
+                .expect("record"),
+            controller
+        );
     }
     #[test]
     fn server_singular_preflight_charges_synthesized_account_and_asset_shapes() {
@@ -7516,7 +7797,7 @@ mod tests {
             )
             .expect_err("every original genesis and successor work unit must be charged");
             assert_eq!(
-                crate::execution_attempt::expect_completed_rejection(rejected),
+                crate::execution_attempt::expect_completed_rejection(rejected.into_execution()),
                 Error::GasBudgetExceeded
             );
         }
@@ -7570,7 +7851,7 @@ mod tests {
                 )
                 .expect_err("exact full-history scan must exceed a one-item budget");
             assert_eq!(
-                crate::execution_attempt::expect_completed_rejection(err),
+                crate::execution_attempt::expect_completed_rejection(err.into_execution()),
                 Error::GasBudgetExceeded
             );
         }
@@ -7625,7 +7906,7 @@ mod tests {
                 )
                 .expect_err("eager carrier projection must be precharged before proof work");
             assert_eq!(
-                crate::execution_attempt::expect_completed_rejection(err),
+                crate::execution_attempt::expect_completed_rejection(err.into_execution()),
                 Error::GasBudgetExceeded
             );
             assert_eq!(
@@ -7679,7 +7960,10 @@ mod tests {
                     Some(1),
                 )
                 .expect_err("stored start must enforce its projection budget");
-            assert_eq!(err, Error::GasBudgetExceeded);
+            assert!(matches!(
+                err,
+                QueryAttemptError::Rejected(Error::GasBudgetExceeded)
+            ));
             assert_eq!(
                 crate::smartcontracts::isi::tx::canonical_network_projection_calls_for_test(),
                 0,
@@ -8025,7 +8309,9 @@ mod tests {
         let err = validated
             .execute(&query_handle, &state_view, &ALICE_ID)
             .expect_err("borrowed stored execution cannot safely retain a transaction tail");
-        assert!(matches!(err, Error::Conversion(message) if message.contains("replay-capable")));
+        assert!(
+            matches!(err, QueryAttemptError::Rejected(Error::Conversion(message)) if message.contains("replay-capable"))
+        );
         let terminal_params = QueryParams {
             pagination: Pagination::new(Some(nonzero!(2_u64)), 0),
             ..params
@@ -8099,7 +8385,8 @@ mod tests {
             .execute_ephemeral(&query_handle, &state_view, &ALICE_ID)
             .expect_err("exact query must validate corrupt selected history");
         assert_eq!(
-            err, expected_error,
+            crate::execution_attempt::expect_completed_rejection(err.into_execution()),
+            expected_error,
             "exact history must propagate the complete canonical source refusal"
         );
     }
@@ -8134,7 +8421,10 @@ mod tests {
             let err = validated
                 .execute_ephemeral(&query_handle, &state_view, &ALICE_ID)
                 .expect_err("unsafe sorted prefix must be rejected");
-            assert_eq!(err, Error::GasBudgetExceeded);
+            assert!(matches!(
+                err,
+                QueryAttemptError::Rejected(Error::GasBudgetExceeded)
+            ));
         }
     }
     #[tokio::test]

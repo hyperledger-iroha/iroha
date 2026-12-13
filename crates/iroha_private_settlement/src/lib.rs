@@ -834,7 +834,7 @@ impl OneCallPrivateSettlementOperation {
         verifier: SumeragiFinalityVerifier,
     ) -> std::result::Result<OneCallPrivateSettlementOperation, OneCallPrivateSettlementError> {
         if storage.durability() != WorkflowStorageDurability::Durable
-            || account.authority() != &request.intent().sponsor
+            || account.authority() != request.intent().sponsor()
             || account.network_id() != &request.intent().network_id
             || verifier.initial_epoch().network_id != request.intent().network_id
             || verifier.root_scope() != SumeragiRootScope::Global
