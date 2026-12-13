@@ -3,8 +3,10 @@
 import json
 import logging
 import struct
+import time
 from dataclasses import replace
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 import requests
@@ -18,6 +20,8 @@ from norito.errors import (
 from norito.header import WireLayout
 
 from iroha_python import KotodamaQuantity, LocalSigningContext, ToriiClient
+from iroha_python import client as client_module
+from iroha_python import requests_deadline as owner
 from iroha_python.crypto import NetworkId
 from iroha_python.validator_staking import (
     StakingAssetScopeV1,
@@ -391,12 +395,43 @@ def test_transport_refuses_missing_pin_before_dispatch_and_does_not_retry_transp
         assert len(server["calls"]) == 1 and server["finished"].wait(1)
 
 
-def test_transport_original_operation_deadline_covers_late_headers_and_slow_body():
+def test_transport_original_operation_deadline_covers_late_headers_and_slow_body(monkeypatch):
     request, prepared, _, body = fixture()
-    with observation_server(body, header_delay=0.3, chunk_delay=0.03, chunk_size=1) as server:
-        with pytest.raises(requests.Timeout):
-            client(server["url"], prepared.network_id, timeout=0.7).prepare_public_lane_plan(
-                request, prepared.xor_asset_definition_id
-            )
-        assert len(server["calls"]) == 1 and server["finished"].wait(1)
+    with observation_server(
+        body, header_delay=0.3, chunk_delay=0.03, chunk_size=1, probe_after_first_chunk=True
+    ) as server:
+        timeout = 120
+        torii = client(server["url"], prepared.network_id, timeout=timeout)
+        start = time.monotonic_ns()
+        deadline = start + timeout * 1_000_000_000
+        started = False
+        exchange = owner._exchange
+        dispatches = []
+
+        def checked_exchange(frame, deadline_ns, *args):
+            dispatches.append(deadline_ns)
+            assert dispatches == [deadline]
+            payload = owner._unframe(frame, owner._REQUEST, owner._REQUEST_SCHEMA)
+            assert payload["deadline_ns"] == deadline
+            return exchange(frame, deadline_ns, *args)
+
+        # Control only the parent's clock. After the initial timestamp, give
+        # the real selector 10 ms polls until the server flushes a body prefix.
+        # The isolated worker and server use real time and a real socket.
+        def monotonic_ns():
+            nonlocal started
+            if not started:
+                started = True
+                return start
+            assert time.monotonic_ns() < deadline, "transport stalled"
+            return deadline if server["first_chunk"].is_set() else deadline - 10_000_000
+
+        clock = SimpleNamespace(monotonic_ns=monotonic_ns)
+        monkeypatch.setattr(client_module, "time", clock)
+        monkeypatch.setattr(owner, "time", clock)
+        monkeypatch.setattr(owner, "_exchange", checked_exchange)
+        with pytest.raises(requests.Timeout, match="absolute Requests operation deadline expired"):
+            torii.prepare_public_lane_plan(request, prepared.xor_asset_definition_id)
+        assert dispatches == [deadline]
+        assert server["finished"].wait(30) and len(server["calls"]) == 1
         assert server["peer_closed"] and 0 < server["body_writes"] < len(body)
