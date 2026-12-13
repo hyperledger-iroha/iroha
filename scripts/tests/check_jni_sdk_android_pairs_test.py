@@ -58,18 +58,31 @@ class JniSdkAndroidPairGuardTests(unittest.TestCase):
             GUARD.audit_source(mutated)
 
     def test_multisig_pairs_keep_network_policy_fee_and_signature_binding(self) -> None:
-        for method, old, new in (
-            ("payload", "env,\n            network_id,\n            authority,\n            authority_policy,\n            reporting_account,\n            change,\n            creation_time_ms,",
-             "env,\n            authority,\n            network_id,\n            authority_policy,\n            reporting_account,\n            change,\n            creation_time_ms,"),
-            ("policy", "authority,\n            authority_policy,\n            reporting_account,",
-             "authority_policy,\n            authority,\n            reporting_account,"),
-            ("finalize", "fee_payment_json,\n            signature,", "signature,\n            fee_payment_json,"),
+        for helper in (
+            "java_native_account_read_permission_multisig_payload_hash(",
+            "java_native_finalize_account_read_permission_multisig(",
         ):
-            with self.subTest(method=method):
-                mutated = SOURCE.replace(old, new, 1)
-                self.assertNotEqual(SOURCE, mutated)
-                with self.assertRaisesRegex(GUARD.AuditError, "signature/body contract changed"):
-                    GUARD.audit_source(mutated)
+            prefix, request = SOURCE.split(helper, 1)
+            for field, swapped in (
+                ("network_id", "authority"),
+                ("authority", "authority_policy"),
+                ("authority_policy", "reporting_account"),
+            ):
+                with self.subTest(helper=helper, field=field):
+                    old = f"                {field},"
+                    new = f"                {field}: {swapped},"
+                    mutated = prefix + helper + request.replace(old, new, 1)
+                    self.assertNotEqual(SOURCE, mutated)
+                    with self.assertRaisesRegex(GUARD.AuditError, "signature/body contract changed"):
+                        GUARD.audit_source(mutated)
+        mutated = SOURCE.replace(
+            "fee_payment_json,\n            signature,",
+            "signature,\n            fee_payment_json,",
+            1,
+        )
+        self.assertNotEqual(SOURCE, mutated)
+        with self.assertRaisesRegex(GUARD.AuditError, "signature/body contract changed"):
+            GUARD.audit_source(mutated)
 
     def test_rejects_platform_documentation_drift(self) -> None:
         mutated = SOURCE.replace(

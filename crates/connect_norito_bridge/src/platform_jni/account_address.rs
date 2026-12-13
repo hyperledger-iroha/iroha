@@ -181,17 +181,17 @@ mod tests {
             iroha_crypto::KeyPair::try_from_seed(vec![0x42; 32], iroha_crypto::Algorithm::Ed25519)
                 .expect("Ed25519 seed");
         let (_, key) = pair.public_key().to_bytes();
-        admit_public_key(1, &key).unwrap();
+        admit_public_key(1, key).unwrap();
         assert_eq!(
-            admit_public_key(256, &key).unwrap_err().code(),
+            admit_public_key(256, key).unwrap_err().code(),
             "ERR_UNKNOWN_CURVE"
         );
         assert_eq!(
-            admit_public_key(-1, &key).unwrap_err().code(),
+            admit_public_key(-1, key).unwrap_err().code(),
             "ERR_UNKNOWN_CURVE"
         );
         assert_eq!(
-            admit_public_key(255, &key).unwrap_err().code(),
+            admit_public_key(255, key).unwrap_err().code(),
             "ERR_UNKNOWN_CURVE"
         );
         assert_eq!(

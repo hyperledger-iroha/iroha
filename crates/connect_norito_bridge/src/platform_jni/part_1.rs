@@ -1630,59 +1630,72 @@ pub(super) fn java_byte_array_pair(
     Ok(array.into_raw())
 }
 
-fn java_account_read_permission_args(
-    env: &mut jni::Env<'_>,
-    network_id: &jni::objects::JByteArray<'_>,
-    authority: &jni::objects::JByteArray<'_>,
-    reporting_account: &jni::objects::JByteArray<'_>,
+// Prehash and finalization must read the same authority opening and
+// permission fields. Only finalization receives a detached signature.
+struct JavaAccountReadPermission<'local> {
+    network_id: jni::objects::JByteArray<'local>,
+    authority: jni::objects::JByteArray<'local>,
+    authority_policy: jni::objects::JByteArray<'local>,
+    reporting_account: jni::objects::JByteArray<'local>,
     change: jni::sys::jint,
     creation_time_ms: jni::sys::jlong,
-) -> Result<(String, String, String, u8, u64), String> {
-    let change = u8::try_from(change).map_err(|_| "invalid permission change".to_owned())?;
+}
+
+struct AccountReadPermissionArgs {
+    network: String,
+    source: String,
+    policy: Vec<u8>,
+    reporter: String,
+    change: u8,
+    created: u64,
+}
+
+fn java_account_read_permission_args(
+    env: &mut jni::Env<'_>,
+    request: JavaAccountReadPermission<'_>,
+) -> Result<AccountReadPermissionArgs, String> {
+    let change =
+        u8::try_from(request.change).map_err(|_| "invalid permission change".to_owned())?;
     if change != 1 && change != 2 {
         return Err("permission change must be grant (1) or revoke (2)".to_owned());
     }
-    let creation_time_ms =
-        u64::try_from(creation_time_ms).map_err(|_| "negative creationTimeMs".to_owned())?;
-    let network_id = java_text_array(env, network_id, "networkId")?;
-    let authority = java_text_array(env, authority, "authority")?;
-    let reporting_account = java_text_array(env, reporting_account, "reportingAccount")?;
-    Ok((
-        network_id,
-        authority,
-        reporting_account,
+    let created = u64::try_from(request.creation_time_ms)
+        .map_err(|_| "negative creationTimeMs".to_owned())?;
+    let network = java_text_array(env, &request.network_id, "networkId")?;
+    let source = java_text_array(env, &request.authority, "authority")?;
+    let reporter = java_text_array(env, &request.reporting_account, "reportingAccount")?;
+    let policy = read_java_byte_array_bounded(
+        env,
+        &request.authority_policy,
+        "authorityPolicy",
+        ACCOUNT_READ_PERMISSION_POLICY_MAX_BYTES,
+    )
+    .ok_or_else(|| "invalid authorityPolicy".to_owned())?;
+    Ok(AccountReadPermissionArgs {
+        network,
+        source,
+        policy,
+        reporter,
         change,
-        creation_time_ms,
-    ))
+        created,
+    })
 }
 
-pub(super) fn java_native_account_read_permission_multisig_payload_hash(
+fn java_native_account_read_permission_multisig_payload_hash(
     env: &mut jni::Env<'_>,
-    network_id: jni::objects::JByteArray<'_>,
-    authority: jni::objects::JByteArray<'_>,
-    authority_policy: jni::objects::JByteArray<'_>,
-    reporting_account: jni::objects::JByteArray<'_>,
-    change: jni::sys::jint,
-    creation_time_ms: jni::sys::jlong,
+    request: JavaAccountReadPermission<'_>,
     fee_payment_json: jni::objects::JByteArray<'_>,
 ) -> jni::sys::jbyteArray {
     let result = (|| -> Result<jni::sys::jbyteArray, String> {
-        let (network, source, reporter, change, created) = java_account_read_permission_args(
-            env,
-            &network_id,
-            &authority,
-            &reporting_account,
+        let AccountReadPermissionArgs {
+            network,
+            source,
+            policy,
+            reporter,
             change,
-            creation_time_ms,
-        )?;
+            created,
+        } = java_account_read_permission_args(env, request)?;
         let mut hash = [0_u8; 32];
-        let policy = read_java_byte_array_bounded(
-            env,
-            &authority_policy,
-            "authorityPolicy",
-            ACCOUNT_READ_PERMISSION_POLICY_MAX_BYTES,
-        )
-        .ok_or_else(|| "invalid authorityPolicy".to_owned())?;
         let fee = read_java_byte_array_bounded(env, &fee_payment_json, "feePaymentJson", 4096)
             .ok_or_else(|| "invalid feePaymentJson".to_owned())?;
         let code = unsafe {
@@ -1721,37 +1734,21 @@ pub(super) fn java_native_account_read_permission_multisig_payload_hash(
     }
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "Mirrors the Java native method's signed request arguments."
-)]
-pub(super) fn java_native_finalize_account_read_permission_multisig(
+fn java_native_finalize_account_read_permission_multisig(
     env: &mut jni::Env<'_>,
-    network_id: jni::objects::JByteArray<'_>,
-    authority: jni::objects::JByteArray<'_>,
-    authority_policy: jni::objects::JByteArray<'_>,
-    reporting_account: jni::objects::JByteArray<'_>,
-    change: jni::sys::jint,
-    creation_time_ms: jni::sys::jlong,
+    request: JavaAccountReadPermission<'_>,
     fee_payment_json: jni::objects::JByteArray<'_>,
     signature: jni::objects::JByteArray<'_>,
 ) -> jni::sys::jobjectArray {
     let result = (|| -> Result<jni::sys::jobjectArray, String> {
-        let (network, source, reporter, change, created) = java_account_read_permission_args(
-            env,
-            &network_id,
-            &authority,
-            &reporting_account,
+        let AccountReadPermissionArgs {
+            network,
+            source,
+            policy,
+            reporter,
             change,
-            creation_time_ms,
-        )?;
-        let policy = read_java_byte_array_bounded(
-            env,
-            &authority_policy,
-            "authorityPolicy",
-            ACCOUNT_READ_PERMISSION_POLICY_MAX_BYTES,
-        )
-        .ok_or_else(|| "invalid authorityPolicy".to_owned())?;
+            created,
+        } = java_account_read_permission_args(env, request)?;
         let signature = read_java_byte_array_bounded(env, &signature, "signature", 64)
             .ok_or_else(|| "invalid signature".to_owned())?;
         let fee = read_java_byte_array_bounded(env, &fee_payment_json, "feePaymentJson", 4096)
