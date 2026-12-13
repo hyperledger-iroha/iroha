@@ -35681,7 +35681,7 @@ mod address_metrics_tests {
     }
     routing_test! { current_thread kaigi_sse_accepts_i105_literal
         let telemetry = MaybeTelemetry::for_tests();
-        let literal = "sorauﾛ1NﾗhBUd2BﾂｦﾄiﾔﾆﾂﾇKSﾃaﾘﾒﾓQﾗrﾒoﾘﾅnｳﾘbQｳQJﾆLJ5HSE";
+        let literal = "soraQﾌﾛﾇ5ﾊ1r8LﾋNyZﾎtヰEﾈﾀﾜヰﾍﾚﾜｹｸ3kDNBﾏﾊ3wﾘﾘpﾄﾈﾆBAﾜEbtﾔﾐDTﾗpnｳ3ｴDSWJ6B3";
         let parsed = parse_account_literal(literal, &telemetry, KAIGI_SSE_CONTEXT)
             .expect("i105 literal should parse");
         assert_eq!(parsed.to_string(), literal);
@@ -49569,7 +49569,7 @@ mod pagination_enforcement_tests {
         state::{State, World},
     };
     use std::sync::Arc;
-    const TEST_ACCOUNT: &str = "sorauﾛ1NﾗhBUd2BﾂｦﾄiﾔﾆﾂﾇKSﾃaﾘﾒﾓQﾗrﾒoﾘﾅnｳﾘbQｳQJﾆLJ5HSE";
+    const TEST_ACCOUNT: &str = "soraQﾌﾛﾇ5ﾊ1r8LﾋNyZﾎtヰEﾈﾀﾜヰﾍﾚﾜｹｸ3kDNBﾏﾊ3wﾘﾘpﾄﾈﾆBAﾜEbtﾔﾐDTﾗpnｳ3ｴDSWJ6B3";
     fn test_state() -> Arc<CoreState> {
         Arc::new(State::new_for_testing(
             World::default(),

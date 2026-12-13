@@ -24,7 +24,8 @@ use std::{
     time::Duration,
 };
 use tower::ServiceExt as _;
-const TEST_ACCOUNT_I105: &str = "sorauﾛ1NﾗhBUd2BﾂｦﾄiﾔﾆﾂﾇKSﾃaﾘﾒﾓQﾗrﾒoﾘﾅnｳﾘbQｳQJﾆLJ5HSE";
+const TEST_ACCOUNT_I105: &str =
+    "soraQﾌﾛﾇ5ﾊ1r8LﾋNyZﾎtヰEﾈﾀﾜヰﾍﾚﾜｹｸ3kDNBﾏﾊ3wﾘﾘpﾄﾈﾆBAﾜEbtﾔﾐDTﾗpnｳ3ｴDSWJ6B3";
 const TOOL_LIST_PAGE_LIMIT: usize = 128;
 fn build_router(
     cfg: iroha_config::parameters::actual::Root,

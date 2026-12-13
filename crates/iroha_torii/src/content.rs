@@ -1111,9 +1111,10 @@ mod tests {
             length: 4,
             file_hash: [5; 32],
         };
-        let creator =
-            AccountId::parse_encoded("sorauﾛ1NﾗhBUd2BﾂｦﾄiﾔﾆﾂﾇKSﾃaﾘﾒﾓQﾗrﾒoﾘﾅnｳﾘbQｳQJﾆLJ5HSE")
-                .expect("valid account id");
+        let creator = AccountId::parse_encoded(
+            "soraQﾌﾛﾇ5ﾊ1r8LﾋNyZﾎtヰEﾈﾀﾜヰﾍﾚﾜｹｸ3kDNBﾏﾊ3wﾘﾘpﾄﾈﾆBAﾜEbtﾔﾐDTﾗpnｳ3ｴDSWJ6B3",
+        )
+        .expect("valid account id");
         let bundle = ContentBundleRecord {
             bundle_id: Hash::new(b"bundle"),
             manifest,

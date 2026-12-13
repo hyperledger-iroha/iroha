@@ -2287,7 +2287,7 @@ async fn alias_planner_and_recipient_reads_authenticate_before_parsing() {
 #[tokio::test]
 async fn retail_recipient_lookup_preserves_requested_account_literal_for_bank_lookup() {
     const PK2_RECIPIENT_LOOKUP_ACCOUNT: &str =
-        "sorauﾛ1Nﾅ9XﾂﾜｶPTCﾈﾜ1ﾌｲ3wF4ZxnjAeEﾆｷgYN1ｶﾕｷkAﾔﾋUWP59S";
+        "soraQｹｶNｲUｵ4CFyｹﾐｱ9ｺXﾛﾆヰｽﾄaｸ7ｻoxｽｾﾙﾗgｴYcB8ErxHｺyｦrﾇdrﾗﾇ4VｻsVJﾖvL64BFP";
     const PK2_RECIPIENT_LOOKUP_ALIAS: &str = "bright-brook-5859@ubl.sbp";
     let target = AccountId::parse_encoded(PK2_RECIPIENT_LOOKUP_ACCOUNT)
         .expect("pk2 recipient account fixture must parse");
@@ -3314,7 +3314,7 @@ fn exact_alias_request_dtos_reject_unknown_fields() {
     );
     assert!(
             norito::json::from_slice::<routing::AliasLookupByAccountRequestDto>(
-                r#"{"account_id":"sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV","cursor":"enumerate"}"#
+                r#"{"account_id":"soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ","cursor":"enumerate"}"#
                     .as_bytes(),
             )
             .is_err()
@@ -3408,7 +3408,7 @@ async fn alias_lookup_by_account_output_is_sorted_and_bounded() {
         is_primary: false,
     };
     let response = alias_lookup_by_account_ok(
-        "sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV",
+        "soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ",
         vec![
             item("zeta@universal".to_owned()),
             item("alpha@universal".to_owned()),
@@ -3435,7 +3435,7 @@ async fn alias_lookup_by_account_output_is_sorted_and_bounded() {
         .collect();
     assert!(matches!(
         alias_lookup_by_account_ok(
-            "sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV",
+            "soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ",
             oversized,
             "on_chain"
         ),

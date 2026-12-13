@@ -7,7 +7,8 @@ use crate::tests_runtime_handlers::{
     world_with_account,
 };
 use iroha_config::parameters::actual::ToriiMcpProfile;
-const TEST_ACCOUNT_I105: &str = "sorauﾛ1NﾗhBUd2BﾂｦﾄiﾔﾆﾂﾇKSﾃaﾘﾒﾓQﾗrﾒoﾘﾅnｳﾘbQｳQJﾆLJ5HSE";
+const TEST_ACCOUNT_I105: &str =
+    "soraQﾌﾛﾇ5ﾊ1r8LﾋNyZﾎtヰEﾈﾀﾜヰﾍﾚﾜｹｸ3kDNBﾏﾊ3wﾘﾘpﾄﾈﾆBAﾜEbtﾔﾐDTﾗpnｳ3ｴDSWJ6B3";
 
 fn test_account_header_hex() -> String {
     AccountAddress::parse_encoded(TEST_ACCOUNT_I105, None)
