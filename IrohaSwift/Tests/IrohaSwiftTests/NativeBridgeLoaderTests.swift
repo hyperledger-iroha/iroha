@@ -589,7 +589,7 @@ final class BridgePolicyHintTests: XCTestCase {
 
 #if canImport(Darwin)
 final class BridgeAvailabilitySurfaceTests: XCTestCase {
-    func testTransferEncodingFailsWhenBridgeUnavailable() throws {
+    func testKeypairTransferSignsWithBridgeAvailabilityDisabled() throws {
         let keypair = try Keypair(privateKeyBytes: Data(repeating: 7, count: 32))
         let authority = try AccountId.make(publicKey: keypair.publicKey, algorithm: "ed25519")
         let request = TransferRequest(networkId: TestNetworkIds.canonical,
@@ -604,15 +604,20 @@ final class BridgeAvailabilitySurfaceTests: XCTestCase {
         NoritoNativeBridge.shared.overrideBridgeAvailabilityForTests(false)
         defer { NoritoNativeBridge.shared.overrideBridgeAvailabilityForTests(nil) }
 
-        XCTAssertThrowsError(try SwiftTransactionEncoder.encodeTransfer(transfer: request,
-                                                                        keypair: keypair,
-                                                                        creationTimeMs: 0)) { error in
-            guard case SwiftTransactionEncoderError.nativeBridgeUnavailable = error else {
-                XCTFail("expected nativeBridgeUnavailable, got \(error)")
-                return
-            }
-            XCTAssertTrue(error.localizedDescription.contains("NoritoBridge.xcframework"))
-        }
+        // The availability override leaves the loaded transfer instruction codec in place.
+        // Swift signs the resulting payload and supplies the authority witness.
+        XCTAssertFalse(NoritoNativeBridge.shared.isAvailable)
+        let envelope = try SwiftTransactionEncoder.encodeTransfer(
+            transfer: request, keypair: keypair, creationTimeMs: 1
+        )
+        let inspected = try ToriiCanonicalTransactionDraft.inspectSignedTransaction(
+            envelope.signedTransaction, layout: .compact, context: "keypair transfer"
+        )
+        XCTAssertEqual(inspected.signerPublicKey, keypair.publicKey)
+        XCTAssertTrue(keypair.privateKey.publicKey.isValidSignature(
+            inspected.signature, for: IrohaHash.hash(inspected.transactionPayload)
+        ))
+        XCTAssertCanonicalExternalEntrypointHash(envelope)
     }
 
     func testConnectCodecUnavailableWhenBridgeDisabled() throws {

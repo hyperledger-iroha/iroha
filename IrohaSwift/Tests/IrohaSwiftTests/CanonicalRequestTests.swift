@@ -446,20 +446,26 @@ final class CanonicalRequestTests: XCTestCase {
         }
     }
 
-    func testSigningRejectsNonV1AndInvalidKeyI105Headers() throws {
+    func testSigningRejectsInvalidCommitmentHeadersAndCurve() throws {
         let signingKey = try SigningKey.ed25519(privateKey: Data(repeating: 6, count: 32))
+        // V1 from id_commitment_vectors.json with only the header or curve changed.
+        // Recompute each I105 checksum with scripts/account_id_commitment_vectors.py.
         let malformedAccounts: [(String, AccountAddressError)] = [
             (
-                "sora9vzVｴﾚﾃsﾏEﾐﾎab4MWgzsﾗﾎﾎｾﾄCﾔﾉｱﾖUﾋbﾍｹﾂW9ｹaﾒ3w9TUG68",
+                "sora35gRﾚﾀﾉﾒo2AｸｳVmﾆAAWZ2ﾃｹヰｱWw8ｻZ1ﾅtTｿNRｽﾊｿﾎEBｽ4WﾊMLｷﾋﾄq1SヰｹGHﾅK4QMAY",
                 .invalidHeaderVersion(1)
             ),
             (
-                "sora21DヱnmﾐE9ｷﾂphVﾈ8Jpﾆ39ﾍnﾋBﾘﾛ2ﾖﾗﾅzHﾀTRwdｷLﾂjｼ3EJ9PD",
-                .invalidNormVersion(2)
+                "soracﾑmｶQﾀQﾀzﾏﾎｿX1ﾘCｼｲyeﾃ8ﾔﾀｲXﾂHﾇZﾊNC7hnｱE1ﾊtｴｲjﾍQnRｷgﾓqﾘｷ6ﾏ8KﾍSJ1KFU",
+                .invalidNormVersion(3)
             ),
             (
-                "sora3uｵﾔDｶﾕｽﾘｲfﾃfﾃﾉXヰﾏﾓZｸｵVfﾍbﾄﾊEｼTmｽWfﾂｴYXｸﾛxｺWHHMWJ",
-                .invalidPublicKey
+                "sora2ﾆﾅQ4ｳo8ｳeQｲﾁﾜｹｺmﾌeBvsﾇMｷ3LﾌBﾎmRﾄPyﾌeﾛwｽﾆﾖorｺﾑzhｴSｸKﾎK3UYｺ4S5RTPT3",
+                .unknownAddressClass(3)
+            ),
+            (
+                "soraQﾏﾂﾄ3KｾrﾎDS1D3tﾂDﾓbHpet3ﾜﾃXZyPﾎヱﾆｻsヰZwWaﾂDfKDa4ｲqヰﾔU7ﾗﾁﾖﾋﾗｿL6KLWX",
+                .invalidCurveByte(0)
             ),
         ]
 
