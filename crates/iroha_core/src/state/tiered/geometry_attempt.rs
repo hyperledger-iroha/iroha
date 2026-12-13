@@ -107,6 +107,12 @@ impl Directory {
         })
     }
 
+    fn capture_parent(path: &Path) -> Result<Self> {
+        Ok(Self {
+            native: std::sync::Mutex::new(Some(iroha_fs::DirectoryMutation::open_parent(path)?)),
+        })
+    }
+
     fn original(&self) -> Result<iroha_fs::DirectoryMutation> {
         self.native
             .lock()
@@ -128,10 +134,6 @@ impl Directory {
 // A planned directory has one assignment, performed immediately after its mkdir.
 // Every subsequent operation refers to this same physical custody object.
 type DirectoryRef = Arc<OnceLock<Directory>>;
-
-fn captured_directory(path: &Path) -> Result<DirectoryRef> {
-    Ok(Arc::new(OnceLock::from(Directory::capture(path)?)))
-}
 
 fn directory(reference: &DirectoryRef) -> Result<&Directory> {
     reference.get().ok_or_else(|| {
@@ -674,6 +676,7 @@ impl TieredGeometryAttempt {
 
 #[derive(Default)]
 struct Plan {
+    roots: Vec<RootBinding>,
     original_paths: BTreeMap<PathBuf, Option<DirectoryRef>>,
     paths: BTreeMap<PathBuf, Option<DirectoryRef>>,
     operations: Vec<Operation>,
@@ -681,11 +684,29 @@ struct Plan {
 
 impl Plan {
     fn lookup(&mut self, path: &Path) -> Result<Option<DirectoryRef>> {
+        self.lookup_with(path, Directory::capture)
+    }
+
+    // Existing anchors and parents only participate in child operations and
+    // durability barriers. Kura may independently pin these same ancestors.
+    fn lookup_parent(&mut self, path: &Path) -> Result<Option<DirectoryRef>> {
+        #[cfg(windows)]
+        let capture = Directory::capture_parent;
+        #[cfg(not(windows))]
+        let capture = Directory::capture;
+        self.lookup_with(path, capture)
+    }
+
+    fn lookup_with(
+        &mut self,
+        path: &Path,
+        capture: fn(&Path) -> Result<Directory>,
+    ) -> Result<Option<DirectoryRef>> {
         if let Some(found) = self.paths.get(path) {
             return Ok(found.clone());
         }
         let found = match fs::symlink_metadata(path) {
-            Ok(_) => Some(captured_directory(path)?),
+            Ok(_) => Some(Arc::new(OnceLock::from(capture(path)?))),
             Err(error) if error.kind() == ErrorKind::NotFound => None,
             Err(error) => return Err(error.into()),
         };
@@ -696,7 +717,7 @@ impl Plan {
     }
 
     fn ensure(&mut self, path: &Path) -> Result<DirectoryRef> {
-        if let Some(found) = self.lookup(path)? {
+        if let Some(found) = self.lookup_parent(path)? {
             return Ok(found);
         }
         let parent = self.parent(path)?;
@@ -726,7 +747,7 @@ impl Plan {
 
     fn existing_anchor(&mut self, path: &Path) -> Result<Parent> {
         for ancestor in path.ancestors().skip(1) {
-            if let Some(directory) = self.lookup(ancestor)?
+            if let Some(directory) = self.lookup_parent(ancestor)?
                 && directory_captured(&directory)?
             {
                 return Ok(Parent {
@@ -747,6 +768,17 @@ impl Plan {
         let Some(original) = self.lookup(source)? else {
             return Ok(());
         };
+        // Moving an ancestor would invalidate the retained backend roots on both
+        // resume and rollback. Check before raw storage can start its transition.
+        let resolved = resolve_path(source)?;
+        eyre::ensure!(
+            !self
+                .roots
+                .iter()
+                .any(|root| root.resolved.starts_with(&resolved)),
+            "tiered-state: lane move would displace a configured storage root: {}",
+            source.display()
+        );
         eyre::ensure!(
             self.lookup(target)?.is_none(),
             "tiered-state: lane snapshot rename target already exists: {}",
@@ -863,7 +895,7 @@ impl TieredStateBackend {
             let resolved = resolve_path(configured)?;
             let directory = plan.ensure(&resolved)?;
             let parent = plan.existing_anchor(&resolved)?;
-            attempt.roots.push(RootBinding {
+            plan.roots.push(RootBinding {
                 configured: configured.clone(),
                 resolved,
                 directory,
@@ -920,6 +952,7 @@ impl TieredStateBackend {
                 &lane_snapshot_dir(&lanes_root, current),
             )?;
         }
+        attempt.roots = plan.roots;
         attempt.operations = plan.operations;
         attempt.original_paths = plan.original_paths;
         attempt.final_paths = plan.paths;

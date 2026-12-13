@@ -538,20 +538,20 @@ fn reference_scanning_rejects_symlinked_source_ancestors_before_reading() {
         b"include_str!(\"input.md\");\n",
     );
     workspace.git(&["add", "native-extra"]);
-    fs::rename(
-        workspace.0.join("native-extra/child"),
-        workspace.0.join("retained-test-source"),
-    )
-    .unwrap();
-    symlink(
-        "../retained-test-source",
-        workspace.0.join("native-extra/child"),
-    )
-    .unwrap();
+    let child = workspace.0.join("native-extra/child");
+    let retained = workspace.0.join("retained-test-source");
+    fs::rename(&child, &retained).unwrap();
+    // Windows stores the relative target verbatim. A literal slash can leave
+    // the fixture unreadable before the scanner checks its ancestry.
+    symlink(PathBuf::from("..").join("retained-test-source"), &child).unwrap();
+    assert_eq!(
+        child.canonicalize().unwrap(),
+        retained.canonicalize().unwrap()
+    );
+    let error = snapshot(&workspace.0).unwrap_err();
     assert!(
-        snapshot(&workspace.0)
-            .unwrap_err()
-            .contains("source input traverses a symlink")
+        error.contains("source input traverses a symlink"),
+        "{error}"
     );
 }
 

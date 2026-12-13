@@ -13,9 +13,9 @@ mod account_history_multisig_tests;
 mod account_permissions_tests;
 
 mod account_aliases;
-mod account_fees;
 #[cfg(test)]
 mod account_aliases_tests;
+mod account_fees;
 mod roles;
 pub(crate) mod trigger_completions;
 use account_aliases::AccountAliasJoin;

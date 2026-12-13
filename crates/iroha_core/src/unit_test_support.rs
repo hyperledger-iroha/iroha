@@ -3,6 +3,37 @@
 use iroha_crypto::{Hash, HashOf};
 use iroha_data_model::{NetworkId, block::BlockHeader};
 
+/// Read exactly the observed bytes of a fixture file and check for substitution or growth.
+/// An EOF probe on a zero-length Kura lock would trip Windows mandatory byte-range locking.
+pub(crate) fn read_fixture_extent(
+    path: &std::path::Path,
+    metadata: &iroha_fs::FileMetadata,
+) -> Vec<u8> {
+    use std::io::Read as _;
+
+    assert!(
+        metadata.is_file(),
+        "expected regular file {}",
+        path.display()
+    );
+    let mut original = std::fs::File::open(path).unwrap();
+    let held = iroha_fs::FileMetadata::of(&original).unwrap();
+    assert_eq!(held.identity(), metadata.identity());
+    let mut bytes = vec![0; usize::try_from(held.len()).unwrap()];
+    original
+        .read_exact(&mut bytes)
+        .unwrap_or_else(|error| panic!("snapshot {}: {error}", path.display()));
+    let after = iroha_fs::FileMetadata::of(&original).unwrap();
+    let named = iroha_fs::FileMetadata::symlink_metadata(path).unwrap();
+    for observed in [metadata, &after, &named] {
+        assert_eq!(observed.identity(), held.identity());
+        assert_eq!(observed.links(), held.links());
+        assert_eq!(observed.len(), held.len());
+        assert_eq!(observed.modified().unwrap(), held.modified().unwrap());
+    }
+    bytes
+}
+
 /// The forgery input of `specs/account_id_commitment.md` section 4 for `victim`: the same
 /// payload, so the victim's authority, with the attacker's single-key witness and the attacker's
 /// signature over the payload hash.

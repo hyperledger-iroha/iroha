@@ -7982,6 +7982,8 @@ impl BlockStore {
         }
         let file = std::fs::OpenOptions::new()
             .read(true)
+            // FlushFileBuffers needs write access even when the stage is unchanged.
+            .write(cfg!(windows))
             .open(&path)
             .map_err(|error| Error::IO(error, path.clone()))?;
         let opened = secure_file_metadata::from_file(&file)

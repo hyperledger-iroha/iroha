@@ -1823,6 +1823,8 @@ impl ProviderIngestFinalizedArchiveV1 {
             source,
         })?;
         create_direct_directory(&root)?;
+        // NativeArchive already retains and verifies the complete Windows ancestry.
+        #[cfg(not(windows))]
         verify_absolute_directory_ancestry(&root)?;
         let root_identity = direct_archive_directory_identity(&root).map_err(|source| {
             ProviderIngestFinalizedArchiveErrorV1::Read {
@@ -3387,6 +3389,7 @@ impl ProviderIngestFinalizedArchiveV1 {
                     source,
                 })?;
         }
+        #[cfg(not(windows))]
         verify_absolute_directory_ancestry(&self.root)?;
         verify_archive_directory_identity(&self.root, self.root_identity).map_err(|source| {
             ProviderIngestFinalizedArchiveErrorV1::Read {
@@ -6649,6 +6652,7 @@ fn verify_existing_directory_ancestry(
     }
     Ok(())
 }
+#[cfg(not(windows))]
 fn verify_absolute_directory_ancestry(
     path: &Path,
 ) -> Result<(), ProviderIngestFinalizedArchiveErrorV1> {
@@ -8553,7 +8557,7 @@ mod tests {
         )
         .expect("pre-release state root still forms a self-consistent outer record");
         let bytes = encode_bounded_record(&record, bounds()).expect("encode record fixture");
-        fs::write(&path, &bytes).expect("write record fixture");
+        crate::query::finalized_archive_fs::create_test_artifact(&path, &bytes);
         let mut index = ArchiveIndexV1::default();
         index.by_height.insert(
             (projection.key.network_id, projection.key.height),
@@ -8578,6 +8582,15 @@ mod tests {
     }
     fn archive_root(directory: &tempfile::TempDir) -> PathBuf {
         directory.path().join("provider-ingest-finalized")
+    }
+    #[cfg(windows)]
+    #[test]
+    fn native_finalized_archive_root_ordinary_and_verbatim_drive() {
+        native_archive::assert_drive_spellings(|root| {
+            let archive = ProviderIngestFinalizedArchiveV1::try_open(root, bounds()).unwrap();
+            archive.verify_storage_boundaries().unwrap();
+            archive.root_identity
+        });
     }
     fn retention_fence(
         key: ProviderIngestFinalizedArchiveKeyV1,
@@ -9902,7 +9915,7 @@ mod tests {
         let malicious = root
             .join(RECORDS_DIRECTORY)
             .join(format!("{}{RECORD_FILE_SUFFIX}", "a".repeat(64)));
-        fs::write(&malicious, vec![0xFF; 1024]).expect("write bounded malicious record");
+        crate::query::finalized_archive_fs::create_test_artifact(&malicious, &[0xFF; 1024]);
         let outcome = std::panic::catch_unwind(AssertUnwindSafe(|| {
             ProviderIngestFinalizedArchiveV1::try_open(&root, bounds())
         }));

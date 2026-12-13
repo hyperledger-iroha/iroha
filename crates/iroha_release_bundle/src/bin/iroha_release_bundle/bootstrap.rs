@@ -741,7 +741,7 @@ mod tests {
             // belongs to this actual original native child, not a later builder.
             let mut command = session.cargo.command().unwrap();
             session.configure(&mut command).unwrap();
-            command.args(["--exact", "cli::bootstrap::tests::sealed_publisher_child"]);
+            command.args(["--ignored", "--exact", CONFIGURED_CHILD_TEST]);
             let environment =
                 super::super::environment::BuildEnvironment::configured(&command).unwrap();
             let mut captured = Vec::new();
@@ -753,7 +753,7 @@ mod tests {
             let captured = String::from_utf8(captured).unwrap();
             assert!(captured.contains("running 1 test"), "{captured}");
             assert!(
-                captured.contains("cli::bootstrap::tests::sealed_publisher_child ... ok"),
+                captured.contains(&format!("{CONFIGURED_CHILD_TEST} ... ok")),
                 "{captured}"
             );
             Publisher::seal(
@@ -814,24 +814,59 @@ mod tests {
     }
 
     const CHILD: &str = "IROHA_BOOTSTRAP_FIXTURE_CHILD";
+    const CONFIGURED_CHILD_TEST: &str = "cli::bootstrap::tests::configured_publisher_child";
+    const SEALED_CHILD_TEST: &str = "cli::bootstrap::tests::sealed_publisher_child";
 
     #[test]
+    #[ignore = "subprocess entry selected by the configured bootstrap fixture"]
+    fn configured_publisher_child() {
+        // Keep the build environment census free of fixture-only mode variables.
+        assert!(std::env::var_os(CHILD).is_none());
+        for (name, value) in [
+            ("CARGO_BUILD_JOBS", "1"),
+            ("CARGO_INCREMENTAL", "0"),
+            ("RUSTUP_AUTO_INSTALL", "0"),
+            ("ENABLE_RANS_BUNDLES", "1"),
+            ("NORITO_SKIP_BINDINGS_SYNC", "1"),
+        ] {
+            assert_eq!(std::env::var(name).as_deref(), Ok(value), "{name}");
+        }
+    }
+
+    #[test]
+    #[ignore = "subprocess entry selected by the sealed publisher fixture"]
     fn sealed_publisher_child() {
         match std::env::var(CHILD).as_deref() {
             Ok("success") => println!("original-bootstrap-helper-executed"),
             Ok("failure") => panic!("deliberate original bootstrap child failure"),
-            _ => {}
+            _ => panic!("parent must select a bootstrap child mode"),
+        }
+    }
+
+    #[test]
+    fn sealed_publisher_child_requires_a_known_parent_mode() {
+        for mode in [None, Some("invalid")] {
+            let mut command = Command::new(std::env::current_exe().unwrap()).unwrap();
+            command
+                .args(["--ignored", "--exact", SEALED_CHILD_TEST, "--nocapture"])
+                .env_remove(CHILD);
+            if let Some(mode) = mode {
+                command.env(CHILD, mode);
+            }
+            let output = command.output().unwrap();
+            assert!(!output.status.success(), "{output:?}");
+            assert!(
+                String::from_utf8_lossy(&output.stderr)
+                    .contains("parent must select a bootstrap child mode"),
+                "{output:?}"
+            );
         }
     }
 
     fn child(publisher: &Publisher, mode: &str) -> Command {
         let mut command = publisher.batch.command(0).unwrap();
         command
-            .args([
-                "--exact",
-                "cli::bootstrap::tests::sealed_publisher_child",
-                "--nocapture",
-            ])
+            .args(["--ignored", "--exact", SEALED_CHILD_TEST, "--nocapture"])
             .env(CHILD, mode)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())

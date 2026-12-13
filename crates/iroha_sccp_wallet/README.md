@@ -8,8 +8,10 @@ intent before recovery. Keys and transport authentication headers are runtime-on
 Journal selectors retain their original native directories across clones, child selection,
 record reads and empty-step recovery. Private keys and records require single-link regular
 files: Unix uses owner-only modes, and Windows uses protected current-owner access control.
-The shared filesystem owner rejects reparse points and changed custody. Native Windows
-wallet qualification remains required; a successful library compile does not establish it.
+The shared filesystem owner rejects reparse points and changed custody. A malformed or
+foreign discovery hint restarts discovery. A second hard link or a symlink at the hint
+path stops recovery even when its contents would otherwise be valid. The Windows suite
+exercises these outcomes separately and requires real file symlink creation.
 
 A crash before or after dispatch leaves the same original pending. Ordinary recovery observes
 only. Explicit `--rebroadcast` reconciles first and may resend only the identical signed bytes;

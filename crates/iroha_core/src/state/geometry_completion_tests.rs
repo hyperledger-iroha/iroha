@@ -2,7 +2,14 @@
 
 use super::*;
 use crate::kura::{RawGeometryAttempt, RawGeometryPhase};
-use std::{fs, os::unix::fs::MetadataExt as _, path::Path};
+use iroha_fs::FileMetadata;
+#[cfg(unix)]
+use std::os::unix::fs::MetadataExt as _;
+use std::{fs, path::Path};
+
+fn original_identity(path: &Path) -> iroha_fs::FileIdentity {
+    FileMetadata::symlink_metadata(path).unwrap().identity()
+}
 
 fn with_retained_publication(
     completed: bool,
@@ -42,6 +49,23 @@ fn with_retained_publication(
                 .expect("complete this original raw owner's durable publication");
             assert_eq!(raw.phase(), RawGeometryPhase::CatalogPublished);
             assert!(!raw.has_pending_journal_write());
+        }
+    }
+    #[cfg(windows)]
+    {
+        // The unfinished phase excludes a second writer. Completion must free
+        // that writer slot while State still owns the original for reauthentication.
+        let directory = iroha_fs::OwnerDirectory::open(&store_root).unwrap();
+        let name = "lane_geometry_journal.norito";
+        let writer = directory.open_private_journal_optional(name);
+        if completed {
+            let file = writer.unwrap().expect("published journal");
+            assert_eq!(
+                iroha_fs::FileIdentity::of(&file).unwrap(),
+                original_identity(&store_root.join(name))
+            );
+        } else {
+            assert_eq!(writer.unwrap_err().raw_os_error(), Some(32));
         }
     }
     assert!(state.lane_storage_identity(LaneId::new(1)).is_none());
@@ -142,17 +166,42 @@ fn completed_publication_refuses_substituted_journal_namespace_and_retries_origi
         let owners = original_owners(state);
         let journal = store_root.join("lane_geometry_journal.norito");
         let original_bytes = fs::read(&journal).unwrap();
-        let original_metadata = fs::metadata(&journal).unwrap();
+        let original_metadata = FileMetadata::symlink_metadata(&journal).unwrap();
+        let original_root = original_identity(store_root);
         let displaced = store_root.with_extension("original");
-        // Move the containing namespace so the original journal's ctime, bytes,
-        // and inode remain unchanged and an exact restoration is possible.
-        fs::rename(store_root, &displaced).unwrap();
-        fs::create_dir(store_root).unwrap();
-        fs::write(&journal, &original_bytes).unwrap();
-        assert_ne!(
-            fs::metadata(&journal).unwrap().ino(),
-            original_metadata.ino()
-        );
+        #[cfg(unix)]
+        {
+            // Moving the containing namespace preserves the journal's ctime.
+            fs::rename(store_root, &displaced).unwrap();
+            fs::create_dir(store_root).unwrap();
+            fs::write(&journal, &original_bytes).unwrap();
+        }
+        #[cfg(windows)]
+        {
+            use std::io::Write as _;
+            // The retained parent excludes deletion. The journal shares deletion
+            // for atomic publication, so replace just that leaf with a private copy.
+            let error = fs::rename(store_root, &displaced).unwrap_err();
+            assert!(matches!(error.raw_os_error(), Some(5 | 32)));
+            assert!(!displaced.exists());
+            assert_eq!(original_identity(store_root), original_root);
+            fs::rename(&journal, &displaced).unwrap();
+            assert_eq!(original_identity(&displaced), original_metadata.identity());
+            let directory = iroha_fs::OwnerDirectory::open(store_root).unwrap();
+            let name = journal.file_name().unwrap();
+            let mut slot = None;
+            directory
+                .create_private_journal_into(name, &mut slot)
+                .unwrap();
+            let mut file = slot.unwrap();
+            file.write_all(&original_bytes).unwrap();
+            file.sync_all().unwrap();
+            directory.require_same_lock(name, &file).unwrap();
+            iroha_fs::FileSnapshot::private_journal(&file).unwrap();
+        }
+        let replacement = original_identity(&journal);
+        assert_ne!(replacement, original_metadata.identity());
+        assert_eq!(fs::read(&journal).unwrap(), original_bytes);
         let result = finish_original(state, Some(baseline));
         assert!(
             result.is_err(),
@@ -165,23 +214,28 @@ fn completed_publication_refuses_substituted_journal_namespace_and_retries_origi
         ));
         assert!(!failure.rollback_safe);
         assert_retained(state, owners, RawGeometryPhase::CatalogPublished);
+        assert_eq!(original_identity(&journal), replacement);
         assert_eq!(fs::read(&journal).unwrap(), original_bytes);
         assert_ne!(state.nexus_snapshot().lane_catalog, *configured);
         fs::remove_file(&journal).unwrap();
-        fs::remove_dir(store_root).unwrap();
-        fs::rename(&displaced, store_root).unwrap();
-        let restored = fs::metadata(&journal).unwrap();
-        assert_eq!(restored.ino(), original_metadata.ino());
-        assert_eq!(restored.dev(), original_metadata.dev());
-        assert_eq!(restored.ctime(), original_metadata.ctime());
-        assert_eq!(restored.ctime_nsec(), original_metadata.ctime_nsec());
+        #[cfg(unix)]
+        {
+            fs::remove_dir(store_root).unwrap();
+            fs::rename(&displaced, store_root).unwrap();
+            let restored = fs::metadata(&journal).unwrap();
+            assert_eq!(restored.ino(), original_metadata.ino());
+            assert_eq!(restored.dev(), original_metadata.dev());
+            assert_eq!(restored.ctime(), original_metadata.ctime());
+            assert_eq!(restored.ctime_nsec(), original_metadata.ctime_nsec());
+        }
+        #[cfg(windows)]
+        fs::rename(&displaced, &journal).unwrap();
+        assert_eq!(original_identity(store_root), original_root);
+        assert_eq!(original_identity(&journal), original_metadata.identity());
         assert_eq!(fs::read(&journal).unwrap(), original_bytes);
         assert_retained(state, owners, RawGeometryPhase::CatalogPublished);
         retry_original(state, configured, kura, baseline);
-        assert_eq!(
-            fs::metadata(&journal).unwrap().ino(),
-            original_metadata.ino()
-        );
+        assert_eq!(original_identity(&journal), original_metadata.identity());
         assert_eq!(fs::read(&journal).unwrap(), original_bytes);
     });
 }
@@ -200,12 +254,14 @@ fn substituted_tiered_path(completed: bool, resume_before_finish: bool) {
             let entry = config.entry(LaneId::new(1)).unwrap();
             let lane = cold_root.join("lanes").join(&entry.kura_segment);
             let displaced = lane.with_extension("original");
-            let identity = fs::metadata(&lane).unwrap();
+            let identity = original_identity(&lane);
             let journal = store_root.join("lane_geometry_journal.norito");
             let before_journal = fs::read(&journal).unwrap();
+            let journal_identity = original_identity(&journal);
             fs::rename(&lane, &displaced).unwrap();
             fs::create_dir(&lane).unwrap();
-            assert_ne!(fs::metadata(&lane).unwrap().ino(), identity.ino());
+            let replacement = original_identity(&lane);
+            assert_ne!(replacement, identity);
             if resume_before_finish {
                 let error = state
                     .set_nexus_from_config(startup_nexus_for_catalog(configured.clone()))
@@ -222,15 +278,18 @@ fn substituted_tiered_path(completed: bool, resume_before_finish: bool) {
                 assert!(!failure.rollback_safe);
             }
             assert_retained(state, owners, phase);
+            assert_eq!(original_identity(&lane), replacement);
+            assert_eq!(original_identity(&journal), journal_identity);
             assert_eq!(fs::read(&journal).unwrap(), before_journal);
             assert_ne!(state.nexus_snapshot().lane_catalog, *configured);
             fs::remove_dir(&lane).unwrap();
             fs::rename(&displaced, &lane).unwrap();
-            assert_eq!(fs::metadata(&lane).unwrap().ino(), identity.ino());
+            assert_eq!(original_identity(&lane), identity);
             assert_retained(state, owners, phase);
             retry_original(state, configured, kura, baseline);
-            assert_eq!(fs::metadata(&lane).unwrap().ino(), identity.ino());
+            assert_eq!(original_identity(&lane), identity);
             if completed {
+                assert_eq!(original_identity(&journal), journal_identity);
                 assert_eq!(fs::read(&journal).unwrap(), before_journal);
             }
         },
@@ -258,6 +317,7 @@ fn completed_publication_refuses_changed_baseline_and_retries_original_owner() {
         let owners = original_owners(state);
         let journal = store_root.join("lane_geometry_journal.norito");
         let original_bytes = fs::read(&journal).unwrap();
+        let journal_identity = original_identity(&journal);
         let foreign = Hash::new(b"another configured catalog");
         assert_ne!(foreign, baseline);
         for changed in [None, Some(foreign)] {
@@ -273,10 +333,12 @@ fn completed_publication_refuses_changed_baseline_and_retries_original_owner() {
             ));
             assert!(!failure.rollback_safe);
             assert_retained(state, owners, RawGeometryPhase::CatalogPublished);
+            assert_eq!(original_identity(&journal), journal_identity);
             assert_eq!(fs::read(&journal).unwrap(), original_bytes);
             assert_ne!(state.nexus_snapshot().lane_catalog, *configured);
         }
         retry_original(state, configured, kura, baseline);
+        assert_eq!(original_identity(&journal), journal_identity);
         assert_eq!(fs::read(&journal).unwrap(), original_bytes);
     });
 }

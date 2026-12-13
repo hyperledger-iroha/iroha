@@ -14,11 +14,71 @@ from dataclasses import dataclass, field
 import os
 from pathlib import Path
 import re
+import stat
 import subprocess
 import sys
+import tempfile
+
+if __package__:
+    from . import compute_workspace_source_manifest as source_manifest
+else:
+    import compute_workspace_source_manifest as source_manifest
 
 ROOT = Path(__file__).resolve().parents[1]
 HOST = "x86_64-pc-windows-msvc"
+SWIFT_LINK = "IrohaSwift/NoritoBridge.xcframework"
+SWIFT_TARGET = "../dist/NoritoBridge.xcframework"
+
+
+def check_link_creation() -> None:
+    """Probe the active user's real temporary filesystem before invoking Cargo."""
+    with tempfile.TemporaryDirectory(prefix="iroha-link-check-") as temporary:
+        root = Path(temporary)
+        (root / "file").write_bytes(b"native-link-probe")
+        (root / "directory").mkdir()
+        for name in ("file", "directory"):
+            link = root / f"{name}-link"
+            try:
+                link.symlink_to(name, target_is_directory=name == "directory")
+            except OSError as error:
+                if getattr(error, "winerror", None) == 1314:
+                    raise ValueError(
+                        f"Windows denied {name} symlink creation in {root.parent} (error 1314). "
+                        "Enable Developer Mode or use a runner with the Create symbolic links right."
+                    ) from error
+                raise
+            if not link.is_symlink() or os.readlink(link) != name or not link.samefile(root / name):
+                raise ValueError(f"native {name} symlink did not resolve to its original in {root.parent}")
+
+
+def check_checkout_link(root: Path) -> None:
+    """Require the exact Git entry and native link, even when the generated output is absent."""
+    link = source_manifest._source_io_path(root / SWIFT_LINK)
+    parent = link.parent.lstat()
+    if (not stat.S_ISDIR(parent.st_mode)
+            or getattr(parent, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT):
+        raise ValueError(f"expected a direct checkout directory at {link.parent}")
+    if not link.is_symlink() or os.readlink(link) != str(Path(SWIFT_TARGET)):
+        raise ValueError(
+            f"expected a native link at {SWIFT_LINK} pointing to {SWIFT_TARGET}. "
+            "On Windows use Git for Windows with core.symlinks=true on local NTFS. "
+            "A WSL share can expose a different reparse tag."
+        )
+    entry = subprocess.check_output(
+        source_manifest._git_command(root, "ls-files", "--stage", "-z", "--", SWIFT_LINK),
+        cwd=root,
+        env=source_manifest._git_read_only_environment(),
+    )
+    header, _, name = entry.partition(b"\t")
+    match = re.fullmatch(rb"120000 ([0-9a-f]{40}|[0-9a-f]{64}) 0", header)
+    if not match or name != SWIFT_LINK.encode("ascii") + b"\0":
+        raise ValueError(f"expected a single stage-zero Git symlink at {SWIFT_LINK}")
+    # Compare the known Git bytes without loading a potentially oversized indexed object.
+    target = SWIFT_TARGET.encode("ascii")
+    expected = source_manifest._git_blob_hasher("sha1" if len(match[1]) == 40 else "sha256", len(target))
+    expected.update(target)
+    if match[1] != expected.hexdigest().encode("ascii"):
+        raise ValueError(f"unexpected Git target for {SWIFT_LINK}, expected {SWIFT_TARGET}")
 
 
 @dataclass(frozen=True)
@@ -57,27 +117,45 @@ GAS_BENCH_POLICY = Suite(
 )
 
 
-def workflow_suites(*, windows: bool) -> dict[str, Suite]:
-    """Required SDK storage and engine passes in the native workflow logs."""
-    storage = {"workflow::storage::tests::": 12}
+def sdk_suite(*, windows: bool) -> Suite:
+    """Use the same SDK coverage on the native matrix and the Windows consumer runner."""
+    required = {
+        "config::private_key_file::tests::canonical_private_key_loads_on_every_native_platform": 1,
+        "config::private_key_file::tests::native_key_parse_errors_never_echo_key_material": 1,
+        "workflow::storage::tests::": 12,
+        "workflow::engine_tests::": 14,
+        "workflow::engine_tests::round_continuation_tests::": 2,
+        "workflow::engine_tests::a_secret_held_by_the_driver_never_reaches_the_durable_journal": 1,
+        "workflow::engine_tests::a_file_backed_workflow_resumes_in_a_new_process_without_resubmitting": 1,
+        "workflow::contract::tests::": 11,
+        "workflow::error::tests::": 2,
+        "workflow::file_test::file_tests_share_the_limit_and_release_capacity_on_drop": 1,
+        "workflow::journal::original_writer_error_tests::": 1,
+        "workflow::journal_tests::": 16,
+        "workflow::scenario_tests::": 2,
+        "workflow::testing::tests::": 3,
+    }
     if windows:
-        storage.update({
+        required.update({
             "workflow::storage::tests::original_journal_read_pins_native_name_through_both_read_boundaries": 1,
             "workflow::storage::tests::file_runner_lease_retains_native_ancestry_after_all_stores_drop": 1,
         })
-    return {
-        "storage": Suite("iroha", ("workflow::storage::",), minimum=storage),
-        "engine_tests": Suite(
-            "iroha",
-            ("workflow::engine_tests::",),
-            minimum={
-                "workflow::engine_tests::": 14,
-                "workflow::engine_tests::round_continuation_tests::": 2,
-                "workflow::engine_tests::a_secret_held_by_the_driver_never_reaches_the_durable_journal": 1,
-                "workflow::engine_tests::a_file_backed_workflow_resumes_in_a_new_process_without_resubmitting": 1,
-            },
+    else:
+        required.update({
+            "config::private_key_file::tests::native_key_reader_accepts_only_private_canonical_single_link_files": 1,
+            "config::private_key_file::tests::native_key_reader_rejects_path_replacement_while_holding_original_file": 1,
+            "workflow::storage::tests::original_journal_read_refuses_late_absence_and_equal_byte_substitution": 1,
+            "workflow::storage::tests::missing_workflow_under_displaced_root_is_unavailable_not_absent": 1,
+        })
+    return Suite(
+        "iroha",
+        ("workflow::", "config::private_key_file::tests::"),
+        minimum=required,
+        allowed_ignores=(
+            "workflow::journal_tests::regenerate_canonical_byte_vectors",
+            "workflow::scenario_tests::regenerate_state_machine",
         ),
-    }
+    )
 
 
 GROUPS = {
@@ -89,6 +167,11 @@ GROUPS = {
                 "kura::fastpq_artifact_store::",
                 "query::native_context_archive::",
                 "query::finalized_archive_fs::windows::tests::",
+                "query::provider_ingest_finalized::tests::",
+                "query::reputation_finalized::tests::",
+                "native_finalized_archive_root_",
+                "query::provider_ingest_finalized::tests::archive_is_single_writer",
+                "provider_prepared_plan_refuses_directory_substitution_before_publication",
                 "native_checkpoint_cleanup_retries_post_close_failure_before_rescan_and_new_insert",
                 "noncanonical_publication_fails_before_any_path_mutation",
                 "streaming::tests::native_snapshot_",
@@ -104,6 +187,9 @@ GROUPS = {
                 "kura::tests::bound_prepend_rejects_unjournaled_replacement_marker_without_mutation",
                 "pipeline",
                 "geometry",
+                "state::tests::configured_lane_catalog_",
+                "state::tests::restored_runtime_rejects_unjournaled_primary_identity_without_storage_mutation",
+                "state::tests::tiered_startup_failure_does_not_create_kura_lane_storage",
                 "state::tiered",
                 "private_settlement::sidecar_store::",
                 "iso_bridge::reference_data::tests::",
@@ -114,14 +200,32 @@ GROUPS = {
                 "read_only_evidence_native_": 6,
                 "read_only_evidence_rejects_parent_directory_symlinks": 1,
                 "read_only_evidence_rejects_relative_and_non_normal_paths": 1,
-                "query::finalized_archive_fs::windows::tests::": 14,
+                "query::finalized_archive_fs::windows::tests::": 15,
                 "streaming::tests::native_snapshot_": 2,
                 "da::shard_cursor::tests::native_journal_": 2,
                 "sumeragi::artifact_read::tests::windows_path_original_": 2,
+                "receiver_snapshot::fastpq_source_archive_tests::": 12,
+                "receiver_snapshot::fastpq_source_archive_bridge_tests::": 11,
                 "kura_native_directory_sync_": 2,
                 "native_tree_snapshot_": 2,
+                "kura::native_journal_tests::native_commit_marker_sync_preserves_create_and_replace_readback": 1,
                 "kura::tests::native_generic_session_tests::": 2,
                 "kura::tests::native_mutation_directory_barriers::": 4,
+                "kura::tests::native_pipeline_public_callers::": 3,
+                "query::provider_ingest_finalized::tests::": 96,
+                "query::reputation_finalized::tests::": 68,
+                "state::tiered::geometry_attempt::tests::": 12,
+                "state::tiered::geometry_attempt::tests::native_kura_sibling_pin_allows_cold_root_startup_relabel_and_rollback": 1,
+                "state::tiered::geometry_attempt::tests::preparation_refuses_moving_a_configured_root_or_its_ancestor": 1,
+                "native_finalized_archive_root_": 2,
+                "kura::native_compaction_recovery_tests::": 1,
+                "kura::lane_geometry::tests::native_geometry_snapshot_": 1,
+                "kura::lane_geometry::tests::native_geometry_completed_reader_": 1,
+                "kura::lane_geometry::tests::prepared_geometry_journal_": 10,
+                "kura::lane_geometry::tests::raw_geometry_": 12,
+                "kura::lane_geometry::tests::original_recovery_release_tests::": 8,
+                "state::tests::geometry_completion_tests::": 8,
+                "state::tests::configured_lane_catalog_": 6,
                 "native_atomic_geometry_": 3,
                 "native_configured_catalog_": 3,
                 "kura::native_bound_progress_transaction::tests::": 19,
@@ -153,6 +257,7 @@ GROUPS = {
                 "taira::inrou_platform_tests::",
                 "native_inrou_qualification_",
                 "soracloud::tests::windows_bundle_pack_snapshots_handles_and_atomically_replaces_existing_output",
+                "soracloud::tests::public_service_discovery_cross_binds_canonical_document_and_artifact_envelope",
                 "native_taira_",
                 "nexus::private_settlement_online_auditor::",
                 "bridge::retained_network::",
@@ -171,6 +276,7 @@ GROUPS = {
                 "native_relative_journal_reopens_and_serializes_the_original_lock": 1,
                 "authority_custody_rejects_symlinked_original": 1,
                 "authority_custody_rejects_extra_names_hardlinks_and_changed_originals": 1,
+                "taira_dataspace_deploy::definition::tests::native_state_root_is_private_original_and_status_never_creates_it": 1,
                 "taira_dataspace_deploy::profile::windows_tests::": 3,
                 "taira::inrou_platform_tests::": 2,
                 "native_inrou_qualification_": 8,
@@ -225,6 +331,7 @@ GROUPS = {
             "iroha_torii",
             (
                 "webhook::",
+                "makoto_keyed_cut::makoto_reader_seed_is_private_and_never_replaced",
                 "secure_file_metadata::tests::",
                 "zk_attachments::tests::exact_",
                 "native_artifact_publication_syncs_parent_and_preserves_exact_retry",
@@ -249,19 +356,35 @@ GROUPS = {
             "irohad_lib",
             (
                 "input_close::tests::",
+                "soracloud_runtime::inrou_cgroup_io_device_tests::tests::cgroup_io_device_",
+                "soracloud_runtime::tests::inrou_runtime_log_drain_caps_output_and_marks_truncation",
                 "runtime_credential::tests::",
+                "signer_operation::journal::inventory_pool::tests::",
+                "signer_operation::journal::portable_tests::",
                 "sorafs_repair_source::tests::",
                 "sorafs_native_software_signers::tests::",
                 "sorafs_provider_ingest_runtime::native_software::tests::",
             ),
             minimum={
                 "input_close::tests::": 5,
+                "soracloud_runtime::inrou_cgroup_io_device_tests::tests::cgroup_io_device_": 4,
                 "actual_child_stdin_data_and_original_pipe_close_drive_shutdown": 1,
+                "runtime_credential::tests::": 5,
+                "runtime_credential_requires_an_absolute_single_link_file": 1,
+                "windows_runtime_credential_rejects_inherited_access_and_competing_writers": 1,
+                "signer_operation::journal::inventory_pool::tests::": 6,
+                "signer_operation::journal::portable_tests::": 9,
+                "native_lock_control_substitution_never_becomes_missing_receipt_authority": 1,
+                "native_pinned_receipt_excludes_a_separate_process_until_its_last_owner_drops": 1,
                 "sorafs_repair_source::tests::native_repair_": 2,
-                "windows_native_signer_refuses_inherited_dacl_reparse_and_competing_writer": 1,
+                "windows_native_signer_refuses_inherited_dacl_and_competing_writer": 1,
+                "windows_native_signer_refuses_symlink_to_valid_credential": 1,
                 "native_checkpoint_windows_ownership_denies_write_delete_and_reopen_can_recover": 1,
             },
-            allowed_ignores=("input_close::tests::stdin_shutdown_child_fixture",),
+            allowed_ignores=(
+                "input_close::tests::stdin_shutdown_child_fixture",
+                "signer_operation::journal::portable_tests::receipt_lease_child",
+            ),
         ),
         Suite(
             "iroha_telemetry",
@@ -282,6 +405,8 @@ GROUPS = {
                 "journal::tests::windows_journal_": 2,
                 "native_key_loader_rejects_inherited_windows_access_without_repair": 1,
                 "discovery_hint_resumes_bounded_pages_but_corruption_never_changes_original_custody": 1,
+                "discovery_hint_rejects_a_second_name_for_valid_bytes": 1,
+                "discovery_hint_rejects_a_symlink_to_the_original_operation": 1,
                 "root_accepts_relative_and_existing_dot_paths_without_creating_missing_parents": 1,
             },
             allowed_ignores=("journal::tests::relative_root_child",),
@@ -289,6 +414,7 @@ GROUPS = {
         Suite("iroha_sccp_rpc", ("endpoints::tests::",), minimum={"native_secret_header_": 3}),
     ),
     "sdk": (
+        sdk_suite(windows=True),
         Suite(
             "iroha_js_host",
             ("secure_private_fs::",),
@@ -365,6 +491,13 @@ GROUPS = {
         Suite(
             "sorafs_node",
             minimum={
+                "windows_root_walk_allows_unrelated_sibling_changes": 1,
+                "windows_root_walk_rejects_indirect_parent_of_the_same_directory": 1,
+                "source_loader_accepts_checkpointed_full_history_from_real_publisher": 1,
+                "slow_fetch_renews_the_source_lease_until_atomic_storage_finishes": 1,
+                "missed_renewal_expires_the_claim_before_fetch_can_finish": 1,
+                "mutating_storage_soft_timeout_awaits_late_success_without_retry": 1,
+                "cooperative_shutdown_drains_active_store_before_skipping_next_row": 1,
                 "governance_rooted_fs::windows_two_slot_tests::": 6,
                 "checkpoint_cache_windows_": 3,
                 "windows_open_retains_the_reparse_entry_instead_of_its_target": 1,
@@ -448,7 +581,9 @@ def verify_result(suite: Suite, output: str) -> int:
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--group", choices=GROUPS, action="append", help="repeat to combine groups, defaults to all")
+    selection = parser.add_mutually_exclusive_group()
+    selection.add_argument("--group", choices=GROUPS, action="append", help="repeat to combine groups, defaults to all")
+    selection.add_argument("--check-host", action="store_true", help="check tools, link privileges and checkout without building")
     parser.add_argument("--log-dir", type=Path, default=ROOT / "target/platform-consumers")
     args = parser.parse_args(argv)
     if sys.platform != "win32":
@@ -461,6 +596,16 @@ def main(argv: list[str] | None = None) -> int:
             parser.error(f"{tool} must be native {HOST}")
     if os.environ.get("CARGO_BUILD_TARGET", HOST) != HOST:
         parser.error(f"CARGO_BUILD_TARGET must be {HOST} when set")
+    try:
+        if not args.group or set(args.group).intersection({"core", "cli", "services", "sccp", "sorafs"}):
+            check_link_creation()
+        if not args.group:
+            check_checkout_link(ROOT)
+    except (ValueError, OSError, subprocess.CalledProcessError) as error:
+        parser.error(str(error))
+    if args.check_host:
+        print(f"{HOST} tools, file and directory symlinks and tracked Swift link verified")
+        return 0
     env = os.environ.copy()
     # A user-level Cargo config may otherwise silently select a cross target.
     env["CARGO_BUILD_TARGET"] = HOST
@@ -471,6 +616,8 @@ def main(argv: list[str] | None = None) -> int:
         "IROHA_TEST_NETWORK_LIVENESS_CHILD",
         "IROHA_TEST_PEER_SHUTDOWN_CHILD",
         "IROHAD_INPUT_CLOSE_TEST_CHILD",
+        "IROHA_PORTABLE_SIGNER_JOURNAL_LEASE_CHILD_PATH",
+        "IROHA_SCCP_RELATIVE_ROOT_CHILD",
         "IROHA_PORT_LEASE_TEST_ROOT",
         "IROHA_PORT_LEASE_TEST_MODE",
         "IROHA_PORT_LEASE_TEST_PORT",

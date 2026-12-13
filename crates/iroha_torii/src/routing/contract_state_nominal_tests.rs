@@ -486,12 +486,13 @@ fn contract_state_tuple_keys_use_exact_records_and_shared_argument_json() {
         contract_state_stored_map_key_suffix(&ty, &format!("json-{logical}")),
         Some(suffix.clone())
     );
-    let (query_key, stored) =
+    let (query_key, stored, key_json) =
         match_contract_state_map_key_suffix("Pairs", &ty, &format!("Pairs/{suffix}"))
             .unwrap()
             .unwrap();
     assert_eq!(query_key, format!("record-{suffix}"));
     assert_eq!(stored, suffix);
+    assert_eq!(key_json.get(), logical);
     assert_eq!(
         contract_state_stored_map_key_suffix(&ty, &query_key),
         Some(suffix.clone())
