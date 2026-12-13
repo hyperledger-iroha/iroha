@@ -240,7 +240,7 @@ impl OpenSource {
             || request.intent().network_id != genesis_pins.network_id
             || account.network_id() != &genesis_pins.network_id
             || account.chain_id().as_ref() != genesis_pins.chain_id
-            || account.authority() != &request.intent().sponsor
+            || account.authority() != request.intent().sponsor()
         {
             return Err(OneCallPrivateSettlementError::Binding);
         }

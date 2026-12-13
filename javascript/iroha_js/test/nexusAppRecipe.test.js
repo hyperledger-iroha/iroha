@@ -3,6 +3,7 @@
 
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
+import { readFileSync } from "node:fs";
 import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
@@ -29,13 +30,17 @@ test("Nexus App transfer recipe executes the canonical native codec end to end",
     0,
     `recipe failed\nstdout:\n${result.stdout}\nstderr:\n${result.stderr}`,
   );
-  assert.match(
-    result.stdout,
-    /payload hash: 2cacc93dde41f87f33da6c74281c887bdf2e54d6e11ef7e3cf6eb970a7df7db9/u,
+  const { expected } = JSON.parse(
+    readFileSync(
+      new URL("../../../fixtures/sdk/nexus_connect_transfer_v1.json", import.meta.url),
+      "utf8",
+    ),
   );
-  assert.match(
+  const lines = result.stdout.split(/\r?\n/u);
+  assert.ok(lines.includes(`payload hash: ${expected.payload_hash_hex}`), result.stdout);
+  assert.ok(
+    lines.includes(`signed transaction hash: ${expected.signed_transaction_hash_hex}`),
     result.stdout,
-    /signed transaction hash: ef1e1042fb07356fa96d6d51898837f5d2030b8e6286acb1c31076501360aad5/u,
   );
   assert.match(result.stdout, /final status: Applied/u);
 });

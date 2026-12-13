@@ -124,6 +124,7 @@ async fn main() -> anyhow::Result<()> {
         &app_pk_bytes,
         &wallet_ct,
         &account_id,
+        account_key_pair.public_key(),
         permissions.as_ref(),
         None,
         &relay_auth,
@@ -135,6 +136,7 @@ async fn main() -> anyhow::Result<()> {
         kind: proto::FrameKind::Control(proto::ConnectControlV1::Approve {
             wallet_ct,
             account_id,
+            account_public_key: account_key_pair.public_key().clone(),
             permissions,
             proof: None,
             sig_wallet: proto::WalletSignatureV1::new(

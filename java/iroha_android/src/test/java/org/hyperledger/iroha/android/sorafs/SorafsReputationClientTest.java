@@ -261,7 +261,8 @@ public final class SorafsReputationClientTest {
               return SIGNATURE.clone();
             },
             TIMESTAMP_MS,
-            null);
+            null,
+            org.hyperledger.iroha.android.testing.TestEd25519Keys.publicKey(0x01));
     assertThrows(IllegalArgumentException.class, () -> client.getWeights(partialAuth));
     assertEquals(0, partialSignCalls.get());
     assertTrue(executor.requests.isEmpty());
@@ -518,7 +519,8 @@ public final class SorafsReputationClientTest {
               return SIGNATURE.clone();
             },
             TIMESTAMP_MS,
-            "nonce-" + nonceSuffix);
+            "nonce-" + nonceSuffix,
+            org.hyperledger.iroha.android.testing.TestEd25519Keys.publicKey(0x01));
     return new RecordedAuth(auth, signedMessage, signCalls);
   }
 

@@ -24,7 +24,8 @@ use std::{
     time::Duration,
 };
 use tower::ServiceExt as _;
-const TEST_ACCOUNT_I105: &str = "sorauﾛ1NﾗhBUd2BﾂｦﾄiﾔﾆﾂﾇKSﾃaﾘﾒﾓQﾗrﾒoﾘﾅnｳﾘbQｳQJﾆLJ5HSE";
+const TEST_ACCOUNT_I105: &str =
+    "soraQﾌﾛﾇ5ﾊ1r8LﾋNyZﾎtヰEﾈﾀﾜヰﾍﾚﾜｹｸ3kDNBﾏﾊ3wﾘﾘpﾄﾈﾆBAﾜEbtﾔﾐDTﾗpnｳ3ｴDSWJ6B3";
 const TOOL_LIST_PAGE_LIMIT: usize = 128;
 fn build_router(
     cfg: iroha_config::parameters::actual::Root,
@@ -147,6 +148,7 @@ fn authenticated_mcp_target_arguments(
                 "X-Iroha-Signature",
                 "X-Iroha-Timestamp-Ms",
                 "X-Iroha-Nonce",
+                "X-Iroha-Public-Key",
             ],
         ),
         McpTargetAuthentication::Operator => (
@@ -209,7 +211,8 @@ fn mcp_target_authentication_was_rejected(structured: &norito::json::Map) -> boo
             || message.contains("X-Iroha-Signature")
             || message.contains("X-Iroha-Timestamp-Ms")
             || message.contains("X-Iroha-Nonce")
-            || message.contains("X-Iroha-Witness"));
+            || message.contains("X-Iroha-Witness")
+            || message.contains("X-Iroha-Public-Key"));
     operator_rejection || canonical_rejection
 }
 /// A broad dispatch-only assertion cannot count an authentication refusal as route execution.

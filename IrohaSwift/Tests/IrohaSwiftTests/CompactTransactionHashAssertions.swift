@@ -6,12 +6,36 @@ func canonicalSignedTransactionPayload(_ signedTransaction: Data) throws -> Data
     _ = try reader.readCompactField()
     let payload = try reader.readCompactField()
     _ = try reader.readCompactField()
+    _ = try reader.readCompactField()
     guard reader.remaining() == 0 else {
         throw CanonicalNoritoDecodingError.invalidField(
-            "signed transaction must contain exactly three fields"
+            "signed transaction must contain exactly four fields"
         )
     }
     return payload
+}
+
+/// The fourth signed-transaction field is a single-key witness that builds the payload's
+/// authority (`specs/account_id_commitment.md` section 5.2).
+func XCTAssertBoundSingleKeyWitness(
+    _ witnessField: Data,
+    payload: Data,
+    file: StaticString = #filePath,
+    line: UInt = #line
+) throws {
+    let witness = try AuthorityWitness.decode(witnessField)
+    guard case .single = witness else {
+        return XCTFail("expected a single-key witness, got \(witness)", file: file, line: line)
+    }
+    XCTAssertTrue(
+        AccountIdCodec.binds(
+            witness,
+            authorityPayload: try SingleInstructionSwiftNoritoEncoder.payloadAuthority(payload, layout: .compact)
+        ),
+        "the witness does not build the payload's authority",
+        file: file,
+        line: line
+    )
 }
 
 /// Compare hedged Ed25519 output without hiding invalid signatures or changing payload framing.

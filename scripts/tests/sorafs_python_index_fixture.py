@@ -121,7 +121,7 @@ def fixture(harness, temporary):
         "python": {**child_input["python"], "version": "3.12.14"}, "pytest": {"path": str(ENV / a.SITE / "pytest/__init__.py"), **a.identity(environment[a.SITE + "pytest/__init__.py"]), "version": "9.2.0"},
         "wheels": observations, "dependencies": source_deps, "cases": [{"nodeid": name, "phases": [{"phase": phase, "outcome": "passed"} for phase in ("setup", "call", "teardown")]} for name in expected_node_ids(sources[TEST_PATH])], "captured_output": {"bytes": 0, "sha256": hashlib.sha256(b"").hexdigest()}}
     native_body = a.native_member(originals["iroha_native.whl"], parsed_wheels[0])
-    native_raw = a.native.canonical_manifest_bytes({"schema": a.native.SCHEMA, "sdk": "python", "target": "aarch64-apple-darwin", "artifact_sha256": a.identity(native_body)["sha256"], "artifact_size": len(native_body), "bridge_abi_version": 33,
+    native_raw = a.native.canonical_manifest_bytes({"schema": a.native.SCHEMA, "sdk": "python", "target": "aarch64-apple-darwin", "artifact_sha256": a.identity(native_body)["sha256"], "artifact_size": len(native_body), "bridge_abi_version": 34,
         "source_commit": COMMIT, "source_tree_clean": True, "workspace_source_manifest_sha256": SOURCE_DIGEST, "required_symbols": list(a.native.REQUIRED_SYMBOLS["python"]), "privacy_c_exports": [], "privacy_c_exports_inspected": False})
     members.update({"environment/" + name: raw for name, raw in environment.items()})
     for wheel in parsed_wheels:

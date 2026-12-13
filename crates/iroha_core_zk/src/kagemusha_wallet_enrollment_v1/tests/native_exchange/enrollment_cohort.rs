@@ -215,6 +215,7 @@ fn enroll(device: &HostDevice, fixture: &Fixture) -> ([Vec<u8>; 4], Vec<Json>) {
         .begin(
             &[11; 32],
             &norito::encode_canonical(&fixture.account).unwrap(),
+            &fixture.account_public_key(),
             &norito::encode_canonical(&fixture.asset).unwrap(),
         )
         .unwrap();
@@ -223,7 +224,9 @@ fn enroll(device: &HostDevice, fixture: &Fixture) -> ([Vec<u8>; 4], Vec<Json>) {
         .unwrap();
     let challenge = owner.accept_permit(&permit).unwrap();
     assert!(matches!(
-        owner.authorize(&sign(fixture, &challenge)).unwrap(),
+        owner
+            .authorize(&fixture.account_public_key(), &sign(fixture, &challenge))
+            .unwrap(),
         EnrollmentProgressV1::Evidence { .. }
     ));
     let RequestPreparationV1::AccountChallenge(challenge) =
@@ -231,7 +234,9 @@ fn enroll(device: &HostDevice, fixture: &Fixture) -> ([Vec<u8>; 4], Vec<Json>) {
     else {
         panic!("fresh E5 challenge")
     };
-    let request = owner.retain_request(&sign(fixture, &challenge)).unwrap();
+    let request = owner
+        .retain_request(&fixture.account_public_key(), &sign(fixture, &challenge))
+        .unwrap();
     let response = issuer_result(fixture, &RequestV1::decode(&request).unwrap())
         .encode()
         .unwrap();

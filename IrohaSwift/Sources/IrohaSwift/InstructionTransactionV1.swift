@@ -25,22 +25,25 @@ public enum InstructionTransactionV1 {
     /// The 32-byte Iroha prehash the account key signs.
     public static func signingMessage(payload: Data) -> Data { IrohaHash.hash(payload) }
 
-    /// Assemble the versioned signed wire. An Ed25519 public key, when supplied, must verify
-    /// the detached signature over this exact payload.
-    public static func envelope(payload: Data, signature: Data, ed25519PublicKey: Data? = nil) throws
+    /// Assemble the versioned signed wire. The Ed25519 public key must verify the detached
+    /// signature over this exact payload and build the payload's authority: the transaction
+    /// carries it as its authority witness (`specs/account_id_commitment.md` section 5.2).
+    public static func envelope(payload: Data, signature: Data, ed25519PublicKey: Data) throws
         -> SignedTransactionEnvelope {
         guard !payload.isEmpty, signature.count == 64 else { throw ExecutableBatchInputError.invalidInstructionFrame }
-        if let ed25519PublicKey {
-            guard let key = try? Curve25519.Signing.PublicKey(rawRepresentation: ed25519PublicKey),
-                  key.isValidSignature(signature, for: signingMessage(payload: payload)) else {
-                throw SigningKeyError.publicKeyUnavailable
-            }
+        guard let key = try? Curve25519.Signing.PublicKey(rawRepresentation: ed25519PublicKey),
+              key.isValidSignature(signature, for: signingMessage(payload: payload)) else {
+            throw SigningKeyError.publicKeyUnavailable
         }
-        return SingleInstructionSwiftNoritoEncoder.signedEnvelope(transactionPayload: payload, signature: signature)
+        return try SingleInstructionSwiftNoritoEncoder.signedEnvelope(
+            transactionPayload: payload,
+            signature: signature,
+            authorityWitness: .single(algorithm: .ed25519, publicKey: ed25519PublicKey)
+        )
     }
 
     /// The Native ABI-bound decoder's JSON form of the envelope's unsigned payload, in the
-    /// exact shape `ToriiClient.quoteFees(unsignedPayload:)` accepts. The selected chain
+    /// exact shape `ToriiClient.quoteFees(unsignedPayload:authorityWitness:canonicalAuth:)` accepts. The selected chain
     /// discriminant controls every account literal; transaction wire itself carries no display prefix.
     /// Nil when strict native decoding or its thread-local chain scope is unavailable.
     public static func unsignedPayloadJSON(
@@ -57,27 +60,32 @@ public enum InstructionTransactionV1 {
 
     /// Quote the network fee for the payload built by `build`, then rebuild it with the quoted
     /// intent. The rebuilt payload must decode to exactly the payload Torii quoted.
+    /// The transaction key supplies the witness and signs both local drafts.
+    /// The canonical request credentials are used only for HTTP authentication.
     public static func quotedPayload(
         draftFeePayment: FeePaymentIntent,
         client: ToriiClient,
+        transactionKey: Keypair,
         canonicalAuth: ToriiCanonicalRequestAuth,
         chainDiscriminant: UInt16,
         build: (FeePaymentIntent) throws -> Data
     ) async throws -> (payload: Data, feePayment: FeePaymentIntent) {
-        // Canonical signed-wire decoding rejects an absent/all-zero signature. Use the
-        // same account credential that authenticates the quote to sign a local draft;
-        // neither draft envelope is dispatched. The caller still confirms the final payload.
-        let key = try SigningKey.ed25519(privateKey: canonicalAuth.privateKey)
+        // Canonical decoding requires a signed envelope. Neither local draft is dispatched.
         func decodeUnsigned(_ payload: Data) throws -> [String: ToriiJSONValue]? {
-            let signature = try key.sign(signingMessage(payload: payload))
-            return unsignedPayloadJSON(try envelope(payload: payload, signature: signature),
+            let signature = try transactionKey.sign(signingMessage(payload: payload))
+            return unsignedPayloadJSON(
+                try envelope(payload: payload, signature: signature, ed25519PublicKey: transactionKey.publicKey),
                 chainDiscriminant: chainDiscriminant)
         }
         let draft = try build(draftFeePayment)
         guard let unsigned = try decodeUnsigned(draft) else {
             throw SwiftTransactionEncoderError.nativeBridgeUnavailable
         }
-        let quoted = try await client.quoteAndApplyFees(unsignedPayload: unsigned, canonicalAuth: canonicalAuth)
+        let quoted = try await client.quoteAndApplyFees(
+            unsignedPayload: unsigned,
+            authorityWitness: .single(algorithm: .ed25519, publicKey: transactionKey.publicKey),
+            canonicalAuth: canonicalAuth
+        )
         let payload = try build(quoted.quote.intent)
         guard try decodeUnsigned(payload) == quoted.payload else {
             throw ToriiClientError.invalidPayload("The rebuilt transaction differs from the quoted payload.")

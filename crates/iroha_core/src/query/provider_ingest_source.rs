@@ -2,7 +2,7 @@
 use crate::{
     query::{
         provider_admission::{
-            AdmissionHistoryStart, read_at_native_current,
+            AdmissionHistoryStart, ProviderAdmissionErrorV1, read_at_native_current,
             read_finalized_provider_admission_with_block_v1,
         },
         signer_check::{
@@ -23,10 +23,25 @@ use iroha_executor_data_model::permission::sorafs::CanCompleteSorafsReplicationO
 use mv::storage::StorageReadOnly;
 use sorafs_manifest::capacity::ReplicationOrderV1;
 
-/// An initial source request is stale, revoked, unassigned or outside durable finality.
+/// Why native source authorization did not grant access.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
-#[error("native provider source authority rejected")]
-pub struct ProviderSourceAuthorizationErrorV1;
+pub enum ProviderSourceAuthorizationErrorV1 {
+    /// A completed check refused this source or its assignment.
+    #[error("native provider source authority rejected")]
+    Rejected,
+    /// This node could not finish reading authority from its certified State.
+    #[error("native provider source authority unavailable")]
+    Deferred,
+}
+
+impl From<ProviderAdmissionErrorV1> for ProviderSourceAuthorizationErrorV1 {
+    fn from(error: ProviderAdmissionErrorV1) -> Self {
+        match error {
+            ProviderAdmissionErrorV1::Rejected => Self::Rejected,
+            ProviderAdmissionErrorV1::Deferred => Self::Deferred,
+        }
+    }
+}
 
 /// Exact pin and assignment selected for a publisher staging operation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -63,7 +78,7 @@ pub fn authorize_publisher_source_v1(
     binding: &PublisherSourceBindingV1,
     now_secs: u64,
 ) -> Result<PublisherSourceAuthorizationV1, ProviderSourceAuthorizationErrorV1> {
-    let rejected = ProviderSourceAuthorizationErrorV1;
+    let rejected = ProviderSourceAuthorizationErrorV1::Rejected;
     if now_secs == 0 || binding.assignment_revision == 0 {
         return Err(rejected);
     }
@@ -72,8 +87,7 @@ pub fn authorize_publisher_source_v1(
     // The admission reader authenticates both the current certificate and its governance
     // history. Bind that very certificate to the signer head instead of decoding it twice.
     let (_, current) =
-        read_finalized_provider_admission_with_block_v1(view, binding.provider_id, now)
-            .map_err(|_| rejected)?
+        read_finalized_provider_admission_with_block_v1(view, binding.provider_id, now)?
             .ok_or(rejected)?;
     if current.height() != u64::try_from(view.height()).map_err(|_| rejected)?
         || Some(current.block_hash()) != view.latest_block_hash()
@@ -102,11 +116,12 @@ pub fn authorize_publisher_source_v1(
         return Err(rejected);
     }
     let limit = 256 * 1024;
-    let canonical: ReplicationOrderV1 = norito::decode_canonical_with_limits(
-        &order.canonical_order,
-        norito::DecodeLimits::new(limit, limit, limit, limit * 4, 32),
-    )
-    .map_err(|_| rejected)?;
+    let canonical: ReplicationOrderV1 = super::provider_admission::decode_admission(|| {
+        norito::decode_canonical_with_limits(
+            &order.canonical_order,
+            norito::DecodeLimits::new(limit, limit, limit, limit * 4, 32),
+        )
+    })?;
     if canonical.validate().is_err()
         || canonical.order_id != *binding.order_id.as_bytes()
         || canonical.manifest_digest != *binding.manifest_digest.as_bytes()
@@ -143,7 +158,7 @@ pub fn authorize_provider_source_v1(
 ) -> Result<(), ProviderSourceAuthorizationErrorV1> {
     let start = AdmissionHistoryStart::offchain();
     with_native_check_read_limits(|| {
-        let rejected = ProviderSourceAuthorizationErrorV1;
+        let rejected = ProviderSourceAuthorizationErrorV1::Rejected;
         if now_secs == 0
             || request.floor_height == 0
             || request.floor_block_hash == [0; 32]
@@ -161,7 +176,7 @@ pub fn authorize_provider_source_v1(
         }
         // One original-view reader and cumulative allowance cover this complete authorization.
         // Fresh HTTP/read checks construct fresh readers; no authority survives a State view.
-        let reader = SignerCertifiedWalkV1::new(view).map_err(|_| rejected)?;
+        let reader = SignerCertifiedWalkV1::new(view).map_err(ProviderAdmissionErrorV1::from)?;
         let current = read_provider_source_cut_v1(
             view,
             &reader,
@@ -182,9 +197,7 @@ pub fn authorize_provider_source_v1(
             return Err(rejected);
         }
         for provider in [target, ProviderId::new(request.source_provider)] {
-            read_at_native_current(view, &current, provider, now_secs, start)
-                .map_err(|_| rejected)?
-                .ok_or(rejected)?;
+            read_at_native_current(view, &current, provider, now_secs, start)?.ok_or(rejected)?;
         }
         let pin = world
             .pin_manifests()
@@ -208,11 +221,12 @@ pub fn authorize_provider_source_v1(
             return Err(rejected);
         }
         let limit = 256 * 1024;
-        let canonical: ReplicationOrderV1 = norito::decode_canonical_with_limits(
-            &order.canonical_order,
-            norito::DecodeLimits::new(limit, limit, limit, limit * 4, 32),
-        )
-        .map_err(|_| rejected)?;
+        let canonical: ReplicationOrderV1 = super::provider_admission::decode_admission(|| {
+            norito::decode_canonical_with_limits(
+                &order.canonical_order,
+                norito::DecodeLimits::new(limit, limit, limit, limit * 4, 32),
+            )
+        })?;
         if canonical.validate().is_err()
             || canonical.order_id != request.order_id
             || canonical.manifest_digest != request.manifest_digest
@@ -243,7 +257,7 @@ fn read_provider_source_cut_v1<'view, 'state>(
     floor_height: u64,
     floor_block_hash: [u8; 32],
 ) -> Result<SignerCertifiedBlockV1<'view, 'state>, ProviderSourceAuthorizationErrorV1> {
-    let rejected = ProviderSourceAuthorizationErrorV1;
+    let rejected = ProviderSourceAuthorizationErrorV1::Rejected;
     let height = u64::try_from(view.height()).map_err(|_| rejected)?;
     let current_hash = view.latest_block_hash().ok_or(rejected)?;
     if floor_height == 0 || floor_height > height || floor_block_hash == [0; 32] {
@@ -253,7 +267,7 @@ fn read_provider_source_cut_v1<'view, 'state>(
         .walk(height, height)
         .next()
         .ok_or(rejected)?
-        .map_err(|_| rejected)?;
+        .map_err(ProviderAdmissionErrorV1::from)?;
     let block = current.in_view(view).map_err(|_| rejected)?;
     if block.height() != height || block.block_hash() != current_hash {
         return Err(rejected);
@@ -267,7 +281,7 @@ fn read_provider_source_cut_v1<'view, 'state>(
             .walk(floor_height, floor_height)
             .next()
             .ok_or(rejected)?
-            .map_err(|_| rejected)?;
+            .map_err(ProviderAdmissionErrorV1::from)?;
         let block = floor.in_view(view).map_err(|_| rejected)?;
         if block.height() != floor_height || *block.block_hash().as_ref() != floor_block_hash {
             return Err(rejected);
@@ -310,7 +324,7 @@ mod tests {
     ) -> Result<(), ProviderSourceAuthorizationErrorV1> {
         with_native_check_read_limits(|| {
             let reader =
-                SignerCertifiedWalkV1::new(view).map_err(|_| ProviderSourceAuthorizationErrorV1)?;
+                SignerCertifiedWalkV1::new(view).map_err(ProviderAdmissionErrorV1::from)?;
             read_provider_source_cut_v1(view, &reader, height, hash).map(|_| ())
         })
     }
@@ -360,7 +374,10 @@ mod tests {
         });
         let zero =
             norito::DecodeLimits::new(64 * 1024 * 1024, 64 * 1024 * 1024, 64 * 1024 * 1024, 0, 128);
-        assert!(norito::with_decode_limits_scope(zero, || source_cut(&view, 1, hash)).is_err());
+        assert_eq!(
+            norito::with_decode_limits_scope(zero, || source_cut(&view, 1, hash)),
+            Err(ProviderSourceAuthorizationErrorV1::Deferred)
+        );
         assert!(
             source_cut(&view, 1, hash).is_ok(),
             "a fresh bounded attempt remains valid"
@@ -506,10 +523,35 @@ mod tests {
                 floor_height: 1,
                 floor_block_hash: *chain.genesis().hash().as_ref(),
             };
-            assert!(
-                authorize_provider_source_v1(&view, &owner, &request, NOW).is_err(),
+            assert_eq!(
+                authorize_provider_source_v1(&view, &owner, &request, NOW),
+                Err(ProviderSourceAuthorizationErrorV1::Rejected),
                 "admission and valid finality alone do not confer completion or assignment authority"
             );
+            if valid {
+                let binding = PublisherSourceBindingV1 {
+                    provider_id: provider,
+                    order_id: ReplicationOrderId::new(request.order_id),
+                    manifest_digest: ManifestDigest::new(request.manifest_digest),
+                    assignment_revision: request.assignment_revision,
+                };
+                let zero = norito::DecodeLimits::new(1 << 24, 1 << 24, 1 << 24, 0, 128);
+                norito::with_decode_limits_scope(zero, || {
+                    assert_eq!(
+                        authorize_publisher_source_v1(&view, &owner, &binding, NOW),
+                        Err(ProviderSourceAuthorizationErrorV1::Deferred)
+                    );
+                    assert_eq!(
+                        authorize_provider_source_v1(&view, &owner, &request, NOW),
+                        Err(ProviderSourceAuthorizationErrorV1::Deferred)
+                    );
+                });
+                assert_eq!(
+                    authorize_publisher_source_v1(&view, &owner, &binding, NOW),
+                    Err(ProviderSourceAuthorizationErrorV1::Rejected),
+                    "retry still needs the assignment"
+                );
+            }
         }
     }
 
@@ -666,7 +708,7 @@ mod tests {
         let view = state.view();
         assert_eq!(
             authorize_publisher_source_v1(&view, &account, &binding, 1),
-            Err(ProviderSourceAuthorizationErrorV1)
+            Err(ProviderSourceAuthorizationErrorV1::Rejected)
         );
         let request = SorafsAssignedSourceRequestV1 {
             target_provider: [1; 32],
@@ -680,7 +722,7 @@ mod tests {
         };
         assert_eq!(
             authorize_provider_source_v1(&view, &account, &request, 1),
-            Err(ProviderSourceAuthorizationErrorV1)
+            Err(ProviderSourceAuthorizationErrorV1::Rejected)
         );
     }
 }

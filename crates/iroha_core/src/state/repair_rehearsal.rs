@@ -8,6 +8,7 @@
 use super::*;
 use crate::{
     exec_witness,
+    execution_attempt::ExecutionAttemptError,
     smartcontracts::ivm::cache::IvmCache,
     state::{
         CellField, State, StateReadOnly, StorageField, WorldBlock, WorldReadOnly,
@@ -247,7 +248,7 @@ fn authenticate<'a>(
             .crypto_admission_policy()
             .map_err(|error| error.to_string())?,
         block._curr_block.creation_time(),
-        false,
+        None,
     )
     .map_err(crate::tx::execution_attempt_from_admission_failure)
     .map_err(|error| error.to_string())?;
@@ -364,6 +365,13 @@ impl State {
                     },
                 )
                 .map(|()| accepted);
+            let admitted = match admitted {
+                Ok(accepted) => Ok(accepted),
+                Err(ExecutionAttemptError::Rejected(completed)) => Err(completed),
+                Err(ExecutionAttemptError::Deferred(original)) => {
+                    return Err(format!("repair fraud policy deferred: {original:?}"));
+                }
+            };
             let quarantine_overflow = admitted.is_ok()
                 && crate::tx::is_quarantine_transaction(source)
                 && block.pipeline.quarantine_max_txs_per_block == 0;

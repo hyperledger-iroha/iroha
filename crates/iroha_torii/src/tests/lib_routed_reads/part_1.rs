@@ -3503,7 +3503,7 @@ async fn signed_accounts_get_grows_owner_for_valid_large_multisig_witness() {
             .collect(),
     )
     .expect("48-member policy");
-    let authority = AccountId::new_multisig(policy);
+    let authority = AccountId::new_multisig(policy.clone());
     let mut app = canonical_accounts_portal_app_for_test(&authority);
     // Fail-fast admission keeps all memory limits while letting the 48-signature
     // owner-growth and replay assertions run independently of debug-build scheduling.
@@ -3525,17 +3525,26 @@ async fn signed_accounts_get_grows_owner_for_valid_large_multisig_witness() {
         )
         .expect("exact request hash"),
         signatures: Vec::new(),
+        policy: policy.clone(),
     };
     let message = crate::app_auth::canonical_request_witness_message(&witness)
         .expect("witness signing message");
     witness.signatures = signers
         .iter()
         .map(|key| CanonicalRequestSignatureWitnessV1 {
-            signer: key.public_key().clone(),
+            member: u16::try_from(
+                policy
+                    .members()
+                    .iter()
+                    .position(|member| member.public_key() == key.public_key())
+                    .expect("signer is a member"),
+            )
+            .expect("member index"),
             signature: iroha_crypto::Signature::try_new(key.private_key(), &message)
                 .expect("sign exact canonical witness"),
         })
         .collect();
+    witness.signatures.sort_by_key(|entry| entry.member);
     let encoded = crate::app_auth::witness_header_value(&witness).expect("valid bounded witness");
     let decoded_bytes = base64::engine::general_purpose::STANDARD
         .decode(&encoded)

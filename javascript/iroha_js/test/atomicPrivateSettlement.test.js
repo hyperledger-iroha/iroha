@@ -71,6 +71,7 @@ function sponsorHeaders() {
     "x-iroha-signature": "signature",
     "x-iroha-timestamp-ms": "1234",
     "x-iroha-nonce": "nonce",
+    "x-iroha-public-key": Buffer.alloc(32, 7).toString("base64"),
   };
 }
 
@@ -974,6 +975,41 @@ test("committee proof is network-bound and restricted routes fail closed nativel
       return true;
     },
   );
+});
+
+test("sponsor headers carry one canonical signing key", async () => {
+  const { "x-iroha-public-key": _omitted, ...fourHeaders } = sponsorHeaders();
+  const longest = Buffer.alloc(8258, 1).toString("base64");
+  assert.equal(longest.length, 11012);
+  for (const [label, headers, message] of [
+    ["missing key", fourHeaders, /unexpected public fields/u],
+    ["unpadded base64", { ...fourHeaders, "x-iroha-public-key": "AAAA".repeat(10) + "AA" }, /exact padded standard base64/u],
+    ["URL-safe base64", { ...fourHeaders, "x-iroha-public-key": "____".repeat(11) }, /exact padded standard base64/u],
+    ["non-canonical padding bits", { ...fourHeaders, "x-iroha-public-key": "AB==" }, /exact padded standard base64/u],
+    ["oversized key", { ...fourHeaders, "x-iroha-public-key": Buffer.alloc(8259, 1).toString("base64") }, /exact padded standard base64|1\.\.\.8258 key bytes/u],
+  ]) {
+    let fetchCalled = false;
+    const client = new AtomicPrivateSettlementToriiClientV1("https://torii.example", {
+      sponsorHeaderProvider: () => headers,
+      async fetchImpl() {
+        fetchCalled = true;
+        throw new Error("must not run");
+      },
+    });
+    await assert.rejects(() => client.getLegStatus(fixture.identifiers.payload_hex), message, label);
+    assert.equal(fetchCalled, false, label);
+  }
+  const calls = [];
+  const client = new AtomicPrivateSettlementToriiClientV1("https://torii.example", {
+    sponsorHeaderProvider: () => ({ ...fourHeaders, "X-Iroha-Public-Key": longest }),
+    async fetchImpl(target, options) {
+      calls.push(options);
+      return response(fixture.responses.leg_status, target);
+    },
+  });
+  const result = await client.getLegStatus(fixture.identifiers.payload_hex);
+  result.close();
+  assert.equal(calls[0].headers["x-iroha-public-key"], longest);
 });
 
 test("client rejects header collisions, redirects, substitutions, and extra fields", async () => {

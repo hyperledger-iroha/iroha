@@ -434,10 +434,10 @@ FAULT_STAGED_COUNT_FIELDS = {
 FAULT_LEDGER_COUNT_FIELDS = FAULT_STATE_COUNT_FIELDS - FAULT_STAGED_COUNT_FIELDS
 
 LEAKAGE_ACCOUNT_LEFT_I105 = (
-    "sorauﾛ1PｺfMﾇﾘｾﾄoﾂﾊﾔH7ZdﾘhﾚmAｸdnｳu1ｱﾄ1ｺﾋuSﾑﾀﾇﾐuHEB5DP"
+    "soraQｺK1ｽevヰhﾄヰKｱCﾀpFﾊsｾW3mヱSPJﾚqｦﾖｾB2ﾉｿWeﾔﾊhpﾒfQqﾓｷScｺｽｶdﾜﾖｽﾇﾂYQFBX1"
 )
 LEAKAGE_ACCOUNT_RIGHT_I105 = (
-    "sorauﾛ1NﾑﾅpﾐTm5Yfﾕ3ｦSヰﾏBｶA5ｻﾔｽｱｼDkDｸkVZBｳﾈyｽﾜヰ9NA1NP"
+    "soraQｺGSﾜjﾐﾆｷQｼsLﾘKmﾚeUdｿｴﾉﾋﾁﾑﾆﾉﾂﾎR5EU9yﾁC6ｶNKdﾅUﾚﾘﾂunヱKwfxhﾌ8nJBLCRB"
 )
 LEAKAGE_ASSET_LEFT = "4Zust3cNxfvUrJRuFjSMmNXho9rF"
 LEAKAGE_ASSET_RIGHT = "7fnqfbvxnCke21nA2Zy1C3KktDdi"

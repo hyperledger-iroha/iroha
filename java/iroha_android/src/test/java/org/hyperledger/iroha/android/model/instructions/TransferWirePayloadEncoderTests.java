@@ -33,9 +33,9 @@ public final class TransferWirePayloadEncoderTests {
     encodeAssetTransferRejectsMalformedScopeSuffix();
     decodeAssetTransferRejectsUnsupportedDiscriminant();
     decodeAccountIdRejectsTrailingBytes();
-    encodeAssetTransferAcceptsMlDsaI105WhenCurveSupportEnabled();
-    encodeAssetTransferAcceptsGostI105WhenCurveSupportEnabled();
-    encodeAssetTransferAcceptsSm2I105WhenCurveSupportEnabled();
+    encodeAssetTransferAcceptsMlDsaI105();
+    encodeAssetTransferAcceptsGostI105();
+    encodeAssetTransferAcceptsSm2I105();
     System.out.println("[IrohaAndroid] TransferWirePayloadEncoder tests passed.");
   }
 
@@ -232,33 +232,29 @@ public final class TransferWirePayloadEncoderTests {
     assert threw : "AccountId payloads with trailing bytes must be rejected";
   }
 
-  private static void encodeAssetTransferAcceptsMlDsaI105WhenCurveSupportEnabled()
+  private static void encodeAssetTransferAcceptsMlDsaI105()
       throws Exception {
     assertI105CurveAccepted(
         "ml-dsa",
-        AccountAddress.CurveSupportConfig.builder().allowMlDsa(true).build(),
         (byte) 0x11);
   }
 
-  private static void encodeAssetTransferAcceptsGostI105WhenCurveSupportEnabled()
+  private static void encodeAssetTransferAcceptsGostI105()
       throws Exception {
     assertI105CurveAccepted(
         "gost256a",
-        AccountAddress.CurveSupportConfig.builder().allowGost(true).build(),
         (byte) 0x22);
   }
 
-  private static void encodeAssetTransferAcceptsSm2I105WhenCurveSupportEnabled()
+  private static void encodeAssetTransferAcceptsSm2I105()
       throws Exception {
     assertI105CurveAccepted(
         "sm2",
-        AccountAddress.CurveSupportConfig.builder().allowSm2(true).build(),
         (byte) 0x33);
   }
 
   private static void assertI105CurveAccepted(
       final String algorithm,
-      final AccountAddress.CurveSupportConfig curveSupport,
       final byte keyFill)
       throws Exception {
     final int keyLength =
@@ -267,19 +263,14 @@ public final class TransferWirePayloadEncoderTests {
     final String definitionAddress = TestAssetDefinitionIds.PRIMARY;
     final String i105AccountId;
 
-    AccountAddress.configureCurveSupport(curveSupport);
-    try {
-      final AccountAddress address = AccountAddress.fromAccount(key, algorithm);
-      i105AccountId = address.toI105(TairaTestnetProfile.I105_DISCRIMINANT);
-      final InstructionBox box =
-          TransferWirePayloadEncoder.encodeAssetTransfer(
-              definitionAddress + "#" + i105AccountId, "10", i105AccountId);
+    final AccountAddress address = AccountAddress.fromAccount(key, algorithm);
+    i105AccountId = address.toI105(TairaTestnetProfile.I105_DISCRIMINANT);
+    final InstructionBox box =
+        TransferWirePayloadEncoder.encodeAssetTransfer(
+            definitionAddress + "#" + i105AccountId, "10", i105AccountId);
 
-      assert wirePayloadBytes(box).length > 0
-          : "I105 " + algorithm + " account ids must encode transfer payloads";
-    } finally {
-      AccountAddress.configureCurveSupport(AccountAddress.CurveSupportConfig.ed25519Only());
-    }
+    assert wirePayloadBytes(box).length > 0
+        : "I105 " + algorithm + " account ids must encode transfer payloads";
   }
 
   private static byte[] wirePayloadBytes(final InstructionBox box) {

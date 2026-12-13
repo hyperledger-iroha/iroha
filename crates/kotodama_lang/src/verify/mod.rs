@@ -30,11 +30,11 @@ use crate::{
 use exec::{Machine, Pending};
 use kotodama_verify::{
     Verdict,
-    kernel::Obligation,
+    kernel::{self, Certificate, Obligation},
     model::Model,
     prove,
     search::Limits,
-    term::{FormulaNode, MapNode, TermNode},
+    term::{Arena, FormulaNode, MapNode, TermNode},
 };
 use std::collections::BTreeSet;
 use value::Unsupported;
@@ -292,6 +292,11 @@ fn note_callees(
             }
         });
     }
+    if options.bytecode && !imported.is_empty() {
+        report.assumptions.push(
+            "a compared nested call assumes deterministic authenticated dispatch with isolated caller storage, no reentry and the same context, ordered transfer and view prefix, binding, receiver and arguments. The callee result and effects are opaque. Views roll back".to_owned(),
+        );
+    }
     for callee in &options.callees {
         let problem = if !imported.contains(&callee.code_hash) {
             Some("does not compile to an artifact this seiyaku calls")
@@ -374,6 +379,38 @@ fn abstraction(machine: &Machine<'_>, pending: &Pending, model: &Model) -> Optio
     })
 }
 
+/// Export a stronger implication when the certificate does not use the whole
+/// path. Only conflict leaves read the scope of assumptions. Recheck the same
+/// certificate with the reduced context before using it, even for Lean replay.
+fn replay_obligation(arena: &mut Arena, original: Obligation, proof: &Certificate) -> Obligation {
+    let mut pending = vec![proof];
+    let mut used = BTreeSet::new();
+    while let Some(node) = pending.pop() {
+        match node {
+            Certificate::Split { yes, no, .. } => pending.extend([yes.as_ref(), no.as_ref()]),
+            Certificate::Use { then, .. } => pending.push(then),
+            Certificate::Conflict { formula } => {
+                used.insert(*formula);
+            }
+            Certificate::Farkas { .. } => {}
+        }
+    }
+    let reduced = Obligation {
+        assumptions: original
+            .assumptions
+            .iter()
+            .copied()
+            .filter(|id| used.contains(id))
+            .collect(),
+        goal: original.goal,
+    };
+    if reduced != original && kernel::check(arena, &reduced, proof).is_ok() {
+        reduced
+    } else {
+        original
+    }
+}
+
 fn discharge(
     program: &TypedProgram,
     machine: &mut Machine<'_>,
@@ -399,7 +436,7 @@ fn discharge(
         let lean = match (&verdict, options.emit_lean) {
             (Verdict::Proved(certificate), true) => Some((
                 format!("{}_{name}_{}", program.unit.name, unit.obligations.len()),
-                obligation.clone(),
+                replay_obligation(&mut machine.arena, obligation, certificate),
                 certificate.clone(),
             )),
             _ => None,

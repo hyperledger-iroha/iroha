@@ -74,6 +74,7 @@ import org.hyperledger.iroha.android.client.MusubiModelsV1.VersionComparator;
 import org.hyperledger.iroha.android.client.MusubiModelsV1.VersionReq;
 import org.hyperledger.iroha.android.client.MusubiModelsV1.WireValue;
 import org.hyperledger.iroha.android.model.NetworkId;
+import org.hyperledger.iroha.sdk.musubi.MusubiSignerPolicyV1;
 
 /** Strict Norito JSON codec for Musubi V1 query requests and responses. */
 final class MusubiJsonV1 {
@@ -1078,7 +1079,8 @@ final class MusubiJsonV1 {
 
   private static SeedIngressReceipt parseSeedIngressReceipt(
       final Object value, final String field) {
-    final Map<String, Object> root = exactObject(value, field, keys("payload", "approvals"));
+    final Map<String, Object> root =
+        exactObject(value, field, keys("payload", "approvals", "signer_policy"));
     final Map<String, Object> payload =
         exactObject(
             root.get("payload"),
@@ -1124,8 +1126,12 @@ final class MusubiJsonV1 {
               string(approval.get("public_key"), approvalField + ".public_key"),
               string(approval.get("signature"), approvalField + ".signature")));
     }
-    return new SeedIngressReceipt(typedPayload, approvals);
+    return new SeedIngressReceipt(
+        typedPayload,
+        approvals,
+        MusubiSignerPolicyV1.fromJsonValue(root.get("signer_policy"), field + ".signer_policy"));
   }
+
 
   private static AliasRecord parseAliasRecord(final Object value, final String field) {
     final Map<String, Object> root =

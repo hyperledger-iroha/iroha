@@ -23,7 +23,7 @@ class KagemushaLedgerOriginalTransportV1Test {
     private val seed = hex("9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60")
     private val publicKey = hex("d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a")
     // Existing RFC8032 vector: python/iroha_torii_client/tests/client_test_support.py.
-    private val account = "sorauﾛ1PｺfMﾇﾘｾﾄoﾂﾊﾔH7ZdﾘhﾚmAｸdnｳu1ｱﾄ1ｺﾋuSﾑﾀﾇﾐuHEB5DP"
+    private val account = "soraQｺK1ｽevヰhﾄヰKｱCﾀpFﾊsｾW3mヱSPJﾚqｦﾖｾB2ﾉｿWeﾔﾊhpﾒfQqﾓｷScｺｽｶdﾜﾖｽﾇﾂYQFBX1"
 
     private fun selection() = ToriiKagemushaWalletLedgerSelectionV1(
         ByteArray(32) { 0xab.toByte() }, ByteArray(32) { 0xcd.toByte() }, ByteArray(32) { 0x0f })
@@ -34,7 +34,7 @@ class KagemushaLedgerOriginalTransportV1Test {
             update(message, 0, message.size)
             generateSignature()
         }
-    })
+    }, publicKey)
 
     private class Executor : HttpTransportExecutor {
         val requests = ArrayList<TransportRequest>()
@@ -130,7 +130,7 @@ class KagemushaLedgerOriginalTransportV1Test {
         val executor = Executor()
         assertFailsWith<IllegalStateException> {
             client(executor).getKagemushaWalletLedgerAttemptFinalityV1(selection(),
-                ToriiCanonicalRequestAuth("unadmitted", RequestSigner { error("must not sign") }), Runnable { error("retired") })
+                ToriiCanonicalRequestAuth("unadmitted", RequestSigner { error("must not sign") }, publicKey), Runnable { error("retired") })
         }
         assertTrue(executor.requests.isEmpty())
     }

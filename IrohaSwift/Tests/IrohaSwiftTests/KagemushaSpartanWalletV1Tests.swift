@@ -374,14 +374,28 @@ final class KagemushaSpartanWalletV1Tests: XCTestCase {
     XCTAssertThrowsError(try KagemushaSpartanRetainedOutputV1(pending, part: .payment))
   }
   func testAdmissionRejectsAnotherCredentialProfileBeforeNative() throws {
+    let key = Data(repeating: 3, count: 32)
     for count in [0, 532, 595, 597] {
       XCTAssertThrowsError(try KagemushaSpartanAccountOriginalsV1(credential: Data(repeating: 0, count: count),
-        enrollmentCertificate: Data(repeating: 0, count: 172), account: Data([1]), assetScope: Data([2])))
+        enrollmentCertificate: Data(repeating: 0, count: 172), account: Data([1]), accountPublicKey: key,
+        assetScope: Data([2])))
     }
     for count in [0, 171, 173] {
       XCTAssertThrowsError(try KagemushaSpartanAccountOriginalsV1(credential: Data(repeating: 0, count: 596),
-        enrollmentCertificate: Data(repeating: 0, count: count), account: Data([1]), assetScope: Data([2])))
+        enrollmentCertificate: Data(repeating: 0, count: count), account: Data([1]), accountPublicKey: key,
+        assetScope: Data([2])))
     }
+    for count in [0, 31, 33] {
+      XCTAssertThrowsError(try KagemushaSpartanAccountOriginalsV1(credential: Data(repeating: 0, count: 596),
+        enrollmentCertificate: Data(repeating: 0, count: 172), account: Data([1]),
+        accountPublicKey: Data(repeating: 3, count: count), assetScope: Data([2])))
+    }
+    // The key follows the account in the native argument order.
+    let originals = try KagemushaSpartanAccountOriginalsV1(credential: Data(repeating: 7, count: 596),
+      enrollmentCertificate: Data(repeating: 0, count: 172), account: Data([1]), accountPublicKey: key,
+      assetScope: Data([2]))
+    XCTAssertEqual(originals.originals.originals[3], key)
+    XCTAssertEqual(originals.originals.originals[4], Data([2]))
   }
   private func projection() -> Data {
     var bytes = [UInt8](repeating: 0, count: 291)
@@ -482,6 +496,12 @@ final class KagemushaSpartanWalletV1Tests: XCTestCase {
     XCTAssertEqual(try AccountAddress.fromCanonicalBytes(beneficiary).canonicalBytes(), beneficiary)
     XCTAssertEqual(try AccountAddress.fromCanonicalBytes(review.credentialAccountBytes).canonicalBytes(),
       review.credentialAccountBytes)
+    for (bytes, digest) in [(beneficiary, review.beneficiaryAccountDigest),
+                            (review.credentialAccountBytes, review.credentialAccountDigest)] {
+      let account = try AccountAddress.fromCanonicalBytes(bytes).toI105(chainDiscriminant: 753)
+      let original = try KagemushaWalletAccountOriginalV1.encode(account)
+      XCTAssertEqual(KagemushaWalletWireV1.digest(role: .account, body: original), digest)
+    }
     XCTAssertThrowsError(try KagemushaSpartanReviewProjectionV1(wire))
     XCTAssertThrowsError(try KagemushaSpartanTimeAnchorProjectionV2(wire))
 

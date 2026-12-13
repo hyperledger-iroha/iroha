@@ -179,7 +179,7 @@ where
 
 #[cfg(test)]
 mod tests {
-    use super::super::{QueryExecutionBudget, ValidQueryRequest};
+    use super::super::{QueryAttemptError, QueryExecutionBudget, ValidQueryRequest};
     use super::*;
     use crate::{
         kura::Kura,
@@ -349,7 +349,7 @@ mod tests {
         offset.pagination.offset = 1;
         assert!(matches!(
             request(ordinary(65536, 1, 4096), offset).execute(&handle, &view, &ALICE_ID),
-            Err(Error::Conversion(_))
+            Err(QueryAttemptError::Rejected(Error::Conversion(_)))
         ));
     }
     #[test]
@@ -361,7 +361,7 @@ mod tests {
         let limit = ordinary(65536, 1, 4096);
         assert!(matches!(
             request(limit, params(None)).execute(&handle, &view, &ALICE_ID),
-            Err(Error::CapacityLimit)
+            Err(QueryAttemptError::Rejected(Error::CapacityLimit))
         ));
         let QueryResponse::Iterable(first) = request(limit, params(Some(2)))
             .execute(&handle, &view, &ALICE_ID)
@@ -391,7 +391,7 @@ mod tests {
         assert!(matches!(
             request(ordinary(exact_units - 1, 3, 4096), params(None))
                 .execute(&handle, &view, &ALICE_ID),
-            Err(Error::GasBudgetExceeded)
+            Err(QueryAttemptError::Rejected(Error::GasBudgetExceeded))
         ));
         let QueryResponse::Iterable(output) = request(ordinary(exact_units, 3, 4096), params(None))
             .execute(&handle, &view, &ALICE_ID)
@@ -415,7 +415,7 @@ mod tests {
         let bytes = bounded_bare_encoded_len(&expected[1], u64::MAX).unwrap();
         assert!(matches!(
             request(ordinary(65536, 1, bytes - 1), params(None)).execute(&handle, &view, &ALICE_ID),
-            Err(Error::CapacityLimit)
+            Err(QueryAttemptError::Rejected(Error::CapacityLimit))
         ));
         let QueryResponse::Iterable(output) = request(ordinary(65536, 1, bytes), params(None))
             .execute(&handle, &view, &ALICE_ID)

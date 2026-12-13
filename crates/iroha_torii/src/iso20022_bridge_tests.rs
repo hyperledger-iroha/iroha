@@ -7218,7 +7218,7 @@ fn securities_profile_rejects_incomplete_sese023_ledger_crosswalk_rows() {
                     "source":"CSD account sample",
                     "entries":[
                         {"settlement_account":"DLVRY-ACC","bic":"DEUTDEFF"},
-                        {"settlement_account":"RCVG-ACC","bic":"MARKDEFF","account_id":"sorauﾛ1NfｷgﾉﾓﾉBｦKﾌﾘﾒoﾇﾂﾛrG81ﾋjWﾎﾕVncwﾌSｱ3pﾘﾋﾉhUS9Q76"}
+                        {"settlement_account":"RCVG-ACC","bic":"MARKDEFF","account_id":"soraQﾌaHｲﾇｷﾀZQMｻDA6aﾔｸ7ｹｾBCBwL87ﾂﾋyﾙ8vDﾚAmrbXP4QﾙｻSｹｦﾗxﾅS56rVb7KCP25P"}
                     ]
                 }"#,
         ),
@@ -11805,7 +11805,9 @@ fn message_context_is_preserved_in_status() {
     assert!(runtime.check_and_record_message(message_id));
     let context = IsoMessageContext {
         ledger_id: Some("ledger-A".to_string()),
-        source_account_id: Some("sorauﾛ1NfｷgﾉﾓﾉBｦKﾌﾘﾒoﾇﾂﾛrG81ﾋjWﾎﾕVncwﾌSｱ3pﾘﾋﾉhUS9Q76".to_string()),
+        source_account_id: Some(
+            "soraQﾌaHｲﾇｷﾀZQMｻDA6aﾔｸ7ｹｾBCBwL87ﾂﾋyﾙ8vDﾚAmrbXP4QﾙｻSｹｦﾗxﾅS56rVb7KCP25P".to_string(),
+        ),
         ..IsoMessageContext::default()
     };
     runtime.update_message_context(message_id, context.clone());
@@ -11814,7 +11816,7 @@ fn message_context_is_preserved_in_status() {
     assert_eq!(status.ledger_id(), Some("ledger-A"));
     assert_eq!(
         status.source_account_id(),
-        Some("sorauﾛ1NfｷgﾉﾓﾉBｦKﾌﾘﾒoﾇﾂﾛrG81ﾋjWﾎﾕVncwﾌSｱ3pﾘﾋﾉhUS9Q76")
+        Some("soraQﾌaHｲﾇｷﾀZQMｻDA6aﾔｸ7ｹｾBCBwL87ﾂﾋyﾙ8vDﾚAmrbXP4QﾙｻSｹｦﾗxﾅS56rVb7KCP25P")
     );
     assert_eq!(status.transaction_hash(), Some("hash-ctx"));
 }

@@ -370,7 +370,8 @@ fn sample_declaration() -> CapacityDeclarationV1 {
         metadata: vec![
             CapacityMetadataEntry {
                 key: "sorafs.owner_account_id".to_owned(),
-                value: "testuﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV".to_owned(),
+                value: "testQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ"
+                    .to_owned(),
             },
             CapacityMetadataEntry {
                 key: "sorafs.storage_class".to_owned(),

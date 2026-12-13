@@ -6,7 +6,7 @@
 //! admission history. Gateway operators attest Torii's signature and route validation; the
 //! gateway quota owner does not independently acquire the private token presentation.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use iroha_crypto::{Hash, PublicKey};
 use iroha_schema::IntoSchema;
@@ -72,10 +72,14 @@ pub struct StreamTokenGatewayPolicyV1 {
     pub compliance_gateway_id: String,
     /// Current revision, exact policy digest and bounded allocation parameters.
     pub qualification: StreamTokenGatewayAdmissionQualificationV1,
-    /// Accounts allowed to attest new requests and discharge retained gateway obligations.
-    pub operators: BTreeSet<AccountId>,
-    /// Independent accounts allowed to challenge native readback.
-    pub observers: BTreeSet<AccountId>,
+    /// Accounts allowed to attest new requests and discharge retained gateway obligations, each
+    /// with its controller (`specs/account_id_commitment.md` section 6.2). The policy digest
+    /// covers the controllers; [`Self::validate`] refuses an entry whose controller does not bind
+    /// its account. A controller is not trusted before that validation.
+    pub operators: BTreeMap<AccountId, AccountController>,
+    /// Independent accounts allowed to challenge native readback, each with its controller, as
+    /// for [`Self::operators`].
+    pub observers: BTreeMap<AccountId, AccountController>,
     /// Inclusive beginning of this policy's new-admission interval.
     pub valid_from_unix_ms: u64,
     /// Exclusive end of this policy's new-admission interval.
@@ -114,10 +118,18 @@ impl StreamTokenGatewayPolicyV1 {
 
     /// Validate the exact network-derived identity, authority separation and policy commitment.
     ///
+    /// After the bounded shape and digest checks, every carried controller must bind its account
+    /// (`id.is_bound_to(controller)`, `specs/account_id_commitment.md` section 6.2), the two maps
+    /// must name no common account, and only then are keys read: the operators' and observers'
+    /// controllers must share no key. That last check also carries the gateway Check's key
+    /// disjointness: the stateless Check compares IDs only, and Core's `roles()` admits only
+    /// members of a policy validated here.
+    ///
     /// # Errors
     ///
     /// Rejects malformed identities, inert or overlapping authority sets, unbounded timestamps,
-    /// invalid capacity parameters and a substituted policy digest.
+    /// invalid capacity parameters, a substituted policy digest, a controller that does not bind
+    /// its account and a key shared between operators and observers.
     pub fn validate(&self) -> Result<(), StreamTokenGatewayAdmissionErrorV1> {
         self.qualification.validate()?;
         let gateway_id =
@@ -128,13 +140,27 @@ impl StreamTokenGatewayPolicyV1 {
             || self.operators.len() > STREAM_TOKEN_GATEWAY_MAX_AUTHORITIES_V1
             || self.observers.is_empty()
             || self.observers.len() > STREAM_TOKEN_GATEWAY_MAX_AUTHORITIES_V1
-            || !self.operators.is_disjoint(&self.observers)
             || self.valid_from_unix_ms == 0
             || self.valid_until_unix_ms <= self.valid_from_unix_ms
             || self.valid_until_unix_ms == u64::MAX
             || self.max_observation_age_ms == 0
             || self.max_observation_age_ms > STREAM_TOKEN_GATEWAY_MAX_OBSERVATION_AGE_MS_V1
             || self.calculate_policy_digest()? != self.qualification.policy_digest
+        {
+            return Err(StreamTokenGatewayAdmissionErrorV1::BindingMismatch);
+        }
+        // The bounded maps' controllers each bind their account before any key is read (section
+        // 6.2 checks, in order: binding, account disjointness, key disjointness). Without the
+        // binding an entry could pair a member account with another controller and hide a key
+        // shared with the other map.
+        if !self
+            .operator_controllers()
+            .chain(self.observer_controllers())
+            .all(|(account, controller)| account.is_bound_to(controller))
+            || self
+                .operators
+                .keys()
+                .any(|account| self.observers.contains_key(account))
         {
             return Err(StreamTokenGatewayAdmissionErrorV1::BindingMismatch);
         }
@@ -183,34 +209,24 @@ impl StreamTokenGatewayPolicyV1 {
             && execution_unix_ms < self.valid_until_unix_ms
     }
 
-    /// Each operator with its controller, in account order
+    /// Each operator with its carried controller, in account order
     /// (`specs/account_id_commitment.md` section 6.2).
     ///
-    /// TODO(account-id cutover): `operators` becomes a
-    /// `BTreeMap<AccountId, AccountController>` covered by the policy digest,
-    /// policy validation refuses an entry whose `controller.account_id()` is
-    /// not its ID (`StreamTokenGatewayAdmissionErrorV1::BindingMismatch`), and
-    /// this iterates the map. Until then each controller is the one embedded
-    /// in its ID.
+    /// A controller binds its account only once [`Self::validate`] has accepted the policy
+    /// (`StreamTokenGatewayAdmissionErrorV1::BindingMismatch` otherwise); read keys from it only
+    /// after that.
     pub fn operator_controllers(
         &self,
     ) -> impl ExactSizeIterator<Item = (&AccountId, &AccountController)> {
-        self.operators
-            .iter()
-            .map(|account| (account, account.controller()))
+        self.operators.iter()
     }
 
-    /// Each observer with its controller, in account order
-    /// (`specs/account_id_commitment.md` section 6.2).
-    ///
-    /// TODO(account-id cutover): as [`Self::operator_controllers`], for
-    /// `observers`.
+    /// Each observer with its carried controller, in account order, as
+    /// [`Self::operator_controllers`].
     pub fn observer_controllers(
         &self,
     ) -> impl ExactSizeIterator<Item = (&AccountId, &AccountController)> {
-        self.observers
-            .iter()
-            .map(|account| (account, account.controller()))
+        self.observers.iter()
     }
 }
 

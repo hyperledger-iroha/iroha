@@ -41,7 +41,6 @@ mod multihash;
 pub mod native_commitment;
 /// Lane privacy commitment registry (NX-10).
 pub mod privacy;
-mod protocol_key;
 mod public_key_text;
 /// RAM-LFE commitment and evaluation interfaces.
 pub mod ram_lfe;
@@ -204,7 +203,6 @@ pub use privacy::{
     CommitmentScheme, LaneCommitmentId, LanePrivacyCommitment, MerkleCommitment, MerkleWitness,
     PrivacyError, PrivacyWitness, lane_merkle_leaf_hash, lane_merkle_node_hash,
 };
-pub use protocol_key::derive_non_signing_ed25519_public_key;
 pub use public_key_text::{PublicKeyText, public_key_text_parts};
 pub use ram_lfe::*;
 #[cfg(feature = "sm")]
@@ -1448,7 +1446,8 @@ pub fn secp256k1_verify_batch_deterministic(
 ///
 /// # Errors
 /// Returns [`Error::BadSignature`] for empty or mismatched inputs, malformed keys, or
-/// invalid signatures. A valid key with a disabled verifier yields a capability error.
+/// invalid signatures. With a disabled verifier a batch inside the key and signature
+/// envelopes yields a capability error.
 pub fn pqc_verify_batch_deterministic(
     suite: MlDsaSuite,
     messages: &[&[u8]],
@@ -1461,13 +1460,19 @@ pub fn pqc_verify_batch_deterministic(
     {
         return Err(Error::BadSignature);
     }
+    // Every member must have the selected suite's wire geometry even when this
+    // build cannot check the equations. The first key alone cannot establish that.
+    if public_keys.iter().zip(signatures).any(|(key, signature)| {
+        key.len() != suite.public_key_len()
+            || signature.len() != suite.signature_len()
+            || key.iter().all(|&byte| byte == 0)
+            || signature.iter().all(|&byte| byte == 0)
+    }) {
+        return Err(Error::BadSignature);
+    }
     #[cfg(feature = "pqc")]
     {
         for ((message, signature), key) in messages.iter().zip(signatures).zip(public_keys) {
-            // Keep malformed widths on the same allocation-free rejection path as invalid signatures.
-            if key.len() != suite.public_key_len() || signature.len() != suite.signature_len() {
-                return Err(Error::BadSignature);
-            }
             soranet_pq::verify_mldsa(suite, key, &[], message, signature)
                 .map_err(|_| Error::BadSignature)?;
         }
@@ -1476,12 +1481,6 @@ pub fn pqc_verify_batch_deterministic(
 
     #[cfg(not(feature = "pqc"))]
     {
-        // As for individual verification, reject a malformed key before reporting
-        // that its signature relation is unavailable.
-        let key = public_keys[0];
-        if key.len() != suite.public_key_len() || key.iter().all(|&byte| byte == 0) {
-            return Err(Error::BadSignature);
-        }
         let algorithm = match suite {
             MlDsaSuite::MlDsa65 => Algorithm::MlDsa,
             MlDsaSuite::MlDsa87 => Algorithm::MlDsa87,

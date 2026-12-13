@@ -28,8 +28,8 @@ Payability
     A row is payable (`payable: true`) only when its burn is not consumed at H, it
     is not listed for review, and nothing holds it.
 
-    Review (`review_code`, `review_reason`), checked in this order, as the data
-    model's `recipient_table` checks it: several burns in one SORA 2 transaction
+    Review (`review_code`, `review_reason`), checked in this order, as the adoption
+    import's `recipient_table` checks it: several burns in one SORA 2 transaction
     (a claim names only the transaction hash); a burn before SORA 2 block
     25,867,650, from which each burned XOR reserves one Minamoto XOR, so its
     eligibility and amount are established by review; an amount that is not a
@@ -65,7 +65,7 @@ The derived table and its evidence
     the checked inventory in `inputs`. Without it every otherwise eligible
     version 1 row goes to review as `derived_inventory_unattested`.
 
-    The digest (`derived_inventory_sha256`, the data model's
+    The digest (`derived_inventory_sha256`, the adoption import's
     `DerivedInventory::of`) is SHA-256 over `iroha:sora2-claim:derived-inventory:v1`
     and then, for each record in the byte order of its retired ID, the retired ID,
     the domain's ASCII bytes and the number of fields, then each field, every
@@ -101,7 +101,7 @@ Recipient resolution
     `remark` review before it is parsed (a claim remark is one flat object).
 
     `fixtures/account/sora2_claim_recipient_vectors.json` pins these answers; the
-    data model's claim path gives the same ones.
+    adoption import's claim path gives the same ones.
 
 Hash spelling
     `normalize_claim_hash` accepts what the executor accepts
@@ -111,7 +111,7 @@ Hash spelling
     digits without the prefix. It reads claim metadata and store records.
 
     A burn record's hash comes from SORA 2's history, not from a claimant, and
-    has one accepted spelling (`history_hash`, the data model's
+    has one accepted spelling (`history_hash`, the adoption import's
     `Sora2TxHash::from_hex`): exactly 64 lowercase hex digits without a prefix.
     Any other spelling refuses the whole input, so two records of one
     transaction are never split into a readable and an unreadable one.
@@ -180,7 +180,7 @@ AMOUNT_MANTISSA_DIGITS = len(str(AMOUNT_MANTISSA_BOUND))
 AMOUNT_TEXT_LIMIT = 1024
 # `iroha_primitives::numeric::XOR_QUANTITY_SCALE`: network XOR has nine decimals.
 XOR_QUANTITY_SCALE = 9
-# The data model's `BurnRemark` fields: `burn_index: u32`, `sora2_block: u64`.
+# The adoption import's `BurnRemark` fields: `burn_index: u32`, `sora2_block: u64`.
 BURN_INDEX_LIMIT = (1 << 32) - 1
 BLOCK_LIMIT = (1 << 64) - 1
 # A claim remark is one flat object; nesting deeper than this is reviewed unparsed.
@@ -245,7 +245,7 @@ def normalize_claim_hash(value: Any) -> Optional[str]:
 
 def history_hash(value: Any) -> Optional[str]:
     """A SORA 2 transaction hash as a burn record from SORA 2's history spells it:
-    exactly 64 lowercase hex digits without a prefix (the data model's
+    exactly 64 lowercase hex digits without a prefix (the adoption import's
     `Sora2TxHash::from_hex`); `None` for any other value or spelling."""
 
     if not isinstance(value, str) or HISTORY_HASH.fullmatch(value) is None:
@@ -438,7 +438,7 @@ def derived_index(derived: Iterable[Mapping[str, Any]]) -> Dict[str, Dict[str, A
 
 
 def derived_inventory_sha256(index: Mapping[str, Mapping[str, Any]]) -> str:
-    """The inventory digest of `D` (module docstring; the data model's
+    """The inventory digest of `D` (module docstring; the adoption import's
     `DerivedInventory::of`), over `derived_index`'s records."""
 
     def framed(data: bytes) -> bytes:
@@ -670,7 +670,7 @@ def resolve_literal(version: int, recipient: str, derived: Mapping[str, Mapping[
     """Resolve a recipient with the parser its version selects: `retired_id_hex`
     for a decoded retired literal, and either `new_recipient` or `review_code` and
     `review_reason`. A version other than the integers 1 and 2 has no parser and is
-    a `remark` review, as the data model's `TableReview::UnknownVersion` is."""
+    a `remark` review, as the adoption import's `TableReview::UnknownVersion` is."""
 
     try:
         if type(version) is not int or version not in (1, 2):
@@ -771,7 +771,7 @@ def _mint_destination(claim: Mapping[str, Any], what: str, claim_height: int, he
 
 
 def _burns(burns: Sequence[Mapping[str, Any]]) -> List[Dict[str, Any]]:
-    """The burn records in the data model's order (`VerifiedBurns`): SORA 2 block,
+    """The burn records in the adoption import's order (`VerifiedBurns`): SORA 2 block,
     hash, then the burn's index in its transaction. Each hash has the one spelling
     of `history_hash`, and a hash and index name one burn."""
 
@@ -869,7 +869,7 @@ HOLD_REASONS = {
 @dataclasses.dataclass(frozen=True)
 class PaymentExclusions:
     """What excludes a SORA 2 hash from payment now (section 9.3.5, plan step 3),
-    the data model's `PaymentExclusions`: the consumed set at H and the current
+    the adoption import's `PaymentExclusions`: the consumed set at H and the current
     holds. Every field is required: there is no exclusion set without the holds.
 
     `consumed_at_height`: normalized hashes of applied claims at or below H.
@@ -936,8 +936,8 @@ def claim_refusal(value: Any, exclusions: PaymentExclusions) -> Optional[str]:
     """Why the claim application must refuse a claim of `value` now, or `None` when
     the hash alone does not exclude it (section 9.3.5, plan step 3): not a hash the
     executor accepts, consumed at H, then each hold of `exclusions`. The burns of
-    the transaction, its recipient and its amount are decided after this (the data
-    model's `decide_claims`)."""
+    the transaction, its recipient and its amount are decided after this (the adoption
+    import's `decide_claims`)."""
 
     if not isinstance(exclusions, PaymentExclusions):
         raise TypeError("claim_refusal needs the current PaymentExclusions, not a consumed set alone")
@@ -1015,7 +1015,7 @@ def _comparison(resolved: Mapping[str, Any], d_index: Mapping[str, Any]) -> Dict
 
 def _row_review(burn: Mapping[str, Any], burns_in_tx: int, d_index: Mapping[str, Any],
                 attested: bool) -> Tuple[Dict[str, Any], Dict[str, Optional[str]]]:
-    """The remark's resolution, then the row's review in the data model's order:
+    """The remark's resolution, then the row's review in the adoption import's order:
     several burns, the reservation start, the amount, the remark, the recipient,
     then a version 1 recipient without evidence for `D`. Also the IDs a claim's
     destination is compared with, kept before any review."""

@@ -154,7 +154,7 @@ theorem settled_solvent {cust ctx a lease p v w w'} (inj : Injective cust) (good
 theorem funded_solvent {cust ctx a q w w'} (good : Sound cust ctx)
     (signer : ∀ n l d, cust n l d ≠ a) (inv : Solvent cust w) (h : Funded ctx a q w w') :
     Solvent cust w' := by
-  obtain ⟨_,_,tx,_,_,l,hb,_,rfl⟩ := h
+  obtain ⟨_,_,tx,_,l,hb,_,rfl⟩ := h
   rw [good.derive] at hb ⊢
   have amt : ∀ k, (withCustody (cust q.network q.lease q.asset) w).ledger.amount k = w.ledger.amount k := by
     intro k

@@ -530,32 +530,22 @@ fn pending_challenge_retains_challenger_until_permissionless_expiry_settles() {
 fn pending_challenge_blocks_native_multisig_controller_rekey() {
     let mut fixture = Fixture::new(1);
     let initial_signer = account(&fixture.outsider);
-    let added_signatory = fixture
-        .juror_id(0)
-        .controller()
-        .single_signatory()
-        .expect("juror is a single-signatory account")
-        .clone();
-    let spec = MultisigSpec {
-        signatories: BTreeMap::from([(initial_signer.clone(), 1)]),
-        quorum: NonZeroU16::new(1).expect("nonzero quorum"),
-        transaction_ttl_ms: NonZeroU64::new(DEFAULT_MULTISIG_TTL_MS)
-            .expect("nonzero transaction ttl"),
-    };
+    let added_signatory = fixture.jurors[0].public_key().clone();
     let member = MultisigMember::new(fixture.outsider.public_key().clone(), 1)
         .expect("valid multisig member");
-    let challenger = AccountId::new_multisig(
-        MultisigPolicy::new(1, vec![member]).expect("valid multisig policy"),
+    let policy = MultisigPolicy::new(1, vec![member]).expect("valid multisig policy");
+    let challenger = AccountId::new_multisig(policy.clone());
+    let spec = MultisigSpec::new(
+        policy,
+        NonZeroU64::new(DEFAULT_MULTISIG_TTL_MS).expect("nonzero transaction ttl"),
     );
-    let registration_seed = account(&keypair(0x32));
     let voting_asset_id = fixture.state.gov.voting_asset_id.clone();
     fixture
         .run(2_400, |transaction| {
             crate::smartcontracts::isi::multisig::execute_multisig_instruction(
                 transaction,
                 &initial_signer,
-                MultisigInstructionBox::Register(MultisigRegister::with_account(
-                    registration_seed,
+                MultisigInstructionBox::Register(MultisigRegister::from_spec(
                     None::<iroha_model_base::domain::DomainId>,
                     spec,
                 )),

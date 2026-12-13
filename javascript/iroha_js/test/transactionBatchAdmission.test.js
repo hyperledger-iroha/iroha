@@ -6,7 +6,7 @@ import { TORII_TEST_NATIVE_BINDING } from "../src/toriiTestHooks.js";
 // Capability authentication is covered by its own suite. This response-parser
 // fixture supplies that prior observation while exercising the actual batch POST.
 class ToriiClient extends SourceToriiClient {
-  async getNodeCapabilities() { return { dataModelVersion: 4 }; }
+  async getNodeCapabilities() { return { dataModelVersion: 5 }; }
 }
 const BASE_URL = "http://127.0.0.1:8080";
 function canonicalTransactionCodecNative(overrides = {}) {

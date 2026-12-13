@@ -476,7 +476,7 @@ def native_manifest_bytes():
     return producer.native.canonical_manifest_bytes({
         "schema": producer.native.SCHEMA, "sdk": "c-jni", "target": "aarch64-apple-darwin",
         "artifact_sha256": contract.identity(b"synthetic native")["sha256"],
-        "artifact_size": len(b"synthetic native"), "bridge_abi_version": 33,
+        "artifact_size": len(b"synthetic native"), "bridge_abi_version": 34,
         "source_commit": "a" * 40, "source_tree_clean": True,
         "workspace_source_manifest_sha256": "b" * 64,
         "required_symbols": list(producer.native.REQUIRED_SYMBOLS["c-jni"]),

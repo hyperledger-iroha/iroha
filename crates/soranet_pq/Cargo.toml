@@ -15,6 +15,8 @@ crate-type = ["rlib"]
 default = ["pqc", "simd"]
 pqc = ["dep:ml-dsa", "dep:ml-kem"]
 simd = ["dep:keccak"]
+# Raw FIPS 203 coins for deterministic, public interoperability fixtures.
+test-vectors = ["pqc"]
 
 [lints]
 workspace = true

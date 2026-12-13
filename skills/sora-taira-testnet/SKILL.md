@@ -336,8 +336,9 @@ ordinary workflows do not require a public reset. Use a same-revision native CLI
 and a populated client configuration in an owner-only runtime workspace. Pin the
 canonical Taira chain, exact genesis network identity, and address profile 369.
 For these explicit native CLI commands, obtain the onboarding issuer, onboarding
-token, and faucet issuer/asset/amount policy independently from the operator;
-never trust a prepared response to supply its own issuer or funding policy.
+token, and faucet issuer/issuer-key/asset/amount policy independently from the
+operator; never trust a prepared response to supply its own issuer or funding
+policy. The faucet issuer key must bind the issuer account or the CLI refuses it.
 For public discovery, the read-only
 `iroha.accounts.faucet.policy` tool maps to `GET /v1/accounts/faucet/policy`
 and reports the enabled faucet's exact network, address profile, public authority,
@@ -362,6 +363,7 @@ iroha --config /private/runtime/taira/client.toml \
 
 iroha --config /private/runtime/taira/client.toml --fee-payer authority \
   taira account faucet prepare --issuer "<trusted-faucet-account>" \
+  --issuer-public-key "<trusted-faucet-account-public-key>" \
   --asset-definition "<canonical-faucet-asset>" --amount "<authorized-amount>" \
   --journal /private/runtime/taira/funding
 iroha --config /private/runtime/taira/client.toml \

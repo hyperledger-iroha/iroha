@@ -28,7 +28,8 @@ fn priced_intent(ordinary: PrivateSettlementProofIntentV1) -> PricedSettlementIn
         material.network_id,
         material.authority_context_height,
         material.expiry_height,
-        material.sponsor,
+        material.sponsor().clone(),
+        material.sponsor_policy().expect("bound sponsor").cloned(),
         ordinary.public_fee_intent,
         material.reimbursement_terms_commitment,
         material.reimbursement_leg_ordinal,
@@ -331,9 +332,20 @@ fn priced_audit_plaintext_matches_the_sponsor_fees_order_and_original_authorizat
 
     // Resign for the new identifier, keeping the original sponsor and its
     // exact reimbursement opening in the capsule. Only the sponsor differs.
-    let mut foreign = priced;
-    foreign.material.sponsor = text.payer.clone();
-    foreign.bundle_id = foreign.computed_bundle_id().unwrap();
+    let material = priced.material;
+    let foreign = PricedSettlementIntentV1::new(
+        material.network_id,
+        material.authority_context_height,
+        material.expiry_height,
+        text.payer.clone(),
+        None,
+        priced.public_fee_intent,
+        material.reimbursement_terms_commitment,
+        material.reimbursement_leg_ordinal,
+        material.legs.try_into().expect("two ordered legs"),
+        priced.swap,
+    )
+    .expect("valid terms with a different single-key sponsor");
     text.bundle_id = foreign.bundle_id.0;
     sign(&mut text);
     assert_eq!(check(&foreign, &text), Err(InvalidAuditMaterial));

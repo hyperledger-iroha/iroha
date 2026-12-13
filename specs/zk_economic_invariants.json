@@ -5259,7 +5259,7 @@
       },
       {
        "path": "crates/iroha_core/src/smartcontracts/isi/private_settlement.rs",
-       "symbol": "if authority != &self.commit_bundle.manifest.sponsor {"
+       "symbol": "if authority != self.commit_bundle.manifest.sponsor() {"
       }
      ],
      "does_not_establish": ["proof_soundness"]
@@ -5758,7 +5758,7 @@
       {"path": "crates/iroha_core/src/private_swap/protocol.rs", "symbol": "pub fn verify_priced_prepare_barrier_v1("},
       {
        "path": "crates/iroha_core/src/private_swap/planner.rs",
-       "symbol": "if &material.sponsor != sponsor",
+       "symbol": "if material.sponsor() != sponsor",
        "within": "pub(crate) fn check_priced_manifest_gates_v1<'ledger, P: PrivateSwapProofSystemV1>("
       }
      ],

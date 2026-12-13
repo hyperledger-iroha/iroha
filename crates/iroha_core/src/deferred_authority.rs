@@ -17,9 +17,7 @@
 
 use crate::{
     execution_attempt::ExecutionAttemptError as Attempt,
-    smartcontracts::isi::multisig::{
-        live_proposal_instructions_for_approval, multisig_instruction_decode_attempt,
-    },
+    smartcontracts::isi::multisig::live_proposal_instructions_for_approval,
     state::StateTransaction,
 };
 use core::fmt;
@@ -236,10 +234,15 @@ fn is_sccp_outbound_record(instruction: &InstructionBox) -> bool {
 /// multisig approval needs ledger state to resolve; the execution-time check
 /// ([`reject_opaque_instruction_authority`]) covers it. Graphs deeper than the traversal bound
 /// return `false` here and are refused by that check.
+///
+/// # Errors
+/// A local refusal (the allocator or a node-local decode scope) while parsing a multisig
+/// instruction defers: it is no verdict on the bytes, so the caller records the deferral and
+/// stores or queues nothing, instead of treating the proposal as no multisig instruction.
 pub fn trigger_executable_derives_sccp_outbound_record(
     executable: &Executable,
     selection: &iroha_data_model::runtime::definition::RootSelectionV1,
-) -> bool {
+) -> Result<bool, crate::execution_attempt::ExecutionDeferred> {
     executable_derives_sccp_outbound_record(executable, 0, selection)
 }
 
@@ -247,7 +250,7 @@ fn executable_derives_sccp_outbound_record(
     executable: &Executable,
     depth: usize,
     selection: &iroha_data_model::runtime::definition::RootSelectionV1,
-) -> bool {
+) -> Result<bool, crate::execution_attempt::ExecutionDeferred> {
     match executable {
         Executable::Instructions(instructions) => {
             instructions_derive_sccp_outbound_record(instructions.iter(), depth, selection)
@@ -264,7 +267,7 @@ fn executable_derives_sccp_outbound_record(
             selection,
         ),
         // Contract and raw IVM outputs are checked when the host's effects are consumed.
-        Executable::ContractCall(_) | Executable::Ivm(_) => false,
+        Executable::ContractCall(_) | Executable::Ivm(_) => Ok(false),
     }
 }
 
@@ -272,34 +275,42 @@ fn instructions_derive_sccp_outbound_record<'a>(
     instructions: impl IntoIterator<Item = &'a InstructionBox>,
     depth: usize,
     selection: &iroha_data_model::runtime::definition::RootSelectionV1,
-) -> bool {
+) -> Result<bool, crate::execution_attempt::ExecutionDeferred> {
     if depth > MAX_OPAQUE_DEFERRED_PROPOSAL_DEPTH {
-        return false;
+        return Ok(false);
     }
-    instructions.into_iter().any(|instruction| {
+    for instruction in instructions {
         if is_sccp_outbound_record(instruction) {
-            return true;
+            return Ok(true);
         }
-        if let Ok(MultisigInstructionBox::Propose(proposal)) =
-            crate::runtime::ironwood::admission::multisig_instruction(instruction, selection)
-            && instructions_derive_sccp_outbound_record(
-                proposal.instructions.iter(),
-                depth + 1,
-                selection,
-            )
-        {
-            return true;
-        }
-        matches!(
-            instruction.as_any().downcast_ref::<RegisterBox>(),
-            Some(RegisterBox::Trigger(register))
-                if executable_derives_sccp_outbound_record(
-                    register.object.action().executable(),
+        // One observer covers the parse and its classification (B15b). A local refusal used to
+        // count as "not a multisig instruction", so the scan missed the proposal's record and
+        // the trigger was stored on the node that was short of memory.
+        match crate::tx::multisig_instruction_attempt(instruction, selection) {
+            Ok(MultisigInstructionBox::Propose(proposal)) => {
+                if instructions_derive_sccp_outbound_record(
+                    proposal.instructions.iter(),
                     depth + 1,
                     selection,
-                )
-        )
-    })
+                )? {
+                    return Ok(true);
+                }
+            }
+            Ok(_) | Err(Attempt::Rejected(_)) => {}
+            Err(Attempt::Deferred(reason)) => return Err(reason),
+        }
+        if let Some(RegisterBox::Trigger(register)) =
+            instruction.as_any().downcast_ref::<RegisterBox>()
+            && executable_derives_sccp_outbound_record(
+                register.object.action().executable(),
+                depth + 1,
+                selection,
+            )?
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 fn reject_opaque_committee_operations_with<'a, F>(
@@ -332,15 +343,13 @@ where
             }
             .into());
         }
-        let multisig =
-            match crate::runtime::ironwood::admission::multisig_instruction(instruction, selection)
-            {
-                Ok(multisig) => Some(multisig),
-                Err(error) => match multisig_instruction_decode_attempt(error, |_| ()) {
-                    Attempt::Deferred(reason) => return Err(Attempt::Deferred(reason)),
-                    Attempt::Rejected(()) => None,
-                },
-            };
+        // One observer covers the parse and its classification (B15): a local refusal inside a
+        // nested tolerant envelope defers instead of skipping the proposal's instructions.
+        let multisig = match crate::tx::multisig_instruction_attempt(instruction, selection) {
+            Ok(multisig) => Some(multisig),
+            Err(Attempt::Deferred(reason)) => return Err(Attempt::Deferred(reason)),
+            Err(Attempt::Rejected(_)) => None,
+        };
         if let Some(multisig) = multisig {
             match multisig {
                 MultisigInstructionBox::Propose(proposal) => {
@@ -860,6 +869,70 @@ mod tests {
         );
     }
 
+    // B15: the scan classifies a proposal's parse under one observer that covers it. A local
+    // refusal inside the tolerant envelope the proposal carries used to count as "not a multisig
+    // instruction", so the scan skipped the proposal and its outbound record.
+    #[test]
+    fn nested_tolerant_refusal_defers_the_proposal_scan_at_every_ceiling() {
+        use crate::tx::parse_fixtures::{ceilings, tolerant_instruction, within};
+        let instructions = [propose(vec![sccp_record(), tolerant_instruction()])];
+        let mut deferred = 0_usize;
+        let ceiling = ceilings()
+            .find(
+                |ceiling| match within(*ceiling, || check(&instructions, None)) {
+                    Err(Attempt::Deferred(_)) => {
+                        deferred += 1;
+                        false
+                    }
+                    Err(Attempt::Rejected(OpaqueDeferredAuthorityError::SccpOutboundRecord {
+                        instruction_index: 0,
+                    })) => true,
+                    other => {
+                        panic!("a local refusal at allocation ceiling {ceiling} became {other:?}")
+                    }
+                },
+            )
+            .expect("the proposal never parsed");
+        assert!(
+            deferred > 0,
+            "the sweep never reached the parse (first complete at {ceiling})"
+        );
+    }
+
+    // B15b: the trigger registration scan parses a proposal the same way. A local refusal inside
+    // the proposal's tolerant envelope used to count as "not a multisig instruction", so the scan
+    // missed the proposal's outbound record and the trigger was stored.
+    #[test]
+    fn nested_tolerant_refusal_defers_the_trigger_registration_scan_at_every_ceiling() {
+        use crate::tx::parse_fixtures::{ceilings, tolerant_instruction, within};
+        let catalog = crate::runtime::release_catalog().unwrap();
+        let selection = &catalog.baseline;
+        let executable = Executable::Instructions(
+            vec![propose(vec![sccp_record(), tolerant_instruction()])].into(),
+        );
+        let mut deferred = 0_usize;
+        let first_complete = ceilings()
+            .find(|ceiling| {
+                match within(*ceiling, || {
+                    trigger_executable_derives_sccp_outbound_record(&executable, selection)
+                }) {
+                    Err(_) => {
+                        deferred += 1;
+                        false
+                    }
+                    Ok(true) => true,
+                    Ok(false) => panic!(
+                        "a local refusal at allocation ceiling {ceiling} hid the proposal's outbound record"
+                    ),
+                }
+            })
+            .expect("the proposal never parsed");
+        assert!(
+            deferred > 0,
+            "the sweep never reached the parse (first complete at {first_complete})"
+        );
+    }
+
     #[test]
     fn trigger_registration_scan_finds_nested_sccp_outbound_records() {
         use iroha_data_model::transaction::{IvmBytecode, IvmProved};
@@ -868,6 +941,7 @@ mod tests {
                 &executable,
                 &crate::runtime::release_catalog().unwrap().baseline,
             )
+            .expect("no scope refuses the scan")
         };
         assert!(derives(Executable::Instructions(
             vec![sccp_record()].into()

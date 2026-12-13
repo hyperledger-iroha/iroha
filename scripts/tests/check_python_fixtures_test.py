@@ -372,7 +372,7 @@ def test_manifest_frame_guard_hashes_the_complete_frame_and_rejects_bare(
 ) -> None:
     payload_bare = b"payload"
     payload_frame = _frame(payload_bare, MODULE.TRANSACTION_PAYLOAD_SCHEMA)
-    signed_bare = _field(b"signature") + _field(payload_bare) + _field(b"")
+    signed_bare = _field(b"signature") + _field(payload_bare) + _field(b"\x00") + _field(b"witness")
     signed_frame = _frame(signed_bare, MODULE.SIGNED_TRANSACTION_SCHEMA)
     digest = bytearray(hashlib.blake2b(payload_frame, digest_size=32).digest())
     digest[-1] |= 1
@@ -417,7 +417,7 @@ def test_manifest_frame_guard_checks_signed_hash_and_embedded_payload(
 ) -> None:
     payload_bare = b"payload"
     payload_frame = _frame(payload_bare, MODULE.TRANSACTION_PAYLOAD_SCHEMA)
-    signed_bare = _field(b"signature") + _field(payload_bare) + _field(b"")
+    signed_bare = _field(b"signature") + _field(payload_bare) + _field(b"\x00") + _field(b"witness")
     signed_frame = _frame(signed_bare, MODULE.SIGNED_TRANSACTION_SCHEMA)
     entry = {
         "name": "fixture",
@@ -436,7 +436,7 @@ def test_manifest_frame_guard_checks_signed_hash_and_embedded_payload(
         MODULE.validate_canonical_frames(manifest)
 
     other_payload = b"other"
-    other_signed = _field(b"signature") + _field(other_payload) + _field(b"")
+    other_signed = _field(b"signature") + _field(other_payload) + _field(b"\x00") + _field(b"witness")
     entry["signed_base64"] = base64.b64encode(
         _frame(other_signed, MODULE.SIGNED_TRANSACTION_SCHEMA)
     ).decode("ascii")

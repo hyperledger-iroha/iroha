@@ -20,11 +20,13 @@ import org.hyperledger.iroha.sdk.core.model.TransactionPayload
 import org.hyperledger.iroha.sdk.core.model.WirePayload
 import org.hyperledger.iroha.sdk.crypto.IrohaHash
 import org.hyperledger.iroha.sdk.crypto.Ed25519Signer
+import org.hyperledger.iroha.sdk.crypto.SigningAlgorithm
 import org.hyperledger.iroha.sdk.norito.NoritoDecoder
 import org.hyperledger.iroha.sdk.norito.NoritoHeader
 import org.hyperledger.iroha.sdk.norito.SchemaHash
 import org.hyperledger.iroha.sdk.testing.TestEd25519Keys
 import org.hyperledger.iroha.sdk.testing.TestNetworkIds
+import org.hyperledger.iroha.sdk.tx.AuthorityWitness
 import org.hyperledger.iroha.sdk.tx.TransactionBuilder
 import org.hyperledger.iroha.sdk.tx.norito.NoritoJavaCodecAdapter
 import org.hyperledger.iroha.sdk.tx.norito.SignedTransactionEncoder
@@ -137,7 +139,7 @@ class KagemushaWalletIssueLoadInstructionV1Test {
             val encoded = signed.encodedPayload()
             val signature = signed.signature()
             assertContentEquals(codec.encodeTransaction(payload), encoded)
-            assertContentEquals(signer.publicKey(), signed.publicKey())
+            assertEquals(AuthorityWitness.single(SigningAlgorithm.ED25519, signer.publicKey()), signed.authorityWitness())
             val retained = SignedTransactionEncoder.decodeVersioned(SignedTransactionEncoder.encodeVersioned(signed))
             assertContentEquals(encoded, retained.encodedPayload())
             assertContentEquals(signature, retained.signature())

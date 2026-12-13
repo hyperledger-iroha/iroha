@@ -932,7 +932,7 @@ gas = "G_sci + bytes"
 
 [[syscall]]
 number = "0x010210"
-args = "r10=&Blob(alias), r11=&AccountId(replacement), r12=request_generation"
+args = "r10=&Blob(alias), r11=&NoritoBytes(AccountController), r12=request_generation"
 ret = "u64=0"
 gas = "G_sci + bytes"
 

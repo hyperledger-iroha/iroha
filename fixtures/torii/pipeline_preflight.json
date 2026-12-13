@@ -31,14 +31,14 @@
   },
   "fees": {
     "fee_asset_id": "6TEAJqbb8oEPmLncoNiMRbLEK6tw",
-    "fee_sink_account_id": "sorauﾛ1PﾀR2LBﾃﾋQ8ﾅﾚHｱﾍmtX5Aﾉｽ2ｽヱﾙVｳﾁoJXWpﾄﾖFｸｼ8RC99U",
+    "fee_sink_account_id": "soraQﾌﾆﾋｽﾊｼNｴmﾓｲbRDﾇﾜｲﾖｦimﾅMｸﾒRﾚVﾚCsQﾇｳobe614mﾈEｶCxﾘqVｳfﾄｱｴｲﾘﾓﾘYEQ51U",
     "base_fee": "0.1",
     "per_byte_fee": "0.0002",
     "per_instruction_fee": "0.001",
     "per_gas_unit_fee": "0.00005",
-    "sponsor_vault_custody_account_id": "sorauﾛ1Nﾛ5ﾃPefCWUﾆﾔaxCRﾈﾅｶubGPﾘｼX9hﾀ8vHGVﾗsﾒJｼF7HF5W",
+    "sponsor_vault_custody_account_id": "soraQﾌ8gdGﾜ1ﾛﾚﾇ2ﾅeｷMﾎｸEggeJv3ﾇｼmﾐﾏzrJｾiMqﾋbﾛﾐﾕｷﾃﾋﾗヱXekﾁ2E4ｲﾜmJｸX661YE",
     "successful_claim_fee_exempt_authorities": [
-      "sorauﾛ1QAｶﾍﾊvﾁﾀｼNﾚjﾒF44ﾂﾀﾚLｷ9aﾗaﾔﾊ1ｺｵ9FRGｷGZﾆｱDVFG6S"
+      "soraQｹUｿ7ﾏfFｳﾄ24ﾕJTﾇﾑﾜﾙYｱWFuxﾈwMSiSpﾔHm3Fｦﾊg2VLMU3MﾘｼｾhpYPFｳﾘﾌﾆB1FMQF"
     ]
   }
 }

@@ -16,7 +16,7 @@ fn canonical_abi_v1_fixture_matches_the_owning_surface() {
 /// of the `iroha.runtime.ivm_c10.v1` release addition). `specs/first_release_history_cutover.json`
 /// declares it in `declared_profile_abi_hashes`, with the C10 fixtures that carry it.
 const C10_ABI_V1_HASH_GOLDEN: &str =
-    "bdd5188fba28f664a4c672746934450ef1aa4a2e53fe3f3a5433ea0ff73dd849";
+    "53704f53d8ca5eef21077f3f678b89dcd3d248a7ad25eb5e33514743dcd72ca5";
 
 #[test]
 fn c10_abi_v1_golden_matches_the_owning_surface() {

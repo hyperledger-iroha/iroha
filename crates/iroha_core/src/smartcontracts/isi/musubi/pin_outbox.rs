@@ -249,7 +249,7 @@ impl Execute for AdvanceMusubiPinOutboxV1 {
             &self.network_id,
             state,
         )?;
-        self.validate_fields()
+        self.validate()
             .map_err(|error| invalid_parameter(error.reason()))?;
         match state.world.musubi_pin_outbox_high_waters.get(authority) {
             None if self.expected_revision == 0 => {}

@@ -302,6 +302,7 @@ final class TxBuilderTests: XCTestCase {
         _ = try signed.readCompactField()
         let payload = try signed.readCompactField()
         XCTAssertEqual(try signed.readCompactField(), Data([0]), file: file, line: line)
+        try XCTAssertBoundSingleKeyWitness(try signed.readCompactField(), payload: payload, file: file, line: line)
         XCTAssertEqual(signed.remaining(), 0, file: file, line: line)
 
         var transaction = CanonicalNoritoReader(data: payload)
@@ -504,6 +505,10 @@ final class TxBuilderTests: XCTestCase {
         let payload = try signedReader.readCompactField()
         XCTAssertTrue(keypair.privateKey.publicKey.isValidSignature(signature, for: IrohaHash.hash(payload)))
         XCTAssertEqual(try signedReader.readCompactField(), Data([0]))
+        XCTAssertEqual(
+            try signedReader.readCompactField(),
+            AuthorityWitness.single(algorithm: .ed25519, publicKey: keypair.publicKey).encode()
+        )
         XCTAssertEqual(signedReader.remaining(), 0)
         var payloadReader = CanonicalNoritoReader(data: payload)
         let domainPayload = try payloadReader.readCompactField()

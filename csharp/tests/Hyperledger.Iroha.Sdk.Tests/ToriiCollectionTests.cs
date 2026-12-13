@@ -11,7 +11,7 @@ namespace Hyperledger.Iroha.Sdk.Tests;
 /// <summary>Collection reads over a mocked Torii transport.</summary>
 public sealed class ToriiCollectionTests
 {
-    private const string AccountId = "sorauﾛ1NｲﾘｳdPBeｼRoｸQ2ﾔgｼQqeｶﾍｽﾁhRW2ｺｿZ9ﾕｦUﾅRX5NJYH53";
+    private const string AccountId = "soraQｹPﾁEﾁGﾁojﾖEzｲnNﾚqYnR5ﾘ1ﾘWVｺ4ヰkｶｲﾙﾎﾁWdｷﾕaﾇﾂZHｿｿｵbﾎaspﾓヰhaﾑdGV6P6E";
     private const string NetworkIdLiteral =
         "hash:32C903E5B3497E34C2B844EBFE8A39C19E6CF8F95D44C1FFB8BA9DCB42F91149#A2F0";
     private static readonly byte[] PrivateKeySeed = Convert.FromHexString(

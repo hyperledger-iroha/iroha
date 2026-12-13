@@ -49,7 +49,13 @@ fn current_signed_genesis_admission_is_discoverable_and_keeps_expiry_and_replay_
     chain.commit_at(now * 1000, Vec::new());
     let registry = Arc::new(AdmissionRegistry::from_state(Arc::clone(chain.state())));
     let provider = *template.provider().as_bytes();
-    assert!(registry.entry(&provider).unwrap().is_genesis_material());
+    assert!(
+        registry
+            .entry(&provider)
+            .unwrap()
+            .unwrap()
+            .is_genesis_material()
+    );
     let mut advert: ProviderAdvertV1 = norito::decode_from_bytes(include_bytes!(
         "../../../../../fixtures/sorafs_manifest/provider_admission/advert_v1.to"
     ))
@@ -136,7 +142,7 @@ fn live_finalized_revocation_fences_prepared_adverts_and_survives_registry_resta
     native.admit();
     let registry = Arc::new(AdmissionRegistry::from_state(Arc::clone(native.state())));
     let provider = *native.provider().as_bytes();
-    assert!(registry.entry(&provider).is_some());
+    assert!(registry.entry(&provider).unwrap().is_some());
     assert!(registry.council_policy().is_some());
     let mut advert: ProviderAdvertV1 = norito::decode_from_bytes(include_bytes!(
         "../../../../../fixtures/sorafs_manifest/provider_admission/advert_v1.to"
@@ -177,6 +183,22 @@ fn live_finalized_revocation_fences_prepared_adverts_and_survives_registry_resta
         .prepare(advert.clone(), now)
         .unwrap();
     cache.commit_prepared(prepared, now).unwrap();
+    let retry = cache
+        .validation_policy()
+        .prepare(advert.clone(), now)
+        .unwrap();
+    let tiny = norito::DecodeLimits::new(1 << 24, 1 << 24, 1 << 24, 0, 128);
+    norito::with_decode_limits_scope(tiny, || {
+        assert!(registry.entry(&provider).is_err());
+        assert!(registry.retains_identity(&provider).is_err());
+        assert!(matches!(
+            cache.commit_prepared(retry, now),
+            Err(AdvertError::AdmissionUnavailable)
+        ));
+        assert!(cache.prune_stale(now).is_err());
+    });
+    assert!(cache.admitted_record_by_provider(&provider, now).is_some());
+    assert!(cache.replay_high_water.contains_key(&provider));
     let in_flight = cache
         .validation_policy()
         .prepare(advert.clone(), now)
@@ -188,7 +210,7 @@ fn live_finalized_revocation_fences_prepared_adverts_and_survives_registry_resta
             .signed_candidate_for_discovery_snapshot(other.state(), &provider, now)
             .is_none()
     );
-    assert!(registry.entry(&provider).is_none());
+    assert!(registry.entry(&provider).unwrap().is_none());
     assert!(cache.admitted_record_by_provider(&provider, now).is_none());
     assert!(
         cache
@@ -200,7 +222,7 @@ fn live_finalized_revocation_fences_prepared_adverts_and_survives_registry_resta
         cache.commit_prepared(in_flight, now),
         Err(AdvertError::AdmissionMissing { .. })
     ));
-    assert_eq!(cache.prune_stale(now), 1);
+    assert_eq!(cache.prune_stale(now).unwrap(), 1);
     assert!(cache.replay_high_water.contains_key(&provider));
     drop(cache);
     drop(registry);
@@ -212,8 +234,8 @@ fn live_finalized_revocation_fences_prepared_adverts_and_survives_registry_resta
         NonZeroUsize::new(4096).unwrap(),
     )
     .unwrap();
-    assert!(restarted.entry(&provider).is_none());
-    assert!(restarted.retains_identity(&provider));
+    assert!(restarted.entry(&provider).unwrap().is_none());
+    assert!(restarted.retains_identity(&provider).unwrap());
     assert!(cache.replay_high_water.contains_key(&provider));
     assert!(cache.validation_policy().prepare(advert, now).is_err());
 }
@@ -233,5 +255,10 @@ fn production_registry_cannot_reload_local_authority() {
         registry.reload_from_dir(directory.path(), (*policy).clone()),
         Err(super::super::admission::AdmissionRegistryError::FinalizedAuthority)
     ));
-    assert!(registry.entry(native.provider().as_bytes()).is_some());
+    assert!(
+        registry
+            .entry(native.provider().as_bytes())
+            .unwrap()
+            .is_some()
+    );
 }

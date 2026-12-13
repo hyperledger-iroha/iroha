@@ -1,6 +1,7 @@
 //! Bounded authenticated progress for the original pending payment only.
 
 use super::*;
+use futures_util::{StreamExt as _, stream};
 use iroha_data_model::sumeragi_finality::SumeragiFinalityCheckpoint;
 
 pub(super) struct AuthenticatedEntry {
@@ -559,14 +560,22 @@ impl SettlementLedger {
         .await?;
         lease = returned_lease;
         walk = selected?;
-        loop {
-            let next = walk
-                .cursor
-                .authenticated_height()
-                .unwrap_or(0)
-                .checked_add(1)
-                .ok_or(PrivateSettlementError::Binding)?;
-            let response = self.proof_response(next.min(height)).await?;
+        let first = walk
+            .cursor
+            .authenticated_height()
+            .unwrap_or(0)
+            .checked_add(1)
+            .ok_or(PrivateSettlementError::Binding)?
+            .min(height);
+        // Overlap at most one additional bounded HTTP read. Each read spends its own
+        // permit in proof_response. Buffered yields responses (and failures) in height
+        // order and drops outstanding futures with this walk, including on cancellation.
+        // Decoding, verification and durable publication remain strictly sequential.
+        let mut responses = stream::iter(first..=height)
+            .map(|at| self.proof_response(at))
+            .buffered(2);
+        while let Some(response) = responses.next().await {
+            let response = response?;
             let custody = self.finality.clone();
             let selected = self.verifier.clone();
             let request = self.request.clone();
@@ -624,6 +633,8 @@ impl SettlementLedger {
                 return result;
             }
         }
+        // The last response must bind the exact target and produce an outcome.
+        Err(PrivateSettlementError::Binding)
     }
 }
 

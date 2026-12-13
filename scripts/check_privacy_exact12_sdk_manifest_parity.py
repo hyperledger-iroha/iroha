@@ -1015,7 +1015,7 @@ def _swift_cutover_gates(root: Path) -> dict[str, bool]:
             "privacyCompiledProfileCatalogValidationStatusV1(archive)" in bridge,
             "PrivacyExact12CapabilityManifestCodecV1.decode(" in bridge,
             "privacyCompiledProfileCatalogV1()" in bridge,
-            "requiredBridgeABIVersion: UInt32 = 33" in bridge,
+            "requiredBridgeABIVersion: UInt32 = 34" in bridge,
             "loadedBridgeAbiVersion == PrivacyNativeBridge.requiredBridgeABIVersion"
             in native,
             "privacyNativeProbeOk" in native,

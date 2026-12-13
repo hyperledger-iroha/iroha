@@ -17,7 +17,7 @@ from iroha_python import (
 from .helpers import RecordingSession, StubResponse
 
 _CANONICAL_ACCOUNT_ID = (
-    "sorauﾛ1PｺfMﾇﾘｾﾄoﾂﾊﾔH7ZdﾘhﾚmAｸdnｳu1ｱﾄ1ｺﾋuSﾑﾀﾇﾐuHEB5DP"
+    "soraQｺK1ｽevヰhﾄヰKｱCﾀpFﾊsｾW3mヱSPJﾚqｦﾖｾB2ﾉｿWeﾔﾊhpﾒfQqﾓｷScｺｽｶdﾜﾖｽﾇﾂYQFBX1"
 )
 _CANONICAL_NETWORK_ID = (
     "hash:32C903E5B3497E34C2B844EBFE8A39C19E6CF8F95D44C1FFB8BA9DCB42F91149#A2F0"
@@ -140,6 +140,7 @@ def test_explorer_rwa_list_optionally_signs_exact_final_uri() -> None:
         signer=lambda message: captured.append(message) or b"\x5a" * 64,
         timestamp_ms=4_102_444_801_000,
         nonce="python-explorer-final-uri",
+        public_key=bytes(32),
     )
     client = ToriiClient(
         "https://torii.example",

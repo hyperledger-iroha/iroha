@@ -173,10 +173,13 @@ Rust provider. Trusted native application startup calls the bridge's
 `start_native_wallet` loader with independently provisioned installation pins,
 authenticated genesis and the complete signed producer graph. Swift receives only
 that opaque runtime handle. `KagemushaWalletRuntimeV1.begin` submits exact
-credential, Enrollment CertificateSet, account and asset-scope originals; the
-existing Ed25519 account signs the returned native challenge. A successful finish
-transfers custody to `KagemushaWalletV1`. Failed finish consumes the challenge and
-retains the runtime for a fresh begin. `cancelPendingOpen` recovers interrupted
+credential, Enrollment CertificateSet, account, account public key and asset-scope
+originals. The key is the account's 32-byte Ed25519 key; Native requires that it binds
+the account (`specs/account_id_commitment.md` section 6.5). The existing account signs
+the returned native challenge, and finish presents the same key with the signature. A successful finish
+transfers custody to `KagemushaWalletV1`. A refused finish, for a key that does not bind
+the account or a wrong signature, keeps the pending challenge, and begin returns that same
+challenge again. `cancelPendingOpen` recovers interrupted
 begin delivery; `retryOpenCompletion` recovers an interrupted finish response for
 the same live handle without repeating authorization.
 
@@ -231,8 +234,9 @@ the original server attempt for a fresh signed permit.
 The issuer still owns live-challenge, account eligibility and platform verification.
 Native authenticates and retains its exact E6 evidence and signed credential before
 selecting credential zero. `loadRuntime` qualifies the complete proof-source graph;
-`beginEnrolled` then starts the separate account-admission challenge using those retained
-originals. Missing artifacts remain unavailable without losing enrollment custody.
+`beginEnrolled(accountPublicKey:)` then starts the separate account-admission challenge
+using those retained originals. Enrollment begin, authorize and E5 retention carry the same
+account key. Missing artifacts remain unavailable without losing enrollment custody.
 
 E1 refusals use the closed `u16` codes 1–12 of the design's §2.4 table, relayed by BPNG
 Core unchanged and never replaced by free text. `KagemushaWalletEnrollmentRefusalV1`
@@ -625,7 +629,7 @@ A separate `MOBILE_SDK_LOCAL_UNIT_ARTIFACT_DIR` input may select a producer-vali
 single-host macOS archive for debug unit tests. It requires genuine current-source
 static capture, strict archive auditing, complete-archive native consumer checks, and the
 explicit `local-unit` artifact schema. It retains every package test and exact
-ABI-33 admission. It cannot be selected together with the external/release input;
+ABI-34 admission. It cannot be selected together with the external/release input;
 iOS and Release compilation reject it. It is never accepted by the canonical
 three-slice validator, pin owner, archive owner, or release publication.
 
@@ -722,7 +726,8 @@ let torii = ToriiClient(
 // contains a key or token.
 // The bundled Norito bridge encodes the exact receipt body and verifies its
 // domain-separated hash, exact genesis-derived network, and authority signature before
-// prepare or submit.
+// prepare or submit. The signature is checked under the receipt's
+// `authority_public_key` only after that key builds the receipt's authority account.
 // An older/missing bridge fails closed; JSON is never used as receipt hash input.
 let onboardingIntent = try ToriiAccountOnboardingPlanRequest(
     alias: "merchant@paynet",
@@ -802,8 +807,11 @@ case let .prepared(envelope):
 // bytes and this independently configured policy to both prepare and submit.
 // A V1 claim always carries a positive direct PoW anchor height and nonempty
 // canonical lowercase nonce hex; neither field has a null/optional form.
+// The faucet authority's key (canonical multihash) comes from the same trusted
+// configuration and must build `configuredFaucetAuthority`.
 let faucetPolicy = try ToriiAccountFaucetPolicyV1(
     faucetAuthority: configuredFaucetAuthority,
+    faucetAuthorityPublicKey: configuredFaucetAuthorityPublicKey,
     assetDefinitionId: configuredFaucetAssetDefinitionId,
     amount: try KotodamaQuantity(configuredFaucetAmount)
 )
@@ -1282,7 +1290,7 @@ let finality = try await torii.waitForDetachedAssetTransferFinality(
 )
 ```
 
-Preparation fails closed unless ABI-33 native inspection proves the versioned
+Preparation fails closed unless ABI-34 native inspection proves the versioned
 scaffold has the exact authority, network identity, protocol receipt chain, definition, source scope, amount,
 destination, memo, typed fee payer, creation time, TTL, and no extra metadata.
 The prepare route obtains the canonical fee quote and replaces only the charge
@@ -1294,9 +1302,24 @@ Submission locally verifies Ed25519 authority/signature binding, uses native
 finalization, and requires Torii's final transaction and entrypoint hashes to
 match. `IrohaSDK` forwards the same prepare, submit, and finality methods.
 
-For locally assembled transactions, build the complete unsigned payload first,
-then call `quoteAndApplyFees(unsignedPayload:canonicalAuth:)`. Sign the returned
-payload without changing any other field. `quoteFees` and
+For a locally assembled transaction, give `quoteFees` or `quoteAndApplyFees`
+the witness you will attach when signing. For example, for Ed25519 use the
+transaction key even if a separate off-chain key authenticates the HTTP request.
+
+```swift
+let result = try await torii.quoteAndApplyFees(
+    unsignedPayload: unsigned,
+    authorityWitness: .single(algorithm: .ed25519, publicKey: transactionKey.publicKey),
+    canonicalAuth: auth
+)
+```
+
+For multisig, pass `AuthorityWitness(policy: spec.policy)`. The SDK checks that
+the witness commits to `unsigned["authority"]` before dispatch. The quote body
+contains `payload` and `authority_witness` as separate fields. Sign `result.payload`
+unchanged. The Ed25519 convenience method `InstructionTransactionV1.quotedPayload`
+also takes a separate `transactionKey: Keypair` to sign its local drafts.
+`quoteFees` and
 `getFeeSponsorProgram` expose the underlying account-signed
 `/v1/fees/quote` and exact program lookup routes. Transaction metadata named
 `fee_sponsor`, `gas_asset_id`, or `gas_limit` is retired and rejected.
@@ -1321,7 +1344,7 @@ guard assessment.intentHash == intentHash.map { String(format: "%02X", $0) }.joi
 let canonicalMarker = try assessment.marker()
 ```
 
-The three ABI-33 retail fee operations use native typed Norito and reject
+The three ABI-34 retail fee operations use native typed Norito and reject
 noncanonical markers. Local decoding does not verify that an assessment is
 current or authorized. Signed read and verified finality remain required before
 payment approval; admission checks the assessment against ledger state.
@@ -1618,15 +1641,21 @@ Combine users can call `accountTransferHistoryPublisher` for the same flow.
 ### Account addresses
 
 ```swift
-let address = try AccountAddress.fromAccount(publicKey: Data(repeating: 0, count: 32))
-print(try address.canonicalHex())
+let address = try AccountAddress.fromAccount(publicKey: signingKey.publicKey(), algorithm: "ed25519")
+print(try address.canonicalHex())          // 0x and 100 lowercase hex digits
 print(try address.toI105(networkPrefix: 753))
 ```
 
-Account addresses are domainless and accept no domain label or selector. Alias
-labels and routing context are managed separately. Account addresses validate
-public key lengths for known algorithms (ed25519 requires 32 bytes; secp256k1
-requires 33 bytes when enabled) and reject empty keys.
+An account ID is 50 bytes: a header, a curve byte and the BLAKE2b-384 commitment to the
+account's single key, multisig policy or protocol domain (`specs/account_id_commitment.md`).
+`AccountAddress` wraps those bytes (`idBytes`); it holds no key or policy, so a signer's key
+travels next to the account and is checked by commitment, never read out of the ID.
+`fromAccount` admits the key through the native owner
+(`connect_norito_account_public_key_admit_v1`) before committing to it, and
+`MultisigPolicyBuilder.buildAccountAddress()` does the same for every member. Parsing,
+rendering and the Norito form (the `Vec<u8>` of the 50 bytes,
+`noritoAccountIdPayload(layout:)`) are pure Swift. Account addresses are domainless and accept
+no domain label or selector; alias labels and routing context are managed separately.
 
 ### Pipeline submission defaults
 
@@ -1824,7 +1853,7 @@ does not claim engineering release, platform or network qualification.
 envelopes, submit instructions, transaction intents, unsigned payloads, signed
 transactions, and transaction hashes for all twelve rows;
 `validateExact12FixtureBundleV1(_:)`
-accepts only the canonical bundle and enforces a 2 MiB input ceiling. ABI 33
+accepts only the canonical bundle and enforces a 2 MiB input ceiling. ABI 34
 availability requires both compiled-catalog symbols, both exact-12 fixture symbols,
 the capability-manifest and construction validators, the zeroizing-free symbol,
 and successful typed probes. Generic
@@ -2026,40 +2055,30 @@ exact proof-vector ceiling without allocating proof storage.
 
 ### Multisig spec builder
 
-The Swift SDK provides a multisignature builder so apps can assemble
-deterministic registration payloads before submitting `MultisigRegister`
-instructions. The helper mirrors `MultisigSpec` from the executor data model,
-validates quorum, TTL, and signatory bounds, and exports the JSON layout
-Torii expects. This example uses three Ed25519 keypairs and the network's
-configured I105 prefix.
+Use `setThreshold(_:)` and `addMember(publicKey:weight:)` in place of
+`setQuorum(_:)` and `addSignatory(accountId:weight:)`. Supply canonical public-key
+multihashes for the signers. Each weight and the threshold are positive `UInt16`
+values. The builder sorts members by algorithm name and key bytes, rejects
+duplicates and checks that the total weight reaches the threshold.
 
 ```swift
-let quorum: UInt16 = 3
-let specBuilder = MultisigSpecBuilder()
-    .setQuorum(quorum)
-    .setTransactionTtl(milliseconds: 86_400_000) // 1 day
-let policyBuilder = MultisigPolicyBuilder().setThreshold(quorum)
-let members: [(publicKey: Data, weight: UInt8)] = [
-    (signatoryA.publicKey, 2), (signatoryB.publicKey, 1), (signatoryC.publicKey, 1)
-]
-for member in members {
-    let account = try AccountAddress.fromAccount(publicKey: member.publicKey)
-    specBuilder.addSignatory(accountId: try account.toI105(networkPrefix: networkPrefix),
-                             weight: member.weight)
-    policyBuilder.addMember(algorithm: .ed25519, weight: UInt16(member.weight),
-                            publicKey: member.publicKey)
-}
-
-let specPayload = try specBuilder.build()
-let specJSON = try specBuilder.encodeJSON(prettyPrinted: true)
-let multisigAccount = try policyBuilder.buildAccountAddress().toI105(networkPrefix: networkPrefix)
+let specPayload = try MultisigSpecBuilder()
+    .setThreshold(3)
+    .setTransactionTtl(milliseconds: 86_400_000)
+    .addMember(publicKey: signerAMultihash, weight: 2)
+    .addMember(publicKey: signerBMultihash, weight: 1)
+    .build()
+let specJSON = try specPayload.encodeJSON(prettyPrinted: true)
+let multisigAccount = try specPayload.accountAddress().toI105(networkPrefix: networkPrefix)
 ```
 
-`MultisigSpecBuilder` enforces the 255-member limit, rejects zero-length TTLs, and ensures
-the quorum can actually be met (total signatory weight ≥ quorum). The resulting
-`MultisigSpecPayload` encodes signatories as `{ "<encoded_account_id>": weight }`.
-Feed the JSON blob directly into your transaction
-builder or store it alongside governance approvals for reproducibility. Use
+Registration and `ToriiMultisigSpecResponse.spec` share `MultisigSpecPayload`.
+Read `spec.policy.members` and `spec.policy.threshold`. The wire fields are
+`policy` (version 1, threshold and members with `public_key` and `weight`)
+and `transaction_ttl_ms`. The SDK rejects a zero TTL, a policy larger than
+262,144 encoded bytes or a mismatch with the supplied account.
+
+Use
 `specPayload.previewProposalExpiry(requestedTtlMs:now:)` to surface the effective TTL
 and approximate expiry for proposal/relayer flows; it clamps overrides to the policy cap
 and flags when a requested TTL was reduced for UX messaging. Call
@@ -2095,7 +2114,7 @@ if #available(iOS 15.0, macOS 12.0, *) {
 }
 ```
 `accountId` is the canonical multisig account id that the specification derives
-(`specs/references/multisig_policy_schema.md`). A network that has activated
+(`specs/account_id_commitment.md` §3.2). A network that has activated
 `iroha.multisig.derived_registration.v1` refuses any other id. Alias domains are independent of
 canonical account identity, and direct multisig signing is forbidden.
 
@@ -2475,7 +2494,7 @@ The layout is chosen explicitly and never guessed from payload bytes:
   dense header, truncated input and a checksum mismatch. Decoders written for
   the current layouts refuse a dense frame instead of reading it.
 - A headerless payload's owner names it. The public encoders
-  `AccountAddress.noritoAccountControllerPayload(layout:)` and
+  `AccountAddress.noritoAccountIdPayload(layout:)` and
   `CanonicalNorito.encodeAccountId(_:layout:)` take `layout:`, and so do the
   SDK's internal fee-payment, metadata, executable, transaction-payload and
   signed-transaction codecs that the transaction builders and inspectors use.
@@ -2980,7 +2999,7 @@ one scalar field. They have no hash marker, alias tag or issuance timestamp.
 The roster root remains a separate marked Iroha hash.
 
 Account-controller policies retain the full u16 member count (1–65,535). The
-public address constructors and parsers require the ABI-33 Rust address codec
+public address constructors and parsers require the ABI-34 Rust address codec
 for complete key and policy admission. Canonical I105 parsers reject surrounding
 Unicode whitespace; unavailable native validation is an
 explicit error. The

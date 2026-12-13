@@ -4,14 +4,20 @@ import java.io.ByteArrayOutputStream
 import org.hyperledger.iroha.sdk.crypto.MlDsaPublicKey
 import org.hyperledger.iroha.sdk.crypto.MlDsaPublicKeyAdmission
 import org.hyperledger.iroha.sdk.crypto.SignatureAdmission
+import org.hyperledger.iroha.sdk.crypto.SigningAlgorithm
 import org.hyperledger.iroha.sdk.norito.Varint
 import org.hyperledger.iroha.sdk.testing.TestEd25519Keys
+import org.hyperledger.iroha.sdk.tx.AuthorityWitness
+import org.hyperledger.iroha.sdk.tx.AuthorityWitnessMember
 import org.hyperledger.iroha.sdk.tx.MultisigSignature
+import org.hyperledger.iroha.sdk.tx.MultisigSignatures
+import org.hyperledger.iroha.sdk.tx.SignedTransaction
 import kotlin.test.Test
 import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
+import kotlin.test.assertIs
 import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
@@ -32,21 +38,26 @@ class MlDsa65KeyShapeTest {
     }
 
     @Test
-    fun accountAddressUsesCanonicalExtendedSingleKeyWireAndRejectsMalformedKeys() {
+    fun accountAddressCommitsToTheExtendedSingleKeyPreimageAndRejectsMalformedKeys() {
         run {
             val valid = validMlDsa65Key()
             val address = AccountAddress.fromAccount(valid, "ml-dsa")
             val canonical = address.canonicalBytes
 
-            assertEquals(0x02, canonical[0].toInt() and 0xFF)
+            // Header 0x04, curve byte 0x02 (ML-DSA-65), then the digest of the preimage, which
+            // uses the extended single-key tag because the key exceeds 255 bytes (section 3.2).
+            assertEquals(AccountIdCommitment.ID_LENGTH, canonical.size)
+            assertEquals(0x04, canonical[0].toInt() and 0xFF)
             assertEquals(0x02, canonical[1].toInt() and 0xFF)
-            assertEquals(0x02, canonical[2].toInt() and 0xFF)
-            assertEquals(valid.size, readU16Be(canonical, 3))
-            assertContentEquals(valid, canonical.copyOfRange(5, canonical.size))
+            assertContentEquals(singleKeyPreimage(valid), AccountIdCommitment.singleKeyPreimage("ml-dsa", valid))
+            assertContentEquals(
+                AccountIdCommitment.digest(singleKeyPreimage(valid)),
+                canonical.copyOfRange(2, canonical.size),
+            )
 
             val fromCanonical = AccountAddress.fromCanonicalBytes(canonical)
             assertContentEquals(canonical, fromCanonical.canonicalBytes)
-            assertContentEquals(valid, assertNotNull(fromCanonical.singleKeyPayload()).publicKey)
+            assertEquals("ml-dsa", AccountIdCodec.singleKeyAlgorithm(fromCanonical))
 
             val i105 = address.toI105(AccountAddress.DEFAULT_I105_DISCRIMINANT)
             val fromI105 = AccountAddress.fromI105(i105, AccountAddress.DEFAULT_I105_DISCRIMINANT)
@@ -59,9 +70,12 @@ class MlDsa65KeyShapeTest {
                 listOf(MultisigMemberPayload(0x02, 1, valid)),
             )
             val multisigAddress = AccountAddress.fromMultisigPolicy(validPolicy)
-            assertEquals(0x0A, multisigAddress.canonicalBytes[0].toInt() and 0xFF)
-            val decodedPolicy = assertNotNull(multisigAddress.multisigPolicyPayload())
-            assertContentEquals(valid, decodedPolicy.members.single().publicKey)
+            assertEquals(0x0C, multisigAddress.canonicalBytes[0].toInt() and 0xFF)
+            assertEquals(0x00, multisigAddress.canonicalBytes[1].toInt() and 0xFF)
+            assertContentEquals(
+                AccountIdBytes.multisig(1, 1, listOf(AccountIdCommitmentMember("ml-dsa", valid, 1))).bytes,
+                multisigAddress.canonicalBytes,
+            )
             assertContentEquals(
                 multisigAddress.canonicalBytes,
                 AccountAddress.fromCanonicalBytes(multisigAddress.canonicalBytes).canonicalBytes,
@@ -74,9 +88,6 @@ class MlDsa65KeyShapeTest {
                 assertEquals(AccountAddressErrorCode.INVALID_PUBLIC_KEY, constructionError.code, name)
 
                 assertFailsWith<AccountAddressException>(name) {
-                    AccountAddress.fromCanonicalBytes(singleKeyCanonical(invalid))
-                }
-                assertFailsWith<AccountAddressException>(name) {
                     AccountAddress.fromMultisigPolicy(
                         MultisigPolicyPayload.of(
                             1,
@@ -85,66 +96,46 @@ class MlDsa65KeyShapeTest {
                         ),
                     )
                 }
-                assertFailsWith<AccountAddressException>(name) {
-                    AccountAddress.fromCanonicalBytes(multisigCanonical(invalid))
-                }
             }
 
             val ed25519 = TestEd25519Keys.publicKey(0x42)
             assertEquals(
-                0x00,
+                0x01,
                 AccountAddress.fromAccount(ed25519, "ed25519").canonicalBytes[1].toInt() and 0xFF,
             )
-            val nonCanonicalExtended = singleKeyCanonical(ed25519, curveId = 0x01, forceExtended = true)
-            val extendedError = assertFailsWith<AccountAddressException> {
-                AccountAddress.fromCanonicalBytes(nonCanonicalExtended)
-            }
-            assertEquals(AccountAddressErrorCode.INVALID_LENGTH, extendedError.code)
         }
     }
 
+    /** Pure JVM: the parser refuses these bytes before any native call. */
     @Test
-    fun canonicalDecodeRejectsHeaderControllerClassMismatches() {
-        run {
-            val ed25519Single = AccountAddress
-                .fromAccount(TestEd25519Keys.publicKey(0x43), "ed25519")
-                .canonicalBytes
-            val mlDsaExtended = AccountAddress
-                .fromAccount(validMlDsa65Key(), "ml-dsa")
-                .canonicalBytes
-            val multisig = AccountAddress
-                .fromMultisigPolicy(
-                    MultisigPolicyPayload.of(
-                        1,
-                        1,
-                        listOf(MultisigMemberPayload(0x02, 1, validMlDsa65Key())),
-                    ),
-                )
-                .canonicalBytes
+    fun canonicalDecodeRejectsHeaderCurveByteMismatches() {
+        val ed25519Single = AccountIdBytes.singleKey("ed25519", TestEd25519Keys.publicKey(0x43)).bytes
+        val mlDsaSingle = AccountIdBytes.singleKey("ml-dsa", validMlDsa65Key()).bytes
+        val multisig = AccountIdBytes
+            .multisig(1, 1, listOf(AccountIdCommitmentMember("ml-dsa", validMlDsa65Key(), 1)))
+            .bytes
 
-            assertEquals(0x02, ed25519Single[0].toInt() and 0xFF)
-            assertEquals(0x02, mlDsaExtended[0].toInt() and 0xFF)
-            assertEquals(0x0A, multisig[0].toInt() and 0xFF)
+        assertEquals(0x04, ed25519Single[0].toInt() and 0xFF)
+        assertEquals(0x04, mlDsaSingle[0].toInt() and 0xFF)
+        assertEquals(0x0C, multisig[0].toInt() and 0xFF)
 
-            assertHeaderClassMismatch(ed25519Single.copyOf().apply { this[0] = 0x0A })
-            assertHeaderClassMismatch(mlDsaExtended.copyOf().apply { this[0] = 0x0A })
-            assertHeaderClassMismatch(multisig.copyOf().apply { this[0] = 0x02 })
-        }
+        assertCurveByteMismatch(ed25519Single.copyOf().apply { this[0] = 0x0C })
+        assertCurveByteMismatch(mlDsaSingle.copyOf().apply { this[0] = 0x14 })
+        assertCurveByteMismatch(multisig.copyOf().apply { this[0] = 0x04 })
     }
 
+    /** Pure JVM: the parser refuses these bytes before any native call. */
     @Test
     fun canonicalDecodeRejectsReservedHeaderVersionsAndNormalization() {
-        val canonical = AccountAddress
-            .fromAccount(TestEd25519Keys.publicKey(0x44), "ed25519")
-            .canonicalBytes
+        val canonical = AccountIdBytes.singleKey("ed25519", TestEd25519Keys.publicKey(0x44)).bytes
         for (version in 1..0b111) {
-            val reserved = canonical.copyOf().apply { this[0] = ((version shl 5) or 0x02).toByte() }
+            val reserved = canonical.copyOf().apply { this[0] = ((version shl 5) or 0x04).toByte() }
             val error = assertFailsWith<AccountAddressException> {
                 AccountAddress.fromCanonicalBytes(reserved)
             }
             assertEquals(AccountAddressErrorCode.INVALID_HEADER_VERSION, error.code)
         }
-        for (normVersion in listOf(0, 2, 3)) {
+        for (normVersion in listOf(0, 1, 3)) {
             val reserved = canonical.copyOf().apply { this[0] = (normVersion shl 1).toByte() }
             val error = assertFailsWith<AccountAddressException> {
                 AccountAddress.fromCanonicalBytes(reserved)
@@ -183,26 +174,24 @@ class MlDsa65KeyShapeTest {
     }
 
     @Test
-    fun multisigSignatureConstructionEnforcesProtocolShape() {
+    fun multisigWitnessAndBundleEnforceProtocolShape() {
         val valid = validMlDsa65Key()
         val signature = nonzeroBytes(SignatureAdmission.ML_DSA_65_SIGNATURE_LENGTH)
-        val direct = MultisigSignature.fromCurveId(0x02, valid, signature)
-        assertContentEquals(valid, direct.publicKey())
-        assertContentEquals(byteArrayOf(4) + valid, direct.publicKeyNoritoPayload())
+        val transaction = mlDsaMultisigTransaction(valid, signature)
+        val member = assertIs<AuthorityWitness.Multisig>(transaction.authorityWitness()).members.single()
+        assertEquals(SigningAlgorithm.ML_DSA, member.algorithm)
+        assertContentEquals(valid, member.key())
+        assertTrue(mlDsaWitness(valid).binds(AccountAddress.fromMultisigPolicy(
+            MultisigPolicyPayload.of(1, 1, listOf(MultisigMemberPayload(0x02, 1, valid))),
+        )))
 
-        val literal = encodePublicKeyMultihash(0x02, valid)
-        assertContentEquals(
-            valid,
-            MultisigSignature.fromPublicKeyLiteral(literal, signature).publicKey(),
-        )
-
+        // The witness carries key bytes unchecked; binding admits the key and builds no account
+        // from an inadmissible one (`specs/account_id_commitment.md` section 5.1).
         for ((name, invalid) in invalidMlDsa65Keys()) {
-            assertFailsWith<IllegalArgumentException>(name) {
-                MultisigSignature.fromCurveId(0x02, invalid, signature)
-            }
-            assertFailsWith<IllegalArgumentException>(name) {
-                MultisigSignature.fromPublicKeyLiteral(rawMlDsaLiteral(invalid), signature)
-            }
+            assertFailsWith<AccountAddressException>(name) { mlDsaWitness(invalid).account() }
+            assertFalse(mlDsaWitness(invalid).binds(AccountAddress.fromMultisigPolicy(
+                MultisigPolicyPayload.of(1, 1, listOf(MultisigMemberPayload(0x02, 1, valid))),
+            )), name)
         }
 
         val invalidSignatures = listOf(
@@ -214,53 +203,44 @@ class MlDsa65KeyShapeTest {
         )
         for ((name, invalidSignature) in invalidSignatures) {
             assertFailsWith<IllegalArgumentException>(name) {
-                MultisigSignature.fromCurveId(0x02, valid, invalidSignature)
-            }
-            assertFailsWith<IllegalArgumentException>(name) {
-                MultisigSignature.fromPublicKeyLiteral(literal, invalidSignature)
+                mlDsaMultisigTransaction(valid, invalidSignature)
             }
         }
     }
+
+    private fun mlDsaWitness(key: ByteArray): AuthorityWitness =
+        AuthorityWitness.multisig(1, 1, listOf(AuthorityWitnessMember(SigningAlgorithm.ML_DSA, key, 1)))
+
+    /** A one-member ML-DSA-65 multisig transaction whose primary and only bundle entry is [signature]. */
+    private fun mlDsaMultisigTransaction(memberKey: ByteArray, signature: ByteArray): SignedTransaction =
+        SignedTransaction.builder()
+            .setEncodedPayload(byteArrayOf(0))
+            .setSignature(signature)
+            .setAuthorityWitness(mlDsaWitness(memberKey))
+            .setSchemaName("iroha.test.SignedTransaction")
+            .setMultisigSignatures(MultisigSignatures.of(MultisigSignature(0, signature)))
+            .build()
 
     private fun nonzeroBytes(length: Int): ByteArray =
         ByteArray(length) { ((it % 251) + 1).toByte() }
 
-    private fun singleKeyCanonical(
-        publicKey: ByteArray,
-        curveId: Int = 0x02,
-        forceExtended: Boolean = false,
-    ): ByteArray {
+    /** The section 3.2 single-key preimage of an ML-DSA-65 key, built independently. */
+    private fun singleKeyPreimage(publicKey: ByteArray): ByteArray {
         val out = ByteArrayOutputStream()
+        out.write(0x04)
         out.write(0x02)
-        val extended = forceExtended || publicKey.size > 0xFF
-        out.write(if (extended) 0x02 else 0x00)
-        out.write(curveId)
-        if (extended) {
-            out.write((publicKey.size shr 8) and 0xFF)
-            out.write(publicKey.size and 0xFF)
-        } else {
-            out.write(publicKey.size)
-        }
-        out.write(publicKey, 0, publicKey.size)
-        return out.toByteArray()
-    }
-
-    private fun multisigCanonical(publicKey: ByteArray): ByteArray {
-        val out = ByteArrayOutputStream()
-        out.write(byteArrayOf(0x0A, 0x01, 0x01, 0x00, 0x01, 0x00, 0x01))
         out.write(0x02)
-        out.write(byteArrayOf(0x00, 0x01))
         out.write((publicKey.size shr 8) and 0xFF)
         out.write(publicKey.size and 0xFF)
         out.write(publicKey, 0, publicKey.size)
         return out.toByteArray()
     }
 
-    private fun assertHeaderClassMismatch(canonical: ByteArray) {
+    private fun assertCurveByteMismatch(canonical: ByteArray) {
         val error = assertFailsWith<AccountAddressException> {
             AccountAddress.fromCanonicalBytes(canonical)
         }
-        assertEquals(AccountAddressErrorCode.UNSUPPORTED_ADDRESS_FORMAT, error.code)
+        assertEquals(AccountAddressErrorCode.INVALID_CURVE_BYTE, error.code)
     }
 
     private fun rawMlDsaLiteral(publicKey: ByteArray): String {
@@ -270,10 +250,6 @@ class MlDsa65KeyShapeTest {
                 publicKey
         return encoded.joinToString("") { "%02X".format(it.toInt() and 0xFF) }
     }
-
-    private fun readU16Be(bytes: ByteArray, offset: Int): Int =
-        ((bytes[offset].toInt() and 0xFF) shl 8) or
-            (bytes[offset + 1].toInt() and 0xFF)
 
     private fun validMlDsa65Key(): ByteArray =
         ByteArray(MlDsaPublicKeyAdmission.PUBLIC_KEY_LENGTH) { 0x65 }

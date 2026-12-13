@@ -5708,16 +5708,15 @@ impl Kura {
                     Err(error) => {
                         error!(?error, block_index, "Failed to decode block from disk");
                         drop(block_store);
-                        // A caller's nested Norito budget may refuse a valid stored
-                        // frame. That refusal cannot establish persistent corruption
-                        // or revoke native admission for the entire node.
-                        if error.kind() == norito::core::DecodeAttemptErrorKind::Invalid {
+                        // Only a completed byte rejection establishes corruption. A valid
+                        // body can exceed this caller's budget or need an absent key parser.
+                        return Err(canonical_decode_attempt_error(error, |invalid| {
                             self.poison_corrupt_canonical_read(
                                 block_index,
                                 "committed inline block body is not decodable",
                             );
-                        }
-                        return Err(canonical_decode_attempt_error(error, Error::CodecAttempt));
+                            Error::CodecAttempt(invalid)
+                        }));
                     }
                 }
             }

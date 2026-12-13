@@ -338,11 +338,49 @@ fn merge_identity_index_preserves_first_admitted_work_without_rehashing_carriers
     let budget = fixture.chain.state().ivm_execution_budget();
     let before = budget.reserved_bytes();
     let rows = std::alloc::Layout::array::<(MergeWorkIdentity, bool)>(candidates.len()).unwrap();
-    let cached = std::alloc::Layout::array::<MergeCandidateIdentity>(candidates.len()).unwrap();
+    let cached =
+        std::alloc::Layout::array::<Option<MergeCandidateIdentity>>(candidates.len()).unwrap();
     let demand = rows.size().checked_add(cached.size()).unwrap();
-    let mut index = MergeIdentityIndex::new(&[], &candidates, &budget).unwrap();
+    // A candidate its own checks before identity refuse is never hashed, and a local
+    // deferral of those checks defers the whole index.
+    let mut checked = 0;
+    let index = MergeIdentityIndex::new(
+        &[],
+        &candidates,
+        |_| {
+            checked += 1;
+            Ok(checked != 3)
+        },
+        &budget,
+        None,
+    )
+    .unwrap();
+    assert_eq!(checked, candidates.len());
+    let identified: Vec<_> = index
+        .candidates
+        .as_slice()
+        .iter()
+        .map(Option::is_some)
+        .collect();
+    assert_eq!(identified, [true, true, false, true, true]);
+    drop(index);
+    assert!(matches!(
+        MergeIdentityIndex::new(
+            &[],
+            &candidates,
+            |_| Err(MergeError::RoutingDeferred(
+                ivm::error::ExecutionDeferral::CryptoAdmissionPolicyUnavailable.into(),
+            )),
+            &budget,
+            None,
+        ),
+        Err(MergeError::RoutingDeferred(_))
+    ));
+    assert_eq!(budget.reserved_bytes(), before);
+    let mut index = MergeIdentityIndex::new(&[], &candidates, |_| Ok(true), &budget, None).unwrap();
     assert_eq!(budget.reserved_bytes(), before + demand);
     for (row, (_, expected)) in index.candidates.as_slice().iter().zip(&candidates) {
+        let row = row.as_ref().expect("every candidate passed its checks");
         assert_eq!(row.carrier, expected.hash());
         assert_eq!(row.work, MergeWorkIdentity::of(expected));
         assert_eq!(
@@ -366,8 +404,20 @@ fn merge_identity_index_preserves_first_admitted_work_without_rehashing_carriers
     drop(index);
     assert_eq!(budget.reserved_bytes(), before);
     for prefix in [external, reveal] {
-        let mut index =
-            MergeIdentityIndex::new(std::slice::from_ref(&prefix), &candidates, &budget).unwrap();
+        let signed = match &prefix {
+            TransactionEntrypoint::External(tx) => tx,
+            TransactionEntrypoint::SealedReveal(reveal) => reveal.signed_transaction(),
+            _ => unreachable!(),
+        };
+        let checked = crate::tx::BlockInputsChecked::for_test(vec![signed]);
+        let mut index = MergeIdentityIndex::new(
+            std::slice::from_ref(&prefix),
+            &candidates,
+            |_| Ok(true),
+            &budget,
+            Some(&checked),
+        )
+        .unwrap();
         assert!(!index.admit(MergeWorkIdentity::of(&changed_reveal)));
         assert!(index.admit(MergeWorkIdentity::of(&first)));
     }
@@ -546,7 +596,7 @@ fn funded_merge_index_refuses_one_short_retries_same_source_and_releases_after_s
     let ceiling = budget.limit_bytes();
     let count = proposal.external_entrypoints_slice().len() + 1;
     let rows = Layout::array::<(MergeWorkIdentity, bool)>(count).unwrap();
-    let cached = Layout::array::<MergeCandidateIdentity>(1).unwrap();
+    let cached = Layout::array::<Option<MergeCandidateIdentity>>(1).unwrap();
     let demand = rows.size().checked_add(cached.size()).unwrap();
     let failure_probe = Arc::new(Probe {
         state: Arc::clone(fixture.chain.state()),
@@ -762,9 +812,15 @@ fn native_lane_stateless_checks_require_each_carriers_original_network_and_signa
     let TransactionEntrypoint::SealedCommitment(original) = &commitment else {
         unreachable!()
     };
-    let invalid_commitment =
-        SignedSealedTransactionCommitment::sign(original.payload().clone(), bad_key.private_key());
-    assert!(invalid_commitment.verify_signature().is_err());
+    let invalid_commitment = SignedSealedTransactionCommitment::new(
+        SignatureOf::new(bad_key.private_key(), original.payload()),
+        original.payload().clone(),
+        original.authority_key().unwrap().to_witness(),
+    );
+    assert!(matches!(
+        invalid_commitment.verify_signature(),
+        Err(iroha_data_model::transaction::signed::TransactionSignatureError::CryptoError(_))
+    ));
     let TransactionEntrypoint::SealedReveal(original_reveal) = &reveal else {
         unreachable!()
     };

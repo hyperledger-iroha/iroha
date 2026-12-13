@@ -36,6 +36,7 @@ kagemusha-enrollment-probes/<RUN-UUID>/
     originals/                       # exact complete source files, original relative names
     registration/                    # exact generic registration sources, when applicable
   accounts/{A,B,C}.bin                # three distinct canonical account originals
+  accounts/{A,B,C}.key                # each account's exact 32-byte Ed25519 public key
   inbox/<INVOCATION-UUID>/
     configuration.plist
     access-token.bin
@@ -66,8 +67,12 @@ with the external controller.
   `loaded`, `sent`, `received` or `unloaded`. The selected stage must be observed in
   this invocation; unrelated later stages do not satisfy it. `unloaded` requires
   actual native ledger confirmation, not claim export.
-- `actors`: keys `A`, `B`, `C`; each contains exactly `id` (its UUID) and `account`
-  (a file pin). UUIDs and the three account-original hashes must be distinct.
+- `actors`: keys `A`, `B`, `C`; each contains exactly `id` (its UUID), `account`
+  (a file pin) and `accountPublicKey` (a file pin of the account's exact 32-byte Ed25519
+  public key, at a path other than the account's). UUIDs and the three account-original
+  hashes must be distinct. The key's hash is part of the actor identity. Native checks the
+  key against the account original (`specs/account_id_commitment.md` section 6.5) at begin,
+  authorize, retain-request and open.
 - `catalog`: an array of file pins for **every** regular file below `catalog/`,
   including the seven entry points and every originals/registration source file.
   Extra/unlisted or missing files fail. Verifier pack and producer inventory must
@@ -240,7 +245,7 @@ can be inspected/exported exactly. Incomplete harness output files remain retain
 and are not overwritten; reconciliation uses Native custody in the new invocation.
 
 The monetary stage extension transfers `loadInstalledRuntime()` and invokes
-`openEnrolledResult(..., signExistingAccount:, requireCurrent:)` with a separate
+`openEnrolledResult(..., accountPublicKey:, signExistingAccount:, requireCurrent:)` with a separate
 same-owner live signature callback. An open-only restart uses the retained E6 and
 account without a live enrollment session. It does not establish power-loss or
 stock-restore durability. No cleanup deletes enrollment state: later explicit

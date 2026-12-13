@@ -23,6 +23,7 @@ import org.hyperledger.iroha.sdk.core.model.TransactionPayload;
 import org.hyperledger.iroha.sdk.norito.NoritoCodec;
 import org.hyperledger.iroha.sdk.norito.NoritoDecoder;
 import org.hyperledger.iroha.sdk.norito.NoritoEncoder;
+import org.hyperledger.iroha.sdk.tx.AuthorityWitness;
 import org.hyperledger.iroha.sdk.tx.SignedTransaction;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Tag;
@@ -139,7 +140,7 @@ class ExplicitChainContextJavaConsumerTest {
   public void transactionCodecPreservesExactTairaSponsorAcrossControllerOnlyWireIdentity()
       throws Exception {
     final String selector =
-        "testuﾛ1PｵEmｷjMZZﾑﾙeｱﾁﾎﾅﾂﾊmECepdbﾎｳ2uWﾃｸﾊﾘvｵi2ｦP1Y18A/cbsi_web";
+        "testQﾌTﾕﾈﾋpM2bﾗLY7ﾅﾓ6ｱBｼcヱGﾃ9Aﾌrﾛw6bﾑﾘﾘQｼﾕﾊqｦ4ﾄｼﾄHｽAVXﾖYDoﾐScgﾃT7WF6F/cbsi_web";
     final FeeSponsorProgramId program = FeeSponsorProgramId.parse(selector);
     final FeePaymentIntent expectedFeePayment =
         FeePaymentIntent.sponsor(program, 1L, Collections.emptyList(), 9L);
@@ -190,7 +191,8 @@ class ExplicitChainContextJavaConsumerTest {
   }
 
   private static SignedTransaction signed(final byte[] payload, final String schemaName) {
-    return new SignedTransaction(payload, fill(0x55, 64), new byte[0], schemaName);
+    final AuthorityWitness witness = AuthorityWitness.single(SigningAlgorithm.ED25519, fill(0x55, 32));
+    return new SignedTransaction(payload, fill(0x55, 64), witness, schemaName);
   }
 
   private static byte[] swapMetadataEntries(final byte[] canonicalPayload) {
@@ -212,7 +214,7 @@ class ExplicitChainContextJavaConsumerTest {
 
   private static byte[] replaceSizedField(
       final byte[] encoded, final int fieldIndex, final byte[] replacement) {
-    final byte[][] fields = decodeSizedFields(encoded, 3);
+    final byte[][] fields = decodeSizedFields(encoded, 4);
     fields[fieldIndex] = replacement.clone();
     return encodeSizedFields(fields);
   }

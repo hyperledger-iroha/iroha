@@ -88,7 +88,8 @@ class TairaManagedNativeDeviceTest {
             reject(AccountAddressErrorCode.UNEXPECTED_NETWORK_PREFIX) {
                 AccountAddress.fromI105(literal, TAIRA_DISCRIMINANT + 1)
             }
-            reject(AccountAddressErrorCode.UNEXPECTED_TRAILING_BYTES) {
+            // An account ID is exactly 50 bytes (specs/account_id_commitment.md section 2.3).
+            reject(AccountAddressErrorCode.INVALID_LENGTH) {
                 AccountAddress.fromCanonicalBytes(address.canonicalBytes + byteArrayOf(0))
             }
             reject(AccountAddressErrorCode.INVALID_PUBLIC_KEY) {

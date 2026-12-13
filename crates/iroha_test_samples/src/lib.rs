@@ -2,10 +2,13 @@
 
 /// Structural private-settlement protocol and custody fixtures.
 pub mod private_settlement;
-use iroha_crypto::KeyPair;
 #[cfg(feature = "rand")]
 use iroha_crypto::{Algorithm, Error as CryptoError, Hash};
-use iroha_data_model::prelude::{AccountId, IvmBytecode};
+use iroha_crypto::{KeyPair, PublicKey};
+use iroha_data_model::{
+    account::AuthorityWitness,
+    prelude::{AccountId, IvmBytecode},
+};
 use iroha_model_base::domain::DomainId;
 #[cfg(all(test, feature = "rand"))]
 use std::cell::RefCell;
@@ -14,12 +17,80 @@ use std::sync::Once;
 #[cfg(feature = "rand")]
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::{
+    collections::BTreeMap,
     fs,
     io::Read,
     path::{Path, PathBuf},
     str::FromStr,
-    sync::LazyLock,
+    sync::{LazyLock, Mutex},
 };
+
+/// The authority witness a transaction signed by the sample `account`
+/// carries: the witness of [`sample_account_key`]'s key. For fee quotes of
+/// unsigned drafts, which take the witness their signer will attach
+/// (`specs/account_id_commitment.md` section 5.8).
+///
+/// # Panics
+///
+/// Panics if `account` is not a sample account of this process.
+#[must_use]
+pub fn sample_account_witness(account: &AccountId) -> AuthorityWitness {
+    let key = sample_account_key(account)
+        .unwrap_or_else(|| panic!("{account} is not a sample account of this process"));
+    AuthorityWitness::try_from_key(&key).expect("sample account keys expose their payload")
+}
+
+/// The keys of the accounts [`gen_account_in`] made, by account.
+///
+/// An account ID is the commitment to its controller and holds no key
+/// (`specs/account_id_commitment.md` section 2), so a test that needs the key
+/// of a generated account reads it through [`sample_account_key`].
+static GENERATED_ACCOUNT_KEYS: LazyLock<Mutex<BTreeMap<AccountId, PublicKey>>> =
+    LazyLock::new(|| Mutex::new(BTreeMap::new()));
+
+/// Keep the key of an account this crate made.
+fn remember_account_key(account: &AccountId, key: &PublicKey) {
+    GENERATED_ACCOUNT_KEYS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert(account.clone(), key.clone());
+}
+
+/// The single-key account of `key`, kept so that [`sample_account_key`] finds
+/// its key: for fixtures that make accounts from their own key pairs.
+#[must_use]
+pub fn sample_account_of(key: &PublicKey) -> AccountId {
+    let account = AccountId::new(key.clone());
+    remember_account_key(&account, key);
+    account
+}
+
+/// The public key of an account this crate made: one of the declared sample
+/// accounts ([`ALICE_ID`], [`BOB_ID`], [`CARPENTER_ID`],
+/// [`SAMPLE_GENESIS_ACCOUNT_ID`], [`REAL_GENESIS_ACCOUNT_ID`]) or an account
+/// returned by [`gen_account_in`] or [`sample_account_of`] in this process. `None` for any other
+/// account, whose key only its maker holds.
+#[must_use]
+pub fn sample_account_key(account: &AccountId) -> Option<PublicKey> {
+    let declared = [
+        &*ALICE_KEYPAIR,
+        &*BOB_KEYPAIR,
+        &*CARPENTER_KEYPAIR,
+        &*SAMPLE_GENESIS_ACCOUNT_KEYPAIR,
+        &*REAL_GENESIS_ACCOUNT_KEYPAIR,
+    ]
+    .into_iter()
+    .map(KeyPair::public_key)
+    .find(|key| AccountId::new((*key).clone()) == *account)
+    .cloned();
+    declared.or_else(|| {
+        GENERATED_ACCOUNT_KEYS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(account)
+            .cloned()
+    })
+}
 /// Generate a domainless [`AccountId`] using the given `domain` label as seed scope.
 ///
 /// The key is Ed25519, random or derived from the calibration seed, so sample accounts are
@@ -58,6 +129,7 @@ pub fn try_gen_account_in(
     let _: DomainId =
         DomainId::try_new(domain_str.as_str(), "universal").expect("domain name should be valid");
     let account_id = AccountId::new(key_pair.public_key().clone());
+    remember_account_key(&account_id, key_pair.public_key());
     Ok((account_id, key_pair))
 }
 #[cfg(feature = "rand")]
@@ -221,6 +293,35 @@ mod calibration_tests {
             .expect("fixed calibration seed must derive");
         assert_eq!(account, &AccountId::new(expected_key.public_key().clone()));
         assert_eq!(key_pair.public_key(), expected_key.public_key());
+    }
+    #[test]
+    fn sample_account_key_returns_the_key_that_made_the_account() {
+        assert_eq!(
+            sample_account_key(&ALICE_ID).as_ref(),
+            Some(ALICE_KEYPAIR.public_key())
+        );
+        let (generated, key_pair) = gen_account_in("wonderland");
+        assert_eq!(
+            sample_account_key(&generated).as_ref(),
+            Some(key_pair.public_key())
+        );
+        let kept = KeyPair::random();
+        let account = sample_account_of(kept.public_key());
+        assert_eq!(account, AccountId::new(kept.public_key().clone()));
+        assert_eq!(
+            sample_account_key(&account).as_ref(),
+            Some(kept.public_key())
+        );
+        assert_eq!(
+            sample_account_witness(&account),
+            AuthorityWitness::try_from_key(kept.public_key()).unwrap()
+        );
+        assert!(sample_account_witness(&account).binds(&account));
+        let unknown = KeyPair::random();
+        assert_eq!(
+            sample_account_key(&AccountId::new(unknown.public_key().clone())),
+            None
+        );
     }
     #[test]
     fn toml_profile_key_parses() {

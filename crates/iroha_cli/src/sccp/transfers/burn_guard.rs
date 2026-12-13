@@ -2,10 +2,10 @@
 
 use super::*;
 use iroha::data_model::{
-    account::{AccountClass, AccountId},
+    account::{AccountClass, AccountController, AccountId},
     crypto_admission_policy::CryptoAdmissionPolicyV1,
     parameter::Parameters,
-    prelude::FindParameters,
+    prelude::{FindAccountController, FindParameters},
     sccp::{light_client::SccpLightClientV1, registry::SccpRouteRevisionV1},
 };
 use iroha_sccp::light_client::{
@@ -58,7 +58,15 @@ fn require_horizon(
 
 /// The recipient decodes to a canonical account whose every controller key the cut's ordinary
 /// crypto admission policy allows (§7.2 step 1).
-fn require_controller(recipient: &[u8], policy: &CryptoAdmissionPolicyV1) -> Result<AccountId> {
+///
+/// A multisig recipient's members are not in its ID: `controller_record` reads the recipient's
+/// controller record, and a recipient without one is refused because the chain would bounce it
+/// (`specs/account_id_commitment.md` section 6.8).
+fn require_controller(
+    recipient: &[u8],
+    policy: &CryptoAdmissionPolicyV1,
+    controller_record: impl FnOnce(&AccountId) -> Result<AccountController>,
+) -> Result<AccountId> {
     ensure!(
         recipient.len() <= 1024,
         "recipient exceeds the SCCP 1024-byte bound"
@@ -77,12 +85,15 @@ fn require_controller(recipient: &[u8], policy: &CryptoAdmissionPolicyV1) -> Res
         Ok(())
     };
     match account.class() {
-        // TODO(account-id cutover): a multisig recipient's member algorithms are
-        // not in its ID; they come from the recipient's controller record.
         AccountClass::Multisig => {
+            let record = controller_record(&account).map_err(|error| {
+                eyre!("multisig recipient has no controller record on this chain: {error}")
+            })?;
             let members = account
-                .multisig_policy()
-                .ok_or_else(|| eyre!("multisig recipient has no controller policy"))?;
+                .bind_signer_policy(record.multisig_policy())
+                .ok()
+                .flatten()
+                .ok_or_else(|| eyre!("recipient controller record does not bind the recipient"))?;
             for member in members.members() {
                 check(member.public_key().try_algorithm()?)?;
             }
@@ -179,7 +190,11 @@ pub(super) fn preflight(
     // The admission policy is the cut's own `world.parameters` cell, never a node's report.
     let parameters: Parameters = client.client().query_single(FindParameters)?;
     let policy = original.crypto_admission_policy(&parameters)?;
-    require_controller(recipient, &policy)?;
+    require_controller(recipient, &policy, |account| {
+        Ok(client
+            .client()
+            .query_single(FindAccountController::new(account.clone()))?)
+    })?;
     Ok(vec![
         freshness,
         flows::evidence("taira.original_burn_route", revision)?,

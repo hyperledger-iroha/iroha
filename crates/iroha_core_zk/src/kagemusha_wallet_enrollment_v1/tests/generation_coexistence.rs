@@ -416,7 +416,12 @@ fn e1_e4<F: KagemushaWalletFsV1>(
 ) -> Res<EnrollmentProgressV1> {
     let dispatch = PreKeyDispatchV1::decode(
         &owner
-            .begin(id, &enc(&f.account), &enc(&f.asset))
+            .begin(
+                id,
+                &enc(&f.account),
+                &f.account_public_key(),
+                &enc(&f.asset),
+            )
             .map_err(fail("begin"))?,
     )
     .map_err(fail("dispatch"))?;
@@ -424,7 +429,7 @@ fn e1_e4<F: KagemushaWalletFsV1>(
         .accept_permit(&permit(f, &dispatch).encode_canonical().unwrap())
         .map_err(fail("accept_permit"))?;
     owner
-        .authorize(&sign(f, &message))
+        .authorize(&f.account_public_key(), &sign(f, &message))
         .map_err(fail("authorize"))
 }
 
@@ -436,7 +441,7 @@ fn e5_e6<F: KagemushaWalletFsV1>(owner: &mut Enrolling<F>, g: &Gen) -> Res<Vec<u
         .map_err(fail("prepare_request"))?
     {
         RequestPreparationV1::AccountChallenge(message) => owner
-            .retain_request(&sign(&g.f, &message))
+            .retain_request(&g.f.account_public_key(), &sign(&g.f, &message))
             .map_err(fail("retain_request"))?,
         RequestPreparationV1::Retained(bytes) => bytes,
     };
@@ -516,12 +521,13 @@ fn admit<R: Root>(root: &R, g: &Gen, e6: &[u8]) -> Res<(Runtime<R::Fs>, Slot)> {
         .begin_account_result(
             e6,
             &enc(&g.f.account),
+            &g.f.account_public_key(),
             &enc(&g.f.asset),
             &g.f.config.enrollment_certificate,
         )
         .map_err(fail("begin_account_result"))?;
     let slot = runtime
-        .authorize_account(&sign(&g.f, &challenge))
+        .authorize_account(&g.f.account_public_key(), &sign(&g.f, &challenge))
         .map_err(fail("authorize_account"))?;
     Ok((runtime, KagemushaWalletSlotIdV1(slot)))
 }
@@ -790,14 +796,20 @@ fn classic_owner_view<R: Root>(
     root: &R,
     config: &EnrollmentConfigV1,
     account: &AccountId,
+    account_public_key: &iroha_crypto::PublicKey,
     asset: &KagemushaWalletAssetScopeV1,
 ) -> Res<(bool, Option<Vec<u8>>, [Vec<u8>; 4])> {
+    let account_public_key: [u8; 32] = account_public_key
+        .to_bytes()
+        .1
+        .try_into()
+        .map_err(|_| "classic account key".to_owned())?;
     let mut owner =
         EnrollmentOwnerV1::new(provider(root, config.scheme.scheme_id())?, config.clone())
             .map_err(|(_, error)| format!("classic owner: {error:?}"))?;
     let dispatch = PreKeyDispatchV1::decode(
         &owner
-            .begin(&OLD_ID, &enc(account), &enc(asset))
+            .begin(&OLD_ID, &enc(account), &account_public_key, &enc(asset))
             .map_err(fail("classic begin"))?,
     )
     .map_err(fail("classic dispatch"))?;
@@ -880,7 +892,12 @@ struct Old {
 fn begin_old(f: &Fixture, owner: &mut Owner) -> [u8; 32] {
     let dispatch = PreKeyDispatchV1::decode(
         &owner
-            .begin(&OLD_ID, &enc(&f.account), &enc(&f.asset))
+            .begin(
+                &OLD_ID,
+                &enc(&f.account),
+                &f.account_public_key(),
+                &enc(&f.asset),
+            )
             .unwrap(),
     )
     .unwrap();
@@ -902,7 +919,12 @@ fn abandon_old(f: &Fixture, d: &DeviceV1) -> EnrollmentAbandonmentV1 {
     d.fs.restart();
     let mut reopened = owner(f, d);
     reopened
-        .begin(&OLD_ID, &enc(&f.account), &enc(&f.asset))
+        .begin(
+            &OLD_ID,
+            &enc(&f.account),
+            &f.account_public_key(),
+            &enc(&f.asset),
+        )
         .unwrap();
     let abandoned = reopened.abandon().unwrap();
     drop(reopened);
@@ -964,7 +986,11 @@ fn build_old(residue: Residue, family: Family, seed: u8) -> Old {
             d.platform.with(|state| {
                 state.monotonic_script = [Ok(1000), Err(KagemushaWalletUnavailableV1::Busy)].into();
             });
-            assert!(current.authorize(&sign(&f, &message)).is_err());
+            assert!(
+                current
+                    .authorize(&f.account_public_key(), &sign(&f, &message))
+                    .is_err()
+            );
             d.platform.with(|state| state.monotonic_script.clear());
             drop(current);
             let state = old_phase(&f, &d).expect("selected phase");
@@ -983,7 +1009,11 @@ fn build_old(residue: Residue, family: Family, seed: u8) -> Old {
             // The key store gives no answer and creates no key: the intent stays alone.
             d.platform
                 .with(|state| state.generate_unavailable = Some(false));
-            assert!(current.authorize(&sign(&f, &message)).is_err());
+            assert!(
+                current
+                    .authorize(&f.account_public_key(), &sign(&f, &message))
+                    .is_err()
+            );
             d.platform.with(|state| state.generate_unavailable = None);
             drop(current);
             let state = old_phase(&f, &d).expect("selected phase");
@@ -1017,7 +1047,12 @@ fn build_old(residue: Residue, family: Family, seed: u8) -> Old {
         Residue::Cancelled => {
             let mut current = owner(&f, &d);
             current
-                .begin(&OLD_ID, &enc(&f.account), &enc(&f.asset))
+                .begin(
+                    &OLD_ID,
+                    &enc(&f.account),
+                    &f.account_public_key(),
+                    &enc(&f.asset),
+                )
                 .unwrap();
             assert_eq!(
                 current.abandon().unwrap(),
@@ -1081,8 +1116,14 @@ fn spartan_wallet_enrolls_and_opens_beside_a_funded_retained_wallet() {
         let view = classic_view(&old.d, old_scheme, &old_slot).unwrap();
         assert_eq!(view.status, "Released", "{family:?}");
         assert_eq!(view.head_lookup, "Retained");
-        let owner_view =
-            classic_owner_view(&old.d, &old.f.config, &old.f.account, &old.f.asset).unwrap();
+        let owner_view = classic_owner_view(
+            &old.d,
+            &old.f.config,
+            &old.f.account,
+            old.f.account_key.public_key(),
+            &old.f.asset,
+        )
+        .unwrap();
         assert!(owner_view.0 && owner_view.1.is_some());
         old.d.fs.restart();
         // Baseline after the retained owner's own adoption of its records.
@@ -1146,7 +1187,14 @@ fn spartan_wallet_enrolls_and_opens_beside_a_funded_retained_wallet() {
             "{family:?}"
         );
         assert_eq!(
-            classic_owner_view(&old.d, &old.f.config, &old.f.account, &old.f.asset).unwrap(),
+            classic_owner_view(
+                &old.d,
+                &old.f.config,
+                &old.f.account,
+                old.f.account_key.public_key(),
+                &old.f.asset,
+            )
+            .unwrap(),
             owner_view,
             "{family:?}"
         );
@@ -1429,7 +1477,12 @@ fn spartan_abandonment_restart_and_deletion_never_reach_the_retained_wallet() {
         let first = spartan_gen(None, 0x63);
         let mut owner = spartan_owner(&old.d, &first).unwrap();
         owner
-            .begin(&[0x70; 32], &enc(&first.f.account), &enc(&first.f.asset))
+            .begin(
+                &[0x70; 32],
+                &enc(&first.f.account),
+                &first.f.account_public_key(),
+                &enc(&first.f.asset),
+            )
             .unwrap();
         assert_eq!(
             owner.abandon().unwrap(),
@@ -1443,7 +1496,12 @@ fn spartan_abandonment_restart_and_deletion_never_reach_the_retained_wallet() {
         let mut owner = spartan_owner(&old.d, &first).unwrap();
         let dispatch = PreKeyDispatchV1::decode(
             &owner
-                .begin(&[0x71; 32], &enc(&first.f.account), &enc(&first.f.asset))
+                .begin(
+                    &[0x71; 32],
+                    &enc(&first.f.account),
+                    &first.f.account_public_key(),
+                    &enc(&first.f.asset),
+                )
                 .unwrap(),
         )
         .unwrap();
@@ -1453,7 +1511,11 @@ fn spartan_abandonment_restart_and_deletion_never_reach_the_retained_wallet() {
         old.d.platform.with(|state| {
             state.monotonic_script = [Ok(1000), Err(KagemushaWalletUnavailableV1::Busy)].into();
         });
-        assert!(owner.authorize(&sign(&first.f, &message)).is_err());
+        assert!(
+            owner
+                .authorize(&first.f.account_public_key(), &sign(&first.f, &message))
+                .is_err()
+        );
         old.d.platform.with(|state| state.monotonic_script.clear());
         assert_eq!(
             owner.abandon().unwrap(),
@@ -1570,7 +1632,13 @@ fn retained_generation_originals_offered_to_spartan_are_refused_and_change_nothi
         "E6 to account admission, no Spartan wallet",
         format!(
             "{:?}",
-            runtime.begin_account_result(&old_e6, &account, &asset, &issuer)
+            runtime.begin_account_result(
+                &old_e6,
+                &account,
+                &g.f.account_public_key(),
+                &asset,
+                &issuer
+            )
         ),
     ));
     answers.push((
@@ -1580,6 +1648,7 @@ fn retained_generation_originals_offered_to_spartan_are_refused_and_change_nothi
             runtime.begin_account_result(
                 &old_e6,
                 &account,
+                &g.f.account_public_key(),
                 &asset,
                 &old.f.config.enrollment_certificate
             )
@@ -1593,11 +1662,16 @@ fn retained_generation_originals_offered_to_spartan_are_refused_and_change_nothi
                 &old_credential,
                 &spartan_signer_certificate_original_v1(&issuer),
                 &account,
+                &g.f.account_public_key(),
                 &asset
             )
         ),
     ));
-    assert!(runtime.authorize_account(&[0; 64]).is_err());
+    assert!(
+        runtime
+            .authorize_account(&g.f.account_public_key(), &[0; 64])
+            .is_err()
+    );
     drop(runtime);
     old.d.fs.restart();
     assert_eq!(
@@ -1609,7 +1683,12 @@ fn retained_generation_originals_offered_to_spartan_are_refused_and_change_nothi
     let mut owner = spartan_owner(&old.d, &g).unwrap();
     answers.push((
         "retained request identity to Spartan begin",
-        format!("{:?}", owner.begin(&OLD_ID, &account, &asset).map(drop)),
+        format!(
+            "{:?}",
+            owner
+                .begin(&OLD_ID, &account, &g.f.account_public_key(), &asset)
+                .map(drop)
+        ),
     ));
     assert!(owner.retained_result().is_err());
     assert!(
@@ -1625,7 +1704,9 @@ fn retained_generation_originals_offered_to_spartan_are_refused_and_change_nothi
     else {
         panic!("fresh E5")
     };
-    let request = owner.retain_request(&sign(&g.f, &message)).unwrap();
+    let request = owner
+        .retain_request(&g.f.account_public_key(), &sign(&g.f, &message))
+        .unwrap();
     answers.push((
         "E6 to a Spartan enrollment's accept_credential",
         format!("{:?}", owner.accept_credential(&old_e6).map(drop)),
@@ -1647,14 +1728,22 @@ fn retained_generation_originals_offered_to_spartan_are_refused_and_change_nothi
         "E6 to account admission beside a Spartan wallet",
         format!(
             "{:?}",
-            runtime.begin_account_result(&old_e6, &account, &asset, &issuer)
+            runtime.begin_account_result(
+                &old_e6,
+                &account,
+                &g.f.account_public_key(),
+                &asset,
+                &issuer
+            )
         ),
     ));
     // A refusal retains nothing: the exact Spartan E6 then begins a fresh admission.
     let challenge = runtime
-        .begin_account_result(&e6, &account, &asset, &issuer)
+        .begin_account_result(&e6, &account, &g.f.account_public_key(), &asset, &issuer)
         .unwrap();
-    runtime.authorize_account(&sign(&g.f, &challenge)).unwrap();
+    runtime
+        .authorize_account(&g.f.account_public_key(), &sign(&g.f, &challenge))
+        .unwrap();
     drop(runtime);
     old.d.fs.restart();
 
@@ -1690,7 +1779,12 @@ fn recover_after_crash(d: &DeviceV1, g: &Gen) -> Res<&'static str> {
     let begin = |owner: &mut Enrolling<KagemushaWalletSimFsV1>| {
         PreKeyDispatchV1::decode(
             &owner
-                .begin(&NEW_ID, &enc(&g.f.account), &enc(&g.f.asset))
+                .begin(
+                    &NEW_ID,
+                    &enc(&g.f.account),
+                    &g.f.account_public_key(),
+                    &enc(&g.f.asset),
+                )
                 .map_err(fail("begin"))?,
         )
         .map_err(fail("dispatch"))
@@ -1704,7 +1798,7 @@ fn recover_after_crash(d: &DeviceV1, g: &Gen) -> Res<&'static str> {
             .accept_permit(&permit(&g.f, &dispatch).encode_canonical().unwrap())
             .map_err(fail("accept_permit"))?;
         match owner
-            .authorize(&sign(&g.f, &message))
+            .authorize(&g.f.account_public_key(), &sign(&g.f, &message))
             .map_err(fail("authorize"))?
         {
             EnrollmentProgressV1::Evidence { .. } => {
@@ -2081,7 +2175,13 @@ fn spartan_wallet_beside_a_real_retained_funded_host_wallet() {
         "{}",
         view.selected_source
     );
-    let owner_view = classic_owner_view(&pristine, &old_config, &dispatch.account, &dispatch.asset);
+    let owner_view = classic_owner_view(
+        &pristine,
+        &old_config,
+        &dispatch.account,
+        &dispatch.account_public_key,
+        &dispatch.asset,
+    );
     eprintln!(
         "coexist real: retained enrollment owner reopens: {}",
         match &owner_view {
@@ -2162,7 +2262,13 @@ fn spartan_wallet_beside_a_real_retained_funded_host_wallet() {
             "retained E6 to Spartan account admission",
             format!(
                 "{:?}",
-                runtime.begin_account_result(&old_e6, &account, &asset, &issuer)
+                runtime.begin_account_result(
+                    &old_e6,
+                    &account,
+                    &g.f.account_public_key(),
+                    &asset,
+                    &issuer
+                )
             ),
         ));
         answers.push((
@@ -2173,6 +2279,7 @@ fn spartan_wallet_beside_a_real_retained_funded_host_wallet() {
                     &old_credential,
                     &spartan_signer_certificate_original_v1(&issuer),
                     &account,
+                    &g.f.account_public_key(),
                     &asset
                 )
             ),
@@ -2183,7 +2290,12 @@ fn spartan_wallet_beside_a_real_retained_funded_host_wallet() {
         let mut owner = spartan_owner(&host, &g).unwrap();
         answers.push((
             "retained request identity to Spartan begin",
-            format!("{:?}", owner.begin(&OLD_ID, &account, &asset).map(drop)),
+            format!(
+                "{:?}",
+                owner
+                    .begin(&OLD_ID, &account, &g.f.account_public_key(), &asset)
+                    .map(drop)
+            ),
         ));
     }
     unchanged("retained request identity offered to Spartan begin", true);
@@ -2191,15 +2303,20 @@ fn spartan_wallet_beside_a_real_retained_funded_host_wallet() {
     // (a) Enrollment, step by step.
     let mut owner = spartan_owner(&host, &g).unwrap();
     unchanged("Spartan provider and enrollment owner opened", true);
-    let dispatch_new =
-        PreKeyDispatchV1::decode(&owner.begin(&NEW_ID, &account, &asset).unwrap()).unwrap();
+    let dispatch_new = PreKeyDispatchV1::decode(
+        &owner
+            .begin(&NEW_ID, &account, &g.f.account_public_key(), &asset)
+            .unwrap(),
+    )
+    .unwrap();
     unchanged("E1 Client retained", true);
     let message = owner
         .accept_permit(&permit(&g.f, &dispatch_new).encode_canonical().unwrap())
         .unwrap();
     unchanged("E1 permit accepted", true);
-    let EnrollmentProgressV1::Evidence { slot, .. } =
-        owner.authorize(&sign(&g.f, &message)).unwrap()
+    let EnrollmentProgressV1::Evidence { slot, .. } = owner
+        .authorize(&g.f.account_public_key(), &sign(&g.f, &message))
+        .unwrap()
     else {
         panic!("Spartan enrollment reaches its marker beside the retained wallet")
     };
@@ -2211,7 +2328,9 @@ fn spartan_wallet_beside_a_real_retained_funded_host_wallet() {
     else {
         panic!("fresh E5")
     };
-    let request = owner.retain_request(&sign(&g.f, &message)).unwrap();
+    let request = owner
+        .retain_request(&g.f.account_public_key(), &sign(&g.f, &message))
+        .unwrap();
     unchanged("E5 request retained", true);
     answers.push((
         "retained E6 to the Spartan enrollment's accept_credential",
@@ -2235,7 +2354,13 @@ fn spartan_wallet_beside_a_real_retained_funded_host_wallet() {
         "retained E6 to an admitted Spartan session",
         format!(
             "{:?}",
-            runtime.begin_account_result(&old_e6, &account, &asset, &issuer)
+            runtime.begin_account_result(
+                &old_e6,
+                &account,
+                &g.f.account_public_key(),
+                &asset,
+                &issuer
+            )
         ),
     ));
     unchanged("cold open", true);
@@ -2330,7 +2455,13 @@ fn spartan_wallet_beside_a_real_retained_funded_host_wallet() {
         after, expected,
         "the retained owner reads its wallet as before"
     );
-    let owner_after = classic_owner_view(&host, &old_config, &dispatch.account, &dispatch.asset);
+    let owner_after = classic_owner_view(
+        &host,
+        &old_config,
+        &dispatch.account,
+        &dispatch.account_public_key,
+        &dispatch.asset,
+    );
     assert_eq!(
         owner_after.as_ref().map_err(Clone::clone),
         owner_view.as_ref().map_err(Clone::clone),

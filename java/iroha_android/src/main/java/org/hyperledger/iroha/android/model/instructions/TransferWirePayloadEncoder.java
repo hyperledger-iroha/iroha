@@ -3,9 +3,9 @@
 
 package org.hyperledger.iroha.android.model.instructions;
 
-import org.hyperledger.iroha.android.address.AccountAddress;
+import org.hyperledger.iroha.sdk.address.AccountAddress;
+import org.hyperledger.iroha.sdk.address.AccountIdCodec;
 import org.hyperledger.iroha.android.address.AssetDefinitionIdEncoder;
-import org.hyperledger.iroha.android.address.PublicKeyCodec;
 import org.hyperledger.iroha.android.model.InstructionBox;
 import org.hyperledger.iroha.android.numeric.NumericV1;
 import org.hyperledger.iroha.norito.NoritoAdapters;
@@ -17,13 +17,10 @@ import org.hyperledger.iroha.norito.SchemaHash;
 import org.hyperledger.iroha.norito.TypeAdapter;
 
 import java.math.BigInteger;
-import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Objects;
-import java.util.Optional;
 
-import org.hyperledger.iroha.android.address.AccountIdLiteral;
 
 /**
  * Encodes asset transfer instructions in wire-framed Norito format.
@@ -54,7 +51,6 @@ public final class TransferWirePayloadEncoder {
 
   /** TransferBox enum discriminant for Asset variant. */
   private static final int TRANSFER_BOX_ASSET_DISCRIMINANT = 2;
-  private static final int MULTISIG_POLICY_VERSION = 1;
 
   private static final TypeAdapter<Long> UINT8_ADAPTER = NoritoAdapters.uint(8);
   private static final TypeAdapter<Long> UINT16_ADAPTER = NoritoAdapters.uint(16);
@@ -99,7 +95,7 @@ public final class TransferWirePayloadEncoder {
    */
   public static byte[] encodeAccountIdPayload(String accountId) {
     Objects.requireNonNull(accountId, "accountId");
-    final AccountId parsed = AccountId.parse(accountId);
+    final AccountAddress parsed = AccountIdCodec.parseField(accountId, null);
     final NoritoEncoder encoder = new NoritoEncoder(NoritoCodec.DEFAULT_FLAGS);
     new AccountIdAdapter().encode(encoder, parsed);
     return encoder.toByteArray();
@@ -131,24 +127,24 @@ public final class TransferWirePayloadEncoder {
   /**
    * Decodes a bare {@code AccountId} payload produced by {@link #encodeAccountIdPayload}.
    *
-   * <p>Norito carries only the account controller, so callers must supply the target chain's I105
+   * <p>Norito carries only the 50 ID bytes, so callers must supply the target chain's I105
    * discriminant instead of relying on the process-global address default.
    */
   public static String decodeAccountIdPayload(byte[] payload, int chainDiscriminant) {
     return decodeAccountIdPayload(payload, chainDiscriminant, NoritoCodec.DEFAULT_FLAGS);
   }
 
-  /** Decodes a bare {@code AccountId} payload with explicit chain and Norito flags. */
+  /** Decodes a bare {@code AccountAddress} payload with explicit chain and Norito flags. */
   public static String decodeAccountIdPayload(
       byte[] payload, int chainDiscriminant, int flags) {
     Objects.requireNonNull(payload, "payload");
     requireChainDiscriminant(chainDiscriminant);
     final NoritoDecoder decoder = new NoritoDecoder(payload, flags);
-    final AccountId accountId = new AccountIdAdapter().decode(decoder);
+    final AccountAddress accountId = new AccountIdAdapter().decode(decoder);
     if (decoder.remaining() != 0) {
       throw new IllegalArgumentException("Trailing bytes after AccountId payload");
     }
-    return accountId.renderI105(chainDiscriminant);
+    return AccountIdCodec.renderField(accountId, chainDiscriminant);
   }
 
   /** Decodes a Norito-framed {@code TransferBox::Asset} payload. */
@@ -161,7 +157,7 @@ public final class TransferWirePayloadEncoder {
     return new DecodedAssetTransfer(
         payload.source().render(chainDiscriminant),
         payload.amount().render(),
-        payload.destination().renderI105(chainDiscriminant));
+        AccountIdCodec.renderField(payload.destination(), chainDiscriminant));
   }
 
   /** Decoded asset-transfer payload rendered as canonical SDK strings. */
@@ -202,7 +198,7 @@ public final class TransferWirePayloadEncoder {
 
     // Parse string IDs into proper struct types
     AssetId assetId = AssetId.parse(assetIdStr);
-    AccountId destinationAccountId = AccountId.parse(destinationAccountIdStr);
+    AccountAddress destinationAccountId = AccountIdCodec.parseField(destinationAccountIdStr, null);
 
     // Create the inner payload (Transfer struct contents)
     TypeAdapter<TransferAssetPayload> payloadAdapter = new TransferAssetPayloadAdapter();
@@ -254,9 +250,9 @@ public final class TransferWirePayloadEncoder {
   private static final class TransferAssetPayload {
     private final AssetId source;
     private final QuantityValue amount;
-    private final AccountId destination;
+    private final AccountAddress destination;
 
-    TransferAssetPayload(AssetId source, QuantityValue amount, AccountId destination) {
+    TransferAssetPayload(AssetId source, QuantityValue amount, AccountAddress destination) {
       this.source = Objects.requireNonNull(source);
       this.amount = Objects.requireNonNull(amount);
       this.destination = Objects.requireNonNull(destination);
@@ -270,7 +266,7 @@ public final class TransferWirePayloadEncoder {
       return amount;
     }
 
-    AccountId destination() {
+    AccountAddress destination() {
       return destination;
     }
   }
@@ -303,134 +299,16 @@ public final class TransferWirePayloadEncoder {
   }
 
   /**
-   * Rust: AccountController enum { Single(PublicKey), Multisig(MultisigPolicy) }
-   * Single = discriminant 0, Multisig = discriminant 1.
-   * PublicKey serializes as the compact Norito payload.
-   */
-  private static final class AccountController {
-    private final byte[] publicKeyPayload;
-    private final AccountAddress.MultisigPolicyPayload multisigPolicy;
-
-    static AccountController single(byte[] publicKeyPayload) {
-      return new AccountController(Objects.requireNonNull(publicKeyPayload), null);
-    }
-
-    static AccountController multisig(AccountAddress.MultisigPolicyPayload policy) {
-      return new AccountController(null, Objects.requireNonNull(policy));
-    }
-
-    private AccountController(
-        byte[] publicKeyPayload, AccountAddress.MultisigPolicyPayload multisigPolicy) {
-      this.publicKeyPayload =
-          publicKeyPayload == null ? null : Arrays.copyOf(publicKeyPayload, publicKeyPayload.length);
-      this.multisigPolicy = multisigPolicy;
-    }
-
-    boolean isSingle() {
-      return publicKeyPayload != null;
-    }
-
-    byte[] publicKeyPayload() {
-      return Arrays.copyOf(publicKeyPayload, publicKeyPayload.length);
-    }
-
-    AccountAddress.MultisigPolicyPayload multisigPolicy() {
-      return multisigPolicy;
-    }
-
-    String renderI105(final int chainDiscriminant) {
-      if (isSingle()) {
-        final PublicKeyCodec.PublicKeyPayload decoded =
-            PublicKeyCodec.decodeCompactPublicKeyPayload(publicKeyPayload());
-        if (decoded == null) {
-          throw new IllegalArgumentException("Invalid single-key AccountController payload");
-        }
-        final String algorithm = PublicKeyCodec.algorithmForCurveId(decoded.curveId());
-        if (algorithm == null) {
-          throw new IllegalArgumentException(
-              "Unsupported curve id in AccountController payload: " + decoded.curveId());
-        }
-        try {
-          return AccountAddress.fromAccount(decoded.keyBytes(), algorithm)
-              .toI105(chainDiscriminant);
-        } catch (AccountAddress.AccountAddressException ex) {
-          throw new IllegalArgumentException("Invalid single-key AccountController payload", ex);
-        }
-      }
-      try {
-        return AccountAddress.fromMultisigPolicy(multisigPolicy())
-            .toI105(chainDiscriminant);
-      } catch (AccountAddress.AccountAddressException ex) {
-        throw new IllegalArgumentException("Invalid multisig AccountController payload", ex);
-      }
-    }
-  }
-
-  /**
-   * Rust: AccountId { controller: AccountController }
-   */
-  private static final class AccountId {
-    private final AccountController controller;
-
-    AccountId(AccountController controller) {
-      this.controller = Objects.requireNonNull(controller);
-    }
-
-    AccountController controller() {
-      return controller;
-    }
-
-    String renderI105(final int chainDiscriminant) {
-      return controller.renderI105(chainDiscriminant);
-    }
-
-    static AccountId parse(String accountIdStr) {
-      final String canonicalAccountId =
-          AccountIdLiteral.requireCanonicalI105Address(accountIdStr, "accountId");
-      final AccountAddress address;
-      try {
-        address = AccountAddress.parseEncodedIgnoringCurveSupport(canonicalAccountId, null);
-      } catch (AccountAddress.AccountAddressException e) {
-        throw new IllegalArgumentException(
-            "Failed to parse canonical I105 account identifier: " + canonicalAccountId, e);
-      }
-
-      try {
-        Optional<AccountAddress.SingleKeyPayload> singleKey =
-            address.singleKeyPayloadIgnoringCurveSupport();
-        if (singleKey.isPresent()) {
-          AccountAddress.SingleKeyPayload key = singleKey.get();
-          byte[] publicKeyPayload =
-              PublicKeyCodec.compactPublicKeyPayload(key.curveId(), key.publicKey());
-          return new AccountId(AccountController.single(publicKeyPayload));
-        }
-
-        Optional<AccountAddress.MultisigPolicyPayload> multisig =
-            address.multisigPolicyPayloadIgnoringCurveSupport();
-        if (multisig.isPresent()) {
-          return new AccountId(AccountController.multisig(multisig.get()));
-        }
-      } catch (AccountAddress.AccountAddressException e) {
-        throw new IllegalArgumentException(
-            "Failed to extract controller from canonical I105 account id", e);
-      }
-
-      throw new IllegalArgumentException(
-          "Address contains neither single-key nor multisig controller");
-    }
-  }
-
-  /**
    * Rust: AssetId { account: AccountId, definition: AssetDefinitionId }
    */
   private static final class AssetId {
-    private final AccountId account;
+    private final AccountAddress account;
     private final AssetDefinitionId definition;
     private final byte[] encodedAccountPayload;
     private final byte[] scopePayload;
 
     AssetId(
-        AccountId account,
+        AccountAddress account,
         AssetDefinitionId definition,
         byte[] encodedAccountPayload,
         byte[] scopePayload) {
@@ -444,7 +322,7 @@ public final class TransferWirePayloadEncoder {
       this.scopePayload = Objects.requireNonNull(scopePayload).clone();
     }
 
-    AccountId account() {
+    AccountAddress account() {
       return account;
     }
 
@@ -467,7 +345,7 @@ public final class TransferWirePayloadEncoder {
                   encodedAccountPayload,
                   chainDiscriminant,
                   NoritoCodec.DEFAULT_FLAGS)
-              : account.renderI105(chainDiscriminant);
+              : AccountIdCodec.renderField(account, chainDiscriminant);
       final String definitionAddress =
           AssetDefinitionIdEncoder.encodeFromBytes(definition.definitionBytes());
       final AssetBalanceScopePayload scope = decodeAssetBalanceScopePayload(scopePayload);
@@ -490,7 +368,7 @@ public final class TransferWirePayloadEncoder {
       }
       final String assetDefPart = parts[0];
       final String accountIdPart = parts[1];
-      final AccountId accountId = AccountId.parse(accountIdPart);
+      final AccountAddress accountId = AccountIdCodec.parseField(accountIdPart, null);
 
       if (!AssetDefinitionIdEncoder.isCanonicalAddress(assetDefPart)) {
         throw new IllegalArgumentException(
@@ -531,7 +409,7 @@ public final class TransferWirePayloadEncoder {
       implements TypeAdapter<TransferAssetPayload> {
 
     private static final TypeAdapter<AssetId> ASSET_ID_ADAPTER = new AssetIdAdapter();
-    private static final TypeAdapter<AccountId> ACCOUNT_ID_ADAPTER = new AccountIdAdapter();
+    private static final TypeAdapter<AccountAddress> ACCOUNT_ID_ADAPTER = new AccountIdAdapter();
 
     @Override
     public void encode(NoritoEncoder encoder, TransferAssetPayload value) {
@@ -598,7 +476,7 @@ public final class TransferWirePayloadEncoder {
       final AssetId source = decodeSizedTypedField(decoder, ASSET_ID_ADAPTER, "source");
       final QuantityValue amount =
           decodeSizedTypedField(decoder, new QuantityAdapter(), "amount");
-      final AccountId destination = decodeSizedTypedField(decoder, ACCOUNT_ID_ADAPTER, "destination");
+      final AccountAddress destination = decodeSizedTypedField(decoder, ACCOUNT_ID_ADAPTER, "destination");
       return new TransferAssetPayload(source, amount, destination);
     }
   }
@@ -622,203 +500,18 @@ public final class TransferWirePayloadEncoder {
   }
 
   /**
-   * Adapter for encoding AccountId as a STRUCT.
-   *
-   * <p>Rust's AccountId:
-   * <pre>
-   *   pub struct AccountId {
-   *       pub controller: AccountController,
-   *   }
-   * </pre>
-   *
-   * Each field has a layout-flagged length prefix in non-packed mode.
+   * Adapter for {@code AccountId}: the payload of a {@code Vec<u8>} holding the 50 ID bytes, a
+   * {@code u64} count then the raw bytes ({@code specs/account_id_commitment.md} section 2.3).
    */
-  private static final class AccountIdAdapter implements TypeAdapter<AccountId> {
-    private static final TypeAdapter<AccountController> CONTROLLER_ADAPTER =
-        new AccountControllerAdapter();
-
+  private static final class AccountIdAdapter implements TypeAdapter<AccountAddress> {
     @Override
-    public void encode(NoritoEncoder encoder, AccountId value) {
-      // AccountId has transparent NoritoSerialize — it delegates directly to
-      // AccountController without any struct field wrapping.
-      CONTROLLER_ADAPTER.encode(encoder, value.controller());
+    public void encode(NoritoEncoder encoder, AccountAddress value) {
+      encoder.writeBytes(AccountIdCodec.encodePayload(value, encoder.flags()));
     }
 
     @Override
-    public AccountId decode(NoritoDecoder decoder) {
-      return new AccountId(CONTROLLER_ADAPTER.decode(decoder));
-    }
-  }
-
-  /**
-   * Adapter for encoding AccountController enum.
-   *
-   * <p>Rust AccountController is a standard norito enum:
-   * <pre>
-   *   #[derive(Encode, Decode)]
-   *   pub enum AccountController {
-   *       Single(PublicKey),         // discriminant 0
-   *       Multisig(MultisigPolicy),  // discriminant 1
-   *   }
-   * </pre>
-   *
-   * Standard enum format: u32 discriminant + canonical length prefix + variant payload.
-   */
-  private static final class AccountControllerAdapter implements TypeAdapter<AccountController> {
-    private static final int SINGLE_DISCRIMINANT = 0;
-    private static final int MULTISIG_DISCRIMINANT = 1;
-    private static final TypeAdapter<Long> UINT8_ADAPTER = NoritoAdapters.uint(8);
-    private static final TypeAdapter<Long> UINT16_ADAPTER = NoritoAdapters.uint(16);
-
-    @Override
-    public void encode(NoritoEncoder encoder, AccountController value) {
-      if (value.isSingle()) {
-        encodeSingle(encoder, value.publicKeyPayload());
-      } else {
-        encodeMultisig(encoder, value.multisigPolicy());
-      }
-    }
-
-    private void encodeSingle(NoritoEncoder encoder, byte[] publicKeyPayload) {
-      UINT32_ADAPTER.encode(encoder, (long) SINGLE_DISCRIMINANT);
-      NoritoEncoder child = encoder.childEncoder();
-      BYTE_VECTOR_ADAPTER.encode(child, publicKeyPayload);
-      byte[] payload = child.toByteArray();
-      writePayloadLength(encoder, payload.length);
-      encoder.writeBytes(payload);
-    }
-
-    private void encodeMultisig(
-        NoritoEncoder encoder, AccountAddress.MultisigPolicyPayload policy) {
-      validateMultisigPolicySemantics(policy.version(), policy.threshold(), policy.members());
-      UINT32_ADAPTER.encode(encoder, (long) MULTISIG_DISCRIMINANT);
-
-      NoritoEncoder policyEncoder = encoder.childEncoder();
-      encodeSizedField(policyEncoder, UINT8_ADAPTER, (long) policy.version());
-      encodeSizedField(policyEncoder, UINT16_ADAPTER, (long) policy.threshold());
-      encodeMultisigMembers(policyEncoder, policy.members());
-
-      byte[] policyPayload = policyEncoder.toByteArray();
-      writePayloadLength(encoder, policyPayload.length);
-      encoder.writeBytes(policyPayload);
-    }
-
-    private void encodeMultisigMembers(
-        NoritoEncoder encoder, List<AccountAddress.MultisigMemberPayload> members) {
-      List<AccountAddress.MultisigMemberPayload> sorted = new ArrayList<>(members);
-      sorted.sort((a, b) -> {
-        byte[] keyA = canonicalSortKey(a);
-        byte[] keyB = canonicalSortKey(b);
-        return compareUnsigned(keyA, keyB);
-      });
-      for (int i = 1; i < sorted.size(); i++) {
-        if (Arrays.equals(canonicalSortKey(sorted.get(i - 1)), canonicalSortKey(sorted.get(i)))) {
-          throw new IllegalArgumentException("Duplicate multisig member");
-        }
-      }
-
-      NoritoEncoder vecEncoder = encoder.childEncoder();
-      vecEncoder.writeUInt(sorted.size(), 64);
-      for (AccountAddress.MultisigMemberPayload member : sorted) {
-        NoritoEncoder memberEncoder = vecEncoder.childEncoder();
-        byte[] publicKeyPayload =
-            PublicKeyCodec.compactPublicKeyPayload(member.curveId(), member.publicKey());
-        encodeSizedField(memberEncoder, BYTE_VECTOR_ADAPTER, publicKeyPayload);
-        encodeSizedField(memberEncoder, UINT16_ADAPTER, (long) member.weight());
-        byte[] memberPayload = memberEncoder.toByteArray();
-        writePayloadLength(vecEncoder, memberPayload.length);
-        vecEncoder.writeBytes(memberPayload);
-      }
-      byte[] vecPayload = vecEncoder.toByteArray();
-      writePayloadLength(encoder, vecPayload.length);
-      encoder.writeBytes(vecPayload);
-    }
-
-    private static <T> void encodeSizedField(
-        NoritoEncoder encoder, TypeAdapter<T> adapter, T value) {
-      NoritoEncoder child = encoder.childEncoder();
-      adapter.encode(child, value);
-      byte[] payload = child.toByteArray();
-      writePayloadLength(encoder, payload.length);
-      encoder.writeBytes(payload);
-    }
-
-    @Override
-    public AccountController decode(NoritoDecoder decoder) {
-      final long tag = UINT32_ADAPTER.decode(decoder);
-      if (tag == SINGLE_DISCRIMINANT) {
-        final byte[] publicKeyPayload =
-            decodeSizedTypedField(decoder, BYTE_VECTOR_ADAPTER, "single-key controller");
-        return AccountController.single(publicKeyPayload);
-      }
-      if (tag == MULTISIG_DISCRIMINANT) {
-        return AccountController.multisig(decodeSizedMultisigPolicy(decoder));
-      }
-      throw new IllegalArgumentException("Unsupported AccountController discriminant: " + tag);
-    }
-
-    private AccountAddress.MultisigPolicyPayload decodeSizedMultisigPolicy(NoritoDecoder decoder) {
-      final int payloadLength =
-          checkedLength(
-              decoder.readLength((decoder.flags() & NoritoHeader.COMPACT_LEN) != 0),
-              "multisig policy payload");
-      final byte[] payload = decoder.readBytes(payloadLength);
-      final NoritoDecoder child = new NoritoDecoder(payload, decoder.flags());
-      final int version =
-          Math.toIntExact(decodeSizedTypedField(child, UINT8_ADAPTER, "multisig version"));
-      final int threshold =
-          Math.toIntExact(decodeSizedTypedField(child, UINT16_ADAPTER, "multisig threshold"));
-      final List<AccountAddress.MultisigMemberPayload> members = decodeSizedMultisigMembers(child);
-      if (child.remaining() != 0) {
-        throw new IllegalArgumentException("Trailing bytes after multisig policy payload");
-      }
-      validateMultisigPolicySemantics(version, threshold, members);
-      return AccountAddress.MultisigPolicyPayload.of(version, threshold, members);
-    }
-
-    private List<AccountAddress.MultisigMemberPayload> decodeSizedMultisigMembers(
-        NoritoDecoder decoder) {
-      final int payloadLength =
-          checkedLength(
-              decoder.readLength((decoder.flags() & NoritoHeader.COMPACT_LEN) != 0),
-              "multisig members payload");
-      final byte[] payload = decoder.readBytes(payloadLength);
-      final NoritoDecoder child = new NoritoDecoder(payload, decoder.flags());
-      final int count = checkedLength(child.readUInt(64), "multisig member count");
-      final List<AccountAddress.MultisigMemberPayload> members = new ArrayList<>(count);
-      for (int index = 0; index < count; index++) {
-        final int memberLength =
-            checkedLength(
-                child.readLength((child.flags() & NoritoHeader.COMPACT_LEN) != 0),
-                "multisig member " + index + " payload");
-        final byte[] memberPayload = child.readBytes(memberLength);
-        final NoritoDecoder memberDecoder =
-            new NoritoDecoder(memberPayload, child.flags());
-        final byte[] publicKeyPayload =
-            decodeSizedTypedField(
-                memberDecoder, BYTE_VECTOR_ADAPTER, "multisig member " + index + " public key");
-        final int weight =
-            Math.toIntExact(
-                decodeSizedTypedField(
-                    memberDecoder, UINT16_ADAPTER, "multisig member " + index + " weight"));
-        if (memberDecoder.remaining() != 0) {
-          throw new IllegalArgumentException(
-              "Trailing bytes after multisig member " + index + " payload");
-        }
-        final PublicKeyCodec.PublicKeyPayload decodedKey =
-            PublicKeyCodec.decodeCompactPublicKeyPayload(publicKeyPayload);
-        if (decodedKey == null) {
-          throw new IllegalArgumentException(
-              "Invalid multisig member " + index + " public key payload");
-        }
-        members.add(
-            AccountAddress.MultisigMemberPayload.of(
-                decodedKey.curveId(), weight, decodedKey.keyBytes()));
-      }
-      if (child.remaining() != 0) {
-        throw new IllegalArgumentException("Trailing bytes after multisig members payload");
-      }
-      return members;
+    public AccountAddress decode(NoritoDecoder decoder) {
+      return AccountIdCodec.decodePayload(decoder.readBytes(decoder.remaining()), decoder.flags());
     }
   }
 
@@ -830,7 +523,7 @@ public final class TransferWirePayloadEncoder {
    * exactly as provided.
    */
   private static final class AssetIdAdapter implements TypeAdapter<AssetId> {
-    private static final TypeAdapter<AccountId> ACCOUNT_ID_ADAPTER = new AccountIdAdapter();
+    private static final TypeAdapter<AccountAddress> ACCOUNT_ID_ADAPTER = new AccountIdAdapter();
     private static final TypeAdapter<AssetDefinitionId> ASSET_DEF_ID_ADAPTER =
         new AssetDefinitionIdAdapter();
 
@@ -1067,66 +760,6 @@ public final class TransferWirePayloadEncoder {
       return AssetBalanceScopePayload.dataspace(dataspaceId);
     }
     throw new IllegalArgumentException("Unsupported AssetBalanceScope discriminant: " + tag);
-  }
-
-  private static void validateMultisigPolicySemantics(
-      int version, int threshold, List<AccountAddress.MultisigMemberPayload> members) {
-    if (version != MULTISIG_POLICY_VERSION) {
-      throw new IllegalArgumentException(
-          "Invalid multisig policy: unsupported version " + version);
-    }
-    if (members.isEmpty()) {
-      throw new IllegalArgumentException("Invalid multisig policy: zero members");
-    }
-    long totalWeight = 0L;
-    final List<byte[]> sortKeys = new ArrayList<>(members.size());
-    for (AccountAddress.MultisigMemberPayload member : members) {
-      if (member.weight() <= 0) {
-        throw new IllegalArgumentException("Invalid multisig policy: non-positive weight");
-      }
-      if (member.publicKey().length == 0) {
-        throw new IllegalArgumentException("Invalid multisig policy: empty public key");
-      }
-      totalWeight += member.weight();
-      sortKeys.add(canonicalSortKey(member));
-    }
-    if (threshold <= 0) {
-      throw new IllegalArgumentException("Invalid multisig policy: zero threshold");
-    }
-    if (totalWeight < threshold) {
-      throw new IllegalArgumentException("Invalid multisig policy: threshold exceeds total weight");
-    }
-    sortKeys.sort(TransferWirePayloadEncoder::compareUnsigned);
-    for (int i = 1; i < sortKeys.size(); i++) {
-      if (Arrays.equals(sortKeys.get(i - 1), sortKeys.get(i))) {
-        throw new IllegalArgumentException("Invalid multisig policy: duplicate member");
-      }
-    }
-  }
-
-  private static byte[] canonicalSortKey(AccountAddress.MultisigMemberPayload member) {
-    String algorithm = PublicKeyCodec.algorithmForCurveId(member.curveId());
-    if (algorithm == null) {
-      throw new IllegalArgumentException("Invalid multisig policy: unknown curve id");
-    }
-    byte[] algorithmBytes = algorithm.getBytes(java.nio.charset.StandardCharsets.UTF_8);
-    byte[] keyBytes = member.publicKey();
-    byte[] sortKey = new byte[algorithmBytes.length + 1 + keyBytes.length];
-    System.arraycopy(algorithmBytes, 0, sortKey, 0, algorithmBytes.length);
-    sortKey[algorithmBytes.length] = 0;
-    System.arraycopy(keyBytes, 0, sortKey, algorithmBytes.length + 1, keyBytes.length);
-    return sortKey;
-  }
-
-  private static int compareUnsigned(byte[] a, byte[] b) {
-    int len = Math.min(a.length, b.length);
-    for (int i = 0; i < len; i++) {
-      int cmp = (a[i] & 0xFF) - (b[i] & 0xFF);
-      if (cmp != 0) {
-        return cmp;
-      }
-    }
-    return Integer.compare(a.length, b.length);
   }
 
   private static byte[] encodeAssetBalanceScopePayload(AssetBalanceScopePayload scope) {

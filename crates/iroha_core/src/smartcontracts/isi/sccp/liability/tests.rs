@@ -29,7 +29,7 @@ fn validator() -> PublicLaneValidatorRecord {
     PublicLaneValidatorRecord {
         lane_id: LaneId::SINGLE,
         validator: account.clone(),
-        peer_id: PeerId::new(account.try_signatory().expect("single-key fixture").clone()),
+        peer_id: PeerId::new(crate::smartcontracts::isi::sccp::test_support::authority_key(0x71)),
         stake_account: account,
         total_stake: Quantity::zero(),
         self_stake: Quantity::zero(),

@@ -8467,7 +8467,7 @@ fn fixed_builtin_message(builtin: Builtin) -> Option<FixedBuiltinMessage> {
         }
         Builtin::AssetLockExpireWaterfall => M::SourceNameSuffix(" expects (bytes, int, int)"),
         Builtin::AccountRecoveryPropose => {
-            M::Static("ledger::account::recovery::propose expects (string, AccountId, int)")
+            M::Static("ledger::account::recovery::propose expects (string, bytes, int)")
         }
         Builtin::AccountRecoveryApprove
         | Builtin::AccountRecoveryCancel

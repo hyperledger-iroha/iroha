@@ -1,4 +1,6 @@
-//! Current Nexus Connect fixture and lane observability tooling.
+//! Current Nexus Connect fixtures and lane observability tooling.
+mod connect_vectors;
+
 use arrow_array::{
     ArrayRef, BooleanArray, Float64Array, RecordBatch, StringArray, UInt32Array, UInt64Array,
 };
@@ -63,6 +65,8 @@ pub enum NexusConnectFixtureMode {
 pub struct NexusConnectFixtureOptions {
     /// Exactly one requested operation.
     pub mode: NexusConnectFixtureMode,
+    /// Select the paired Connect session and relay files instead of the transfer.
+    pub session_vectors: bool,
     /// Required absolute root for file modes; absent in standard-output mode.
     pub output_root: Option<PathBuf>,
 }
@@ -87,15 +91,17 @@ impl NexusToriiSubmitter for NexusConnectFixtureSubmitter {
         })
     }
 }
-/// Parse exactly `--print` or `--write|--check --output-root <absolute>`.
+/// Parse `--print` or `[--session-vectors] --write|--check --output-root <absolute>`.
 pub fn parse_nexus_connect_fixture_options(
     arguments: impl IntoIterator<Item = String>,
 ) -> Result<NexusConnectFixtureOptions, Box<dyn Error>> {
     let mut mode = None;
+    let mut session_vectors = false;
     let mut output_root = None;
     let mut arguments = arguments.into_iter();
     while let Some(argument) = arguments.next() {
         match argument.as_str() {
+            "--session-vectors" if !session_vectors => session_vectors = true,
             "--write" | "--check" | "--print" => {
                 let requested = match argument.as_str() {
                     "--write" => NexusConnectFixtureMode::Write,
@@ -125,7 +131,7 @@ pub fn parse_nexus_connect_fixture_options(
             "--output-root" => return Err("--output-root was supplied more than once".into()),
             _ => {
                 return Err(format!(
-                    "unknown argument `{argument}`; usage: --print or --write|--check --output-root <absolute-directory>"
+                    "unknown argument `{argument}`; usage: --print or [--session-vectors] --write|--check --output-root <absolute-directory>"
                 )
                 .into());
             }
@@ -133,6 +139,7 @@ pub fn parse_nexus_connect_fixture_options(
     }
     let options = NexusConnectFixtureOptions {
         mode: mode.ok_or("expected exactly one of --print, --write or --check")?,
+        session_vectors,
         output_root,
     };
     validate_nexus_connect_fixture_options(&options)?;
@@ -142,6 +149,9 @@ fn validate_nexus_connect_fixture_options(
     options: &NexusConnectFixtureOptions,
 ) -> Result<(), Box<dyn Error>> {
     match (options.mode, options.output_root.as_ref()) {
+        (NexusConnectFixtureMode::Print, _) if options.session_vectors => {
+            Err("--session-vectors requires --write or --check".into())
+        }
         (NexusConnectFixtureMode::Print, Some(_)) => {
             Err("--print conflicts with --output-root".into())
         }
@@ -176,6 +186,9 @@ fn run_nexus_connect_fixture_with_stdout(
         NexusConnectFixtureMode::Check => requested.clone(),
         NexusConnectFixtureMode::Print => unreachable!("print returns without filesystem effects"),
     };
+    if options.session_vectors {
+        return connect_vectors::sync(&output_root, options.mode);
+    }
     let output = output_root.join(NEXUS_CONNECT_FIXTURE_OUTPUT);
     let rendered = build_nexus_connect_fixture()?;
     sync_nexus_connect_fixture(&output, &rendered, options.mode)
@@ -480,7 +493,7 @@ fn sync_nexus_connect_fixture(
             })?;
             if actual != expected {
                 return Err(format!(
-                    "generated Nexus fixture {} is stale; capture nexus-connect-fixture --print into a staging file and publish the verified bytes",
+                    "generated Nexus fixture {} is stale. Regenerate the selected fixtures in external staging",
                     path.display()
                 )
                 .into());
@@ -1228,6 +1241,7 @@ mod tests {
             .expect("valid Nexus fixture options"),
             NexusConnectFixtureOptions {
                 mode: NexusConnectFixtureMode::Write,
+                session_vectors: false,
                 output_root: Some(PathBuf::from(&root)),
             }
         );
@@ -1279,6 +1293,7 @@ mod tests {
             run_nexus_connect_fixture_with_stdout(
                 &NexusConnectFixtureOptions {
                     mode: NexusConnectFixtureMode::Print,
+                    session_vectors: false,
                     output_root: Some(PathBuf::from("/nonexistent/fixture-root")),
                 },
                 &mut output
@@ -1294,6 +1309,7 @@ mod tests {
     fn nexus_connect_fixture_stdout_is_exact_native_json_and_preserves_write_errors() {
         let options = NexusConnectFixtureOptions {
             mode: NexusConnectFixtureMode::Print,
+            session_vectors: false,
             output_root: None,
         };
         let expected = build_nexus_connect_fixture().expect("native generator");
@@ -1452,6 +1468,7 @@ mod tests {
         let staging = tempdir().expect("temporary staging root");
         let write = NexusConnectFixtureOptions {
             mode: NexusConnectFixtureMode::Write,
+            session_vectors: false,
             output_root: Some(staging.path().to_path_buf()),
         };
         run_nexus_connect_fixture(&write).expect("write staged Nexus fixture");
@@ -1459,11 +1476,13 @@ mod tests {
         assert!(output.is_file());
         run_nexus_connect_fixture(&NexusConnectFixtureOptions {
             mode: NexusConnectFixtureMode::Check,
+            session_vectors: false,
             output_root: Some(staging.path().to_path_buf()),
         })
         .expect("check staged Nexus fixture");
         let error = run_nexus_connect_fixture(&NexusConnectFixtureOptions {
             mode: NexusConnectFixtureMode::Write,
+            session_vectors: false,
             output_root: Some(
                 nexus_connect_workspace_root()
                     .expect("workspace root")

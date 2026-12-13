@@ -1288,12 +1288,16 @@ pub(super) fn zero_sequence_manifest_context_for(blob_class: BlobClass) -> Manif
     manifest_context_for_sequence(blob_class, 0)
 }
 fn manifest_context_for_sequence(blob_class: BlobClass, sequence: u64) -> ManifestFixtureContext {
-    let (mut request, canonical_payload) = sample_request_with_payload();
+    let mut request = sample_request();
     request.blob_class = blob_class;
     request.sequence = sequence;
-    let keypair = checked_fixture_keypair(vec![0x42; 32], Algorithm::Ed25519);
-    let digest = request.signing_digest();
-    request.signatures[0].signature = checked_signature(keypair.private_key(), &digest);
+    resign_sample_request(&mut request);
+    manifest_for_signed_request(request)
+}
+
+/// Derive the ticket and manifest after the owner and signers have been set.
+pub(super) fn manifest_for_signed_request(request: DaIngestRequest) -> ManifestFixtureContext {
+    let canonical_payload = normalize_payload(&request).unwrap().into_vec();
     let chunk_store = build_chunk_store(&request, canonical_payload.as_slice());
     let metadata =
         encrypt_governance_metadata(&request.metadata, None, None).expect("metadata encrypt");

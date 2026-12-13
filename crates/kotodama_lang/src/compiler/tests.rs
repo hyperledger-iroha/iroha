@@ -4716,6 +4716,28 @@ fn native_control_and_recovery_builtins_emit_typed_syscalls() {
             "expected {label} syscall"
         );
     }
+    // The replacement controller reaches the host as `&NoritoBytes(AccountController)`: the
+    // metered normalizer immediately precedes the proposal.
+    let syscall_words = code
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .filter_map(|chunk| {
+            let word = u32::from_le_bytes(*chunk);
+            (instruction::wide::opcode(word) == instruction::wide::system::SCALL)
+                .then(|| encoding::wide::decode_scall(word))
+        })
+        .collect::<Vec<_>>();
+    assert!(
+        syscall_words.windows(2).any(|window| {
+            window
+                == [
+                    ivm_abi::syscalls::SYSCALL_NORMALIZE_NORITO_BYTES,
+                    ivm_abi::syscalls::SYSCALL_ACCOUNT_RECOVERY_PROPOSE,
+                ]
+        }),
+        "NORMALIZE_NORITO_BYTES must immediately precede ACCOUNT_RECOVERY_PROPOSE"
+    );
 }
 #[test]
 fn native_control_and_recovery_builtins_reject_wrong_types_and_arity() {
@@ -4734,7 +4756,7 @@ fn native_control_and_recovery_builtins_reject_wrong_types_and_arity() {
         ),
         (
             include_str!("fixtures/v1/c114.ko"),
-            "ledger::account::recovery::propose expects (string, AccountId, int)",
+            "ledger::account::recovery::propose expects (string, bytes, int)",
         ),
         (
             include_str!("fixtures/v1/c115.ko"),
@@ -4780,7 +4802,7 @@ fn recovery_builtins_require_explicit_request_generation() {
         ),
     ] {
         let source = format!(
-            "seiyaku RecoveryGeneration {{ fn apply(string alias, AccountId replacement) {{ {call}; }} }}"
+            "seiyaku RecoveryGeneration {{ fn apply(string alias, bytes replacement) {{ {call}; }} }}"
         );
         let parsed = parse(&source).expect("parse recovery generation guard case");
         let error = analyze(&parsed).expect_err("unbound recovery mutations must be rejected");
@@ -7504,7 +7526,7 @@ fn ledger_builtin_codegen_emits_exactly_the_registry_operation_syscalls() {
         ),
         (
             Builtin::AccountRecoveryPropose,
-            "ledger::account::recovery::propose(alias, replacement: account, request_generation: request_generation)",
+            "ledger::account::recovery::propose(alias, replacement: evidence, request_generation: request_generation)",
         ),
         (
             Builtin::AccountRecoveryApprove,

@@ -105,40 +105,6 @@ fn every_actual_advance_mask_and_lookup_tail_is_funded_before_next() {
 }
 
 #[test]
-fn existing_nine_attempt_subject_vector_prepays_each_hash_and_strict_check() {
-    let address = test_support::address();
-    let expected = address.subject_id();
-    let expected = expected
-        .expect_single_signatory()
-        .borrowed_parts()
-        .unwrap()
-        .1;
-    let per_attempt =
-        b"iroha:contract-subject:hash-to-point:v1:".len() + address.as_str().len() + 4 + 1;
-    let exact = 9 * per_attempt;
-    for (bound, admitted) in [(exact - 1, false), (exact, true)] {
-        let mut work = Work::bounded(bound as u64);
-        let mut calls = 0;
-        let result = without_allocations(|| {
-            kind(address.try_subject_key_bytes(|bytes| {
-                assert_eq!(bytes + 1, per_attempt);
-                calls += 1;
-                work.charge(bytes + 1)
-            }))
-        });
-        assert_eq!(
-            calls, 9,
-            "same eight rejected V1 candidates and final admission"
-        );
-        if admitted {
-            assert_eq!(result.unwrap().as_slice(), expected);
-        } else {
-            assert_eq!(result, Err(ErrorKind::WorkLimit));
-        }
-    }
-}
-
-#[test]
 fn shared_controller_and_lifecycle_geometry_are_complete_without_new_validity() {
     // Independently sum the retained predicate inputs, not Norito frame sizes.
     const SINGLE_ACCOUNT_WORK: u64 = 1 + 1 + 32; // controller, algorithm, Ed25519 payload

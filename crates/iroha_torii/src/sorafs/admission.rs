@@ -20,6 +20,25 @@ use std::{
     sync::Arc,
 };
 use thiserror::Error;
+
+/// The node could not complete the provider admission read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
+#[error("provider admission unavailable")]
+pub struct AdmissionUnavailable;
+
+// Only completed negative decisions can be treated as absence. In particular,
+// a local refusal must never authorize revocation or eviction from a cache.
+fn registry_result<T: Default>(
+    result: Result<T, iroha_core::query::provider_admission::ProviderAdmissionErrorV1>,
+) -> Result<T, AdmissionUnavailable> {
+    use iroha_core::query::provider_admission::ProviderAdmissionErrorV1::{Deferred, Rejected};
+    match result {
+        Ok(value) => Ok(value),
+        Err(Rejected) => Ok(T::default()),
+        Err(Deferred) => Err(AdmissionUnavailable),
+    }
+}
+
 /// Read current admission for one Torii operation. A metered caller owns the full
 /// original execution walk. Other transport reads may resume it from a verified
 /// native history checkpoint and still reread the selected provider's actual originals.
@@ -339,23 +358,26 @@ impl AdmissionRegistry {
             .ok_or(AdmissionRegistryUpdateError::UnknownProvider { provider_id })
     }
     /// Look up an admission entry for the given provider identifier.
-    #[must_use]
-    pub fn entry(&self, provider_id: &[u8; 32]) -> Option<Arc<AdmissionRecord>> {
+    ///
+    /// # Errors
+    /// Returns an error if the current native decision could not be obtained.
+    pub fn entry(
+        &self,
+        provider_id: &[u8; 32],
+    ) -> Result<Option<Arc<AdmissionRecord>>, AdmissionUnavailable> {
         if let Some(state) = &self.native_state {
             let now = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
-                .ok()?
+                .map_err(|_| AdmissionUnavailable)?
                 .as_secs();
-            return current_transport_admission(
+            return registry_result(current_transport_admission(
                 &state.view(),
                 iroha_data_model::sorafs::capacity::ProviderId::new(*provider_id),
                 now,
-            )
-            .ok()
-            .flatten()
-            .map(Arc::new);
+            ))
+            .map(|record| record.map(Arc::new));
         }
-        self.by_provider.get(provider_id).cloned()
+        Ok(self.by_provider.get(provider_id).cloned())
     }
     /// Return the number of governance-admitted provider identities.
     #[must_use]
@@ -377,15 +399,19 @@ impl AdmissionRegistry {
 
     /// Whether the native history retains this identity, including a terminal tombstone.
     /// Replay checkpoints preserve revoked identities so restart cannot reopen old advert windows.
-    pub fn retains_identity(&self, provider_id: &[u8; 32]) -> bool {
+    ///
+    /// # Errors
+    /// Returns an error if this node cannot determine whether the identity is retained.
+    pub fn retains_identity(&self, provider_id: &[u8; 32]) -> Result<bool, AdmissionUnavailable> {
         if let Some(state) = &self.native_state {
-            return iroha_core::query::provider_admission::retains_provider_identity_v1(
-                &state.view(),
-                iroha_data_model::sorafs::capacity::ProviderId::new(*provider_id),
-            )
-            .unwrap_or(false);
+            return registry_result(
+                iroha_core::query::provider_admission::retains_provider_identity_v1(
+                    &state.view(),
+                    iroha_data_model::sorafs::capacity::ProviderId::new(*provider_id),
+                ),
+            );
         }
-        self.by_provider.contains_key(provider_id)
+        Ok(self.by_provider.contains_key(provider_id))
     }
 }
 fn load_single_envelope(
@@ -770,7 +796,12 @@ mod tests {
         let registry = AdmissionRegistry::load_from_dir(temp.path(), [0xA1; 32], policy)
             .expect("load registry");
         assert_eq!(registry.len(), 1);
-        assert!(registry.entry(&envelope.proposal.provider_id).is_some());
+        assert!(
+            registry
+                .entry(&envelope.proposal.provider_id)
+                .unwrap()
+                .is_some()
+        );
     }
     #[test]
     fn registry_rejects_fully_signed_foreign_network_at_every_entry_point() {
@@ -944,6 +975,7 @@ mod tests {
         assert_eq!(
             renewal_registry
                 .entry(&envelope.proposal.provider_id)
+                .unwrap()
                 .expect("renewed entry")
                 .envelope_digest(),
             &renewal.envelope_digest
@@ -968,6 +1000,7 @@ mod tests {
                 .expect("build initial registry");
         let initial_digest = *registry
             .entry(&provider_id)
+            .unwrap()
             .expect("initial entry")
             .envelope_digest();
         let replacement = SigningKey::from_bytes(&[0xa6; 32]);
@@ -991,6 +1024,7 @@ mod tests {
         assert_eq!(
             registry
                 .entry(&provider_id)
+                .unwrap()
                 .expect("failed reload preserves initial entry")
                 .envelope_digest(),
             &initial_digest
@@ -1011,7 +1045,10 @@ mod tests {
         registry
             .reload_from_dir(temp.path(), rotated_policy)
             .expect("reload explicitly rotated trust store");
-        let rotated_record = registry.entry(&provider_id).expect("rotated entry");
+        let rotated_record = registry
+            .entry(&provider_id)
+            .unwrap()
+            .expect("rotated entry");
         assert_eq!(
             rotated_record.envelope().council_signatures[0].signer,
             *replacement.verifying_key().as_bytes()

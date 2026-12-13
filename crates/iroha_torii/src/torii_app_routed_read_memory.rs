@@ -535,6 +535,34 @@ impl ToriiRoutedReadMemoryBudget {
         norito::json::to_json_bounded_boxed(value, limit)
             .map_err(|_| torii_routed_read_json_encode_response())
     }
+    /// [`Self::json_body`], except that `Ok(None)` reports that the configured
+    /// final body bound itself refuses `value`
+    /// (`specs/account_id_commitment.md` section 7.1). When the owner's
+    /// response phase is the smaller bound, its refusal stays the route's
+    /// error, like every other refusal.
+    #[expect(
+        clippy::result_large_err,
+        reason = "HTTP rejections retain the complete Axum response at this transport boundary."
+    )]
+    fn json_body_within<T: norito::json::JsonSerialize + ?Sized>(
+        &self,
+        value: &T,
+    ) -> Result<Option<Box<[u8]>>, Response> {
+        let route_bound = self.configured_body_limit_bytes <= self.envelope.final_body_bytes;
+        match norito::json::to_json_bounded_boxed(value, self.final_body_limit()) {
+            Ok(body) => Ok(Some(body)),
+            Err(norito::json::BoundedJsonError::BodyTooLarge) if route_bound => Ok(None),
+            Err(_) => Err(torii_routed_read_json_encode_response()),
+        }
+    }
+    /// Whether the configured route body bound itself refuses a canonical frame
+    /// of `frame_bytes` (`specs/account_id_commitment.md` section 7.1). When
+    /// the owner's route-body phase is the smaller bound, the answer is `false`
+    /// and that phase's refusal stays the route's error.
+    fn route_body_bound_refuses(&self, frame_bytes: usize) -> bool {
+        frame_bytes > self.configured_body_limit_bytes
+            && self.configured_body_limit_bytes <= self.envelope.route_body_bytes
+    }
     /// Verify that native `Value` parser charges cover every owned graph node.
     #[expect(
         clippy::result_large_err,

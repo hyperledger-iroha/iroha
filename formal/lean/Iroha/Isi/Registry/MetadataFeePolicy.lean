@@ -55,8 +55,6 @@ def Certificate.valid (c : Certificate) : Bool :=
 structure Classifiers where
   /-- Hash-derived contract subject. -/
   subject : Nat → AccountId
-  /-- Canonical account encoding length (none on encoding failure). -/
-  accountBytes : AccountId → Option Nat
   /-- The controller's key, only for single-signature identities. -/
   singleKey : AccountId → Option Nat
 
@@ -86,7 +84,6 @@ def Conversion.valid (f : Classifiers) (p : Conversion) : Bool :=
   let c := p.custody
   let keys := p.providers.filterMap f.singleKey
   p.revision != 0 &&
-  (c.treasury :: p.vault :: c.rewards :: p.providers).all (fun a => (f.accountBytes a).any (· ≤ 256)) &&
   p.wrapperHash != 0 && p.poolHash != 0 && p.entry == "autonomous_validation_fee_tick" &&
   c.treasury != p.vault && c.rewards != p.vault && c.treasury != c.rewards &&
   f.subject c.contract == c.treasury && f.subject p.pool == p.vault && c.asset != c.xorAsset &&

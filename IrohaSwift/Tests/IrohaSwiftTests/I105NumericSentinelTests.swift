@@ -9,21 +9,19 @@ import XCTest
 /// the literal.
 final class I105NumericSentinelTests: XCTestCase {
     private static let discriminants: [UInt16] = [5, 42, 421, 4242]
-    /// Embedded-controller secp256k1 header: single key, tag 0, curve 0x04, key length 33.
-    private static let secp256k1Prefix = Data([0x02, 0x00, 0x04, 0x21])
-    /// Under `n4` this literal's payload decodes to `0x00` followed by the account below with a
-    /// matching checksum; the header byte `0x00` does not parse, so Rust reads chain 41.
-    private static let twoReadingLiteral = "n412QHHｴﾐeUVGﾎQBXﾃ8cｼiﾉﾏｳｸﾊabvｷﾈJﾀ2ﾀxﾙﾆVNDﾂ6ｹtM28FD3Q"
-    private static let twoReadingKeyHex = "02c540b8a4eeaa3c32a3240bf42617e5befbf2be970929823b65b72864062fde88"
+    /// A synthetic 50-byte ID whose checksum also matches a leading zero byte.
+    /// The n4 reading starts with the invalid 0x00 header. Only n41 parses.
+    private static let twoReadingLiteral = "n41QﾒﾄkﾖsﾑvmｦｾC8ﾓﾕfｵ13CｷAﾏEJeﾕvN2rｹ6rjyﾀﾆヰfｴQｱJﾌ3RVVｹVejsVejzxPXS4WB"
+    private static let twoReadingIdHex = "0404f518be6bbb69a8173171d36cff3b973785a39493868465ea03853a92cc25f79e05fcef4484e50d9dbff09b1058fcba10"
 
     func testNumericSentinelBeforeAPayloadThatStartsWithADigit() throws {
         try requireNativeTestCapability(
             NoritoNativeBridge.shared.isAccountAddressCodecAvailable,
             "NoritoBridge not available"
         )
-        let address = try AccountAddress.fromAccount(publicKey: try vectorPublicKey("V2"), algorithm: "secp256k1")
-        let canonical = try address.canonicalBytes()
-        XCTAssertEqual(canonical.prefix(4), Self.secp256k1Prefix)
+        // A protocol account has 60 digits, beginning with a decimal symbol.
+        let canonical = try AccountIdVectors.load().positive("V7").id
+        let address = try AccountAddress.fromCanonicalBytes(canonical)
         for discriminant in Self.discriminants {
             let literal = try address.toI105(networkPrefix: discriminant)
             let sentinel = "n\(discriminant)"
@@ -67,7 +65,7 @@ final class I105NumericSentinelTests: XCTestCase {
             NoritoNativeBridge.shared.isAccountAddressCodecAvailable,
             "NoritoBridge not available"
         )
-        let account = Self.secp256k1Prefix + (try hex(Self.twoReadingKeyHex))
+        let account = try hex(Self.twoReadingIdHex)
         let decoded = try AccountAddress.fromI105(Self.twoReadingLiteral)
         XCTAssertEqual(try decoded.canonicalBytes(), account)
         XCTAssertEqual(try decoded.toI105(networkPrefix: 41), Self.twoReadingLiteral)

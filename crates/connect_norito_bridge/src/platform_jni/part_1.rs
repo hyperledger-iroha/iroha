@@ -1660,6 +1660,7 @@ pub(super) fn java_native_account_read_permission_multisig_payload_hash(
     env: &mut jni::Env<'_>,
     network_id: jni::objects::JByteArray<'_>,
     authority: jni::objects::JByteArray<'_>,
+    authority_policy: jni::objects::JByteArray<'_>,
     reporting_account: jni::objects::JByteArray<'_>,
     change: jni::sys::jint,
     creation_time_ms: jni::sys::jlong,
@@ -1675,6 +1676,13 @@ pub(super) fn java_native_account_read_permission_multisig_payload_hash(
             creation_time_ms,
         )?;
         let mut hash = [0_u8; 32];
+        let policy = read_java_byte_array_bounded(
+            env,
+            &authority_policy,
+            "authorityPolicy",
+            ACCOUNT_READ_PERMISSION_POLICY_MAX_BYTES,
+        )
+        .ok_or_else(|| "invalid authorityPolicy".to_owned())?;
         let fee = read_java_byte_array_bounded(env, &fee_payment_json, "feePaymentJson", 4096)
             .ok_or_else(|| "invalid feePaymentJson".to_owned())?;
         let code = unsafe {
@@ -1683,6 +1691,8 @@ pub(super) fn java_native_account_read_permission_multisig_payload_hash(
                 network.len() as c_ulong,
                 source.as_ptr().cast(),
                 source.len() as c_ulong,
+                policy.as_ptr(),
+                policy.len() as c_ulong,
                 reporter.as_ptr().cast(),
                 reporter.len() as c_ulong,
                 change,
@@ -1719,6 +1729,7 @@ pub(super) fn java_native_finalize_account_read_permission_multisig(
     env: &mut jni::Env<'_>,
     network_id: jni::objects::JByteArray<'_>,
     authority: jni::objects::JByteArray<'_>,
+    authority_policy: jni::objects::JByteArray<'_>,
     reporting_account: jni::objects::JByteArray<'_>,
     change: jni::sys::jint,
     creation_time_ms: jni::sys::jlong,
@@ -1734,6 +1745,13 @@ pub(super) fn java_native_finalize_account_read_permission_multisig(
             change,
             creation_time_ms,
         )?;
+        let policy = read_java_byte_array_bounded(
+            env,
+            &authority_policy,
+            "authorityPolicy",
+            ACCOUNT_READ_PERMISSION_POLICY_MAX_BYTES,
+        )
+        .ok_or_else(|| "invalid authorityPolicy".to_owned())?;
         let signature = read_java_byte_array_bounded(env, &signature, "signature", 64)
             .ok_or_else(|| "invalid signature".to_owned())?;
         let fee = read_java_byte_array_bounded(env, &fee_payment_json, "feePaymentJson", 4096)
@@ -1750,6 +1768,8 @@ pub(super) fn java_native_finalize_account_read_permission_multisig(
                 network.len() as c_ulong,
                 source.as_ptr().cast(),
                 source.len() as c_ulong,
+                policy.as_ptr(),
+                policy.len() as c_ulong,
                 reporter.as_ptr().cast(),
                 reporter.len() as c_ulong,
                 change,

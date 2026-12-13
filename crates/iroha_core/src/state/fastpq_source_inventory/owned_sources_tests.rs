@@ -462,6 +462,7 @@ fn fixture_with_effects_in_root(
                 &state.pipeline,
                 &state.zk.gas,
                 tx.payload(),
+                &iroha_test_samples::sample_account_witness(&tx.payload().authority),
                 u64::try_from(header.creation_time().as_millis()).unwrap(),
                 crate::smartcontracts::isi::sccp::hold::committed_time_ms(&view)
                     .expect("original committed fixture time"),

@@ -7,14 +7,8 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 static TEMP_DIR_COUNTER: AtomicUsize = AtomicUsize::new(0);
-/// The default caller's I105 literal under the SORA discriminant, which the
-/// tests write into Kotodama sources and parse back;
-/// `default_caller_is_the_retired_literal_account` ties it to
-/// `default_caller_account`.
-///
-/// TODO(account-id cutover): the literal is in the retired layout; the pin
-/// regenerates with the fixtures of section 9.1.
-const DEFAULT_CALLER: &str = "sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV";
+/// I105 commitment to the default caller's public key under the SORA discriminant.
+const DEFAULT_CALLER: &str = "soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ";
 
 #[test]
 fn hex_lower_preserves_empty_all_bytes_and_large_payloads() {
@@ -346,7 +340,7 @@ fn compiler_owned_test_callables_preserve_artifact_verification() {
 #[test]
 fn test_runner_uses_exact_taira_chain_discriminant() {
     const TAIRA_RECIPIENT: &str =
-        "testﾜヰ8ｽuimdh9FﾂｦUｸﾈbﾕﾆヱMUYｴGｷﾙｹﾐRヱbﾐｷwﾄ6ﾃdDLPQﾋW496uﾙﾜFpﾈtHd4Hﾙﾎ45M1L5";
+        "testQﾃﾕ7ﾛｴrﾉx6DXc9ﾔﾇ9ﾓｵｶsﾁ1bｶfﾓｼKﾜZTﾓwｳ2uﾘﾇﾗｿdpS3nu9ｱyXｺQLdｶzjBUXP47C";
     let temp = TestTempDir::new();
     let target = temp.write(
         "taira_literal.ko",
@@ -3309,7 +3303,7 @@ seiyaku Pagination {
         Entries.page(after: after, limit: 1)
     }
     fixture owner {
-        grant_seiyaku_lifecycle_permission(AccountId::parse("sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV"), "hajimari");
+        grant_seiyaku_lifecycle_permission(AccountId::parse("soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ"), "hajimari");
     }
     #[test(fixture = owner)]
     fn traverses_pages() {
@@ -5070,14 +5064,12 @@ fn numeric_conversion_modes_preserve_faults_and_recoverable_results() {
     );
 }
 
-/// The default caller is the account the driver parsed from the literal
-/// [`DEFAULT_CALLER`] before it was built from its key, whatever chain
-/// discriminant the request runs under.
+/// The default caller's commitment is independent of the presentation network.
 #[test]
-fn default_caller_is_the_retired_literal_account() {
+fn default_caller_matches_its_commitment() {
     assert_eq!(
         DEFAULT_CALLER,
-        "sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV"
+        "soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ"
     );
     let expected = {
         let _sora = ChainDiscriminantGuard::enter(753);

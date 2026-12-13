@@ -69,6 +69,11 @@ def _key_pair() -> connect.ConnectKeyPair:
     return connect.generate_connect_keypair()
 
 
+# RFC 8032 section 7.1, TEST 1.
+_ED25519_KEY = bytes.fromhex("d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a")
+_ED25519_KEY_FRAME = connect.encode_connect_account_public_key("ed25519", _ED25519_KEY)
+
+
 def test_connect_codec_fails_closed_when_native_unavailable(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(connect, "_CODEC_MODULE", None)
 
@@ -109,6 +114,11 @@ def test_generate_connect_sid_matches_deterministic_vector() -> None:
         bytes.fromhex(fixture["app_sk_hex"]), wallet_ciphertext, sid.sid_bytes
     )
     assert [key.hex() for key in keys] == [fixture["k_app_hex"], fixture["k_wallet_hex"]]
+    # TODO(account-id phase 4): read the key frame from the regenerated fixture
+    # once Rust emits it; until then it is built from the fixture's raw key.
+    account_public_key = connect.encode_connect_account_public_key(
+        approval["signature_algorithm"], bytes.fromhex(approval["account_public_key_hex"])
+    )
     arguments = dict(
         network_id=network_id,
         sid=sid.sid_bytes,
@@ -116,6 +126,7 @@ def test_generate_connect_sid_matches_deterministic_vector() -> None:
         nonce=nonce,
         wallet_ciphertext=wallet_ciphertext,
         account_id=approval["account_id"],
+        account_public_key=account_public_key,
         relay_token=fixture["tokens"]["relay"],
         permissions=None,
         proof=None,
@@ -139,6 +150,11 @@ def test_connect_frame_matches_rust_relay_wire(kind: str) -> None:
         assert isinstance(frame.control, connect.ConnectControlApprove)
         assert frame.control.wallet_ciphertext.hex() == vector["wallet_ct_hex"]
         assert frame.control.algorithm == vector["signature_algorithm"]
+        session = json.loads(fixture_path.with_name("session_vectors.json").read_bytes())
+        assert connect.decode_connect_account_public_key(frame.control.account_public_key) == (
+            vector["signature_algorithm"],
+            bytes.fromhex(session["approval"]["account_public_key_hex"]),
+        )
         assert frame.control.signature.hex() == vector["signature_hex"]
     with pytest.raises(ValueError):
         connect.decode_connect_frame(encoded + b"\x00")
@@ -719,6 +735,7 @@ def test_connect_control_approve_rejects_confusable_algorithms(algorithm: str) -
         connect.ConnectControlApprove(
             wallet_ciphertext=bytes([0x22]) * 1088,
             account_id="account-i105",
+            account_public_key=_ED25519_KEY_FRAME,
             signature=bytes([0x33]) * 64,
             algorithm=algorithm,
         )
@@ -745,9 +762,151 @@ def test_connect_control_approve_from_dict_rejects_padded_algorithm(
             {
                 "wallet_ciphertext": bytes([0x22]) * 1088,
                 "account_id": "account-i105",
+                "account_public_key": _ED25519_KEY_FRAME,
                 "signature": bytes([0x33]) * 64,
                 "algorithm": algorithm,
             }
+        )
+
+
+def test_connect_account_public_key_frame_is_the_canonical_norito_public_key() -> None:
+    # Spec 6.4: `norito::encode_canonical(&PublicKey)`, the 40-byte header
+    # (schema `iroha_crypto::PublicKey`, compact-length flag) and a u64 element
+    # count, then (compact length 1, byte) for the wire tag and each key byte.
+    frame = _ED25519_KEY_FRAME
+    assert len(frame) == 40 + 8 + 2 * 33
+    assert frame[:6] == b"NRT0\x00\x00"
+    assert frame[6:22].hex() == "b6b01d0a3d2b9cfe06ff97af6ba0f622"
+    assert frame[39] == 0x02
+    assert frame[40:48] == (33).to_bytes(8, "little")
+    assert frame[48:52] == bytes((1, 0x00, 1, _ED25519_KEY[0]))
+    assert connect.decode_connect_account_public_key(frame) == ("ed25519", _ED25519_KEY)
+    assert connect.decode_connect_account_public_key(bytearray(frame)) == ("ed25519", _ED25519_KEY)
+    secp = bytes([0x02]) + bytes(range(1, 33))
+    assert connect.decode_connect_account_public_key(
+        connect.encode_connect_account_public_key("secp256k1", secp)
+    ) == ("secp256k1", secp)
+
+
+def _reframed(payload: bytes, *, flags: int = 0x02, type_name: str = "iroha_crypto::PublicKey") -> bytes:
+    from iroha_torii_client.norito_frame import encode_norito_frame
+
+    return encode_norito_frame(payload, type_name=type_name, flags=flags)
+
+
+def test_connect_account_public_key_frame_refuses_every_non_canonical_form() -> None:
+    payload = _ED25519_KEY_FRAME[40:]
+    elements = bytes([0x00]) + _ED25519_KEY
+    def framed(values: bytes, count: int | None = None) -> bytes:
+        return (len(values) if count is None else count).to_bytes(8, "little") + b"".join(
+            bytes((1, value)) for value in values
+        )
+    refused = {
+        "zero flags": _reframed(payload, flags=0),
+        "another schema": _reframed(payload, type_name="iroha_crypto::Signature"),
+        "trailing byte": _ED25519_KEY_FRAME + b"\x00",
+        "corrupted crc": _ED25519_KEY_FRAME[:31] + bytes([_ED25519_KEY_FRAME[31] ^ 1]) + _ED25519_KEY_FRAME[32:],
+        "count over elements": _reframed(framed(elements, count=34)),
+        "tag only": _reframed(framed(bytes([0x00]))),
+        "two-byte element": _reframed(payload[:8] + bytes((2,)) + payload[9:]),
+        "unknown wire tag": _reframed(framed(bytes([0x0D]) + _ED25519_KEY)),
+        "short key": _reframed(framed(elements[:-1])),
+        "zero key": _reframed(framed(bytes([0x00]) + bytes(32))),
+        "secp256k1 tag on an Ed25519 key": _reframed(framed(bytes([0x01]) + _ED25519_KEY)),
+    }
+    for name, frame in refused.items():
+        with pytest.raises(ValueError):
+            connect.decode_connect_account_public_key(frame)
+        with pytest.raises(ValueError):
+            connect.ConnectControlApprove(
+                wallet_ciphertext=bytes([0x22]) * 1088,
+                account_id="account-i105",
+                account_public_key=frame,
+                signature=bytes([0x33]) * 64,
+                algorithm="ed25519",
+            )
+    with pytest.raises(TypeError):
+        connect.decode_connect_account_public_key(_ED25519_KEY_FRAME.hex())  # type: ignore[arg-type]
+    for algorithm, key in (("ed25519", bytes(32)), ("ed25519", _ED25519_KEY[:31]), ("rsa", _ED25519_KEY)):
+        with pytest.raises(ValueError):
+            connect.encode_connect_account_public_key(algorithm, key)
+
+
+def test_connect_approve_carries_its_account_key_both_ways() -> None:
+    approve = connect.ConnectControlApprove(
+        wallet_ciphertext=bytes([0x22]) * 1088,
+        account_id="account-i105",
+        account_public_key=bytearray(_ED25519_KEY_FRAME),
+        signature=bytes([0x33]) * 64,
+        algorithm="ed25519",
+    )
+    assert type(approve.account_public_key) is bytes
+    fields = approve.to_dict()
+    assert list(fields)[:3] == ["wallet_ciphertext", "account_id", "account_public_key"]
+    assert fields["account_public_key"] == _ED25519_KEY_FRAME
+    assert connect.ConnectControlApprove.from_dict(fields).account_public_key == _ED25519_KEY_FRAME
+    with pytest.raises(KeyError, match="account_public_key"):
+        connect.ConnectControlApprove.from_dict(
+            {name: value for name, value in fields.items() if name != "account_public_key"}
+        )
+    with pytest.raises(TypeError, match="account_public_key"):
+        connect.ConnectControlApprove(  # type: ignore[call-arg]
+            wallet_ciphertext=bytes([0x22]) * 1088,
+            account_id="account-i105",
+            signature=bytes([0x33]) * 64,
+            algorithm="ed25519",
+        )
+
+
+class _RecordingCodec:
+    def __init__(self) -> None:
+        self.calls: list[tuple[str, tuple[object, ...]]] = []
+
+    def connect_relay_auth_hash(self, sid: bytes, token: str) -> bytes:
+        return bytes([0x77]) * 32
+
+    def build_connect_approve_preimage(self, *arguments: object) -> bytes:
+        self.calls.append(("build", arguments))
+        return b"preimage"
+
+    def verify_connect_approval_signature(self, *arguments: object) -> bool:
+        self.calls.append(("verify", arguments))
+        return True
+
+
+def test_approval_preimage_and_verifier_pass_the_key_right_after_the_account(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    codec = _RecordingCodec()
+    monkeypatch.setattr(connect, "_CODEC_MODULE", codec)
+    monkeypatch.setattr(connect, "_validate_connect_identity", lambda **_kwargs: None)
+    common = dict(
+        network_id=_network(),
+        sid=bytes([0x11]) * 32,
+        app_public_key=bytes([0x12]) * 1184,
+        nonce=bytes([0x13]) * 16,
+        wallet_ciphertext=bytes([0x22]) * 1088,
+        account_id="account-i105",
+        account_public_key=bytearray(_ED25519_KEY_FRAME),
+        permissions=None,
+        proof=None,
+        relay_token=_connect_token(0x64),
+    )
+    assert connect.build_connect_approve_preimage(**common) == b"preimage"
+    assert connect.verify_connect_approval_signature(
+        **common, algorithm="ed25519", signature=bytes([0x33]) * 64
+    )
+    (_, built), (_, verified) = codec.calls
+    for arguments in (built, verified):
+        assert arguments[5] == "account-i105"
+        assert arguments[6] == _ED25519_KEY_FRAME and type(arguments[6]) is bytes
+    assert built[7:] == (None, None, bytes([0x77]) * 32)
+    assert verified[7:] == (None, None, _connect_token(0x64), "ed25519", bytes([0x33]) * 64)
+    with pytest.raises(TypeError, match="account_public_key"):
+        connect.verify_connect_approval_signature(  # type: ignore[call-arg]
+            **{name: value for name, value in common.items() if name != "account_public_key"},
+            algorithm="ed25519",
+            signature=bytes([0x33]) * 64,
         )
 
 

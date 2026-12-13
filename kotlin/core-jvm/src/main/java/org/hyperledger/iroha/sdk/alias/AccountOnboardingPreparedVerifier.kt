@@ -151,6 +151,7 @@ object AccountOnboardingPreparedVerifier {
         require(
             AccountOnboardingReceiptVerifier.verifyAuthoritySignature(
                 receipt.body.authority,
+                receipt.authorityPublicKey,
                 PreparedTransactionSignatureV1.digest(transcript),
                 prepared.serverSignature,
             ),
@@ -170,11 +171,7 @@ object AccountOnboardingPreparedVerifier {
         val payload = TransactionPayloadAdapter.validateCanonicalPayloadBytes(transaction.encodedPayload())
         requirePreparedOperationLifetime(payload, binding)
         require(
-            AccountOnboardingReceiptVerifier.verifyAuthoritySignature(
-                payload.authority,
-                IrohaHash.prehash(transaction.encodedPayload()),
-                transaction.signature(),
-            ),
+            AccountOnboardingReceiptVerifier.verifyTransactionSignature(payload.authority, transaction),
         ) { "prepared onboarding transaction signature is invalid" }
         require(
             payload.networkId == expectedNetworkId &&
@@ -239,6 +236,7 @@ object AccountOnboardingPreparedVerifier {
         require(
             AccountOnboardingReceiptVerifier.verifyAuthoritySignature(
                 receipt.body.authority,
+                receipt.authorityPublicKey,
                 PreparedTransactionSignatureV1.digest(
                     PreparedTransactionSignatureV1.onboardingProofRequired(proofRequired),
                 ),

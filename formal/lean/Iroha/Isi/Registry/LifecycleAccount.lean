@@ -1,10 +1,14 @@
 import Iroha.Isi.Registry.LifecycleAccountHistory
+import Iroha.Isi.Asset.Admission
 
 /-! Account registration's identity precheck and its bare-account path (no primary alias,
 UAID, opaque identifiers or retained retail wallet). This is a submodel, so it does not
 register the whole Account variant in the catalog. It includes the AccountCreated event's
 visibility projection; the external event buffer itself is omitted. Previous directory
-entries and additional bindings are read even if the account row is absent. -/
+entries and additional bindings are read even if the account row is absent. A bare registration
+reveals no controller, so its ID is admitted by its class alone: a single-key ID by the
+clear-curve check, a protocol ID only in the initial genesis, and never a multisig ID; it pays no
+implicit-creation fee and writes no controller record. -/
 
 namespace Iroha.Isi.Registry.LifecycleAccount
 open Iroha.Isi.Registry.Metadata (Guards Context checks checks_ok checks_within put Reach)
@@ -44,8 +48,10 @@ structure State where
   beforePolicy : Option (List Nat)
   currentPolicy : Option (List Nat)
   currentParam : Option String
-  /-- Canonical decoding of the controller's keys, in member order. -/
-  controller : AccountId → List (Option Nat)
+  /-- `AccountId::class`. -/
+  accountClass : AccountId → Iroha.Isi.Asset.Admission.AccountClass
+  /-- `is_initial_genesis_context`. -/
+  initialGenesis : Bool
   history : History
   retiredRetail : AccountId → Bool
   /-- Absence, or the decoded custom parameter with its actual parameter identity. -/
@@ -70,10 +76,17 @@ def crypto (s : State) : Option (List Nat) := do
   if g.header == s.header && s.currentPolicy == some g.policy &&
      s.currentParam == some g.parameter then s.currentPolicy else none
 
+/-- `ensure_registration_controller` without a controller. -/
+def classGuards (s : State) (policy : List Nat) (a : AccountId) : Guards :=
+  match s.accountClass a with
+  | .protocol => [(s.initialGenesis, .policy)]
+  | .singleKey alg => [(alg.isSome, .malformed), (alg.any policy.contains, .policy)]
+  | .multisig => [(false, .policy)]
+
+/-- `precheck_register_account`: the duplicate check precedes the policy read. -/
 def identityGuards (w : World State) (i : Identity) : Guards :=
   let s := w.fam
   let policy := crypto s
-  let keys := s.controller i.account
   let graphResult := precheck s.history i.account
   let graphGuards : Guards := match graphResult with | .ok _ => [] | .error e => [(false,e)]
   let fxGuards : Guards := match s.fx with
@@ -81,10 +94,9 @@ def identityGuards (w : World State) (i : Identity) : Guards :=
     | some (id, rows) =>
       [(id == "iroha:fx_corridor_policies", .malformed), (rows.isSome, .malformed),
        (!(rows.getD []).any (fun r => s.fxEscrow s.network r r.dstDef == i.account), .policy)]
-  [(!reserved i.metadata, .policy), (policy.isSome, .policy)] ++
-    keys.flatMap (fun alg => [(alg.isSome, .malformed),
-      (alg.any ((policy.getD []).contains ·), .policy)]) ++
-    [(!w.ledger.account i.account, .alreadyExists), (!s.retiredRetail i.account, .policy)] ++
+  [(!reserved i.metadata, .policy), (!w.ledger.account i.account, .alreadyExists),
+    (policy.isSome, .policy)] ++ classGuards s (policy.getD []) i.account ++
+    [(!s.retiredRetail i.account, .policy)] ++
     graphGuards ++ fxGuards ++ [(!s.sccpEscrows.contains i.account, .policy)] ++
     match i.uaid with
     | none => [(i.opaqueIds.isEmpty, .policy)]

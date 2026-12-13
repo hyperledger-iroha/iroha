@@ -403,7 +403,8 @@ mod tests {
         Ok(expire_order_instruction(args))
     }
 
-    const OWNER_I105: &str = "sorauﾛ1Pｶt8ｵgｷﾗﾗｸ5ﾕﾆヰﾁｳヱﾜｦヱLLﾉVｾﾕXｹｼﾘnﾉﾊjｸ9eQL2MVG9T";
+    const OWNER_I105: &str =
+        "soraQﾌ2AｻﾜﾓHﾀｻMVi2XﾕﾕﾄﾀｸQﾐmﾔLmkkﾋR21ARヱPﾀﾜｳヱﾔ4ﾇﾍ3ｶ8poKﾓ7hﾗoWCﾜﾗQ8TKVC";
     #[test]
     fn parse_u64_rejects_noncanonical_epoch_tokens() {
         assert_eq!(parse_u64("0", "--issued-epoch").expect("zero"), 0);

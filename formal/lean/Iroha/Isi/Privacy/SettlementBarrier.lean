@@ -29,6 +29,9 @@ structure Manifest where
   context : Nat
   expiry : Nat
   sponsor : AccountId
+  /-- The carried sponsor policy (an identity of the policy value), absent for a single-key
+  sponsor (`specs/account_id_commitment.md` section 6.2). -/
+  sponsorPolicy : Option Nat
   fee : FeeIntent
   feeDigest : Nat
   reimbursement : Nat

@@ -16,7 +16,7 @@ import {
 /** Maximum decoded JSON bytes accepted from the node-capabilities endpoint. */
 export const NODE_CAPABILITIES_JSON_MAX_BYTES = 1024 * 1024;
 
-const EXPECTED_DATA_MODEL_VERSION = 4;
+const EXPECTED_DATA_MODEL_VERSION = 5;
 const MAX_SAFE_INTEGER = Number.MAX_SAFE_INTEGER;
 const MAX_SAFE_INTEGER_BIGINT = BigInt(MAX_SAFE_INTEGER);
 

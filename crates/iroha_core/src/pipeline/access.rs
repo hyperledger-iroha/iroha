@@ -392,7 +392,7 @@ fn parse_contract_call_execution_context(
         argument_schema.as_ref(),
         payload.as_ref(),
     )
-    .map_err(|error| error.to_string())?;
+    .map_err(|error| error.map_rejection(|completed| completed.to_string()))?;
     let argument_record = match (argument_schema.as_ref(), canonical_record) {
         (None, None) => None,
         (Some(schema), Some(record)) => Some(
@@ -459,7 +459,7 @@ fn parse_prepared_contract_call_execution_context(
         argument_schema.as_ref(),
         payload.as_ref(),
     )
-    .map_err(|error| error.to_string())?;
+    .map_err(|error| error.map_rejection(|completed| completed.to_string()))?;
     let argument_record = match (argument_schema.as_ref(), canonical_record) {
         (None, None) => None,
         (Some(schema), Some(record)) => Some(
@@ -2323,7 +2323,7 @@ where
     R: StateReadOnly + QueryStateSource,
 {
     let selector = crate::executor::requested_contract_entrypoint(metadata)
-        .map_err(|error| error.to_string())?;
+        .map_err(|error| error.map_rejection(|completed| completed.to_string()))?;
     let authorization = if let Some(selector) = selector.as_deref() {
         let code_hash = ivm::contract_code_hash(bytecode);
         let identity = crate::executor::require_raw_contract_runtime_identity(
@@ -2331,7 +2331,7 @@ where
             code_hash,
             metadata,
         )
-        .map_err(|error| error.to_string())?;
+        .map_err(|error| error.map_rejection(|completed| completed.to_string()))?;
         let prepared = dynamic_execution::prepare_in_world(
             &state_ro.prepared_contract_cache(),
             state_ro.world(),
@@ -2383,14 +2383,14 @@ where
     R: StateReadOnly + QueryStateSource,
 {
     let selector = crate::executor::requested_contract_entrypoint(metadata)
-        .map_err(|error| error.to_string())?;
+        .map_err(|error| error.map_rejection(|completed| completed.to_string()))?;
     let authorization = if let Some(selector) = selector.as_deref() {
         let identity = crate::executor::require_raw_contract_runtime_identity(
             state_ro.world(),
             contract.code_hash(),
             metadata,
         )
-        .map_err(|error| error.to_string())?;
+        .map_err(|error| error.map_rejection(|completed| completed.to_string()))?;
         Some(
             crate::executor::authorize_prepared_raw_contract_selector(
                 state_ro.world(),

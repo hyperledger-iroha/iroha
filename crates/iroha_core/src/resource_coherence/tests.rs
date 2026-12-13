@@ -709,7 +709,7 @@ fn governed_signer_tightening_cannot_strand_original_two_signer_cleanup() {
     use iroha_data_model::{
         account::{AccountId, MultisigMember, MultisigPolicy},
         isi::private_settlement::AbortAtomicPrivateSettlementV1,
-        nexus::PrivateSettlementAbortReasonV1,
+        nexus::{AtomicPrivateSettlementV1, PrivateSettlementAbortReasonV1},
         transaction::TransactionBuilder,
     };
     let mut config = genesis_config(Some(2));
@@ -772,16 +772,32 @@ fn governed_signer_tightening_cannot_strand_original_two_signer_cleanup() {
     let keys: Vec<_> = (0..3)
         .map(|i| KeyPair::from_seed(vec![0x72 + i; 32], Algorithm::Ed25519))
         .collect();
-    let policy = MultisigPolicy::new(
+    let sponsor_policy = MultisigPolicy::new(
         2,
         keys.iter()
             .map(|key| MultisigMember::new(key.public_key().clone(), 1).unwrap())
             .collect(),
     )
     .unwrap();
-    let sponsor = AccountId::new_multisig(policy.clone());
-    let mut manifest = bundle.manifest;
-    manifest.sponsor = sponsor.clone();
+    let sponsor = AccountId::new_multisig(sponsor_policy.clone());
+    // The manifest carries the multisig sponsor's policy with the sponsor
+    // (`specs/account_id_commitment.md` section 6.2); `new` sets the pair, and the carrier
+    // binding below refuses a multisig sponsor without it.
+    let original = bundle.manifest;
+    let mut manifest = AtomicPrivateSettlementV1::new(
+        original.version,
+        original.network_id,
+        original.bundle_id,
+        original.authority_context_height,
+        original.expiry_height,
+        sponsor.clone(),
+        Some(sponsor_policy.clone()),
+        original.public_fee_intent,
+        original.fee_intent_digest,
+        original.reimbursement_terms_commitment,
+        original.reimbursement_leg_ordinal,
+        original.legs,
+    );
     manifest.bundle_id = manifest.computed_bundle_id().unwrap();
     let cleanup = TransactionBuilder::new(
         manifest.network_id,
@@ -793,7 +809,7 @@ fn governed_signer_tightening_cannot_strand_original_two_signer_cleanup() {
         PrivateSettlementAbortReasonV1::Expired,
     )])
     .sign_multisig_with_policy(
-        &policy,
+        &sponsor_policy,
         keys[..2].iter().map(iroha_crypto::KeyPair::private_key),
     );
     cleanup.verify_signature().unwrap();
@@ -983,4 +999,50 @@ fn native_cleanup_reservation_uses_only_the_matching_cuts_outstanding_locks() {
             ))
         ));
     }
+}
+
+/// R3 t3 through a parameter change (`specs/account_id_commitment.md` section 7.1): a
+/// governance transaction lowering `max_tx_bytes` one byte under `MAX_TX_BYTES_FLOOR_V1`
+/// is rejected by the final policy check and leaves the cap, while the same change to the
+/// floor itself commits in the same block. Each change tightens privacy alongside, so the
+/// floor is the only rule the first one breaks.
+#[test]
+fn governance_cannot_lower_the_transaction_cap_below_the_floor() {
+    use iroha_data_model::parameter::system::MAX_TX_BYTES_FLOOR_V1;
+    let floor = u32::try_from(MAX_TX_BYTES_FLOOR_V1).unwrap();
+    let mut chain = CertifiedTestChain::start(genesis_config(Some(2))).unwrap();
+    let change = |cap: u32| -> Vec<InstructionBox> {
+        vec![
+            SetParameter::new(Parameter::Transaction(TransactionParameter::MaxTxBytes(
+                NonZeroU64::new(u64::from(cap)).unwrap(),
+            )))
+            .into(),
+            SchedulePrivacyConsensusPolicyUpdateV1::new(
+                3,
+                lower_limits(exact_action(cap), 6 * MIB),
+            )
+            .into(),
+        ]
+    };
+    let below = chain.sign(&ALICE_KEYPAIR, change(floor - 1), 1);
+    let at = chain.sign(&ALICE_KEYPAIR, change(floor), 2);
+    assert_eq!(chain.commit(vec![below, at]), vec![false, true]);
+    let error = format!("{:?}", chain.committed(2).block().output_error(0));
+    assert!(
+        error.contains("incoherent final resource policy")
+            && error.contains("transaction cap 1048575 is below the floor 1048576"),
+        "{error}"
+    );
+    assert_eq!(
+        chain
+            .state()
+            .view()
+            .world()
+            .parameters()
+            .transaction()
+            .max_tx_bytes()
+            .get(),
+        MAX_TX_BYTES_FLOOR_V1
+    );
+    validate_restored_policy(chain.state().view().world(), 2).unwrap();
 }

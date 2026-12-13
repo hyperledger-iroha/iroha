@@ -6019,6 +6019,26 @@ state_test! { sync trigger_args_preserve_sns_refusal_before_host_publication_and
     retry.world.smart_contract_state.insert(key, vec![0xff]);
     assert!(matches!(retry.trigger_args_from_data_event(&event), Err(crate::execution_attempt::ExecutionAttemptError::Rejected(_))));
 }
+// B10: trigger arguments share the one JSON rule. A refusal of a live local scope that an
+// observer owns arrives scoped; it defers instead of becoming a completed internal error.
+state_test! { sync trigger_args_defer_an_observed_local_refusal_of_their_json_value
+    let state = blank_test_state();
+    let source = new_dummy_block_with_payload(|_| {});
+    let mut block = state.block(source.as_ref().header());
+    let event = data_pre::DataEvent::Domain(data_pre::DomainEvent::Deleted(DomainId::try_new("wonderland", "universal").unwrap()));
+    let tx = block.transaction();
+    let zero = norito::DecodeLimits::new(usize::MAX, usize::MAX, usize::MAX, 0, usize::MAX);
+    let observed = norito::with_decode_limits_scope(zero, || {
+        norito::core::classify_decode_attempt(|| Ok::<_, norito::Error>(tx.trigger_args_from_data_event(&event))).unwrap()
+    });
+    assert!(
+        matches!(observed, Err(crate::execution_attempt::ExecutionAttemptError::Deferred(ref reason)) if reason.reason() == ivm::error::ExecutionDeferral::ActiveMemoryCapacity),
+        "{observed:?}"
+    );
+    let args = tx.trigger_args_from_data_event(&event).expect("the same event completes after relief");
+    let payload: norito::json::Value = args.try_into_any().unwrap();
+    assert_eq!(payload.as_object().unwrap().get("kind"), Some(&norito::json!("other")));
+}
 state_test! { sync has_committed_entrypoint_reads_transactions_index
     let state = blank_test_state();
     let tx = dummy_accepted_transaction();
@@ -16790,6 +16810,177 @@ state_test! { sync validate_da_shard_cursors_rejects_da_receipt_sequence_gap
             observed: 3
         }) if lane == LaneId::new(0)
     ));
+}
+
+/// The Kura and checkpoint replay of DA indexes applies a committed pin intent without
+/// verifying its witnesses again: block validation completed that verdict, which no State
+/// changes, so a node lacking the verifier keeps the same index as every other node
+/// (`specs/account_id_commitment.md` section 9.4). The probe stands in for that node. Both
+/// witness signatures are corrupted, so any verification here, through the probe or around it,
+/// would drop the intent. Replay authenticates the bundles against the certified header first
+/// (`hydrate_da_indexes_refuses_a_kura_body_whose_da_bundles_differ_from_its_header`).
+#[test]
+fn kura_replay_applies_a_committed_pin_without_verifying_its_witnesses_again() {
+    let state = blank_test_state();
+    let nexus = state.nexus_snapshot();
+    let mut intent = test_da_pin_intent(
+        *state.network_id_ref(),
+        LaneId::SINGLE,
+        1,
+        1,
+        StorageTicketId::new([0xE7; 32]),
+        ManifestDigest::new([0xE8; 32]),
+    );
+    let forged =
+        iroha_crypto::Signature::try_new(ALICE_KEYPAIR.private_key(), b"another message").unwrap();
+    intent.authorization.signatures[0].signature = forged.clone();
+    intent.pin_scope_authorization.signatures[0].signature = forged;
+    for missing in [
+        None,
+        Some(iroha_crypto::UnsupportedImplementation {
+            algorithm: iroha_crypto::Algorithm::Ed25519,
+            operation: iroha_crypto::CryptoOperation::VerifySignature,
+        }),
+    ] {
+        let watch = crate::da::witness_probe::Watch::new(missing);
+        let mut store = DaPinStore::default();
+        let cursors = DaShardCursorIndex::new(&nexus.lane_config);
+        let inserted = State::ingest_committed_pin_intents_from_kura_into(
+            &nexus,
+            &mut store,
+            &cursors,
+            2,
+            vec![intent.clone()],
+        );
+        assert_eq!(inserted.len(), 1);
+        assert_eq!(inserted[0].intent, intent);
+        assert_eq!(store.len(), 1);
+        assert_eq!(watch.verified(), 0);
+    }
+}
+
+/// A local refusal while binding either DA tree to a certified Kura header
+/// must remain retryable. The very same body authenticates after relief.
+#[test]
+fn hydrate_da_indexes_defers_when_a_header_or_da_leaf_cannot_encode() {
+    let state = blank_test_state();
+    let keypair = crate::state::checked_keypair();
+    let pin = test_da_pin_intent(
+        *state.network_id_ref(),
+        LaneId::SINGLE,
+        1,
+        1,
+        StorageTicketId::new([0x18; 32]),
+        ManifestDigest::new([0x19; 32]),
+    );
+    let record =
+        crate::da::test_pin_commitment(&pin.authorization, pin.storage_ticket, pin.manifest_hash);
+    let block: SignedBlock = BlockBuilder::new(vec![dummy_accepted_transaction()])
+        .chain(0, None)
+        .with_da_commitments(Some(DaCommitmentBundle::new(vec![record])))
+        .with_da_pin_intents(Some(DaPinIntentBundle::new(vec![pin])))
+        .sign(keypair.private_key())
+        .unpack(|_| {})
+        .into();
+    let expected_hash = block.hash();
+    let authenticate = || {
+        da_hydration::authenticate_native_da_body(&block, block.header().height(), expected_hash)
+    };
+    crate::da::sweep_da_commitment_encode_work(|| {
+        authenticate().map_err(|error| match error {
+            DaIndexHydrationError::Deferred(original) => original.reason(),
+            verdict => panic!("a local refusal cannot establish Kura corruption: {verdict:?}"),
+        })
+    });
+    authenticate().expect("same body after relief");
+}
+
+/// Replay of DA indexes from Kura projects only the DA bundles the certified header commits
+/// to: a local body that keeps the header but carries another commitment record, or a pin
+/// intent with a substituted witness, is refused before its bundles are projected, as the
+/// portable replay refuses it. The pin filter applies committed intents without verifying their
+/// witnesses again, which holds only for certified bytes (`specs/account_id_commitment.md`
+/// section 9.4).
+#[test]
+fn hydrate_da_indexes_refuses_a_kura_body_whose_da_bundles_differ_from_its_header() {
+    let keypair = crate::state::checked_keypair();
+    let record = DaCommitmentRecord::new(
+        LaneId::new(9),
+        0,
+        0,
+        BlobDigest::new([0x11; 32]),
+        iroha_data_model::sorafs::pin_registry::ManifestDigest::new([0x12; 32]),
+        DaProofScheme::SorafsPorBlake3,
+        BlobDigest::new([0x13; 32]),
+        None,
+        RetentionClass::default(),
+        StorageTicketId::new([0x15; 32]),
+        checked_da_ack_signature(0x16),
+    );
+    let mut substituted_record = record.clone();
+    substituted_record.chunk_root = BlobDigest::new([0x17; 32]);
+    let pin = |state: &State| {
+        test_da_pin_intent(
+            *state.network_id_ref(),
+            LaneId::SINGLE,
+            1,
+            1,
+            StorageTicketId::new([0x18; 32]),
+            ManifestDigest::new([0x19; 32]),
+        )
+    };
+    for substitute_pin in [false, true] {
+        let (state, kura) = blank_test_state_with_kura();
+        let committed_pin = pin(&state);
+        let block = BlockBuilder::new(vec![dummy_accepted_transaction()])
+            .chain(0, None)
+            .with_da_commitments(Some(DaCommitmentBundle::new(vec![record.clone()])))
+            .with_da_pin_intents(Some(
+                iroha_data_model::da::pin_intent::DaPinIntentBundle::new(vec![
+                    committed_pin.clone(),
+                ]),
+            ))
+            .sign(keypair.private_key())
+            .unpack(|_| {});
+        let mut signed_block: SignedBlock = block.into();
+        let certified = signed_block.hash();
+        let (commitments, pins) = if substitute_pin {
+            let mut forged = committed_pin;
+            forged.authorization.signatures[0].signature =
+                iroha_crypto::Signature::try_new(ALICE_KEYPAIR.private_key(), b"another message")
+                    .unwrap();
+            (record.clone(), forged)
+        } else {
+            (substituted_record.clone(), committed_pin)
+        };
+        signed_block.replace_da_sidecars_for_testing(
+            Some(DaCommitmentBundle::new(vec![commitments])),
+            Some(iroha_data_model::da::pin_intent::DaPinIntentBundle::new(
+                vec![pins],
+            )),
+        );
+        assert_eq!(
+            signed_block.hash(),
+            certified,
+            "the certified header is kept"
+        );
+        kura.store_block(crate::block::reserve_block_for_tests().initialize(signed_block.clone()))
+            .expect("store block");
+        {
+            let mut hashes = state.block_hashes.block();
+            hashes.push(signed_block.hash());
+            hashes.commit_for_tests();
+        }
+        let error = state
+            .ensure_da_indexes_hydrated()
+            .expect_err("a body whose DA bundles differ from its header is not projected");
+        assert!(
+            error
+                .to_string()
+                .contains("the DA bundles of the Kura body differ from its committed header"),
+            "{substitute_pin}: {error}"
+        );
+    }
 }
 
 state_test! { sync hydrate_da_indexes_retains_unknown_lane_bundle_without_active_indexes
@@ -31530,13 +31721,11 @@ fn governance_restore_uses_exact_retained_parameter_predecessor_without_touching
     world.validate_retained_mandatory_sources().unwrap();
 }
 
-state_test! { sync account_controller_lookup_returns_the_embedded_controller_before_the_cutover
-    // TODO(account-id cutover): an unrecorded ID gives `None` and a recorded
-    // one its `world.account_controllers` entry.
+state_test! { sync account_controller_lookup_reads_the_controller_record
     let state = blank_test_state();
     let header = BlockHeader::new(nonzero!(1_u64), None, None, 5, 0);
     let mut block = state.block(header);
-    let transaction = block.transaction();
+    let mut transaction = block.transaction();
     let policy = MultisigPolicy::new(
         2,
         vec![
@@ -31549,20 +31738,85 @@ state_test! { sync account_controller_lookup_returns_the_embedded_controller_bef
     // Neither account is registered: the lookup does not check existence.
     assert!(transaction.world().account(&ALICE_ID).is_err());
     assert!(transaction.world().account(&multisig).is_err());
+    // An unrecorded ID has no controller, whatever its class.
     for id in [&*ALICE_ID, &multisig] {
-        assert_eq!(
-            transaction.authority_controller(id),
-            transaction.world().account_controller(id)
-        );
+        assert_eq!(transaction.world().account_controller(id), None);
+        assert_eq!(transaction.authority_controller(id), None);
     }
+    let alice = AccountController::single(ALICE_KEYPAIR.public_key().clone());
+    let multisig_controller = AccountController::multisig(policy);
     assert_eq!(
-        transaction.world().account_controller(&ALICE_ID),
-        Some(&AccountController::single(ALICE_KEYPAIR.public_key().clone()))
+        transaction.world.record_account_controller(&ALICE_ID, &alice),
+        Ok(true)
     );
     assert_eq!(
-        transaction.world().account_controller(&multisig),
-        Some(&AccountController::multisig(policy))
+        transaction
+            .world
+            .record_account_controller(&multisig, &multisig_controller),
+        Ok(true)
     );
+    for (id, controller) in [(&*ALICE_ID, &alice), (&multisig, &multisig_controller)] {
+        assert_eq!(transaction.world().account_controller(id), Some(controller));
+        assert_eq!(transaction.authority_controller(id), Some(controller));
+    }
+}
+
+state_test! { sync controller_records_bind_and_are_never_overwritten
+    let state = blank_test_state();
+    let header = BlockHeader::new(nonzero!(1_u64), None, None, 5, 0);
+    let mut block = state.block(header);
+    let mut transaction = block.transaction();
+    let alice = AccountController::single(ALICE_KEYPAIR.public_key().clone());
+    let other = AccountController::single(KeyPair::random().public_key().clone());
+    // A controller that does not bind to the ID is refused before any read.
+    assert_eq!(
+        transaction.world.record_account_controller(&ALICE_ID, &other),
+        Err(iroha_data_model::isi::error::AccountAdmissionError::AccountControllerMismatch)
+    );
+    assert_eq!(transaction.world().account_controller(&ALICE_ID), None);
+    assert_eq!(
+        transaction.world.record_account_controller(&ALICE_ID, &alice),
+        Ok(true)
+    );
+    // Writing the same record again keeps it.
+    assert_eq!(
+        transaction.world.record_account_controller(&ALICE_ID, &alice),
+        Ok(false)
+    );
+    // A different record for a recorded ID is refused and the record kept
+    // (reached only by a record that a test inserts without binding).
+    let bob_key = KeyPair::random().public_key().clone();
+    let bob = AccountId::new(bob_key.clone());
+    transaction
+        .world
+        .account_controllers
+        .insert(bob.clone(), other.clone());
+    let bob_controller = AccountController::single(bob_key);
+    assert_eq!(
+        transaction.world.record_account_controller(&bob, &bob_controller),
+        Err(iroha_data_model::isi::error::AccountAdmissionError::AccountControllerConflict)
+    );
+    assert_eq!(transaction.world().account_controller(&bob), Some(&other));
+}
+
+#[test]
+fn registered_account_lookup_exposes_only_an_explicit_controller_record() {
+    let alice = Account::new(ALICE_ID.clone()).build(&ALICE_ID);
+    let mut world = World::with([], [alice], []);
+    {
+        let view = world.view();
+        assert!(view.account(&ALICE_ID).is_ok());
+        assert_eq!(view.account_controller(&ALICE_ID), None);
+    }
+    assert!(world.validate_account_controller_records().is_ok());
+
+    let controller = AccountController::single(ALICE_KEYPAIR.public_key().clone());
+    world.record_account_controllers_for_tests([controller.clone()]);
+    assert_eq!(
+        world.view().account_controller(&ALICE_ID),
+        Some(&controller)
+    );
+    assert!(world.validate_account_controller_records().is_ok());
 }
 
 state_test! { sync manifest_validator_accounts_resolve_to_the_present_peer_their_key_binds

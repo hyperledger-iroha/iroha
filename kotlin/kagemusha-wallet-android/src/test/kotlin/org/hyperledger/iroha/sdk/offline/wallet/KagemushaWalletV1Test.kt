@@ -70,19 +70,29 @@ class KagemushaWalletV1Test {
     }
     @Test fun `original open inputs reject empty or oversized roles before native loading`() {
         val one = byteArrayOf(1)
-        KagemushaWalletOpenOriginalsV1(one, one, one, one)
+        val key = ByteArray(32) { 5 }
+        KagemushaWalletOpenOriginalsV1(one, one, one, key, one)
         for (role in 0..3) {
             val values = MutableList(4) { one }
             values[role] = ByteArray(listOf(1024, 10034, 4096, 1024)[role] + 1)
-            assertFailsWith<IllegalArgumentException> { KagemushaWalletOpenOriginalsV1(values[0], values[1], values[2], values[3]) }
+            assertFailsWith<IllegalArgumentException> { KagemushaWalletOpenOriginalsV1(values[0], values[1], values[2], key, values[3]) }
             values[role] = byteArrayOf()
-            assertFailsWith<IllegalArgumentException> { KagemushaWalletOpenOriginalsV1(values[0], values[1], values[2], values[3]) }
+            assertFailsWith<IllegalArgumentException> { KagemushaWalletOpenOriginalsV1(values[0], values[1], values[2], key, values[3]) }
         }
-        val value = KagemushaWalletOpenOriginalsV1(one, one, one, one)
-        one[0] = 2
+        // The account key is exactly 32 bytes; Native alone decides whether it binds the account.
+        for (size in listOf(0, 31, 33)) {
+            assertFailsWith<IllegalArgumentException> { KagemushaWalletOpenOriginalsV1(one, one, one, ByteArray(size), one) }
+        }
+        val value = KagemushaWalletOpenOriginalsV1(one, one, one, key, one)
+        one[0] = 2; key[0] = 6
         assertEquals(1, value.frames()[0][0].toInt())
         value.frames()[0][0] = 3
         assertEquals(1, value.frames()[0][0].toInt())
+        // Native argument order: credential, certificates, account, account key, asset.
+        assertEquals(5, value.frames().size)
+        assertContentEquals(ByteArray(32) { 5 }, value.frames()[3])
+        value.accountPublicKey()[0] = 7
+        assertContentEquals(ByteArray(32) { 5 }, value.accountPublicKey())
         assertFailsWith<IllegalArgumentException> { KagemushaWalletRuntimeV1(0, Any()) }
     }
     @Test fun `account challenge and opened handle keep fixed reply shapes`() {
@@ -98,12 +108,16 @@ class KagemushaWalletV1Test {
         val type = JvmApiInventory.read(KagemushaWalletNativeV1::class.java)
         val nativeMethods = type.methods.filter { it.isNative }
         assertEquals(setOf(
-            "revision", "openBegin", "openFinish", "openCancel", "close", "activity", "call",
-            "snapshot", "execute", "setup", "enrollment", "enrollmentRefusal", "review",
+            "revision", "openBeginWithAccountKey", "openFinishWithAccountKey", "openCancel", "close", "activity", "call",
+            "snapshot", "execute", "setup", "enrollmentWithAccountKey", "enrollmentRefusal", "review",
             "executeReviewed", "discardReview", "beginExchange", "endExchange",
             "suffixUnloadStatus", "suffixUnloadPrepare", "suffixUnloadResume", "executeReviewedSuffixUnload",
             "suffixUnloadInstruction", "suffixUnloadAttemptOutcome", "suffixUnloadIngestFinality", "suffixUnloadSignedWire",
         ), nativeMethods.map { it.name }.toSet())
+        // The account key follows the account at begin and precedes the signature at finish.
+        assertEquals(listOf("J", "[B", "[B", "[B", "[B", "[B"),
+            nativeMethods.single { it.name == "openBeginWithAccountKey" }.parameterTypes)
+        assertEquals(listOf("J", "[B", "[B"), nativeMethods.single { it.name == "openFinishWithAccountKey" }.parameterTypes)
         val review = type.methods.single { it.isNative && it.name == "review" }
         val executed = type.methods.single { it.isNative && it.name == "executeReviewed" }
         assertEquals(listOf("J", "J", "[B", "I", "J", "J", "I", "[B", "[B", "[B"), review.parameterTypes)

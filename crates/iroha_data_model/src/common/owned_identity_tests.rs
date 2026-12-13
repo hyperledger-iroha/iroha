@@ -1,4 +1,4 @@
-//! Complete storage-wrapper identity and frame captures before model relocation.
+//! Complete storage-wrapper identities and frames for both supported layouts.
 
 use std::collections::BTreeMap;
 
@@ -280,7 +280,7 @@ fn owned_storage_identities_preserve_captured_frames() {
     let source = include_str!("../../tests/fixtures/owned_storage_identity_frames.json");
     assert_eq!(
         hex(&Sha256::digest(source.as_bytes())),
-        "3d291812d99e26e8e85860f0521a2790d201af1dfc3e2e04d10b7d6f92204f53",
+        "857c0ebb1cabbe642735ae8b750c5e08c73ecf43e7e6bebd48b732c186f5c50b",
         "storage identity capture digest drift"
     );
     let expected: Value = json::from_str(source).expect("immutable storage identity fixture");

@@ -106,6 +106,8 @@ use mv::storage::StorageReadOnly;
 use norito::core as ncore;
 use parking_lot::RwLock;
 pub(crate) use payload_leases::{PendingPayloadLease, PendingPayloadSelection};
+#[cfg(test)]
+pub(crate) use router::account_pattern_refusal;
 pub use router::{
     ConfigLaneRouter, LaneRouter, NativeAmxRoutingPlan, RouteLeg, RouteLegRole, RoutingDecision,
     RoutingPlan, RoutingResolveError, TransactionRoutingView, evaluate_policy_plan_with_catalog,
@@ -2502,20 +2504,47 @@ impl Queue {
             reason: reason.into(),
         }
     }
+    /// Queue admission and execution distinguish the same metadata refusal.
+    fn governance_field<T: norito::json::JsonDeserializeOwned>(
+        value: &iroha_primitives::json::Json,
+        invalid: impl FnOnce(norito::Error) -> Error,
+    ) -> Result<T, Error> {
+        crate::execution_attempt::metadata_field(value, invalid).map_err(|error| match error {
+            crate::execution_attempt::ExecutionAttemptError::Deferred(original) => {
+                Error::Deferred(original)
+            }
+            crate::execution_attempt::ExecutionAttemptError::Rejected(completed) => completed,
+        })
+    }
+    /// The refusal of an external transaction whose authority is absent from world state, if
+    /// any: `None` when an exempt shape admits the absent authority.
+    ///
+    /// A local refusal while recognizing a multisig envelope is no verdict on the authority: it
+    /// defers instead of refusing an unregistered signer.
+    fn absent_authority_refusal(
+        transaction: &SignedTransaction,
+        selection: &iroha_data_model::runtime::definition::RootSelectionV1,
+    ) -> Option<Error> {
+        let authority = transaction.authority();
+        match allows_unregistered_authority_with_selection(
+            transaction.instructions(),
+            authority,
+            selection,
+        ) {
+            Ok(true) => None,
+            Ok(false) => Some(Error::UnregisteredAuthority {
+                authority: authority.clone(),
+            }),
+            Err(reason) => Some(Error::Deferred(reason)),
+        }
+    }
+    /// The caller does not call this for a multisig envelope (and defers a local refusal while
+    /// it recognizes one), so this only counts approvals.
     fn enforce_manifest_quorum(
         alias: &str,
         rules: &GovernanceRules,
         tx: &CheckedTransaction<'_>,
-        selection: &iroha_data_model::runtime::definition::RootSelectionV1,
     ) -> Result<(), Error> {
-        if let Some(Executable::Instructions(instructions)) = tx.as_accepted().executable()
-            && instructions_allow_multisig_envelope_authority_with_selection(
-                instructions,
-                selection,
-            )
-        {
-            return Ok(());
-        }
         let Some(quorum) = rules.quorum else {
             return Ok(());
         };
@@ -2684,7 +2713,7 @@ impl Queue {
         let Some(raw) = metadata.get(&*GOV_APPROVERS_METADATA_KEY) else {
             return Ok(approvals);
         };
-        let entries = raw.try_into_any_norito::<Vec<String>>().map_err(|_| {
+        let entries = Self::governance_field::<Vec<String>>(raw, |_| {
             Self::enforcement_error(
                 alias,
                 "`gov_manifest_approvers` metadata must be an array of account identifiers",
@@ -2750,7 +2779,7 @@ impl Queue {
         let metadata_governance_contract_address = metadata
             .get(&*GOV_CONTRACT_ADDRESS_METADATA_KEY)
             .map(|value| {
-                let raw = value.try_into_any_norito::<String>().map_err(|_| {
+                let raw = Self::governance_field::<String>(value, |_| {
                     Self::enforcement_error(
                         alias,
                         "`gov_contract_address` metadata must be a string value",
@@ -2778,7 +2807,7 @@ impl Queue {
         let metadata_contract_address_hint = metadata
             .get(&*CONTRACT_ADDRESS_METADATA_KEY)
             .map(|value| {
-                let raw = value.try_into_any_norito::<String>().map_err(|_| {
+                let raw = Self::governance_field::<String>(value, |_| {
                     Self::enforcement_error(
                         alias,
                         "`contract_address` metadata must be a string value",
@@ -2982,7 +3011,7 @@ impl Queue {
                     format!("runtime upgrade hook requires metadata `{}`", key.as_ref()),
                 ));
             };
-            let value = raw_value.try_into_any_norito::<String>().map_err(|_| {
+            let value = Self::governance_field::<String>(raw_value, |_| {
                 Self::enforcement_error(
                     alias,
                     format!(
@@ -4641,20 +4670,12 @@ impl Queue {
         }
         let routing_decision = routing_plan.coordinator_route();
         if let Some(transaction) = checked.as_accepted().external() {
-            let authority = transaction.authority();
-            if !state_access.authority_exists(authority)
-                && !allows_unregistered_authority_with_selection(
-                    transaction.instructions(),
-                    authority,
-                    state_access.runtime_selection(),
-                )
-            {
-                return Err(Self::refused(
-                    Error::UnregisteredAuthority {
-                        authority: authority.clone(),
-                    },
-                    checked,
-                ));
+            if !state_access.authority_exists(transaction.authority()) {
+                let refusal =
+                    Self::absent_authority_refusal(transaction, state_access.runtime_selection());
+                if let Some(refusal) = refusal {
+                    return Err(Self::refused(refusal, checked));
+                }
             }
         }
         // SCCP exemption checks use this exact committed view; there is no inherited queue authority.
@@ -4736,24 +4757,33 @@ impl Queue {
         {
             let authority_rules = manifest_authority_rules.as_ref().unwrap_or(policy_rules);
             let alias = status.alias.clone();
-            let allows_multisig_envelope_authority = match checked.as_accepted().executable() {
-                Some(Executable::Instructions(instructions)) => {
-                    instructions_allow_multisig_envelope_authority_with_selection(
-                        instructions,
-                        state_access.runtime_selection(),
-                    )
-                }
-                Some(
-                    Executable::ContractCall(_)
-                    | Executable::IvmProved(_)
-                    | Executable::Ivm(_)
-                    | Executable::Batch(_),
-                )
-                | None => false,
-            };
             let governance_sensitive =
                 Self::tx_requires_manifest_validator_gating(policy_rules, &checked);
             if governance_sensitive {
+                // A multisig envelope's authority comes from multisig membership, so it is exempt
+                // from validator gating and the lane quorum. Every governance-sensitive shape has
+                // a typed top-level instruction, so no all-envelope transaction gets here today
+                // (`an_all_envelope_transaction_is_never_governance_sensitive`); the recognizer is
+                // asked only where its answer is used.
+                let allows_multisig_envelope_authority = match checked.as_accepted().executable() {
+                    Some(Executable::Instructions(instructions)) => {
+                        instructions_allow_multisig_envelope_authority_with_selection(
+                            instructions,
+                            state_access.runtime_selection(),
+                        )
+                    }
+                    Some(
+                        Executable::ContractCall(_)
+                        | Executable::IvmProved(_)
+                        | Executable::Ivm(_)
+                        | Executable::Batch(_),
+                    )
+                    | None => Ok(false),
+                };
+                let allows_multisig_envelope_authority = match allows_multisig_envelope_authority {
+                    Ok(allows) => allows,
+                    Err(reason) => return Err(Self::refused(Error::Deferred(reason), checked)),
+                };
                 let manifest_validators = if authority_rules.validators.is_empty() {
                     None
                 } else {
@@ -4817,12 +4847,13 @@ impl Queue {
                 let quorum_required = !allows_multisig_envelope_authority
                     && authority_rules.quorum.unwrap_or(0).saturating_sub(1) > 0
                     && !authority_rules.validators.is_empty();
-                let quorum_result = Self::enforce_manifest_quorum(
-                    &alias,
-                    authority_rules,
-                    &checked,
-                    state_access.runtime_selection(),
-                );
+                // The envelope exemption replaces the recognizer `enforce_manifest_quorum` used to
+                // repeat: an exempt transaction needs no approvals.
+                let quorum_result = if allows_multisig_envelope_authority {
+                    Ok(())
+                } else {
+                    Self::enforce_manifest_quorum(&alias, authority_rules, &checked)
+                };
                 if quorum_required {
                     match quorum_result {
                         Ok(()) => {
@@ -6394,7 +6425,7 @@ pub mod tests {
             SignedSealedTransactionCommitment, compute_sealed_transaction_commitment,
         },
     };
-    use iroha_executor_data_model::isi::multisig::{MultisigPropose, MultisigSpec};
+    use iroha_executor_data_model::isi::multisig::MultisigPropose;
     use iroha_logger::Level;
     use iroha_model_base::domain::DomainId;
     use iroha_model_base::metadata::Metadata;
@@ -8857,6 +8888,16 @@ pub mod tests {
             &time_source,
             vec![activate.clone()],
             metadata,
+        );
+        let checked = CheckedTransaction::new_unchecked(tx.clone());
+        let budget = norito::DecodeLimits::new(usize::MAX, usize::MAX, usize::MAX, 0, usize::MAX);
+        let read = norito::with_decode_limits_scope(budget, || {
+            Queue::collect_manifest_approvals("gov", &checked)
+        });
+        assert!(
+            matches!(&read, Err(Error::Deferred(original))
+            if original.decode_refusal().is_some()),
+            "{read:?}"
         );
         let err = queue
             .push(tx, state.view())

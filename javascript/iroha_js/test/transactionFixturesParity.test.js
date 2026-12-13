@@ -4,6 +4,13 @@ import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { accountIdBindsSingleKey, accountIdBytes } from "../src/accountId.js";
+import {
+  checkAuthorityWitnessStructure,
+  decodeAuthorityWitness,
+  encodeAuthorityWitness,
+} from "../src/authorityWitness.js";
+import { CurveId } from "../src/curveRegistry.js";
 import { blake2b256 } from "../src/blake2b.js";
 import { validateNoritoFrame } from "../src/norito.js";
 import { NumericV1, parseStrictLosslessIntegerJson } from "../src/numericV1.js";
@@ -706,7 +713,9 @@ function signedTransactionPayload(bytes, context) {
     payload.offset,
     `${context}.multisig_signatures`,
   );
-  if (multisig.offset !== bytes.length) {
+  const witness = readSignedField(bytes, multisig.offset, `${context}.authority_witness`);
+  checkAuthorityWitnessStructure(decodeAuthorityWitness(witness.bytes));
+  if (witness.offset !== bytes.length) {
     throw new Error(`${context} has trailing or legacy envelope fields`);
   }
   return payload.bytes;
@@ -714,7 +723,7 @@ function signedTransactionPayload(bytes, context) {
 
 function makeSourceFixture(name = "alpha") {
   const common = {
-    authority: "sorauﾛ1NｲﾘｳdPBeｼRoｸQ2ﾔgｼQqeｶﾍｽﾁhRW2ｺｿZ9ﾕｦUﾅRX5NJYH53",
+    authority: "soraQｹPﾁEﾁGﾁojﾖEzｲnNﾚqYnR5ﾘ1ﾘWVｺ4ヰkｶｲﾙﾎﾁWdｷﾕaﾇﾂZHｿｿｵbﾎaspﾓヰhaﾑdGV6P6E",
     creation_time_ms: 1,
     network_id: fixtureNetworkId,
     nonce: null,
@@ -741,7 +750,7 @@ function makeSourceFixture(name = "alpha") {
 
 function makeManifestFixture(name = "alpha") {
   return {
-    authority: "sorauﾛ1NｲﾘｳdPBeｼRoｸQ2ﾔgｼQqeｶﾍｽﾁhRW2ｺｿZ9ﾕｦUﾅRX5NJYH53",
+    authority: "soraQｹPﾁEﾁGﾁojﾖEzｲnNﾚqYnR5ﾘ1ﾘWVｺ4ヰkｶｲﾙﾎﾁWdｷﾕaﾇﾂZHｿｿｵbﾎaspﾓヰhaﾑdGV6P6E",
     creation_time_ms: 1,
     encoded_file: `${name}.norito`,
     encoded_len: 1,
@@ -1511,7 +1520,14 @@ const envelopeEnum = (variants) => envelopePair(
 const envelopeString = envelopePair(valueCodec.encodeNoritoStringValue, (bytes) => valueCodec.decodeStringValue(bytes, "string"));
 const envelopeByteVec = envelopePair(valueCodec.encodeNoritoByteVec, (bytes) => valueCodec.decodeNoritoByteVec(bytes, "bytes"));
 const envelopeConstBytes = envelopePair(valueCodec.encodeConstVecU8Value, (bytes) => valueCodec.decodeConstVecU8Value(bytes, "const bytes"));
-const envelopeAccount = envelopeEnum({ 0: envelopeConstBytes });
+const envelopeAccount = envelopePair(
+  (value) => envelopeByteVec.encode(accountIdBytes(value)),
+  (bytes) => accountIdBytes(envelopeByteVec.decode(bytes)),
+);
+const envelopeWitness = envelopePair(
+  (value) => encodeAuthorityWitness(value, { layout: valueCodec.getNoritoWireLayout() }),
+  (bytes) => decodeAuthorityWitness(bytes, { layout: valueCodec.getNoritoWireLayout() }),
+);
 const envelopeInstruction = envelopePair(
   ({ wireId, body, schemaHash, flags }) => valueCodec.encodeTupleValue([
     envelopeString.encode(wireId),
@@ -1560,7 +1576,18 @@ const envelopeSigned = envelopeRecord([
   ["signature", envelopeRecord([["payload", envelopeConstBytes]])],
   ["payload", envelopePayload],
   ["multisigSignatures", envelopeOption(envelopeRaw)],
+  ["authorityWitness", envelopeWitness],
 ]);
+
+function assertFixtureSignature(transaction, signingHash) {
+  const { authorityWitness, signature, payload } = transaction;
+  checkAuthorityWitnessStructure(authorityWitness);
+  assert.equal(authorityWitness.kind, "single");
+  assert.equal(authorityWitness.algorithm, "ed25519");
+  assert.ok(accountIdBindsSingleKey(payload.authority, CurveId.ED25519, authorityWitness.publicKey));
+  assert.equal(signature.payload.length, 64);
+  assert.ok(ed25519.verify(signature.payload, Buffer.from(signingHash, "hex"), authorityWitness.publicKey));
+}
 
 const denseManifest = loadJsonRelative("fixtures/norito_rpc/transaction_fixtures.dense.json");
 assert.equal(denseManifest.layout, "dense");
@@ -1578,10 +1605,7 @@ for (const fixture of denseManifest.fixtures) {
       assert.deepEqual(envelopePayload.encode(payload), bare);
       assert.deepEqual(envelopeSigned.encode(transaction), signed);
       assert.equal(irohaHashHex(bare), fixture.signing_hash);
-      assert.equal(payload.authority.tag, 0);
-      assert.equal(payload.authority.value[0], 0); // Ed25519 algorithm tag.
-      assert.equal(transaction.signature.payload.length, 64);
-      assert.equal(ed25519.verify(transaction.signature.payload, Buffer.from(fixture.signing_hash, "hex"), payload.authority.value.subarray(1)), true);
+      assertFixtureSignature(transaction, fixture.signing_hash);
       assert.throws(() => envelopePayload.decode(bare.subarray(0, -1)));
       assert.throws(() => envelopePayload.decode(Buffer.concat([bare, Buffer.of(0)])));
       assert.throws(() => envelopeSigned.decode(signed.subarray(0, -1)));
@@ -1592,7 +1616,10 @@ for (const fixture of denseManifest.fixtures) {
     valueCodec.withNoritoWireLayout("current", () => {
       const payload = envelopePayload.decode(currentPayload);
       assert.deepEqual(envelopePayload.encode(payload), currentPayload);
-      assert.deepEqual(envelopeSigned.encode(envelopeSigned.decode(currentSigned)), currentSigned);
+      const transaction = envelopeSigned.decode(currentSigned);
+      assert.deepEqual(transaction.payload, payload);
+      assert.deepEqual(envelopeSigned.encode(transaction), currentSigned);
+      assertFixtureSignature(transaction, irohaHashHex(currentPayload));
       for (const key of ["network", "authority", "creationTime", "ttl", "nonce", "feePayment", "metadata", "attachments"]) {
         assert.deepEqual(decoded[key], payload[key], `${fixture.name}.${key}`);
       }

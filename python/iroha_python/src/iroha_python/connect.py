@@ -51,6 +51,8 @@ __all__ = [
     "decapsulate_connect_keys",
     "build_connect_approve_preimage",
     "verify_connect_approval_signature",
+    "encode_connect_account_public_key",
+    "decode_connect_account_public_key",
     "generate_connect_keypair",
     "generate_connect_sid",
     "ConnectSessionPreview",
@@ -266,6 +268,86 @@ def _ensure_bytes(payload: _BytesLike, *, size: Optional[int], field: str) -> by
     if size is not None and len(data) != size:
         raise ValueError(f"{field} must be {size} bytes, got {len(data)}")
     return data
+
+
+# The approving wallet's account key (``specs/account_id_commitment.md`` section 6.4)
+# travels as ``norito::encode_canonical(&PublicKey)``: the 40-byte Norito header
+# (schema ``iroha_crypto::PublicKey``, compact-length layout) and a payload of a
+# little-endian ``u64`` element count, then the ``Algorithm`` wire tag and each key
+# byte as one (compact length 1, byte) pair.
+_CONNECT_ACCOUNT_PUBLIC_KEY_TYPE_NAME = "iroha_crypto::PublicKey"
+_NORITO_COMPACT_LEN_FLAG = 0x02
+_NORITO_HEADER_BYTES = 40
+
+
+def encode_connect_account_public_key(algorithm: str, public_key: _BytesLike) -> bytes:
+    """Return the canonical ``PublicKey`` frame an approval names its account key with."""
+
+    from iroha_torii_client._authority_witness import is_structurally_valid_public_key
+    from iroha_torii_client._account_id import account_curve_wire_tag
+    from iroha_torii_client.account_id_commitment import account_curve_id
+    from iroha_torii_client.norito_frame import encode_norito_frame
+
+    key = _ensure_bytes(public_key, size=None, field="account_public_key")
+    curve = account_curve_id(algorithm) if isinstance(algorithm, str) else None
+    if curve is None:
+        raise ValueError("account_public_key algorithm is not supported")
+    if not is_structurally_valid_public_key(algorithm, key):
+        raise ValueError("account_public_key is not a canonical public key")
+    elements = bytes([account_curve_wire_tag(curve)]) + key
+    payload = len(elements).to_bytes(8, "little") + b"".join(
+        bytes((1, value)) for value in elements
+    )
+    return encode_norito_frame(
+        payload,
+        type_name=_CONNECT_ACCOUNT_PUBLIC_KEY_TYPE_NAME,
+        flags=_NORITO_COMPACT_LEN_FLAG,
+    )
+
+
+def decode_connect_account_public_key(frame: _BytesLike) -> tuple[str, bytes]:
+    """Strictly decode an approval's account key frame into ``(algorithm, key bytes)``.
+
+    It refuses any frame that is not exactly the canonical encoding of one
+    structurally valid key. Whether the key controls the approved account is the
+    verifier's check (:func:`verify_connect_approval_signature`).
+    """
+
+    from iroha_torii_client._authority_witness import (
+        MAX_WITNESS_PUBLIC_KEY_BYTES,
+        is_structurally_valid_public_key,
+    )
+    from iroha_torii_client._account_id import AccountIdLayoutError, account_curve_for_wire_tag
+    from iroha_torii_client.account_id_commitment import algorithm_of_curve_id
+    from iroha_torii_client.norito_frame import decode_norito_frame_payload
+
+    data = _ensure_bytes(frame, size=None, field="account_public_key")
+    if len(data) > _NORITO_HEADER_BYTES + 8 + 2 * (1 + MAX_WITNESS_PUBLIC_KEY_BYTES):
+        raise ValueError("account_public_key frame is too long")
+    payload = decode_norito_frame_payload(
+        data,
+        context="account_public_key",
+        expected_type_name=_CONNECT_ACCOUNT_PUBLIC_KEY_TYPE_NAME,
+        expected_padding_length=0,
+        expected_flags=_NORITO_COMPACT_LEN_FLAG,
+    )
+    if len(payload) < 8:
+        raise ValueError("account_public_key payload is truncated")
+    count = int.from_bytes(payload[:8], "little")
+    if not 2 <= count <= 1 + MAX_WITNESS_PUBLIC_KEY_BYTES or len(payload) != 8 + 2 * count:
+        raise ValueError("account_public_key must carry an algorithm tag and its key bytes")
+    framed = payload[8:]
+    if any(length != 1 for length in framed[0::2]):
+        raise ValueError("account_public_key elements must each be exactly one byte")
+    elements = framed[1::2]
+    try:
+        algorithm = algorithm_of_curve_id(account_curve_for_wire_tag(elements[0]))
+    except AccountIdLayoutError:
+        algorithm = None
+    key = bytes(elements[1:])
+    if algorithm is None or not is_structurally_valid_public_key(algorithm, key):
+        raise ValueError("account_public_key is not a canonical public key")
+    return algorithm, key
 
 
 class ConnectDirection(str, Enum):
@@ -849,8 +931,17 @@ class ConnectControlOpen(_ConnectControlBase):
 
 @dataclass
 class ConnectControlApprove(_ConnectControlBase):
+    """The wallet's approval (``specs/account_id_commitment.md`` section 6.4).
+
+    ``account_public_key`` is the account's single signing key as one canonical
+    Norito ``PublicKey`` frame (:func:`encode_connect_account_public_key`); the
+    approval preimage signs it right after ``account_id``. It is never read from
+    the account ID.
+    """
+
     wallet_ciphertext: bytes
     account_id: str
+    account_public_key: bytes
     signature: bytes
     algorithm: str
     permissions: Optional[ConnectPermissions] = None
@@ -861,6 +952,7 @@ class ConnectControlApprove(_ConnectControlBase):
         *,
         wallet_ciphertext: _BytesLike,
         account_id: str,
+        account_public_key: _BytesLike,
         signature: _BytesLike,
         algorithm: str,
         permissions: Optional[ConnectPermissions] = None,
@@ -873,6 +965,10 @@ class ConnectControlApprove(_ConnectControlBase):
         if not any(self.wallet_ciphertext):
             raise ValueError("wallet_ciphertext must not be all zero")
         self.account_id = account_id
+        self.account_public_key = _ensure_bytes(
+            account_public_key, size=None, field="account_public_key"
+        )
+        decode_connect_account_public_key(self.account_public_key)
         self.signature = _ensure_bytes(signature, size=None, field="signature")
         self.algorithm = _normalize_connect_wallet_signature_algorithm(algorithm)
         self.permissions = permissions
@@ -882,6 +978,7 @@ class ConnectControlApprove(_ConnectControlBase):
         return {
             "wallet_ciphertext": self.wallet_ciphertext,
             "account_id": self.account_id,
+            "account_public_key": self.account_public_key,
             "signature": self.signature,
             "algorithm": self.algorithm,
             "permissions": self.permissions.to_dict() if self.permissions else None,
@@ -903,6 +1000,7 @@ class ConnectControlApprove(_ConnectControlBase):
         return cls(
             wallet_ciphertext=payload["wallet_ciphertext"],
             account_id=payload["account_id"],
+            account_public_key=payload["account_public_key"],
             signature=payload["signature"],
             algorithm=payload["algorithm"],
             permissions=permissions,
@@ -1359,11 +1457,17 @@ def build_connect_approve_preimage(
     nonce: _BytesLike,
     wallet_ciphertext: _BytesLike,
     account_id: str,
+    account_public_key: _BytesLike,
     permissions: Optional[ConnectPermissions] = None,
     proof: Optional[ConnectSignInProof] = None,
     relay_token: str,
 ) -> bytes:
-    """Return the canonical byte preimage wallets must sign for approval frames."""
+    """Return the canonical byte preimage wallets must sign for approval frames.
+
+    ``account_public_key`` is the approving key's canonical frame
+    (:func:`encode_connect_account_public_key`); the native codec refuses a key
+    that does not control ``account_id`` before it builds anything.
+    """
 
     codec = _require_codec_module()
     network_id = _require_network_id(network_id, "network_id")
@@ -1387,6 +1491,7 @@ def build_connect_approve_preimage(
         nonce_bytes,
         _ensure_bytes(wallet_ciphertext, size=1088, field="wallet_ciphertext"),
         account_id,
+        _ensure_bytes(account_public_key, size=None, field="account_public_key"),
         permissions.to_dict() if permissions else None,
         proof.to_dict() if proof else None,
         relay_auth,
@@ -1402,13 +1507,19 @@ def verify_connect_approval_signature(
     nonce: _BytesLike,
     wallet_ciphertext: _BytesLike,
     account_id: str,
+    account_public_key: _BytesLike,
     permissions: Optional[ConnectPermissions],
     proof: Optional[ConnectSignInProof],
     relay_token: str,
     algorithm: str,
     signature: _BytesLike,
 ) -> bool:
-    """Verify an approval against its exact session, account, and relay binding."""
+    """Verify an approval against its exact session, account, key, and relay binding.
+
+    The native verifier decodes ``account_public_key`` and refuses (raises) a key
+    that does not control ``account_id`` before it reads the signature, which must
+    be the key's algorithm and verify under it.
+    """
 
     normalized_algorithm = _normalize_connect_wallet_signature_algorithm(algorithm)
     return bool(
@@ -1419,6 +1530,7 @@ def verify_connect_approval_signature(
             _ensure_bytes(nonce, size=16, field="nonce"),
             _ensure_bytes(wallet_ciphertext, size=1088, field="wallet_ciphertext"),
             _require_exact_non_empty_string(account_id, "account_id"),
+            _ensure_bytes(account_public_key, size=None, field="account_public_key"),
             permissions.to_dict() if permissions else None,
             proof.to_dict() if proof else None,
             _require_exact_non_empty_string(relay_token, "relay_token"),

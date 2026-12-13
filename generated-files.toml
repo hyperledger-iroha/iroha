@@ -558,6 +558,36 @@ inputs = [
 check = "cargo run --locked --offline --jobs 1 -Z unstable-options --lockfile-path Cargo.lock -p xtask --features dev-tools --bin xtask -- nexus-connect-fixture --check --output-root \"$PWD\""
 
 [[generated]]
+name = "connect-session-and-relay-v1-fixtures"
+kind = "file"
+outputs = [
+  "fixtures/connect/session_vectors.json",
+  "fixtures/connect/relay_frames_v1.json",
+]
+generator = 'cargo run --locked --offline -p xtask --features dev-tools --bin xtask -- nexus-connect-fixture --session-vectors --write --output-root "${IROHA_CONNECT_VECTOR_STAGE:?set an existing absolute external staging root}"'
+generator_sources = [
+  "xtask/src/main.rs",
+  "xtask/src/nexus.rs",
+  "xtask/src/nexus/connect_vectors.rs",
+]
+inputs = [
+  "Cargo.lock",
+  "Cargo.toml",
+  "crates/iroha_crypto/src/**/*.rs",
+  "crates/iroha_data_model/src/**/*.rs",
+  "crates/iroha_model_base/src/**/*.rs",
+  "crates/iroha_primitives/src/**/*.rs",
+  "crates/iroha_torii_shared/src/connect.rs",
+  "crates/iroha_torii_shared/src/connect_sdk.rs",
+  "crates/norito/src/**/*.rs",
+  "crates/soranet_pq/Cargo.toml",
+  "crates/soranet_pq/src/**/*.rs",
+  "rust-toolchain.toml",
+  "xtask/Cargo.toml",
+]
+check = 'cargo run --locked --offline -p xtask --features dev-tools --bin xtask -- nexus-connect-fixture --session-vectors --check --output-root "$PWD"'
+
+[[generated]]
 name = "privacy-exact12-v1-fixtures"
 kind = "file"
 outputs = [

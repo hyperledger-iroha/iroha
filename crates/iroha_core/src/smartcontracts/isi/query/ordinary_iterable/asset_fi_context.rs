@@ -17,8 +17,7 @@ use iroha_model_base::state_path::StatePath;
 
 fn decode_error(error: norito::core::DecodeAttemptError) -> QueryAttemptError {
     match error.into_local_refusal() {
-        Ok(original) => ExecutionAttemptError::Deferred(original.into()),
-        Err(error) if error.error().is_decode_resource_limit() => Error::CapacityLimit.into(),
+        Ok(original) => QueryAttemptError::Deferred(original.into()),
         Err(_) => Error::Conversion("invalid canonical native FI context".into()).into(),
     }
 }
@@ -26,7 +25,7 @@ fn native_error(
     error: ExecutionAttemptError<iroha_data_model::isi::error::InstructionExecutionError>,
 ) -> QueryAttemptError {
     match error {
-        ExecutionAttemptError::Deferred(original) => ExecutionAttemptError::Deferred(original),
+        ExecutionAttemptError::Deferred(original) => QueryAttemptError::Deferred(original),
         ExecutionAttemptError::Rejected(error) => Error::Conversion(error.to_string()).into(),
     }
 }
@@ -86,10 +85,7 @@ fn point<T: NoritoSerialize + for<'de> norito::core::NoritoDeserialize<'de>>(
     if bytes.len() > maximum {
         return Err(Error::CapacityLimit.into());
     }
-    measured(graph, maximum, || {
-        canonical(|| norito::decode_canonical(bytes))
-    })
-    .map(Some)
+    graph.decode_native_row(bytes, "asset_fi_context").map(Some)
 }
 
 pub(super) fn collect(
@@ -257,23 +253,12 @@ pub(super) fn collect(
                 world,
                 address,
                 u64::try_from(state.height()).map_err(|_| Error::CapacityLimit)?,
-                |bytes| {
-                    execution_stats.record_preflighted_item(
-                        u64::try_from(bytes).map_err(|_| Error::CapacityLimit)?,
-                        Some(limits.execution_budget()),
-                    )
-                },
             ) {
                 Ok(value) => value,
-                Err(code::ContractObservationAttemptError::Admission(error)) => {
-                    return Err(error.into());
+                Err(ExecutionAttemptError::Deferred(original)) => {
+                    return Err(QueryAttemptError::Deferred(original));
                 }
-                Err(code::ContractObservationAttemptError::Native(
-                    ExecutionAttemptError::Deferred(original),
-                )) => return Err(ExecutionAttemptError::Deferred(original)),
-                Err(code::ContractObservationAttemptError::Native(
-                    ExecutionAttemptError::Rejected(_),
-                )) => None,
+                Err(ExecutionAttemptError::Rejected(_)) => None,
             };
             subject
                 .map(|subject| {

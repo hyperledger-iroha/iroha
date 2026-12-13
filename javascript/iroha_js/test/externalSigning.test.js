@@ -147,14 +147,15 @@ test("external-signer payloads reuse quoted charge kinds with scaled maxima", as
         decision: {
           status: "accepted",
           value: {
-            debit_source: { kind: "account", value: SERVICE.accountId },
+            debit_source: { kind: "account", value: WALLET.accountId },
             program_revision: null,
           },
         },
       };
     },
   };
-  const canonicalAuth = { accountId: SERVICE.accountId, privateKey: SERVICE.privateKey };
+  // An off-chain signing key can authenticate the request for the wallet.
+  const canonicalAuth = { accountId: WALLET.accountId, privateKey: SERVICE.privateKey };
   const input = {
     networkId: NETWORK_ID,
     authority: WALLET.accountId,
@@ -170,10 +171,25 @@ test("external-signer payloads reuse quoted charge kinds with scaled maxima", as
     ttlMs: 120_000,
     nonce: 42,
   };
-  const prepared = await prepareExternalSignerTransactionPayload(client, input, { canonicalAuth });
+  // The transaction witness must name the wallet controller even with a separate HTTP key.
+  const authorityWitness = {
+    kind: "Single",
+    payload: `ed0120${Buffer.from(WALLET.publicKey).toString("hex").toUpperCase()}`,
+  };
+  await assert.rejects(
+    prepareExternalSignerTransactionPayload(client, input, { canonicalAuth }),
+    /authorityWitness/u,
+  );
+  assert.equal(calls.length, 0);
+  const aliasAuth = { ...canonicalAuth, accountId: "wallet@wonderland" };
+  const prepared = await prepareExternalSignerTransactionPayload(client, input, {
+    canonicalAuth: aliasAuth,
+    authorityWitness,
+  });
   assert.equal(calls.length, 1);
-  assert.equal(calls[0].authority, SERVICE.accountId);
-  assert.equal(calls[0].options.canonicalAuth, canonicalAuth);
+  assert.equal(calls[0].authority, WALLET.accountId);
+  assert.equal(calls[0].options.canonicalAuth, aliasAuth);
+  assert.equal(calls[0].options.authorityWitness, authorityWitness);
   assert.deepEqual(prepared.feePayment, {
     payer: "authority",
     chargeLimits: [{ kind: "nexus", assetDefinitionId: XOR, maxAmount: "0.000246914" }],
@@ -191,11 +207,12 @@ test("external-signer payloads reuse quoted charge kinds with scaled maxima", as
 
   const margin = await prepareExternalSignerTransactionPayload(client, input, {
     canonicalAuth,
+    authorityWitness,
     feeLimitMarginBps: 15_001,
   });
   assert.equal(margin.feePayment.chargeLimits[0].maxAmount, "0.000185198");
   await assert.rejects(
-    prepareExternalSignerTransactionPayload(client, input, { canonicalAuth, feeLimitMarginBps: 9_999 }),
+    prepareExternalSignerTransactionPayload(client, input, { canonicalAuth, authorityWitness, feeLimitMarginBps: 9_999 }),
     /feeLimitMarginBps/u,
   );
   await assert.rejects(

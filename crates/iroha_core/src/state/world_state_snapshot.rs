@@ -73,6 +73,12 @@ pub enum WorldStateSnapshotError {
     /// The original prepaid decoder-counter owner refused its control allocation.
     #[error("World snapshot decoder control: {0}")]
     DecodeControl(#[from] iroha_allocation::PrepaidSharedError),
+    /// The stored multisig execution terminal failed its own format checks.
+    #[error("stored multisig terminal failed to decode")]
+    MultisigTerminalDecode,
+    /// A local refusal left the terminal or its cancellation target unread.
+    #[error("World snapshot multisig terminal read: {0}")]
+    MultisigTerminalRead(#[source] norito::core::DecodeLocalRefusal),
     /// Original immutable-root metadata read refused in the canonical routing reader.
     /// No missing or malformed root is converted into this local attempt outcome.
     #[error("World snapshot root metadata read: {0}")]
@@ -112,6 +118,44 @@ impl From<String> for WorldStateSnapshotError {
 impl From<&str> for WorldStateSnapshotError {
     fn from(reason: &str) -> Self {
         Self::Invalid(reason.into())
+    }
+}
+
+/// Decode the exact storage frame without exposing the original record on failure.
+fn multisig_terminal_record(
+    bytes: &[u8],
+) -> Result<
+    iroha_executor_data_model::isi::multisig::MultisigProposalTerminalExecutionStateV1,
+    WorldStateSnapshotError,
+> {
+    norito::core::classify_decode_attempt(|| {
+        let execution =
+            norito::with_decode_limits_scope(norito::canonical_decode_limits(bytes.len()), || {
+                norito::decode_from_bytes(bytes)
+            })?;
+        norito::verify_exact_frame(&execution, bytes)?;
+        Ok(execution)
+    })
+    .map_err(|error| match error.into_local_refusal() {
+        Ok(owner) => WorldStateSnapshotError::MultisigTerminalRead(owner),
+        Err(_) => WorldStateSnapshotError::MultisigTerminalDecode,
+    })
+}
+
+/// Recognize a cancellation in a finalized proposal. Other instructions are valid
+/// here, but a local decoder refusal cannot establish that the target is absent.
+fn multisig_cancellation(
+    inner: &iroha_data_model::isi::InstructionBox,
+) -> Result<Option<iroha_executor_data_model::isi::multisig::MultisigCancel>, WorldStateSnapshotError>
+{
+    use iroha_executor_data_model::isi::multisig::MultisigInstructionBox;
+    match norito::core::classify_decode_attempt(|| MultisigInstructionBox::try_from(inner)) {
+        Ok(MultisigInstructionBox::Cancel(cancel)) => Ok(Some(cancel)),
+        Ok(_) => Ok(None),
+        Err(error) => match error.into_local_refusal() {
+            Ok(owner) => Err(WorldStateSnapshotError::MultisigTerminalRead(owner)),
+            Err(_) => Ok(None),
+        },
     }
 }
 
@@ -1212,17 +1256,12 @@ impl State {
         ) -> Result<T, String>,
     ) -> Result<T, WorldStateSnapshotError> {
         use crate::smartcontracts::isi::multisig::multisig_proposal_terminal_execution_state_key;
-        use iroha_executor_data_model::isi::multisig::{
-            MultisigInstructionBox, MultisigProposalTerminalExecutionStateV1,
-            MultisigProposalTerminalStatus,
-        };
+        use iroha_executor_data_model::isi::multisig::MultisigProposalTerminalStatus;
         if keys[0] == keys[1] {
             return Err("World snapshot target keys must differ".into());
         }
         self.with_native_world_state_snapshot_cut_v1(tip, None, budget, |snapshot, world| {
-            let _decode_scratch = budget
-                .try_reserve_bytes(512 * 1024)
-                .map_err(|error| error.to_string())?;
+            let _decode_scratch = budget.try_reserve_bytes(512 * 1024)?;
             let original =
                 |key: &iroha_model_base::state_path::StatePath| -> Result<&Vec<u8>, String> {
                     let bytes = world
@@ -1247,33 +1286,20 @@ impl State {
                 .map(|_| original(&keys[0]))
                 .transpose()?;
             let terminal = original(&keys[1])?;
-            let execution: MultisigProposalTerminalExecutionStateV1 =
-                norito::with_decode_limits_scope(
-                    norito::canonical_decode_limits(terminal.len()),
-                    || norito::decode_from_bytes(terminal),
-                )
-                .map_err(|e| e.to_string())?;
-            if norito::to_bytes(&execution).map_err(|e| e.to_string())? != *terminal {
-                return Err("multisig terminal is not canonical".into());
-            }
-            let target = if execution.terminal.status == MultisigProposalTerminalStatus::Finalized {
-                match execution.terminal.proposal.instructions.as_slice() {
-                    [inner] => match MultisigInstructionBox::try_from(inner) {
-                        Ok(MultisigInstructionBox::Cancel(cancel)) => {
-                            let key = multisig_proposal_terminal_execution_state_key(
-                                execution.terminal_entrypoint_hash,
-                                &cancel.account,
-                                &cancel.proposal_id,
-                            );
-                            if keys.contains(&key) {
-                                return Err("cancellation target equals wrapper record".into());
-                            }
-                            Some(original(&key)?)
-                        }
-                        _ => None,
-                    },
-                    _ => None,
+            let execution = multisig_terminal_record(terminal)?;
+            let target = if execution.terminal.status == MultisigProposalTerminalStatus::Finalized
+                && let [inner] = execution.terminal.proposal.instructions.as_slice()
+                && let Some(cancel) = multisig_cancellation(inner)?
+            {
+                let key = multisig_proposal_terminal_execution_state_key(
+                    execution.terminal_entrypoint_hash,
+                    &cancel.account,
+                    &cancel.proposal_id,
+                );
+                if keys.contains(&key) {
+                    return Err("cancellation target equals wrapper record".into());
                 }
+                Some(original(&key)?)
             } else {
                 None
             };

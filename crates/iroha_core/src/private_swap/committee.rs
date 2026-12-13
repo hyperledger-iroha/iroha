@@ -572,7 +572,7 @@ where
         context,
         admission,
         swap_proofs,
-        &material.sponsor,
+        material.sponsor(),
         manifest,
     )?;
     if ledger.priced_bundle(&bundle_id).is_some() {

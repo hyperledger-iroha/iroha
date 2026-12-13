@@ -18,17 +18,16 @@ const deterministicPublicKey = (seedByte) =>
 const ALICE_KEY = deterministicPublicKey(0x11);
 const BOB_KEY = deterministicPublicKey(0x22);
 const CONTROLLER_KEY = deterministicPublicKey(0x44);
-const ALICE_ID = AccountAddress.fromAccount({ algorithm: "ed25519", publicKey: ALICE_KEY }).toI105();
-const BOB_ID = AccountAddress.fromAccount({ algorithm: "ed25519", publicKey: BOB_KEY }).toI105();
 const CONTROLLER_ID = AccountAddress.fromAccount({ algorithm: "ed25519", publicKey: CONTROLLER_KEY,
 }).toI105();
 
+const multihash = (key) => `ed0120${Buffer.from(key).toString("hex").toUpperCase()}`;
 const sampleSpec = () =>
   new MultisigSpecBuilder()
-    .setQuorum(2)
+    .setThreshold(2)
     .setTransactionTtlMs(60_000)
-    .addSignatory(ALICE_ID, 1)
-    .addSignatory(BOB_ID, 1)
+    .addMember(multihash(ALICE_KEY), 1)
+    .addMember(multihash(BOB_KEY), 1)
     .build();
 
 test("multisig propose builder enforces TTL cap", () => {
@@ -85,12 +84,7 @@ test("multisig propose builder requires instructions", () => {
 });
 
 test("multisig propose builder propagates domain drift", () => {
-  const spec = new MultisigSpecBuilder()
-    .setQuorum(2)
-    .setTransactionTtlMs(60_000)
-    .addSignatory(`${ALICE_ID}@banka.dataspace`, 1)
-    .addSignatory(`${BOB_ID}@banka.dataspace`, 1)
-    .build();
+  const spec = sampleSpec();
   assert.throws(
     () =>
       buildProposeMultisigInstruction({

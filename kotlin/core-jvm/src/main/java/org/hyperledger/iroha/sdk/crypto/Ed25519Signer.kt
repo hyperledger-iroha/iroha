@@ -45,8 +45,10 @@ class Ed25519Signer(
     override fun algorithm(): String = "Ed25519"
 }
 
-private fun rawEd25519PublicKey(publicKey: PublicKey): ByteArray {
-    val encoded = publicKey.encoded
+private fun rawEd25519PublicKey(publicKey: PublicKey): ByteArray = decodeEd25519Spki(publicKey.encoded)
+
+/** Extracts the raw key from a provider's canonical Ed25519 SubjectPublicKeyInfo. */
+internal fun decodeEd25519Spki(encoded: ByteArray?): ByteArray {
     require(
         encoded != null &&
             encoded.size == ED25519_SPKI_PREFIX.size + ED25519_PUBLIC_KEY_LENGTH &&

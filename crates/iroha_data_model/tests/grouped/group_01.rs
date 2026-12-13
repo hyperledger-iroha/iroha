@@ -1,13 +1,9 @@
 //! Grouped Iroha data model integration tests.
 
-#[path = "../account_address_vectors.rs"]
-mod account_address_vectors;
 #[path = "../account_id_commitment_vectors.rs"]
 mod account_id_commitment_vectors;
 #[path = "../account_id_roundtrip.rs"]
 mod account_id_roundtrip;
-#[path = "../account_rekey_vectors.rs"]
-mod account_rekey_vectors;
 #[path = "../address_curve_registry.rs"]
 mod address_curve_registry;
 #[path = "../api_exports.rs"]

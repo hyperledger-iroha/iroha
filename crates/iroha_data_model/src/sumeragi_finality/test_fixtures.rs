@@ -975,6 +975,76 @@ mod tests {
         println!("NATIVE_CHECKPOINT_H1={}", hex::encode(first_bytes));
         println!("NATIVE_CHECKPOINT_H2={}", hex::encode(second_bytes));
     }
+
+    // The SDKs consume this exact page, including its repeated H2 anchor. These fixed
+    // test keys certify synthetic results and convey no authority over a live network.
+    fn native_checkpoint_advance_fixtures(capture: bool) {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../fixtures/sumeragi/native-finality");
+        let mut fixture = NativeFinalityFixture::new();
+        let network = fixture.network_id();
+        let checkpoint = fixture.checkpoint();
+        let original = std::fs::read(root.join("height-2-checkpoint.nrt")).unwrap();
+        assert!(checkpoint.encode_canonical().unwrap() == original);
+        let (_, anchor) = SumeragiFinalityVerifier::from_trusted_checkpoint_with_tip(
+            &checkpoint,
+            &network,
+            fixture.chain_id(),
+        )
+        .unwrap();
+        let mut proofs = vec![fixture.latest().clone()];
+        for _ in 3..=4 {
+            let block = fixture.block_with_submitted_work(fixture.next_header());
+            proofs.push(fixture.certify(block));
+        }
+        let page =
+            verify_checkpoint_page(network, &checkpoint, &proofs, 3, 16 * 1024 * 1024).unwrap();
+        assert_eq!(page.tip().height(), 4);
+        assert_eq!(page.checkpoint(), &fixture.checkpoint());
+        let advance = root.join("advance");
+        if capture {
+            std::fs::create_dir_all(&advance).unwrap();
+            println!("network={network} chain={}", fixture.chain_id());
+            println!("anchor={}", hex::encode(anchor.context_id().as_ref()));
+            println!("final={}", hex::encode(page.tip().context_id().as_ref()));
+            println!("block={}", hex::encode(page.tip().header().hash().as_ref()));
+        }
+        let check = |name: &str, bytes: &[u8]| {
+            let path = advance.join(name);
+            if capture {
+                std::fs::write(&path, bytes).unwrap();
+            }
+            assert!(
+                std::fs::read(&path).unwrap() == bytes,
+                "stale fixture {name}"
+            );
+        };
+        for proof in proofs {
+            let wire = norito::encode_canonical(&proof).unwrap();
+            assert_eq!(
+                norito::decode_canonical::<SumeragiFinalityProof>(&wire).unwrap(),
+                proof
+            );
+            check(&format!("proof-{}.nrt", proof.height()), &wire);
+        }
+        check(
+            "height-4-checkpoint.nrt",
+            &page.checkpoint().encode_canonical().unwrap(),
+        );
+    }
+
+    /// Regenerate with `cargo test --locked -p iroha_data_model --lib --features http capture_native_checkpoint_advance_fixtures -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "explicit deterministic checkpoint page capture for the SDKs"]
+    fn capture_native_checkpoint_advance_fixtures() {
+        native_checkpoint_advance_fixtures(true);
+    }
+
+    #[test]
+    fn tracked_native_checkpoint_advance_fixtures_match_the_certified_page() {
+        native_checkpoint_advance_fixtures(false);
+    }
+
     #[test]
     fn tracked_native_checkpoint_fixtures_are_the_current_exporter_output() {
         use sha2::{Digest as _, Sha256};

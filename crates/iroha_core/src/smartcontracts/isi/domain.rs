@@ -1069,7 +1069,9 @@ mod tests {
         ));
     }
     #[test]
-    fn account_controller_policy_reads_single_key_ids_and_looks_up_other_controllers() {
+    fn clear_curve_and_revealed_policy_checks_read_no_record() {
+        use crate::smartcontracts::isi::account_admission::ensure_clear_curve_admitted;
+        use iroha_data_model::{account::AccountController, isi::error::AccountAdmissionError};
         let allowed =
             iroha_data_model::crypto_admission_policy::CryptoAdmissionPolicyV1::new(vec![
                 Algorithm::Ed25519,
@@ -1077,49 +1079,40 @@ mod tests {
             .unwrap();
         let ed25519 = fixture_keypair(0x54, Algorithm::Ed25519);
         let secp256k1 = fixture_keypair(0x55, Algorithm::Secp256k1);
-        let world = World::default();
-        let view = world.view();
-        super::isi::ensure_account_controller_policy(
-            &view,
-            &AccountId::new(ed25519.public_key().clone()),
-            &allowed,
+        // A single-key ID is judged by its clear curve (`specs/account_id_commitment.md`
+        // section 7.3).
+        ensure_clear_curve_admitted(&AccountId::new(ed25519.public_key().clone()), &allowed)
+            .expect("an Ed25519 single-key ID should be accepted");
+        assert!(matches!(
+            ensure_clear_curve_admitted(&AccountId::new(secp256k1.public_key().clone()), &allowed),
+            Err(AccountAdmissionError::AlgorithmNotAllowed(
+                Algorithm::Secp256k1
+            ))
+        ));
+        // A multisig ID shows no curve: its policy is judged when a registration reveals
+        // it, for its first offending member in policy order.
+        let policy = MultisigPolicy::new(
+            1,
+            vec![
+                MultisigMember::new(ed25519.public_key().clone(), 1).expect("member"),
+                MultisigMember::new(secp256k1.public_key().clone(), 1).expect("member"),
+            ],
         )
-        .expect("an Ed25519 single-key ID should be accepted");
-        let refusal = |account: &AccountId| match super::isi::ensure_account_controller_policy(
-            &view, account, &allowed,
-        ) {
-            Err(InstructionExecutionError::InvariantViolation(message)) => message.to_string(),
+        .expect("policy");
+        assert!(matches!(
+            ensure_clear_curve_admitted(&AccountId::new_multisig(policy.clone()), &allowed),
+            Err(AccountAdmissionError::InvalidAccountController(_))
+        ));
+        match super::isi::ensure_controller_policy(&AccountController::multisig(policy), &allowed) {
+            Err(InstructionExecutionError::InvariantViolation(message)) => assert_eq!(
+                message.to_string(),
+                format!(
+                    "account controller uses signing algorithm {} which is not permitted by the committed crypto admission policy",
+                    Algorithm::Secp256k1
+                )
+            ),
             other => panic!("expected an invariant violation, got {other:?}"),
-        };
-        let not_permitted = format!(
-            "account controller uses signing algorithm {} which is not permitted by the committed crypto admission policy",
-            Algorithm::Secp256k1
-        );
-        // A single-key ID names its algorithm.
-        assert_eq!(
-            refusal(&AccountId::new(secp256k1.public_key().clone())),
-            not_permitted
-        );
-        // A multisig ID is refused for its first offending member in policy order.
-        let multisig = AccountId::new_multisig(
-            MultisigPolicy::new(
-                1,
-                vec![
-                    MultisigMember::new(ed25519.public_key().clone(), 1).expect("member"),
-                    MultisigMember::new(secp256k1.public_key().clone(), 1).expect("member"),
-                ],
-            )
-            .expect("policy"),
-        );
-        assert_eq!(refusal(&multisig), not_permitted);
-        // A wiped single-key ID names no algorithm: it falls through to its controller,
-        // which keeps the malformed-key error.
-        let mut wiped = AccountId::new(ed25519.public_key().clone());
-        wiped.zeroize_for_confidential_discard();
-        assert_eq!(
-            refusal(&wiped),
-            "account controller public key is malformed: missing public key algorithm tag"
-        );
+        }
     }
     #[test]
     fn fixture_keypair_uses_checked_seed_derivation() {
@@ -1862,6 +1855,96 @@ mod tests {
                 id: IdBox::AccountId(account_id),
             })
         );
+    }
+    /// Review F6 (`specs/account_id_commitment.md` sections 7.1 and 7.3): the controller
+    /// checks of `Register<Account>`. A multisig ID needs its controller
+    /// (`AccountControllerRequired`); a controller must bind the ID
+    /// (`AccountControllerMismatch`); an existing ID is a repetition before any controller
+    /// check; `Unregister<Account>` keeps the record, and re-registering the ID with the same
+    /// controller writes nothing new.
+    #[test]
+    fn register_account_checks_the_revealed_controller_and_unregister_keeps_the_record() {
+        use iroha_data_model::{
+            account::{AccountController, MultisigMember, MultisigPolicy, NewAccount},
+            isi::error::AccountAdmissionError,
+        };
+        let state = test_state();
+        let authority = (*ALICE_ID).clone();
+        let header = BlockHeader::new(nonzero!(1_u64), None, None, 0, 0);
+        let mut block = state.block(header);
+        let mut tx = block.transaction();
+        let members = [checked_keypair(), checked_keypair()];
+        let controller = AccountController::multisig(
+            MultisigPolicy::new(
+                1,
+                members
+                    .iter()
+                    .map(|key| MultisigMember::new(key.public_key().clone(), 1).expect("member"))
+                    .collect(),
+            )
+            .expect("policy"),
+        );
+        let multisig = controller.account_id().expect("fixture controller commits");
+        let admission = |error: InstructionExecutionError| match error {
+            InstructionExecutionError::AccountAdmission(error) => error,
+            other => panic!("expected an admission refusal, got {other:?}"),
+        };
+        // A multisig ID without its controller.
+        let required = Register::account(Account::new(multisig.clone()))
+            .execute(&authority, &mut tx)
+            .expect_err("a multisig registration reveals its controller");
+        assert_eq!(
+            admission(required),
+            AccountAdmissionError::AccountControllerRequired
+        );
+        // A controller that binds another ID.
+        let single = AccountId::new(members[0].public_key().clone());
+        let mismatch = Register::account(
+            Account::new(single.clone()).with_controller(Some(controller.clone())),
+        )
+        .execute(&authority, &mut tx)
+        .expect_err("the controller binds another ID");
+        assert_eq!(
+            admission(mismatch),
+            AccountAdmissionError::AccountControllerMismatch
+        );
+        assert!(tx.world.account(&single).is_err());
+        assert!(tx.world.account_controller(&single).is_none());
+        // Registered with its controller, the ID is a repetition before any controller check,
+        // even with a controller that binds another ID.
+        Register::account(
+            NewAccount::with_revealed_controller(controller.clone())
+                .expect("fixture controller commits"),
+        )
+        .execute(&authority, &mut tx)
+        .expect("register the multisig account");
+        assert_eq!(tx.world.account_controller(&multisig), Some(&controller));
+        let other = AccountController::single(members[1].public_key().clone());
+        let duplicate =
+            Register::account(Account::new(multisig.clone()).with_controller(Some(other)))
+                .execute(&authority, &mut tx)
+                .expect_err("the ID is registered");
+        assert_eq!(
+            duplicate,
+            InstructionExecutionError::Repetition(RepetitionError {
+                instruction: InstructionType::Register,
+                id: IdBox::AccountId(multisig.clone()),
+            })
+        );
+        // Unregister keeps the record; re-registration finds it equal.
+        Unregister::account(multisig.clone())
+            .execute(&authority, &mut tx)
+            .expect("unregister");
+        assert!(tx.world.account(&multisig).is_err());
+        assert_eq!(tx.world.account_controller(&multisig), Some(&controller));
+        Register::account(
+            NewAccount::with_revealed_controller(controller.clone())
+                .expect("fixture controller commits"),
+        )
+        .execute(&authority, &mut tx)
+        .expect("re-register with the same controller");
+        assert!(tx.world.account(&multisig).is_ok());
+        assert_eq!(tx.world.account_controller(&multisig), Some(&controller));
     }
     #[test]
     fn register_account_with_label_still_emits_direct_created_event() {
@@ -2972,15 +3055,19 @@ mod tests {
         let member_b = MultisigMember::new(checked_keypair().public_key().clone(), 1)
             .expect("multisig member");
         let policy = MultisigPolicy::new(2, vec![member_a, member_b]).expect("multisig policy");
-        let account_id = AccountId::new_multisig(policy);
+        let account_id = AccountId::new_multisig(policy.clone());
         let account_label = alias_in_domain(&domain_id, "cbdc".parse::<Name>().unwrap());
         let header = BlockHeader::new(nonzero!(1_u64), None, None, 0, 0);
         let mut block = state.block(header);
         let mut tx = block.transaction();
         seed_domainful_alias_manage_permissions(&mut tx, &authority, &domain_id);
-        Register::account(Account::new(account_id.clone()))
-            .execute(&authority, &mut tx)
-            .expect("register unlabeled multisig account");
+        // A multisig registration reveals its policy (`specs/account_id_commitment.md`
+        // section 7.3).
+        Register::account(Account::new(account_id.clone()).with_controller(Some(
+            iroha_data_model::account::AccountController::multisig(policy),
+        )))
+        .execute(&authority, &mut tx)
+        .expect("register unlabeled multisig account");
         seed_account_alias_lease(&mut tx, &account_id, &account_label);
         CasTestPrimaryAccountAlias {
             account: account_id.clone(),
@@ -3002,10 +3089,6 @@ mod tests {
         assert_eq!(
             rekey_record.active_account_id, account_id,
             "rekey record should point at the multisig account"
-        );
-        assert!(
-            rekey_record.active_signatory.is_none(),
-            "multisig rekey records should not invent a single-key signatory"
         );
         assert_eq!(
             tx.world
@@ -3138,11 +3221,6 @@ mod tests {
         );
         assert!(rekey_record.previous_account_ids.is_empty());
         assert!(rekey_record.transition_provenance.is_empty());
-        assert_eq!(
-            rekey_record.active_signatory,
-            Some(first_keypair.public_key().clone()),
-            "rekey record must retain the existing controller"
-        );
     }
     #[test]
     fn set_account_label_rejects_global_registrar_repointing_existing_alias() {
@@ -3226,16 +3304,20 @@ mod tests {
         let member_b = MultisigMember::new(checked_keypair().public_key().clone(), 1)
             .expect("multisig member");
         let policy = MultisigPolicy::new(2, vec![member_a, member_b]).expect("multisig policy");
-        let account_id = AccountId::new_multisig(policy);
+        let account_id = AccountId::new_multisig(policy.clone());
         let banking_label = alias_in_domain(&domain_id, "banking".parse::<Name>().unwrap());
         let issuance_label = alias_in_domain(&domain_id, "issuance".parse::<Name>().unwrap());
         let header = BlockHeader::new(nonzero!(1_u64), None, None, 0, 0);
         let mut block = state.block(header);
         let mut tx = block.transaction();
         seed_domainful_alias_manage_permissions(&mut tx, &authority, &domain_id);
-        Register::account(Account::new(account_id.clone()))
-            .execute(&authority, &mut tx)
-            .expect("register unlabeled multisig account");
+        // A multisig registration reveals its policy (`specs/account_id_commitment.md`
+        // section 7.3).
+        Register::account(Account::new(account_id.clone()).with_controller(Some(
+            iroha_data_model::account::AccountController::multisig(policy),
+        )))
+        .execute(&authority, &mut tx)
+        .expect("register unlabeled multisig account");
         seed_account_alias_lease(&mut tx, &account_id, &banking_label);
         seed_account_alias_lease(&mut tx, &account_id, &issuance_label);
         EnsureTestAccountAliasBinding {
@@ -3271,10 +3353,6 @@ mod tests {
             banking_record.active_account_id, account_id,
             "banking rekey record should resolve to the multisig account"
         );
-        assert!(
-            banking_record.active_signatory.is_none(),
-            "multisig alias records should not expose a single-key signatory"
-        );
         let issuance_record = tx
             .world
             .account_rekey_records
@@ -3283,10 +3361,6 @@ mod tests {
         assert_eq!(
             issuance_record.active_account_id, account_id,
             "issuance rekey record should resolve to the multisig account"
-        );
-        assert!(
-            issuance_record.active_signatory.is_none(),
-            "multisig alias records should not expose a single-key signatory"
         );
         assert!(
             tx.world
@@ -3926,6 +4000,7 @@ mod tests {
         let opaque = OpaqueAccountId::from_hash(Hash::new("opaque::missing-uaid"));
         let new_account = NewAccount {
             id: account_id,
+            controller: None,
             metadata: Metadata::default(),
             label: None,
             uaid: None,
@@ -3954,6 +4029,7 @@ mod tests {
         let opaque = OpaqueAccountId::from_hash(Hash::new("opaque::dupe"));
         let new_account = NewAccount {
             id: account_id,
+            controller: None,
             metadata: Metadata::default(),
             label: None,
             uaid: Some(uaid),
@@ -3987,6 +4063,7 @@ mod tests {
             label: None,
             uaid: Some(first_uaid),
             opaque_ids: vec![opaque],
+            controller: None,
         };
         let second_account = NewAccount {
             id: second_id.clone(),
@@ -3994,6 +4071,7 @@ mod tests {
             label: None,
             uaid: Some(second_uaid),
             opaque_ids: vec![opaque],
+            controller: None,
         };
         let header = BlockHeader::new(nonzero!(1_u64), None, None, 0, 0);
         let mut block = state.block(header);
@@ -4034,10 +4112,16 @@ mod tests {
         let err = Register::account(new_account)
             .execute(&authority, &mut tx)
             .expect_err("registration with disallowed algorithm must fail");
-        let err_string = err.to_string();
         assert!(
-            err_string.contains("committed crypto admission policy"),
-            "error should reference committed algorithm policy: {err_string}"
+            matches!(
+                err,
+                InstructionExecutionError::AccountAdmission(
+                    iroha_data_model::isi::error::AccountAdmissionError::AlgorithmNotAllowed(
+                        Algorithm::Secp256k1
+                    )
+                )
+            ),
+            "the clear-curve check refuses the algorithm: {err:?}"
         );
     }
     #[cfg(feature = "bls")]
@@ -4058,9 +4142,15 @@ mod tests {
             .execute(&authority, &mut tx)
             .expect_err("a consensus algorithm does not exempt an ordinary controller");
         assert!(
-            error
-                .to_string()
-                .contains("committed crypto admission policy")
+            matches!(
+                error,
+                InstructionExecutionError::AccountAdmission(
+                    iroha_data_model::isi::error::AccountAdmissionError::AlgorithmNotAllowed(
+                        Algorithm::BlsNormal
+                    )
+                )
+            ),
+            "the clear-curve check refuses the algorithm: {error:?}"
         );
         assert!(tx.world.account(&account_id).is_err());
         drop(tx);
@@ -4127,9 +4217,15 @@ mod tests {
                     .execute(&ALICE_ID, &mut tx)
                     .unwrap_err();
                 assert!(
-                    error
-                        .to_string()
-                        .contains("committed crypto admission policy")
+                    matches!(
+                        error,
+                        InstructionExecutionError::AccountAdmission(
+                            iroha_data_model::isi::error::AccountAdmissionError::AlgorithmNotAllowed(
+                                Algorithm::Secp256k1
+                            )
+                        )
+                    ),
+                    "the clear-curve check refuses the algorithm: {error:?}"
                 );
                 assert!(tx.world.account(&account_id).is_err());
                 tx.apply();
@@ -4148,9 +4244,15 @@ mod tests {
                 .execute(&ALICE_ID, &mut sibling)
                 .unwrap_err();
             assert!(
-                error
-                    .to_string()
-                    .contains("committed crypto admission policy")
+                matches!(
+                    error,
+                    InstructionExecutionError::AccountAdmission(
+                        iroha_data_model::isi::error::AccountAdmissionError::AlgorithmNotAllowed(
+                            Algorithm::Secp256k1
+                        )
+                    )
+                ),
+                "the clear-curve check refuses the algorithm: {error:?}"
             );
             assert!(sibling.world.account(&account_id).is_err());
         }

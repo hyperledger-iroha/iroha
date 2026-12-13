@@ -151,9 +151,9 @@ public final class FeeQuoteResponse {
   static boolean sameFeeQuoteAccountIdentity(final String left, final String right) {
     try {
       final byte[] leftBytes =
-          AccountAddress.parseEncodedIgnoringCurveSupport(left, null).canonicalBytes();
+          AccountAddress.parseEncoded(left, null).canonicalBytes();
       final byte[] rightBytes =
-          AccountAddress.parseEncodedIgnoringCurveSupport(right, null).canonicalBytes();
+          AccountAddress.parseEncoded(right, null).canonicalBytes();
       return Arrays.equals(leftBytes, rightBytes);
     } catch (final AccountAddress.AccountAddressException error) {
       throw new IllegalArgumentException(

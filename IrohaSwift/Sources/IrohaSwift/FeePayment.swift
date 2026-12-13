@@ -1045,7 +1045,7 @@ private func encodeSponsor(
 private func encodeProgramId(_ value: FeeSponsorProgramId, layout: NoritoWireLayout) throws -> Data {
     let address = try canonicalFeeSponsorAddress(value.sponsor)
     var writer = NoritoLayoutWriter(layout: layout)
-    writer.writeField(try AccountIdCodec.encode(address, layout: layout))
+    writer.writeField(AccountIdCodec.encode(address, layout: layout))
     writer.writeField(NoritoLayoutCodec.encodeString(value.name, layout: layout))
     return writer.data
 }
@@ -1060,7 +1060,7 @@ private func canonicalFeeSponsorAddress(_ value: String) throws -> AccountAddres
     }
     do {
         let prefix = try AccountAddress.inspectI105NetworkPrefix(value).chainDiscriminant
-        let address = try AccountAddress.parseCanonicalI105(value, expectedPrefix: prefix)
+        let address = try AccountAddress.fromI105(value, expectedPrefix: prefix)
         guard try address.toI105(networkPrefix: prefix) == value else {
             throw FeePaymentIntentError.invalidSponsorAccount(value)
         }

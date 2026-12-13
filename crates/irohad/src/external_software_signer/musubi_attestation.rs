@@ -3,7 +3,9 @@
 //! The daemon accepts only fresh opaque verifier requests. The isolated service
 //! independently checks the complete public subject before signing its typed hash.
 //! No transaction, publication listener, or offline rollback guarantee is added.
-use super::musubi_subject::{member_weight, subject, validated_signing_message};
+use super::musubi_subject::{
+    MusubiSubjectV1, approval_threshold, member_weight, subject, validated_signing_message,
+};
 use super::{
     adapter::{ExternalSoftwareSignerAdapterErrorV1, map_client_error},
     protocol::{SignerRoleV1, SoftwareSignerPublicBindingV1, digest_parts},
@@ -12,7 +14,7 @@ use super::{
 };
 use iroha_crypto::{Signature, SignatureOf};
 use iroha_data_model::{
-    account::{AccountClass, AccountId},
+    account::{AccountId, MultisigPolicy},
     musubi::{
         MUSUBI_MAX_PUBLICATION_ATTESTATION_APPROVALS_V1,
         MusubiProviderBundleVerificationApprovalV1, MusubiProviderBundleVerificationAttestationV1,
@@ -23,7 +25,6 @@ use iroha_data_model::{
 use sorafs_node::{
     MusubiProviderAttestationSignerErrorV1, MusubiProviderAttestationSignerQualificationV1,
     MusubiProviderAttestationSignerV1, ProviderIngestMusubiAttestationApprovalRequestV1,
-    musubi_provider_attestation_controller_policy_digest_v1,
 };
 use std::sync::{
     Arc,
@@ -40,6 +41,9 @@ use std::sync::{
 pub struct ExternalSoftwareSignerMusubiProviderAttestationAdapterV1 {
     handle: String,
     qualification: MusubiProviderAttestationSignerQualificationV1,
+    /// The bound completion signer's multisig policy, carried by each attestation;
+    /// `None` for a single-key signer.
+    signer_policy: Option<Arc<MultisigPolicy>>,
     clients: Arc<Vec<SoftwareSignerClientV1>>,
     admission: Arc<tokio::sync::Semaphore>,
     eligible: Arc<AtomicBool>,
@@ -115,7 +119,14 @@ impl ExternalSoftwareSignerMusubiProviderAttestationAdapterV1 {
             return Err(invalid());
         }
         let first = &bindings[0];
-        let (_, signer, policy) = subject(&first.purpose_binding).map_err(|()| invalid())?;
+        // The purpose binding's controllers are decoded and bound to their accounts here, before
+        // any endpoint probe; every weight and the threshold below come from the bound controller.
+        let MusubiSubjectV1 {
+            signer,
+            signer_controller,
+            policy,
+            ..
+        } = subject(&first.purpose_binding).map_err(|()| invalid())?;
         let mut weight = 0u32;
         for (client, binding) in clients.iter().zip(&bindings) {
             if binding.role != SignerRoleV1::MusubiProviderAttestation
@@ -124,7 +135,9 @@ impl ExternalSoftwareSignerMusubiProviderAttestationAdapterV1 {
                 return Err(invalid());
             }
             weight = weight
-                .checked_add(member_weight(&signer, &binding.public_key).ok_or_else(invalid)?)
+                .checked_add(
+                    member_weight(&signer_controller, &binding.public_key).ok_or_else(invalid)?,
+                )
                 .ok_or_else(invalid)?;
             let before = client.qualify().map_err(map_client_error)?;
             let after = client.qualify().map_err(map_client_error)?;
@@ -133,34 +146,20 @@ impl ExternalSoftwareSignerMusubiProviderAttestationAdapterV1 {
                 return Err(ExternalSoftwareSignerAdapterErrorV1::QualificationChanged);
             }
         }
-        let required = match signer.class() {
-            AccountClass::SingleKey => 1,
-            // TODO(account-id cutover): the threshold comes from the purpose
-            // binding's `completion_signer_controller` field, bound with
-            // `bind_signer_policy`; until then the account ID embeds it.
-            AccountClass::Multisig => signer
-                .multisig_policy()
-                .map(|policy| u32::from(policy.threshold()))
-                .ok_or_else(invalid)?,
-            // `member_weight` gives a protocol account no approval weight.
-            AccountClass::Protocol => return Err(invalid()),
-        };
-        if weight < required {
+        if weight < approval_threshold(&signer_controller) {
             return Err(invalid());
         }
-        let controller_digest = musubi_provider_attestation_controller_policy_digest_v1(&signer)
-            .map_err(|_| invalid())?;
         let qualification = MusubiProviderAttestationSignerQualificationV1::new(
             revision,
             expected_policy_digest,
             policy,
             signer,
-            controller_digest,
         );
         qualification.validate().map_err(|_| invalid())?;
         Ok(Self {
             handle,
             qualification,
+            signer_policy: signer_controller.multisig_policy().cloned().map(Arc::new),
             clients: Arc::new(clients),
             admission: Arc::new(tokio::sync::Semaphore::new(1)),
             eligible: Arc::new(AtomicBool::new(true)),
@@ -178,6 +177,7 @@ impl ExternalSoftwareSignerMusubiProviderAttestationAdapterV1 {
             .map_err(|_| MusubiProviderAttestationSignerErrorV1::Unavailable)?;
         let clients = Arc::clone(&self.clients);
         let eligible = Arc::clone(&self.eligible);
+        let signer_policy = self.signer_policy.clone();
         approve_payload_recoverably(move || {
             // Keep admission through cancellation until the actual bounded socket operations end.
             let _permit = permit;
@@ -227,7 +227,11 @@ impl ExternalSoftwareSignerMusubiProviderAttestationAdapterV1 {
                     return Err(MusubiProviderAttestationSignerErrorV1::Rejected);
                 }
             }
-            let attestation = MusubiProviderBundleVerificationAttestationV1 { payload, approvals };
+            let attestation = MusubiProviderBundleVerificationAttestationV1::new(
+                payload,
+                approvals,
+                signer_policy.as_deref().cloned(),
+            );
             attestation
                 .verify(&attestation.payload.binding)
                 .map_err(|_| MusubiProviderAttestationSignerErrorV1::Rejected)?;

@@ -386,8 +386,13 @@ pub fn hash_constraints_current(constraints: &Constraints) -> [u8; 32] {
 }
 /// Build the canonical approval preimage for wallet signature.
 ///
-/// The preimage binds the exact deployment, all application constraints, and
-/// the relay authorization established when the one-shot session was created.
+/// The preimage binds the exact deployment, all application constraints, the
+/// relay authorization established when the one-shot session was created, and
+/// the account's public key as its canonical Norito frame
+/// (`norito::encode_canonical`, 114 bytes for an Ed25519 key), tagged
+/// `account_public_key` right after `account_id`. The frame is re-encoded from
+/// the decoded key, never copied from the Approve control field, whose
+/// zero-flag bytes differ (`specs/account_id_commitment.md` section 6.4).
 #[must_use]
 #[expect(
     clippy::too_many_arguments,
@@ -399,11 +404,46 @@ pub fn build_approve_preimage(
     app_pk: &AppPublicKey,
     wallet_ct: &WalletCiphertext,
     account_id: &str,
+    account_public_key: &PublicKey,
     perms: Option<&PermissionsV1>,
     proof: Option<&SignInProofV1>,
     relay_auth: &[u8; 32],
 ) -> Vec<u8> {
-    let mut out = Vec::with_capacity(app_pk.len() + wallet_ct.len() + 256 + account_id.len());
+    // A decoded `PublicKey` is structurally valid, so its canonical frame
+    // fails only under an encode resource budget, which no Connect caller
+    // enters. The verifier encodes the frame itself and maps that failure.
+    let key_frame = norito::encode_canonical(account_public_key)
+        .expect("a decoded public key always has a canonical Norito frame");
+    approve_preimage_with_key_frame(
+        constraints,
+        sid,
+        app_pk,
+        wallet_ct,
+        account_id,
+        &key_frame,
+        perms,
+        proof,
+        relay_auth,
+    )
+}
+#[expect(
+    clippy::too_many_arguments,
+    reason = "every signature-bound Connect V1 field stays explicit"
+)]
+fn approve_preimage_with_key_frame(
+    constraints: &Constraints,
+    sid: &[u8; 32],
+    app_pk: &AppPublicKey,
+    wallet_ct: &WalletCiphertext,
+    account_id: &str,
+    account_public_key_frame: &[u8],
+    perms: Option<&PermissionsV1>,
+    proof: Option<&SignInProofV1>,
+    relay_auth: &[u8; 32],
+) -> Vec<u8> {
+    let mut out = Vec::with_capacity(
+        app_pk.len() + wallet_ct.len() + 256 + account_id.len() + account_public_key_frame.len(),
+    );
     push_tagged(&mut out, b"domain", b"iroha-connect|approve|v1");
     push_tagged(&mut out, b"kem", b"ml-kem-768");
     push_tagged(&mut out, b"network_id", constraints.network_id.as_bytes());
@@ -416,6 +456,7 @@ pub fn build_approve_preimage(
     push_tagged(&mut out, b"app_pk", app_pk);
     push_tagged(&mut out, b"wallet_ct", wallet_ct);
     push_tagged(&mut out, b"account_id", account_id.as_bytes());
+    push_tagged(&mut out, b"account_public_key", account_public_key_frame);
     if let Some(p) = perms {
         push_tagged(&mut out, b"permissions", &hash_permissions_current(p));
     }
@@ -427,16 +468,25 @@ pub fn build_approve_preimage(
 }
 /// Verify a wallet's approval signature against the canonical session preimage.
 ///
+/// `account_public_key` is the Approve frame's decoded, canonical key. The
+/// checks run in the order of `specs/account_id_commitment.md` section 6.4:
+/// the application key and the wallet ciphertext; the signature algorithm
+/// against the key's; `AccountId::new(account_public_key)` against
+/// `account_id`; only then the signature over the preimage. The caller has
+/// already refused an account literal that does not parse or is not single key.
+///
 /// # Errors
 ///
-/// Returns a stable error when the redundant signature algorithm disagrees
-/// with the account key or when cryptographic verification fails.
+/// `connect_app_public_key_invalid`, `connect_wallet_ciphertext_invalid`,
+/// `connect_wallet_account_key_invalid`,
+/// `connect_wallet_signature_algorithm_mismatch`,
+/// `connect_wallet_account_key_mismatch` or `connect_wallet_signature_invalid`.
 #[expect(
     clippy::too_many_arguments,
-    reason = "the public verifier mirrors all signature-bound Connect V1 fields plus the signatory and signature; grouping them would break SDK callers"
+    reason = "the public verifier mirrors all signature-bound Connect V1 fields plus the account key and signature; grouping them would break SDK callers"
 )]
 pub fn verify_wallet_approval_signature(
-    account_signatory: &PublicKey,
+    account_public_key: &PublicKey,
     constraints: &Constraints,
     sid: &[u8; 32],
     app_pk: &AppPublicKey,
@@ -450,29 +500,32 @@ pub fn verify_wallet_approval_signature(
     validate_app_public_key(app_pk).map_err(|_| "connect_app_public_key_invalid")?;
     KEM.validate_ciphertext(wallet_ct)
         .map_err(|_| "connect_wallet_ciphertext_invalid")?;
-    if account_signatory
+    if account_public_key
         .try_algorithm()
         .map_err(|_| "connect_wallet_account_key_invalid")?
         != signature.algorithm
     {
         return Err("connect_wallet_signature_algorithm_mismatch");
     }
-    if AccountId::new(account_signatory.clone()).to_string() != account_id {
+    if AccountId::new(account_public_key.clone()).to_string() != account_id {
         return Err("connect_wallet_account_key_mismatch");
     }
-    let preimage = build_approve_preimage(
+    let key_frame = norito::encode_canonical(account_public_key)
+        .map_err(|_| "connect_wallet_account_key_invalid")?;
+    let preimage = approve_preimage_with_key_frame(
         constraints,
         sid,
         app_pk,
         wallet_ct,
         account_id,
+        &key_frame,
         perms,
         proof,
         relay_auth,
     );
     signature
         .signature
-        .verify(account_signatory, &preimage)
+        .verify(account_public_key, &preimage)
         .map_err(|_| "connect_wallet_signature_invalid")
 }
 /// The off-chain signing context of a Connect `SignRequestRaw` for `domain_tag`.
@@ -1113,12 +1166,18 @@ mod approve_preimage_tests {
             .get("account_id")
             .and_then(norito::json::Value::as_str)
             .expect("account_id");
+        let key_pair = KeyPair::try_from_seed(
+            decode(approval, "account_private_key_seed_hex"),
+            Algorithm::MlDsa,
+        )
+        .expect("fixture approval keypair");
         let preimage = build_approve_preimage(
             &constraints,
             &sid,
             &app_pk,
             &wallet_ct,
             account_id,
+            key_pair.public_key(),
             None,
             None,
             &relay_auth,
@@ -1130,11 +1189,6 @@ mod approve_preimage_tests {
                 .and_then(norito::json::Value::as_str)
                 .expect("approve_preimage_hex")
         );
-        let key_pair = KeyPair::try_from_seed(
-            decode(approval, "account_private_key_seed_hex"),
-            Algorithm::MlDsa,
-        )
-        .expect("fixture approval keypair");
         assert_eq!(
             hex::encode(key_pair.public_key().to_bytes().1),
             approval
@@ -1178,8 +1232,17 @@ mod approve_preimage_tests {
         for &algorithm in Algorithm::ALL {
             let key = KeyPair::try_from_seed(vec![7; 32], algorithm).expect("account key");
             let account = AccountId::new(key.public_key().clone()).to_string();
-            let preimage =
-                build_approve_preimage(&constraints, &sid, &app, &ct, &account, None, None, &relay);
+            let preimage = build_approve_preimage(
+                &constraints,
+                &sid,
+                &app,
+                &ct,
+                &account,
+                key.public_key(),
+                None,
+                None,
+                &relay,
+            );
             let signed =
                 Signature::try_new(key.private_key(), &preimage).expect("approval signature");
             let signature =
@@ -1229,6 +1292,7 @@ mod approve_preimage_tests {
             &app,
             &wal,
             &acc,
+            key_pair.public_key(),
             Some(&perms),
             Some(&proof),
             &relay,
@@ -1325,6 +1389,228 @@ mod approve_preimage_tests {
         assert!(img.windows(wal.len()).any(|w| w == wal));
         assert!(img.windows(32).any(|w| w == relay));
         assert!(std::str::from_utf8(&img).is_err(), "binary tail included");
+    }
+    /// Inputs of one approval, signed by `signer` over the preimage that
+    /// carries `presented` as the account key.
+    struct ApprovalCase {
+        constraints: Constraints,
+        sid: [u8; 32],
+        app: AppPublicKey,
+        wallet_ct: WalletCiphertext,
+        relay: [u8; 32],
+    }
+    impl ApprovalCase {
+        fn new() -> Self {
+            Self {
+                constraints: Constraints {
+                    network_id: network_id(b"connect-approval-key-binding"),
+                },
+                sid: [0x31; 32],
+                app: [0x32; 1184],
+                wallet_ct: [0x33; 1088],
+                relay: [0x34; 32],
+            }
+        }
+        fn preimage(&self, account_id: &str, presented: &PublicKey) -> Vec<u8> {
+            build_approve_preimage(
+                &self.constraints,
+                &self.sid,
+                &self.app,
+                &self.wallet_ct,
+                account_id,
+                presented,
+                None,
+                None,
+                &self.relay,
+            )
+        }
+        fn sign(
+            &self,
+            account_id: &str,
+            presented: &PublicKey,
+            signer: &KeyPair,
+        ) -> WalletSignatureV1 {
+            let signed =
+                Signature::try_new(signer.private_key(), &self.preimage(account_id, presented))
+                    .expect("approval signature");
+            WalletSignatureV1::from_algorithm_bytes(
+                signer.public_key().try_algorithm().expect("algorithm"),
+                signed.payload(),
+            )
+            .expect("canonical wallet signature")
+        }
+        fn verify(
+            &self,
+            presented: &PublicKey,
+            account_id: &str,
+            signature: &WalletSignatureV1,
+        ) -> Result<(), &'static str> {
+            verify_wallet_approval_signature(
+                presented,
+                &self.constraints,
+                &self.sid,
+                &self.app,
+                &self.wallet_ct,
+                account_id,
+                None,
+                None,
+                &self.relay,
+                signature,
+            )
+        }
+    }
+    /// The tagged `account_public_key` value inside a preimage.
+    fn tagged_value<'a>(preimage: &'a [u8], tag: &[u8]) -> Option<&'a [u8]> {
+        let mut offset = 0;
+        while offset < preimage.len() {
+            let tag_len = usize::from(u16::from_le_bytes(
+                preimage[offset..offset + 2].try_into().ok()?,
+            ));
+            let found = &preimage[offset + 2..offset + 2 + tag_len];
+            offset += 2 + tag_len;
+            let value_len = usize::try_from(u64::from_le_bytes(
+                preimage[offset..offset + 8].try_into().ok()?,
+            ))
+            .ok()?;
+            let value = &preimage[offset + 8..offset + 8 + value_len];
+            offset += 8 + value_len;
+            if found == tag {
+                return Some(value);
+            }
+        }
+        None
+    }
+    /// The tags of a preimage, in order.
+    fn tags(preimage: &[u8]) -> Vec<Vec<u8>> {
+        let mut offset = 0;
+        let mut out = Vec::new();
+        while offset < preimage.len() {
+            let tag_len = usize::from(u16::from_le_bytes(
+                preimage[offset..offset + 2].try_into().unwrap(),
+            ));
+            out.push(preimage[offset + 2..offset + 2 + tag_len].to_vec());
+            offset += 2 + tag_len;
+            let value_len = usize::try_from(u64::from_le_bytes(
+                preimage[offset..offset + 8].try_into().unwrap(),
+            ))
+            .unwrap();
+            offset += 8 + value_len;
+        }
+        out
+    }
+    #[test]
+    fn approval_preimage_carries_the_canonical_key_frame_after_the_account_id() {
+        let case = ApprovalCase::new();
+        let key = KeyPair::try_from_seed(vec![0x41; 32], Algorithm::Ed25519).expect("key");
+        let account = AccountId::new(key.public_key().clone()).to_string();
+        let preimage = case.preimage(&account, key.public_key());
+        let tag_order = tags(&preimage);
+        let account_tag = tag_order
+            .iter()
+            .position(|tag| tag == b"account_id")
+            .expect("account_id tag");
+        assert_eq!(tag_order[account_tag + 1], b"account_public_key".to_vec());
+        let frame = tagged_value(&preimage, b"account_public_key").expect("key tag");
+        assert_eq!(frame, norito::encode_canonical(key.public_key()).unwrap());
+        // The 40-byte header, the 8-byte element count and 33 one-byte
+        // elements behind one-byte prefixes (section 2.3).
+        assert_eq!(frame.len(), 114);
+        assert_eq!(frame.len(), 40 + 8 + 2 * 33);
+        assert_eq!(
+            norito::decode_canonical::<PublicKey>(frame).expect("frame decodes"),
+            *key.public_key()
+        );
+        // The Approve control field's zero-flag bytes never enter the preimage.
+        let control_field = crate::connect::approve_key_field_for_tests(key.public_key());
+        assert_eq!(control_field.len(), 305);
+        assert!(
+            !preimage
+                .windows(control_field.len())
+                .any(|window| window == control_field.as_slice()),
+            "the preimage carries the frame, not the control bytes"
+        );
+    }
+    #[test]
+    fn approval_key_that_does_not_bind_the_account_is_refused_before_the_signature() {
+        let case = ApprovalCase::new();
+        let wallet = KeyPair::try_from_seed(vec![0x51; 32], Algorithm::Ed25519).expect("wallet");
+        let other = KeyPair::try_from_seed(vec![0x52; 32], Algorithm::Ed25519).expect("other");
+        let account = AccountId::new(wallet.public_key().clone()).to_string();
+        // Positive control: the account's key, signed by it, verifies.
+        let signature = case.sign(&account, wallet.public_key(), &wallet);
+        assert_eq!(
+            case.verify(wallet.public_key(), &account, &signature),
+            Ok(())
+        );
+        // The other key with a signature it really made over the preimage
+        // that names it: valid cryptographically, refused by the binding.
+        let other_signature = case.sign(&account, other.public_key(), &other);
+        assert_eq!(
+            case.verify(other.public_key(), &account, &other_signature),
+            Err("connect_wallet_account_key_mismatch")
+        );
+        // The binding is decided before any signature work: a signature that
+        // would fail verification still reports the binding.
+        let garbage = WalletSignatureV1::new(
+            Algorithm::Ed25519,
+            Signature::try_new(wallet.private_key(), b"not the approval preimage")
+                .expect("signature over another message"),
+        );
+        assert_eq!(
+            case.verify(other.public_key(), &account, &garbage),
+            Err("connect_wallet_account_key_mismatch")
+        );
+        assert_eq!(
+            case.verify(wallet.public_key(), &account, &garbage),
+            Err("connect_wallet_signature_invalid"),
+            "with a binding key the same signature reaches verification"
+        );
+    }
+    #[test]
+    fn approval_key_of_another_algorithm_is_refused_before_the_binding() {
+        let case = ApprovalCase::new();
+        let wallet = KeyPair::try_from_seed(vec![0x61; 32], Algorithm::Ed25519).expect("wallet");
+        let ml_dsa = KeyPair::try_from_seed(vec![0x62; 32], Algorithm::MlDsa).expect("ml-dsa");
+        let account = AccountId::new(wallet.public_key().clone()).to_string();
+        let signature = case.sign(&account, wallet.public_key(), &wallet);
+        // An ML-DSA-65 key under an Ed25519 signature: the algorithm check
+        // fires first, although the key does not bind the account either.
+        assert_eq!(
+            case.verify(ml_dsa.public_key(), &account, &signature),
+            Err("connect_wallet_signature_algorithm_mismatch")
+        );
+        // The account's own key with a signature labelled for another
+        // algorithm.
+        let relabelled = WalletSignatureV1::new(Algorithm::MlDsa, signature.signature.clone());
+        assert_eq!(
+            case.verify(wallet.public_key(), &account, &relabelled),
+            Err("connect_wallet_signature_algorithm_mismatch")
+        );
+    }
+    #[test]
+    fn ml_dsa_approvals_round_trip_with_exact_key_frame_lengths() {
+        let case = ApprovalCase::new();
+        for (algorithm, key_bytes, frame_len, control_len) in [
+            (Algorithm::MlDsa, 1_952, 3_954, 17_585),
+            (Algorithm::MlDsa87, 2_592, 5_234, 23_345),
+        ] {
+            let key = KeyPair::try_from_seed(vec![0x71; 32], algorithm).expect("ML-DSA key");
+            assert_eq!(key.public_key().to_bytes().1.len(), key_bytes);
+            let account = AccountId::new(key.public_key().clone()).to_string();
+            let preimage = case.preimage(&account, key.public_key());
+            let frame = tagged_value(&preimage, b"account_public_key").expect("key tag");
+            assert_eq!(frame.len(), frame_len, "{algorithm} key frame");
+            assert_eq!(frame.len(), 40 + 8 + 2 * (1 + key_bytes));
+            let control_field = crate::connect::approve_key_field_for_tests(key.public_key());
+            assert_eq!(
+                control_field.len(),
+                control_len,
+                "{algorithm} control field"
+            );
+            assert_eq!(control_field.len(), 8 + 9 * (1 + key_bytes));
+            let signature = case.sign(&account, key.public_key(), &key);
+            assert_eq!(case.verify(key.public_key(), &account, &signature), Ok(()));
+        }
     }
     #[test]
     fn session_id_rejects_same_label_different_genesis() {

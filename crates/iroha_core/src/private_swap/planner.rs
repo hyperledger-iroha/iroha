@@ -729,10 +729,7 @@ pub(crate) fn check_priced_manifest_gates_v1<'ledger, P: PrivateSwapProofSystemV
     if material.network_id != context.network_id {
         return Err(PrivateSwapLedgerErrorV1::Network);
     }
-    if &material.sponsor != sponsor
-        || iroha_data_model::privacy::validate_private_settlement_sponsor_v1(&material.sponsor)
-            .is_err()
-    {
+    if material.sponsor() != sponsor || material.validate_sponsor().is_err() {
         return Err(PrivateSwapLedgerErrorV1::Authority);
     }
     admission

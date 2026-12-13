@@ -164,6 +164,33 @@ fn account_inspection_contract_is_public_bounded_and_syntax_only() {
             );
         }
     }
+    // Section 6.3 (open item 23): the ID fields and a required controller
+    // state whose status set is closed.
+    let response = &document["components"]["schemas"]["AccountInspectionResponseV1"];
+    let required = response["required"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|field| field.as_str().unwrap())
+        .collect::<std::collections::BTreeSet<_>>();
+    for field in [
+        "account_id",
+        "account_id_hex",
+        "kind",
+        "curve_id",
+        "algorithm",
+        "controller",
+    ] {
+        assert!(required.contains(field), "{field}");
+    }
+    assert!(response["properties"].get("canonical_hex").is_none());
+    let statuses = response["properties"]["controller"]["oneOf"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|branch| branch["properties"]["status"]["const"].as_str().unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(statuses, ["recorded", "absent", "too_large"]);
 }
 
 #[test]

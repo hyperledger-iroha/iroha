@@ -106,6 +106,16 @@ pub const IVM_HEAP_MAX_BYTES: u64 = 0x0010_0000;
 pub const BLOCK_PAYLOAD_NON_TRANSACTION_RESERVE_BYTES: u32 = 64 * 1024;
 /// Lane-payload bytes a lane proposer keeps free for the framing of its batch.
 pub const LANE_BATCH_FRAMING_RESERVE_BYTES: u32 = 64;
+/// Smallest committed `max_tx_bytes` (`specs/account_id_commitment.md` section 7.1).
+///
+/// A transaction under this cap carries the largest stored multisig policy
+/// (`MULTISIG_POLICY_MAX_ENCODED_BYTES_V1`) with a bundle of every member's
+/// signature, so no stored controller record is stranded by a governed limit.
+/// Parameter validation refuses a lower value at genesis and at every parameter
+/// change (`resource_coherence::validate_transaction_floor`); with the block
+/// reserve the block cap is then at least `MAX_TX_BYTES_FLOOR_V1 +
+/// BLOCK_PAYLOAD_NON_TRANSACTION_RESERVE_BYTES` = 1,114,112 bytes.
+pub const MAX_TX_BYTES_FLOOR_V1: u64 = 1_048_576;
 /// A signed transaction larger than every payload the committed parameters allow.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 #[error(

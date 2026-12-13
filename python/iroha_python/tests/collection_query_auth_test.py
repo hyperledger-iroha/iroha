@@ -109,6 +109,7 @@ def _signed_client(
             signer=signer,
             timestamp_ms=4_102_444_801_000,
             nonce="python-collection-query-auth",
+            public_key=bytes(32),
         ),
         chain_discriminant=753,
     )

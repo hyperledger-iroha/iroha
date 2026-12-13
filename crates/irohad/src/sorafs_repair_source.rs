@@ -38,6 +38,34 @@ impl std::fmt::Debug for NativeRepairSourceV1 {
 fn rejected() -> RepairOrchestratorError {
     RepairOrchestratorError::other("authenticated repair source rejected")
 }
+fn unavailable() -> RepairOrchestratorError {
+    RepairOrchestratorError::other("authenticated repair source unavailable")
+}
+
+fn repair_authority_failure(
+    error: iroha_core::query::repair_source::RepairSourceAuthorizationErrorV1,
+) -> RepairOrchestratorError {
+    use iroha_core::query::repair_source::RepairSourceAuthorizationErrorV1;
+    match error {
+        RepairSourceAuthorizationErrorV1::Rejected => rejected(),
+        RepairSourceAuthorizationErrorV1::Deferred => unavailable(),
+    }
+}
+
+#[test]
+fn repair_source_does_not_report_an_incomplete_admission_as_rejection() {
+    use iroha_core::query::repair_source::RepairSourceAuthorizationErrorV1::{Deferred, Rejected};
+    assert_eq!(
+        repair_authority_failure(Deferred).to_string(),
+        unavailable().to_string()
+    );
+    assert_eq!(
+        repair_authority_failure(Rejected).to_string(),
+        rejected().to_string()
+    );
+    assert_ne!(unavailable().to_string(), rejected().to_string());
+}
+
 fn now_ms() -> Result<u64, RepairOrchestratorError> {
     u64::try_from(
         SystemTime::now()
@@ -161,9 +189,9 @@ impl NativeRepairSourceV1 {
         }
         let now = now_ms()?;
         authorize_repair_source_v1(&self.state.view(), &self.authority, request, now)
-            .map_err(|_| rejected())?;
-        let mut cache = self.cache.try_write().map_err(|_| rejected())?;
-        cache.prune_stale(now / 1000);
+            .map_err(repair_authority_failure)?;
+        let mut cache = self.cache.try_write().map_err(|_| unavailable())?;
+        cache.prune_stale(now / 1000).map_err(|_| unavailable())?;
         let record = cache
             .record_by_provider(&request.source_provider)
             .ok_or_else(rejected)?;
@@ -227,6 +255,9 @@ impl NativeRepairSourceV1 {
             http = http.header(name, value);
         }
         let mut response = http.body(body).send().map_err(|_| rejected())?;
+        if response.status() == reqwest::StatusCode::SERVICE_UNAVAILABLE {
+            return Err(unavailable());
+        }
         if !response.status().is_success()
             || response
                 .headers()
@@ -309,7 +340,8 @@ impl RepairOrchestrator for NativeRepairSourceV1 {
                     Err(error) => return Err(error),
                 }
             }
-            sink(fetched.ok_or_else(rejected)?)?;
+            // Exhaustion of the available sources cannot establish revocation.
+            sink(fetched.ok_or_else(unavailable)?)?;
         }
         Ok(())
     }

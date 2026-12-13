@@ -614,7 +614,8 @@ impl ValueExt for Value {
 #[cfg(test)]
 mod tests {
     use super::*;
-    const ALICE_ID_STR: &str = "sorauﾛ1NﾗhBUd2BﾂｦﾄiﾔﾆﾂﾇKSﾃaﾘﾒﾓQﾗrﾒoﾘﾅnｳﾘbQｳQJﾆLJ5HSE";
+    const ALICE_ID_STR: &str =
+        "soraQﾌﾛﾇ5ﾊ1r8LﾋNyZﾎtヰEﾈﾀﾜヰﾍﾚﾜｹｸ3kDNBﾏﾊ3wﾘﾘpﾄﾈﾆBAﾜEbtﾔﾐDTﾗpnｳ3ｴDSWJ6B3";
     #[test]
     fn predicate_roundtrip_canonicalises_order() {
         let bob_id = crate::account::AccountId::new(

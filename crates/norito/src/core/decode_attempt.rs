@@ -114,7 +114,7 @@ impl Drop for Scope {
 pub enum DecodeAttemptErrorKind {
     /// The decoder reported `AllocationFailed`; no allocation-pool release owner exists here.
     Allocator,
-    /// The original attempt's enclosing admission budget refused the operation.
+    /// The caller's admission budget or the configured ceiling on a validated slice refused it.
     EnclosingLimit,
     /// Invalid bytes, a protocol limit, or an error without current-attempt provenance.
     Invalid,
@@ -125,6 +125,7 @@ pub enum DecodeAttemptErrorKind {
 pub struct DecodeAttemptError {
     error: Error,
     kind: DecodeAttemptErrorKind,
+    enclosing_layer: bool,
 }
 
 impl DecodeAttemptError {
@@ -132,6 +133,21 @@ impl DecodeAttemptError {
     #[must_use]
     pub const fn kind(&self) -> DecodeAttemptErrorKind {
         self.kind
+    }
+
+    /// Whether a decode limit that was already live when this attempt began refused it.
+    ///
+    /// That is the configured ceiling on a validated slice, a caller's scope
+    /// ([`DecodeAttemptErrorKind::EnclosingLimit`]), or a limit an
+    /// enclosing decoder of the same root installed, such as the canonical budget of the frame
+    /// that carries the bytes this attempt reads. [`Self::kind`] reports the latter as
+    /// [`DecodeAttemptErrorKind::Invalid`]: it is a verdict about the enclosing decoder's input,
+    /// not about these bytes. A decoder that keeps its own invalid input opaque must return such
+    /// a refusal unchanged, whether or not an outer observer encloses it. An allocator failure
+    /// and a refusal by a limit this attempt installed itself return `false`.
+    #[must_use]
+    pub const fn refused_by_enclosing_layer(&self) -> bool {
+        self.enclosing_layer
     }
 
     /// Borrow the original decoder error without replacing its opaque scope provenance.
@@ -160,6 +176,9 @@ impl DecodeAttemptError {
             (DecodeAttemptErrorKind::EnclosingLimit, Error::ScopedDecodeResource(original)) => {
                 LocalRefusal::Enclosing(original.clone())
             }
+            (DecodeAttemptErrorKind::EnclosingLimit, Error::ConfiguredArchiveLimit(original)) => {
+                LocalRefusal::Archive(*original)
+            }
             _ => return None,
         };
         Some(DecodeLocalRefusal { original })
@@ -178,7 +197,16 @@ impl DecodeAttemptError {
             (DecodeAttemptErrorKind::EnclosingLimit, Error::ScopedDecodeResource(original)) => {
                 LocalRefusal::Enclosing(original)
             }
-            (kind, error) => return Err(Self { error, kind }),
+            (DecodeAttemptErrorKind::EnclosingLimit, Error::ConfiguredArchiveLimit(original)) => {
+                LocalRefusal::Archive(original)
+            }
+            (kind, error) => {
+                return Err(Self {
+                    error,
+                    kind,
+                    enclosing_layer: self.enclosing_layer,
+                });
+            }
         };
         Ok(DecodeLocalRefusal { original })
     }
@@ -189,7 +217,7 @@ impl DecodeAttemptError {
 pub enum DecodeLocalRefusalKind {
     /// The decoder reported an allocator failure with the original byte demand.
     Allocator,
-    /// The captured original enclosing admission budget refused the operation.
+    /// A caller's budget or the configured ceiling on a validated slice refused it.
     EnclosingLimit,
 }
 
@@ -210,6 +238,7 @@ pub struct DecodeLocalRefusal {
 enum LocalRefusal {
     Allocator { bytes: u64 },
     Enclosing(ScopedDecodeResourceError),
+    Archive(super::ArchiveLimitRefusal),
 }
 
 impl DecodeLocalRefusal {
@@ -218,7 +247,9 @@ impl DecodeLocalRefusal {
     pub const fn kind(&self) -> DecodeLocalRefusalKind {
         match &self.original {
             LocalRefusal::Allocator { .. } => DecodeLocalRefusalKind::Allocator,
-            LocalRefusal::Enclosing(_) => DecodeLocalRefusalKind::EnclosingLimit,
+            LocalRefusal::Enclosing(_) | LocalRefusal::Archive(_) => {
+                DecodeLocalRefusalKind::EnclosingLimit
+            }
         }
     }
 
@@ -227,7 +258,7 @@ impl DecodeLocalRefusal {
     pub const fn allocation_bytes(&self) -> Option<u64> {
         match &self.original {
             LocalRefusal::Allocator { bytes } => Some(*bytes),
-            LocalRefusal::Enclosing(_) => None,
+            LocalRefusal::Enclosing(_) | LocalRefusal::Archive(_) => None,
         }
     }
 
@@ -239,6 +270,9 @@ impl DecodeLocalRefusal {
                 DecodeResourceError::AllocationFailed { bytes: *bytes }
             }
             LocalRefusal::Enclosing(original) => original.resource(),
+            LocalRefusal::Archive(original) => {
+                DecodeResourceError::ConfiguredArchiveLimit(*original)
+            }
         }
     }
 
@@ -248,6 +282,7 @@ impl DecodeLocalRefusal {
         match self.original {
             LocalRefusal::Allocator { bytes } => Error::AllocationFailed { bytes },
             LocalRefusal::Enclosing(original) => Error::ScopedDecodeResource(original),
+            LocalRefusal::Archive(original) => Error::ConfiguredArchiveLimit(original),
         }
     }
 }
@@ -262,6 +297,7 @@ impl std::error::Error for DecodeLocalRefusal {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match &self.original {
             LocalRefusal::Enclosing(original) => Some(original),
+            LocalRefusal::Archive(original) => Some(original),
             LocalRefusal::Allocator { .. } => None,
         }
     }
@@ -369,6 +405,41 @@ pub(super) fn layers_in_order<'a>(
         .chain(layers.iter().enumerate().take(split))
 }
 
+/// Report the refusal of a budget walk whose layer at `refused` refused.
+///
+/// A frame's own canonical limits judge its bytes first, whatever carries them: a layer that was
+/// live before the current attempt began (below its observer's boundary) yields to a layer the
+/// attempt installed itself that would refuse the same operation. Only the attempt's own layers
+/// that the walk has not reached yet are probed, with `probe`, which never charges, so every
+/// counter is charged exactly as the walk left it. Without an observer, or when the refusing
+/// layer is the attempt's own, this is [`budget_error`] of the refusing layer.
+///
+/// [`layers_in_order`] puts the layers of the root's protocol start before the caller's, so an
+/// outer observer made the walk meet the carrying frame's layer before the carried frame's own,
+/// while the carried frame's own came first without one. A frame invalid in itself and also over
+/// its carrier's remaining budget was therefore its own invalid frame without an outer observer
+/// and the carrier's failure with one (B15, review finding 1).
+pub(super) fn walk_refusal<'a>(
+    layers: budget_scope::BudgetLayers<'a>,
+    refused: usize,
+    counters: &CounterOwner,
+    error: Error,
+    probe: impl Fn(&'a ActiveDecodeBudgetLayer) -> Option<Error>,
+) -> Error {
+    let boundary = OBSERVER.with(|slot| slot.borrow().as_ref().map(|observer| observer.boundary));
+    if let Some(boundary) = boundary.filter(|boundary| refused < *boundary) {
+        let own = layers_in_order(layers)
+            .skip_while(|(index, _)| *index != refused)
+            .skip(1)
+            .filter(|(index, _)| *index >= boundary)
+            .find_map(|(index, layer)| probe(layer).map(|error| (index, layer, error)));
+        if let Some((index, layer, own_error)) = own {
+            return budget_error(index, &layer.budget.counters, own_error);
+        }
+    }
+    budget_error(refused, counters, error)
+}
+
 pub(super) fn budget_error(layer: usize, counters: &CounterOwner, error: Error) -> Error {
     let Some(resource) = error.decode_resource_error() else {
         return error;
@@ -416,37 +487,77 @@ pub fn classify_decode_attempt<T>(
     observe(|| decode().map_err(capture))
 }
 
+/// Run a decoder that installs limits derived from its own input under a fresh observer.
+///
+/// Use this where one value carries another canonical frame, such as a base64 JSON string,
+/// and the nested decoder sets its limits from the carried bytes. A refusal by those limits
+/// is a property of the input: it returns scoped to this call's observer, which has retired,
+/// so no live caller ceiling, equal or not, can adopt it as a local refusal. A refusal by a
+/// caller scope that was live before this call keeps the form it would have had without this
+/// observer: scoped under an enclosing observer, plain otherwise. Allocator failures and every
+/// other error pass through unchanged.
+///
+/// # Errors
+/// Returns the nested decoder's error, attributed as described above.
+pub fn decode_nested_attempt<T>(decode: impl FnOnce() -> Result<T, Error>) -> Result<T, Error> {
+    if cfg!(all(test, sumeragi_norito_mutation = "NC16")) {
+        return decode();
+    }
+    let enclosed = OBSERVER.with(|slot| slot.borrow().is_some());
+    observe(|| {
+        decode().map_err(|error| {
+            let attempt = capture(error);
+            match (attempt.kind, attempt.error) {
+                // Without an enclosing observer a caller refusal is plain, as it was before.
+                (DecodeAttemptErrorKind::EnclosingLimit, Error::ScopedDecodeResource(origin))
+                    if !enclosed =>
+                {
+                    Error::from(origin.resource())
+                }
+                (_, error) => error,
+            }
+        })
+    })
+}
+
 pub(super) fn observe<R>(body: impl FnOnce() -> R) -> R {
     let _scope = Scope::enter();
     body()
 }
 
 pub(super) fn capture(error: Error) -> DecodeAttemptError {
-    let kind = match &error {
-        Error::AllocationFailed { .. } => DecodeAttemptErrorKind::Allocator,
+    let (kind, enclosing_layer) = match &error {
+        Error::AllocationFailed { .. } => (DecodeAttemptErrorKind::Allocator, false),
+        Error::ConfiguredArchiveLimit(_) => (DecodeAttemptErrorKind::EnclosingLimit, true),
         Error::ScopedDecodeResource(origin) => OBSERVER.with(|slot| {
             let observer = slot.borrow();
             let observer = observer
                 .as_ref()
                 .expect("original observer remains in scope");
-            if observer
+            // A layer below this observer's boundary was live before the attempt began. Of
+            // those, only the layers below the root's protocol start are the caller's.
+            let enclosing_layer = observer
                 .identity
                 .is_some_and(|identity| identity.contains(origin.identity))
                 && observer
                     .family
                     .as_ref()
                     .is_some_and(|family| family.same(&origin.family))
-                && origin.layer < observer.boundary
-                && origin.layer < observer.protocol_start
-            {
+                && origin.layer < observer.boundary;
+            let kind = if enclosing_layer && origin.layer < observer.protocol_start {
                 DecodeAttemptErrorKind::EnclosingLimit
             } else {
                 DecodeAttemptErrorKind::Invalid
-            }
+            };
+            (kind, enclosing_layer)
         }),
-        _ => DecodeAttemptErrorKind::Invalid,
+        _ => (DecodeAttemptErrorKind::Invalid, false),
     };
-    DecodeAttemptError { error, kind }
+    DecodeAttemptError {
+        error,
+        kind,
+        enclosing_layer,
+    }
 }
 
 #[cfg(test)]

@@ -90,7 +90,7 @@ def iroha_hash_bytes(payload: bytes) -> bytes:
 
 
 def test_data_model_version_matches_current_wire_contract() -> None:
-    assert DATA_MODEL_VERSION == 4
+    assert DATA_MODEL_VERSION == 5
 
 
 def test_signed_pipeline_details_is_exact_network_bound_and_one_shot(
@@ -290,6 +290,7 @@ ONBOARDING_KEY_PAIR = Ed25519KeyPair.from_private_key(bytes(range(1, 33)))
 ONBOARDING_ACCOUNT_ID = client_module.AccountAddress.from_account(
     algorithm="ed25519", public_key=ONBOARDING_KEY_PAIR.public_key,
 ).to_i105(client_module.DEFAULT_I105_DISCRIMINANT)
+ONBOARDING_PUBLIC_KEY = "ed0120" + bytes(ONBOARDING_KEY_PAIR.public_key).hex().upper()
 
 
 def onboarding_canonical_auth(
@@ -301,6 +302,7 @@ def onboarding_canonical_auth(
         network_id=network_id.literal,
         account_id=ONBOARDING_ACCOUNT_ID,
         signer=signer or (lambda _message: b"\x55" * 64),
+        public_key=ONBOARDING_KEY_PAIR.public_key,
     )
 
 
@@ -341,6 +343,7 @@ def onboarding_receipt() -> dict[str, object]:
         },
         "plan_hash": canonical_hash_literal("11" * 32),
         "signature": "02",
+        "authority_public_key": ONBOARDING_PUBLIC_KEY,
     }
 
 
@@ -493,9 +496,9 @@ def test_prepared_transaction_signature_v1_shared_golden_is_exact() -> None:
         assert transcript_bytes.hex() == vector["transcript_hex"]
         digest = crypto_module.hash_blake2b_32(transcript_bytes)
         assert digest.hex() == vector["digest_hex"]
-        public_key = bytes.fromhex(
-            crypto_module.AccountId(vector["signer_account_id"]).public_key_hex
-        )
+        # The ID carries no key (section 6.2): the vector names the signer's key.
+        assert str(vector["signer_public_key"]).startswith("ed0120")
+        public_key = bytes.fromhex(str(vector["signer_public_key"])[len("ed0120") :])
         signature = bytes.fromhex(vector["server_signature_hex"])
         assert response_payload["server_signature"] == vector["server_signature_hex"].upper()
         assert crypto_module.verify_ed25519(public_key, digest, signature)
@@ -626,7 +629,10 @@ def test_prepared_transaction_v1_rejects_validly_signed_missing_operation_bindin
 
     original_wire = bytes.fromhex(prepared["signed_transaction_wire_hex"])
     _, offset = read_field(original_wire, 1)  # authority signature
-    payload, _ = read_field(original_wire, offset)
+    payload, offset = read_field(original_wire, offset)
+    multisig_signatures, offset = read_field(original_wire, offset)
+    witness, offset = read_field(original_wire, offset)
+    assert offset == len(original_wire)
     fields = []
     offset = 0
     for _ in range(9):
@@ -647,7 +653,11 @@ def test_prepared_transaction_v1_rejects_validly_signed_missing_operation_bindin
     signature_wire = len(signature).to_bytes(8, "little") + b"".join(
         field(bytes([byte])) for byte in signature
     )
-    unbound_wire = b"\x01" + field(field(signature_wire)) + field(unbound_payload) + field(b"\x00")
+    # Keep the authenticated key witness so only the operation binding changes.
+    unbound_wire = (
+        b"\x01" + field(field(signature_wire)) + field(unbound_payload)
+        + field(multisig_signatures) + field(witness)
+    )
     network_id = NetworkId.parse(vector["network_id"])
     # The negative case must reach the prepared verifier with a valid signature.
     crypto_module.signed_transaction_envelope_from_versioned_v1(unbound_wire, network_id, chain_discriminant=753)
@@ -853,6 +863,155 @@ def test_onboarding_receipt_permissions_must_match_complete_original_request() -
             context="permission substitution",
             chain_discriminant=753,
         )
+
+
+def _prepared_signature_vectors() -> dict[str, dict[str, object]]:
+    fixture_path = (
+        Path(__file__).resolve().parents[3]
+        / "fixtures"
+        / "prepared_transactions"
+        / "prepared_transaction_signature_v1.json"
+    )
+    fixture = json.loads(fixture_path.read_text(encoding="utf-8"))
+    return {vector["name"]: vector for vector in fixture["vectors"]}
+
+
+class _AccountIdKeyReadForbidden:
+    """Stands in for ``crypto.AccountId``: a key read from the ID fails the test."""
+
+    def __init__(self, *_args: object, **_kwargs: object) -> None:
+        raise AssertionError("the authority key must not be read from the account ID")
+
+
+@pytest.mark.parametrize(
+    "authority_public_key",
+    [
+        None,
+        "",
+        "ed0120" + "ab" * 32,
+        "ED0120" + "AB" * 32,
+        "ed0121" + "AB" * 32,
+    ],
+)
+def test_onboarding_receipt_requires_one_canonical_authority_key_before_native(
+    monkeypatch: pytest.MonkeyPatch,
+    authority_public_key: object,
+) -> None:
+    receipt = onboarding_receipt()
+    if authority_public_key is None:
+        del receipt["authority_public_key"]
+    else:
+        receipt["authority_public_key"] = authority_public_key
+
+    def native_must_not_run(*_args: object, **_kwargs: object) -> str:
+        raise AssertionError("the receipt shape is checked before native verification")
+
+    monkeypatch.setattr(
+        crypto_module, "verify_account_onboarding_receipt_v1", native_must_not_run
+    )
+    with pytest.raises(TypeError, match="receipt fields|authority_public_key"):
+        client_module._copy_account_onboarding_receipt_v1(
+            receipt,
+            expected_authority=ONBOARDING_ACCOUNT_ID,
+            network_id=NETWORK_ID,
+            expected_request=onboarding_request(),
+            context="receipt key",
+            chain_discriminant=753,
+        )
+
+
+def test_proof_required_onboarding_verifies_under_the_receipt_authority_key(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    vectors = _prepared_signature_vectors()
+    proof_vector = vectors["onboarding_proof_required"]
+    proof_required = proof_vector["response"]
+    receipt = copy.deepcopy(vectors["onboarding_prepared"]["response"]["receipt"])
+    receipt["authority_public_key"] = proof_vector["signer_public_key"]
+    binding = client_module._copy_prepared_operation_binding(
+        proof_required["binding"],
+        expected_kind="onboarding",
+        context="binding",
+        require_active=False,
+    )
+    monkeypatch.setattr(crypto_module, "AccountId", _AccountIdKeyReadForbidden)
+
+    assert (
+        client_module._copy_account_onboarding_proof_required_v1(
+            proof_required,
+            expected_binding=binding,
+            expected_receipt=receipt,
+            context="proof required",
+        )
+        == proof_required
+    )
+
+    foreign = copy.deepcopy(receipt)
+    foreign["authority_public_key"] = "ed0120" + bytes(
+        ONBOARDING_KEY_PAIR.public_key
+    ).hex().upper()
+    with pytest.raises(ValueError, match="server_signature is invalid"):
+        client_module._copy_account_onboarding_proof_required_v1(
+            proof_required,
+            expected_binding=binding,
+            expected_receipt=foreign,
+            context="proof required",
+        )
+    secp256k1 = copy.deepcopy(receipt)
+    secp256k1["authority_public_key"] = "e70121" + ("02" + "11" * 32).upper()
+    with pytest.raises(ValueError, match="not an Ed25519 key"):
+        client_module._copy_account_onboarding_proof_required_v1(
+            proof_required,
+            expected_binding=binding,
+            expected_receipt=secp256k1,
+            context="proof required",
+        )
+    missing = copy.deepcopy(receipt)
+    del missing["authority_public_key"]
+    with pytest.raises(TypeError, match="authority_public_key"):
+        client_module._copy_account_onboarding_proof_required_v1(
+            proof_required,
+            expected_binding=binding,
+            expected_receipt=missing,
+            context="proof required",
+        )
+
+
+def test_prepared_authentication_verifies_server_signature_under_the_bound_envelope_key(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    vector = _prepared_signature_vectors()["faucet_prepared"]
+    prepared = vector["response"]
+    signer_key = bytes.fromhex(str(vector["signer_public_key"])[len("ed0120") :])
+
+    class Envelope:
+        def __init__(self, public_key: bytes) -> None:
+            self.public_key = public_key
+
+        def hash_hex(self) -> str:
+            return str(prepared["transaction_hash_hex"])
+
+    envelope_key = [signer_key]
+    monkeypatch.setattr(
+        crypto_module,
+        "verify_prepared_transaction_context_v1",
+        lambda *_args, **_kwargs: Envelope(envelope_key[0]),
+    )
+    monkeypatch.setattr(crypto_module, "AccountId", _AccountIdKeyReadForbidden)
+
+    def authenticate() -> None:
+        client_module._verify_prepared_transaction_authentication_v1(
+            prepared,
+            expected_authority=str(vector["signer_account_id"]),
+            network_id=NetworkId.parse(str(vector["network_id"])),
+            chain_discriminant=753,
+            context="prepared faucet",
+        )
+
+    authenticate()
+    envelope_key[0] = bytes(ONBOARDING_KEY_PAIR.public_key)
+    with pytest.raises(ValueError, match="server signature is invalid"):
+        authenticate()
 
 
 def test_proof_required_onboarding_uses_one_exact_atomic_post(
@@ -2615,6 +2774,7 @@ def test_accounts_list_returns_a_typed_cursor_page() -> None:
                             "uaid": None,
                             "metadata": {"tier": 1},
                             "added_later": True,
+                            "controller": {"status": "absent"},
                         }
                     ],
                     "next_cursor": "q1_next",
@@ -2638,6 +2798,7 @@ def test_accounts_list_returns_a_typed_cursor_page() -> None:
         {"tier": 1},
     )
     assert account.raw["added_later"] is True
+    assert account.controller is not None and account.controller.status == "absent"
     call = session.calls[0]
     assert (call["method"], call["path"]) == ("POST", "/v1/accounts/query")
     assert json.loads(call["data"]) == {

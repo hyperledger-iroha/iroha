@@ -9,7 +9,7 @@ namespace Hyperledger.Iroha.Sdk.Tests;
 public sealed class ToriiIdentifierResolutionAuthenticationTests
 {
     private const string AccountId =
-        "sorauﾛ1NｲﾘｳdPBeｼRoｸQ2ﾔgｼQqeｶﾍｽﾁhRW2ｺｿZ9ﾕｦUﾅRX5NJYH53";
+        "soraQｹPﾁEﾁGﾁojﾖEzｲnNﾚqYnR5ﾘ1ﾘWVｺ4ヰkｶｲﾙﾎﾁWdｷﾕaﾇﾂZHｿｿｵbﾎaspﾓヰhaﾑdGV6P6E";
     private static readonly byte[] PrivateKeySeed = Convert.FromHexString(
         "616e64726f69642d666978747572652d7369676e696e672d6b65792d30313032");
     private static readonly NetworkId ExactNetwork = NetworkId.Parse(

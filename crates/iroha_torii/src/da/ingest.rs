@@ -602,15 +602,13 @@ fn recover_da_manifest_artifacts(
     })
 }
 
+/// Normalise the payload and build the chunk store of a request whose witnesses
+/// [`authenticate_da_ingest_request`] verified (`_witnesses`); the signatures are not verified
+/// again.
 fn prepare_da_manifest_request(
     request: &DaIngestRequest,
+    _witnesses: &DaIngestWitnessesVerified,
 ) -> Result<DaManifestPreparedRequest, (StatusCode, String)> {
-    request.verify_signatures().map_err(|_| {
-        (
-            StatusCode::UNAUTHORIZED,
-            "DA ingest request signature is invalid".to_owned(),
-        )
-    })?;
     let canonical = normalize_payload(request)?;
     validate_request(request, canonical.as_slice())
         .map_err(|(status, message)| (status, message.to_owned()))?;
@@ -744,7 +742,10 @@ fn compute_da_manifest_artifacts(
     server_assignment_signer: &KeyPair,
     chunking_observer: Option<&dyn Fn(Duration)>,
 ) -> Result<DaManifestComputeArtifacts, (StatusCode, String)> {
-    let prepared = prepare_da_manifest_request(request)?;
+    // The handler authenticates first; this test entry point verifies the same witnesses.
+    let witnesses = verify_da_ingest_witnesses(request)
+        .map_err(|(status, message)| (status, message.to_owned()))?;
+    let prepared = prepare_da_manifest_request(request, &witnesses)?;
     if let Some(assignment) = persistence::load_da_ingest_server_assignment(
         spool_dir,
         request,
@@ -1045,11 +1046,33 @@ pub async fn handler_post_da_ingest(
     let format = utils::negotiate_response_format(headers.get(axum::http::header::ACCEPT))
         .map_err(ResponseError::from)?;
     reject_emergency_fast_da_service(app.as_ref(), format)?;
-    let authenticated_owner =
-        authenticate_da_ingest_request(&request, &verified_principal, app.state.network_id_ref())
-            .map_err(|(status, message)| {
-            ResponseError::from(build_error_response(status, message, format))
-        })?;
+    let authenticated = {
+        use iroha_core::state::{StorageReadOnly as _, WorldReadOnly as _};
+        let view = app.state.view();
+        let world = view.world();
+        authenticate_da_ingest_request(
+            &request,
+            &verified_principal,
+            app.state.network_id_ref(),
+            |account| world.accounts().get(account).is_some(),
+            || world.account_controller(&request.owner),
+            || {
+                persistence::issued_da_commitment(
+                    &app.da_ingest.manifest_store_dir,
+                    &request,
+                    app.da_receipt_signer.public_key(),
+                )
+                .ok()
+                .flatten()
+            },
+        )
+    };
+    let AuthenticatedDaIngest {
+        owner: authenticated_owner,
+        witnesses,
+    } = authenticated.map_err(|(status, message)| {
+        ResponseError::from(build_error_response(status, message, format))
+    })?;
     let telemetry = app.telemetry_handle();
     let cluster_label = app
         .da_ingest
@@ -1069,9 +1092,10 @@ pub async fn handler_post_da_ingest(
         ResponseError::from(build_error_response(status, &message, format))
     })?;
     let compute_request = request;
+    let compute_witnesses = witnesses.clone();
     let (request, prepared) =
         run_da_ingest_compute_job(Arc::clone(&app.da_ingest_compute_inflight), move || {
-            let prepared = prepare_da_manifest_request(&compute_request)?;
+            let prepared = prepare_da_manifest_request(&compute_request, &compute_witnesses)?;
             Ok((compute_request, prepared))
         })
         .await
@@ -1117,6 +1141,7 @@ pub async fn handler_post_da_ingest(
                 ticket,
                 lane_epoch,
                 fingerprint,
+                witnesses,
                 format,
             )
             .await;
@@ -1222,6 +1247,7 @@ pub async fn handler_post_da_ingest(
                         ticket,
                         lane_epoch,
                         fingerprint,
+                        witnesses,
                         format,
                     )
                     .await;
@@ -1264,10 +1290,12 @@ pub async fn handler_post_da_ingest(
                 }
                 Err(_) => {
                     let compute_telemetry = telemetry.clone();
+                    let compute_witnesses = witnesses.clone();
                     run_da_ingest_compute_job(
                         Arc::clone(&app.da_ingest_compute_inflight),
                         move || {
-                            let prepared = prepare_da_manifest_request(&request)?;
+                            let prepared =
+                                prepare_da_manifest_request(&request, &compute_witnesses)?;
                             let chunking_observer = |elapsed: Duration| {
                                 record_da_chunking_metrics(&compute_telemetry, elapsed);
                             };
@@ -1331,6 +1359,7 @@ pub async fn handler_post_da_ingest(
                     ticket,
                     lane_epoch,
                     fingerprint,
+                    witnesses,
                     format,
                 )
                 .await;
@@ -1499,34 +1528,40 @@ pub async fn handler_post_da_ingest(
                     .map_err(|(status, message)| {
                         ResponseError::from(build_error_response(status, &message, format))
                     })?;
-            let pin_intent = if let Some(authorization) = pin_scope_authorization {
-                let candidate = build_da_pin_intent(&request, authorization);
+            let pin_intent = if let Some(scope_authorization) = pin_scope_authorization {
                 Some(
-                    persistence::select_da_pin_intent_for_persistence(
-                        &app.da_ingest.manifest_store_dir,
-                        &candidate,
-                        &commitment_digest,
-                        request.lane_id,
-                        request.epoch,
-                        request.sequence,
-                        &manifest.storage_ticket,
-                        &fingerprint,
-                    )
-                    .map_err(|err| {
-                        let status = if err.kind() == ErrorKind::AlreadyExists {
-                            StatusCode::CONFLICT
-                        } else {
-                            StatusCode::INTERNAL_SERVER_ERROR
-                        };
-                        ResponseError::from(build_error_response(
-                            status,
-                            &format!("failed to select durable DA pin intent: {err}"),
-                            format,
-                        ))
-                    })?,
+                    persistence::VerifiedPinIntent::assemble(&witnesses, scope_authorization)
+                        .and_then(|candidate| {
+                            persistence::select_da_pin_intent_for_persistence(
+                                &app.da_ingest.manifest_store_dir,
+                                &candidate,
+                                &commitment_digest,
+                                request.lane_id,
+                                request.epoch,
+                                request.sequence,
+                                &manifest.storage_ticket,
+                                &fingerprint,
+                                |intent| stored_pin_intent_fails_owner_rule(&app.state, intent),
+                            )
+                        })
+                        .map_err(|err| {
+                            let status = pin_intent_failure_status(
+                                &err,
+                                if err.kind() == ErrorKind::AlreadyExists {
+                                    StatusCode::CONFLICT
+                                } else {
+                                    StatusCode::INTERNAL_SERVER_ERROR
+                                },
+                            );
+                            ResponseError::from(build_error_response(
+                                status,
+                                &format!("failed to select durable DA pin intent: {err}"),
+                                format,
+                            ))
+                        })?,
                 )
             } else {
-                match persistence::load_da_pin_intent(
+                match persistence::load_verified_da_pin_intent(
                     &app.da_ingest.manifest_store_dir,
                     request.lane_id,
                     request.epoch,
@@ -1534,9 +1569,11 @@ pub async fn handler_post_da_ingest(
                     &manifest.storage_ticket,
                     &fingerprint,
                     &commitment_digest,
+                    |intent| stored_pin_intent_fails_owner_rule(&app.state, intent),
                 ) {
-                    Ok(existing) => {
-                        if existing.pin_scope_authorization.scope != pin_scope {
+                    Ok(None) => None,
+                    Ok(Some(existing)) => {
+                        if existing.intent().pin_scope_authorization.scope != pin_scope {
                             return Ok(build_error_response(
                                 StatusCode::CONFLICT,
                                 "durable DA pin intent is bound to a different pin scope",
@@ -1544,8 +1581,8 @@ pub async fn handler_post_da_ingest(
                             ));
                         }
                         persistence::validate_da_pin_intent_retry_authorization(
-                            &existing,
-                            &request.authorization(),
+                            existing.intent(),
+                            &witnesses,
                         )
                         .map_err(|err| {
                             ResponseError::from(build_error_response(
@@ -1559,7 +1596,7 @@ pub async fn handler_post_da_ingest(
                     Err(err) if err.kind() == ErrorKind::NotFound => None,
                     Err(err) => {
                         return Err(ResponseError::from(build_error_response(
-                            StatusCode::INTERNAL_SERVER_ERROR,
+                            pin_intent_failure_status(&err, StatusCode::INTERNAL_SERVER_ERROR),
                             &format!("failed to recover durable DA pin intent: {err}"),
                             format,
                         )));
@@ -1858,18 +1895,8 @@ pub async fn handler_post_da_ingest(
                 let epoch = request.epoch;
                 let mut replay_reservation = replay_reservation;
                 let mut taikai_lineage_commit = taikai_lineage_commit;
-                let pin_finalized = pin_intent.is_some();
-                let taikai_ready = (pin_finalized
-                    && matches!(request.blob_class, BlobClass::TaikaiSegment))
-                .then(|| {
-                    (
-                        app.da_ingest.manifest_store_dir.clone(),
-                        request.lane_id,
-                        request.epoch,
-                        request.sequence,
-                        manifest.storage_ticket,
-                    )
-                });
+                // A Taikai segment's anchor readiness is published only after Core accepts its
+                // candidate (`enqueue_da_candidate`), never with the receipt.
                 // The durable receipt and replay cursor commit only after every
                 // artifact required by this ingest has been written successfully. Moving the
                 // reservation into the queued action keeps it live if the HTTP future is
@@ -1989,23 +2016,6 @@ pub async fn handler_post_da_ingest(
                     } else if let Some(lineage) = taikai_lineage_commit.as_mut() {
                         lineage.discard()?;
                     }
-                    if matches!(
-                        &outcome,
-                        ReceiptInsertOutcome::Stored { .. }
-                            | ReceiptInsertOutcome::Duplicate { .. }
-                    ) && let Some((spool_dir, lane_id, epoch, sequence, storage_ticket)) =
-                        taikai_ready
-                    {
-                        taikai_ingest::persist_anchor_ready(
-                            &spool_dir,
-                            lane_id,
-                            epoch,
-                            sequence,
-                            &storage_ticket,
-                            &fingerprint,
-                        )
-                        .map_err(|err| err.to_string())?;
-                    }
                     replay_reservation.resolve_receipt_outcome(&outcome);
                     Ok(DaSpoolActionOutput::ReceiptOutcome(outcome))
                 }));
@@ -2045,7 +2055,13 @@ pub async fn handler_post_da_ingest(
                             format,
                         ))
                     })?;
-                enqueue_da_candidate(app.as_ref(), &commitment_record, intent, format)?;
+                enqueue_da_candidate(
+                    app.as_ref(),
+                    &request,
+                    &commitment_record,
+                    intent.intent(),
+                    format,
+                )?;
             }
             let response = DaIngestResponse {
                 status: if pin_intent.is_some() {
@@ -2158,6 +2174,7 @@ fn duplicate_da_artifacts_response_error(
     ResponseError::from(build_error_response(status, &message, format))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn load_duplicate_da_artifacts(
     receipt_log: &persistence::DaReceiptLog,
     spool_dir: &Path,
@@ -2166,6 +2183,7 @@ fn load_duplicate_da_artifacts(
     storage_ticket: &StorageTicketId,
     fingerprint: ReplayFingerprint,
     request: &DaIngestRequest,
+    owner_rule_refuses: impl FnOnce(&DaPinIntent) -> bool,
 ) -> Result<DuplicateDaArtifacts, DuplicateDaArtifactsError> {
     let pin_scope = persistence::load_da_pin_scope(
         spool_dir,
@@ -2236,6 +2254,7 @@ fn load_duplicate_da_artifacts(
         &pin_scope,
         &fingerprint,
         &commitment.pin_scope_digest(),
+        owner_rule_refuses,
     )?;
     let source = super::source::verify_completion(
         spool_dir,
@@ -2271,8 +2290,9 @@ fn load_duplicate_pin_intent(
     pin_scope: &DaPinScopeV1,
     fingerprint: &ReplayFingerprint,
     commitment_digest: &BlobDigest,
+    owner_rule_refuses: impl FnOnce(&DaPinIntent) -> bool,
 ) -> Result<Option<DaPinIntent>, DuplicateDaArtifactsError> {
-    let pin_intent = match persistence::load_da_pin_intent(
+    let pin_intent = match persistence::load_verified_da_pin_intent(
         spool_dir,
         lane_epoch.lane_id,
         lane_epoch.epoch,
@@ -2280,9 +2300,13 @@ fn load_duplicate_pin_intent(
         &pin_scope.storage_ticket,
         fingerprint,
         commitment_digest,
+        owner_rule_refuses,
     ) {
-        Ok(intent) => Some(intent),
+        Ok(intent) => intent.map(persistence::VerifiedPinIntent::into_intent),
         Err(error) if error.kind() == ErrorKind::NotFound => None,
+        Err(error) if persistence::witness_implementation_unavailable(&error).is_some() => {
+            return Err(unverifiable_pin_intent_witnesses(&error));
+        }
         Err(error) => {
             return Err(DuplicateDaArtifactsError::Internal(eyre!(
                 "failed to load duplicate DA pin-intent artifact: {error}"
@@ -2298,6 +2322,28 @@ fn load_duplicate_pin_intent(
         )));
     }
     Ok(pin_intent)
+}
+/// A durable pin intent whose witnesses this build cannot verify: a local refusal (503),
+/// never a verdict on the intent.
+fn unverifiable_pin_intent_witnesses(error: &std::io::Error) -> DuplicateDaArtifactsError {
+    DuplicateDaArtifactsError::Client(
+        StatusCode::SERVICE_UNAVAILABLE,
+        format!("DA pin-intent witnesses cannot be verified by this node: {error}"),
+    )
+}
+/// Classify a failed pin-intent selection on the duplicate path: a missing witness
+/// implementation defers (503), a replay slot bound to another signed identity conflicts
+/// (409), and anything else is internal.
+fn selected_duplicate_pin_intent_failure(error: std::io::Error) -> DuplicateDaArtifactsError {
+    if persistence::witness_implementation_unavailable(&error).is_some() {
+        unverifiable_pin_intent_witnesses(&error)
+    } else if error.kind() == ErrorKind::AlreadyExists {
+        DuplicateDaArtifactsError::Conflict(error.to_string())
+    } else {
+        DuplicateDaArtifactsError::Internal(eyre!(
+            "failed to select canonical DA pin intent: {error}"
+        ))
+    }
 }
 
 #[cfg(test)]
@@ -2326,9 +2372,11 @@ fn load_duplicate_da_artifacts_if_receipt_present(
         storage_ticket,
         fingerprint,
         request,
+        |_| false,
     )
     .map(Some)
 }
+#[allow(clippy::too_many_arguments)]
 async fn handle_duplicate_da_ingest(
     app: &SharedAppState,
     telemetry: &MaybeTelemetry,
@@ -2336,6 +2384,7 @@ async fn handle_duplicate_da_ingest(
     ticket: StorageTicketId,
     lane_epoch: LaneEpoch,
     fingerprint: ReplayFingerprint,
+    witnesses: DaIngestWitnessesVerified,
     format: ResponseFormat,
 ) -> Result<Response, ResponseError> {
     let limiter = Arc::clone(&app.da_ingest_compute_inflight);
@@ -2349,6 +2398,7 @@ async fn handle_duplicate_da_ingest(
             ticket,
             lane_epoch,
             fingerprint,
+            witnesses,
             format,
         ))
     })
@@ -2358,6 +2408,7 @@ async fn handle_duplicate_da_ingest(
     })?
 }
 
+#[allow(clippy::too_many_arguments)]
 fn complete_verified_da_duplicate(
     app: &crate::AppState,
     telemetry: &MaybeTelemetry,
@@ -2365,6 +2416,7 @@ fn complete_verified_da_duplicate(
     ticket: StorageTicketId,
     lane_epoch: LaneEpoch,
     fingerprint: ReplayFingerprint,
+    witnesses: DaIngestWitnessesVerified,
     format: ResponseFormat,
 ) -> Result<Response, ResponseError> {
     // No global replay guard during manifest/shard I/O. The blocking task owns its permit
@@ -2377,6 +2429,7 @@ fn complete_verified_da_duplicate(
         &ticket,
         fingerprint,
         request,
+        |intent| stored_pin_intent_fails_owner_rule(&app.state, intent),
     )
     .map_err(|err| {
         duplicate_da_artifacts_response_error(
@@ -2437,6 +2490,7 @@ fn complete_verified_da_duplicate(
         &artifacts.pin_scope,
         &fingerprint,
         &artifacts.commitment.pin_scope_digest(),
+        |intent| stored_pin_intent_fails_owner_rule(&app.state, intent),
     )
     .map_err(|err| {
         duplicate_da_artifacts_response_error(err, "failed to recheck duplicate pin", format)
@@ -2460,26 +2514,34 @@ fn complete_verified_da_duplicate(
         lane_epoch,
         fingerprint,
         artifacts,
+        &witnesses,
+        |intent| stored_pin_intent_fails_owner_rule(&app.state, intent),
     )
     .map_err(|err| {
         duplicate_da_artifacts_response_error(err, "failed to finalize DA pin intent", format)
     })?;
     duplicate_da_ingest_response_from_artifacts(
-        app,
-        telemetry,
-        lane_epoch,
-        request.sequence,
-        artifacts,
-        finalized,
-        format,
+        app, telemetry, request, lane_epoch, artifacts, finalized, format,
     )
 }
+/// Finalize the pin intent of a duplicate ingest. The request's authorization was verified by
+/// its authentication (`witnesses`, which carries it) and the submitted pin scope is verified
+/// once here; neither is verified again by selection or persistence, and the stored intent is
+/// returned by persistence instead of being read back and verified again.
+///
+/// A stored intent whose witness sets fail its owner's rule (`owner_rule_refuses`), including
+/// one stored before Torii applied that rule at ingest, is released before the retry is compared
+/// with it ([`keep_stored_pin_intent`]), so a corrected retry replaces it instead of conflicting
+/// with its frozen signer set. Taikai readiness is published only after Core accepts the
+/// candidate ([`offer_da_candidate`]).
 fn finalize_duplicate_da_pin_intent(
     spool_dir: &Path,
     request: &DaIngestRequest,
     lane_epoch: LaneEpoch,
     fingerprint: ReplayFingerprint,
     mut artifacts: DuplicateDaArtifacts,
+    witnesses: &DaIngestWitnessesVerified,
+    owner_rule_refuses: impl Fn(&DaPinIntent) -> bool,
 ) -> Result<(DuplicateDaArtifacts, bool), DuplicateDaArtifactsError> {
     artifacts
         .source
@@ -2490,34 +2552,36 @@ fn finalize_duplicate_da_pin_intent(
     let submitted_scope_authorization =
         submitted_pin_scope_authorization(request, artifacts.pin_scope.clone(), &commitment_digest)
             .map_err(|(status, message)| DuplicateDaArtifactsError::Client(status, message))?;
-    if let Some(existing) = artifacts.pin_intent.take() {
-        persistence::validate_da_pin_intent_retry_authorization(
-            &existing,
-            &request.authorization(),
+    let select = |candidate: &persistence::VerifiedPinIntent| {
+        persistence::select_da_pin_intent_for_persistence(
+            spool_dir,
+            candidate,
+            &commitment_digest,
+            lane_epoch.lane_id,
+            lane_epoch.epoch,
+            request.sequence,
+            &artifacts.pin_scope.storage_ticket,
+            &fingerprint,
+            &owner_rule_refuses,
         )
-        .map_err(|err| DuplicateDaArtifactsError::Conflict(err.to_string()))?;
+    };
+    let existing = match artifacts.pin_intent.take() {
+        Some(existing) => keep_stored_pin_intent(spool_dir, existing, &owner_rule_refuses)
+            .wrap_err("failed to release a stored DA pin intent its owner's rule refuses")
+            .map_err(DuplicateDaArtifactsError::Internal)?,
+        None => None,
+    };
+    if let Some(existing) = existing {
+        persistence::validate_da_pin_intent_retry_authorization(&existing, witnesses)
+            .map_err(|err| DuplicateDaArtifactsError::Conflict(err.to_string()))?;
         artifacts.pin_intent = if let Some(scope_authorization) = submitted_scope_authorization {
-            let candidate = build_da_pin_intent(request, scope_authorization);
+            let candidate =
+                persistence::VerifiedPinIntent::assemble(witnesses, scope_authorization)
+                    .map_err(selected_duplicate_pin_intent_failure)?;
             Some(
-                persistence::select_da_pin_intent_for_persistence(
-                    spool_dir,
-                    &candidate,
-                    &commitment_digest,
-                    lane_epoch.lane_id,
-                    lane_epoch.epoch,
-                    request.sequence,
-                    &artifacts.pin_scope.storage_ticket,
-                    &fingerprint,
-                )
-                .map_err(|err| {
-                    if err.kind() == ErrorKind::AlreadyExists {
-                        DuplicateDaArtifactsError::Conflict(err.to_string())
-                    } else {
-                        DuplicateDaArtifactsError::Internal(eyre!(
-                            "failed to select canonical DA pin intent: {err}"
-                        ))
-                    }
-                })?,
+                select(&candidate)
+                    .map_err(selected_duplicate_pin_intent_failure)?
+                    .into_intent(),
             )
         } else {
             Some(existing)
@@ -2526,27 +2590,10 @@ fn finalize_duplicate_da_pin_intent(
         let Some(scope_authorization) = submitted_scope_authorization else {
             return Ok((artifacts, false));
         };
-        let candidate = build_da_pin_intent(request, scope_authorization);
-        let intent = persistence::select_da_pin_intent_for_persistence(
-            spool_dir,
-            &candidate,
-            &commitment_digest,
-            lane_epoch.lane_id,
-            lane_epoch.epoch,
-            request.sequence,
-            &artifacts.pin_scope.storage_ticket,
-            &fingerprint,
-        )
-        .map_err(|err| {
-            if err.kind() == ErrorKind::AlreadyExists {
-                DuplicateDaArtifactsError::Conflict(err.to_string())
-            } else {
-                DuplicateDaArtifactsError::Internal(eyre!(
-                    "failed to select canonical DA pin intent: {err}"
-                ))
-            }
-        })?;
-        persistence::persist_da_pin_intent(
+        let candidate = persistence::VerifiedPinIntent::assemble(witnesses, scope_authorization)
+            .map_err(selected_duplicate_pin_intent_failure)?;
+        let intent = select(&candidate).map_err(selected_duplicate_pin_intent_failure)?;
+        let stored = persistence::store_da_pin_intent(
             spool_dir,
             &intent,
             &commitment_digest,
@@ -2558,28 +2605,71 @@ fn finalize_duplicate_da_pin_intent(
         )
         .wrap_err("failed to persist producer-authorized DA pin intent")
         .map_err(DuplicateDaArtifactsError::Internal)?;
-        artifacts.pin_intent = Some(
-            persistence::load_da_pin_intent(
-                spool_dir,
-                lane_epoch.lane_id,
-                lane_epoch.epoch,
-                request.sequence,
-                &artifacts.pin_scope.storage_ticket,
-                &fingerprint,
-                &commitment_digest,
-            )
-            .wrap_err("failed to reload canonical producer-authorized DA pin intent")
-            .map_err(DuplicateDaArtifactsError::Internal)?,
-        );
+        artifacts.pin_intent = Some(stored.into_intent());
     }
-    ensure_taikai_anchor_ready_for_scope(spool_dir, request, &artifacts.pin_scope)
-        .map_err(DuplicateDaArtifactsError::Internal)?;
     Ok((artifacts, true))
 }
-fn ensure_taikai_anchor_ready_for_scope(
+/// Keep a stored pin intent unless its witness sets fail its owner's rule by their keys alone
+/// (`owner_rule_refuses`), a completed refusal Core gives it at every proposal. Such an intent,
+/// including one stored before Torii applied that rule at ingest, is released, and `None`
+/// returned.
+///
+/// # Errors
+///
+/// A failed release ([`persistence::release_da_pin_intent`]); the intent may still be stored
+/// and a retry releases it again.
+fn keep_stored_pin_intent(
+    spool_dir: &Path,
+    existing: DaPinIntent,
+    owner_rule_refuses: impl Fn(&DaPinIntent) -> bool,
+) -> std::io::Result<Option<DaPinIntent>> {
+    if !owner_rule_refuses(&existing) {
+        return Ok(Some(existing));
+    }
+    persistence::release_da_pin_intent(spool_dir, &existing)?;
+    Ok(None)
+}
+/// Whether a pin intent's witness sets fail its owner's rule by their keys alone, which Core
+/// refuses at every proposal as `UnauthorizedOwner` or `UnauthorizedPinScopeOwner`, a completed
+/// refusal. An unknown owner is not judged here: its registration can change.
+fn pin_intent_fails_owner_rule(
+    intent: &DaPinIntent,
+    owner_registered: impl Fn(&AccountId) -> bool,
+    owner_controller: impl Fn(&AccountId) -> Option<iroha_data_model::account::AccountController>,
+) -> bool {
+    matches!(
+        iroha_core::da::check_pin_owner_witnesses(
+            &intent.authorization.owner,
+            &intent.authorization.signatures,
+            Some(&intent.pin_scope_authorization.signatures),
+            owner_registered,
+            owner_controller,
+        ),
+        Err(iroha_core::da::PinOwnerWitnessRefusal::UnauthorizedOwner
+            | iroha_core::da::PinOwnerWitnessRefusal::UnauthorizedPinScopeOwner)
+    )
+}
+/// [`pin_intent_fails_owner_rule`] against the committed World of `state`.
+fn stored_pin_intent_fails_owner_rule(
+    state: &iroha_core::state::State,
+    intent: &DaPinIntent,
+) -> bool {
+    use iroha_core::state::{StorageReadOnly as _, WorldReadOnly as _};
+    let view = state.view();
+    let world = view.world();
+    pin_intent_fails_owner_rule(
+        intent,
+        |account| world.accounts().get(account).is_some(),
+        |account| world.account_controller(account).cloned(),
+    )
+}
+/// Publish a Taikai segment's anchor readiness marker, for the anchor worker to anchor it. Only
+/// a candidate Core accepted is published ([`offer_da_candidate`]): a refused candidate's pin is
+/// released and must never be anchored.
+fn publish_taikai_anchor_ready(
     spool_dir: &Path,
     request: &DaIngestRequest,
-    scope: &DaPinScopeV1,
+    storage_ticket: &StorageTicketId,
 ) -> eyre::Result<()> {
     if !matches!(request.blob_class, BlobClass::TaikaiSegment) {
         return Ok(());
@@ -2589,8 +2679,8 @@ fn ensure_taikai_anchor_ready_for_scope(
         request.lane_id,
         request.epoch,
         request.sequence,
-        &scope.storage_ticket,
-        &ReplayFingerprint::from(*scope.storage_ticket.as_bytes()),
+        storage_ticket,
+        &ReplayFingerprint::from(*storage_ticket.as_bytes()),
     )
     .wrap_err("failed to persist Taikai anchor readiness marker")?;
     Ok(())
@@ -2598,14 +2688,15 @@ fn ensure_taikai_anchor_ready_for_scope(
 fn duplicate_da_ingest_response_from_artifacts(
     app: &crate::AppState,
     telemetry: &MaybeTelemetry,
+    request: &DaIngestRequest,
     lane_epoch: LaneEpoch,
-    sequence: u64,
     artifacts: DuplicateDaArtifacts,
     finalized: bool,
     format: ResponseFormat,
 ) -> Result<Response, ResponseError> {
+    let sequence = request.sequence;
     if let Some(intent) = &artifacts.pin_intent {
-        enqueue_da_candidate(app, &artifacts.commitment, intent, format)?;
+        enqueue_da_candidate(app, request, &artifacts.commitment, intent, format)?;
     }
     record_da_receipt_metrics(
         telemetry,
@@ -2877,35 +2968,117 @@ fn validate_request(
     }
     Ok(())
 }
-/// Whether `signer` is a member of `account`'s controller: the key of a
-/// single-key account (`AccountId::new(signer) == account`) or a member of a
-/// multisig account's policy. A protocol account has no controller.
-fn is_controller_member(account: &AccountId, signer: &iroha_crypto::PublicKey) -> bool {
+/// Check an off-chain principal's authorization signer against the committed
+/// owner record. A single-key owner binds its signer directly.
+fn is_controller_member(
+    account: &AccountId,
+    controller: Option<&iroha_data_model::account::AccountController>,
+    signer: &iroha_crypto::PublicKey,
+) -> bool {
+    use iroha_data_model::account::AccountClass;
     match account.class() {
-        iroha_data_model::account::AccountClass::SingleKey => {
-            account.bind_signer_key(signer).is_ok()
-        }
-        // TODO(account-id cutover): the ID no longer embeds the policy. Section
-        // 6.3 of `specs/account_id_commitment.md` has canonical auth hand the
-        // verified controller to handlers, but an owner authenticated by its
-        // off-chain signing key presents no controller, so the policy source
-        // for that case must be settled before the cutover.
-        iroha_data_model::account::AccountClass::Multisig => {
-            account.multisig_policy().is_some_and(|policy| {
-                policy
-                    .members()
-                    .iter()
-                    .any(|member| member.public_key() == signer)
-            })
-        }
-        iroha_data_model::account::AccountClass::Protocol => false,
+        AccountClass::SingleKey => account.bind_signer_key(signer).is_ok(),
+        AccountClass::Multisig => controller
+            .and_then(iroha_data_model::account::AccountController::multisig_policy)
+            .is_some_and(|policy| policy.member_index(signer).is_some()),
+        AccountClass::Protocol => false,
     }
 }
-fn authenticate_da_ingest_request(
+/// Proof that [`verify_da_ingest_witnesses`] accepted a request's own witnesses, carrying the
+/// exact authorization, signatures included, that it verified. Only it creates one, so manifest
+/// preparation, pin-intent assembly and the retry checks take the verified authorization itself
+/// and never verify the same signatures again.
+#[derive(Clone, Debug)]
+pub(super) struct DaIngestWitnessesVerified {
+    authorization: iroha_data_model::da::ingest::DaIngestAuthorizationV1,
+}
+impl DaIngestWitnessesVerified {
+    /// The authorization whose witnesses were verified.
+    pub(super) fn authorization(&self) -> &iroha_data_model::da::ingest::DaIngestAuthorizationV1 {
+        &self.authorization
+    }
+}
+/// Proof that [`submitted_pin_scope_authorization`] verified a pin-scope witness set against one
+/// paired record's digest, carrying that exact authorization and digest. Only it creates one.
+#[derive(Debug)]
+pub(super) struct PinScopeWitnessesVerified {
+    authorization: DaPinScopeAuthorizationV1,
+    commitment_digest: BlobDigest,
+}
+impl PinScopeWitnessesVerified {
+    /// The paired commitment record's digest the witnesses were verified against.
+    pub(super) fn commitment_digest(&self) -> &BlobDigest {
+        &self.commitment_digest
+    }
+    /// The verified pin-scope authorization, by value.
+    pub(super) fn into_authorization(self) -> DaPinScopeAuthorizationV1 {
+        self.authorization
+    }
+}
+/// The owner [`authenticate_da_ingest_request`] admitted and the proof that it verified the
+/// request's witnesses.
+#[derive(Debug)]
+struct AuthenticatedDaIngest {
+    owner: AccountId,
+    witnesses: DaIngestWitnessesVerified,
+}
+/// Verify a DA ingest request's own witnesses: 401 when a witness is refused, 503 when this
+/// node lacks the implementation one needs (a refused witness outranks it).
+fn verify_da_ingest_witnesses(
+    request: &DaIngestRequest,
+) -> Result<DaIngestWitnessesVerified, (StatusCode, &'static str)> {
+    let authorization = request.authorization();
+    authorization.verify_canonical_signatures().map_err(|error| {
+        da_witness_failure(
+            &error,
+            (
+                StatusCode::UNAUTHORIZED,
+                "DA ingest request signatures are invalid",
+            ),
+            "DA ingest request signatures cannot be verified: this node lacks the implementation they need",
+        )
+    })?;
+    Ok(DaIngestWitnessesVerified { authorization })
+}
+/// A retry signs the scope of an already issued receipt. If this node cannot verify
+/// the primary set, a bad signature for that exact scope still refuses the request.
+/// This path can only return an error. No marker, assignment or pin is published.
+fn da_ingest_witness_refusal(
+    request: &DaIngestRequest,
+    primary: (StatusCode, &'static str),
+    issued: impl FnOnce() -> Option<DaCommitmentRecord>,
+) -> (StatusCode, &'static str) {
+    if primary.0 == StatusCode::SERVICE_UNAVAILABLE
+        && !request.pin_scope_signatures.is_empty()
+        && let Some(record) = issued()
+        && let Ok(scope) = build_da_pin_scope(
+            request,
+            record.storage_ticket,
+            BlobDigest::new(*record.manifest_hash.as_bytes()),
+        )
+        && let Err((StatusCode::UNAUTHORIZED, _)) =
+            submitted_pin_scope_authorization(request, scope, &record.pin_scope_digest())
+    {
+        return (StatusCode::UNAUTHORIZED, INVALID_DA_PIN_SCOPE);
+    }
+    primary
+}
+
+const INVALID_DA_PIN_SCOPE: &str = "DA pin-scope signatures are invalid or non-canonical";
+
+/// Authenticate a DA ingest request before anything is persisted: its network, its owner
+/// against the authenticated principal, its witness sets against the authenticated witness and
+/// against the owner's controller as Core judges it (`owner_registered`, `owner_controller`),
+/// then its own signatures. Every refusal here is completed (4xx); only a missing verifier
+/// answers 503.
+fn authenticate_da_ingest_request<'record>(
     request: &DaIngestRequest,
     principal: &crate::app_auth::VerifiedCanonicalRequest,
     expected_network_id: &NetworkId,
-) -> Result<AccountId, (StatusCode, &'static str)> {
+    owner_registered: impl Fn(&AccountId) -> bool,
+    owner_controller: impl FnOnce() -> Option<&'record iroha_data_model::account::AccountController>,
+    issued: impl FnOnce() -> Option<DaCommitmentRecord>,
+) -> Result<AuthenticatedDaIngest, (StatusCode, &'static str)> {
     if &request.network_id != expected_network_id {
         return Err((
             StatusCode::FORBIDDEN,
@@ -2922,6 +3095,14 @@ fn authenticate_da_ingest_request(
     // signing key authenticated this request with that key, which is never a controller member
     // and never signs a DA authorization, so its witness is the request's own controller
     // signatures instead of the authenticated signers.
+    // Both witness sets use the same record. Neither the principal nor the request
+    // can supply a policy missing from the committed World (sections 6.3 and 7.1).
+    let controller = match request.owner.class() {
+        iroha_data_model::account::AccountClass::Multisig => owner_controller().filter(|record| {
+            record.multisig_policy().is_some() && request.owner.is_bound_to(record)
+        }),
+        _ => None,
+    };
     let signing_key_principal = principal.offchain_signing_key;
     let mut account_witness: Vec<&iroha_crypto::PublicKey> = if signing_key_principal {
         request
@@ -2934,7 +3115,7 @@ fn authenticate_da_ingest_request(
     };
     let signer_is_authorized = |signer: &iroha_crypto::PublicKey| {
         if signing_key_principal {
-            is_controller_member(&principal.account, signer)
+            is_controller_member(&principal.account, controller, signer)
         } else {
             account_witness.contains(&signer)
         }
@@ -2963,12 +3144,39 @@ fn authenticate_da_ingest_request(
             ));
         }
     }
-    request.verify_signatures().map_err(|_| {
+    // Core refuses a pin whose witness sets do not satisfy the owner's rule
+    // (`iroha_core::da::check_pin_owner_witnesses`) at every proposal, so Torii applies the same
+    // rule, for every owner class, before it persists anything or verifies a signature: a
+    // single-key owner needs exactly one witness that binds it, so an empty or repeated set is
+    // refused here as Core refuses it, and a multisig owner needs distinct members reaching its
+    // threshold on both sets, which an authorization signed by fewer members, or a signing-key
+    // principal's sets, need not reach.
+    iroha_core::da::check_pin_owner_witnesses(
+        &request.owner,
+        &request.signatures,
+        (!request.pin_scope_signatures.is_empty())
+            .then_some(request.pin_scope_signatures.as_slice()),
+        owner_registered,
+        |_| controller.cloned(),
+    )
+    .map_err(|refusal| {
         (
-            StatusCode::UNAUTHORIZED,
-            "DA ingest request signatures are invalid",
+            StatusCode::FORBIDDEN,
+            match refusal {
+                iroha_core::da::PinOwnerWitnessRefusal::UnknownOwner => {
+                    "DA ingest owner is not registered or has no recorded controller"
+                }
+                iroha_core::da::PinOwnerWitnessRefusal::UnauthorizedOwner => {
+                    "DA ingest authorization witnesses do not satisfy the owner's controller"
+                }
+                iroha_core::da::PinOwnerWitnessRefusal::UnauthorizedPinScopeOwner => {
+                    "DA pin-scope witnesses do not satisfy the owner's controller"
+                }
+            },
         )
     })?;
+    let witnesses = verify_da_ingest_witnesses(request)
+        .map_err(|error| da_ingest_witness_refusal(request, error, issued))?;
     if request
         .metadata
         .items
@@ -2980,7 +3188,10 @@ fn authenticate_da_ingest_request(
             "metadata entry `da.registry.owner` is retired; pin ownership comes from the authenticated account",
         ));
     }
-    Ok(principal.account.clone())
+    Ok(AuthenticatedDaIngest {
+        owner: principal.account.clone(),
+        witnesses,
+    })
 }
 fn validate_request_shape(request: &DaIngestRequest) -> Result<(), (StatusCode, &'static str)> {
     if request.sequence == u64::MAX {
@@ -3581,21 +3792,75 @@ fn resolve_manifest_with_observer(
         rent_months,
     })
 }
+/// Offer an authorized candidate to Core's proposal queue ([`offer_da_candidate`]).
 fn enqueue_da_candidate(
     app: &crate::AppState,
+    request: &DaIngestRequest,
     commitment: &DaCommitmentRecord,
     intent: &DaPinIntent,
     format: ResponseFormat,
 ) -> Result<(), ResponseError> {
-    app.state
-        .enqueue_da_proposal_candidate(commitment, intent)
-        .map_err(|error| {
-            ResponseError::from(build_error_response(
-                StatusCode::SERVICE_UNAVAILABLE,
-                &format!("failed to queue the authorized DA receipt for inclusion: {error}"),
-                format,
-            ))
-        })
+    offer_da_candidate(&app.da_ingest.manifest_store_dir, request, intent, || {
+        app.state.enqueue_da_proposal_candidate(commitment, intent)
+    })
+    .map_err(|(status, message)| {
+        ResponseError::from(build_error_response(status, &message, format))
+    })
+}
+/// Offer a candidate through `enqueue`, then publish a Taikai segment's anchor readiness: only
+/// a candidate Core accepted is ready for the anchor worker. A completed refusal of the
+/// candidate (`iroha_core::da::is_refused_da_candidate`) is never retried: its stored pin intent
+/// is released and the producer gets 422. Any other failure is retryable (503).
+fn offer_da_candidate(
+    spool_dir: &Path,
+    request: &DaIngestRequest,
+    intent: &DaPinIntent,
+    enqueue: impl FnOnce() -> std::io::Result<()>,
+) -> Result<(), (StatusCode, String)> {
+    if let Err(error) = enqueue() {
+        return Err(da_candidate_offer_failure(spool_dir, intent, &error));
+    }
+    publish_taikai_anchor_ready(spool_dir, request, &intent.storage_ticket).map_err(|err| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("the DA candidate was queued but its Taikai readiness was not: {err:#}"),
+        )
+    })
+}
+/// The response to a failed queue offer, releasing the stored pin intent of a candidate Core
+/// refused with a completed verdict. A release that fails answers 503 instead of reporting the
+/// intent released: the candidate stays refused, and a retry that reads the stored intent is
+/// refused again and releases it again.
+fn da_candidate_offer_failure(
+    spool_dir: &Path,
+    intent: &DaPinIntent,
+    error: &std::io::Error,
+) -> (StatusCode, String) {
+    if !iroha_core::da::is_refused_da_candidate(error) {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            format!("failed to queue the authorized DA receipt for inclusion: {error}"),
+        );
+    }
+    if let Err(release_error) = persistence::release_da_pin_intent(spool_dir, intent) {
+        warn!(
+            %release_error,
+            lane = intent.lane_id.as_u32(),
+            epoch = intent.epoch,
+            sequence = intent.sequence,
+            "failed to release a DA pin intent Core refused"
+        );
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            format!(
+                "the DA candidate was refused, but its stored pin intent could not be released yet; retry to release it: {error}"
+            ),
+        );
+    }
+    (
+        StatusCode::UNPROCESSABLE_ENTITY,
+        format!("the DA candidate was refused and will not be offered again: {error}"),
+    )
 }
 
 fn record_da_rent_quote_metrics(
@@ -3766,6 +4031,7 @@ fn spool_report_action_ok(report: &DaSpoolBatchReport, kind: &'static str) -> bo
         .iter()
         .any(|action| action.kind() == kind && action.error().is_none())
 }
+#[cfg(test)]
 fn build_da_pin_intent(
     request: &DaIngestRequest,
     scope_authorization: DaPinScopeAuthorizationV1,
@@ -3794,24 +4060,57 @@ fn build_da_pin_scope(
         alias,
     ))
 }
-/// Project the producer's retry witnesses onto the scope and verify them against the
-/// digest of the paired commitment record that Torii proposed.
+/// Project the producer's retry witnesses onto the scope and verify them, once, against the
+/// digest of the paired commitment record that Torii proposed. The proof carries the verified
+/// authorization and that digest.
 fn submitted_pin_scope_authorization(
     request: &DaIngestRequest,
     scope: DaPinScopeV1,
     commitment_digest: &BlobDigest,
-) -> Result<Option<DaPinScopeAuthorizationV1>, (StatusCode, String)> {
+) -> Result<Option<PinScopeWitnessesVerified>, (StatusCode, String)> {
     if request.pin_scope_signatures.is_empty() {
         return Ok(None);
     }
     let authorization = request.pin_scope_authorization(scope);
-    if !authorization.has_valid_canonical_signatures(commitment_digest) {
-        return Err((
-            StatusCode::UNAUTHORIZED,
-            "DA pin-scope signatures are invalid or non-canonical".to_owned(),
-        ));
+    authorization.verify_canonical_signatures(commitment_digest).map_err(|error| {
+            let (status, message) = da_witness_failure(
+                &error,
+                (
+                    StatusCode::UNAUTHORIZED,
+                    INVALID_DA_PIN_SCOPE,
+                ),
+                "DA pin-scope signatures cannot be verified: this node lacks the implementation they need",
+            );
+            (status, message.to_owned())
+        })?;
+    Ok(Some(PinScopeWitnessesVerified {
+        authorization,
+        commitment_digest: *commitment_digest,
+    }))
+}
+/// Project a refused DA witness set onto a response. A missing implementation is this
+/// node's local refusal, never a verdict on the witnesses (a fully built node judges the same
+/// bytes), so it answers 503 with `unavailable` instead of the refusal's status and message.
+fn da_witness_failure(
+    error: &iroha_crypto::Error,
+    refused: (StatusCode, &'static str),
+    unavailable: &'static str,
+) -> (StatusCode, &'static str) {
+    match error {
+        iroha_crypto::Error::UnsupportedImplementation(_) => {
+            (StatusCode::SERVICE_UNAVAILABLE, unavailable)
+        }
+        _ => refused,
     }
-    Ok(Some(authorization))
+}
+/// The status for a durable pin-intent failure: a missing witness implementation defers
+/// (503); any other failure answers `otherwise`.
+fn pin_intent_failure_status(error: &std::io::Error, otherwise: StatusCode) -> StatusCode {
+    if persistence::witness_implementation_unavailable(error).is_some() {
+        StatusCode::SERVICE_UNAVAILABLE
+    } else {
+        otherwise
+    }
 }
 #[allow(clippy::too_many_arguments)]
 fn verify_manifest_against_request(

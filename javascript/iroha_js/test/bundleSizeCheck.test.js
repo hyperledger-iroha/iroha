@@ -576,7 +576,7 @@ test("public browser aggregate audits eager, lazy, and unique combined closures"
   ]) {
     assert.ok(inputs.includes(owner), owner);
   }
-  assert.equal(inputs.length, 168);
+  assert.equal(inputs.length, 172);
   assertSplitByteInventory(result, metrics);
   assert.deepEqual(metrics.lazyChunks.map(({ specifier }) => specifier), [
     "./sumeragiTyped.js",
@@ -620,10 +620,12 @@ test("IVM artifact browser leaf excludes Node and Buffer shims", async () => {
 
 test("bundle targets retain canonical module ownership and accurate byte inventories", async () => {
   const expected = new Map([
-    ["toriiClient.js", { modules: 196 }],
-    ["transactionCodec.js (browser)", { modules: 108 }],
-    ["nexusApp.js (browser)", { modules: 119 }],
-    ["canonicalRequest.js (browser)", { modules: 52 }],
+    ["toriiClient.js", { modules: 200 }],
+    ["transactionCodec.js (browser)", { modules: 110 }],
+    ["nexusApp.js (browser)", { modules: 122 }],
+    // The 50-byte account ID codec (accountIdCommitment.js and Noble's BLAKE2)
+    // replaces accountId.js and blake2b.js in the canonical-request graph.
+    ["canonicalRequest.js (browser)", { modules: 54 }],
   ]);
   const { build } = await import("esbuild");
   for (const target of BUNDLE_TARGETS.filter(({ label }) => expected.has(label))) {
@@ -741,7 +743,8 @@ test("Kotodama compiler browser export excludes Node and Buffer shims", async ()
   // Exact CNTR comparison includes trigger AccountIds, JSON metadata, and frame
   // validation. Those canonical value codecs are shared with manifest encoding.
   // Noble 2's Ed25519 helpers add one net dependency after hash consolidation.
-  assert.equal(inputs.length, 57);
+  // Trigger AccountIds are 50-byte IDs parsed by accountIdCommitment.js.
+  assert.equal(inputs.length, 58);
   for (const owner of [
     "noritoContractMetadata.js", "noritoValueCodecs.js", "noritoContractCodecs.js",
     "entrypointSchema.js", "contractDeclarations.js", "embeddedStateSchema.js",

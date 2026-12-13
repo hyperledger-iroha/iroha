@@ -6,7 +6,7 @@ theorem registry_preserved (h : (exec c m a i).run w = .ok ((),v)) :
     v.fam.localState = w.fam.localState := by
   obtain ⟨p,_,n,ha,_,_,_,_,_,_,_,_,mid,_,rfl⟩ := (ok ..).1 h
   cases m <;> simp only [Admitted] at ha
-  · rw [ha.2]; rfl
+  · rw [ha]; rfl
   · rw [ha]; rfl
 
 namespace Funding

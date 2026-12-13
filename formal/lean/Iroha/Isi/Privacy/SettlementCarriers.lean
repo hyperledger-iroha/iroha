@@ -98,8 +98,10 @@ structure CarrierState extends State where
   /-- Physical index under the peer's public key. The Boolean selects Committee role. -/
   keyIndex : Nat → List (Bool × Nat)
   keyRows : Bool × Nat → Option Key
-  /-- Decoded controller for the account id, giving threshold and members' weights. -/
-  multisig : AccountId → Option (Nat × List Nat)
+  /-- `AccountId::bind_signer_policy` of the sponsor and its carried policy. -/
+  sponsorBinds : AccountId → Option Nat → Bool
+  /-- Threshold and members' weights of a carried multisig policy. -/
+  policyShape : Nat → Nat × List Nat
   /-- Native escrow rows by escrow id, as account redemption reads and closes them. -/
   escrows : Nat → Option AccountLock
   /-- `block_unix_timestamp_ms`. -/

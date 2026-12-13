@@ -104,9 +104,6 @@ pub const MAX_REWARD_VALIDATORS: usize = 4_096;
 pub const MAX_REWARD_EXPOSURE_COHORTS: usize = 1_024;
 /// Maximum stake entries across all cohorts in one exposure page.
 pub const MAX_REWARD_EXPOSURE_ENTRIES: usize = 4_096;
-/// Maximum canonical encoded account identity admitted to staking reward history.
-/// This applies to staking participants and reward recovery, not general accounts.
-pub const MAX_REWARD_IDENTITY_BYTES: usize = 256;
 /// Maximum canonical encoded historical exposure page, including all identities.
 pub const MAX_REWARD_EXPOSURE_BYTES: usize = 128 * 1024;
 /// Maximum archived page and its fixed-size authenticated predecessor reference.
@@ -115,21 +112,6 @@ pub const MAX_REWARD_EXPOSURE_ARCHIVE_BYTES: usize = MAX_REWARD_EXPOSURE_BYTES +
 pub const MAX_REWARD_ALLOCATION_BYTES: usize = 3 * 1024 * 1024;
 /// Maximum retained authenticated oracle report, including signed connector metadata.
 pub const MAX_REWARD_REFERENCE_BYTES: usize = 16 * 1024;
-
-/// Reject reward identities whose variable-length controller would defeat page bounds.
-///
-/// # Errors
-/// Rejects serialization failure or an identity exceeding the canonical byte limit.
-pub fn validate_reward_identity(account: &AccountId) -> Result<(), String> {
-    if norito::to_bytes(account)
-        .map_err(|error| error.to_string())?
-        .len()
-        > MAX_REWARD_IDENTITY_BYTES
-    {
-        return Err("staking reward account identity exceeds encoded byte bound".into());
-    }
-    Ok(())
-}
 
 /// Equal-service cohort with the same historical eligible stake distribution.
 ///
@@ -609,7 +591,6 @@ pub fn reference_minimum(
 /// Rejects empty pages, nonpositive stakes or service, adjacent duplicate
 /// cohorts, checked service-count overflow, and exceeded per-page bounds.
 pub fn validate_exposure_page(page: &ValidationFeeExposurePage) -> Result<(), String> {
-    validate_reward_identity(&page.validator)?;
     if page.exposure.is_empty() || page.exposure.len() > MAX_REWARD_EXPOSURE_COHORTS {
         return Err("reward exposure page cohort bound exceeded".into());
     }
@@ -637,9 +618,6 @@ pub fn validate_exposure_page(page: &ValidationFeeExposurePage) -> Result<(), St
         if recipients.len() > MAX_REWARD_RECIPIENTS {
             return Err("reward exposure page beneficiary bound exceeded".into());
         }
-    }
-    for recipient in recipients {
-        validate_reward_identity(recipient)?;
     }
     if page
         .exposure
@@ -750,9 +728,6 @@ pub fn allocate(
 ) -> Result<BTreeMap<AccountId, u128>, String> {
     if weights.len() > MAX_REWARD_VALIDATORS {
         return Err("monthly reward validator bound exceeded".into());
-    }
-    for validator in weights.keys() {
-        validate_reward_identity(validator)?;
     }
     allocate_exact(
         amount,

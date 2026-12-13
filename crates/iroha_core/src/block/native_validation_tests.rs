@@ -212,8 +212,11 @@ impl NativeValidationFixture {
             parent_service
                 .prepare(&view, proposal.header().height().get() - 1)
                 .expect("original component parent source");
+            // As the node driver does: the block's gate runs before the parent-service
+            // preparation's first read of an input's identity, its Merkle root.
+            let inputs = ValidBlock::gate_inputs_before_validation(&proposal, &view, None);
             parent_service
-                .prepare_proposal_qc(&view, &proposal)
+                .prepare_proposal_qc(&view, &proposal, inputs.as_ref())
                 .expect("original component semantic parent QC");
         }
         let topology = Topology::new(self.chain.validators().iter().map(|(peer, _)| peer.clone()));
@@ -636,10 +639,8 @@ fn native_validation_retains_real_rejected_input_without_phantom_fragment() {
 /// Issue node-local evidence for `tx` exactly as gossip ingress does: from the metadata
 /// prepared at its canonical decode, through the gossip issuer.
 fn record_as_gossip(state: &Arc<State>, tx: &SignedTransaction) -> bool {
-    let entrypoint = TransactionEntrypoint::External(tx.clone());
-    let frame = Arc::new(norito::encode_canonical(&entrypoint).unwrap());
-    let prepared =
-        AcceptedTransaction::prepare_gossip_signed_metadata(tx, entrypoint.hash(), frame);
+    let input = crate::tx::PreparedGossipEntrypoint::decode(tx.clone().into())
+        .expect("the canonical gossip frame decodes");
     let parameters = state.transaction_admission_parameters();
     let policy = parameters.require_crypto_policy().unwrap();
     let gate = crate::tx::BatchGate {
@@ -649,10 +650,12 @@ fn record_as_gossip(state: &Arc<State>, tx: &SignedTransaction) -> bool {
         admission_policy: Some(policy),
         now: tx.creation_time(),
     };
-    gate.check(tx, &prepared)
+    input
+        .gate(&gate)
+        .and_then(|passed| passed.signed)
         .and_then(|checked| {
-            prepared.single_ed25519_key.get(&checked)?;
-            checked.record_verified_gossip_ed25519(&prepared, state, policy)
+            checked.single_ed25519_key()?;
+            checked.record_verified_gossip_ed25519(state, policy)
         })
         .is_some()
 }
@@ -667,6 +670,7 @@ fn evidence_hits(fixture: &NativeValidationFixture, block: &SignedBlock) -> Vec<
         Some(crate::tx::Ed25519EvidenceContext::new(state, policy)),
         None,
         Vec::new(),
+        &ValidBlock::inputs_checked_for_test(block),
     )
     .iter()
     .map(|prepared| prepared.equation.is_some())

@@ -14,7 +14,9 @@ import org.hyperledger.iroha.android.model.NetworkId;
 import org.hyperledger.iroha.android.model.TransactionPayload;
 import org.hyperledger.iroha.android.norito.NoritoException;
 import org.hyperledger.iroha.android.norito.NoritoJavaCodecAdapter;
-import org.hyperledger.iroha.android.tx.SignedTransaction;
+import org.hyperledger.iroha.sdk.crypto.SigningAlgorithm;
+import org.hyperledger.iroha.sdk.tx.AuthorityWitness;
+import org.hyperledger.iroha.sdk.tx.SignedTransaction;
 import org.junit.Test;
 
 /** JVM regression ensuring reject headers propagate into ClientResponse. */
@@ -61,7 +63,7 @@ public final class HttpClientRejectCodeTests {
             .setNetworkId(
                 NetworkId.parse(
                     "hash:32C903E5B3497E34C2B844EBFE8A39C19E6CF8F95D44C1FFB8BA9DCB42F91149#A2F0"))
-            .setAuthority("sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV")
+            .setAuthority("soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ")
             .setCreationTimeMs(1L)
             .setExecutable(Executable.ivm(new byte[] {0x01}))
             .build();
@@ -78,7 +80,7 @@ public final class HttpClientRejectCodeTests {
         new SignedTransaction(
             encodedPayload,
             new byte[64],
-            new byte[32],
+            AuthorityWitness.single(SigningAlgorithm.ED25519, new byte[32]),
             "iroha.android.transaction.Payload.v1");
 
     final ClientResponse response = transport.submitTransaction(tx).join();

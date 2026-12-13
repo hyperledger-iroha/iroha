@@ -434,7 +434,10 @@ fn governance_rules(validators: &[AccountId], allowed_ids: &BTreeSet<String>) ->
         .enumerate()
         .map(|(index, validator)| ManifestValidatorBinding {
             validator: validator.clone(),
-            peer_id: PeerId::from(validator.expect_single_signatory().clone()),
+            peer_id: PeerId::from(
+                iroha_test_samples::sample_account_key(validator)
+                    .expect("validators are sample accounts"),
+            ),
             torii_url: Some(format!("https://validator-{}.test", index + 1)),
         })
         .collect::<Vec<_>>();
@@ -526,7 +529,11 @@ fn assert_governance_manifest_snapshot(
         .map(|(index, validator)| {
             (
                 validator.to_string(),
-                PeerId::from(validator.expect_single_signatory().clone()).to_string(),
+                PeerId::from(
+                    iroha_test_samples::sample_account_key(validator)
+                        .expect("validators are sample accounts"),
+                )
+                .to_string(),
                 Some(format!("https://validator-{}.test", index + 1)),
             )
         })
@@ -602,7 +609,7 @@ fn nexus_config_diff_counter_and_event_emitted() {
             lane: LaneId::new(1),
             dataspace: Some(DataSpaceId::new(1)),
             matcher: LaneRoutingMatcher {
-                account: Some("sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV".to_string()),
+                account: Some(iroha_test_samples::ALICE_ID.to_string()),
                 ..LaneRoutingMatcher::default()
             },
         }],

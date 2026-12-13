@@ -80,6 +80,15 @@ Defaults first: configuration values are curated for typical Iroha blockchain de
   buffer sizes, ping intervals/miss tolerance, and dedupe TTL/capacity. The ping
   interval must be at least the browser minimum. Zero remains meaningful only
   for the documented per-IP session cap, per-IP handshake rate, and P2P hop TTL.
+- `torii.connect.frame_max_bytes`: Largest Connect frame Torii accepts on the
+  WebSocket and relays, measured as the bare Connect frame (default `96,000`
+  bytes). The default admits a wallet `Approve` frame from a single-key
+  ML-DSA-87 account, which carries the account's public key and signature.
+  A relayed frame gains at most 1,024 bytes (its sealed relay envelope and P2P
+  broadcast frame), so on a node that relays (`relay_enabled` with the
+  `broadcast` strategy) the bound plus 1,024 must not exceed
+  `network.max_frame_bytes_connect` (default `131,072`); configuration load
+  refuses it otherwise. A `local_only` node is not bound by the P2P cap.
 - `torii.api_rate_limit_bypass_cidrs`: Effective client CIDRs that bypass
   Torii's API request-rate limit only. Broad subnets are permitted because this
   field grants no authentication, internal-read, or target-account routing

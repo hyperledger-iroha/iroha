@@ -1787,7 +1787,7 @@ fn validate_private_settlement_sponsor_context_v1(
     sponsor: &AccountId,
     context: &'static str,
 ) -> Result<()> {
-    if &manifest.network_id != network_id || &manifest.sponsor != sponsor {
+    if &manifest.network_id != network_id || manifest.sponsor() != sponsor {
         return Err(eyre!("{context}"));
     }
     Ok(())
@@ -1921,7 +1921,7 @@ impl Client {
         material
             .validate()
             .map_err(|_| eyre!(PrivateSettlementAvailabilityFailureV1::InvalidMaterial))?;
-        if material.manifest.sponsor != self.account {
+        if material.manifest.sponsor() != &self.account {
             return Err(eyre!(
                 PrivateSettlementAvailabilityFailureV1::SponsorRequired
             ));
@@ -2047,7 +2047,7 @@ impl Client {
         manifest
             .validate()
             .map_err(|_| eyre!("private-settlement Prepare manifest is invalid"))?;
-        if manifest.sponsor != self.account {
+        if manifest.sponsor() != &self.account {
             return Err(eyre!(
                 "private-settlement Prepare requires the manifest sponsor"
             ));
@@ -2105,7 +2105,7 @@ impl Client {
         certificate: &PrivateSettlementPhaseCertificateV1,
     ) -> Result<PrivateSettlementPhaseCertificateResponseV1> {
         validate_private_settlement_endpoint_v1(endpoint)?;
-        if manifest.sponsor != self.account {
+        if manifest.sponsor() != &self.account {
             return Err(eyre!(
                 "private-settlement phase persistence requires the manifest sponsor"
             ));
@@ -2178,7 +2178,7 @@ impl Client {
                 "private-settlement recovery endpoints must match the four-validator roster"
             ));
         }
-        if manifest.sponsor != self.account {
+        if manifest.sponsor() != &self.account {
             return Err(eyre!(
                 "private-settlement phase recovery requires the manifest sponsor"
             ));
@@ -2699,7 +2699,7 @@ impl Client {
     ) -> Result<PrivateSettlementPhaseVoteResponseV1> {
         validate_private_settlement_endpoint_v1(endpoint)?;
         validate_prepare_barrier_v1(barrier)?;
-        if barrier.manifest.sponsor != self.account {
+        if barrier.manifest.sponsor() != &self.account {
             return Err(eyre!(
                 "private-settlement Commit requires the manifest sponsor"
             ));
@@ -3128,7 +3128,7 @@ impl Client {
         let signed_manifest = exact_private_settlement_carrier_v1(&transaction)?;
         if signed_manifest != &expected_manifest
             || transaction.network_id() != Some(&expected_manifest.network_id)
-            || transaction.authority() != &expected_manifest.sponsor
+            || transaction.authority() != expected_manifest.sponsor()
             || transaction.fee_payment_intent() != &expected_manifest.public_fee_intent
         {
             return Err(eyre!(
@@ -3246,7 +3246,7 @@ impl Client {
         let signed_manifest = exact_private_settlement_carrier_v1(&transaction)?;
         if signed_manifest != &expected_manifest
             || transaction.network_id() != Some(&expected_manifest.network_id)
-            || transaction.authority() != &expected_manifest.sponsor
+            || transaction.authority() != expected_manifest.sponsor()
             || transaction.fee_payment_intent() != &expected_manifest.public_fee_intent
         {
             return Err(eyre!(
@@ -3326,7 +3326,7 @@ impl Client {
         let signed_manifest = exact_private_settlement_carrier_v1(&transaction)?;
         if signed_manifest != &expected_manifest
             || transaction.network_id() != Some(&expected_manifest.network_id)
-            || transaction.authority() != &expected_manifest.sponsor
+            || transaction.authority() != expected_manifest.sponsor()
             || transaction.fee_payment_intent() != &expected_manifest.public_fee_intent
         {
             return Err(eyre!(
@@ -3373,6 +3373,15 @@ impl Client {
         request: &PrivateSettlementLegUploadRequestV1,
     ) -> Result<PrivateSettlementLegUploadResponseV1> {
         validate_private_settlement_endpoint_v1(endpoint)?;
+        let body = self.encode_private_settlement_upload_v1(request)?;
+        self.send_private_settlement_upload_v1(endpoint, request, &body)
+    }
+
+    // These checks depend only on the original sponsor and leg, never the destination.
+    fn encode_private_settlement_upload_v1(
+        &self,
+        request: &PrivateSettlementLegUploadRequestV1,
+    ) -> Result<Vec<u8>> {
         request
             .manifest
             .validate()
@@ -3386,17 +3395,26 @@ impl Client {
             &request.committee_authority,
         )
         .map_err(|_| eyre!("private-settlement leg upload is invalid"))?;
-        if request.manifest.sponsor != self.account {
+        if request.manifest.sponsor() != &self.account {
             return Err(eyre!(
                 "private-settlement leg upload requires the manifest sponsor"
             ));
         }
-        let body = norito::json::to_vec(request)
-            .wrap_err("failed to encode private-settlement leg upload")?;
+        norito::json::to_vec(request).wrap_err("failed to encode private-settlement leg upload")
+    }
+
+    // Both callers validate endpoints before preparing the body. Each attempt still signs
+    // its own URL and checks the reply against the leg that supplied these exact bytes.
+    fn send_private_settlement_upload_v1(
+        &self,
+        endpoint: &Url,
+        request: &PrivateSettlementLegUploadRequestV1,
+        body: &[u8],
+    ) -> Result<PrivateSettlementLegUploadResponseV1> {
         let url = join_torii_url(endpoint, "v1/nexus/private-settlements/legs");
         let response = self.send_private_settlement_builder_v1(|| {
             Ok(self
-                .account_signed_request(HttpMethod::POST, url.clone(), body.clone())?
+                .account_signed_request(HttpMethod::POST, url.clone(), body.to_vec())?
                 .header("Content-Type", APPLICATION_JSON)
                 .header("Accept", APPLICATION_JSON))
         })?;
@@ -3604,17 +3622,23 @@ impl Client {
                 &certificates[leg],
                 &committee_endpoints[leg],
             );
+            if members.is_some_and(|uploads| uploads.members.is_empty()) {
+                return Ok(());
+            }
             let request = PrivateSettlementLegUploadRequestV1 {
                 manifest: final_manifest.clone(),
                 audit_policy: material.audit_policy.clone(),
                 committee_authority: material.committee_authority.clone(),
                 payload: material.payload_with_certificate(certificate.clone()),
             };
+            // Rehydration restores the same original material. It never changes the
+            // final certificate or sponsor, so even a second attempt uses these bytes.
+            let body = self.encode_private_settlement_upload_v1(&request)?;
             let upload = |index: usize| {
                 answers.record(
                     selected,
                     index,
-                    self.upload_private_settlement_leg_to_v1(&endpoints[index], &request),
+                    self.send_private_settlement_upload_v1(&endpoints[index], &request, &body),
                 )
             };
             if let Some(uploads) = members {
@@ -4253,7 +4277,7 @@ impl Client {
         request: &PrivateSettlementBundleSubmitRequestV1,
     ) -> Result<PrivateSettlementBundleSubmitResponseV1> {
         let manifest = exact_private_settlement_carrier_v1(&request.transaction)?;
-        if manifest.sponsor != self.account
+        if manifest.sponsor() != &self.account
             || request.transaction.authority() != &self.account
             || request.transaction.fee_payment_intent() != &manifest.public_fee_intent
         {
@@ -7363,7 +7387,7 @@ mod tests {
                 .expect("registration is an exact direct carrier"),
             &barrier.manifest
         );
-        assert_eq!(request.transaction.authority(), &barrier.manifest.sponsor);
+        assert_eq!(request.transaction.authority(), barrier.manifest.sponsor());
         assert_eq!(
             request.transaction.fee_payment_intent(),
             &barrier.manifest.public_fee_intent
@@ -7451,7 +7475,7 @@ mod tests {
             request.transaction.network_id(),
             Some(&barrier.manifest.network_id)
         );
-        assert_eq!(request.transaction.authority(), &barrier.manifest.sponsor);
+        assert_eq!(request.transaction.authority(), barrier.manifest.sponsor());
         assert_eq!(
             request.transaction.fee_payment_intent(),
             &barrier.manifest.public_fee_intent
@@ -7527,9 +7551,24 @@ mod tests {
                 .is_err()
         );
 
-        let mut substituted_sponsor = barrier.manifest.clone();
         let (outsider, _) = iroha_test_samples::gen_account_in("client-abort-outsider");
-        substituted_sponsor.sponsor = outsider;
+        // `new` is the only way to set the sponsor, together with its (single-key: absent)
+        // policy (`specs/account_id_commitment.md` section 6.2).
+        let original = &barrier.manifest;
+        let mut substituted_sponsor = AtomicPrivateSettlementV1::new(
+            original.version,
+            original.network_id,
+            original.bundle_id,
+            original.authority_context_height,
+            original.expiry_height,
+            outsider,
+            None,
+            original.public_fee_intent.clone(),
+            original.fee_intent_digest,
+            original.reimbursement_terms_commitment,
+            original.reimbursement_leg_ordinal,
+            original.legs.clone(),
+        );
         substituted_sponsor.bundle_id = substituted_sponsor
             .computed_bundle_id()
             .expect("substituted sponsor manifest hashes");
@@ -7719,7 +7758,7 @@ mod tests {
             request.transaction.network_id(),
             Some(&barrier.manifest.network_id)
         );
-        assert_eq!(request.transaction.authority(), &barrier.manifest.sponsor);
+        assert_eq!(request.transaction.authority(), barrier.manifest.sponsor());
         assert_eq!(
             request.transaction.fee_payment_intent(),
             &barrier.manifest.public_fee_intent

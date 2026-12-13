@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Freeze the fail-closed ABI-33 Kotlin privacy owner and Java consumers."""
+"""Freeze the fail-closed ABI-34 Kotlin privacy owner and Java consumers."""
 
 from __future__ import annotations
 

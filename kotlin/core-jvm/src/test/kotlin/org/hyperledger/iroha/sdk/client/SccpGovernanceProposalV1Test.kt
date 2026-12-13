@@ -476,7 +476,7 @@ internal object SccpProposalFixtures {
                 body.putAll(
                     mapOf(
                         "amount" to "1",
-                        "recipient" to "sorauﾛ1PｺfMﾇﾘｾﾄoﾂﾊﾔH7ZdﾘhﾚmAｸdnｳu1ｱﾄ1ｺﾋuSﾑﾀﾇﾐuHEB5DP",
+                        "recipient" to "soraQｺK1ｽevヰhﾄヰKｱCﾀpFﾊsｾW3mヱSPJﾚqｦﾖｾB2ﾉｿWeﾔﾊhpﾒfQqﾓｷScｺｽｶdﾜﾖｽﾇﾂYQFBX1",
                         "memo" to "",
                     ),
                 )

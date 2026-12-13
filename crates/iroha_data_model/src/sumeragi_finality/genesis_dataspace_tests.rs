@@ -86,6 +86,68 @@ fn verify(
 }
 
 #[test]
+fn pinned_genesis_defers_when_the_decoders_canonical_writer_runs_out_of_work() {
+    use crate::{sumeragi_finality::GenesisReadError, transaction::signed::EncodeRefusal};
+    use norito::core::{
+        BoundedEncodeWorkError, EncodeWorkLimits, EncodeWorkRefusal, with_bounded_encode_work,
+    };
+    let fixture = NativeFinalityFixture::start(CHAIN);
+    let (wire, pins) = pins(&fixture);
+    let limits = EncodeWorkLimits {
+        max_frame_bytes: usize::MAX,
+        max_byte_visits: usize::MAX,
+        max_operations: 0,
+        max_depth: usize::MAX,
+    };
+    // The block reader itself must meet the limit before the pinned
+    // reader reaches its separate encode_wire comparison.
+    for raw in [true, false] {
+        let result = with_bounded_encode_work(limits, || {
+            if raw {
+                assert!(crate::block::decode_framed_signed_block(&wire).is_err());
+            } else {
+                let read = authenticate_signed_genesis_v1(&wire, &pins);
+                assert!(
+                    matches!(
+                        read,
+                        Err(FinalityReadError::Genesis(
+                            GenesisReadError::MessageUnencoded(EncodeRefusal::EncodeWork)
+                        ))
+                    ),
+                    "{read:?}"
+                );
+            }
+            Ok(())
+        });
+        assert!(matches!(
+            result,
+            Err(BoundedEncodeWorkError::Refused(
+                EncodeWorkRefusal::Operations
+            ))
+        ));
+    }
+    let mut malformed = wire.clone();
+    malformed[0] ^= 1;
+    let mut bad_pins = pins.clone();
+    bad_pins.signed_genesis_sha256 = Sha256::digest(&malformed).into();
+    with_bounded_encode_work(limits, || {
+        assert!(matches!(
+            authenticate_signed_genesis_v1(&malformed, &bad_pins),
+            Err(FinalityReadError::Invalid(_))
+        ));
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(
+        authenticate_signed_genesis_v1(&wire, &pins)
+            .unwrap()
+            .block()
+            .hash(),
+        pins.genesis_hash
+    );
+}
+
+#[test]
 fn signed_genesis_authenticates_only_against_every_exact_pin() {
     let fixture = NativeFinalityFixture::start(CHAIN);
     let (wire, pins) = pins(&fixture);

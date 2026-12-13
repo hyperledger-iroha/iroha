@@ -87,7 +87,6 @@ def fresh (m : Mode) (t : Terms) (a : AccountId) : Prog State Unit := do
 
 def FreshSuccess (w w' : World State) (m : Mode) (t : Terms) (a : AccountId) : Prop :=
   ∃ p, prepareFresh w m t a = some p ∧
-    (∃ algos, w.fam.context.allowedAlgorithms = some algos ∧ "Ed25519" ∈ algos) ∧
     ∃ l, funded w.fam p.row (withAccount w.ledger p.row.custody) l ∧
       (!p.checkUid || checkOpening w.fam.uid w.fam.tables l p.row p.limit) = true ∧
       ∃ s, written w.fam p.row (some p.cap) = some s ∧ w' = ⟨l,w.authz,s⟩
@@ -96,10 +95,10 @@ theorem fresh_ok {m t a} {w w' : World State} :
     (fresh m t a).run w = .ok ((),w') ↔ FreshSuccess w w' m t a := by
   isi_ok [fresh,FreshSuccess,ensure_ok,fund_ok,write_ok]
   constructor
-  · rintro ⟨p,hp,ha,_,⟨l,hl,rfl⟩,hc,s,hs,rfl⟩
-    exact ⟨p,hp,ha,l,hl,hc,s,hs,rfl⟩
-  · rintro ⟨p,hp,ha,l,hl,hc,s,hs,rfl⟩
-    exact ⟨p,hp,ha,_,⟨l,hl,rfl⟩,hc,s,hs,rfl⟩
+  · rintro ⟨p,hp,_,⟨l,hl,rfl⟩,hc,s,hs,rfl⟩
+    exact ⟨p,hp,l,hl,hc,s,hs,rfl⟩
+  · rintro ⟨p,hp,l,hl,hc,s,hs,rfl⟩
+    exact ⟨p,hp,_,⟨l,hl,rfl⟩,hc,s,hs,rfl⟩
 
 def openingEffects : Effects := {fam := true,moves := true,registers := true}
 

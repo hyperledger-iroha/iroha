@@ -4,6 +4,18 @@ All notable changes to `@iroha/iroha-js` are documented in this file.
 
 ## [Unreleased]
 
+- Account-ID commitment, series step 6 (specs/account_id_commitment.md sections 5 and 6):
+  `SignedTransaction` carries the authority witness as its fourth field; the browser codec
+  writes `Single { algorithm, key }` and refuses a transaction whose witness is not one
+  structurally valid key that controls the payload authority. Connect `Approve` frames carry
+  `account_public_key`, the approval preimage signs its canonical frame, and approvals are
+  verified against that key (never a key read out of the account ID); `NexusAppClient`
+  refuses an approval that names no key or a key that does not control the account.
+  `buildCanonicalJsonRequest({ sign })` and `ToriiBrowserClient` `canonicalRequestAuth`
+  require `publicKey`, and atomic private settlement sponsor headers require
+  `x-iroha-public-key`. The native host is ABI 34 and admits account keys through
+  `accountPublicKeyAdmit`.
+
 - `ToriiClient` (Node) canonical requests now also send `X-Iroha-Public-Key`, strict padded
   base64 of the signing key (specs/account_id_commitment.md section 6.3); the signed message
   is unchanged and Torii treats the header as optional until the account-ID cutover.

@@ -3384,6 +3384,12 @@ mod tests {
             .expect("ticket state lock");
         assert!(!tickets.contains_key(&stream_key));
     }
+    /// The key of the sample ticket owner, who also issues the sample envelopes.
+    fn sample_ticket_owner_key() -> PublicKey {
+        "ed0120CE7FA46C9DCE7EA4B125E2E36BDB63EA33073E7590AC92816AE1E861B7048B03"
+            .parse()
+            .expect("public key literal")
+    }
     fn sample_ticket_ready(domain: &str, stream_seed: u8, ticket_seed: u8) -> StreamingTicketReady {
         let binding = StreamingRouteBinding::new(
             streaming_route_from_privacy(&sample_privacy_route()),
@@ -3391,11 +3397,7 @@ mod tests {
             32,
             true,
         );
-        let owner_key: PublicKey =
-            "ed0120CE7FA46C9DCE7EA4B125E2E36BDB63EA33073E7590AC92816AE1E861B7048B03"
-                .parse()
-                .expect("public key literal");
-        let owner = iroha_data_model::account::AccountId::new(owner_key);
+        let owner = iroha_data_model::account::AccountId::new(sample_ticket_owner_key());
         let ticket = data_events::StreamingTicketRecord {
             ticket_id: iroha_crypto::Hash::prehashed(hash_with(ticket_seed)),
             owner,
@@ -4098,13 +4100,17 @@ mod tests {
         };
         let mut commitment = body.compute_commitment();
         commitment[0] ^= 0xFF;
-        let envelope = TicketEnvelopeV1 {
+        // The envelope carries the issuer's own key, which binds the issuer
+        // (`specs/account_id_commitment.md` section 6.2), so the commitment is its only fault.
+        let envelope = TicketEnvelopeV1::new(
             body,
             commitment,
-            zk_proof: Vec::new(),
-            signature: iroha_crypto::Signature::from_hex("00").expect("signature"),
-            nullifier: [0xBB; 32],
-        };
+            Vec::new(),
+            iroha_crypto::Signature::from_hex("00").expect("signature"),
+            sample_ticket_owner_key(),
+            [0xBB; 32],
+        );
+        assert_eq!(envelope.issuer_key(), Ok(&sample_ticket_owner_key()));
         streaming_route = streaming_route.with_ticket(envelope);
         let binding = StreamingRouteBinding::new(streaming_route.clone(), 0, 16, true);
         let ready = StreamingTicketReady::new(

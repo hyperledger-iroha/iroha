@@ -80,7 +80,27 @@ fn missing_backends_preserve_constructor_and_verifier_error_categories() {
             }
         ];
         let key = PublicKey(PublicKeyCompact::new(algorithm, &payload));
-        let signature = Signature::from_bytes(&[1; 64]);
+        let width = algorithm.signature_payload_len();
+        for bad in [
+            vec![1],
+            vec![1; width - 1],
+            vec![1; width + 1],
+            vec![0; width],
+        ] {
+            let malformed = Signature::from_bytes(&bad);
+            let error = without_allocations(|| {
+                verify_signature_borrowed(&malformed, &key, b"capability").unwrap_err()
+            });
+            assert_eq!(
+                without_allocations(|| error.into_error()),
+                Error::BadSignature
+            );
+            assert_eq!(
+                without_allocations(|| malformed.verify(&key, b"capability")),
+                Err(Error::BadSignature)
+            );
+        }
+        let signature = Signature::from_bytes(&vec![1; width]);
         let expected = UnsupportedImplementation {
             algorithm,
             operation: CryptoOperation::VerifySignature,
@@ -117,8 +137,28 @@ fn missing_key_decoder_retains_known_feature_across_binary_json_boundary() {
             without_allocations(|| PublicKey::from_bytes(algorithm, &[1; 48])).unwrap_err(),
             ParseError::UnsupportedImplementation(expected)
         );
+        // Structural envelopes are independent of the optional point parser.
+        let payload = match algorithm {
+            Algorithm::BlsNormal => vec![1; 48],
+            Algorithm::BlsSmall => vec![1; 96],
+            Algorithm::Gost3410_2012_256ParamSetA
+            | Algorithm::Gost3410_2012_256ParamSetB
+            | Algorithm::Gost3410_2012_256ParamSetC => vec![1; 64],
+            Algorithm::Gost3410_2012_512ParamSetA | Algorithm::Gost3410_2012_512ParamSetB => {
+                vec![1; 128]
+            }
+            Algorithm::Sm2 => [&[0, 0, 4][..], &[1; 64]].concat(),
+            _ => panic!("unexpected absent parser for {algorithm}"),
+        };
+        let short = &payload[..payload.len() - 1];
+        assert!(matches!(
+            without_allocations(|| PublicKey::from_bytes_for_decode(algorithm, short)),
+            Err(norito::Error::InvalidValue {
+                context: "public key"
+            })
+        ));
         let refusal = without_allocations(|| {
-            PublicKey::from_bytes_for_decode(algorithm, &[1; 48]).unwrap_err()
+            PublicKey::from_bytes_for_decode(algorithm, &payload).unwrap_err()
         });
         let restored = without_allocations(|| {
             let json = crate::public_key_json_decode_error(refusal);
@@ -130,7 +170,7 @@ fn missing_key_decoder_retains_known_feature_across_binary_json_boundary() {
         assert!(
             matches!(restored, norito::Error::UnsupportedFeature(name) if name == algorithm.as_static_str())
         );
-        let source = crate::multihash::encode_public_key_prefixed(algorithm, &[1; 48]);
+        let source = crate::multihash::encode_public_key_prefixed(algorithm, &payload);
         let source = norito::json::to_json(&source.split_once(':').unwrap().1).unwrap();
         assert!(
             matches!(norito::json::from_str::<PublicKey>(&source), Err(norito::json::Error::UnsupportedFeature(name)) if name == algorithm.as_static_str())

@@ -1,27 +1,10 @@
-//! Fresh canonical account fixtures for every SDK's complete-controller encoder.
+//! Cross-SDK account commitments, policy openings and malformed ID frames.
 
 use iroha_crypto::{Algorithm, KeyPair, PublicKey};
 use iroha_data_model::account::{
     AccountId, MultisigMember, MultisigPolicy, address::ChainDiscriminantGuard, curve::CurveId,
 };
 use norito::{codec::Encode, json::Value};
-
-#[derive(Clone, norito::Encode)]
-struct PolicyFields {
-    version: u8,
-    threshold: u16,
-    members: Vec<MemberFields>,
-}
-#[derive(Clone, norito::Encode)]
-struct MemberFields {
-    public_key: PublicKey,
-    weight: u16,
-}
-#[derive(norito::Encode)]
-enum ControllerFields {
-    Single(PublicKey),
-    Multisig(PolicyFields),
-}
 
 fn object<const N: usize>(entries: [(&str, Value); N]) -> Value {
     Value::Object(
@@ -45,6 +28,18 @@ fn key(algorithm: Algorithm, index: u32) -> PublicKey {
 fn member(key: PublicKey, weight: u16) -> MultisigMember {
     MultisigMember::new(key, weight).unwrap()
 }
+fn single_case(public_key: &PublicKey) -> Value {
+    let (algorithm, payload) = public_key.try_to_bytes().unwrap();
+    let account = AccountId::new(public_key.clone());
+    assert_eq!(account.bind_signer_key(public_key), Ok(public_key));
+    let mut vector = account_case(algorithm.as_static_str(), &account, None);
+    // The commitment deliberately does not reveal the key. Supply its opening separately.
+    vector
+        .as_object_mut()
+        .unwrap()
+        .insert("public_key_hex".to_owned(), text(hex::encode(payload)));
+    vector
+}
 fn multisig_case(name: &str, policy: &MultisigPolicy) -> Value {
     account_case(name, &AccountId::new_multisig(policy.clone()), Some(policy))
 }
@@ -57,6 +52,10 @@ fn account_case(name: &str, account: &AccountId, policy: Option<&MultisigPolicy>
         Ok(policy),
         "{name}: the fixture policy binds the account"
     );
+    assert_eq!(
+        account.encode(),
+        account.id_bytes().as_bytes().to_vec().encode()
+    );
     let canonical = norito::encode_canonical(account).unwrap();
     assert_eq!(
         norito::decode_canonical::<AccountId>(&canonical).unwrap(),
@@ -66,8 +65,9 @@ fn account_case(name: &str, account: &AccountId, policy: Option<&MultisigPolicy>
     assert_eq!(AccountId::parse_encoded(&literal).unwrap(), *account);
     let (raw, flags) = norito::codec::encode_with_header_flags(account);
     assert_eq!(
-        flags, 0x02,
-        "fixture advertises the canonical compact-field layout"
+        norito::core::frame_bare_with_header_flags::<AccountId>(&raw, flags).unwrap(),
+        canonical,
+        "{name}: payload and layout flags must reproduce the canonical frame"
     );
     let policy = policy.map_or(Value::Null, |policy| {
         object([
@@ -110,7 +110,39 @@ fn account_case(name: &str, account: &AccountId, policy: Option<&MultisigPolicy>
     ])
 }
 
-/// Emit checked positives and malformed external policy payloads as Norito JSON.
+/// Encode deliberately invalid ID bytes in a valid Norito frame.
+/// Each case must reach the ID parser before failing.
+fn malformed_ids(account: &AccountId) -> Vec<Value> {
+    let bytes = account.id_bytes().as_bytes();
+    let mut cases = Vec::new();
+    for (name, index, value) in [
+        ("reserved-bit", 0, 0x05),
+        ("unknown-class", 0, 0x1c),
+        ("unknown-version", 0, 0x24),
+        ("wrong-normalization", 0, 0x06),
+        ("single-without-curve", 1, 0),
+        ("multisig-with-curve", 0, 0x0c),
+        ("protocol-with-curve", 0, 0x14),
+    ] {
+        let mut id = bytes.to_vec();
+        id[index] = value;
+        let (raw, flags) = norito::codec::encode_with_header_flags(&id);
+        let framed = norito::core::frame_bare_with_header_flags::<AccountId>(&raw, flags).unwrap();
+        assert!(
+            norito::decode_canonical::<AccountId>(&framed).is_err(),
+            "{name}"
+        );
+        cases.push(object([
+            ("name", text(name)),
+            ("account_id_payload_hex", text(hex::encode(raw))),
+            ("account_id_frame_hex", text(hex::encode(framed))),
+            ("layout_flags", u64::from(flags).into()),
+        ]));
+    }
+    cases
+}
+
+/// Emit checked commitments and malformed ID frames as Norito JSON.
 pub fn emit() {
     let _chain = ChainDiscriminantGuard::enter(753);
     let _layout = norito::core::DecodeFlagsGuard::enter(norito::core::default_encode_flags());
@@ -139,14 +171,9 @@ pub fn emit() {
         .collect();
     let mut positives = Vec::new();
     for public_key in &keys {
-        let algorithm = public_key.try_algorithm().unwrap();
-        let account = AccountId::new(public_key.clone());
-        assert_eq!(
-            ControllerFields::Single(public_key.clone()).encode(),
-            account.encode()
-        );
-        positives.push(account_case(algorithm.as_static_str(), &account, None));
+        positives.push(single_case(public_key));
     }
+    let negatives = malformed_ids(&AccountId::new(keys[0].clone()));
     let base = MultisigPolicy::new(
         2,
         vec![
@@ -198,68 +225,6 @@ pub fn emit() {
         .unwrap(),
     ));
 
-    let fields = PolicyFields {
-        version: 1,
-        threshold: 2,
-        members: base
-            .members()
-            .iter()
-            .map(|m| MemberFields {
-                public_key: m.public_key().clone(),
-                weight: m.weight(),
-            })
-            .collect(),
-    };
-    assert_eq!(
-        ControllerFields::Multisig(fields.clone()).encode(),
-        AccountId::new_multisig(base).encode()
-    );
-    let mut malformed = Vec::new();
-    let mut p = fields.clone();
-    p.members.reverse();
-    malformed.push(("reordered", p));
-    let mut p = fields.clone();
-    p.members[1] = p.members[0].clone();
-    p.members[1].weight = 2;
-    malformed.push(("duplicate-key-different-weight", p));
-    let mut p = fields.clone();
-    p.version = 2;
-    malformed.push(("version-two", p));
-    let mut p = fields.clone();
-    p.threshold = 0;
-    malformed.push(("zero-threshold", p));
-    let mut p = fields.clone();
-    p.threshold = 4;
-    malformed.push(("unreachable-threshold", p));
-    let mut p = fields.clone();
-    p.members[0].weight = 0;
-    malformed.push(("zero-member-weight", p));
-    let mut p = fields;
-    p.members.clear();
-    malformed.push(("empty-members", p));
-    let negatives = malformed
-        .into_iter()
-        .map(|(name, fields)| {
-            let (raw, flags) =
-                norito::codec::encode_with_header_flags(&ControllerFields::Multisig(fields));
-            assert_eq!(
-                flags, 0x02,
-                "negative fixture retains the canonical declared layout"
-            );
-            let framed =
-                norito::core::frame_bare_with_header_flags::<AccountId>(&raw, flags).unwrap();
-            assert!(
-                norito::decode_canonical::<AccountId>(&framed).is_err(),
-                "{name}"
-            );
-            object([
-                ("name", text(name)),
-                ("account_id_payload_hex", text(hex::encode(raw))),
-                ("account_id_frame_hex", text(hex::encode(framed))),
-                ("layout_flags", u64::from(flags).into()),
-            ])
-        })
-        .collect();
     let fixture = object([
         ("schema", text("iroha.account.multisig-wire.v1")),
         ("chain_discriminant", 753u64.into()),
@@ -267,4 +232,31 @@ pub fn emit() {
         ("negative", Value::Array(negatives)),
     ]);
     println!("{}", norito::json::to_json(&fixture).unwrap());
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn account_vectors_cover_valid_and_malformed_commitments() {
+        let public_key = key(Algorithm::Ed25519, 0);
+        let account = AccountId::new(public_key.clone());
+        let value = single_case(&public_key);
+        let expected = hex::encode(public_key.try_to_bytes().unwrap().1);
+        assert_eq!(
+            value.get("public_key_hex").unwrap().as_str(),
+            Some(expected.as_str())
+        );
+        assert_eq!(
+            value
+                .get("canonical_address_hex")
+                .unwrap()
+                .as_str()
+                .unwrap()
+                .len(),
+            100
+        );
+        assert_eq!(malformed_ids(&account).len(), 7);
+    }
 }

@@ -12,7 +12,7 @@ public sealed class ToriiTransactionSubmissionContractTests
 {
     private const string CanonicalNetworkId = "hash:32C903E5B3497E34C2B844EBFE8A39C19E6CF8F95D44C1FFB8BA9DCB42F91149#A2F0";
     private const string CanonicalAccountId =
-        "sorauﾛ1NｲﾘｳdPBeｼRoｸQ2ﾔgｼQqeｶﾍｽﾁhRW2ｺｿZ9ﾕｦUﾅRX5NJYH53";
+        "soraQｹPﾁEﾁGﾁojﾖEzｲnNﾚqYnR5ﾘ1ﾘWVｺ4ヰkｶｲﾙﾎﾁWdｷﾕaﾇﾂZHｿｿｵbﾎaspﾓヰhaﾑdGV6P6E";
     private static readonly byte[] CanonicalPrivateKeySeed =
         Convert.FromHexString(
             "616e64726f69642d666978747572652d7369676e696e672d6b65792d30313032");
@@ -20,7 +20,7 @@ public sealed class ToriiTransactionSubmissionContractTests
     [Fact]
     public void SubmitTransactionContractConstantsMatchCanonicalV1()
     {
-        Assert.Equal(4, ToriiNodeCapabilities.ExpectedDataModelVersion);
+        Assert.Equal(5, ToriiNodeCapabilities.ExpectedDataModelVersion);
         Assert.Equal(
             "7ab5ff9c572efb316deac478f19209c5",
             ToriiNodeCapabilities.ExpectedSignedTransactionSchemaHashHex);
@@ -101,8 +101,8 @@ public sealed class ToriiTransactionSubmissionContractTests
     }
 
     [Theory]
-    [InlineData(3)]
-    [InlineData(5)]
+    [InlineData(4)]
+    [InlineData(6)]
     public async Task SubmitTransactionAsyncRejectsMismatchedDataModelVersionBeforePost(
         int advertisedVersion)
     {

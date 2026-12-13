@@ -306,8 +306,6 @@ impl Musubi<'_> {
             // Pricing validation needs a separately trusted policy; this response carries none.
             record.alias.validate().map_err(|_| "alias")?;
             record.target.validate().map_err(|_| "alias_target")?;
-            iroha_data_model::musubi::validate_musubi_account_id_v1(&record.registered_by)
-                .map_err(|_| "alias_registered_by")?;
             if record.alias != query.alias
                 || record.pricing_revision == 0
                 || record.paid_xor == 0

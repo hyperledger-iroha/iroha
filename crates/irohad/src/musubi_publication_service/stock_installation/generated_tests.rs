@@ -191,6 +191,10 @@ impl Generated {
             view.pipeline(),
             &view.zk().gas,
             draft.payload(),
+            &iroha_data_model::account::AuthorityWitness::try_from_key(
+                self.manager_key.public_key(),
+            )
+            .unwrap(),
             header.creation_time_ms,
             iroha_core::smartcontracts::isi::sccp::hold::committed_time_ms(&view)
                 .expect("original native quote time"),

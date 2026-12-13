@@ -103,7 +103,7 @@ def custody : AccountId := ⟨99⟩
 def leg : TransferLeg := ⟨⟨⟨1⟩, ⟨5⟩, .dataspace ⟨3⟩⟩, ⟨2⟩, 10⟩
 
 def ctx : PCtx Unit :=
-  ⟨crypto, kernel, some (0, 3), false, true, custody, true, fun _ => some leg, fun _ => 11,
+  ⟨crypto, kernel, some (0, 3), false, true, custody, fun _ => some leg, fun _ => 11,
     fun _ _ => ⟨"CanPrepareAmx", []⟩, fun _ _ => none, fun _ _ _ => 0, fun _ => true⟩
 
 def epoch : Epoch := ⟨0, 1, 1000, 0⟩

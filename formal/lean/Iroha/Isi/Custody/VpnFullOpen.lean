@@ -17,8 +17,8 @@ theorem admission_ok' {ctx a q w v} {u : Unit} : (loc (quoteAdmission ctx a q)).
 def accountWorld (dst : AccountId) (w : World Tables) : World Tables :=
   merge localLens w (withCustody dst (localWorld w))
 
-theorem account_ok' {ctx dst w v} {u : Unit} : (loc (custodyAccount ctx dst)).run w = .ok (u,v) ↔
-    (∃ algs, ctx.allowedAlgorithms = some algs ∧ algs.contains ctx.ed25519 = true) ∧ v = accountWorld dst w := by
+theorem account_ok' {dst w v} {u : Unit} : (loc (custodyAccount dst)).run w = .ok (u,v) ↔
+    v = accountWorld dst w := by
   unfold loc accountWorld localWorld; rw [Joined.lift_ok]
   simp only [custodyAccount_ok]
   grind
@@ -48,14 +48,14 @@ def fund (c : Codec) (ctx : Context) (a : AccountId) (q : Quote) : Prog Tables U
   expectNone (w.fam.localTables.bySlot q.slot) .policy
   let tx ← expect ctx.txHash .notFound
   let dst := ctx.crypto.custody q.network q.lease q.asset
-  loc (custodyAccount ctx dst)
+  loc (custodyAccount dst)
   batch c ctx .funding q.lease a [⟨a,dst,q.asset,q.tariff.fee⟩]
   publish ctx.crypto (openRecord q dst tx ctx.now)
 
 def Funded (c : Codec) (ctx : Context) (a : AccountId) (q : Quote) (w v : World Tables) : Prop :=
   let dst := ctx.crypto.custody q.network q.lease q.asset
   w.fam.localTables.byClient q.client = none ∧ w.fam.localTables.bySlot q.slot = none ∧
-  ∃ tx, ctx.txHash = some tx ∧ (∃ algs, ctx.allowedAlgorithms = some algs ∧ algs.contains ctx.ed25519 = true) ∧
+  ∃ tx, ctx.txHash = some tx ∧
     ∃ m, Moved c ctx .funding q.lease a [⟨a,dst,q.asset,q.tariff.fee⟩] (accountWorld dst w) m ∧
       let row := openRecord q dst tx ctx.now
       Storable ctx.crypto m.fam.localTables row ∧ v = withRow m row
@@ -108,7 +108,7 @@ theorem clean_writes {c ctx a f w v} (h : Cleaned c ctx a f w v) : Writes w.fam.
   · obtain ⟨_,_,hr⟩ := h; exact refundActive_writes hr
 
 theorem funded_writes {c ctx a q w v} (h : Funded c ctx a q w v) : Writes w.fam.localTables v.fam.localTables := by
-  obtain ⟨_,_,_,_,_,m,hm,hs,rfl⟩ := h
+  obtain ⟨_,_,_,_,m,hm,hs,rfl⟩ := h
   simp only [withRow]
   have hf := batch_frame hm
   rw [account_fam] at hf

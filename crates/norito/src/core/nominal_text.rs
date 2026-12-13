@@ -5,8 +5,8 @@
 //! separate obligations: canonical framing alone does not validate an identity.
 
 use super::{
-    Error, NoritoSerialize, PayloadCtxGuard, default_encode_flags, from_bytes_view,
-    inspect_len_from_slice, payload_alignment_padding_for,
+    Error, NoritoSerialize, PayloadCtxGuard, default_encode_flags, inspect_len_from_slice,
+    payload_alignment_padding_for, validate_archive_view,
 };
 
 /// A nominal wire type whose payload is exactly one UTF-8 string field.
@@ -63,7 +63,7 @@ pub fn borrow_text_payload(
 pub fn borrow_canonical_text<T: NominalText>(bytes: &[u8]) -> Result<&str, Error> {
     // Restrict this allocation-free operation to its declared literal identity.
     T::static_frame_name().ok_or_else(|| Error::SchemaMismatch)?;
-    let view = from_bytes_view(bytes)?;
+    let view = validate_archive_view(bytes)?;
     if view.schema != crate::schema::identity::frame_hash::<T>() {
         return Err(Error::SchemaMismatch);
     }
@@ -93,6 +93,7 @@ pub fn borrow_canonical_text<T: NominalText>(bytes: &[u8]) -> Result<&str, Error
     if !exact.is_complete() {
         return Err(Error::NonCanonicalEncoding);
     }
+    super::check_validated_archive_limit(view.bytes.len() as u64, super::max_archive_len())?;
     Ok(text)
 }
 

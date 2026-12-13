@@ -123,24 +123,16 @@ fn require_exact_amx_permission(
     permissions: &Permissions,
     budget: &AllocationBudget,
 ) -> Result<(), WorldStateSnapshotError> {
-    // The original pool funds the exact checked account writer's sole scratch
-    // allocation. Comparisons run serially, so one live scratch suffices; the
-    // owned decoder counter admits their checked cumulative work independently.
-    // Neither a replacement permission nor a parsed JSON graph is constructed.
-    let scratch_bytes = approval
-        .permission_match_scratch_bytes()
-        .map_err(WorldStateSnapshotError::Amx)?;
-    let cumulative_bytes = scratch_bytes
-        .checked_mul(permissions.len())
-        .ok_or("AMX debit approval comparison geometry overflow")?;
-    let _scratch = budget.try_reserve_bytes(scratch_bytes)?;
+    // Validate before reserving the decoder context. The comparator streams
+    // the fixed-size account ID and requires no temporary allocation.
+    approval.validate().map_err(WorldStateSnapshotError::Amx)?;
     let mut counters = budget.try_reserve(norito::core::DecodeBudgetContext::allocation_layout())?;
     let context = norito::core::DecodeBudgetContext::from_reservation(
         norito::DecodeLimits::new(
             MAX_AMX_DEBIT_APPROVAL_PERMISSIONS_V1,
             MAX_AMX_DEBIT_APPROVAL_PERMISSION_BYTES_V1,
             MAX_AMX_DEBIT_APPROVAL_PERMISSIONS_V1,
-            cumulative_bytes,
+            0,
             64,
         ),
         &mut counters,
@@ -166,7 +158,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn amx_permission_scratch_and_counter_keep_original_pool_refusals() {
+    fn amx_permission_counter_keeps_original_pool_refusals() {
         use iroha_allocation::AllocationRefusal;
         let (chain, approval, signer) =
             crate::sumeragi::test_chain::native_amx_approval_route_fixture();
@@ -185,10 +177,9 @@ mod tests {
         assert_eq!(capture_budget.reserved_bytes(), 0);
         let execution = chain.state().ivm_execution_budget();
         let world = chain.state().world.try_block(&execution).unwrap();
-        let scratch = approval.permission_match_scratch_bytes().unwrap();
         let control = norito::core::DecodeBudgetContext::allocation_layout().size();
-        assert!(scratch > 0 && control > 0);
-        for available in [0, scratch] {
+        assert!(control > 0);
+        for available in [0, control - 1] {
             let request = AllocationBudget::new(32 * 1024 * 1024);
             let occupied = request
                 .try_reserve_bytes(request.limit_bytes() - available)
@@ -206,11 +197,8 @@ mod tests {
             else {
                 panic!("permission request pool refusal was erased: {error}");
             };
-            assert_eq!(
-                requested_bytes,
-                if available == 0 { scratch } else { control }
-            );
-            assert_eq!(reserved_bytes, request.limit_bytes());
+            assert_eq!(requested_bytes, control);
+            assert_eq!(reserved_bytes, request.limit_bytes() - available);
             assert_eq!(limit_bytes, request.limit_bytes());
             drop(occupied);
             assert_eq!(request.reserved_bytes(), 0);

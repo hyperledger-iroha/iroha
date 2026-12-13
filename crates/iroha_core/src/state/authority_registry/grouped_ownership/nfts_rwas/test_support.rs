@@ -5,7 +5,6 @@ use super::*;
 use iroha_crypto::Hash;
 use iroha_data_model::{
     IntoKeyValue,
-    account::AccountController,
     nft::Nft,
     prelude::Registrable,
     rwa::{Rwa, RwaControlPolicy},
@@ -94,17 +93,8 @@ impl Geometry for RwaId {
 }
 impl Geometry for AccountId {
     fn units(&self) -> u64 {
-        match self.controller() {
-            AccountController::Single(key) => 2 + key.input_payload_len() as u64,
-            AccountController::Multisig(policy) => {
-                12 + policy.members().len() as u64
-                    + policy
-                        .members()
-                        .iter()
-                        .map(|m| 3 + m.public_key().input_payload_len() as u64)
-                        .sum::<u64>()
-            }
-        }
+        // An account ID is the fixed 50-byte commitment of every class.
+        iroha_data_model::account::commitment::ACCOUNT_ID_LEN as u64
     }
 }
 impl Geometry for Option<Name> {

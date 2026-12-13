@@ -1,6 +1,9 @@
 //! Canonical request signing helpers for app-facing HTTP endpoints.
 //!
-//! Clients may optionally attach:
+//! Clients may attach either the single-key signature set (`X-Iroha-Account`,
+//! `X-Iroha-Signature`, `X-Iroha-Public-Key`, `X-Iroha-Timestamp-Ms`,
+//! `X-Iroha-Nonce`) or a multisig `X-Iroha-Witness`, optionally beside
+//! `X-Iroha-Account`:
 //! - `X-Iroha-Account`: exact canonical lowercase `0x` account-address hex or
 //!   an active canonical ASCII account alias that authorises the request. The
 //!   ASCII hex spelling transports the same account identified as I105 in data
@@ -11,13 +14,14 @@
 //!   signed payload.
 //! - `X-Iroha-Nonce`: caller-chosen nonce included in the signed payload.
 //! - `X-Iroha-Witness`: base64 Norito witness for multisig-controlled accounts.
-//! - `X-Iroha-Public-Key`: optional strict padded base64 of the signer's canonical
-//!   public-key bytes, without an algorithm tag, beside `X-Iroha-Signature`
-//!   (`specs/account_id_commitment.md` section 6.3). It is decoded for the
-//!   account's algorithm, or for the registered off-chain signing key's, and must
-//!   be the key that authenticates the account; otherwise the request is refused
-//!   as invalid signature material before the signature is checked. It is never
-//!   combined with `X-Iroha-Witness`, and an absent header changes nothing.
+//! - `X-Iroha-Public-Key`: strict padded base64 of the signer's canonical
+//!   public-key bytes, without an algorithm tag, required beside
+//!   `X-Iroha-Signature` (`specs/account_id_commitment.md` section 6.3). It is
+//!   decoded for the account's algorithm, or for the registered off-chain
+//!   signing key's, and must be the key that authenticates the account;
+//!   otherwise the request is refused as invalid signature material before the
+//!   signature is checked. Torii never derives a key from an account ID. It is
+//!   never combined with `X-Iroha-Witness`.
 //!
 //! The canonical request bytes are:
 //! ```text
@@ -69,8 +73,10 @@ use iroha_crypto::{Algorithm, Hash, PublicKey, Signature};
 use iroha_data_model::{
     NetworkId, ValidationFail,
     account::{
-        AccountController, AccountId,
+        AccountId, MultisigPolicy,
         address::AccountAddress,
+        commitment::AccountClass,
+        curve::CurveId,
         rekey::AccountAlias,
         signing_key::{
             OffchainSignaturePurposeV1, OffchainSigningContextV1,
@@ -111,9 +117,10 @@ pub const HEADER_NONCE: &str = "X-Iroha-Nonce";
 pub const HEADER_WITNESS: &str = "X-Iroha-Witness";
 /// Header carrying the strict padded base64 canonical public-key bytes of the signer.
 ///
-/// TODO(account-id cutover): required beside `X-Iroha-Signature`
-/// (`specs/account_id_commitment.md` section 6.3). Until then it is optional,
-/// and when present it must be the key that authenticates the account.
+/// Required on every request that carries `X-Iroha-Signature`
+/// (`specs/account_id_commitment.md` section 6.3): the key bound to a
+/// single-key account, or the account's registered off-chain signing key.
+/// Torii never derives a key from an account ID.
 pub const HEADER_PUBLIC_KEY: &str = "X-Iroha-Public-Key";
 /// Largest accepted `X-Iroha-Public-Key` value: the padded base64 length of
 /// [`iroha_crypto::MAX_PUBLIC_KEY_PAYLOAD_BYTES`].
@@ -310,7 +317,12 @@ pub struct VerifiedCanonicalRequest {
 #[cfg(test)]
 #[derive(Debug, Clone, Copy)]
 pub enum CanonicalRequestBodyProof<'a> {
-    SignatureBase64(&'a str),
+    /// A signature with the signer's public key, both strict padded base64,
+    /// as `X-Iroha-Signature` and `X-Iroha-Public-Key` carry them.
+    SignatureBase64 {
+        signature: &'a str,
+        public_key: &'a str,
+    },
 }
 #[cfg(test)]
 #[derive(Debug, Clone, Copy)]
@@ -612,6 +624,24 @@ pub fn signature_header_value(signature: &Signature) -> Result<String, norito::E
         "canonical request signature",
     )
 }
+/// Encode `public_key` as the canonical V1 `X-Iroha-Public-Key` value:
+/// strict padded base64 of the algorithm's canonical key bytes without the
+/// algorithm tag, at most [`CANONICAL_REQUEST_MAX_PUBLIC_KEY_ENCODED_BYTES_V1`]
+/// characters (`specs/account_id_commitment.md` section 6.3).
+///
+/// # Errors
+/// Returns [`norito::Error`] for a key that cannot expose its payload, or a
+/// payload above [`iroha_crypto::MAX_PUBLIC_KEY_PAYLOAD_BYTES`].
+pub fn canonical_public_key_header_value(public_key: &PublicKey) -> Result<String, norito::Error> {
+    let (_, payload) = public_key
+        .borrowed_parts()
+        .map_err(|_| norito::Error::Message("invalid canonical request public key".to_owned()))?;
+    encode_bounded_canonical_base64_value(
+        payload,
+        iroha_crypto::MAX_PUBLIC_KEY_PAYLOAD_BYTES,
+        "canonical request public key",
+    )
+}
 /// Wire-identical wrapper that rejects an excessive witness signature count
 /// before the decoder reserves the source-controlled vector.
 #[derive(Default)]
@@ -670,14 +700,14 @@ impl<'a> norito::core::DecodeFromSlice<'a> for BoundedCanonicalRequestSignatureV
 
 #[derive(Encode, Decode)]
 struct BoundedCanonicalRequestSignatureWitnessWireV1 {
-    signer: PublicKey,
+    member: u16,
     signature: BoundedCanonicalRequestSignatureV1,
 }
 
 impl From<BoundedCanonicalRequestSignatureWitnessWireV1> for CanonicalRequestSignatureWitnessV1 {
     fn from(value: BoundedCanonicalRequestSignatureWitnessWireV1) -> Self {
         Self {
-            signer: value.signer,
+            member: value.member,
             signature: value.signature.0,
         }
     }
@@ -812,6 +842,7 @@ struct BoundedCanonicalRequestWitnessWireV1 {
     canonical_request_hash: Hash,
     #[norito(default)]
     signatures: bounded_signatures_wire::Vec,
+    policy: MultisigPolicy,
 }
 
 /// Canonical witness decoder with the public V1 schema identity and bounded
@@ -883,6 +914,7 @@ impl TryFrom<BoundedCanonicalRequestWitnessV1> for CanonicalRequestWitnessV1 {
             nonce: value.nonce.0,
             canonical_request_hash: value.canonical_request_hash,
             signatures,
+            policy: value.policy,
         })
     }
 }
@@ -1013,6 +1045,8 @@ fn validate_canonical_request_witness_for_encoding(
             ));
         }
     }
+    // The policy needs no check here: no `MultisigPolicy` over
+    // `MULTISIG_POLICY_MAX_ENCODED_BYTES_V1` can be built or decoded.
     Ok(())
 }
 
@@ -1074,7 +1108,8 @@ pub fn validate_canonical_request_auth_wire_values(
 ///
 /// Like [`validate_canonical_request_auth_wire_values`], it stops before account
 /// resolution: whether the bytes are a key of the account's algorithm, and the
-/// key that authenticates it, is decided by the route verifier.
+/// key that authenticates it, is decided by the route verifier. Forwarders
+/// require the header beside every `X-Iroha-Signature`.
 pub fn validate_canonical_request_public_key_wire_value(
     public_key: &str,
 ) -> Result<(), crate::Error> {
@@ -1548,15 +1583,17 @@ fn decode_public_key_header_value(public_key_b64: &str) -> Result<Box<[u8]>, cra
         "X-Iroha-Public-Key",
     )
 }
-/// Decode the optional `X-Iroha-Public-Key` header; `None` when it is absent.
-fn decode_optional_public_key_header(
-    headers: &HeaderMap,
-) -> Result<Option<Box<[u8]>>, crate::Error> {
-    if headers.get(HEADER_PUBLIC_KEY).is_none() {
-        return Ok(None);
-    }
+/// Decode the required `X-Iroha-Public-Key` header: present, within its
+/// bound, strict padded base64 and at least one byte.
+fn decode_required_public_key_header(headers: &HeaderMap) -> Result<Box<[u8]>, crate::Error> {
     let public_key_b64 = parse_required_header_exact_text(headers, HEADER_PUBLIC_KEY)?;
-    decode_public_key_header_value(public_key_b64).map(Some)
+    let decoded = decode_public_key_header_value(public_key_b64)?;
+    if decoded.is_empty() {
+        return Err(invalid_public_key_material(
+            "X-Iroha-Public-Key carries no key bytes",
+        ));
+    }
+    Ok(decoded)
 }
 /// The refusal of an `X-Iroha-Public-Key` that is not the account's
 /// authenticating key (`specs/account_id_commitment.md` section 6.3).
@@ -1565,30 +1602,39 @@ fn invalid_public_key_material(reason: &str) -> crate::Error {
         "invalid signature material: {reason}"
     )))
 }
-/// Decode presented key bytes as an `algorithm` public key.
+/// Admit presented key bytes as an `algorithm` public key with the account
+/// key admission (`CurveId::admit_public_key`, section 6.7): bytes that are
+/// not the algorithm's canonical key encoding, including a wrong length, are
+/// refused as invalid signature material before any signature is verified.
 fn presented_public_key(bytes: &[u8], algorithm: Algorithm) -> Result<PublicKey, crate::Error> {
-    PublicKey::from_bytes(algorithm, bytes).map_err(|_| {
-        invalid_public_key_material(
-            "X-Iroha-Public-Key is not a valid public key of the account's algorithm",
-        )
-    })
+    CurveId::from_algorithm(algorithm)
+        .admit_public_key(bytes)
+        .map_err(|_| {
+            invalid_public_key_material(
+                "X-Iroha-Public-Key is not a valid public key of the account's algorithm",
+            )
+        })
 }
-/// Check presented `X-Iroha-Public-Key` bytes against a single-key account:
-/// decoded for the ID's clear curve and bound with
+/// The key that presented `X-Iroha-Public-Key` bytes give a single-key
+/// account: admitted for the ID's clear curve and bound with
 /// [`AccountId::bind_signer_key`].
-fn bind_presented_account_key(account: &AccountId, bytes: &[u8]) -> Result<(), crate::Error> {
+fn bind_presented_account_key(
+    account: &AccountId,
+    bytes: &[u8],
+) -> Result<PublicKey, crate::Error> {
     let algorithm = account.single_key_algorithm().map_err(|_| {
-        invalid_public_key_material("X-Iroha-Public-Key names no single-key account")
+        invalid_public_key_material("the canonical request account's curve names no algorithm")
     })?;
     let key = presented_public_key(bytes, algorithm)?;
-    account.bind_signer_key(&key).map(|_| ()).map_err(|_| {
-        invalid_public_key_material(
+    if account.bind_signer_key(&key).is_err() {
+        return Err(invalid_public_key_material(
             "X-Iroha-Public-Key does not bind the canonical request account",
-        )
-    })
+        ));
+    }
+    Ok(key)
 }
 /// Check presented `X-Iroha-Public-Key` bytes against an account's registered
-/// off-chain signing key: decoded for that key's algorithm and compared with it.
+/// off-chain signing key: admitted for that key's algorithm and compared with it.
 fn bind_presented_signing_key(registered: &PublicKey, bytes: &[u8]) -> Result<(), crate::Error> {
     let algorithm = registered.try_algorithm().map_err(|_| {
         invalid_public_key_material("the account's registered signing key names no algorithm")
@@ -1682,13 +1728,23 @@ fn decode_witness_value(
         CANONICAL_REQUEST_WITNESS_MAX_DECODED_BYTES_V1.saturating_mul(2),
         norito::core::MAX_VALUE_NESTING_DEPTH,
     );
-    let witness = norito::decode_canonical_with_limits::<BoundedCanonicalRequestWitnessV1>(
-        &witness_bytes,
-        limits,
-    )
-    .and_then(CanonicalRequestWitnessV1::try_from)
-    .map_err(|error| {
-        if norito::core::decode_error_matches_active_limits(&error) {
+    // The `policy` field decodes as `MultisigPolicy`, whose canonical decode
+    // refuses a policy over `MULTISIG_POLICY_MAX_ENCODED_BYTES_V1` from the
+    // field's extent (`PolicyTooLarge`), before the binding and before any key
+    // is decoded; that refusal is a decode refusal like any other
+    // (`specs/account_id_commitment.md` section 6.3).
+    // Classify while the origin of each refusal is known. A limit derived
+    // from the frame must not become a capacity retry when the HTTP owner
+    // happens to have the same ceiling.
+    let witness = norito::core::classify_decode_attempt(|| {
+        norito::decode_canonical_with_limits::<BoundedCanonicalRequestWitnessV1>(
+            &witness_bytes,
+            limits,
+        )
+        .and_then(CanonicalRequestWitnessV1::try_from)
+    })
+    .map_err(|attempt| {
+        if attempt.local_refusal().is_some() {
             canonical_request_capacity_error()
         } else {
             crate::Error::Query(ValidationFail::NotPermitted(format!(
@@ -1725,30 +1781,30 @@ fn canonical_request_offchain_message(
 ///
 /// An account with an off-chain signing key authenticates only with that key, over the
 /// off-chain envelope of `message`; its controller key no longer authenticates off chain.
-/// Any other single-key account authenticates with its controller key over `message`, and a
-/// multisig account without a signing key must use a witness.
+/// Any other account authenticates by its class (`specs/account_id_commitment.md` section
+/// 6.3): a single-key account with the key it presents, over `message`; a multisig account
+/// must use a witness, and a protocol account never signs.
 ///
-/// `presented_key` is the decoded optional `X-Iroha-Public-Key`. When present it must be the
-/// key that authenticates the account (the registered signing key, or the key bound to a
-/// single-key ID), checked before the signature.
+/// `presented_key` is the decoded required `X-Iroha-Public-Key`. It must be the key that
+/// authenticates the account (the registered signing key, or the key bound to a single-key
+/// ID), checked before the signature. Torii never derives a key from the ID or reads the
+/// controller record to authenticate.
 fn verify_account_signature(
     world: &impl WorldReadOnly,
     network_id: &NetworkId,
     account: &AccountId,
-    presented_key: Option<&[u8]>,
+    presented_key: &[u8],
     signature_bytes: &[u8],
     message: &[u8],
     signature_context: &'static str,
 ) -> Result<(PublicKey, bool), crate::Error> {
-    let account_entry = world.account(account).map_err(|_| {
-        crate::Error::Query(ValidationFail::NotPermitted(
+    if world.account(account).is_err() {
+        return Err(crate::Error::Query(ValidationFail::NotPermitted(
             "canonical request account is not registered".to_owned(),
-        ))
-    })?;
+        )));
+    }
     if let Some(signing_key) = account_signing_key(world, account) {
-        if let Some(presented_key) = presented_key {
-            bind_presented_signing_key(&signing_key.public_key, presented_key)?;
-        }
+        bind_presented_signing_key(&signing_key.public_key, presented_key)?;
         let signature = checked_app_auth_signature_from_bytes(
             signature_bytes,
             &signing_key.public_key,
@@ -1772,35 +1828,32 @@ fn verify_account_signature(
             .map(|key| (key, true))
             .map_err(|_| canonical_request_capacity_error());
     }
-    // TODO(account-id cutover): the key comes from the required
-    // `X-Iroha-Public-Key` header (`specs/account_id_commitment.md` section
-    // 6.3), decoded for the ID's clear curve and bound with
-    // `AccountId::bind_signer_key` before the signature is checked; the class
-    // decides the branch, and a protocol account is refused. Torii never
-    // derives a key from an ID or reads the controller record to
-    // authenticate. Until then the header is optional, a present header is
-    // bound so, and the ID embeds its controller.
-    match account_entry.id.controller() {
-        AccountController::Single(pk) => {
-            if let Some(presented_key) = presented_key {
-                bind_presented_account_key(&account_entry.id, presented_key)?;
-            }
+    match account.class() {
+        AccountClass::SingleKey => {
+            let key = bind_presented_account_key(account, presented_key)?;
             let signature =
-                checked_app_auth_signature_from_bytes(signature_bytes, pk, signature_context)?;
-            verify_app_auth_signature(&signature, pk, message, signature_context)?;
-            pk.try_clone_for_admission()
-                .map(|key| (key, false))
-                .map_err(|_| canonical_request_capacity_error())
+                checked_app_auth_signature_from_bytes(signature_bytes, &key, signature_context)?;
+            verify_app_auth_signature(&signature, &key, message, signature_context)?;
+            Ok((key, false))
         }
-        AccountController::Multisig(_) => Err(crate::Error::Query(ValidationFail::NotPermitted(
+        AccountClass::Multisig => Err(crate::Error::Query(ValidationFail::NotPermitted(
             "multisig accounts must use X-Iroha-Witness".to_owned(),
         ))),
+        AccountClass::Protocol => Err(protocol_account_never_signs()),
     }
+}
+/// The refusal of a canonical request whose account is a protocol account,
+/// which never signs (`specs/account_id_commitment.md` section 6.3).
+fn protocol_account_never_signs() -> crate::Error {
+    crate::Error::Query(ValidationFail::NotPermitted(
+        "protocol accounts never sign canonical requests".to_owned(),
+    ))
 }
 #[cfg(test)]
 fn verify_single_signature_authorization(
     state: &Arc<CoreState>,
     account: &AccountId,
+    presented_key: &[u8],
     signature_bytes: &[u8],
     message: &[u8],
     signature_context: &'static str,
@@ -1812,7 +1865,7 @@ fn verify_single_signature_authorization(
                 view.world(),
                 state.network_id_ref(),
                 account,
-                None,
+                presented_key,
                 signature_bytes,
                 message,
                 signature_context,
@@ -1820,6 +1873,17 @@ fn verify_single_signature_authorization(
         })
         .map_err(authorization_view_error)?
 }
+/// Verify the multisig witness authenticating `account`
+/// (`specs/account_id_commitment.md` section 6.3), in order: the account is
+/// registered and has no off-chain signing key; its class is multisig; the
+/// witness policy binds it ([`AccountId::bind_signer_policy`]); the entries are
+/// a bundle's (section 5.4: at least one, `member` strictly increasing and
+/// below the member count); then each signature under its member's key, and
+/// the signers' weight at least the threshold. No signature is verified before
+/// the binding and the entry shape pass. The decoder already bounded the entry
+/// count and the policy size.
+///
+/// Returns the verified member keys in entry order.
 fn verify_multisig_witness_authorization(
     state: &Arc<CoreState>,
     account: &AccountId,
@@ -1833,75 +1897,111 @@ fn verify_multisig_witness_authorization(
             "invalid {witness_context} payload"
         )))
     })?;
-    state.try_with_authorization_view(context, |view| {
-        let world = view.world();
-    let account_entry = world.account(account).map_err(|_| {
-        crate::Error::Query(ValidationFail::NotPermitted(
-            "canonical request account is not registered".to_owned(),
-        ))
-    })?;
-    if account_signing_key(world, account).is_some() {
-        return Err(crate::Error::Query(ValidationFail::NotPermitted(
-            "accounts with an off-chain signing key authenticate with X-Iroha-Signature from that key"
-                .to_owned(),
-        )));
-    }
-    // TODO(account-id cutover): the policy comes from the witness, whose
-    // `CanonicalRequestWitnessV1` gains `policy: MultisigPolicy` and
-    // `{member: u16, signature}` entries (`specs/account_id_commitment.md`
-    // section 6.3), bound with `AccountId::bind_signer_policy` before any
-    // signature is checked; the class decides the branch. Until then the ID
-    // embeds its controller.
-    match account_entry.id.controller() {
-        AccountController::Single(_) => Err(crate::Error::Query(ValidationFail::NotPermitted(
-            "single-signature accounts must use X-Iroha-Signature".to_owned(),
-        ))),
-        AccountController::Multisig(policy) => {
-            if witness.signatures.is_empty() {
-                return Err(crate::Error::Query(ValidationFail::NotPermitted(format!(
-                    "{witness_context} must include at least one signature"
-                ))));
+    state
+        .try_with_authorization_view(context, |view| {
+            let world = view.world();
+            if world.account(account).is_err() {
+                return Err(crate::Error::Query(ValidationFail::NotPermitted(
+                    "canonical request account is not registered".to_owned(),
+                )));
             }
-            if witness.signatures.len() > policy.members().len() {
-                return Err(crate::Error::Query(ValidationFail::NotPermitted(format!(
-                    "{witness_context} includes more signatures than the account multisig policy has members"
-                ))));
+            if account_signing_key(world, account).is_some() {
+                return Err(crate::Error::Query(ValidationFail::NotPermitted(
+                    "accounts with an off-chain signing key authenticate with X-Iroha-Signature from that key"
+                        .to_owned(),
+                )));
             }
-            let mut total_weight = 0_u32;
-            let mut verified_signers = admitted_signer_list(witness.signatures.len())?;
-            for CanonicalRequestSignatureWitnessV1 { signer, signature } in &witness.signatures {
-                if verified_signers.iter().any(|verified| verified == signer) {
-                    return Err(crate::Error::Query(ValidationFail::NotPermitted(format!(
-                        "{witness_context} contains duplicate signer keys"
-                    ))));
-                }
-                let Some(member) = policy
-                    .members()
-                    .iter()
-                    .find(|member| member.public_key() == signer)
-                else {
-                    return Err(crate::Error::Query(ValidationFail::NotPermitted(format!(
-                        "{witness_context} includes a signer outside the account multisig policy"
-                    ))));
-                };
-                verify_app_auth_signature(signature, signer, &message, signature_context)?;
-                total_weight = total_weight.saturating_add(u32::from(member.weight()));
-                verified_signers.push(
-                    signer
-                        .try_clone_for_admission()
-                        .map_err(|_| canonical_request_capacity_error())?,
-                );
-            }
-            if total_weight < u32::from(policy.threshold()) {
-                return Err(crate::Error::Query(ValidationFail::NotPermitted(format!(
-                    "{witness_context} signatures do not satisfy multisig threshold"
-                ))));
-            }
-            Ok(verified_signers)
+            verify_witness_signatures(
+                account,
+                witness,
+                &message,
+                witness_context,
+                signature_context,
+            )
+        })
+        .map_err(authorization_view_error)?
+}
+/// The stateless part of [`verify_multisig_witness_authorization`]: class,
+/// policy binding, bundle shape, then signatures and weight.
+fn verify_witness_signatures(
+    account: &AccountId,
+    witness: &CanonicalRequestWitnessV1,
+    message: &[u8],
+    witness_context: &'static str,
+    signature_context: &'static str,
+) -> Result<Vec<PublicKey>, crate::Error> {
+    match account.class() {
+        AccountClass::Multisig => {}
+        AccountClass::SingleKey => {
+            return Err(crate::Error::Query(ValidationFail::NotPermitted(
+                "single-signature accounts must use X-Iroha-Signature".to_owned(),
+            )));
         }
+        AccountClass::Protocol => return Err(protocol_account_never_signs()),
     }
-
-    }).map_err(authorization_view_error)?
+    let policy = account
+        .bind_signer_policy(Some(&witness.policy))
+        .ok()
+        .flatten()
+        .ok_or_else(|| {
+            crate::Error::Query(ValidationFail::NotPermitted(format!(
+                "{witness_context} policy does not bind the canonical request account"
+            )))
+        })?;
+    check_witness_bundle_shape(policy, witness, witness_context)?;
+    let mut total_weight = 0_u32;
+    let mut verified_signers = admitted_signer_list(witness.signatures.len())?;
+    for CanonicalRequestSignatureWitnessV1 { member, signature } in &witness.signatures {
+        let member = &policy.members()[usize::from(*member)];
+        verify_app_auth_signature(signature, member.public_key(), message, signature_context)?;
+        total_weight = total_weight.saturating_add(u32::from(member.weight()));
+        verified_signers.push(
+            member
+                .public_key()
+                .try_clone_for_admission()
+                .map_err(|_| canonical_request_capacity_error())?,
+        );
+    }
+    if total_weight < u32::from(policy.threshold()) {
+        return Err(crate::Error::Query(ValidationFail::NotPermitted(format!(
+            "{witness_context} signatures do not satisfy multisig threshold"
+        ))));
+    }
+    Ok(verified_signers)
+}
+/// The bundle rules of section 5.4 over a witness's entries, checked before
+/// any signature: at least one entry, `member` strictly increasing, and every
+/// `member` below the policy's member count. Strictly increasing indices below
+/// the count also bound the entries by the member count.
+fn check_witness_bundle_shape(
+    policy: &MultisigPolicy,
+    witness: &CanonicalRequestWitnessV1,
+    witness_context: &'static str,
+) -> Result<(), crate::Error> {
+    if witness.signatures.is_empty() {
+        return Err(crate::Error::Query(ValidationFail::NotPermitted(format!(
+            "{witness_context} must include at least one signature"
+        ))));
+    }
+    if witness
+        .signatures
+        .windows(2)
+        .any(|pair| pair[0].member >= pair[1].member)
+    {
+        return Err(crate::Error::Query(ValidationFail::NotPermitted(format!(
+            "{witness_context} signature members must be strictly increasing"
+        ))));
+    }
+    if witness
+        .signatures
+        .iter()
+        .any(|entry| usize::from(entry.member) >= policy.members().len())
+    {
+        return Err(crate::Error::Query(ValidationFail::NotPermitted(format!(
+            "{witness_context} names a member outside the account multisig policy"
+        ))));
+    }
+    Ok(())
 }
 #[cfg(test)]
 fn validate_expected_account(
@@ -2058,9 +2158,13 @@ pub fn verify_canonical_body_request(
         let (auth_config, replay_cache) = auth_runtime_snapshot();
         validate_freshness(&auth_config, auth.timestamp_ms, auth.nonce, "nonce")?;
         match auth.proof {
-            CanonicalRequestBodyProof::SignatureBase64(signature_b64) => {
+            CanonicalRequestBodyProof::SignatureBase64 {
+                signature: signature_b64,
+                public_key: public_key_b64,
+            } => {
                 let signature_bytes =
                     decode_signature_bytes_value(signature_b64, "signature_base64")?;
+                let presented_key = decode_public_key_header_value(public_key_b64)?;
                 let message = bounded_canonical_network_request_message(
                     state.network_id_ref(),
                     method,
@@ -2071,6 +2175,7 @@ pub fn verify_canonical_body_request(
                 let (signer, offchain_signing_key) = verify_single_signature_authorization(
                     state,
                     &account,
+                    &presented_key,
                     &signature_bytes,
                     &message,
                     "signature_base64 payload",
@@ -2351,9 +2456,10 @@ fn verify_canonical_request_for_network(
         || signature_hdr.is_none()
         || timestamp_hdr.is_none()
         || nonce_hdr.is_none()
+        || public_key_hdr.is_none()
     {
         return Err(crate::Error::Query(ValidationFail::NotPermitted(
-            "X-Iroha-Account, X-Iroha-Signature, X-Iroha-Timestamp-Ms, and X-Iroha-Nonce must be set together".to_owned(),
+            "X-Iroha-Account, X-Iroha-Signature, X-Iroha-Timestamp-Ms, X-Iroha-Nonce, and X-Iroha-Public-Key must be set together".to_owned(),
         )));
     }
     validate_canonical_request_target(method, uri)?;
@@ -2375,7 +2481,7 @@ fn verify_canonical_request_for_network(
     validate_freshness(&auth_config, timestamp_ms, nonce, "X-Iroha-Nonce")?;
     let signature_b64 = parse_required_header_exact_text(headers, HEADER_SIGNATURE)?;
     let signature_bytes = decode_signature_bytes_value(signature_b64, "X-Iroha-Signature")?;
-    let presented_key = decode_optional_public_key_header(headers)?;
+    let presented_key = decode_required_public_key_header(headers)?;
     let message = bounded_canonical_network_request_message(
         network_id,
         method,
@@ -2389,7 +2495,7 @@ fn verify_canonical_request_for_network(
                 view.world(),
                 network_id,
                 &account,
-                presented_key.as_deref(),
+                &presented_key,
                 &signature_bytes,
                 &message,
                 "X-Iroha-Signature payload",
@@ -2418,9 +2524,10 @@ fn verify_canonical_request_for_network(
 ///
 /// Normal world-state-backed authentication always takes precedence. When the exact canonical
 /// single-key account named by `X-Iroha-Account` is not registered yet, this endpoint alone may
-/// authenticate it from the key embedded in its account id, provided the quoted payload's first
-/// instruction self-registers that same authority. Aliases, multisig controllers, and other
-/// endpoints never enter this fallback.
+/// authenticate it with the key it presents in `X-Iroha-Public-Key`, bound to the account ID
+/// before the signature is checked, provided the quoted payload self-registers that same
+/// authority. Aliases, multisig and protocol accounts, and other endpoints never enter this
+/// path.
 #[cfg(feature = "app_api")]
 pub fn verify_fee_quote_canonical_request(
     state: &Arc<CoreState>,
@@ -2460,18 +2567,9 @@ pub fn verify_fee_quote_canonical_request(
             Ok(account) => account,
             Err(_) => return Err(normal_error),
         };
-        // TODO(account-id cutover): an unregistered authority presents its key
-        // in the required `X-Iroha-Public-Key` header
-        // (`specs/account_id_commitment.md` section 6.3), bound with
-        // `AccountId::bind_signer_key`; the class refuses multisig and protocol
-        // authorities. Until then the header is optional, a present header is
-        // bound below, and the ID embeds its key.
-        let signer = match account.controller() {
-            AccountController::Single(signer) => signer
-                .try_clone_for_admission()
-                .map_err(|_| canonical_request_capacity_error())?,
-            AccountController::Multisig(_) => return Err(normal_error),
-        };
+        if account.class() != AccountClass::SingleKey {
+            return Err(normal_error);
+        }
         // A materialised account must always use its world-state controller and normal account
         // authentication, even when the request body happens to contain a registration instruction.
         if state
@@ -2489,9 +2587,8 @@ pub fn verify_fee_quote_canonical_request(
         validate_freshness(&auth_config, timestamp_ms, nonce, "X-Iroha-Nonce")?;
         let signature_b64 = parse_required_header_exact_text(headers, HEADER_SIGNATURE)?;
         let signature_bytes = decode_signature_bytes_value(signature_b64, "X-Iroha-Signature")?;
-        if let Some(presented_key) = decode_optional_public_key_header(headers)? {
-            bind_presented_account_key(&account, &presented_key)?;
-        }
+        let presented_key = decode_required_public_key_header(headers)?;
+        let signer = bind_presented_account_key(&account, &presented_key)?;
         let signature = checked_app_auth_signature_from_bytes(
             &signature_bytes,
             &signer,
@@ -2676,7 +2773,7 @@ mod tests {
     use iroha_crypto::{Algorithm, HashOf, KeyPair};
     use iroha_data_model::{
         Registrable,
-        account::{Account, AccountAddress, MultisigMember, MultisigPolicy},
+        account::{Account, AccountAddress, AccountController, MultisigMember, MultisigPolicy},
         block::BlockHeader,
         domain::Domain,
         isi::Register,
@@ -2686,7 +2783,8 @@ mod tests {
     use iroha_primitives::nonzero;
     use iroha_test_samples::{ALICE_ID, ALICE_KEYPAIR};
     use mv::storage::StorageReadOnly;
-    const TEST_ACCOUNT_I105: &str = "sorauﾛ1NﾗhBUd2BﾂｦﾄiﾔﾆﾂﾇKSﾃaﾘﾒﾓQﾗrﾒoﾘﾅnｳﾘbQｳQJﾆLJ5HSE";
+    const TEST_ACCOUNT_I105: &str =
+        "soraQﾌﾛﾇ5ﾊ1r8LﾋNyZﾎtヰEﾈﾀﾜヰﾍﾚﾜｹｸ3kDNBﾏﾊ3wﾘﾘpﾄﾈﾆBAﾜEbtﾔﾐDTﾗpnｳ3ｴDSWJ6B3";
     const ED25519_SMALL_ORDER_POINT: [u8; ed25519_dalek::PUBLIC_KEY_LENGTH] = [
         1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
         0, 0,
@@ -2708,11 +2806,23 @@ mod tests {
     }
     /// [`minimal_state_with_account`] on a root that activated the account signing key
     /// addition, whose tables exist only once its change set installs them.
-    fn signing_key_state_with_account(account: &AccountId) -> Arc<State> {
+    fn signing_key_state_with_account(
+        account: &AccountId,
+        policy: Option<&MultisigPolicy>,
+    ) -> Arc<State> {
         let domain_id: DomainId = DomainId::try_new("wonderland", "universal").unwrap();
         let domain = Domain::new(domain_id.clone()).build(account);
         let account_value = Account::new(account.clone()).build(account);
-        let world = World::with([domain], [account_value], []);
+        let mut world = World::with([domain], [account_value], []);
+        // Installing a signing key checks every member of a registered multisig policy.
+        if let Some(policy) = policy {
+            world
+                .insert_account_controller_for_testing(
+                    account,
+                    &AccountController::multisig(policy.clone()),
+                )
+                .expect("record the registered multisig policy");
+        }
         iroha_core::runtime::activate_additions_for_testing(&world, "iroha.account.signing_key.v1")
             .expect("activate the account signing key addition");
         Arc::new(State::new_for_testing(
@@ -2752,16 +2862,23 @@ mod tests {
             network_id,
         ))
     }
-    fn fee_quote_body(authority: &AccountId, account_to_register: &AccountId) -> Vec<u8> {
+    fn fee_quote_body(controller: AccountController, account_to_register: &AccountId) -> Vec<u8> {
         let payload = TransactionBuilder::new(
             test_network_id(0x30),
-            authority.clone(),
+            controller.account_id().expect("fixture authority"),
             FeePaymentIntent::authority(Vec::new(), None),
         )
         .with_instructions([Register::account(Account::new(account_to_register.clone()))])
         .into_payload()
         .expect("build self-registering fee quote payload");
-        norito::json::to_vec(&FeeQuoteRequest { payload }).expect("encode fee quote request")
+        let authority_witness =
+            iroha_data_model::account::AuthorityWitness::try_from_controller(&controller)
+                .expect("fixture witness");
+        norito::json::to_vec(&FeeQuoteRequest {
+            payload,
+            authority_witness,
+        })
+        .expect("encode fee quote request")
     }
     fn signed_headers_for_test(
         network_id: &NetworkId,
@@ -2784,6 +2901,7 @@ mod tests {
         .expect("canonical test request is within V1 limits");
         let signature = checked_signature(key_pair.private_key(), &message);
         let mut headers = HeaderMap::new();
+        headers.insert(HEADER_PUBLIC_KEY, public_key_header(key_pair.public_key()));
         headers.insert(
             HEADER_ACCOUNT,
             account
@@ -2835,6 +2953,7 @@ mod tests {
         .expect("canonical test request is within V1 limits");
         let signature = checked_signature(key_pair.private_key(), &message);
         let mut headers = HeaderMap::new();
+        headers.insert(HEADER_PUBLIC_KEY, public_key_header(key_pair.public_key()));
         headers.insert(
             HEADER_ACCOUNT,
             account
@@ -3431,6 +3550,7 @@ mod tests {
             nonce: "borrowed-wire-parity".to_owned(),
             canonical_request_hash: Hash::new(b"borrowed witness payload parity"),
             signatures: Vec::new(),
+            policy: alice_policy(),
         };
         let sdk =
             iroha::client::canonical_request_witness_message(&witness).expect("SDK signing frame");
@@ -3472,7 +3592,7 @@ mod tests {
                 .is_err()
         );
         witness.signatures.push(CanonicalRequestSignatureWitnessV1 {
-            signer: ALICE_KEYPAIR.public_key().clone(),
+            member: 0,
             signature: sdk_signature,
         });
         let flags = norito::core::default_encode_flags() ^ norito::core::header_flags::COMPACT_LEN;
@@ -3499,9 +3619,10 @@ mod tests {
             nonce: "ambient-layout".to_owned(),
             canonical_request_hash: Hash::new(b"ambient witness layout"),
             signatures: vec![CanonicalRequestSignatureWitnessV1 {
-                signer: ALICE_KEYPAIR.public_key().clone(),
+                member: 0,
                 signature,
             }],
+            policy: alice_policy(),
         };
         let canonical_message =
             canonical_request_witness_message(&witness).expect("canonical witness message");
@@ -3531,7 +3652,7 @@ mod tests {
             include_str!("../tests/fixtures/bounded_request_witness_frame_identity.v1.json");
         assert_eq!(
             hex::encode(iroha_crypto::sha256(source)),
-            "8c5690e66b6689d38a488650aa7502cb7dcd6e964662f93617640a378ac4375f"
+            "bad7a4043caac351637e5939a1e300f1ce7227b3717b3b741273e62ab80d5625"
         );
         let fixture: norito::json::Value =
             norito::json::from_str(source).expect("original observation");
@@ -3591,9 +3712,10 @@ mod tests {
             nonce: "noncompact-layout".to_owned(),
             canonical_request_hash: Hash::new(b"noncompact witness layout"),
             signatures: vec![CanonicalRequestSignatureWitnessV1 {
-                signer: ALICE_KEYPAIR.public_key().clone(),
+                member: 0,
                 signature: signature.clone(),
             }],
+            policy: alice_policy(),
         };
         let bounded = BoundedCanonicalRequestWitnessV1(BoundedCanonicalRequestWitnessWireV1 {
             schema_version: witness.schema_version,
@@ -3603,10 +3725,11 @@ mod tests {
             canonical_request_hash: witness.canonical_request_hash,
             signatures: BoundedCanonicalRequestWitnessSignaturesV1(vec![
                 BoundedCanonicalRequestSignatureWitnessWireV1 {
-                    signer: ALICE_KEYPAIR.public_key().clone(),
+                    member: 0,
                     signature: BoundedCanonicalRequestSignatureV1(signature),
                 },
             ]),
+            policy: witness.policy.clone(),
         });
         let _flags = norito::core::DecodeFlagsGuard::enter(0);
         let public_bytes = norito::to_bytes(&witness).expect("encode public noncompact witness");
@@ -3783,7 +3906,10 @@ mod tests {
         let state = minimal_state_without_accounts();
         let method = Method::POST;
         let uri: Uri = "/v1/fees/quote".parse().expect("fee quote uri");
-        let body = fee_quote_body(&authority, &authority);
+        let body = fee_quote_body(
+            AccountController::single(key_pair.public_key().clone()),
+            &authority,
+        );
         let headers = signed_headers_for_test(
             state.network_id_ref(),
             &authority,
@@ -3834,7 +3960,10 @@ mod tests {
         let state = minimal_state_without_accounts();
         let method = Method::POST;
         let quote_uri: Uri = "/v1/fees/quote".parse().expect("fee quote uri");
-        let registers_other = fee_quote_body(&authority, &other);
+        let registers_other = fee_quote_body(
+            AccountController::single(key_pair.public_key().clone()),
+            &other,
+        );
         let headers = signed_headers_for_test(
             state.network_id_ref(),
             &authority,
@@ -3854,7 +3983,10 @@ mod tests {
         )
         .expect_err("registration of another account must not qualify");
         assert_missing_account_rejection(error);
-        let mismatched_authority = fee_quote_body(&other, &other);
+        let mismatched_authority = fee_quote_body(
+            AccountController::single(other_key_pair.public_key().clone()),
+            &other,
+        );
         let headers = signed_headers_for_test(
             state.network_id_ref(),
             &authority,
@@ -3879,8 +4011,9 @@ mod tests {
             vec![MultisigMember::new(key_pair.public_key().clone(), 1).expect("multisig member")],
         )
         .expect("multisig policy");
-        let multisig_authority = AccountId::new_multisig(multisig_policy);
-        let multisig_body = fee_quote_body(&multisig_authority, &multisig_authority);
+        let controller = AccountController::multisig(multisig_policy);
+        let multisig_authority = controller.account_id().expect("fixture authority");
+        let multisig_body = fee_quote_body(controller, &multisig_authority);
         let headers = signed_headers_for_test(
             state.network_id_ref(),
             &multisig_authority,
@@ -3900,7 +4033,10 @@ mod tests {
         )
         .expect_err("absent multisig authority must require a materialised WSV policy");
         assert_missing_account_rejection(error);
-        let correct_body = fee_quote_body(&authority, &authority);
+        let correct_body = fee_quote_body(
+            AccountController::single(key_pair.public_key().clone()),
+            &authority,
+        );
         let canonical_i105 = authority.canonical_i105().expect("canonical I105 fixture");
         let mut non_header_wire = signed_headers_for_test(
             state.network_id_ref(),
@@ -3941,9 +4077,38 @@ mod tests {
             &correct_body,
             "fee-quote-wrong-embedded-controller",
         );
+        // Another key presented for the authority is refused at the binding,
+        // before any signature work.
         let error = verify_fee_quote_canonical_request(
             &state,
             &wrong_key_headers,
+            &method,
+            &quote_uri,
+            &correct_body,
+            &standalone_auth_context(),
+        )
+        .expect_err("the presented key must bind the embedded authority");
+        assert!(matches!(
+            error,
+            crate::Error::Query(ValidationFail::NotPermitted(message))
+                if message == "invalid signature material: X-Iroha-Public-Key does not bind \
+                               the canonical request account"
+        ));
+        // The authority's own key with another key's signature fails at the
+        // signature.
+        let mut wrong_signature_headers = signed_headers_for_test(
+            state.network_id_ref(),
+            &authority,
+            &other_key_pair,
+            &method,
+            &quote_uri,
+            &correct_body,
+            "fee-quote-wrong-embedded-signature",
+        );
+        wrong_signature_headers.insert(HEADER_PUBLIC_KEY, public_key_header(key_pair.public_key()));
+        let error = verify_fee_quote_canonical_request(
+            &state,
+            &wrong_signature_headers,
             &method,
             &quote_uri,
             &correct_body,
@@ -4007,8 +4172,11 @@ mod tests {
         let state = minimal_state_with_account(&authority);
         let method = Method::POST;
         let uri: Uri = "/v1/fees/quote".parse().expect("fee quote uri");
-        let body = fee_quote_body(&authority, &authority);
-        let headers = signed_headers_for_test(
+        let body = fee_quote_body(
+            AccountController::single(key_pair.public_key().clone()),
+            &authority,
+        );
+        let mut headers = signed_headers_for_test(
             state.network_id_ref(),
             &authority,
             &wrong_key_pair,
@@ -4016,6 +4184,29 @@ mod tests {
             &uri,
             &body,
             "fee-quote-registered-controller-wins",
+        );
+        // The wrong key presented as itself never binds the authority.
+        let error = verify_fee_quote_canonical_request(
+            &state,
+            &headers,
+            &method,
+            &uri,
+            &body,
+            &standalone_auth_context(),
+        )
+        .expect_err("the presented key must bind the registered authority");
+        assert!(matches!(
+            error,
+            crate::Error::Query(ValidationFail::NotPermitted(message))
+                if message == "invalid signature material: X-Iroha-Public-Key does not bind \
+                               the canonical request account"
+        ));
+        // Presented as the authority's key, its signature fails verification:
+        // the registered controller does not fall back.
+        headers.insert(HEADER_PUBLIC_KEY, public_key_header(key_pair.public_key()));
+        headers.insert(
+            HEADER_NONCE,
+            axum::http::HeaderValue::from_static("fee-quote-registered-controller-key"),
         );
         let error = verify_fee_quote_canonical_request(
             &state,
@@ -4058,6 +4249,10 @@ mod tests {
         headers.insert(
             HEADER_ACCOUNT,
             axum::http::HeaderValue::from_str(&account_literal).unwrap(),
+        );
+        headers.insert(
+            HEADER_PUBLIC_KEY,
+            public_key_header(ALICE_KEYPAIR.public_key()),
         );
         headers.insert(
             HEADER_SIGNATURE,
@@ -4123,6 +4318,10 @@ mod tests {
                 axum::http::HeaderValue::from_str(&account_literal).unwrap(),
             );
             headers.insert(
+                HEADER_PUBLIC_KEY,
+                public_key_header(ALICE_KEYPAIR.public_key()),
+            );
+            headers.insert(
                 HEADER_SIGNATURE,
                 axum::http::HeaderValue::from_str(&signature_b64).unwrap(),
             );
@@ -4178,6 +4377,10 @@ mod tests {
         headers.insert(
             HEADER_ACCOUNT,
             axum::http::HeaderValue::from_static("wallet@universal"),
+        );
+        headers.insert(
+            HEADER_PUBLIC_KEY,
+            public_key_header(ALICE_KEYPAIR.public_key()),
         );
         headers.insert(
             HEADER_SIGNATURE,
@@ -4286,6 +4489,10 @@ mod tests {
             axum::http::HeaderValue::from_str(&account_literal).unwrap(),
         );
         headers.insert(
+            HEADER_PUBLIC_KEY,
+            public_key_header(ALICE_KEYPAIR.public_key()),
+        );
+        headers.insert(
             HEADER_SIGNATURE,
             axum::http::HeaderValue::from_str(&BASE64_STANDARD.encode(bad_sig.payload())).unwrap(),
         );
@@ -4327,6 +4534,10 @@ mod tests {
         headers.insert(
             HEADER_ACCOUNT,
             axum::http::HeaderValue::from_str(&account_literal).unwrap(),
+        );
+        headers.insert(
+            HEADER_PUBLIC_KEY,
+            public_key_header(ALICE_KEYPAIR.public_key()),
         );
         headers.insert(
             HEADER_SIGNATURE,
@@ -4399,6 +4610,10 @@ mod tests {
                 axum::http::HeaderValue::from_str(&account_literal).unwrap(),
             );
             headers.insert(
+                HEADER_PUBLIC_KEY,
+                public_key_header(ALICE_KEYPAIR.public_key()),
+            );
+            headers.insert(
                 HEADER_SIGNATURE,
                 axum::http::HeaderValue::from_str(&BASE64_STANDARD.encode(&payload)).unwrap(),
             );
@@ -4462,7 +4677,10 @@ mod tests {
                 account_id: &account_literal,
                 timestamp_ms,
                 nonce,
-                proof: CanonicalRequestBodyProof::SignatureBase64(&signature_b64),
+                proof: CanonicalRequestBodyProof::SignatureBase64 {
+                    signature: &signature_b64,
+                    public_key: &alice_public_key_b64(),
+                },
             };
             let err = verify_canonical_body_request(
                 &state,
@@ -4525,7 +4743,10 @@ mod tests {
                 account_id: &account_literal,
                 timestamp_ms,
                 nonce,
-                proof: CanonicalRequestBodyProof::SignatureBase64(&signature_b64),
+                proof: CanonicalRequestBodyProof::SignatureBase64 {
+                    signature: &signature_b64,
+                    public_key: &alice_public_key_b64(),
+                },
             };
             let err = verify_canonical_body_request(
                 &state,
@@ -4577,6 +4798,10 @@ mod tests {
             axum::http::HeaderValue::from_str(&account_literal).unwrap(),
         );
         headers.insert(
+            HEADER_PUBLIC_KEY,
+            public_key_header(ALICE_KEYPAIR.public_key()),
+        );
+        headers.insert(
             HEADER_SIGNATURE,
             axum::http::HeaderValue::from_str(&BASE64_STANDARD.encode(signature.payload()))
                 .unwrap(),
@@ -4620,6 +4845,10 @@ mod tests {
         headers.insert(
             HEADER_ACCOUNT,
             axum::http::HeaderValue::from_str(&account_literal).unwrap(),
+        );
+        headers.insert(
+            HEADER_PUBLIC_KEY,
+            public_key_header(ALICE_KEYPAIR.public_key()),
         );
         headers.insert(
             HEADER_SIGNATURE,
@@ -4669,6 +4898,10 @@ mod tests {
         headers.insert(
             HEADER_ACCOUNT,
             axum::http::HeaderValue::from_str(&account_literal).unwrap(),
+        );
+        headers.insert(
+            HEADER_PUBLIC_KEY,
+            public_key_header(ALICE_KEYPAIR.public_key()),
         );
         headers.insert(
             HEADER_SIGNATURE,
@@ -4965,6 +5198,10 @@ mod tests {
             axum::http::HeaderValue::from_str(&account_literal).unwrap(),
         );
         headers.insert(
+            HEADER_PUBLIC_KEY,
+            public_key_header(ALICE_KEYPAIR.public_key()),
+        );
+        headers.insert(
             HEADER_SIGNATURE,
             axum::http::HeaderValue::from_str(&BASE64_STANDARD.encode(signature.payload()))
                 .unwrap(),
@@ -5041,6 +5278,10 @@ mod tests {
             axum::http::HeaderValue::from_str(&account_literal).unwrap(),
         );
         headers.insert(
+            HEADER_PUBLIC_KEY,
+            public_key_header(ALICE_KEYPAIR.public_key()),
+        );
+        headers.insert(
             HEADER_SIGNATURE,
             axum::http::HeaderValue::from_str(&BASE64_STANDARD.encode(signature.payload()))
                 .unwrap(),
@@ -5080,7 +5321,7 @@ mod tests {
             ],
         )
         .expect("policy");
-        let account = AccountId::new_multisig(policy);
+        let account = AccountId::new_multisig(policy.clone());
         let state = minimal_state_with_account(&account);
         let method = Method::GET;
         let uri: Uri = format!("/v1/accounts/{TEST_ACCOUNT_I105}/assets?limit=1")
@@ -5103,6 +5344,10 @@ mod tests {
         headers.insert(
             HEADER_ACCOUNT,
             axum::http::HeaderValue::from_str(&account_literal).unwrap(),
+        );
+        headers.insert(
+            HEADER_PUBLIC_KEY,
+            public_key_header(signer_one.public_key()),
         );
         headers.insert(
             HEADER_SIGNATURE,
@@ -5139,6 +5384,7 @@ mod tests {
         body: &[u8],
         (timestamp_ms, nonce): (u64, &str),
         signers: &[&KeyPair],
+        policy: &MultisigPolicy,
     ) -> CanonicalRequestWitnessV1 {
         let mut witness = CanonicalRequestWitnessV1 {
             schema_version: CANONICAL_REQUEST_WITNESS_VERSION_V1,
@@ -5148,16 +5394,36 @@ mod tests {
             canonical_request_hash: canonical_network_request_hash(network_id, method, uri, body)
                 .expect("canonical test request is within V1 limits"),
             signatures: Vec::new(),
+            policy: policy.clone(),
         };
         let message = canonical_request_witness_message(&witness).expect("witness payload");
         witness.signatures = signers
             .iter()
             .map(|signer| CanonicalRequestSignatureWitnessV1 {
-                signer: signer.public_key().clone(),
+                member: member_index(policy, signer.public_key()),
                 signature: checked_signature(signer.private_key(), &message),
             })
             .collect();
+        witness.signatures.sort_by_key(|entry| entry.member);
         witness
+    }
+    /// The 1-of-1 policy of Alice's key, for witnesses that only travel
+    /// through the codec.
+    fn alice_policy() -> MultisigPolicy {
+        MultisigPolicy::new(
+            1,
+            vec![MultisigMember::new(ALICE_KEYPAIR.public_key().clone(), 1).expect("member")],
+        )
+        .expect("policy")
+    }
+    /// The index of `key` in `policy`'s canonical member list.
+    fn member_index(policy: &MultisigPolicy, key: &PublicKey) -> u16 {
+        let index = policy
+            .members()
+            .iter()
+            .position(|member| member.public_key() == key)
+            .expect("the signer is a policy member");
+        u16::try_from(index).expect("member index")
     }
     fn witness_headers(account: &AccountId, witness: &CanonicalRequestWitnessV1) -> HeaderMap {
         let mut headers = HeaderMap::new();
@@ -5183,13 +5449,65 @@ mod tests {
     }
 
     #[test]
+    fn bounded_witness_attributes_field_limits_to_the_frame_or_the_caller() {
+        let witness = CanonicalRequestWitnessV1 {
+            schema_version: CANONICAL_REQUEST_WITNESS_VERSION_V1,
+            subject_account: ALICE_ID.clone(),
+            timestamp_ms: 42,
+            nonce: "field-budget".to_owned(),
+            canonical_request_hash: Hash::new(b"witness field budget"),
+            signatures: Vec::new(),
+            policy: alice_policy(),
+        };
+        let mut frame = norito::encode_canonical(&witness).expect("canonical witness");
+        let decode = |bytes: &[u8], field_limit| {
+            let max = usize::MAX;
+            let limits = norito::DecodeLimits::new(max, field_limit, max, max, 32);
+            norito::core::with_decode_limits_scope(limits, || {
+                decode_witness_value(&BASE64_STANDARD.encode(bytes), "test witness")
+            })
+        };
+        let ceiling = norito::canonical_decode_limits(frame.len()).max_field_bytes();
+        assert_eq!(decode(&frame, ceiling).expect("valid witness"), witness);
+        assert!(matches!(
+            decode(&frame, 1),
+            Err(crate::Error::Query(ValidationFail::QueryFailed(
+                QueryExecutionFail::CapacityLimit
+            )))
+        ));
+
+        // Give the schema-version field a compact length beyond this frame.
+        // Keep the outer frame intact so the field decoder decides the error.
+        let start = norito::core::Header::SIZE;
+        assert_eq!(frame[start], 2);
+        frame[start..start + 2].copy_from_slice(&[0xff, 0x7f]);
+        let checksum = norito::core::hardware_crc64(&frame[start..]);
+        frame[31..39].copy_from_slice(&checksum.to_le_bytes());
+        let error = norito::decode_canonical::<BoundedCanonicalRequestWitnessV1>(&frame)
+            .err()
+            .expect("invalid field length");
+        assert!(matches!(
+            error.decode_resource_error(),
+            Some(norito::core::DecodeResourceError::FieldLengthExceeded { limit, .. })
+                if limit == ceiling as u64
+        ));
+        for outer in [ceiling, usize::MAX] {
+            assert!(matches!(
+                decode(&frame, outer),
+                Err(crate::Error::Query(ValidationFail::NotPermitted(message)))
+                    if message == "invalid test witness payload"
+            ));
+        }
+    }
+
+    #[test]
     fn bounded_witness_decode_accepts_exact_signature_count_and_rejects_plus_one() {
         let signature = checked_signature(
             ALICE_KEYPAIR.private_key(),
             b"bounded witness signature count fixture",
         );
         let entry = CanonicalRequestSignatureWitnessV1 {
-            signer: ALICE_KEYPAIR.public_key().clone(),
+            member: 0,
             signature,
         };
         let mut witness = CanonicalRequestWitnessV1 {
@@ -5199,6 +5517,7 @@ mod tests {
             nonce: "bounded-witness-signature-count".to_owned(),
             canonical_request_hash: Hash::new(b"bounded witness signature count"),
             signatures: vec![entry.clone(); CANONICAL_REQUEST_WITNESS_MAX_SIGNATURES_V1],
+            policy: alice_policy(),
         };
         let exact = witness_header_value(&witness).expect("encode exact-count witness");
         let decoded = decode_witness_value(&exact, "test witness")
@@ -5232,6 +5551,7 @@ mod tests {
             nonce,
             canonical_request_hash: Hash::new(b"bounded witness nonce"),
             signatures: Vec::new(),
+            policy: alice_policy(),
         };
 
         let exact = witness_header_value(&witness_with_nonce("!".repeat(256)))
@@ -5266,9 +5586,10 @@ mod tests {
             nonce: "bounded-witness-signature-bytes".to_owned(),
             canonical_request_hash: Hash::new(b"bounded witness signature bytes"),
             signatures: vec![CanonicalRequestSignatureWitnessV1 {
-                signer: ALICE_KEYPAIR.public_key().clone(),
+                member: 0,
                 signature: Signature::from_bytes(&vec![0x5a; signature_bytes]),
             }],
+            policy: alice_policy(),
         };
 
         let exact = witness_header_value(&witness_with_signature_bytes(
@@ -5310,7 +5631,7 @@ mod tests {
             ],
         )
         .expect("policy");
-        let account = AccountId::new_multisig(policy);
+        let account = AccountId::new_multisig(policy.clone());
         let state = minimal_state_with_account(&account);
         let method = Method::POST;
         let uri: Uri = "/v1/soracloud/deploy?view=full".parse().expect("uri");
@@ -5324,6 +5645,7 @@ mod tests {
             b"{\"deploy\":true}",
             (timestamp_ms, nonce),
             &[&signer_one, &signer_two],
+            &policy,
         );
         let headers = witness_headers(&account, &witness);
         let verified = verify_canonical_request(
@@ -5338,14 +5660,15 @@ mod tests {
         .expect("verify")
         .expect("witness auth must be present");
         assert_eq!(verified.account, account);
-        assert_eq!(verified.signer, signer_one.public_key().clone());
-        assert_eq!(
-            verified.verified_signers,
-            vec![
-                signer_one.public_key().clone(),
-                signer_two.public_key().clone()
-            ]
-        );
+        // Entries name members by index, so the verified signers follow the
+        // policy's member order, not the order the signers were given in.
+        let in_member_order: Vec<PublicKey> = policy
+            .members()
+            .iter()
+            .map(|member| member.public_key().clone())
+            .collect();
+        assert_eq!(verified.signer, in_member_order[0]);
+        assert_eq!(verified.verified_signers, in_member_order);
     }
     #[test]
     fn verify_accepts_sdk_signed_multisig_witness_and_rejects_conflicting_frame() {
@@ -5356,7 +5679,7 @@ mod tests {
             vec![MultisigMember::new(signer.public_key().clone(), 1).expect("member")],
         )
         .expect("policy");
-        let account = AccountId::new_multisig(policy);
+        let account = AccountId::new_multisig(policy.clone());
         let state = minimal_state_with_account(&account);
         let method = Method::POST;
         let uri: Uri = "/v1/soracloud/deploy?view=full".parse().expect("uri");
@@ -5374,6 +5697,7 @@ mod tests {
             )
             .expect("canonical request"),
             signatures: Vec::new(),
+            policy: policy.clone(),
         };
         let sdk =
             iroha::client::canonical_request_witness_message(&witness).expect("SDK signing frame");
@@ -5397,7 +5721,7 @@ mod tests {
             rejected_schema
         );
         witness.signatures.push(CanonicalRequestSignatureWitnessV1 {
-            signer: signer.public_key().clone(),
+            member: 0,
             signature: checked_signature(signer.private_key(), &conflicting_frame),
         });
         let rejected_headers = witness_headers(&account, &witness);
@@ -5464,7 +5788,7 @@ mod tests {
             vec![MultisigMember::new(signer_one.public_key().clone(), 1).expect("member")],
         )
         .expect("policy");
-        let account = AccountId::new_multisig(policy);
+        let account = AccountId::new_multisig(policy.clone());
         let state = minimal_state_with_account(&account);
         let method = Method::POST;
         let uri: Uri = "/v1/soracloud/deploy?view=full".parse().expect("uri");
@@ -5490,6 +5814,7 @@ mod tests {
                 b"{\"deploy\":true}",
                 (timestamp_ms, nonce),
                 &[&signer_one],
+                &policy,
             );
             let mut payload = witness.signatures[0].signature.payload().to_vec();
             payload[..ed25519_dalek::PUBLIC_KEY_LENGTH].copy_from_slice(&replacement_r);
@@ -5529,7 +5854,7 @@ mod tests {
             ],
         )
         .expect("policy");
-        let account = AccountId::new_multisig(policy);
+        let account = AccountId::new_multisig(policy.clone());
         let state = minimal_state_with_account(&account);
         let method = Method::POST;
         let uri: Uri = "/v1/soracloud/deploy".parse().expect("uri");
@@ -5542,6 +5867,7 @@ mod tests {
             b"{}",
             (timestamp_ms, "duplicate-multisig-witness"),
             &[&signer_one],
+            &policy,
         );
         let mut duplicate = witness.clone();
         duplicate.signatures.push(duplicate.signatures[0].clone());
@@ -5558,7 +5884,10 @@ mod tests {
         .expect_err("duplicate witness signers must fail");
         match err {
             crate::Error::Query(ValidationFail::NotPermitted(msg)) => {
-                assert!(msg.contains("duplicate signer"));
+                assert_eq!(
+                    msg,
+                    "X-Iroha-Witness signature members must be strictly increasing"
+                );
             }
             other => panic!("unexpected error: {other:?}"),
         }
@@ -5578,7 +5907,7 @@ mod tests {
             ],
         )
         .expect("policy");
-        let account = AccountId::new_multisig(policy);
+        let account = AccountId::new_multisig(policy.clone());
         let state = minimal_state_with_account(&account);
         let method = Method::POST;
         let uri: Uri = "/v1/soracloud/deploy".parse().expect("uri");
@@ -5590,6 +5919,7 @@ mod tests {
             b"{}",
             (crate::utils::unix_now_ms(), "threshold-multisig-witness"),
             &[&signer_one, &signer_two],
+            &policy,
         );
         let headers = witness_headers(&account, &witness);
         let err = verify_canonical_request(
@@ -5622,7 +5952,7 @@ mod tests {
             ],
         )
         .expect("policy");
-        let account = AccountId::new_multisig(policy);
+        let account = AccountId::new_multisig(policy.clone());
         let state = minimal_state_with_account(&account);
         let method = Method::POST;
         let uri: Uri = "/v1/soracloud/deploy".parse().expect("uri");
@@ -5634,6 +5964,7 @@ mod tests {
             b"{}",
             (crate::utils::unix_now_ms(), "replayed-multisig-witness"),
             &[&signer_one, &signer_two],
+            &policy,
         );
         let headers = witness_headers(&account, &witness);
         verify_canonical_request(
@@ -5664,6 +5995,513 @@ mod tests {
         }
     }
 
+    /// A witness of `account` whose entries name `members` with signatures
+    /// over another message: well formed, but none verifies.
+    fn forged_witness(
+        account: &AccountId,
+        policy: &MultisigPolicy,
+        members: &[u16],
+        signer: &KeyPair,
+    ) -> CanonicalRequestWitnessV1 {
+        CanonicalRequestWitnessV1 {
+            schema_version: CANONICAL_REQUEST_WITNESS_VERSION_V1,
+            subject_account: account.clone(),
+            timestamp_ms: 42,
+            nonce: "forged-witness".to_owned(),
+            canonical_request_hash: Hash::new(b"forged witness"),
+            signatures: members
+                .iter()
+                .map(|member| CanonicalRequestSignatureWitnessV1 {
+                    member: *member,
+                    signature: checked_signature(signer.private_key(), b"forged"),
+                })
+                .collect(),
+            policy: policy.clone(),
+        }
+    }
+    fn witness_refusal(account: &AccountId, witness: &CanonicalRequestWitnessV1) -> String {
+        let message = canonical_request_witness_message(witness).expect("witness message");
+        match verify_witness_signatures(
+            account,
+            witness,
+            &message,
+            "X-Iroha-Witness",
+            "X-Iroha-Witness signature payload",
+        ) {
+            Err(crate::Error::Query(ValidationFail::NotPermitted(message))) => message,
+            other => panic!("expected a refusal, got {other:?}"),
+        }
+    }
+    /// Sign `witness` with `signers` and set its entries in member order.
+    fn sign_witness(witness: &mut CanonicalRequestWitnessV1, signers: &[&KeyPair]) {
+        let message = canonical_request_witness_message(witness).expect("witness message");
+        witness.signatures = signers
+            .iter()
+            .map(|signer| CanonicalRequestSignatureWitnessV1 {
+                member: member_index(&witness.policy, signer.public_key()),
+                signature: checked_signature(signer.private_key(), &message),
+            })
+            .collect();
+        witness.signatures.sort_by_key(|entry| entry.member);
+    }
+    #[test]
+    fn witness_policy_binding_is_checked_before_any_signature() {
+        let one = checked_app_auth_key_fixture();
+        let two = checked_app_auth_key_fixture();
+        let foreign = checked_app_auth_key_fixture();
+        let policy_of = |keys: [&KeyPair; 2]| {
+            MultisigPolicy::new(
+                2,
+                keys.iter()
+                    .map(|key| MultisigMember::new(key.public_key().clone(), 1).expect("member"))
+                    .collect(),
+            )
+            .expect("policy")
+        };
+        let policy = policy_of([&one, &two]);
+        let account = AccountId::new_multisig(policy.clone());
+        // A policy that does not bind the account is refused although every
+        // signature would fail too: no signature is checked first.
+        let unbound = forged_witness(&account, &policy_of([&one, &foreign]), &[0, 1], &one);
+        assert_eq!(
+            witness_refusal(&account, &unbound),
+            "X-Iroha-Witness policy does not bind the canonical request account"
+        );
+        // Positive control: with the bound policy the same entries reach the
+        // signature check.
+        let bound = forged_witness(&account, &policy, &[0, 1], &one);
+        assert_eq!(
+            witness_refusal(&account, &bound),
+            "query signature failed verification"
+        );
+        // And valid signatures are accepted, reporting the members' keys in
+        // member order.
+        let mut valid = bound;
+        sign_witness(&mut valid, &[&two, &one]);
+        let message = canonical_request_witness_message(&valid).expect("witness message");
+        let signers = verify_witness_signatures(
+            &account,
+            &valid,
+            &message,
+            "X-Iroha-Witness",
+            "X-Iroha-Witness signature payload",
+        )
+        .expect("a bound policy with valid signatures is accepted");
+        assert_eq!(
+            signers,
+            policy
+                .members()
+                .iter()
+                .map(|member| member.public_key().clone())
+                .collect::<Vec<_>>()
+        );
+        // A single-key subject is refused by its class before the binding.
+        let single = AccountId::new(one.public_key().clone());
+        assert_eq!(
+            witness_refusal(&single, &forged_witness(&single, &policy, &[0], &one)),
+            "single-signature accounts must use X-Iroha-Signature"
+        );
+    }
+    #[test]
+    fn witness_members_are_strictly_increasing_and_inside_the_policy_before_any_signature() {
+        let keys = [
+            checked_app_auth_key_fixture(),
+            checked_app_auth_key_fixture(),
+            checked_app_auth_key_fixture(),
+        ];
+        let policy = MultisigPolicy::new(
+            1,
+            keys.iter()
+                .map(|key| MultisigMember::new(key.public_key().clone(), 1).expect("member"))
+                .collect(),
+        )
+        .expect("policy");
+        let account = AccountId::new_multisig(policy.clone());
+        for (members, expected) in [
+            (
+                &[][..],
+                "X-Iroha-Witness must include at least one signature",
+            ),
+            (
+                &[1, 0][..],
+                "X-Iroha-Witness signature members must be strictly increasing",
+            ),
+            (
+                &[0, 0][..],
+                "X-Iroha-Witness signature members must be strictly increasing",
+            ),
+            (
+                &[0, 3][..],
+                "X-Iroha-Witness names a member outside the account multisig policy",
+            ),
+            (
+                &[u16::MAX][..],
+                "X-Iroha-Witness names a member outside the account multisig policy",
+            ),
+        ] {
+            assert_eq!(
+                witness_refusal(
+                    &account,
+                    &forged_witness(&account, &policy, members, &keys[0])
+                ),
+                expected,
+                "{members:?}"
+            );
+        }
+        // Positive control: the last index (count - 1) and an increasing pair
+        // pass the shape rules and reach the signature check.
+        for members in [&[2][..], &[0, 2][..], &[0, 1, 2][..]] {
+            assert_eq!(
+                witness_refusal(
+                    &account,
+                    &forged_witness(&account, &policy, members, &keys[0])
+                ),
+                "query signature failed verification",
+                "{members:?}"
+            );
+        }
+    }
+    #[test]
+    fn witness_threshold_counts_the_signing_members_weights() {
+        let keys = [
+            checked_app_auth_key_fixture(),
+            checked_app_auth_key_fixture(),
+            checked_app_auth_key_fixture(),
+        ];
+        let weights = [3_u16, 2, 1];
+        let policy = MultisigPolicy::new(
+            4,
+            keys.iter()
+                .zip(weights)
+                .map(|(key, weight)| {
+                    MultisigMember::new(key.public_key().clone(), weight).expect("member")
+                })
+                .collect(),
+        )
+        .expect("policy");
+        let account = AccountId::new_multisig(policy.clone());
+        let [heavy, middle, light] = [&keys[0], &keys[1], &keys[2]];
+        let outcome = |signers: &[&KeyPair]| {
+            let mut witness = forged_witness(&account, &policy, &[], heavy);
+            sign_witness(&mut witness, signers);
+            let message = canonical_request_witness_message(&witness).expect("witness message");
+            verify_witness_signatures(
+                &account,
+                &witness,
+                &message,
+                "X-Iroha-Witness",
+                "X-Iroha-Witness signature payload",
+            )
+            .map(|signers| signers.len())
+        };
+        for (signers, accepted) in [
+            (&[heavy][..], false),         // 3 < 4
+            (&[middle, light][..], false), // 2 + 1 = 3 < 4
+            (&[heavy, light][..], true),   // 3 + 1 = 4, exactly the threshold
+            (&[heavy, middle][..], true),  // 3 + 2 = 5
+            (&[heavy, middle, light][..], true),
+        ] {
+            match outcome(signers) {
+                Ok(count) => {
+                    assert!(
+                        accepted,
+                        "{} signers accepted below the threshold",
+                        signers.len()
+                    );
+                    assert_eq!(count, signers.len());
+                }
+                Err(crate::Error::Query(ValidationFail::NotPermitted(message))) => {
+                    assert!(!accepted, "{message}");
+                    assert_eq!(
+                        message,
+                        "X-Iroha-Witness signatures do not satisfy multisig threshold"
+                    );
+                }
+                Err(other) => panic!("unexpected error: {other:?}"),
+            }
+        }
+    }
+    /// An SM2 key whose distinguishing identifier has `distid_len` bytes.
+    #[cfg(feature = "sm")]
+    fn sm2_key_with_distid_len(distid_len: usize, seed: &[u8]) -> PublicKey {
+        let distid = "x".repeat(distid_len);
+        let private = iroha_crypto::Sm2PrivateKey::from_seed(&distid, seed)
+            .expect("SM2 distinguishing identifier");
+        let payload = iroha_crypto::sm::encode_sm2_public_key_payload(
+            &distid,
+            &private.public_key().to_sec1_bytes(false),
+        )
+        .expect("SM2 payload");
+        PublicKey::from_bytes(Algorithm::Sm2, &payload).expect("SM2 key")
+    }
+    /// A mirror of `MultisigPolicy`'s canonical layout that, unlike the
+    /// policy, can hold any members: the only way to write a policy over
+    /// `MULTISIG_POLICY_MAX_ENCODED_BYTES_V1`.
+    #[cfg(feature = "sm")]
+    #[derive(Encode)]
+    struct PolicyLayoutFixture {
+        version: u8,
+        threshold: u16,
+        members: Vec<MultisigMember>,
+    }
+    /// A mirror of `CanonicalRequestWitnessV1`'s layout whose policy is a
+    /// [`PolicyLayoutFixture`].
+    #[cfg(feature = "sm")]
+    #[derive(Encode)]
+    struct WitnessLayoutFixture {
+        schema_version: u16,
+        subject_account: AccountId,
+        timestamp_ms: u64,
+        nonce: String,
+        canonical_request_hash: Hash,
+        signatures: Vec<CanonicalRequestSignatureWitnessV1>,
+        policy: PolicyLayoutFixture,
+    }
+    #[cfg(feature = "sm")]
+    impl PolicyLayoutFixture {
+        /// Threshold 1 over `members` in the policy's member order (algorithm
+        /// name, then key bytes).
+        fn threshold_one(mut members: Vec<MultisigMember>) -> Self {
+            members.sort_by(|left, right| {
+                let key = |member: &MultisigMember| {
+                    let (algorithm, bytes) = member.public_key().borrowed_parts().expect("key");
+                    (algorithm.as_static_str(), bytes.to_vec())
+                };
+                key(left).cmp(&key(right))
+            });
+            Self {
+                version: MultisigPolicy::CURRENT_VERSION,
+                threshold: 1,
+                members,
+            }
+        }
+        /// The bare payload in the canonical layout.
+        fn payload(&self) -> Vec<u8> {
+            let _flags =
+                norito::core::DecodeFlagsGuard::enter(norito::core::default_encode_flags());
+            let mut bytes = Vec::new();
+            let mut encoder = norito::core::Encoder::for_buffer(&mut bytes);
+            norito::core::SerializePayload::serialize(self, &mut encoder).expect("serialize");
+            bytes
+        }
+    }
+    /// The canonical frame of `witness` with its policy replaced by `policy`.
+    #[cfg(feature = "sm")]
+    fn witness_frame_with_policy(
+        witness: &CanonicalRequestWitnessV1,
+        policy: PolicyLayoutFixture,
+    ) -> Vec<u8> {
+        let layout = WitnessLayoutFixture {
+            schema_version: witness.schema_version,
+            subject_account: witness.subject_account.clone(),
+            timestamp_ms: witness.timestamp_ms,
+            nonce: witness.nonce.clone(),
+            canonical_request_hash: witness.canonical_request_hash,
+            signatures: witness.signatures.clone(),
+            policy,
+        };
+        let flags = norito::core::default_encode_flags();
+        let payload = {
+            let _flags = norito::core::DecodeFlagsGuard::enter(flags);
+            let mut bytes = Vec::new();
+            let mut encoder = norito::core::Encoder::for_buffer(&mut bytes);
+            norito::core::SerializePayload::serialize(&layout, &mut encoder).expect("serialize");
+            bytes
+        };
+        norito::core::frame_bare_with_header_flags::<CanonicalRequestWitnessV1>(&payload, flags)
+            .expect("frame")
+    }
+    /// Threshold-1 members whose policy payload is exactly `target` bytes,
+    /// with `signer` as one member: ML-DSA-87 members, Ed25519 members for
+    /// parity, and one SM2 member whose identifier fills the rest (each
+    /// identifier byte costs two payload bytes).
+    #[cfg(feature = "sm")]
+    fn members_of_exactly(target: usize, signer: &KeyPair) -> Vec<MultisigMember> {
+        let members = |ed25519: u8, distid_len: usize| {
+            let mut members: Vec<_> = (0_u8..49)
+                .map(|index| {
+                    // ML-DSA refuses an all-zero seed.
+                    let mut seed = vec![0x87; 32];
+                    seed[0] = index;
+                    let pair = KeyPair::from_seed(seed, Algorithm::MlDsa87);
+                    MultisigMember::new(pair.public_key().clone(), 1).expect("member")
+                })
+                .collect();
+            members.extend((0..ed25519).map(|index| {
+                let pair = KeyPair::from_seed(vec![0xe0 + index; 32], Algorithm::Ed25519);
+                MultisigMember::new(pair.public_key().clone(), 1).expect("member")
+            }));
+            members.push(MultisigMember::new(signer.public_key().clone(), 1).expect("member"));
+            members.push(
+                MultisigMember::new(sm2_key_with_distid_len(distid_len, b"bound"), 1)
+                    .expect("member"),
+            );
+            members
+        };
+        let measure = |members: Vec<MultisigMember>| {
+            PolicyLayoutFixture::threshold_one(members).payload().len()
+        };
+        (0..4)
+            .find_map(|ed25519| {
+                let start = 1_000;
+                let delta = target.checked_sub(measure(members(ed25519, start)))?;
+                if delta % 2 != 0 {
+                    return None;
+                }
+                let candidate = members(ed25519, start + delta / 2);
+                (measure(candidate.clone()) == target).then_some(candidate)
+            })
+            .expect("a composition of exactly the target length")
+    }
+    /// The policy bound is the policy's own (open item 45): a witness whose
+    /// policy is exactly `MULTISIG_POLICY_MAX_ENCODED_BYTES_V1` verifies, and
+    /// the same signed witness one policy byte longer is refused by the
+    /// policy's decode as an invalid payload, before the binding and before
+    /// any signature. Torii keeps no second bound.
+    #[cfg(feature = "sm")]
+    #[test]
+    fn witness_policy_at_exactly_the_bound_verifies_and_one_byte_over_is_refused_by_its_decode() {
+        use iroha_data_model::account::{
+            MULTISIG_POLICY_MAX_ENCODED_BYTES_V1, MultisigPolicyError,
+        };
+
+        let _guard = test_guard(CanonicalRequestAuthConfig::default());
+        let signer = checked_app_auth_key_fixture();
+        let method = Method::POST;
+        let uri: Uri = "/v1/soracloud/deploy".parse().expect("uri");
+        let body = b"{}";
+        let bound = MULTISIG_POLICY_MAX_ENCODED_BYTES_V1;
+        let policy = MultisigPolicy::new(1, members_of_exactly(bound, &signer))
+            .expect("a policy of exactly the bound");
+        assert_eq!(policy.canonical_encoded_len(), bound);
+        let account = AccountId::new_multisig(policy.clone());
+        let state = minimal_state_with_account(&account);
+        let mut at_bound = CanonicalRequestWitnessV1 {
+            schema_version: CANONICAL_REQUEST_WITNESS_VERSION_V1,
+            subject_account: account.clone(),
+            timestamp_ms: crate::utils::unix_now_ms(),
+            nonce: "policy-at-the-bound".to_owned(),
+            canonical_request_hash: canonical_network_request_hash(
+                state.network_id_ref(),
+                &method,
+                &uri,
+                body,
+            )
+            .expect("canonical request"),
+            signatures: Vec::new(),
+            policy,
+        };
+        sign_witness(&mut at_bound, &[&signer]);
+        // These requests name the subject only in the witness.
+        let headers_for = |encoded: String| {
+            let mut headers = HeaderMap::new();
+            headers.insert(
+                HEADER_WITNESS,
+                axum::http::HeaderValue::from_str(&encoded).expect("witness header"),
+            );
+            headers
+        };
+
+        let verified = verify_canonical_request(
+            &state,
+            &headers_for(witness_header_value(&at_bound).expect("encode at the bound")),
+            &method,
+            &uri,
+            body,
+            None,
+            &standalone_auth_context(),
+        )
+        .expect("a policy of exactly the bound verifies")
+        .expect("witness auth is present");
+        assert_eq!(verified.account, account);
+        assert_eq!(verified.verified_signers, vec![signer.public_key().clone()]);
+
+        // The mirror writes the witness's own bytes.
+        assert_eq!(
+            witness_frame_with_policy(
+                &at_bound,
+                PolicyLayoutFixture::threshold_one(at_bound.policy.members().to_vec())
+            ),
+            norito::to_bytes(&at_bound).expect("encode witness")
+        );
+        // One byte over: no policy can be built, so the same signed witness
+        // carries the longer policy through the mirror. Its signatures and
+        // bound subject never matter: the policy's decode refuses it first.
+        let over = members_of_exactly(bound + 1, &signer);
+        let too_large = MultisigPolicyError::PolicyTooLarge {
+            encoded_bytes: bound + 1,
+            max_bytes: bound,
+        };
+        assert_eq!(MultisigPolicy::new(1, over.clone()), Err(too_large));
+        let over_frame =
+            witness_frame_with_policy(&at_bound, PolicyLayoutFixture::threshold_one(over));
+        let decoded = norito::decode_from_bytes::<CanonicalRequestWitnessV1>(&over_frame)
+            .expect_err("one byte over");
+        assert!(
+            matches!(&decoded, norito::Error::Message(message) if *message == too_large.to_string()),
+            "{decoded:?}"
+        );
+        let state = minimal_state_with_account(&account);
+        let message = refused(verify_canonical_request(
+            &state,
+            &headers_for(BASE64_STANDARD.encode(&over_frame)),
+            &method,
+            &uri,
+            body,
+            None,
+            &standalone_auth_context(),
+        ));
+        assert_eq!(message, "invalid X-Iroha-Witness payload");
+    }
+    /// Fill both the policy byte limit and every signature slot. The mixed
+    /// policy uses the certified member increments in section 7.1.
+    #[cfg(feature = "gost")]
+    #[test]
+    fn witness_at_both_policy_and_signature_bounds_fits_the_decoded_cap() {
+        let mut signers = Vec::new();
+        for (algorithm, count) in [
+            (Algorithm::MlDsa87, 50_u8),
+            (Algorithm::Ed25519, 8),
+            (Algorithm::Secp256k1, 1),
+            (Algorithm::Gost3410_2012_512ParamSetA, 5),
+        ] {
+            for seed in 1..=count {
+                signers.push(KeyPair::from_seed(vec![seed; 32], algorithm));
+            }
+        }
+        assert_eq!(signers.len(), CANONICAL_REQUEST_WITNESS_MAX_SIGNATURES_V1);
+        let policy = MultisigPolicy::new(
+            u16::try_from(signers.len()).expect("threshold"),
+            signers
+                .iter()
+                .map(|pair| MultisigMember::new(pair.public_key().clone(), 1).expect("member"))
+                .collect(),
+        )
+        .expect("policy at the bound");
+        assert_eq!(
+            policy.canonical_encoded_len(),
+            iroha_data_model::account::MULTISIG_POLICY_MAX_ENCODED_BYTES_V1
+        );
+        let mut witness = CanonicalRequestWitnessV1 {
+            schema_version: CANONICAL_REQUEST_WITNESS_VERSION_V1,
+            subject_account: AccountId::new_multisig(policy.clone()),
+            timestamp_ms: 1_765_432_100_000,
+            nonce: "n".repeat(256),
+            canonical_request_hash: Hash::new(b"policy and signature limits"),
+            signatures: Vec::new(),
+            policy,
+        };
+        sign_witness(&mut witness, &signers.iter().collect::<Vec<_>>());
+        assert_eq!(witness.signatures.len(), signers.len());
+        let encoded = witness_header_value(&witness).expect("bounded header");
+        let frame = BASE64_STANDARD.decode(encoded).expect("witness base64");
+        assert!(frame.len() <= CANONICAL_REQUEST_WITNESS_MAX_DECODED_BYTES_V1);
+        assert_eq!(frame.len(), 728_654);
+        assert_eq!(
+            norito::decode_from_bytes::<CanonicalRequestWitnessV1>(&frame).expect("decode witness"),
+            witness
+        );
+    }
     /// Install `signing_key` as `account`'s off-chain signing key in committed state.
     fn install_signing_key(state: &Arc<State>, account: &AccountId, signing_key: &KeyPair) {
         use iroha_core::smartcontracts::Execute as _;
@@ -5729,6 +6567,7 @@ mod tests {
                 .parse()
                 .expect("valid account header"),
         );
+        headers.insert(HEADER_PUBLIC_KEY, public_key_header(key.public_key()));
         headers.insert(
             HEADER_SIGNATURE,
             signature_header_value(&signature)
@@ -5758,7 +6597,7 @@ mod tests {
         let transaction_key = checked_app_auth_key_fixture();
         let signing_key = checked_app_auth_key_fixture();
         let account = AccountId::new(transaction_key.public_key().clone());
-        let state = signing_key_state_with_account(&account);
+        let state = signing_key_state_with_account(&account, None);
         let method = Method::GET;
         let uri: Uri = "/v1/accounts/signing-key-fixture/assets"
             .parse()
@@ -5808,19 +6647,55 @@ mod tests {
         );
         assert!(verified.offchain_signing_key);
 
-        for (key, envelope, nonce, why) in [
+        // Presenting the controller key once a signing key is registered is
+        // refused at the key binding, before any signature work.
+        for (envelope, nonce, why) in [
             (
-                &transaction_key,
                 None,
                 "signing-key-controller-after",
                 "the controller no longer authenticates off chain",
             ),
             (
-                &transaction_key,
                 Some((OffchainSignaturePurposeV1::ToriiCanonicalRequest, 1)),
                 "signing-key-controller-envelope",
                 "not even over the envelope",
             ),
+        ] {
+            let message = refused(verify(&offchain_signed_headers(
+                &state,
+                &account,
+                &transaction_key,
+                envelope,
+                request,
+                nonce,
+            )));
+            assert_eq!(
+                message,
+                "invalid signature material: X-Iroha-Public-Key is not the account's \
+                 registered signing key",
+                "{why}"
+            );
+        }
+        // Presenting the signing key with the controller's signature fails at
+        // the signature.
+        let mut controller_signed = offchain_signed_headers(
+            &state,
+            &account,
+            &transaction_key,
+            Some((OffchainSignaturePurposeV1::ToriiCanonicalRequest, 1)),
+            request,
+            "signing-key-controller-signature",
+        );
+        controller_signed.insert(
+            HEADER_PUBLIC_KEY,
+            public_key_header(signing_key.public_key()),
+        );
+        let message = refused(verify(&controller_signed));
+        assert!(
+            message.contains("signature failed verification"),
+            "the controller's signature is not the signing key's: {message}"
+        );
+        for (key, envelope, nonce, why) in [
             (
                 &signing_key,
                 None,
@@ -5855,17 +6730,16 @@ mod tests {
         let member_one = checked_app_auth_key_fixture();
         let member_two = checked_app_auth_key_fixture();
         let signing_key = checked_app_auth_key_fixture();
-        let account = AccountId::new_multisig(
-            MultisigPolicy::new(
-                2,
-                vec![
-                    MultisigMember::new(member_one.public_key().clone(), 1).expect("member"),
-                    MultisigMember::new(member_two.public_key().clone(), 1).expect("member"),
-                ],
-            )
-            .expect("policy"),
-        );
-        let state = signing_key_state_with_account(&account);
+        let policy = MultisigPolicy::new(
+            2,
+            vec![
+                MultisigMember::new(member_one.public_key().clone(), 1).expect("member"),
+                MultisigMember::new(member_two.public_key().clone(), 1).expect("member"),
+            ],
+        )
+        .expect("policy");
+        let account = AccountId::new_multisig(policy.clone());
+        let state = signing_key_state_with_account(&account, Some(&policy));
         install_signing_key(&state, &account, &signing_key);
         let method = Method::POST;
         let uri: Uri = "/v1/soracloud/deploy".parse().expect("uri");
@@ -5878,6 +6752,7 @@ mod tests {
             body,
             (crate::utils::unix_now_ms(), "signing-key-multisig-witness"),
             &[&member_one, &member_two],
+            &policy,
         );
         let message = refused(verify_canonical_request(
             &state,
@@ -5914,6 +6789,27 @@ mod tests {
     fn public_key_header_value(key: &PublicKey) -> String {
         BASE64_STANDARD.encode(key.to_bytes().1)
     }
+    fn alice_public_key_b64() -> String {
+        public_key_header_value(ALICE_KEYPAIR.public_key())
+    }
+    #[test]
+    fn canonical_public_key_header_value_is_the_strict_base64_of_the_bare_key_bytes() {
+        let key = checked_app_auth_key_fixture();
+        let encoded = canonical_public_key_header_value(key.public_key()).expect("encode key");
+        assert_eq!(encoded, public_key_header_value(key.public_key()));
+        assert_eq!(
+            presented_public_key(
+                &decode_public_key_header_value(&encoded).expect("strict decode"),
+                key.public_key().algorithm(),
+            )
+            .expect("canonical key"),
+            *key.public_key()
+        );
+    }
+    fn public_key_header(key: &PublicKey) -> axum::http::HeaderValue {
+        axum::http::HeaderValue::from_str(&public_key_header_value(key))
+            .expect("valid public key header")
+    }
     fn with_public_key_header(mut headers: HeaderMap, value: &str) -> HeaderMap {
         headers.insert(
             HEADER_PUBLIC_KEY,
@@ -5930,7 +6826,7 @@ mod tests {
         assert_eq!(CANONICAL_REQUEST_MAX_PUBLIC_KEY_ENCODED_BYTES_V1, 11_012);
     }
     #[test]
-    fn public_key_header_is_optional_and_accepted_when_it_binds_the_account() {
+    fn public_key_header_is_required_beside_a_signature() {
         let _guard = test_guard(CanonicalRequestAuthConfig::default());
         let signer = checked_app_auth_key_fixture();
         let account = AccountId::new(signer.public_key().clone());
@@ -5950,43 +6846,35 @@ mod tests {
                 &standalone_auth_context(),
             )
         };
-        let expected = || {
-            Some(VerifiedCanonicalRequest {
-                account: account.clone(),
-                signer: signer.public_key().clone(),
-                verified_signers: vec![signer.public_key().clone()],
-                offchain_signing_key: false,
-            })
-        };
-        let absent = signed_headers_for_test(
+        let mut headers = signed_headers_for_test(
             state.network_id_ref(),
             &account,
             &signer,
             &method,
             &uri,
             &[],
-            "public-key-absent",
+            "public-key-required",
         );
-        assert!(absent.get(HEADER_PUBLIC_KEY).is_none());
+        let present = headers
+            .remove(HEADER_PUBLIC_KEY)
+            .expect("the helper sends the key");
+        let message = refused(verify(&headers));
         assert_eq!(
-            verify(&absent).expect("an absent public key header changes nothing"),
-            expected()
+            message,
+            "X-Iroha-Account, X-Iroha-Signature, X-Iroha-Timestamp-Ms, X-Iroha-Nonce, and \
+             X-Iroha-Public-Key must be set together"
         );
-        let bound = with_public_key_header(
-            signed_headers_for_test(
-                state.network_id_ref(),
-                &account,
-                &signer,
-                &method,
-                &uri,
-                &[],
-                "public-key-bound",
-            ),
-            &public_key_header_value(signer.public_key()),
-        );
+        // Positive control: the refusal admitted no nonce, and the same
+        // request with the key is accepted.
+        headers.insert(HEADER_PUBLIC_KEY, present);
         assert_eq!(
-            verify(&bound).expect("the key that binds the account is accepted"),
-            expected()
+            verify(&headers).expect("the key that binds the account is accepted"),
+            Some(VerifiedCanonicalRequest {
+                account: account.clone(),
+                signer: signer.public_key().clone(),
+                verified_signers: vec![signer.public_key().clone()],
+                offchain_signing_key: false,
+            })
         );
     }
     #[test]
@@ -6011,30 +6899,117 @@ mod tests {
                 &standalone_auth_context(),
             )
         };
-        let mut headers = with_public_key_header(
-            signed_headers_for_test(
-                state.network_id_ref(),
-                &account,
-                &signer,
-                &method,
-                &uri,
-                &[],
-                "public-key-foreign",
-            ),
-            &public_key_header_value(foreign.public_key()),
+        let signed = signed_headers_for_test(
+            state.network_id_ref(),
+            &account,
+            &signer,
+            &method,
+            &uri,
+            &[],
+            "public-key-foreign",
         );
-        let message = refused(verify(&headers));
+        let foreign_header = public_key_header_value(foreign.public_key());
+        let message = refused(verify(&with_public_key_header(
+            signed.clone(),
+            &foreign_header,
+        )));
         assert!(
             message.starts_with("invalid signature material") && message.contains("does not bind"),
             "{message}"
         );
-        // The refusal admitted no nonce: the same signed request without the
-        // foreign key is still fresh, so only the header refused it.
-        headers.remove(HEADER_PUBLIC_KEY);
-        let verified = verify(&headers)
-            .expect("the request is valid without the foreign key")
+        // Ordering: with a signature that would fail too, the binding still
+        // refuses first; with the bound key, the signature check is reached.
+        let mut forged = signed.clone();
+        forged.insert(
+            HEADER_SIGNATURE,
+            signature_header_value(&checked_signature(signer.private_key(), b"forged"))
+                .expect("signature header")
+                .parse()
+                .expect("header"),
+        );
+        let message = refused(verify(&with_public_key_header(
+            forged.clone(),
+            &foreign_header,
+        )));
+        assert!(message.contains("does not bind"), "{message}");
+        assert_eq!(
+            refused(verify(&forged)),
+            "query signature failed verification"
+        );
+        // Positive control: the refusals admitted no nonce, so the signed
+        // request with the bound key is still fresh.
+        let verified = verify(&signed)
+            .expect("the request is valid with the bound key")
             .expect("signed request");
         assert_eq!(verified.account, account);
+    }
+    #[test]
+    fn public_key_header_of_the_wrong_length_or_algorithm_is_refused_before_the_signature() {
+        let _guard = test_guard(CanonicalRequestAuthConfig::default());
+        // An Ed25519 account: the cases below are wrong for a 32-byte key
+        // (the default algorithm is ML-DSA-65).
+        let signer = KeyPair::from_seed(vec![0x25; 32], Algorithm::Ed25519);
+        let account = AccountId::new(signer.public_key().clone());
+        let state = minimal_state_with_account(&account);
+        let method = Method::GET;
+        let uri: Uri = "/v1/accounts/public-key-fixture/assets"
+            .parse()
+            .expect("uri");
+        let ml_dsa_65 = KeyPair::from_seed(vec![0x65; 32], Algorithm::MlDsa);
+        let secp256k1 = KeyPair::from_seed(vec![0x0b; 32], Algorithm::Secp256k1);
+        for (value, nonce) in [
+            // An ML-DSA-65 key for an Ed25519 account: the wrong algorithm
+            // and the wrong length.
+            (
+                public_key_header_value(ml_dsa_65.public_key()),
+                "public-key-wrong-algorithm",
+            ),
+            // A secp256k1 key is 33 bytes: one byte too long.
+            (
+                public_key_header_value(secp256k1.public_key()),
+                "public-key-wrong-length",
+            ),
+            // 31 bytes: one byte too short.
+            (
+                BASE64_STANDARD.encode([7_u8; 31]),
+                "public-key-short-by-one",
+            ),
+        ] {
+            let mut headers = with_public_key_header(
+                signed_headers_for_test(
+                    state.network_id_ref(),
+                    &account,
+                    &signer,
+                    &method,
+                    &uri,
+                    &[],
+                    nonce,
+                ),
+                &value,
+            );
+            headers.insert(
+                HEADER_SIGNATURE,
+                signature_header_value(&checked_signature(signer.private_key(), b"forged"))
+                    .expect("signature header")
+                    .parse()
+                    .expect("header"),
+            );
+            let message = refused(verify_canonical_request(
+                &state,
+                &headers,
+                &method,
+                &uri,
+                &[],
+                None,
+                &standalone_auth_context(),
+            ));
+            assert_eq!(
+                message,
+                "invalid signature material: X-Iroha-Public-Key is not a valid public key of \
+                 the account's algorithm",
+                "{nonce}"
+            );
+        }
     }
     #[test]
     fn malformed_public_key_header_is_refused() {
@@ -6186,13 +7161,12 @@ mod tests {
     fn public_key_header_is_never_combined_with_a_witness() {
         let _guard = test_guard(CanonicalRequestAuthConfig::default());
         let member = checked_app_auth_key_fixture();
-        let account = AccountId::new_multisig(
-            MultisigPolicy::new(
-                1,
-                vec![MultisigMember::new(member.public_key().clone(), 1).expect("member")],
-            )
-            .expect("policy"),
-        );
+        let policy = MultisigPolicy::new(
+            1,
+            vec![MultisigMember::new(member.public_key().clone(), 1).expect("member")],
+        )
+        .expect("policy");
+        let account = AccountId::new_multisig(policy.clone());
         let state = minimal_state_with_account(&account);
         let method = Method::POST;
         let uri: Uri = "/v1/soracloud/deploy".parse().expect("uri");
@@ -6205,6 +7179,7 @@ mod tests {
             body,
             (crate::utils::unix_now_ms(), "public-key-with-witness"),
             &[&member],
+            &policy,
         );
         let headers = with_public_key_header(
             witness_headers(&account, &witness),
@@ -6230,7 +7205,7 @@ mod tests {
         let transaction_key = checked_app_auth_key_fixture();
         let signing_key = checked_app_auth_key_fixture();
         let account = AccountId::new(transaction_key.public_key().clone());
-        let state = signing_key_state_with_account(&account);
+        let state = signing_key_state_with_account(&account, None);
         install_signing_key(&state, &account, &signing_key);
         let method = Method::GET;
         let uri: Uri = "/v1/accounts/signing-key-fixture/assets"
@@ -6282,7 +7257,7 @@ mod tests {
         );
     }
     #[test]
-    fn fee_quote_fallback_binds_a_present_public_key_header() {
+    fn fee_quote_fallback_requires_and_binds_the_public_key_header() {
         let _guard = test_guard(CanonicalRequestAuthConfig::default());
         let key_pair = checked_app_auth_key_fixture();
         let foreign = checked_app_auth_key_fixture();
@@ -6290,7 +7265,10 @@ mod tests {
         let state = minimal_state_without_accounts();
         let method = Method::POST;
         let uri: Uri = "/v1/fees/quote".parse().expect("fee quote uri");
-        let body = fee_quote_body(&authority, &authority);
+        let body = fee_quote_body(
+            AccountController::single(key_pair.public_key().clone()),
+            &authority,
+        );
         let verify = |headers: &HeaderMap| {
             verify_fee_quote_canonical_request(
                 &state,
@@ -6318,6 +7296,18 @@ mod tests {
             message.starts_with("invalid signature material") && message.contains("does not bind"),
             "{message}"
         );
+        let mut absent_headers = signed_headers_for_test(
+            state.network_id_ref(),
+            &authority,
+            &key_pair,
+            &method,
+            &uri,
+            &body,
+            "fee-quote-public-key-absent",
+        );
+        absent_headers.remove(HEADER_PUBLIC_KEY);
+        let message = refused(verify(&absent_headers));
+        assert!(message.contains(HEADER_PUBLIC_KEY), "{message}");
         let bound_headers = with_public_key_header(
             signed_headers_for_test(
                 state.network_id_ref(),

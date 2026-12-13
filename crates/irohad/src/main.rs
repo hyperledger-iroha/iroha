@@ -9100,11 +9100,7 @@ fn validate_available_genesis_inputs(
         build_signed_genesis_consensus_config_caps(&config.nexus, &genesis.0, None, None)
             .change_context(MainError::Config)?;
     let (mode_tag, _bls_domain, consensus_caps, block_cadence_ms, _maximum_validator_roster_len) =
-        consensus_caps_from_genesis(genesis, &config_caps).ok_or_else(|| {
-            Report::new(MainError::Config).attach(
-                "local genesis does not contain one valid canonical Sumeragi handshake context",
-            )
-        })?;
+        consensus_caps_from_genesis(genesis, &config_caps)?;
     verify_genesis_metadata(
         genesis,
         config,
@@ -9478,13 +9474,20 @@ fn build_signed_genesis_consensus_config_caps(
 fn consensus_caps_from_genesis(
     genesis: &GenesisBlock,
     config_caps: &iroha_p2p::ConsensusConfigCaps,
-) -> Option<(
-    String,
-    String,
-    iroha_p2p::ConsensusHandshakeCaps,
-    u64,
-    usize,
-)> {
+) -> ReportResult<
+    (
+        String,
+        String,
+        iroha_p2p::ConsensusHandshakeCaps,
+        u64,
+        usize,
+    ),
+    MainError,
+> {
+    let invalid = || {
+        Report::new(MainError::Config)
+            .attach("local genesis does not contain one valid canonical Sumeragi handshake context")
+    };
     let mut params = iroha_data_model::parameter::Parameters::default();
     let mut handshake_entries = Vec::new();
     for tx in genesis.0.external_transactions() {
@@ -9504,10 +9507,10 @@ fn consensus_caps_from_genesis(
         }
     }
     let [entry] = handshake_entries.as_slice() else {
-        return None;
+        return Err(invalid());
     };
     if entry.wire_protocol_version != u32::from(iroha_data_model::sumeragi::PROTOCOL_VERSION) {
-        return None;
+        return Err(invalid());
     }
     let (expected_mode, expected_domain) = match entry.mode {
         iroha_data_model::parameter::system::SumeragiConsensusMode::Permissioned => (
@@ -9521,9 +9524,10 @@ fn consensus_caps_from_genesis(
     };
     params.sumeragi.block_cadence_ms = entry.block_cadence_ms;
     let (mode_tag, consensus_params, computed_fingerprint) =
-        consensus_entry_caps(entry, &params).ok()?;
+        consensus_entry_caps(entry, &params)
+            .map_err(|error| invalid().attach(error.to_string()))?;
     if entry.consensus_fingerprint.into_bytes() != computed_fingerprint {
-        return None;
+        return Err(invalid());
     }
     let (permissioned_roster_len, npos_max_validators) = match &consensus_params.mode {
         iroha_data_model::block::consensus::ConsensusGenesisModeParams::Permissioned
@@ -9531,7 +9535,7 @@ fn consensus_caps_from_genesis(
         {
             (
                 iroha_core::sumeragi::schedule::genesis_validators(genesis)
-                    .ok()?
+                    .map_err(|error| invalid().attach(error.to_string()))?
                     .len(),
                 None,
             )
@@ -9541,21 +9545,21 @@ fn consensus_caps_from_genesis(
         {
             (0, Some(npos.max_validators))
         }
-        _ => return None,
+        _ => return Err(invalid()),
     };
     let maximum_validator_roster_len = authenticated_maximum_validator_roster_len(
         expected_mode,
         permissioned_roster_len,
         npos_max_validators,
     )
-    .ok()?;
+    .map_err(|error| invalid().attach(error))?;
     let mut config_caps = *config_caps;
     config_caps.execution_policy_hash = entry.sumeragi_context.execution_policy_hash;
     config_caps.native_config_fingerprint =
         iroha_core::sumeragi::node::consensus_configuration_fingerprint(&genesis.0)
-            .ok()?
+            .map_err(|error| Report::new(MainError::Config).attach(error))?
             .into();
-    Some((
+    Ok((
         mode_tag.clone(),
         expected_domain.to_owned(),
         iroha_p2p::ConsensusHandshakeCaps {

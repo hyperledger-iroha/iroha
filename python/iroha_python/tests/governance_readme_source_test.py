@@ -47,6 +47,7 @@ def test_governance_readme_protected_reads_use_canonical_auth() -> None:
         "network_id",
         "account_id",
         "signer",
+        "public_key",
     }
 
     expected_reads = {

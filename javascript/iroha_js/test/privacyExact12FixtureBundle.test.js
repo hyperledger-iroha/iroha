@@ -13,6 +13,12 @@ import {
   noritoEncodePrivacyExact12FixtureBundleV1,
   validateNoritoFrame,
 } from "../src/norito.js";
+import {
+  decodeAuthorityWitness,
+  encodeAuthorityWitness,
+  multisigAuthorityWitness,
+  singleAuthorityWitness,
+} from "../src/authorityWitness.js";
 
 const FIXTURE_URL = new URL(
   "../../../fixtures/privacy/exact12_typed_fixture_bundle_v1.norito.b64",
@@ -365,6 +371,84 @@ test("Exact12 encoder authenticates every byte-complete row field", () => {
     () => noritoEncodePrivacyExact12FixtureBundleV1(wrongWire),
     /must be exactly/,
   );
+});
+
+// The versioned signed transaction: version byte 1, then compact-framed
+// signature, payload, multisig_signatures and authority_witness fields.
+function signedTransactionFields(signed) {
+  const fields = [];
+  let offset = 1;
+  while (offset < signed.length) {
+    let count = 0;
+    let power = 1;
+    let octet;
+    do {
+      octet = signed[offset++];
+      count += (octet & 0x7f) * power;
+      power *= 128;
+    } while (octet & 0x80);
+    fields.push(signed.subarray(offset, offset + count));
+    offset += count;
+  }
+  assert.equal(offset, signed.length);
+  return fields;
+}
+
+function signedTransactionWith(fields) {
+  const framed = fields.map((field) => {
+    const prefix = [];
+    let value = field.length;
+    do {
+      const low = value & 0x7f;
+      value = Math.floor(value / 128);
+      prefix.push(low | (value ? 0x80 : 0));
+    } while (value);
+    return Buffer.concat([Buffer.from(prefix), field]);
+  });
+  return Uint8Array.from(Buffer.concat([Buffer.of(1), ...framed]));
+}
+
+test("Exact12 signed transactions carry a single-key witness that binds their authority", () => {
+  const bundle = noritoDecodePrivacyExact12FixtureBundleV1(BUNDLE_BYTES);
+  const fields = signedTransactionFields(Buffer.from(bundle.rows[0].signedTransactionVersionedNorito));
+  assert.equal(fields.length, 4);
+  const witness = decodeAuthorityWitness(fields[3]);
+  assert.equal(witness.kind, "single");
+  const otherKey = Buffer.from(witness.publicKey);
+  otherKey[otherKey.length - 1] ^= 0x01;
+  for (const [label, replacement, message] of [
+    ["missing witness", signedTransactionWith(fields.slice(0, 3)), /authority_witness/u],
+    [
+      "another account's key",
+      signedTransactionWith([...fields.slice(0, 3), encodeAuthorityWitness(singleAuthorityWitness(witness.algorithm, otherKey))]),
+      /does not bind the transaction authority/u,
+    ],
+    [
+      "multisig witness",
+      signedTransactionWith([
+        ...fields.slice(0, 3),
+        encodeAuthorityWitness(multisigAuthorityWitness({
+          version: 1,
+          threshold: 1,
+          members: [{ algorithm: witness.algorithm, publicKey: witness.publicKey, weight: 1 }],
+        })),
+      ]),
+      /must be a single-key witness/u,
+    ],
+    [
+      "all-zero key",
+      signedTransactionWith([
+        ...fields.slice(0, 3),
+        Buffer.concat([fields[3].subarray(0, fields[3].length - witness.publicKey.length), Buffer.alloc(witness.publicKey.length)]),
+      ]),
+      /is malformed/u,
+    ],
+    ["trailing field", signedTransactionWith([...fields, Buffer.alloc(0)]), undefined],
+  ]) {
+    const mutated = cloneBundle(bundle);
+    mutated.rows[0].signedTransactionVersionedNorito = replacement;
+    assert.throws(() => noritoEncodePrivacyExact12FixtureBundleV1(mutated), message, label);
+  }
 });
 
 test("Exact12 envelope requires the final marker and every native catalog byte", () => {

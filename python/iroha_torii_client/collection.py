@@ -62,6 +62,7 @@ from .list_query import (
 __all__ = [
     "Account",
     "AccountAsset",
+    "AccountControllerRead",
     "AccountsCollection",
     "AliasBinding",
     "AssetDefinition",
@@ -228,13 +229,65 @@ class Domain:
         )
 
 
+_ACCOUNT_CONTROLLER_STATUSES = ("recorded", "absent", "too_large")
+_ACCOUNT_CONTROLLER_RECORD_KINDS = ("Single", "Multisig")
+
+
+@dataclass(frozen=True)
+class AccountControllerRead:
+    """An account's ``controller`` as account reads carry it.
+
+    Exactly one of ``{"status": "recorded", "record": <AccountController>}``,
+    ``{"status": "absent"}`` or ``{"status": "too_large"}``, never null
+    (``specs/account_id_commitment.md`` section 7.1). ``record`` is the
+    ``AccountController`` JSON (``{"kind": "Single" | "Multisig", "payload": ...}``)
+    and is kept as given. ``too_large`` means the record exceeds the route's
+    bound; read it with the ``FindAccountController`` query.
+    """
+
+    status: str
+    record: Optional[Dict[str, Any]] = None
+
+    @classmethod
+    def from_json(cls, value: Any, context: str = "account controller") -> "AccountControllerRead":
+        """Refuse any other status, a missing or extra field, or a malformed record."""
+
+        read = _object(value, context)
+        status = read.get("status")
+        if status not in _ACCOUNT_CONTROLLER_STATUSES:
+            raise ValueError(f"{context} `status` must be recorded, absent or too_large")
+        expected = {"status", "record"} if status == "recorded" else {"status"}
+        if set(read) != expected:
+            raise ValueError(f"{context} with status {status} must have exactly {sorted(expected)}")
+        if status != "recorded":
+            return cls(status=status)
+        record = _object(read["record"], f"{context} `record`")
+        kind = record.get("kind")
+        payload = record.get("payload")
+        if (
+            set(record) != {"kind", "payload"}
+            or kind not in _ACCOUNT_CONTROLLER_RECORD_KINDS
+            or (kind == "Single" and (not isinstance(payload, str) or not payload))
+            or (kind == "Multisig" and not isinstance(payload, Mapping))
+        ):
+            raise ValueError(f"{context} `record` must be a Single or Multisig account controller")
+        return cls(status=status, record=dict(record))
+
+
+def _account_controller(row: Mapping[str, Any], context: str) -> AccountControllerRead:
+    if "controller" not in row:
+        raise ValueError(f"{context} must carry `controller`")
+    return AccountControllerRead.from_json(row["controller"], f"{context} `controller`")
+
+
 @dataclass(frozen=True)
 class Account:
-    """A ``/v1/accounts`` row: canonical I105 ``id`` plus optional ``label``/``uaid``."""
+    """A ``/v1/accounts`` row: canonical I105 ``id``, its ``controller`` and optional ``label``/``uaid``."""
 
     id: str
     label: Optional[str] = None
     uaid: Optional[str] = None
+    controller: Optional[AccountControllerRead] = None
     metadata: Dict[str, Any] = dataclass_field(default_factory=dict)
     raw: Dict[str, Any] = _raw()
 
@@ -245,6 +298,7 @@ class Account:
             id=_string(row, "id", "account row"),
             label=_optional_string(row, "label", "account row"),
             uaid=_optional_string(row, "uaid", "account row"),
+            controller=_account_controller(row, "account row"),
             metadata=_metadata(row, "account row"),
             raw=dict(row),
         )
@@ -457,6 +511,12 @@ class CommittedTransaction:
 
 def _json_object_row(value: Any) -> JsonObject:
     return dict(_object(value, "collection row"))
+
+
+def _explorer_account_row(value: Any) -> JsonObject:
+    row = _object(value, "Explorer account row")
+    _account_controller(row, "Explorer account row")
+    return dict(row)
 
 
 # ---------------------------------------------------------------------------
@@ -816,7 +876,7 @@ class CollectionsMixin:
         return HistoryCollection(
             self,  # type: ignore[arg-type]
             "/v1/explorer/accounts",
-            _json_object_row,
+            _explorer_account_row,
             "Explorer accounts",
             "explorer_accounts",
         )

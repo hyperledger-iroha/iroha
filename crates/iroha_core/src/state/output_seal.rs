@@ -794,6 +794,9 @@ impl StateBlock<'_> {
                         crate::state::MergeLedgerCommitError::MembershipAdmission(original) => {
                             ExecutionOutputSealError::Membership(original)
                         }
+                        crate::state::MergeLedgerCommitError::ExecutionDeferred(original) => {
+                            ExecutionOutputSealError::Deferred(original)
+                        }
                         other => ExecutionOutputSealError::Owner(other.to_string()),
                     })?;
             }

@@ -19,6 +19,7 @@ if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
 from norito_fixture_frame import (
+    signed_transaction_payload,
     SIGNED_TRANSACTION_SCHEMA,
     TRANSACTION_PAYLOAD_SCHEMA,
     decode_canonical_norito_frame,
@@ -297,41 +298,6 @@ def compact_length(value: int) -> bytes:
         output.append(byte)
         if not remaining:
             return bytes(output)
-
-
-def decode_compact_length(data: bytes, offset: int) -> tuple[int, int]:
-    start = offset
-    value = 0
-    shift = 0
-    while offset < len(data) and shift <= 63:
-        byte = data[offset]
-        offset += 1
-        value |= (byte & 0x7F) << shift
-        if byte & 0x80 == 0:
-            if data[start:offset] != compact_length(value):
-                raise ValueError("non-canonical compact field length")
-            return value, offset
-        shift += 7
-    raise ValueError("truncated or overflowing compact field length")
-
-
-def read_norito_field(data: bytes, offset: int, context: str) -> tuple[bytes, int]:
-    length, payload_offset = decode_compact_length(data, offset)
-    end = payload_offset + length
-    if end > len(data):
-        raise ValueError(f"truncated {context}")
-    return data[payload_offset:end], end
-
-
-def signed_transaction_payload(data: bytes) -> bytes:
-    _, offset = read_norito_field(data, 0, "SignedTransaction.signature")
-    payload, offset = read_norito_field(data, offset, "SignedTransaction.payload")
-    _, offset = read_norito_field(
-        data, offset, "SignedTransaction.multisig_signatures"
-    )
-    if offset != len(data):
-        raise ValueError("SignedTransaction has trailing or legacy envelope fields")
-    return payload
 
 
 def signed_transaction_entrypoint_hash(data: bytes) -> str:

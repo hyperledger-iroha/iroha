@@ -35,7 +35,7 @@ fn with_occurrence_fixture(
     block.admit_fastpq_source_for_testing(Hash::prehashed([0x74; 32]));
     let mut tx = block.transaction_for_fastpq_testing(Hash::prehashed([0x73; 32]));
     let policy = spec(BTreeMap::from([(first.clone(), 2), (second.clone(), 1)]), 2);
-    let account = AccountId::new_multisig(multisig_policy_from_spec(&policy).unwrap());
+    let account = policy.account_id();
     execute_register(
         &mut tx,
         &first,

@@ -93,7 +93,8 @@ public final class AtomicPrivateSettlementToriiClientV1Tests {
             "alice@universal",
             AtomicPrivateSettlementToriiClientV1Tests::nonZeroSignature,
             1_700_000_000_000L,
-            "settlement-leg-status-1");
+            "settlement-leg-status-1",
+            org.hyperledger.iroha.android.testing.TestEd25519Keys.publicKey(0x01));
 
     final AtomicPrivateSettlementJsonResponseV1 received =
         client.getLegStatus(PAYLOAD, auth).join();
@@ -124,7 +125,8 @@ public final class AtomicPrivateSettlementToriiClientV1Tests {
             "alice@universal",
             AtomicPrivateSettlementToriiClientV1Tests::nonZeroSignature,
             1_700_000_000_000L,
-            "settlement-phase-certificate-recovery-1");
+            "settlement-phase-certificate-recovery-1",
+            org.hyperledger.iroha.android.testing.TestEd25519Keys.publicKey(0x01));
 
     final AtomicPrivateSettlementJsonResponseV1 received =
         client(executor).getPhaseCertificates(PAYLOAD, auth).join();
@@ -731,7 +733,8 @@ public final class AtomicPrivateSettlementToriiClientV1Tests {
     final ToriiCanonicalRequestAuth sponsor =
         new ToriiCanonicalRequestAuth(
             "alice@universal",
-            AtomicPrivateSettlementToriiClientV1Tests::nonZeroSignature);
+            AtomicPrivateSettlementToriiClientV1Tests::nonZeroSignature,
+            org.hyperledger.iroha.android.testing.TestEd25519Keys.publicKey(0x01));
     assertThrows(IllegalArgumentException.class, () -> client.uploadLeg(wrong, sponsor));
 
     final AtomicPrivateSettlementPreparedRequestV1 approval = auditApprovalRequest();
@@ -881,7 +884,9 @@ public final class AtomicPrivateSettlementToriiClientV1Tests {
 
   private static ToriiCanonicalRequestAuth sponsorAuth() {
     return new ToriiCanonicalRequestAuth(
-        "alice@universal", AtomicPrivateSettlementToriiClientV1Tests::nonZeroSignature);
+        "alice@universal",
+        AtomicPrivateSettlementToriiClientV1Tests::nonZeroSignature,
+        org.hyperledger.iroha.android.testing.TestEd25519Keys.publicKey(0x01));
   }
 
   private static String renderThrowable(final Throwable error) {

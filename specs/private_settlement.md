@@ -214,7 +214,18 @@ V1 explicitly and are encoded with canonical Norito.
 - `AtomicPrivateSettlementV1` binds the network, derived bundle id, authority
   context and expiry, sponsor, exact public fee intent and digest, private
   reimbursement commitment, reimbursement leg ordinal, and canonical leg
-  commitments.
+  commitments. It carries `sponsor_policy` after `sponsor`: the multisig
+  sponsor's policy, absent for a single-key sponsor. The bundle id and the
+  carrier transaction cover it, and `validate_sponsor` binds it to the sponsor
+  (`SponsorWitness`) before checking the carrier signing bound (`SponsorQuorum`)
+  (`specs/account_id_commitment.md` section 6.2).
+- The audit plaintext's `PrivateSettlementAuditPayerAuthorizationV1` and each
+  output's `PrivateSettlementAuditViewKeyAuthorizationV1` carry
+  `account_policy` after `signatures`, outside the signed body. The relation
+  binds it to the authorized account before reading any signature; a
+  single-key account has exactly one entry whose key binds the account, and
+  multisig entries are sorted, unique and all members before signatures and
+  weight are checked (`InvalidAuditMaterial`).
 - `PrivateSettlementLegPayloadV1` contains the restricted proof statement,
   proof bytes, opaque public delta, encrypted audit capsule, and certified
   restricted-availability metadata.
@@ -404,8 +415,10 @@ field, multiplication sums the low and high limbs for each output coefficient
 before reducing, using `w^4 = 7` and `2^96 = -1 mod p` for the Goldilocks prime.
 
 The prover retains the coefficients of the masked trace columns and quotient
-chunks when it constructs their commitments. For DEEP openings at `z` and
-`zh`, where `h` is the native trace root, it mixes coefficient vectors with
+chunks when it constructs their commitments. The base and auxiliary columns
+share one pair of power tables for the DEEP openings at `z` and `zh`, where
+`h` is the native trace root. Workers fill disjoint positions in the original
+column order. The prover then mixes coefficient vectors with
 the transcript weights and divides each mixture by its linear factor using
 synthetic division. It checks both remainders against the openings. One coset
 FFT of the summed quotients then gives the full DEEP codeword. A binary
@@ -1094,7 +1107,7 @@ The share route runs these steps in order:
    The store bounds this work per exact verifier input: one digest over the
    canonical proof intent, statement and proof bytes, the genesis hash and
    the authoritative height, which are everything the verifier reads. At most
-   one verification of an input runs concurrently on this node. A request
+   one upload verification of an input runs concurrently on this node. A request
    that reaches this step is first looked up among the remembered verdicts: a
    remembered verdict decides this step at once, passing or refusing the
    upload, even while every verification slot is busy. Only an input with no remembered verdict meets
@@ -1110,7 +1123,9 @@ The share route runs these steps in order:
    from a record's existence and never persisted. So a retry after a fault,
    after its verdict was forgotten, after a restart or at a new height is
    eligible for a fresh verification, if it passes the steps before this one
-   and finds a free slot.
+   and finds a free slot. Prepare can read a positive admission verdict
+   from this same store. It consumes no upload slot, waits for no unfinished
+   verification and adds no entry to this memory.
 
 An uploader therefore cannot choose a longer custody period, and two
 concurrent requests for one new digest or bundle leg cannot both reach the
@@ -1693,11 +1708,16 @@ Collecting -> Audited -> Prepared -> CommitCertified -> Finalized
    and durable availability. It fsyncs the verified delta and reservations
    before returning its Prepare vote. The gates that read only public state and
    the leg's own bytes run first, with keyed reads of exactly the leg's two
-   nullifiers and three output commitments; the native proof verifier runs
-   after the leg's public-state validation gates, so a stale committed parent,
-   spent nullifier or existing output is refused before native verification.
-   An exact replay of an eligible leg this validator has already staged passes
-   those gates and can reach the verifier again. A conflict with another leg's local
+   nullifiers and three output commitments. A stale committed parent, spent
+   nullifier or existing output is refused before the proof check.
+   For an ordinary leg, Prepare checks the complete certified manifest.
+   The validator can reuse its own positive in-memory admission verdict only
+   for the same proof intent, statement, proof bytes, genesis hash and
+   current height. Admission and Prepare use the same native intent verifier.
+   On a miss, including after eviction, restart or a height change, Prepare
+   runs the full verifier. The record on disk alone proves no verification.
+   Each replay repeats the live checks and requires proof verification on
+   the same terms. A conflict with another leg's local
    reservations is found only when the verified leg is staged, after proof
    verification. A native verifier that stops on a local resource limit, such
    as a failed allocation, or on a local invariant or profile fault has not
@@ -2322,6 +2342,17 @@ reserve, and is not yet charged to a sponsor quota (TODO). A staged leg of
 either kind holds its parent head, nullifiers and output commitments against
 the other kind in the same note pool; a priced leg holds them only while its
 Prepare body has not expired.
+
+The SDK checks the original sponsor, payload and certificate once for each
+leg in a promotion pass and encodes one Norito JSON body. Member requests
+and rehydration retries reuse those bytes. Each endpoint still has its own
+signed request and its response must name the expected bundle, leg and digest.
+
+Finality catch-up can read one height ahead. Each HTTP read costs one unit
+of the caller's budget, including a speculative read discarded on failure.
+Only the next contiguous verified decision can advance the durable checkpoint.
+The client publishes it before exposing the new cursor. A saved terminal
+decision can still be recovered with no new reads.
 
 Request load per validator follows from the SDK fan-out: one pass of a phase
 sends at most one request per leg to each of the leg's four committee

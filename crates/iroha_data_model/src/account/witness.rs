@@ -27,10 +27,8 @@
 //! `authority_witness` field. `SignedTransaction::bound_authority_witness`
 //! borrows it after steps W1 to W4; `SignedTransaction::carried_authority_witness`
 //! exposes it unchecked, for encoding and size accounting, without its keys.
-//!
-//! TODO(account-id cutover): until then the authority `AccountId` still embeds
-//! its controller, and [`AuthorityWitnessRef::binds`] compares the witness with
-//! that controller; at the cutover it compares commitment bytes.
+//! [`AuthorityWitnessRef::binds`] compares the witness's commitment with the
+//! authority's ID bytes.
 
 use iroha_crypto::{Algorithm, PublicKey, UnsupportedImplementation, error::ParseError};
 use iroha_schema::IntoSchema;
@@ -204,10 +202,8 @@ pub struct AuthorityWitnessPolicyRef<'a> {
 enum MemberSource<'a> {
     Witness(&'a [AuthorityWitnessMember]),
     /// Members of a validated policy whose keys were all checked to expose
-    /// their parts when the view was built: the views that
-    /// [`AuthorityWitnessRef::binds`] compares with until the cutover, and
-    /// those built from a controller record
-    /// (`specs/account_id_commitment.md` section 7.1) after it.
+    /// their parts when the view was built: the views built from a controller
+    /// record (`specs/account_id_commitment.md` section 7.1).
     Controller(&'a [MultisigMember]),
 }
 
@@ -275,6 +271,20 @@ impl AuthorityWitness {
         Self::Single { algorithm, key }
     }
 
+    /// The witness of the single key `key`, copying its payload: the witness
+    /// a transaction signed by `key` alone carries.
+    ///
+    /// # Errors
+    ///
+    /// [`CommitmentInputError::MalformedKey`] when `key` cannot expose its
+    /// algorithm and payload.
+    pub fn try_from_key(key: &PublicKey) -> Result<Self, CommitmentInputError> {
+        let (algorithm, payload) = key
+            .borrowed_parts()
+            .map_err(|_| CommitmentInputError::MalformedKey)?;
+        Ok(Self::single(algorithm, payload.to_vec()))
+    }
+
     /// The witness of `controller`, copying its key bytes.
     ///
     /// # Errors
@@ -285,6 +295,19 @@ impl AuthorityWitness {
         controller: &AccountController,
     ) -> Result<Self, CommitmentInputError> {
         AuthorityWitnessRef::try_from_controller(controller).map(|view| view.to_witness())
+    }
+
+    /// Length of the bare canonical Norito value, without the frame header
+    /// or a containing field's prefix (section 5.8). This counts bytes under
+    /// the caller's encode-work budget without allocating an encoded copy.
+    ///
+    /// # Errors
+    ///
+    /// Returns the original Norito error if encoding cannot complete.
+    pub fn try_encoded_len(&self) -> Result<usize, norito::Error> {
+        let _canonical_flags =
+            norito::core::DecodeFlagsGuard::enter(norito::core::default_encode_flags());
+        norito::core::encoded_payload_len(self)
     }
 
     /// Borrow the witness.
@@ -372,15 +395,11 @@ impl<'a> AuthorityWitnessRef<'a> {
         }
     }
 
-    /// The commitment ID of the witness bytes as given (section 3.2): the
-    /// account ID it binds to from the cutover on.
+    /// The commitment ID of the witness bytes as given (section 3.2).
     ///
-    /// No key is decoded or checked for structure. Until the cutover no
-    /// `AccountId` is these bytes, so never compare them with an authority:
-    /// check a witness with [`Self::binds`] (`witness.binds(&authority)`) and
-    /// a controller with `AccountId::is_bound_to`
-    /// (`authority.is_bound_to(&controller)`), which keep their meaning
-    /// across the cutover.
+    /// No key is decoded or checked for structure. Check a witness with
+    /// [`Self::check_structure`] and [`Self::binds`], and a controller with
+    /// [`AccountId::is_bound_to`].
     ///
     /// # Errors
     ///
@@ -430,15 +449,12 @@ impl<'a> AuthorityWitnessRef<'a> {
         }
     }
 
-    /// Whether this witness binds to `account` (section 5.1).
-    ///
-    /// No key is decoded. Until the cutover the identifier embeds its
-    /// controller, and the witness binds when it is that controller's bytes.
-    ///
-    /// TODO(account-id cutover): `commitment_id_bytes()` equals the ID bytes.
+    /// Whether this witness binds to `account` (section 5.1): whether its
+    /// commitment is the ID bytes. No key is decoded; a witness that breaks a
+    /// commitment shape rule binds to nothing.
     pub fn binds(&self, account: &AccountId) -> bool {
-        AuthorityWitnessRef::try_from_controller(account.controller())
-            .is_ok_and(|stored| stored == *self)
+        self.commitment_id_bytes()
+            .is_ok_and(|committed| committed == *account.id_bytes())
     }
 
     /// The key of a single-key witness as a [`PublicKey`]: step A of section
@@ -483,7 +499,11 @@ impl<'a> AuthorityWitnessRef<'a> {
 }
 
 impl<'a> AuthorityWitnessPolicyRef<'a> {
-    fn try_from_policy(policy: &'a MultisigPolicy) -> Result<Self, CommitmentInputError> {
+    /// Borrow `policy` as a witness view, checking that every member key
+    /// exposes its parts. Allocates nothing.
+    pub(super) fn try_from_policy(
+        policy: &'a MultisigPolicy,
+    ) -> Result<Self, CommitmentInputError> {
         for member in policy.members() {
             member
                 .public_key()
@@ -629,9 +649,24 @@ mod tests {
     }
 
     #[test]
+    fn fee_witness_length_is_the_bare_canonical_encoding_for_both_classes() {
+        for controller in [
+            AccountController::single(key(RFC8032_TEST1)),
+            AccountController::multisig(v5_policy()),
+        ] {
+            let witness = AuthorityWitness::try_from_controller(&controller).unwrap();
+            assert_eq!(
+                witness.try_encoded_len().unwrap(),
+                norito::codec::encode_adaptive(&witness).len()
+            );
+        }
+    }
+
+    #[test]
     fn single_key_witness_of_vector_v1() {
+        let controller = AccountController::single(key(RFC8032_TEST1));
         let account = AccountId::new(key(RFC8032_TEST1));
-        let view = AuthorityWitnessRef::try_from_controller(account.controller()).unwrap();
+        let view = AuthorityWitnessRef::try_from_controller(&controller).unwrap();
         let key_bytes = hex::decode(RFC8032_TEST1).unwrap();
         assert_eq!(
             view,
@@ -651,15 +686,16 @@ mod tests {
         );
         assert_eq!(owned.view(), view);
         assert_eq!(
-            AuthorityWitness::try_from_controller(account.controller()),
+            AuthorityWitness::try_from_controller(&controller),
             Ok(owned)
         );
     }
 
     #[test]
     fn multisig_witness_of_vector_v5() {
+        let controller = AccountController::multisig(v5_policy());
         let account = AccountId::new_multisig(v5_policy());
-        let view = AuthorityWitnessRef::try_from_controller(account.controller()).unwrap();
+        let view = AuthorityWitnessRef::try_from_controller(&controller).unwrap();
         let AuthorityWitnessRef::Multisig(policy) = view else {
             panic!("a multisig controller gives a multisig witness");
         };
@@ -689,7 +725,8 @@ mod tests {
     fn a_reordered_witness_neither_binds_nor_commits() {
         let account = AccountId::new_multisig(v5_policy());
         let AuthorityWitness::Multisig(policy) =
-            AuthorityWitness::try_from_controller(account.controller()).unwrap()
+            AuthorityWitness::try_from_controller(&AccountController::multisig(v5_policy()))
+                .unwrap()
         else {
             panic!("multisig witness");
         };
@@ -711,21 +748,46 @@ mod tests {
     fn a_witness_of_another_class_does_not_bind() {
         let single = AccountId::new(key(RFC8032_TEST1));
         let multisig = AccountId::new_multisig(v5_policy());
-        let single_witness = AuthorityWitness::try_from_controller(single.controller()).unwrap();
+        let single_witness =
+            AuthorityWitness::try_from_controller(&AccountController::single(key(RFC8032_TEST1)))
+                .unwrap();
         let multisig_witness =
-            AuthorityWitness::try_from_controller(multisig.controller()).unwrap();
+            AuthorityWitness::try_from_controller(&AccountController::multisig(v5_policy()))
+                .unwrap();
+        assert!(single_witness.binds(&single));
+        assert!(multisig_witness.binds(&multisig));
         assert!(!single_witness.binds(&multisig));
         assert!(!multisig_witness.binds(&single));
     }
 
     #[test]
-    fn a_wiped_key_has_no_witness() {
-        let mut account = AccountId::new(key(RFC8032_TEST1));
-        account.zeroize_for_confidential_discard();
+    fn a_key_witness_equals_its_controller_witness() {
+        let witness = AuthorityWitness::try_from_key(&key(RFC8032_TEST1)).unwrap();
         assert_eq!(
-            AuthorityWitnessRef::try_from_controller(account.controller()),
+            witness,
+            AuthorityWitness::try_from_controller(&AccountController::single(key(RFC8032_TEST1)))
+                .unwrap()
+        );
+        assert!(witness.binds(&AccountId::new(key(RFC8032_TEST1))));
+        let mut wiped = key(RFC8032_TEST1);
+        wiped.zeroize_for_confidential_discard();
+        assert_eq!(
+            AuthorityWitness::try_from_key(&wiped),
             Err(CommitmentInputError::MalformedKey)
         );
+    }
+
+    #[test]
+    fn a_wiped_key_has_no_witness() {
+        let mut controller = AccountController::single(key(RFC8032_TEST1));
+        controller.zeroize_for_confidential_discard();
+        assert_eq!(
+            AuthorityWitnessRef::try_from_controller(&controller),
+            Err(CommitmentInputError::MalformedKey)
+        );
+        let mut account = AccountId::new(key(RFC8032_TEST1));
+        account.zeroize_for_confidential_discard();
+        assert_eq!(account.id_bytes().as_bytes(), &[0; 50]);
         let witness =
             AuthorityWitness::single(Algorithm::Ed25519, hex::decode(RFC8032_TEST1).unwrap());
         assert!(!witness.binds(&account));

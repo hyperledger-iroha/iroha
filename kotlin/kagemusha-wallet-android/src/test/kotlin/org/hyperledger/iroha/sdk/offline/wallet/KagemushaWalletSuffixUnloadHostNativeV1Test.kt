@@ -19,7 +19,7 @@ class KagemushaWalletSuffixUnloadHostNativeV1Test {
 
     @BeforeEach
     fun requireCurrentNativeBridge() {
-        assertTrue(NativeSignerBridge.isNativeAvailable(), "The supplied current ABI-33 bridge must load")
+        assertTrue(NativeSignerBridge.isNativeAvailable(), "The supplied current ABI-34 bridge must load")
         assertEquals(1, KagemushaWalletNativeV1.revision())
     }
 

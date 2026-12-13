@@ -26,7 +26,7 @@ mod structure;
 
 const HEADER: &str = "# Baseline installed storage; local structural evidence only. Never a definition or commitment input.\n# namespace\tposition\tdeclared_codec\tsha256_recursive_structure\n";
 
-/// A type whose structure changed after `PINNED` was captured (f3bebe5cdd).
+/// A type whose structure changed after the current local capture of `PINNED`.
 struct ChangedSincePin {
     /// The Rust path of the type, for messages.
     name: &'static str,
@@ -40,20 +40,7 @@ struct ChangedSincePin {
 /// shows that `print_baseline_storage_layouts` reproduces the pinned rows. Listing a type here does
 /// not accept its drift: `baseline_storage_layouts_stay_frozen` still refuses it. A commit that
 /// changes a baseline layout adds its type here; a re-pin of `PINNED` empties the list.
-const CHANGED_SINCE_PIN: &[ChangedSincePin] = &[
-    ChangedSincePin {
-        // Variants MlDsa87 (c4fcdb2710) and AigisSig2Sm3 (0c4b976d5e).
-        name: "iroha_crypto::algorithm::Algorithm",
-        reached_by: iroha_schema::MetaMap::contains_key::<iroha_crypto::Algorithm>,
-    },
-    ChangedSincePin {
-        // Its count became a `NonZeroU32` (51ca3d92fe).
-        name: "iroha_data_model::asset::definition::MintabilityTokens",
-        reached_by: iroha_schema::MetaMap::contains_key::<
-            iroha_data_model::asset::definition::MintabilityTokens,
-        >,
-    },
-];
+const CHANGED_SINCE_PIN: &[ChangedSincePin] = &[];
 
 fn semantic_structure(identity: &str) -> iroha_schema::MetaMap {
     use super::world::{

@@ -19,15 +19,17 @@ from iroha_torii_client import (  # noqa: E402
     inspect_i105_network_prefix,
     verify_identifier_resolution_receipt,
 )
+from iroha_torii_client._account_id import i105_payload  # noqa: E402
+from iroha_torii_client.account_id_commitment import AccountIdBytes  # noqa: E402
 from iroha_torii_client.client import (  # noqa: E402
     _decode_canonical_i105_string,
     _decode_i105_string,
 )
 from iroha_torii_client.identifier_receipts import _identifier_byte_vec  # noqa: E402
 
-CANONICAL_OWNER = "sorauﾛ1PｺfMﾇﾘｾﾄoﾂﾊﾔH7ZdﾘhﾚmAｸdnｳu1ｱﾄ1ｺﾋuSﾑﾀﾇﾐuHEB5DP"
+CANONICAL_OWNER = "soraQｺK1ｽevヰhﾄヰKｱCﾀpFﾊsｾW3mヱSPJﾚqｦﾖｾB2ﾉｿWeﾔﾊhpﾒfQqﾓｷScｺｽｶdﾜﾖｽﾇﾂYQFBX1"
 CHECKSUM_VALID_ZERO_KEY_OWNER = (
-    "sorauﾛ1NcMBm2dﾌBokヱDﾑﾅekAbｶﾍﾜﾇﾐMFｽヱﾋZﾘ2u4WGUMMS63EY6"
+    "soraQｹﾔｹﾕｱｲﾙS1ﾂｶﾆﾁﾆｳrSX7ｾｿﾖAmSjﾉﾇDCﾇﾁﾉﾃｺyvﾋmﾕﾙ5TyﾘRBﾜﾎﾁﾁkt46RUEUMVMBD"
 )
 
 
@@ -62,9 +64,13 @@ def test_i105_decoder_rejects_out_of_range_numeric_discriminants() -> None:
             _decode_i105_string(literal)
 
 
-def test_canonical_i105_decoder_rejects_checksum_valid_malformed_controller() -> None:
-    with pytest.raises(ValueError, match="invalid public key payload for declared curve"):
-        _decode_canonical_i105_string(CHECKSUM_VALID_ZERO_KEY_OWNER)
+def test_canonical_i105_decoder_checks_curve_without_admitting_the_key() -> None:
+    # I105 parsing checks the commitment. Key validation belongs to the witness.
+    committed = AccountIdBytes.single_key("ed25519", bytes(32)).bytes
+    assert _decode_canonical_i105_string(CHECKSUM_VALID_ZERO_KEY_OWNER) == committed
+    zero_curve = committed[:1] + b"\x00" + committed[2:]
+    with pytest.raises(ValueError, match="invalid account ID curve byte"):
+        _decode_canonical_i105_string("sora" + i105_payload(zero_curve))
 
 
 @pytest.mark.parametrize(

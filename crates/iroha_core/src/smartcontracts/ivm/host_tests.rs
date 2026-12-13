@@ -11118,6 +11118,7 @@ fn registered_stark_batch_fixture(
     envelope
 }
 include!("host/zk_verification_tests.rs");
+include!("host/decode_refusal_tests.rs");
 #[test]
 fn input_publish_tlv_is_forwarded_to_default_host() {
     // Build a minimal program that calls INPUT_PUBLISH_TLV and then HALT

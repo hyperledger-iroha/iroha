@@ -661,11 +661,10 @@ fn try_sign_multisig_with_policy_checks_the_authority_policy() {
             .map(|entry| entry.member)
             .collect()
     };
-    let embedded = builder.clone().sign_multisig(private_keys);
     let panicking = builder
         .clone()
         .sign_multisig_with_policy(&policy, private_keys);
-    for other in [&embedded, &panicking] {
+    for other in [&panicking] {
         other.verify_signature().unwrap();
         assert_eq!(
             other.payload(),
@@ -693,11 +692,6 @@ fn try_sign_multisig_with_policy_checks_the_authority_policy() {
         Err(TransactionSignatureError::AuthorityPolicyMismatch)
     );
     assert_eq!(
-        single_authority.try_sign_multisig(private_keys),
-        Err(TransactionSignatureError::AuthorityPolicyMismatch),
-        "no policy controls a single-key authority"
-    );
-    assert_eq!(
         builder.try_sign_multisig_with_policy(&policy, core::iter::empty::<&PrivateKey>()),
         Err(TransactionSignatureError::NoSignatures)
     );
@@ -707,13 +701,12 @@ fn try_sign_multisig_with_policy_checks_the_authority_policy() {
     );
 }
 
-/// `specs/account_id_commitment.md` section 4: from series step 1 until the
-/// flip, the multisig forms that read the policy out of the ID name each
-/// signer by its member index, so they refuse at construction what admission
-/// refused later before the transaction carried a witness. `sign_multisig`
-/// panics at the same points.
+/// `specs/account_id_commitment.md` section 4: the multisig signing forms
+/// take the policy, name each signer by its member index and refuse at
+/// construction a key outside the policy or a policy that does not control the
+/// authority. `sign_multisig_with_policy` panics at the same points.
 #[test]
-fn retained_multisig_signing_refuses_at_construction() {
+fn multisig_signing_with_the_policy_refuses_at_construction() {
     let member = checked_random_keypair();
     let stranger = checked_random_keypair();
     let policy = MultisigPolicy::new(
@@ -721,16 +714,18 @@ fn retained_multisig_signing_refuses_at_construction() {
         vec![MultisigMember::new(member.public_key().clone(), 1).unwrap()],
     )
     .unwrap();
-    let builder = multisig_builder(0x6C, policy);
+    let builder = multisig_builder(0x6C, policy.clone());
     assert_eq!(
-        builder.clone().try_sign_multisig([stranger.private_key()]),
+        builder
+            .clone()
+            .try_sign_multisig_with_policy(&policy, [stranger.private_key()]),
         Err(TransactionSignatureError::UnknownMultisigSigner),
         "a key outside the policy names no member"
     );
     assert_eq!(
         builder
             .clone()
-            .try_sign_multisig([member.private_key(), stranger.private_key()]),
+            .try_sign_multisig_with_policy(&policy, [member.private_key(), stranger.private_key()]),
         Err(TransactionSignatureError::UnknownMultisigSigner),
         "one stranger refuses the whole bundle"
     );
@@ -741,7 +736,9 @@ fn retained_multisig_signing_refuses_at_construction() {
     )
     .with_instructions([Log::new(Level::INFO, "single-key authority".into())]);
     assert_eq!(
-        single.clone().try_sign_multisig([member.private_key()]),
+        single
+            .clone()
+            .try_sign_multisig_with_policy(&policy, [member.private_key()]),
         Err(TransactionSignatureError::AuthorityPolicyMismatch),
         "no policy controls a single-key authority"
     );
@@ -751,13 +748,13 @@ fn retained_multisig_signing_refuses_at_construction() {
     ] {
         assert!(
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                refused.sign_multisig(signers)
+                refused.sign_multisig_with_policy(&policy, signers)
             }))
             .is_err(),
-            "sign_multisig panics where try_sign_multisig refuses"
+            "sign_multisig_with_policy panics where try_sign_multisig_with_policy refuses"
         );
     }
-    let signed = builder.sign_multisig([member.private_key()]);
+    let signed = builder.sign_multisig_with_policy(&policy, [member.private_key()]);
     signed.verify_signature().unwrap();
     assert_eq!(
         signed
@@ -776,10 +773,6 @@ fn retained_multisig_signing_refuses_at_construction() {
 /// the bundle checks as admission does, and builds what the key- and
 /// policy-taking builders build.
 ///
-/// TODO(account-id cutover): from the flip a commitment ID can name a policy
-/// with a member this build cannot decode; then add the case that such a
-/// member is refused only when the bundle names it, at verification. Before
-/// the flip every member of a bound policy is a decoded key.
 #[test]
 fn try_build_with_carried_witness_binds_as_admission_binds() {
     let witness_of = |key: &KeyPair| {
@@ -1135,10 +1128,6 @@ fn try_build_with_signature_checks_the_signer_key() {
         built.bound_authority_witness().unwrap().view(),
         key_witness(signer.public_key()).view()
     );
-    assert_eq!(
-        built,
-        builder.clone().build_with_signature(signature.clone())
-    );
     built.verify_signature().unwrap();
     assert_eq!(
         builder
@@ -1158,13 +1147,14 @@ fn try_build_with_signature_checks_the_signer_key() {
 fn bound_authority_witness_runs_w1_to_w4_and_the_carried_witness_yields_no_key() {
     use crate::account::{AccountClass, AuthorityWitnessRef};
 
-    let transaction = sample_signed_transaction();
+    let signer = checked_random_keypair();
+    let transaction = sample_signed_transaction_for(&signer);
     let bound = transaction
         .bound_authority_witness()
         .expect("a signed transaction's witness binds");
     assert_eq!(bound.view().class(), AccountClass::SingleKey);
     assert!(bound.view().binds(transaction.authority()));
-    let (algorithm, key) = transaction.authority().expect_single_signatory().to_bytes();
+    let (algorithm, key) = signer.public_key().to_bytes();
     assert_eq!(bound.view(), AuthorityWitnessRef::Single { algorithm, key });
     assert!(matches!(
         bound.authorizing_keys(),
@@ -1268,6 +1258,24 @@ fn no_witness_key_is_decoded_before_the_binding() {
         Err(TransactionSignatureError::AuthorityWitnessMismatch),
         "W4 refuses a member key before step A would decode it"
     );
+
+    // With the same witness and its own commitment, W4 passes. The batch
+    // precheck must now report the same key error as ordinary verification.
+    for mut tx in [single, multisig] {
+        tx.payload.authority =
+            AccountId::from_id_bytes(tx.authority_witness.commitment_id_bytes().unwrap());
+        let referenced = tx
+            .bound_authority_witness()
+            .unwrap()
+            .referenced_keys()
+            .unwrap();
+        let error = referenced.check_key_encodings().unwrap_err();
+        assert!(matches!(
+            error,
+            TransactionSignatureError::MalformedAuthorityWitness(_)
+        ));
+        assert_eq!(tx.verify_signature(), Err(error));
+    }
 }
 
 #[test]
@@ -1352,11 +1360,50 @@ fn multisig_bundle_checks_run_in_section_5_4_order() {
 }
 
 #[test]
+fn a_bound_policy_decodes_only_referenced_keys_before_verification() {
+    let signer = checked_random_keypair_with_algorithm(Algorithm::Ed25519);
+    let valid = signer.public_key().to_bytes().1.to_vec();
+    let invalid = ed25519_non_point().to_vec();
+    let member = u16::from(valid > invalid);
+    let mut keys = [valid, invalid];
+    keys.sort();
+    let witness = AuthorityWitness::Multisig(AuthorityWitnessPolicy::new(
+        1,
+        1,
+        keys.into_iter()
+            .map(|key| AuthorityWitnessMember::new(Algorithm::Ed25519, key, 1))
+            .collect(),
+    ));
+    let authority = AccountId::from_id_bytes(witness.commitment_id_bytes().unwrap());
+    let builder = TransactionBuilder::new(
+        test_network_id(0x71),
+        authority,
+        FeePaymentIntent::authority(Vec::new(), None),
+    )
+    .with_instructions([Log::new(Level::INFO, "referenced key".into())]);
+    let signature = checked_transaction_payload_signature(signer.private_key(), builder.payload());
+    let build = |index| {
+        builder
+            .clone()
+            .with_multisig_signatures(MultisigSignatures::new(vec![MultisigSignature::new(
+                index,
+                signature.clone(),
+            )]))
+            .try_build_with_carried_witness(signature.clone().into(), witness.clone())
+            .expect("both member indices and the witness bind before decoding any key")
+    };
+    build(member).verify_signature().unwrap();
+    assert!(matches!(
+        build(1 - member).verify_signature(),
+        Err(TransactionSignatureError::MalformedAuthorityWitness(_))
+    ));
+}
+
+#[test]
 fn every_referenced_member_key_is_decoded_before_any_signature() {
     use crate::account::{AuthorityWitnessRef, CommitmentMember};
 
-    // Before the flip a bound member key always decodes, so this drives
-    // steps A and S directly: the first entry's signature is a stranger's,
+    // Drive steps A and S directly. The first entry's signature is a stranger's,
     // which step S refuses, and the second member's key does not decode.
     // Decoding every member first reports the key; interleaving decoding and
     // verification would report the signature.
@@ -1571,23 +1618,37 @@ fn witness_key_errors_map_to_their_admission_errors() {
 }
 
 #[test]
-fn fee_metered_bytes_bill_the_payload_frame_alone() {
+fn fee_metered_bytes_bill_the_payload_frame_and_the_witness() {
     let transaction = sample_signed_transaction();
-    // The bill is the encoded canonical frame of the payload, and nothing of
-    // the signed envelope around it.
+    // The bill is the encoded canonical frame of the payload plus the bare
+    // encoding of the carried witness (section 5.8), and nothing else of the
+    // signed envelope around them.
     let billed = super::fee_metered_bytes(&transaction).unwrap();
+    let witness = transaction.carried_authority_witness();
+    assert_eq!(witness.encoded_len().unwrap(), witness.encode().len());
     assert_eq!(
         billed,
         norito::encode_canonical(transaction.payload())
             .unwrap()
             .len()
+            + witness.encode().len()
     );
     assert!(billed < norito::encode_canonical(&transaction).unwrap().len());
-    // A quote of the unsigned draft bills the same bytes as the signed
-    // transaction.
+    // A quote of the unsigned draft, given the witness its signer attaches,
+    // bills the same bytes as the signed transaction.
     assert_eq!(
-        super::fee_metered_draft_bytes(transaction.payload()).unwrap(),
+        super::fee_metered_draft_bytes(transaction.payload(), &transaction.authority_witness)
+            .unwrap(),
         billed
+    );
+    // The witness term of a single Ed25519 key: the bare encoding of
+    // `AuthorityWitness::Single { Ed25519, 32 key bytes }`.
+    let ed25519 = AuthorityWitness::single(Algorithm::Ed25519, vec![0x11; 32]);
+    assert_eq!(
+        super::CarriedAuthorityWitness(&ed25519)
+            .encoded_len()
+            .unwrap(),
+        50
     );
     let signer = checked_random_keypair();
     let member = MultisigMember::new(signer.public_key().clone(), 1).unwrap();
@@ -1595,7 +1656,7 @@ fn fee_metered_bytes_bill_the_payload_frame_alone() {
     let multisig = multisig_builder(0x6E, policy.clone())
         .sign_multisig_with_policy(&policy, [signer.private_key()]);
     assert_eq!(
-        super::fee_metered_draft_bytes(multisig.payload()).unwrap(),
+        super::fee_metered_draft_bytes(multisig.payload(), &multisig.authority_witness).unwrap(),
         super::fee_metered_bytes(&multisig).unwrap(),
         "a multisig draft quote bills the bytes of its signed transaction"
     );
@@ -1606,12 +1667,18 @@ fn fee_metered_bytes_bill_the_payload_frame_alone() {
         super::fee_metered_bytes(&without_bundle).unwrap(),
         "the multisig bundle stays unbilled"
     );
-    let mut without_witness = multisig.clone();
-    without_witness.authority_witness = key_witness(signer.public_key());
+    // A larger witness is billed more: the one-member policy witness is
+    // longer than the single-key witness of the same key.
+    let mut single_witness = multisig.clone();
+    single_witness.authority_witness = key_witness(signer.public_key());
+    let policy_term = multisig.carried_authority_witness().encode().len();
+    let key_term = single_witness.carried_authority_witness().encode().len();
+    assert!(policy_term > key_term);
     assert_eq!(
-        super::fee_metered_bytes(&multisig).unwrap(),
-        super::fee_metered_bytes(&without_witness).unwrap(),
-        "the witness is billed from the flip; before it the payload embeds the controller"
+        super::fee_metered_bytes(&multisig).unwrap()
+            - super::fee_metered_bytes(&single_witness).unwrap(),
+        policy_term - key_term,
+        "the witness is billed from the flip"
     );
 }
 
@@ -1769,9 +1836,10 @@ fn referenced_keys_borrow_what_authorizing_keys_owns_in_every_bundle_case() {
     }
 
     // A single key is both forms at once.
-    let single = sample_signed_transaction();
+    let single_signer = checked_random_keypair();
+    let single = sample_signed_transaction_for(&single_signer);
     let bound = single.bound_authority_witness().unwrap();
-    let (algorithm, key) = single.authority().expect_single_signatory().to_bytes();
+    let (algorithm, key) = single_signer.public_key().to_bytes();
     assert_eq!(
         referenced_form(&bound),
         Ok(UsedKeys::Single(algorithm, key))

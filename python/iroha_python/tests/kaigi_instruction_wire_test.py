@@ -201,7 +201,7 @@ def test_all_nine_builders_match_complete_instruction_box_golden_frames() -> Non
 def test_complex_create_matches_final_v1_reference_without_losing_u64_precision() -> None:
     archive = _complex_create().to_norito_bytes()
     expected = _FIXTURE["complex_create"]
-    assert len(archive) == 872
+    assert len(archive) == 767
     assert hashlib.sha256(archive).hexdigest() == expected["sha256_hex"]
     assert base64.b64encode(archive).decode("ascii") == expected["instruction_box_base64"]
 
@@ -482,6 +482,25 @@ def test_relay_manifest_and_hpke_key_v1_boundaries() -> None:
             hpke_public_key=b"\xa5" * 4_097,
             bandwidth_class=1,
         )
+
+
+@pytest.mark.parametrize("kind, literal", [
+    ("account_id", _FIXTURE["accounts"][0]),
+    ("domain_id", "wonderland.sora"),
+    ("name", "weekly-sync"),
+])
+def test_identity_codec_rejects_wrong_native_layout(
+    monkeypatch: pytest.MonkeyPatch, kind: str, literal: str
+) -> None:
+    from iroha_python import kaigi
+
+    native = kaigi.load_crypto_extension()
+    encoder = f"_encode_{kind}_v1"
+    canonical, frame = getattr(native, encoder)(literal)
+    changed = frame[:39] + bytes([frame[39] ^ 2]) + frame[40:]
+    monkeypatch.setattr(native, encoder, lambda _: (canonical, changed))
+    with pytest.raises(RuntimeError, match="noncanonical frame"):
+        kaigi._canonical_identity(literal, "identity", kind)
 
 
 def test_identity_codec_preserves_every_rust_controller_fixture() -> None:

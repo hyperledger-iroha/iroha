@@ -922,7 +922,7 @@ fn current_world_schema_and_empty_predecessor_match_the_canonical_inventory() {
     );
     assert_eq!(
         hex::encode_upper(schema.as_ref()),
-        "BEFAAB6ECA40248A3533BE72147CFF9CA9893B721998610A20BBE77860C2367D"
+        "0B851280E57D60FCB9767601439BC1843652271E0714E9404327C84B1BECB73D"
     );
     assert_eq!(
         hex::encode_upper(
@@ -931,7 +931,7 @@ fn current_world_schema_and_empty_predecessor_match_the_canonical_inventory() {
                 .unwrap()
                 .as_ref()
         ),
-        "487F15449ABB0C28510EDE9FD6767A3A72725CAC00240CDAEA0FAE9BE2F7FA2F"
+        "4E4201C568A63C9F46B3B71D400A6FBA7C414B888750570E60F98D2271A39559"
     );
 }
 
@@ -991,58 +991,6 @@ fn canonical_merge_cell_deltas_preserve_nonempty_history_and_exact_undo() {
     );
 }
 
-/// Keep the historical signed bytes as a negative schema-binding control.
-/// Decoding a carrier cannot make its retired predecessor a current World root.
-#[test]
-fn retired_schema_genesis_does_not_bind_the_current_empty_world() {
-    use iroha_data_model::{
-        block::decode_framed_signed_block,
-        sumeragi_finality::{CertifiedResultScope, CertifiedResultV1},
-    };
-    use sha2::{Digest, Sha256};
-    let wire = include_bytes!("../../tests/fixtures/taira_world_continuity/genesis.block.nrt");
-    assert_eq!(wire.len(), 114_919);
-    assert_eq!(
-        hex::encode(Sha256::digest(wire)),
-        "35565d5b041ee144cc5922451423544037f82d2259788c3a9bc2009fc80e8f5c"
-    );
-    let genesis = decode_framed_signed_block(wire).expect("exact historical native frame");
-    assert!(genesis.header().is_genesis());
-    let certificate = genesis
-        .commit_certificate()
-        .expect("retained result-only certificate");
-    assert!(certificate.consensus_header().is_empty());
-    assert!(certificate.commit_qc().is_empty());
-    assert!(certificate.availability().is_empty());
-    let retained = CertifiedResultV1::decode(
-        certificate.result_preimage(),
-        CertifiedResultScope::TairaGlobal,
-    )
-    .expect("original typed certified result preimage");
-    assert_eq!(retained.commitment().height, 1);
-    assert_eq!(
-        hex::encode_upper(
-            retained
-                .commitment()
-                .execution
-                .parent_world_state_root
-                .as_ref()
-        ),
-        "D3026F30932BBC181F5243B72C9FC2E4FC6C729C718BBCC55BD2554C527341AD",
-        "the original signature binds its original predecessor; the fixture is never rewritten"
-    );
-    assert_ne!(
-        retained.commitment().execution.parent_world_state_root,
-        WorldStateAccumulator::empty().baseline_root().unwrap(),
-        "retired privacy-table layouts cannot establish a current first-release predecessor"
-    );
-    assert_eq!(
-        genesis.encode_wire().unwrap().as_slice(),
-        wire.as_slice(),
-        "no carrier conversion or re-signing"
-    );
-}
-
 /// Genuine genesis binds the reviewed schema; its successor binds the finalized World.
 #[test]
 fn current_certified_genesis_binds_the_current_empty_world() {
@@ -1052,9 +1000,15 @@ fn current_certified_genesis_binds_the_current_empty_world() {
         .expect("current signed genesis executes and authenticates");
     let genesis = chain.committed(1);
     assert_eq!(genesis.commitment().height, 1);
-    assert_eq!(
-        genesis.commitment().execution.parent_world_state_root,
-        WorldStateAccumulator::empty().baseline_root().unwrap()
+    let parent = genesis.commitment().execution.parent_world_state_root;
+    let empty = WorldStateAccumulator::empty();
+    assert_eq!(parent, empty.baseline_root().unwrap());
+    let catalog = crate::runtime::release_catalog().unwrap();
+    let ironwood = &catalog.ironwood.as_ref().unwrap().selection;
+    assert_ne!(
+        parent,
+        empty.root(ironwood).unwrap(),
+        "even an empty predecessor binds the schema selected at genesis"
     );
     // Finalization publishes certificate-dependent state after the execution root.
     // The next certified result binds that complete published World as its parent.

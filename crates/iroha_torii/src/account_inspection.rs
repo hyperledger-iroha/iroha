@@ -1,11 +1,15 @@
-//! Bounded native account syntax inspection for clients without a native codec.
+//! Bounded native account inspection for clients without a native codec.
 //!
-//! This endpoint inspects only the supplied public literal. It never queries account
-//! existence, permissions, aliases, or other ledger data and grants no read authority.
+//! This endpoint inspects the supplied public literal. Its one ledger read is
+//! the account's controller record in the committed State view
+//! (`specs/account_id_commitment.md` sections 6.3 and 7.1); it never queries
+//! account existence, permissions, aliases, or other ledger data and grants no
+//! read authority.
 
 use super::*;
-use iroha_data_model::account::AccountAddress;
-use norito::json::{BoundedJsonError, FastJsonWrite, JsonSerialize, JsonWriteSink};
+use iroha_data_model::account::{AccountAddress, AccountController};
+use iroha_torii_shared::AccountControllerReadView;
+use norito::json::{BoundedJsonError, JsonSerialize, JsonWriteSink};
 
 pub const MAX_REQUEST_BYTES: usize = 32 * 1024;
 pub const BODY_READ_TIMEOUT: Duration = Duration::from_secs(5);
@@ -23,50 +27,134 @@ struct AccountInspectionRequest {
     account_id: String,
 }
 
+/// The validated request and everything the response reads from the ID.
+struct InspectedAccount {
+    request: AccountInspectionRequest,
+    account: AccountId,
+    account_id_hex: String,
+}
+
 #[derive(crate::json_macros::JsonSerialize)]
-struct AccountInspectionResponse {
+struct AccountInspectionResponse<'a> {
     version: u8,
-    network_id: String,
-    request_id: String,
-    nonce: String,
-    account_id: String,
-    canonical_hex: String,
-    controller: ControllerProjection,
+    network_id: &'a str,
+    request_id: &'a str,
+    nonce: &'a str,
+    account_id: &'a str,
+    account_id_hex: &'a str,
+    kind: &'static str,
+    curve_id: Option<u8>,
+    algorithm: Option<&'static str>,
+    controller: AccountControllerReadView<'a>,
 }
 
-enum ControllerProjection {
-    Single {
-        algorithm: &'static str,
-        public_key_hex: String,
-    },
-    Multisig,
+impl InspectedAccount {
+    fn response<'a>(
+        &'a self,
+        controller: AccountControllerReadView<'a>,
+    ) -> AccountInspectionResponse<'a> {
+        AccountInspectionResponse {
+            version: 1,
+            network_id: &self.request.network_id,
+            request_id: &self.request.request_id,
+            nonce: &self.request.nonce,
+            account_id: &self.request.account_id,
+            account_id_hex: &self.account_id_hex,
+            kind: self.account.class().as_str(),
+            curve_id: self.account.curve_id(),
+            algorithm: self
+                .account
+                .single_key_algorithm()
+                .ok()
+                .map(|algorithm| algorithm.as_static_str()),
+            controller,
+        }
+    }
 }
 
-impl FastJsonWrite for ControllerProjection {
-    fn write_json(&self, out: &mut String) {
-        norito::json::write_json_unbounded(self, out);
+/// The controller state of `inspected` from `world`'s record, and the
+/// response that carries it (section 6.3, open item 23), written by
+/// [`account_object_json`] within [`MAX_RESPONSE_BYTES`].
+fn controller_projection(
+    owner: &crate::history_producer::HistoryProducerOwner,
+    inspected: &InspectedAccount,
+    world: &impl WorldReadOnly,
+) -> Result<AxResponse, Error> {
+    account_object_json(
+        owner,
+        world.account_controller(&inspected.account),
+        MAX_RESPONSE_BYTES,
+        |controller| inspected.response(controller),
+    )
+}
+
+/// Write one account object as a JSON response within `limit`, with the
+/// three-state `controller` of `specs/account_id_commitment.md` section 7.1:
+/// `absent` without a record; `recorded` when the bounded writer admits the
+/// object with the record within `limit`; otherwise `too_large`. Only `limit`
+/// itself gives `too_large` ([`HistoryProducerOwner::json_within_limit`]);
+/// every other refusal keeps the route's error.
+///
+/// [`HistoryProducerOwner::json_within_limit`]: crate::history_producer::HistoryProducerOwner::json_within_limit
+pub(crate) fn account_object_json<'a, T: JsonSerialize>(
+    owner: &crate::history_producer::HistoryProducerOwner,
+    record: Option<&'a AccountController>,
+    limit: usize,
+    object: impl Fn(AccountControllerReadView<'a>) -> T,
+) -> Result<AxResponse, Error> {
+    let Some(record) = record else {
+        return owner.json_with_limit(&object(AccountControllerReadView::Absent), limit);
+    };
+    if let Some(response) =
+        owner.json_within_limit(&object(AccountControllerReadView::of(Some(record))), limit)?
+    {
+        return Ok(response);
+    }
+    owner.json_with_limit(&object(AccountControllerReadView::TooLarge), limit)
+}
+
+/// The account object `object(controller)` to place in a page or row whose
+/// one object may take at most `limit` JSON bytes (section 7.1): `absent`
+/// without a record; `recorded` when the object with the record counts within
+/// `limit`; otherwise `too_large`. Counting allocates nothing. A refusal other
+/// than the size bound keeps `recorded`, so the route's own writer reports it.
+pub(crate) fn account_object_within<'a, T: JsonSerialize>(
+    record: Option<&'a AccountController>,
+    limit: usize,
+    object: impl Fn(AccountControllerReadView<'a>) -> T,
+) -> T {
+    let Some(record) = record else {
+        return object(AccountControllerReadView::Absent);
+    };
+    let recorded = object(AccountControllerReadView::of(Some(record)));
+    let mut count = JsonByteCount { length: 0, limit };
+    if matches!(
+        recorded.json_serialize_to(&mut count),
+        Err(BoundedJsonError::BodyTooLarge)
+    ) {
+        return object(AccountControllerReadView::TooLarge);
+    }
+    recorded
+}
+
+/// Allocation-free compact JSON byte count that refuses past `limit`.
+struct JsonByteCount {
+    length: usize,
+    limit: usize,
+}
+
+impl JsonWriteSink for JsonByteCount {
+    fn push(&mut self, value: char) -> Result<(), BoundedJsonError> {
+        self.push_str(value.encode_utf8(&mut [0; 4]))
     }
 
-    fn write_json_to(&self, out: &mut dyn JsonWriteSink) -> Result<(), BoundedJsonError> {
-        out.begin_container()?;
-        let result = (|| {
-            match self {
-                Self::Single {
-                    algorithm,
-                    public_key_hex,
-                } => {
-                    out.push_str("{\"kind\":\"single\",\"algorithm\":")?;
-                    algorithm.json_serialize_to(out)?;
-                    out.push_str(",\"public_key_hex\":")?;
-                    public_key_hex.json_serialize_to(out)?;
-                    out.push('}')?;
-                }
-                Self::Multisig => out.push_str("{\"kind\":\"multisig\"}")?,
-            }
-            Ok(())
-        })();
-        out.end_container();
-        result
+    fn push_str(&mut self, value: &str) -> Result<(), BoundedJsonError> {
+        self.length = self
+            .length
+            .checked_add(value.len())
+            .filter(|length| *length <= self.limit)
+            .ok_or(BoundedJsonError::BodyTooLarge)?;
+        Ok(())
     }
 }
 
@@ -99,7 +187,7 @@ fn exact_nonce(value: &str) -> bool {
 fn inspect(
     expected_network: &iroha_data_model::NetworkId,
     body: &[u8],
-) -> Result<AccountInspectionResponse, Error> {
+) -> Result<InspectedAccount, Error> {
     if body.len() > MAX_REQUEST_BYTES {
         return Err(invalid("account inspection request exceeds 32768 bytes"));
     }
@@ -138,35 +226,13 @@ fn inspect(
             let account = address
                 .to_account_id()
                 .map_err(|_| invalid("account_id has an invalid native controller"))?;
-            let canonical_hex = address
+            let account_id_hex = address
                 .canonical_hex()
                 .map_err(|_| invalid("account_id cannot be rendered by the native codec"))?;
-            // TODO(account-id cutover): the response reports `account_id_hex`,
-            // `kind`, `curve_id` and `algorithm` from the ID header
-            // (`AccountId::class`, `curve_id`, `single_key_algorithm`) and a
-            // nullable `controller` read from the controller record
-            // (`specs/account_id_commitment.md` section 6.3); no key is read
-            // from the ID. Until then the ID embeds its key.
-            let controller = match account.controller().single_signatory() {
-                Some(key) => {
-                    let (algorithm, bytes) = key
-                        .try_to_bytes()
-                        .map_err(|_| invalid("account_id has an invalid native public key"))?;
-                    ControllerProjection::Single {
-                        algorithm: algorithm.as_static_str(),
-                        public_key_hex: hex::encode(bytes),
-                    }
-                }
-                None => ControllerProjection::Multisig,
-            };
-            Ok(AccountInspectionResponse {
-                version: 1,
-                network_id: request.network_id,
-                request_id: request.request_id,
-                nonce: request.nonce,
-                account_id: request.account_id,
-                canonical_hex,
-                controller,
+            Ok(InspectedAccount {
+                request,
+                account,
+                account_id_hex,
             })
         },
     )
@@ -224,13 +290,15 @@ async fn handle(
         .await
         .map_err(|_| invalid("account inspection body could not be read"))?;
     let network = *app.state.network_id_ref();
+    let state = Arc::clone(&app.state);
     routing::run_admitted_blocking(
         admission,
         "native account inspection worker failed",
         move || {
             let owner = crate::history_producer::HistoryProducerOwner::current()?;
             let inspected = inspect(&network, &body)?;
-            owner.json_with_limit(&inspected, MAX_RESPONSE_BYTES)
+            let view = state.view();
+            controller_projection(&owner, &inspected, view.world())
         },
     )
     .await
@@ -240,10 +308,11 @@ async fn handle(
 mod tests {
     use super::*;
     use http_body_util::BodyExt as _;
+    use iroha_core::state::World;
     use iroha_crypto::{Algorithm, Hash, HashOf, KeyPair};
     use iroha_data_model::{
         NetworkId,
-        account::{MultisigMember, MultisigPolicy},
+        account::{Account, AccountController, MultisigMember, MultisigPolicy},
         block::BlockHeader,
     };
 
@@ -272,19 +341,82 @@ mod tests {
         .unwrap()
     }
 
-    #[test]
-    fn account_inspection_returns_native_identity_without_ledger_lookup() {
-        let network = network(0xb1);
-        let account = account(0xc1);
-        let literal = account.to_string();
-        let response = inspect(&network, &body(&network, &literal)).unwrap();
-        let json = norito::json::to_value(&response).unwrap();
-        let address = AccountAddress::from_account_id(&account).unwrap();
-        assert_eq!(json["account_id"].as_str(), Some(literal.as_str()));
+    /// The JSON response for `literal` against `world`, and its length.
+    fn respond(network: &NetworkId, literal: &str, world: &World) -> (norito::json::Value, usize) {
+        let inspected = inspect(network, &body(network, literal)).unwrap();
+        let owner = crate::history_producer::HistoryProducerOwner::for_test();
+        let response = controller_projection(&owner, &inspected, &world.view()).unwrap();
+        let bytes = futures::executor::block_on(response.into_body().collect())
+            .unwrap()
+            .to_bytes();
+        assert!(bytes.len() <= MAX_RESPONSE_BYTES);
+        (norito::json::from_slice(&bytes).unwrap(), bytes.len())
+    }
+
+    /// A World whose genesis accounts carry their controller records.
+    fn world_with(controllers: &[&AccountController]) -> World {
+        let mut world = World::with(
+            [],
+            controllers
+                .iter()
+                .map(|controller| {
+                    let account = controller.account_id().unwrap();
+                    Account::new(account.clone()).build(&account)
+                })
+                .collect::<Vec<_>>(),
+            [],
+        );
+        world.record_account_controllers_for_tests(
+            controllers.iter().map(|controller| (*controller).clone()),
+        );
+        world
+    }
+
+    fn ml_dsa_87_policy(count: u8) -> MultisigPolicy {
+        MultisigPolicy::new(
+            1,
+            (0..count)
+                .map(|index| {
+                    // ML-DSA refuses an all-zero seed.
+                    let mut seed = vec![0x87; 32];
+                    seed[0] = index;
+                    let pair = KeyPair::try_from_seed(seed, Algorithm::MlDsa87).unwrap();
+                    MultisigMember::new(pair.public_key().clone(), 1).unwrap()
+                })
+                .collect(),
+        )
+        .unwrap()
+    }
+
+    /// The five fields read from the ID, beside the request echo.
+    fn assert_id_fields(json: &norito::json::Value, account: &AccountId, literal: &str) {
+        let address = AccountAddress::from_account_id(account).unwrap();
+        assert_eq!(json["account_id"].as_str(), Some(literal));
         assert_eq!(
-            json["canonical_hex"].as_str(),
+            json["account_id_hex"].as_str(),
             Some(address.canonical_hex().unwrap().as_str())
         );
+        assert_eq!(json["kind"].as_str(), Some(account.class().as_str()));
+        assert_eq!(json["curve_id"].as_u64(), account.curve_id().map(u64::from));
+        assert_eq!(
+            json["algorithm"].as_str(),
+            account
+                .single_key_algorithm()
+                .ok()
+                .map(|algorithm| algorithm.as_static_str())
+        );
+    }
+
+    #[test]
+    fn account_inspection_reports_a_single_key_record_as_recorded() {
+        let network = network(0xb1);
+        let controller = AccountController::single(key(0xc1).public_key().clone());
+        let account = account(0xc1);
+        let literal = account.to_string();
+        let (json, _) = respond(&network, &literal, &world_with(&[&controller]));
+        assert_id_fields(&json, &account, &literal);
+        assert_eq!(json["kind"].as_str(), Some("single_key"));
+        assert_eq!(json["algorithm"].as_str(), Some("ed25519"));
         assert_eq!(
             json["network_id"].as_str(),
             Some(network.to_string().as_str())
@@ -294,15 +426,104 @@ mod tests {
             Some("8a70f738-e08d-4d2c-bb07-f3eec382f441")
         );
         assert_eq!(json["nonce"].as_str(), Some("a1".repeat(32).as_str()));
-        assert_eq!(json["controller"]["kind"].as_str(), Some("single"));
-        assert_eq!(json["controller"]["algorithm"].as_str(), Some("ed25519"));
-        let signer = key(0xc1);
-        let (_, bytes) = signer.public_key().try_to_bytes().unwrap();
+        assert_eq!(json["controller"]["status"].as_str(), Some("recorded"));
         assert_eq!(
-            json["controller"]["public_key_hex"].as_str(),
-            Some(hex::encode(bytes).as_str())
+            json["controller"]["record"],
+            norito::json::to_value(&controller).unwrap()
         );
-        assert_eq!(json.as_object().unwrap().len(), 7);
+        assert_eq!(json["controller"].as_object().unwrap().len(), 2);
+        assert_eq!(json.as_object().unwrap().len(), 10);
+    }
+
+    #[test]
+    fn account_inspection_reports_an_account_without_a_record_as_absent() {
+        let network = network(0xb6);
+        let account = account(0xc6);
+        let literal = account.to_string();
+        let (json, _) = respond(&network, &literal, &World::new());
+        assert_id_fields(&json, &account, &literal);
+        assert_eq!(json["controller"], norito::json!({ "status": "absent" }));
+    }
+
+    #[test]
+    fn account_inspection_reports_a_record_over_the_bound_as_too_large() {
+        let network = network(0xb2);
+        // The smallest ML-DSA-87 multisig whose record no longer fits: the
+        // response with one fewer member still carries the record.
+        let mut under = None;
+        for count in 1..=16 {
+            let controller = AccountController::multisig(ml_dsa_87_policy(count));
+            let account = controller.account_id().unwrap();
+            let literal = account.to_string();
+            let (json, len) = respond(&network, &literal, &world_with(&[&controller]));
+            assert_id_fields(&json, &account, &literal);
+            assert_eq!(json["kind"].as_str(), Some("multisig"));
+            assert!(json["curve_id"].is_null() && json["algorithm"].is_null());
+            match json["controller"]["status"].as_str() {
+                Some("recorded") => {
+                    assert_eq!(
+                        json["controller"]["record"],
+                        norito::json::to_value(&controller).unwrap()
+                    );
+                    under = Some((count, len));
+                }
+                Some("too_large") => {
+                    let (last, last_len) = under.expect("small records fit");
+                    assert_eq!(last + 1, count, "the first record that does not fit");
+                    assert!(last_len <= MAX_RESPONSE_BYTES);
+                    assert_eq!(json["controller"], norito::json!({ "status": "too_large" }));
+                    assert_eq!(json.as_object().unwrap().len(), 10);
+                    // The whole response with the record would exceed the bound.
+                    let inspected = inspect(&network, &body(&network, &literal)).unwrap();
+                    assert!(
+                        norito::json::to_vec(
+                            &inspected.response(AccountControllerReadView::of(Some(&controller)))
+                        )
+                        .unwrap()
+                        .len()
+                            > MAX_RESPONSE_BYTES
+                    );
+                    return;
+                }
+                other => panic!("unexpected controller status {other:?}"),
+            }
+        }
+        panic!("16 ML-DSA-87 members exceed the response bound");
+    }
+
+    #[test]
+    fn account_object_within_keeps_the_record_up_to_the_exact_limit() {
+        #[derive(crate::json_macros::JsonSerialize)]
+        struct Object<'a> {
+            id: &'a AccountId,
+            controller: AccountControllerReadView<'a>,
+        }
+        let controller = AccountController::multisig(ml_dsa_87_policy(2));
+        let account = controller.account_id().unwrap();
+        let record = &controller;
+        let object = |controller| Object {
+            id: &account,
+            controller,
+        };
+        let recorded = norito::json::to_vec(&object(AccountControllerReadView::of(Some(record))))
+            .unwrap()
+            .len();
+        let at_bound = account_object_within(Some(record), recorded, &object);
+        assert!(at_bound.controller.is_recorded());
+        let over = account_object_within(Some(record), recorded - 1, &object);
+        assert!(matches!(
+            over.controller,
+            AccountControllerReadView::TooLarge
+        ));
+        assert_eq!(
+            norito::json::to_value(&over).unwrap()["controller"],
+            norito::json!({ "status": "too_large" })
+        );
+        // Without a record the object is `absent` whatever the bound.
+        assert!(matches!(
+            account_object_within(None, 0, &object).controller,
+            AccountControllerReadView::Absent
+        ));
     }
 
     #[test]
@@ -317,43 +538,19 @@ mod tests {
         let personalized_sm2 =
             iroha_crypto::PublicKey::from_bytes(Algorithm::Sm2, &payload).unwrap();
         for key in [ml_dsa.public_key(), &personalized_sm2] {
-            let account = AccountId::new(key.clone()).to_string();
-            let request = body(&network, &account);
-            assert!(request.len() <= MAX_REQUEST_BYTES);
-            let inspected = inspect(&network, &request).unwrap();
-            let bytes = norito::json::to_vec(&inspected).unwrap();
-            assert!(bytes.len() <= MAX_RESPONSE_BYTES);
-            let json: norito::json::Value = norito::json::from_slice(&bytes).unwrap();
-            assert_eq!(json["account_id"].as_str(), Some(account.as_str()));
+            let controller = AccountController::single(key.clone());
+            let account = AccountId::new(key.clone());
+            let literal = account.to_string();
+            assert!(body(&network, &literal).len() <= MAX_REQUEST_BYTES);
+            let (json, _) = respond(&network, &literal, &world_with(&[&controller]));
+            assert_id_fields(&json, &account, &literal);
             assert_eq!(
-                json["controller"]["algorithm"].as_str(),
+                json["algorithm"].as_str(),
                 Some(key.algorithm().as_static_str())
             );
+            // The largest single-key records fit with the record.
+            assert_eq!(json["controller"]["status"].as_str(), Some("recorded"));
         }
-    }
-
-    #[test]
-    fn account_inspection_marks_multisig_without_claiming_a_single_signer() {
-        let policy = MultisigPolicy::new(
-            1,
-            vec![MultisigMember::new(key(0xc2).public_key().clone(), 1).unwrap()],
-        )
-        .unwrap();
-        let account = AccountId::new_multisig(policy);
-        let network = network(0xb2);
-        let response = inspect(&network, &body(&network, &account.to_string())).unwrap();
-        let json = norito::json::to_value(&response).unwrap();
-        assert_eq!(json["controller"], norito::json!({ "kind": "multisig" }));
-        assert_eq!(
-            json["canonical_hex"].as_str(),
-            Some(
-                AccountAddress::from_account_id(&account)
-                    .unwrap()
-                    .canonical_hex()
-                    .unwrap()
-                    .as_str()
-            )
-        );
     }
 
     #[test]

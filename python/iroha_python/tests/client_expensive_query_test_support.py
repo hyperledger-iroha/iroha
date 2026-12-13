@@ -30,6 +30,7 @@ def authenticated_query_client(session: Any) -> ToriiClient:
             signer=lambda _message: bytes([0x44]) * 64,
             timestamp_ms=4_102_444_801_000,
             nonce="python-ledger-query-tests",
+            public_key=bytes(32),
         ),
         chain_discriminant=753,
     )

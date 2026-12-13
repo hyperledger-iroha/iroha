@@ -3111,7 +3111,7 @@ where
                 transaction.payload(),
                 &summary,
             )
-            .map_err(overlay_build_error_to_validation_fail)?;
+            .map_err(overlay_permission_error)?;
             Ok(())
         }
         Executable::IvmProved(proved) => {
@@ -3146,7 +3146,7 @@ where
                 transaction.payload(),
                 &summary,
             )
-            .map_err(overlay_build_error_to_validation_fail)?;
+            .map_err(overlay_permission_error)?;
             Ok(())
         }
     }

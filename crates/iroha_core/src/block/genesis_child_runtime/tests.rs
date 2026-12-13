@@ -368,6 +368,56 @@ fn selection_identity_streams_original_frame_without_output_or_scratch_allocatio
     }
 }
 
+/// Unit B9: every encode-work allowance too small for the selection identity is this node's
+/// refusal, with the encoder's own deferral, and never an invalid selection. The allowance that
+/// suffices gives the identity the selection reports itself, and so does the unscoped retry.
+#[test]
+fn selection_identity_defers_at_every_insufficient_encode_allowance() {
+    let selection = crate::runtime::release_catalog()
+        .unwrap()
+        .child_foundation()
+        .unwrap()
+        .0;
+    let expected = selection.id().unwrap();
+    let mut refused = 0;
+    for operations in 0.. {
+        let allowance = norito::core::EncodeWorkLimits {
+            max_frame_bytes: usize::MAX,
+            max_byte_visits: usize::MAX,
+            max_operations: operations,
+            max_depth: usize::MAX,
+        };
+        let mut outcome = None;
+        let _ = norito::core::with_bounded_encode_work(allowance, || {
+            outcome = Some(selection_identity(&selection));
+            Ok(())
+        });
+        match outcome.expect("the identity ran inside the scope") {
+            Ok(identity) => {
+                assert_eq!(identity, expected);
+                break;
+            }
+            Err(BlockValidationError::ExecutionDeferred(reason)) => {
+                assert_eq!(
+                    reason.reason(),
+                    ivm::ExecutionDeferral::ActiveMemoryCapacity,
+                    "an allowance of {operations} operations is this node's refusal"
+                );
+                refused += 1;
+            }
+            Err(other) => {
+                panic!("an allowance of {operations} operations is no verdict: {other:?}")
+            }
+        }
+        assert!(
+            operations < 1 << 20,
+            "a finite allowance hashes the selection"
+        );
+    }
+    assert!(refused > 0, "the empty allowance cannot hash the selection");
+    assert_eq!(selection_identity(&selection).unwrap(), expected);
+}
+
 #[test]
 fn selection_codec_error_adapter_retains_an_actual_serializer_scratch_refusal() {
     // A heap's canonical encoding is deterministic but sorts through serializer scratch.

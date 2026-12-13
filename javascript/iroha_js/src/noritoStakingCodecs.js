@@ -2,7 +2,6 @@ import { Buffer } from "buffer";
 import { NetworkId } from "./networkId.js";
 import { AccountAddress } from "./address.js";
 import { normalizeAccountId } from "./normalizers.js";
-import { accountCurveWireTag, readAccountController } from "./accountId.js";
 
 // These are canonical bare values, not authorization proofs or signed instructions.
 const fields = (text) => text.split(" ").map((field) => field.split(":"));
@@ -61,16 +60,11 @@ function compareParts(left, right) {
 }
 /** Compose staking values using the single existing Norito primitive owner. */
 export function createNoritoStakingCodecs(h) {
-  // Rust orders accounts by controller: the key (wire tag then bytes), or the policy's
-  // version, threshold and members in order. The account-ID owner reads the controller.
+  // Rust `AccountId` orders by its 50 ID bytes (specs/account_id_commitment.md
+  // section 2.3).
   function accountOrder(account) {
     const literal = normalizeAccountId(account, "staking account order");
-    const controller = readAccountController(AccountAddress.fromI105(literal).canonicalBytes());
-    const key = (curve, publicKey) => Buffer.concat([Buffer.of(accountCurveWireTag(curve)), publicKey]);
-    const u16 = (value) => { const out = Buffer.alloc(2); out.writeUInt16BE(value); return out; };
-    if (controller.kind === "single") return [Buffer.of(0), key(controller.curve, controller.publicKey)];
-    const members = controller.members.map((member) => [key(member.curve, member.publicKey), u16(member.weight)]);
-    return [Buffer.of(1), Buffer.of(controller.version), u16(controller.threshold), ...members.flat()];
+    return [Buffer.from(AccountAddress.fromI105(literal).canonicalBytes())];
   }
   function assetOrder(left, right) {
     const account = compareParts(accountOrder(left.account), accountOrder(right.account));

@@ -366,11 +366,8 @@ impl Signature {
     /// Fails if the message doesn't pass verification
     pub fn verify(&self, public_key: &PublicKey, payload: &[u8]) -> Result<(), Error> {
         let algorithm = public_key.try_algorithm()?;
-        if !matches!(algorithm, Algorithm::MlDsa | Algorithm::MlDsa87) {
-            algorithm
-                .require_implementation(crate::CryptoOperation::VerifySignature)
-                .map_err(Error::UnsupportedImplementation)?;
-        }
+        admission::require_verifier(algorithm, self.payload())
+            .map_err(admission::SignatureVerificationError::into_error)?;
         #[cfg(feature = "bls")]
         {
             let (algorithm, key_bytes) = public_key.try_to_bytes()?;

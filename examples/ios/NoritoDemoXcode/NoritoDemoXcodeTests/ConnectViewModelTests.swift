@@ -39,7 +39,7 @@ final class ConnectViewModelTests: XCTestCase {
       "CONNECT_TOKEN_RELAY": "relay-token",
       "CONNECT_NETWORK_ID": "hash:32C903E5B3497E34C2B844EBFE8A39C19E6CF8F95D44C1FFB8BA9DCB42F91149#A2F0",
       "CONNECT_ROLE": "wallet",
-      "CONNECT_APPROVE_ACCOUNT_ID": "sorauﾛ1QG1ｼﾀ3vN7ﾋzﾄﾍcﾐLKDCAｲ5ｸｴjﾔﾘ2uﾄﾕmｷﾕﾙeJBJW7X2N7",
+      "CONNECT_APPROVE_ACCOUNT_ID": "soraQｺCｴｻWﾜPaﾏoﾐｵHobQﾕヰﾏWbｴﾕZdZﾋckｶ1SｴｶGﾀUuxQeｼﾘXcpｴRBｵSｻﾔtTﾅSﾃ2KAPAB",
       "CONNECT_APPROVE_PRIVATE_KEY_B64": "QkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkI=",
       "CONNECT_APPROVE_SIGNATURE_B64": "JCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJA=="
     ]
@@ -63,7 +63,7 @@ final class ConnectViewModelTests: XCTestCase {
     XCTAssertEqual(viewModel.role, .wallet)
     XCTAssertEqual(
       viewModel.approveAccountId,
-      "sorauﾛ1QG1ｼﾀ3vN7ﾋzﾄﾍcﾐLKDCAｲ5ｸｴjﾔﾘ2uﾄﾕmｷﾕﾙeJBJW7X2N7"
+      "soraQｺCｴｻWﾜPaﾏoﾐｵHobQﾕヰﾏWbｴﾕZdZﾋckｶ1SｴｶGﾀUuxQeｼﾘXcpｴRBｵSｻﾔtTﾅSﾃ2KAPAB"
     )
     XCTAssertEqual(viewModel.approvePrivKeyB64, "QkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkI=")
     XCTAssertEqual(viewModel.approveSigB64, "JCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJA==")
@@ -77,7 +77,7 @@ final class ConnectViewModelTests: XCTestCase {
     XCTAssertFalse(history.isLoading)
     XCTAssertTrue(history.summaries.isEmpty)
     history.clear()
-    history.load(baseURL: "http://[", accountId: "sorauﾛ1QG1ｼﾀ3vN7ﾋzﾄﾍcﾐLKDCAｲ5ｸｴjﾔﾘ2uﾄﾕmｷﾕﾙeJBJW7X2N7")
+    history.load(baseURL: "http://[", accountId: "soraQｺCｴｻWﾜPaﾏoﾐｵHobQﾕヰﾏWbｴﾕZdZﾋckｶ1SｴｶGﾀUuxQeｼﾘXcpｴRBｵSｻﾔtTﾅSﾃ2KAPAB")
     XCTAssertNotNil(history.errorMessage)
     XCTAssertFalse(history.isLoading)
     XCTAssertTrue(history.summaries.isEmpty)
@@ -233,11 +233,13 @@ final class ConnectViewModelTests: XCTestCase {
     let signingKey = try SigningKey.ed25519(privateKey: Data(repeating: 0x42, count: 32))
     let account = try AccountId.makeI105(publicKey: signingKey.publicKey(), algorithm: signingKey.algorithm.wireName)
     let relay = try ConnectCrypto.relayAuthHash(sessionID: sid, relayToken: vm.tokenRelay)
+    let accountKey = try ConnectCrypto.accountPublicKeyFrame(
+      algorithm: signingKey.algorithm, publicKey: signingKey.publicKey())
     let preimage = try ConnectCrypto.buildApprovalPreimage(networkID: network,
       sessionID: sid, appPublicKey: appPublicKey, walletCiphertext: wallet.walletCiphertext,
-      accountID: account, permissions: nil, proof: nil, relayAuthHash: relay)
+      accountID: account, accountPublicKey: accountKey, permissions: nil, proof: nil, relayAuthHash: relay)
     let approval = ConnectApprove(walletCiphertext: wallet.walletCiphertext,
-      accountID: account, walletSignature: ConnectWalletSignature(algorithm: "ed25519",
+      accountID: account, accountPublicKey: accountKey, walletSignature: ConnectWalletSignature(algorithm: "ed25519",
       signature: try signingKey.sign(preimage)))
     let frame = ConnectFrame(sessionID: sid, direction: .walletToApp, sequence: 1,
       kind: .control(.approve(approval)))

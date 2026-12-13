@@ -1,6 +1,7 @@
 use crate::{Outcome, RunArgs, tui};
 use clap::{Parser, ValueEnum};
 use color_eyre::eyre::eyre;
+use iroha_data_model::account::address::ChainDiscriminantGuard;
 use iroha_genesis::{NormalizedGenesis, RawGenesisTransaction};
 use std::{
     io::{BufWriter, Write},
@@ -24,6 +25,7 @@ impl<T: Write> RunArgs<T> for Args {
     fn run(self, writer: &mut BufWriter<T>) -> Outcome {
         tui::status("Normalizing genesis manifest");
         let manifest = RawGenesisTransaction::from_path(&self.genesis_file)?;
+        let _chain = ChainDiscriminantGuard::enter(manifest.chain_discriminant());
         let normalized = manifest.normalize()?;
         match self.format {
             OutputFormat::Json => render_json(&normalized, writer)?,

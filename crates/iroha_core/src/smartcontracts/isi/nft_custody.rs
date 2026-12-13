@@ -1,7 +1,7 @@
 //! Shared native NFT reservation guards. No native custody account has a signing scalar.
 use super::Error;
 use crate::state::{StateReadOnly, StateTransaction, World, WorldReadOnly};
-use iroha_crypto::{Hash, derive_non_signing_ed25519_public_key};
+use iroha_crypto::Hash;
 use iroha_data_model::{
     IntoKeyValue, NetworkId,
     account::{Account, AccountId},
@@ -25,15 +25,15 @@ pub fn nft_custody_account_v1(
     purpose: NftCustodyPurposeV1,
     nft_id: &NftId,
 ) -> AccountId {
-    AccountId::new(derive_non_signing_ed25519_public_key(
-        b"iroha:nft:custody:v1",
+    AccountId::protocol(
+        iroha_data_model::account::protocol_domains::NFT_CUSTODY,
         &[
             network.as_bytes(),
             reservation_id.as_ref(),
             &purpose.encode(),
             &nft_id.encode(),
         ],
-    ))
+    )
 }
 /// All custody identities remain retained; original wallets are retained while reserved.
 pub(crate) fn retained_nft_account(world: &impl WorldReadOnly, account: &AccountId) -> bool {

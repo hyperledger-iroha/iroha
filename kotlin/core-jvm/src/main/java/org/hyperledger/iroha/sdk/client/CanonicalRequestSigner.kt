@@ -20,8 +20,10 @@ object CanonicalRequestSigner {
     const val HEADER_TIMESTAMP_MS = "X-Iroha-Timestamp-Ms"
     const val HEADER_NONCE = "X-Iroha-Nonce"
     /**
-     * Names a single-key signer: strict padded base64 of its canonical public-key bytes without an
-     * algorithm tag (`specs/account_id_commitment.md` section 6.3). It is not part of the signed message.
+     * Names the signer: strict padded base64 of its canonical public-key bytes without an algorithm
+     * tag (`specs/account_id_commitment.md` section 6.3). Torii requires it next to every
+     * [HEADER_SIGNATURE] and never derives a key from the account. It is not part of the signed
+     * message.
      */
     const val HEADER_PUBLIC_KEY = "X-Iroha-Public-Key"
     const val BODY_ACCOUNT_ID = "account_id"
@@ -205,7 +207,8 @@ object CanonicalRequestSigner {
     }
 
     /**
-     * Build canonical signing headers with generated freshness metadata.
+     * Build the five canonical signing headers with generated freshness metadata, naming the
+     * signer's canonical [publicKey] bytes in [HEADER_PUBLIC_KEY].
      *
      * Canonical I105 identities are emitted as lowercase canonical hex in
      * [HEADER_ACCOUNT]; canonical ASCII aliases are emitted unchanged.
@@ -217,49 +220,17 @@ object CanonicalRequestSigner {
         uri: URI,
         body: ByteArray?,
         accountId: String,
-        signer: RequestSigner
-    ): Map<String, String> =
-        buildHeaders(networkId, method, uri, body, accountId, signer, System.currentTimeMillis(), randomNonce(), null)
-
-    /**
-     * Build canonical signing headers with generated freshness metadata, also naming the signer's
-     * canonical [publicKey] bytes in [HEADER_PUBLIC_KEY] when it is not null. The signed message
-     * is the same either way.
-     */
-    @JvmStatic
-    fun buildHeaders(
-        networkId: NetworkId,
-        method: String,
-        uri: URI,
-        body: ByteArray?,
-        accountId: String,
         signer: RequestSigner,
-        publicKey: ByteArray?
+        publicKey: ByteArray
     ): Map<String, String> =
         buildHeaders(networkId, method, uri, body, accountId, signer, System.currentTimeMillis(), randomNonce(), publicKey)
 
     /**
-     * Build canonical signing headers with explicit freshness metadata.
+     * Build the five canonical signing headers with explicit freshness metadata, naming the
+     * signer's canonical [publicKey] bytes in [HEADER_PUBLIC_KEY].
      *
      * Canonical I105 identities are emitted as lowercase canonical hex in
      * [HEADER_ACCOUNT]; canonical ASCII aliases are emitted unchanged.
-     */
-    @JvmStatic
-    fun buildHeaders(
-        networkId: NetworkId,
-        method: String,
-        uri: URI,
-        body: ByteArray?,
-        accountId: String,
-        signer: RequestSigner,
-        timestampMs: Long,
-        nonce: String
-    ): Map<String, String> = buildHeaders(networkId, method, uri, body, accountId, signer, timestampMs, nonce, null)
-
-    /**
-     * Build canonical signing headers with explicit freshness metadata, also naming the signer's
-     * canonical [publicKey] bytes in [HEADER_PUBLIC_KEY] when it is not null. The signed message
-     * is the same either way.
      */
     @JvmStatic
     fun buildHeaders(
@@ -271,22 +242,21 @@ object CanonicalRequestSigner {
         signer: RequestSigner,
         timestampMs: Long,
         nonce: String,
-        publicKey: ByteArray?
+        publicKey: ByteArray
     ): Map<String, String> {
         val checkedAccountId = requireCanonicalAuthAccount(accountId)
         requireExactNonBlank(nonce, "nonce")
-        val publicKeyHeader = publicKey?.let { publicKeyHeaderValue(it) }
+        val publicKeyHeader = publicKeyHeaderValue(publicKey)
         val accountHeader = canonicalAccountHeaderValue(checkedAccountId)
         val message = canonicalRequestSignatureMessage(networkId, method, uri, body, timestampMs, nonce)
         val signatureBytes = signCanonicalMessage(signer, message)
-        val headers = linkedMapOf(
+        return linkedMapOf(
             HEADER_ACCOUNT to accountHeader,
             HEADER_SIGNATURE to Base64.getEncoder().encodeToString(signatureBytes),
             HEADER_TIMESTAMP_MS to timestampMs.toString(),
             HEADER_NONCE to nonce,
+            HEADER_PUBLIC_KEY to publicKeyHeader,
         )
-        if (publicKeyHeader != null) headers[HEADER_PUBLIC_KEY] = publicKeyHeader
-        return headers
     }
 
     private fun canonicalAccountHeaderValue(accountId: String): String {

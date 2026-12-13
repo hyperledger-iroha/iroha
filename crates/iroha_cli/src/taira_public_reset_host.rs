@@ -2343,11 +2343,16 @@ fn inventory_faucet_policy(inventory: &InventoryV1) -> Result<AccountFaucetPolic
     let _chain_guard = ChainDiscriminantGuard::enter(inventory.chain_discriminant);
     let authority = AccountId::parse_encoded(&inventory.faucet_policy.authority)
         .wrap_err("signed inventory faucet authority is invalid")?;
+    let authority_public_key =
+        iroha_crypto::PublicKey::from_str(&inventory.faucet_policy.authority_public_key)
+            .wrap_err("signed inventory faucet authority key is invalid")?;
     let asset_definition_id =
         AssetDefinitionId::from_str(&inventory.faucet_policy.asset_definition_id)
             .wrap_err("signed inventory faucet asset definition is invalid")?;
+    // Construction binds the key to the authority.
     AccountFaucetPolicyV1::try_new(
         authority,
+        authority_public_key,
         asset_definition_id,
         inventory.faucet_policy.amount.clone(),
     )
@@ -18457,6 +18462,22 @@ pub(super) mod tests {
             inventory.faucet_policy.asset_definition_id
         );
         assert_eq!(policy.amount(), &inventory.faucet_policy.amount);
+        assert_eq!(
+            policy.faucet_authority_public_key().to_string(),
+            inventory.faucet_policy.authority_public_key
+        );
+
+        let mut forged = inventory.clone();
+        forged.faucet_policy.authority_public_key =
+            iroha_crypto::KeyPair::from_seed(vec![0x6d; 32], iroha_crypto::Algorithm::Ed25519)
+                .public_key()
+                .to_string();
+        let error = inventory_faucet_policy(&forged)
+            .expect_err("a signed faucet key that does not bind the authority must fail closed");
+        assert!(
+            format!("{error:#}").contains("faucet policy authority key is invalid"),
+            "{error:#}"
+        );
 
         inventory.faucet_policy.authority = "not-an-account".to_owned();
         let _error = inventory_faucet_policy(&inventory)

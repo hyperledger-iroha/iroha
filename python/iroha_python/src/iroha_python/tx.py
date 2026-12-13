@@ -1555,6 +1555,10 @@ class TransactionDraft:
         builder = self.to_builder()
         draft_payload_json = builder.payload_json()
         draft_payload = json.loads(draft_payload_json)
+        from iroha_torii_client._authority_witness import (
+            authority_witness_json,
+            single_authority_witness,
+        )
         from iroha_torii_client.client import (
             ToriiCanonicalRequestAuth,
             validate_fee_quote_response_for_draft,
@@ -1571,6 +1575,11 @@ class TransactionDraft:
                 account_id=authority,
                 signer=keypair.sign,
                 public_key=keypair.public_key,
+            ),
+            # The signed transaction carries the signer's single-key witness; the
+            # quote bills its bytes (specs/account_id_commitment.md section 5.8).
+            authority_witness=authority_witness_json(
+                single_authority_witness("ed25519", keypair.public_key)
             ),
         )
         quote = validate_fee_quote_response_for_draft(draft_payload, quote)

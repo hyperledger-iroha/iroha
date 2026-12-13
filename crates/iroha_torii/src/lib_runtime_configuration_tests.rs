@@ -344,8 +344,11 @@ mod transaction_ingress_decode_tests {
         let decoded =
             decode_transaction_batch_payloads(vec![versioned]).expect("batch transaction decodes");
         assert_eq!(decoded.len(), 1);
-        assert_eq!(decoded[0].hash(), signed.hash());
-        assert_eq!(decoded[0].hash_as_entrypoint(), signed.hash_as_entrypoint());
+        assert_eq!(decoded[0].signed().hash(), signed.hash());
+        assert_eq!(
+            decoded[0].signed().hash_as_entrypoint(),
+            signed.hash_as_entrypoint()
+        );
         assert_eq!(decoded[0].encoded_len(), expected_len);
     }
     #[test]

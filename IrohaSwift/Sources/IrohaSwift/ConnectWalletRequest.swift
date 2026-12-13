@@ -103,8 +103,9 @@ public final class ConnectWalletRequest: @unchecked Sendable, CustomStringConver
     }
 
     /// Builds the canonical approval preimage after this request has consumed its original Open.
+    /// `accountPublicKey` is the approving account's key frame (`ConnectCrypto.accountPublicKeyFrame`).
     /// No signature, account authority, or approval is produced by this operation.
-    public func buildApprovalPreimage(walletCiphertext: Data, accountID: String,
+    public func buildApprovalPreimage(walletCiphertext: Data, accountID: String, accountPublicKey: Data,
                                       permissions: ConnectPermissions?, proof: ConnectSignInProof?) throws -> Data {
         lock.lock()
         let accepted = openAccepted
@@ -114,7 +115,7 @@ public final class ConnectWalletRequest: @unchecked Sendable, CustomStringConver
         }
         return try ConnectCrypto.buildApprovalPreimage(networkID: networkID,
             sessionID: sessionID, appPublicKey: appPublicKey, walletCiphertext: walletCiphertext,
-            accountID: accountID, permissions: permissions, proof: proof,
+            accountID: accountID, accountPublicKey: accountPublicKey, permissions: permissions, proof: proof,
             relayAuthHash: ConnectCrypto.relayAuthHash(sessionID: sessionID, relayToken: relayToken))
     }
 
@@ -129,7 +130,8 @@ public final class ConnectWalletRequest: @unchecked Sendable, CustomStringConver
         }
         try ConnectCrypto.verifyApprovalSignature(networkID: networkID, sessionID: sessionID,
             appPublicKey: appPublicKey, walletCiphertext: approval.walletCiphertext,
-            accountID: approval.accountID, permissions: approval.permissions, proof: approval.proof,
+            accountID: approval.accountID, accountPublicKey: approval.accountPublicKey,
+            permissions: approval.permissions, proof: approval.proof,
             relayAuthHash: ConnectCrypto.relayAuthHash(sessionID: sessionID, relayToken: relayToken),
             walletSignature: approval.walletSignature)
         let bytes = try ConnectCodec.encode(ConnectFrame(sessionID: sessionID,

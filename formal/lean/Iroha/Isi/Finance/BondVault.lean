@@ -196,7 +196,7 @@ theorem fund_vault (a d i src) (w w' : FullW) {r : Record} {f : Flow} (load : w.
     have global' : (accountAfter (numericWorld w) r'.vault).fam.routing.restricted r'.terms.payment = false := by
       rw [accountAfter_family]; exact global
     have both := movement_balances (s := key r'.terms.payment a) (t := key r'.terms.payment r'.vault)
-      payer' vault' global' global' rfl rfl legs.2
+      payer' vault' global' global' rfl rfl legs
     simpa [accountAfter_amount,numericWorld] using both.2
 
 private theorem redemption_frame {b a k q w v}

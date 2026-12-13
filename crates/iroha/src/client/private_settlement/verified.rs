@@ -186,7 +186,7 @@ pub(super) fn check_carrier_context(
 ) -> std::result::Result<(), PrivateSettlementReceiptError> {
     use PrivateSettlementReceiptError as Error;
     if payload.network_id() != Some(&manifest.network_id)
-        || payload.authority() != &manifest.sponsor
+        || payload.authority() != manifest.sponsor()
         || payload.fee_payment != manifest.public_fee_intent
         || !payload.metadata.is_empty()
         || payload.attachments.is_some()

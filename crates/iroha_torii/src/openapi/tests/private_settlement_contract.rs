@@ -392,16 +392,14 @@ fn private_settlement_operations_are_typed_authenticated_and_redacted() {
                         "X-Iroha-Signature",
                         "X-Iroha-Timestamp-Ms",
                         "X-Iroha-Nonce",
+                        "X-Iroha-Public-Key",
                     ])
                 );
                 assert_eq!(
                     single["forbidden_headers"][0].as_str(),
                     Some("X-Iroha-Witness")
                 );
-                assert_eq!(
-                    single["optional_headers"][0].as_str(),
-                    Some("X-Iroha-Public-Key")
-                );
+                assert_eq!(single["optional_headers"].as_array().map(Vec::len), Some(0));
                 let witness = modes
                     .iter()
                     .find(|mode| mode["kind"].as_str() == Some("multisig_witness"))
@@ -431,7 +429,7 @@ fn private_settlement_operations_are_typed_authenticated_and_redacted() {
                 let security = operation["security"]
                     .as_array()
                     .expect("canonical account security alternatives");
-                assert_eq!(security.len(), 3);
+                assert_eq!(security.len(), 2);
                 assert_eq!(
                     security[0]
                         .as_object()
@@ -442,6 +440,7 @@ fn private_settlement_operations_are_typed_authenticated_and_redacted() {
                     BTreeSet::from([
                         "IrohaCanonicalAccount",
                         "IrohaCanonicalNonce",
+                        "IrohaCanonicalPublicKey",
                         "IrohaCanonicalSignature",
                         "IrohaCanonicalTimestampMs",
                     ])
@@ -454,21 +453,6 @@ fn private_settlement_operations_are_typed_authenticated_and_redacted() {
                         .map(String::as_str)
                         .collect::<BTreeSet<_>>(),
                     BTreeSet::from(["IrohaCanonicalWitness"])
-                );
-                assert_eq!(
-                    security[2]
-                        .as_object()
-                        .expect("single-signature security requirement with public key")
-                        .keys()
-                        .map(String::as_str)
-                        .collect::<BTreeSet<_>>(),
-                    BTreeSet::from([
-                        "IrohaCanonicalAccount",
-                        "IrohaCanonicalNonce",
-                        "IrohaCanonicalPublicKey",
-                        "IrohaCanonicalSignature",
-                        "IrohaCanonicalTimestampMs",
-                    ])
                 );
                 assert!(private_settlement_response_is_private_no_store(
                     operation,

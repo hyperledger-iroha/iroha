@@ -75,6 +75,42 @@ fn abi_v1_register_asset_requires_owning_domain() {
 }
 
 #[test]
+fn abi_v1_account_recovery_propose_takes_a_norito_controller() {
+    // An account ID commits to its controller without embedding it, so the replacement is an
+    // `AccountController` in canonical Norito bytes that the host decodes and the recovery
+    // handler validates (`specs/account_id_commitment.md` §6.6). Keep that type in the hashed
+    // signature: an `&AccountId` argument there would name a payload the host refuses.
+    let table = ivm::syscalls::render_syscalls_markdown_table();
+    let rows: Vec<&str> = table
+        .lines()
+        .filter(|line| line.starts_with("| 0x10210 |"))
+        .collect();
+    assert_eq!(
+        rows.len(),
+        1,
+        "exactly one ACCOUNT_RECOVERY_PROPOSE row: {rows:?}"
+    );
+    let columns: Vec<&str> = rows[0].split('|').map(str::trim).collect();
+    assert_eq!(
+        columns.len(),
+        7,
+        "canonical syscall table shape: {}",
+        rows[0]
+    );
+    assert_eq!(columns[2], "ACCOUNT_RECOVERY_PROPOSE");
+    assert_eq!(
+        columns[3],
+        "r10=&Blob(alias), r11=&NoritoBytes(AccountController), r12=request_generation"
+    );
+    assert_eq!(columns[4], "u64=0");
+    assert_eq!(ivm::syscalls::SYSCALL_ACCOUNT_RECOVERY_PROPOSE, 0x01_0210);
+    assert!(ivm::syscalls::is_syscall_allowed(
+        ivm::SyscallPolicy::AbiV1,
+        ivm::syscalls::SYSCALL_ACCOUNT_RECOVERY_PROPOSE
+    ));
+}
+
+#[test]
 fn named_runtime_lifecycle_profile_has_exact_separate_identity_without_changing_v1() {
     use ivm::{SyscallPolicy, syscalls};
     let baseline = compute_abi_hash(SyscallPolicy::AbiV1);

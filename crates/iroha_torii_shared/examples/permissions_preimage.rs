@@ -73,6 +73,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         &app_pk,
         &wallet_ct,
         &account_id,
+        keypair.public_key(),
         Some(&acc_perms),
         Some(&proof),
         &relay_auth,
@@ -81,6 +82,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let _approve = proto::ConnectControlV1::Approve {
         wallet_ct,
         account_id: account_id.clone(),
+        account_public_key: keypair.public_key().clone(),
         permissions: Some(acc_perms.clone()),
         proof: Some(proof.clone()),
         sig_wallet: proto::WalletSignatureV1::new(

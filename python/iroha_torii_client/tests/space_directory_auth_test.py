@@ -41,6 +41,7 @@ def governance_auth(captured: Optional[List[bytes]] = None) -> ToriiCanonicalReq
         network_id=GOVERNANCE_NETWORK_ID,
         account_id=CANONICAL_OWNER,
         signer=signer,
+        public_key=bytes(32),
     )
 
 
@@ -152,6 +153,7 @@ def test_space_directory_drafts_reject_authority_substitution_before_dispatch(
         network_id=GOVERNANCE_NETWORK_ID,
         account_id="sorauﾛ1NcMBm2dﾌBokヱDﾑﾅekAbｶﾍﾜﾇﾐMFｽヱﾋZﾘ2u4WGUMMS63EY7",
         signer=lambda _message: b"signature",
+        public_key=bytes(32),
     )
 
     with pytest.raises(ValueError, match="must equal the exact payload authority"):
@@ -181,6 +183,7 @@ def test_space_directory_signature_is_bound_to_exact_genesis() -> None:
         "body": body,
         "timestamp_ms": 123,
         "nonce": "space-directory-network-binding",
+        "public_key": bytes(32),
     }
 
     local = build_canonical_request_headers(
@@ -206,6 +209,7 @@ def test_space_directory_rejects_same_label_foreign_genesis_before_dispatch() ->
         network_id=canonical_hash(0xA6),
         account_id=CANONICAL_OWNER,
         signer=lambda _message: b"signature",
+        public_key=bytes(32),
     )
 
     with pytest.raises(ValueError, match="must match the immutable local_signing_context"):

@@ -31,7 +31,7 @@ def decideRefund (e : Env P) (s : State P) (l : Ledger) (i : Nat) (may : Bool) :
       | none =>
         if x.liability < o.amount then .hold .shortfall none
         else if isEscrow s o.sender then .strand
-        else match e.classifyAccount s.pol l o.sender with
+        else match e.classifyRefundSender s.pol l o.sender with
           | none => .refuse .policy
           | some .uncreditable => .strand
           | some (.creditable a reg) =>

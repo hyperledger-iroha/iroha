@@ -51,12 +51,16 @@ def graph (c : Codec) (w : World Whole.State) : List (AccountId × UInt8) → Ch
       graph c w rest
     else graph c w rest
 
+/-- The quorum and single-key checks are those `MultisigPolicy::new` makes when the edit builds the
+new policy (`policy_with_signatory`, `policy_without_signatory`, `policy_with_threshold`) or the
+registration's policy is decoded, before `validate_registration` visits the signatory graph; the
+refusal label is not modelled. -/
 def validate (c : Codec) (w : World Whole.State) (s : Native.Spec) : Check Unit := do
   check (s.quorum.toNat ≤ Native.weight s % 2^32) .unauthorized
   check (s.signatories.all fun m => (c.members.single m.1).isSome) .unauthorized
   graph c w s.signatories.reverse
 
-/-- `multisig_policy_from_spec`: positive weights, distinct sorted keys, reachable threshold. -/
+/-- `MultisigPolicy::new`: positive weights, distinct sorted keys, reachable threshold. -/
 def controller (c : Native.Codec) (spec : Native.Spec) : Check Admission.Controller := do
   let members ← spec.signatories.mapM fun (account,w) => do
     let key ← need (c.single account) .policy

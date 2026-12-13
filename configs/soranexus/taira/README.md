@@ -569,7 +569,10 @@ the `taira.universal` scope, and an empty `permissions` array. The inventory
 SHA-256 covered by the signed authorization binds this complete request before
 admission, so neither an operator nor a resumed controller can substitute the
 account, alias, or permissions during prepare. Preflight rejects a missing,
-noncanonical, mismatched, or permission-bearing request.
+noncanonical, mismatched, or permission-bearing request. The inventory and the
+topology intent also carry `canary_public_key`, the canonical canary public key:
+the account ID is a commitment that carries no key, so the alias is derived from
+this key and preflight rejects a key that does not bind the canary account.
 
 The inventory must also contain `faucet_policy` with the exact canonical
 single-signatory faucet `authority`, resolved Base58 `asset_definition_id`, and

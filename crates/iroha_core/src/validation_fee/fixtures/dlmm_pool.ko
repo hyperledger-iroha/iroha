@@ -74,14 +74,15 @@ seiyaku DlmmPool {
     state StateMap<int, quantity> BinReserveQuote;
     state StateMap<int, quantity> BinShareSupply;
     struct Position {
-        AccountId owner;
-        int bin;
-        quantity shares;
-        decimal debt_base;
-        decimal debt_quote;
-        quantity credit_base;
-        quantity credit_quote;
+        AccountId owner,
+        int bin,
+        quantity shares,
+        decimal debt_base,
+        decimal debt_quote,
+        quantity credit_base,
+        quantity credit_quote,
     }
+
     state StateMap<Name, Position> Positions;
     state int RangeGovernorEnabled;
     state int RangeGovernorCadenceSlots;
@@ -188,24 +189,40 @@ seiyaku DlmmPool {
         var n = abs_int(bin_id);
         var decimal power = 1;
         for _bit in range(18) {
-            if n == 0 { break; }
+            if n == 0 {
+                break;
+            }
             if n % 2 == 1 {
-                power = power.mul_div_round(multiplier: factor, divisor: 1.0, scale: 28, mode: Rounding::floor);
+                power = power.mul_div_round(
+                    multiplier: factor,
+                    divisor: 1.0,
+                    scale: 28,
+                    mode: Rounding::floor,
+                );
                 require(power <= 20_000, DlmmPoolError::InvalidBinId);
             }
             n = n / 2;
             if n > 0 {
-                factor = factor.mul_div_round(multiplier: factor, divisor: 1.0, scale: 28, mode: Rounding::floor);
+                factor = factor.mul_div_round(
+                    multiplier: factor,
+                    divisor: 1.0,
+                    scale: 28,
+                    mode: Rounding::floor,
+                );
                 require(factor <= 20_000, DlmmPoolError::InvalidBinId);
             }
         }
         let decimal one = 1;
-        if bin_id < 0 { return one.div_round(divisor: power, scale: 28, mode: Rounding::floor); }
+        if bin_id < 0 {
+            return one.div_round(divisor: power, scale: 28, mode: Rounding::floor);
+        }
         return power;
     }
 
     fn validate_configured_bin(int _ id) {
-        if !BinPrice.contains(id) { bin_price(bin_id: id, bin_step: BinStep); }
+        if !BinPrice.contains(id) {
+            bin_price(bin_id: id, bin_step: BinStep);
+        }
     }
 
     fn price_impact_bps(decimal start_price, decimal current_price) -> int {
@@ -238,9 +255,15 @@ seiyaku DlmmPool {
     }
 
     fn empty_position(AccountId _ owner, int _ bin) -> Position {
-        return Position { owner: owner, bin: bin, shares: zero_quantity(),
-            debt_base: zero_decimal(), debt_quote: zero_decimal(),
-            credit_base: zero_quantity(), credit_quote: zero_quantity() };
+        return Position {
+            owner: owner,
+            bin: bin,
+            shares: zero_quantity(),
+            debt_base: zero_decimal(),
+            debt_quote: zero_decimal(),
+            credit_base: zero_quantity(),
+            credit_quote: zero_quantity(),
+        };
     }
 
     fn move_asset_if_needed(
@@ -260,19 +283,38 @@ seiyaku DlmmPool {
         }
     }
 
-    fn transfer_pair(AccountId _ source, AccountId _ destination, quantity _ base, quantity _ quote) {
-        move_asset_if_needed(source: source, destination: destination, asset: BaseAsset, amount: base);
-        move_asset_if_needed(source: source, destination: destination, asset: QuoteAsset, amount: quote);
+    fn transfer_pair(
+        AccountId _ source,
+        AccountId _ destination,
+        quantity _ base,
+        quantity _ quote,
+    ) {
+        move_asset_if_needed(
+            source: source,
+            destination: destination,
+            asset: BaseAsset,
+            amount: base,
+        );
+        move_asset_if_needed(
+            source: source,
+            destination: destination,
+            asset: QuoteAsset,
+            amount: quote,
+        );
     }
 
     fn ensure_bin_indexed(int _ bin_id) {
-        if BinPrice.contains(bin_id) { return; }
+        if BinPrice.contains(bin_id) {
+            return;
+        }
         require(IndexedBinCount < 64, DlmmPoolError::TooManyBins);
         BinPrice[bin_id] = bin_price(bin_id: bin_id, bin_step: BinStep);
         var next = IndexedBinCount == 0 ? 200_001 : FirstIndexedBin;
         var previous = -200_001;
         for _index_step in range(64) {
-            if next >= bin_id { break; }
+            if next >= bin_id {
+                break;
+            }
             previous = next;
             next = adjacent_bin(next, 0);
         }
@@ -287,39 +329,73 @@ seiyaku DlmmPool {
             NextIndexedBin[bin_id] = next;
         }
         if !BinPrice.contains(ActiveBin) {
-            if bin_id < ActiveBin && bin_id > adjacent_bin(ActiveBin, 1) { PreviousIndexedBin[ActiveBin] = bin_id; }
-            if bin_id > ActiveBin && bin_id < adjacent_bin(ActiveBin, 0) { NextIndexedBin[ActiveBin] = bin_id; }
+            if bin_id < ActiveBin && bin_id > adjacent_bin(ActiveBin, 1) {
+                PreviousIndexedBin[ActiveBin] = bin_id;
+            }
+            if bin_id > ActiveBin && bin_id < adjacent_bin(ActiveBin, 0) {
+                NextIndexedBin[ActiveBin] = bin_id;
+            }
         }
         IndexedBinCount = IndexedBinCount + 1;
     }
 
-    fn proportional_amount(quantity _ amount, quantity _ part, quantity _ total, int _ scale) -> quantity {
-        return amount.mul_div_round(multiplier: decimal::from_quantity(part),
-            divisor: decimal::from_quantity(total), scale: scale, mode: Rounding::floor);
+    fn proportional_amount(
+        quantity _ amount,
+        quantity _ part,
+        quantity _ total,
+        int _ scale,
+    ) -> quantity {
+        return amount.mul_div_round(
+            multiplier: decimal::from_quantity(part),
+            divisor: decimal::from_quantity(total),
+            scale: scale,
+            mode: Rounding::floor,
+        );
     }
 
     // Both weights are integral so this value keeps all price digits.
-    fn weighted_value(quantity _ base, quantity _ quote, decimal _ base_weight, decimal _ quote_weight) -> quantity {
+    fn weighted_value(
+        quantity _ base,
+        quantity _ quote,
+        decimal _ base_weight,
+        decimal _ quote_weight,
+    ) -> quantity {
         return base * base_weight + quote * quote_weight;
     }
 
     fn composition_fee(quantity _ amount, quantity _ retained, int _ scale) -> quantity {
-        if retained >= amount { return zero_quantity(); }
+        if retained >= amount {
+            return zero_quantity();
+        }
         let fee = decimal::from_int(FeePips);
-        let charge = (amount - retained).mul_div_round(multiplier: fee,
-            divisor: 1_000_000.0 - fee, scale: scale, mode: Rounding::ceil);
+        let charge = (amount - retained).mul_div_round(
+            multiplier: fee,
+            divisor: 1_000_000.0 - fee,
+            scale: scale,
+            mode: Rounding::ceil,
+        );
         return min_quantity(left: amount, right: charge);
     }
 
     // Compute both the preliminary entitlement and the final mint against the
     // same exact quote-value ratio. Floor only when issuing share ticks.
-    fn deposit_terms(int _ bin_id, quantity _ base, quantity _ quote) -> (quantity, quantity, quantity) {
-        require((base == zero_quantity() || bin_id >= ActiveBin)
-            && (quote == zero_quantity() || bin_id <= ActiveBin), DlmmPoolError::WrongSide);
+    fn deposit_terms(
+        int _ bin_id,
+        quantity _ base,
+        quantity _ quote,
+    ) -> (quantity, quantity, quantity) {
+        require(
+            (base == zero_quantity() || bin_id >= ActiveBin)
+                && (quote == zero_quantity() || bin_id <= ActiveBin),
+            DlmmPoolError::WrongSide,
+        );
         let base_scale = asset_scale(BaseAsset);
         let quote_scale = asset_scale(QuoteAsset);
-        require(floor_asset_amount(amount: base, scale: base_scale) == base
-            && floor_asset_amount(amount: quote, scale: quote_scale) == quote, DlmmPoolError::InvalidAmount);
+        require(
+            floor_asset_amount(amount: base, scale: base_scale) == base
+                && floor_asset_amount(amount: quote, scale: quote_scale) == quote,
+            DlmmPoolError::InvalidAmount,
+        );
         let price = BinPrice.get(bin_id).expect(DlmmPoolError::BinIndexCorrupt);
         let supply = bin_share_supply_value(bin_id);
         let rb = bin_reserve_base_value(bin_id);
@@ -342,7 +418,12 @@ seiyaku DlmmPool {
                 fb = composition_fee(base, cb, base_scale);
             }
             if fb > zero_quantity() || fq > zero_quantity() {
-                minted = proportional_amount(supply, weighted_value(base - fb, quote - fq, base_weight, unit), value, 28);
+                minted = proportional_amount(
+                    supply,
+                    weighted_value(base - fb, quote - fq, base_weight, unit),
+                    value,
+                    28,
+                );
             }
         } else {
             minted = contribution.div_round(divisor: unit, scale: 28, mode: Rounding::floor);
@@ -356,8 +437,14 @@ seiyaku DlmmPool {
     }
 
     fn credit_bin_fee(int _ id, quantity _ fee, int _ base_input) {
-        if fee == zero_quantity() { return; }
-        let growth = fee.ratio_round(divisor: bin_share_supply_value(id), scale: 28, mode: Rounding::floor);
+        if fee == zero_quantity() {
+            return;
+        }
+        let growth = fee.ratio_round(
+            divisor: bin_share_supply_value(id),
+            scale: 28,
+            mode: Rounding::floor,
+        );
         if base_input == 1 {
             let old = fees_base(id);
             BinFeePotBase[id] = (old.0 + fee, old.1 + growth);
@@ -371,22 +458,36 @@ seiyaku DlmmPool {
         var p = position;
         let gb = fees_base(p.bin).1;
         let gq = fees_quote(p.bin).1;
-        p.credit_base = p.credit_base + p.shares.mul_div_round(multiplier: gb - p.debt_base,
-            divisor: 1.0, scale: 28, mode: Rounding::floor);
-        p.credit_quote = p.credit_quote + p.shares.mul_div_round(multiplier: gq - p.debt_quote,
-            divisor: 1.0, scale: 28, mode: Rounding::floor);
+        p.credit_base = p.credit_base
+            + p.shares.mul_div_round(
+                multiplier: gb - p.debt_base,
+                divisor: 1.0,
+                scale: 28,
+                mode: Rounding::floor,
+            );
+        p.credit_quote = p.credit_quote
+            + p.shares.mul_div_round(
+                multiplier: gq - p.debt_quote,
+                divisor: 1.0,
+                scale: 28,
+                mode: Rounding::floor,
+            );
         p.debt_base = gb;
         p.debt_quote = gq;
         return p;
     }
 
     fn payable_credit(quantity _ base, quantity _ quote) -> (quantity, quantity) {
-        return (floor_asset_amount(amount: base, scale: asset_scale(BaseAsset)),
-                floor_asset_amount(amount: quote, scale: asset_scale(QuoteAsset)));
+        return (
+            floor_asset_amount(amount: base, scale: asset_scale(BaseAsset)),
+            floor_asset_amount(amount: quote, scale: asset_scale(QuoteAsset))
+        );
     }
 
     fn available_output(quantity _ reserve, quantity _ minimum, int _ scale) -> quantity {
-        if reserve <= minimum { return zero_quantity(); }
+        if reserve <= minimum {
+            return zero_quantity();
+        }
         return floor_asset_amount(amount: reserve - minimum, scale: scale);
     }
 
@@ -572,7 +673,9 @@ seiyaku DlmmPool {
         let payout_base = payout.0;
         let payout_quote = payout.1;
         // Keep fractional earnings on the existing checkpoint until payable.
-        if payout_base == zero_quantity() && payout_quote == zero_quantity() { return zero_quantity(); }
+        if payout_base == zero_quantity() && payout_quote == zero_quantity() {
+            return zero_quantity();
+        }
         p.credit_base = p.credit_base - payout_base;
         p.credit_quote = p.credit_quote - payout_quote;
         Positions[position_id] = p;
@@ -617,8 +720,12 @@ seiyaku DlmmPool {
         );
     }
 
-    fn swap_plan(quantity _ amount_in, quantity _ min_out, int _ require_full_fill, int _ base_input)
-        -> (quantity, quantity, List<(int, quantity, quantity, quantity), 64>) {
+    fn swap_plan(
+        quantity _ amount_in,
+        quantity _ min_out,
+        int _ require_full_fill,
+        int _ base_input,
+    ) -> (quantity, quantity, List<(int, quantity, quantity, quantity), 64>) {
         let input_asset = base_input == 1 ? BaseAsset : QuoteAsset;
         let input_scale = asset_scale(input_asset);
         let output_asset = base_input == 1 ? QuoteAsset : BaseAsset;
@@ -655,8 +762,10 @@ seiyaku DlmmPool {
             if available > zero_quantity() {
                 var gross_limit = amount_remaining;
                 if BinLiquidityCap > zero_quantity() {
-                    gross_limit = min_quantity(left: amount_remaining,
-                        right: available_output(BinLiquidityCap, reserve_in, input_scale));
+                    gross_limit = min_quantity(
+                        left: amount_remaining,
+                        right: available_output(BinLiquidityCap, reserve_in, input_scale),
+                    );
                 }
                 var gross_used = gross_limit;
                 output = swap_output_from_gross(
@@ -674,7 +783,11 @@ seiyaku DlmmPool {
                     );
                     gross_used = min_quantity(
                         left: gross_limit,
-                        right: net_needed.div_round(divisor: fee_multiplier(fee_pips), scale: input_scale, mode: Rounding::ceil),
+                        right: net_needed.div_round(
+                            divisor: fee_multiplier(fee_pips),
+                            scale: input_scale,
+                            mode: Rounding::ceil,
+                        ),
                     );
                     // Both inverse steps ceil. The input limit already produced
                     // at least this payable amount, so this exact debit covers it.
@@ -684,19 +797,31 @@ seiyaku DlmmPool {
                     let net_used = fee_adjusted_amount(amount_in: gross_used, fee_pips: fee_pips);
                     let next_in = reserve_in + net_used;
                     let next_out = reserve_out - output;
-                    fills.try_push((current_bin,
-                        base_input == 1 ? next_in : next_out, base_input == 1 ? next_out : next_in,
-                        gross_used - net_used)).expect(DlmmPoolError::BinIndexCorrupt);
+                    fills
+                        .try_push(
+                            (
+                                current_bin,
+                                base_input == 1 ? next_in : next_out,
+                                base_input == 1 ? next_out : next_in,
+                                gross_used - net_used
+                            ),
+                        )
+                        .expect(DlmmPoolError::BinIndexCorrupt);
                     amount_remaining = amount_remaining - gross_used;
                     amount_out = amount_out + output;
                 }
             }
             bins_visited = bins_visited + 1;
-            if amount_remaining == zero_quantity() || output < available || bins_visited >= MaxBinsPerSwap {
+            if amount_remaining == zero_quantity()
+                || output < available
+                || bins_visited >= MaxBinsPerSwap
+            {
                 break;
             }
             current_bin = adjacent_bin(current_bin, base_input);
-            if abs_int(current_bin) > 200_000 { break; }
+            if abs_int(current_bin) > 200_000 {
+                break;
+            }
         }
         let amount_used = amount_in - amount_remaining;
         require(amount_used > zero_quantity(), DlmmPoolError::InsufficientInputUsed);
@@ -708,8 +833,12 @@ seiyaku DlmmPool {
     }
 
     fn swap_direction(
-        AccountId trader, AccountId recipient, quantity amount_in, quantity min_out,
-        int require_full_fill, int base_input,
+        AccountId trader,
+        AccountId recipient,
+        quantity amount_in,
+        quantity min_out,
+        int require_full_fill,
+        int base_input,
     ) -> quantity {
         let plan = swap_plan(amount_in, min_out, require_full_fill, base_input);
         var last_traded = ActiveBin;
@@ -855,7 +984,10 @@ seiyaku DlmmPool {
     }
 
     view fn quote_exact_in(
-        quantity amount_in, int input_is_base, quantity min_out, bool require_full_fill,
+        quantity amount_in,
+        int input_is_base,
+        quantity min_out,
+        bool require_full_fill,
     ) authorize(anyone) -> quantity {
         require(input_is_base == 0 || input_is_base == 1, DlmmPoolError::AssetNotInPool);
         return swap_plan(amount_in, min_out, require_full_fill ? 1 : 0, input_is_base).1;
@@ -894,16 +1026,24 @@ seiyaku DlmmPool {
     }
 
     fn governor_move_allowed(int _ target) -> bool {
-        if !BinPrice.contains(target) { return false; }
+        if !BinPrice.contains(target) {
+            return false;
+        }
         let down = target < ActiveBin ? 1 : 0;
         let scale = asset_scale(down == 1 ? QuoteAsset : BaseAsset);
         let minimum = down == 1 ? MinReserveQuote : MinReserveBase;
         var cursor = target;
         for _index_step in range(64) {
             cursor = adjacent_bin(cursor, 1 - down);
-            if (down == 1 && cursor > ActiveBin) || (down == 0 && cursor < ActiveBin) { return true; }
-            let reserve = down == 1 ? bin_reserve_quote_value(cursor) : bin_reserve_base_value(cursor);
-            if available_output(reserve, minimum, scale) > zero_quantity() { return false; }
+            if (down == 1 && cursor > ActiveBin) || (down == 0 && cursor < ActiveBin) {
+                return true;
+            }
+            let reserve = down == 1
+                ? bin_reserve_quote_value(cursor)
+                : bin_reserve_base_value(cursor);
+            if available_output(reserve, minimum, scale) > zero_quantity() {
+                return false;
+            }
         }
         return false;
     }
@@ -1032,8 +1172,18 @@ seiyaku DlmmPool {
         Name position_id,
     ) authorize(anyone) -> (int, int, quantity, decimal, decimal, quantity, quantity) {
         let registered = Positions.contains(position_id) ? 1 : 0;
-        let p = Positions.get(position_id).unwrap_or(empty_position(context::authority(), ActiveBin));
-        return (registered, p.bin, p.shares, p.debt_base, p.debt_quote, p.credit_base, p.credit_quote);
+        let p = Positions
+            .get(position_id)
+            .unwrap_or(empty_position(context::authority(), ActiveBin));
+        return (
+            registered,
+            p.bin,
+            p.shares,
+            p.debt_base,
+            p.debt_quote,
+            p.credit_base,
+            p.credit_quote
+        );
     }
 
     view fn quote_position_fees(Name position_id) authorize(anyone) -> (quantity, quantity) {

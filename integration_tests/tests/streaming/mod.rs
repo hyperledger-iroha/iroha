@@ -265,7 +265,7 @@ fn vector_from_segment(segment: &EncodedSegment) -> StreamingTestVector {
     };
     let ticket = StreamingTicket {
         ticket_id: fill_hash(0x44),
-        owner: "sorauﾛ1NﾗhBUd2BﾂｦﾄiﾔﾆﾂﾇKSﾃaﾘﾒﾓQﾗrﾒoﾘﾅnｳﾘbQｳQJﾆLJ5HSE".into(),
+        owner: "soraQﾌﾛﾇ5ﾊ1r8LﾋNyZﾎtヰEﾈﾀﾜヰﾍﾚﾜｹｸ3kDNBﾏﾊ3wﾘﾘpﾄﾈﾆBAﾜEbtﾔﾐDTﾗpnｳ3ｴDSWJ6B3".into(),
         dsid: 42,
         lane_id: 7,
         capabilities,
@@ -630,6 +630,14 @@ mod tests {
             _ => panic!("owner must be a string"),
         };
         assert_eq!(owner, &vector.ticket.owner);
+        let account =
+            iroha_data_model::account::address::AccountAddress::parse_encoded(owner, Some(753))
+                .and_then(|address| address.to_account_id())
+                .expect("ticket owner must be a canonical Minamoto address");
+        let key = "ed01203B6A27BCCEB6A42D62A3A8D02A6F0D73653215771DE243A63AC048A18B59DA29"
+            .parse()
+            .expect("Ed25519 ticket owner fixture key");
+        assert_eq!(account, iroha_data_model::account::AccountId::new(key));
         let dsid = expect_u64_field(ticket_map, "dsid");
         assert_eq!(dsid, vector.ticket.dsid);
         let lane_id = expect_u64_field(ticket_map, "lane_id");

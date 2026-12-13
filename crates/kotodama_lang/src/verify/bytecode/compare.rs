@@ -14,6 +14,7 @@ use super::{
     super::{
         VerificationOptions,
         exec::{Check, Failure, Machine},
+        replay_obligation,
         report::{self, CertificateSummary, ObligationReport, ObligationStatus},
         state::State,
         value::{Modelled, SCALAR_SORT, Unsupported, Value, leaf_kinds, representable},
@@ -38,7 +39,9 @@ use std::{
 /// holds has a short proof; a long search is spent on one that does not.
 pub(super) const LIMITS: Limits = Limits {
     steps: 600,
-    lemmas: 96,
+    // Read joins can require one conditional equation per term on each
+    // branch. Keep the decision budget fixed, but allow those equations.
+    lemmas: 384,
     instances: 16,
     depth: 1_000,
 };
@@ -110,6 +113,7 @@ fn both(a: &[FormulaId], b: &[FormulaId]) -> Vec<FormulaId> {
 fn describe(check: &Check) -> String {
     let what = match &check.failure {
         Failure::Fault(title) => title.clone(),
+        Failure::NestedCall { .. } => "failure of an imported call".to_owned(),
         Failure::Reject { identity, .. } => format!(
             "rejection with `{}`",
             identity.as_deref().unwrap_or("an unnamed error")
@@ -253,8 +257,16 @@ impl<'p, 'a> Sides<'p, 'a> {
                 }
             }
         }
-        // Reported only when the bytecode was split on a number.
         let mut out = Vec::new();
+        if !run.reductions.is_empty() {
+            let mut reductions =
+                Aspect::new("each arithmetic branch decision follows from its premise");
+            for (&(fact, decision), &at) in &run.reductions {
+                reductions.push(vec![fact], decision, format!("branch at instruction {at}"));
+            }
+            out.push(reductions);
+        }
+        // Reported only when the bytecode was split on a number.
         if !aspects.unreachable.goals.is_empty() {
             out.push(aspects.unreachable);
         }
@@ -332,6 +344,12 @@ impl<'p, 'a> Sides<'p, 'a> {
                     aspect.push(facts.clone(), falsity, "");
                     continue;
                 };
+                // Later scans can observe a deleted position even when every
+                // key has the same membership and value at return.
+                let positions = machine.arena.eq(&wanted.positions, &found.positions);
+                if positions != machine.arena.truth() {
+                    aspect.push(facts.clone(), positions, "map scan positions at return");
+                }
                 let pairs = core::iter::once((wanted.present, found.present)).chain(
                     wanted
                         .leaves
@@ -371,7 +389,35 @@ fn conditional_fault(
     }
     let mut faulted = check.prefix.clone();
     faulted.push(machine.arena.not(check.condition));
-    faults_are_faults(machine, aspects, source, &faulted, &describe(check));
+    if let Failure::NestedCall { binding, inputs } = &check.failure {
+        // An opaque refusal can be a child contract's nominal rejection.
+        // A generic trap or an unrelated nested call cannot stand in for it.
+        for expected in &source.checks {
+            let goal = match &expected.failure {
+                Failure::NestedCall {
+                    binding: other,
+                    inputs: args,
+                } if binding == other && inputs.len() == args.len() => {
+                    let equal = inputs
+                        .iter()
+                        .zip(args)
+                        .map(|(x, y)| machine.arena.eq(x, y))
+                        .collect();
+                    machine.arena.and(equal)
+                }
+                _ => machine.arena.falsity(),
+            };
+            let mut facts = both(&faulted, &expected.prefix);
+            facts.push(machine.arena.not(expected.condition));
+            aspects.rejections.push(
+                facts,
+                goal,
+                format!("{}, source: {}", describe(check), describe(expected)),
+            );
+        }
+    } else {
+        faults_are_faults(machine, aspects, source, &faulted, &describe(check));
+    }
 }
 
 /// A path on which the bytecode traps.
@@ -401,7 +447,10 @@ fn faults_are_faults(
 ) {
     let falsity = machine.arena.falsity();
     for check in &source.checks {
-        if matches!(check.failure, Failure::Reject { .. }) {
+        if matches!(
+            check.failure,
+            Failure::Reject { .. } | Failure::NestedCall { .. }
+        ) {
             let mut facts = both(path, &check.prefix);
             facts.push(machine.arena.not(check.condition));
             aspects.rejections.push(
@@ -481,6 +530,9 @@ fn decisive(
     assumptions: &[FormulaId],
     goal: FormulaId,
 ) -> Option<Vec<FormulaId>> {
+    if goal == machine.arena.truth() {
+        return Some(Vec::new());
+    }
     let mut facts = BTreeSet::new();
     let mut pending = assumptions.to_vec();
     while let Some(fact) = pending.pop() {
@@ -488,9 +540,6 @@ fn decisive(
             pending.extend(parts.iter().copied());
         }
         facts.insert(fact);
-    }
-    if goal == machine.arena.truth() {
-        return Some(Vec::new());
     }
     if facts.contains(&goal) {
         // The goal may be a part of one conjunction.
@@ -509,7 +558,10 @@ fn decisive(
             FormulaNode::False => true,
             FormulaNode::Not(inner) => facts.contains(inner),
             _ => false,
-        })?;
+        });
+    let Some(contradiction) = contradiction else {
+        return guarded_premises(machine, assumptions, &facts, goal);
+    };
     let positive = match machine.arena.formula(contradiction) {
         FormulaNode::Not(inner) => *inner,
         _ => contradiction,
@@ -525,6 +577,76 @@ fn decisive(
             })
             .collect(),
     )
+}
+
+/// A path merged under a guard g contains implications such as ¬g ∨ p.
+/// Isolate the clause and the facts refuting all alternatives except
+/// the goal. These are candidate premises only. The kernel checks the
+/// implication and an unsuccessful attempt falls back to the full path.
+fn guarded_premises(
+    machine: &mut Machine<'_>,
+    assumptions: &[FormulaId],
+    facts: &BTreeSet<FormulaId>,
+    goal: FormulaId,
+) -> Option<Vec<FormulaId>> {
+    let select = |machine: &Machine<'_>, parts: &[FormulaId]| {
+        assumptions
+            .iter()
+            .copied()
+            .filter(|fact| {
+                parts
+                    .iter()
+                    .any(|p| fact == p || mentions(machine, *fact, *p))
+            })
+            .collect::<Vec<_>>()
+    };
+    if let FormulaNode::Or(parts) = machine.arena.formula(goal)
+        && let Some(part) = parts.iter().find(|part| facts.contains(part))
+    {
+        return Some(select(machine, &[*part]));
+    }
+    let mut required = Vec::new();
+    // A return join may wrap the same check in two clauses with
+    // complementary guards. Collect the original premises for both.
+    // The kernel must still prove the goal from these premises alone.
+    let mut branches = BTreeMap::<FormulaId, Vec<FormulaId>>::new();
+    for fact in facts {
+        let FormulaNode::Or(parts) = machine.arena.formula(*fact) else {
+            continue;
+        };
+        let guarded = parts.contains(&goal);
+        let mut missing = None;
+        required.clear();
+        required.push(*fact);
+        for part in parts.clone() {
+            if part == goal {
+                continue;
+            }
+            let opposite = machine.arena.not(part);
+            if !facts.contains(&opposite) {
+                if guarded && missing.is_none() {
+                    missing = Some(part);
+                    continue;
+                }
+                required.clear();
+                break;
+            }
+            required.push(opposite);
+        }
+        if !required.is_empty() {
+            if let Some(guard) = missing {
+                let opposite = machine.arena.not(guard);
+                if let Some(other) = branches.get(&opposite) {
+                    required.extend_from_slice(other);
+                    return Some(select(machine, &required));
+                }
+                branches.insert(guard, required.clone());
+            } else {
+                return Some(select(machine, &required));
+            }
+        }
+    }
+    None
 }
 
 /// Whether a conjunction has this part.
@@ -591,21 +713,28 @@ pub(super) fn discharge(
             attempts.push(assumptions);
         }
         attempts.push(goal.assumptions);
-        if !seen.insert((attempts[0].clone(), goal.goal)) {
-            continue;
-        }
         let last = attempts.len() - 1;
         for (attempt, assumptions) in attempts.into_iter().enumerate() {
+            // A proof from a fallback's full path must not be reused as a
+            // proof from a smaller set of assumptions on another path.
+            let key = (assumptions, goal.goal);
+            if seen.contains(&key) {
+                break;
+            }
             let obligation = Obligation {
-                assumptions,
+                assumptions: key.0,
                 goal: goal.goal,
             };
             let verdict = prove(&mut machine.arena, &obligation, limits);
             if let Verdict::Proved(certificate) = &verdict {
+                let obligation = replay_obligation(&mut machine.arena, obligation, certificate);
+                if seen.contains(&(obligation.assumptions.clone(), obligation.goal)) {
+                    break;
+                }
                 proofs.nodes += certificate.nodes();
                 proofs.rendered.push_str(&format!("{certificate:?}\n"));
                 if let Some(lean) = &mut proofs.lean {
-                    let theorem = format!("{name}_{}", seen.len());
+                    let theorem = format!("{name}_{}", seen.len() + 1);
                     let text = kotodama_verify::lean::export(
                         &machine.arena,
                         &theorem,
@@ -615,6 +744,7 @@ pub(super) fn discharge(
                     lean.push_str(&text);
                     lean.push('\n');
                 }
+                seen.insert((obligation.assumptions, obligation.goal));
                 break;
             }
             if attempt == last {

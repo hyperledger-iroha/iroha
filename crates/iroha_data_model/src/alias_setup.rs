@@ -1911,24 +1911,18 @@ mod tests {
         body: FixtureAccountOnboardingPlanBodyV1,
         plan_hash: Hash,
         signature: Signature,
+        authority_public_key: iroha_crypto::PublicKey,
     }
     impl FixtureAccountOnboardingPlanReceiptV1 {
-        // TODO(account-id cutover): the receipt carries
-        // `authority_public_key` after `signature`, bound to `body.authority`
-        // with `AccountId::new(key) == authority` before the signature check
-        // (`specs/account_id_commitment.md` section 6.2), and the shared
-        // vector gains it.
+        // The carried key binds `body.authority` before the signature check
+        // (`specs/account_id_commitment.md` section 6.2).
         fn verify(&self) -> bool {
             self.plan_hash == self.body.canonical_hash()
                 && self
                     .body
                     .authority
-                    .try_signatory()
-                    .is_some_and(|signatory| {
-                        self.signature
-                            .verify(signatory, self.plan_hash.as_ref())
-                            .is_ok()
-                    })
+                    .bind_signer_key(&self.authority_public_key)
+                    .is_ok_and(|key| self.signature.verify(key, self.plan_hash.as_ref()).is_ok())
         }
     }
     #[derive(
@@ -2072,6 +2066,7 @@ mod tests {
             body,
             plan_hash,
             signature,
+            authority_public_key: onboarding_signer.public_key().clone(),
         };
         SharedAccountOnboardingReceiptVector {
             name: "sponsored_account_alias_create".to_owned(),
@@ -2315,6 +2310,17 @@ mod tests {
             hex::encode_upper(onboarding.receipt_json.signature.payload())
         );
         assert!(onboarding.receipt_json.verify());
+        let forged = KeyPair::try_from_seed(vec![0x7f; 32], Algorithm::Ed25519)
+            .expect("derive forged onboarding key");
+        let mut forged_receipt = onboarding.receipt_json.clone();
+        forged_receipt.authority_public_key = forged.public_key().clone();
+        forged_receipt.signature =
+            Signature::try_new(forged.private_key(), forged_receipt.plan_hash.as_ref())
+                .expect("forged receipt signature");
+        assert!(
+            !forged_receipt.verify(),
+            "a carried key that does not bind the authority is refused before its signature"
+        );
         for case in fixture.account_alias_cases {
             let parsed: AccountAliasName = case.input.parse().expect("fixture account alias");
             assert_eq!(parsed.to_string(), case.canonical);

@@ -335,7 +335,7 @@ iroha ledger asset definition register \
 # Mint using alias + account components
 iroha ledger asset mint \
   --definition-alias pkr#bankb.paynet \
-  --account sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV \
+  --account soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ \
   --quantity 500
 
 # Resolve alias to the canonical Base58 id via Torii
