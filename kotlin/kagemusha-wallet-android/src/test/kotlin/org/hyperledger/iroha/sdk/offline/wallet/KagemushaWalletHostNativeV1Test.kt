@@ -372,7 +372,15 @@ class KagemushaWalletHostNativeV1Test {
         val exported = exportedWalletNames(assertNotNull(library, "no $name on java.library.path"))
         for ((retired, current) in RENAMED_WALLET_ENTRIES) {
             assertTrue(current in exported, "$name must export $current")
-            assertTrue(retired !in exported, "$name must not export $retired")
+            assertTrue(exported.none { it == retired || it.startsWith("${retired}__") },
+                "$name must not export $retired or any of its overloads")
+            if (current.startsWith(WALLET_JNI)) {
+                // JNI tries the short name first. Only the reviewed descriptor may resolve.
+                val short = current.substringBefore("__")
+                assertEquals(setOf(current), exported.filterTo(mutableSetOf()) {
+                    it == short || it.startsWith("${short}__")
+                }, "unexpected JNI entry for $short")
+            }
         }
     }
 }
@@ -386,11 +394,11 @@ private val RENAMED_WALLET_ENTRIES = listOf(
     "connect_norito_kagemusha_spartan_begin_account_v1" to "connect_norito_kagemusha_spartan_begin_account_with_account_key_v1",
     "connect_norito_kagemusha_spartan_authorize_account_v1" to "connect_norito_kagemusha_spartan_authorize_account_with_account_key_v1",
     "connect_norito_kagemusha_wallet_enrollment_v1" to "connect_norito_kagemusha_wallet_enrollment_with_account_key_v1",
-    "${WALLET_JNI}KagemushaWalletNativeV1_openBegin" to "${WALLET_JNI}KagemushaWalletNativeV1_openBeginWithAccountKey",
-    "${WALLET_JNI}KagemushaWalletNativeV1_openFinish" to "${WALLET_JNI}KagemushaWalletNativeV1_openFinishWithAccountKey",
-    "${WALLET_JNI}KagemushaWalletNativeV1_enrollment" to "${WALLET_JNI}KagemushaWalletNativeV1_enrollmentWithAccountKey",
-    "${WALLET_JNI}NativeSpartanBridge_beginAccount" to "${WALLET_JNI}NativeSpartanBridge_beginAccountWithAccountKey",
-    "${WALLET_JNI}NativeSpartanBridge_authorizeAccount" to "${WALLET_JNI}NativeSpartanBridge_authorizeAccountWithAccountKey",
+    "${WALLET_JNI}KagemushaWalletNativeV1_openBegin" to "${WALLET_JNI}KagemushaWalletNativeV1_openBeginWithAccountKey__J_3B_3B_3B_3B_3B",
+    "${WALLET_JNI}KagemushaWalletNativeV1_openFinish" to "${WALLET_JNI}KagemushaWalletNativeV1_openFinishWithAccountKey__J_3B_3B",
+    "${WALLET_JNI}KagemushaWalletNativeV1_enrollment" to "${WALLET_JNI}KagemushaWalletNativeV1_enrollmentWithAccountKey__JI_3B_3B_3B_3B_3_3B",
+    "${WALLET_JNI}NativeSpartanBridge_beginAccount" to "${WALLET_JNI}NativeSpartanBridge_beginAccountWithAccountKey__J_3B_3B_3B_3B_3B",
+    "${WALLET_JNI}NativeSpartanBridge_authorizeAccount" to "${WALLET_JNI}NativeSpartanBridge_authorizeAccountWithAccountKey__J_3B_3B",
 )
 
 /**
