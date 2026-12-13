@@ -609,7 +609,7 @@ fn nexus_config_diff_counter_and_event_emitted() {
             lane: LaneId::new(1),
             dataspace: Some(DataSpaceId::new(1)),
             matcher: LaneRoutingMatcher {
-                account: Some("sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV".to_string()),
+                account: Some(iroha_test_samples::ALICE_ID.to_string()),
                 ..LaneRoutingMatcher::default()
             },
         }],

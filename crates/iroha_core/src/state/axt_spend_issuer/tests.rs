@@ -152,7 +152,7 @@ fn fixture() -> Fixture {
             asset_definition_id: asset,
             kind: "transfer".into(),
             from: handle.subject.account.clone(),
-            to: "sorauﾛ1NfｷgﾉﾓﾉBｦKﾌﾘﾒoﾇﾂﾛrG81ﾋjWﾎﾕVncwﾌSｱ3pﾘﾋﾉhUS9Q76".into(),
+            to: iroha_test_samples::BOB_ID.to_string(),
             amount: Some(Quantity::from(5_u64)),
         },
     };
