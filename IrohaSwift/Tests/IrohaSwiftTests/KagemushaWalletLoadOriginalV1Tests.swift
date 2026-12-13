@@ -45,7 +45,7 @@ final class KagemushaWalletLoadOriginalV1Tests: XCTestCase {
   }
   func testPayerRetainsI105KanaAndDoesNotNormalizeOrGrantIdentity() throws {
     // Maintained CanonicalRequestSigner fixture. Other strings remain unvalidated DATA.
-    let canonical = "sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV"
+    let canonical = "soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ"
     for payer in [canonical, "é", "e\u{301}", " payer ", "x\n", "\0"] {
       let input = try KagemushaWalletLoadOriginalInputV1(selection: selection(), payer: payer, receipt: Data([1]), finality: Data([1]))
       XCTAssertEqual(input.payer, Data(payer.utf8))

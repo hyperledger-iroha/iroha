@@ -144,7 +144,7 @@ def complete_previous_fixture(value=None):
     edge.setdefault("slug","taira-edge");edge.setdefault("endpoint",{"hostname":"edge.example"});edge.setdefault("platform",{"os":"linux","architecture":"aarch64"})
     edge.setdefault("service_root","/srv/taira/edge");edge.setdefault("state_root","/var/lib/taira/edge");edge.setdefault("reset_guard","/var/lib/taira/edge/.guard");edge.setdefault("nginx_config","/etc/nginx/taira.conf");edge.setdefault("initial_state",{"kind":"vacant"});edge.setdefault("artifacts",copy.deepcopy(value["validators"][0]["artifacts"]))
     for a in edge["artifacts"]:a.setdefault("remote_path","/srv/taira/edge/releases/"+revision["commit"]+"/bin/iroha")
-    for key in ("faucet_policy","fee_intent","canary_onboarding_request","cleanup","timeouts"):value.setdefault(key,{"synthetic_selected_intent":True})
+    for key in ("faucet_policy","fee_intent","canary_onboarding_request","canary_public_key","cleanup","timeouts"):value.setdefault(key,{"synthetic_selected_intent":True})
     value.setdefault("beacon_bootstrap",{"old_signed_session":"must not enter topology"})
     for key in ("runtime_client_config_sha256","onboarding_token_sha256","validator_client_configs_sha256","artifact_closure_sha256"):value.setdefault(key,"9"*64)
     return value
@@ -152,7 +152,7 @@ def complete_previous_fixture(value=None):
 
 def expected_topology(previous,attempt,nonce):
     # Independent field-list oracle: a predecessor computed pin must never leak through.
-    top=("qualification_scope","previous_genesis_hash","validator_clients","faucet_policy","fee_intent","canary_onboarding_request","cleanup","timeouts")
+    top=("qualification_scope","previous_genesis_hash","validator_clients","faucet_policy","fee_intent","canary_onboarding_request","canary_public_key","cleanup","timeouts")
     out={k:copy.deepcopy(previous[k]) for k in top}
     out.update(schema="iroha.taira.public-reset.topology-intent.v1",deployment_id="taira-"+attempt,authorization_nonce=nonce,revision={k:previous["revision"][k] for k in ("source_root","source_manifest_path")})
     fields=("slug","endpoint","platform","service_root","state_root","reset_guard","initial_state")

@@ -14,7 +14,6 @@
     "burn_page": "polkaswap-exchange-web src/utils/soraNexusAccount.ts at eb6722dc",
     "derived": "retired_id = AccountId::new(derive_non_signing_ed25519_public_key(domain, fields)); new_id = AccountIdBytes::protocol(domain, fields)",
     "hex": "lowercase, no prefix",
-    "key_check": "full: checked as iroha_crypto checks it; structural: only the structural envelope; the key's cryptographic validity is left to the Rust codec",
     "rekey": "new_id = new header | curve byte (0x00 for multisig) | BLAKE2b-384(new header | retired ID bytes after the header), after the retired decoder validates the controller; new header 0x04 for single key, 0x0C for multisig",
     "retired_decoder": "AccountAddress::from_i105_for_discriminant(literal, Some(753)), the canonical-spelling check and AccountAddress::to_account_id, as the claim path parses sora_nexus_claim_recipient today"
   },
@@ -394,7 +393,6 @@
         "key_len": 32,
         "kind": "single"
       },
-      "key_check": "full",
       "new_i105": {
         "sora": "soraQﾌSﾚtｺ4ﾈﾎｹｦﾗｸﾋﾓQLWNa8ﾜﾜcUcXﾙﾈyzEｱｺﾘdﾁNﾈYcﾑﾄAﾆLｾｽfﾒｹ3joヰ2sNy5C52HK",
         "test": "testQﾌSﾚtｺ4ﾈﾎｹｦﾗｸﾋﾓQLWNa8ﾜﾜcUcXﾙﾈyzEｱｺﾘdﾁNﾈYcﾑﾄAﾆLｾｽfﾒｹ3joヰ2sNy5C52HK"
@@ -419,7 +417,6 @@
         "key_len": 32,
         "kind": "single"
       },
-      "key_check": "full",
       "new_i105": {
         "sora": "soraQﾌbﾏUｴﾙNﾆcNｶ3a4ヱ7ｺuｳMpRﾃBﾑﾈｼｻGxｵﾄEG9pXi7ﾂﾓｱｸUUﾙJﾛKyFﾛヰjWKNﾋ8N74X8",
         "test": "testQﾌbﾏUｴﾙNﾆcNｶ3a4ヱ7ｺuｳMpRﾃBﾑﾈｼｻGxｵﾄEG9pXi7ﾂﾓｱｸUUﾙJﾛKyFﾛヰjWKNﾋ8N74X8"
@@ -447,7 +444,6 @@
         "threshold": 3,
         "version": 1
       },
-      "key_check": "full",
       "new_i105": {
         "sora": "soraｶpﾕKTﾚvｽ5GPpﾕoBsﾗdﾐﾙｾLﾙﾓSYkﾀT8xﾇｱBPｹxﾆc8ｱxﾌﾛpH5ﾈｾjｲWgﾉｷﾇLC3E2B9NB",
         "test": "testｶpﾕKTﾚvｽ5GPpﾕoBsﾗdﾐﾙｾLﾙﾓSYkﾀT8xﾇｱBPｹxﾆc8ｱxﾌﾛpH5ﾈｾjｲWgﾉｷﾇLC3E2B9NB"
@@ -475,7 +471,6 @@
         "threshold": 2,
         "version": 1
       },
-      "key_check": "full",
       "new_i105": {
         "sora": "soraｶoﾐｻxﾖqﾚｻqﾙVﾃCZgﾊeX65DヱHSe4eqVﾃvNｺﾘｾﾏovﾛｴogヱBﾑｲLiFbﾚﾎﾈｲAﾋｹ7N5QGH5",
         "test": "testｶoﾐｻxﾖqﾚｻqﾙVﾃCZgﾊeX65DヱHSe4eqVﾃvNｺﾘｾﾏovﾛｴogヱBﾑｲLiFbﾚﾎﾈｲAﾋｹ7N5QGH5"
@@ -503,7 +498,6 @@
         "threshold": 3,
         "version": 1
       },
-      "key_check": "full",
       "new_i105": {
         "sora": "soraｶpnbﾀt9xｼbnﾒQｳﾊｦWup4ﾄFﾑﾄｲﾖｷヱJmﾏﾑySﾒX7ﾌQ2suｲSﾋﾘﾕVmyryｽJﾘbｸｷﾊWLMRBA",
         "test": "testｶpnbﾀt9xｼbnﾒQｳﾊｦWup4ﾄFﾑﾄｲﾖｷヱJmﾏﾑySﾒX7ﾌQ2suｲSﾋﾘﾕVmyryｽJﾘbｸｷﾊWLMRBA"
@@ -527,7 +521,6 @@
         "key_len": 32,
         "kind": "single"
       },
-      "key_check": "full",
       "new_i105": {
         "sora": "soraQﾏｾﾛeﾓX1tYｳGQｺﾓCｦPﾗﾏ5ﾑﾂTgVﾊ6HzCvﾍﾋｳu1cVgﾛBKsnCiTﾍrehXｺLFTwﾚY61YBW",
         "test": "testQﾏｾﾛeﾓX1tYｳGQｺﾓCｦPﾗﾏ5ﾑﾂTgVﾊ6HzCvﾍﾋｳu1cVgﾛBKsnCiTﾍrehXｺLFTwﾚY61YBW"
@@ -552,7 +545,6 @@
         "key_len": 33,
         "kind": "single"
       },
-      "key_check": "full",
       "new_i105": {
         "sora": "soraQｷovmｱｾﾋｿﾐqｱHﾌvﾎﾆ6BaSSrAｺｽJvﾅﾎxPLｲﾈ9kUGｶMﾋｱﾊFﾊｦRhMzﾇ2bﾓﾕqﾑヱUXA46Y",
         "test": "testQｷovmｱｾﾋｿﾐqｱHﾌvﾎﾆ6BaSSrAｺｽJvﾅﾎxPLｲﾈ9kUGｶMﾋｱﾊFﾊｦRhMzﾇ2bﾓﾕqﾑヱUXA46Y"
@@ -577,7 +569,6 @@
         "key_len": 48,
         "kind": "single"
       },
-      "key_check": "structural",
       "new_i105": {
         "sora": "soraQｱﾆHｳkｻKcﾖｸ7EhP8i7hﾃｳAﾛRﾔnwrjｽ5ｺﾀTXﾋｻoﾌｲﾑﾄVLxﾌMﾀPsVpxﾊs5E4ﾀ1HA6TQ",
         "test": "testQｱﾆHｳkｻKcﾖｸ7EhP8i7hﾃｳAﾛRﾔnwrjｽ5ｺﾀTXﾋｻoﾌｲﾑﾄVLxﾌMﾀPsVpxﾊs5E4ﾀ1HA6TQ"
@@ -602,7 +593,6 @@
         "key_len": 96,
         "kind": "single"
       },
-      "key_check": "structural",
       "new_i105": {
         "sora": "soraQﾐNQｸﾉorｷｽヱﾛﾋeﾋSｾYBxﾈDHｺﾈgﾎmQﾉjR1ﾌﾌqkﾗFbXｼﾛﾓvｦｱtﾂRaWﾅｴﾕﾋﾚ4JASPEEJ",
         "test": "testQﾐNQｸﾉorｷｽヱﾛﾋeﾋSｾYBxﾈDHｺﾈgﾎmQﾉjR1ﾌﾌqkﾗFbXｼﾛﾓvｦｱtﾂRaWﾅｴﾕﾋﾚ4JASPEEJ"
@@ -627,7 +617,6 @@
         "key_len": 1952,
         "kind": "single"
       },
-      "key_check": "full",
       "new_i105": {
         "sora": "soraQｺﾘﾄ7ｷﾘyQJGﾆKxcNﾑPqLｿｺ51tQ6ｼﾄXﾊwFﾃｹﾍﾒﾈｵﾇzfﾓBjJX29ﾆBﾉｲLfuYuxKFAVTS",
         "test": "testQｺﾘﾄ7ｷﾘyQJGﾆKxcNﾑPqLｿｺ51tQ6ｼﾄXﾊwFﾃｹﾍﾒﾈｵﾇzfﾓBjJX29ﾆBﾉｲLfuYuxKFAVTS"
@@ -651,7 +640,6 @@
         "key_len": 64,
         "kind": "single"
       },
-      "key_check": "structural",
       "new_i105": {
         "sora": "soraR6ﾋｦjVrCｱSVpﾘxNy1FYubjﾍpvkxk18ToﾌｿﾁNUｶwｸkkﾌｿｲｼdﾕｴﾀﾉ4LQﾁﾙｼｴaPGWR97",
         "test": "testR6ﾋｦjVrCｱSVpﾘxNy1FYubjﾍpvkxk18ToﾌｿﾁNUｶwｸkkﾌｿｲｼdﾕｴﾀﾉ4LQﾁﾙｼｴaPGWR97"
@@ -676,7 +664,6 @@
         "key_len": 64,
         "kind": "single"
       },
-      "key_check": "structural",
       "new_i105": {
         "sora": "soraR93ﾛMYﾒKrfuﾑAYZﾗﾁEPﾛｿﾜﾛﾇEiｵｸhU7fuﾎﾓ5wsｾｱuｦﾛﾓKﾓqﾉeﾗ2yｺﾜ5ﾋesヱSU48JJ",
         "test": "testR93ﾛMYﾒKrfuﾑAYZﾗﾁEPﾛｿﾜﾛﾇEiｵｸhU7fuﾎﾓ5wsｾｱuｦﾛﾓKﾓqﾉeﾗ2yｺﾜ5ﾋesヱSU48JJ"
@@ -701,7 +688,6 @@
         "key_len": 64,
         "kind": "single"
       },
-      "key_check": "structural",
       "new_i105": {
         "sora": "soraRBiﾄXﾔﾙﾑaWYaﾐﾑｼkｿfLM6QYpﾎﾉﾉjD7ﾃrﾃAｺﾍﾛfﾆｸfｻｽｺｼFﾋtYfﾔVﾋｳiﾀﾐbWCM1VL1",
         "test": "testRBiﾄXﾔﾙﾑaWYaﾐﾑｼkｿfLM6QYpﾎﾉﾉjD7ﾃrﾃAｺﾍﾛfﾆｸfｻｽｺｼFﾋtYfﾔVﾋｳiﾀﾐbWCM1VL1"
@@ -726,7 +712,6 @@
         "key_len": 128,
         "kind": "single"
       },
-      "key_check": "structural",
       "new_i105": {
         "sora": "soraRFﾄﾆﾔpﾖLｿｸｼfｳﾕﾘﾛﾏヱﾜｦB21ﾑﾎﾃﾓｼqybｱfYNｹzﾇhNeﾍKQwUｹ8HｽｲﾔﾀﾈC5ｺPD552U73",
         "test": "testRFﾄﾆﾔpﾖLｿｸｼfｳﾕﾘﾛﾏヱﾜｦB21ﾑﾎﾃﾓｼqybｱfYNｹzﾇhNeﾍKQwUｹ8HｽｲﾔﾀﾈC5ｺPD552U73"
@@ -750,7 +735,6 @@
         "key_len": 128,
         "kind": "single"
       },
-      "key_check": "structural",
       "new_i105": {
         "sora": "soraRGxf8AﾙｲｸﾔTEonRﾍｷfL5spckoaMﾗﾏwｲ6ｶﾅﾎCｺkﾍｽﾛﾔヰj1ﾈ7GuﾖdｶR6Zk6MﾊYRRDXD",
         "test": "testRGxf8AﾙｲｸﾔTEonRﾍｷfL5spckoaMﾗﾏwｲ6ｶﾅﾎCｺkﾍｽﾛﾔヰj1ﾈ7GuﾖdｶR6Zk6MﾊYRRDXD"
@@ -774,7 +758,6 @@
         "key_len": 83,
         "kind": "single"
       },
-      "key_check": "structural",
       "new_i105": {
         "sora": "soraRKrｸBﾛvxﾗRTEoｱﾅvNYZuﾎdｱｾﾃﾛｻｽWｽﾒ8ヱ4QｷyｳﾍｻｿﾐYｽｽdBｴMcDﾑﾑｴYWﾙ1ｾXEJNM6",
         "test": "testRKrｸBﾛvxﾗRTEoｱﾅvNYZuﾎdｱｾﾃﾛｻｽWｽﾒ8ヱ4QｷyｳﾍｻｿﾐYｽｽdBｴMcDﾑﾑｴYWﾙ1ｾXEJNM6"
@@ -802,7 +785,6 @@
         "threshold": 2,
         "version": 1
       },
-      "key_check": "full",
       "new_i105": {
         "sora": "soraｶpAb4MﾆKﾜﾙnﾍwﾋMﾀﾀgﾉo3ｼﾔﾄuｴ81ｹｶEｵﾊﾎｲヰ7mFxｹ1ｸqｿﾊﾒuJﾙnDfnyﾃﾌﾃSXGB4HM",
         "test": "testｶpAb4MﾆKﾜﾙnﾍwﾋMﾀﾀgﾉo3ｼﾔﾄuｴ81ｹｶEｵﾊﾎｲヰ7mFxｹ1ｸqｿﾊﾒuJﾙnDfnyﾃﾌﾃSXGB4HM"
@@ -830,7 +812,6 @@
         "threshold": 3,
         "version": 1
       },
-      "key_check": "full",
       "new_i105": {
         "sora": "soraｶqﾂ5cｲNrﾙﾐﾖｱﾔsZnLCqMｽﾋoH9ﾃ4D6ｻvﾊﾗoﾊkoXF4odﾚﾄﾍUｱﾙｷPRUvﾚﾄｽｽmｶDPUD7D",
         "test": "testｶqﾂ5cｲNrﾙﾐﾖｱﾔsZnLCqMｽﾋoH9ﾃ4D6ｻvﾊﾗoﾊkoXF4odﾚﾄﾍUｱﾙｷPRUvﾚﾄｽｽmｶDPUD7D"
@@ -858,7 +839,6 @@
         "threshold": 2,
         "version": 1
       },
-      "key_check": "full",
       "new_i105": {
         "sora": "soraｶpﾕ9ﾃﾗﾊZKﾐJuﾈ6Spaw9J7ﾔﾂｹ57kﾜ1ﾓﾙpRﾆvfZﾎjﾏcJ7ヰkヱﾀL9ｷt5ﾚ8VZﾁUﾂKPVMRQ",
         "test": "testｶpﾕ9ﾃﾗﾊZKﾐJuﾈ6Spaw9J7ﾔﾂｹ57kﾜ1ﾓﾙpRﾆvfZﾎjﾏcJ7ヰkヱﾀL9ｷt5ﾚ8VZﾁUﾂKPVMRQ"
@@ -896,7 +876,6 @@
         "threshold": 11,
         "version": 1
       },
-      "key_check": "structural",
       "new_i105": {
         "sora": "soraｶqYﾕhｷuｻﾗJﾉｱﾚｾJﾐjK5WﾕMstsMwｳﾘﾉEﾁcefﾘaﾄｱ6CJjｾｷﾁTDｱﾆﾜｼｻﾖｼtQK6CSGRYN",
         "test": "testｶqYﾕhｷuｻﾗJﾉｱﾚｾJﾐjK5WﾕMstsMwｳﾘﾉEﾁcefﾘaﾄｱ6CJjｾｷﾁTDｱﾆﾜｼｻﾖｼtQK6CSGRYN"
@@ -923,7 +902,6 @@
         "threshold": 256,
         "version": 1
       },
-      "key_check": "full",
       "new_i105": {
         "sora": "soraｶqfﾈﾀ9ﾃﾎｾxFyEhfjｱWヱQﾅﾘ1Jmｱﾕﾌﾆqi9RGxr7mA4ｴ89ｵﾍﾄｷｼﾒvPｻSﾄﾆﾈyｱCJJR4F1",
         "test": "testｶqfﾈﾀ9ﾃﾎｾxFyEhfjｱWヱQﾅﾘ1Jmｱﾕﾌﾆqi9RGxr7mA4ｴ89ｵﾍﾄｷｼﾒvPｻSﾄﾆﾈyｱCJJR4F1"
@@ -948,7 +926,6 @@
         "key_len": 32,
         "kind": "single"
       },
-      "key_check": "full",
       "new_i105": {
         "sora": "soraQｺK1ｽevヰhﾄヰKｱCﾀpFﾊsｾW3mヱSPJﾚqｦﾖｾB2ﾉｿWeﾔﾊhpﾒfQqﾓｷScｺｽｶdﾜﾖｽﾇﾂYQFBX1",
         "test": "testQｺK1ｽevヰhﾄヰKｱCﾀpFﾊsｾW3mヱSPJﾚqｦﾖｾB2ﾉｿWeﾔﾊhpﾒfQqﾓｷScｺｽｶdﾜﾖｽﾇﾂYQFBX1"
@@ -974,7 +951,6 @@
         "key_len": 33,
         "kind": "single"
       },
-      "key_check": "full",
       "new_i105": {
         "sora": "soraQﾒﾄkﾖsﾑvmｦｾC8ﾓﾕfｵ13CｷAﾏEJeﾕvN2rｹ6rjyﾀﾆヰfｴQｱJﾌ3RVVｹVejsHﾜaN9W1NXUV",
         "test": "testQﾒﾄkﾖsﾑvmｦｾC8ﾓﾕfｵ13CｷAﾏEJeﾕvN2rｹ6rjyﾀﾆヰfｴQｱJﾌ3RVVｹVejsHﾜaN9W1NXUV"
@@ -1000,7 +976,6 @@
         "key_len": 1952,
         "kind": "single"
       },
-      "key_check": "full",
       "new_i105": {
         "sora": "soraQﾃeﾂ1ivｳ6ｿnnDPｲnｷzGﾎﾌｾYﾋSｶfﾄTWﾁjヱｽｹKﾕpZ9jaNﾗﾄfﾋﾃﾔJﾗaﾀzVEbヰCAME7PF",
         "test": "testQﾃeﾂ1ivｳ6ｿnnDPｲnｷzGﾎﾌｾYﾋSｶfﾄTWﾁjヱｽｹKﾕpZ9jaNﾗﾄfﾋﾃﾔJﾗaﾀzVEbヰCAME7PF"
@@ -1025,7 +1000,6 @@
         "key_len": 2592,
         "kind": "single"
       },
-      "key_check": "full",
       "new_i105": {
         "sora": "soraRNxﾆnﾐﾅ7CﾗｼﾋﾜnｼNubﾐFvﾙRBｴ3ﾎﾚﾖcFﾌVﾒｵx6ﾒｺ1JｱjﾎﾂﾖﾚﾊCﾉ2ﾌiQﾑ2ﾘjbTW9PU5",
         "test": "testRNxﾆnﾐﾅ7CﾗｼﾋﾜnｼNubﾐFvﾙRBｴ3ﾎﾚﾖcFﾌVﾒｵx6ﾒｺ1JｱjﾎﾂﾖﾚﾊCﾉ2ﾌiQﾑ2ﾘjbTW9PU5"
@@ -1053,7 +1027,6 @@
         "threshold": 2,
         "version": 1
       },
-      "key_check": "full",
       "new_i105": {
         "sora": "soraｶqQｺmJﾊVｼｸﾒxPwﾎmceｴｼ43ｹ1gWﾚdﾄXｦjｾizﾚﾉ2jﾀMzNFPﾓﾂBﾆkｶTXUseAUヱ694ABA",
         "test": "testｶqQｺmJﾊVｼｸﾒxPwﾎmceｴｼ43ｹ1gWﾚdﾄXｦjｾizﾚﾉ2jﾀMzNFPﾓﾂBﾆkｶTXUseAUヱ694ABA"
@@ -1082,7 +1055,6 @@
         "threshold": 2,
         "version": 1
       },
-      "key_check": "full",
       "new_i105": {
         "sora": "soraｶoﾄxzﾜﾏ8eMﾑdﾉmgZ1ﾍ2s6xｲﾅLﾇｵﾎDｱQﾍﾓﾈｱwfﾍｷ6CﾂyYﾙｼ5DﾚsPGｱｻｵawｼｺK5QHNN",
         "test": "testｶoﾄxzﾜﾏ8eMﾑdﾉmgZ1ﾍ2s6xｲﾅLﾇｵﾎDｱQﾍﾓﾈｱwfﾍｷ6CﾂyYﾙｼ5DﾚsPGｱｻｵawｼｺK5QHNN"
@@ -1113,7 +1085,6 @@
         "threshold": 3,
         "version": 1
       },
-      "key_check": "full",
       "new_i105": {
         "sora": "soraｶoﾌdEjﾙPBDMﾋﾈ4ﾏｦﾓaｦJｸﾙﾂ7gNﾄﾂﾖUﾈ9NzarkﾆﾖogｲfｻﾓrsﾙqMｼﾁヱｶfｺｴKAWUWX2Y",
         "test": "testｶoﾌdEjﾙPBDMﾋﾈ4ﾏｦﾓaｦJｸﾙﾂ7gNﾄﾂﾖUﾈ9NzarkﾆﾖogｲfｻﾓrsﾙqMｼﾁヱｶfｺｴKAWUWX2Y"
@@ -1138,7 +1109,6 @@
         "key_len": 255,
         "kind": "single"
       },
-      "key_check": "structural",
       "new_i105": {
         "sora": "soraRLUdiDyｳｦﾄﾖ8ﾖヱﾋjaｲｾPｺCaH89Q7ﾁG7tﾑﾈﾓｿVｵ9mSﾕﾐﾌV7ヱHｺﾐﾑｺﾕWﾗcJﾆﾇ15T714",
         "test": "testRLUdiDyｳｦﾄﾖ8ﾖヱﾋjaｲｾPｺCaH89Q7ﾁG7tﾑﾈﾓｿVｵ9mSﾕﾐﾌV7ヱHｺﾐﾑｺﾕWﾗcJﾆﾇ15T714"
@@ -1163,7 +1133,6 @@
         "key_len": 256,
         "kind": "single"
       },
-      "key_check": "structural",
       "new_i105": {
         "sora": "soraRJﾂﾄWﾘﾅZ11ﾚﾃj6pｱﾜZｼFsNUfﾊdﾖmﾉﾇﾀiｹﾘｾ6ヰR88ﾄ8ｿLｱDPｸiﾇKvSKeZﾗGﾖH5FVQ8",
         "test": "testRJﾂﾄWﾘﾅZ11ﾚﾃj6pｱﾜZｼFsNUfﾊdﾖmﾉﾇﾀiｹﾘｾ6ヰR88ﾄ8ｿLｱDPｸiﾇKvSKeZﾗGﾖH5FVQ8"

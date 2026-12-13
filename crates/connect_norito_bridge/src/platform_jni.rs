@@ -29,6 +29,7 @@ pub(crate) fn with_java_env<'local, T: Default>(
 mod account_address;
 mod committed_transaction_inclusion;
 mod confidential_prover;
+mod connect_mlkem;
 mod detached_transaction;
 mod fi_checkpoint_advance;
 mod fi_checkpoint_selection;

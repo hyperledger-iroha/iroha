@@ -543,16 +543,18 @@ mod runtime_startup_tests {
         }
     }
 
-    #[cfg(unix)]
     #[test]
     fn strict_startup_retains_original_signers_and_exclusive_store_custody() {
         let state = state();
         let directory = tempfile::tempdir().expect("temporary Kura root");
+        // Match the spelling supplied to the native store, including the
+        // verbatim drive prefix returned by Windows canonicalization.
+        let kura_root = directory.path().canonicalize().expect("resolve Kura root");
         let (availability, phase) = signers();
         let open = || {
             PrivateSettlementToriiRuntimeV1::open(
                 &state,
-                directory.path(),
+                &kura_root,
                 false,
                 Some(availability.clone()),
                 Some(phase.clone()),
@@ -581,7 +583,6 @@ mod runtime_startup_tests {
         assert!(reopened.store().is_ok());
     }
 
-    #[cfg(unix)]
     #[test]
     fn strict_startup_rejects_invalid_durable_store_root() {
         let state = state();
@@ -2073,8 +2074,7 @@ fn validate_phase_manifest_policy_at_view(
                 deadline,
             )
             .is_err()
-        || iroha_data_model::privacy::validate_private_settlement_sponsor_v1(&manifest.sponsor)
-            .is_err()
+        || manifest.validate_sponsor().is_err()
     {
         return Err(error_response(
             StatusCode::BAD_REQUEST,
@@ -2287,7 +2287,7 @@ pub async fn handler_availability_share(
     let Ok(signer) = runtime.availability_signer() else {
         return private_settlement_unavailable();
     };
-    if authenticated.account != request.material.manifest.sponsor {
+    if &authenticated.account != request.material.manifest.sponsor() {
         return error_response(StatusCode::FORBIDDEN, "private_settlement_sponsor_required");
     }
     // A node outside the named committee can never sign; refuse it before
@@ -2413,7 +2413,7 @@ pub async fn handler_prepare_vote(
         Ok(height) => height,
         Err(response) => return response,
     };
-    if authenticated.account != request.manifest.sponsor {
+    if &authenticated.account != request.manifest.sponsor() {
         return error_response(StatusCode::FORBIDDEN, "private_settlement_sponsor_required");
     }
     if let Err(response) = validate_phase_request_blocking_v1(
@@ -2491,7 +2491,7 @@ pub async fn handler_commit_vote(
         Ok(height) => height,
         Err(response) => return response,
     };
-    if authenticated.account != request.barrier.manifest.sponsor {
+    if &authenticated.account != request.barrier.manifest.sponsor() {
         return error_response(StatusCode::FORBIDDEN, "private_settlement_sponsor_required");
     }
     if request.barrier.validate_shape().is_err() {
@@ -2572,7 +2572,7 @@ pub async fn handler_phase_certificate(
         Ok(height) => height,
         Err(response) => return response,
     };
-    if authenticated.account != request.manifest.sponsor {
+    if &authenticated.account != request.manifest.sponsor() {
         return error_response(StatusCode::FORBIDDEN, "private_settlement_sponsor_required");
     }
     let phase = request.certificate.body.phase;
@@ -2732,7 +2732,7 @@ pub async fn handler_leg_upload(
     let Ok(signer) = runtime.availability_signer() else {
         return private_settlement_unavailable();
     };
-    if authenticated.account != request.manifest.sponsor {
+    if &authenticated.account != request.manifest.sponsor() {
         return error_response(StatusCode::FORBIDDEN, "private_settlement_sponsor_required");
     }
     // Promotion needs this node's own provisional copy, which exists only if
@@ -3346,7 +3346,7 @@ pub async fn handler_bundle_submit(
             let reserved =
                 iroha_data_model::nexus::private_settlement_required_continuation_bytes_v1(
                     &transaction,
-                    &register.barrier,
+                    register,
                 )
                 .map_err(|_| invalid())?;
             if reserved > config.max_carrier_bytes {
@@ -3364,13 +3364,12 @@ pub async fn handler_bundle_submit(
     let carrier_within_bound =
         private_settlement_carrier_within_frame_bound_v1(&transaction, max_carrier_bytes)
             .map_err(|_| invalid())?;
-    if authenticated.account != manifest.sponsor
-        || transaction.authority() != &manifest.sponsor
+    if &authenticated.account != manifest.sponsor()
+        || transaction.authority() != manifest.sponsor()
         || transaction.fee_payment_intent() != &manifest.public_fee_intent
         || transaction.signature_count()
             > iroha_data_model::privacy::PRIVATE_SETTLEMENT_MAX_CARRIER_SIGNERS_V1
-        || iroha_data_model::privacy::validate_private_settlement_sponsor_v1(&manifest.sponsor)
-            .is_err()
+        || manifest.validate_sponsor().is_err()
         || manifest.network_id != app.state.network_id
         || !carrier.is_structurally_admissible(height, max_participants)
         || !carrier_within_bound
@@ -3680,20 +3679,21 @@ mod tests {
 
     fn abort_carrier_manifest_fixture() -> AtomicPrivateSettlementV1 {
         let sponsor = KeyPair::from_seed(vec![0xD4; 32], Algorithm::Ed25519);
-        let mut manifest = AtomicPrivateSettlementV1 {
-            version: AtomicPrivateSettlementV1::VERSION,
-            network_id: NetworkId::from_genesis_hash(
-                HashOf::<BlockHeader>::from_untyped_unchecked(Hash::new(b"carrier bound network")),
-            ),
-            bundle_id: Hash::new(b"carrier bound bundle"),
-            authority_context_height: 10,
-            expiry_height: 20,
-            sponsor: AccountId::new(sponsor.public_key().clone()),
-            public_fee_intent: FeePaymentIntent::authority(Vec::new(), None),
-            fee_intent_digest: Hash::new(b"carrier bound fee intent"),
-            reimbursement_terms_commitment: Hash::new(b"carrier bound reimbursement"),
-            reimbursement_leg_ordinal: 0,
-            legs: (0_u8..2)
+        let mut manifest = AtomicPrivateSettlementV1::new(
+            AtomicPrivateSettlementV1::VERSION,
+            NetworkId::from_genesis_hash(HashOf::<BlockHeader>::from_untyped_unchecked(Hash::new(
+                b"carrier bound network",
+            ))),
+            Hash::new(b"carrier bound bundle"),
+            10,
+            20,
+            AccountId::new(sponsor.public_key().clone()),
+            None,
+            FeePaymentIntent::authority(Vec::new(), None),
+            Hash::new(b"carrier bound fee intent"),
+            Hash::new(b"carrier bound reimbursement"),
+            0,
+            (0_u8..2)
                 .map(|ordinal| PrivateSettlementLegCommitmentV1 {
                     ordinal,
                     route: PrivateSettlementRouteV1 {
@@ -3709,7 +3709,7 @@ mod tests {
                     delta_digest: Hash::new([ordinal, 0x66]),
                 })
                 .collect(),
-        };
+        );
         manifest.fee_intent_digest = manifest
             .computed_fee_intent_digest()
             .expect("fixture fee intent hashes");
@@ -3732,8 +3732,8 @@ mod tests {
         let sponsor = KeyPair::from_seed(vec![0xD4; 32], Algorithm::Ed25519);
         let manifest = abort_carrier_manifest_fixture();
         assert_eq!(
-            manifest.sponsor,
-            AccountId::new(sponsor.public_key().clone())
+            manifest.sponsor(),
+            &AccountId::new(sponsor.public_key().clone())
         );
         assert_ne!(
             manifest.network_id,
@@ -3742,7 +3742,7 @@ mod tests {
         );
         let carrier = iroha_data_model::transaction::TransactionBuilder::new(
             *app.state.network_id_ref(),
-            manifest.sponsor.clone(),
+            manifest.sponsor().clone(),
             manifest.public_fee_intent.clone(),
         )
         .with_instructions([AbortAtomicPrivateSettlementV1::new(
@@ -4971,7 +4971,7 @@ mod tests {
         };
         let sponsor_key = KeyPair::from_seed(vec![0xD5; 32], Algorithm::Ed25519);
         let sponsor = AccountId::new(sponsor_key.public_key().clone());
-        assert_eq!(certified.sponsor, sponsor, "the fixture's sponsor");
+        assert_eq!(certified.sponsor(), &sponsor, "the fixture's sponsor");
         let stranger_key = KeyPair::from_seed(vec![0xD6; 32], Algorithm::Ed25519);
         let stranger = AccountId::new(stranger_key.public_key().clone());
         let leg = &certified.legs[0];

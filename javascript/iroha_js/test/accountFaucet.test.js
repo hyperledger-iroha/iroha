@@ -29,10 +29,12 @@ const ACCOUNT = AccountAddress.fromAccount({
   publicKey: ed25519.getPublicKey(new Uint8Array(32).fill(0x41)),
   algorithm: "ed25519",
 }).toI105(PREFIX);
+const FAUCET_KEY = ed25519.getPublicKey(new Uint8Array(32).fill(0x42));
 const FAUCET = AccountAddress.fromAccount({
-  publicKey: ed25519.getPublicKey(new Uint8Array(32).fill(0x42)),
+  publicKey: FAUCET_KEY,
   algorithm: "ed25519",
 }).toI105(PREFIX);
+const FAUCET_PUBLIC_KEY = `ed0120${Buffer.from(FAUCET_KEY).toString("hex").toUpperCase()}`;
 const XOR = "6TEAJqbb8oEPmLncoNiMRbLEK6tw";
 const ANCHOR_HASH = "a1".repeat(31) + "a3";
 
@@ -93,11 +95,13 @@ baseTest("faucet challenge and digest match the pinned Rust wallet vectors", asy
     networkId: NetworkId.fromBytes(
       Buffer.from("32c903e5b3497e34c2b844ebfe8a39c19e6cf8f95d44c1ffb8ba9dcb42f91149", "hex"),
     ),
-    accountId: "sorau\uff9b1N\uff72\uff98\uff73dPBe\uff7cRo\uff78Q2\uff94g\uff7cQqe\uff76\uff8d\uff7d\uff81hRW2\uff7a\uff7fZ9\uff95\uff66U\uff85RX5NJYH53",
+    accountId: "soraQｹPﾁEﾁGﾁojﾖEzｲnNﾚqYnR5ﾘ1ﾘWVｺ4ヰkｶｲﾙﾎﾁWdｷﾕaﾇﾂZHｿｿｵbﾎaspﾓヰhaﾑdGV6P6E",
     anchorHeight: 68,
     anchorBlockHashHex: "d5c0016a6345e8ea379da42aab1fdc16ba82756e19e0b63c48c14735e8caf7ef",
   });
-  assert.equal(challenge.toString("hex"), "21e547302359214b28f0d1e0b04b6aeaf62a0e597dbad018d93ab0ce6af81a05");
+  assert.equal(challenge.toString("hex"), "80603da6114ee01dff74c3de95772f073572181f4deb35f805b57db7fad61406");
+  const nonceDigest = await faucetPowDigest(challenge, "00000000000000bb", { N: 16, r: 1, p: 1 });
+  assert.equal(nonceDigest.toString("hex"), "00e5339151af5a282bb74665a3871fd92ab23d1f5aed2dd84c415454d93ce3e6");
   // Salted challenge plus scrypt(nonce = u64 BE 1, N = 16, r = 1, p = 1) digest vector.
   const salted = faucetPowChallenge({
     networkId: NetworkId.parse("hash:77FB29D14745ADCCFDC14350E1A6FE6A10265798CC936A1DAFA7D2552AC3B9F7#EBDD"),
@@ -165,6 +169,7 @@ test("claimFaucet refetches stale puzzles and never submits an unauthenticated e
           network_id: NETWORK_ID.toString(),
           network_prefix: PREFIX,
           authority: FAUCET,
+          authority_public_key: FAUCET_PUBLIC_KEY,
           asset_definition_id: XOR,
           amount: "25000",
         });
@@ -232,6 +237,7 @@ test("claimFaucet rejects a policy for another network and a non-canonical accou
           network_id: NetworkId.fromBytes(Buffer.alloc(32, 0x55)).toString(),
           network_prefix: PREFIX,
           authority: FAUCET,
+          authority_public_key: FAUCET_PUBLIC_KEY,
           asset_definition_id: XOR,
           amount: "1",
         }),
@@ -246,4 +252,37 @@ test("claimFaucet rejects a policy for another network and a non-canonical accou
     claimFaucet(torii, { accountId: ` ${ACCOUNT}`, networkId: NETWORK_ID }),
     /canonical I105/u,
   );
+});
+
+baseTest("claimFaucet requires the faucet authority key before any puzzle", async () => {
+  const calls = [];
+  const torii = new ToriiClient("https://taira.example", {
+    fetchImpl: async (url) => {
+      calls.push(new URL(url).pathname);
+      return new Response(
+        JSON.stringify({
+          schema_version: 1,
+          network_id: NETWORK_ID.toString(),
+          network_prefix: PREFIX,
+          authority: FAUCET,
+          asset_definition_id: XOR,
+          amount: "1",
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    },
+  });
+  await assert.rejects(
+    claimFaucet(torii, { accountId: ACCOUNT, networkId: NETWORK_ID }),
+    /faucet policy authority public key is required/u,
+  );
+  await assert.rejects(
+    claimFaucet(
+      torii,
+      { accountId: ACCOUNT, networkId: NETWORK_ID },
+      { policy: { authority: FAUCET, assetDefinitionId: XOR, amount: "1" } },
+    ),
+    /faucet policy authority public key is required/u,
+  );
+  assert.deepEqual(calls, ["/v1/accounts/faucet/policy", "/v1/accounts/faucet/policy"]);
 });

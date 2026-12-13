@@ -5,11 +5,7 @@ import org.hyperledger.iroha.sdk.crypto.Blake2b
 
 // Account ID commitments (specs/account_id_commitment.md): every account ID is the fixed
 // 50 bytes `header · curve_id · BLAKE2b-384(preimage)` with personalization `iroha:acct:id:v1`.
-//
-// TODO(account-id cutover): nothing in the SDK uses these types yet. `AccountAddress` still
-// encodes the embedded-controller layout, with its greedy numeric sentinel and no resource bound;
-// the coordinated cutover (native bridge ABI 34) moves account IDs to [AccountIdBytes] and folds
-// this file's section 2.4 text decoder into the single SDK codec.
+// `AccountAddress` wraps [AccountIdBytes], and [AccountIdCodec] writes and reads its Norito form.
 
 private const val HEADER_SINGLE_KEY = 0x04
 private const val HEADER_MULTISIG = 0x0C

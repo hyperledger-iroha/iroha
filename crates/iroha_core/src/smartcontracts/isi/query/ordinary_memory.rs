@@ -1078,6 +1078,7 @@ define_singular_source_admission! {
     FindExecutorDataModel: ProvenBounded,
     FindParameters: ProvenBounded,
     FindAccountById: ProvenBounded,
+    FindAccountController: ProvenBounded,
     FindAccountByAlias: ProvenBounded,
     FindAliasesByAccountId: ProvenBounded,
     FindAccountRecoveryPolicyByAlias: ProvenBounded,
@@ -1302,6 +1303,11 @@ pub(super) fn preflight_server_singular_source_materialization(
                 charge(account_id, &mut remaining)?;
                 charge(account_value.as_ref(), &mut remaining)?;
                 charge_fixed(64, &mut remaining)?;
+            }
+        }
+        SingularQueryBox::FindAccountController(query) => {
+            if let Some(controller) = world.account_controller(query.account_id()) {
+                charge(controller, &mut remaining)?;
             }
         }
         SingularQueryBox::FindAccountByAlias(query) => {

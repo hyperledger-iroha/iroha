@@ -26,13 +26,17 @@ final class PrivacyX509TransactionV1Tests: XCTestCase {
                                           count: 4, maximum: 16 * 1024 * 1024)
         XCTAssertEqual(signedFields[1], row.unsignedTransactionPayloadNorito)
         XCTAssertEqual(signedFields[2], fixtureFields[2])
+        // The authority witness is the signer's Ed25519 key.
         XCTAssertEqual(signedFields[3], fixtureFields[3])
+        XCTAssertEqual(signedFields[3], AuthorityWitness.single(algorithm: .ed25519, publicKey: try key.publicKey())
+            .encode(layout: .compact))
 
         // CryptoKit may randomize Ed25519 signatures. Pin serialization with the
         // model's signature, then verify the actual platform signature independently.
         let fixtureSignature = try signatureBytes(fixtureFields[0])
         let fixtureEnvelope = try SingleInstructionSwiftNoritoEncoder.signedEnvelope(
-            transactionPayload: signedFields[1], signature: fixtureSignature
+            transactionPayload: signedFields[1], signature: fixtureSignature,
+            authorityWitness: .single(algorithm: .ed25519, publicKey: try key.publicKey())
         )
         XCTAssertEqual(fixtureEnvelope.norito, row.signedTransactionVersionedNorito)
         let signature = try signatureBytes(signedFields[0])
@@ -190,17 +194,19 @@ final class PrivacyX509TransactionV1Tests: XCTestCase {
     }
 
     func testSignedTransactionByteCountMatchesCanonicalEncoderAcrossLengthTransitions() throws {
-        // The signer must now come from the payload. Use a real authority and
-        // vary the size of its enclosing record across compact length boundaries.
-        let row = try nativeRow()
-        let fields = try Wire.split(row.unsignedTransactionPayloadNorito, count: 9,
-                                    maximum: Wire.maximumTransactionBytes)
-        let prefix = Wire.fields(Array(fields.prefix(2)))
-        for count in [127, 128, 16_383, 16_384, 2_097_151, 2_097_152] {
-            XCTAssertLessThanOrEqual(prefix.count, count)
-            let payload = prefix + Data(repeating: 1, count: count - prefix.count)
+        // The encoder binds the witness to the payload's authority (its second field), so each
+        // payload starts with an empty first field and the signer's authority, then filler.
+        let key = try SigningKey.ed25519(privateKey: Data(repeating: 0xe7, count: 32))
+        let witness = AuthorityWitness.single(algorithm: .ed25519, publicKey: try key.publicKey())
+        var prefix = NoritoLayoutWriter(layout: .compact)
+        prefix.writeField(Data())
+        prefix.writeField(AccountIdCodec.encode(AccountAddress(idBytes: try XCTUnwrap(AccountIdCodec.id(of: witness)))))
+        let minimum = prefix.data.count
+        for count in [minimum, 127, 128, 16_383, 16_384, 2_097_151, 2_097_152] {
             let envelope = try SingleInstructionSwiftNoritoEncoder.signedEnvelope(
-                transactionPayload: payload, signature: Data(repeating: 0, count: 64)
+                transactionPayload: prefix.data + Data(repeating: 1, count: count - minimum),
+                signature: Data(repeating: 0, count: 64),
+                authorityWitness: witness
             )
             XCTAssertEqual(try Wire.signedTransactionByteCount(payloadBytes: count), envelope.norito.count)
         }
@@ -209,6 +215,12 @@ final class PrivacyX509TransactionV1Tests: XCTestCase {
             XCTAssertEqual(try Wire.signedTransactionByteCount(payloadBytes: count),
                            1 + 140 + (1 + count) + 2 + 51)
         }
+        // A payload without the signer's authority forms no signed transaction.
+        XCTAssertThrowsError(try SingleInstructionSwiftNoritoEncoder.signedEnvelope(
+            transactionPayload: Data(repeating: 1, count: 128),
+            signature: Data(repeating: 0, count: 64),
+            authorityWitness: witness
+        ))
         for count in [-1, Wire.maximumTransactionBytes + 1, Int.max] {
             XCTAssertThrowsError(try Wire.signedTransactionByteCount(payloadBytes: count)) {
                 XCTAssertEqual($0 as? PrivacyX509TransactionErrorV1, .transactionBounds)
@@ -235,8 +247,13 @@ final class PrivacyX509TransactionV1Tests: XCTestCase {
         let baselinePadding = 1_000_000
         let baselinePayload = try plan(paddingBytes: baselinePadding)
             .completedPayload(rawProof: proof, limits: limits())
+        let witness = AuthorityWitness.single(
+            algorithm: .ed25519,
+            publicKey: try SigningKey.ed25519(privateKey: Data(repeating: 0xe7, count: 32)).publicKey()
+        )
         let baselineEnvelope = try SingleInstructionSwiftNoritoEncoder.signedEnvelope(
-            transactionPayload: baselinePayload, signature: Data(repeating: 0, count: 64)
+            transactionPayload: baselinePayload, signature: Data(repeating: 0, count: 64),
+            authorityWitness: witness
         )
         let exactPadding = baselinePadding + Wire.maximumTransactionBytes - baselineEnvelope.norito.count
         let exact = try plan(paddingBytes: exactPadding)
@@ -250,7 +267,8 @@ final class PrivacyX509TransactionV1Tests: XCTestCase {
         XCTAssertLessThan(payload.count, Wire.maximumTransactionBytes,
                           "a payload-only limit would incorrectly admit this transaction")
         let oversized = try SingleInstructionSwiftNoritoEncoder.signedEnvelope(
-            transactionPayload: payload, signature: Data(repeating: 0, count: 64)
+            transactionPayload: payload, signature: Data(repeating: 0, count: 64),
+            authorityWitness: witness
         )
         XCTAssertEqual(oversized.norito.count, Wire.maximumTransactionBytes + 1)
         XCTAssertThrowsError(try oneOver.sign(rawProof: proof, limits: limits(),

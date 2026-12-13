@@ -168,10 +168,10 @@ fn private_scope(
 }
 
 fn custody(network: iroha_data_model::NetworkId) -> AccountId {
-    AccountId::new(iroha_crypto::derive_non_signing_ed25519_public_key(
-        b"iroha-native-amx-custody-v1",
+    AccountId::protocol(
+        iroha_data_model::account::protocol_domains::NATIVE_AMX_CUSTODY,
         &[network.as_bytes()],
-    ))
+    )
 }
 
 fn original(
@@ -560,10 +560,6 @@ fn leg_decode_error(error: AmxLegDecodeErrorV1, state: &mut StateTransaction<'_,
                 });
             state.attempt_error_to_instruction_error(original)
         }
-        // The sole Model validator already completed this intrinsic relation.
-        // Retain its exact cause until the existing terminal diagnostic boundary;
-        // no allocation/scope refusal or local retry origin is inferred here.
-        AmxLegDecodeErrorV1::Multisig(error) => invalid(error.to_string()),
         AmxLegDecodeErrorV1::Codec(error) => invalid(error.to_string()),
         AmxLegDecodeErrorV1::Scope(error) => match error {
             norito::core::PreparedDecodeScopeError::Allocation(
@@ -1007,18 +1003,6 @@ pub fn with_paid_prepare_retry_fixture(
     ),
 ) {
     tests::with_paid_prepare_retry_fixture(test);
-}
-
-/// Reuse a genuine signed Begin whose original receiver is canonically multisig.
-#[cfg(test)]
-pub fn with_paid_multisig_prepare_retry_fixture(
-    test: impl FnOnce(
-        &crate::sumeragi::test_chain::CertifiedTestChain,
-        iroha_data_model::isi::InstructionBox,
-        iroha_crypto::KeyPair,
-    ),
-) {
-    tests::with_paid_multisig_prepare_retry_fixture(test);
 }
 
 #[cfg(test)]

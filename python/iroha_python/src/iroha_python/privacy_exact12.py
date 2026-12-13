@@ -821,9 +821,51 @@ def _decode_transaction_payload_v1(
     return fields, envelope_fields, statement_fields, statement_context
 
 
+def _validate_authority_witness_v1(witness_bytes: bytes, authority: bytes, context: str) -> None:
+    """Steps W3 and W4 of ``specs/account_id_commitment.md`` section 5.3 for one row.
+
+    The Exact12 generator signs each row with Ed25519. Its witness must bind
+    the payload's authority through the shared account commitment codec.
+    """
+
+    from iroha_torii_client._account_id import (
+        AccountIdLayoutError,
+        account_id_binds_single_key,
+        decode_account_id_norito,
+    )
+    from iroha_torii_client._authority_witness import (
+        AuthorityWitnessError,
+        SingleAuthorityWitness,
+        check_authority_witness_structure,
+        decode_authority_witness,
+    )
+    from iroha_torii_client.account_id_commitment import account_curve_id
+
+    try:
+        witness = decode_authority_witness(witness_bytes, context=context)
+        if not isinstance(witness, SingleAuthorityWitness):
+            raise PrivacyExact12FixtureErrorV1(f"{context} must be a single-key witness")
+        if witness.algorithm != "ed25519":
+            raise PrivacyExact12FixtureErrorV1(f"{context} must use Ed25519")
+        check_authority_witness_structure(witness)
+    except AuthorityWitnessError as error:
+        raise PrivacyExact12FixtureErrorV1(f"{context} is malformed: {error}") from error
+    try:
+        account = decode_account_id_norito(authority)
+    except AccountIdLayoutError as error:
+        raise PrivacyExact12FixtureErrorV1(
+            f"{context} authority is not a Norito AccountId: {error}"
+        ) from error
+    curve = account_curve_id(witness.algorithm)
+    if curve is None or not account_id_binds_single_key(account, curve, witness.public_key):
+        raise PrivacyExact12FixtureErrorV1(f"{context} does not bind the transaction authority")
+
+
 def _validate_signed_transaction_v1(signed: bytes, unsigned: bytes, context: str) -> None:
     if not signed or signed[0] != 1:
         raise PrivacyExact12FixtureErrorV1(f"{context} must use signed transaction version 1")
+    # signature, payload, multisig_signatures, authority_witness
+    # (specs/account_id_commitment.md section 5.1).
     fields = _decode_fields_v1(
         signed[1:], 4, f"{context}.payload", PRIVACY_EXACT12_MAX_SIGNED_TRANSACTION_BYTES_V1
     )
@@ -833,22 +875,10 @@ def _validate_signed_transaction_v1(signed: bytes, unsigned: bytes, context: str
         raise PrivacyExact12FixtureErrorV1(f"{context} does not contain the unsigned payload")
     if fields[2] != b"\x00":
         raise PrivacyExact12FixtureErrorV1(f"{context} must not carry multisig signatures")
-
-    # Exact12 uses a single Ed25519 key. The embedded AccountId contains
-    # a ConstVec (algorithm byte + key), the witness has enum and Vec fields.
-    reader = _ReaderV1(unsigned, context)
-    reader.read_field("domain", maximum=PRIVACY_EXACT12_MAX_UNSIGNED_TRANSACTION_BYTES_V1)
-    authority = reader.read_field("authority", maximum=79)
-    controller = _decode_tagged_v1(authority, 0, f"{context}.authority")
-    if len(controller) != 74 or controller[:8] != struct.pack("<Q", 33):
-        raise PrivacyExact12FixtureErrorV1(f"{context} needs an Ed25519 authority")
-    elements = _decode_fields_v1(controller[8:], 33, f"{context}.controller", 1)
-    if elements[0] != b"\x00" or any(len(element) != 1 for element in elements):
-        raise PrivacyExact12FixtureErrorV1(f"{context} needs an Ed25519 authority")
-    key = b"".join(elements[1:])
-    witness = struct.pack("<I", 0) + _encode_fields_v1((struct.pack("<I", 0), _raw_vector_v1(key)))
-    if not hmac.compare_digest(fields[3], witness):
-        raise PrivacyExact12FixtureErrorV1(f"{context} authority witness differs from the payload")
+    authority = _decode_fields_v1(
+        unsigned, 9, f"{context}.unsigned", PRIVACY_EXACT12_MAX_UNSIGNED_TRANSACTION_BYTES_V1
+    )[1]
+    _validate_authority_witness_v1(fields[3], authority, f"{context}.authority_witness")
 
 
 def _validate_x509_row_v1(

@@ -578,7 +578,7 @@ impl PreparedDecodeWorkspace {
             let archive = match root {
                 PreparedRecordRoot::CanonicalField => None,
                 PreparedRecordRoot::ArchiveView => {
-                    let view = from_bytes_view(bytes).map_err(|error| {
+                    let view = validate_archive_view(bytes).map_err(|error| {
                         PreparedDecodeError::Codec(decode_attempt::capture(error))
                     })?;
                     if view.schema() != crate::schema::identity::frame_hash::<T>() {
@@ -591,6 +591,9 @@ impl PreparedDecodeWorkspace {
                             Error::LengthMismatch,
                         )));
                     }
+                    check_validated_archive_limit(header.length, max_archive_len()).map_err(
+                        |error| PreparedDecodeError::Codec(decode_attempt::capture(error)),
+                    )?;
                     Some(view)
                 }
             };

@@ -68,11 +68,7 @@ fn install_reference_observations(
             timestamp_ms: Some(now),
         };
         let observation = ValidationFeeReferenceObservation {
-            observation: Observation {
-                signature: iroha_crypto::SignatureOf::try_new(key_pair(seed).private_key(), &body)
-                    .unwrap(),
-                body,
-            },
+            observation: Observation::try_sign(body, key_pair(seed).private_key()).unwrap(),
             admitted_height: stx.block_height() - 1,
             admitted_at_ms: now,
         };

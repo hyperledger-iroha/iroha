@@ -138,6 +138,7 @@ def test_canonical_transport_signs_and_sends_the_same_prepared_target() -> None:
         signer=lambda message: messages.append(message) or b"signature",
         timestamp_ms=1,
         nonce="prepared-target",
+        public_key=bytes(32),
     )
     session = PreparedRecordingSession()
     client = ToriiClient("https://node.test", session=session)
@@ -191,6 +192,7 @@ def test_public_header_builder_signs_the_requests_prepared_target() -> None:
         path=caller_target,
         timestamp_ms=1,
         nonce="prepared-header-target",
+        public_key=bytes(32),
     )
 
     assert prepared.path_url == "/v1/.%2Fasset/%252e"
@@ -242,6 +244,7 @@ def test_canonical_account_v1_requires_i105_or_exact_alias() -> None:
             path="/",
             timestamp_ms=1,
             nonce="nonce",
+            public_key=bytes(32),
         )
 
     for account in (
@@ -262,6 +265,7 @@ def test_canonical_account_v1_requires_i105_or_exact_alias() -> None:
                 path="/",
                 timestamp_ms=1,
                 nonce="nonce",
+                public_key=bytes(32),
             )
 
     with pytest.raises(ValueError, match="36864 UTF-8 bytes"):
@@ -273,6 +277,7 @@ def test_canonical_account_v1_requires_i105_or_exact_alias() -> None:
             path="/",
             timestamp_ms=1,
             nonce="nonce",
+            public_key=bytes(32),
         )
 
 
@@ -285,6 +290,7 @@ def test_i105_account_header_uses_portable_ascii_canonical_hex() -> None:
         path="/",
         timestamp_ms=1,
         nonce="nonce",
+        public_key=bytes(32),
     )
     assert headers["X-Iroha-Account"] == CANONICAL_OWNER_HEADER
     assert headers["X-Iroha-Account"].isascii()
@@ -298,6 +304,7 @@ def test_canonical_signature_callbacks_enforce_the_v1_payload_cap() -> None:
         path="/",
         timestamp_ms=1,
         nonce="nonce",
+        public_key=bytes(32),
     )
     accepted = build_canonical_request_headers(
         **common, signer=lambda _message: b"\x01" * 4627

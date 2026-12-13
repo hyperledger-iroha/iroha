@@ -3655,8 +3655,12 @@ fn sign_app_api_transaction(
         .try_sign(private_key)
         .map_err(|err| app_api_transaction_signing_error(context, err))
 }
+/// Quote a Torii-built draft's fee intent. `witness` is the witness the
+/// signed transaction will carry: the fee basis is the payload frame plus its
+/// bare encoding (`specs/account_id_commitment.md` section 5.8).
 fn quote_app_api_transaction_builder(
     builder: TransactionBuilder,
+    witness: &iroha_data_model::account::AuthorityWitness,
     queue: &Queue,
     state: &CoreState,
     context: &str,
@@ -3700,6 +3704,7 @@ fn quote_app_api_transaction_builder(
             quote_view.pipeline(),
             &quote_view.zk().gas,
             &payload,
+            witness,
             observation_time_ms,
             sccp_committed_time_ms,
             next_block_height,
@@ -3770,11 +3775,73 @@ fn quote_and_sign_app_api_transaction(
     state: &CoreState,
     context: &str,
 ) -> Result<SignedTransaction> {
+    let public_key = PublicKey::from_private_key(private_key)
+        .map_err(|err| app_api_transaction_signing_error(context, err))?;
+    let witness =
+        app_api_authority_witness(state, &builder.payload().authority, Some(&public_key), context)?;
     sign_app_api_transaction(
-        quote_app_api_transaction_builder(builder, queue, state, context)?,
+        quote_app_api_transaction_builder(builder, &witness, queue, state, context)?,
         private_key,
         context,
     )
+}
+/// The witness a Torii-built draft of `authority` is quoted with: the
+/// presented key's when the request carries one (its binding to `authority`
+/// is checked where the key is decoded), otherwise the authority's controller
+/// record. A controller comes only from a carried key or the record.
+fn app_api_authority_witness(
+    state: &CoreState,
+    authority: &AccountId,
+    presented: Option<&PublicKey>,
+    context: &str,
+) -> Result<iroha_data_model::account::AuthorityWitness> {
+    let malformed = |_| {
+        conversion_error(format!(
+            "failed to quote {context} transaction fees: the signer's key is malformed"
+        ))
+    };
+    if let Some(key) = presented {
+        return iroha_data_model::account::AuthorityWitness::try_from_key(key).map_err(malformed);
+    }
+    let world = state.world_view();
+    // TODO(account-id cutover): an authority without a controller record (no
+    // transaction yet) can be quoted only through a route that presents its key.
+    let controller = world.account_controller(authority).ok_or_else(|| {
+        conversion_error(format!(
+            "failed to quote {context} transaction fees: the authority has no controller record; present its public key"
+        ))
+    })?;
+    iroha_data_model::account::AuthorityWitness::try_from_controller(controller).map_err(malformed)
+}
+/// Quote a draft that Torii returns for local signing and whose request
+/// presents no key: the witness comes from the authority's controller record
+/// ([`app_api_authority_witness`]).
+fn quote_app_api_draft_of_recorded_authority(
+    builder: TransactionBuilder,
+    queue: &Queue,
+    state: &CoreState,
+    context: &str,
+) -> Result<TransactionBuilder> {
+    let witness = app_api_authority_witness(state, &builder.payload().authority, None, context)?;
+    quote_app_api_transaction_builder(builder, &witness, queue, state, context)
+}
+/// A draft has neither field. For a submission require both before reading
+/// the key for the quote. Decode the signature only after the quote.
+fn app_api_presented_signer<'a>(
+    public_key_hex: Option<&str>,
+    signature_b64: Option<&'a str>,
+    signer: &AccountId,
+) -> Result<Option<(PublicKey, &'a str)>> {
+    if public_key_hex.is_none() && signature_b64.is_none() {
+        return Ok(None);
+    }
+    app_api_detached_authority_fields(
+        public_key_hex,
+        signature_b64,
+        signer,
+        "public_key_hex does not match signer_account_id",
+    )
+    .map(Some)
 }
 fn decode_app_api_detached_signature(signature_b64: &str) -> Result<Signature> {
     use base64::Engine as _;
@@ -3802,6 +3869,21 @@ fn decode_app_api_detached_authority_signature(
     expected_authority: &AccountId,
     mismatch_message: &'static str,
 ) -> Result<(PublicKey, Signature)> {
+    let (key, encoded) = app_api_detached_authority_fields(
+        public_key_hex,
+        signature_b64,
+        expected_authority,
+        mismatch_message,
+    )?;
+    Ok((key, decode_app_api_detached_signature(encoded)?))
+}
+/// Validate field presence in request order and bind the key to the authority.
+fn app_api_detached_authority_fields<'a>(
+    public_key_hex: Option<&str>,
+    signature_b64: Option<&'a str>,
+    expected_authority: &AccountId,
+    mismatch_message: &'static str,
+) -> Result<(PublicKey, &'a str)> {
     let public_key_hex = public_key_hex
         .map(str::trim)
         .filter(|value| !value.is_empty())
@@ -3810,6 +3892,17 @@ fn decode_app_api_detached_authority_signature(
         .map(str::trim)
         .filter(|value| !value.is_empty())
         .ok_or_else(|| conversion_error("signature_b64 is required".to_owned()))?;
+    let public_key =
+        decode_app_api_detached_authority_key(public_key_hex, expected_authority, mismatch_message)?;
+    Ok((public_key, signature_b64))
+}
+/// Decode an Ed25519 `public_key_hex` and check that it controls
+/// `expected_authority`.
+fn decode_app_api_detached_authority_key(
+    public_key_hex: &str,
+    expected_authority: &AccountId,
+    mismatch_message: &'static str,
+) -> Result<PublicKey> {
     let public_key_bytes = hex::decode(public_key_hex)
         .map_err(|err| conversion_error(format!("invalid public_key_hex: {err}")))?;
     let public_key =
@@ -3818,7 +3911,7 @@ fn decode_app_api_detached_authority_signature(
     if AccountId::new(public_key.clone()) != *expected_authority {
         return Err(conversion_error(mismatch_message.to_owned()));
     }
-    Ok((public_key, decode_app_api_detached_signature(signature_b64)?))
+    Ok(public_key)
 }
 #[cfg(all(feature = "app_api", test))]
 mod app_api_transaction_signing_tests {
@@ -9801,8 +9894,8 @@ mod multisig_guard_tests {
 /// comparisons) to the admitted transaction. So a refusal keeps the precedence ordinary
 /// admission gives it: a foreign network is `TransactionDomainMismatch`, a witness that does
 /// not bind is `AuthorityWitnessMismatch` and a denied algorithm is `AlgorithmNotPermitted`,
-/// whatever the route would refuse. Exact authenticated replay and artifact-only inspection
-/// do not call this, so they stay independent of live policy.
+/// whatever the route would refuse. A detached transfer reuses this check's captured inputs
+/// when asking Core whether an expired transaction qualifies for an exact lookup.
 ///
 /// # Errors
 ///
@@ -9812,15 +9905,22 @@ pub(crate) fn submission_pre_signature_checks(
     state: &CoreState,
     tx: &SignedTransaction,
 ) -> Result<()> {
-    let admission = crate::TransactionAdmissionContext::committed(
-        state,
-        iroha_core::tx::AdmissionTime::capture(),
-    )
-    .ok_or_else(|| {
-        Error::TransactionAdmissionDeferred(
-            ivm::error::ExecutionDeferral::CryptoAdmissionPolicyUnavailable.into(),
-        )
-    })?;
+    submission_pre_signature_checks_at(&submission_admission_context(state)?, tx)
+}
+/// Capture one instant and one snapshot for all pre-signature decisions on this input.
+fn submission_admission_context(state: &CoreState) -> Result<crate::TransactionAdmissionContext> {
+    crate::TransactionAdmissionContext::committed(state, iroha_core::tx::AdmissionTime::capture())
+        .ok_or_else(|| {
+            Error::TransactionAdmissionDeferred(
+                ivm::error::ExecutionDeferral::CryptoAdmissionPolicyUnavailable.into(),
+            )
+        })
+}
+/// Keep the captured snapshot available if an expired transfer needs reconciliation.
+fn submission_pre_signature_checks_at(
+    admission: &crate::TransactionAdmissionContext,
+    tx: &SignedTransaction,
+) -> Result<()> {
     iroha_core::tx::AcceptedTransaction::check_before_signature(
         tx,
         &admission.network_id,
@@ -11111,6 +11211,9 @@ pub struct ContractStateEntry {
     pub value_len: Option<u64>,
     #[norito(skip_serializing_if = "Option::is_none")]
     pub value_json: Option<IrohaJson>,
+    /// Typed key for a decoded durable map prefix row. The path retains its exact record selector.
+    #[norito(skip_serializing_if = "Option::is_none")]
+    pub key_json: Option<IrohaJson>,
 }
 (Debug, crate::json_macros::JsonSerialize)
 pub struct ContractStateResponse {
@@ -12287,7 +12390,7 @@ fn decode_contract_state_map_value_json(
 fn validate_contract_state_stored_map_key_suffix(
     key_ty: &ivm::EmbeddedStateType,
     suffix: &str,
-) -> core::result::Result<(), String> {
+) -> core::result::Result<IrohaJson, String> {
     if suffix.is_empty() || suffix.contains('/') {
         return Err("durable map entry has an empty or nested key suffix".to_owned());
     }
@@ -12309,21 +12412,21 @@ fn validate_contract_state_stored_map_key_suffix(
     ivm_abi::state_value::state_map_key_schema_v1(key_ty)
         .map_err(|error| format!("invalid durable map key schema: {error}"))?;
     decode_contract_state_scalar_json(&encoded, key_ty)
-        .map_err(|error| format!("invalid typed durable map key: {error}"))?;
-    Ok(())
+        .map_err(|error| format!("invalid typed durable map key: {error}"))
 }
 fn match_contract_state_map_key_suffix(
     base: &str,
     key_ty: &ivm::EmbeddedStateType,
     stored_path: &str,
-) -> core::result::Result<Option<(String, String)>, String> {
+) -> core::result::Result<Option<(String, String, IrohaJson)>, String> {
     let Some(stored_key_suffix) = stored_path.strip_prefix(&format!("{base}/")) else {
         return Ok(None);
     };
-    validate_contract_state_stored_map_key_suffix(key_ty, stored_key_suffix)?;
+    let key_json = validate_contract_state_stored_map_key_suffix(key_ty, stored_key_suffix)?;
     Ok(Some((
         format!("record-{stored_key_suffix}"),
         stored_key_suffix.to_owned(),
+        key_json,
     )))
 }
 fn decode_contract_state_path_json(
@@ -12689,6 +12792,7 @@ pub async fn handle_get_contract_state(
                         value: Option<&Vec<u8>>,
                         found: bool,
                         value_json: Option<IrohaJson>,
+                        key_json: Option<IrohaJson>,
                         duplicate_path: bool|
      -> core::result::Result<ContractStateEntry, ()> {
         let path_charge = retained_string_charge(path.len())?;
@@ -12705,6 +12809,7 @@ pub async fn handle_get_contract_state(
         } else {
             0
         };
+        let key_json_len = key_json.as_ref().map_or(0, |json| json.get().len());
         let value_json_len = value_json.as_ref().map_or(0, |json| json.get().len());
         // Prefix pages grow geometrically; charging two slots per retained
         // entry covers both initialized entries and spare vector capacity.
@@ -12714,6 +12819,7 @@ pub async fn handle_get_contract_state(
             .checked_add(path_charge)
             .and_then(|charge| charge.checked_add(retained_string_charge(value_b64_len).ok()?))
             .and_then(|charge| charge.checked_add(retained_string_charge(value_json_len).ok()?))
+            .and_then(|charge| charge.checked_add(retained_string_charge(key_json_len).ok()?))
             .ok_or(())?;
         if duplicate_path {
             charge = charge.checked_add(path_charge).ok_or(())?;
@@ -12725,6 +12831,7 @@ pub async fn handle_get_contract_state(
                 found,
                 value_b64: None,
                 value_len: None,
+                key_json,
                 value_json,
             });
         }
@@ -12741,6 +12848,7 @@ pub async fn handle_get_contract_state(
             found,
             value_b64,
             value_len,
+            key_json,
             value_json,
         })
     };
@@ -12767,7 +12875,7 @@ pub async fn handle_get_contract_state(
                 iroha_data_model::query::error::QueryExecutionFail::NotFound,
             )));
         }
-        let entry = encode_entry(path, stored.as_ref(), true, value_json, true)
+        let entry = encode_entry(path, stored.as_ref(), true, value_json, None, true)
             .map_err(|()| contract_state_response_too_large())?;
         return Ok(JsonBody(ContractStateResponse {
             contract_address: contract_address_response.clone(),
@@ -12804,7 +12912,7 @@ pub async fn handle_get_contract_state(
                 _ => None,
             };
             entries.push(
-                encode_entry(path, stored.as_ref(), found, value_json, true)
+                encode_entry(path, stored.as_ref(), found, value_json, None, true)
                     .map_err(|()| contract_state_response_too_large())?,
             );
             paths.push(path.to_string());
@@ -12853,7 +12961,7 @@ pub async fn handle_get_contract_state(
                 let Some(logical_key) = strip_scope_prefix(key_str) else {
                     continue;
                 };
-                let (logical_key_suffix, stored_key_suffix) =
+                let (logical_key_suffix, stored_key_suffix, key_json) =
                     match match_contract_state_map_key_suffix(
                         prefix_str,
                         map_key,
@@ -12883,7 +12991,7 @@ pub async fn handle_get_contract_state(
                     Ok(value_json) => Some(value_json),
                     Err(err) => return Err(contract_state_decode_failed(&logical_path, &(err))),
                 };
-                match encode_entry(&logical_path, None, true, value_json, false) {
+                match encode_entry(&logical_path, None, true, value_json, Some(key_json), false) {
                     Ok(entry) => entries.push(entry),
                     Err(()) if !entries.is_empty() => {
                         has_more = true;
@@ -12938,7 +13046,7 @@ pub async fn handle_get_contract_state(
             }
             _ => None,
         };
-        match encode_entry(logical_key.as_str(), Some(value), true, value_json, false) {
+        match encode_entry(logical_key.as_str(), Some(value), true, value_json, None, false) {
             Ok(entry) => entries.push(entry),
             Err(()) if !entries.is_empty() => {
                 has_more = true;
@@ -13088,6 +13196,7 @@ mod contract_state_tests {
                         found: true,
                         value_b64: None,
                         value_len: None,
+                        key_json: None,
                         value_json: Some(projected),
                     }],
                     offset: 0,
@@ -13911,7 +14020,7 @@ mod contract_state_tests {
         assert_eq!(
             match_contract_state_map_key_suffix("Prices", &ty, &format!("Prices/{canonical}"))
                 .expect("canonical stored key"),
-            Some((format!("record-{canonical}"), canonical.clone()))
+            Some((format!("record-{canonical}"), canonical.clone(), decode_contract_state_scalar_json(&encoded, &ty).unwrap()))
         );
         let uppercase = canonical.to_ascii_uppercase();
         assert_ne!(uppercase, canonical);
@@ -13950,15 +14059,16 @@ mod contract_state_tests {
         let true_key = contract_state_stored_map_key_suffix(&ivm::EmbeddedStateType::Bool, "true")
             .expect("canonical true key");
         let invalid_bool = hex::encode(norito::to_bytes(&2_i64).expect("encode invalid bool key"));
-        for key in [false_key, true_key] {
+        for (key, expected) in [(false_key, "false"), (true_key, "true")] {
             assert_eq!(
                 match_contract_state_map_key_suffix(
                     "Flags",
                     &ivm::EmbeddedStateType::Bool,
                     &format!("Flags/{key}"),
                 )
-                .expect("canonical Bool key"),
-                Some((format!("record-{key}"), key)),
+                .expect("canonical Bool key")
+                .map(|(path, suffix, key)| (path, suffix, key.get().to_owned())),
+                Some((format!("record-{key}"), key, expected.to_owned())),
             );
         }
         assert!(
@@ -14630,6 +14740,97 @@ fn asset_transfer_pipeline_status_response(
         }
     }
 }
+/// Preserve a local encoder refusal even when an expired lookup would otherwise miss.
+fn transfer_encoding_deferral(
+    refusal: iroha_data_model::transaction::signed::EncodeRefusal,
+) -> Option<Error> {
+    use iroha_data_model::transaction::signed::EncodeRefusal;
+    use ivm::error::ExecutionDeferral;
+    let reason = match refusal {
+        EncodeRefusal::Allocation => ExecutionDeferral::AllocationUnavailable,
+        EncodeRefusal::EncodeWork => ExecutionDeferral::ActiveMemoryCapacity,
+        EncodeRefusal::NoCanonicalEncoding => return None,
+    };
+    Some(Error::TransactionAdmissionDeferred(reason.into()))
+}
+
+/// Classify a transfer identity or receipt encoding failure while the caller's scope is live.
+fn transfer_encoding_error(error: norito::Error) -> Error {
+    use iroha_data_model::transaction::signed::EncodeRefusal;
+    transfer_encoding_deferral(EncodeRefusal::classify(&error))
+        .unwrap_or_else(|| conversion_error("asset transfer has no canonical encoding".to_owned()))
+}
+/// A local failure is retryable even on a hit. A completed signature failure
+/// on an expired transfer gives the caller the same response as a miss.
+fn transfer_signature_error(
+    error: iroha_data_model::transaction::signed::TransactionSignatureError,
+    expiry: Option<Error>,
+) -> Error {
+    use iroha_data_model::transaction::signed::TransactionSignatureError;
+    let local = match &error {
+        TransactionSignatureError::UnsupportedImplementation(original) => Some(
+            Error::TransactionAdmissionDeferred(
+                ivm::error::ExecutionDeferral::CryptoImplementationUnavailable(*original).into(),
+            ),
+        ),
+        TransactionSignatureError::MessageUnencoded(refusal) => transfer_encoding_deferral(*refusal),
+        _ => None,
+    };
+    local.or(expiry).unwrap_or_else(|| {
+        conversion_error(format!(
+            "asset transfer detached signature verification failed: {error}"
+        ))
+    })
+}
+/// Gate the detached transfer before deriving its identity (section 5.3).
+///
+/// Only an expired envelope can ask Core for a lookup proof. No lookup result is
+/// exposed until S succeeds. A miss or bad signature keeps the very same expiry,
+/// including its captured time. A local refusal leaves the attempt unfinished.
+fn authenticate_asset_transfer(
+    admission: &crate::TransactionAdmissionContext,
+    transaction: &SignedTransaction,
+    lookup: impl FnOnce(HashOf<SignedTransaction>) -> Option<AssetTransferSubmissionDisposition>,
+) -> Result<(HashOf<SignedTransaction>, Option<AssetTransferSubmissionDisposition>)> {
+    let verify = |expiry| {
+        transaction
+            .verify_signature()
+            .map_err(|error| transfer_signature_error(error, expiry))
+    };
+    match submission_pre_signature_checks_at(admission, transaction) {
+        Ok(()) => {
+            verify(None)?;
+            // The external entrypoint preserves the signed transaction digest.
+            let entry = transaction.try_hash_as_entrypoint().map_err(transfer_encoding_error)?;
+            let hash = HashOf::from_untyped_unchecked(Hash::from(entry));
+            Ok((hash, lookup(hash)))
+        }
+        Err(expiry @ Error::AcceptTransaction(AcceptTransactionFail::TransactionExpired { .. })) => {
+            let proof = iroha_core::tx::AcceptedTransaction::expired_replay_lookup(
+                transaction,
+                &admission.network_id,
+                admission.max_clock_drift,
+                admission.limits,
+                &admission.policy,
+                &admission.at,
+            );
+            let hash = match proof {
+                Ok(Some(proof)) => proof.intent_hash(),
+                Ok(None) => return Err(expiry),
+                Err(failure) => return Err(match failure.into_execution_deferred() {
+                    Ok(original) => Error::TransactionAdmissionDeferred(original),
+                    Err(_) => expiry,
+                }),
+            };
+            let Some(disposition) = lookup(hash) else {
+                return Err(expiry);
+            };
+            verify(Some(expiry))?;
+            Ok((hash, Some(disposition)))
+        }
+        Err(error) => Err(error),
+    }
+}
 #[iroha_futures::telemetry_future]
 async fn submit_asset_transfer_request(
     chain_id: Arc<ChainId>,
@@ -14642,8 +14843,19 @@ async fn submit_asset_transfer_request(
     let now_ms = current_time_millis();
     let (mut transfer, signing_state) =
         normalize_asset_transfer_request_shape(chain_id.as_ref(), request)?;
+    let presented_key = match &signing_state {
+        AssetTransferSigningState::Submit { public_key, .. } => Some(public_key),
+        AssetTransferSigningState::Prepare => None,
+    };
+    let witness = app_api_authority_witness(
+        state.as_ref(),
+        &transfer.authority,
+        presented_key,
+        "asset transfer",
+    )?;
     let builder = quote_app_api_transaction_builder(
         transfer.transaction_builder(*state.network_id_ref()),
+        &witness,
         queue.as_ref(),
         state.as_ref(),
         "asset transfer",
@@ -14693,51 +14905,28 @@ async fn submit_asset_transfer_request(
                 .map_err(|_| {
                     conversion_error("public_key_hex does not control authority".to_owned())
                 })?;
-            let verify_signature = |transaction: &SignedTransaction| {
-                transaction.verify_signature().map_err(|error| {
-                    conversion_error(format!(
-                        "asset transfer detached signature verification failed: {error}"
-                    ))
-                })
-            };
-            // The transaction hash names the payload, not the signature, so nothing is
-            // reported for it until the signature verifies.
-            let transaction_hash = transaction.hash();
-            let payload_signing_hash_hex = hex::encode(HashOf::new(transaction.payload()).as_ref());
+            let admission = submission_admission_context(state.as_ref())?;
+            let (transaction_hash, known) =
+                authenticate_asset_transfer(&admission, &transaction, |hash| {
+                    known_asset_transfer_submission(queue.as_ref(), state.as_ref(), hash)
+                })?;
+            let payload_signing_hash_hex = hex::encode(
+                HashOf::try_new(transaction.payload()).map_err(transfer_encoding_error)?.as_ref(),
+            );
             let transaction_hash_hex = hex::encode(transaction_hash.as_ref());
-            let entrypoint_hash_hex = hex::encode(transaction.hash_as_entrypoint().as_ref());
-            let disposition = if let Some(disposition) =
+            let entrypoint_hash_hex = hex::encode(
+                iroha_core::tx::external_entrypoint_hash_from_signed_hash(transaction_hash).as_ref(),
+            );
+            let disposition = if let Some(disposition) = known {
+                disposition
+            } else if let Err(error) = validate_asset_transfer_time(
+                transfer.creation_time_ms,
+                transfer.transaction_ttl_ms,
+                now_ms,
+            ) {
+                // The signature already verified. A racing submission may now be known.
                 known_asset_transfer_submission(queue.as_ref(), state.as_ref(), transaction_hash)
-            {
-                // An exact replay is reconciled without live policy, which may have
-                // expired it; only its signature is checked (artifact inspection).
-                verify_signature(&transaction)?;
-                disposition
-            } else if let Err(error) =
-                // A live submission is admitted first (`specs/account_id_commitment.md`
-                // section 5.3): ordinary admission's checks before step S, then the
-                // signature, and only then the route's own time window on the admitted
-                // transaction, so the route never masks an earlier refusal (review F5).
-                submission_pre_signature_checks(state.as_ref(), &transaction)
-                    .and_then(|()| verify_signature(&transaction))
-                    .and_then(|()| {
-                        validate_asset_transfer_time(
-                            transfer.creation_time_ms,
-                            transfer.transaction_ttl_ms,
-                            now_ms,
-                        )
-                    })
-            {
-                // The payload may have become known meanwhile (a concurrent submission):
-                // reconcile it as an exact replay.
-                let disposition = known_asset_transfer_submission(
-                    queue.as_ref(),
-                    state.as_ref(),
-                    transaction_hash,
-                )
-                .ok_or(error)?;
-                verify_signature(&transaction)?;
-                disposition
+                    .ok_or(error)?
             } else {
                 match handle_transaction_with_metrics(
                     Arc::clone(&queue),
@@ -14969,6 +15158,7 @@ mod asset_transfer_request_tests {
         };
         message
     }
+    /// Return both hashes for the existing transfer route fixtures.
     fn signed_fixture_request(
         authority_keypair: &KeyPair,
         state: &CoreState,
@@ -14980,6 +15170,19 @@ mod asset_transfer_request_tests {
         HashOf<SignedTransaction>,
         HashOf<TransactionEntrypoint>,
     ) {
+        let (request, transaction) = signed_transfer_fixture(
+            authority_keypair, state, queue, creation_time_ms, transaction_ttl_ms,
+        );
+        (request, transaction.hash(), transaction.hash_as_entrypoint())
+    }
+    /// Retain the exact signed bytes for measurement outside the admission watches.
+    fn signed_transfer_fixture(
+        authority_keypair: &KeyPair,
+        state: &CoreState,
+        queue: &Queue,
+        creation_time_ms: u64,
+        transaction_ttl_ms: u64,
+    ) -> (AssetTransferRequestDto, SignedTransaction) {
         use base64::Engine as _;
         let chain_id = ChainId::from("asset-transfer-test");
         let mut request = fixture_request(authority_keypair);
@@ -14995,8 +15198,13 @@ mod asset_transfer_request_tests {
             .expect("registered scoped transfer route");
         assert!(matches!(route, RoutingPlan::Single(route)
             if route.route.dataspace_id == DataSpaceId::new(10)));
-        let builder = quote_app_api_transaction_builder(builder, queue, state, "asset transfer")
-            .expect("quote the exact fixture payload before signing");
+        let witness = iroha_data_model::account::AuthorityWitness::try_from_key(
+            authority_keypair.public_key(),
+        )
+        .expect("fixture witness");
+        let builder =
+            quote_app_api_transaction_builder(builder, &witness, queue, state, "asset transfer")
+                .expect("quote the exact fixture payload before signing");
         request.fee_payment = builder.payload().fee_payment.clone();
         let signature = Signature::try_new(
             authority_keypair.private_key(),
@@ -15012,11 +15220,7 @@ mod asset_transfer_request_tests {
         request.public_key_hex = Some(hex::encode(authority_keypair.public_key().to_bytes().1));
         request.signature_base64 =
             Some(base64::engine::general_purpose::STANDARD.encode(signature.payload()));
-        (
-            request,
-            transaction.hash(),
-            transaction.hash_as_entrypoint(),
-        )
+        (request, transaction)
     }
     fn mark_asset_transfer_committed(
         state: &CoreState,
@@ -15584,6 +15788,156 @@ mod asset_transfer_request_tests {
             "concurrent exact submissions must enqueue only once"
         );
     }
+    routing_test! { async detached_transfer_gates_known_live_and_expired_inputs_before_hashing
+        use iroha_core::tx::admission_work::Watch;
+        use iroha_data_model::{
+            crypto_admission_policy::CryptoAdmissionPolicyV1,
+            parameter::{Parameter, TransactionParameter},
+            transaction::signed::identity_probe,
+        };
+
+        let key = KeyPair::try_random_with_algorithm(Algorithm::Ed25519).unwrap();
+        let (state, queue, chain, telemetry) = submission_components(&[&key]);
+        let original = submission_admission_context(&state).unwrap();
+        let set = |parameter: Parameter| {
+            let pool = state.view().execution_budget();
+            let mut cell = iroha_core::state::parameter_cell_block_for_testing(&state.world).unwrap();
+            iroha_core::state::set_parameter_cell_for_testing(&mut cell, parameter, &pool).unwrap();
+            cell.commit();
+        };
+        let denied = CryptoAdmissionPolicyV1::new(vec![Algorithm::Secp256k1]).unwrap();
+        let max_bytes = |n| Parameter::Transaction(TransactionParameter::MaxTxBytes(n));
+        let submit = |request| submit_asset_transfer_request(
+            Arc::clone(&chain), Arc::clone(&queue), Arc::clone(&state),
+            telemetry.clone(), request, "/v1/assets/transfer",
+        );
+        let now = current_time_millis();
+        for expired in [false, true] {
+            let created = if expired { now - ASSET_TRANSFER_MAX_TTL_MS - 10_000 } else { now };
+            let (request, transaction) = signed_transfer_fixture(
+                &key, &state, &queue, created, ASSET_TRANSFER_MAX_TTL_MS,
+            );
+            let length = u64::try_from(transaction.canonical_frame_len().unwrap()).unwrap();
+            let limit = std::num::NonZeroU64::new(length - 1).unwrap();
+            let height = if expired { 2 } else { 1 };
+            mark_asset_transfer_committed(&state, transaction.hash_as_entrypoint(), height);
+            for over_limit in [true, false] {
+                if over_limit {
+                    set(max_bytes(limit));
+                    assert_eq!(state.transaction_admission_parameters().transaction().max_tx_bytes(), limit);
+                } else {
+                    set(denied.clone().into_parameter().unwrap());
+                    assert_eq!(state.transaction_admission_parameters().require_crypto_policy().unwrap(), &denied);
+                }
+                let work = Watch::new(transaction.authority());
+                let raw = identity_probe::Watch::new(transaction.authority());
+                let error = submit(request.clone()).await.expect_err("a known intent cannot bypass L or A");
+                assert!(matches!(
+                    (expired, over_limit, &error),
+                    (true, _, Error::AcceptTransaction(AcceptTransactionFail::TransactionExpired { .. }))
+                    | (false, true, Error::AcceptTransaction(AcceptTransactionFail::TransactionLimit(_)))
+                    | (false, false, Error::AcceptTransaction(AcceptTransactionFail::SignatureVerification(_)))
+                ), "expired={expired}, over_limit={over_limit}, {error:?}");
+                let counts = work.work();
+                assert_eq!((counts.identity_hashes, counts.json_traversals, counts.evidence_lookups), (0, 0, 0));
+                assert_eq!((raw.hashes(), raw.computations()), (0, 0));
+                assert_eq!(queue.active_len(), 0);
+                if over_limit {
+                    set(max_bytes(original.limits.max_tx_bytes()));
+                } else {
+                    set(original.policy.clone().into_parameter().unwrap());
+                }
+            }
+            let work = Watch::new(transaction.authority());
+            let raw = identity_probe::Watch::new(transaction.authority());
+            let replay = submit(request).await.expect("the exact transfer verifies after relief");
+            let status = replay.pipeline_status.unwrap().status;
+            assert_eq!(status.kind, "Applied");
+            assert_eq!(status.block_height, Some(height));
+            assert_eq!(raw.computations(), 1);
+            assert_eq!(work.work().evidence_lookups, 0);
+            assert_eq!(queue.active_len(), 0);
+        }
+    }
+    routing_test! { sync expired_transfer_skips_an_unbound_witness_before_lookup
+        use iroha_core::tx::admission_work::Watch;
+        use iroha_data_model::transaction::signed::identity_probe;
+
+        let key = KeyPair::try_random_with_algorithm(Algorithm::Ed25519).unwrap();
+        let other = KeyPair::try_random_with_algorithm(Algorithm::Ed25519).unwrap();
+        let (state, queue, _, _) = submission_components(&[&key]);
+        let (_, transaction) = signed_transfer_fixture(
+            &key, &state, &queue, current_time_millis() - ASSET_TRANSFER_MAX_TTL_MS - 10_000,
+            ASSET_TRANSFER_MAX_TTL_MS,
+        );
+        let unbound = crate::forged_witness_transaction_for_test(&transaction, &other);
+        let admission = submission_admission_context(&state).unwrap();
+        let expiry = submission_pre_signature_checks_at(&admission, &transaction).unwrap_err();
+        assert!(matches!(&expiry, Error::AcceptTransaction(AcceptTransactionFail::TransactionExpired { .. })));
+        let work = Watch::new(transaction.authority());
+        {
+            let raw = identity_probe::Watch::new(transaction.authority());
+            let error = authenticate_asset_transfer(&admission, &unbound, |_| {
+                panic!("an unbound witness cannot look up a transfer")
+            }).unwrap_err();
+            assert_eq!(error.to_string(), expiry.to_string());
+            assert_eq!((raw.hashes(), raw.computations()), (0, 0));
+        }
+        assert_eq!(work.work().evidence_lookups, 0);
+        assert_eq!(queue.active_len(), 0);
+    }
+    routing_test! { async expired_transfer_bad_signature_hit_matches_a_miss
+        use iroha_core::tx::admission_work::Watch;
+
+        let key = KeyPair::try_random_with_algorithm(Algorithm::Ed25519).unwrap();
+        let other = KeyPair::try_random_with_algorithm(Algorithm::Ed25519).unwrap();
+        let (state, queue, _, _) = submission_components(&[&key]);
+        let (_, transaction) = signed_transfer_fixture(
+            &key, &state, &queue, current_time_millis() - ASSET_TRANSFER_MAX_TTL_MS - 10_000,
+            ASSET_TRANSFER_MAX_TTL_MS,
+        );
+        let mut bad = transaction.clone();
+        bad.set_signature(iroha_data_model::transaction::TransactionSignature(
+            iroha_crypto::SignatureOf::new(other.private_key(), transaction.payload()),
+        ));
+        let admission = submission_admission_context(&state).unwrap();
+        let expiry = submission_pre_signature_checks_at(&admission, &transaction).unwrap_err();
+        assert!(matches!(&expiry, Error::AcceptTransaction(AcceptTransactionFail::TransactionExpired { .. })));
+        let identity = transaction.hash();
+        let work = Watch::new(transaction.authority());
+        let mut rejection = None;
+        for (input, outcome) in [(&transaction, None), (&bad, Some(AssetTransferSubmissionDisposition::Queued))] {
+            let mut looked_up = None;
+            let error = authenticate_asset_transfer(&admission, input, |hash| {
+                looked_up = Some(hash);
+                outcome
+            }).unwrap_err();
+            assert_eq!(looked_up, Some(identity));
+            assert_eq!(error.to_string(), expiry.to_string());
+            let response = axum::response::IntoResponse::into_response(error);
+            let status = response.status();
+            let bytes = axum::body::to_bytes(response.into_body(), 64 * 1024).await.unwrap();
+            if let Some(expected) = &rejection {
+                assert_eq!(&(status, bytes), expected);
+            } else {
+                rejection = Some((status, bytes));
+            }
+        }
+        assert_eq!(work.work().evidence_lookups, 0);
+        assert_eq!(queue.active_len(), 0);
+    }
+    routing_test! { sync transfer_encoding_preserves_local_refusals
+        use iroha_data_model::transaction::signed::EncodeRefusal;
+        for cause in [EncodeRefusal::Allocation, EncodeRefusal::EncodeWork] {
+            let refusal = iroha_data_model::transaction::signed::TransactionSignatureError::MessageUnencoded(cause);
+            assert!(matches!(transfer_signature_error(refusal, None), Error::TransactionAdmissionDeferred(_)));
+        }
+        assert!(transfer_encoding_deferral(EncodeRefusal::NoCanonicalEncoding).is_none());
+        let error = transfer_encoding_error(norito::Error::NonCanonicalEncoding);
+        assert!(matches!(error, Error::Query(iroha_data_model::ValidationFail::QueryFailed(
+            iroha_data_model::query::error::QueryExecutionFail::Conversion(_)
+        ))));
+    }
     routing_test! { async exact_applied_replay_survives_expiry_but_unknown_expired_transaction_fails
         let authority_keypair = fixture_keypair(0x44);
         let unknown_keypair = fixture_keypair(0x45);
@@ -15814,7 +16168,13 @@ pub fn prepare_contract_call_request(
         dm::TransactionBuilder::from_payload(payload)
             .map_err(|error| app_api_transaction_signing_error("/v1/contracts/call", error))?
     } else {
-        quote_app_api_transaction_builder(builder, queue.as_ref(), state.as_ref(), "/v1/contracts/call")?
+        // Detached calls above always include their prepared payload.
+        quote_app_api_draft_of_recorded_authority(
+            builder,
+            queue.as_ref(),
+            state.as_ref(),
+            "/v1/contracts/call",
+        )?
     };
     validate_current_prepared_transaction_payload(
         builder.payload(), queue.as_ref(), state.as_ref(),
@@ -17952,7 +18312,6 @@ attempt_created_at_ms: NonZeroU64,
     .map_err(conversion_error)?;
     Ok((call.instructions, call.instructions_hash))
 }
-const MULTISIG_SPEC_METADATA_KEY: &str = "multisig/spec";
 fn multisig_account_state_contract_key(
     multisig_account_id: &iroha_data_model::account::AccountId,
 ) -> StatePath {
@@ -18206,7 +18565,7 @@ fn load_multisig_spec_from_world(
     world: &impl WorldReadOnly,
     multisig_account_id: &iroha_data_model::account::AccountId,
 ) -> Result<iroha_executor_data_model::isi::multisig::MultisigSpec> {
-    let account = world.account(multisig_account_id).map_err(|_| {
+    world.account(multisig_account_id).map_err(|_| {
         multisig_selector_not_found_error(
             "multisig_account_not_found",
             format!("multisig account not found: {multisig_account_id}"),
@@ -18238,18 +18597,38 @@ fn load_multisig_spec_from_world(
             account_state.account_id
         )));
     }
-    validate_multisig_spec_account_binding(multisig_account_id, &account_state.spec)?;
-    let metadata_key =
-        Name::from_str(MULTISIG_SPEC_METADATA_KEY).expect("static multisig spec metadata key");
-    if let Some(value) = account.metadata().get(&metadata_key).cloned() {
-        let metadata_spec = decode_multisig_spec_from_metadata(&(value))?;
-        if metadata_spec != account_state.spec {
-            return Err(conversion_error(format!(
-                "multisig/spec metadata disagrees with canonical native account state for {multisig_account_id}"
-            )));
-        }
+    // The policy's only stored copy is the account's controller record, and the TTL is the
+    // native state's (`specs/account_id_commitment.md` section 7.3). Metadata is never read.
+    let Some(iroha_data_model::account::AccountController::Multisig(policy)) =
+        world.account_controller(multisig_account_id)
+    else {
+        return Err(conversion_error(format!(
+            "native multisig account {multisig_account_id} has no multisig controller record"
+        )));
+    };
+    let spec = iroha_executor_data_model::isi::multisig::MultisigSpec::new(
+        policy.clone(),
+        account_state.transaction_ttl_ms,
+    );
+    validate_multisig_spec_account_binding(multisig_account_id, &spec)?;
+    Ok(spec)
+}
+/// Refuse a specification whose policy does not commit to the requested account
+/// (`specs/account_id_commitment.md` section 7.3: Torii's spec binding is
+/// `spec.account_id() == account`). Registration and rekeys bind every record to its ID, and
+/// restore re-checks them; this read-side check keeps a record that does not bind from ever
+/// being served as the policy clients sign and approve under.
+fn validate_multisig_spec_account_binding(
+    multisig_account_id: &iroha_data_model::account::AccountId,
+    spec: &iroha_executor_data_model::isi::multisig::MultisigSpec,
+) -> Result<()> {
+    let derived = spec.account_id();
+    if derived != *multisig_account_id {
+        return Err(conversion_error(format!(
+            "native multisig spec derives `{derived}`, not `{multisig_account_id}`"
+        )));
     }
-    Ok(account_state.spec)
+    Ok(())
 }
 /// Return whether `signer_account_id` is a direct member of the requested live multisig
 /// controller, validating its canonical native account state from the caller's exact snapshot.
@@ -18267,41 +18646,7 @@ pub fn is_live_multisig_signatory_in_world(
         return Ok(false);
     }
     let spec = load_multisig_spec_from_world(world, multisig_account_id)?;
-    let signer_subject = signer_account_id.subject_id();
-    Ok(spec
-        .signatories
-        .keys()
-        .any(|signatory| signatory.subject_id() == signer_subject))
-}
-fn validate_multisig_spec_account_binding(
-    multisig_account_id: &iroha_data_model::account::AccountId,
-    spec: &iroha_executor_data_model::isi::multisig::MultisigSpec,
-) -> Result<()> {
-    // TODO(account-id cutover): `MultisigSpec::account_id()` becomes infallible
-    // (`specs/account_id_commitment.md` section 7.3) and the error mapping goes.
-    let derived = spec.account_id().map_err(|error| match error {
-        iroha_executor_data_model::isi::multisig::MultisigSpecAccountError::Signatory(signatory) => {
-            conversion_error(format!(
-                "native multisig spec signatory `{signatory}` is not a single-key account"
-            ))
-        }
-        iroha_executor_data_model::isi::multisig::MultisigSpecAccountError::Policy(error) => {
-            conversion_error(error.to_string())
-        }
-    })?;
-    if derived != *multisig_account_id {
-        return Err(conversion_error(format!(
-            "native multisig spec derives `{derived}`, not `{multisig_account_id}`"
-        )));
-    }
-    Ok(())
-}
-fn decode_multisig_spec_from_metadata(
-    value: &IrohaJson,
-) -> Result<iroha_executor_data_model::isi::multisig::MultisigSpec> {
-    value.try_into_any_norito().map_err(|err| {
-        conversion_error(format!("invalid multisig spec metadata on account: {err}"))
-    })
+    Ok(spec.member_accounts().contains_key(signer_account_id))
 }
 fn resolve_multisig_account_and_spec(
     state: &CoreState,
@@ -18388,22 +18733,21 @@ fn approvals_reach_quorum(
     approvals: &BTreeSet<iroha_data_model::account::AccountId>,
 ) -> bool {
     let approved_weight: u16 = spec
-        .signatories
-        .iter()
-        .filter_map(|(account_id, weight)| {
-            approvals.contains(account_id).then_some(u16::from(*weight))
-        })
+        .member_accounts()
+        .into_iter()
+        .filter_map(|(account_id, weight)| approvals.contains(&account_id).then_some(weight))
         .fold(0_u16, u16::saturating_add);
-    approved_weight >= u16::from(spec.quorum)
+    approved_weight >= spec.policy().threshold()
 }
 fn validate_multisig_proposal_approvals(
     spec: &iroha_executor_data_model::isi::multisig::MultisigSpec,
     proposal: &iroha_executor_data_model::isi::multisig::MultisigProposalValue,
 ) -> Result<()> {
+    let members = spec.member_accounts();
     if proposal
         .approvals
         .iter()
-        .any(|account_id| !spec.signatories.contains_key(account_id))
+        .any(|account_id| !members.contains_key(account_id))
     {
         return Err(conversion_error(
             "multisig proposal contains an approval outside the active specification".to_owned(),
@@ -21416,7 +21760,7 @@ mod multisig_selector_tests {
     };
     use iroha_model_base::{topology::DataSpaceId, topology::LaneId};
     use iroha_primitives::const_vec::ConstVec;
-    use std::num::{NonZeroU16, NonZeroU32, NonZeroU64};
+    use std::num::{NonZeroU32, NonZeroU64};
     fn checked_multisig_selector_keypair(seed: u8, context: &'static str) -> KeyPair {
         super::checked_routing_fixture_keypair(seed, iroha_crypto::Algorithm::Ed25519, context)
     }
@@ -21434,32 +21778,53 @@ mod multisig_selector_tests {
         }
     }
     routing_test! { sync multisig_spec_binding_compares_the_spec_derived_account
-        let signer_one = checked_multisig_selector_account_id(0x60, "derive spec binding signer one key");
-        let signer_two = checked_multisig_selector_account_id(0x61, "derive spec binding signer two key");
-        let ttl = NonZeroU64::new(60_000).expect("ttl");
-        let spec = MultisigSpec {
-            signatories: BTreeMap::from([(signer_one.clone(), 1_u8), (signer_two.clone(), 1_u8)]),
-            quorum: NonZeroU16::new(2).expect("quorum"),
-            transaction_ttl_ms: ttl,
-        };
-        let account = spec.account_id().expect("the spec derives its multisig account");
-        validate_multisig_spec_account_binding(&account, &spec).expect("the spec binds its account");
-        let mismatch = validate_multisig_spec_account_binding(&signer_one, &spec)
+        // Torii's spec binding is `spec.account_id() == account`
+        // (`specs/account_id_commitment.md` section 7.3).
+        let signer_one =
+            checked_multisig_selector_keypair(0x60, "derive spec binding signer one key");
+        let signer_two =
+            checked_multisig_selector_keypair(0x61, "derive spec binding signer two key");
+        let policy = MultisigPolicy::new(
+            2,
+            vec![
+                MultisigMember::new(signer_one.public_key().clone(), 1).expect("member"),
+                MultisigMember::new(signer_two.public_key().clone(), 1).expect("member"),
+            ],
+        )
+        .expect("policy");
+        let spec = MultisigSpec::new(policy, NonZeroU64::new(60_000).expect("ttl"));
+        let account = spec.account_id();
+        validate_multisig_spec_account_binding(&account, &spec)
+            .expect("the spec binds its account");
+        let member = dm::AccountId::new(signer_one.public_key().clone());
+        let mismatch = validate_multisig_spec_account_binding(&member, &spec)
             .expect_err("the spec does not bind another account");
         assert_eq!(
             expect_conversion(mismatch),
-            format!("native multisig spec derives `{account}`, not `{signer_one}`")
+            format!("native multisig spec derives `{account}`, not `{member}`")
         );
-        let nested = MultisigSpec {
-            signatories: BTreeMap::from([(account.clone(), 1_u8)]),
-            quorum: NonZeroU16::new(1).expect("quorum"),
-            transaction_ttl_ms: ttl,
-        };
-        let not_single = validate_multisig_spec_account_binding(&account, &nested)
-            .expect_err("a multisig signatory has no single key");
+    }
+    routing_test! { sync multisig_spec_requires_a_multisig_controller_record
+        // The policy's only stored copy is the controller record
+        // (`specs/account_id_commitment.md` section 7.3): native state on an account whose
+        // record is a single key yields no specification.
+        let (mut world, _multisig_account_id, signer_one, _signer_two, _alias, _active) =
+            multisig_test_world();
+        world.smart_contract_state_mut_for_testing().insert(
+            multisig_account_state_contract_key(&signer_one),
+            norito::to_bytes(&MultisigAccountState::new(
+                signer_one.clone(),
+                None,
+                NonZeroU64::new(60_000).expect("ttl"),
+            ))
+            .expect("encode native multisig account state"),
+        );
+        let view = world.view();
+        let error = load_multisig_spec_from_world(&view, &signer_one)
+            .expect_err("a single-key controller record carries no multisig policy");
         assert_eq!(
-            expect_conversion(not_single),
-            format!("native multisig spec signatory `{account}` is not a single-key account")
+            expect_conversion(error),
+            format!("native multisig account {signer_one} has no multisig controller record")
         );
     }
     routing_test! { sync historical_approvals_are_checked_against_the_recorded_policy
@@ -21667,12 +22032,31 @@ dataspace_catalog,
         home_domain: Option<DomainId>,
         spec: &MultisigSpec,
     ) {
+        use iroha_data_model::account::AccountController;
+
+        // Model registration and the members' earlier transactions. Drafts
+        // without a presented key quote against these recorded controllers.
+        world
+            .insert_account_controller_for_testing(
+                multisig_account_id,
+                &AccountController::multisig(spec.policy().clone()),
+            )
+            .expect("record the multisig policy");
+        for member in spec.policy().members() {
+            let key = member.public_key();
+            world
+                .insert_account_controller_for_testing(
+                    &dm::AccountId::new(key.clone()),
+                    &AccountController::single(key.clone()),
+                )
+                .expect("record the signer's key");
+        }
         world.smart_contract_state_mut_for_testing().insert(
             multisig_account_state_contract_key(multisig_account_id),
             norito::to_bytes(&MultisigAccountState::new(
                 multisig_account_id.clone(),
                 home_domain,
-                spec.clone(),
+                spec.transaction_ttl_ms,
             ))
             .expect("encode native multisig account state"),
         );
@@ -21702,30 +22086,16 @@ dataspace_catalog,
             ],
         )
         .expect("policy");
-        let multisig_id = dm::AccountId::new_multisig(policy);
+        let multisig_id = dm::AccountId::new_multisig(policy.clone());
         let multisig_account_id: dm::AccountId = multisig_id.clone();
-        let spec = MultisigSpec {
-            signatories: BTreeMap::from([
-                (signer_one_id.clone(), 1_u8),
-                (signer_two_id.clone(), 1_u8),
-            ]),
-            quorum: NonZeroU16::new(2).expect("quorum"),
-            transaction_ttl_ms: NonZeroU64::new(60_000).expect("ttl"),
-        };
-        let mut multisig_metadata = Metadata::default();
-        multisig_metadata.insert(
-            Name::from_str(MULTISIG_SPEC_METADATA_KEY).expect("spec key"),
-            IrohaJson::new(spec.clone()),
-        );
+        let spec = MultisigSpec::new(policy, NonZeroU64::new(60_000).expect("ttl"));
         let active_instructions = vec![dm::Log::new(dm::Level::INFO, "active".to_owned()).into()];
         let active_hash = HashOf::new(&active_instructions);
         let expired_instructions = vec![dm::Log::new(dm::Level::INFO, "expired".to_owned()).into()];
         let expired_hash = HashOf::new(&expired_instructions);
         let authority = signer_one_id.account().clone();
         let domain = Domain::new(domain_id.clone()).build(&authority);
-        let multisig_account = Account::new(multisig_id.account().clone())
-            .with_metadata(multisig_metadata)
-            .build(&authority);
+        let multisig_account = Account::new(multisig_id.account().clone()).build(&authority);
         let signer_one_account = Account::new(signer_one_id.account().clone()).build(&authority);
         let signer_two_account = Account::new(signer_two_id.account().clone()).build(&authority);
         let mut world = World::with(
@@ -21786,23 +22156,12 @@ dataspace_catalog,
             vec![MultisigMember::new(signer.public_key().clone(), 1).expect("member")],
         )
         .expect("policy");
-        let multisig_id = dm::AccountId::new_multisig(policy);
+        let multisig_id = dm::AccountId::new_multisig(policy.clone());
         let multisig_account_id: dm::AccountId = multisig_id.clone();
-        let spec = MultisigSpec {
-            signatories: BTreeMap::from([(signer_id.clone(), 1_u8)]),
-            quorum: NonZeroU16::new(1).expect("quorum"),
-            transaction_ttl_ms: NonZeroU64::new(60_000).expect("ttl"),
-        };
-        let mut multisig_metadata = Metadata::default();
-        multisig_metadata.insert(
-            Name::from_str(MULTISIG_SPEC_METADATA_KEY).expect("spec key"),
-            IrohaJson::new(spec.clone()),
-        );
+        let spec = MultisigSpec::new(policy, NonZeroU64::new(60_000).expect("ttl"));
         let authority = signer_id.account().clone();
         let domain = Domain::new(domain_id.clone()).build(&authority);
-        let multisig_account = Account::new(multisig_id.account().clone())
-            .with_metadata(multisig_metadata)
-            .build(&authority);
+        let multisig_account = Account::new(multisig_id.account().clone()).build(&authority);
         let signer_account = Account::new(signer_id.account().clone()).build(&authority);
         let mut world = World::with([domain], [multisig_account, signer_account], []);
         bind_universal_account_alias_on_world_for_test(
@@ -21858,26 +22217,12 @@ dataspace_catalog,
             ],
         )
         .expect("policy");
-        let multisig_id = dm::AccountId::new_multisig(policy);
+        let multisig_id = dm::AccountId::new_multisig(policy.clone());
         let multisig_account_id: dm::AccountId = multisig_id.clone();
-        let spec = MultisigSpec {
-            signatories: BTreeMap::from([
-                (signer_one_id.clone(), 1_u8),
-                (signer_two_id.clone(), 1_u8),
-            ]),
-            quorum: NonZeroU16::new(2).expect("quorum"),
-            transaction_ttl_ms: NonZeroU64::new(60_000).expect("ttl"),
-        };
-        let mut multisig_metadata = Metadata::default();
-        multisig_metadata.insert(
-            Name::from_str(MULTISIG_SPEC_METADATA_KEY).expect("spec key"),
-            IrohaJson::new(spec.clone()),
-        );
+        let spec = MultisigSpec::new(policy, NonZeroU64::new(60_000).expect("ttl"));
         let authority = signer_one_id.account().clone();
         let domain = Domain::new(domain_id.clone()).build(&authority);
-        let multisig_account = Account::new(multisig_id.account().clone())
-            .with_metadata(multisig_metadata)
-            .build(&authority);
+        let multisig_account = Account::new(multisig_id.account().clone()).build(&authority);
         let signer_one_account = Account::new(signer_one_id.account().clone()).build(&authority);
         let signer_two_account = Account::new(signer_two_id.account().clone()).build(&authority);
         let mut world = World::with(
@@ -22446,15 +22791,21 @@ None,
         }
     }
     routing_test! { sync active_proposal_with_quorum_is_not_reported_as_finalized
-        let signer_one =
-            checked_multisig_selector_account_id(0x73, "derive active-quorum signer one key");
-        let signer_two =
-            checked_multisig_selector_account_id(0x74, "derive active-quorum signer two key");
-        let spec = MultisigSpec {
-            signatories: BTreeMap::from([(signer_one.clone(), 1_u8), (signer_two.clone(), 1_u8)]),
-            quorum: NonZeroU16::new(2).expect("quorum"),
-            transaction_ttl_ms: NonZeroU64::new(60_000).expect("ttl"),
-        };
+        let signer_one_key =
+            checked_multisig_selector_keypair(0x73, "derive active-quorum signer one key");
+        let signer_two_key =
+            checked_multisig_selector_keypair(0x74, "derive active-quorum signer two key");
+        let signer_one = dm::AccountId::new(signer_one_key.public_key().clone());
+        let signer_two = dm::AccountId::new(signer_two_key.public_key().clone());
+        let policy = MultisigPolicy::new(
+            2,
+            vec![
+                MultisigMember::new(signer_one_key.public_key().clone(), 1).expect("member"),
+                MultisigMember::new(signer_two_key.public_key().clone(), 1).expect("member"),
+            ],
+        )
+        .expect("policy");
+        let spec = MultisigSpec::new(policy, NonZeroU64::new(60_000).expect("ttl"));
         let proposal = occurrence_fixture_value(Vec::new(), 1, 10_000, BTreeSet::from([signer_one, signer_two]));
         assert_eq!(
             classify_active_multisig_proposal_status(&spec, &proposal, 2),
@@ -22755,6 +23106,180 @@ None,
             Some(base64::engine::general_purpose::STANDARD.encode(signature.payload()));
         request.transaction_payload_b64 = Some(encoded);
         (request, builder)
+    }
+    /// The detached handler must clear L and A before requesting a signed identity
+    /// or handing the invocation to ordinary admission (specification section 9.4).
+    #[cfg(feature = "connect")]
+    #[tokio::test]
+    async fn contract_call_detached_handler_gates_before_derivation() {
+        use crate::tests_runtime_handlers::current_http_admission_work::bounded_app;
+        use iroha_core::tx::{AcceptTransactionFail, SignatureRejectionCode, admission_work::Watch};
+        use iroha_data_model::{
+            crypto_admission_policy::CryptoAdmissionPolicyV1, transaction::signed::identity_probe,
+        };
+
+        // Both counters follow the authority across workers. Use fresh keys so other
+        // tests that use the public contract fixture cannot affect either counter.
+        let control = KeyPair::try_random_with_algorithm(Algorithm::Ed25519).unwrap();
+        let oversized = KeyPair::try_random_with_algorithm(Algorithm::Ed25519).unwrap();
+        let app = bounded_app(&control, &oversized);
+        let owner = dm::AccountId::new(control.public_key().clone());
+        let caller = dm::AccountId::new(oversized.public_key().clone());
+        let address = iroha_data_model::smart_contract::ContractAddress::derive(
+            app.state.network_id_ref(),
+            &owner,
+            2,
+            DataSpaceId::UNIVERSAL,
+        )
+        .expect("contract on the signed fixture network");
+        install_contract_instance_with_code(
+            &app.state,
+            &owner,
+            &control,
+            &address,
+            minimal_ivm_program(),
+            None,
+            &[owner.clone(), caller],
+        );
+        let (limit, original) = {
+            let parameters = app.state.transaction_admission_parameters();
+            (
+                usize::try_from(parameters.transaction().max_tx_bytes().get()).unwrap(),
+                parameters.require_crypto_policy().unwrap().clone(),
+            )
+        };
+        assert!(original.allows(Algorithm::Ed25519));
+
+        // Keep preparation, detached signing and measurement outside both watches.
+        let detached = |key: &KeyPair, padding: usize| {
+            let mut metadata = Metadata::default();
+            metadata.insert(
+                "padding".parse().unwrap(),
+                IrohaJson::try_new("x".repeat(padding)).unwrap(),
+            );
+            let request = ContractCallDto {
+                authority: dm::AccountId::new(key.public_key().clone()),
+                public_key_hex: None,
+                signature_b64: None,
+                transaction_payload_b64: None,
+                contract_address: Some(address.clone()),
+                contract_alias: None,
+                entrypoint: "main".to_owned(),
+                payload: None,
+                metadata,
+                creation_time_ms: Some(network_time_ms().expect("admission clock")),
+                transaction_ttl_ms: Some(60_000),
+                fee_payment: dm::FeePaymentIntent::authority(Vec::new(), NonZeroU64::new(10_000)),
+            };
+            let (dto, builder) = detached_public_contract_call(&app.state, &app.queue, key, &request);
+            let signed = builder
+                .try_sign(key.private_key())
+                .expect("exact signed call");
+            (
+                dto,
+                signed.canonical_frame_len().expect("signed frame length"),
+            )
+        };
+        // Stay below the JSON value cap even while measuring the envelope overhead.
+        let probe = limit / 2;
+        let overhead = detached(&oversized, probe).1 - probe;
+        let target = limit + 1;
+        let (large, length) = detached(&oversized, target - overhead);
+        assert_eq!(length, target);
+        let (small, length) = detached(&control, 16);
+        assert!(length <= limit);
+
+        // The detached DTO accepts only Ed25519. A different algorithm would fail
+        // DTO decoding before A. Publish the test policy after signed genesis and
+        // restore it before submitting the identical small request as a control.
+        let deny = CryptoAdmissionPolicyV1::new(vec![Algorithm::Secp256k1]).unwrap();
+        for (request, policy) in [
+            (large, None),
+            (small.clone(), Some(&deny)),
+            (small, Some(&original)),
+        ] {
+            if let Some(policy) = policy {
+                let pool = app.state.view().execution_budget();
+                let mut cell = iroha_core::state::parameter_cell_block_for_testing(&app.state.world).unwrap();
+                iroha_core::state::set_parameter_cell_for_testing(
+                    &mut cell, policy.clone().into_parameter().unwrap(), &pool
+                ).unwrap();
+                cell.commit();
+            }
+            {
+                let parameters = app.state.transaction_admission_parameters();
+                assert_eq!(
+                    parameters.require_crypto_policy().unwrap(),
+                    policy.unwrap_or(&original)
+                );
+                assert_eq!(
+                    usize::try_from(parameters.transaction().max_tx_bytes().get()).unwrap(),
+                    limit
+                );
+            }
+            let watch = Watch::new(&request.authority);
+            let raw = identity_probe::Watch::new(&request.authority);
+            let result = crate::handler_post_contract_call(
+                axum::extract::State(Arc::clone(&app)),
+                axum::http::HeaderMap::new(),
+                axum::extract::ConnectInfo("127.0.0.1:3030".parse().unwrap()),
+                NoritoJson(request),
+            )
+            .await;
+            let work = watch.work();
+            assert_eq!(work.evidence_lookups, 0);
+            if policy == Some(&original) {
+                let response = result.expect("admit the same detached invocation");
+                assert_eq!(response.status(), StatusCode::OK);
+                assert!(
+                    work.identity_hashes > 0 && work.json_traversals > 0,
+                    "{work:?}"
+                );
+                assert!(raw.hashes() > 0 && raw.computations() > 0);
+                assert_eq!(app.queue.active_len(), 1);
+                assert_eq!(
+                    decode_json_response(response).await["submitted"].as_bool(),
+                    Some(true)
+                );
+                continue;
+            }
+            let error = result.expect_err("detached submission must fail before step S");
+            match (&error, policy) {
+                (Error::AcceptTransaction(AcceptTransactionFail::TransactionLimit(reason)), None) => {
+                    assert_eq!(
+                        reason.reason,
+                        format!("Transaction size {target} bytes exceeds limit {limit} bytes")
+                    );
+                    assert_eq!(work.witness_walks, 0);
+                }
+                (
+                    Error::AcceptTransaction(AcceptTransactionFail::SignatureVerification(failure)),
+                    Some(_),
+                ) => {
+                    assert_eq!(
+                        failure.code(),
+                        SignatureRejectionCode::AlgorithmNotPermitted
+                    );
+                    assert_eq!(work.witness_walks, 1);
+                }
+                _ => panic!("unexpected detached refusal: {error:?}"),
+            }
+            assert_eq!(
+                axum::response::IntoResponse::into_response(error).status(),
+                StatusCode::BAD_REQUEST
+            );
+            assert_eq!(
+                (
+                    work.identity_hashes,
+                    work.json_traversals,
+                    work.signature_checks
+                ),
+                (0, 0, 0),
+                "{work:?}"
+            );
+            assert_eq!((raw.hashes(), raw.computations()), (0, 0));
+            assert_eq!(app.queue.active_len(), 0);
+        }
     }
     routing_test! { sync contract_call_detached_submission_retains_exact_current_payload
         let (state, queue, key, request) = public_contract_call_fixture();
@@ -23134,16 +23659,9 @@ None,
             ],
         )
         .expect("policy");
-        let multisig_id = dm::AccountId::new_multisig(policy);
+        let multisig_id = dm::AccountId::new_multisig(policy.clone());
         let multisig_account_id: dm::AccountId = multisig_id.clone();
-        let spec = MultisigSpec {
-            signatories: BTreeMap::from([
-                (signer_one_id.clone(), 1_u8),
-                (signer_two_id.clone(), 1_u8),
-            ]),
-            quorum: NonZeroU16::new(2).expect("quorum"),
-            transaction_ttl_ms: NonZeroU64::new(60_000).expect("ttl"),
-        };
+        let spec = MultisigSpec::new(policy, NonZeroU64::new(60_000).expect("ttl"));
         let authority = signer_one_id.account().clone();
         let domain = Domain::new(domain_id.clone()).build(&authority);
         let multisig_account = Account::new(multisig_id.account().clone()).build(&authority);
@@ -23154,11 +23672,11 @@ None,
             [multisig_account, signer_one_account, signer_two_account],
             [],
         );
-        let account_state =
-            MultisigAccountState::new(multisig_account_id.clone(), domain_id.clone(), spec.clone());
-        world.smart_contract_state_mut_for_testing().insert(
-            multisig_account_state_contract_key(&multisig_account_id),
-            norito::to_bytes(&account_state).expect("encode account state"),
+        insert_native_multisig_account_state(
+            &mut world,
+            &multisig_account_id,
+            Some(domain_id.clone()),
+            &spec,
         );
         let state = build_state(world);
         let alias_literal = format!("{label_name}@{domain_id}");
@@ -23176,7 +23694,7 @@ None,
         assert_eq!(response.resolved_multisig_account_id, multisig_account_id);
         assert_eq!(response.spec, spec);
     }
-    routing_test! { async multisig_spec_rejects_metadata_without_native_account_state
+    routing_test! { async multisig_spec_rejects_controller_record_without_native_account_state
         let (mut world, multisig_account_id, _signer_one, _signer_two, _alias, _active_hash) =
             multisig_test_world();
         let mut smart_contract_state = world.smart_contract_state_mut_for_testing().block();
@@ -23194,34 +23712,34 @@ None,
             }),
         )
         .await
-        .expect_err("metadata alone must not fabricate a native multisig spec");
+        .expect_err("the controller record alone must not fabricate a native multisig spec");
         let message = expect_app_conflict(error, "multisig_account_not_authority");
         assert!(message.contains("not a multisig authority"));
     }
-    routing_test! { async multisig_spec_rejects_metadata_native_state_disagreement
-        let (mut world, multisig_account_id, signer_one, signer_two, _alias, _active_hash) =
+    routing_test! { async multisig_spec_takes_policy_from_record_and_ttl_from_native_state
+        let (mut world, multisig_account_id, _signer_one, _signer_two, _alias, _active_hash) =
             multisig_test_world();
-        let divergent_spec = MultisigSpec {
-            signatories: BTreeMap::from([(signer_one, 1_u8), (signer_two, 1_u8)]),
-            quorum: NonZeroU16::new(2).expect("quorum"),
-            transaction_ttl_ms: NonZeroU64::new(120_000).expect("ttl"),
+        let ttl = NonZeroU64::new(120_000).expect("ttl");
+        let policy = match world.view().account_controller(&multisig_account_id) {
+            Some(iroha_data_model::account::AccountController::Multisig(policy)) => policy.clone(),
+            other => panic!("fixture must record a multisig controller, got {other:?}"),
         };
         insert_native_multisig_account_state(
             &mut world,
             &multisig_account_id,
             Some(DomainId::try_new("banka", "universal").expect("domain")),
-            &divergent_spec,
+            &MultisigSpec::new(policy.clone(), ttl),
         );
-        let error = handle_post_multisig_spec(
+        let JsonBody(response) = handle_post_multisig_spec(
             build_state(world),
             NoritoJson(MultisigSpecRequestDto {
-                selector: concrete_selector(multisig_account_id),
+                selector: concrete_selector(multisig_account_id.clone()),
             }),
         )
         .await
-        .expect_err("metadata/native spec disagreement must fail closed");
-        let message = expect_conversion(error);
-        assert!(message.contains("disagrees with canonical native account state"));
+        .expect("record and native state resolve the spec");
+        assert_eq!(response.spec, MultisigSpec::new(policy, ttl));
+        assert_eq!(response.spec.account_id(), multisig_account_id);
     }
     routing_test! { sync multisig_status_filters_are_canonical_and_fail_closed
         let statuses = requested_multisig_statuses(&[
@@ -23629,14 +24147,25 @@ None,
         assert_eq!(resolve_response.proposal, canceled_value);
     }
     routing_test! { async multisig_terminal_history_is_read_only_under_retired_controller_identity
-        let (_, old_account, old_signer, _, _, _) = multisig_test_world();
+        let (old_world, old_account, old_signer, _, _, _) = multisig_test_world();
         assert_eq!(old_account.class(), iroha_data_model::account::AccountClass::Multisig);
+        let old_controller = old_world
+            .view()
+            .account_controller(&old_account)
+            .cloned()
+            .expect("the fixture records the original policy");
         let instructions = vec![dm::Log::new(dm::Level::INFO, "retired canceled quote".into()).into()];
         let hash = HashOf::new(&instructions);
         let terminal = occurrence_fixture_terminal(old_account.clone(), hash, occurrence_fixture_value(instructions.clone(), 1_700_000_000_222, 4_000_000_000_000, BTreeSet::from([old_signer])), iroha_executor_data_model::isi::multisig::MultisigProposalTerminalStatus::Canceled, 1_700_000_000_333);
         let id = terminal.proposal_id;
         let history_world = || {
             let mut world = World::new();
+            // A rekey retires the ID: the account moves to its new ID and the retired ID keeps
+            // its controller record (`specs/account_id_commitment.md` section 7.1), against
+            // which the terminal history's approvals are checked.
+            world
+                .insert_account_controller_for_testing(&old_account, &old_controller)
+                .expect("record the retired ID's policy");
             world.smart_contract_state_mut_for_testing().insert(
                 multisig_proposal_terminal_state_contract_key(&old_account, &id),
                 norito::to_bytes(&terminal).expect("original terminal evidence"),
@@ -24750,7 +25279,7 @@ seiyaku MultisigEventArguments { permission CanEnactGovernance;
             0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
             0xff, 0xff, 0xff, 0x7f,
         ];
-        let (state, multisig_account_id, _authority_account_id, signer_two_id, _alias_literal, _) =
+        let (state, multisig_account_id, signer_id, _, _, signer_keypair) =
             multisig_contract_test_fixture();
         let instruction: dm::InstructionBox =
             dm::Log::new(dm::Level::INFO, "multisig propose".to_owned()).into();
@@ -24761,7 +25290,7 @@ seiyaku MultisigEventArguments { permission CanEnactGovernance;
             NoritoJson(MultisigProposeDtoV1 {
                 proposal_nonce: MultisigProposalNonce::new([0x41;32]).unwrap(),
                 selector: concrete_selector(multisig_account_id.clone()),
-                signer_account_id: signer_two_id.clone(),
+                signer_account_id: signer_id.clone(),
                 public_key_hex: Some("not hex".to_owned()),
                 signature_b64: Some("AQID".to_owned()),
                 creation_time_ms: Some(1_700_000_000_345),
@@ -24786,7 +25315,7 @@ seiyaku MultisigEventArguments { permission CanEnactGovernance;
                 NoritoJson(MultisigProposeDtoV1 {
                 proposal_nonce: MultisigProposalNonce::new([0x41;32]).unwrap(),
                     selector: concrete_selector(multisig_account_id.clone()),
-                    signer_account_id: signer_two_id.clone(),
+                    signer_account_id: signer_id.clone(),
                     public_key_hex: Some(hex::encode(public_key)),
                     signature_b64: Some("AQID".to_owned()),
                     creation_time_ms: Some(1_700_000_000_345),
@@ -24819,7 +25348,7 @@ seiyaku MultisigEventArguments { permission CanEnactGovernance;
             NoritoJson(MultisigProposeDtoV1 {
                 proposal_nonce: MultisigProposalNonce::new([0x41;32]).unwrap(),
                 selector: concrete_selector(multisig_account_id.clone()),
-                signer_account_id: signer_two_id.clone(),
+                signer_account_id: signer_id.clone(),
                 public_key_hex: Some(other_public_key_hex),
                 signature_b64: Some("AQID".to_owned()),
                 creation_time_ms: Some(1_700_000_000_345),
@@ -24832,10 +25361,8 @@ seiyaku MultisigEventArguments { permission CanEnactGovernance;
         .await
         .expect_err("mismatched public key must be rejected");
         assert!(expect_conversion(err).contains("public_key_hex does not match signer_account_id"));
-        let signer_two_keypair =
-            checked_multisig_selector_keypair(0x61, "derive multisig selector signer two key");
-        assert_eq!(signer_two_id, dm::AccountId::new(signer_two_keypair.public_key().clone()));
-        let (_, signer_public_key) = signer_two_keypair
+        assert_eq!(signer_id, dm::AccountId::new(signer_keypair.public_key().clone()));
+        let (_, signer_public_key) = signer_keypair
             .public_key()
             .try_to_bytes()
             .expect("fixture signer public key must be well-formed");
@@ -24847,7 +25374,7 @@ seiyaku MultisigEventArguments { permission CanEnactGovernance;
             NoritoJson(MultisigProposeDtoV1 {
                 proposal_nonce: MultisigProposalNonce::new([0x41;32]).unwrap(),
                 selector: concrete_selector(multisig_account_id.clone()),
-                signer_account_id: signer_two_id.clone(),
+                signer_account_id: signer_id.clone(),
                 public_key_hex: Some(signer_public_key_hex.clone()),
                 signature_b64: Some("not base64".to_owned()),
                 creation_time_ms: Some(1_700_000_000_345),
@@ -24868,7 +25395,7 @@ seiyaku MultisigEventArguments { permission CanEnactGovernance;
             NoritoJson(MultisigProposeDtoV1 {
                 proposal_nonce: MultisigProposalNonce::new([0x41;32]).unwrap(),
                 selector: concrete_selector(multisig_account_id),
-                signer_account_id: signer_two_id,
+                signer_account_id: signer_id,
                 public_key_hex: Some(signer_public_key_hex),
                 signature_b64: Some(forged_signature_b64),
                 creation_time_ms: Some(1_700_000_000_345),
@@ -25532,7 +26059,7 @@ pub async fn handle_post_contract_call_multisig_propose(
     reject_unverified_multisig_alias_selector(&selector)?;
     let (multisig_account_id, spec) =
         resolve_multisig_account_and_spec(&state, &selector, Some(&signer_account_id))?;
-    if !spec.signatories.contains_key(&signer_account_id) {
+    if !spec.member_accounts().contains_key(&signer_account_id) {
         iroha_logger::warn!(
             selector_alias = ?selector_alias_literal,
             resolved_multisig_account_id = %multisig_account_id,
@@ -25700,20 +26227,27 @@ pub async fn handle_post_contract_call_multisig_propose(
         .with_fee_payment_intent(fee_payment.clone())
         .with_metadata(tx_metadata.clone())
         .with_instructions(transaction_instructions);
+    let presented = app_api_presented_signer(
+        public_key_hex.as_deref(),
+        signature_b64.as_deref(),
+        &signer_account_id,
+    )?;
+    let witness = app_api_authority_witness(
+        state.as_ref(),
+        &signer_account_id,
+        presented.as_ref().map(|(key, _)| key),
+        ENDPOINT_CONTRACTS_CALL_MULTISIG_PROPOSE,
+    )?;
     let builder = quote_app_api_transaction_builder(
         builder,
+        &witness,
         queue.as_ref(),
         state.as_ref(),
         ENDPOINT_CONTRACTS_CALL_MULTISIG_PROPOSE,
     )?;
     let fee_payment = builder.payload().fee_payment.clone();
-    let response = if public_key_hex.is_some() || signature_b64.is_some() {
-        let (signer_key, signature) = decode_app_api_detached_authority_signature(
-            public_key_hex.as_deref(),
-            signature_b64.as_deref(),
-            &signer_account_id,
-            "public_key_hex does not match signer_account_id",
-        )?;
+    let response = if let Some((signer_key, encoded)) = presented {
+        let signature = decode_app_api_detached_signature(encoded)?;
         let tx = builder
             .try_build_with_signature(signature, &signer_key)
             .map_err(|_| {
@@ -25882,20 +26416,27 @@ pub async fn handle_post_contract_call_multisig_approve(
     let builder = builder
         .with_fee_payment_intent(fee_payment)
         .with_instructions([dm::InstructionBox::from(approve_instruction)]);
+    let presented = app_api_presented_signer(
+        public_key_hex.as_deref(),
+        signature_b64.as_deref(),
+        &signer_account_id,
+    )?;
+    let witness = app_api_authority_witness(
+        state.as_ref(),
+        &signer_account_id,
+        presented.as_ref().map(|(key, _)| key),
+        ENDPOINT_CONTRACTS_CALL_MULTISIG_APPROVE,
+    )?;
     let builder = quote_app_api_transaction_builder(
         builder,
+        &witness,
         queue.as_ref(),
         state.as_ref(),
         ENDPOINT_CONTRACTS_CALL_MULTISIG_APPROVE,
     )?;
     let fee_payment = builder.payload().fee_payment.clone();
-    let response = if public_key_hex.is_some() || signature_b64.is_some() {
-        let (signer_key, signature) = decode_app_api_detached_authority_signature(
-            public_key_hex.as_deref(),
-            signature_b64.as_deref(),
-            &signer_account_id,
-            "public_key_hex does not match signer_account_id",
-        )?;
+    let response = if let Some((signer_key, encoded)) = presented {
+        let signature = decode_app_api_detached_signature(encoded)?;
         let tx = builder
             .try_build_with_signature(signature, &signer_key)
             .map_err(|_| {
@@ -25994,20 +26535,27 @@ pub async fn handle_post_multisig_cancel(
     let mut builder = dm::TransactionBuilder::new(*state.network_id_ref(), signer_account_id.clone(), fee_payment.clone());
     builder.set_creation_time(Duration::from_millis(creation_time_ms));
     let builder = builder.with_instructions(instructions);
+    let presented = app_api_presented_signer(
+        public_key_hex.as_deref(),
+        signature_b64.as_deref(),
+        &signer_account_id,
+    )?;
+    let witness = app_api_authority_witness(
+        state.as_ref(),
+        &signer_account_id,
+        presented.as_ref().map(|(key, _)| key),
+        ENDPOINT_MULTISIG_CANCEL,
+    )?;
     let builder = quote_app_api_transaction_builder(
         builder,
+        &witness,
         queue.as_ref(),
         state.as_ref(),
         ENDPOINT_MULTISIG_CANCEL,
     )?;
     let fee_payment = builder.payload().fee_payment.clone();
-    let response = if public_key_hex.is_some() || signature_b64.is_some() {
-        let (signer_key, signature) = decode_app_api_detached_authority_signature(
-            public_key_hex.as_deref(),
-            signature_b64.as_deref(),
-            &signer_account_id,
-            "public_key_hex does not match signer_account_id",
-        )?;
+    let response = if let Some((signer_key, encoded)) = presented {
+        let signature = decode_app_api_detached_signature(encoded)?;
         let tx = builder
             .try_build_with_signature(signature, &signer_key)
             .map_err(|_| {
@@ -26178,20 +26726,27 @@ pub async fn handle_post_multisig_propose(
         .with_fee_payment_intent(fee_payment.clone())
         .with_metadata(tx_metadata.clone())
         .with_instructions(transaction_instructions);
+    let presented = app_api_presented_signer(
+        public_key_hex.as_deref(),
+        signature_b64.as_deref(),
+        &signer_account_id,
+    )?;
+    let witness = app_api_authority_witness(
+        state.as_ref(),
+        &signer_account_id,
+        presented.as_ref().map(|(key, _)| key),
+        ENDPOINT_MULTISIG_PROPOSE,
+    )?;
     let builder = quote_app_api_transaction_builder(
         builder,
+        &witness,
         queue.as_ref(),
         state.as_ref(),
         ENDPOINT_MULTISIG_PROPOSE,
     )?;
     let fee_payment = builder.payload().fee_payment.clone();
-    let response = if public_key_hex.is_some() || signature_b64.is_some() {
-        let (signer_key, signature) = decode_app_api_detached_authority_signature(
-            public_key_hex.as_deref(),
-            signature_b64.as_deref(),
-            &signer_account_id,
-            "public_key_hex does not match signer_account_id",
-        )?;
+    let response = if let Some((signer_key, encoded)) = presented {
+        let signature = decode_app_api_detached_signature(encoded)?;
         let tx = builder
             .try_build_with_signature(signature, &signer_key)
             .map_err(|_| {
@@ -26313,20 +26868,27 @@ pub async fn handle_post_multisig_approve(
     let builder = builder
         .with_fee_payment_intent(fee_payment)
         .with_instructions([dm::InstructionBox::from(approve_instruction)]);
+    let presented = app_api_presented_signer(
+        public_key_hex.as_deref(),
+        signature_b64.as_deref(),
+        &signer_account_id,
+    )?;
+    let witness = app_api_authority_witness(
+        state.as_ref(),
+        &signer_account_id,
+        presented.as_ref().map(|(key, _)| key),
+        ENDPOINT_MULTISIG_APPROVE,
+    )?;
     let builder = quote_app_api_transaction_builder(
         builder,
+        &witness,
         queue.as_ref(),
         state.as_ref(),
         ENDPOINT_MULTISIG_APPROVE,
     )?;
     let fee_payment = builder.payload().fee_payment.clone();
-    let response = if public_key_hex.is_some() || signature_b64.is_some() {
-        let (signer_key, signature) = decode_app_api_detached_authority_signature(
-            public_key_hex.as_deref(),
-            signature_b64.as_deref(),
-            &signer_account_id,
-            "public_key_hex does not match signer_account_id",
-        )?;
+    let response = if let Some((signer_key, encoded)) = presented {
+        let signature = decode_app_api_detached_signature(encoded)?;
         let tx = builder
             .try_build_with_signature(signature, &signer_key)
             .map_err(|_| {
@@ -26759,8 +27321,19 @@ instruction: iroha_data_model::isi::InstructionBox,
     let builder = builder
         .with_fee_payment_intent(auth.fee_payment)
         .with_instructions([instruction]);
-    let builder =
-        quote_app_api_transaction_builder(builder, queue.as_ref(), state.as_ref(), endpoint)?;
+    let witness = app_api_authority_witness(
+        state.as_ref(),
+        &auth.signer_account_id,
+        detached_signer.as_ref(),
+        endpoint,
+    )?;
+    let builder = quote_app_api_transaction_builder(
+        builder,
+        &witness,
+        queue.as_ref(),
+        state.as_ref(),
+        endpoint,
+    )?;
     let fee_payment = builder.payload().fee_payment.clone();
     let (submitted, tx_hash_hex, transaction_payload_b64, signing_message_b64) =
         // The signer check admits a key and a signature together or neither.
@@ -28678,7 +29251,7 @@ pub async fn handle_post_vk_register(
         id,
         record: vk_record,
     };
-    let builder = quote_app_api_transaction_builder(
+    let builder = quote_app_api_draft_of_recorded_authority(
         new_app_api_transaction_builder_from_state(state.as_ref(), req.authority.clone())
             .with_instructions(core::iter::once(dm::InstructionBox::from(isi))),
         queue.as_ref(),
@@ -28716,7 +29289,7 @@ pub async fn handle_post_vk_update(
         id,
         record: vk_record,
     };
-    let builder = quote_app_api_transaction_builder(
+    let builder = quote_app_api_draft_of_recorded_authority(
         new_app_api_transaction_builder_from_state(state.as_ref(), req.authority.clone())
             .with_instructions(core::iter::once(dm::InstructionBox::from(isi))),
         queue.as_ref(),
@@ -30414,7 +30987,7 @@ pub async fn handle_post_contract_alias_set(
         )),
         None => dm::InstructionBox::from(SetContractAlias::clear(contract_address.clone())),
     };
-    let builder = quote_app_api_transaction_builder(
+    let builder = quote_app_api_draft_of_recorded_authority(
         new_app_api_transaction_builder_from_state(state.as_ref(), authority)
             .with_instructions(std::iter::once(instruction)),
         queue.as_ref(),
@@ -35108,7 +35681,7 @@ mod address_metrics_tests {
     }
     routing_test! { current_thread kaigi_sse_accepts_i105_literal
         let telemetry = MaybeTelemetry::for_tests();
-        let literal = "sorauﾛ1NﾗhBUd2BﾂｦﾄiﾔﾆﾂﾇKSﾃaﾘﾒﾓQﾗrﾒoﾘﾅnｳﾘbQｳQJﾆLJ5HSE";
+        let literal = "soraQﾌﾛﾇ5ﾊ1r8LﾋNyZﾎtヰEﾈﾀﾜヰﾍﾚﾜｹｸ3kDNBﾏﾊ3wﾘﾘpﾄﾈﾆBAﾜEbtﾔﾐDTﾗpnｳ3ｴDSWJ6B3";
         let parsed = parse_account_literal(literal, &telemetry, KAIGI_SSE_CONTEXT)
             .expect("i105 literal should parse");
         assert_eq!(parsed.to_string(), literal);
@@ -37739,6 +38312,12 @@ mod tx_query_filter_tests {
             EXPLORER_BLOCK_FEED_MAX_SCANNED_BLOCKS,
             crate::explorer::EXPLORER_BLOCK_FEED_MAX_LIMIT as usize
         );
+        for (error, expected) in [
+            (crate::explorer::ExplorerCursorError::InvalidKey, StatusCode::BAD_REQUEST),
+            (crate::explorer::ExplorerCursorError::ByteLimitExceeded, StatusCode::SERVICE_UNAVAILABLE),
+        ] {
+            assert_eq!(explorer_world_cursor_error(error).into_response().status(), expected);
+        }
         for error in [
             explorer_world_cursor_error(crate::explorer::ExplorerCursorError::ScanLimitExceeded),
             explorer_history_cursor_error(
@@ -46268,9 +46847,9 @@ struct SwapFillRollupItem {
     record_id: u64,
     trader: String,
     input_is_base: i64,
-    amount_in: i64,
-    amount_out: i64,
-    min_out: i64,
+    amount_in: Quantity,
+    amount_out: Quantity,
+    min_out: Quantity,
     side: String,
     price: f64,
     protection_ratio: Option<f64>,
@@ -46293,7 +46872,7 @@ struct SwapAnalytics {
     avg_entry: Option<f64>,
     avg_exit: Option<f64>,
     open_quote_amount: f64,
-    realized_pnl_base: f64,
+    realized_pnl_base: Option<f64>,
     unrealized_pnl_base: Option<f64>,
     total_pnl_base: Option<f64>,
     total_base_spent: f64,
@@ -46324,13 +46903,6 @@ fn object_lookup_string(object: &Map, keys: &[&str]) -> Option<String> {
 fn iroha_json_to_value(value: &IrohaJson) -> Result<Value> {
     json::parse_value(value.get())
         .map_err(|err| conversion_error(format!("invalid contract view JSON: {err}")))
-}
-fn parse_contract_view_int(value: &Value) -> Option<i64> {
-    match value {
-        Value::Array(values) => values.first().and_then(value_as_i64),
-        Value::Object(object) => object_lookup_i64(object, &["value", "result"]),
-        other => value_as_i64(other),
-    }
 }
 const URANAI_DPM_VIRTUAL_SHARES_XOR: i64 = 100;
 #[derive(Debug, Clone)]
@@ -46871,99 +47443,46 @@ fn uranai_market_history_rollup_to_json_value(
     Value::Object(top)
 }
 fn parse_router_assets_from_value(value: &Value) -> Result<(String, String)> {
-    match value {
-        Value::Array(values) if values.len() >= 2 => {
-            let base = values
-                .first()
-                .and_then(Value::as_str)
-                .filter(|value| !value.is_empty())
-                .ok_or_else(|| {
-                    conversion_error("router_assets returned malformed base asset".to_owned())
-                })?;
-            let quote = values
-                .get(1)
-                .and_then(Value::as_str)
-                .filter(|value| !value.is_empty())
-                .ok_or_else(|| {
-                    conversion_error("router_assets returned malformed quote asset".to_owned())
-                })?;
-            Ok((base.to_owned(), quote.to_owned()))
-        }
-        Value::Object(object) => {
-            let base = object_lookup_string(object, &["base_asset", "baseAsset"])
-                .ok_or_else(|| conversion_error("router_assets missing base asset".to_owned()))?;
-            let quote = object_lookup_string(object, &["quote_asset", "quoteAsset"])
-                .ok_or_else(|| conversion_error("router_assets missing quote asset".to_owned()))?;
-            Ok((base, quote))
-        }
-        _ => Err(conversion_error(
-            "router_assets returned malformed value".to_owned(),
-        )),
-    }
+    let Some([base, quote]) = value.as_array().map(Vec::as_slice) else {
+        return Err(conversion_error("router_assets returned a malformed pair".to_owned()));
+    };
+    let asset = |value: &Value| {
+        value.as_str().filter(|id| !id.is_empty()).map(str::to_owned)
+            .ok_or_else(|| conversion_error("router_assets returned an invalid asset".to_owned()))
+    };
+    Ok((asset(base)?, asset(quote)?))
 }
-#[expect(clippy::cast_precision_loss, reason = "read-only analytics intentionally project exact ledger quantities into approximate f64 display statistics")]
+// Kotodama renders Int and Quantity leaves as decimal strings. Only presentation
+// statistics convert to floating point, never event joins or trade amounts.
+fn swap_quantity(value: &Value) -> Option<Quantity> {
+    let text = value.as_str()?;
+    let quantity = text.parse::<Quantity>().ok()?;
+    (quantity.to_string() == text).then_some(quantity)
+}
 fn parse_swap_history_record(record_id: u64, value: &Value) -> Result<SwapFillRollupItem> {
-    let (trader, input_is_base, amount_in, amount_out, min_out) = match value {
-        Value::Array(values) if values.len() >= 5 => (
-            values
-                .first()
-                .and_then(Value::as_str)
-                .filter(|value| !value.is_empty())
-                .ok_or_else(|| {
-                    conversion_error(format!("swap history record {record_id} missing trader"))
-                })?
-                .to_owned(),
-            values.get(1).and_then(value_as_i64).ok_or_else(|| {
-                conversion_error(format!(
-                    "swap history record {record_id} missing input_is_base"
-                ))
-            })?,
-            values.get(2).and_then(value_as_i64).ok_or_else(|| {
-                conversion_error(format!("swap history record {record_id} missing amount_in"))
-            })?,
-            values.get(3).and_then(value_as_i64).ok_or_else(|| {
-                conversion_error(format!(
-                    "swap history record {record_id} missing amount_out"
-                ))
-            })?,
-            values.get(4).and_then(value_as_i64).ok_or_else(|| {
-                conversion_error(format!("swap history record {record_id} missing min_out"))
-            })?,
-        ),
-        Value::Object(object) => (
-            object_lookup_string(object, &["trader", "authority"]).ok_or_else(|| {
-                conversion_error(format!("swap history record {record_id} missing trader"))
-            })?,
-            object_lookup_i64(object, &["input_is_base", "inputIsBase"]).ok_or_else(|| {
-                conversion_error(format!(
-                    "swap history record {record_id} missing input_is_base"
-                ))
-            })?,
-            object_lookup_i64(object, &["amount_in", "amountIn"]).ok_or_else(|| {
-                conversion_error(format!("swap history record {record_id} missing amount_in"))
-            })?,
-            object_lookup_i64(object, &["amount_out", "amountOut"]).ok_or_else(|| {
-                conversion_error(format!(
-                    "swap history record {record_id} missing amount_out"
-                ))
-            })?,
-            object_lookup_i64(object, &["min_out", "minOut"]).ok_or_else(|| {
-                conversion_error(format!("swap history record {record_id} missing min_out"))
-            })?,
-        ),
-        _ => {
-            return Err(conversion_error(format!(
-                "swap history record {record_id} malformed"
-            )));
-        }
+    let invalid = || conversion_error(format!("invalid swap history record {record_id}"));
+    let Some([account, direction, input, output, minimum, slot]) = value.as_array().map(Vec::as_slice) else {
+        return Err(invalid());
     };
-    let side = if input_is_base == 1 { "buy" } else { "sell" }.to_owned();
-    let price = if input_is_base == 1 {
-        amount_in as f64 / (amount_out.max(1) as f64)
-    } else {
-        amount_out as f64 / (amount_in.max(1) as f64)
+    let trader = account.as_str().filter(|id| !id.is_empty()).ok_or_else(invalid)?.to_owned();
+    let (input_is_base, side) = match direction.as_str() {
+        Some("1") => (1, "buy".to_owned()),
+        Some("0") => (0, "sell".to_owned()),
+        _ => return Err(invalid()),
     };
-    let protection_ratio = (min_out > 0).then_some((amount_out - min_out) as f64 / min_out as f64);
+    let amount_in = swap_quantity(input).ok_or_else(invalid)?;
+    let amount_out = swap_quantity(output).ok_or_else(invalid)?;
+    let min_out = swap_quantity(minimum).ok_or_else(invalid)?;
+    if amount_in.is_zero() || amount_out.is_zero() || amount_out < min_out
+        || slot.as_str().and_then(|s| s.parse::<u64>().ok()).is_none()
+    {
+        return Err(invalid());
+    }
+    let input = amount_in.as_numeric().to_f64_lossy();
+    let output = amount_out.as_numeric().to_f64_lossy();
+    let minimum = min_out.as_numeric().to_f64_lossy();
+    let price = if input_is_base == 1 { input / output } else { output / input };
+    let protection_ratio = (!min_out.is_zero()).then(|| (output - minimum) / minimum);
     Ok(SwapFillRollupItem {
         record_id,
         trader,
@@ -47160,8 +47679,8 @@ fn load_swap_fill_rollup(
         None,
         gas_limit,
     )?;
-    let source_history_head = parse_contract_view_int(&history_head_value)
-        .and_then(|value| u64::try_from(value).ok())
+    let source_history_head = history_head_value.as_str()
+        .and_then(|value| value.parse::<u64>().ok())
         .ok_or_else(|| {
             conversion_error("swap_history_head returned an unexpected value".to_owned())
         })?;
@@ -47181,7 +47700,7 @@ fn load_swap_fill_rollup(
             "mirror_swap_history",
             Some(crate::json_object(vec![crate::json_entry(
                 "record_id",
-                &(cursor),
+                &cursor.to_string(),
             )])),
             gas_limit,
         )?;
@@ -47221,18 +47740,14 @@ fn swap_fill_record_matches_projection(
     let Some(Value::Object(object)) = projection.payload.as_ref() else {
         return false;
     };
-    if let Some(projected_record_id) =
-        object_lookup_i64(object, &["record_id", "recordId"]).and_then(|value| u64::try_from(value).ok())
-        && projected_record_id != record.record_id
-    {
-        return false;
-    }
     projection.authority.as_deref() == Some(record.trader.as_str())
-        && object_lookup_i64(object, &["amount_in", "amount"]) == Some(record.amount_in)
-        && object_lookup_i64(object, &["min_out"]) == Some(record.min_out)
-        && object_lookup_i64(object, &["input_is_base"]) == Some(record.input_is_base)
-        && object_lookup_i64(object, &["amount_out"])
-            .is_none_or(|amount_out| amount_out == record.amount_out)
+        && object.get("record_id").and_then(Value::as_str)
+            == Some(record.record_id.to_string().as_str())
+        && object.get("amount_in").and_then(swap_quantity).as_ref() == Some(&record.amount_in)
+        && object.get("min_out").and_then(swap_quantity).as_ref() == Some(&record.min_out)
+        && object.get("input_is_base").and_then(Value::as_str)
+            == Some(if record.input_is_base == 1 { "1" } else { "0" })
+        && object.get("amount_out").and_then(swap_quantity).as_ref() == Some(&record.amount_out)
 }
 fn stitch_visible_swap_fill_records(
     records: Vec<SwapFillRollupItem>,
@@ -47270,9 +47785,9 @@ fn swap_fill_rollup_to_json_value(
             object.insert("recordId".into(), Value::from(item.record_id));
             object.insert("trader".into(), Value::from(item.trader.clone()));
             object.insert("inputIsBase".into(), Value::from(item.input_is_base));
-            object.insert("amountIn".into(), Value::from(item.amount_in));
-            object.insert("amountOut".into(), Value::from(item.amount_out));
-            object.insert("minOut".into(), Value::from(item.min_out));
+            object.insert("amountIn".into(), Value::from(item.amount_in.to_string()));
+            object.insert("amountOut".into(), Value::from(item.amount_out.to_string()));
+            object.insert("minOut".into(), Value::from(item.min_out.to_string()));
             object.insert("side".into(), Value::from(item.side.clone()));
             object.insert("price".into(), Value::from(item.price));
             object.insert(
@@ -47321,10 +47836,10 @@ fn swap_fill_rollup_to_json_value(
     top.insert("items".into(), Value::Array(page.items));
     Value::Object(top)
 }
-#[expect(clippy::cast_precision_loss, reason = "read-only analytics intentionally project exact ledger quantities into approximate f64 display statistics")]
 #[expect(clippy::suboptimal_flops, reason = "preserve the existing separately rounded analytics instead of changing output through fused arithmetic")]
 fn compute_swap_analytics(items: &[SwapFillRollupItem]) -> SwapAnalytics {
-    let mut quote_inventory = 0.0_f64;
+    let mut inventory = Quantity::zero();
+    let mut known_basis = true;
     let mut cost_basis_base = 0.0_f64;
     let mut realized_pnl_base = 0.0_f64;
     let mut total_base_spent = 0.0_f64;
@@ -47337,28 +47852,37 @@ fn compute_swap_analytics(items: &[SwapFillRollupItem]) -> SwapAnalytics {
     let mut cushion_count = 0.0_f64;
     for fill in items.iter().rev() {
         if fill.side == "buy" {
-            total_base_spent += fill.amount_in as f64;
-            total_quote_bought += fill.amount_out as f64;
-            quote_inventory += fill.amount_out as f64;
-            cost_basis_base += fill.amount_in as f64;
+            total_base_spent += fill.amount_in.as_numeric().to_f64_lossy();
+            total_quote_bought += fill.amount_out.as_numeric().to_f64_lossy();
+            if let Ok(next) = inventory.checked_add(&fill.amount_out) {
+                inventory = next;
+            } else {
+                known_basis = false;
+            }
+            cost_basis_base += fill.amount_in.as_numeric().to_f64_lossy();
         } else {
-            total_base_realized += fill.amount_out as f64;
-            total_quote_sold += fill.amount_in as f64;
+            total_base_realized += fill.amount_out.as_numeric().to_f64_lossy();
+            total_quote_sold += fill.amount_in.as_numeric().to_f64_lossy();
             sell_count += 1.0;
-            let inventory_before = quote_inventory;
+            let inventory_before = inventory.as_numeric().to_f64_lossy();
+            // The bounded scan can begin after an acquisition. Proceeds from
+            // inventory with no observable basis cannot be counted as profit.
+            inventory = inventory.checked_sub(&fill.amount_in).unwrap_or_else(|_| {
+                known_basis = false;
+                Quantity::zero()
+            });
             let basis_before = cost_basis_base;
-            let sold_quote = (fill.amount_in as f64).min(inventory_before);
+            let sold_quote = (fill.amount_in.as_numeric().to_f64_lossy()).min(inventory_before);
             let cost_portion = if inventory_before > 0.0 {
                 (basis_before * sold_quote) / inventory_before
             } else {
                 0.0
             };
-            let trade_realized = fill.amount_out as f64 - cost_portion;
+            let trade_realized = fill.amount_out.as_numeric().to_f64_lossy() - cost_portion;
             realized_pnl_base += trade_realized;
             if trade_realized > 0.0 {
                 win_count += 1.0;
             }
-            quote_inventory = (inventory_before - fill.amount_in as f64).max(0.0);
             cost_basis_base = (basis_before - cost_portion).max(0.0);
         }
         if let Some(ratio) = fill.protection_ratio {
@@ -47369,19 +47893,21 @@ fn compute_swap_analytics(items: &[SwapFillRollupItem]) -> SwapAnalytics {
     let avg_entry = (total_quote_bought > 0.0).then_some(total_base_spent / total_quote_bought);
     let avg_exit = (total_quote_sold > 0.0).then_some(total_base_realized / total_quote_sold);
     let last_price = items.first().map(|item| item.price);
-    let unrealized_pnl_base = last_price.map(|price| quote_inventory * price - cost_basis_base);
+    let quote_inventory = inventory.as_numeric().to_f64_lossy();
+    let unrealized_pnl_base = last_price.filter(|_| known_basis)
+        .map(|price| quote_inventory * price - cost_basis_base);
     let total_pnl_base = unrealized_pnl_base.map(|value| realized_pnl_base + value);
     SwapAnalytics {
         avg_entry,
         avg_exit,
         open_quote_amount: quote_inventory,
-        realized_pnl_base,
+        realized_pnl_base: known_basis.then_some(realized_pnl_base),
         unrealized_pnl_base,
         total_pnl_base,
         total_base_spent,
         total_base_realized,
         last_price,
-        win_rate: (sell_count > 0.0).then_some(win_count / sell_count),
+        win_rate: (known_basis && sell_count > 0.0).then_some(win_count / sell_count),
         avg_cushion_ratio: (cushion_count > 0.0).then_some(cushion_ratio_sum / cushion_count),
     }
 }
@@ -47401,7 +47927,7 @@ fn swap_analytics_to_json_value(analytics: &SwapAnalytics) -> Value {
     );
     object.insert(
         "realizedPnlBase".into(),
-        Value::from(analytics.realized_pnl_base),
+        analytics.realized_pnl_base.map_or(Value::Null, Value::from),
     );
     object.insert(
         "unrealizedPnlBase".into(),
@@ -47522,7 +48048,6 @@ pub async fn handle_v1_contracts_rollups_swaps_candles_get(
         "{}",
     ))
 }
-#[expect(clippy::cast_precision_loss, reason = "read-only analytics intentionally project exact ledger quantities into approximate f64 display statistics")]
 fn swap_candle_rollup_to_json_value(
     fills: &SwapFillRollup,
     params: &ContractRollupSwapsCandlesParams,
@@ -47580,14 +48105,14 @@ fn swap_candle_rollup_to_json_value(
             .and_then(Value::as_f64)
             .unwrap_or(0.0);
         let fill_base = if fill.side == "buy" {
-            fill.amount_in as f64
+            fill.amount_in.as_numeric().to_f64_lossy()
         } else {
-            fill.amount_out as f64
+            fill.amount_out.as_numeric().to_f64_lossy()
         };
         let fill_quote = if fill.side == "buy" {
-            fill.amount_out as f64
+            fill.amount_out.as_numeric().to_f64_lossy()
         } else {
-            fill.amount_in as f64
+            fill.amount_in.as_numeric().to_f64_lossy()
         };
         entry.insert("baseVolume".into(), Value::from(base_volume + fill_base));
         entry.insert("quoteVolume".into(), Value::from(quote_volume + fill_quote));
@@ -48639,9 +49164,9 @@ mod tx_projection_display_tests {
                     record_id: 7,
                     trader: ALICE_ID.to_string(),
                     input_is_base: 0,
-                    amount_in: 40,
-                    amount_out: 60,
-                    min_out: 55,
+                    amount_in: Quantity::from(40_u64),
+                    amount_out: Quantity::from(60_u64),
+                    min_out: Quantity::from(55_u64),
                     side: "sell".into(),
                     price: 1.5,
                     protection_ratio: Some(1.2),
@@ -48652,9 +49177,9 @@ mod tx_projection_display_tests {
                     record_id: 6,
                     trader: ALICE_ID.to_string(),
                     input_is_base: 1,
-                    amount_in: 50,
-                    amount_out: 100,
-                    min_out: 95,
+                    amount_in: Quantity::from(50_u64),
+                    amount_out: Quantity::from(100_u64),
+                    min_out: Quantity::from(95_u64),
                     side: "buy".into(),
                     price: 0.5,
                     protection_ratio: Some(1.1),
@@ -48788,10 +49313,12 @@ mod tx_projection_display_tests {
         let rollup = sample_swap_fill_rollup();
         let fields = ["record_id", "amount_in", "amount_out", "min_out", "input_is_base"];
         let mut nodes = vec![EntrypointValueTypeNodeV1::Struct(EntrypointStructTypeNodeV1 {
-            name: "Router::SwapFilled".into(),
+            name: "DlmmRouter::swap_executed".into(),
             fields: fields.iter().map(|field| (*field).to_owned()).collect(),
         })];
-        nodes.extend(fields.iter().map(|_| EntrypointValueTypeNodeV1::Leaf(EntrypointValueKindV1::Int)));
+        use EntrypointValueKindV1::{Int, Quantity as QuantityKind};
+        nodes.extend([Int, QuantityKind, QuantityKind, QuantityKind, Int]
+            .into_iter().map(EntrypointValueTypeNodeV1::Leaf));
         let payload_type = EntrypointValueTypeV1 { nodes };
         let emission = ContractEmissionV1 {
             contract: iroha_data_model::smart_contract::ContractAddress::derive(
@@ -48804,14 +49331,17 @@ mod tx_projection_display_tests {
             caller: ALICE_ID.clone(),
             payload: EntrypointReturnRecordV1 {
                 schema_hash: entrypoint_return_schema_hash_v1(&norito::encode_canonical(&payload_type).unwrap()),
-                atoms: [6, 50, 100, 95, 1].into_iter().map(|value| {
-                    EntrypointValueAtomV1::Pointer(ivm_abi::numeric_tlv::encode_int(
-                        &iroha_primitives::bigint::BigInt::from(value),
-                    ).unwrap())
+                atoms: [6_u64, 50, 100, 95, 1].into_iter().enumerate().map(|(index, value)| {
+                    let encoded = if matches!(index, 0 | 4) {
+                        ivm_abi::numeric_tlv::encode_int(&iroha_primitives::bigint::BigInt::from(value))
+                    } else {
+                        ivm_abi::numeric_tlv::encode_quantity(&Quantity::from(value))
+                    };
+                    EntrypointValueAtomV1::Pointer(encoded.unwrap())
                 }).collect(),
             },
             definition: ContractEventDescriptorV1 {
-                name: "SwapFilled".parse().unwrap(), payload_type,
+                name: "swap_executed".parse().unwrap(), payload_type,
             },
         };
         let execution_hash = Hash::new(b"visible swap execution");
@@ -48833,13 +49363,27 @@ None,
         assert_eq!(stitched[0].execution_hash.as_deref(), Some(execution_hash.to_string().as_str()));
         assert!(visible_events.is_empty());
     }
+    routing_test! { sync swap_rollups_keep_fractional_amounts_and_omit_unknown_cost_basis
+        let row = Value::Array(["trader", "0", "0.5", "0.4985", "0.49", "4"]
+            .into_iter().map(Value::from).collect());
+        let fill = parse_swap_history_record(1, &row).expect("fractional fill");
+        assert_eq!(fill.amount_out.to_string(), "0.4985");
+        let mut rollup = sample_swap_fill_rollup();
+        rollup.items = vec![fill];
+        let json = swap_fill_rollup_to_json_value(&rollup, Some(1), 0);
+        assert_eq!(json["items"][0]["amountIn"].as_str(), Some("0.5"));
+        let analytics = compute_swap_analytics(&rollup.items);
+        assert_eq!(analytics.realized_pnl_base, None);
+        assert_eq!(analytics.total_pnl_base, None);
+        assert_eq!(analytics.win_rate, None);
+    }
     routing_test! { sync compute_swap_analytics_tracks_realized_and_open_inventory
         let rollup = sample_swap_fill_rollup();
         let analytics = compute_swap_analytics(&rollup.items);
         assert_eq!(analytics.avg_entry, Some(0.5));
         assert_eq!(analytics.avg_exit, Some(1.5));
         assert_eq!(analytics.open_quote_amount.to_bits(), 60.0_f64.to_bits());
-        assert_eq!(analytics.realized_pnl_base.to_bits(), 40.0_f64.to_bits());
+        assert_eq!(analytics.realized_pnl_base, Some(40.0));
         assert_eq!(analytics.unrealized_pnl_base, Some(60.0));
         assert_eq!(analytics.total_pnl_base, Some(100.0));
         assert_eq!(analytics.win_rate, Some(1.0));
@@ -49025,7 +49569,7 @@ mod pagination_enforcement_tests {
         state::{State, World},
     };
     use std::sync::Arc;
-    const TEST_ACCOUNT: &str = "sorauﾛ1NﾗhBUd2BﾂｦﾄiﾔﾆﾂﾇKSﾃaﾘﾒﾓQﾗrﾒoﾘﾅnｳﾘbQｳQJﾆLJ5HSE";
+    const TEST_ACCOUNT: &str = "soraQﾌﾛﾇ5ﾊ1r8LﾋNyZﾎtヰEﾈﾀﾜヰﾍﾚﾜｹｸ3kDNBﾏﾊ3wﾘﾘpﾄﾈﾆBAﾜEbtﾔﾐDTﾗpnｳ3ｴDSWJ6B3";
     fn test_state() -> Arc<CoreState> {
         Arc::new(State::new_for_testing(
             World::default(),
@@ -49354,14 +49898,28 @@ pub struct AccountOnboardingPlanReceiptDto {
     pub plan_hash: Hash,
     /// Onboarding-authority signature over `plan_hash`.
     pub signature: Signature,
+    /// Onboarding authority's key, outside the signed bytes; verifiers bind it
+    /// to `body.authority` before the signature
+    /// (`specs/account_id_commitment.md` section 6.2).
+    pub authority_public_key: PublicKey,
 }
 }
 impl AccountOnboardingPlanReceiptDto {
     /// Create and sign a receipt without retaining any server-side plan state.
+    ///
+    /// Refuses an `authority_public_key` that does not bind `body.authority`
+    /// (`specs/account_id_commitment.md` section 5.1).
     fn try_new(
         body: AccountOnboardingPlanBodyDto,
+        authority_public_key: &PublicKey,
         private_key: &iroha_crypto::PrivateKey,
     ) -> Result<Self> {
+        body.authority
+            .bind_signer_key(authority_public_key)
+            .map_err(|error| Error::SerializationFailure {
+                context: "account onboarding plan receipt authority key",
+                source: Box::new(error),
+            })?;
         let plan_hash = body.canonical_hash();
         let signature = Signature::try_new(private_key, plan_hash.as_ref()).map_err(|error| {
             Error::SerializationFailure {
@@ -49373,31 +49931,21 @@ impl AccountOnboardingPlanReceiptDto {
             body,
             plan_hash,
             signature,
+            authority_public_key: authority_public_key.clone(),
         })
     }
-    /// The onboarding authority's key this receipt is verified under, or
-    /// `None` when the authority is not a single-key account
-    /// (`specs/account_id_commitment.md` section 6.2).
-    ///
-    /// TODO(account-id cutover): the receipt carries `authority_public_key`
-    /// after `signature`, and this returns that field; the verifier binds it
-    /// to `body.authority` before checking the signature. Until then the
-    /// authority ID embeds its key.
-    fn authority_public_key(&self) -> Option<&PublicKey> {
-        self.body.authority.try_signatory()
-    }
-    /// Verify the canonical body hash and onboarding-authority signature.
+    /// Verify the canonical body hash, then the binding of
+    /// `authority_public_key` to `body.authority`, then the onboarding-authority
+    /// signature under that key. Callers pin `body.authority` first.
     #[must_use]
     pub fn verify(&self) -> bool {
         self.plan_hash == self.body.canonical_hash()
-            && self.authority_public_key().is_some_and(|authority_key| {
-                account_onboarding_receipt_signature_is_valid(
-                    &self.body.authority,
-                    authority_key,
-                    &self.signature,
-                    &self.plan_hash,
-                )
-            })
+            && account_onboarding_receipt_signature_is_valid(
+                &self.body.authority,
+                &self.authority_public_key,
+                &self.signature,
+                &self.plan_hash,
+            )
     }
 }
 /// Whether `signature` over `plan_hash` is the onboarding authority's: the key
@@ -49643,6 +50191,7 @@ mod sponsored_onboarding_dto_tests {
             receipt_json
         );
         for path in [
+            &["authority_public_key"][..],
             &["body", "request", "permissions"][..],
             &["body", "owner_auto_renew_instruction"][..],
             &["body", "acquisition", "pricing_class_hint"][..],
@@ -50752,7 +51301,24 @@ mod prepared_transaction_signature_fixture_tests {
         ).into();
         body.instructions[0] = onboarding_frame(&ensure).expect("reframe guarded fixture instruction");
         let signer = checked_routing_fixture_keypair(0x51, Algorithm::Ed25519, "prepared receipt fixture signer");
-        AccountOnboardingPlanReceiptDto::try_new(body, signer.private_key()).expect("sign bounded prepared fixture receipt")
+        AccountOnboardingPlanReceiptDto::try_new(body, signer.public_key(), signer.private_key()).expect("sign bounded prepared fixture receipt")
+    }
+
+    routing_test! { sync onboarding_receipt_refuses_a_forged_authority_key_by_its_binding
+        let receipt = onboarding_receipt_fixture();
+        assert!(receipt.verify());
+        let forged = checked_routing_fixture_keypair(0xac, Algorithm::Ed25519, "forged onboarding receipt key");
+        assert!(
+            AccountOnboardingPlanReceiptDto::try_new(receipt.body.clone(), forged.public_key(), forged.private_key()).is_err(),
+            "the producer refuses a key that does not bind the authority"
+        );
+        let mut forged_receipt = receipt.clone();
+        forged_receipt.authority_public_key = forged.public_key().clone();
+        forged_receipt.signature = iroha_crypto::Signature::try_new(forged.private_key(), forged_receipt.plan_hash.as_ref())
+            .expect("forged receipt signature");
+        // The forged signature verifies under the carried key: only the binding refuses it.
+        assert!(forged_receipt.signature.verify(forged.public_key(), forged_receipt.plan_hash.as_ref()).is_ok());
+        assert!(!forged_receipt.verify());
     }
 
     routing_test! { sync onboarding_receipt_lifetime_expires_without_new_committed_blocks
@@ -52169,7 +52735,7 @@ fn build_account_onboarding_plan(
         owner_auto_renew_instruction,
         valid_until_ms,
     };
-    AccountOnboardingPlanReceiptDto::try_new(body, &signer.private_key.0)
+    AccountOnboardingPlanReceiptDto::try_new(body, &signer.public_key, &signer.private_key.0)
 }
 /// Plan sponsored account onboarding without mutating world state.
 #[expect(clippy::unused_async, reason = "HTTP route entry points retain a Future interface for route dispatch and shared async handler tests") ]
@@ -52198,12 +52764,8 @@ fn validate_onboarding_prepared_receipt_context(
     authenticated_scope: &crate::AuthenticatedOnboardingScope,
     receipt: &AccountOnboardingPlanReceiptDto,
 ) -> Result<()> {
-    if !receipt.verify() {
-        return Err(Error::AppConflict {
-            code: "alias.onboarding.receipt_invalid",
-            message: "onboarding receipt hash or signature is invalid".to_owned(),
-        });
-    }
+    // Section 6.2 order: the pinned signer authority, then the binding of the
+    // carried key, then the signature (`verify`).
     let Some(signer) = app.account_onboarding.as_ref() else {
         return Err(onboarding_invalid_request("account onboarding is disabled"));
     };
@@ -52216,6 +52778,12 @@ fn validate_onboarding_prepared_receipt_context(
             code: "alias.onboarding.receipt_context_mismatch",
             message: "onboarding receipt does not match the active network, signer, or layout"
                 .to_owned(),
+        });
+    }
+    if !receipt.verify() {
+        return Err(Error::AppConflict {
+            code: "alias.onboarding.receipt_invalid",
+            message: "onboarding receipt hash or signature is invalid".to_owned(),
         });
     }
     let iroha_data_model::alias_setup::AliasIntentV1::AccountAlias(intent) =
@@ -52833,11 +53401,22 @@ pub async fn handle_v1_accounts_faucet_policy(
         code: "account_faucet_disabled",
         message: "This network does not provide a testnet faucet.".to_owned(),
     })?;
+    // Producers refuse an unbound witness (`specs/account_id_commitment.md`
+    // section 5.1); the configuration already binds the signer to `authority`.
+    let authority_public_key = faucet
+        .authority
+        .bind_signer_key(faucet.signer.public_key())
+        .map_err(|_| Error::AppServiceUnavailable {
+            code: "account_faucet_policy_invalid",
+            message: "Configured faucet signer does not bind the faucet authority.".to_owned(),
+        })?
+        .clone();
     let policy = AccountFaucetAdvertisement {
         schema_version: 1,
         network_id: *app.state.network_id_ref(),
         network_prefix: iroha_data_model::account::address::chain_discriminant(),
         authority: faucet.authority.clone(),
+        authority_public_key,
         asset_definition_id: resolve_faucet_asset_definition_id(&app, faucet)?,
         amount: faucet.amount.clone(),
     };
@@ -53923,7 +54502,7 @@ pub async fn handle_post_space_directory_manifest_publish(
         });
     }
     let isi = PublishSpaceDirectoryManifest { manifest };
-    let builder = quote_app_api_transaction_builder(
+    let builder = quote_app_api_draft_of_recorded_authority(
         new_app_api_transaction_builder_from_state(state.as_ref(), authority)
             .with_instructions([InstructionBox::from(isi)]),
         queue.as_ref(),
@@ -53958,7 +54537,7 @@ pub async fn handle_post_space_directory_manifest_revoke(
         revoked_epoch,
         reason,
     };
-    let builder = quote_app_api_transaction_builder(
+    let builder = quote_app_api_draft_of_recorded_authority(
         new_app_api_transaction_builder_from_state(state.as_ref(), authority)
             .with_instructions([InstructionBox::from(isi)]),
         queue.as_ref(),
@@ -57322,19 +57901,22 @@ pub async fn handle_v1_explorer_account_detail(
     }
     let owner = crate::history_producer::HistoryProducerOwner::current()?;
     owner.scope(|| {
-    let dto = world
+    let entry = world
         .account(&account_id)
-        .map(|entry| {
-            crate::explorer::ExplorerAccountDto::from_entry(
-                &(entry),
-                crate::explorer::account_counters_from_world(
-                    &visibility.in_world(&world),
-                    &account_id,
-                ),
-            )
-        })
         .map_err(|_| explorer_not_found())?;
-    owner.json(&dto)
+    let counts = crate::explorer::account_counters_from_world(
+        &visibility.in_world(&world),
+        &account_id,
+    );
+    // The detail object's controller is decided against the route's response
+    // bound by the same bounded writer (`specs/account_id_commitment.md`
+    // section 7.1).
+    crate::account_inspection::account_object_json(
+        &owner,
+        world.account_controller(&account_id),
+        owner.response_bytes(),
+        |controller| crate::explorer::ExplorerAccountDto::from_entry(&entry, counts, controller),
+    )
     })
 }
 #[expect(clippy::unused_async, reason = "HTTP route entry points retain a Future interface for route dispatch and shared async handler tests") ]
@@ -57478,7 +58060,6 @@ fn mark_explorer_econometrics_participant(
     participants.insert(participant.clone(), membership_bit);
     Ok(true)
 }
-#[expect(clippy::cast_precision_loss, reason = "read-only analytics intentionally project exact ledger quantities into approximate f64 display statistics")]
 #[expect(clippy::suboptimal_flops, reason = "preserve the existing separately rounded analytics instead of changing output through fused arithmetic")]
 #[expect(clippy::unused_async, reason = "HTTP route entry points retain a Future interface for route dispatch and shared async handler tests") ]
 pub async fn handle_v1_explorer_asset_definition_snapshot(
@@ -60166,7 +60747,7 @@ pub async fn handle_post_v1_subscription_plan(
             IrohaJson::new(plan),
         )),
     ];
-    let builder = quote_app_api_transaction_builder(
+    let builder = quote_app_api_draft_of_recorded_authority(
         new_app_api_transaction_builder_from_state(state.as_ref(), authority.clone())
             .with_instructions(instructions),
         queue.as_ref(),
@@ -60750,7 +61331,7 @@ pub async fn handle_post_v1_subscription_usage(
         delta,
     };
     let instruction = ExecuteTrigger::new(trigger_id).with_args(usage_args);
-    let builder = quote_app_api_transaction_builder(
+    let builder = quote_app_api_draft_of_recorded_authority(
         new_app_api_transaction_builder_from_state(state.as_ref(), authority.clone())
             .with_instructions([InstructionBox::from(instruction)]),
         queue.as_ref(),

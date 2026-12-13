@@ -4,6 +4,10 @@
 //! conditional fault is recorded as a check, exactly like in the source executor. An instruction,
 //! access or host call outside the model stops the whole function; a path is never dropped.
 
+mod blocks;
+mod returns;
+mod stores;
+
 use super::{
     super::{
         exec::{Check, Failure, Machine, decided},
@@ -14,14 +18,53 @@ use super::{
     layout::Layout,
     word::{Access, Frame, Handle, REGISTERS, Region, Space, Table, WORD, Word},
 };
-use ivm_abi::pointer_abi::PointerType;
-use kotodama_verify::term::{FormulaId, Poly};
+use ivm_abi::{pointer_abi::PointerType, syscalls};
+use kotodama_verify::term::{FormulaId, FormulaNode, Poly};
 use std::collections::{BTreeMap, HashMap};
 
-/// Paths of one function.
+/// Unfinished paths and non-rejecting endpoints of one function.
 const MAX_PATHS: usize = 1_024;
+/// Include short paths ending in a named contract error in the total
+/// budget. Every rejection still has a comparison obligation.
+const MAX_TOTAL_PATHS: usize = 4_096;
 /// Instructions executed for one function over all paths.
 const MAX_STEPS: usize = 2_000_000;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Joining {
+    Separate,
+    Reads,
+    Blocks,
+    Stores,
+    Returns,
+}
+
+impl Joining {
+    fn retry(self, steps: usize) -> Option<Self> {
+        match self {
+            Self::Separate => Some(Self::Reads),
+            Self::Reads => Some(Self::Blocks),
+            // Reserve the remaining instructions for the most complete
+            // pass once the first three attempts used half the budget.
+            Self::Blocks if steps >= MAX_STEPS / 2 => Some(Self::Returns),
+            Self::Blocks => Some(Self::Stores),
+            Self::Stores => Some(Self::Returns),
+            Self::Returns => None,
+        }
+    }
+}
+
+fn branch_taken(op: u8, holds: bool) -> bool {
+    matches!(op, control::BEQ | control::BLT | control::BLTU) == holds
+}
+
+fn path_limit(paths: usize, rejects: usize, join_reads: bool) -> Option<usize> {
+    if !join_reads || paths - rejects > MAX_PATHS {
+        (paths > MAX_PATHS).then_some(MAX_PATHS)
+    } else {
+        (paths > MAX_TOTAL_PATHS).then_some(MAX_TOTAL_PATHS)
+    }
+}
 
 /// Why an instruction did not complete.
 pub(super) enum Stop {
@@ -90,17 +133,30 @@ pub(super) struct Path {
     pub(super) state: State,
     /// Declared scalars that exist.
     pub(super) present: BTreeMap<String, bool>,
-    pub(super) registers: Vec<Word>,
+    registers: Vec<Word>,
     pub(super) regions: Vec<Region>,
     pub(super) frames: Vec<Frame>,
     pub(super) at: usize,
+    /// A read whose option layout is awaiting a branch decision. This is a
+    /// symbolic value, never a shared machine allocation or a second read.
+    pub(super) pending_query: Option<Box<Value>>,
     /// Decisions this path has taken.
     forks: Vec<FormulaId>,
 }
 
 impl Path {
-    pub(super) fn get(&self, register: usize) -> &Word {
-        &self.registers[register]
+    fn assume_fork(&mut self, fact: FormulaId) {
+        self.state.path.push(fact);
+        self.forks.push(fact);
+    }
+
+    /// A value used by a typed operation, as opposed to a local word copy.
+    pub(super) fn observed<'w>(&self, word: &'w Word) -> Stepped<&'w Word> {
+        word.resolve(&self.forks).map_err(Stop::Fork)
+    }
+
+    pub(super) fn get(&self, register: usize) -> Stepped<&Word> {
+        self.observed(&self.registers[register])
     }
 
     pub(super) fn set(&mut self, register: usize, word: Word) {
@@ -135,6 +191,8 @@ pub(super) struct Reached<T> {
 
 /// Result of executing one entry.
 pub(super) struct Run {
+    /// Each derived branch is checked as a separate single-premise implication.
+    pub(super) reductions: BTreeMap<(FormulaId, FormulaId), usize>,
     pub(super) ends: Vec<Reached<End>>,
     pub(super) checks: Vec<Reached<Check>>,
 }
@@ -146,6 +204,7 @@ pub(super) struct Executor<'m, 'p> {
     /// Layouts of the arguments and the result of every callable, as far as they are modelled.
     callables: Vec<Modelled<(Vec<Layout>, Layout)>>,
     by_entry: HashMap<usize, usize>,
+    reductions: BTreeMap<(FormulaId, FormulaId), usize>,
     /// Identifier literals of the source: pointer type, canonical payload, value.
     pub(super) identifiers: Vec<(PointerType, Vec<u8>, Poly)>,
 }
@@ -177,6 +236,7 @@ impl<'m, 'p> Executor<'m, 'p> {
             image,
             callables,
             by_entry,
+            reductions: BTreeMap::new(),
             identifiers: Vec::new(),
         }
     }
@@ -213,16 +273,44 @@ impl<'m, 'p> Executor<'m, 'p> {
             regions: Vec::new(),
             frames: Vec::new(),
             at: start,
+            pending_query: None,
             forks: Vec::new(),
         };
         let mut checks = Vec::new();
-        let mut waiting = vec![(path, true)];
+        let initial = path;
+        let mut joining = Joining::Separate;
+        #[cfg(test)]
+        if self.machine.guarded_returns {
+            joining = Joining::Returns;
+            self.machine.join_exits = true;
+        }
+        let mut waiting = vec![(initial.clone(), true)];
         let mut ends = Vec::new();
+        let mut rejects = 0;
         let mut steps = 0_usize;
         while let Some((mut path, root)) = waiting.pop() {
-            if waiting.len() + ends.len() > MAX_PATHS {
+            let join_reads = joining != Joining::Separate;
+            if let Some(limit) = path_limit(waiting.len() + ends.len() + 1, rejects, join_reads) {
+                // Separate paths specialize source arithmetic to the exact
+                // operand types and decisions at a fault. Keep that precision
+                // unless enumeration itself is incomplete. Only then restart
+                // the entire entry, adding read joins, short arithmetic,
+                // conditional stores and finally private returns. All attempts share one instruction
+                // budget. Never retry after comparison has begun.
+                if let Some(next) = joining.retry(steps) {
+                    self.machine.guarded_returns =
+                        joining == Joining::Blocks && next == Joining::Returns;
+                    joining = next;
+                    self.machine.join_exits = joining == Joining::Returns;
+                    waiting.clear();
+                    checks.clear();
+                    ends.clear();
+                    rejects = 0;
+                    waiting.push((initial.clone(), true));
+                    continue;
+                }
                 return Err(Unsupported::new(format!(
-                    "the bytecode has more than {MAX_PATHS} paths"
+                    "the bytecode has more than {limit} paths"
                 )));
             }
             if root {
@@ -266,6 +354,7 @@ impl<'m, 'p> Executor<'m, 'p> {
                 }
                 let at = path.at;
                 let known = self.machine.checks.len();
+                let prior_forks = path.forks.len();
                 let flow = match self.image.code.get(at).copied() {
                     Some(op) => self.step(&mut path, op),
                     None => trap("execution leaves the instruction stream"),
@@ -273,7 +362,7 @@ impl<'m, 'p> Executor<'m, 'p> {
                 for mut check in self.machine.checks.split_off(known) {
                     check.site = Some(format!("instruction {at}"));
                     checks.push(Reached {
-                        forks: path.forks.clone(),
+                        forks: path.forks[..prior_forks].to_vec(),
                         what: check,
                     });
                 }
@@ -281,6 +370,7 @@ impl<'m, 'p> Executor<'m, 'p> {
                     Ok(Flow::Next) => path.at = at + 1,
                     Ok(Flow::Jump(target)) => path.at = target,
                     Ok(Flow::End(end)) => {
+                        rejects += usize::from(matches!(&*end, End::Reject { .. }));
                         ends.push(Reached {
                             forks: path.forks,
                             what: *end,
@@ -288,6 +378,44 @@ impl<'m, 'p> Executor<'m, 'p> {
                         break;
                     }
                     Err(Stop::Fork(formula)) => {
+                        if join_reads
+                            && matches!(
+                                self.image.code.get(at),
+                                Some(Op::Syscall(syscalls::SYSCALL_STATE_GET))
+                            )
+                            && path.get(10).is_ok()
+                            && let Some(joined) = self.join_read(&path, formula, &mut steps)
+                        {
+                            path = joined;
+                            continue;
+                        }
+                        if matches!(joining, Joining::Stores | Joining::Returns)
+                            && let Some(joined) = self.join_store(&path, formula, &mut steps)
+                        {
+                            path = joined;
+                            continue;
+                        }
+                        if matches!(
+                            joining,
+                            Joining::Blocks | Joining::Stores | Joining::Returns
+                        ) && let Some(joined) =
+                            self.join_block(&path, formula, &mut steps, &mut waiting, &mut checks)
+                        {
+                            path = joined;
+                            continue;
+                        }
+                        if joining == Joining::Returns
+                            && let Some(joined) = self.join_return(
+                                &path,
+                                formula,
+                                &mut steps,
+                                &mut checks,
+                                &mut waiting,
+                            )
+                        {
+                            path = joined;
+                            continue;
+                        }
                         self.split(&path, formula, &mut |path| waiting.push((path, false)));
                         break;
                     }
@@ -319,24 +447,263 @@ impl<'m, 'p> Executor<'m, 'p> {
                 }
             }
         }
-        Ok(Run { ends, checks })
+        Ok(Run {
+            ends,
+            checks,
+            reductions: self.reductions,
+        })
     }
 
     fn split(&mut self, path: &Path, formula: FormulaId, push: &mut dyn FnMut(Path)) {
         let negated = self.machine.arena.not(formula);
         for fact in [negated, formula] {
             let mut next = path.clone();
-            next.state.path.push(fact);
-            next.forks.push(fact);
+            next.assume_fork(fact);
             push(next);
         }
+    }
+
+    /// Execute a short read on *both* sides of map membership. Only follow
+    /// local instructions, decoding, allocation and map deletion, up to
+    /// any other effect or call. A trap, another split or a long arm leaves the normal path
+    /// explorer in charge. Count speculative instructions against its budget.
+    fn read_arm(&mut self, path: &mut Path, fact: FormulaId, steps: &mut usize) -> Option<()> {
+        path.state.path.push(fact);
+        for distance in 0..96 {
+            let op = *self.image.code.get(path.at)?;
+            match op {
+                // A private getter may converge at the instruction that
+                // copies the selected result into its caller's table.
+                // Join *before* it. The real store still checks the address
+                // and forces any unresolved word choice on the normal path.
+                Op::Store { base, offset, .. } => {
+                    let (space, address) =
+                        effective_address(path.get(base).ok()?, offset, &path.frames).ok()?;
+                    if path.frames.last()?.results.index(space, address).is_some() {
+                        return (path.state.path.pop() == Some(fact)).then_some(());
+                    }
+                }
+                Op::Syscall(syscalls::SYSCALL_STATE_GET) if distance == 0 => {}
+                Op::Syscall(
+                    syscalls::SYSCALL_STATE_VALUE_DECODE
+                    | syscalls::SYSCALL_STATE_DEL
+                    | syscalls::SYSCALL_ALLOC
+                    | syscalls::SYSCALL_INPUT_PUBLISH_TLV,
+                )
+                | Op::Register(_)
+                | Op::Immediate { .. }
+                | Op::Load { .. }
+                | Op::LiteralPointer { .. }
+                | Op::LiteralWord { .. }
+                | Op::Branch { .. }
+                | Op::Jump { link: 0, .. } => {}
+                _ => {
+                    return (path.state.path.pop() == Some(fact)).then_some(());
+                }
+            }
+            *steps += 1;
+            if *steps > MAX_STEPS {
+                return None;
+            }
+            let before = self.machine.checks.len();
+            let flow = self.step(path, op);
+            if self.machine.checks.len() != before {
+                self.machine.checks.truncate(before);
+                return None;
+            }
+            path.at = match flow.ok()? {
+                Flow::Next => path.at + 1,
+                Flow::Jump(target) => target,
+                Flow::End(_) => return None,
+            };
+        }
+        None
+    }
+
+    /// At a common instruction, select scalar results with the membership
+    /// formula. Keep incompatible scratch registers as delayed decisions,
+    /// never as one arm's value. The arms allocate disjoint regions. Existing
+    /// memory outside the current spill slots, frame metadata, facts and
+    /// non-map state must agree at the join.
+    fn join_read(&mut self, path: &Path, yes: FormulaId, steps: &mut usize) -> Option<Path> {
+        let no = self.machine.arena.not(yes);
+        let mut a = path.clone();
+        self.read_arm(&mut a, yes, steps)?;
+        let mut b = path.clone();
+        b.regions
+            .extend_from_slice(&a.regions[path.regions.len()..]);
+        self.read_arm(&mut b, no, steps)?;
+        if a.at != b.at
+            || a.state.path != path.state.path
+            || b.state.path != path.state.path
+            || a.state.commit != path.state.commit
+            || b.state.commit != path.state.commit
+            || a.present != b.present
+            || a.pending_query != b.pending_query
+            || a.regions != b.regions[..a.regions.len()]
+        {
+            return None;
+        }
+        // Register pressure can put the result in a local stack slot,
+        // written by different instructions on the two paths. Select only
+        // initialized, same-type numeric envelopes, as for registers. The
+        // final equality also checks for extra slots, caller memory, and
+        // writes to protected result tables.
+        let left = &mut a.frames.last_mut()?.words;
+        let right = &mut b.frames.last_mut()?.words;
+        for (offset, x) in left {
+            let y = right.get_mut(offset)?;
+            if x != y {
+                *x = self.select_scalar(yes, x, y)?;
+                *y = x.clone();
+            }
+        }
+        if a.frames != b.frames {
+            return None;
+        }
+        if a.state != b.state {
+            // A remove decodes the old value and deletes on its present
+            // arm. Select what was actually deleted on each arm, using
+            // the checked syscall's key. Do not assume it was the key we
+            // read. Keep the position as well as the presence and leaves.
+            let left = std::mem::take(&mut a.state.durable.maps);
+            let mut right = std::mem::take(&mut b.state.durable.maps);
+            if a.state != b.state || left.len() != right.len() {
+                return None;
+            }
+            for (name, map) in left {
+                let other = right.get_mut(&name)?;
+                if map != *other {
+                    *other =
+                        super::super::state::SymMap::ite(&mut self.machine.arena, yes, &map, other);
+                }
+            }
+            b.state.durable.maps = right;
+        }
+        self.join_registers(yes, no, a.registers, &mut b.registers);
+        Some(b)
+    }
+
+    fn join_registers(
+        &mut self,
+        yes: FormulaId,
+        no: FormulaId,
+        left: Vec<Word>,
+        right: &mut [Word],
+    ) {
+        for (left, right) in left.into_iter().zip(right) {
+            if left == *right {
+                continue;
+            }
+            *right = self.join_word(yes, no, left, right);
+        }
+    }
+
+    fn join_word(&mut self, yes: FormulaId, no: FormulaId, left: Word, right: &Word) -> Word {
+        self.select_scalar(yes, &left, right)
+            .unwrap_or_else(|| Word::Choice {
+                yes,
+                no,
+                arms: std::rc::Rc::new((left, right.clone())),
+            })
     }
 
     // ----- formulas -----------------------------------------------------------------------------
 
     /// Truth of a formula on this path, if the path decides it.
     pub(super) fn decided(&self, path: &Path, formula: FormulaId) -> Option<bool> {
-        decided(&self.machine.arena, &path.state.path, formula)
+        // Even on an inconsistent prefix, concrete comparisons used to
+        // decode an option must follow the actual tag.
+        match self.machine.arena.formula(formula) {
+            FormulaNode::True => Some(true),
+            FormulaNode::False => Some(false),
+            // The chosen arm can be an entire short-circuit guard, which
+            // atom evaluation alone cannot recover.
+            FormulaNode::Not(inner) if path.state.path.contains(inner) => Some(false),
+            _ => decided(&self.machine.arena, &path.state.path, formula),
+        }
+    }
+
+    /// Keep a derived branch decision in the source replay as well. The
+    /// comparison separately proves every decision, including any made on
+    /// speculative arms later discarded, using only the recorded premise.
+    fn branch_value(&mut self, path: &mut Path, condition: FormulaId) -> Stepped<bool> {
+        if let Some(holds) = self.decided(path, condition) {
+            return Ok(holds);
+        }
+        if !self.machine.guarded_returns {
+            return Err(Stop::Fork(condition));
+        }
+        // Small private selectors often return an arithmetic conditional
+        // also computed earlier in the caller. Prefer a joined result in
+        // the first 32 instructions to keep both expressions identical.
+        if let Some(frame) = path.frames.last()
+            && frame.return_to.is_some()
+            && !matches!(
+                self.callables.get(frame.callable),
+                Some(Ok((_, Layout::Unit { .. })))
+            )
+            && self
+                .image
+                .interface
+                .callables
+                .get(frame.callable)
+                .and_then(|f| self.image.index(f.entry_pc))
+                .is_some_and(|pc| path.at.saturating_sub(pc) < 32)
+        {
+            return Err(Stop::Fork(condition));
+        }
+        let Some((fact, holds)) = self.implied_bound(path, condition) else {
+            return Err(Stop::Fork(condition));
+        };
+        let conclusion = if holds {
+            condition
+        } else {
+            self.machine.arena.not(condition)
+        };
+        self.reductions.insert((fact, conclusion), path.at);
+        path.assume_fork(conclusion);
+        Ok(holds)
+    }
+
+    /// Candidate reductions for repeated comparisons of the same polynomial
+    /// with a constant, including the case where the sides were exchanged.
+    fn implied_bound(&self, path: &Path, condition: FormulaId) -> Option<(FormulaId, bool)> {
+        let atom = |f| match self.machine.arena.formula(f) {
+            FormulaNode::Not(inner) => (*inner, false),
+            _ => (f, true),
+        };
+        let (query, positive) = atom(condition);
+        let FormulaNode::Le(q) = self.machine.arena.formula(query) else {
+            return None;
+        };
+        let negative = q.neg();
+        for &fact in path.state.path.iter().rev() {
+            let (prior, holds) = atom(fact);
+            let FormulaNode::Le(p) = self.machine.arena.formula(prior) else {
+                continue;
+            };
+            if p.monomials().eq(q.monomials())
+                && let Some(delta) = q.sub(p).as_constant()
+            {
+                if holds && !delta.is_positive() {
+                    return Some((fact, positive));
+                }
+                if !holds && !delta.is_negative() {
+                    return Some((fact, !positive));
+                }
+            } else if p.monomials().eq(negative.monomials())
+                && let Some(delta) = q.add(p).as_constant()
+            {
+                if holds && delta.is_positive() {
+                    return Some((fact, !positive));
+                }
+                if !holds && !delta.is_positive() {
+                    return Some((fact, positive));
+                }
+            }
+        }
+        None
     }
 
     /// Truth of a formula; splits the path when it does not decide it.
@@ -448,7 +815,7 @@ impl<'m, 'p> Executor<'m, 'p> {
                     return unsupported("a load outside its allocation");
                 }
                 match region.words.get(&offset) {
-                    Some(word) => Ok(word.clone()),
+                    Some(word) => word.resolve(&path.forks).cloned().map_err(Stop::Fork),
                     None => unsupported("heap memory that was never written is read"),
                 }
             }
@@ -466,12 +833,18 @@ impl<'m, 'p> Executor<'m, 'p> {
             Space::Region(region) => path.regions[region].words.get(&offset),
         };
         match word {
-            Some(word) => Ok(word.clone()),
+            Some(word) => word.resolve(&path.forks).cloned().map_err(Stop::Fork),
             None => trap("an uninitialized argument word is read"),
         }
     }
 
-    fn store(&self, path: &mut Path, space: Space, offset: i64, word: Word) -> Stepped<()> {
+    pub(super) fn store(
+        &self,
+        path: &mut Path,
+        space: Space,
+        offset: i64,
+        word: Word,
+    ) -> Stepped<()> {
         if offset % WORD != 0 {
             return trap("a store is not aligned");
         }
@@ -573,6 +946,75 @@ impl<'m, 'p> Executor<'m, 'p> {
     ) -> Stepped<()> {
         self.settle(path, layout, value)?;
         self.encode_decided(path, layout, value, out)
+    }
+
+    /// A successful asset definition query allocates two independent,
+    /// fixed-width optional leaves. Their tags need not be decided just
+    /// because another field was read. In particular the description
+    /// must not multiply the paths of every precision check. Only the
+    /// outer tag decides which allocations exist.
+    pub(super) fn encode_definition(
+        &mut self,
+        path: &mut Path,
+        layout: &Layout,
+        value: &Value,
+        out: &mut Vec<Word>,
+    ) -> Stepped<()> {
+        let (Layout::Option(view), Value::Option { some, payload }) = (layout, value) else {
+            return unsupported("an asset definition read is not optional");
+        };
+        if !self.decide(path, *some)? {
+            out.push(self.sum(path, layout, false, None)?);
+            return Ok(());
+        }
+        let (Layout::Product(kinds), Value::Product(fields)) = (view.as_ref(), payload.as_ref())
+        else {
+            return unsupported("an asset definition read is not a record");
+        };
+        if kinds.len() != 7 || fields.len() != 7 || layout.payload_capacity() != 7 {
+            return unsupported("an asset definition read does not occupy seven words");
+        }
+        let mut words = vec![Word::Const(1)];
+        for (kind, field) in kinds.iter().zip(fields) {
+            match (kind, field) {
+                (Layout::Pointer(kind), Value::Scalar(value)) => {
+                    words.push(Word::scalar(*kind, value.clone()));
+                }
+                (Layout::Option(inner), Value::Option { some, payload }) => {
+                    let (Layout::Pointer(kind), Value::Scalar(value)) =
+                        (inner.as_ref(), payload.as_ref())
+                    else {
+                        return unsupported("an asset definition option is not a pointer");
+                    };
+                    let pointer = Word::scalar(*kind, value.clone());
+                    let (tag, payload) = match self.decided(path, *some) {
+                        Some(true) => (Word::Const(1), pointer),
+                        Some(false) => (Word::Const(0), Word::Const(0)),
+                        None => (
+                            self.truth(*some),
+                            Word::Choice {
+                                yes: *some,
+                                no: self.machine.arena.not(*some),
+                                arms: std::rc::Rc::new((pointer, Word::Const(0))),
+                            },
+                        ),
+                    };
+                    let region = path.allocate(Access::Heap, 2 * WORD);
+                    path.regions[region].words.insert(0, tag);
+                    path.regions[region].words.insert(WORD, payload);
+                    words.push(Word::Address(Space::Region(region), 0));
+                }
+                _ => return unsupported("unexpected field in an asset definition read"),
+            }
+        }
+        let region = path.allocate(Access::Heap, 8 * WORD);
+        for (index, word) in words.into_iter().enumerate() {
+            path.regions[region]
+                .words
+                .insert(signed(index)? * WORD, word);
+        }
+        out.push(Word::Address(Space::Region(region), 0));
+        Ok(())
     }
 
     fn encode_decided(
@@ -719,12 +1161,13 @@ impl<'m, 'p> Executor<'m, 'p> {
                     .map(|known| self.machine.arena.eq(&code, &Poly::int(i64::from(*known))))
                     .collect();
                 let known = self.machine.arena.or(cases);
-                if known == self.machine.arena.falsity() {
-                    return trap("a code is not declared");
-                }
-                if known != self.machine.arena.truth() && self.decided(path, known).is_none() {
-                    let fault = Failure::Fault("a code is declared".to_owned());
-                    self.machine.condition(&mut path.state, known, fault);
+                match self.decided(path, known) {
+                    Some(false) => return trap("a code is not declared"),
+                    Some(true) => {}
+                    None => {
+                        let fault = Failure::Fault("a code is declared".to_owned());
+                        self.machine.condition(&mut path.state, known, fault);
+                    }
                 }
                 Value::Scalar(code)
             }
@@ -888,14 +1331,16 @@ impl<'m, 'p> Executor<'m, 'p> {
             return unsupported("a sum reaches past its allocation");
         }
         // The heap is zero where nothing was written.
-        let at = |index: i64| {
+        let at = |index: i64| -> Stepped<Word> {
             allocation
                 .words
                 .get(&(index * WORD))
+                .unwrap_or(&Word::Const(0))
+                .resolve(&path.forks)
                 .cloned()
-                .unwrap_or(Word::Const(0))
+                .map_err(Stop::Fork)
         };
-        let tag = match at(0) {
+        let tag = match at(0)? {
             Word::Const(0) => false,
             Word::Const(1) => true,
             Word::Bool(formula) => self.decide(path, formula)?,
@@ -904,14 +1349,19 @@ impl<'m, 'p> Executor<'m, 'p> {
         };
         let active = signed(layout.branch(tag).map_or(0, Layout::width))?;
         for index in active..capacity {
-            match at(1 + index) {
+            match at(1 + index)? {
                 Word::Const(0) => {}
                 Word::Const(_) => return trap("an inactive payload word is not zero"),
                 word if word.is_pointer() => return trap("an inactive payload word is not zero"),
                 _ => return unsupported("an inactive payload word is not constant"),
             }
         }
-        Ok((tag, (0..active).map(|index| at(1 + index)).collect()))
+        Ok((
+            tag,
+            (0..active)
+                .map(|index| at(1 + index))
+                .collect::<Stepped<_>>()?,
+        ))
     }
 
     // ----- calls --------------------------------------------------------------------------------
@@ -1000,19 +1450,19 @@ impl<'m, 'p> Executor<'m, 'p> {
         let frame_bytes = i64::from(self.image.interface.callables[position].frame_bytes);
         let count = signed(layouts.iter().map(Layout::width).sum())?;
         let width = signed(result.width())?;
-        let (Word::Const(given), Word::Const(capacity)) = (path.get(11), path.get(13)) else {
+        let (Word::Const(given), Word::Const(capacity)) = (path.get(11)?, path.get(13)?) else {
             return unsupported("the size of a call table is not constant");
         };
         if *given != count.unsigned_abs() || *capacity != width.unsigned_abs() {
             return trap("a call table has another size");
         }
-        let Word::Address(Space::Stack, top) = *path.get(31) else {
+        let Word::Address(Space::Stack, top) = *path.get(31)? else {
             return unsupported("the stack pointer is not a stack address");
         };
         if top != parent.base {
             return trap("the stack pointer is not at the frame boundary");
         }
-        let Word::Address(result_space, result_start) = *path.get(12) else {
+        let Word::Address(result_space, result_start) = *path.get(12)? else {
             return unsupported("a result table is not an address");
         };
         let results = Table {
@@ -1020,7 +1470,7 @@ impl<'m, 'p> Executor<'m, 'p> {
             start: result_start,
             words: width,
         };
-        let arguments = match (count, path.get(10)) {
+        let arguments = match (count, path.get(10)?) {
             (0, Word::Const(0)) => None,
             (0, Word::Address(..)) => return trap("an empty argument table has an address"),
             (_, Word::Address(space, start)) => Some(Table {
@@ -1045,7 +1495,7 @@ impl<'m, 'p> Executor<'m, 'p> {
         if let Some(table) = arguments {
             for index in 0..table.words {
                 match parent.words.get(&(table.start + index * WORD)) {
-                    Some(word) => words.push(word.clone()),
+                    Some(word) => words.push(path.observed(word)?.clone()),
                     None => return trap("an argument word is not initialized"),
                 }
             }
@@ -1074,19 +1524,19 @@ impl<'m, 'p> Executor<'m, 'p> {
         let Some(frame) = path.frames.last().cloned() else {
             return unsupported("a return outside a call");
         };
-        match path.get(1) {
+        match path.get(1)? {
             Word::Return(target) if *target == frame.return_to => {}
             Word::Return(_) => return trap("a return to another address"),
             _ => return unsupported("the return address is not known"),
         }
         let (_, result) = self.callable(frame.callable)?;
-        let Word::Const(count) = *path.get(11) else {
+        let Word::Const(count) = *path.get(11)? else {
             return unsupported("the result count is not constant");
         };
         if count != frame.results.words.unsigned_abs() {
             return trap("the result table has another size");
         }
-        match *path.get(10) {
+        match *path.get(10)? {
             Word::Address(space, start) if space == frame.results.space => {
                 if start != frame.results.start {
                     return trap("the result table has moved");
@@ -1094,7 +1544,7 @@ impl<'m, 'p> Executor<'m, 'p> {
             }
             _ => return unsupported("the result table is not known"),
         }
-        match *path.get(31) {
+        match *path.get(31)? {
             Word::Address(Space::Stack, top) if top == frame.top => {}
             Word::Address(Space::Stack, _) => return trap("the stack pointer is not restored"),
             _ => return unsupported("the stack pointer is not known"),
@@ -1140,10 +1590,8 @@ impl<'m, 'p> Executor<'m, 'p> {
                 Ok(Flow::Next)
             }
             Op::Load { rd, base, offset } => {
-                let Word::Address(space, start) = *path.get(base) else {
-                    return not_an_address(path.get(base));
-                };
-                let word = self.load(path, space, start + offset)?;
+                let (space, address) = effective_address(path.get(base)?, offset, &path.frames)?;
+                let word = self.load(path, space, address)?;
                 path.set(rd, word);
                 Ok(Flow::Next)
             }
@@ -1152,11 +1600,21 @@ impl<'m, 'p> Executor<'m, 'p> {
                 base,
                 offset,
             } => {
-                let Word::Address(space, start) = *path.get(base) else {
-                    return not_an_address(path.get(base));
+                let (space, address) = effective_address(path.get(base)?, offset, &path.frames)?;
+                // A local spill copies bits without inspecting them. Preserve
+                // both alternatives until a register, call or syscall actually
+                // consumes the word. Results and heap writes are still strict.
+                let local = space == Space::Stack
+                    && path
+                        .frames
+                        .last()
+                        .is_some_and(|frame| (frame.base..frame.top).contains(&address));
+                let word = if local {
+                    path.registers[value].clone()
+                } else {
+                    path.get(value)?.clone()
                 };
-                let word = path.get(value).clone();
-                self.store(path, space, start + offset, word)?;
+                self.store(path, space, address, word)?;
                 Ok(Flow::Next)
             }
             Op::LiteralPointer { rd, index } => match self.image.literals.get(index) {
@@ -1183,19 +1641,15 @@ impl<'m, 'p> Executor<'m, 'p> {
                 rhs,
                 target,
             } => {
-                let (a, b) = (path.get(lhs).clone(), path.get(rhs).clone());
+                let (a, b) = (path.get(lhs)?.clone(), path.get(rhs)?.clone());
                 let condition = match op {
                     control::BEQ | control::BNE => self.same(&a, &b)?,
                     control::BLT | control::BGE => self.below(&a, &b, true)?,
                     control::BLTU | control::BGEU => self.below(&a, &b, false)?,
                     _ => return unsupported("an unknown branch"),
                 };
-                let holds = self.decide(path, condition)?;
-                let taken = match op {
-                    control::BEQ | control::BLT | control::BLTU => holds,
-                    _ => !holds,
-                };
-                if taken {
+                let holds = self.branch_value(path, condition)?;
+                if branch_taken(op, holds) {
                     self.jump(target)
                 } else {
                     Ok(Flow::Next)
@@ -1238,7 +1692,7 @@ impl<'m, 'p> Executor<'m, 'p> {
     fn register(&mut self, path: &mut Path, op: Rrr) -> Stepped<()> {
         use arithmetic as a;
         let Rrr { op, rd, rs1, rs2 } = op;
-        let (x, y) = (path.get(rs1).clone(), path.get(rs2).clone());
+        let (x, y) = (path.get(rs1)?.clone(), path.get(rs2)?.clone());
         let word = match op {
             a::SEQ | a::SNE => {
                 let same = self.same(&x, &y)?;
@@ -1263,7 +1717,7 @@ impl<'m, 'p> Executor<'m, 'p> {
             a::AND | a::OR | a::XOR if !matches!((&x, &y), (Word::Const(_), Word::Const(_))) => {
                 self.logic(op, &x, &y)?
             }
-            a::ADD => self.add(&x, &y)?,
+            a::ADD => add(&x, &y, &path.frames, &path.regions)?,
             _ => match (&x, &y) {
                 (Word::Const(x), Word::Const(y)) => Word::Const(compute(op, *x, *y)?),
                 _ => return unsupported("arithmetic on a word that is not constant"),
@@ -1282,10 +1736,10 @@ impl<'m, 'p> Executor<'m, 'p> {
         imm: i64,
     ) -> Stepped<()> {
         use arithmetic as a;
-        let x = path.get(rs1).clone();
+        let x = path.get(rs1)?.clone();
         let imm = Word::Const(imm.cast_unsigned());
         let word = match op {
-            a::ADDI => self.add(&x, &imm)?,
+            a::ADDI => add(&x, &imm, &path.frames, &path.regions)?,
             a::ANDI | a::ORI | a::XORI => {
                 let op = match op {
                     a::ANDI => a::AND,
@@ -1308,22 +1762,6 @@ impl<'m, 'p> Executor<'m, 'p> {
         };
         path.set(rd, word);
         Ok(())
-    }
-
-    /// Wrapping addition.
-    fn add(&self, x: &Word, y: &Word) -> Stepped<Word> {
-        Ok(match (x, y) {
-            (Word::Const(x), Word::Const(y)) => Word::Const(x.wrapping_add(*y)),
-            (word, Word::Const(0)) | (Word::Const(0), word) => word.clone(),
-            (Word::Address(space, start), Word::Const(offset))
-            | (Word::Const(offset), Word::Address(space, start)) => {
-                match start.checked_add(offset.cast_signed()) {
-                    Some(offset) => Word::Address(*space, offset),
-                    None => return unsupported("an address overflows"),
-                }
-            }
-            _ => return unsupported("addition of words that are not constant"),
-        })
     }
 
     /// Bitwise operations on truth values.
@@ -1357,6 +1795,61 @@ impl<'m, 'p> Executor<'m, 'p> {
             _ => return unsupported("a bitwise operation on a word that is not constant"),
         };
         Ok(self.truth(formula))
+    }
+}
+
+/// Relative offsets must fit the model even when machine arithmetic wraps.
+pub(super) fn checked_offset(start: i64, delta: i64) -> Stepped<i64> {
+    start
+        .checked_add(delta)
+        .ok_or_else(|| Stop::Unsupported("an address overflows".to_owned()))
+}
+
+/// Constants wrap. A symbolic address is known nonzero only while it stays
+/// within its allocation or the live stack, including their end pointers.
+/// Loads and stores separately check access to the entire addressed word.
+fn add(x: &Word, y: &Word, frames: &[Frame], regions: &[Region]) -> Stepped<Word> {
+    Ok(match (x, y) {
+        (Word::Const(x), Word::Const(y)) => Word::Const(x.wrapping_add(*y)),
+        (word, Word::Const(0)) | (Word::Const(0), word) => word.clone(),
+        (Word::Address(space, start), Word::Const(delta))
+        | (Word::Const(delta), Word::Address(space, start)) => {
+            let offset = checked_offset(*start, delta.cast_signed())?;
+            let inside = match *space {
+                Space::Stack if offset > 0 => return Ok(Word::DisplacedStack(offset)),
+                Space::Stack => frames
+                    .last()
+                    .is_some_and(|frame| (frame.base..=0).contains(&offset)),
+                Space::Region(index) => regions
+                    .get(index)
+                    .is_some_and(|region| (0..=region.bytes).contains(&offset)),
+            };
+            if !inside {
+                return unsupported("address arithmetic leaves the live stack or allocation");
+            }
+            Word::Address(*space, offset)
+        }
+        _ => return unsupported("addition of words that are not constant"),
+    })
+}
+
+/// Large frames use a temporary base above the stack top followed by
+/// a negative displacement. Never treat that temporary as non-null.
+fn effective_address(base: &Word, delta: i64, frames: &[Frame]) -> Stepped<(Space, i64)> {
+    match *base {
+        Word::Address(space, start) => Ok((space, checked_offset(start, delta)?)),
+        Word::DisplacedStack(start) => {
+            let address = checked_offset(start, delta)?;
+            if frames
+                .last()
+                .is_some_and(|frame| (frame.base..0).contains(&address))
+            {
+                Ok((Space::Stack, address))
+            } else {
+                unsupported("a displaced stack address leaves the live stack")
+            }
+        }
+        _ => not_an_address(base),
     }
 }
 
@@ -1435,6 +1928,107 @@ fn compute(op: u8, x: u64, y: u64) -> Stepped<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn last_pass_shares_the_remaining_instruction_budget() {
+        assert!(Joining::Blocks.retry(MAX_STEPS / 2 - 1) == Some(Joining::Stores));
+        assert!(Joining::Blocks.retry(MAX_STEPS / 2) == Some(Joining::Returns));
+        assert!(Joining::Returns.retry(MAX_STEPS).is_none());
+    }
+
+    #[test]
+    fn completed_rejections_only_extend_the_second_path_budget() {
+        assert_eq!(path_limit(1024, 0, false), None);
+        assert_eq!(path_limit(1025, 1, false), Some(1024));
+        assert_eq!(path_limit(1025, 0, true), Some(1024));
+        assert_eq!(path_limit(1025, 1, true), None);
+        assert_eq!(path_limit(4096, 3072, true), None);
+        assert_eq!(path_limit(4096, 3071, true), Some(1024));
+        assert_eq!(path_limit(4097, 4096, true), Some(4096));
+    }
+
+    #[test]
+    fn stack_arithmetic_keeps_frame_boundaries_and_caller_tables() {
+        let frame = |top, base| Frame {
+            callable: 0,
+            top,
+            base,
+            words: BTreeMap::new(),
+            arguments: None,
+            results: Table {
+                space: Space::Stack,
+                start: top,
+                words: 0,
+            },
+            written: BTreeMap::new(),
+            return_to: None,
+        };
+        let frames = [frame(0, -32), frame(-32, -160)];
+        let sp = |offset| Word::Address(Space::Stack, offset);
+        let shift = |start, delta: i64, depth: usize| {
+            add(
+                &sp(start),
+                &Word::Const(delta.cast_unsigned()),
+                &frames[..depth],
+                &[],
+            )
+        };
+        assert_eq!(shift(0, -32, 1).ok(), Some(sp(-32)));
+        assert_eq!(shift(-32, -128, 2).ok(), Some(sp(-160)));
+        assert_eq!(shift(-160, 128, 2).ok(), Some(sp(-32)));
+        assert_eq!(shift(-32, 8, 2).ok(), Some(sp(-24)));
+        assert_eq!(shift(-32, 32, 1).ok(), Some(sp(0)));
+        let base = shift(-160, 256, 2).ok().expect("temporary");
+        assert!(!base.is_pointer());
+        assert_eq!(
+            effective_address(&base, -128, &frames).ok(),
+            Some((Space::Stack, -32))
+        );
+        for delta in [0, -96, -257, i64::MAX] {
+            assert!(matches!(
+                effective_address(&base, delta, &frames),
+                Err(Stop::Unsupported(_))
+            ));
+        }
+        for (start, delta) in [(-32, -1), (-32, i64::MIN)] {
+            assert!(matches!(shift(start, delta, 1), Err(Stop::Unsupported(_))));
+        }
+    }
+
+    #[test]
+    fn address_arithmetic_cannot_escape_its_region() {
+        let ptr = |offset| Word::Address(Space::Region(0), offset);
+        for access in [
+            Access::Heap,
+            Access::ReadOnly,
+            Access::Arguments,
+            Access::Results,
+        ] {
+            let regions = [Region {
+                access,
+                bytes: 16,
+                words: BTreeMap::new(),
+            }];
+            let shift = |start, delta: i64| {
+                add(
+                    &Word::Const(delta.cast_unsigned()),
+                    &ptr(start),
+                    &[],
+                    &regions,
+                )
+            };
+            assert_eq!(shift(0, 8).ok(), Some(ptr(8)));
+            assert_eq!(shift(8, 8).ok(), Some(ptr(16)));
+            assert_eq!(shift(16, -16).ok(), Some(ptr(0)));
+            for (start, delta) in [(0, -1), (0, -0x10_0000), (16, 1), (8, i64::MAX)] {
+                assert!(matches!(shift(start, delta), Err(Stop::Unsupported(_))));
+            }
+        }
+        assert_eq!(
+            add(&Word::Const(u64::MAX), &Word::Const(1), &[], &[]).ok(),
+            Some(Word::Const(0))
+        );
+    }
 
     #[test]
     fn register_operations_follow_the_machine() {

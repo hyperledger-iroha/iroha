@@ -62,7 +62,7 @@ final class HttpClientTransportApplicationPostAuthTests {
     try {
       final KeyPair keyPair = KeyPairGenerator.getInstance("Ed25519").generateKeyPair();
       return new ToriiCanonicalRequestAuth(
-          "sorauﾛ1NｲﾘｳdPBeｼRoｸQ2ﾔgｼQqeｶﾍｽﾁhRW2ｺｿZ9ﾕｦUﾅRX5NJYH53",
+          "soraQｹPﾁEﾁGﾁojﾖEzｲnNﾚqYnR5ﾘ1ﾘWVｺ4ヰkｶｲﾙﾎﾁWdｷﾕaﾇﾂZHｿｿｵbﾎaspﾓヰhaﾑdGV6P6E",
           message -> {
             try {
               final Signature signer = Signature.getInstance("Ed25519");
@@ -74,7 +74,8 @@ final class HttpClientTransportApplicationPostAuthTests {
             }
           },
           1_700_000_000_123L,
-          "application-foreign-genesis");
+          "application-foreign-genesis",
+          java.util.Arrays.copyOfRange(keyPair.getPublic().getEncoded(), 12, 44));
     } catch (final Exception ex) {
       throw new IllegalStateException("failed to create application request signer", ex);
     }

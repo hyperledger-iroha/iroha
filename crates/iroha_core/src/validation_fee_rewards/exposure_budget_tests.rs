@@ -8,14 +8,12 @@ use iroha_data_model::{
         MAX_FEE_EVIDENCE_RECORDS_V1,
     },
     validation_fee::MAX_VALIDATION_FEE_REGISTRY_BYTES,
-    validation_fee_rewards::{MAX_REWARD_ALLOCATION_BYTES, MAX_REWARD_IDENTITY_BYTES},
+    validation_fee_rewards::MAX_REWARD_ALLOCATION_BYTES,
 };
 
 #[test]
 fn maximum_mandatory_page_corpus_fits_reserved_evidence_budget() {
-    let member_count = (1..16)
-        .rfind(|count| ensure_reward_identity(&super::tests::multisig(0, *count)).is_ok())
-        .unwrap();
+    let member_count = 2;
     let validators = (0..MAX_REWARD_VALIDATORS)
         .map(|index| {
             (
@@ -99,11 +97,9 @@ fn maximum_mandatory_page_corpus_fits_reserved_evidence_budget() {
         let measured = norito::to_bytes(&proof).unwrap().len();
         // Exact serialization exercises every record and its 256-sibling witness.
         // Top up all variable source payloads to enforced admission limits. A
-        // binding is a subobject of the capped complete registry. Outside those
-        // payloads, each new beneficiary occurs twice in its alias, twice in its
-        // initial owner revision and three times in the entitlement maps; the
-        // entitlement also names its validator once. The final 16 KiB covers
-        // nested length-prefix growth and longer scalar/key representations.
+        // binding is a subobject of the capped complete registry. All IDs
+        // are already full width. Reserve 16 KiB for nested length-prefix
+        // growth and longer scalar and key representations.
         // Include another 31 initial alias/revision pairs as a conservative
         // allowance for the largest supported authenticated service committee,
         // even though current service capture only reads existing aliases.
@@ -112,8 +108,7 @@ fn maximum_mandatory_page_corpus_fits_reserved_evidence_budget() {
             + (MAX_REWARD_EXPOSURE_BYTES - page_bytes)
             + (MAX_VALIDATION_FEE_REGISTRY_BYTES - registry_bytes)
             + (MAX_VALIDATION_FEE_REGISTRY_BYTES - norito::to_bytes(&binding).unwrap().len())
-            + (7 * MAX_REWARD_RECIPIENTS + 1) * (MAX_REWARD_IDENTITY_BYTES - identity_bytes)
-            + 31 * (4 * MAX_REWARD_IDENTITY_BYTES + 2 * 512)
+            + 31 * (4 * identity_bytes + 2 * 512)
             + 16 * 1024;
         eprintln!("mandatory reward evidence measured={measured} conservative_max={upper_bound}");
         assert!(upper_bound < MAX_FEE_EVIDENCE_BLOCK_BYTES_V1);
@@ -143,12 +138,15 @@ fn oversized_reference_is_refused_before_retention_or_conversion_mutations() {
         };
         // Native oracle admission authenticates the signature before this hook;
         // the isolated hook test exercises the additional retained-byte refusal.
-        let key = iroha_crypto::KeyPair::from_seed(vec![42; 32], iroha_crypto::Algorithm::Ed25519);
+        // The record is signed by the reference provider's own key (account seed 10 of the
+        // validation fee fixture); `try_sign` refuses a key that does not bind the provider
+        // (`specs/account_id_commitment.md` section 6.2), so the size is the only fault.
+        let key =
+            iroha_crypto::KeyPair::try_from_seed(vec![10; 32], iroha_crypto::Algorithm::Ed25519)
+                .expect("derive the reference provider key");
         let record = ValidationFeeReferenceObservation {
-            observation: Observation {
-                signature: iroha_crypto::SignatureOf::new(key.private_key(), &body),
-                body,
-            },
+            observation: Observation::try_sign(body, key.private_key())
+                .expect("the reference provider's key binds it"),
             admitted_height: stx.block_height(),
             admitted_at_ms: stx.block_unix_timestamp_ms(),
         };

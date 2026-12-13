@@ -411,9 +411,11 @@ pub(super) const OTHER_DOMAINS: &[OtherDomains] = &[
     },
     OtherDomains {
         usage: Use::Record,
-        reason: "Private-swap and priced private-settlement identifier, digest and signing domains (specs/private_swap.md): each hashes or signs one record, namely a swap-pool identifier, pool configuration, order commitment, bundle identifier, proof binding, manifest, phase body, phase signature preimage, prepared barrier, terminal receipt, accepted proof wire, signed carrier instruction or the shared evidence object both committees receive (its address is the manifest's shared evidence digest)",
+        reason: "Private-swap and priced private-settlement identifier, digest and signing domains (specs/private_swap.md): each hashes or signs one record, namely a swap-pool identifier, pool configuration, order commitment, bundle identifier, proof binding, manifest, availability certificate, availability signature preimage, phase body, phase signature preimage, prepared barrier, terminal receipt, accepted proof wire, signed carrier instruction or the shared evidence object both committees receive (its address is the manifest's shared evidence digest)",
         literals: &[
             r"iroha:nexus:priced-private-settlement:apx-proof:v1\0",
+            r"iroha:nexus:priced-private-settlement:availability-certificate:v1\0",
+            r"iroha:nexus:priced-private-settlement:availability-signature:v1\0",
             r"iroha:nexus:priced-private-settlement:bundle-id:v1\0",
             r"iroha:nexus:priced-private-settlement:carrier:v1\0",
             r"iroha:nexus:priced-private-settlement:manifest:v1\0",
@@ -727,7 +729,7 @@ pub(super) const OTHER_DOMAINS: &[OtherDomains] = &[
     },
     OtherDomains {
         usage: Use::Record,
-        reason: "Enrollment eligibility policy/request identities, signed response preimage and exact operation-original binding; pre-key permit and issuer expiry-proof signing preimages, selected scope data and seven original input frames. Each hashes one supplied record or message, with independent current provider, registration, role and original-journal checks still required. The expiry proof binds narrow pre-E2 cleanup only, not a permit or ledger action",
+        reason: "Enrollment eligibility policy/request identities, signed response preimage and exact operation-original binding; pre-key permit and issuer expiry-proof signing preimages, selected scope data and eight original input frames, the account key after the account. Each hashes one supplied record or message, with independent current provider, registration, role and original-journal checks still required. The expiry proof binds narrow pre-E2 cleanup only, not a permit or ledger action",
         literals: &[
             r"iroha:kagemusha:eligibility:policy:v1\0",
             r"iroha:kagemusha:eligibility:request:v1\0",
@@ -1704,6 +1706,26 @@ pub(super) const OTHER_DOMAINS: &[OtherDomains] = &[
         ],
     },
     OtherDomains {
+        usage: Use::Record,
+        reason: "Private-settlement account bridge identifier, commitment and evidence domains (specs/private_settlement.md): each hashes one record or message, namely a funding or redemption ticket's note binding, the signed batch authorization evidence of a funding lock, the native funding-lock identifier, the account plan digest, and the cohort group and per-route pool identifiers of a fixed account cohort. None is a digest over a table or cell, and none commits to State content",
+        literals: &[
+            r"iroha.private-settlement.account-batch.authorization.v1",
+            r"iroha.private-settlement.account-batch.plan.v1",
+            r"iroha.private-settlement.account-cohort.pool.v1",
+            r"iroha.private-settlement.account-cohort.v1",
+            r"iroha.private-settlement.account-lock.v1",
+            r"iroha.private-settlement.account-ticket.commit.v1",
+        ],
+    },
+    OtherDomains {
+        usage: Use::Seed,
+        reason: "Private-settlement account bridge retirement values (specs/private_settlement.md): the shareable retirement nonce a wallet derives from its ticket opening, and the retired spending authority the verifier derives from that nonce. Both are derived identifiers outside the note spending-key domain; neither commits State content or grants signing authority",
+        literals: &[
+            r"iroha.private-settlement.account-ticket.retirement-nonce.v1",
+            r"iroha.private-settlement.account-ticket.retirement.v1",
+        ],
+    },
+    OtherDomains {
         usage: Use::LocalArtifact,
         reason: "In-process key of the sidecar store's provisional-admission verdict memory: one digest of a native verification's exact input (canonical proof intent, statement and proof bytes, genesis hash and authoritative height). It lives only in bounded process memory and is never persisted, signed, carried or committed; it is not a commitment over State and grants no admission by itself",
         literals: &[r"iroha:private-settlement:provisional-proof-verification:v1"],
@@ -1763,7 +1785,6 @@ pub(super) const OTHER_DOMAINS: &[OtherDomains] = &[
             r"iroha.soranet.vpn.usage-voucher.v1",
             r"iroha.taikai.anchor-receipt.v1",
             r"iroha:soracloud:runtime-provenance:v1\x00",
-            r"iroha:sorafs:test-reserve-custody:v1",
             r"soracloud.inrou.placement-incarnation.v1",
             r"soracloud.service.config.snapshot.v1",
             r"soracloud.service.secret.snapshot.v1",
@@ -1971,7 +1992,6 @@ pub(super) const OTHER_DOMAINS: &[OtherDomains] = &[
             r"iroha.test-network.parliament-tle.dealers.v1\0",
             r"iroha.test-network.parliament-tle.event.v1\0",
             r"iroha.test-network.parliament-tle.session.v1\0",
-            r"iroha:contract-subject:hash-to-point:v1:",
             r"iroha:native-commitment:frame:v1\0",
             r"iroha:test-network:private-settlement:staged-lock-evidence:v1\0",
             r"iroha:test:cutover",

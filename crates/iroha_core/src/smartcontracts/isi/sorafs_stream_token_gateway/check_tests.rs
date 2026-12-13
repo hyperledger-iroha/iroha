@@ -540,17 +540,27 @@ fn native_gateway_check_missing_lifecycle_ack_or_pending_row_fails_closed() {
     );
 }
 
-/// A threshold-one multisig account over `member`'s key.
-fn threshold_one_over(member: u8) -> AccountId {
+/// The controller of a threshold-one multisig account over `seed`'s key.
+fn threshold_one_over(seed: u8) -> AccountController {
     let policy = iroha_data_model::account::MultisigPolicy::new(
         1,
         vec![
-            iroha_data_model::account::MultisigMember::new(key(member).public_key().clone(), 1)
+            iroha_data_model::account::MultisigMember::new(key(seed).public_key().clone(), 1)
                 .unwrap(),
         ],
     )
     .unwrap();
-    AccountId::new_multisig(policy)
+    AccountController::multisig(policy)
+}
+
+/// A gateway policy map entry: `controller`'s account with `controller`.
+fn entry(controller: AccountController) -> (AccountId, AccountController) {
+    (
+        controller
+            .account_id()
+            .expect("a test controller has its commitment"),
+        controller,
+    )
 }
 
 /// Evaluate `instruction`'s Check at the next height, as its expected observer executing it.
@@ -584,28 +594,56 @@ fn evaluate_next_check(
 }
 
 /// `specs/account_id_commitment.md` section 6.2, gateway Check rule: a policy whose operator and
-/// observer maps share a key cannot be installed, even when the two accounts are distinct IDs.
+/// observer maps share a key cannot be installed, even when the two accounts are distinct IDs,
+/// and neither can one that hides the shared key behind a controller that does not bind its
+/// account.
 #[test]
 fn native_gateway_policy_with_a_key_shared_between_operators_and_observers_is_not_installed() {
     use iroha_data_model::sorafs::stream_token_gateway::StreamTokenGatewayAdmissionErrorV1;
 
     let mut fixture = Fixture::new();
     let mut shared = fixture.policy.clone();
-    shared.operators = BTreeSet::from([account(2)]);
-    shared.observers = BTreeSet::from([threshold_one_over(2)]);
+    shared.operators = BTreeMap::from([member(2)]);
+    shared.observers = BTreeMap::from([entry(threshold_one_over(2))]);
     shared.qualification.policy_digest = shared.calculate_policy_digest().unwrap();
-    assert!(shared.operators.is_disjoint(&shared.observers));
+    assert!(
+        shared
+            .operators
+            .keys()
+            .all(|id| !shared.observers.contains_key(id))
+    );
     assert_eq!(
         shared.validate(),
         Err(StreamTokenGatewayAdmissionErrorV1::BindingMismatch)
     );
+    // The same observer account carried with account 4's controller: the carried keys are
+    // disjoint, and the observer's binding refuses it.
+    let mut hidden = shared.clone();
+    hidden.observers = BTreeMap::from([(threshold_one_over(2).account_id().unwrap(), member(4).1)]);
+    hidden.qualification.policy_digest = hidden.calculate_policy_digest().unwrap();
+    assert_eq!(
+        hidden.validate(),
+        Err(StreamTokenGatewayAdmissionErrorV1::BindingMismatch)
+    );
     // The same shape over different keys is a valid policy.
     let mut disjoint = shared.clone();
-    disjoint.observers = BTreeSet::from([threshold_one_over(3)]);
+    disjoint.observers = BTreeMap::from([entry(threshold_one_over(3))]);
     disjoint.qualification.policy_digest = disjoint.calculate_policy_digest().unwrap();
     disjoint.validate().unwrap();
 
-    let configure = fixture.instruction(Action::Configure(shared));
+    assert_configure_not_installed(&mut fixture, &shared, b"shared-key-configure");
+    assert_configure_not_installed(&mut fixture, &hidden, b"hidden-key-configure");
+}
+
+/// Configure `policy` as account 1 and assert that `apply` refuses it with `Invalid` (its
+/// `StreamTokenGatewayPolicyV1::validate()` failed), that its block does not commit and that no
+/// policy is installed.
+fn assert_configure_not_installed(
+    fixture: &mut Fixture,
+    policy: &StreamTokenGatewayPolicyV1,
+    label: &[u8],
+) {
+    let configure = fixture.instruction(Action::Configure(policy.clone()));
     let now = fixture.now();
     let state = fixture.chain.state();
     let header = iroha_data_model::block::BlockHeader::new(
@@ -619,7 +657,7 @@ fn native_gateway_policy_with_a_key_shared_between_operators_and_observers_is_no
     let mut transaction = block.transaction();
     let execution = StreamTokenGatewayExecutionV1 {
         height: fixture.chain.height() + 1,
-        transaction_hash: *Hash::new(b"shared-key-configure").as_ref(),
+        transaction_hash: *Hash::new(label).as_ref(),
         entry_index: 0,
         instruction_index: 0,
         recorded_at_unix_ms: now,
@@ -636,8 +674,9 @@ fn native_gateway_policy_with_a_key_shared_between_operators_and_observers_is_no
 }
 
 /// `specs/account_id_commitment.md` section 6.2, gateway Check rule: a Check naming two distinct
-/// accounts that share a key is refused, and a Check whose expected roles are not members of the
-/// installed policy is refused by the policy route (`roles()`) with `BindingMismatch`.
+/// accounts that share a key passes the stateless check and is refused through the policy route
+/// (`roles()`) with `BindingMismatch`, as is a Check whose expected roles are not members of the
+/// installed policy.
 #[test]
 fn native_gateway_check_refuses_shared_key_roles_and_roles_outside_the_policy() {
     let mut fixture = Fixture::checked();
@@ -647,19 +686,27 @@ fn native_gateway_check_refuses_shared_key_roles_and_roles_outside_the_policy() 
         check::GatewayCheckedValueV1::Qualification
     );
 
-    // The installed policy's operator and a distinct threshold-one account over its key.
+    // The installed policy's operator and a distinct threshold-one account over its key. The
+    // stateless check compares IDs only and accepts the pair; every step of `evaluate_check`
+    // before `roles()` passes (the executing authority is the expected observer, at the next
+    // height), and `roles()` refuses it because the observer is not a member of the installed
+    // policy, which `validate()` keeps free of shared keys.
     let mut shared = valid.clone();
     let Action::Check(check) = &mut shared.request.action else {
         unreachable!()
     };
-    check.expected_observer = threshold_one_over(2);
+    check.expected_observer = threshold_one_over(2).account_id().unwrap();
     assert_ne!(check.expected_observer, check.expected_operator);
-    // TODO(account-id cutover): the stateless check then accepts this pair (it compares IDs
-    // only), and `roles()` refuses it because the observer is not a member of the installed
-    // policy: this becomes `Err(TransitionError::BindingMismatch)`.
+    assert!(
+        fixture
+            .policy
+            .operators
+            .contains_key(&check.expected_operator)
+    );
+    shared.request.validate().unwrap();
     assert_eq!(
         evaluate_next_check(&fixture, &shared),
-        Err(TransitionError::Invalid)
+        Err(TransitionError::BindingMismatch)
     );
 
     // Roles that pass the stateless check and hold both gateway permissions, but are not

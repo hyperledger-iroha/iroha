@@ -958,22 +958,81 @@ def test_signed_transaction_version_payload_multisig_and_pipeline_hash_are_bound
     signed_fields = _fields(row.signed_transaction_versioned_norito[1:], 4)
     for signed, match in (
         (b"\x00" + row.signed_transaction_versioned_norito[1:], "version 1"),
-        (b"\x01" + _encode_fields([b"", *signed_fields[1:]]), "signature"),
+        (
+            b"\x01" + _encode_fields([b"", signed_fields[1], signed_fields[2], signed_fields[3]]),
+            "signature",
+        ),
         (
             b"\x01"
             + _encode_fields(
                 [
                     signed_fields[0],
                     bundle.rows[1].unsigned_transaction_payload_norito,
-                    *signed_fields[2:],
+                    signed_fields[2],
+                    signed_fields[3],
                 ]
             ),
             "unsigned payload",
         ),
-        (b"\x01" + _encode_fields([*signed_fields[:2], b"\x01\x00", signed_fields[3]]), "multisig"),
-        (b"\x01" + _encode_fields(signed_fields[:3]), "field"),
-        (b"\x01" + _encode_fields([*signed_fields[:3], b""]), "authority witness"),
-        (b"\x01" + _encode_fields([*signed_fields[:3], signed_fields[3][:-1]]), "authority witness"),
+        (
+            b"\x01"
+            + _encode_fields([signed_fields[0], signed_fields[1], b"\x01\x00", signed_fields[3]]),
+            "multisig",
+        ),
+    ):
+        _assert_row_rejected(
+            bundle,
+            0,
+            replace(row, signed_transaction_versioned_norito=signed),
+            match,
+        )
+    changed_hash = bytearray(row.signed_transaction_hash)
+    changed_hash[0] ^= 1
+    _assert_row_rejected(
+        bundle,
+        0,
+        replace(row, signed_transaction_hash=bytes(changed_hash)),
+        "hash",
+    )
+
+
+def test_signed_transactions_carry_a_single_key_witness_that_binds_their_authority() -> None:
+    # specs/account_id_commitment.md sections 5.1 and 5.3: the fourth field is the
+    # authority witness; it must be one structurally valid key whose account is the
+    # payload's authority.
+    from iroha_torii_client._authority_witness import (
+        AuthorityWitnessMember,
+        encode_authority_witness,
+        multisig_authority_witness,
+        single_authority_witness,
+    )
+
+    bundle = _bundle()
+    row = bundle.rows[0]
+    signed_fields = _fields(row.signed_transaction_versioned_norito[1:], 4)
+    rfc8032_test1 = bytes.fromhex(
+        "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a"
+    )
+    other_key = encode_authority_witness(single_authority_witness("ed25519", rfc8032_test1))
+    secp_key = bytes.fromhex(
+        "0312273e8810581e58948d3fb8f9e8ad53aaa21492ebb8703915bbb565a21b7fcc"
+    )
+    other_algorithm = encode_authority_witness(single_authority_witness("secp256k1", secp_key))
+    multisig = encode_authority_witness(
+        multisig_authority_witness(1, 1, [AuthorityWitnessMember("ed25519", rfc8032_test1, 1)])
+    )
+    zero_key = (0).to_bytes(4, "little") + _compact(4) + bytes(4) + _compact(40) + (
+        32
+    ).to_bytes(8, "little") + bytes(32)
+    for signed, match in (
+        (b"\x01" + _encode_fields(signed_fields[:3]), "truncated"),
+        (b"\x01" + _encode_fields([*signed_fields[:3], b""]), "malformed"),
+        (b"\x01" + _encode_fields([*signed_fields[:3], signed_fields[3][:-1]]), "malformed"),
+        (b"\x01" + _encode_fields([*signed_fields[:3], other_key]), "does not bind"),
+        (b"\x01" + _encode_fields([*signed_fields[:3], other_algorithm]), "must use Ed25519"),
+        (b"\x01" + _encode_fields([*signed_fields[:3], multisig]), "single-key witness"),
+        (b"\x01" + _encode_fields([*signed_fields[:3], zero_key]), "malformed"),
+        (b"\x01" + _encode_fields([*signed_fields, b""]), "trailing"),
     ):
         _assert_row_rejected(
             bundle,
@@ -986,16 +1045,8 @@ def test_signed_transaction_version_payload_multisig_and_pipeline_hash_are_bound
         witness[offset] ^= 1
         signed = b"\x01" + _encode_fields([*signed_fields[:3], bytes(witness)])
         _assert_row_rejected(
-            bundle, 0, replace(row, signed_transaction_versioned_norito=signed), "authority witness"
+            bundle, 0, replace(row, signed_transaction_versioned_norito=signed), "authority_witness"
         )
-    changed_hash = bytearray(row.signed_transaction_hash)
-    changed_hash[0] ^= 1
-    _assert_row_rejected(
-        bundle,
-        0,
-        replace(row, signed_transaction_hash=bytes(changed_hash)),
-        "hash",
-    )
 
 
 def test_resource_bounds_are_checked_before_deep_decode() -> None:

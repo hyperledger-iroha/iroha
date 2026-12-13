@@ -29,7 +29,6 @@ def pctx : PCtx Unit where
   signedGenesis := true
   owned := true
   custody := custody
-  controllerOk := true
   decode := fun _ => some leg
   effects := fun l => l.amount
   approval := fun tx k => ⟨"AmxDebit", [tx, k.definition.id]⟩

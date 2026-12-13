@@ -181,7 +181,8 @@ fn select(
         iroha_data_model::account::AccountId,
         sorafs_manifest::provider_admission::ProviderAdmissionGenesisMaterialV1,
     )]| {
-        let invalid = iroha_core::query::provider_admission::ProviderAdmissionErrorV1;
+        use iroha_core::query::provider_admission::ProviderAdmissionErrorV1;
+        let invalid = ProviderAdmissionErrorV1::Rejected;
         if originals.len() != 3 {
             return Err(invalid);
         }
@@ -204,9 +205,9 @@ fn select(
         let layout = Layout::array::<u8>(retained_bytes).map_err(|_| invalid)?;
         let selection_charge = budget
             .try_reserve(layout)
-            .map_err(|_| invalid)?
+            .map_err(|_| ProviderAdmissionErrorV1::Deferred)?
             .try_split(layout)
-            .map_err(|_| invalid)?;
+            .map_err(|_| ProviderAdmissionErrorV1::Deferred)?;
         let mut transports = Vec::with_capacity(3);
         let mut tls = None;
         for (owner, material) in originals {

@@ -138,6 +138,26 @@ pub enum CommittedOutcome {
 
 /// Submission and committed-outcome reads of the ledger a workflow runs against.
 pub trait WorkflowLedger: Send + Sync {
+    /// Finish local checks without submitting the transaction. Only polling
+    /// the returned future may send bytes. The engine first persists the
+    /// dispatch intent, dropping that future if the journal write loses.
+    /// A transport with no preflight delays even constructing its dispatch.
+    ///
+    /// # Errors
+    /// Return a local resource failure for unfinished preflight, or the
+    /// completed reason the bytes cannot be dispatched.
+    fn prepare_dispatch<'a>(
+        &'a self,
+        signed_transaction: &'a [u8],
+        identity: &'a TransactionIdentityV1,
+    ) -> WorkflowFuture<'a, Result<WorkflowFuture<'a, DispatchOutcome>, StepFailure>> {
+        Box::pin(async move {
+            let send: WorkflowFuture<'a, DispatchOutcome> =
+                Box::pin(async move { self.dispatch(signed_transaction, identity).await });
+            Ok(send)
+        })
+    }
+
     /// Dispatch the exact signed bytes once and classify the result.
     fn dispatch<'a>(
         &'a self,
@@ -1130,6 +1150,43 @@ impl WorkflowEngine {
         index: usize,
         retransmission: bool,
     ) -> Result<(), WorkflowError> {
+        let retained = session.journal.steps[index]
+            .transaction
+            .as_ref()
+            .and_then(|operation| {
+                Some((
+                    operation.signed_transaction.clone()?,
+                    operation.current_identity()?,
+                ))
+            });
+        let Some((bytes, identity)) = retained else {
+            return Err(inconsistent_journal(index));
+        };
+        // Exact absence does not clear an earlier uncertain admission.
+        // No local shortage may spend the last opportunity to retransmit.
+        let prepared = self.ledger.prepare_dispatch(&bytes, &identity).await;
+        if let Err(failure) = &prepared
+            && failure.code == WorkflowErrorCode::LocalResourceUnavailable
+        {
+            if retransmission {
+                // The earlier dispatch stays unresolved and keeps its code; the error
+                // also says why the authorized retransmission was not sent.
+                let mut error = session.unresolved_error(index);
+                error.detail.push_str(
+                    "; the authorized retransmission was not sent because a local preflight \
+                     could not finish: ",
+                );
+                error.detail.push_str(&failure.detail);
+                return Err(error);
+            }
+            return Err(WorkflowError::new(
+                failure.code,
+                WorkflowStage::Submit,
+                failure.detail.clone(),
+            )
+            .with_step(index)
+            .with_transaction(Some(identity)));
+        }
         // The ordinal is durable before any byte leaves. A runner that loses this
         // compare-and-swap (to a cancellation) sends nothing. A never-admitted identity
         // always has a dispatch left; a retransmission is offered only within the bound.
@@ -1146,19 +1203,11 @@ impl WorkflowEngine {
         if stored == Stored::Reloaded {
             return Ok(());
         }
-        let retained = session.journal.steps[index]
-            .transaction
-            .as_ref()
-            .and_then(|operation| {
-                Some((
-                    operation.signed_transaction.clone()?,
-                    operation.current_identity()?,
-                ))
-            });
-        let Some((bytes, identity)) = retained else {
-            return Err(inconsistent_journal(index));
+        let outcome = match prepared {
+            Ok(send) => send.await,
+            // Preserve the existing journal transitions for completed refusals.
+            Err(StepFailure { code, detail }) => DispatchOutcome::NotAdmitted { code, detail },
         };
-        let outcome = self.ledger.dispatch(&bytes, &identity).await;
         let (input, not_admitted) = match outcome {
             DispatchOutcome::Accepted => (TransactionInputV1::DispatchAccepted, None),
             DispatchOutcome::AlreadyKnown => (TransactionInputV1::DispatchAlreadyKnown, None),

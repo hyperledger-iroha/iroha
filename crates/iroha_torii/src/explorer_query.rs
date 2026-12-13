@@ -34,6 +34,8 @@ macro_rules! spec {
 spec!(ACCOUNTS, "explorer_accounts", 40, ["id"], true, [
     "id" => Text, "network_prefix" => Number, "owned_domains" => Number,
     "owned_assets" => Number, "owned_nfts" => Number,
+    // The three-state controller object (`specs/account_id_commitment.md` section 7.1).
+    "controller" => Json,
 ]);
 spec!(DOMAINS, "explorer_domains", 41, ["id"], true, [
     "id" => Text, "logo" => Text, "owned_by" => Text, "accounts" => Number,

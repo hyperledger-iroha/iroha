@@ -2386,7 +2386,6 @@ fn fee_sponsor_operations_preserve_every_mixed_batch_item() {
 #[test]
 fn fee_sponsor_multisig_operations_decode_variant_and_exact_target_account() {
     let target = checked_account_id();
-    let signatory = checked_account_id();
     let proposed_instructions = vec![InstructionBox::from(Log::new(
         Level::INFO,
         "multisig proposal".to_owned(),
@@ -2399,8 +2398,17 @@ fn fee_sponsor_multisig_operations_decode_variant_and_exact_target_account() {
         &nonce,
     );
     let spec = MultisigSpec::new(
-        BTreeMap::from([(signatory, 1)]),
-        nonzero!(1_u16),
+        iroha_data_model::account::MultisigPolicy::new(
+            1,
+            vec![
+                iroha_data_model::account::MultisigMember::new(
+                    checked_keypair().public_key().clone(),
+                    1,
+                )
+                .unwrap(),
+            ],
+        )
+        .unwrap(),
         nonzero!(60_000_u64),
     );
     let instructions = [
@@ -8750,8 +8758,13 @@ fn sponsor_resolution_predicts_scheduled_revision_only_after_old_leases_drain() 
 }
 #[test]
 fn overlay_fee_uses_pre_effect_gas_policy_snapshot() {
-    let (state, keypair, authority, initial_tech, updated_tech, gas_asset, alternate_asset) =
-        pipeline_fee_state_fixture(state_after_genesis);
+    let (mut world, keypair, authority, initial_tech, updated_tech, gas_asset, alternate_asset) =
+        pipeline_fee_world_fixture();
+    // The signed limit covers only the parameter updates at the original rate.
+    world.record_account_controllers_for_tests([
+        iroha_data_model::account::AccountController::single(keypair.public_key().clone()),
+    ]);
+    let state = state_after_genesis(world);
     let gas_asset_address = gas_asset.canonical_address();
     let alternate_asset_address = alternate_asset.canonical_address();
     let governed_rates = Json::from_str_norito(&format!(
@@ -9129,6 +9142,7 @@ fn assert_direct_fee_exempt_draft(
         pipeline,
         &crate::gas::DEFAULT_ZK_GAS,
         &payload,
+        &iroha_test_samples::sample_account_witness(&payload.authority),
         0,
         None, /* World-only pre-genesis fee fixture */
         1,
@@ -9153,6 +9167,7 @@ fn assert_direct_fee_exempt_draft(
         pipeline,
         &crate::gas::DEFAULT_ZK_GAS,
         &payload,
+        &iroha_test_samples::sample_account_witness(&payload.authority),
         0,
         None, /* World-only pre-genesis fee fixture */
         1,
@@ -9166,7 +9181,12 @@ fn assert_direct_fee_exempt_draft(
 /// gas schedule, so a proof that fails verification is paid for.
 #[test]
 fn fee_sponsor_vault_allocation_is_charged_like_any_transaction() {
-    let (world, nexus, pipeline, mut payload) = multi_component_fee_quote_fixture();
+    let (mut world, nexus, pipeline, mut payload) = multi_component_fee_quote_fixture();
+    // Isolate the proof charge from a first-use controller write.
+    let key = iroha_test_samples::sample_account_key(&payload.authority).expect("fixture key");
+    world.record_account_controllers_for_tests([
+        iroha_data_model::account::AccountController::single(key),
+    ]);
     let allocation = InstructionBox::from(
         iroha_data_model::isi::nexus::RegisterVerifiedFeeSponsorVaultAllocation {
             program_id: FeeSponsorProgramId::new(
@@ -9200,6 +9220,7 @@ fn fee_sponsor_vault_allocation_is_charged_like_any_transaction() {
             &pipeline,
             &crate::gas::DEFAULT_ZK_GAS,
             &payload,
+            &iroha_test_samples::sample_account_witness(&payload.authority),
             0,
             None, /* World-only pre-genesis fee fixture */
             1,
@@ -9282,6 +9303,7 @@ fn missing_committed_policy_rejects_quotes_before_signing() {
         &pipeline,
         &crate::gas::DEFAULT_ZK_GAS,
         &payload,
+        &iroha_test_samples::sample_account_witness(&payload.authority),
         0,
         None, /* World-only pre-genesis fee fixture */
         1,
@@ -9466,6 +9488,7 @@ fn fee_quote_configuration_failure_has_stable_rejection_code() {
         &pipeline,
         &crate::gas::DEFAULT_ZK_GAS,
         &payload,
+        &iroha_test_samples::sample_account_witness(&payload.authority),
         0,
         None, /* World-only pre-genesis fee fixture */
         1,
@@ -13026,7 +13049,11 @@ fn assert_multisig_direct_signed_transaction_is_rejected(instructions: Vec<Instr
     let multisig_id = AccountId::new_multisig(policy.clone());
     let domain: Domain = Domain::new(domain_id.clone()).build(&multisig_id);
     let multisig_account = Account::new(multisig_id.clone()).build(&multisig_id);
-    let world = World::with([domain], [multisig_account], []);
+    let mut world = World::with([domain], [multisig_account], []);
+    // A missing policy fails admission before the direct-signing rule runs.
+    world.record_account_controllers_for_tests([
+        iroha_data_model::account::AccountController::multisig(policy.clone()),
+    ]);
     let state = state_after_genesis(world);
     let block_header = BlockHeader::new(
         nonzero!(2_u64),
@@ -14964,6 +14991,15 @@ seiyaku ReviewedValue { permission CanInvokeContractEntrypoint;
         .and_then(|entrypoint| entrypoint.argument_schema.as_ref())
         .expect("reviewed argument schema");
     let reviewed_payload = Json::from(norito::json!({ "value": "7" }));
+    let budget = norito::DecodeLimits::new(usize::MAX, usize::MAX, usize::MAX, 0, usize::MAX);
+    let refusal = norito::with_decode_limits_scope(budget, || {
+        super::encode_contract_argument_record(Some(schema), Some(&reviewed_payload))
+    });
+    assert!(
+        matches!(&refusal, Err(crate::execution_attempt::ExecutionAttemptError::Deferred(original))
+        if original.decode_refusal().is_some()),
+        "{refusal:?}"
+    );
     let reviewed_arguments =
         ivm_abi::arguments::encode_argument_record_from_json(schema, &reviewed_payload)
             .expect("encode reviewed arguments");
@@ -15009,6 +15045,20 @@ seiyaku ReviewedValue { permission CanInvokeContractEntrypoint;
         "reviewed_value::apps.universal"
             .parse()
             .expect("live contract alias");
+    let reviewed = invocation(reviewed_arguments.clone());
+    let refusal = norito::with_decode_limits_scope(budget, || {
+        super::ensure_contract_invocation_metadata_binding(
+            &reviewed,
+            &metadata,
+            &prepared,
+            Some(&live_alias),
+        )
+    });
+    assert!(
+        matches!(&refusal, Err(crate::execution_attempt::ExecutionAttemptError::Deferred(original))
+        if original.decode_refusal().is_some()),
+        "{refusal:?}"
+    );
     super::ensure_contract_invocation_metadata_binding(
         &invocation(reviewed_arguments.clone()),
         &metadata,
@@ -15022,6 +15072,7 @@ seiyaku ReviewedValue { permission CanInvokeContractEntrypoint;
         &prepared,
         Some(&live_alias),
     )
+    .map_err(crate::execution_attempt::expect_completed_rejection)
     .expect_err("swapped argument bytes must be rejected");
     assert!(
         matches!(error, ValidationFail::NotPermitted(ref message)
@@ -15053,6 +15104,7 @@ seiyaku ReviewedValue { permission CanInvokeContractEntrypoint;
             &prepared,
             live,
         )
+        .map_err(crate::execution_attempt::expect_completed_rejection)
         .expect_err("an alias claim must name the live alias");
         assert!(
             matches!(error, ValidationFail::NotPermitted(ref message)
@@ -15068,6 +15120,7 @@ seiyaku ReviewedValue { permission CanInvokeContractEntrypoint;
         &prepared,
         Some(&live_alias),
     )
+    .map_err(crate::execution_attempt::expect_completed_rejection)
     .expect_err("an alias claim requires the full identity binding");
     assert!(
         matches!(error, ValidationFail::NotPermitted(ref message)

@@ -67,8 +67,8 @@ fn signerless_acceptance_has_no_stateless_verdict_and_no_lane_carries_a_ballot()
     let network = crate::unit_test_support::synthetic_network_id("anonymous representation");
     // Even this structurally valid but unproved ballot is accepted statelessly: its board
     // decides it, at queue admission and at execution, never a stateless rejection that a
-    // block could commit.
-    for signature_prechecked in [false, true] {
+    // block could commit. A block receipt, which can only name a signed envelope, is ignored.
+    for signature_prechecked in [None, Some(super::tests::independent_receipt())] {
         let accepted = AcceptedTransaction::accept_borrowed_entrypoint_at_time(
             &entry,
             &network,

@@ -9,6 +9,8 @@
 //! redacted debug output and must never be embedded in blocks, public receipts,
 //! logs, events, metrics, or errors.
 
+/// Restricted account funding and redemption ticket bindings.
+pub mod account_bridge;
 mod carrier_envelope;
 pub use carrier_envelope::private_settlement_required_continuation_bytes_v1;
 mod confidential_encoding;
@@ -360,8 +362,16 @@ pub struct PrivateSettlementBundleIdMaterialV1 {
     pub authority_context_height: u64,
     /// Last admissible settlement height.
     pub expiry_height: u64,
-    /// Exact public fee sponsor.
-    pub sponsor: AccountId,
+    /// Exact public fee sponsor. Private, like its policy: the pair is set together, by
+    /// [`PrivateSettlementProofIntentV1::new`] or from a manifest's own pair, and read through
+    /// [`Self::sponsor`] (`specs/account_id_commitment.md` section 6.2).
+    sponsor: AccountId,
+    /// The sponsor's multisig policy, present exactly when the sponsor is multisig
+    /// (`specs/account_id_commitment.md` section 6.2); the bundle ID covers it. Private: it is
+    /// untrusted until it binds `sponsor`, so it is read only through
+    /// [`Self::sponsor_policy`].
+    #[norito(required)]
+    sponsor_policy: Option<MultisigPolicy>,
     /// Canonical public fee intent digest.
     pub fee_intent_digest: Hash,
     /// Commitment to independently authorized restricted reimbursement terms.
@@ -442,8 +452,17 @@ pub struct AtomicPrivateSettlementV1 {
     pub authority_context_height: u64,
     /// Final global block height at which unfinished work expires.
     pub expiry_height: u64,
-    /// Neutral public relayer that submits and funds the global carrier.
-    pub sponsor: AccountId,
+    /// Neutral public relayer that submits and funds the global carrier. Private, like its
+    /// policy: the pair is set together by [`Self::new`] and read through [`Self::sponsor`]
+    /// (`specs/account_id_commitment.md` section 6.2), so no setter can replace one without the
+    /// other.
+    sponsor: AccountId,
+    /// The sponsor's multisig policy, present exactly when the sponsor is multisig
+    /// (`specs/account_id_commitment.md` section 6.2); the bundle ID and the carrier
+    /// transaction's payload cover it. Private: it is untrusted until it binds `sponsor`, so it
+    /// is read only through [`Self::sponsor_policy`] and checked by [`Self::validate_sponsor`].
+    #[norito(required)]
+    sponsor_policy: Option<MultisigPolicy>,
     /// Exact signature-bound public fee payer, assets, and charge maxima.
     pub public_fee_intent: FeePaymentIntent,
     /// Digest of the signature-bound public fee intent and quote.
@@ -506,6 +525,10 @@ pub enum PrivateSettlementProofProfileV1 {
     name = "iroha_data_model::nexus::private_settlement::PrivateSettlementProofStatementV1"
 )]
 pub struct PrivateSettlementProofStatementV1 {
+    /// Temporary funded membership root and its single appended commitment.
+    /// The canonical state transition still uses `old_root` and `new_root`.
+    #[norito(required)]
+    pub account_funding: Option<account_bridge::PrivateSettlementFundingRootV1>,
     /// Statement wire version.
     pub version: u8,
     /// Closed proof profile.
@@ -583,6 +606,9 @@ pub struct PrivateSettlementProofStatementV1 {
 #[derive(norito::NoritoSchema)]
 #[norito_schema(name = "iroha_data_model::nexus::private_settlement::PrivateSettlementDeltaV1")]
 pub struct PrivateSettlementDeltaV1 {
+    /// Shared authorization for an account-funded settlement, when selected.
+    #[norito(required)]
+    pub account_batch_digest: Option<Hash>,
     /// Delta wire version.
     pub version: u8,
     /// Stable settlement bundle identifier.
@@ -999,6 +1025,12 @@ pub struct PrivateSettlementAuditPayerAuthorizationV1 {
     pub body: PrivateSettlementAuditPayerAuthorizationBodyV1,
     /// Unique controller signatures in strict public-key order.
     pub signatures: Vec<PrivateSettlementAuditPayerSignatureV1>,
+    /// The payer's multisig policy, present exactly when the payer is multisig
+    /// (`specs/account_id_commitment.md` section 6.2), outside the signed `body`. Private: it
+    /// is untrusted until it binds `body.payer`, so it is read only through
+    /// [`Self::account_policy`]. Restricted capsule material, wiped with the rest.
+    #[norito(required)]
+    account_policy: Option<MultisigPolicy>,
 }
 
 impl fmt::Debug for PrivateSettlementAuditPayerAuthorizationV1 {
@@ -1018,19 +1050,30 @@ impl PrivateSettlementAuditPayerAuthorizationV1 {
             signature.zeroize_for_confidential_discard();
         }
         zeroize_confidential_vec_spare_capacity(&mut self.signatures);
+        if let Some(policy) = &mut self.account_policy {
+            policy.zeroize_for_confidential_discard();
+        }
     }
 
-    /// Construct an authorization with canonical signer ordering.
+    /// Construct an authorization with canonical signer ordering, carrying the payer's
+    /// multisig policy (`None` for a single-key payer).
+    ///
+    /// The policy is not checked here: [`Self::account_policy`] binds it to `body.payer`.
     #[must_use]
     pub fn new(
         body: PrivateSettlementAuditPayerAuthorizationBodyV1,
         mut signatures: Vec<PrivateSettlementAuditPayerSignatureV1>,
+        account_policy: Option<MultisigPolicy>,
     ) -> Self {
         signatures.sort_unstable_by(|left, right| left.signer.cmp(&right.signer));
-        Self { body, signatures }
+        Self {
+            body,
+            signatures,
+            account_policy,
+        }
     }
 
-    /// The payer's multisig policy, once it binds `body.payer`
+    /// The carried multisig policy, once it binds `body.payer`
     /// (`specs/account_id_commitment.md` section 6.2), and `None` for a
     /// single-key payer, whose one signature entry a verifier then binds with
     /// [`AccountId::bind_signer_key`].
@@ -1039,17 +1082,15 @@ impl PrivateSettlementAuditPayerAuthorizationV1 {
     /// `AtomicPrivateSettlementRelationErrorV1::InvalidAuditMaterial` before it
     /// verifies any signature.
     ///
-    /// TODO(account-id cutover): checks the carried `account_policy` field with
-    /// [`AccountId::bind_signer_policy`]. Until then the policy is the one
-    /// embedded in the payer ID, so this never fails.
-    ///
     /// # Errors
     ///
-    /// From the cutover, [`SignerPolicyError`] for a protocol payer, for a
-    /// policy whose presence does not match the payer's class, and for a
-    /// policy that is not the payer's.
+    /// [`SignerPolicyError`] for a protocol payer, for a policy whose presence
+    /// does not match the payer's class, and for a policy that is not the
+    /// payer's.
     pub fn account_policy(&self) -> Result<Option<&MultisigPolicy>, SignerPolicyError> {
-        self.body.payer.embedded_signer_policy()
+        self.body
+            .payer
+            .bind_signer_policy(self.account_policy.as_ref())
     }
 
     fn validate_shape(&self) -> Result<(), PrivateSettlementValidationError> {
@@ -1279,6 +1320,12 @@ pub struct PrivateSettlementAuditViewKeyAuthorizationV1 {
     pub body: PrivateSettlementAuditViewKeyAuthorizationBodyV1,
     /// Unique controller signatures in strict public-key order.
     pub signatures: Vec<PrivateSettlementAuditViewKeySignatureV1>,
+    /// The authorized account's multisig policy, present exactly when that account is multisig
+    /// (`specs/account_id_commitment.md` section 6.2), outside the signed `body`. Private: it
+    /// is untrusted until it binds `body.authorized_account`, so it is read only through
+    /// [`Self::account_policy`]. Restricted capsule material, wiped with the rest.
+    #[norito(required)]
+    account_policy: Option<MultisigPolicy>,
 }
 
 impl fmt::Debug for PrivateSettlementAuditViewKeyAuthorizationV1 {
@@ -1298,38 +1345,48 @@ impl PrivateSettlementAuditViewKeyAuthorizationV1 {
             signature.zeroize_for_confidential_discard();
         }
         zeroize_confidential_vec_spare_capacity(&mut self.signatures);
+        if let Some(policy) = &mut self.account_policy {
+            policy.zeroize_for_confidential_discard();
+        }
     }
 
-    /// Construct an authorization with canonical signer ordering.
+    /// Construct an authorization with canonical signer ordering, carrying the authorized
+    /// account's multisig policy (`None` for a single-key account).
+    ///
+    /// The policy is not checked here: [`Self::account_policy`] binds it to
+    /// `body.authorized_account`.
     #[must_use]
     pub fn new(
         body: PrivateSettlementAuditViewKeyAuthorizationBodyV1,
         mut signatures: Vec<PrivateSettlementAuditViewKeySignatureV1>,
+        account_policy: Option<MultisigPolicy>,
     ) -> Self {
         signatures.sort_unstable_by(|left, right| left.signer.cmp(&right.signer));
-        Self { body, signatures }
+        Self {
+            body,
+            signatures,
+            account_policy,
+        }
     }
 
-    /// The authorized account's multisig policy, once it binds
-    /// `body.authorized_account` (`specs/account_id_commitment.md` section
-    /// 6.2), and `None` for a single-key account, whose one signature entry a
-    /// verifier then binds with [`AccountId::bind_signer_key`].
+    /// The carried multisig policy, once it binds `body.authorized_account`
+    /// (`specs/account_id_commitment.md` section 6.2), and `None` for a
+    /// single-key account, whose one signature entry a verifier then binds with
+    /// [`AccountId::bind_signer_key`].
     ///
     /// A verifier maps the error to
     /// `AtomicPrivateSettlementRelationErrorV1::InvalidAuditMaterial` before it
     /// verifies any signature.
     ///
-    /// TODO(account-id cutover): checks the carried `account_policy` field with
-    /// [`AccountId::bind_signer_policy`]. Until then the policy is the one
-    /// embedded in the account ID, so this never fails.
-    ///
     /// # Errors
     ///
-    /// From the cutover, [`SignerPolicyError`] for a protocol account, for a
-    /// policy whose presence does not match the account's class, and for a
-    /// policy that is not the account's.
+    /// [`SignerPolicyError`] for a protocol account, for a policy whose
+    /// presence does not match the account's class, and for a policy that is
+    /// not the account's.
     pub fn account_policy(&self) -> Result<Option<&MultisigPolicy>, SignerPolicyError> {
-        self.body.authorized_account.embedded_signer_policy()
+        self.body
+            .authorized_account
+            .bind_signer_policy(self.account_policy.as_ref())
     }
 
     fn validate_shape(&self) -> Result<(), PrivateSettlementValidationError> {
@@ -1577,6 +1634,9 @@ impl Drop for PrivateSettlementAuditOutputV1 {
     name = "iroha_data_model::nexus::private_settlement::PrivateSettlementAuditPlaintextV1"
 )]
 pub struct PrivateSettlementAuditPlaintextV1 {
+    /// Shared authorization for an account-funded settlement, when selected.
+    #[norito(required)]
+    pub account_batch: Option<account_bridge::PrivateSettlementAccountBatchV1>,
     /// Plaintext wire version.
     pub version: u8,
     /// Genesis-derived network identity.
@@ -1611,6 +1671,10 @@ pub struct PrivateSettlementAuditPlaintextV1 {
     /// Global settlement expiry bound into reimbursement terms.
     pub settlement_expiry_height: u64,
     /// Random opening salt for the private reimbursement-terms commitment.
+    ///
+    /// It must be 32 secret, uniformly random bytes and never derived from public values: the
+    /// public commitment covers the route, asset and amount, so a salt an observer can recompute
+    /// lets them test each cohort asset against it and learn one pool-to-asset pair.
     #[norito(json = "crate::json_helpers::fixed_bytes")]
     pub reimbursement_terms_salt: [u8; 32],
     /// Exact business memo, bounded before encryption.
@@ -1643,6 +1707,7 @@ struct PrivateSettlementAuditOutputCommitmentMaterialV1 {
     name = "iroha_data_model::nexus::private_settlement::PrivateSettlementAuditCommitmentMaterialV1"
 )]
 struct PrivateSettlementAuditCommitmentMaterialV1 {
+    account_batch: Option<account_bridge::PrivateSettlementAccountBatchV1>,
     version: u8,
     network_id: NetworkId,
     bundle_id: Hash,
@@ -1688,6 +1753,12 @@ struct PrivateSettlementReimbursementTermsMaterialV1 {
 /// This reuses the sole canonical reimbursement projection. The successful carrier count is
 /// the protocol constant, and the bundle identifier is excluded to avoid circular commitments.
 /// No authorization, proof or plaintext placeholder is required or constructed.
+///
+/// The result is public in the manifest and hides the reimbursement leg's route, asset and
+/// amount only through `reimbursement_terms_salt`. The caller must draw that salt as 32 secret,
+/// uniformly random bytes and must never derive it from public values: with a recomputable salt,
+/// anyone can try each asset of the cohort against the commitment and learn which route holds it.
+/// Only an all-zero salt is refused here; secrecy cannot be checked.
 /// # Errors
 /// Canonical encoding failure; this computation alone grants no payment authority.
 #[allow(clippy::too_many_arguments)]
@@ -1894,6 +1965,7 @@ impl PrivateSettlementAuditPlaintextV1 {
 
     fn commitment_material(&self) -> PrivateSettlementAuditCommitmentMaterialV1 {
         PrivateSettlementAuditCommitmentMaterialV1 {
+            account_batch: self.account_batch.clone(),
             version: self.version,
             network_id: self.network_id,
             bundle_id: self.bundle_id,

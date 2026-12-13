@@ -13,7 +13,9 @@
 //! already durable here. The store bounds that verification work per exact
 //! verifier input: at most one verification of an input runs concurrently,
 //! and its definitive verdict is remembered in memory only
-//! ([`ProvisionalProofVerificationsV1`]). Only a successful verification
+//! ([`ProvisionalProofVerificationsV1`]). Prepare can use a positive verdict
+//! for exactly that input after its own checks on the certified leg and
+//! committed state. Only a successful verification
 //! mints the [`PrivateSettlementVerifiedProvisionalUploadV1`] that the write
 //! consumes; the write repeats the binding checks under the store lock and
 //! takes over exactly that admission's reservation.
@@ -39,8 +41,9 @@ use crate::{
 use iroha_crypto::Hash;
 use iroha_data_model::{
     nexus::{
-        PrivateSettlementNullifierKeyV1, PrivateSettlementOutputKeyV1, PrivateSettlementPoolKeyV1,
-        PrivateSettlementProvisionalLegMaterialV1,
+        AtomicPrivateSettlementV1, PrivateSettlementLegPayloadV1, PrivateSettlementNullifierKeyV1,
+        PrivateSettlementOutputKeyV1, PrivateSettlementPoolKeyV1,
+        PrivateSettlementProofStatementV1, PrivateSettlementProvisionalLegMaterialV1,
     },
     privacy::PrivateSettlementPolicyV1,
 };
@@ -137,16 +140,16 @@ pub fn admit_private_settlement_provisional_upload_v1<'store>(
 ///
 /// A block that commits after this view and before the signature is not
 /// seen: committed state is read without being ordered against block
-/// commit. A share signed after a block that finalizes or aborts the bundle
-/// is unusable, since registration and finalization refuse a bundle with a
-/// committed receipt or abort, and its record stays charged to its own
-/// sponsor until a committed receipt that binds its exact material releases
-/// the charge or the record is pruned after its signed retention height. An
-/// abort alone does not release it. After a block that moves the head the
-/// leg extends, Prepare refuses the leg. After a block that brings into
-/// force a mask excluding the class of the upload's audit policy, the share
-/// stays usable: registration, Prepare and finalization do not read the
-/// mask.
+/// commit. Class membership is decided at the last committed view used by
+/// the check. A terminal receipt or Abort defeats subsequent use of that
+/// bundle, and a changed head can defeat Prepare. A mask change after that
+/// view does not invalidate the signature or release retained custody.
+/// Fresh promotion still checks the current mask. Registration, Prepare and
+/// finalization retain their own height and state checks. A share signed
+/// in this window leaves its record charged to its own sponsor until a
+/// committed receipt that binds its exact material releases the charge or
+/// the record is pruned after its signed retention height. An abort alone
+/// does not release it.
 ///
 /// # Errors
 ///
@@ -235,26 +238,41 @@ fn provisional_proof_verdict_v1(
     }
 }
 
-/// The exact input of one native verification, as one digest.
-///
-/// It covers everything the verifier reads: the canonical proof intent,
-/// statement and proof bytes, the genesis hash and the authoritative height.
-/// The height is part of it because the verifier checks the manifest's
-/// liveness window against it.
+/// The ordinary verifier input for a provisional upload.
 fn provisional_proof_verifier_input_v1(
     material: &PrivateSettlementProvisionalLegMaterialV1,
     canonical_genesis_hash: [u8; 32],
     authoritative_height: u64,
 ) -> Result<Hash, PrivateSettlementSidecarStoreErrorV1> {
-    let intent = norito::encode_canonical(&material.manifest.proof_intent())
+    ordinary_proof_verifier_input_v1(
+        &material.manifest,
+        &material.statement,
+        &material.proof,
+        canonical_genesis_hash,
+        authoritative_height,
+    )
+}
+
+/// Digest of every argument to the ordinary APZ1 intent verifier.
+///
+/// The provisional and certified manifests project to the same proof intent.
+/// Their artifact digests and availability certificates are checked separately.
+/// The height binds the verifier's liveness check to this exact snapshot height.
+fn ordinary_proof_verifier_input_v1(
+    manifest: &AtomicPrivateSettlementV1,
+    statement: &PrivateSettlementProofStatementV1,
+    proof: &[u8],
+    canonical_genesis_hash: [u8; 32],
+    authoritative_height: u64,
+) -> Result<Hash, PrivateSettlementSidecarStoreErrorV1> {
+    let intent = norito::encode_canonical(&manifest.proof_intent())
         .map_err(|_| PrivateSettlementSidecarStoreErrorV1::InvalidSidecar)?;
-    let statement = norito::encode_canonical(&material.statement)
+    let statement = norito::encode_canonical(statement)
         .map_err(|_| PrivateSettlementSidecarStoreErrorV1::InvalidSidecar)?;
     let mut lengths = [[0_u8; 8]; 3];
-    for (length, field) in
-        lengths
-            .iter_mut()
-            .zip([intent.len(), statement.len(), material.proof.len()])
+    for (length, field) in lengths
+        .iter_mut()
+        .zip([intent.len(), statement.len(), proof.len()])
     {
         *length = u64::try_from(field)
             .map_err(|_| PrivateSettlementSidecarStoreErrorV1::InvalidSidecar)?
@@ -270,7 +288,7 @@ fn provisional_proof_verifier_input_v1(
         lengths[1].as_slice(),
         statement.as_slice(),
         lengths[2].as_slice(),
-        material.proof.as_slice(),
+        proof,
     ]))
 }
 
@@ -333,6 +351,36 @@ impl Drop for ProvisionalProofVerificationRunV1<'_> {
 }
 
 impl PrivateSettlementFileSidecarStoreV1 {
+    /// Check this validator's own successful admission verification for Prepare.
+    ///
+    /// The full proof verifier validates the final manifest and then calls the
+    /// ordinary intent verifier used by admission. Only that second step can
+    /// be reused. A miss, an unfinished check, or an unavailable cache leaves
+    /// the caller to run the full verifier. Prepare never occupies an upload
+    /// slot or waits for an in-flight verification.
+    pub(in crate::private_settlement) fn admission_verified_proof_v1(
+        &self,
+        manifest: &AtomicPrivateSettlementV1,
+        payload: &PrivateSettlementLegPayloadV1,
+        canonical_genesis_hash: [u8; 32],
+        current_height: u64,
+    ) -> bool {
+        let Ok(input) = ordinary_proof_verifier_input_v1(
+            manifest,
+            &payload.statement,
+            &payload.proof,
+            canonical_genesis_hash,
+            current_height,
+        ) else {
+            return false;
+        };
+        let verified = self
+            .proof_verifications
+            .lock()
+            .is_ok_and(|memory| memory.verdicts.get(&input) == Some(&true));
+        verified && manifest.validate().is_ok()
+    }
+
     /// Verify one exact verifier input, never twice concurrently.
     ///
     /// A remembered verdict answers without running `verify`. While another
@@ -536,6 +584,26 @@ mod tests {
         PrivateSettlementPoolStateV1,
     };
     use std::cell::Cell;
+
+    impl PrivateSettlementFileSidecarStoreV1 {
+        /// Model the successful verification of a synthetic provisional fixture.
+        /// Only the verifier's result is supplied. Admission still constructs
+        /// the key and records the verdict through its ordinary bounded memory.
+        pub(in crate::private_settlement) fn assume_admission_verified_for_prepare_test(
+            &self,
+            material: &PrivateSettlementProvisionalLegMaterialV1,
+            height: u64,
+        ) {
+            let input = provisional_proof_verifier_input_v1(
+                material,
+                *material.manifest.network_id.as_bytes(),
+                height,
+            )
+            .expect("admission proof input");
+            self.verify_provisional_proof_once_v1(input, || ProvisionalProofVerdictV1::Verified)
+                .expect("successful synthetic verification");
+        }
+    }
 
     /// Publish a precheck's admission as if its proof had verified; the
     /// fixture proofs are synthetic.
@@ -1228,6 +1296,68 @@ mod tests {
     }
 
     #[test]
+    fn prepare_recognizes_only_a_completed_positive_verdict_for_the_exact_input() {
+        let fixture = sidecar_fixture();
+        let material = provisional_material_fixture(&fixture);
+        let manifest = &fixture.sidecar.manifest;
+        let payload = &fixture.sidecar.payload;
+        let genesis = *manifest.network_id.as_bytes();
+        let temp = tempfile::tempdir().expect("temporary parent");
+        let store = PrivateSettlementFileSidecarStoreV1::open(
+            temp.path().join("prepare-verification"),
+            PrivateSettlementSidecarStoreConfigV1::new(1, 1 << 30).expect("one remembered verdict"),
+        )
+        .expect("store");
+        let seen = |height| store.admission_verified_proof_v1(manifest, payload, genesis, height);
+        let input = |height| {
+            provisional_proof_verifier_input_v1(&material, genesis, height).expect("proof input")
+        };
+
+        assert_eq!(
+            store
+                .verify_provisional_proof_once_v1(input(11), || ProvisionalProofVerdictV1::Refused),
+            Err(PrivateSettlementSidecarStoreErrorV1::InvalidSidecar)
+        );
+        assert!(!seen(11));
+        for stop in [
+            ProvisionalProofVerdictV1::ResourceExhausted,
+            ProvisionalProofVerdictV1::Faulted,
+        ] {
+            assert!(
+                store
+                    .verify_provisional_proof_once_v1(input(12), || stop)
+                    .is_err()
+            );
+            assert!(!seen(12));
+        }
+        store
+            .verify_provisional_proof_once_v1(input(12), || {
+                assert!(!seen(12), "in-flight verification has no verdict");
+                ProvisionalProofVerdictV1::Verified
+            })
+            .expect("positive admission verdict");
+        assert!(seen(12), "certification preserves the exact proof input");
+        assert!(!seen(13));
+        let mut other_genesis = genesis;
+        other_genesis[0] ^= 1;
+        assert!(!store.admission_verified_proof_v1(manifest, payload, other_genesis, 12));
+        let mut other = payload.clone();
+        other.proof[0] ^= 1;
+        assert!(!store.admission_verified_proof_v1(manifest, &other, genesis, 12));
+        other.proof[0] ^= 1;
+        other.statement.new_epoch ^= 1;
+        assert!(!store.admission_verified_proof_v1(manifest, &other, genesis, 12));
+        assert_eq!(manifest.proof_intent(), material.manifest.proof_intent());
+        assert!(
+            !store.admission_verified_proof_v1(&material.manifest, payload, genesis, 12),
+            "an equal intent never replaces validation of the certified manifest"
+        );
+        store.assume_admission_verified_for_prepare_test(&material, 13);
+        assert!(seen(13));
+        assert!(!seen(12), "eviction also applies to Prepare");
+    }
+
+    #[test]
     fn verifier_input_covers_every_verifier_argument() {
         let material = aligned_upload().material;
         let base = provisional_proof_verifier_input_v1(&material, [7; 32], 11).expect("input");
@@ -1536,7 +1666,10 @@ mod tests {
         );
         // Another leg by the same sponsor meets its one-record quota.
         let other_leg = other_leg_material();
-        assert_eq!(other_leg.manifest.sponsor, upload.material.manifest.sponsor);
+        assert_eq!(
+            other_leg.manifest.sponsor(),
+            upload.material.manifest.sponsor()
+        );
         assert_eq!(
             store
                 .precheck_provisional_admission_v1(&other_leg, 11)
@@ -1550,14 +1683,29 @@ mod tests {
         let upload = aligned_upload();
         let other_leg = other_leg_material();
         let mut other_sponsor = other_leg.clone();
-        other_sponsor.manifest.sponsor = AccountId::new(
-            KeyPair::from_seed(vec![0xEE; 32], Algorithm::Ed25519)
-                .public_key()
-                .clone(),
+        // `AtomicPrivateSettlementV1::new` sets the sponsor and its carried policy together
+        // (`specs/account_id_commitment.md` section 6.2).
+        other_sponsor.manifest = iroha_data_model::nexus::AtomicPrivateSettlementV1::new(
+            other_leg.manifest.version,
+            other_leg.manifest.network_id,
+            other_leg.manifest.bundle_id,
+            other_leg.manifest.authority_context_height,
+            other_leg.manifest.expiry_height,
+            AccountId::new(
+                KeyPair::from_seed(vec![0xEE; 32], Algorithm::Ed25519)
+                    .public_key()
+                    .clone(),
+            ),
+            None,
+            other_leg.manifest.public_fee_intent.clone(),
+            other_leg.manifest.fee_intent_digest,
+            other_leg.manifest.reimbursement_terms_commitment,
+            other_leg.manifest.reimbursement_leg_ordinal,
+            other_leg.manifest.legs.clone(),
         );
         assert_ne!(
-            other_sponsor.manifest.sponsor,
-            upload.material.manifest.sponsor
+            other_sponsor.manifest.sponsor(),
+            upload.material.manifest.sponsor()
         );
         let temp = tempfile::tempdir().expect("temporary parent");
 

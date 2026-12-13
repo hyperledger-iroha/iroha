@@ -49,24 +49,11 @@ async fn governance_manifest_allows_multisig_propose_envelope_from_live_signer()
     let multisig_key = checked_random_queue_keypair();
     let multisig_id = AccountId::new(multisig_key.public_key().clone());
     let domain_id: DomainId = DomainId::try_new("wonderland", "universal").expect("static domain");
-    let mut multisig_metadata = Metadata::default();
-    multisig_metadata.insert(
-        crate::smartcontracts::isi::multisig::spec_key(),
-        Json::new(MultisigSpec {
-            signatories: BTreeMap::from([(signer_id.clone(), 1), (cosigner_id.clone(), 1)]),
-            quorum: nonzero!(2_u16),
-            transaction_ttl_ms: nonzero!(
-                iroha_executor_data_model::isi::multisig::DEFAULT_MULTISIG_TTL_MS
-            ),
-        }),
-    );
     let domain = Domain::new(domain_id.clone()).build(&signer_id);
     let signer = Account::new(signer_id.clone()).build(&signer_id);
     let cosigner = Account::new(cosigner_id.clone()).build(&cosigner_id);
     let validator = Account::new(validator_id.clone()).build(&validator_id);
-    let multisig = Account::new(multisig_id.clone())
-        .with_metadata(multisig_metadata)
-        .build(&multisig_id);
+    let multisig = Account::new(multisig_id.clone()).build(&multisig_id);
     let world = World::with([domain], [signer, cosigner, validator, multisig], []);
     // Explicit Global metadata belongs to this admission component fixture;
     // it does not authenticate signed genesis, native history or publication.

@@ -159,6 +159,9 @@ impl MusubiPublicationRuntimeAuthorizationSigningProviderV1 for CountSigner {
     fn publisher(&self) -> &AccountId {
         self.inner.publisher()
     }
+    fn signer_policy(&self) -> Option<&MultisigPolicy> {
+        self.inner.signer_policy()
+    }
     fn sign_approvals(
         &self,
         payload: &MusubiPublicationRuntimeAuthorizationPayloadV1,

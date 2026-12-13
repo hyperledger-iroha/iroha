@@ -23,6 +23,8 @@
 //! There is no abort of a registered priced bundle before its expiry; after
 //! expiry anyone may release exactly the registered locks.
 
+pub mod auditor;
+pub mod availability;
 pub mod carrier;
 pub mod committee;
 pub mod planner;

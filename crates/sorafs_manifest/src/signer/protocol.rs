@@ -280,17 +280,29 @@ pub enum SignerPurposeBindingV1 {
     },
     /// Exact authority and finalized policy for completed Musubi bundle approvals.
     ///
-    /// Account bytes use canonical Norito encoding. The daemon-owned payload
-    /// validator decodes and compares them before any private-key operation.
+    /// Account and controller bytes use canonical Norito encoding. Each account
+    /// carries its controller next to it (`specs/account_id_commitment.md`
+    /// section 6.2), because an account identity does not yield its
+    /// controller. The daemon-owned payload validator decodes each controller,
+    /// checks that it controls the account beside it, and reads member keys,
+    /// weights and the threshold only from the bound controller, all before
+    /// any private-key operation.
     MusubiProviderAttestation {
         /// Genesis-derived network identity.
         network_id: [u8; 32],
         /// Admitted provider whose completed bundles may be approved.
         provider_id: [u8; 32],
-        /// Complete canonical provider-owner account identity, including its controller.
+        /// Canonical provider-owner account identity.
         provider_owner_account_id: Vec<u8>,
-        /// Complete canonical completion-signing account, including its controller.
+        /// Canonical Norito `AccountController` of the provider owner, which
+        /// must control `provider_owner_account_id`.
+        provider_owner_controller: Vec<u8>,
+        /// Canonical completion-signing account identity.
         completion_signer_account_id: Vec<u8>,
+        /// Canonical Norito `AccountController` of the completion signer,
+        /// which must control `completion_signer_account_id`; its keys, member
+        /// weights and threshold are the approval quorum.
+        completion_signer_controller: Vec<u8>,
         /// Stable governed signing-policy identity.
         policy_id: [u8; 32],
         /// Monotonic governed policy revision.
@@ -326,7 +338,9 @@ impl SignerPurposeBindingV1 {
                     network_id,
                     provider_id,
                     provider_owner_account_id,
+                    provider_owner_controller,
                     completion_signer_account_id,
+                    completion_signer_controller,
                     policy_id,
                     policy_revision,
                     predecessor_digest,
@@ -338,12 +352,16 @@ impl SignerPurposeBindingV1 {
                     (2.., Some(digest)) => *digest != [0; 32],
                     _ => false,
                 };
+                // Every account and controller frame is bounded like a Musubi V1 account
+                // identity (`MUSUBI_MAX_ACCOUNT_ID_CANONICAL_BYTES_V1`); the daemon decodes
+                // and binds them.
+                let bounded = |bytes: &[u8]| !bytes.is_empty() && bytes.len() <= 8 * 1024;
                 network_id[31] & 1 == 1
                     && *provider_id != [0; 32]
-                    && !provider_owner_account_id.is_empty()
-                    && provider_owner_account_id.len() <= 8 * 1024
-                    && !completion_signer_account_id.is_empty()
-                    && completion_signer_account_id.len() <= 8 * 1024
+                    && bounded(provider_owner_account_id)
+                    && bounded(provider_owner_controller)
+                    && bounded(completion_signer_account_id)
+                    && bounded(completion_signer_controller)
                     && *policy_id != [0; 32]
                     && *policy_digest != [0; 32]
                     && predecessor_valid
@@ -911,7 +929,9 @@ mod musubi_purpose_tests {
             network_id: [1; 32],
             provider_id: [2; 32],
             provider_owner_account_id: vec![3; 32],
+            provider_owner_controller: vec![8; 40],
             completion_signer_account_id: vec![7; 32],
+            completion_signer_controller: vec![9; 40],
             policy_id: [4; 32],
             policy_revision: 2,
             predecessor_digest: Some([5; 32]),
@@ -924,13 +944,15 @@ mod musubi_purpose_tests {
             norito::decode_canonical::<SignerPurposeBindingV1>(&bytes).unwrap(),
             binding
         );
-        for index in 0..10 {
+        for index in 0..14 {
             let mut altered = binding.clone();
             let SignerPurposeBindingV1::MusubiProviderAttestation {
                 network_id,
                 provider_id,
                 provider_owner_account_id,
+                provider_owner_controller,
                 completion_signer_account_id,
+                completion_signer_controller,
                 policy_id,
                 policy_revision,
                 predecessor_digest,
@@ -949,9 +971,86 @@ mod musubi_purpose_tests {
                 6 => *policy_digest = [0; 32],
                 7 => completion_signer_account_id.clear(),
                 8 => *completion_signer_account_id = vec![7; 8 * 1024 + 1],
-                _ => *provider_owner_account_id = vec![3; 8 * 1024 + 1],
+                9 => *provider_owner_account_id = vec![3; 8 * 1024 + 1],
+                10 => provider_owner_controller.clear(),
+                11 => *provider_owner_controller = vec![8; 8 * 1024 + 1],
+                12 => completion_signer_controller.clear(),
+                _ => *completion_signer_controller = vec![9; 8 * 1024 + 1],
             }
             assert!(!altered.validates_role(role));
         }
+    }
+
+    #[test]
+    fn musubi_purpose_carries_each_controller_after_its_account() {
+        // The same variant order as `SignerPurposeBindingV1`: the Musubi variant is the twelfth,
+        // and each controller follows its account.
+        #[derive(Encode)]
+        #[allow(dead_code)]
+        enum ExpectedLayout {
+            NativeOrPromotion,
+            ReleaseManifest,
+            GovernanceDag,
+            PotrGateway,
+            PotrProvider,
+            BillingStatement,
+            EvidenceViewer,
+            StreamToken,
+            PopCredentials,
+            FinalPromotionProvenance,
+            FinalPromotionAccountTransaction,
+            MusubiProviderAttestation {
+                network_id: [u8; 32],
+                provider_id: [u8; 32],
+                provider_owner_account_id: Vec<u8>,
+                provider_owner_controller: Vec<u8>,
+                completion_signer_account_id: Vec<u8>,
+                completion_signer_controller: Vec<u8>,
+                policy_id: [u8; 32],
+                policy_revision: u64,
+                predecessor_digest: Option<[u8; 32]>,
+                policy_digest: [u8; 32],
+            },
+        }
+        let binding = SignerPurposeBindingV1::MusubiProviderAttestation {
+            network_id: [1; 32],
+            provider_id: [2; 32],
+            provider_owner_account_id: vec![3; 32],
+            provider_owner_controller: vec![8; 40],
+            completion_signer_account_id: vec![7; 32],
+            completion_signer_controller: vec![9; 40],
+            policy_id: [4; 32],
+            policy_revision: 1,
+            predecessor_digest: None,
+            policy_digest: [6; 32],
+        };
+        let expected = ExpectedLayout::MusubiProviderAttestation {
+            network_id: [1; 32],
+            provider_id: [2; 32],
+            provider_owner_account_id: vec![3; 32],
+            provider_owner_controller: vec![8; 40],
+            completion_signer_account_id: vec![7; 32],
+            completion_signer_controller: vec![9; 40],
+            policy_id: [4; 32],
+            policy_revision: 1,
+            predecessor_digest: None,
+            policy_digest: [6; 32],
+        };
+        assert_eq!(binding.encode(), expected.encode());
+        // The controllers are part of the canonical binding, so any custody binding,
+        // enrollment or policy digest over it covers them.
+        let mut other = binding.clone();
+        let SignerPurposeBindingV1::MusubiProviderAttestation {
+            completion_signer_controller,
+            ..
+        } = &mut other
+        else {
+            unreachable!()
+        };
+        completion_signer_controller[0] ^= 1;
+        assert_ne!(
+            norito::encode_canonical(&other).unwrap(),
+            norito::encode_canonical(&binding).unwrap()
+        );
     }
 }

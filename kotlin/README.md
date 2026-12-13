@@ -10,7 +10,7 @@ APIs using the JDK 21 toolchain. Run the Norito consumer suite with:
 ./gradlew :core-jvm:test --tests 'org.hyperledger.iroha.sdk.norito.*' --console=plain
 ```
 
-Account and public-key admission requires the ABI-33 `connect_norito_bridge`
+Account and public-key admission requires the ABI-34 `connect_norito_bridge`
 native library, including `nativeValidateAccountAddressCanonical`. Address
 construction and parsing use Rust to validate every key and complete multisig
 policy, then require identical canonical bytes. The V1 identity catalog includes
@@ -61,7 +61,7 @@ choice-free conviction update to Kotlin and Java callers. It emits the registere
 transaction encoding reject direction fields, noncanonical selectors, account
 addresses, quantities, durations, and malformed frames. The focused
 `UpdatePlainConviction*` Kotlin/Java-source tests compiled on 2026-09-24, but
-execution still requires a same-source ABI-33 native bridge for account
+execution still requires a same-source ABI-34 native bridge for account
 admission. This SDK slice does not establish Rust fixture parity or complete
 private standalone elections.
 
@@ -387,10 +387,12 @@ Trusted embedding-app native startup calls the Rust bridge's `start_native_walle
 with independently provisioned installation pins, authenticated genesis, the signed
 complete producer graph and exclusive provider/original store. Kotlin receives an
 opaque `KagemushaWalletRuntimeV1` handle. `begin` carries only original credential,
-Enrollment CertificateSet, AccountId and asset-scope frames; the existing Ed25519
-account signs its fresh native challenge. `finish` admits the shared wallet owner.
-Failed finish consumes the challenge while retaining runtime custody for a fresh
-begin; closing the pending challenge cancels it. `cancelPendingOpen` handles an
+Enrollment CertificateSet, AccountId and asset-scope frames and the account's 32-byte
+Ed25519 key, which Native checks against the account before it retains or uses it; the
+existing Ed25519 account signs its fresh native challenge. `finish` takes the same key and
+the signature and admits the shared wallet owner. A refused key or signature keeps the
+same pending challenge and runtime custody, and a repeated begin returns that challenge;
+closing the pending challenge cancels it. `cancelPendingOpen` handles an
 interrupted begin response, and `retryOpenCompletion` recovers the same live
 admitted handle after interrupted finish delivery without reauthorization. Foreign callers provide no trust
 pins, proof verdicts or payment-key replacement.
@@ -520,7 +522,10 @@ Identifier resolve/claim-receipt and RAM-LFE execute/receipt-verify calls requir
 Use `RequestSigner.ed25519(privateKey)` for a JCA Ed25519 signer. The SDK builds the exact
 canonical message, rejects empty, all-zero or oversized callback signatures, and propagates
 signing failures without retrying. Auth contexts do not expose private-key properties.
-The two-argument `ToriiCanonicalRequestAuth(accountId, signer)` generates a
+Every auth context also carries the signer's canonical public-key bytes without an algorithm
+tag, which each request sends in `X-Iroha-Public-Key` next to the signature
+(`specs/account_id_commitment.md` section 6.3); the key is never derived from the account.
+The three-argument `ToriiCanonicalRequestAuth(accountId, signer, publicKey)` generates a
 fresh timestamp and nonce for every request. An explicit `timestampMs`/`nonce`
 pair is single-use: a second signing attempt fails locally with
 `IllegalStateException` instead of sending a replay that Torii would reject.
@@ -677,7 +682,7 @@ local-only: `KagemushaWalletExchangeCallV1.installBlacklist` stores it on the ph
 version must increase), and Native then refuses to pay a listed receiver or
 accept a Payment from a listed payer with `KagemushaWalletExceptionV1.BLOCKED` (-15). No proof,
 wallet state or peer message carries it.
-ABI33 wallet mutations require an explicit logical exchange. Call
+Wallet mutations through the bridge require an explicit logical exchange. Call
 `wallet.beginExchange()` synchronously before UI or worker enqueue, then
 `exchange.admit()` for each accepted task and finish that task after its last
 result. Keep the exchange across confirmation and carrier waits. Fence it with
@@ -986,7 +991,9 @@ val sponsored = FeePaymentIntent.sponsor(
 
 The empty charge-limit list is only the initial quote draft. Freeze the complete
 unsigned payload, include `fee_payment = requested.toJsonMap()`, and call
-`HttpClientTransport.quoteFees(unsignedPayload, canonicalAuth)`. Verify that the
+`HttpClientTransport.quoteFees(unsignedPayload, authorityWitness, canonicalAuth)`.
+Pass the transaction controller as a Kotlin `AuthorityWitness` bound to `unsignedPayload.authority`.
+The HTTP signer can use a separate off-chain key. Verify that the
 response preserved the payer, exact program/revision, and gas bound; replace
 only `fee_payment` with `FeeQuoteResponse.intent`, then sign and submit that same
 payload. Use `getFeeSponsorProgram(programId, canonicalAuth)` to inspect one
@@ -1116,7 +1123,7 @@ every connection.
 ### Native payment workflow
 
 Kotlin and Java consumers use `NativePaymentSession` with the same-source
-ABI-33 JNI bridge and a caller-supplied executor for blocking waits. Supply
+ABI-34 JNI bridge and a caller-supplied executor for blocking waits. Supply
 independently pinned signed genesis, a runtime software signing key and a separate
 32-byte finality key. Keep that finality key outside configuration and journals.
 Recovery requires the same key, journal and checkpoint directories, intent and
@@ -1275,11 +1282,12 @@ carry the bare signed transaction. Bytes of one layout are refused by the other.
 The builder checks the signing algorithm and public key against the payload authority
 before requesting a signature. Both layouts require the exact
 [authority witness](../specs/account_id_commitment.md#52-transactions) as field four.
-The encoder derives the witness from the payload's canonical controller. Multisig
-entries name their strictly increasing policy member indexes and the first entry's
-signature must match the primary signature. Decoding checks those bindings. The
-ledger verifies signatures and enforces the threshold. The transaction identifier
-continues to cover the external payload alone.
+The payload carries a 50-byte account commitment. Before emitting an envelope,
+the encoder checks that the supplied witness builds that account. Decoding checks
+the record structure, strictly increasing multisig member indexes and agreement
+between the first bundle signature and the primary signature. The decoded witness
+is untrusted until `AuthorityWitness.binds` succeeds. The ledger verifies signatures
+and enforces the threshold. The transaction identifier covers the external payload alone.
 
 Instructions keep one typed form in both layouts: the framed `WirePayload` that
 the typed builders produce. A dense envelope carries the instruction's bare dense
@@ -1867,3 +1875,12 @@ signature to low-s fixed 64-byte `r || s` before witness construction. Java call
 use the same static Kotlin factory and defensive `getMessage()`/`getDigest()`
 accessors. Native unavailability is an explicit error. This API does not acquire
 authoritative State, prove credentials, pair hosts, submit, or establish readiness.
+
+## Multisig registration
+
+Build `MultisigSpec(policy, transactionTtlMs)` with a version 1 `MultisigPolicyPayload`.
+Each `MultisigMemberPayload(curveId, weight, publicKey)` takes a positive unsigned 16-bit
+weight and the canonical public-key bytes. The SDK orders the members by algorithm and
+key. Use `spec.accountAddress.toI105(chainDiscriminant)` as the account in
+`MultisigRegisterInstruction(accountId, spec)`. The local argument map indexes
+`spec.policy.members` in that order. The executor JSON is available through `spec.toJson()`.

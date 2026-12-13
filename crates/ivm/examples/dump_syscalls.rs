@@ -68,16 +68,12 @@ fn typed_nft_source() -> String {
 mod tests {
     use super::*;
 
-    /// The source is the one this example compiled before its accounts were
-    /// built from their keys.
-    ///
-    /// TODO(account-id cutover): the literals are in the retired layout; the
-    /// pin regenerates with the fixtures of section 9.1.
+    /// Keep the two I105 commitments in the compiled sample tied to its public keys.
     #[test]
-    fn typed_nft_source_keeps_its_retired_literals() {
+    fn typed_nft_source_uses_committed_accounts() {
         assert_eq!(
             typed_nft_source(),
-            "seiyaku Sample2 { permission Admin;  kotoage fn run() authorize(Admin) { ledger::nft::mint(NftId::parse(\"n0$wonderland\"), AccountId::parse(\"sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV\")); ledger::nft::transfer(source: AccountId::parse(\"sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV\"), nft: NftId::parse(\"n0$wonderland\"), destination: AccountId::parse(\"sorauﾛ1NfｷgﾉﾓﾉBｦKﾌﾘﾒoﾇﾂﾛrG81ﾋjWﾎﾕVncwﾌSｱ3pﾘﾋﾉhUS9Q76\")); } }"
+            "seiyaku Sample2 { permission Admin;  kotoage fn run() authorize(Admin) { ledger::nft::mint(NftId::parse(\"n0$wonderland\"), AccountId::parse(\"soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ\")); ledger::nft::transfer(source: AccountId::parse(\"soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ\"), nft: NftId::parse(\"n0$wonderland\"), destination: AccountId::parse(\"soraQﾌaHｲﾇｷﾀZQMｻDA6aﾔｸ7ｹｾBCBwL87ﾂﾋyﾙ8vDﾚAmrbXP4QﾙｻSｹｦﾗxﾅS56rVb7KCP25P\")); } }"
         );
     }
 }

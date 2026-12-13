@@ -20,8 +20,9 @@ fn persisted_record_native_settlement_fixture(
         )],
         None,
     );
-    let input =
-        TransactionEntrypoint::External(runtime.sign_transaction_payload(payload.clone()).unwrap());
+    let signed = runtime.sign_transaction_payload(payload.clone()).unwrap();
+    let tx_bytes_len = iroha_data_model::transaction::fee_metered_bytes(&signed).unwrap();
+    let input = TransactionEntrypoint::External(signed);
     let fee = NexusFeeReceipt {
         version: NexusFeeReceipt::VERSION,
         source_id: *iroha_crypto::Hash::from(input.hash()).as_ref(),
@@ -35,10 +36,7 @@ fn persisted_record_native_settlement_fixture(
         fee_amount: amount.clone(),
         settlement: NexusFeeSettlementV1::Burn,
         schedule: NexusFeeScheduleInputs {
-            tx_bytes_len: norito::canonical_frame_len(&payload)
-                .unwrap()
-                .try_into()
-                .unwrap(),
+            tx_bytes_len: tx_bytes_len.try_into().unwrap(),
             instruction_count: 1,
             gas_used: 0,
             base_fee: amount,

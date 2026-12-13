@@ -711,6 +711,49 @@ fn corrupt_da_quota_refuses_preparation_without_replacing_the_pending_bundle() {
     assert_eq!(state.committed_height(), 0);
 }
 
+/// World preparation applies a committed pin intent without verifying its witnesses again:
+/// block validation completed that verdict, which no State changes, so a node lacking the
+/// verifier keeps the same World as every other node (`specs/account_id_commitment.md`
+/// section 9.4). The probe stands in for that node. Both witness signatures are corrupted, so
+/// any verification here, through the probe or around it, would drop the intent.
+#[test]
+fn world_preparation_applies_a_committed_pin_without_verifying_its_witnesses_again() {
+    let (state, key) = fixture();
+    let mut committed = intent(&state, &key, 0, Some("committed/witnesses"));
+    let forged = iroha_crypto::Signature::try_new(key.private_key(), b"another message").unwrap();
+    committed.authorization.signatures[0].signature = forged.clone();
+    committed.pin_scope_authorization.signatures[0].signature = forged;
+    let pins = pending(vec![committed]);
+    let nexus = state.nexus_snapshot();
+    let activations = state.lane_incarnation_activation_heights_snapshot();
+    for missing in [
+        None,
+        Some(iroha_crypto::UnsupportedImplementation {
+            algorithm: iroha_crypto::Algorithm::Ed25519,
+            operation: iroha_crypto::CryptoOperation::VerifySignature,
+        }),
+    ] {
+        let watch = crate::da::witness_probe::Watch::new(missing);
+        let mut world = state.world.block();
+        let effects = PreparedWorldCommit::prepare_overlay(
+            &mut world,
+            &iroha_allocation::AllocationBudget::new(
+                iroha_config::parameters::defaults::pipeline::IVM_EXECUTION_MAX_BYTES,
+            ),
+            1,
+            &nexus,
+            &activations,
+            Some(&pins),
+            None,
+        )
+        .map_err(crate::execution_attempt::expect_completed_rejection)
+        .unwrap();
+        assert_eq!(effects.da_pins.len(), 1);
+        assert_eq!(effects.da_pins[0].intent, pins.intents[0]);
+        assert_eq!(watch.verified(), 0);
+    }
+}
+
 #[test]
 fn borrowed_world_tail_matches_move_only_preparation_and_retains_publication_records() {
     let (state, key) = fixture();

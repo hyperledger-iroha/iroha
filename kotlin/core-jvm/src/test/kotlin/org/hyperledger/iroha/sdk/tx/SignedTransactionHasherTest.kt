@@ -82,6 +82,7 @@ class SignedTransactionHasherTest {
         val transaction = signed(adapter.encodeTransaction(samplePayload()), 0x44)
 
         assertEquals(9, countSizedFields(transaction.encodedPayload()))
+        // signature, payload, multisig_signatures, authority_witness (`specs/account_id_commitment.md` 5.2)
         assertEquals(4, countSizedFields(SignedTransactionEncoder.encode(transaction)))
     }
 
@@ -242,7 +243,7 @@ class SignedTransactionHasherTest {
         SignedTransaction(
             encodedPayload,
             ByteArray(64) { signatureSeed.toByte() },
-            TestEd25519Keys.publicKey(0x2C),
+            TestEd25519Keys.witness(0x2C),
             adapter.schemaName(),
         )
 

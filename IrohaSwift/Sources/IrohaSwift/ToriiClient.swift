@@ -188,7 +188,7 @@ func exactCanonicalToriiAccountAddress(
     }
     let chainDiscriminant = try AccountAddress
         .inspectI105NetworkPrefix(raw).chainDiscriminant
-    let address = try AccountAddress.parseCanonicalI105(
+    let address = try AccountAddress.fromI105(
         raw,
         expectedPrefix: chainDiscriminant
     )
@@ -3450,16 +3450,28 @@ public struct ToriiAccountOnboardingPlanReceipt: Codable, Equatable, Sendable {
     public let body: ToriiAccountOnboardingPlanBody
     public let planHash: String
     public let signature: ToriiJSONValue
+    /// The onboarding authority's public key as its canonical multihash. It is outside the
+    /// signed bytes: ``ToriiAccountOnboardingReceiptVerifier`` requires the single-key account it
+    /// builds to be `body.authority` before it checks `signature` under it
+    /// (`specs/account_id_commitment.md` section 6.2).
+    public let authorityPublicKey: String
 
     private enum CodingKeys: String, CodingKey, CaseIterable {
         case body, signature
         case planHash = "plan_hash"
+        case authorityPublicKey = "authority_public_key"
     }
 
-    public init(body: ToriiAccountOnboardingPlanBody, planHash: String, signature: ToriiJSONValue) {
+    public init(
+        body: ToriiAccountOnboardingPlanBody,
+        planHash: String,
+        signature: ToriiJSONValue,
+        authorityPublicKey: String
+    ) {
         self.body = body
         self.planHash = planHash
         self.signature = signature
+        self.authorityPublicKey = authorityPublicKey
     }
 
     public init(from decoder: Decoder) throws {
@@ -3472,7 +3484,8 @@ public struct ToriiAccountOnboardingPlanReceipt: Codable, Equatable, Sendable {
         self.init(
             body: try container.decode(ToriiAccountOnboardingPlanBody.self, forKey: .body),
             planHash: try container.decode(String.self, forKey: .planHash),
-            signature: try container.decode(ToriiJSONValue.self, forKey: .signature)
+            signature: try container.decode(ToriiJSONValue.self, forKey: .signature),
+            authorityPublicKey: try container.decode(String.self, forKey: .authorityPublicKey)
         )
     }
 
@@ -3531,6 +3544,10 @@ public enum ToriiAccountOnboardingReceiptVerificationError: Error, Equatable, Se
     case invalidAuthority
     case authorityMismatch
     case networkIdMismatch
+    /// `authority_public_key` is not a supported public key in its canonical multihash spelling.
+    case invalidAuthorityPublicKey
+    /// `authority_public_key` builds an account other than `body.authority`.
+    case authorityPublicKeyMismatch
 }
 
 /// Production canonical encoder backed by the bundled Norito registry bridge.
@@ -3579,8 +3596,9 @@ public enum ToriiAccountOnboardingReceiptVerifier {
     /// Verifies body shape, canonical hash, and the returned authority's signature.
     ///
     /// The expected authority and exact NetworkId are mandatory local trust anchors.
-    /// The authority account ID carries the single-controller algorithm and
-    /// public key used for verification.
+    /// The receipt's `authority_public_key` must build the single-key account
+    /// `body.authority` before the signature is checked under it
+    /// (`specs/account_id_commitment.md` sections 5.1 and 6.2).
     public static func verify(
         _ receipt: ToriiAccountOnboardingPlanReceipt,
         for request: ToriiAccountOnboardingPlanRequest,
@@ -3627,7 +3645,7 @@ public enum ToriiAccountOnboardingReceiptVerifier {
         expectedAuthority: String,
         expectedNetworkId: NetworkId
     ) throws {
-        _ = try canonicalController(expectedAuthority)
+        _ = try canonicalAuthority(expectedAuthority)
         _ = expectedNetworkId
     }
 
@@ -3636,33 +3654,30 @@ public enum ToriiAccountOnboardingReceiptVerifier {
         for request: ToriiAccountOnboardingPlanRequest,
         expectedAuthority: String,
         expectedNetworkId: NetworkId
-    ) throws -> Controller {
+    ) throws -> AuthorityKey {
         try validateTrustPins(
             expectedAuthority: expectedAuthority,
             expectedNetworkId: expectedNetworkId
         )
         try receipt.validate(for: request)
 
-        let authority = try canonicalController(receipt.body.authority)
-        let expected = try canonicalController(expectedAuthority)
+        let authority = try canonicalAuthority(receipt.body.authority)
         guard try toriiAccountIdsHaveSameIdentity(
                   receipt.body.authority,
                   expectedAuthority
-              ),
-              expected.algorithm == authority.algorithm,
-              expected.publicKey == authority.publicKey else {
+              ) else {
             throw ToriiAccountOnboardingReceiptVerificationError.authorityMismatch
         }
         guard receipt.body.networkId == expectedNetworkId else {
             throw ToriiAccountOnboardingReceiptVerificationError.networkIdMismatch
         }
-        return authority
+        return try boundAuthorityKey(receipt.authorityPublicKey, authority: authority)
     }
 
     private static func verifyHashAndSignature(
         _ receipt: ToriiAccountOnboardingPlanReceipt,
         canonicalBodyNorito: Data,
-        authority: Controller
+        authority: AuthorityKey
     ) throws {
         let expectedHash = try canonicalHash(canonicalBodyNorito: canonicalBodyNorito)
         guard let carriedHash = decodeCanonicalHash(receipt.planHash) else {
@@ -3690,35 +3705,70 @@ public enum ToriiAccountOnboardingReceiptVerifier {
         }
     }
 
-    private struct Controller {
+    /// A public key already bound to the account it is used for.
+    struct AuthorityKey {
         let algorithm: SigningAlgorithm
         let publicKey: Data
         let sm2Distid: String?
     }
 
-    private static func canonicalController(_ literal: String) throws -> Controller {
+    private static func canonicalAuthority(_ literal: String) throws -> AccountAddress {
         do {
             guard literal == literal.trimmingCharacters(in: .whitespacesAndNewlines) else {
                 throw ToriiAccountOnboardingReceiptVerificationError.invalidAuthority
             }
-            let canonical = try exactCanonicalToriiAccountAddress(literal)
-            guard let controller = AccountIdCodec.singleKey(of: canonical.address) else {
-                throw ToriiAccountOnboardingReceiptVerificationError.invalidAuthority
-            }
-            let keyMaterial = try splitControllerKey(
-                algorithm: controller.algorithm,
-                payload: controller.publicKey
-            )
-            return Controller(
-                algorithm: controller.algorithm,
-                publicKey: keyMaterial.publicKey,
-                sm2Distid: keyMaterial.sm2Distid
-            )
+            return try exactCanonicalToriiAccountAddress(literal).address
         } catch let error as ToriiAccountOnboardingReceiptVerificationError {
             throw error
         } catch {
             throw ToriiAccountOnboardingReceiptVerificationError.invalidAuthority
         }
+    }
+
+    /// The key `literal` names, once the single-key account it builds equals `authority` byte
+    /// for byte (`specs/account_id_commitment.md` section 5.1). A key in another spelling, an
+    /// unsupported key and a key of another account are refused before any signature is read.
+    static func boundAuthorityKey(
+        _ literal: String,
+        authority: AccountAddress
+    ) throws -> AuthorityKey {
+        let built: Data
+        let named: Data
+        let key: AuthorityKey
+        do {
+            let parsed = try ToriiIdentifierReceiptVerifier.parsePublicKey(literal)
+            guard CanonicalNorito.publicKeyMultihash(
+                algorithm: parsed.algorithm,
+                payload: parsed.publicKey
+            ) == literal else {
+                throw ToriiAccountOnboardingReceiptVerificationError.invalidAuthorityPublicKey
+            }
+            let keyMaterial = try splitControllerKey(
+                algorithm: parsed.algorithm,
+                payload: parsed.publicKey
+            )
+            key = AuthorityKey(
+                algorithm: parsed.algorithm,
+                publicKey: keyMaterial.publicKey,
+                sm2Distid: keyMaterial.sm2Distid
+            )
+            built = try AccountAddress.fromAccount(
+                publicKey: keyMaterial.publicKey,
+                algorithm: parsed.algorithm.wireName,
+                distid: keyMaterial.sm2Distid
+            ).canonicalBytes()
+        } catch {
+            throw ToriiAccountOnboardingReceiptVerificationError.invalidAuthorityPublicKey
+        }
+        do {
+            named = try authority.canonicalBytes()
+        } catch {
+            throw ToriiAccountOnboardingReceiptVerificationError.invalidAuthority
+        }
+        guard built == named else {
+            throw ToriiAccountOnboardingReceiptVerificationError.authorityPublicKeyMismatch
+        }
+        return key
     }
 
     private static func splitControllerKey(
@@ -6305,7 +6355,7 @@ public struct ToriiConfidentialAssetPolicy: Decodable, Sendable {
 
 public struct ToriiNodeCapabilities: Decodable, Sendable {
     /// Must match `iroha_data_model::DATA_MODEL_VERSION` on the node.
-    public static let expectedDataModelVersion = 4
+    public static let expectedDataModelVersion = 5
     /// Must match `<SignedTransaction as NoritoSerialize>::schema_hash()` on the node.
     public static let expectedSignedTransactionSchemaHashHex = "7ab5ff9c572efb316deac478f19209c5"
     public let abiVersion: Int
@@ -15865,7 +15915,7 @@ public struct ToriiMultisigSpecRequest: Encodable, Sendable {
 
 public struct ToriiMultisigSpecResponse: Decodable, Sendable, Equatable {
     public let resolvedMultisigAccountId: String
-    public let spec: ToriiJSONValue
+    public let spec: MultisigSpecPayload
 
     private enum CodingKeys: String, CodingKey {
         case resolvedMultisigAccountId = "resolved_multisig_account_id"
@@ -15873,13 +15923,17 @@ public struct ToriiMultisigSpecResponse: Decodable, Sendable, Equatable {
     }
 
     public init(from decoder: Decoder) throws {
+        try requireExactJSONFields(from: decoder,
+                                   required: ["resolved_multisig_account_id", "spec"],
+                                   debugName: "MultisigSpecResponse")
         let container = try decoder.container(keyedBy: CodingKeys.self)
         resolvedMultisigAccountId = try decodeExactToriiAccountId(
             from: container,
             forKey: .resolvedMultisigAccountId,
             debugName: "resolved_multisig_account_id"
         )
-        spec = try container.decode(ToriiJSONValue.self, forKey: .spec)
+        spec = try container.decode(MultisigSpecPayload.self, forKey: .spec)
+        try spec.requireAccount(resolvedMultisigAccountId)
     }
 }
 
@@ -22144,6 +22198,7 @@ public final class ToriiClient: ToriiTransactionEntrypointSubmitting, @unchecked
                                       body: body,
                                       canonicalAuth: canonicalAuth)
         let data = try await data(for: request)
+        try rejectDuplicateJSONKeys(data, context: "multisig spec response", requireAllNumbersInteger: true)
         let response = try decodeJSON(ToriiMultisigSpecResponse.self, from: data)
         if let account = try requestBody.selector.normalizedPayload(field: "multisig spec selector").multisigAccountId,
            response.resolvedMultisigAccountId != account {
@@ -22186,8 +22241,11 @@ public final class ToriiClient: ToriiTransactionEntrypointSubmitting, @unchecked
     }
 
     /// Quote one exact unsigned transaction payload using canonical account authentication.
+    /// Supply the witness that will accompany the transaction, even when an off-chain
+    /// signing key authenticates the HTTP request.
     public func quoteFees(
         unsignedPayload: [String: ToriiJSONValue],
+        authorityWitness: AuthorityWitness,
         canonicalAuth: ToriiCanonicalRequestAuth
     ) async throws -> FeeQuoteResponse {
         for retiredIdentity in ["chain", "chainId", "chain_id"]
@@ -22237,7 +22295,7 @@ public final class ToriiClient: ToriiTransactionEntrypointSubmitting, @unchecked
             )
         }
         guard case let .string(authority)? = unsignedPayload["authority"],
-              (try? exactCanonicalToriiAccountAddress(authority)) != nil else {
+              let authorityAddress = try? exactCanonicalToriiAccountAddress(authority).address else {
             throw ToriiClientError.invalidPayload(
                 "unsignedPayload.authority must be an exact canonical I105 account id."
             )
@@ -22308,6 +22366,7 @@ public final class ToriiClient: ToriiTransactionEntrypointSubmitting, @unchecked
         }
         let body = try ToriiJSONValue.object([
             "payload": .object(unsignedPayload),
+            "authority_witness": try authorityWitness.feeQuoteJSON(binding: authorityAddress),
         ]).encodedData()
         let request = try makeVpnRequest(
             path: "/v1/fees/quote",
@@ -22334,6 +22393,7 @@ public final class ToriiClient: ToriiTransactionEntrypointSubmitting, @unchecked
     /// Quote and replace only `fee_payment`, rejecting payer, revision, or gas substitution.
     public func quoteAndApplyFees(
         unsignedPayload: [String: ToriiJSONValue],
+        authorityWitness: AuthorityWitness,
         canonicalAuth: ToriiCanonicalRequestAuth
     ) async throws -> (payload: [String: ToriiJSONValue], quote: FeeQuoteResponse) {
         guard let draftValue = unsignedPayload["fee_payment"] else {
@@ -22345,6 +22405,7 @@ public final class ToriiClient: ToriiTransactionEntrypointSubmitting, @unchecked
         }
         let quote = try await quoteFees(
             unsignedPayload: unsignedPayload,
+            authorityWitness: authorityWitness,
             canonicalAuth: canonicalAuth
         )
         let quotedIntent = try quote.applying(
@@ -23344,8 +23405,7 @@ public final class ToriiClient: ToriiTransactionEntrypointSubmitting, @unchecked
         }
         let address = try exactCanonicalToriiAccountAddress(canonicalAuth.accountId).address
         let signer = try SigningKey.ed25519(privateKey: canonicalAuth.privateKey)
-        guard let controller = AccountIdCodec.singleKey(of: address), controller.algorithm == .ed25519,
-              controller.publicKey == (try signer.publicKey()) else {
+        guard AccountIdCodec.binds(.single(algorithm: .ed25519, publicKey: try signer.publicKey()), account: address) else {
             throw ToriiClientError.invalidPayload("enrollment requires the direct account signer")
         }
         var request = try makeCanonicalAccountRequest(path: "/v1/kagemusha/enrollment", method: .post,
@@ -23602,7 +23662,7 @@ public final class ToriiClient: ToriiTransactionEntrypointSubmitting, @unchecked
     /// canonical Norito bytes selected by the server.
     ///
     /// This authority-bearing route is deliberately unavailable over HTTP,
-    /// JSON, redirects, mock catalogs, or without the loaded exact ABI33
+    /// JSON, redirects, mock catalogs, or without the loaded exact-ABI
     /// artifact. The returned model retains the response bytes and binds every
     /// compiled row to that artifact's natively validated local catalog and the
     /// expected network from `localSigningContext`.
@@ -23622,7 +23682,7 @@ public final class ToriiClient: ToriiTransactionEntrypointSubmitting, @unchecked
             )
         }
         // Fail before network I/O when the bridge is absent, stale, or missing
-        // any of the exact six privacy ABI33 symbols.
+        // any of the exact six privacy bridge symbols.
         _ = try PrivacyNativeBridge.compiledProfileCatalogV1()
         let request = try makePrivacyExact12CapabilityRequestV1(canonicalAuth: canonicalAuth)
         let (data, response) = try await sendBoundedResponse(

@@ -184,7 +184,7 @@ def _account_id_decoder() -> Any | None:
         Path(__file__).resolve().parents[1]
         / "python"
         / "iroha_torii_client"
-        / "_account_id.py"
+        / "account_id_commitment.py"
     )
     if not module_path.is_file() or module_path.is_symlink():
         return None
@@ -196,7 +196,7 @@ def _account_id_decoder() -> Any | None:
     module = importlib.util.module_from_spec(spec)
     sys.modules.setdefault(spec.name, module)
     spec.loader.exec_module(module)
-    return module.decode_canonical_i105_account_id
+    return lambda text: module.AccountIdBytes.from_i105(text)[1].bytes
 
 
 def _decode_base58(value: str) -> bytes:

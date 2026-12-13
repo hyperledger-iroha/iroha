@@ -522,6 +522,22 @@ public struct SigningKey {
         try publicKeyProvider()
     }
 
+    /// The canonical public-key payload without an algorithm tag, as Rust's `PublicKey`
+    /// carries it in an authority witness and in `X-Iroha-Public-Key`
+    /// (`specs/account_id_commitment.md` sections 5.2 and 6.3). An SM2 key is prefixed with
+    /// the big-endian length of its distinguishing identifier and the identifier; every other
+    /// algorithm's payload is `publicKey()`.
+    public func canonicalPublicKeyPayload() throws -> Data {
+        let key = try publicKey()
+        guard algorithm == .sm2 else { return key }
+        let distid = Data((metadata.distid ?? Sm2Keypair.defaultDistid()).utf8)
+        guard distid.count <= Int(UInt16.max) else { throw SigningKeyError.publicKeyUnavailable }
+        var payload = Data([UInt8(distid.count >> 8), UInt8(distid.count & 0xff)])
+        payload.append(distid)
+        payload.append(key)
+        return payload
+    }
+
     public func sign(_ message: Data) throws -> Data {
         try signer(message)
     }

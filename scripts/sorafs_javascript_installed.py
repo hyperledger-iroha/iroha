@@ -13,7 +13,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 from sorafs_javascript_archive import MAX_MEMBER_BYTES, MAX_NAME_BYTES, NpmPathInventory, _require
-from sorafs_javascript_dependencies import DependencyLock, parse_dependency_archives
+from sorafs_javascript_dependencies import VERSIONS, DependencyLock, parse_dependency_archives
 from sorafs_javascript_package_source import MAX_SOURCE_FILES, verify_package_content
 from sorafs_javascript_install_metadata import HIDDEN_LOCK, verify_npm_hidden_lock
 
@@ -55,11 +55,11 @@ def installed_projection(package_raw: bytes, *, sources: dict[str, bytes],
                          checksum_manifest: bytes, lock: DependencyLock,
                          dependency_originals: dict[str, bytes], npm_hidden_lock: bytes,
                          environment_label: str, sdk_archive_label: str) -> InstalledProjection:
-    """Join the original SDK and seven dependencies at exact resolution locations.
+    """Join the original SDK and its dependencies at exact resolution locations.
 
     Source completeness/authentication stays with the caller's original owner.
     Every parser is the existing shared byte owner. In particular neither nested
-    hashes2 nor the package checksum can be supplied by installed-tree claims.
+    dependency bytes nor the package checksum can be supplied by installed-tree claims.
     """
     package = verify_package_content(package_raw, sources=sources,
                                      checksum_manifest=checksum_manifest, lock=lock)
@@ -94,7 +94,7 @@ def validate_projection(projection: InstalledProjection) -> None:
     bytes cannot establish that the caller independently authenticated them.
     """
     _require(type(projection) is InstalledProjection, "installed projection has a foreign type")
-    for rows, bound in ((projection.sources, MAX_SOURCE_FILES), (projection.dependency_originals, 7)):
+    for rows, bound in ((projection.sources, MAX_SOURCE_FILES), (projection.dependency_originals, len(VERSIONS))):
         _require(type(rows) is tuple and 0 < len(rows) <= bound
                  and all(type(row) is tuple and len(row) == 2 and type(row[0]) is str
                          and 0 < len(row[0]) <= MAX_NAME_BYTES

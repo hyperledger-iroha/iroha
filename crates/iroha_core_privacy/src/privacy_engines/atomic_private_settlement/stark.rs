@@ -2,7 +2,7 @@
 
 use super::relation::{
     ATOMIC_PRIVATE_SETTLEMENT_RELATION_DESCRIPTOR_V1, CompiledAtomicPrivateSettlementRelationV1,
-    internal_statement_v1, relation_profile_v1, validate_public_binding_v1,
+    LegIntentV1, internal_statement_v1, relation_profile_v1, validate_public_binding_v1,
 };
 use crate::privacy_engines::{
     aggregate_stark as aggregate,
@@ -26,8 +26,10 @@ use crate::privacy_engines::{
         TransparentTranscriptV1, privacy_outer_digest_frame_v1,
     },
 };
+#[cfg(test)]
+use iroha_data_model::nexus::PrivateSettlementProofIntentV1;
 use iroha_data_model::{
-    nexus::{PrivateSettlementProofIntentV1, PrivateSettlementProofStatementV1},
+    nexus::PrivateSettlementProofStatementV1,
     privacy::{IrohaIvmPrivateNoteStarkStatementV1, PrivacyRuntimeProtocolIdV1},
 };
 use rand::TryRng;
@@ -101,7 +103,7 @@ pub(super) fn validate_atomic_private_settlement_stark_profile_v1()
 }
 
 struct AtomicPrivateSettlementStarkAdapterV1<'a> {
-    manifest: &'a PrivateSettlementProofIntentV1,
+    manifest: LegIntentV1<'a>,
     statement: &'a PrivateSettlementProofStatementV1,
     internal_statement: &'a IrohaIvmPrivateNoteStarkStatementV1,
     canonical_genesis_hash: [u8; 32],
@@ -113,7 +115,7 @@ struct AtomicPrivateSettlementStarkAdapterV1<'a> {
 
 impl<'a> AtomicPrivateSettlementStarkAdapterV1<'a> {
     fn new(
-        manifest: &'a PrivateSettlementProofIntentV1,
+        manifest: impl Into<LegIntentV1<'a>>,
         statement: &'a PrivateSettlementProofStatementV1,
         internal_statement: &'a IrohaIvmPrivateNoteStarkStatementV1,
         canonical_genesis_hash: [u8; 32],
@@ -121,7 +123,7 @@ impl<'a> AtomicPrivateSettlementStarkAdapterV1<'a> {
         relation_profile: PrivateNoteRelationProfileV1,
     ) -> Self {
         Self {
-            manifest,
+            manifest: manifest.into(),
             statement,
             internal_statement,
             canonical_genesis_hash,
@@ -260,8 +262,8 @@ impl ProofManagedNoteStarkAdapterV1 for AtomicPrivateSettlementStarkAdapterV1<'_
     }
 }
 
-pub fn prove_atomic_private_settlement_stark_v1_with_rng<R: TryRng>(
-    manifest: &PrivateSettlementProofIntentV1,
+pub(super) fn prove_atomic_private_settlement_stark_v1_with_rng<R: TryRng>(
+    manifest: LegIntentV1<'_>,
     statement: &PrivateSettlementProofStatementV1,
     canonical_genesis_hash: [u8; 32],
     current_height: u64,
@@ -284,8 +286,8 @@ pub fn prove_atomic_private_settlement_stark_v1_with_rng<R: TryRng>(
     )
 }
 
-pub fn verify_atomic_private_settlement_stark_v1(
-    manifest: &PrivateSettlementProofIntentV1,
+pub(super) fn verify_atomic_private_settlement_stark_v1(
+    manifest: LegIntentV1<'_>,
     statement: &PrivateSettlementProofStatementV1,
     canonical_genesis_hash: [u8; 32],
     current_height: u64,
@@ -309,8 +311,8 @@ pub fn verify_atomic_private_settlement_stark_v1(
 }
 
 /// Independently reconstruct the public adapter and consume one unverified candidate.
-pub fn verify_constructed_atomic_private_settlement_stark_v1(
-    manifest: &PrivateSettlementProofIntentV1,
+pub(super) fn verify_constructed_atomic_private_settlement_stark_v1(
+    manifest: LegIntentV1<'_>,
     statement: &PrivateSettlementProofStatementV1,
     canonical_genesis_hash: [u8; 32],
     current_height: u64,
@@ -553,11 +555,13 @@ pub(super) mod tests {
         .expect("fixed APZ1 layout")
     }
 
+    /// Run the seed-742, corrupted-opening and old-split controls; return the
+    /// seed-741 and seed-742 proofs they checked.
     pub(in super::super) fn check_quotient_mask_proofs(
         intent: &PrivateSettlementProofIntentV1,
         statement: &PrivateSettlementProofStatementV1,
         witness: &super::super::relation::AtomicPrivateSettlementProverWitnessV1,
-    ) {
+    ) -> (Vec<u8>, Vec<u8>) {
         use rand::SeedableRng as _;
         use rand_chacha::ChaCha12Rng;
 
@@ -586,7 +590,13 @@ pub(super) mod tests {
                 .expect("proof verifies under producing profile")
         };
         let verify = |bytes: &[u8]| {
-            verify_atomic_private_settlement_stark_v1(intent, statement, genesis, height, bytes)
+            verify_atomic_private_settlement_stark_v1(
+                intent.into(),
+                statement,
+                genesis,
+                height,
+                bytes,
+            )
         };
         let layout = quotient_test_layout();
         let decode = |bytes: &[u8]| {
@@ -697,6 +707,7 @@ pub(super) mod tests {
             verify(&unmasked),
             Err(ProofManagedNoteStarkErrorV1::Composition)
         );
+        (first, second)
     }
 
     #[test]

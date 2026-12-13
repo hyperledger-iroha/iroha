@@ -35,7 +35,7 @@ use iroha_data_model::smart_contract::manifest::{
 };
 use iroha_data_model::{
     Identifiable as _, ValidationFail,
-    account::AccountId,
+    account::{AccountId, AuthorityWitness},
     asset::{
         AssetBalancePolicy, AssetDefinition, ResolvedAssetDefinitionAliasV1,
         id::{AssetBalanceScope, AssetDefinitionId, AssetId},
@@ -97,6 +97,10 @@ use std::{
 };
 pub(crate) mod attachment_custody;
 mod attachment_direct;
+#[path = "executor_controller_record.rs"]
+mod controller_record;
+#[cfg(test)]
+pub(crate) use controller_record::simulate_for_testing as simulate_controller_record_quote_for_testing;
 mod executable_source;
 #[path = "executor_execution_fee.rs"]
 mod execution_fee;
@@ -359,7 +363,12 @@ where
 #[allow(clippy::too_many_lines)]
 fn native_singular_query_access(query: &SingularQueryBox) -> NativeQueryAccess {
     match query {
+        // The controller record is read like the account itself: the same
+        // exact-account and DPN enrollment gate as `FindAccountById`.
         SingularQueryBox::FindAccountById(query) => {
+            NativeQueryAccess::EnrollmentAccount(query.account_id().clone())
+        }
+        SingularQueryBox::FindAccountController(query) => {
             NativeQueryAccess::EnrollmentAccount(query.account_id().clone())
         }
         SingularQueryBox::FindAliasesByAccountId(query) => {
@@ -1017,36 +1026,22 @@ fn authority_has_native_account_read_permission(
 }
 
 /// Decode only an existing exact-name grant; incomplete local inspection is not a denial.
-fn read_permission_payload<T: norito::json::JsonDeserialize>(
+pub(crate) fn read_permission_payload<T: norito::json::JsonDeserialize>(
     permission: &Permission,
 ) -> Result<Option<T>, crate::execution_attempt::ExecutionAttemptError<ValidationFail>> {
+    use crate::execution_attempt::{ExecutionAttemptError, json_decode_attempt_error};
     match norito::json::from_str(permission.payload().get()) {
         Ok(grant) => Ok(Some(grant)),
-        Err(
-            norito::json::Error::DecodeResourceLimit
-            | norito::json::Error::DecodeResource(
-                norito::core::DecodeResourceError::ArchiveLengthExceeded { .. }
-                | norito::core::DecodeResourceError::SequenceLengthExceeded { .. }
-                | norito::core::DecodeResourceError::FieldLengthExceeded { .. }
-                | norito::core::DecodeResourceError::TotalElementsExceeded { .. }
-                | norito::core::DecodeResourceError::TotalAllocationExceeded { .. },
-            ),
-        ) if !cfg!(all(test, sumeragi_core_mutation = "HC30")) => {
-            Err(crate::execution_attempt::ExecutionAttemptError::Deferred(
-                ivm::error::ExecutionDeferral::ActiveMemoryCapacity.into(),
-            ))
-        }
-        Err(
-            norito::json::Error::AllocationFailed
-            | norito::json::Error::DecodeResource(
-                norito::core::DecodeResourceError::AllocationFailed { .. },
-            ),
-        ) if !cfg!(all(test, sumeragi_core_mutation = "HC30")) => {
-            Err(crate::execution_attempt::ExecutionAttemptError::Deferred(
-                ivm::error::ExecutionDeferral::AllocationUnavailable.into(),
-            ))
-        }
-        Err(_) => Ok(None),
+        // The one JSON rule: a refusal of a live local scope or the allocator defers; a
+        // limit the payload's own nested decoders set and retired is a completed non-grant.
+        Err(error) => match json_decode_attempt_error(error, |_| ()) {
+            ExecutionAttemptError::Deferred(reason)
+                if !cfg!(all(test, sumeragi_core_mutation = "HC30")) =>
+            {
+                Err(ExecutionAttemptError::Deferred(reason))
+            }
+            ExecutionAttemptError::Deferred(_) | ExecutionAttemptError::Rejected(()) => Ok(None),
+        },
     }
 }
 
@@ -2601,21 +2596,16 @@ fn fee_sponsor_instruction_operation(
     crate::execution_attempt::ExecutionAttemptError<NexusFeeAdmissionError>,
 > {
     use crate::execution_attempt::ExecutionAttemptError;
-    let multisig =
-        match crate::runtime::ironwood::admission::multisig_instruction(instruction, selection) {
-            Ok(value) => Some(value),
-            Err(error) => {
-                match crate::smartcontracts::isi::multisig::multisig_instruction_decode_attempt(
-                    error,
-                    |_| (),
-                ) {
-                    ExecutionAttemptError::Deferred(reason) => {
-                        return Err(ExecutionAttemptError::Deferred(reason));
-                    }
-                    ExecutionAttemptError::Rejected(()) => None,
-                }
-            }
-        };
+    // One observer covers the parse and its classification: a local refusal inside a nested
+    // tolerant envelope defers sponsor validation instead of making the proposal a native
+    // instruction that the program may not permit.
+    let multisig = match crate::tx::multisig_instruction_attempt(instruction, selection) {
+        Ok(value) => Some(value),
+        Err(ExecutionAttemptError::Deferred(reason)) => {
+            return Err(ExecutionAttemptError::Deferred(reason));
+        }
+        Err(ExecutionAttemptError::Rejected(_)) => None,
+    };
     if let Some(multisig) = multisig {
         let (operation, account_id) = match multisig {
             MultisigInstructionBox::Propose(propose) => {
@@ -3183,6 +3173,15 @@ const fn cap_gas_limit(limit: u64, cap: Option<u64>) -> u64 {
         _ => limit,
     }
 }
+/// Keep overlay metadata deferrals out of the completed permission verdict.
+fn overlay_permission_error(
+    error: crate::pipeline::overlay::OverlayBuildError,
+) -> crate::execution_attempt::ExecutionAttemptError<ValidationFail> {
+    match error.into_execution_deferral() {
+        Ok(original) => crate::execution_attempt::ExecutionAttemptError::Deferred(original),
+        Err(completed) => overlay_build_error_to_validation_fail(completed).into(),
+    }
+}
 fn overlay_build_error_to_attempt_validation_fail(
     state: &mut StateTransaction<'_, '_>,
     error: crate::pipeline::overlay::OverlayBuildError,
@@ -3741,24 +3740,28 @@ impl ContractCallExecutionContext {
 pub(crate) fn encode_contract_argument_record(
     schema: Option<&ivm::EntrypointArgumentSchemaV1>,
     payload: Option<&Json>,
-) -> Result<Option<Vec<u8>>, ValidationFail> {
+) -> Result<Option<Vec<u8>>, crate::execution_attempt::ExecutionAttemptError<ValidationFail>> {
     match (schema, payload) {
         (None, None) => Ok(None),
         (None, Some(_)) => Err(ValidationFail::NotPermitted(
             "zero-parameter entrypoint must not receive a payload".to_owned(),
-        )),
+        )
+        .into()),
         (Some(_), None) => Err(ValidationFail::NotPermitted(
             "parameterized entrypoint requires a payload".to_owned(),
-        )),
-        (Some(schema), Some(payload)) => {
-            ivm_abi::arguments::encode_argument_record_from_json(schema, payload)
-                .map(Some)
-                .map_err(|error| {
-                    ValidationFail::NotPermitted(format!(
-                        "contract payload does not match the entrypoint argument schema: {error}"
-                    ))
-                })
-        }
+        )
+        .into()),
+        (Some(schema), Some(payload)) => ivm_abi::arguments::encode_argument_record_from_json(
+            schema, payload,
+        )
+        .map(Some)
+        .map_err(|error| {
+            crate::execution_attempt::vm_attempt_error(error, |error| {
+                ValidationFail::NotPermitted(format!(
+                    "contract payload does not match the entrypoint argument schema: {error}"
+                ))
+            })
+        }),
     }
 }
 fn prepare_contract_argument_record_from_json(
@@ -4099,11 +4102,11 @@ pub(crate) fn parse_prepared_contract_call_execution_context(
 /// argument records are decoded or materialized.
 pub(crate) fn requested_contract_entrypoint(
     metadata: &Metadata,
-) -> Result<Option<String>, ValidationFail> {
+) -> Result<Option<String>, crate::execution_attempt::ExecutionAttemptError<ValidationFail>> {
     let entrypoint = metadata
         .get("contract_entrypoint")
         .map(|raw| {
-            raw.try_into_any_norito::<String>().map_err(|err| {
+            crate::execution_attempt::metadata_field::<String, _>(raw, |err| {
                 ValidationFail::NotPermitted(format!("invalid contract_entrypoint metadata: {err}"))
             })
         })
@@ -4112,7 +4115,8 @@ pub(crate) fn requested_contract_entrypoint(
     if entrypoint.as_deref().is_some_and(str::is_empty) {
         return Err(ValidationFail::NotPermitted(
             "contract_entrypoint must not be empty".to_owned(),
-        ));
+        )
+        .into());
     }
     Ok(entrypoint)
 }
@@ -4146,7 +4150,7 @@ fn ensure_contract_invocation_metadata_binding(
     metadata: &Metadata,
     contract: &ivm::PreparedContract,
     live_alias: Option<&iroha_data_model::smart_contract::ContractAlias>,
-) -> Result<(), ValidationFail> {
+) -> Result<(), crate::execution_attempt::ExecutionAttemptError<ValidationFail>> {
     let carries_reviewable_binding = [
         "contract_address",
         "contract_alias",
@@ -4167,7 +4171,8 @@ fn ensure_contract_invocation_metadata_binding(
     if metadata_address != invocation.contract_address {
         return Err(ValidationFail::NotPermitted(
             "top-level ContractCall address differs from contract_address metadata".to_owned(),
-        ));
+        )
+        .into());
     }
     if let Some(metadata_alias) = requested_contract_alias(metadata)?
         && live_alias != Some(&metadata_alias)
@@ -4175,23 +4180,24 @@ fn ensure_contract_invocation_metadata_binding(
         return Err(ValidationFail::NotPermitted(format!(
             "contract_alias metadata `{metadata_alias}` is not the live alias of `{}`",
             invocation.contract_address
-        )));
+        ))
+        .into());
     }
-    let code_hash_literal = metadata
-        .get("contract_code_hash")
-        .ok_or_else(|| {
+    let code_hash_literal = crate::execution_attempt::metadata_field::<String, _>(
+        metadata.get("contract_code_hash").ok_or_else(|| {
             ValidationFail::NotPermitted(
                 "top-level ContractCall requires contract_code_hash metadata".to_owned(),
             )
-        })?
-        .try_into_any_norito::<String>()
-        .map_err(|error| {
+        })?,
+        |error| {
             ValidationFail::NotPermitted(format!("invalid contract_code_hash metadata: {error}"))
-        })?;
+        },
+    )?;
     if code_hash_literal.trim() != code_hash_literal {
         return Err(ValidationFail::NotPermitted(
             "contract_code_hash metadata must use canonical spelling".to_owned(),
-        ));
+        )
+        .into());
     }
     let metadata_code_hash = code_hash_literal
         .parse::<iroha_crypto::Hash>()
@@ -4203,7 +4209,8 @@ fn ensure_contract_invocation_metadata_binding(
     if metadata_code_hash != invocation.expected_code_hash {
         return Err(ValidationFail::NotPermitted(
             "top-level ContractCall code hash differs from contract_code_hash metadata".to_owned(),
-        ));
+        )
+        .into());
     }
     let metadata_entrypoint = requested_contract_entrypoint(metadata)?.ok_or_else(|| {
         ValidationFail::NotPermitted(
@@ -4214,7 +4221,8 @@ fn ensure_contract_invocation_metadata_binding(
         return Err(ValidationFail::NotPermitted(
             "top-level ContractCall entrypoint differs from contract_entrypoint metadata"
                 .to_owned(),
-        ));
+        )
+        .into());
     }
     let descriptor = contract
         .entrypoint_descriptor(&metadata_entrypoint)
@@ -4230,17 +4238,21 @@ fn ensure_contract_invocation_metadata_binding(
         return Err(ValidationFail::NotPermitted(
             "top-level ContractCall arguments differ from the canonical contract_payload metadata"
                 .to_owned(),
-        ));
+        )
+        .into());
     }
     Ok(())
 }
 pub(crate) fn requested_contract_address(
     metadata: &Metadata,
-) -> Result<Option<iroha_data_model::smart_contract::ContractAddress>, ValidationFail> {
+) -> Result<
+    Option<iroha_data_model::smart_contract::ContractAddress>,
+    crate::execution_attempt::ExecutionAttemptError<ValidationFail>,
+> {
     metadata
         .get("contract_address")
         .map(|raw| {
-            raw.try_into_any_norito::<String>().map_err(|err| {
+            crate::execution_attempt::metadata_field::<String, _>(raw, |err| {
                 ValidationFail::NotPermitted(format!("invalid contract_address metadata: {err}"))
             })
         })
@@ -4259,14 +4271,18 @@ pub(crate) fn requested_contract_address(
             })
         })
         .transpose()
+        .map_err(Into::into)
 }
 fn requested_contract_alias(
     metadata: &Metadata,
-) -> Result<Option<iroha_data_model::smart_contract::ContractAlias>, ValidationFail> {
+) -> Result<
+    Option<iroha_data_model::smart_contract::ContractAlias>,
+    crate::execution_attempt::ExecutionAttemptError<ValidationFail>,
+> {
     metadata
         .get("contract_alias")
         .map(|raw| {
-            raw.try_into_any_norito::<String>().map_err(|err| {
+            crate::execution_attempt::metadata_field::<String, _>(raw, |err| {
                 ValidationFail::NotPermitted(format!("invalid contract_alias metadata: {err}"))
             })
         })
@@ -4285,6 +4301,7 @@ fn requested_contract_alias(
             })
         })
         .transpose()
+        .map_err(Into::into)
 }
 /// Resolve raw-IVM identity metadata exclusively through live world-state bindings.
 ///
@@ -4294,7 +4311,10 @@ pub(crate) fn resolve_raw_contract_runtime_identity(
     world: &impl WorldReadOnly,
     code_hash: iroha_crypto::Hash,
     metadata: &Metadata,
-) -> Result<Option<code::BoundContractIdentity>, ValidationFail> {
+) -> Result<
+    Option<code::BoundContractIdentity>,
+    crate::execution_attempt::ExecutionAttemptError<ValidationFail>,
+> {
     let requested_address = requested_contract_address(metadata)?;
     let requested_alias = requested_contract_alias(metadata)?;
     let alias_address = requested_alias
@@ -4312,7 +4332,8 @@ pub(crate) fn resolve_raw_contract_runtime_identity(
     {
         return Err(ValidationFail::NotPermitted(format!(
             "contract alias metadata resolves to `{resolved}`, not requested address `{requested}`"
-        )));
+        ))
+        .into());
     }
     let Some(contract_address) = requested_address.or(alias_address) else {
         return Ok(None);
@@ -4329,7 +4350,7 @@ pub(crate) fn resolve_raw_contract_runtime_identity(
     if bound_code_hash != code_hash {
         return Err(ValidationFail::NotPermitted(format!(
             "contract instance `{contract_address}` is bound to code `{bound_code_hash}`, not executing code `{code_hash}`"
-        )));
+        )).into());
     }
     let live_alias_binding = world
         .contract_alias_bindings()
@@ -4343,7 +4364,8 @@ pub(crate) fn resolve_raw_contract_runtime_identity(
     {
         return Err(ValidationFail::NotPermitted(format!(
             "contract instance `{contract_address}` has an inconsistent live alias binding"
-        )));
+        ))
+        .into());
     }
     if requested_alias.as_ref().is_some_and(|requested| {
         live_alias.as_ref() != Some(requested)
@@ -4351,7 +4373,8 @@ pub(crate) fn resolve_raw_contract_runtime_identity(
     }) {
         return Err(ValidationFail::NotPermitted(format!(
             "contract alias metadata does not match the live alias for `{contract_address}`"
-        )));
+        ))
+        .into());
     }
     Ok(Some(code::BoundContractIdentity {
         lifecycle_revision: world
@@ -4378,13 +4401,16 @@ pub(crate) fn require_raw_contract_runtime_identity(
     world: &impl WorldReadOnly,
     code_hash: iroha_crypto::Hash,
     metadata: &Metadata,
-) -> Result<code::BoundContractIdentity, ValidationFail> {
+) -> Result<
+    code::BoundContractIdentity,
+    crate::execution_attempt::ExecutionAttemptError<ValidationFail>,
+> {
     resolve_raw_contract_runtime_identity(world, code_hash, metadata)?.ok_or_else(|| {
         ValidationFail::NotPermitted(
             "raw-IVM contract entrypoint dispatch requires a live contract_address or contract_alias binding"
                 .to_owned(),
         )
-    })
+    }).map_err(Into::into)
 }
 #[derive(Clone, Copy)]
 enum ContractArgumentSource<'a> {
@@ -4678,31 +4704,60 @@ pub(crate) fn compute_nexus_fee_amount(
 pub(crate) enum FeeQuoteSubject<'a> {
     /// A signed transaction, billed per byte by [`fee_metered_bytes`].
     Signed(&'a SignedTransaction),
-    /// An unsigned draft payload, quoted before it is signed.
-    Draft(&'a TransactionPayload),
+    /// An unsigned draft payload, quoted before it is signed, with the authority witness its
+    /// signer will attach (`specs/account_id_commitment.md` section 5.8).
+    Draft {
+        /// The unsigned payload.
+        payload: &'a TransactionPayload,
+        /// The witness the signed transaction will carry.
+        witness: &'a AuthorityWitness,
+    },
 }
 impl<'a> FeeQuoteSubject<'a> {
     /// The payload whose instructions, fee intent and authority the quote reads.
     pub(crate) fn payload(self) -> &'a TransactionPayload {
         match self {
             Self::Signed(transaction) => transaction.payload(),
-            Self::Draft(payload) => payload,
+            Self::Draft { payload, .. } => payload,
         }
     }
     /// The per-byte fee basis, from its one owner in the data model: [`fee_metered_bytes`] of a
     /// signed transaction and [`fee_metered_draft_bytes`] of a draft, which bill the same bytes
-    /// (`specs/account_id_commitment.md` section 5.8).
-    ///
-    /// TODO(account-id cutover): a draft carries no witness. At the flip
-    /// [`fee_metered_draft_bytes`] takes the witness the signer will attach, so `Draft` carries
-    /// it (supplied by the caller, with no default); otherwise strict admission would refuse a
-    /// transaction whose charge limits were quoted from its draft.
+    /// (`specs/account_id_commitment.md` section 5.8): the payload's canonical frame plus the
+    /// bare witness, the carried one or the one a draft's signer will attach.
     pub(crate) fn metered_bytes(self) -> Result<usize, norito::Error> {
         match self {
             Self::Signed(transaction) => fee_metered_bytes(transaction),
-            Self::Draft(payload) => fee_metered_draft_bytes(payload),
+            Self::Draft { payload, witness } => fee_metered_draft_bytes(payload, witness),
         }
     }
+}
+/// Whether the fee quote prices `executable`'s declared gas limit `L` instead of metering
+/// its instructions (`specs/account_id_commitment.md` section 7.1, open item 21): contract
+/// code (`ContractCall`, `Ivm`, `IvmProved`, a `Batch` with a contract call) and, under
+/// `selection`, the generic carrier's original candidate (`generic_carrier::fee_bound`).
+/// Exactly these executables run nested work whose record writes the quote cannot simulate,
+/// so the fee meter bounds their recorded work and instruction-level record gas together by
+/// `L` (`StateTransaction::begin_execution_fee_meter`) and the quote adds no simulated
+/// record write (`controller_record::quoted_controller_record_gas`).
+///
+/// # Errors
+///
+/// The release catalog cannot be read.
+pub(crate) fn prices_declared_gas_limit(
+    selection: &iroha_data_model::runtime::definition::RootSelectionV1,
+    executable: &Executable,
+) -> Result<bool, crate::runtime::CatalogError> {
+    Ok(match executable {
+        Executable::Instructions(_) => {
+            crate::runtime::generic_carriers::admission::original_candidate(selection, executable)?
+                .is_some()
+        }
+        Executable::Batch(items) => items
+            .iter()
+            .any(|item| matches!(item, ExecutableBatchItem::ContractCall(_))),
+        Executable::ContractCall(_) | Executable::Ivm(_) | Executable::IvmProved(_) => true,
+    })
 }
 fn fee_bound_for_admission_payload(
     subject: FeeQuoteSubject<'_>,
@@ -4965,6 +5020,12 @@ fn evaluate_nexus_fee_admission_payload(
     }
     let (tx_bytes_len, instruction_count, gas_used) =
         generic_carrier::fee_bound(world, subject, zk_gas)?;
+    // Transaction-level record gas (`specs/account_id_commitment.md` section 7.1, open
+    // item 21) joins the charged gas, so the quote bounds it too.
+    let record_gas =
+        controller_record::quoted_controller_record_gas(world, subject, observation_time_ms)
+            .map_err(|error| NexusFeeAdmissionError::ConfigInvalid(error.to_string()))?;
+    let gas_used = gas_used.saturating_add(record_gas);
     let mut charges = Vec::with_capacity(2);
     let fee = compute_nexus_fee_amount(captured_fees, tx_bytes_len, instruction_count, gas_used)
         .map_err(validation_fail_to_nexus_fee_admission_error)?;
@@ -5097,6 +5158,7 @@ pub fn quote_nexus_fee_admission_payload(
     pipeline: &Pipeline,
     zk_gas: &ConfidentialGas,
     payload: &TransactionPayload,
+    witness: &AuthorityWitness,
     observation_time_ms: u64,
     sccp_committed_time_ms: Option<u64>,
     next_block_height: u64,
@@ -5110,7 +5172,7 @@ pub fn quote_nexus_fee_admission_payload(
         nexus,
         pipeline,
         zk_gas,
-        FeeQuoteSubject::Draft(payload),
+        FeeQuoteSubject::Draft { payload, witness },
         observation_time_ms,
         sccp_committed_time_ms,
         next_block_height,
@@ -5227,6 +5289,7 @@ pub fn quote_nexus_fee_admission_draft(
     pipeline: &Pipeline,
     zk_gas: &ConfidentialGas,
     payload: &TransactionPayload,
+    witness: &AuthorityWitness,
     observation_time_ms: u64,
     sccp_committed_time_ms: Option<u64>,
     next_block_height: u64,
@@ -5265,7 +5328,10 @@ pub fn quote_nexus_fee_admission_draft(
             fees,
             pipeline,
             zk_gas,
-            FeeQuoteSubject::Draft(&candidate),
+            FeeQuoteSubject::Draft {
+                payload: &candidate,
+                witness,
+            },
             observation_time_ms,
             next_block_height,
             route_dataspace_id,
@@ -5280,7 +5346,10 @@ pub fn quote_nexus_fee_admission_draft(
                 fees,
                 pipeline,
                 zk_gas,
-                FeeQuoteSubject::Draft(&candidate),
+                FeeQuoteSubject::Draft {
+                    payload: &candidate,
+                    witness,
+                },
                 observation_time_ms,
                 next_block_height,
                 route_dataspace_id,
@@ -5640,13 +5709,13 @@ fn live_batch_overlay_byte_size(instructions: &[InstructionBox]) -> u64 {
 fn live_batch_contract_execution_limit(
     signed_gas_limit: Option<u64>,
     direct_gas_used: u64,
-    block_remaining_at_start: u64,
+    block_remaining: u64,
     accountable_gas_used: u64,
 ) -> u64 {
     signed_gas_limit
         .unwrap_or(u64::MAX)
         .saturating_sub(direct_gas_used)
-        .min(block_remaining_at_start.saturating_sub(accountable_gas_used))
+        .min(block_remaining.saturating_sub(accountable_gas_used))
 }
 fn is_reserved_multisig_role_id(role_id: &RoleId) -> bool {
     const MULTISIG_SIGNATORY_NAMESPACE: &str = "MULTISIG_SIGNATORY";
@@ -5692,6 +5761,17 @@ impl Executor {
             let total = u128::from(used_in_block) + u128::from(gas_used);
             return Err(ValidationFail::NotPermitted(format!(
                 "block gas limit exceeded: {total} > {limit}"
+            )));
+        }
+        // The controller record gas this transaction reserved is a separate component
+        // (`specs/account_id_commitment.md` section 7.1, open item 21); it is zero when
+        // record gas is left out of the block (`CONTROLLER_RECORD_GAS_COUNTS_TOWARD_BLOCK`).
+        let record_gas = state_transaction.block_controller_record_gas();
+        if !crate::gas::gas_components_fit_block_limit(limit, [used_in_block, gas_used, record_gas])
+        {
+            let total = u128::from(used_in_block) + u128::from(gas_used) + u128::from(record_gas);
+            return Err(ValidationFail::NotPermitted(format!(
+                "block gas limit exceeded by controller record gas: {total} > {limit}"
             )));
         }
         Ok(())
@@ -5936,6 +6016,10 @@ impl Executor {
         gas_used: u64,
         fee_sponsor: Option<&FeeSponsorProgramId>,
     ) -> Result<(), ValidationFail> {
+        // The open meter's transaction-level controller record gas (section 7.1); a
+        // rejection settlement has taken the meter and passes that gas in `gas_used`.
+        let gas_used =
+            gas_used.saturating_add(state_transaction.execution_fee_controller_record_gas());
         Self::validate_root_fee_policy(state_transaction)?;
         let gas_rate = state_transaction
             .pipeline
@@ -6065,6 +6149,10 @@ impl Executor {
         instruction_count: usize,
         gas_used: u64,
     ) -> Result<(), ValidationFail> {
+        // The open meter's transaction-level controller record gas (section 7.1); a
+        // rejection settlement has taken the meter and passes that gas in `gas_used`.
+        let gas_used =
+            gas_used.saturating_add(state_transaction.execution_fee_controller_record_gas());
         let original_parameters = root_fees::execution_parameters(state_transaction).clone();
         let cfg = root_fees::captured_execution_policy(
             &original_parameters,
@@ -7632,19 +7720,23 @@ impl Executor {
         transaction: &SignedTransaction,
     ) -> Result<(), ValidationFail> {
         use iroha_data_model::proof::ProofAttachment;
-        let md = transaction.metadata();
-        let namespace_hint = md
-            .get("contract_alias")
-            .and_then(|value| value.try_into_any_norito::<String>().ok())
-            .and_then(|raw| {
-                raw.trim()
-                    .parse::<iroha_data_model::smart_contract::ContractAlias>()
-                    .ok()
-            })
-            .map(|alias| alias.dataspace_segment().to_owned())
-            .or_else(|| {
-                md.get("contract_address")
-                    .and_then(|value| value.try_into_any_norito::<String>().ok())
+        // Process the signed transaction's bounded ZK attachments.
+        if transaction.attachments().is_some() {
+            let md = transaction.metadata();
+            let namespace_hint =
+                crate::execution_attempt::metadata_hint::<String>(md.get("contract_alias"))
+                    .map_err(|original| state_transaction.defer_execution(original))?
+                    .and_then(|raw| {
+                        raw.trim()
+                            .parse::<iroha_data_model::smart_contract::ContractAlias>()
+                            .ok()
+                    })
+                    .map(|alias| alias.dataspace_segment().to_owned());
+            let namespace_hint = if let Some(alias) = namespace_hint {
+                Some(alias)
+            } else {
+                crate::execution_attempt::metadata_hint::<String>(md.get("contract_address"))
+                    .map_err(|original| state_transaction.defer_execution(original))?
                     .and_then(|raw| {
                         raw.trim()
                             .parse::<iroha_data_model::smart_contract::ContractAddress>()
@@ -7658,9 +7750,7 @@ impl Executor {
                             .by_id(dataspace_id)
                             .map(|entry| entry.alias.clone())
                     })
-            });
-        // Process the signed transaction's bounded ZK attachments.
-        if transaction.attachments().is_some() {
+            };
             // Canonicalize verification order for determinism.
             let mut list_sorted =
                 transaction.proof_attachments_v1().map_err(|error| {
@@ -8000,6 +8090,14 @@ impl Executor {
         state_transaction.bind_governance_ballot_entrypoint_v1(governance_ballot_binding);
         state_transaction.bind_kagemusha_load_entrypoint_v1(Some(transaction));
         state_transaction.begin_execution_fee_meter(transaction, tx_bytes_len, fee_exemption)?;
+        // `specs/account_id_commitment.md` section 7.1: the authority's controller record,
+        // read once, after the fee meter opens (write 3 is a transaction-level charge) and
+        // before the effect budget does.
+        controller_record::ensure_authority_controller_record(
+            state_transaction,
+            authority,
+            transaction,
+        )?;
         state_transaction.begin_execution_effect_budget(transaction)?;
         // Multisig participation is signed by individual signatories. Approved
         // inner instructions execute separately under the multisig account.
@@ -8112,7 +8210,7 @@ impl Executor {
             .map_err(|error| {
                 overlay_build_error_to_attempt_validation_fail(state_transaction, error)
             })?;
-            let selector = requested_contract_entrypoint(transaction.metadata())?.ok_or_else(|| {
+            let selector = requested_contract_entrypoint(transaction.metadata()).map_err(|error| state_transaction.attempt_error_to_validation_fail(error))?.ok_or_else(|| {
                 ValidationFail::NotPermitted(
                     "self-describing proved raw-IVM contract dispatch requires explicit contract_entrypoint metadata"
                         .to_owned(),
@@ -8122,7 +8220,8 @@ impl Executor {
                 &state_transaction.world,
                 summary.code_hash,
                 transaction.metadata(),
-            )?;
+            )
+            .map_err(|error| state_transaction.attempt_error_to_validation_fail(error))?;
             let authorization = authorize_prepared_raw_contract_selector(
                 &state_transaction.world,
                 authority,
@@ -8295,13 +8394,8 @@ impl Executor {
                         "missing gas limit in fee payment intent".to_owned(),
                     )
                 })?;
-                let block_remaining = if state_transaction.gas_limit_per_block == 0 {
-                    u64::MAX
-                } else {
-                    state_transaction
-                        .gas_limit_per_block
-                        .saturating_sub(state_transaction.gas_used_in_block_so_far)
-                };
+                // Reserved controller record gas leaves less for work (open item 21).
+                let block_remaining = state_transaction.block_gas_remaining_for_work();
                 let effective_limit = gas_limit.min(block_remaining);
                 let attachment_frame = attachment_custody
                     .as_mut()
@@ -8377,18 +8471,14 @@ impl Executor {
                         "out of gas: used {explicit_gas} > limit {limit}"
                     )));
                 }
-                let block_remaining = if state_transaction.gas_limit_per_block == 0 {
-                    u64::MAX
-                } else {
-                    state_transaction
-                        .gas_limit_per_block
-                        .saturating_sub(state_transaction.gas_used_in_block_so_far)
-                };
+                // Reserved controller record gas leaves less for work (open item 21).
+                let block_remaining = state_transaction.block_gas_remaining_for_work();
                 if explicit_gas > block_remaining {
                     return Err(ValidationFail::NotPermitted(format!(
                         "block gas limit exceeded: {} > {}",
                         state_transaction
                             .gas_used_in_block_so_far
+                            .saturating_add(state_transaction.block_controller_record_gas())
                             .saturating_add(explicit_gas),
                         state_transaction.gas_limit_per_block
                     )));
@@ -8490,12 +8580,8 @@ impl Executor {
                             state_transaction.current_direct_final_promotion_operation_origin =
                                 None;
                             state_transaction.current_direct_musubi_pin_outbox_origin = None;
-                            let remaining = live_batch_contract_execution_limit(
-                                gas_limit,
-                                gas_used,
-                                block_remaining,
-                                state_transaction.last_tx_gas_used,
-                            );
+                            let remaining = state_transaction
+                                .batch_contract_call_gas_limit(gas_limit, gas_used);
                             let root_index = u32::try_from(index).map_err(|_| {
                                 ValidationFail::NotPermitted(
                                     "attachment root index overflow".into(),
@@ -8590,13 +8676,8 @@ impl Executor {
         let gas_limit_md = gas_limit_md.ok_or_else(|| {
             ValidationFail::NotPermitted("missing gas limit in fee payment intent".to_owned())
         })?;
-        let block_remaining = if state_transaction.gas_limit_per_block == 0 {
-            u64::MAX
-        } else {
-            state_transaction
-                .gas_limit_per_block
-                .saturating_sub(state_transaction.gas_used_in_block_so_far)
-        };
+        // Reserved controller record gas leaves less for work (open item 21).
+        let block_remaining = state_transaction.block_gas_remaining_for_work();
         let effective_limit = gas_limit_md.min(block_remaining);
         let admitted = ivm_cache
             .summarize_executable_in_world(&state_transaction.world, bytes.as_ref())
@@ -8778,14 +8859,15 @@ impl Executor {
         .map_err(|error| {
             overlay_build_error_to_attempt_validation_fail(state_transaction, error)
         })?;
-        let selector = requested_contract_entrypoint(md)?.ok_or_else(|| {
+        let selector = requested_contract_entrypoint(md).map_err(|error| state_transaction.attempt_error_to_validation_fail(error))?.ok_or_else(|| {
             ValidationFail::NotPermitted(
                 "self-describing raw-IVM contract dispatch requires explicit contract_entrypoint metadata"
                     .to_owned(),
             )
         })?;
         let runtime_identity =
-            require_raw_contract_runtime_identity(&state_transaction.world, summary.code_hash, md)?;
+            require_raw_contract_runtime_identity(&state_transaction.world, summary.code_hash, md)
+                .map_err(|error| state_transaction.attempt_error_to_validation_fail(error))?;
         code::ensure_contract_execution_allowed(
             &state_transaction.world,
             &runtime_identity.contract_address,
@@ -9306,7 +9388,10 @@ impl Executor {
                 "executing instruction (Initial executor)"
             );
         }
-        match crate::runtime::ironwood::admission::multisig_instruction(
+        // One observer covers the parse and its classification: a local refusal inside a nested
+        // tolerant envelope defers instead of refusing the proposal as an ordinary custom
+        // instruction.
+        match crate::tx::multisig_instruction_attempt(
             instruction,
             state_transaction.world.runtime_selection.get(),
         ) {
@@ -9317,17 +9402,10 @@ impl Executor {
                     multisig,
                 );
             }
-            Err(err) => {
-                let err =
-                    match crate::smartcontracts::isi::multisig::multisig_instruction_decode_attempt(
-                        err,
-                        std::convert::identity,
-                    ) {
-                        crate::execution_attempt::ExecutionAttemptError::Deferred(reason) => {
-                            return Err(state_transaction.defer_execution(reason));
-                        }
-                        crate::execution_attempt::ExecutionAttemptError::Rejected(error) => error,
-                    };
+            Err(crate::execution_attempt::ExecutionAttemptError::Deferred(reason)) => {
+                return Err(state_transaction.defer_execution(reason));
+            }
+            Err(crate::execution_attempt::ExecutionAttemptError::Rejected(err)) => {
                 if let Some(custom) = instruction.as_any().downcast_ref::<CustomInstruction>() {
                     iroha_logger::error!(
                         ?err,
@@ -10156,11 +10234,15 @@ fn execute_multisig_custom_instruction_if_present(
     {
         return Ok(false);
     }
-    let Ok(multisig) = crate::runtime::ironwood::admission::multisig_instruction(
+    // A local refusal while parsing the envelope is no verdict: defer instead of handing a
+    // multisig proposal to the ordinary custom-instruction path.
+    let multisig = match crate::tx::multisig_envelope_attempt(
         instruction,
         state_transaction.world.runtime_selection.get(),
-    ) else {
-        return Ok(false);
+    ) {
+        Ok(Some(multisig)) => multisig,
+        Ok(None) => return Ok(false),
+        Err(reason) => return Err(state_transaction.defer_execution(reason)),
     };
     crate::smartcontracts::isi::multisig::execute_multisig_instruction(
         state_transaction,

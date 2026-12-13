@@ -1,5 +1,5 @@
 using System.Net;
-using Hyperledger.Iroha.Address;
+using Hyperledger.Iroha.Crypto;
 using Hyperledger.Iroha.Query;
 using Hyperledger.Iroha.Torii;
 using Hyperledger.Iroha.Http;
@@ -222,8 +222,10 @@ public sealed class ToriiIntegrationSmokeTests
             Assert.NotEmpty(content.Bytes);
         }
 
-        var meteringPublicKeyHex = Convert.ToHexString(
-            AccountAddress.Parse(canonicalCredentials.AccountId).PublicKey).ToLowerInvariant();
+        // An account ID commits to its key and carries none: the metering key is the credential
+        // seed's public key.
+        var meteringPublicKeyHex = Convert.ToHexString(Ed25519Signer.GetPublicKey(
+            Convert.FromHexString(Environment.GetEnvironmentVariable("IROHA_CSHARP_PRIVATE_KEY_SEED_HEX")!))).ToLowerInvariant();
         var quote = await client.CreateVpnQuoteAsync(new ToriiVpnQuoteCreateRequest
         {
             MeteringPublicKeyHex = meteringPublicKeyHex,

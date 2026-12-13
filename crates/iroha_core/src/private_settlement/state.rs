@@ -931,8 +931,12 @@ impl ValidatedPrivateSettlementLegV1 {
 }
 
 /// Verify one complete leg and derive its sole admissible successor token.
+///
+/// The sidecar store may supply an exact prior verification of the ordinary
+/// proof. No committed-state or final artifact check is cached.
 #[allow(clippy::too_many_arguments)]
 pub fn validate_private_settlement_leg_v1(
+    store: &PrivateSettlementFileSidecarStoreV1,
     manifest: &AtomicPrivateSettlementV1,
     payload: &PrivateSettlementLegPayloadV1,
     policy: &PrivateSettlementAuditPolicyV1,
@@ -957,6 +961,14 @@ pub fn validate_private_settlement_leg_v1(
         existing_commitments,
         current_height,
         || {
+            if store.admission_verified_proof_v1(
+                manifest,
+                payload,
+                canonical_genesis_hash,
+                current_height,
+            ) {
+                return Ok(());
+            }
             verify_atomic_private_settlement_v1(
                 manifest,
                 &payload.statement,
@@ -993,6 +1005,36 @@ fn private_settlement_proof_error_v1(
             PrivateSettlementStateErrorV1::ProofFault
         }
     }
+}
+
+/// Check an account leg's funding root against the pool's committed frontier.
+///
+/// The funded commitment must be new to the pool, and extending the current frontier by
+/// exactly that commitment must give `funding.root`, the root that input membership is
+/// proved against. The funded note never becomes a leaf: the successor root is still
+/// derived from the outputs alone.
+fn validate_private_settlement_funding_root_v1(
+    pool_state: &PrivateSettlementPoolStateV1,
+    funding: &iroha_data_model::nexus::account_bridge::PrivateSettlementFundingRootV1,
+    existing_commitments: &BTreeSet<PrivacyCommitmentV1>,
+) -> Result<(), PrivateSettlementStateErrorV1> {
+    use iroha_core_privacy::privacy_engines::proof_managed_accumulator::append_proof_managed_commitments_v1;
+    if existing_commitments.contains(&funding.commitment) {
+        return Err(PrivateSettlementStateErrorV1::ReplayConflict);
+    }
+    let derived = append_proof_managed_commitments_v1(
+        settlement_namespace_v1(pool_state.pool_id)?,
+        pool_state.tree_size,
+        pool_state.leaf,
+        &pool_state.ommers,
+        pool_state.root,
+        &[funding.commitment],
+    )
+    .map_err(|_| PrivateSettlementStateErrorV1::PoolInvariant)?;
+    if derived.root != funding.root {
+        return Err(PrivateSettlementStateErrorV1::PoolInvariant);
+    }
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1051,6 +1093,9 @@ where
         return Err(PrivateSettlementStateErrorV1::ReplayConflict);
     }
 
+    if let Some(funding) = &payload.statement.account_funding {
+        validate_private_settlement_funding_root_v1(pool_state, funding, existing_commitments)?;
+    }
     let successor = pool_state.successor(&payload.statement.output_commitments)?;
     if payload.statement.new_root != successor.root
         || payload.statement.new_epoch != successor.epoch
@@ -1059,9 +1104,8 @@ where
     {
         return Err(PrivateSettlementStateErrorV1::CallerSelectedSuccessor);
     }
-    // Every gate above reads only public state and the leg's own bytes. The native
-    // proof verifier runs last, so a stale, replayed or misrouted leg is refused
-    // without its cost. No verified leg is returned unless it has succeeded.
+    // Every gate above reads only public state and the leg's own bytes. Even
+    // an exact admission verdict is consulted only after these gates pass.
     verify_proof().map_err(private_settlement_proof_error_v1)?;
     let manifest_digest = manifest
         .manifest_digest()
@@ -1275,6 +1319,78 @@ mod tests {
     }
 
     #[test]
+    fn account_funding_root_extends_the_committed_frontier_by_one_new_commitment() {
+        use iroha_core_privacy::privacy_engines::proof_managed_accumulator::append_proof_managed_commitments_v1;
+        use iroha_data_model::nexus::account_bridge::PrivateSettlementFundingRootV1;
+        let fixture = sidecar_fixture();
+        let projection =
+            PrivateSettlementPoolGovernanceProjectionV1::from_restricted(&fixture.pool_governance)
+                .expect("governance projection");
+        let pool = PrivateSettlementPoolStateV1::bootstrap(
+            projection.route,
+            projection.pool_id,
+            projection.governance_digest,
+            &[commitment(0x21), commitment(0x22)],
+        )
+        .expect("governed pool");
+        let funded = commitment(0x31);
+        let root = append_proof_managed_commitments_v1(
+            settlement_namespace_v1(pool.pool_id).unwrap(),
+            pool.tree_size,
+            pool.leaf,
+            &pool.ommers,
+            pool.root,
+            &[funded],
+        )
+        .expect("extended frontier")
+        .root;
+        let funding = PrivateSettlementFundingRootV1 {
+            batch_digest: iroha_crypto::Hash::new([0x41]),
+            commitment: funded,
+            retirement_nonce: [0x42; 32],
+            root,
+        };
+        let existing: BTreeSet<_> = [commitment(0x21), commitment(0x22)].into_iter().collect();
+        assert_eq!(
+            validate_private_settlement_funding_root_v1(&pool, &funding, &existing),
+            Ok(())
+        );
+        assert_ne!(
+            root, pool.root,
+            "the funding root is not the committed root"
+        );
+        for (case, substituted) in [
+            (
+                "committed root",
+                PrivateSettlementFundingRootV1 {
+                    root: pool.root,
+                    ..funding
+                },
+            ),
+            (
+                "root of another commitment",
+                PrivateSettlementFundingRootV1 {
+                    commitment: commitment(0x32),
+                    ..funding
+                },
+            ),
+        ] {
+            assert_eq!(
+                validate_private_settlement_funding_root_v1(&pool, &substituted, &existing),
+                Err(PrivateSettlementStateErrorV1::PoolInvariant),
+                "{case}"
+            );
+        }
+        let mut spent = existing.clone();
+        spent.insert(funded);
+        assert_eq!(
+            validate_private_settlement_funding_root_v1(&pool, &funding, &spent),
+            Err(PrivateSettlementStateErrorV1::ReplayConflict),
+            "a funded commitment already in the pool cannot fund a second bundle"
+        );
+    }
+
+    #[test]
     fn pool_state_and_governance_frames_keep_their_declared_owner_roots() {
         use crate::private_settlement::global_state::tests::assert_private_settlement_frame_v1;
 
@@ -1417,6 +1533,7 @@ mod tests {
             durable_availability_digest: Hash::new(b"availability"),
             verified_at_height: 10,
             delta: PrivateSettlementDeltaV1 {
+                account_batch_digest: None,
                 version: ATOMIC_PRIVATE_SETTLEMENT_VERSION_V1,
                 bundle_id: Hash::new(b"bundle"),
                 leg_ordinal: 0,

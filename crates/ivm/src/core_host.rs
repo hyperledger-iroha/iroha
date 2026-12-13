@@ -2154,30 +2154,26 @@ mod tests {
     use super::*;
     use crate::error::{VmErrorRef, VmTrap};
 
-    /// The authority account is the one this host reported as the literal
-    /// `sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV` before it was
-    /// built from its key.
-    ///
-    /// TODO(account-id cutover): the literal is in the retired layout; the
-    /// pin regenerates with the fixtures of section 9.1.
+    /// The authority key, I105 commitment and canonical Norito bytes name the same account.
     #[test]
-    fn authority_account_is_the_retired_literal_account() {
-        const RETIRED_LITERAL: &str = "sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV";
+    fn authority_account_matches_its_commitment() {
+        const AUTHORITY_I105: &str =
+            "soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ";
         let _sora = iroha_data_model::account::address::ChainDiscriminantGuard::enter(0x02F1);
         let authority = authority_account().expect("sample key parses");
         assert_eq!(
             authority,
-            AccountId::parse_encoded(RETIRED_LITERAL).expect("retired literal parses")
+            AccountId::parse_encoded(AUTHORITY_I105).expect("authority literal parses")
         );
         assert_eq!(
             authority
                 .to_i105_for_discriminant(0x02F1)
                 .expect("SORA literal"),
-            RETIRED_LITERAL
+            AUTHORITY_I105
         );
         assert_eq!(
             encode_canonical_norito(&authority).expect("encode"),
-            encode_canonical_norito(&AccountId::parse_encoded(RETIRED_LITERAL).unwrap())
+            encode_canonical_norito(&AccountId::parse_encoded(AUTHORITY_I105).unwrap())
                 .expect("encode")
         );
     }
@@ -5049,10 +5045,11 @@ mod tests {
     fn fastpq_batch_validates_transfer_entries() {
         let mut host = CoreHost::new();
         let mut vm = IVM::new(1_000);
-        let from_account = "sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV";
+        let from_account =
+            "soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ";
         let from = make_pointer_tlv(PointerType::AccountId, from_account.as_bytes());
         vm.memory.preload_input(0, &from).expect("preload from");
-        let to_account = "sorauﾛ1NfｷgﾉﾓﾉBｦKﾌﾘﾒoﾇﾂﾛrG81ﾋjWﾎﾕVncwﾌSｱ3pﾘﾋﾉhUS9Q76";
+        let to_account = "soraQﾌaHｲﾇｷﾀZQMｻDA6aﾔｸ7ｹｾBCBwL87ﾂﾋyﾙ8vDﾚAmrbXP4QﾙｻSｹｦﾗxﾅS56rVb7KCP25P";
         let to = make_pointer_tlv(PointerType::AccountId, to_account.as_bytes());
         vm.memory
             .preload_input(from.len() as u64 + 8, &to)

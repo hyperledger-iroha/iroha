@@ -929,10 +929,10 @@ def _check_cargo_workflow(
         ),
     }
     native_lane_job_digests = {
-        "privacy_swift_sdk_parse": "b3398cffdf74a72e7f44e7f01c40ea3ebe9e0e604133c5e986677fbfb4a9023a",
-        "privacy_jvm_sdk_tests": "e1965ab9b5f852bb4e3de87a26946ceec4b48530d166f3c31f1f309fadafaa8d",
-        "privacy_csharp_sdk_tests": "3208dd59975a442234fe3cb46a83669c95b2a33cb6a71c6f001c10b2602102e8",
-        "privacy_javascript_sdk_tests": "54ab7f9bc6c370545f2548577e8308ed63680640150fa3a96cbb82e310e2522a",
+        "privacy_swift_sdk_parse": "b5e612f8dbf80dcb9eece21478d5610cf89a1b8db0934e36886e2cb9b34eb47d",
+        "privacy_jvm_sdk_tests": "5e0b433dcad9d666fb49be9470669fa163de76415f61690f0b04db31fa9ca6da",
+        "privacy_csharp_sdk_tests": "eaf9c466468c58e4e67aeac1d60b0ecc479186fbb2f2594ee9b0b577e3bddd3d",
+        "privacy_javascript_sdk_tests": "a68d1c6b0e3dbfd6e0ac08a56d0e411465753baf90116a2b96ee72668c0b98ca",
     }
 
     require(
@@ -1207,10 +1207,10 @@ def _check_cargo_workflow(
     # complete job digests above. They do not open a general Cargo-policy lane.
     canonical_graph_steps = {
         "privacy_javascript_sdk_tests": ("Authenticate canonical privacy graph snapshot",),
-        "privacy_csharp_sdk_tests": ("Authenticate exact ABI33 C# privacy input",),
+        "privacy_csharp_sdk_tests": ("Authenticate exact-ABI C# privacy input",),
         "privacy_swift_sdk_parse": (
             "Authenticate canonical privacy graph snapshot",
-            "Revalidate frozen Swift inputs and ABI33 artifacts",
+            "Revalidate frozen Swift inputs and native ABI artifacts",
         ),
     }
     for job_name, step_names in canonical_graph_steps.items():
@@ -1414,23 +1414,23 @@ def _check_jvm_native_prerequisites(gate: str, errors: list[str]) -> None:
             '\n'
         ),
         (
-            '"${PYTHON_BIN}" -I -S "${ABI33_CHECKER}" record \\\n'
+            '"${PYTHON_BIN}" -I -S "${ABI_CHECKER}" record \\\n'
             '  --artifact "${NATIVE_LIBRARY}" \\\n'
             '  --manifest "${NATIVE_MANIFEST}" \\\n'
             '  --source-root "${ROOT_DIR}" \\\n'
             '  --sdk c-jni \\\n'
             '  --target "${HOST_TRIPLE}"\n'
-            '"${PYTHON_BIN}" -I -S "${ABI33_CHECKER}" verify \\\n'
+            '"${PYTHON_BIN}" -I -S "${ABI_CHECKER}" verify \\\n'
             '  --artifact "${NATIVE_LIBRARY}" \\\n'
             '  --manifest "${NATIVE_MANIFEST}" \\\n'
             '  --source-root "${ROOT_DIR}"\n'
-            '"${PYTHON_BIN}" -I -S "${ABI33_CHECKER}" record \\\n'
+            '"${PYTHON_BIN}" -I -S "${ABI_CHECKER}" record \\\n'
             '  --artifact "${NATIVE_LIBRARY}" \\\n'
             '  --manifest "${CSHARP_NATIVE_MANIFEST}" \\\n'
             '  --source-root "${ROOT_DIR}" \\\n'
             '  --sdk csharp \\\n'
             '  --target "${HOST_TRIPLE}"\n'
-            '"${PYTHON_BIN}" -I -S "${ABI33_CHECKER}" verify \\\n'
+            '"${PYTHON_BIN}" -I -S "${ABI_CHECKER}" verify \\\n'
             '  --artifact "${NATIVE_LIBRARY}" \\\n'
             '  --manifest "${CSHARP_NATIVE_MANIFEST}" \\\n'
             '  --source-root "${ROOT_DIR}"\n'
@@ -1837,45 +1837,45 @@ def check(overrides: dict[str, str] | None = None) -> None:
 
     require(
         re.search(
-            r"PRIVACY_REQUIRED_BRIDGE_ABI_VERSION\s*=\s*33\s*;",
+            r"PRIVACY_REQUIRED_BRIDGE_ABI_VERSION\s*=\s*34\s*;",
             js_crypto,
         )
         is not None
         and "abiVersion === PRIVACY_REQUIRED_BRIDGE_ABI_VERSION" in js_crypto
         and "abiVersion >= PRIVACY_REQUIRED_BRIDGE_ABI_VERSION" not in js_crypto,
-        "JavaScript privacy bridge must require exact first-release ABI 33",
+        "JavaScript privacy bridge must require exact first-release ABI 34",
         errors,
     )
     require(
-        literal_assignment(py_crypto, "PRIVACY_REQUIRED_BRIDGE_ABI_VERSION") == 33
+        literal_assignment(py_crypto, "PRIVACY_REQUIRED_BRIDGE_ABI_VERSION") == 34
         and "version == PRIVACY_REQUIRED_BRIDGE_ABI_VERSION" in py_crypto
         and "version >= PRIVACY_REQUIRED_BRIDGE_ABI_VERSION" not in py_crypto,
-        "Python privacy bridge must require exact first-release ABI 33",
+        "Python privacy bridge must require exact first-release ABI 34",
         errors,
     )
     require(
         "fn privacy_bridge_abi_version_py() -> u32" in py_native
         and "PRIVACY_BRIDGE_ABI_VERSION_V1" in py_native,
-        "Python native privacy bridge must report first-release bridge ABI 33",
+        "Python native privacy bridge must report first-release bridge ABI 34",
         errors,
     )
     for relative, marker in (
         (
             "kotlin/core-jvm/src/main/java/org/hyperledger/iroha/sdk/privacy/PrivacyNativeBridge.kt",
-            "REQUIRED_BRIDGE_ABI_VERSION: Int = 33",
+            "REQUIRED_BRIDGE_ABI_VERSION: Int = 34",
         ),
         (
             "IrohaSwift/Sources/IrohaSwift/PrivacyNativeBridge.swift",
-            "requiredBridgeABIVersion: UInt32 = 33",
+            "requiredBridgeABIVersion: UInt32 = 34",
         ),
         (
             "csharp/src/Hyperledger.Iroha.Sdk/Privacy/PrivacyNative.cs",
-            "RequiredBridgeAbiVersion = 33",
+            "RequiredBridgeAbiVersion = 34",
         ),
     ):
         require(
             marker in read(relative, overrides),
-            f"{relative} must require exact first-release bridge ABI 33",
+            f"{relative} must require exact first-release bridge ABI 34",
             errors,
         )
 
@@ -2178,7 +2178,7 @@ def check(overrides: dict[str, str] | None = None) -> None:
     require(
         "loadedBridgeAbiVersion == PrivacyNativeBridge.requiredBridgeABIVersion"
         in swift_native_bridge,
-        "Swift privacy availability must require exact first-release ABI 33",
+        "Swift privacy availability must require exact first-release ABI 34",
         errors,
     )
 
@@ -2946,14 +2946,14 @@ if mode:
     elif mode == "--negative-control-js-privacy-abi-drift":
         path = "javascript/iroha_js/src/crypto.js"
         overrides[path] = read(path, {}).replace(
-            "PRIVACY_REQUIRED_BRIDGE_ABI_VERSION = 33",
+            "PRIVACY_REQUIRED_BRIDGE_ABI_VERSION = 34",
             "PRIVACY_REQUIRED_BRIDGE_ABI_VERSION = 22",
             1,
         )
     elif mode == "--negative-control-python-privacy-abi-drift":
         path = "python/iroha_python/src/iroha_python/crypto.py"
         overrides[path] = read(path, {}).replace(
-            "PRIVACY_REQUIRED_BRIDGE_ABI_VERSION: Final[int] = 33",
+            "PRIVACY_REQUIRED_BRIDGE_ABI_VERSION: Final[int] = 34",
             "PRIVACY_REQUIRED_BRIDGE_ABI_VERSION: Final[int] = 22",
             1,
         )

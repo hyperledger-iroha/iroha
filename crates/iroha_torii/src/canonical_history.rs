@@ -144,6 +144,8 @@ pub fn permanent_refusal(
         DecodeResourceError::ArchiveLengthExceeded { length, limit } => {
             Some(("archive bytes", length, limit))
         }
+        // A process ceiling is independent of the caller's request budget.
+        DecodeResourceError::ConfiguredArchiveLimit(_) => None,
         // A retry can start from authenticated checkpoints recorded by this or another
         // attempt, so cumulative ancestry work does not prove the query can never fit.
         DecodeResourceError::TotalAllocationExceeded { .. }

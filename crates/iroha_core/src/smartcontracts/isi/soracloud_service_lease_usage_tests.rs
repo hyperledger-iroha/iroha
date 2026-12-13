@@ -36,6 +36,7 @@ pub(super) fn prepare_service_lease_usage() -> Result<ServiceLeaseUsageFixture, 
     soracloud_transaction!(state, block_header, state_block, stx);
     Register::account(Account::new(BOB_ID.clone()))
         .execute(&SAMPLE_GENESIS_ACCOUNT_ID, &mut stx)?;
+    record_signer(&mut stx, &iroha_test_samples::BOB_KEYPAIR);
     insert_active_public_lane_validator(&mut stx, BOB_ID.clone(), 500);
     isi::DeploySoracloudService {
         bundle: bundle.clone(),

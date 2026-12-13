@@ -1,14 +1,13 @@
 //! Account ID commitment vectors (`fixtures/account/id_commitment_vectors.json`,
-//! `specs/account_id_commitment.md` section 10) against the additive commitment
-//! module, the witness views, and today's account IDs, which these APIs must
-//! leave unchanged until the cutover.
+//! `specs/account_id_commitment.md` section 10) against the commitment module,
+//! the witness views and the account IDs, which are the commitments.
+
+#[path = "account_id_commitment_vectors/frames.rs"]
+mod frames;
 
 use std::{path::Path, str::FromStr};
 
-use iroha_crypto::{
-    Algorithm, Hash, HashOf, KeyPair, PublicKey, Signature, SignatureOf,
-    derive_non_signing_ed25519_public_key,
-};
+use iroha_crypto::{Algorithm, Hash, HashOf, KeyPair, PublicKey, SignatureOf};
 use iroha_data_model::{
     NetworkId,
     account::{
@@ -16,7 +15,7 @@ use iroha_data_model::{
         AccountController, AccountId, AccountIdBytes, AccountIdBytesError, AccountIdParseError,
         AuthorityWitness, AuthorityWitnessMember, AuthorityWitnessPolicy, CommitmentInputError,
         CommitmentMember, MultisigMember, MultisigPolicy, WitnessStructureError, commitment,
-        curve::CurveId,
+        curve::CurveId, protocol_domains,
     },
     block::BlockHeader,
     bond::bond_vault_account_id,
@@ -232,6 +231,28 @@ fn positive_vectors() {
             AccountIdBytes::from_i105_for_discriminant(sora, SORA),
             Ok(id)
         );
+        // The account ID is the commitment: its literal, address and bytes.
+        let account = AccountId::from_id_bytes(id);
+        assert_eq!(account.to_i105_for_discriminant(SORA).unwrap(), sora);
+        assert_eq!(
+            account.to_i105_for_discriminant(TEST).unwrap(),
+            text(i105, "test")
+        );
+        assert_eq!(
+            AccountAddress::from_i105_for_discriminant(sora, Some(SORA))
+                .unwrap()
+                .to_account_id()
+                .unwrap(),
+            account
+        );
+        assert_eq!(
+            AccountAddress::from_canonical_bytes(id.as_bytes())
+                .unwrap()
+                .to_account_id()
+                .unwrap(),
+            account
+        );
+        assert_eq!(account.class(), expected_class, "{case_id}");
 
         // The digest is taken over the preimage the fixture shows.
         let preimage = hex_bytes(entry, "preimage_hex");
@@ -279,15 +300,19 @@ fn single_key_vector(entry: &Value, id: AccountIdBytes, preimage: &[u8]) {
     assert_eq!(witness.class(), AccountClass::SingleKey);
     assert_eq!(witness.commitment_id_bytes(), Ok(id), "{case_id}");
 
-    // Today's identifier: the accessors agree with the vector, and the
-    // controller's commitment is the vector ID.
+    // The account ID is the vector ID, from the key and from the controller.
     let controller = controller_of(entry);
     assert_eq!(controller.commitment_id_bytes(), Ok(id), "{case_id}");
-    let account = controller.account_id();
+    let account = controller
+        .account_id()
+        .expect("a vector controller has live keys");
+    assert_eq!(*account.id_bytes(), id, "{case_id}");
     assert_eq!(
         account,
         AccountId::new(controller.single_signatory().unwrap().clone())
     );
+    let key = controller.single_signatory().unwrap();
+    assert_eq!(account.bind_signer_key(key), Ok(key));
     assert_eq!(account.class(), AccountClass::SingleKey);
     assert_eq!(account.curve_id(), Some(curve));
     assert_eq!(account.single_key_algorithm(), Ok(algorithm));
@@ -338,8 +363,12 @@ fn multisig_vector(entry: &Value, id: AccountIdBytes, preimage: &[u8]) {
     let expected: Vec<Vec<u8>> = owned.iter().map(|member| member.key().to_vec()).collect();
     assert_eq!(order, expected, "{case_id}: canonical member order");
     assert_eq!(controller.commitment_id_bytes(), Ok(id), "{case_id}");
-    let account = controller.account_id();
+    let account = controller
+        .account_id()
+        .expect("a vector controller has live keys");
+    assert_eq!(*account.id_bytes(), id, "{case_id}");
     assert_eq!(account, AccountId::new_multisig(policy.clone()));
+    assert_eq!(account.bind_signer_policy(Some(policy)), Ok(Some(policy)));
     assert_eq!(account.class(), AccountClass::Multisig);
     assert_eq!(account.curve_id(), None);
     assert_eq!(
@@ -457,24 +486,29 @@ fn admission_witness(root: &Value, witness: &Value) -> AuthorityWitness {
     AuthorityWitness::single(algorithm(witness), hex_bytes(witness, "public_key_hex"))
 }
 
-/// A W2b vector's transaction: today's ID of its authority with the witness
-/// of its controller, a primary signature by an unrelated key, and the
-/// multisig bundle the vector names (its one entry names member 0).
-fn w2b_transaction(root: &Value, admission: &Value) -> SignedTransaction {
-    let authority =
-        controller_of(case(root, "positive", text(admission, "authority"))).account_id();
+/// An admission vector's transaction: its authority, its witness and the
+/// multisig bundle it names (one entry naming member 0), with a primary
+/// signature by an unrelated key.
+///
+/// Every builder refuses a witness that does not bind and a bundle of the
+/// wrong shape, so the transaction is made the way a forged one arrives: in
+/// its JSON form, whose authority and witness are replaced. `Err` when the
+/// JSON decoder already refuses the witness.
+fn admission_transaction(
+    authority: AccountIdBytes,
+    witness: &AuthorityWitness,
+    bundle: &str,
+) -> Result<SignedTransaction, norito::json::Error> {
     let unrelated = KeyPair::try_random().expect("random key");
-    let builder = TransactionBuilder::new(
+    let mut transaction = TransactionBuilder::new(
         test_network(),
-        authority,
+        AccountId::new(unrelated.public_key().clone()),
         FeePaymentIntent::authority(Vec::new(), None),
-    );
-    let signature = Signature::try_new(unrelated.private_key(), &builder.payload_hash_bytes())
-        .expect("signature");
-    let mut transaction = builder.build_with_signature(signature);
-    match text(admission, "multisig_signatures") {
+    )
+    .sign(unrelated.private_key());
+    match bundle {
         "absent" => {}
-        "one_entry" => {
+        "one_entry" | "present" => {
             let entry = MultisigSignature::new(
                 0,
                 SignatureOf::from_signature(transaction.signature().payload().clone()),
@@ -483,22 +517,31 @@ fn w2b_transaction(root: &Value, admission: &Value) -> SignedTransaction {
         }
         other => panic!("unknown multisig_signatures {other}"),
     }
-    transaction
+    let mut value = norito::json::to_value(&transaction).expect("transaction JSON");
+    let object = value.as_object_mut().expect("transaction JSON object");
+    object.insert(
+        "authority_witness".to_owned(),
+        norito::json::to_value(witness).expect("witness JSON"),
+    );
+    object
+        .get_mut("payload")
+        .and_then(Value::as_object_mut)
+        .expect("payload JSON object")
+        .insert(
+            "authority".to_owned(),
+            norito::json::to_value(&AccountId::from_id_bytes(authority)).expect("ID JSON"),
+        );
+    norito::json::from_value(value)
 }
 
-/// The binding steps of section 5.3: W1 (class), W3 (witness shape, here its
-/// commitment) and W4 (binding) without a transaction, and W2b (the bundle
-/// shape) on today's transaction, whose verifier names the vector's error.
+/// The binding steps of section 5.3, each twice: W1 (class), W2 (witness
+/// class), W3 (witness shape, here its commitment) and W4 (binding) on the
+/// values alone, and every step, W2b (the bundle shape) included, on a
+/// transaction whose verifier names the vector's error. The primary
+/// signature is by an unrelated key: every step precedes signature checks.
 ///
-/// TODO(account-id cutover): the other `expected_error` values
-/// (`MalformedAuthorityWitness`, `ProtocolAuthority`,
-/// `AuthorityWitnessMismatch`) are raised by
-/// `SignedTransaction::verify_signature`, but their vectors' authorities are
-/// commitment IDs, which no transaction authority is until the flip; then
-/// they are asserted on a transaction here as W2b is. The N18
-/// `paths` other than the ordinary one (`single_ed25519_fast_path`,
-/// `batch_ed25519_precheck`) are `iroha_core` admission paths; that package
-/// asserts them, and steps A and S, from these vectors.
+/// Core's `every_signature_path_rejects_multisig_bundle_on_single_authority`
+/// exercises N18 on both Ed25519 optimizations as well as ordinary admission.
 #[test]
 fn admission_vectors_refuse_their_witness_binding() {
     let root = vectors();
@@ -530,19 +573,24 @@ fn admission_vectors_refuse_their_witness_binding() {
                 assert_eq!(witness.class(), authority.class(), "{case_id}");
                 assert_ne!(witness.commitment_id_bytes(), Ok(authority), "{case_id}");
             }
-            // The bundle shape is checked before any signature: the primary
-            // signature here is by an unrelated key.
-            "W2b" => {
-                let error = w2b_transaction(&root, admission)
-                    .verify_signature()
-                    .expect_err(case_id);
+            "W2b" => {}
+            other => panic!("{case_id}: unknown step {other}"),
+        }
+        match admission_transaction(authority, &witness, text(admission, "multisig_signatures")) {
+            Ok(transaction) => {
+                let error = transaction.verify_signature().expect_err(case_id);
+                let name = format!("{error:?}");
                 assert_eq!(
-                    format!("{error:?}"),
-                    text(admission, "expected_error"),
-                    "{case_id}"
+                    name.split('(').next(),
+                    Some(text(admission, "expected_error")),
+                    "{case_id}: {name}"
                 );
             }
-            other => panic!("{case_id}: unknown step {other}"),
+            Err(error) => assert_eq!(
+                text(admission, "expected_step"),
+                "W3",
+                "{case_id}: only a malformed witness may fail to decode: {error}"
+            ),
         }
     }
 }
@@ -551,8 +599,8 @@ fn admission_vectors_refuse_their_witness_binding() {
 /// of every witness the vectors carry: each positive vector's controller and
 /// each admission vector's witness. Computed outside the Rust codec, from the
 /// fixture and the `norito.md` record rules that `witness_record` below also
-/// follows. TODO(account-id cutover): the regenerated fixture
-/// carries these frames itself (section 11 item 10).
+/// follows. These independent pins supplement the full Rust frames in
+/// `address_vectors.json`, including the malformed admission witnesses.
 const WITNESS_PAYLOAD_PINS: [(&str, usize, &str); 17] = [
     (
         "V1",
@@ -793,23 +841,33 @@ fn vector_controllers_have_the_witness_json_form() {
 
 #[test]
 fn retired_literals_report_their_normalization_version() {
-    let retired = read_fixture("address_vectors.json");
-    let positives = list(field(&retired, "cases"), "positive");
-    assert!(!positives.is_empty());
+    let retired = read_fixture("rekey_vectors.json");
+    let positives = list(&retired, "positive");
+    assert_eq!(positives.len(), 30);
     for entry in positives {
-        let i105 = field(field(entry, "encodings"), "i105");
-        let literal = text(i105, "string");
-        let prefix = u16::try_from(number(i105, "prefix")).unwrap();
+        let literal = text(field(entry, "retired_i105"), "sora");
+        let prefix = SORA;
         let error = AccountIdBytes::from_i105_for_discriminant(literal, prefix)
             .expect_err(text(entry, "case_id"));
         assert_eq!(error, AccountIdBytesError::InvalidNormVersion(1));
         assert_eq!(error.code(), "ERR_INVALID_NORM_VERSION");
-        let canonical = text(field(entry, "encodings"), "canonical_hex");
-        let bytes = hex::decode(canonical.trim_start_matches("0x")).unwrap();
+        let bytes = hex_bytes(entry, "retired_id_hex");
         assert_eq!(
             AccountIdBytes::parse(&bytes),
             Err(AccountIdBytesError::InvalidNormVersion(1))
         );
+        // The public types refuse the retired forms with the same cause.
+        assert!(matches!(
+            AccountAddress::from_canonical_bytes(&bytes),
+            Err(AccountAddressError::InvalidNormVersion(1))
+        ));
+        assert!(matches!(
+            AccountAddress::from_i105_for_discriminant(literal, Some(prefix)),
+            Err(AccountAddressError::InvalidNormVersion(1))
+        ));
+        assert!(AccountId::parse_encoded(literal).is_err());
+        let payload = norito::codec::Encode::encode(&bytes);
+        assert!(norito::codec::decode_exact_from_slice::<AccountId>(&payload).is_err());
     }
 }
 
@@ -820,14 +878,8 @@ fn retired_literals_report_their_normalization_version() {
 /// they move to that decoder at the cutover.
 #[test]
 fn numeric_sentinel_with_a_leading_zero_keeps_its_public_result() {
-    let retired = read_fixture("address_vectors.json");
-    let literal = text(
-        field(
-            field(&list(field(&retired, "cases"), "positive")[0], "encodings"),
-            "i105",
-        ),
-        "string",
-    );
+    let root = vectors();
+    let literal = text(field(case(&root, "positive", "V1"), "i105"), "sora");
     let respelled = literal.replacen("sora", "n0753", 1);
     assert!(matches!(
         AccountAddress::parse_encoded(&respelled, None),
@@ -838,37 +890,43 @@ fn numeric_sentinel_with_a_leading_zero_keeps_its_public_result() {
         Err(AccountIdParseError::InvalidFormat)
     ));
 
-    let root = vectors();
-    let v1 = text(field(case(&root, "positive", "V1"), "i105"), "sora");
     assert_eq!(
-        AccountIdBytes::from_i105(&v1.replacen("sora", "n0753", 1)),
+        AccountIdBytes::from_i105(&respelled),
         Err(AccountIdBytesError::MissingI105Sentinel)
     );
 }
 
-/// The registry move leaves the protocol accounts of this crate unchanged: the
-/// bond vault and the SCCP route escrow are still
-/// `AccountId::new(derive_non_signing_ed25519_public_key(..))` over the literal
-/// domain strings and the same fields (`isi/settlement.rs` pins the FX
-/// corridor escrow the same way).
+/// The protocol accounts of this crate are protocol-class commitments of their
+/// registered domains and fields (section 3); the non-signing Ed25519
+/// derivation is retired.
 #[test]
-fn protocol_accounts_keep_their_ids() {
+fn protocol_accounts_are_protocol_commitments() {
     let asset = sccp_taira_xor_asset_definition_id();
     let aid_bytes = asset.aid_bytes();
     assert_eq!(
-        bond_vault_account_id(&asset),
-        AccountId::new(derive_non_signing_ed25519_public_key(
-            b"iroha:bond:vault:v1",
-            &[aid_bytes.as_slice()],
-        ))
+        protocol_domains::BOND_VAULT.as_bytes(),
+        b"iroha:bond:vault:v1"
     );
+    let vault = bond_vault_account_id(&asset);
+    assert_eq!(
+        vault,
+        AccountId::protocol(protocol_domains::BOND_VAULT, &[aid_bytes.as_slice()])
+    );
+    assert_eq!(vault.class(), AccountClass::Protocol);
 
     let network = test_network();
     assert_eq!(
-        sccp_route_escrow_account_id_v1(&network, "taira_eth_xor", "xor"),
-        AccountId::new(derive_non_signing_ed25519_public_key(
-            b"iroha:sccp:v1:route-escrow",
-            &[network.as_bytes(), b"taira_eth_xor", b"xor"],
-        ))
+        protocol_domains::SCCP_ROUTE_ESCROW.as_bytes(),
+        b"iroha:sccp:v1:route-escrow"
     );
+    let escrow = sccp_route_escrow_account_id_v1(&network, "taira_eth_xor", "xor");
+    assert_eq!(
+        escrow,
+        AccountId::protocol(
+            protocol_domains::SCCP_ROUTE_ESCROW,
+            &[network.as_bytes(), b"taira_eth_xor", b"xor"],
+        )
+    );
+    assert_eq!(escrow.class(), AccountClass::Protocol);
+    assert_ne!(vault, escrow);
 }

@@ -229,7 +229,7 @@ class ExplicitChainContextTest {
 
         assertTrue(
             NativeSignerBridge.isNativeAvailable(),
-            "connect_norito_bridge ABI 33 is required",
+            "connect_norito_bridge ABI 34 is required",
         )
         val (privateKey, publicKey) = NativeSignerBridge.keypairFromSeed(
             SigningAlgorithm.ED25519,
@@ -264,7 +264,7 @@ class ExplicitChainContextTest {
     )
 
     private fun signed(payload: ByteArray, schemaName: String): SignedTransaction =
-        SignedTransaction(payload, ByteArray(64) { 0x55.toByte() }, ByteArray(0), schemaName)
+        SignedTransaction(payload, ByteArray(64) { 0x55.toByte() }, TestEd25519Keys.witness(0x46), schemaName)
 
     private fun swapMetadataEntries(canonicalPayload: ByteArray): ByteArray {
         val fields = decodeSizedFields(canonicalPayload, 9)

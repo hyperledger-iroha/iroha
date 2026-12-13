@@ -7,7 +7,7 @@ import java.util.Map;
 /** First-release compatibility values required before submitting a transaction to Torii. */
 public final class ToriiTransactionCompatibility {
   /** Current data-model version encoded by this SDK. */
-  public static final int EXPECTED_DATA_MODEL_VERSION = 4;
+  public static final int EXPECTED_DATA_MODEL_VERSION = 5;
 
   /** Current {@code SignedTransaction} Norito schema hash encoded by this SDK. */
   public static final String EXPECTED_SIGNED_TRANSACTION_SCHEMA_HASH_HEX =

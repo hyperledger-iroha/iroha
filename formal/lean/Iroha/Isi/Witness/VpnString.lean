@@ -243,7 +243,7 @@ def fund' (c : Full.Codec) (ctx : Context) (a : AccountId) (q : Quote) : Prog Ta
   expectNone (w.fam.localTables.bySlot q.slot) .policy
   let tx ← expect ctx.txHash .notFound
   let dst := ctx.crypto.custody q.network q.lease q.asset
-  loc (custodyAccount ctx dst)
+  loc (custodyAccount dst)
   batch c ctx .funding q.lease a [⟨a,dst,q.asset,q.tariff.fee⟩]
   publish' ctx.crypto (openRecord q dst tx ctx.now)
 

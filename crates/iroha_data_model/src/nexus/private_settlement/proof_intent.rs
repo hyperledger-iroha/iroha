@@ -58,14 +58,21 @@ impl PrivateSettlementProofIntentV1 {
 
     /// Construct the public pre-proof intent from actual caller terms, deriving both commitments.
     /// No complete manifest or placeholder artifact/hash is needed by a one-call wallet.
+    /// `sponsor_policy` is the sponsor's multisig policy, `None` for a single-key sponsor
+    /// (`specs/account_id_commitment.md` section 6.2); the bundle ID covers it. The producer
+    /// binds it to `sponsor` here (section 5.1), and
+    /// [`PrivateSettlementBundleIdMaterialV1::validate_sponsor`] also checks the carrier
+    /// signing bound.
     /// # Errors
-    /// Invalid public terms, participant shape, fee intent or canonical encoding.
+    /// [`PrivateSettlementValidationError::SponsorWitness`] for a policy that does not bind
+    /// `sponsor`; invalid public terms, participant shape, fee intent or canonical encoding.
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         network_id: NetworkId,
         authority_context_height: u64,
         expiry_height: u64,
         sponsor: AccountId,
+        sponsor_policy: Option<MultisigPolicy>,
         public_fee_intent: FeePaymentIntent,
         reimbursement_terms_commitment: Hash,
         reimbursement_leg_ordinal: u8,
@@ -78,11 +85,17 @@ impl PrivateSettlementProofIntentV1 {
             authority_context_height,
             expiry_height,
             sponsor,
+            sponsor_policy,
             fee_intent_digest,
             reimbursement_terms_commitment,
             reimbursement_leg_ordinal,
             legs,
         };
+        // No producer emits an intent whose policy does not bind its sponsor
+        // (`specs/account_id_commitment.md` section 5.1).
+        material
+            .sponsor_policy()
+            .map_err(|_| PrivateSettlementValidationError::SponsorWitness)?;
         let bundle_id = canonical_hash(BUNDLE_ID_DOMAIN_V1, &material)
             .map_err(|_| PrivateSettlementValidationError::CanonicalEncoding)?;
         let intent = Self {
@@ -226,6 +239,7 @@ impl PrivateSettlementProofIntentV1 {
             authority_context_height: material.authority_context_height,
             expiry_height: material.expiry_height,
             sponsor: material.sponsor,
+            sponsor_policy: material.sponsor_policy,
             public_fee_intent,
             fee_intent_digest: material.fee_intent_digest,
             reimbursement_terms_commitment: material.reimbursement_terms_commitment,

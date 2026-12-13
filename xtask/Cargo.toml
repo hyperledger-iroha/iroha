@@ -39,7 +39,7 @@ required-features = ["dev-tools"]
 
 [features]
 default = []
-dev-tools = ["iroha_torii/test-fixtures"]
+dev-tools = ["iroha_torii/test-fixtures", "soranet_pq/test-vectors"]
 dev-vote-fixture = ["dep:iroha_pasta", "dep:iroha_plonk", "dep:ff"]
 
 [dependencies]

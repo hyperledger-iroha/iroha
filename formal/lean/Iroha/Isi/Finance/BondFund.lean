@@ -4,15 +4,10 @@ import Iroha.Isi.Finance.BondMovement
 namespace Iroha.Isi.Finance.Bond
 open Iroha.Isi.Asset
 
-def controller (w : Numeric.W) (a : AccountId) : Except Err Unit := do
-  let allowed ← w.fam.admission.allowedAlgorithms
-  for entry in w.fam.admission.controllerKeys a do
-    let algorithm ← lookup entry .malformed
-    check (allowed.contains algorithm)
-
+/-- `ensure_custody_account`: the vault is a protocol account, which has no controller, so no
+controller policy is checked; a missing vault is registered. -/
 def ensureVault (a : AccountId) : Prog Numeric.State Unit := do
   let w ← view
-  let _ ← readResult (controller w a)
   if !w.ledger.account a then ledger (.account a true)
 
 def accountAfter (w : Numeric.W) (a : AccountId) :=
@@ -20,11 +15,11 @@ def accountAfter (w : Numeric.W) (a : AccountId) :=
     {w with ledger := {w.ledger with account := fun x => if x = a then true else w.ledger.account x}}
 
 theorem ensureVault_ok (a : AccountId) (w w' : Numeric.W) {u : Unit} :
-    (ensureVault a).run w = .ok (u,w') ↔ controller w a = .ok () ∧ w' = accountAfter w a := by
+    (ensureVault a).run w = .ok (u,w') ↔ w' = accountAfter w a := by
   cases u
   cases ha : w.ledger.account a <;>
-    simp only [ensureVault,accountAfter,bind_ok_iff,view_ok_iff,readResult_ok,
-      exists_and_left,exists_and_right,exists_eq_left,and_assoc]
+    simp only [ensureVault,accountAfter,bind_ok_iff,view_ok_iff,
+      exists_and_left,exists_eq_left,and_assoc]
     <;> simp [ha,LedgerEvent.apply] <;> grind
 /-- The same physical asset index serves the next recording page. -/
 def finishBook (start : Full) (n : Numeric.State) (book : State) : Full :=
@@ -42,7 +37,7 @@ def legs (s : Full) (a : AccountId) (d : AssetDefId) (i : Nat) (src : AssetKey) 
 
 def LegResult (s : Full) (a : AccountId) (d : AssetDefId) (i : Nat) (src : AssetKey) (r : Record) (f : Flow) (w v : Numeric.W) : Prop :=
   if f.due = 0 then v = w else
-    controller w r.vault = .ok () ∧ MovementResult s.book s .funding a d i src
+    MovementResult s.book s .funding a d i src
       (key r.terms.payment r.vault) f.due f.funded f.paid (accountAfter w r.vault) v
 
 theorem legs_ok (s a d i src r f w v) {u : Unit} :

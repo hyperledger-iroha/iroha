@@ -137,6 +137,8 @@ impl<W: WorldReadOnly> RoutingInputs<'_, W> {
         tx: &dyn TransactionRoutingView,
         height: u64,
     ) -> Result<Option<LaneId>, crate::execution_attempt::ExecutionDeferred> {
+        #[cfg(test)]
+        route_probe::note(tx);
         if tx.is_anonymous_ballot() {
             // A signerless ballot executes only on lane zero of the global chain, on a root
             // whose selection installs its entrypoint. Everywhere else it has no route: a
@@ -470,6 +472,107 @@ fn reuse_or_decode_root_scope(
 #[cfg(test)]
 #[path = "routing/test_support.rs"]
 pub(crate) mod test_support;
+
+/// Test-only count of [`RoutingInputs::route`] calls on this thread for watched authorities,
+/// so a test can observe that an input was never routed.
+#[cfg(test)]
+pub(crate) mod route_probe {
+    use core::cell::RefCell;
+
+    use iroha_data_model::account::AccountId;
+
+    thread_local! {
+        static WATCHED: RefCell<Vec<(AccountId, usize)>> = const { RefCell::new(Vec::new()) };
+    }
+
+    /// Count one route of `tx` for every watch of its authority.
+    pub(super) fn note(tx: &dyn crate::queue::TransactionRoutingView) {
+        let Some(authority) = tx.authority_opt() else {
+            return;
+        };
+        WATCHED.with(|watches| {
+            for (watched, routes) in watches.borrow_mut().iter_mut() {
+                if watched == authority {
+                    *routes += 1;
+                }
+            }
+        });
+    }
+
+    /// Counts the routes of one authority's inputs on this thread while it lives.
+    pub(crate) struct Watch(AccountId);
+
+    impl Watch {
+        /// Start counting the routes of `authority`'s inputs.
+        pub(crate) fn new(authority: &AccountId) -> Self {
+            WATCHED.with(|watches| watches.borrow_mut().push((authority.clone(), 0)));
+            Self(authority.clone())
+        }
+
+        /// The routes counted since [`Self::new`].
+        pub(crate) fn routes(&self) -> usize {
+            WATCHED.with(|watches| {
+                watches
+                    .borrow()
+                    .iter()
+                    .find(|(watched, _)| *watched == self.0)
+                    .map_or(0, |(_, routes)| *routes)
+            })
+        }
+    }
+
+    impl Drop for Watch {
+        fn drop(&mut self) {
+            WATCHED.with(|watches| {
+                let mut watches = watches.borrow_mut();
+                if let Some(index) = watches.iter().position(|(watched, _)| *watched == self.0) {
+                    watches.remove(index);
+                }
+            });
+        }
+    }
+
+    #[test]
+    fn a_watch_counts_only_its_own_authoritys_routes() {
+        use iroha_crypto::{Algorithm, KeyPair};
+        use iroha_data_model::{
+            isi::Log,
+            transaction::{FeePaymentIntent, TransactionBuilder},
+        };
+
+        let sign = |keys: &KeyPair| {
+            let mut builder = TransactionBuilder::new(
+                iroha_data_model::NetworkId::from_genesis_hash(
+                    iroha_crypto::HashOf::from_untyped_unchecked(iroha_crypto::Hash::prehashed(
+                        [1; iroha_crypto::Hash::LENGTH],
+                    )),
+                ),
+                AccountId::new(keys.public_key().clone()),
+                FeePaymentIntent::authority(Vec::new(), None),
+            );
+            builder.set_creation_time(core::time::Duration::from_millis(1_000));
+            builder
+                .with_instructions([Log::new(iroha_data_model::Level::INFO, "probe".into())])
+                .sign(keys.private_key())
+        };
+        let route = |keys: &KeyPair| {
+            note(&crate::tx::AcceptedTransaction::new_unchecked_entrypoint(
+                std::borrow::Cow::Owned(
+                    iroha_data_model::transaction::TransactionEntrypoint::External(sign(keys)),
+                ),
+            ));
+        };
+        let watched = KeyPair::random_with_algorithm(Algorithm::Ed25519);
+        let other = KeyPair::random_with_algorithm(Algorithm::Ed25519);
+        let watch = Watch::new(&AccountId::new(watched.public_key().clone()));
+        route(&other);
+        assert_eq!(watch.routes(), 0);
+        route(&watched);
+        assert_eq!(watch.routes(), 1);
+        drop(watch);
+        assert!(WATCHED.with(|watches| watches.borrow().is_empty()));
+    }
+}
 
 /// The default-route shard of `authority` among `count` shards: `H(authority) mod count` over
 /// the first eight digest bytes.

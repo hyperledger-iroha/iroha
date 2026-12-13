@@ -16,6 +16,8 @@ import org.hyperledger.iroha.sdk.client.ClientResponse;
 import org.hyperledger.iroha.sdk.core.model.FeePaymentIntent;
 import org.hyperledger.iroha.sdk.core.model.NetworkId;
 import org.hyperledger.iroha.sdk.crypto.IrohaHash;
+import org.hyperledger.iroha.sdk.crypto.SigningAlgorithm;
+import org.hyperledger.iroha.sdk.tx.AuthorityWitness;
 import org.hyperledger.iroha.sdk.tx.SignedTransaction;
 import org.hyperledger.iroha.sdk.tx.SignedTransactionHasher;
 import org.hyperledger.iroha.sdk.tx.norito.NoritoJavaCodecAdapter;
@@ -24,9 +26,9 @@ import org.junit.jupiter.api.Test;
 /** Java construction, signing and immutable ownership use the canonical Kotlin Nexus values. */
 final class NexusModelsJavaConsumerTest {
   private static final String ACCOUNT =
-      "sorauﾛ1PｸCｶrﾑhyﾜｴﾄhｳﾔSqP2GFGﾗヱﾐｹﾇﾏzﾍｵﾐMﾇﾖﾄksJヱRRJXVB";
+      "soraQｺ6cﾌn8ﾋjagKｼヱﾄｸEﾒﾍCaｳ4ﾕiX9dﾆhiﾗcﾏn4CxKcnP7ﾋ8ﾚｻ9ｵtｿﾅｸYﾏtK1ｼEDA664";
   private static final String DESTINATION =
-      "sorauﾛ1Prﾇuﾉﾉ4ﾒdﾛﾑｲﾄn5tﾆﾒrsR9ﾋ2Gｷ7gWeFzyﾁﾋﾁAHﾌTJQQ4L";
+      "soraQｹｷMﾏﾁhｼｲnvｵﾐ8QhZeﾆｵ9ﾖuﾅYsNﾀﾙﾋP2TdScﾚqｽｻbｻｳﾂMpyvJｶﾉqﾃxyｷｺi45PLNQ5";
   private static final String ASSET = "7EAD8EFYUx1aVKZPUU1fyKvr8dF1#" + ACCOUNT;
   private static final FeePaymentIntent FEE = FeePaymentIntent.authority(Collections.emptyList());
 
@@ -173,7 +175,7 @@ final class NexusModelsJavaConsumerTest {
     verifier.update(message, 0, message.length);
     assertTrue(verifier.verifySignature(signature));
     return SignedTransaction.builder().setEncodedPayload(draft.signable.getPayloadBytes())
-        .setSignature(signature).setPublicKey(key)
+        .setSignature(signature).setAuthorityWitness(AuthorityWitness.single(SigningAlgorithm.ED25519, key))
         .setSchemaName(new NoritoJavaCodecAdapter(AccountAddress.DEFAULT_I105_DISCRIMINANT).schemaName())
         .build();
   }

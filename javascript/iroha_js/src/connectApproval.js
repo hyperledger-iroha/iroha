@@ -32,8 +32,13 @@ export function connectSignatureTag(algorithm) {
 // SM2 public keys include a two-byte length, a distinguished ID and a SEC1 point.
 export const MAX_ACCOUNT_PUBLIC_KEY_BYTES = 2 + 8191 + 65;
 export const MAX_ACCOUNT_SIGNATURE_BYTES = Math.max(...suites.map(([, length]) => length));
+// The largest single-key authority witness, the envelope's fourth field
+// (specs/account_id_commitment.md section 5.2), with its field prefix: prefix 3,
+// variant tag 4, framed algorithm 5, key field prefix 3, key count 8, then the key.
+export const MAX_SINGLE_AUTHORITY_WITNESS_FIELD_BYTES = 3 + 4 + 5 + 3 + 8 + MAX_ACCOUNT_PUBLIC_KEY_BYTES;
 // The unpacked Norito vector has an eight-byte field length for each signature byte.
-export const MAX_SIGNED_ENVELOPE_OVERHEAD = MAX_ACCOUNT_SIGNATURE_BYTES * 9 + 128;
+export const MAX_SIGNED_ENVELOPE_OVERHEAD =
+  MAX_ACCOUNT_SIGNATURE_BYTES * 9 + 128 + MAX_SINGLE_AUTHORITY_WITNESS_FIELD_BYTES;
 
 export function connectSignatureLength(algorithm) {
   return suites.find(suite => suite[0] === algorithm)?.[1];

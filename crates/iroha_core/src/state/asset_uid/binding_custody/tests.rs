@@ -46,15 +46,13 @@ fn sccp_binding_graph_capacity_preserves_original_refusal_before_uid_escape() {
         .iter()
         .map(std::alloc::Layout::size)
         .sum::<usize>();
-    let key = account
-        .try_signatory()
-        .unwrap()
-        .retained_allocation_layout();
-    // Both physical controls fit. Only the subsequent real account key is refused.
+    // The binding's account is a 50-byte ID that retains no allocation, so
+    // the decoder's two counter controls, admitted together, are the binding's
+    // only charge to the original pool. One byte short of them refuses.
     let held = budget
-        .try_reserve_bytes(budget.limit_bytes() - baseline - controls)
+        .try_reserve_bytes(budget.limit_bytes() - baseline - controls + 1)
         .unwrap();
-    let expected = budget.try_reserve_bytes(controls + key.size()).unwrap_err();
+    let expected = budget.try_reserve_bytes(controls).unwrap_err();
     let iroha_allocation::AllocationRefusal::Capacity {
         release: expected_release,
         ..
@@ -62,14 +60,14 @@ fn sccp_binding_graph_capacity_preserves_original_refusal_before_uid_escape() {
     else {
         unreachable!()
     };
-    let result = member_policy_with_owner(&*tx.world, &definition, &account, Some(&tx.world));
+    let result = binding_uid_with_owner(&*tx.world, &definition, &account, Some(&tx.world));
     assert!(
         result.is_err(),
-        "HC975 transaction binding must refuse its actual account graph on the original pool before returning the UID"
+        "HC975 transaction binding must refuse its decoder controls on the original pool before returning the UID"
     );
     let reason = tx
         .borrow_execution_deferral()
-        .expect("real graph refusal defers original transaction");
+        .expect("control refusal defers original transaction");
     let Some(iroha_allocation::AllocationRefusal::Capacity {
         requested_bytes,
         reserved_bytes,
@@ -77,14 +75,13 @@ fn sccp_binding_graph_capacity_preserves_original_refusal_before_uid_escape() {
         release,
     }) = reason.allocation_refusal()
     else {
-        panic!("original graph capacity refusal was replaced")
+        panic!("original control capacity refusal was replaced")
     };
     assert_eq!(
-        *requested_bytes,
-        key.size(),
-        "the leaf key, not either counter control, must be refused"
+        *requested_bytes, controls,
+        "both counter controls are requested together"
     );
-    assert_eq!(*reserved_bytes, budget.limit_bytes());
+    assert_eq!(*reserved_bytes, budget.limit_bytes() - controls + 1);
     assert_eq!(*limit_bytes, budget.limit_bytes());
     assert_eq!(
         release, &expected_release,
@@ -164,41 +161,4 @@ fn transaction_and_readonly_binding_share_canonical_key_rejection_order() {
         );
         assert!(!tx.is_execution_deferred());
     }
-}
-
-#[test]
-fn actual_binding_key_allocator_refusal_preserves_original_physical_cause() {
-    let value = AssetUidBindingV1 {
-        asset_definition_id: iroha_data_model::sccp::escrow::sccp_taira_xor_asset_definition_id(),
-        account_id: authority(1),
-        uid: [7; 32],
-    };
-    let bytes = encode(&value).unwrap();
-    let pool = iroha_allocation::AllocationBudget::new(1 << 20);
-    let layout = value
-        .account_id
-        .try_signatory()
-        .unwrap()
-        .retained_allocation_layout();
-    let (result, refused) =
-        crate::test_allocations::refuse_layout_occurrence_during(layout, 0, || {
-            decode_asset_uid_binding_with_owned_controls(
-                &bytes,
-                norito::canonical_decode_limits(bytes.len()),
-                &pool,
-            )
-        });
-    assert!(refused);
-    let error = match result {
-        Err(error) => error,
-        Ok(_) => panic!("actual binding key must refuse"),
-    };
-    let ExecutionAttemptError::Deferred(reason) = decode_attempt(error) else {
-        panic!("actual graph refusal cannot reject the binding")
-    };
-    assert!(reason.allocation_refusal().is_none());
-    assert!(reason.decode_refusal().is_none());
-    assert!(matches!(reason.allocator_refusal().unwrap().buffer_error(),
-        Some(iroha_allocation::ChargedBufferError::Allocator { requested_bytes }) if *requested_bytes == layout.size()));
-    assert_eq!(pool.reserved_bytes(), 0);
 }

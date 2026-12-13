@@ -267,6 +267,8 @@ impl JsPrivateSettlementTicket {
                 retransmit_identical_bytes,
                 retry_rejected_step,
             },
+            // The JavaScript surface does not set the Prepare audit wait's own interval.
+            prepare_audit_poll_interval: None,
             max_finality_proof_reads: u16::try_from(max_finality_proof_reads)
                 .map_err(|_| invalid())?,
         };

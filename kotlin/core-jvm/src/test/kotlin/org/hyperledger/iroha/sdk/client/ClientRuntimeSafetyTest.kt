@@ -11,6 +11,7 @@ import org.hyperledger.iroha.sdk.telemetry.CrashTelemetryHandler
 import org.hyperledger.iroha.sdk.telemetry.TelemetryOptions
 import org.hyperledger.iroha.sdk.telemetry.TelemetryRecord
 import org.hyperledger.iroha.sdk.telemetry.TelemetrySink
+import org.hyperledger.iroha.sdk.testing.TestEd25519Keys
 import org.hyperledger.iroha.sdk.testing.TestNetworkIds
 import kotlin.test.Test
 import kotlin.test.assertEquals
@@ -84,18 +85,18 @@ class ClientRuntimeSafetyTest {
         val uri = URI("https://torii.example/v1/domains/query")
         val networkId = TestNetworkIds.canonical()
 
-        val fixed = ToriiCanonicalRequestAuth("alice@wonderland", signer, 1_700_000_000_000L, "nonce-1")
+        val fixed = ToriiCanonicalRequestAuth("alice@wonderland", signer, 1_700_000_000_000L, "nonce-1", TestEd25519Keys.rawPublicKey(keys.public))
         assertTrue(fixed.hasExplicitFreshness)
         assertEquals("nonce-1", fixed.headers(networkId, "POST", uri, ByteArray(0))[CanonicalRequestSigner.HEADER_NONCE])
         assertFailsWith<IllegalStateException> { fixed.headers(networkId, "POST", uri, ByteArray(0)) }
 
-        val fresh = ToriiCanonicalRequestAuth("alice@wonderland", signer)
+        val fresh = ToriiCanonicalRequestAuth("alice@wonderland", signer, TestEd25519Keys.rawPublicKey(keys.public))
         val first = fresh.headers(networkId, "POST", uri, ByteArray(0))
         val second = fresh.headers(networkId, "POST", uri, ByteArray(0))
         assertNotEquals(first[CanonicalRequestSigner.HEADER_NONCE], second[CanonicalRequestSigner.HEADER_NONCE])
 
-        assertFailsWith<IllegalArgumentException> { ToriiCanonicalRequestAuth("alice@wonderland", signer, 1L, null) }
-        assertFailsWith<IllegalArgumentException> { ToriiCanonicalRequestAuth("alice@wonderland", signer, -1L, "n") }
+        assertFailsWith<IllegalArgumentException> { ToriiCanonicalRequestAuth("alice@wonderland", signer, 1L, null, TestEd25519Keys.rawPublicKey(keys.public)) }
+        assertFailsWith<IllegalArgumentException> { ToriiCanonicalRequestAuth("alice@wonderland", signer, -1L, "n", TestEd25519Keys.rawPublicKey(keys.public)) }
     }
 
     @Test

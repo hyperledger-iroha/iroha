@@ -1532,13 +1532,20 @@ def _spec_origin(spec: importlib.machinery.ModuleSpec, label: str) -> Path:
     return canonical
 
 
-def _capture_dependency_tree(package_root: Path, module_name: str) -> tuple[str, ...]:
-    """Seal every importable source and reject bytecode/native loader aliases."""
+def _capture_dependency_tree(
+    package_root: Path, module_name: str, *, directories: set[Path] | None = None
+) -> tuple[str, ...]:
+    """Seal sources and optionally collect importer paths from this same walk."""
 
     state: list[str] = []
     pending = [package_root]
     while pending:
         directory = pending.pop()
+        _canonical_directory(directory, f"authenticated {module_name} source directory")
+        if directories is not None:
+            directories.add(directory)
+            if len(directories) > MAX_ARCHIVE_MEMBERS:
+                _fail("authenticated source directories exceed the path bound")
         try:
             entries = sorted(directory.iterdir(), key=lambda path: path.name)
         except OSError as error:
@@ -1554,24 +1561,15 @@ def _capture_dependency_tree(package_root: Path, module_name: str) -> tuple[str,
                 metadata = entry.lstat()
             except OSError as error:
                 _fail(f"unable to stat authenticated {module_name} source: {error}")
-            if entry.is_symlink():
+            if stat.S_ISLNK(metadata.st_mode):
                 _fail(
                     f"authenticated {module_name} source tree contains a symbolic link"
                 )
+            if getattr(metadata, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+                _fail(f"authenticated {module_name} source tree contains a reparse point")
             if stat.S_ISDIR(metadata.st_mode):
                 if entry.name.casefold() == "__pycache__":
                     _fail(f"authenticated {module_name} source tree contains bytecode")
-                try:
-                    if entry.resolve(strict=True) != entry:
-                        _fail(
-                            f"authenticated {module_name} source directory "
-                            "is not canonical"
-                        )
-                except OSError as error:
-                    _fail(
-                        f"authenticated {module_name} source directory "
-                        f"is unavailable: {error}"
-                    )
                 state.append(
                     f"d:{relative}:{metadata.st_dev}:{metadata.st_ino}:"
                     f"{stat.S_IMODE(metadata.st_mode):o}"
@@ -1886,25 +1884,13 @@ def _authenticated_source_directories(
         ),
     }
     for dependency in dependencies:
-        pending = [dependency.path]
-        while pending:
-            directory = pending.pop()
-            directories.add(directory)
-            try:
-                entries = tuple(directory.iterdir())
-            except OSError as error:
-                _fail(f"unable to enumerate authenticated source directories: {error}")
-            for entry in entries:
-                try:
-                    metadata = entry.lstat()
-                except OSError as error:
-                    _fail(
-                        f"unable to stat authenticated source directory entry: {error}"
-                    )
-                if stat.S_ISDIR(metadata.st_mode) and not entry.is_symlink():
-                    pending.append(entry)
-            if len(directories) > MAX_ARCHIVE_MEMBERS:
-                _fail("authenticated source directories exceed the path bound")
+        # A second, unchecked enumeration could admit a redirected directory
+        # or extra source between dependency authentication and importer setup.
+        current = _capture_dependency_tree(
+            dependency.path, dependency.module_name, directories=directories
+        )
+        if current != dependency.tree_state:
+            _fail(f"authenticated {dependency.module_name} source tree changed before import")
     return tuple(sorted(directories, key=os.fspath))
 
 

@@ -1021,14 +1021,14 @@ fn assert_canonical_privacy_intent_kat(
     );
     assert_eq!(
         normalized_bytes.len(),
-        50_243,
+        50_222,
         "the canonical fixture wire length is part of the cross-SDK KAT"
     );
     // Final V1 includes the eight-byte wire marker and 32-byte catalog
     // commitment, each with its canonical field-length prefix.
     assert_eq!(
         hex::encode(expected.as_bytes()),
-        "8480a579367008e32894867a69298cedc257f6c2916f40b41e451cf96c3a6613",
+        "b26c84d32973c701a0cab8e21965541d302b23de81450e57a3c503e5efcfc373",
         "canonical privacy transaction-intent V1 digest"
     );
 }
@@ -1397,7 +1397,7 @@ fn vega_intent_projection_zeroes_only_the_derived_hdev_and_breaks_its_cycle() {
         .expect("derive Vega draft intent");
     assert_eq!(
         hex::encode(expected.as_bytes()),
-        "97dc9b73836af8ad5714979f1772a62f147ef8226770f1457164d07a03c62087",
+        "6a0d2b01eb76b3456e6ebf5d4d8e87d39852855c93043a87423a69e66d723203",
         "canonical Vega two-phase transaction-intent projection KAT"
     );
     let mut changed_hdev = payload.clone();

@@ -355,7 +355,24 @@ fn run() -> Result<(), String> {
                 _ => Err(usage()),
             }
         }
-        "deploy" => deploy(args.collect()),
+        "deploy" => {
+            let args = args.collect();
+            #[cfg(windows)]
+            {
+                // The default 1 MiB MSVC main stack overflows while authenticating
+                // signed genesis. Keep checkpoint verification and all subsequent
+                // deployment work on the same thread, including its network guard.
+                std::thread::Builder::new()
+                    .name("sorafs-deploy".into())
+                    .stack_size(8 * 1024 * 1024)
+                    .spawn(move || deploy(args))
+                    .map_err(|error| format!("failed to start deployment: {error}"))?
+                    .join()
+                    .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+            }
+            #[cfg(not(windows))]
+            deploy(args)
+        }
         "da-recover" => recover_da::run(args.collect()),
         "fetch" => fetch_gateway(args.collect()),
         "pdp" => pdp::run(args.collect()),
@@ -5580,7 +5597,8 @@ fn write_moderation_runner_bundle(spec: ModerationRunnerBundleSpec) -> Result<()
     write_text(&env_path, env.as_bytes())?;
     let run_script = moderation_runner_bundle_run_script(manifest_copy_name, &spec.manifest_format);
     write_text(&run_path, run_script.as_bytes())?;
-    set_executable_if_supported(&run_path)?;
+    #[cfg(unix)]
+    set_executable(&run_path)?;
     let systemd = moderation_runner_bundle_systemd_unit(&spec, &bundle_dir, &run_path, &env_path);
     write_text(&systemd_path, systemd.as_bytes())?;
     let launchd = moderation_runner_bundle_launchd_plist(&spec, &bundle_dir, &run_path);
@@ -5878,7 +5896,8 @@ fn write_moderation_committee_bundle(spec: ModerationCommitteeBundleSpec) -> Res
     let run_script =
         moderation_committee_bundle_run_script(manifest_copy_name, &spec.manifest_format);
     write_text(&run_path, run_script.as_bytes())?;
-    set_executable_if_supported(&run_path)?;
+    #[cfg(unix)]
+    set_executable(&run_path)?;
     let systemd =
         moderation_committee_bundle_systemd_unit(&spec, &bundle_dir, &run_path, &env_path);
     write_text(&systemd_path, systemd.as_bytes())?;
@@ -6066,18 +6085,15 @@ fn xml_escape(value: &str) -> String {
     }
     out
 }
-fn set_executable_if_supported(path: &Path) -> Result<(), String> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt as _;
-        let mut permissions = fs::metadata(path)
-            .map_err(|err| format!("failed to stat `{}`: {err}", path.display()))?
-            .permissions();
-        permissions.set_mode(0o755);
-        fs::set_permissions(path, permissions)
-            .map_err(|err| format!("failed to chmod `{}`: {err}", path.display()))?;
-    }
-    Ok(())
+#[cfg(unix)]
+fn set_executable(path: &Path) -> Result<(), String> {
+    use std::os::unix::fs::PermissionsExt as _;
+    let mut permissions = fs::metadata(path)
+        .map_err(|err| format!("failed to stat `{}`: {err}", path.display()))?
+        .permissions();
+    permissions.set_mode(0o755);
+    fs::set_permissions(path, permissions)
+        .map_err(|err| format!("failed to chmod `{}`: {err}", path.display()))
 }
 #[derive(Clone, Debug)]
 struct ModerationCanaryDeploymentContext {
@@ -10213,6 +10229,18 @@ fn load_moderation_runner_for_current_executable(
     LoadedModerationRunnerV1::load_verified(manifest, artifact_root, observed_runner_hash)
         .map_err(|error| format!("failed to load verified moderation runner: {error}"))
 }
+fn moderation_decode_limits(byte_limit: usize) -> norito::DecodeLimits {
+    // Even a single ML-DSA-65 result carries more than 4096 elements
+    // across its key and signature. The largest supported signature must
+    // also fit as one byte sequence. Keep every input's allocation cap.
+    norito::DecodeLimits::new(
+        MODERATION_RUNNER_MAX_NOTES_BYTES.max(iroha_crypto::ML_DSA_87_SIGNATURE_BYTES),
+        byte_limit,
+        byte_limit,
+        byte_limit,
+        32,
+    )
+}
 fn load_moderation_repro_manifest(
     manifest_path: &Path,
     format: &str,
@@ -10235,7 +10263,7 @@ fn load_moderation_repro_manifest(
                 .map_err(|_| "moderation manifest limit does not fit usize".to_string())?;
             norito::decode_from_bytes_with_limits(
                 &bytes,
-                norito::DecodeLimits::new(1024, byte_limit, 4096, byte_limit, 32),
+                moderation_decode_limits(byte_limit),
             )
             .map_err(|err| {
                 format!(
@@ -10271,7 +10299,7 @@ fn load_moderation_trust_policy(
                 .map_err(|_| "moderation trust-policy limit does not fit usize".to_string())?;
             let policy: ModerationTrustPolicyV1 = norito::decode_from_bytes_with_limits(
                 &bytes,
-                norito::DecodeLimits::new(4096, byte_limit, 4096, byte_limit, 32),
+                moderation_decode_limits(byte_limit),
             )
             .map_err(|error| {
                 format!(
@@ -10399,11 +10427,11 @@ fn decode_moderation_signed_result(
     }
     let byte_limit = usize::try_from(MODERATION_SIGNED_RESULT_MAX_BYTES)
         .map_err(|_| "signed moderation result limit does not fit usize".to_string())?;
-    let result: ModerationSignedScreeningResultV1 = norito::decode_from_bytes_with_limits(
-        bytes,
-        norito::DecodeLimits::new(4096, byte_limit, 4096, byte_limit, 32),
-    )
-    .map_err(|error| format!("failed to decode signed moderation result {context}: {error}"))?;
+    let result: ModerationSignedScreeningResultV1 =
+        norito::decode_from_bytes_with_limits(bytes, moderation_decode_limits(byte_limit))
+            .map_err(|error| {
+                format!("failed to decode signed moderation result {context}: {error}")
+            })?;
     let canonical = to_bytes(&result)
         .map_err(|error| format!("failed to re-encode signed moderation result: {error}"))?;
     if canonical != bytes {
@@ -12045,6 +12073,36 @@ mod manifest_tests {
             body,
         }
     }
+    #[test]
+    fn moderation_signed_norito_inputs_fit_their_individual_and_cumulative_limits() {
+        let temp = TempDir::new().unwrap();
+        let path = canonical_temp_path(&temp).join("moderation.to");
+        let governance = iroha_crypto::KeyPair::try_from_seed(vec![0x87; 32], Algorithm::MlDsa87)
+            .expect("ML-DSA-87 signer");
+        let mut manifest = signed_moderation_repro_manifest_fixture();
+        manifest.signatures[0].public_key = governance.public_key().clone();
+        manifest.signatures[0].signature =
+            iroha_crypto::SignatureOf::try_new(governance.private_key(), &manifest.body).unwrap();
+        fs::write(&path, to_bytes(&manifest).unwrap()).unwrap();
+        assert_eq!(
+            load_moderation_repro_manifest(&path, "norito", "test").unwrap(),
+            manifest
+        );
+        let runner = iroha_crypto::KeyPair::try_random().unwrap();
+        let policy =
+            signed_trust_policy_fixture(&manifest, &governance, &[&runner], 1, 1_800_000_120);
+        let bytes = to_bytes(&policy).unwrap();
+        fs::write(&path, &bytes).unwrap();
+        assert_eq!(
+            load_moderation_trust_policy(&path, "norito", "test").unwrap(),
+            policy
+        );
+        let tight = moderation_decode_limits(1);
+        assert!(
+            norito::decode_from_bytes_with_limits::<ModerationTrustPolicyV1>(&bytes, tight)
+                .is_err()
+        );
+    }
     fn moderation_signed_runner_fixture_service()
     -> (ModerationRunnerService, TempDir, ModerationReproManifestV1) {
         let manifest = signed_moderation_repro_manifest_fixture();
@@ -12348,7 +12406,8 @@ mod manifest_tests {
         let runner_service = moderation_runner_fixture_service(manifest.clone());
         let now_unix = moderation_trusted_now_unix().expect("trusted time");
         let governance = iroha_crypto::KeyPair::try_random().expect("governance key");
-        let runner_a = iroha_crypto::KeyPair::try_random().expect("runner a");
+        let runner_a = iroha_crypto::KeyPair::try_from_seed(vec![0x87; 32], Algorithm::MlDsa87)
+            .expect("runner a");
         let runner_b = iroha_crypto::KeyPair::try_random().expect("runner b");
         let policy = signed_trust_policy_fixture(
             &manifest,
@@ -14761,14 +14820,14 @@ fn proof_verify(raw_args: Vec<String>) -> Result<(), String> {
 }
 struct ReputationRequestAuth {
     account_header_value: String,
-    /// `X-Iroha-Public-Key`, present for a single-key account.
-    public_key_header_value: Option<String>,
+    /// `X-Iroha-Public-Key`, the signing key's strict padded base64.
+    public_key_header_value: String,
     network_id: NetworkId,
     key_pair: KeyPair,
 }
 struct ReputationRequestHeaders<'a> {
     account_header_value: &'a str,
-    public_key_header_value: Option<&'a str>,
+    public_key_header_value: &'a str,
     signature_base64: String,
     timestamp_ms: u64,
     nonce: String,
@@ -14847,9 +14906,8 @@ fn load_reputation_request_auth(
     let account_header_value = account
         .to_canonical_hex()
         .map_err(|_| format!("failed to encode `--auth-account` for `{context}`"))?;
-    let public_key_header_value =
-        canonical_request_public_key_header(&account, key_pair.public_key())
-            .map_err(|error| format!("{error} for `{context}`"))?;
+    let public_key_header_value = canonical_request_public_key_header(key_pair.public_key())
+        .map_err(|error| format!("{error} for `{context}`"))?;
     Ok(ReputationRequestAuth {
         account_header_value,
         public_key_header_value,
@@ -15066,25 +15124,18 @@ where
         .map_err(|_| "OS RNG failed while signing reputation request".to_owned())?;
     Ok(BASE64_URL_SAFE_NO_PAD.encode(nonce))
 }
-/// The `X-Iroha-Public-Key` value of a canonical request that `signer` signs
-/// for `account`: strict padded base64 of the key's canonical bytes without
-/// the algorithm tag, or `None` for a multisig account, which names no single
-/// signing key (`specs/account_id_commitment.md` section 6.3). Torii treats
-/// the header as optional until the account ID cutover.
-fn canonical_request_public_key_header(
-    account: &AccountId,
-    signer: &PublicKey,
-) -> Result<Option<String>, String> {
-    if account.class() != iroha_data_model::account::AccountClass::SingleKey {
-        return Ok(None);
-    }
+/// The `X-Iroha-Public-Key` value of a canonical request that `signer` signs:
+/// strict padded base64 of the key's canonical bytes without the algorithm
+/// tag. Torii requires it beside every signature and never derives a key from
+/// the account (`specs/account_id_commitment.md` section 6.3).
+fn canonical_request_public_key_header(signer: &PublicKey) -> Result<String, String> {
     let (_, payload) = signer
         .try_to_bytes()
         .map_err(|_| "canonical request public key is malformed".to_owned())?;
     if payload.len() > iroha_crypto::MAX_PUBLIC_KEY_PAYLOAD_BYTES {
         return Err("canonical request public key exceeds the V1 bound".to_owned());
     }
-    Ok(Some(BASE64_STANDARD.encode(payload)))
+    Ok(BASE64_STANDARD.encode(payload))
 }
 fn reputation_request_headers_with_rng_at<'a, R>(
     auth: &'a ReputationRequestAuth,
@@ -15103,7 +15154,7 @@ where
         .map_err(|_| "failed to sign reputation request".to_owned())?;
     Ok(ReputationRequestHeaders {
         account_header_value: &auth.account_header_value,
-        public_key_header_value: auth.public_key_header_value.as_deref(),
+        public_key_header_value: &auth.public_key_header_value,
         signature_base64: BASE64_STANDARD.encode(signature.payload()),
         timestamp_ms,
         nonce,
@@ -15149,7 +15200,7 @@ fn reputation_request(
     auth: &ReputationRequestAuth,
 ) -> Result<reqwest::blocking::RequestBuilder, String> {
     let headers = reputation_request_headers(auth, endpoint)?;
-    let mut request = client
+    let request = client
         .get(endpoint.clone())
         .header("Accept", "application/json")
         .header(ACCEPT_ENCODING, "identity")
@@ -15159,10 +15210,11 @@ fn reputation_request(
             REPUTATION_HEADER_TIMESTAMP_MS,
             headers.timestamp_ms.to_string(),
         )
-        .header(REPUTATION_HEADER_NONCE, headers.nonce);
-    if let Some(public_key) = headers.public_key_header_value {
-        request = request.header(REPUTATION_HEADER_PUBLIC_KEY, public_key);
-    }
+        .header(REPUTATION_HEADER_NONCE, headers.nonce)
+        .header(
+            REPUTATION_HEADER_PUBLIC_KEY,
+            headers.public_key_header_value,
+        );
     Ok(request)
 }
 fn reject_duplicate_reputation_option(
@@ -19893,11 +19945,8 @@ mod tests {
             account_header_value: account
                 .to_canonical_hex()
                 .expect("encode reputation authentication header"),
-            public_key_header_value: canonical_request_public_key_header(
-                &account,
-                key_pair.public_key(),
-            )
-            .expect("encode reputation authentication key header"),
+            public_key_header_value: canonical_request_public_key_header(key_pair.public_key())
+                .expect("encode reputation authentication key header"),
             network_id: fixture_reputation_network_id(),
             key_pair,
         }
@@ -20313,25 +20362,17 @@ mod tests {
     }
     #[test]
     fn canonical_request_public_key_header_is_padded_base64_of_the_untagged_key() {
-        use iroha_data_model::account::{MultisigMember, MultisigPolicy};
         let public_key: PublicKey =
             "ed0120CE7FA46C9DCE7EA4B125E2E36BDB63EA33073E7590AC92816AE1E861B7048B03"
                 .parse()
                 .expect("fixture public key");
-        let account = AccountId::new(public_key.clone());
         assert_eq!(
-            canonical_request_public_key_header(&account, &public_key)
-                .expect("Ed25519 key header")
-                .as_deref(),
-            Some("zn+kbJ3OfqSxJeLja9tj6jMHPnWQrJKBauHoYbcEiwM=")
+            canonical_request_public_key_header(&public_key).expect("Ed25519 key header"),
+            "zn+kbJ3OfqSxJeLja9tj6jMHPnWQrJKBauHoYbcEiwM="
         );
         let ml_dsa = KeyPair::from_seed(vec![0x62; 32], Algorithm::MlDsa);
-        let header = canonical_request_public_key_header(
-            &AccountId::new(ml_dsa.public_key().clone()),
-            ml_dsa.public_key(),
-        )
-        .expect("ML-DSA-65 header")
-        .expect("single-key account");
+        let header =
+            canonical_request_public_key_header(ml_dsa.public_key()).expect("ML-DSA-65 header");
         assert_eq!(header.len(), 2_604);
         assert_eq!(
             BASE64_STANDARD
@@ -20339,25 +20380,14 @@ mod tests {
                 .expect("strict padded base64"),
             ml_dsa.public_key().to_bytes().1
         );
-        let member = MultisigMember::new(public_key.clone(), 1).expect("multisig member");
-        let multisig =
-            AccountId::new_multisig(MultisigPolicy::new(1, vec![member]).expect("policy"));
-        assert_eq!(
-            canonical_request_public_key_header(&multisig, &public_key),
-            Ok(None),
-            "a multisig account names no single signing key"
-        );
     }
     #[test]
-    fn reputation_request_names_its_key_only_for_a_single_key_account() {
+    fn reputation_request_names_its_signing_key() {
         let client = reputation_http_client().expect("hardened reputation client");
         let endpoint =
             Url::parse("http://127.0.0.1/v1/sorafs/reputation/latest").expect("endpoint");
-        let mut auth = fixture_reputation_auth(0x34, 369);
-        let expected = auth
-            .public_key_header_value
-            .clone()
-            .expect("a single-key account names its key");
+        let auth = fixture_reputation_auth(0x34, 369);
+        let expected = auth.public_key_header_value.clone();
         let request = reputation_request(&client, &endpoint, &auth)
             .expect("signed reputation request")
             .build()
@@ -20369,18 +20399,6 @@ mod tests {
             .map(|value| value.as_bytes().to_vec())
             .collect();
         assert_eq!(sent, [expected.into_bytes()]);
-        // What a multisig account would carry: no key, so no header.
-        auth.public_key_header_value = None;
-        let request = reputation_request(&client, &endpoint, &auth)
-            .expect("signed reputation request")
-            .build()
-            .expect("valid reputation request");
-        assert!(
-            request
-                .headers()
-                .get(REPUTATION_HEADER_PUBLIC_KEY)
-                .is_none()
-        );
     }
     #[test]
     fn reputation_auth_uses_fresh_nonce_and_signature_for_each_poll() {
@@ -20561,8 +20579,7 @@ mod tests {
             .to_i105_for_discriminant(753)
             .expect("multisig literal");
         let error = parse_reputation_auth_account(&literal, "test reputation request")
-            .err()
-            .expect("a multisig account must fail");
+            .expect_err("a multisig account must fail");
         assert_eq!(
             error,
             "`--auth-account` must identify a single-key account for `test reputation request`"

@@ -43,8 +43,8 @@ const POLICY_DIGEST_DOMAIN: &[u8] = b"iroha:config:profile:policy-digest:v1\0";
 ///
 /// One account per base profile holds the gas technical account, the fee sink, the sponsor-vault
 /// custody, the stake escrow and the slash sink, as Kagami's per-genesis gas-custody account did.
-/// It is `derive_non_signing_ed25519_public_key(PROTOCOL_CUSTODY_ACCOUNT_DOMAIN, &[profile id])`,
-/// so no signing key exists for it; the profile's genesis monetary recipes must equal
+/// Its protocol commitment uses the base profile ID in the custody domain.
+/// The profile's genesis monetary recipes must equal
 /// [`protocol_custody_account`].
 pub const PROTOCOL_CUSTODY_ACCOUNT_DOMAIN: &[u8] =
     iroha_data_model::account::protocol_domains::PROFILE_PROTOCOL_CUSTODY.as_bytes();
@@ -61,9 +61,8 @@ pub fn protocol_custody_account(base: ProfileId) -> iroha_data_model::account::A
 
 /// Derivation domain of a profile's keyless role accounts ([`KeylessRole`]).
 ///
-/// Each role account is `derive_non_signing_ed25519_public_key(KEYLESS_ROLE_ACCOUNT_DOMAIN,
-/// &[profile id, role configuration key])`, so no signing key exists for it and every role has
-/// its own account. The profile's literals must equal [`keyless_role_account`].
+/// Each protocol account commits to the profile ID and the role configuration key.
+/// The profile's literals must equal [`keyless_role_account`].
 pub const KEYLESS_ROLE_ACCOUNT_DOMAIN: &[u8] =
     iroha_data_model::account::protocol_domains::PROFILE_KEYLESS_ROLE.as_bytes();
 

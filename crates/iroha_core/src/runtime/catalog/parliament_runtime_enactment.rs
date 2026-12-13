@@ -601,7 +601,7 @@ pub(crate) mod tests {
         // Python verifier's Time/Ironwood pair (both in 5574f0e0bc).
         assert_eq!(
             hex::encode(catalog.baseline.id().unwrap().0),
-            "56c2328657d63a48e18c7d1bac5ae8f2406e6e71249a630ece7b504d0f9cd491"
+            "618f1b7dcad1fbf48eee407dc45b958bb1735f25df7cfe63571d51ce74bda7cf"
         );
         for (selection, pinned) in [
             (

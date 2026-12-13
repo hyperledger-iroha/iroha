@@ -15,10 +15,7 @@
 //! coherence (`validate_privacy_action_context`) refuses any transaction cap, signature cap or
 //! privacy profile under which one maximal action and this context no longer fit, using the
 //! per-signer and framing bytes that `maximal_action_context_constants_are_the_measured_worst_case`
-//! derives here from actual signed transactions. When last measured, the largest required context
-//! at the defaults (the full statement with sixteen ML-DSA-87 signers and the largest admissible
-//! fee intent and the flag-required metadata) made a 9,982,792-byte transaction, 502,968 bytes
-//! below the cap. The tests print every
+//! derives here from actual signed transactions. The tests print every
 //! measurement (`MAXIMUM_PROOF_ENVELOPE`, `MAXIMUM_STATEMENT_ENVELOPE`, `ACTION_CONTEXT`) and
 //! assert the caps and the derived constants.
 //!
@@ -695,13 +692,13 @@ fn maximal_action_context_constants_are_the_measured_worst_case() {
             algorithm.as_static_str(),
             second - first
         );
-        // Consecutive counts with the small envelope; both ML-DSA parameter sets also cross
-        // the larger length-prefix boundaries of their signer vectors and of the whole
-        // transaction.
-        let counts: Vec<usize> = if matches!(algorithm, Algorithm::MlDsa | Algorithm::MlDsa87) {
-            (1..=6).chain([16, 17, 64, 128, 200]).collect()
-        } else {
-            (1..=6).chain([16, 17]).collect()
+        // Both ML-DSA witness vectors cross a prefix boundary before the
+        // tenth member. Include the largest homogeneous policy that section
+        // 7.1 admits for each parameter set.
+        let counts: Vec<usize> = match algorithm {
+            Algorithm::MlDsa => (1..=10).chain([16, 17, 64, 65, 66]).collect(),
+            Algorithm::MlDsa87 => (1..=10).chain([16, 17, 49, 50]).collect(),
+            _ => (1..=6).chain([16, 17]).collect(),
         };
         let mut previous: Option<(usize, u64)> = None;
         for count in counts {
@@ -723,6 +720,10 @@ fn maximal_action_context_constants_are_the_measured_worst_case() {
             previous = Some((count, measured));
         }
     }
+    println!(
+        "ACTION_CONTEXT largest_step={largest_step} largest_first={largest_first} measured_framing={}",
+        largest_first - largest_step
+    );
     assert_eq!(largest_step, signer, "the measured worst per-signer bytes");
     assert_eq!(
         largest_first - signer,

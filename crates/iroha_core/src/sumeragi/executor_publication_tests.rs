@@ -4296,8 +4296,13 @@ fn global_build_carries_a_transaction_of_the_payload_limit_less_the_reserve() {
         },
         privacy::PrivacyConsensusLimitsV1,
     };
-    const INCLUDABLE: u32 = 32 * 1024;
+    // The smallest committed transaction cap (`MAX_TX_BYTES_FLOOR_V1`).
+    const INCLUDABLE: u32 = 1024 * 1024;
     const MAX_BLOCK_BYTES: u32 = BLOCK_PAYLOAD_NON_TRANSACTION_RESERVE_BYTES + INCLUDABLE;
+    assert_eq!(
+        u64::from(INCLUDABLE),
+        iroha_data_model::parameter::system::MAX_TX_BYTES_FLOOR_V1
+    );
     assert_eq!(
         PAYLOAD_OVERHEAD,
         BLOCK_PAYLOAD_NON_TRANSACTION_RESERVE_BYTES as usize
@@ -4310,7 +4315,7 @@ fn global_build_carries_a_transaction_of_the_payload_limit_less_the_reserve() {
             let mut world = World::new();
             let mut limits = PrivacyConsensusLimitsV1::taira_default();
             // This small ordinary-Log fixture needs one coherent committed policy: every
-            // contained privacy byte bound also fits its 32 KiB transaction cap, and one
+            // contained privacy byte bound also fits its 1 MiB transaction cap, and one
             // maximal privacy action fits with its required context (one signer).
             let signatures = std::num::NonZeroU64::MIN;
             let action = INCLUDABLE
@@ -4325,7 +4330,9 @@ fn global_build_carries_a_transaction_of_the_payload_limit_less_the_reserve() {
             limits.max_action_bytes = action;
             limits.max_privacy_bytes_per_transaction = INCLUDABLE;
             limits.max_privacy_bytes_per_block = INCLUDABLE;
-            limits.max_statement_and_encrypted_output_bytes_per_transaction = action;
+            limits.max_statement_and_encrypted_output_bytes_per_transaction = action.min(
+                iroha_data_model::privacy::TAIRA_PRIVACY_MAX_STATEMENT_AND_ENCRYPTED_OUTPUT_BYTES_PER_TRANSACTION_V1,
+            );
             limits
                 .validate()
                 .expect("coherent small fixture privacy limits");

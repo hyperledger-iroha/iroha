@@ -19,7 +19,7 @@ function parseBooleanFlag(value, fallback, context) {
 const toriiUrl = process.env.TORII_URL ?? "http://localhost:8080";
 const accountId =
   process.env.ACCOUNT_ID ??
-  "sorauﾛ1PｸCｶrﾑhyﾜｴﾄhｳﾔSqP2GFGﾗヱﾐｹﾇﾏzﾍｵﾐMﾇﾖﾄksJヱRRJXVB";
+  "soraQｺ6cﾌn8ﾋjagKｼヱﾄｸEﾒﾍCaｳ4ﾕiX9dﾆhiﾗcﾏn4CxKcnP7ﾋ8ﾚｻ9ｵtｿﾅｸYﾏtK1ｼEDA664";
 const nftId = process.env.NFT_ID ?? null;
 const pageSize = parsePositiveInt(process.env.PAGE_SIZE, 25);
 const maxItemsEnv = parsePositiveInt(process.env.MAX_ITEMS, null);

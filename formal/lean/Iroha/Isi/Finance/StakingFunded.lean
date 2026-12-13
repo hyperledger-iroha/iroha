@@ -46,8 +46,6 @@ def networkAsset (s : State) (l : Ledger) (d : AssetDefId) : Except Err Unit := 
   let sp ← get (l.spec d)
   check (sp.scale == some 9 && s.globalDefinition d)
 
-def rewardId (s : State) (a : AccountId) := (s.rewardIdentityLength a).any (· <= 256)
-
 def storeShare (s : State) (key : ShareKey) (sh : Share) : State :=
   let rows := s.shares.filter (·.1 != key)
   if sh.bonded == 0 && sh.pending.isEmpty then {s with shares := rows} else
@@ -100,8 +98,6 @@ def bond (a : AccountId) (x : BondRequest) : Prog State Unit := do
   common x.key.1
   require (a == x.key.2.2) .unauthorized
   let w ← view
-  require (rewardId w.fam x.key.2.1) .malformed
-  require (rewardId w.fam x.key.2.2) .malformed
   let s ← readResult (lifecycle w.fam)
   setFam s
   let b ← readResult (bondDelta s w.ledger x)
@@ -110,7 +106,7 @@ def bond (a : AccountId) (x : BondRequest) : Prog State Unit := do
 
 theorem bond_ok (a x) (w w' : World State) :
     (bond a x).run w = .ok ((),w') ↔ eligibleLane w.fam x.key.1 ∧ a = x.key.2.2 ∧
-    rewardId w.fam x.key.2.1 ∧ rewardId w.fam x.key.2.2 ∧ ∃ s b m,
+    ∃ s b m,
       lifecycle w.fam = .ok s ∧ bondDelta s w.ledger x = .ok b ∧
       (transfer .deposit a (validatorKey x.key) b.src b.dst x.amount [x.key.2.2.id]).run
         {w with fam := s} = .ok ((),m) ∧ w' = {m with fam := bondAfter m.fam x b} := by

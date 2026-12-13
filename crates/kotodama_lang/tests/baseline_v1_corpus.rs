@@ -1,9 +1,8 @@
-//! The baseline engine target reproduces the anchor compiler's phase-1 corpus.
-//!
-//! `crates/ivm/tests/fixtures/baseline_v1` keeps every Kotodama source the anchor `77600a4840`
-//! compiled with its own compiler: the artifacts it produced (byte for byte, including the
-//! `force_zk` variants) and the diagnostics of the sources it refused. Compiling each source with
-//! `CompilerOptions { engine: IvmEngine::Baseline, .. }` must give exactly the same outcome.
+//! Verify the anchor compiler's outcomes after the reviewed ABI and literal substitutions.
+//! The original capture and all refusal diagnostics remain unchanged.
+
+#[path = "../../ivm/tests/fixtures/baseline_cutover/mod.rs"]
+mod cutover;
 
 use std::path::{Path, PathBuf};
 
@@ -61,6 +60,7 @@ fn baseline_target_reproduces_every_anchor_compilation() {
         let source =
             std::fs::read_to_string(root.join(text_field(entry, "source").expect("source path")))
                 .expect("read corpus source");
+        let source = cutover::source(source);
         let mut expected = Vec::new();
         if let Some(path) = text_field(entry, "artifact") {
             expected.push((false, Ok(path)));
@@ -82,6 +82,15 @@ fn baseline_target_reproduces_every_anchor_compilation() {
                 (Ok(path), Ok(actual)) => {
                     artifacts += 1;
                     let anchor = std::fs::read(root.join(path)).expect("read anchor artifact");
+                    if let Some(expected) = cutover::literal_hash(path) {
+                        assert_eq!(
+                            hex::encode(iroha_crypto::Hash::new(&actual).as_ref()),
+                            expected,
+                            "{label}"
+                        );
+                        continue;
+                    }
+                    let anchor = cutover::rebind(anchor);
                     if anchor != actual {
                         mismatches.push(format!(
                             "{label}: artifact differs, {}",

@@ -3099,41 +3099,24 @@ seiyaku LifecycleAba { permission CanRunLifecycleAba;
     }
 }
 
-/// The caller retains its query admission error separately from the native root owner.
-#[derive(Debug)]
-pub(crate) enum ContractObservationAttemptError<E> {
-    Admission(E),
-    Native(ExecutionAttemptError<ValidationFail>),
-}
-
 /// Observe one active native relationship without owning a derived key or authority.
 /// Broad resolver call sites are unchanged. The FI assertion and admitted FI query
-/// share this narrow observation path; the caller admits every hash-to-point attempt.
-pub(crate) fn try_borrow_active_contract_subject_for_observation<'a, E>(
+/// share this narrow observation path. The subject is the address's protocol account
+/// (`specs/account_id_commitment.md` section 6.10), one fixed-size hash with no
+/// per-attempt work to admit.
+pub(crate) fn try_borrow_active_contract_subject_for_observation<'a>(
     world: &'a impl WorldReadOnly,
     address: &ContractAddress,
     height: u64,
-    mut admit_subject_attempt: impl FnMut(usize) -> Result<(), E>,
-) -> Result<Option<&'a AccountId>, ContractObservationAttemptError<E>> {
+) -> Result<Option<&'a AccountId>, ExecutionAttemptError<ValidationFail>> {
     let Some(code_hash) = world.contract_instances().get(address) else {
         return Ok(None);
     };
-    crate::executor::root_scope::ensure_committed_address_artifact_scope(world, address)
-        .map_err(ContractObservationAttemptError::Native)?;
+    crate::executor::root_scope::ensure_committed_address_artifact_scope(world, address)?;
     let Some(binding) = world.contract_subject_bindings().get(address) else {
         return Ok(None);
     };
-    let expected = address.try_subject_key_bytes(|bytes| {
-        admit_subject_attempt(bytes).map_err(ContractObservationAttemptError::Admission)
-    })?;
-    let subject_matches = binding
-        .subject
-        .try_signatory()
-        .and_then(|key| key.borrowed_parts().ok())
-        .is_some_and(|(algorithm, bytes)| {
-            algorithm == iroha_crypto::Algorithm::Ed25519 && bytes == expected
-        });
-    if !subject_matches
+    if binding.subject != address.subject_id()
         || binding.lifecycle.validate().is_err()
         || binding.lifecycle.active_code_hash.as_ref() != Some(code_hash)
         || binding.lifecycle.is_held_at(height)
@@ -3176,11 +3159,9 @@ mod fi_context_observation_tests {
         f.install(&mut tx);
         let address = &f.context.contract_address;
         let observe = |world: &crate::state::WorldTransaction<'_, '_>, height| {
-            try_borrow_active_contract_subject_for_observation(world, address, height, |_| {
-                Ok::<_, core::convert::Infallible>(())
-            })
-            .unwrap()
-            .cloned()
+            try_borrow_active_contract_subject_for_observation(world, address, height)
+                .unwrap()
+                .cloned()
         };
         assert_eq!(
             observe(tx.world(), 1),
@@ -3258,7 +3239,7 @@ mod fi_context_observation_tests {
         assert!(observe(tx.world(), 1).is_none());
     }
     #[test]
-    fn fi_context_controller_observation_keeps_subject_and_root_admission_errors() {
+    fn fi_context_controller_observation_keeps_root_admission_errors() {
         let (f, state) = FiLinkReaderFixture::new();
         let mut block = state.block(iroha_data_model::block::BlockHeader::new(
             std::num::NonZeroU64::new(1).unwrap(),
@@ -3270,16 +3251,6 @@ mod fi_context_observation_tests {
         let mut tx = block.transaction();
         f.install(&mut tx);
         let address = &f.context.contract_address;
-        let refusal =
-            try_borrow_active_contract_subject_for_observation(tx.world(), address, 1, |_| {
-                Err("subject-work-refusal")
-            });
-        assert!(matches!(
-            refusal,
-            Err(ContractObservationAttemptError::Admission(
-                "subject-work-refusal"
-            ))
-        ));
         let artifact =
             ContractArtifactId::for_address(address, Hash::new("observation-root")).unwrap();
         let limits = norito::DecodeLimits::new(0, 0, 0, 0, 0);

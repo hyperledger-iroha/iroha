@@ -28,7 +28,7 @@ public final class ReplicationOrderJavaConsumerTest {
   private static final String ARCHIVE_ID = repeated("45", 32);
   private static final String PROVIDER_ID = repeated("11", 32);
   private static final String OWNER =
-      "sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV";
+      "soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ";
   private static final String SIGNER = signer();
 
   private static String signer() {

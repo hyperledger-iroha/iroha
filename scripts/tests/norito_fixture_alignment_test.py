@@ -18,6 +18,7 @@ assert SPEC and SPEC.loader  # pragma: no cover - defensive
 sys.modules[SPEC.name] = MODULE
 SPEC.loader.exec_module(MODULE)
 
+from norito_fixture_frame import compact_length, read_norito_field  # noqa: E402
 from norito_fixture_test_support import ED25519_WITNESS, field, signed_transaction  # noqa: E402
 
 TEST_NETWORK_ID = (
@@ -28,11 +29,28 @@ TEST_OTHER_NETWORK_ID = (
 )
 
 
+def test_compact_field_lengths_are_minimal_unsigned_64_bit_values() -> None:
+    assert compact_length((1 << 64) - 1) == b"\xff" * 9 + b"\x01"
+    for value in (-1, 1 << 64):
+        with pytest.raises(ValueError, match="u64"):
+            compact_length(value)
+    with pytest.raises(ValueError, match="overflowing"):
+        read_norito_field(b"\x80" * 9 + b"\x02", 0, "field")
+    with pytest.raises(ValueError, match="non-canonical"):
+        read_norito_field(b"\x80\x00", 0, "field")
+
+
 def test_signed_transaction_requires_one_framed_authority_witness() -> None:
     payload = b"payload"
     without_witness = field(b"signature") + field(payload) + field(b"\x00")
     wire = signed_transaction(payload)
     assert MODULE.signed_transaction_payload(wire) == payload
+    # The Multisig variant wraps one policy record with a sequence of weighted keys.
+    member = ED25519_WITNESS[4:] + field(struct.pack("<H", 1))
+    members = struct.pack("<Q", 1) + field(member)
+    policy = field(b"\x01") + field(struct.pack("<H", 1)) + field(members)
+    multisig = struct.pack("<I", 1) + field(policy)
+    assert MODULE.signed_transaction_payload(without_witness + field(multisig)) == payload
     # Changing a well-framed witness changes the envelope, never the entrypoint.
     other = wire[:-1] + bytes([wire[-1] ^ 1])
     assert MODULE.signed_transaction_entrypoint_hash_hex(
@@ -47,6 +65,7 @@ def test_signed_transaction_requires_one_framed_authority_witness() -> None:
         without_witness + field(ED25519_WITNESS[:10] + b"\x00" * 40),
         without_witness + field(b"\x01\x00\x00\x00" + field(b"")),
         wire + field(ED25519_WITNESS),
+        without_witness + field(multisig + field(b"extra")),
         wire[:-1],
     ):
         with pytest.raises(ValueError):
@@ -132,7 +151,7 @@ def _fixture_entry(
         "name": "alpha",
         "encoded_file": "alpha.norito",
         "network_id": network_id,
-        "authority": "sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV",
+        "authority": "soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ",
         "payload_base64": base64.b64encode(payload).decode("ascii"),
         "payload_hash": MODULE.iroha_hash_hex(payload),
         "signed_base64": base64.b64encode(signed).decode("ascii"),
@@ -361,7 +380,7 @@ def test_compare_manifests_flags_authority_drift(tmp_path: Path) -> None:
 
     payload = json.loads(target_path.read_text(encoding="utf-8"))
     payload["fixtures"][0]["authority"] = (
-        "sorauﾛ1NfｷgﾉﾓﾉBｦKﾌﾘﾒoﾇﾂﾛrG81ﾋjWﾎﾕVncwﾌSｱ3pﾘﾋﾉhUS9Q76"
+        "soraQﾌaHｲﾇｷﾀZQMｻDA6aﾔｸ7ｹｾBCBwL87ﾂﾋyﾙ8vDﾚAmrbXP4QﾙｻSｹｦﾗxﾅS56rVb7KCP25P"
     )
     target_path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
 

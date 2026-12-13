@@ -2635,6 +2635,7 @@ mod tests {
         .unwrap();
         assert_ne!(config.key_pair.public_key(), admitted.public_key());
         inventory.canary_onboarding_request.account_id = config.account.to_string();
+        inventory.canary_public_key = config.key_pair.public_key().to_string();
         assert!(
             inventory
                 .validator_clients

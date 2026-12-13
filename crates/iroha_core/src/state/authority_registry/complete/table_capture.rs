@@ -257,6 +257,11 @@ capture_world_table_once!(
     "world.game_partitions"
 );
 capture_world_table_once!(
+    capture_account_controllers_once,
+    account_controllers,
+    "world.account_controllers"
+);
+capture_world_table_once!(
     capture_account_signing_keys_once,
     account_signing_keys,
     "world.account_signing_keys"
@@ -948,6 +953,7 @@ const TABLE_MATERIALIZERS: &[TableMaterializer] = &[
         id: "world.accounts",
         capture: capture_accounts_table_once,
     },
+    capture_account_controllers_once::MATERIALIZER,
     ALIAS_MATERIALIZER,
     capture_ram_lfe_program_policies_once::MATERIALIZER,
     capture_identifier_policies_once::MATERIALIZER,
@@ -1451,6 +1457,7 @@ mod tests {
         let expected = [
             "world.domains",
             "world.accounts",
+            "world.account_controllers",
             "world.account_aliases",
             "world.ram_lfe_program_policies",
             "world.identifier_policies",

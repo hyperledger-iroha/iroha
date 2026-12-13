@@ -23,6 +23,7 @@ import org.hyperledger.iroha.sdk.core.model.TransactionPayload;
 import org.hyperledger.iroha.sdk.norito.NoritoCodec;
 import org.hyperledger.iroha.sdk.norito.NoritoDecoder;
 import org.hyperledger.iroha.sdk.norito.NoritoEncoder;
+import org.hyperledger.iroha.sdk.tx.AuthorityWitness;
 import org.hyperledger.iroha.sdk.tx.SignedTransaction;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Tag;
@@ -139,7 +140,7 @@ class ExplicitChainContextJavaConsumerTest {
   public void transactionCodecPreservesExactTairaSponsorAcrossControllerOnlyWireIdentity()
       throws Exception {
     final String selector =
-        "testuﾛ1PｵEmｷjMZZﾑﾙeｱﾁﾎﾅﾂﾊmECepdbﾎｳ2uWﾃｸﾊﾘvｵi2ｦP1Y18A/cbsi_web";
+        "testQﾌTﾕﾈﾋpM2bﾗLY7ﾅﾓ6ｱBｼcヱGﾃ9Aﾌrﾛw6bﾑﾘﾘQｼﾕﾊqｦ4ﾄｼﾄHｽAVXﾖYDoﾐScgﾃT7WF6F/cbsi_web";
     final FeeSponsorProgramId program = FeeSponsorProgramId.parse(selector);
     final FeePaymentIntent expectedFeePayment =
         FeePaymentIntent.sponsor(program, 1L, Collections.emptyList(), 9L);
@@ -182,15 +183,19 @@ class ExplicitChainContextJavaConsumerTest {
   }
 
   private static String account(int seed, int chain) throws Exception {
+    return AccountAddress.fromAccount(publicKey(seed), "ed25519").toI105(chain);
+  }
+
+  private static byte[] publicKey(int seed) throws Exception {
     // One cached key per fixture alias makes repeated projections use the same identity.
     byte[] spki = ACCOUNTS.generateOrLoad("chain-fixture-" + seed, KeySecurityPreference.SOFTWARE_ONLY).getPublic().getEncoded();
     assertEquals(44, spki.length, "Ed25519 SubjectPublicKeyInfo is 12-byte prefix plus 32-byte key");
-    byte[] publicKey = Arrays.copyOfRange(spki, 12, spki.length);
-    return AccountAddress.fromAccount(publicKey, "ed25519").toI105(chain);
+    return Arrays.copyOfRange(spki, 12, spki.length);
   }
 
-  private static SignedTransaction signed(final byte[] payload, final String schemaName) {
-    return new SignedTransaction(payload, fill(0x55, 64), new byte[0], schemaName);
+  private static SignedTransaction signed(final byte[] payload, final String schemaName) throws Exception {
+    final AuthorityWitness witness = AuthorityWitness.single(SigningAlgorithm.ED25519, publicKey(0x46));
+    return new SignedTransaction(payload, fill(0x55, 64), witness, schemaName);
   }
 
   private static byte[] swapMetadataEntries(final byte[] canonicalPayload) {

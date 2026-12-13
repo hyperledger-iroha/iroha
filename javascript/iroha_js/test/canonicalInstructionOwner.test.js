@@ -176,7 +176,7 @@ function exactInstructionOwner(exactJson) {
 }
 
 test("public ballot durations stay exact through frame and archive owners alongside retail dispatch", (context) => {
-  const account = "sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV";
+  const account = "soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ";
   // Address validation has its own native owner. Isolate that dependency so
   // this test exercises instruction JSON dispatch without loading an addon.
   context.mock.method(AccountAddress, "parseEncoded", (value) => {

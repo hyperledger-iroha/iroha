@@ -2829,11 +2829,8 @@ fn account_event_summary(event: &AccountEvent) -> (String, String) {
         AccountEvent::ControllerReplaced(change) => (
             "Account controller replaced".to_owned(),
             format!(
-                "account={} previous_account={} previous_controller={} new_controller={}",
-                change.account,
-                change.previous_account,
-                change.previous_controller,
-                change.new_controller
+                "account={} previous_account={} new_controller={}",
+                change.account, change.previous_account, change.new_controller
             ),
         ),
         AccountEvent::PermissionAdded(change) => (

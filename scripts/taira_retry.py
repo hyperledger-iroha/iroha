@@ -428,7 +428,8 @@ def fresh_inventory(previous, attempt_id, nonce):
                                for row in value["artifacts"]]
         return result
     value = project(previous, ("qualification_scope", "previous_genesis_hash",
-        "validator_clients", "canary_onboarding_request", "faucet_policy", "fee_intent",
+        "validator_clients", "canary_onboarding_request", "canary_public_key", "faucet_policy",
+        "fee_intent",
         "cleanup", "timeouts"))
     value.update(schema="iroha.taira.public-reset.topology-intent.v1",
         deployment_id="taira-" + attempt_id, authorization_nonce=nonce,

@@ -22,24 +22,24 @@ Purpose
       wrong ID that the single-key branch of `R` would give, which is why `D`
       applies first.
 
-    `crates/iroha_data_model/tests/account_rekey_vectors.rs` recomputes every
+    `crates/iroha_adoption_import/tests/account_rekey_vectors.rs` recomputes every
     vector with the Rust codec.
 
 Inputs
-    The 21 retired-layout IDs of `fixtures/account/address_vectors.json` and
-    `fixtures/account/multisig_wire_v1.json`, written by the Rust codec, and
-    the single-key and multisig controllers of
-    `fixtures/account/id_commitment_vectors.json`. The commitment digest, the
-    I105 codec, the input pins and the retired-layout self-check are imported
-    from `scripts/account_id_commitment_vectors.py`, not copied. Everything
-    else (the retired decoder, the Ed25519 point checks and the protocol-key
-    derivation of `iroha_crypto::protocol_key`) uses the standard library only.
+    Only the retired IDs and their SORA literals in the committed rekey
+    vectors are historical inputs. Their ordered digest is pinned independently
+    of the generated outputs. The SDK fixtures only carry current commitments.
+    The commitment vectors provide the independent expected IDs for R22 to R30.
+    The commitment digest and I105 codec come from account_id_commitment_vectors.
+    The retired decoder, point checks and protocol-key derivation use the
+    standard library only.
 
 Key checks
-    Ed25519, secp256k1, ML-DSA-65, ML-DSA-87 and Aigis-Sig2-SM3 keys are checked
-    exactly as `iroha_crypto` checks them. BLS, GOST and SM2 keys get only the
-    structural envelope of `iroha_crypto::validate_public_key_structure`; each
-    vector says which (`key_check`), and the Rust codec decides the rest.
+    Every key is checked as `iroha_crypto::public_key_decode::validate` checks
+    it: the structural envelope, then Ed25519 point decoding with its
+    small-order and subgroup checks, secp256k1 point decompression, BLS12-381
+    compressed points with their flags, canonical re-encoding and subgroup check,
+    GOST R 34.10-2012 points on their curve, and SM2 points on sm2p256v1.
 
 Modes
     (default)   write the fixture
@@ -78,6 +78,11 @@ SPEC_PROVENANCE = "specs/account_id_commitment.md sections 9.3.2 and 9.3.5"
 SORA = commitment.CHAIN_DISCRIMINANTS["sora"]
 SENTINELS = {"sora": 0x02F1, "test": 0x0171, "dev": 0x0000}
 
+# `remark_v1::MAX_PAYLOAD_SYMBOLS` and `LONGEST_SENTINEL_SYMBOLS` (the adoption
+# import crate's `PREDECESSOR_MAX_I105_PAYLOAD_SYMBOLS` and its `n` + five digits).
+MAX_PAYLOAD_SYMBOLS = 1 << 16
+LONGEST_SENTINEL_SYMBOLS = 6
+
 # Retired layout (`specs/account_structure.md` section 2.1): version 0, norm_version 1.
 RETIRED_NORM_VERSION = 1
 RETIRED_HEADER = {"single": 0x02, "multisig": 0x0A}
@@ -86,7 +91,6 @@ TAG_SINGLE, TAG_MULTISIG, TAG_SINGLE_EXTENDED = 0x00, 0x01, 0x02
 MULTISIG_POLICY_VERSION = 1
 
 ALGORITHM_BY_CURVE = {curve: name for name, curve, _, _, _ in commitment.ALGORITHMS}
-FULLY_CHECKED = frozenset({"ed25519", "secp256k1", "ml-dsa", "ml-dsa-87", "aigis-sig2-sm3"})
 
 # The SORA 2 burn page's recipient validator, `normalizeSoraNexusAccountId` in
 # polkaswap-exchange-web `src/utils/soraNexusAccount.ts` (read at commit eb6722dc).
@@ -229,6 +233,202 @@ def secp256k1_rejection(encoded: bytes) -> Optional[str]:
     return None
 
 
+# ---- BLS12-381 compressed keys ------------------------------------------------
+#
+# `iroha_crypto::signature::bls::canonical::public_key`: not all zero, then
+# w3f-bls `PublicKey::from_bytes` (arkworks compressed points with the zcash
+# flags: 0x80 compressed, 0x40 infinity, 0x20 the larger y; big-endian
+# coordinates, a G2 x as c1 then c0; on the curve and in the prime-order
+# subgroup), the canonical re-encoding equal to the input, and not the identity.
+# BLS normal keys are G1 points (48 bytes), BLS small keys G2 points (96 bytes).
+
+
+BLS_P = int("1a0111ea397fe69a4b1ba7b6434bacd764774b84f38512bf6730d2a0f6b0f6241eabfffeb153ffffb9feffffffffaaab", 16)
+BLS_R = int("73eda753299d7d483339d80809a1d80553bda402fffe5bfeffffffff00000001", 16)
+Fp2 = Tuple[int, int]  # c0 + c1 u with u^2 = -1
+BlsPoint = Optional[Tuple[Fp2, Fp2]]  # affine; None is the identity
+
+
+def _f2_add(a: Fp2, b: Fp2) -> Fp2:
+    return (a[0] + b[0]) % BLS_P, (a[1] + b[1]) % BLS_P
+
+
+def _f2_sub(a: Fp2, b: Fp2) -> Fp2:
+    return (a[0] - b[0]) % BLS_P, (a[1] - b[1]) % BLS_P
+
+
+def _f2_mul(a: Fp2, b: Fp2) -> Fp2:
+    return (a[0] * b[0] - a[1] * b[1]) % BLS_P, (a[0] * b[1] + a[1] * b[0]) % BLS_P
+
+
+def _f2_inverse(a: Fp2) -> Fp2:
+    inverse = pow((a[0] * a[0] + a[1] * a[1]) % BLS_P, -1, BLS_P)
+    return a[0] * inverse % BLS_P, -a[1] * inverse % BLS_P
+
+
+def _fp_sqrt(value: int) -> Optional[int]:
+    """A square root in Fp (p = 3 mod 4), or `None`."""
+
+    root = pow(value, (BLS_P + 1) // 4, BLS_P)
+    return root if root * root % BLS_P == value % BLS_P else None
+
+
+def _f2_sqrt(value: Fp2) -> Optional[Fp2]:
+    """A square root in Fp2, or `None`: from a root of the norm."""
+
+    a0, a1 = value
+    if a1 == 0:
+        root = _fp_sqrt(a0)
+        if root is not None:
+            return root, 0
+        root = _fp_sqrt(-a0 % BLS_P)
+        return None if root is None else (0, root)
+    norm = _fp_sqrt((a0 * a0 + a1 * a1) % BLS_P)
+    if norm is None:
+        return None
+    half = pow(2, -1, BLS_P)
+    for delta in ((a0 + norm) * half % BLS_P, (a0 - norm) * half % BLS_P):
+        x0 = _fp_sqrt(delta)
+        if x0:
+            candidate = (x0, a1 * pow(2 * x0, -1, BLS_P) % BLS_P)
+            if _f2_mul(candidate, candidate) == (a0 % BLS_P, a1 % BLS_P):
+                return candidate
+    return None
+
+
+def _bls_add(p: BlsPoint, q: BlsPoint) -> BlsPoint:
+    if p is None:
+        return q
+    if q is None:
+        return p
+    (px, py), (qx, qy) = p, q
+    if px == qx:
+        if py != qy or py == (0, 0):
+            return None
+        three_x2 = _f2_mul((3, 0), _f2_mul(px, px))
+        slope = _f2_mul(three_x2, _f2_inverse(_f2_add(py, py)))
+    else:
+        slope = _f2_mul(_f2_sub(qy, py), _f2_inverse(_f2_sub(qx, px)))
+    x = _f2_sub(_f2_sub(_f2_mul(slope, slope), px), qx)
+    return x, _f2_sub(_f2_mul(slope, _f2_sub(px, x)), py)
+
+
+def _bls_mul(scalar: int, point: BlsPoint) -> BlsPoint:
+    result: BlsPoint = None
+    while scalar:
+        if scalar & 1:
+            result = _bls_add(result, point)
+        point = _bls_add(point, point)
+        scalar >>= 1
+    return result
+
+
+def bls_decompress(algorithm: str, encoded: bytes) -> Tuple[Optional[str], BlsPoint]:
+    """Read a compressed BLS key: `(reason, None)` for a refused one, else
+    `(None, point)`. The subgroup check is separate (`bls_rejection`)."""
+
+    g2 = algorithm == "bls_small"
+    if not encoded[0] & 0x80:
+        return "BLS key is not a compressed point", None
+    if encoded[0] & 0x40:
+        return "BLS key is the point at infinity", None
+    largest = bool(encoded[0] & 0x20)
+    first = int.from_bytes(bytes([encoded[0] & 0x1F]) + encoded[1:48], "big")
+    second = int.from_bytes(encoded[48:], "big") if g2 else 0
+    if first >= BLS_P or second >= BLS_P:
+        return "BLS coordinate is not below p", None
+    x = (second, first) if g2 else (first, 0)
+    rhs = _f2_add(_f2_mul(_f2_mul(x, x), x), (4, 4) if g2 else (4, 0))
+    if g2:
+        y = _f2_sqrt(rhs)
+    else:
+        root = _fp_sqrt(rhs[0])
+        y = None if root is None else (root, 0)
+    if y is None:
+        return "BLS x coordinate is not on the curve", None
+    negated = _f2_sub((0, 0), y)
+    smaller, larger = sorted((y, negated), key=lambda value: (value[1], value[0]))
+    if largest and smaller == larger:
+        return "non-canonical BLS encoding", None
+    return None, (x, larger if largest else smaller)
+
+
+def bls_rejection(algorithm: str, encoded: bytes) -> Optional[str]:
+    """`iroha_crypto` BLS key validation; `None` for a valid key."""
+
+    reason, point = bls_decompress(algorithm, encoded)
+    if reason is not None:
+        return reason
+    if _bls_mul(BLS_R, point) is not None:
+        return "BLS point outside the prime-order subgroup"
+    return None
+
+
+# ---- GOST R 34.10-2012 keys ---------------------------------------------------
+#
+# `iroha_crypto::signature::gost::validate_public_key`: x then y, little-endian,
+# not all zero, both below p, and y^2 - gy^2 = x^3 - 3x - (gx^3 - 3gx), the curve
+# through the generator with a = p - 3 (`gost/parameters.rs`: p, gx, gy).
+
+
+GOST_CURVES = {
+    "gost3410-2012-256-paramset-a": (
+        "fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffd97", 1,
+        "8d91e471e0989cda27df505a453f2b7635294f2ddf23e3b122acc99c9e9f1e14"),
+    "gost3410-2012-256-paramset-b": (
+        "8000000000000000000000000000000000000000000000000000000000000c99", 1,
+        "3fa8124359f96680b83d1c3eb2c070e5c545c9858d03ecfb744bf8d717717efc"),
+    "gost3410-2012-256-paramset-c": (
+        "9b9f605f5a858107ab1ec85e6b41c8aacf846e86789051d37998f7b9022d759b", 0,
+        "41ece55743711a8c3cbf3783cd08c0ee4d4dc440d4641a8f366e550dfdb3bb67"),
+    "gost3410-2012-512-paramset-a": (
+        "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+        "fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffdc7", 3,
+        "7503cfe87a836ae3a61b8816e25450e6ce5e1c93acf1abc1778064fdcbefa921"
+        "df1626be4fd036e93d75e6a50e3a41e98028fe5fc235f5b889a589cb5215f2a4"),
+    "gost3410-2012-512-paramset-b": (
+        "8000000000000000000000000000000000000000000000000000000000000000"
+        "000000000000000000000000000000000000000000000000000000000000006f", 2,
+        "1a8f7eda389b094c2c071e3647a8940f3c123b697578c213be6dd9e6c8ec7335"
+        "dcb228fd1edf4a39152cbcaaf8c0398828041055f94ceeec7e21340780fe41bd"),
+}
+
+
+def gost_rejection(algorithm: str, encoded: bytes) -> Optional[str]:
+    p_hex, gx, gy_hex = GOST_CURVES[algorithm]
+    p, gy = int(p_hex, 16), int(gy_hex, 16)
+    half = len(encoded) // 2
+    x, y = int.from_bytes(encoded[:half], "little"), int.from_bytes(encoded[half:], "little")
+    if x >= p or y >= p:
+        return f"{algorithm} coordinate is not below p"
+    if (y * y - x ** 3 + 3 * x) % p != (gy * gy - gx ** 3 + 3 * gx) % p:
+        return f"{algorithm} point is not on the curve"
+    return None
+
+
+# ---- SM2 keys -----------------------------------------------------------------
+#
+# `iroha_crypto::sm::verification::parse_public_payload` after the envelope: the
+# uncompressed SEC1 point `04 x y` with x and y not both zero, both below p, on
+# sm2p256v1 (a = p - 3; the cofactor is 1).
+
+
+SM2_P = int("fffffffeffffffffffffffffffffffffffffffff00000000ffffffffffffffff", 16)
+SM2_B = int("28e9fa9e9d9f5e344d5a9e4bcf6509a7f39789f515ab8f92ddbcbd414d940e93", 16)
+
+
+def sm2_rejection(encoded: bytes) -> Optional[str]:
+    point = encoded[2 + int.from_bytes(encoded[:2], "big"):]
+    if not any(point[1:]):
+        return "SM2 point with zero coordinates"
+    x, y = int.from_bytes(point[1:33], "big"), int.from_bytes(point[33:], "big")
+    if x >= SM2_P or y >= SM2_P:
+        return "SM2 coordinate is not below p"
+    if (y * y - x ** 3 + 3 * x - SM2_B) % SM2_P:
+        return "SM2 point is not on the curve"
+    return None
+
+
 # ---- key checks -------------------------------------------------------------
 
 
@@ -265,21 +465,35 @@ def structural_rejection(algorithm: str, key: bytes) -> Optional[str]:
     return exact(lengths[algorithm])
 
 
-def check_key(algorithm: str, key: bytes) -> str:
-    """Validate a key as `PublicKey::from_bytes` does where the standard library
-    can; return `full` or `structural`.
+def key_rejection(algorithm: str, key: bytes) -> Optional[str]:
+    """`iroha_crypto::public_key_decode::validate`; `None` for a valid key. ML-DSA
+    and Aigis-Sig2-SM3 keys have no check beyond their envelope."""
+
+    reason = structural_rejection(algorithm, key)
+    if reason is not None:
+        return reason
+    if algorithm == "ed25519":
+        return ed25519_rejection(key)
+    if algorithm == "secp256k1":
+        return secp256k1_rejection(key)
+    if algorithm in ("bls_normal", "bls_small"):
+        return bls_rejection(algorithm, key)
+    if algorithm in GOST_CURVES:
+        return gost_rejection(algorithm, key)
+    if algorithm == "sm2":
+        return sm2_rejection(key)
+    return None
+
+
+def check_key(algorithm: str, key: bytes) -> None:
+    """Validate a key as `PublicKey::from_bytes` does.
 
     Raises `RetiredIdError("ERR_INVALID_PUBLIC_KEY", ...)` for a refused key.
     """
 
-    reason = structural_rejection(algorithm, key)
-    if reason is None and algorithm == "ed25519":
-        reason = ed25519_rejection(key)
-    if reason is None and algorithm == "secp256k1":
-        reason = secp256k1_rejection(key)
+    reason = key_rejection(algorithm, key)
     if reason is not None:
         raise RetiredIdError("ERR_INVALID_PUBLIC_KEY", reason)
-    return "full" if algorithm in FULLY_CHECKED else "structural"
 
 
 # ---- retired-layout decoder (the claim path's `AccountAddress` decoder) -----
@@ -301,7 +515,6 @@ class RetiredController:
     members: Tuple[RetiredMember, ...]  # one member of weight 0 for a single key
     threshold: int = 0
     version: int = 0
-    key_check: str = "full"
 
     @property
     def algorithms(self) -> List[str]:
@@ -357,7 +570,6 @@ def decode_retired_id(data: bytes) -> RetiredController:
     if norm_version != RETIRED_NORM_VERSION:
         raise RetiredIdError("ERR_INVALID_NORM_VERSION", f"norm_version {norm_version}")
     tag = _take(data, 1, 1)[0]
-    key_check = "full"
     if tag in (TAG_SINGLE, TAG_SINGLE_EXTENDED):
         algorithm = _curve(_take(data, 2, 1)[0])
         if tag == TAG_SINGLE:
@@ -368,8 +580,8 @@ def decode_retired_id(data: bytes) -> RetiredController:
                 raise RetiredIdError("ERR_INVALID_LENGTH", "extended single-key form for a key of at most 255 bytes")
         key = _take(data, cursor, length)
         cursor += length
-        key_check = check_key(algorithm, key)
-        controller = RetiredController("single", (RetiredMember(algorithm, data[2], 0, key),), key_check=key_check)
+        check_key(algorithm, key)
+        controller = RetiredController("single", (RetiredMember(algorithm, data[2], 0, key),))
         controller_class = 0
     elif tag == TAG_MULTISIG:
         version = _take(data, 2, 1)[0]
@@ -389,13 +601,12 @@ def decode_retired_id(data: bytes) -> RetiredController:
             length = int.from_bytes(data[cursor + 3:cursor + 5], "big")
             key = data[cursor + 5:cursor + 5 + length]
             cursor += 5 + length
-            if check_key(algorithm, key) == "structural":
-                key_check = "structural"
+            check_key(algorithm, key)
             if weight == 0:
                 raise RetiredIdError("ERR_INVALID_MULTISIG_POLICY", "zero member weight")
             members.append(RetiredMember(algorithm, curve_id, weight, key))
         _check_policy(version, threshold, members)
-        controller = RetiredController("multisig", tuple(members), threshold, version, key_check)
+        controller = RetiredController("multisig", tuple(members), threshold, version)
         controller_class = 1
     else:
         raise RetiredIdError("ERR_UNKNOWN_CONTROLLER_TAG", f"controller tag {tag:#04x}")
@@ -427,20 +638,111 @@ def _payload_bytes(payload: str) -> bytes:
     return data
 
 
-def retired_literal_bytes(literal: str, expected: int = SORA) -> bytes:
-    """The text step of the claim path (`AccountAddress::from_i105_for_discriminant`
-    with the expected chain), for the named sentinels. A numeric sentinel is
-    refused as a malformed literal without modelling its readings."""
+def sentinel(discriminant: int) -> str:
+    """`write_i105_sentinel`: a named chain's name, otherwise `n` and the decimal
+    discriminant."""
 
+    for name, named in SENTINELS.items():
+        if named == discriminant:
+            return name
+    return f"n{discriminant}"
+
+
+def _numeric_discriminant(rest: str, digits: int) -> Optional[int]:
+    """Read just the sentinel digits. A leading zero or a named chain is not canonical."""
+
+    text = rest[:digits]
+    if len(text) != digits or any(symbol not in "0123456789" for symbol in text):
+        return None
+    discriminant = int(text)
+    if discriminant > 0xFFFF or sentinel(discriminant) != "n" + text:
+        return None
+    return discriminant
+
+
+def numeric_candidate(rest: str, digits: int) -> Optional[Tuple[int, str]]:
+    """A canonical numeric sentinel and its payload after the caller has checked the bound."""
+
+    discriminant = _numeric_discriminant(rest, digits)
+    if discriminant is None:
+        return None
+    return discriminant, rest[digits:]
+
+
+def numeric_sentinel_digits(rest: str) -> List[int]:
+    """The canonical numeric sentinel lengths, inspecting at most five symbols after n."""
+
+    return [digits for digits in range(1, LONGEST_SENTINEL_SYMBOLS)
+            if _numeric_discriminant(rest, digits) is not None]
+
+
+def exceeds_payload_bound(literal: str) -> bool:
+    """Apply Rust's `remark_v1::exceeds_payload_bound` before copying any payload.
+
+    Every canonical numeric reading must fit, including a shorter reading
+    that leaves more symbols after its sentinel.
+    """
+
+    if len(literal) > MAX_PAYLOAD_SYMBOLS + LONGEST_SENTINEL_SYMBOLS:
+        return True
+    for name in SENTINELS:
+        if literal.startswith(name):
+            return len(literal) - len(name) > MAX_PAYLOAD_SYMBOLS
+    if not literal.startswith("n"):
+        return False
+    readings = numeric_sentinel_digits(literal[1:LONGEST_SENTINEL_SYMBOLS])
+    return any(len(literal) - 1 - digits > MAX_PAYLOAD_SYMBOLS for digits in readings)
+
+
+def retired_literal_bytes(literal: str, expected: int = SORA) -> bytes:
+    """The text step of the claim path: `AccountAddress::from_i105_for_discriminant`
+    with the expected chain (`address::decode::decode_i105_literal`).
+
+    A named sentinel's payload is decoded and its chain compared. After `n`, each
+    canonical numeric sentinel of one to five digits is a reading, shortest
+    first; a reading counts when its payload decodes, its bytes pass the
+    retired decoder and the literal is their canonical spelling. One reading
+    gives its chain (compared with `expected`), two are ambiguous, and none gives
+    the first structural refusal, else the first text refusal. Check every
+    reading's length before slicing a suffix or beginning base conversion.
+    """
+
+    if exceeds_payload_bound(literal):
+        raise RetiredIdError("ERR_DECODE_RESOURCE_LIMIT", f"I105 payload exceeds {MAX_PAYLOAD_SYMBOLS} symbols")
     for name, discriminant in SENTINELS.items():
         if literal.startswith(name):
             data = _payload_bytes(literal[len(name):])
             if discriminant != expected:
                 raise RetiredIdError("ERR_UNEXPECTED_NETWORK_PREFIX", f"sentinel {name!r}, not chain {expected}")
             return data
-    if literal.startswith("n"):
-        raise RetiredIdError("NUMERIC_SENTINEL", "numeric sentinel; the burn page writes only `sora`")
-    raise RetiredIdError("ERR_MISSING_I105_SENTINEL", "no chain sentinel")
+    if not literal.startswith("n"):
+        raise RetiredIdError("ERR_MISSING_I105_SENTINEL", "no chain sentinel")
+    decoded: Optional[Tuple[int, bytes]] = None
+    first_error: Optional[RetiredIdError] = None
+    structural_error: Optional[RetiredIdError] = None
+    for digits in numeric_sentinel_digits(literal[1:LONGEST_SENTINEL_SYMBOLS]):
+        end = 1 + digits
+        discriminant = int(literal[1:end])
+        try:
+            data = _payload_bytes(literal[end:])
+        except RetiredIdError as error:
+            first_error = first_error or error
+            continue
+        try:
+            decode_retired_id(data)
+            if commitment.i105_encode(data, sentinel(discriminant)) != literal:
+                raise RetiredIdError("ERR_UNSUPPORTED_ADDRESS_FORMAT", "not the canonical I105 spelling")
+        except RetiredIdError as error:
+            structural_error = structural_error or error
+            continue
+        if decoded is not None:
+            raise RetiredIdError("ERR_UNSUPPORTED_ADDRESS_FORMAT", "the literal decodes under two sentinels")
+        decoded = discriminant, data
+    if decoded is None:
+        raise structural_error or first_error or RetiredIdError("ERR_MISSING_I105_SENTINEL", "no chain sentinel")
+    if decoded[0] != expected:
+        raise RetiredIdError("ERR_UNEXPECTED_NETWORK_PREFIX", f"sentinel {sentinel(decoded[0])!r}, not chain {expected}")
+    return decoded[1]
 
 
 def decode_retired_literal(literal: str, expected: int = SORA) -> Tuple[bytes, RetiredController]:
@@ -449,8 +751,7 @@ def decode_retired_literal(literal: str, expected: int = SORA) -> Tuple[bytes, R
 
     data = retired_literal_bytes(literal, expected)
     controller = decode_retired_id(data)
-    sentinel = next(name for name, discriminant in SENTINELS.items() if discriminant == expected)
-    if commitment.i105_encode(data, sentinel) != literal:
+    if commitment.i105_encode(data, sentinel(expected)) != literal:
         raise RetiredIdError("ERR_UNSUPPORTED_ADDRESS_FORMAT", "not the canonical I105 spelling")
     return data, controller
 
@@ -471,7 +772,7 @@ def refusal_category(error: RetiredIdError) -> str:
         "ERR_INVALID_I105_CHAR": "malformed_literal",
         "ERR_I105_TOO_SHORT": "malformed_literal",
         "ERR_MISSING_I105_SENTINEL": "malformed_literal",
-        "NUMERIC_SENTINEL": "malformed_literal",
+        "ERR_DECODE_RESOURCE_LIMIT": "resource_limit",
     }.get(error.code, "non_canonical_encoding")
 
 
@@ -537,11 +838,6 @@ def derive_non_signing_ed25519_key(domain: bytes, fields: Sequence[bytes]) -> Tu
 
 def retired_single_id(curve_id: int, key: bytes) -> bytes:
     return bytes([RETIRED_HEADER["single"]]) + commitment.single_payload(curve_id, key)
-
-
-def retired_multisig_id(threshold: int, members: Sequence[Tuple[str, int, bytes]]) -> bytes:
-    return bytes([RETIRED_HEADER["multisig"]]) + commitment.multisig_payload(
-        threshold, commitment.canonical_members(members))
 
 
 # ---- the burn page's validator ----------------------------------------------
@@ -654,7 +950,6 @@ def _positive(case_id: str, source: str, retired: bytes, fixture_literal: Option
         "source": source,
         "class": result.controller.kind,
         "controller": _controller_summary(result.controller),
-        "key_check": result.controller.key_check,
         "burn_page_accepts": burn_page_accepts(literal),
         "retired_id_hex": retired.hex(),
         "retired_i105": {"sora": literal},
@@ -668,35 +963,38 @@ def _positive(case_id: str, source: str, retired: bytes, fixture_literal: Option
     return case
 
 
+# Freeze only the original inputs. A changed expected result must still be
+# detectable and repairable without access to any predecessor SDK or codec.
+RETIRED_INPUT_SHA256 = "f708adc6b8f3bc02abc4f79238d02a40c84b48abb929e509760dca8d87856bdb"
+
+
 def positive_vectors(root: Path) -> List[Dict[str, Any]]:
-    account = root / "fixtures/account"
+    try:
+        archived = json.loads((root / FIXTURE).read_text(encoding="utf-8"))["positive"]
+        rows = [(row["case_id"], row["source"], bytes.fromhex(row["retired_id_hex"]),
+                 row["retired_i105"]["sora"]) for row in archived]
+    except (OSError, ValueError, TypeError, KeyError) as error:
+        raise VectorError(f"cannot read pinned re-keying inputs: {error}") from error
+    digest = hashlib.sha256()
+    for _, _, raw, literal in rows:
+        digest.update(raw)
+        digest.update(literal.encode("utf-8") + bytes([0]))
+    if digest.hexdigest() != RETIRED_INPUT_SHA256:
+        raise VectorError("retired account inputs differ from the pinned re-keying vectors")
+    current = json.loads((root / "fixtures/account/id_commitment_vectors.json").read_text(encoding="utf-8"))
+    controllers = [entry for entry in current["positive"] if entry.get("controller")]
+    if len(rows) != 21 + len(controllers):
+        raise VectorError("unexpected number of retired accounts")
     cases: List[Dict[str, Any]] = []
-    addresses = json.loads((account / "address_vectors.json").read_text(encoding="utf-8"))
-    for index, case in enumerate(addresses["cases"]["positive"], 1):
-        cases.append(_positive(f"R{index}", f"address_vectors.json {case['case_id']}",
-                               bytes.fromhex(case["encodings"]["canonical_hex"][2:]),
-                               case["encodings"]["i105"]["string"]))
-    wire = json.loads((account / "multisig_wire_v1.json").read_text(encoding="utf-8"))
-    for case in wire["positive"]:
-        cases.append(_positive(f"R{len(cases) + 1}", f"multisig_wire_v1.json {case['name']}",
-                               bytes.fromhex(case["canonical_address_hex"]), case["i105"]))
-    # The commitment vectors' controllers in the retired layout: R must give their IDs.
-    vectors = json.loads((account / "id_commitment_vectors.json").read_text(encoding="utf-8"))
-    for vector in vectors["positive"]:
-        controller = vector.get("controller")
-        if controller is None:
-            continue
-        if controller["kind"] == "single":
-            retired = retired_single_id(controller["curve_id"], bytes.fromhex(controller["public_key_hex"]))
-        else:
-            members = [(m["algorithm"], m["weight"], bytes.fromhex(m["public_key_hex"]))
-                       for m in controller["members"]]
-            retired = retired_multisig_id(controller["threshold"], members)
-        case = _positive(f"R{len(cases) + 1}", f"id_commitment_vectors.json {vector['case_id']} "
-                         "controller in the retired layout", retired, None)
-        if case["new_id_hex"] != vector["id_hex"]:
-            raise VectorError(f"R of {vector['case_id']}'s retired form is not {vector['case_id']}")
-        case["commitment_vector"] = vector["case_id"]
+    for index, (case_id, source, raw, literal) in enumerate(rows):
+        if case_id != f"R{index + 1}":
+            raise VectorError(f"unexpected re-keying case {case_id}")
+        case = _positive(case_id, source, raw, literal)
+        if index >= 21:
+            vector = controllers[index - 21]
+            if case["new_id_hex"] != vector["id_hex"]:
+                raise VectorError(f"{case_id} does not map to {vector['case_id']}")
+            case["commitment_vector"] = vector["case_id"]
         cases.append(case)
     seen: Dict[str, str] = {}
     for case in cases:
@@ -733,12 +1031,11 @@ def _secp256k1_off_curve(start: bytes) -> bytes:
             return candidate
 
 
-def negative_vectors(root: Path) -> List[Dict[str, Any]]:
+def negative_vectors(root: Path, positives: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
     account = root / "fixtures/account"
-    addresses = json.loads((account / "address_vectors.json").read_text(encoding="utf-8"))["cases"]["positive"]
-    single = bytes.fromhex(addresses[0]["encodings"]["canonical_hex"][2:])  # 02 00 01 20 key
+    single = bytes.fromhex(positives[0]["retired_id_hex"])
     key = single[4:]
-    two_of_two = bytes.fromhex(addresses[3]["encodings"]["canonical_hex"][2:])  # wonderland 2-of-2
+    two_of_two = bytes.fromhex(positives[3]["retired_id_hex"])
     vectors = {v["case_id"]: v for v in json.loads(
         (account / "id_commitment_vectors.json").read_text(encoding="utf-8"))["positive"]}
     test1_point = ed25519_decompress(bytes.fromhex(commitment.RFC8032_TEST1))
@@ -747,7 +1044,7 @@ def negative_vectors(root: Path) -> List[Dict[str, Any]]:
     mixed = ed25519_compress(_ed_add(test1_point, order_two))
     member_a, member_b = two_of_two[7:7 + 37], two_of_two[7 + 37:]
     secp_key = bytes.fromhex((account / "secp256k1_public_key.hex").read_text(encoding="utf-8").strip())
-    literal = addresses[0]["encodings"]["i105"]["string"]
+    literal = positives[0]["retired_i105"]["sora"]
     out = [
         _refusal("RN1", "id_bytes", bytes([0x02, TAG_SINGLE_EXTENDED, 0x01, 0x00, 0x20]) + key,
                  "extended single-key form (tag 0x02) for a 32-byte key; canonical only above 255 bytes"),
@@ -852,8 +1149,8 @@ def derived_vectors() -> List[Dict[str, Any]]:
     return out
 
 
-def build_fixture(root: Path) -> Tuple[Dict[str, Any], int]:
-    reproduced = commitment.retired_layout_self_check(root, commitment.load_inputs(root))
+def build_fixture(root: Path) -> Dict[str, Any]:
+    positives = positive_vectors(root)
     assigned = {curve for _, curve, _, _, _ in commitment.ALGORITHMS}
     if not BURN_PAGE_CURVES <= assigned:
         raise VectorError("the burn page accepts a curve that section 3.2 does not assign")
@@ -870,27 +1167,25 @@ def build_fixture(root: Path) -> Tuple[Dict[str, Any], int]:
             "retired_decoder": "AccountAddress::from_i105_for_discriminant(literal, Some(753)), the "
                                "canonical-spelling check and AccountAddress::to_account_id, as the "
                                "claim path parses sora_nexus_claim_recipient today",
-            "key_check": "full: checked as iroha_crypto checks it; structural: only the structural "
-                         "envelope; the key's cryptographic validity is left to the Rust codec",
             "burn_page": BURN_PAGE_SOURCE,
             "derived": "retired_id = AccountId::new(derive_non_signing_ed25519_public_key(domain, "
                        "fields)); new_id = AccountIdBytes::protocol(domain, fields)",
         },
         "refusals": REFUSALS,
         "burn_page_curves": sorted(BURN_PAGE_CURVES),
-        "positive": positive_vectors(root),
-        "negative": negative_vectors(root),
+        "positive": positives,
+        "negative": negative_vectors(root, positives),
         "derived": derived_vectors(),
     }
-    return fixture, reproduced
+    return fixture
 
 
 def run(root: Path, check: bool) -> str:
-    fixture, reproduced = build_fixture(root)
+    fixture = build_fixture(root)
     text = commitment.render(fixture)
     target = root / FIXTURE
     summary = (f"{len(fixture['positive'])} positive, {len(fixture['negative'])} negative and "
-               f"{len(fixture['derived'])} derived vectors, {reproduced} retired-layout encodings reproduced")
+               f"{len(fixture['derived'])} derived vectors")
     if check:
         if not target.is_file() or target.read_text(encoding="utf-8") != text:
             raise VectorError(f"{FIXTURE} is stale; rerun without --check")

@@ -913,10 +913,7 @@ fn musubi_archive_for_pin(pin: &PinManifestRecord, seed: u8) -> MusubiArchiveRec
     let archive = MusubiArchiveRecordV1 {
         archive_id,
         commitment,
-        staging_receipt: MusubiSeedIngressReceiptV1 {
-            payload,
-            approvals: vec![approval],
-        },
+        staging_receipt: MusubiSeedIngressReceiptV1::new(payload, vec![approval], None),
         registered_by: alice(),
         registered_at_height: 1,
         location_revision: 1,

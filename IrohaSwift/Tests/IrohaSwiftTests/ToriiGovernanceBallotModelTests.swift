@@ -141,10 +141,10 @@ final class ToriiGovernanceBallotModelTests: XCTestCase {
     func testSubmitGovernancePlainBallotRequiresCanonicalLosslessQuantity() throws {
         let canonical = "18446744073709551616.25"
         let request = ToriiGovernancePlainBallotRequest(
-            authority: "sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV",
+            authority: "soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ",
             networkId: TestNetworkIds.canonical,
             referendumId: "ref-1",
-            owner: "sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV",
+            owner: "soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ",
             amount: canonical,
             durationBlocks: 5,
             direction: .aye

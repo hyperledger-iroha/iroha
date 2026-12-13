@@ -42,7 +42,7 @@ private func nativeStatusPublicKey(_ literal: String?, codingPath: [CodingKey]) 
     guard let algorithm = SigningAlgorithm(noritoDiscriminant: parsed.algorithm) else {
         throw DecodingError.dataCorrupted(.init(codingPath: codingPath, debugDescription: "unsupported public key"))
     }
-    _ = try AccountAddress.fromAccount(publicKey: Data(parsed.payload), algorithm: algorithm.wireName)
+    try AccountAddress.admitPublicKey(Data(parsed.payload), algorithm: algorithm.wireName)
     return literal
 }
 

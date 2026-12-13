@@ -120,6 +120,7 @@ def canonical_auth(
         network_id=HEDGING_NETWORK_ID.literal,
         account_id="billing-reader@sora",
         signer=signer or (lambda _message: b"\x7c" * 64),
+        public_key=bytes(32),
     )
 
 

@@ -722,6 +722,92 @@ async fn sponsored_onboarding_receipt_rejects_genesis_and_retired_network_keys()
     context.shutdown().await;
 }
 
+/// The status and `x-iroha-reject-code` header of one onboarding route response.
+async fn onboarding_reject_code(
+    app: &axum::Router,
+    path: &str,
+    payload: &norito::json::Value,
+) -> (StatusCode, Option<String>) {
+    let response = fixtures::request(
+        app,
+        onboarding_http_request(path, payload, Some(ONBOARDING_API_TOKEN)),
+    )
+    .await
+    .expect("onboarding route response");
+    let code = response
+        .headers()
+        .get("x-iroha-reject-code")
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_owned);
+    (response.status(), code)
+}
+#[tokio::test]
+async fn sponsored_onboarding_receipt_context_is_checked_before_its_signature() {
+    // `specs/account_id_commitment.md` section 6.2 order: the pinned signer authority, with the
+    // network and layout, before the carried key's binding and the signature. A receipt naming
+    // another authority no longer matches its hash, key or signature either, and it is refused
+    // for its context. The positive control is a receipt whose only fault is a signature over
+    // another plan by the same signer: it is refused as invalid, so the two refusals differ.
+    let context = build_onboarding_test_context();
+    let mut plans = Vec::new();
+    for (seed, alias) in [
+        (0xD9, "orderbound@universal"),
+        (0xDA, "ordersigned@universal"),
+    ] {
+        let target = AccountId::new(
+            checked_key_pair(
+                seed,
+                Algorithm::Ed25519,
+                "derive onboarding order target fixture",
+            )
+            .public_key()
+            .clone(),
+        );
+        let plan = send_onboarding_request(
+            &context.app,
+            "/v1/accounts/onboard/plan",
+            &onboarding_plan_request(alias, &target),
+        )
+        .await;
+        assert_eq!(plan.status, StatusCode::OK, "{}", plan.raw_body);
+        plans.push(plan.payload);
+    }
+    let foreign_authority = AccountId::new(
+        checked_key_pair(
+            0xDB,
+            Algorithm::Ed25519,
+            "derive foreign onboarding authority fixture",
+        )
+        .public_key()
+        .clone(),
+    );
+    let foreign = mutate_onboarding_receipt_body(&plans[0], |body| {
+        body.insert(
+            "authority".to_owned(),
+            norito::json::to_value(&foreign_authority).expect("encode foreign authority"),
+        );
+    });
+    let mut missigned = plans[0].clone();
+    missigned
+        .as_object_mut()
+        .expect("onboarding receipt object")
+        .insert("signature".to_owned(), plans[1]["signature"].clone());
+    for (receipt, expected) in [
+        (&foreign, "alias.onboarding.receipt_context_mismatch"),
+        (&missigned, "alias.onboarding.receipt_invalid"),
+    ] {
+        let (status, code) = onboarding_reject_code(
+            &context.app,
+            "/v1/accounts/onboard/prepare",
+            &onboarding_prepare_request(receipt),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{expected}");
+        assert_eq!(code.as_deref(), Some(expected));
+    }
+    assert_eq!(context.queue.active_len(), 0);
+    context.shutdown().await;
+}
 #[tokio::test]
 async fn sponsored_onboarding_submit_rejects_old_and_tampered_envelopes() {
     let context = build_onboarding_test_context();

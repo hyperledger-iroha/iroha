@@ -3,7 +3,7 @@ import {
   connectSignatureLength, connectSignatureTag, verifyConnectSignature,
   MAX_ACCOUNT_PUBLIC_KEY_BYTES, MAX_ACCOUNT_SIGNATURE_BYTES, MAX_SIGNED_ENVELOPE_OVERHEAD,
 } from "./connectApproval.js";
-import { getCurveEntryById, getCurveEntryByAlgorithm } from "./curveRegistry.js";
+import { getCurveEntryById } from "./curveRegistry.js";
 import { Buffer } from "buffer";
 import {
   BASE58_ALPHABET_TEXT,
@@ -15,16 +15,24 @@ import {
   UTF8_ENCODING,
 } from "./commonLiterals.js";
 import { blake3 } from "@noble/hashes/blake3.js";
-import { AccountAddress, validatePublicKeyForCurve } from "./address.js";
-import { accountCurveForWireTag, accountCurveWireTag } from "./accountId.js";
-import { blake2b256 } from "./blake2b.js";
-import { assertValidEd25519PublicKey } from "./ed25519Strict.js";
-import { crc64Xz } from "./crc64Xz.js";
+import { AccountAddress } from "./address.js";
 import {
-  encodeSingleAuthorityWitnessValue,
-  getNoritoWireLayout,
-  withNoritoWireLayout,
-} from "./noritoValueCodecs.js";
+  AccountIdLayoutError,
+  accountIdBindsSingleKey,
+  accountIdBytes,
+  isSingleKeyAccountId,
+  singleKeyAccountCurve,
+} from "./accountId.js";
+import {
+  AuthorityWitnessError,
+  checkAuthorityWitnessStructure,
+  decodeAuthorityWitness,
+  encodeAuthorityWitness,
+  singleAuthorityWitness,
+} from "./authorityWitness.js";
+import { blake2b256 } from "./blake2b.js";
+import { crc64Xz } from "./crc64Xz.js";
+import { getNoritoWireLayout, withNoritoWireLayout } from "./noritoValueCodecs.js";
 import { parseCanonicalContractAddress } from "./contractAddress.js";
 import {
   encodeAccountIdNoritoValue,
@@ -511,18 +519,37 @@ function accountInfo(value, context, expectedDiscriminant) {
   if (canonical !== literal) {
     fail(INVALID_ACCOUNT, `${context} must use its exact${TEXT_CANONICAL}I105 form`);
   }
-  // controllerInfo() is the address model's snapshot of what the account-ID owner read.
-  const controller = parsed.address.controllerInfo();
-  const algorithm = getCurveEntryById(controller?.curve)?.algorithm;
-  if (controller?.tag !== 0 || !algorithm) {
+  // The ID carries the curve, not the key (specs/account_id_commitment.md
+  // section 2): a signing key binds it by recomputation.
+  const id = Buffer.from(parsed.address.canonicalBytes());
+  const curve = isSingleKeyAccountId(id) ? singleKeyAccountCurve(id) : undefined;
+  const algorithm = curve === undefined ? undefined : getCurveEntryById(curve)?.algorithm;
+  if (!algorithm) {
     fail(UNSUPPORTED_AUTHORITY, `${context} must be a registered single-key I105 account`);
   }
   return {
     algorithm,
+    curve,
+    canonical: id,
     literal,
     discriminant,
-    publicKey: Buffer.from(controller.publicKey),
   };
+}
+
+// The single-key account facts of canonical ID bytes read from a payload.
+function singleKeyAccountOfId(id, context) {
+  const curve = singleKeyAccountCurve(id);
+  const algorithm = getCurveEntryById(curve)?.algorithm;
+  if (!algorithm) {
+    fail(UNSUPPORTED_ALGORITHM, `${context} has an unknown account curve`);
+  }
+  return { algorithm, curve, canonical: Buffer.from(id) };
+}
+
+// Whether `publicKey` of the authority's algorithm controls it: Rust
+// `AccountId::new(key) == authority` (specs/account_id_commitment.md section 6.2).
+function keyBindsAccount(authority, publicKey) {
+  return accountIdBindsSingleKey(authority.canonical, authority.curve, publicKey);
 }
 
 function normalizeUnsigned(value, maximum, context) {
@@ -1071,19 +1098,10 @@ function constVecBytes(bytes) {
   return Buffer.concat([u64(bytes.length), ...Array.from(bytes, (byte) => field(Buffer.of(byte)))]);
 }
 
-// The Norito AccountId of a single-key account: controller variant 0 carrying the
-// key's wire tag (from the account-ID owner) and bytes.
+// The Norito AccountId: the byte string of its 50 ID bytes, the active layout's
+// count then the raw bytes (specs/account_id_commitment.md section 2.3).
 function accountArchive(info) {
-  const wireTag = accountCurveWireTag(getCurveEntryByAlgorithm(info.algorithm).id);
-  return Buffer.concat([
-    enumTag(0),
-    field(constVecBytes(Buffer.concat([Buffer.of(wireTag), info.publicKey]))),
-  ]);
-}
-
-function accountArchiveAlgorithm(wireTag) {
-  const curve = accountCurveForWireTag(wireTag);
-  return curve === undefined ? undefined : getCurveEntryById(curve)?.algorithm;
+  return Buffer.concat([sequenceCount(info.canonical.length), info.canonical]);
 }
 
 function decodeBase58(value, context) {
@@ -1729,33 +1747,30 @@ function validateConstVecBytes(payload, context, maximum) {
   return output;
 }
 
+// A Norito AccountId: the counted bytes go to the section 2.3 parser, so any
+// count other than 50 gets the parser's error. This codec admits single-key
+// accounts only. Returns the canonical ID bytes.
 function validateAccountArchive(payload, context) {
   const reader = new Reader(payload, context);
-  if (reader.readEnumTag("controllerTag") !== 0) {
-    fail(UNSUPPORTED_AUTHORITY, `${context} must use a single-key controller`);
+  const count = reader.readCount("count");
+  if (count > BigInt(payload.length)) {
+    fail(MALFORMED_PAYLOAD, `${context} is truncated`);
   }
-  const controller = validateConstVecBytes(
-    reader.readField("controller"),
-    `${context}.controller`,
-    MAX_ACCOUNT_PUBLIC_KEY_BYTES + 1,
-  );
+  const counted = reader.readBytes(Number(count), "id");
   reader.assertEof();
-  const algorithm = accountArchiveAlgorithm(controller[0]);
-  if (algorithm === undefined) {
-    fail(UNSUPPORTED_ALGORITHM, `${context} has an unknown account algorithm tag`);
-  }
-  const publicKey = controller.subarray(1);
+  let id;
   try {
-    if (algorithm === "ed25519") {
-      assertValidEd25519PublicKey(publicKey);
-    } else {
-      if (algorithm === "sm2" && publicKey.length === 65) throw new Error("missing SM2 distinguished ID");
-      validatePublicKeyForCurve(getCurveEntryByAlgorithm(algorithm).id, publicKey, context);
-    }
+    id = Buffer.from(accountIdBytes(counted));
   } catch (error) {
-    fail(INVALID_PUBLIC_KEY, `${context} contains an invalid ${algorithm} key: ${error.message}`);
+    if (error instanceof AccountIdLayoutError) {
+      fail(INVALID_ACCOUNT, `${context} is not an account ID: ${error.message}`);
+    }
+    throw error;
   }
-  return controller;
+  if (!isSingleKeyAccountId(id)) {
+    fail(UNSUPPORTED_AUTHORITY, `${context} must be a single-key account`);
+  }
+  return id;
 }
 
 function validateFixedByteArchive(payload, length, context) {
@@ -2292,12 +2307,12 @@ function validateTransactionPayload(
     expectedNetworkId,
     networkPrefix,
     assertTransferPayloadByteBound,
-    (executable, authorityPublicKey) => {
+    (executable, authorityId) => {
       const sourceOwner = validateTransferExecutable(
         executable,
         CONTEXT_TRANSACTION_PAYLOAD_EXECUTABLE,
       );
-      if (!sourceOwner.equals(authorityPublicKey)) {
+      if (!sourceOwner.equals(authorityId)) {
         fail(
           AUTHORITY_MISMATCH,
           ("source asset owner " + TEXT_DOES_NOT_MATCH + "transaction authority"),
@@ -2376,7 +2391,7 @@ function validateTransactionPayloadEnvelope(
     );
   }
   const authorityArchive = reader.readField(FIELD_AUTHORITY);
-  const authorityPublicKey = validateAccountArchive(
+  const authorityId = validateAccountArchive(
     authorityArchive,
     (TEXT_TRANSACTION_PAYLOAD + "authority"),
   );
@@ -2392,7 +2407,7 @@ function validateTransactionPayloadEnvelope(
   }
   const executableValidation = validateExecutable(
     reader.readField(TEXT_EXECUTABLE),
-    authorityPublicKey,
+    authorityId,
   );
   validateRequiredTtlOption(
     reader.readField("ttlMs"),
@@ -2419,7 +2434,7 @@ function validateTransactionPayloadEnvelope(
     );
   }
   reader.assertEof();
-  return assertedAuthority ?? { algorithm: accountArchiveAlgorithm(authorityPublicKey[0]), publicKey: authorityPublicKey.subarray(1) };
+  return assertedAuthority ?? singleKeyAccountOfId(authorityId, (TEXT_TRANSACTION_PAYLOAD + "authority"));
 }
 
 /**
@@ -2751,15 +2766,15 @@ function signatureArchive(signature) {
   return field(constVecBytes(signature));
 }
 
-function authorityWitnessArchive(authority) {
-  const curve = getCurveEntryByAlgorithm(authority.algorithm).id;
-  return withNoritoWireLayout(getNoritoWireLayout(), () =>
-    encodeSingleAuthorityWitnessValue(curve, authority.publicKey),
-  );
-}
-
-function bareSignedTransaction(payload, signature, authority) {
-  return struct([signatureArchive(signature), payload, Buffer.of(0), authorityWitnessArchive(authority)]);
+// The fourth and last field is the authority witness (specs/account_id_commitment.md
+// section 5.2). Callers pass only a witness that binds the payload authority.
+function bareSignedTransaction(payload, signature, witness) {
+  return struct([
+    signatureArchive(signature),
+    payload,
+    Buffer.of(0),
+    encodeAuthorityWitness(witness, { layout: getNoritoWireLayout() }),
+  ]);
 }
 
 function transactionHashFromPayload(payload) {
@@ -2941,12 +2956,9 @@ function validateBrowserTransactionSignable(
   const signingPublicKey = bytes(
     signable.signingPublicKey,
     SIGNABLE_PUBLIC_KEY_CONTEXT,
-    { hex: true, maxBytes: authority.publicKey.length },
+    { hex: true, maxBytes: MAX_ACCOUNT_PUBLIC_KEY_BYTES },
   );
-  if (signingPublicKey.length !== authority.publicKey.length) {
-    fail(INVALID_PUBLIC_KEY, "signable.signingPublicKey length does not match its controller");
-  }
-  if (!signingPublicKey.equals(authority.publicKey)) {
+  if (!keyBindsAccount(authority, signingPublicKey)) {
     fail(
       AUTHORITY_MISMATCH,
       SIGNABLE_CONTROLLER_MISMATCH_MESSAGE,
@@ -2986,9 +2998,9 @@ function validateBrowserTransactionSignable(
     const expectedPublicKey = bytes(
       constraints.signingPublicKey,
       "signable constraints.signingPublicKey",
-      { hex: true, maxBytes: authority.publicKey.length },
+      { hex: true, maxBytes: MAX_ACCOUNT_PUBLIC_KEY_BYTES },
     );
-    if (expectedPublicKey.length !== authority.publicKey.length || !expectedPublicKey.equals(signingPublicKey)) {
+    if (!expectedPublicKey.equals(signingPublicKey)) {
       fail(
         AUTHORITY_MISMATCH,
         APPROVED_SIGNER_MISMATCH_MESSAGE,
@@ -3070,25 +3082,29 @@ function finalizeBrowserTransaction(
   }
   const publicKey = bytes(signingPublicKey, FIELD_SIGNING_PUBLIC_KEY, {
     hex: true,
-    maxBytes: authority.publicKey.length,
+    maxBytes: MAX_ACCOUNT_PUBLIC_KEY_BYTES,
   });
-  if (publicKey.length !== authority.publicKey.length) {
-    fail(INVALID_PUBLIC_KEY, "signingPublicKey length does not match its controller");
-  }
   if (signable.signingPublicKey != null) {
     const assertedPublicKey = bytes(
       signable.signingPublicKey,
       SIGNABLE_PUBLIC_KEY_CONTEXT,
-      { hex: true, maxBytes: authority.publicKey.length },
+      { hex: true, maxBytes: MAX_ACCOUNT_PUBLIC_KEY_BYTES },
     );
-    if (assertedPublicKey.length !== authority.publicKey.length || !assertedPublicKey.equals(publicKey)) {
+    if (!assertedPublicKey.equals(publicKey)) {
       fail(
         AUTHORITY_MISMATCH,
         PUBLIC_KEY_ARGUMENT_MISMATCH_MESSAGE,
       );
     }
   }
-  if (!publicKey.equals(authority.publicKey)) {
+  const witness = singleAuthorityWitness(authority.algorithm, publicKey);
+  try {
+    checkAuthorityWitnessStructure(witness);
+  } catch (error) {
+    if (error instanceof AuthorityWitnessError) fail(INVALID_PUBLIC_KEY, error.message);
+    throw error;
+  }
+  if (!keyBindsAccount(authority, publicKey)) {
     fail(AUTHORITY_MISMATCH, ARGUMENT_CONTROLLER_MISMATCH_MESSAGE);
   }
   const payloadHash = irohaHash(payload);
@@ -3111,7 +3127,7 @@ function finalizeBrowserTransaction(
   if (!verified) {
     fail(INVALID_SIGNATURE, SIGNATURE_VERIFY_MESSAGE);
   }
-  const bare = bareSignedTransaction(payload, signatureBytes, authority);
+  const bare = bareSignedTransaction(payload, signatureBytes, witness);
   const signedTransaction = format === "bare" ? bare : Buffer.concat([Buffer.of(1), bare]);
   const hash = transactionHashFromPayload(payload);
   return {
@@ -3158,8 +3174,11 @@ export function finalizeBrowserExecutableBatchTransaction(
 
 /**
  * Read the signed envelope before interpreting its payload under a specific admission policy.
+ * The authority witness is decoded and checked for its variant and structure
+ * (steps W2 and W3); callers check that it binds the payload authority (W4)
+ * once the payload names it.
  * @param {ArrayBufferView | ArrayBuffer | Buffer} signedTransaction
- * @returns {{payload: Buffer, signatureLength: number, authorityWitness: Buffer}}
+ * @returns {{payload: Buffer, signatureLength: number, witness: object}}
  */
 function signedTransactionParts(signedTransaction, format = "versioned") {
   const versioned = bytes(signedTransaction, "signedTransaction", {
@@ -3188,7 +3207,7 @@ function signedTransactionParts(signedTransaction, format = "versioned") {
   signatureValue.assertEof();
   const payload = reader.readField("payload");
   const multisig = reader.readField("multisigSignatures");
-  const authorityWitness = reader.readField("authorityWitness");
+  const witnessBytes = reader.readField("authorityWitness");
   reader.assertEof();
   if (
     !multisig.equals(Buffer.of(0)) ||
@@ -3200,16 +3219,34 @@ function signedTransactionParts(signedTransaction, format = "versioned") {
       "signedTransaction is not a supported single-signature external transaction",
     );
   }
-  return { payload, signatureLength: rawSignature.length, authorityWitness };
+  let witness;
+  try {
+    witness = decodeAuthorityWitness(witnessBytes, {
+      layout: getNoritoWireLayout(),
+      context: "signed transaction.authorityWitness",
+    });
+    // This codec admits single-key authorities only, so a multisig witness
+    // never matches the authority's class (step W2).
+    if (witness.kind !== "single") {
+      fail(MALFORMED_SIGNED_TRANSACTION, "signed transaction authority witness must be a single key");
+    }
+    checkAuthorityWitnessStructure(witness);
+  } catch (error) {
+    if (error instanceof AuthorityWitnessError) {
+      fail(MALFORMED_SIGNED_TRANSACTION, error.message);
+    }
+    throw error;
+  }
+  return { payload, signatureLength: rawSignature.length, witness };
 }
 
-function requireSignedTransactionController({ signatureLength, authorityWitness }, authority) {
+// Step W4. The ID commits to both the algorithm and the key bytes.
+function requireSignedTransactionController({ signatureLength, witness }, authority) {
+  if (witness.algorithm !== authority.algorithm || !keyBindsAccount(authority, witness.publicKey)) {
+    fail(AUTHORITY_MISMATCH, "signed transaction authority witness does not bind its authority");
+  }
   if (signatureLength !== connectSignatureLength(authority.algorithm)) {
     fail(MALFORMED_SIGNED_TRANSACTION, "signed transaction signature length does not match its controller");
-  }
-  // Comparing the complete archive checks the binding and canonical field framing.
-  if (!authorityWitness.equals(authorityWitnessArchive(authority))) {
-    fail(MALFORMED_SIGNED_TRANSACTION, "signed transaction authority witness does not match its controller");
   }
 }
 

@@ -682,7 +682,7 @@ binary ran alone from its package directory.
   (`scripts/regenerate_current_rust_contract_artifact.py --write`, then `--check`).
 - SDK suites not run to completion: the Python SDK tests need the built `iroha_native`
   extension, the C# suite needs the .NET 10 SDK (the host has 8), the Swift suite needs the
-  authenticated native artifact, the complete Kotlin JVM suite needs the ABI-33 bridge, and the
+  authenticated native artifact, the complete Kotlin JVM suite needs the ABI-34 bridge, and the
   JS suites ran against a stale prebuilt native binding. The Swift, C#, Kotlin and Python
   manifest feature bounds and fault mirrors are the anchor's.
 - Documentation outside the files listed under As built (for example `specs/kotodama_grammar.md`,

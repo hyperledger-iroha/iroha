@@ -1,6 +1,6 @@
 # Native SDK bridge
 
-`connect_norito_bridge` exposes the current ABI-33 C and JNI bridge to the SDKs.
+`connect_norito_bridge` exposes the current ABI-34 C and JNI bridge to the SDKs.
 The ordinary Rust target emits `cdylib`, `staticlib`, and `rlib` outputs; Rust
 consumers and tests retain the `rlib` interface.
 
@@ -54,9 +54,8 @@ Unicode input or provide a managed fallback.
 `connect_norito_name_validate_v1` admits exact canonical UTF-8 `Name` text through
 the pinned native NFC owner. It checks the 255-byte bound before reading input;
 reserved separators, controls, whitespace and noncanonical NFC spellings are
-rejected without normalization. This additive export retains ABI 33 because no
-existing calling convention or layout changes. C/JNI, C# and Apple artifact
-admission require the new symbol explicitly; ABI identity alone is insufficient.
+rejected without normalization. C/JNI, C# and Apple artifact admission require
+the symbol explicitly; ABI identity alone is insufficient.
 
 Norito layouts are explicit arguments (`norito.md`, "Dense layout"); nothing
 infers a layout from bytes, and the current layout keeps its bytes, versioned
@@ -73,11 +72,9 @@ replaces the retired current-only `connect_norito_decode_signed_transaction_json
 `connect_norito_sign_transaction_payload_v1` signs a bare or framed payload
 through the data model's `try_sign_with_layout` after binding the expected
 network; it returns no transaction identity, because a dense one exists only
-after a governed activation. The `encode_*_signed_transaction` family keeps its
-calling convention and signs the current layout through the same path. These
-additive exports and the retirement keep ABI 33 because no existing calling
-convention changes; C/JNI and C# artifact admission require the transcoder
-explicitly.
+after a governed activation. The `encode_*_signed_transaction` family signs the
+current layout through the same path. C/JNI and C# artifact admission require the
+transcoder explicitly.
 
 KAGEMUSHA canonical wallet objects are owned by
 `iroha_data_model::kagemusha::kagemusha_wallet_v1`. The bridge retains one native
@@ -88,11 +85,23 @@ verifier pack/inventory, the exclusive Advance provider and its sole original-ke
 source. The loader qualifies the complete 22-route graph before registering a
 runtime; no default trust root or environment-selected installation exists.
 
-C/JNI `open_begin` accepts only bounded credential, Enrollment CertificateSet,
-AccountId and asset-scope originals. Native reconciles the actual enrolled slot and
-returns a fresh 32-byte account challenge. `open_finish` consumes that challenge
-and the existing Ed25519 account signature; errors retain unadmitted custody for a
-fresh begin. `open_cancel` abandons the challenge. Repeating finish after lost
+C/JNI open begin (`connect_norito_kagemusha_wallet_open_begin_with_account_key_v1`,
+JNI `openBeginWithAccountKey`) accepts only bounded credential, Enrollment
+CertificateSet, AccountId and asset-scope originals and the account's 32-byte Ed25519
+key. Native checks the key against the account (single-key class, curve `0x01`, canonical
+key, `AccountId::new(key) == account`) before it retains or uses it, reconciles the actual
+enrolled slot and returns a fresh 32-byte account challenge. Open finish
+(`connect_norito_kagemusha_wallet_open_finish_with_account_key_v1`, JNI
+`openFinishWithAccountKey`) takes the key begin retained, then the existing Ed25519
+account signature over that challenge. A refused key or signature keeps the same pending
+challenge and unadmitted custody; a repeated begin returns that same challenge.
+The five account-key JNI methods (`openBeginWithAccountKey`, `openFinishWithAccountKey`,
+`enrollmentWithAccountKey`, and Spartan `beginAccountWithAccountKey` and
+`authorizeAccountWithAccountKey`) are exported only under their JNI long names, which
+encode the parameter list (for example
+`Java_..._KagemushaWalletNativeV1_openFinishWithAccountKey__J_3B_3B`): a Kotlin declaration
+with other parameters fails to link with `UnsatisfiedLinkError` on its first call.
+`open_cancel` abandons the challenge. Repeating finish after lost
 output returns the same still-live admitted handle; closing never resurrects it. Internal registration failure
 retains an initialized owner until promotion succeeds. No foreign digest, proof
 verdict or replacement payment key can open a wallet.
@@ -200,7 +209,8 @@ App Attestation root DER. Android selects no root original: its leaf-first `KeyM
 carries its own root, which the issuer matches by SPKI against the policy's root set. A
 policy naming an unimplemented or unqualified vendor adapter fails installation. Native
 then registers `NativeEnrollmentRuntime` through `retain_native_enrollment`. The typed
-C/JNI enrollment begin accepts a retry ID and account/asset originals, returning native-selected
+C/JNI enrollment begin accepts a retry ID, the account original, the account's 32-byte Ed25519
+key and the asset original, returning native-selected
 issuer dispatch DATA. The signed pre-key permit must pass native scope, signature and elapsed-time
 checks before the existing-account challenge can authorize hardware generation. Android E5
 evidence is the `KeyMint` chain only (2–8 DER certificates, at most 65,536 bytes in all): no
@@ -233,7 +243,7 @@ Pending selection takes the existing payment priority, then Native rechecks cust
 resuming its frozen operation. Inspection errors remain errors; an absent selection retains
 the existing no-operation result. Core's deferred receipt queue retains exact originals
 before verification and separates receipt rejection from unfinished verification. Its
-bridge intake selects exact Send/receipt custody before verification. ABI33 requires a separate
+bridge intake selects exact Send/receipt custody before verification. ABI 34 requires a separate
 exchange identity on mutation/review routes: synchronous begin precedes worker or UI queueing,
 end fences new calls, and already accepted calls retain the exact owner through response delivery.
 The Native scheduler owns exchange occupancy and Archive admission. Queue selector56 observes a

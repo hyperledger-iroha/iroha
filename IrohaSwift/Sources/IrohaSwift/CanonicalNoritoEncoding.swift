@@ -722,10 +722,9 @@ public enum CanonicalNorito {
         return writer.data
     }
 
-    /// Encode AccountId as controller-only, matching Rust `AccountId::NoritoSerialize`.
-    /// Rust writes only the controller field (no domain). Swift must do the same
-    /// so that receipt payloads, challenge preimages, and all other Norito structures
-    /// produce byte-identical output.
+    /// Encode AccountId as Rust `AccountId::NoritoSerialize` does: the `Vec<u8>` payload of
+    /// the 50 ID bytes, with no domain, so that receipt payloads, challenge preimages and all
+    /// other Norito structures produce byte-identical output.
     static func encodeAccountId(_ value: String) throws -> Data {
         return try AccountIdCodec.encode(canonicalEncodedAccount(value).address, layout: .fixed)
     }
@@ -1022,7 +1021,7 @@ public enum CanonicalNorito {
         do {
             let chainDiscriminant = try AccountAddress
                 .inspectI105NetworkPrefix(trimmed).chainDiscriminant
-            let address = try AccountAddress.parseCanonicalI105(
+            let address = try AccountAddress.fromI105(
                 trimmed,
                 expectedPrefix: chainDiscriminant
             )

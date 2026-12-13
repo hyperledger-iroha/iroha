@@ -225,10 +225,12 @@ impl Exporter {
              ⟨{extension}, {}, {free}, {lemmas}, {width}, {slots}, {rows}, {depth}, {proof}⟩\n",
             list(&self.integers)
         );
+        // Lean's tactic parser treats a newline before +kernel as the end
+        // of decide. Keep the entire tactic on its own short line.
         let _ = writeln!(
             out,
             "theorem {name} : Kotodama.Valid {name}.obligation :=\n  \
-             Kotodama.check_sound _ {name}.certificate (by decide +kernel)"
+             Kotodama.check_sound _ {name}.certificate\n    (by decide +kernel)"
         );
         // Definitions are data for the kernel; nothing runs them.
         wrap(&out.replace("\ndef ", "\nnoncomputable def "))
@@ -1548,6 +1550,22 @@ mod tests {
         assert!(text.contains("x : Rat"));
         // An invalid certificate is exported as it is; Lean rejects it.
         assert!(text.contains(".goal"));
+    }
+
+    #[test]
+    fn long_theorem_names_keep_kernel_decision_together() {
+        let mut arena = Arena::new();
+        let goal = arena.le(&Poly::int(0), &Poly::int(1));
+        let obligation = Obligation {
+            assumptions: vec![goal],
+            goal,
+        };
+        let certificate = Certificate::Conflict { formula: goal };
+        for width in 32..=120 {
+            let name = "A".repeat(width);
+            let text = export(&arena, &name, &obligation, &certificate);
+            assert!(text.ends_with("(by decide +kernel)\n"), "{name}");
+        }
     }
 
     #[test]

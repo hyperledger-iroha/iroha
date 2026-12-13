@@ -3,9 +3,9 @@
 
 package org.hyperledger.iroha.sdk.core.model.instructions
 
+import org.hyperledger.iroha.sdk.address.AccountAddress
 import org.hyperledger.iroha.sdk.address.AccountAddressException
 import org.hyperledger.iroha.sdk.address.AccountIdCodec
-import org.hyperledger.iroha.sdk.address.AccountIdController
 import org.hyperledger.iroha.sdk.address.AssetDefinitionIdEncoder
 import org.hyperledger.iroha.sdk.core.model.InstructionBox
 import org.hyperledger.iroha.sdk.norito.NoritoAdapters
@@ -280,15 +280,13 @@ object TransferWirePayloadEncoder {
     }
 
     /** An instruction `AccountId`; [AccountIdCodec] owns its wire form and every read out of it. */
-    private class AccountId(val controller: AccountIdController) {
-        fun renderI105(chainDiscriminant: Int): String {
-            val account = AccountIdCodec.accountOf(controller)
-            return try {
+    private class AccountId(val account: AccountAddress) {
+        fun renderI105(chainDiscriminant: Int): String =
+            try {
                 account.toI105(chainDiscriminant)
             } catch (e: AccountAddressException) {
-                throw IllegalArgumentException("Invalid AccountController payload", e)
+                throw IllegalArgumentException("Invalid AccountId payload", e)
             }
-        }
 
         companion object {
             fun parse(accountIdStr: String): AccountId {
@@ -297,7 +295,7 @@ object TransferWirePayloadEncoder {
                 } catch (e: AccountAddressException) {
                     throw IllegalArgumentException("AssetId.account must use canonical I105 form", e)
                 }
-                return AccountId(AccountIdCodec.controllerOf(address))
+                return AccountId(address)
             }
         }
     }
@@ -486,7 +484,7 @@ object TransferWirePayloadEncoder {
 
     private class AccountIdAdapter : TypeAdapter<AccountId> {
         override fun encode(encoder: NoritoEncoder, value: AccountId) {
-            AccountIdCodec.encode(encoder, value.controller)
+            AccountIdCodec.encode(encoder, value.account)
         }
 
         override fun decode(decoder: NoritoDecoder): AccountId = AccountId(AccountIdCodec.decode(decoder))

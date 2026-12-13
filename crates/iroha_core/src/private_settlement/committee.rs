@@ -8,6 +8,7 @@
 use super::{
     protocol::{
         private_settlement_phase_body_v1, private_settlement_reserved_prepared_bundle_digest_v1,
+        validate_private_settlement_committee_authority_v1,
     },
     sidecar_store::{
         PrivateSettlementCommitteeValidationMaterialV1, PrivateSettlementFileSidecarStoreV1,
@@ -25,9 +26,9 @@ use crate::private_settlement::state::{
 use crate::state::{StateView, WorldView};
 use iroha_crypto::Hash;
 use iroha_data_model::nexus::{
-    PrivateSettlementNullifierKeyV1, PrivateSettlementOutputKeyV1,
+    AtomicPrivateSettlementV1, PrivateSettlementNullifierKeyV1, PrivateSettlementOutputKeyV1,
     PrivateSettlementPoolGovernanceProjectionV1, PrivateSettlementPoolKeyV1,
-    PrivateSettlementPoolStateV1,
+    PrivateSettlementPoolStateV1, PrivateSettlementProofStatementV1,
 };
 use iroha_data_model::{
     nexus::{PrivateSettlementPhaseBodyV1, PrivateSettlementPhaseV1},
@@ -50,8 +51,12 @@ struct PrivateSettlementCommitteeValidationInputsV1 {
 }
 
 impl PrivateSettlementCommitteeValidationInputsV1 {
-    fn validate(&self) -> Result<ValidatedPrivateSettlementLegV1, PrivateSettlementStateErrorV1> {
+    fn validate(
+        &self,
+        store: &PrivateSettlementFileSidecarStoreV1,
+    ) -> Result<ValidatedPrivateSettlementLegV1, PrivateSettlementStateErrorV1> {
         validate_private_settlement_leg_v1(
+            store,
             &self.material.manifest,
             &self.material.payload,
             &self.material.policy,
@@ -84,20 +89,36 @@ pub fn prepare_private_settlement_leg_v1(
     store: &PrivateSettlementFileSidecarStoreV1,
     payload_digest: Hash,
     committee_validator: &PeerId,
-    canonical_genesis_hash: [u8; 32],
+    manifest: &AtomicPrivateSettlementV1,
     current_height: u64,
 ) -> Result<PrivateSettlementPhaseBodyV1, PrivateSettlementCommitteeErrorV1> {
-    if state.network_id.as_bytes() != &canonical_genesis_hash {
+    if state.network_id != manifest.network_id {
         return Err(PrivateSettlementCommitteeErrorV1::Rejected);
     }
+    // Use a single authenticated read for this vote. Staging independently
+    // reloads and rechecks the record under the store's mutation lock.
+    let material = store
+        .fetch_for_committee_validation(
+            payload_digest,
+            committee_validator,
+            manifest,
+            current_height,
+        )
+        .map_err(|_| PrivateSettlementCommitteeErrorV1::Rejected)?;
+    validate_private_settlement_committee_authority_v1(
+        state,
+        manifest.authority_context_height,
+        &material.authority,
+    )
+    .map_err(|_| PrivateSettlementCommitteeErrorV1::Rejected)?;
     prepare_private_settlement_leg_from_world_v1(
         state.world(),
         store,
         payload_digest,
-        committee_validator,
-        canonical_genesis_hash,
+        material,
+        *state.network_id.as_bytes(),
         current_height,
-        PrivateSettlementCommitteeValidationInputsV1::validate,
+        |inputs| inputs.validate(store),
     )
 }
 
@@ -106,7 +127,7 @@ fn prepare_private_settlement_leg_from_world_v1<F>(
     world: &WorldView<'_>,
     store: &PrivateSettlementFileSidecarStoreV1,
     payload_digest: Hash,
-    committee_validator: &PeerId,
+    material: PrivateSettlementCommitteeValidationMaterialV1,
     canonical_genesis_hash: [u8; 32],
     current_height: u64,
     validate: F,
@@ -116,9 +137,6 @@ where
         &PrivateSettlementCommitteeValidationInputsV1,
     ) -> Result<ValidatedPrivateSettlementLegV1, PrivateSettlementStateErrorV1>,
 {
-    let material = store
-        .fetch_for_committee_validation(payload_digest, committee_validator, current_height)
-        .map_err(|_| PrivateSettlementCommitteeErrorV1::Rejected)?;
     let pool_key = PrivateSettlementPoolKeyV1::new(
         material.payload.statement.route,
         material.payload.statement.pool_id,
@@ -166,20 +184,7 @@ where
                 .is_some()
         })
         .collect::<BTreeSet<_>>();
-    let existing_commitments = statement
-        .output_commitments
-        .iter()
-        .copied()
-        .filter(|commitment| {
-            world
-                .private_settlement_outputs
-                .get(&PrivateSettlementOutputKeyV1 {
-                    pool: pool_key,
-                    commitment: *commitment,
-                })
-                .is_some()
-        })
-        .collect::<BTreeSet<_>>();
+    let existing_commitments = finalized_leg_commitments(world, pool_key, statement);
     let inputs = PrivateSettlementCommitteeValidationInputsV1 {
         material,
         pool_state,
@@ -202,6 +207,30 @@ where
         .stage_verified(payload_digest, verified, current_height)
         .map_err(|_| PrivateSettlementCommitteeErrorV1::Rejected)?;
     Ok(prepare_body)
+}
+
+// Check every candidate commitment against its exact authoritative pool, including
+// the account-funded input that the verifier will append to its temporary frontier.
+fn finalized_leg_commitments(
+    world: &WorldView<'_>,
+    pool_key: PrivateSettlementPoolKeyV1,
+    statement: &PrivateSettlementProofStatementV1,
+) -> BTreeSet<PrivacyCommitmentV1> {
+    statement
+        .output_commitments
+        .iter()
+        .copied()
+        .chain(statement.account_funding.map(|funding| funding.commitment))
+        .filter(|commitment| {
+            world
+                .private_settlement_outputs
+                .get(&PrivateSettlementOutputKeyV1 {
+                    pool: pool_key,
+                    commitment: *commitment,
+                })
+                .is_some()
+        })
+        .collect()
 }
 
 /// Public-safe committee preparation failure.
@@ -436,14 +465,45 @@ mod tests {
         validator: &PeerId,
         current_height: u64,
     ) -> Result<PrivateSettlementPhaseBodyV1, PrivateSettlementCommitteeErrorV1> {
+        prepare_fixture_with(
+            fixture,
+            world,
+            store,
+            digest,
+            validator,
+            current_height,
+            validate_without_proof,
+        )
+    }
+
+    fn prepare_fixture_with(
+        fixture: &CommitteeFixtureV1,
+        world: &World,
+        store: &PrivateSettlementFileSidecarStoreV1,
+        digest: Hash,
+        validator: &PeerId,
+        current_height: u64,
+        validate: impl FnOnce(
+            &PrivateSettlementCommitteeValidationInputsV1,
+        )
+            -> Result<ValidatedPrivateSettlementLegV1, PrivateSettlementStateErrorV1>,
+    ) -> Result<PrivateSettlementPhaseBodyV1, PrivateSettlementCommitteeErrorV1> {
+        let material = store
+            .fetch_for_committee_validation(
+                digest,
+                validator,
+                &fixture.restricted.sidecar.manifest,
+                current_height,
+            )
+            .map_err(|_| PrivateSettlementCommitteeErrorV1::Rejected)?;
         prepare_private_settlement_leg_from_world_v1(
             &world.view(),
             store,
             digest,
-            validator,
+            material,
             *fixture.restricted.sidecar.manifest.network_id.as_bytes(),
             current_height,
-            validate_without_proof,
+            validate,
         )
     }
 
@@ -478,6 +538,66 @@ mod tests {
                 .expect("prepared committee view")
                 .lifecycle,
             PrivateSettlementSidecarLifecycleV1::Prepared
+        );
+    }
+
+    #[test]
+    fn prepare_reuses_admission_only_after_rechecking_the_live_leg() {
+        use crate::private_settlement::sidecar_store::tests::provisional_material_fixture;
+
+        let fixture = align_fixture_with_governed_pool(sidecar_fixture());
+        let world = world_with_pool(&fixture, fixture.pool.clone());
+        let temp = tempfile::tempdir().expect("tempdir");
+        let (store, digest) = open_and_audit(&fixture, temp.path());
+        let prepare = |store: &PrivateSettlementFileSidecarStoreV1, world: &World, height| {
+            prepare_fixture_with(
+                &fixture,
+                world,
+                store,
+                digest,
+                &fixture.restricted.validator,
+                height,
+                |inputs| inputs.validate(store),
+            )
+        };
+        let rejected = Err(PrivateSettlementCommitteeErrorV1::Rejected);
+        // This fixture's proof bytes always fail native verification. Only an
+        // exact hit on the synthetic admission result can make it through.
+        assert_eq!(prepare(&store, &world, 12), rejected);
+        let upload = provisional_material_fixture(&fixture.restricted);
+        store.assume_admission_verified_for_prepare_test(&upload, 12);
+        assert_eq!(prepare(&store, &world, 13), rejected, "another height");
+
+        let mut spent = world_with_pool(&fixture, fixture.pool.clone());
+        spent.private_settlement_nullifiers.insert(
+            PrivateSettlementNullifierKeyV1 {
+                pool: PrivateSettlementPoolKeyV1::new(fixture.pool.route(), fixture.pool.pool_id())
+                    .expect("pool key"),
+                nullifier: upload.statement.nullifiers[0],
+            },
+            prior_output_record(&fixture).reference,
+        );
+        assert_eq!(prepare(&store, &spent, 12), rejected, "spent at this head");
+        assert_eq!(
+            store.staged_lock_evidence_v1().expect("locks").counts.total,
+            0
+        );
+
+        let body = prepare(&store, &world, 12).expect("positive verdict for the exact input");
+        assert_eq!(body.phase, PrivateSettlementPhaseV1::Prepare);
+        assert!(store.staged_lock_evidence_v1().expect("locks").counts.total > 0);
+        assert_eq!(prepare(&store, &world, 12), Ok(body), "idempotent retry");
+        drop(store);
+
+        let reopened = PrivateSettlementFileSidecarStoreV1::open(
+            temp.path().join("restricted-sidecars"),
+            PrivateSettlementSidecarStoreConfigV1::default(),
+        )
+        .expect("reopen staged leg");
+        assert_eq!(
+            prepare(&reopened, &world, 12),
+            rejected,
+            "durable staging alone cannot supply a proof verdict"
         );
     }
 
@@ -650,6 +770,32 @@ mod tests {
     }
 
     #[test]
+    fn account_funded_input_is_checked_against_already_finalized_commitments() {
+        use iroha_data_model::nexus::account_bridge::PrivateSettlementFundingRootV1;
+        let fixture = align_fixture_with_governed_pool(sidecar_fixture());
+        let mut statement = fixture.restricted.sidecar.payload.statement.clone();
+        let pool = PrivateSettlementPoolKeyV1::new(statement.route, statement.pool_id).unwrap();
+        let commitment = PrivacyCommitmentV1::new([0xA5; 32]);
+        assert!(!statement.output_commitments.contains(&commitment));
+        let mut world = world_with_pool(&fixture, fixture.pool.clone());
+        world.private_settlement_outputs.insert(
+            PrivateSettlementOutputKeyV1 { pool, commitment },
+            prior_output_record(&fixture),
+        );
+        assert!(finalized_leg_commitments(&world.view(), pool, &statement).is_empty());
+        statement.account_funding = Some(PrivateSettlementFundingRootV1 {
+            commitment,
+            batch_digest: Hash::new(b"batch"),
+            root: statement.old_root,
+            retirement_nonce: [1; 32],
+        });
+        assert_eq!(
+            finalized_leg_commitments(&world.view(), pool, &statement),
+            BTreeSet::from([commitment])
+        );
+    }
+
+    #[test]
     fn finalized_identifiers_outside_the_leg_or_its_pool_do_not_block_prepare() {
         let fixture = align_fixture_with_governed_pool(sidecar_fixture());
         let temp = tempfile::tempdir().expect("tempdir");
@@ -730,12 +876,12 @@ mod tests {
         let proof_checks = std::cell::Cell::new(0_u32);
         // The stand-in verifier counts its calls and then refuses, so no leg is staged.
         let prepare = |world: &World| {
-            prepare_private_settlement_leg_from_world_v1(
-                &world.view(),
+            prepare_fixture_with(
+                &fixture,
+                world,
                 &store,
                 digest,
                 &fixture.restricted.validator,
-                *fixture.restricted.sidecar.manifest.network_id.as_bytes(),
                 12,
                 |inputs: &PrivateSettlementCommitteeValidationInputsV1| {
                     validate_private_settlement_leg_with_proof_probe_for_test_v1(
@@ -827,12 +973,12 @@ mod tests {
         let (store, digest) = open_and_audit(&fixture, temp.path());
         let proof_checks = std::cell::Cell::new(0_u32);
         let prepare = |verdict: Result<(), AtomicPrivateSettlementProofErrorV1>| {
-            prepare_private_settlement_leg_from_world_v1(
-                &world.view(),
+            prepare_fixture_with(
+                &fixture,
+                &world,
                 &store,
                 digest,
                 &fixture.restricted.validator,
-                *fixture.restricted.sidecar.manifest.network_id.as_bytes(),
                 12,
                 |inputs: &PrivateSettlementCommitteeValidationInputsV1| {
                     validate_private_settlement_leg_with_proof_probe_for_test_v1(
@@ -1099,13 +1245,12 @@ mod tests {
     /// signs no vote and stages nothing for an otherwise eligible audited leg whose stored record
     /// is rewritten with its capsule relabelled to another class, every dependent binding and the
     /// availability certificate rebound. The class is the cause at the inner boundary: the
-    /// store's phase-manifest read, the first gate after the request checks, refuses the record
+    /// store's committee read, the first gate after the request checks, refuses the record
     /// as corrupt, and the outward error is the redacted `Rejected`. The correct-class twin,
     /// rewritten with its policy's own class, passes that read and the committee-authority gate
     /// and goes on to the native proof verifier, which refuses the fixture's opaque proof without
-    /// staging or signing. That the twin is eligible at every gate before the proof is shown on
-    /// the same state and store by the test-only proof seam, which skips only the verifier and
-    /// then stages the leg.
+    /// staging or signing. With a synthetic positive admission verdict the twin can vote,
+    /// but changing a final certificate digest still prevents both staging and signing.
     #[test]
     fn production_prepare_vote_signs_nothing_for_a_relabelled_capsule_class() {
         use crate::{
@@ -1117,7 +1262,8 @@ mod tests {
                 sidecar_store::{
                     PrivateSettlementSidecarStoreErrorV1,
                     tests::{
-                        other_capsule_padding, relabelled_sidecar, rewrite_stored_capsule_class,
+                        other_capsule_padding, provisional_material_fixture, relabelled_sidecar,
+                        rewrite_stored_capsule_class,
                     },
                 },
             },
@@ -1216,6 +1362,17 @@ mod tests {
             Err(PrivateSettlementSidecarStoreErrorV1::Corrupt)
         );
         assert_eq!(
+            store
+                .fetch_for_committee_validation(
+                    digest,
+                    signer.peer_id(),
+                    &relabelled_manifest,
+                    HEIGHT
+                )
+                .map(|_| ()),
+            Err(PrivateSettlementSidecarStoreErrorV1::Corrupt)
+        );
+        assert_eq!(
             signer
                 .prepare_vote(&view, &store, &relabelled_manifest, digest, HEIGHT)
                 .map(|_| ()),
@@ -1251,17 +1408,30 @@ mod tests {
             lifecycle(&store),
             PrivateSettlementSidecarLifecycleV1::Audited
         );
-        let body = prepare_private_settlement_leg_from_world_v1(
-            view.world(),
-            &store,
-            digest,
-            signer.peer_id(),
-            *manifest.network_id.as_bytes(),
-            HEIGHT,
-            validate_without_proof,
-        )
-        .expect("the twin is eligible at every gate before the proof");
-        assert_eq!(body.phase, PrivateSettlementPhaseV1::Prepare);
+        let upload = provisional_material_fixture(&fixture.restricted);
+        store.assume_admission_verified_for_prepare_test(&upload, HEIGHT);
+        let mut substituted = manifest.clone();
+        substituted.legs[0].availability_certificate_digest =
+            Hash::new(b"substituted DA certificate");
+        substituted
+            .validate()
+            .expect("well-formed alternate manifest");
+        assert_eq!(substituted.proof_intent(), manifest.proof_intent());
+        assert_eq!(
+            signer
+                .prepare_vote(&view, &store, &substituted, digest, HEIGHT)
+                .map(|_| ()),
+            Err(PrivateSettlementCommitteeErrorV1::Rejected)
+        );
+        assert_eq!(
+            staged(&store),
+            0,
+            "manifest mismatch must fail before staging"
+        );
+        let vote = signer
+            .prepare_vote(&view, &store, manifest, digest, HEIGHT)
+            .expect("only the exact audited twin can sign");
+        assert_eq!(vote.body.phase, PrivateSettlementPhaseV1::Prepare);
         assert!(staged(&store) > 0);
         assert_eq!(
             lifecycle(&store),

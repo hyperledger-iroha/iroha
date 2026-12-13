@@ -2,7 +2,9 @@
 //!
 //! These owners retain decoded leaves, not signatures or State authority. Their
 //! enclosing owner funds its own storage, retains the original source/decoder,
-//! and postpones refunds beyond every State/storage guard.
+//! and postpones refunds beyond every State/storage guard. An account leaf is a
+//! 50-byte ID (`specs/account_id_commitment.md` section 2) read by `AccountId`'s
+//! own JSON decoder; it retains no allocation, so no custody pairs with it.
 
 use core::num::NonZeroU32;
 use std::alloc::Layout;
@@ -12,13 +14,7 @@ use iroha_primitives::numeric::{ChargedQuantity, Quantity, QuantityJsonAdmission
 use norito::json::{self, JsonDeserialize};
 
 use super::{PublicLaneStakingPolicy, RootFeeExemptions, RootFeePolicy};
-use crate::{
-    account::{
-        AccountId,
-        prepared_decode::{AccountJsonAdmissionError, ChargedAccount, ControllerCustody},
-    },
-    asset::AssetDefinitionId,
-};
+use crate::{account::AccountId, asset::AssetDefinitionId};
 
 /// Original JSON/decoder failure or original allocation-pool refusal.
 #[derive(Debug, thiserror::Error)]
@@ -38,14 +34,6 @@ impl From<QuantityJsonAdmissionError> for MonetaryJsonAdmissionError {
         }
     }
 }
-impl From<AccountJsonAdmissionError> for MonetaryJsonAdmissionError {
-    fn from(error: AccountJsonAdmissionError) -> Self {
-        match error {
-            AccountJsonAdmissionError::Json(error) => Self::Json(error),
-            AccountJsonAdmissionError::Allocation(error) => Self::Allocation(error),
-        }
-    }
-}
 
 /// Original backing charges for the immutable staking policy's dynamic leaves.
 ///
@@ -53,49 +41,34 @@ impl From<AccountJsonAdmissionError> for MonetaryJsonAdmissionError {
 /// outlive the value, including on refusal or unwind; it is not a cloning budget.
 pub struct PublicLaneStakingPolicyCustody {
     minimum: AllocationCharge,
-    escrow: ControllerCustody,
-    sink: ControllerCustody,
 }
 impl PublicLaneStakingPolicyCustody {
     /// Check the identity of every original allocation pool.
     #[must_use]
     pub fn belongs_to(&self, budget: &AllocationBudget) -> bool {
         self.minimum.belongs_to(budget)
-            && self.escrow.belongs_to(budget)
-            && self.sink.belongs_to(budget)
     }
 }
 
-/// Original array, identity and quantity charges of one immutable fee policy.
+/// Original exemption-array and quantity charges of one immutable fee policy.
 pub struct RootFeePolicyCustody {
-    sink: ControllerCustody,
-    sponsor: ControllerCustody,
     exemptions: ExemptionCustody,
     rates: [AllocationCharge; 4],
 }
 impl RootFeePolicyCustody {
-    /// Check every original pool, including the exemption ledger's own backing.
+    /// Check every original pool, including the exemption array's backing.
     #[must_use]
     pub fn belongs_to(&self, budget: &AllocationBudget) -> bool {
-        self.sink.belongs_to(budget)
-            && self.sponsor.belongs_to(budget)
-            && self.exemptions.belongs_to(budget)
+        self.exemptions.belongs_to(budget)
             && self.rates.iter().all(|charge| charge.belongs_to(budget))
     }
 }
 struct ExemptionCustody {
     accounts: AllocationCharge,
-    identities: ChargedBuffer<ControllerCustody>,
 }
 impl ExemptionCustody {
     fn belongs_to(&self, budget: &AllocationBudget) -> bool {
         self.accounts.belongs_to(budget)
-            && self.identities.belongs_to(budget)
-            && self
-                .identities
-                .as_slice()
-                .iter()
-                .all(|charge| charge.belongs_to(budget))
     }
 }
 struct AdmittedExemptions {
@@ -314,11 +287,6 @@ impl Destination for OrdinaryDestination {
         Ok(f.into_value(|q| q, |a| a, |e| e))
     }
 }
-struct AdmittedAccounts {
-    // Physical account values must retire before their original nested charges.
-    values: ChargedBuffer<AccountId>,
-    identities: ChargedBuffer<ControllerCustody>,
-}
 struct AdmittedDestination<'a> {
     budget: &'a AllocationBudget,
 }
@@ -326,8 +294,8 @@ impl Destination for AdmittedDestination<'_> {
     type Error = MonetaryJsonAdmissionError;
     type Text = AdmittedText;
     type Quantity = ChargedQuantity;
-    type Account = ChargedAccount;
-    type Accounts = AdmittedAccounts;
+    type Account = AccountId;
+    type Accounts = ChargedBuffer<AccountId>;
     type Exemptions = AdmittedExemptions;
     type Staking = AdmittedPublicLaneStakingPolicy;
     type Fees = AdmittedRootFeePolicy;
@@ -343,57 +311,42 @@ impl Destination for AdmittedDestination<'_> {
     fn quantity(&mut self, p: &mut json::Parser<'_>) -> Result<ChargedQuantity, Self::Error> {
         Ok(ChargedQuantity::try_decode_json(p, self.budget)?)
     }
-    fn account(&self, p: &mut json::Parser<'_>) -> Result<ChargedAccount, Self::Error> {
-        Ok(ChargedAccount::try_decode_json(p, self.budget)?)
+    fn account(&self, p: &mut json::Parser<'_>) -> Result<AccountId, Self::Error> {
+        Ok(AccountId::json_deserialize(p)?)
     }
-    fn accounts(&self, count: usize) -> Result<AdmittedAccounts, Self::Error> {
+    fn accounts(&self, count: usize) -> Result<ChargedBuffer<AccountId>, Self::Error> {
         norito::core::reserve_decode_allocation(account_array_bytes(count)?)
             .map_err(json::Error::from_decode_resource)?;
-        // Admit both concrete arrays before constructing any account leaf. The
-        // second array is ledger storage, not a second account representation.
-        Ok(AdmittedAccounts {
-            values: ChargedBuffer::new(count, self.budget)?,
-            identities: ChargedBuffer::new(count, self.budget)?,
-        })
+        // Admit the concrete array before decoding any account leaf.
+        Ok(ChargedBuffer::new(count, self.budget)?)
     }
-    #[allow(unsafe_code)]
-    fn push_account(accounts: &mut AdmittedAccounts, account: ChargedAccount) {
-        // SAFETY: both fixed-capacity arrays are funded before parsing. Moves
-        // cannot grow; the closed owner destroys its account array first.
-        let (value, custody) = unsafe { account.into_allocation_parts() };
-        accounts.values.push_reserved(value);
-        accounts.identities.push_reserved(custody);
+    fn push_account(accounts: &mut ChargedBuffer<AccountId>, account: AccountId) {
+        // The fixed-capacity array is funded before parsing; a move cannot grow it.
+        accounts.push_reserved(account);
     }
     #[allow(unsafe_code)]
     fn finish_accounts(
         &mut self,
-        accounts: AdmittedAccounts,
+        accounts: ChargedBuffer<AccountId>,
     ) -> Result<AdmittedExemptions, Self::Error> {
-        // Validate before separating custody: a refusal drops the original closed
-        // owner, including every account graph and the ledger's own backing.
-        RootFeeExemptions::validate_sorted(accounts.values.as_slice())
+        // Validate before separating custody: a refusal drops the original
+        // array with its charge.
+        RootFeeExemptions::validate_sorted(accounts.as_slice())
             .map_err(json::Error::from_decode_resource)?;
-        let AdmittedAccounts { values, identities } = accounts;
         // SAFETY: validation is complete. There is no fallible operation after
         // extraction; the exact Vec and original charge move to a closed owner.
-        let (values, charge) = unsafe { values.into_allocation_parts() };
+        let (values, charge) = unsafe { accounts.into_allocation_parts() };
         Ok(AdmittedExemptions {
             value: RootFeeExemptions::from_validated_sorted(values),
-            custody: ExemptionCustody {
-                accounts: charge,
-                identities,
-            },
+            custody: ExemptionCustody { accounts: charge },
         })
     }
     #[allow(unsafe_code)]
     fn finish_staking(
         &mut self,
-        f: StakingFields<ChargedQuantity, ChargedAccount>,
+        f: StakingFields<ChargedQuantity, AccountId>,
     ) -> Result<AdmittedPublicLaneStakingPolicy, Self::Error> {
         let mut minimum = None;
-        let mut escrow = None;
-        let mut sink = None;
-        let mut account_index = 0;
         // SAFETY: extraction moves the original leaves exactly once; no further
         // fallible operation occurs before the closed value-first owner exists.
         let value = f.into_value(
@@ -402,36 +355,22 @@ impl Destination for AdmittedDestination<'_> {
                 minimum = Some(charge);
                 v
             },
-            |a| {
-                let (v, custody) = unsafe { a.into_allocation_parts() };
-                if account_index == 0 {
-                    escrow = Some(custody);
-                } else {
-                    sink = Some(custody);
-                }
-                account_index += 1;
-                v
-            },
+            |a| a,
         );
         Ok(AdmittedPublicLaneStakingPolicy {
             value,
             custody: PublicLaneStakingPolicyCustody {
                 minimum: minimum.expect("one minimum"),
-                escrow: escrow.expect("one escrow"),
-                sink: sink.expect("one sink"),
             },
         })
     }
     #[allow(unsafe_code)]
     fn finish_fees(
         &mut self,
-        f: FeeFields<ChargedQuantity, ChargedAccount, AdmittedExemptions>,
+        f: FeeFields<ChargedQuantity, AccountId, AdmittedExemptions>,
     ) -> Result<AdmittedRootFeePolicy, Self::Error> {
         let mut rates = [const { None }; 4];
         let mut rate_index = 0;
-        let mut sink = None;
-        let mut sponsor = None;
-        let mut account_index = 0;
         let mut exemptions = None;
         // SAFETY: exact leaves and all their original charges move without any
         // allocation, clone, growth or fallible operation into this closed owner.
@@ -442,16 +381,7 @@ impl Destination for AdmittedDestination<'_> {
                 rate_index += 1;
                 v
             },
-            |a| {
-                let (v, custody) = unsafe { a.into_allocation_parts() };
-                if account_index == 0 {
-                    sink = Some(custody);
-                } else {
-                    sponsor = Some(custody);
-                }
-                account_index += 1;
-                v
-            },
+            |a| a,
             |e| {
                 exemptions = Some(e.custody);
                 e.value
@@ -460,8 +390,6 @@ impl Destination for AdmittedDestination<'_> {
         Ok(AdmittedRootFeePolicy {
             value,
             custody: RootFeePolicyCustody {
-                sink: sink.expect("one sink"),
-                sponsor: sponsor.expect("one sponsor"),
                 exemptions: exemptions.expect("one exemptions array"),
                 rates: rates.map(|charge| charge.expect("four exact rates")),
             },

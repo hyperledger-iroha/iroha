@@ -41,7 +41,7 @@ fn fixture() -> (
         approval_signer: SorafsProviderAttestationRuntimeBinding {
             handle: NATIVE_PROVIDER_ATTESTATION_APPROVAL_HANDLE_V1.to_owned(),
             revision: 1,
-            policy_digest: musubi_provider_attestation_controller_policy_digest_v1(&authority)
+            policy_digest: native_provider_attestation_approval_policy_digest_v1(&authority)
                 .unwrap(),
         },
         inventory: SorafsProviderAttestationRuntimeBinding {
@@ -121,6 +121,65 @@ fn every_native_binding_is_exact_before_history_is_opened() {
         }
     }
     assert!(!root.path().join("provider-attestation-native").exists());
+}
+
+#[test]
+fn approval_pin_of_another_completion_signer_is_refused_before_history_is_opened() {
+    let (root, network, resolver, journal) = fixture();
+    NativeMusubiProviderAttestationCustodyV1::initialize(
+        root.path(),
+        network,
+        resolver.provider,
+        provider_attestation_journal_policy(&journal).unwrap(),
+    )
+    .unwrap();
+    let original =
+        std::fs::read(root.path().join("provider-attestation-native/journal.nrt")).unwrap();
+    // The pin names the trusted approver (`specs/account_id_commitment.md` section 6.2): a pin
+    // written for another completion signer, or for a 1-of-1 multisig account over the same
+    // key, does not qualify this adapter.
+    let other = AccountId::new(
+        KeyPair::try_from_seed(vec![0x36; 32], Algorithm::Ed25519)
+            .unwrap()
+            .public_key()
+            .clone(),
+    );
+    let same_key_multisig = AccountId::new_multisig(
+        iroha_data_model::account::MultisigPolicy::new(
+            1,
+            vec![
+                iroha_data_model::account::MultisigMember::new(
+                    resolver.key.public_key().clone(),
+                    1,
+                )
+                .unwrap(),
+            ],
+        )
+        .unwrap(),
+    );
+    for approver in [other, same_key_multisig] {
+        assert_ne!(approver, resolver.completion_signer);
+        let mut pinned_elsewhere = journal.clone();
+        pinned_elsewhere.approval_signer.policy_digest =
+            native_provider_attestation_approval_policy_digest_v1(&approver).unwrap();
+        assert_ne!(
+            pinned_elsewhere.approval_signer.policy_digest,
+            journal.approval_signer.policy_digest
+        );
+        let error =
+            NativeAttestationV1::open(root.path(), network, resolver.clone(), &pinned_elsewhere)
+                .err()
+                .unwrap();
+        assert_eq!(
+            error.to_string(),
+            "native provider-attestation qualification binding rejected"
+        );
+    }
+    assert_eq!(
+        std::fs::read(root.path().join("provider-attestation-native/journal.nrt")).unwrap(),
+        original
+    );
+    NativeAttestationV1::open(root.path(), network, resolver, &journal).unwrap();
 }
 
 #[test]

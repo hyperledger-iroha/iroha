@@ -1,16 +1,24 @@
 package org.hyperledger.iroha.sdk.tx.norito
 
 import java.util.Base64
+import org.hyperledger.iroha.sdk.address.AccountIdCodec
 import org.hyperledger.iroha.sdk.client.JsonParser
 import org.hyperledger.iroha.sdk.norito.NoritoDecoder
 import org.hyperledger.iroha.sdk.norito.WireLayout
+import org.hyperledger.iroha.sdk.tx.AuthorityWitness
 import org.hyperledger.iroha.sdk.tx.MultisigSignatures
 import kotlin.test.Test
 import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
+import kotlin.test.assertFalse
+import kotlin.test.assertIs
+import kotlin.test.assertTrue
 
-/** Canonical transaction framing against signed Rust and independent wallet originals. */
+/**
+ * Compact and dense signed Rust transactions and deliberately malformed variants. Ed25519
+ * seeds 0x81 and 0x82 repeated 32 times have weights 1 and 2 in the threshold-3 policy.
+ */
 class SignedTransactionWireParityTest {
     @Test
     fun `canonical versioned transactions retain their exact signed bytes`() {
@@ -23,6 +31,8 @@ class SignedTransactionWireParityTest {
         for ((name, count) in signerCounts) {
             val wire = vector(name)
             val transaction = SignedTransactionEncoder.decodeVersioned(wire)
+            val payload = NoritoJavaCodecAdapter(753).decodeTransaction(transaction.encodedPayload())
+            assertTrue(transaction.authorityWitness().binds(AccountIdCodec.parse(payload.authority, 753)), name)
             assertEquals(count, transaction.multisigSignatures().orElse(null)?.signatures?.size ?: 0, name)
             assertContentEquals(wire, SignedTransactionEncoder.encodeVersioned(transaction), name)
         }
@@ -34,6 +44,8 @@ class SignedTransactionWireParityTest {
         val compact = versioned.copyOfRange(1, versioned.size)
         for ((layout, original) in listOf(WireLayout.COMPACT to compact, WireLayout.DENSE to vector("weighted_dense"))) {
             val transaction = SignedTransactionEncoder.decode(original, layout)
+            val payload = NoritoJavaCodecAdapter(753, layout = layout).decodeTransaction(transaction.encodedPayload())
+            assertTrue(transaction.authorityWitness().binds(AccountIdCodec.parse(payload.authority, 753)), layout.name)
             assertEquals(2, transaction.multisigSignatures().get().signatures.size)
             assertContentEquals(original, SignedTransactionEncoder.encode(transaction, layout), layout.name)
         }
@@ -41,21 +53,35 @@ class SignedTransactionWireParityTest {
 
     @Test
     fun `unframed fields in either multisignature structure are refused`() {
-        for (name in listOf("unframed_authority_and_bundle", "unframed_authority", "unframed_bundle")) {
+        for (name in listOf("unframed_witness_and_bundle", "unframed_witness", "unframed_bundle")) {
             assertFailsWith<NoritoException>(name) { SignedTransactionEncoder.decodeVersioned(vector(name)) }
         }
     }
 
     @Test
-    fun `payload reader refuses a weighted authority whose members are out of order`() {
-        val codec = NoritoJavaCodecAdapter(753)
-        assertFailsWith<NoritoException> { codec.decodeTransaction(vector("reordered_authority_payload")) }
+    fun `a signed transaction without a witness is refused`() {
+        assertFailsWith<NoritoException> { SignedTransactionEncoder.decodeVersioned(vector("missing_witness")) }
     }
 
     @Test
-    fun `a witness must match the signed controller including every unused member`() {
+    fun `reordering witness members leaves the payload unchanged and fails authority binding`() {
+        val original = SignedTransactionEncoder.decodeVersioned(vector("weighted"))
+        val reordered = SignedTransactionEncoder.decodeVersioned(vector("reordered_witness"))
+        assertContentEquals(original.encodedPayload(), reordered.encodedPayload())
+        val payload = NoritoJavaCodecAdapter(753).decodeTransaction(original.encodedPayload())
+        val authority = AccountIdCodec.parse(payload.authority, 753)
+        assertTrue(original.authorityWitness().binds(authority))
+        assertFalse(reordered.authorityWitness().binds(authority))
+        assertFailsWith<NoritoException> { SignedTransactionEncoder.encodeVersioned(reordered) }
+    }
+
+    @Test
+    fun `emission requires the full witness to bind even when a member did not sign`() {
         for (name in listOf("direct", "one_member", "below_threshold")) {
             val wire = vector(name)
+            val original = SignedTransactionEncoder.decodeVersioned(wire)
+            val payload = NoritoJavaCodecAdapter(753).decodeTransaction(original.encodedPayload())
+            val authority = AccountIdCodec.parse(payload.authority, 753)
             val decoder = NoritoDecoder(wire, WireLayout.COMPACT)
             assertEquals(1, decoder.readByte())
             repeat(3) { decoder.readBytes(decoder.readLength(true).toInt()) }
@@ -66,7 +92,7 @@ class SignedTransactionWireParityTest {
             if (name == "direct") {
                 assertContentEquals(
                     byteArrayOf(0, 0, 0, 0, 4, 0, 0, 0, 0, 40, 32) + ByteArray(7) +
-                        SignedTransactionEncoder.decodeVersioned(wire).publicKey(),
+                        assertIs<AuthorityWitness.Single>(original.authorityWitness()).key(),
                     witness,
                 )
             }
@@ -74,7 +100,16 @@ class SignedTransactionWireParityTest {
                 val changed = wire.copyOf()
                 val index = wire.size - witness.size + offset
                 changed[index] = (changed[index].toInt() xor 1).toByte()
-                assertFailsWith<NoritoException> { SignedTransactionEncoder.decodeVersioned(changed) }
+                if (offset == 0 || (offset == 5 && name != "direct")) {
+                    // Changing the variant or the policy version's framing corrupts the record.
+                    assertFailsWith<NoritoException> { SignedTransactionEncoder.decodeVersioned(changed) }
+                } else {
+                    // A different algorithm, key, or last member weight leaves framing intact.
+                    val inspected = SignedTransactionEncoder.decodeVersioned(changed)
+                    assertContentEquals(original.encodedPayload(), inspected.encodedPayload())
+                    assertFalse(inspected.authorityWitness().binds(authority))
+                    assertFailsWith<NoritoException> { SignedTransactionEncoder.encodeVersioned(inspected) }
+                }
             }
         }
     }
@@ -84,17 +119,18 @@ class SignedTransactionWireParityTest {
         val direct = SignedTransactionEncoder.decodeVersioned(vector("direct"))
         val weighted = SignedTransactionEncoder.decodeVersioned(vector("weighted"))
         val members = weighted.multisigSignatures().get().signatures
-        val invalid = listOf(
-            direct.toBuilder().setMultisigSignatures(members),
-            weighted.toBuilder().setMultisigSignatures(null as MultisigSignatures?),
-            weighted.toBuilder().setMultisigSignatures(emptyList()),
-            weighted.toBuilder().setMultisigSignatures(listOf(members[0], members[0])),
-            weighted.toBuilder().setSignature(members[1].signature()).setMultisigSignatures(members.reversed()),
-            weighted.toBuilder().setSignature(direct.signature()),
-        )
-        for (builder in invalid) {
-            assertFailsWith<NoritoException> { SignedTransactionEncoder.encode(builder.build()) }
+        assertFailsWith<IllegalArgumentException> { direct.toBuilder().setMultisigSignatures(members).build() }
+        assertFailsWith<IllegalArgumentException> {
+            weighted.toBuilder().setMultisigSignatures(null as MultisigSignatures?).build()
         }
+        assertFailsWith<IllegalArgumentException> { weighted.toBuilder().setMultisigSignatures(emptyList()) }
+        assertFailsWith<IllegalArgumentException> {
+            weighted.toBuilder().setMultisigSignatures(listOf(members[0], members[0]))
+        }
+        assertFailsWith<IllegalArgumentException> {
+            weighted.toBuilder().setSignature(members[1].signature()).setMultisigSignatures(members.reversed())
+        }
+        assertFailsWith<IllegalArgumentException> { weighted.toBuilder().setSignature(direct.signature()).build() }
     }
 
     @Test

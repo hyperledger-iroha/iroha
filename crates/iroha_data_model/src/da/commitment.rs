@@ -84,10 +84,9 @@ pub use proof_policy::{
     DaProofPolicyBundle, DaProofPolicyCustodyError, PreparedDaProofPolicyBundle,
 };
 
-fn hash_policies(policies: &[DaProofPolicy]) -> Hash {
-    let bytes = encode_canonical(&policies.to_vec())
-        .expect("serializing proof policies with Norito must not fail at runtime");
-    Hash::new(bytes)
+#[allow(clippy::ptr_arg, reason = "the canonical frame binds the Vec schema")]
+fn hash_policies(policies: &Vec<DaProofPolicy>) -> Result<Hash, norito::Error> {
+    Ok(Hash::new(encode_canonical(policies)?))
 }
 impl DaProofScheme {
     /// Returns the canonical string representation.
@@ -367,9 +366,14 @@ const DA_COMMITMENT_MERKLE_COMMITMENT_DOMAIN_V1: &[u8] =
 /// Hash a commitment into its domain-separated Merkle leaf value.
 #[must_use]
 pub fn commitment_leaf_hash(record: &DaCommitmentRecord) -> Hash {
-    // Encoding a commitment must be infallible; treat failures as unreachable.
-    let bytes = encode_canonical(record).expect("DA commitment must encode");
-    Hash::new_from_chunks(&[DA_COMMITMENT_MERKLE_LEAF_DOMAIN_V1, &bytes])
+    try_commitment_leaf_hash(record).expect("DA commitment must encode")
+}
+fn try_commitment_leaf_hash(record: &DaCommitmentRecord) -> Result<Hash, norito::Error> {
+    let bytes = encode_canonical(record)?;
+    Ok(Hash::new_from_chunks(&[
+        DA_COMMITMENT_MERKLE_LEAF_DOMAIN_V1,
+        &bytes,
+    ]))
 }
 /// Hash two child nodes into a domain-separated DA commitment Merkle node.
 #[must_use]
@@ -594,6 +598,14 @@ mod tests {
         let level1_left = commitment_internal_hash(&leaves[0], &leaves[1]);
         let expected_root = commitment_internal_hash(&level1_left, &leaves[2]);
         assert_eq!(bundle.merkle_root(), Some(expected_root));
+        assert_eq!(
+            bundle.try_merkle_commitment().unwrap(),
+            Some(commitment_merkle_commitment(
+                bundle.version(),
+                3,
+                &expected_root
+            ))
+        );
     }
     #[test]
     fn merkle_leaf_and_internal_nodes_use_disjoint_hash_domains() {
@@ -722,6 +734,10 @@ mod tests {
         let first = DaProofPolicyBundle::new(vec![policy_a.clone(), policy_b.clone()]);
         let second = DaProofPolicyBundle::new(vec![policy_a, policy_b]);
         assert_eq!(first.policy_hash(), second.policy_hash());
+        assert_eq!(
+            first.try_recompute_policy_hash().unwrap(),
+            Hash::new(encode_canonical(&first.policies().to_vec()).unwrap())
+        );
         assert_eq!(first.version(), DaProofPolicyBundle::VERSION_V1);
     }
 }

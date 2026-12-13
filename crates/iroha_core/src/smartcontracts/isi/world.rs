@@ -103,7 +103,6 @@ pub mod isi {
     use iroha_data_model::smart_contract::ContractArtifactId;
     use iroha_data_model::{
         Level,
-        account::AccountController,
         asset::{
             AssetBalancePolicy, AssetBalanceScope,
             definition::{
@@ -6738,7 +6737,6 @@ pub mod isi {
         binding: &iroha_data_model::validation_fee::ValidationFeeTreasuryPayoutBindingV1,
         state_transaction: &StateTransaction<'_, '_>,
     ) -> Result<(), crate::execution_attempt::ExecutionAttemptError<Error>> {
-        crate::validation_fee_rewards::ensure_existing_reward_identities(&state_transaction.world)?;
         validate_validation_fee_payout_lifecycle_runtime_with_effect(
             binding,
             state_transaction,
@@ -14284,8 +14282,9 @@ pub mod isi {
     }
     /// Whether the manifest signer may act for `authority`: a single-key authority is compared as
     /// `AccountId::new(signer) == authority`, and a multisig authority's members come from its
-    /// controller (`StateTransaction::authority_controller`); a protocol authority or a multisig
-    /// one without a controller has no signer (`specs/account_id_commitment.md` section 7.1).
+    /// controller record (`StateTransaction::authority_controller`), a missing one refused with
+    /// `FindError::AccountController(authority)`; a protocol authority has no signer
+    /// (`specs/account_id_commitment.md` section 7.1).
     fn ensure_manifest_signer_authority(
         state_transaction: &StateTransaction<'_, '_>,
         authority: &AccountId,
@@ -14295,16 +14294,19 @@ pub mod isi {
             iroha_data_model::account::AccountClass::SingleKey => {
                 authority.bind_signer_key(&provenance.signer).is_ok()
             }
-            iroha_data_model::account::AccountClass::Multisig
-            | iroha_data_model::account::AccountClass::Protocol => state_transaction
+            iroha_data_model::account::AccountClass::Multisig => state_transaction
                 .authority_controller(authority)
-                .and_then(AccountController::multisig_policy)
+                .ok_or_else(|| {
+                    InstructionExecutionError::Find(FindError::AccountController(authority.clone()))
+                })?
+                .multisig_policy()
                 .is_some_and(|policy| {
                     policy
                         .members()
                         .iter()
                         .any(|member| member.public_key() == &provenance.signer)
                 }),
+            iroha_data_model::account::AccountClass::Protocol => false,
         };
         if !signer_allowed {
             return Err(InstructionExecutionError::InvalidParameter(
@@ -14314,6 +14316,69 @@ pub mod isi {
             ));
         }
         Ok(())
+    }
+    #[cfg(test)]
+    mod manifest_signer_tests {
+        use super::*;
+        use crate::{
+            kura::Kura,
+            query::store::LiveQueryStore,
+            state::{State, World},
+        };
+        use iroha_crypto::{Algorithm, KeyPair, Signature};
+        use iroha_data_model::{
+            account::{AccountController, MultisigMember, MultisigPolicy, protocol_domains},
+            block::BlockHeader,
+        };
+
+        /// Review F3 (`specs/account_id_commitment.md` section 7.1 reader table): a multisig
+        /// authority without a controller record is refused with
+        /// `FindError::AccountController`; with its record, a member signs; a protocol
+        /// authority has no signer.
+        #[test]
+        fn a_multisig_manifest_signer_needs_the_authority_record() {
+            let state = State::new_with_chain(
+                World::new(),
+                Kura::blank_kura_for_testing(),
+                LiveQueryStore::start_test(),
+                iroha_model_base::chain::ChainId::from("manifest-signer-record"),
+            );
+            let mut block = state.block(BlockHeader::new(
+                core::num::NonZeroU64::new(1).expect("height"),
+                None,
+                None,
+                0,
+                0,
+            ));
+            let mut tx = block.transaction();
+            let member = KeyPair::from_seed(vec![0x71; 32], Algorithm::Ed25519);
+            let controller = AccountController::multisig(
+                MultisigPolicy::new(
+                    1,
+                    vec![MultisigMember::new(member.public_key().clone(), 1).expect("member")],
+                )
+                .expect("policy"),
+            );
+            let authority = controller.account_id().expect("fixture controller commits");
+            let provenance = ManifestProvenance {
+                signer: member.public_key().clone(),
+                signature: Signature::new(member.private_key(), b"manifest"),
+            };
+            assert!(matches!(
+                ensure_manifest_signer_authority(&tx, &authority, &provenance),
+                Err(InstructionExecutionError::Find(FindError::AccountController(id)))
+                    if id == authority
+            ));
+            tx.world
+                .record_account_controller(&authority, &controller)
+                .expect("record");
+            ensure_manifest_signer_authority(&tx, &authority, &provenance).expect("a member signs");
+            let protocol = AccountId::protocol(protocol_domains::BOND_VAULT, &[b"manifest"]);
+            assert!(matches!(
+                ensure_manifest_signer_authority(&tx, &protocol, &provenance),
+                Err(InstructionExecutionError::InvalidParameter(_))
+            ));
+        }
     }
 
     fn ensure_new_c10_registration(tx: &StateTransaction<'_, '_>) -> Result<(), Error> {
@@ -18963,7 +19028,10 @@ pub mod isi {
         }
         fn load_fx_corridor_policy_registry(
             state_ro: &impl StateReadOnly,
-        ) -> Result<iroha_data_model::isi::settlement::FxCorridorPolicyRegistry, Error> {
+        ) -> Result<
+            iroha_data_model::isi::settlement::FxCorridorPolicyRegistry,
+            crate::smartcontracts::isi::query::QueryAttemptError,
+        > {
             use iroha_data_model::isi::settlement::FxCorridorPolicyRegistry;
             let parameter = state_ro
                 .world()
@@ -18974,56 +19042,59 @@ pub mod isi {
                     Error::Conversion("FX corridor policy registry is not initialized".to_string())
                 })?;
             if crate::smartcontracts::isi::query::singular_query_limits_active() {
-                let payload = parameter.payload().as_ref();
-                let limits = crate::smartcontracts::isi::query::singular_query_decode_limits(
-                    payload.len(),
-                    norito::canonical_decode_limits(payload.len()),
-                )?;
-                return norito::with_decode_limits_scope(limits, || {
-                    norito::json::from_str::<FxCorridorPolicyRegistry>(payload)
-                })
-                .map_err(|error| {
-                    if error.is_decode_resource_limit() {
-                        Error::CapacityLimit
-                    } else {
-                        Error::Conversion(format!(
-                            "FX corridor policy registry is malformed: {error}"
-                        ))
-                    }
-                });
+                return crate::smartcontracts::isi::query::decode_singular_query_json(
+                    parameter.payload().as_ref(),
+                    "fx_corridor_policy_registry",
+                );
             }
-            FxCorridorPolicyRegistry::from_custom_parameter(parameter)
-                .map_err(|error| {
-                    Error::Conversion(format!("FX corridor policy registry is malformed: {error}"))
-                })?
-                .ok_or_else(|| {
-                    Error::Conversion("FX corridor policy registry is malformed".to_string())
-                })
+            // Unbounded readers keep their existing parser and gain the same typed outcome.
+            norito::core::classify_decode_attempt(|| {
+                FxCorridorPolicyRegistry::from_custom_parameter(parameter)
+            })
+            .map_err(|error| {
+                crate::smartcontracts::isi::query::stored_decode_error(
+                    error,
+                    "fx_corridor_policy_registry",
+                )
+            })?
+            .ok_or(
+                crate::smartcontracts::isi::query::QueryAttemptError::StoredRowDecode {
+                    table: "fx_corridor_policy_registry",
+                },
+            )
         }
-        impl ValidSingularQuery
+        impl ValidSingularQuery<crate::smartcontracts::isi::query::QueryAttemptError>
             for iroha_data_model::query::settlement::prelude::FindFxCorridorPolicyRegistry
         {
             #[metrics(+"find_fx_corridor_policy_registry")]
             fn execute(
                 &self,
                 state_ro: &impl StateReadOnly,
-            ) -> Result<iroha_data_model::isi::settlement::FxCorridorPolicyRegistry, Error>
-            {
+            ) -> Result<
+                iroha_data_model::isi::settlement::FxCorridorPolicyRegistry,
+                crate::smartcontracts::isi::query::QueryAttemptError,
+            > {
                 load_fx_corridor_policy_registry(state_ro)
             }
         }
-        impl ValidSingularQuery for iroha_data_model::query::settlement::prelude::FindFxCorridorPolicyById {
+        impl ValidSingularQuery<crate::smartcontracts::isi::query::QueryAttemptError>
+            for iroha_data_model::query::settlement::prelude::FindFxCorridorPolicyById
+        {
             #[metrics(+"find_fx_corridor_policy_by_id")]
             fn execute(
                 &self,
                 state_ro: &impl StateReadOnly,
-            ) -> Result<iroha_data_model::isi::settlement::FxCorridorPolicy, Error> {
+            ) -> Result<
+                iroha_data_model::isi::settlement::FxCorridorPolicy,
+                crate::smartcontracts::isi::query::QueryAttemptError,
+            > {
                 let mut registry = load_fx_corridor_policy_registry(state_ro)?;
                 registry.policies.remove(&self.policy_id).ok_or_else(|| {
                     Error::Conversion(format!(
                         "FX corridor policy `{}` was not found",
                         self.policy_id
                     ))
+                    .into()
                 })
             }
         }
@@ -30044,7 +30115,8 @@ seiyaku GovernanceLifecycle { permission CanEnactGovernance;
                 .expect_execute(&ALICE_ID, &mut stx, "register cleanup domain");
             Register::domain(Domain::new(external_domain.clone()))
                 .expect_execute(&ALICE_ID, &mut stx, "register external domain");
-            let account_id = AccountId::new(checked_keypair().public_key().clone());
+            let account_key = checked_keypair().public_key().clone();
+            let account_id = AccountId::new(account_key.clone());
             Register::account(new_account_in_domain(&account_id))
                 .expect_execute(&ALICE_ID, &mut stx, "register account in cleanup domain");
             let cash_def = AssetDefinitionId::derive_from_components(
@@ -30177,7 +30249,7 @@ seiyaku GovernanceLifecycle { permission CanEnactGovernance;
                 iroha_data_model::nexus::PublicLaneValidatorRecord {
                     lane_id: LaneId::SINGLE,
                     validator: account_id.clone(),
-                    peer_id: PeerId::from(account_id.expect_single_signatory().clone()),
+                    peer_id: PeerId::from(account_key.clone()),
                     stake_account: account_id.clone(),
                     total_stake: iroha_primitives::numeric::Quantity::from(1_u32),
                     self_stake: iroha_primitives::numeric::Quantity::from(1_u32),

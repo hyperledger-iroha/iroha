@@ -168,7 +168,7 @@ class ValidatorStakingNoritoV1FixtureTest {
     }
 
     @Test
-    fun assetRejectsNoncanonicalAccountController() {
+    fun assetRejectsNoncanonicalAccountId() {
         val plan = fields(fixtureRows().getValue("monetary_plan"))
         val source = fields(plan[2])
         val invalidKey = uint(0, 32) + record(listOf(vector(listOf(byteArrayOf(-1)))))

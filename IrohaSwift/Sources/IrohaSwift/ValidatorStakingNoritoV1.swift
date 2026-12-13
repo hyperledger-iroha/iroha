@@ -519,7 +519,7 @@ public enum ValidatorStakingNoritoV1 {
         public var noritoPayload: Data { record.encode() }
     }
 
-    /// Exact peer identity bound by a bond. Key admission uses the existing SDK validator;
+    /// Exact peer identity bound by a bond. Key admission uses the native key-admission owner;
     /// possession and the retained validator tenure remain native execution checks.
     public struct PeerID: Sendable {
         private let record: Record
@@ -538,21 +538,12 @@ public enum ValidatorStakingNoritoV1 {
                 throw CanonicalNoritoDecodingError.invalidField("unknown peer public-key algorithm")
             }
             let publicKey = Data(key.dropFirst())
-            // Reuse the canonical algorithm envelope and native key admission. SM2's
-            // Norito key includes the signed identifier, unlike fromAccount's SEC1 input.
+            // Reuse the canonical algorithm envelope and native key admission.
             _ = try governancePublicKeyOrderV1(
                 CanonicalNorito.publicKeyMultihash(algorithm: algorithm, payload: publicKey), codingPath: []
             )
-            if algorithm == .sm2 {
-                let length = Int(publicKey[0]) << 8 | Int(publicKey[1])
-                guard let identifier = String(data: publicKey.subdata(in: 2..<(2 + length)), encoding: .utf8) else {
-                    throw CanonicalNoritoDecodingError.invalidField("invalid peer SM2 identifier")
-                }
-                _ = try AccountAddress.fromAccount(publicKey: publicKey.subdata(in: (2 + length)..<publicKey.count),
-                                                   algorithm: algorithm.wireName, distid: identifier)
-            } else {
-                _ = try AccountAddress.fromAccount(publicKey: publicKey, algorithm: algorithm.wireName)
-            }
+            // The payload is the canonical key (an SM2 payload carries its identifier).
+            try AccountAddress.admitPublicKey(publicKey, algorithm: algorithm.wireName)
             self.record = record
             self.algorithm = algorithm
             self.publicKey = publicKey

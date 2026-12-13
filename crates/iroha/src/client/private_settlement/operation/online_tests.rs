@@ -135,7 +135,7 @@ impl Transport {
             let transaction = request.transaction;
             let manifest = exact_private_settlement_carrier_v1(&transaction)?.clone();
             transaction.verify_signature()?;
-            assert_eq!(transaction.payload().authority(), &manifest.sponsor);
+            assert_eq!(transaction.payload().authority(), manifest.sponsor());
             assert_eq!(
                 transaction.payload().fee_payment,
                 manifest.public_fee_intent
@@ -970,7 +970,9 @@ async fn private_settlement_register_signing_applies_the_admission_carrier_reser
         .unwrap();
     let reserved = iroha_data_model::nexus::private_settlement_required_continuation_bytes_v1(
         &unbounded.transaction,
-        &barrier,
+        &iroha_data_model::isi::private_settlement::RegisterAtomicPrivateSettlementPrepareV1::new(
+            barrier.clone(),
+        ),
     )
     .unwrap();
     // One byte below the reservation admission refuses Register, so nothing is signed.
@@ -998,7 +1000,8 @@ async fn private_settlement_register_signing_applies_the_admission_carrier_reser
     let signed = crate::client::workflow_ledger::decode_signed(&signed).unwrap();
     assert_eq!(
         iroha_data_model::nexus::private_settlement_required_continuation_bytes_v1(
-            &signed, &barrier
+            &signed,
+            &iroha_data_model::isi::private_settlement::RegisterAtomicPrivateSettlementPrepareV1::new(barrier.clone()),
         )
         .unwrap(),
         reserved
@@ -1041,7 +1044,9 @@ async fn private_settlement_journaled_register_payload_rechecks_the_window_befor
         .unwrap();
     let reserved = iroha_data_model::nexus::private_settlement_required_continuation_bytes_v1(
         &unbounded.transaction,
-        &barrier,
+        &iroha_data_model::isi::private_settlement::RegisterAtomicPrivateSettlementPrepareV1::new(
+            barrier.clone(),
+        ),
     )
     .unwrap();
     // While the window is open, Register is built and journaled; one byte below the

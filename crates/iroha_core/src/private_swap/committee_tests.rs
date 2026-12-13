@@ -1,10 +1,11 @@
 //! The priced committee check and its Prepare signer.
 //!
-//! The swap proof is a genuine APX1 wire, checked by the linked adapter. The
-//! leg proofs are the test-only APZ1 probe [`ProbeLegProofsV1`] over the same
-//! public leg statements: no linked verifier accepts a leg bound to a priced
-//! intent yet (`committee.rs`, TODO). The genuine three-proof test, with both
-//! legs proved by APZ1, is still to be written once that entry exists.
+//! The three-proof test verifies the shared APX1 swap and both local APZ1
+//! payments with the linked systems. The refusal and staging tests also use
+//! [`ProbeLegProofsV1`] for call counts and verifier fault injection.
+
+#[path = "three_proof_tests.rs"]
+pub(crate) mod three_proof_tests;
 
 use std::cell::Cell;
 
@@ -37,7 +38,7 @@ use crate::{
         private_swap::ProofManagedNoteStarkErrorV1,
     },
     private_settlement::{
-        PrivateSettlementCommitteeErrorV1, PrivateSettlementPhaseSignerV1,
+        PrivateSettlementCommitteeErrorV1,
         sidecar_store::{
             PRIVATE_SETTLEMENT_SIDECAR_MAX_ADMITTED_RECORD_BYTES_V1,
             PrivateSettlementFileSidecarStoreV1, PrivateSettlementSidecarStoreConfigV1,
@@ -159,6 +160,7 @@ impl PricedEvidenceV1 {
                 swap.inputs.delivering.memo
             };
             PrivateSettlementProofStatementV1 {
+                account_funding: None,
                 version: ATOMIC_PRIVATE_SETTLEMENT_VERSION_V1,
                 profile,
                 proof_profile_digest: profile.digest(),
@@ -205,14 +207,6 @@ impl PricedEvidenceV1 {
         };
         evidence.rebind(fixture);
         evidence
-    }
-
-    /// [`Self::build`] with the genuine APX1 wire.
-    pub(crate) fn genuine(fixture: &PricedCoreFixtureV1, ledger: &TestLedgerV1) -> Self {
-        let config = fixture.market.config;
-        Self::build(fixture, ledger, |swap, statement| {
-            swap.prove(statement, &config)
-        })
     }
 
     /// Recompute every digest the deltas and the manifest bind from the
@@ -421,14 +415,142 @@ fn the_new_record_envelope_holds_the_shared_evidence_of_any_admitted_swap_wire()
     );
 }
 
+#[test]
+fn priced_prepare_checks_both_routes_at_the_committed_closing_anchor() {
+    use std::num::NonZeroU64;
+
+    use iroha_data_model::block::BlockHeader;
+    use iroha_model_base::chain::ChainId;
+
+    use super::{
+        protocol::probe::{
+            PROBE_PROOF_V1, PrivateSwapProofProbeForTestV1, probe_statement_digest_v1,
+        },
+        tests::world_with_predecessor,
+    };
+    use crate::{
+        kura::Kura,
+        private_settlement::global_state::tests::install_private_settlement_authority_fixture,
+        query::store::LiveQueryStore,
+        state::{State, private_swap_execution::PricedCommitteeViewV1},
+    };
+
+    let fixture = priced_fixture_with_market(true, shape_apx1_market_v1);
+    let ledger = &fixture.ledger;
+    let evidence = PricedEvidenceV1::build(&fixture, ledger, |_, _| PROBE_PROOF_V1.to_vec());
+    let mut request = evidence.request(0);
+    request.manifest.swap_statement_digest =
+        probe_statement_digest_v1(&request.manifest.swap_statement, &fixture.market.config);
+    let state = State::new_with_chain_and_network_id_for_testing(
+        crate::pipeline::overlay::test_support::with_global_root(world_with_predecessor(
+            ledger, ledger,
+        )),
+        Kura::blank_kura_for_testing(),
+        LiveQueryStore::start_test(),
+        ChainId::from("priced-prepare-closing"),
+        fixture.network_id,
+    );
+    install_private_settlement_authority_fixture(
+        &state,
+        &fixture.ordinary_receipt.manifest,
+        &fixture.ordinary_receipt.authority_catalog,
+        &fixture.keys,
+    );
+    // The other leg closes at anchor 19. The committee at context 10 remains valid.
+    let mut world = state.world.block();
+    world
+        .sumeragi_lanes
+        .get_mut()
+        .lane_mut(request.manifest.legs[1].route.lane_id)
+        .expect("second route")
+        .closing = Some(19);
+    world.commit();
+
+    let swap = PrivateSwapProofProbeForTestV1::default();
+    let leg = ProbeLegProofsV1::default();
+    for height in 1..=19 {
+        state.append_committed_block_header_for_tests(BlockHeader::new(
+            NonZeroU64::new(height).unwrap(),
+            None,
+            None,
+            0,
+            0,
+        ));
+        if height < 18 {
+            continue;
+        }
+        let view = state.view();
+        let committee = PricedCommitteeViewV1::read(&view, height).expect("committed policy");
+        let result = verify_priced_prepare_leg_v1(
+            &committee.ledger,
+            &committee.context,
+            &committee.admission(),
+            &swap,
+            &leg,
+            &member(&fixture, 0),
+            &request,
+        );
+        if height == 18 {
+            assert_eq!(result.expect("last open anchor").verified_at_height(), 18);
+        } else {
+            assert_eq!(
+                result,
+                Err(PricedCommitteeRefusalV1::Ledger(
+                    PrivateSwapLedgerErrorV1::NotePool
+                ))
+            );
+        }
+        assert_eq!((swap.verified.get(), leg.calls()), (1, 1));
+    }
+}
+
+#[test]
+fn priced_prepare_rejects_account_funding_on_either_shared_leg() {
+    use iroha_data_model::nexus::account_bridge::PrivateSettlementFundingRootV1;
+
+    let fixture = priced_fixture_with_market(false, shape_apx1_market_v1);
+    let evidence = PricedEvidenceV1::build(&fixture, &fixture.ledger, |_, _| {
+        vec![0xA5; APX1_WIRE_BYTES]
+    });
+    for index in 0..2 {
+        let mut changed = evidence.clone();
+        let statement = &mut changed.statements[index];
+        let batch_digest = Hash::new(b"public payout plan");
+        statement.account_funding = Some(PrivateSettlementFundingRootV1 {
+            batch_digest,
+            commitment: statement.output_commitments[0],
+            retirement_nonce: [7; 32],
+            root: statement.new_root,
+        });
+        changed.deltas[index].account_batch_digest = Some(batch_digest);
+        changed.apz[index] = probe_leg_proof_v1(statement, 0);
+        changed.rebind(&fixture);
+        changed.deltas[index]
+            .validate_against(&changed.statements[index])
+            .expect("aligned account statement and delta");
+        for leg in 0..2 {
+            let probe = ProbeLegProofsV1::default();
+            let result = verify_as(
+                &fixture,
+                &fixture.ledger,
+                &probe,
+                leg,
+                &changed.request(leg),
+            );
+            assert!(matches!(result, Err(PricedCommitteeRefusalV1::Statement)));
+            assert_eq!(probe.calls(), 0);
+        }
+    }
+}
+
 /// The committee check over a genuine APX1 wire: what it accepts, what it
 /// refuses and in which order, and what the signer stages before it signs.
 #[test]
 #[allow(clippy::too_many_lines)]
 fn a_priced_committee_signs_a_genuine_swap_only_after_both_proofs_and_durable_staging() {
-    let fixture = priced_fixture_with_market(false, shape_apx1_market_v1);
+    let (fixture, evidence, audits) =
+        three_proof_tests::exchange_with_proofs(three_proof_tests::ExchangeProofsV1::SwapOnly);
     let ledger = &fixture.ledger;
-    let evidence = PricedEvidenceV1::genuine(&fixture, ledger);
     assert_eq!(evidence.apx.len(), APX1_WIRE_BYTES);
     let bundle = evidence.manifest.intent.bundle_id;
 
@@ -579,22 +701,25 @@ fn a_priced_committee_signs_a_genuine_swap_only_after_both_proofs_and_durable_st
     );
     assert_eq!(probe.calls(), 1);
 
-    // The signer: a refusal and a verifier stop sign and stage nothing.
+    // Isolate verifier stops and staging with probe payments. The State
+    // relayer test exercises the signer with real audit and availability evidence.
     let temp = tempfile::tempdir().expect("tempdir");
     let store = open_store(temp.path());
-    let signer = PrivateSettlementPhaseSignerV1::new(fixture.keys[0].clone()).expect("signer");
     let vote = |store: &PrivateSettlementFileSidecarStoreV1,
                 case: &PricedEvidenceV1,
                 leg_proofs: &ProbeLegProofsV1| {
-        signer.priced_prepare_vote_with(
-            ledger,
-            &fixture.context((20, 0)),
-            &fixture.admission(),
-            store,
-            &case.request(0),
-            &Apx1PrivateSwapProofSystemV1,
-            leg_proofs,
-        )
+        let request = case.request(0);
+        let verified = verify_as(&fixture, ledger, leg_proofs, 0, &request)
+            .map_err(PricedCommitteeRefusalV1::redact)?;
+        let (upload, body) = three_proof_tests::fixture_upload(&request, &audits[0]);
+        store
+            .retain_priced_material_v1(&upload, body)
+            .map_err(|_| PrivateSettlementCommitteeErrorV1::Rejected)?;
+        store
+            .stage_priced_prepare_v1(&request.shared, &verified)
+            .map_err(|_| PrivateSettlementCommitteeErrorV1::Rejected)?;
+        super::protocol::sign_priced_phase_vote_v1(*verified.prepare_body(), &fixture.keys[0])
+            .map_err(|_| PrivateSettlementCommitteeErrorV1::Rejected)
     };
     for (name, case, leg_proofs, answer) in [
         (
@@ -632,9 +757,15 @@ fn a_priced_committee_signs_a_genuine_swap_only_after_both_proofs_and_durable_st
         assert_nothing_staged(&store, case);
     }
     assert_nothing_staged(&store, &evidence);
+    assert_eq!(
+        store.stage_priced_prepare_v1(&evidence.shared(), &verified[0]),
+        Err(PrivateSettlementSidecarStoreErrorV1::InvalidTransition)
+    );
+    three_proof_tests::assert_custody_files(temp.path(), &[]);
 
     // The honest leg is staged with the shared object, then signed.
     let first = vote(&store, &evidence, &ProbeLegProofsV1::default()).expect("Prepare vote");
+    three_proof_tests::assert_custody_files(temp.path(), &["apl1", "apq1", "apw1"]);
     assert_eq!(first.body, *verified[0].prepare_body());
     assert_eq!(first.signer, member(&fixture, 0));
     let staged = store
@@ -654,6 +785,17 @@ fn a_priced_committee_signs_a_genuine_swap_only_after_both_proofs_and_durable_st
         Ok(first.clone())
     );
     drop(store);
+    for extension in ["apl1", "apw1"] {
+        three_proof_tests::with_missing_record(temp.path(), extension, || {
+            assert!(matches!(
+                PrivateSettlementFileSidecarStoreV1::open(
+                    temp.path().join("sidecar"),
+                    PrivateSettlementSidecarStoreConfigV1::default(),
+                ),
+                Err(PrivateSettlementSidecarStoreErrorV1::Corrupt)
+            ));
+        });
+    }
     let store = open_store(temp.path());
     assert_eq!(
         store

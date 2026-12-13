@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import copy
 import json
 from typing import Any
@@ -202,6 +203,7 @@ def _client(session: _Session) -> ToriiClient:
             network_id=_NETWORK.literal,
             account_id=_ACCOUNT,
             signer=_OWNER.sign,
+            public_key=_OWNER.public_key,
         ),
     )
 
@@ -228,9 +230,11 @@ def test_owner_uses_signed_prepare_then_claim_and_resolve() -> None:
         path,
         "/v1/identifiers/resolve",
     ]
+    expected_public_key = base64.b64encode(_OWNER.public_key).decode("ascii")
     for index, call in enumerate(session.calls):
         assert call.method == "POST"
         assert "X-Iroha-Account" in call.headers
+        assert call.headers["X-Iroha-Public-Key"] == expected_public_key
         assert json.loads(call.body) == {
             "phase": "prepare" if index == 0 else "claim",
             "policy_id": "email#retail",

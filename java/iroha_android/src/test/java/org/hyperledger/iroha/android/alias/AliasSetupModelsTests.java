@@ -24,6 +24,7 @@ import org.hyperledger.iroha.android.numeric.NumericV1;
 import org.hyperledger.iroha.android.testing.TestEd25519Keys;
 import org.hyperledger.iroha.android.util.HashLiteral;
 import org.hyperledger.iroha.norito.NoritoHeader;
+import org.hyperledger.iroha.sdk.address.PublicKeyCodecKt;
 import org.junit.Test;
 
 /** Tests catalog-free alias names, planner shapes, and local plan verification. */
@@ -634,7 +635,7 @@ public final class AliasSetupModelsTests {
             null,
             50_000);
     final AccountOnboardingPlanReceiptV1 receipt =
-        new AccountOnboardingPlanReceiptV1(body, "03".repeat(32), "AA");
+        new AccountOnboardingPlanReceiptV1(body, "03".repeat(32), "AA", accountKey(0x11));
     final byte[] encoded =
         JsonEncoder.encode(receipt.toJsonMap()).getBytes(StandardCharsets.UTF_8);
     assert receipt.equals(AccountOnboardingJsonParser.parseReceipt(encoded));
@@ -672,8 +673,12 @@ public final class AliasSetupModelsTests {
     assert faucetClaim.semanticHashHex().length() == 64;
     final AccountFaucetPolicyV1 faucetPolicy =
         new AccountFaucetPolicyV1(
-            faucetAuthority, asset(), NumericV1.QuantityValue.parseCanonical("5"));
+            faucetAuthority,
+            accountKey(0x11),
+            asset(),
+            NumericV1.QuantityValue.parseCanonical("5"));
     assert faucetAuthority.equals(faucetPolicy.faucetAuthority());
+    assert accountKey(0x11).equals(faucetPolicy.faucetAuthorityPublicKey());
     assert asset().equals(faucetPolicy.assetDefinitionId());
     assert "5".equals(faucetPolicy.amount().toString());
     expectIllegalArgument(
@@ -697,11 +702,15 @@ public final class AliasSetupModelsTests {
     expectIllegalArgument(
         () ->
             new AccountFaucetPolicyV1(
-                faucetAuthority, asset(), NumericV1.QuantityValue.parseCanonical("0")));
+                faucetAuthority,
+                accountKey(0x11),
+                asset(),
+                NumericV1.QuantityValue.parseCanonical("0")));
     expectIllegalArgument(
         () ->
             new AccountFaucetPolicyV1(
                 faucetAuthority,
+                accountKey(0x11),
                 "not-an-asset",
                 NumericV1.QuantityValue.parseCanonical("5")));
 
@@ -729,7 +738,7 @@ public final class AliasSetupModelsTests {
   public void feeSponsorProgramIdentityIgnoresI105Discriminant() throws Exception {
     final String sponsor = account(0x11);
     final String alternateSponsor =
-        AccountAddress.parseEncodedIgnoringCurveSupport(sponsor, null).toI105(42);
+        AccountAddress.parseEncoded(sponsor, null).toI105(42);
     final FeeSponsorProgramId program =
         new FeeSponsorProgramId(sponsor, "public-reset");
     final FeeSponsorProgramId alternateProgram =
@@ -809,7 +818,8 @@ public final class AliasSetupModelsTests {
         new AccountOnboardingPlanReceiptV1(
             onboardingBody(authority, OTHER_NETWORK_ID),
             receipt.planHash(),
-            receipt.signature());
+            receipt.signature(),
+            receipt.authorityPublicKey());
     assert !AccountOnboardingReceiptVerifier.verify(tampered, body.networkId(), authority);
 
     final Ed25519PrivateKeyParameters wrongSigner =
@@ -833,6 +843,123 @@ public final class AliasSetupModelsTests {
     } catch (final IllegalArgumentException expected) {
       // Expected.
     }
+  }
+
+  @Test
+  public void onboardingReceiptRefusesAForgedAuthorityKeyByItsBinding() throws Exception {
+    final Ed25519PrivateKeyParameters signer = new Ed25519PrivateKeyParameters(filled(0x51), 0);
+    final String authority =
+        AccountAddress.fromAccount(signer.generatePublicKey().getEncoded(), "ed25519")
+            .toI105(AccountAddress.DEFAULT_I105_DISCRIMINANT);
+    final AccountOnboardingPlanBodyV1 body = onboardingBody(authority, TEST_NETWORK_ID);
+    // The forged key signs the right body, so its signature verifies under the forged key: only
+    // the binding of the carried key to body.authority can refuse it.
+    final Ed25519PrivateKeyParameters forger = new Ed25519PrivateKeyParameters(filled(0x52), 0);
+    final AccountOnboardingPlanReceiptV1 forged = signedOnboardingReceipt(body, forger);
+    assert PublicKeyCodecKt.encodePublicKeyMultihash(0x01, forger.generatePublicKey().getEncoded())
+        .equals(forged.authorityPublicKey());
+    assert AccountOnboardingReceiptVerifier.verifyAuthoritySignature(
+        AccountAddress.fromAccount(forger.generatePublicKey().getEncoded(), "ed25519")
+            .toI105(AccountAddress.DEFAULT_I105_DISCRIMINANT),
+        forged.authorityPublicKey(),
+        AccountOnboardingReceiptVerifier.canonicalHash(body),
+        forged.signature());
+    assert !AccountOnboardingReceiptVerifier.verify(forged, body.networkId(), authority);
+    assert !AccountOnboardingReceiptVerifier.verifyAuthoritySignature(
+        authority,
+        forged.authorityPublicKey(),
+        AccountOnboardingReceiptVerifier.canonicalHash(body),
+        forged.signature());
+    expectIllegalArgument(
+        () -> AccountOnboardingReceiptVerifier.requireValid(forged, body.networkId(), authority));
+  }
+
+  @Test
+  public void onboardingReceiptChecksItsSignatureOnlyUnderTheBoundKey() throws Exception {
+    final Ed25519PrivateKeyParameters signer = new Ed25519PrivateKeyParameters(filled(0x51), 0);
+    final String authority =
+        AccountAddress.fromAccount(signer.generatePublicKey().getEncoded(), "ed25519")
+            .toI105(AccountAddress.DEFAULT_I105_DISCRIMINANT);
+    final AccountOnboardingPlanBodyV1 body = onboardingBody(authority, TEST_NETWORK_ID);
+    final AccountOnboardingPlanReceiptV1 receipt = signedOnboardingReceipt(body, signer);
+    assert AccountOnboardingReceiptVerifier.verify(receipt, body.networkId(), authority);
+    // The bound key with a signature by another key.
+    final String otherSignature =
+        signedOnboardingReceipt(body, new Ed25519PrivateKeyParameters(filled(0x52), 0))
+            .signature();
+    assert !AccountOnboardingReceiptVerifier.verify(
+        new AccountOnboardingPlanReceiptV1(
+            body, receipt.planHash(), otherSignature, receipt.authorityPublicKey()),
+        body.networkId(),
+        authority);
+  }
+
+  @Test
+  public void onboardingReceiptCarriesItsAuthorityKeyAfterTheSignature() throws Exception {
+    final Ed25519PrivateKeyParameters signer = new Ed25519PrivateKeyParameters(filled(0x51), 0);
+    final String authority =
+        AccountAddress.fromAccount(signer.generatePublicKey().getEncoded(), "ed25519")
+            .toI105(AccountAddress.DEFAULT_I105_DISCRIMINANT);
+    final AccountOnboardingPlanReceiptV1 receipt =
+        signedOnboardingReceipt(onboardingBody(authority, TEST_NETWORK_ID), signer);
+    assert Arrays.asList("body", "plan_hash", "signature", "authority_public_key")
+        .equals(new ArrayList<>(receipt.toJsonMap().keySet()));
+    final String encoded = JsonEncoder.encode(receipt.toJsonMap());
+    assert receipt.equals(
+        AccountOnboardingJsonParser.parseReceipt(encoded.getBytes(StandardCharsets.UTF_8)));
+
+    @SuppressWarnings("unchecked")
+    final Map<String, Object> withoutKey =
+        new java.util.LinkedHashMap<>((Map<String, Object>) JsonParser.parse(encoded));
+    withoutKey.remove("authority_public_key");
+    try {
+      AccountOnboardingJsonParser.parseReceipt(
+          JsonEncoder.encode(withoutKey).getBytes(StandardCharsets.UTF_8));
+      throw new AssertionError("expected a receipt without authority_public_key to fail");
+    } catch (final IllegalStateException expected) {
+      assert "account onboarding receipt is missing fields: [authority_public_key]"
+          .equals(expected.getMessage()) : expected.getMessage();
+    }
+    final String key = receipt.authorityPublicKey();
+    final String nonCanonical = key.substring(0, 6) + key.substring(6).toLowerCase();
+    expectIllegalArgument(
+        () ->
+            new AccountOnboardingPlanReceiptV1(
+                receipt.body(), receipt.planHash(), receipt.signature(), nonCanonical));
+    expectIllegalArgument(
+        () ->
+            new AccountOnboardingPlanReceiptV1(
+                receipt.body(), receipt.planHash(), receipt.signature(), "ed25519:" + key));
+  }
+
+  @Test
+  public void faucetPolicyBindsItsAuthorityKeyAtConstruction() throws Exception {
+    final String forgedMessage =
+        "faucet policy authority key is invalid: the signer key does not match the account";
+    try {
+      new AccountFaucetPolicyV1(
+          account(0x11), accountKey(0x12), asset(), NumericV1.QuantityValue.parseCanonical("5"));
+      throw new AssertionError("expected a forged faucet key to fail");
+    } catch (final IllegalArgumentException expected) {
+      assert forgedMessage.equals(expected.getMessage()) : expected.getMessage();
+    }
+    // The binding runs before the amount check: a forged key with a zero amount reports the key.
+    try {
+      new AccountFaucetPolicyV1(
+          account(0x11), accountKey(0x12), asset(), NumericV1.QuantityValue.parseCanonical("0"));
+      throw new AssertionError("expected a forged faucet key to fail");
+    } catch (final IllegalArgumentException expected) {
+      assert forgedMessage.equals(expected.getMessage()) : expected.getMessage();
+    }
+    final String authority = account(0x11);
+    expectIllegalArgument(
+        () ->
+            new AccountFaucetPolicyV1(
+                authority, "not-a-key", asset(), NumericV1.QuantityValue.parseCanonical("5")));
+    final AccountFaucetPolicyV1 policy =
+        new AccountFaucetPolicyV1(
+            account(0x11), accountKey(0x11), asset(), NumericV1.QuantityValue.parseCanonical("5"));
+    assert accountKey(0x11).equals(policy.faucetAuthorityPublicKey());
   }
 
   @Test
@@ -867,7 +994,10 @@ public final class AliasSetupModelsTests {
     tampered[0] = tampered[0] == '0' ? '1' : '0';
     assert !AccountOnboardingReceiptVerifier.verify(
         new AccountOnboardingPlanReceiptV1(
-            receipt.body(), receipt.planHash(), new String(tampered)),
+            receipt.body(),
+            receipt.planHash(),
+            new String(tampered),
+            receipt.authorityPublicKey()),
         receipt.body().networkId(),
         receipt.body().authority());
   }
@@ -963,7 +1093,11 @@ public final class AliasSetupModelsTests {
     signer.init(true, privateKey);
     signer.update(hash, 0, hash.length);
     return new AccountOnboardingPlanReceiptV1(
-        body, hex(hash), hex(signer.generateSignature()));
+        body,
+        hex(hash),
+        hex(signer.generateSignature()),
+        PublicKeyCodecKt.encodePublicKeyMultihash(
+            0x01, privateKey.generatePublicKey().getEncoded()));
   }
 
   private static byte[] filled(final int value) {
@@ -992,6 +1126,10 @@ public final class AliasSetupModelsTests {
   private static String account(final int fill) throws Exception {
     return AccountAddress.fromAccount(TestEd25519Keys.publicKey(fill), "ed25519")
         .toI105(AccountAddress.DEFAULT_I105_DISCRIMINANT);
+  }
+
+  private static String accountKey(final int fill) {
+    return PublicKeyCodecKt.encodePublicKeyMultihash(0x01, TestEd25519Keys.publicKey(fill));
   }
 
   private static String asset() {

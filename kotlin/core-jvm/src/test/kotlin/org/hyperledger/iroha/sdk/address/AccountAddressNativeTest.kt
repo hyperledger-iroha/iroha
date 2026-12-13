@@ -25,11 +25,37 @@ internal object NativeAccountFixtures {
         (fixture["positive"] as List<*>).map { it as Map<*, *> }.also { check(it.size == 16) }
     }
 
+    /** `fixtures/account/id_commitment_vectors.json` (`specs/account_id_commitment.md` section 10). */
+    val commitmentVectors: Map<*, *> by lazy {
+        val file = generateSequence(File(".").canonicalFile) { it.parentFile }
+            .map { File(it, "fixtures/account/id_commitment_vectors.json") }.first(File::isFile)
+        (JsonParser.parse(file.readText(Charsets.UTF_8)) as Map<*, *>).also {
+            check(it["schema"] == "iroha.account.id-commitment-vectors.v1")
+        }
+    }
+
+    val commitmentPositives: List<Map<*, *>> by lazy {
+        (commitmentVectors["positive"] as List<*>).map { it as Map<*, *> }.also { check(it.size == 10) }
+    }
+
+    val commitmentNegatives: List<Map<*, *>> by lazy {
+        (commitmentVectors["negative"] as List<*>).map { it as Map<*, *> }
+    }
+
+    /** Sentinel name to chain discriminant (`sora` 753, `test` 369). */
+    val commitmentDiscriminants: Map<String, Int> by lazy {
+        ((commitmentVectors["layout"] as Map<*, *>)["chain_discriminants"] as Map<*, *>)
+            .entries.associate { (name, value) -> name as String to (value as Number).toInt() }
+    }
+
     fun bytes(value: String): ByteArray =
         value.removePrefix("0x").chunked(2).map { it.toInt(16).toByte() }.toByteArray()
 
     /** Test-data construction only; bypasses no SDK admission and never validates an identity. */
-    fun independentSoraI105(canonical: ByteArray): String {
+    fun independentSoraI105(canonical: ByteArray): String = independentI105(canonical, "sora")
+
+    /** As [independentSoraI105], with a named [sentinel]. */
+    fun independentI105(canonical: ByteArray, sentinel: String): String {
         require(canonical.isNotEmpty() && canonical[0] != 0.toByte())
         val alphabet = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz" +
             "ｲﾛﾊﾆﾎﾍﾄﾁﾘﾇﾙｦﾜｶﾖﾀﾚｿﾂﾈﾅﾗﾑｳヰﾉｵｸﾔﾏｹﾌｺｴﾃｱｻｷﾕﾒﾐｼヱﾋﾓｾｽ"
@@ -70,17 +96,25 @@ internal object NativeAccountFixtures {
         }
         checksum = checksum xor 0x2bc830a3
         return buildString {
-            append("sora")
+            append(sentinel)
             append(digits.reverse())
             for (shift in 25 downTo 0 step 5) append(alphabet[(checksum ushr shift) and 31])
         }
     }
 
     fun singleKey(name: String): ByteArray {
-        val canonical = bytes(positives.single { it["name"] == name }["canonical_address_hex"] as String)
-        check(canonical[1].toInt() == 0 || canonical[1].toInt() == 2)
-        return canonical.copyOfRange(if (canonical[1].toInt() == 0) 4 else 5, canonical.size)
+        val vector = positives.single { it["name"] == name }
+        val key = bytes(vector["public_key_hex"] as String)
+        val expected = bytes(vector["canonical_address_hex"] as String)
+        check(AccountIdBytes.singleKey(name, key).bytes.contentEquals(expected))
+        return key
     }
+}
+
+private fun className(accountClass: AccountIdClass): String = when (accountClass) {
+    AccountIdClass.SINGLE_KEY -> "single"
+    AccountIdClass.MULTISIG -> "multisig"
+    AccountIdClass.PROTOCOL -> "protocol"
 }
 
 /** Every successful public account/key boundary must execute the complete native validator. */
@@ -122,29 +156,77 @@ class AccountAddressNativeTest {
         assertNull(decodeCompactPublicKeyPayload(ByteArray(65537)))
     }
 
+    /**
+     * Every positive vector of `fixtures/account/id_commitment_vectors.json` round-trips through
+     * every public entry point: its 50 ID bytes, its canonical hex and its I105 literal for each
+     * chain, and its controller rebuilds the same ID. The ID holds no key, so the single-key
+     * codecs run on the vector's key, not on anything read out of the ID.
+     */
     @Test
-    fun completeControllersMatchRustThroughEveryPublicAddressEntryPoint() {
-        for (vector in NativeAccountFixtures.positives) {
-            val name = vector["name"] as String
-            val raw = NativeAccountFixtures.bytes(vector["canonical_address_hex"] as String)
-            val literal = vector["i105"] as String
-            for (address in listOf(AccountAddress.fromCanonicalBytes(raw),
-                AccountAddress.fromI105(literal, 753), AccountAddress.parseEncoded(literal, 753))) {
+    fun commitmentVectorsRoundTripThroughEveryPublicAddressEntryPoint() {
+        val discriminants = NativeAccountFixtures.commitmentDiscriminants
+        assertEquals(mapOf("sora" to 753, "test" to 369), discriminants)
+        for (vector in NativeAccountFixtures.commitmentPositives) {
+            val name = vector["case_id"] as String
+            val raw = NativeAccountFixtures.bytes(vector["id_hex"] as String)
+            val canonicalHex = vector["canonical_hex"] as String
+            val literals = vector["i105"] as Map<*, *>
+            val entries = mutableListOf(AccountAddress.fromCanonicalBytes(raw))
+            for ((sentinel, discriminant) in discriminants) {
+                val literal = literals[sentinel] as String
+                assertEquals(literal, NativeAccountFixtures.independentI105(raw, sentinel), name)
+                entries += AccountAddress.fromI105(literal, discriminant)
+                entries += AccountAddress.fromI105(literal, null)
+                entries += AccountAddress.parseEncoded(literal, discriminant)
+                assertEquals(discriminant, AccountAddress.detectI105Discriminant(literal), name)
+            }
+            for (address in entries) {
                 assertContentEquals(raw, address.canonicalBytes, name)
-                assertEquals(literal, address.toI105(753), name)
-                val single = address.singleKeyPayload()
-                if (single == null) {
-                    val policy = assertNotNull(address.multisigPolicyPayload(), name)
-                    assertContentEquals(raw, AccountAddress.fromMultisigPolicy(policy).canonicalBytes, name)
-                } else {
-                    val key = single.publicKey
-                    val algorithm = assertNotNull(algorithmForCurveId(single.curveId), name)
-                    assertContentEquals(raw, AccountAddress.fromAccount(key, algorithm).canonicalBytes, name)
-                    assertContentEquals(key, PublicKeyPayload(single.curveId, key).keyBytes, name)
-                    val encoded = encodePublicKeyMultihash(single.curveId, key)
+                assertEquals(canonicalHex, address.canonicalHex(), name)
+                for ((sentinel, discriminant) in discriminants) {
+                    assertEquals(literals[sentinel], address.toI105(discriminant), name)
+                }
+                assertEquals(entries.first(), address, name)
+                assertEquals(vector["class"], className(AccountIdCodec.accountClass(address)), name)
+            }
+            val account = entries.first()
+            val controller = vector["controller"] as Map<*, *>?
+            when (controller?.get("kind")) {
+                "single" -> {
+                    val algorithm = controller["algorithm"] as String
+                    val curve = (controller["curve_id"] as Number).toInt()
+                    val key = NativeAccountFixtures.bytes(controller["public_key_hex"] as String)
+                    assertEquals(algorithm, AccountIdCodec.singleKeyAlgorithm(account), name)
+                    assertEquals(account, AccountAddress.fromAccount(key, algorithm), name)
+                    assertTrue(AccountIdCodec.bindsSingleKey(account, algorithm, key), name)
+                    assertContentEquals(key, PublicKeyPayload(curve, key).keyBytes, name)
+                    val encoded = encodePublicKeyMultihash(curve, key)
                     assertContentEquals(key, assertNotNull(decodePublicKeyLiteral(encoded), name).keyBytes, name)
-                    val compact = compactPublicKeyPayload(single.curveId, key)
+                    val compact = compactPublicKeyPayload(curve, key)
                     assertContentEquals(key, assertNotNull(decodeCompactPublicKeyPayload(compact), name).keyBytes, name)
+                }
+                "multisig" -> {
+                    assertNull(AccountIdCodec.singleKeyAlgorithm(account), name)
+                    val members = (controller["members"] as List<*>).map {
+                        val member = it as Map<*, *>
+                        MultisigMemberPayload(
+                            (member["curve_id"] as Number).toInt(),
+                            (member["weight"] as Number).toInt(),
+                            NativeAccountFixtures.bytes(member["public_key_hex"] as String),
+                        )
+                    }
+                    for (order in listOf(members, members.reversed())) {
+                        val policy = MultisigPolicyPayload.of(
+                            (controller["version"] as Number).toInt(),
+                            (controller["threshold"] as Number).toInt(),
+                            order,
+                        )
+                        assertEquals(account, AccountAddress.fromMultisigPolicy(policy), name)
+                    }
+                }
+                else -> {
+                    assertEquals(AccountIdClass.PROTOCOL, AccountIdCodec.accountClass(account), name)
+                    assertNull(AccountIdCodec.singleKeyAlgorithm(account), name)
                 }
             }
             val snapshot = raw.copyOf()
@@ -152,7 +234,28 @@ class AccountAddressNativeTest {
             raw.fill(0)
             address.canonicalBytes.fill(0)
             assertContentEquals(snapshot, address.canonicalBytes, name)
-            assertFailsWith<AccountAddressException>(name) { AccountAddress.fromCanonicalBytes(snapshot + 0) }
+            val trailing = assertFailsWith<AccountAddressException>(name) { AccountAddress.fromCanonicalBytes(snapshot + 0) }
+            assertEquals(AccountAddressErrorCode.INVALID_LENGTH, trailing.code, name)
+        }
+    }
+
+    /** IDs the parser accepts whose curve no witness can bind still parse (section 2.3). */
+    @Test
+    fun commitmentVectorsThatOnlyParseAreAccounts() {
+        val parses = NativeAccountFixtures.commitmentNegatives.filter { it["outcome"] == "parses" }
+        assertEquals(listOf("N10", "N13", "N14"), parses.map { it["case_id"] })
+        for (vector in parses) {
+            val name = vector["case_id"] as String
+            val raw = NativeAccountFixtures.bytes(vector["input_hex"] as String)
+            val account = AccountAddress.fromCanonicalBytes(raw)
+            val parsed = vector["parsed"] as Map<*, *>
+            assertEquals(parsed["class"], className(AccountIdCodec.accountClass(account)), name)
+            assertEquals((parsed["curve_id"] as Number).toInt(), account.idBytes.curveId, name)
+            assertEquals(
+                AccountIdCommitment.algorithmOfCurveId((parsed["curve_id"] as Number).toInt()),
+                AccountIdCodec.singleKeyAlgorithm(account),
+                name,
+            )
         }
     }
 
@@ -160,9 +263,9 @@ class AccountAddressNativeTest {
     fun malformedKeysCannotEnterAddressesPoliciesOrPublicKeyCodecs() {
         // Missing JNI must fail this test before any malformed-key rejection can
         // be credited as complete cryptographic admission coverage.
-        val positive = NativeAccountFixtures.positives.first()
-        val admitted = AccountAddress.fromI105(positive["i105"] as String, 753)
-        assertContentEquals(NativeAccountFixtures.bytes(positive["canonical_address_hex"] as String), admitted.canonicalBytes)
+        val positive = NativeAccountFixtures.commitmentPositives.first()
+        val admitted = AccountAddress.fromI105((positive["i105"] as Map<*, *>)["sora"] as String, 753)
+        assertContentEquals(NativeAccountFixtures.bytes(positive["id_hex"] as String), admitted.canonicalBytes)
         val badKeys = mutableListOf(
             1 to (byteArrayOf(1) + ByteArray(31)),
             1 to ByteArray(32) { 0xff.toByte() },
@@ -178,16 +281,10 @@ class AccountAddressNativeTest {
             10 to 0x1200L, 11 to 0x1201L, 12 to 0x1202L, 13 to 0x1203L, 14 to 0x1204L, 15 to 0x1306L)
         val tags = mapOf(1 to 0, 4 to 1, 3 to 2, 5 to 3, 2 to 4, 10 to 5, 11 to 6,
             12 to 7, 13 to 8, 14 to 9, 15 to 10)
+        // An account ID holds no key, so a malformed key is refused where an ID is built from it.
         for ((curve, key) in badKeys) {
-            val length = if (key.size <= 255) byteArrayOf(key.size.toByte())
-                else byteArrayOf((key.size ushr 8).toByte(), key.size.toByte())
-            val canonical = byteArrayOf(2, if (key.size <= 255) 0 else 2, curve.toByte()) + length + key
-            val literal = NativeAccountFixtures.independentSoraI105(canonical)
             val algorithm = assertNotNull(algorithmForCurveId(curve))
             for (construct in listOf<() -> Unit>(
-                { AccountAddress.fromCanonicalBytes(canonical) },
-                { AccountAddress.fromI105(literal, 753) },
-                { AccountAddress.parseEncoded(literal, 753) },
                 { AccountAddress.fromAccount(key, algorithm) },
                 { PublicKeyPayload(curve, key) },
                 { encodePublicKeyMultihash(curve, key) },
@@ -206,7 +303,7 @@ class AccountAddressNativeTest {
 
     @Test
     fun accountLiteralsRejectAsciiAndUnicodePaddingWithoutNormalization() {
-        val literal = NativeAccountFixtures.positives.first()["i105"] as String
+        val literal = (NativeAccountFixtures.commitmentPositives.first()["i105"] as Map<*, *>)["sora"] as String
         for (padding in listOf(" ", "\t", "\n", "\u00a0", "\u2003", "\u3000")) {
             for (value in listOf(padding + literal, literal + padding)) {
                 assertFailsWith<AccountAddressException> { AccountAddress.fromI105(value, 753) }
@@ -247,8 +344,10 @@ object AccountAddressNativeAbsenceProbe {
         check(args.isEmpty())
         val key = "5f7cbf9a659cf123009e5b0c2cc0285dfa5ed76bedae07cd281af72706be9536"
             .chunked(2).map { it.toInt(16).toByte() }.toByteArray()
-        val canonical = byteArrayOf(2, 0, 1, 32) + key
-        val literal = "sorauﾛ1P2PMｲbjRｦ2jrLFﾁｽｸFjjBヱYﾜｴ3ﾋNRjﾌｸﾆｺNXcfﾒXSKXAW"
+        // The 50-byte commitment of the key and its literal are computed in pure JVM code, so
+        // only the native validator is missing from each boundary below.
+        val canonical = AccountIdBytes.singleKey("ed25519", key).bytes
+        val literal = AccountIdBytes.parse(canonical).toI105(753)
         val multihash = "ed0120" + key.joinToString("") { "%02x".format(it.toInt() and 255) }
         val boundaries = listOf<() -> Unit>(
             { AccountAddress.fromCanonicalBytes(canonical) },

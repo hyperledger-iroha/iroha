@@ -2235,9 +2235,18 @@ mod tests {
         let mut changed_request = request.clone();
         changed_request.owner = AccountId::new(fixture_key_pair(0x74).public_key().clone());
         changed_request.signatures.clear();
-        changed_request
-            .try_add_signature(&context.cfg.key_pair)
-            .unwrap();
+        // The configured key does not bind the foreign owner, so the data model's signing
+        // constructors refuse this pair (review DA4); the witness is pushed by hand so the
+        // CLI's own owner check is what refuses the request.
+        let digest = changed_request.signing_digest();
+        changed_request.signatures.push(DaIngestSignatureV1 {
+            signer: context.cfg.key_pair.public_key().clone(),
+            signature: iroha_crypto::Signature::try_new(
+                context.cfg.key_pair.private_key(),
+                &digest,
+            )
+            .expect("sign the foreign-owner request by hand"),
+        });
         fs::write(&request_path, json::to_vec(&changed_request).unwrap()).unwrap();
         assert!(
             args(operator.public_key())

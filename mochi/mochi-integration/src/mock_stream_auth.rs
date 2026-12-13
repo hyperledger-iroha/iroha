@@ -48,41 +48,22 @@ impl StreamAuthority {
         if header("x-iroha-account")? != account {
             return Err(StatusCode::FORBIDDEN);
         }
-        // As Torii does, a present `X-Iroha-Public-Key` must be the key of the account, and the
-        // signature is verified under it.
-        let presented = {
-            let mut values = headers.get_all("x-iroha-public-key").iter();
-            let value = values.next();
-            if values.next().is_some() {
-                return Err(StatusCode::UNAUTHORIZED);
-            }
-            value
-        };
-        let key = match presented {
-            Some(value) => {
-                let bytes = value
-                    .to_str()
-                    .ok()
-                    .and_then(|text| STANDARD.decode(text).ok())
-                    .ok_or(StatusCode::UNAUTHORIZED)?;
-                let algorithm = self
-                    .account
-                    .single_key_algorithm()
-                    .map_err(|_| StatusCode::FORBIDDEN)?;
-                let key = PublicKey::from_bytes(algorithm, &bytes)
-                    .map_err(|_| StatusCode::UNAUTHORIZED)?;
-                self.account
-                    .bind_signer_key(&key)
-                    .map_err(|_| StatusCode::UNAUTHORIZED)?;
-                key
-            }
-            // TODO(account-id cutover): the header becomes required and this read of the key
-            // embedded in the account is deleted.
-            None => self
+        // As Torii does, `X-Iroha-Public-Key` is required and must be the key of the account,
+        // and the signature is verified under it; no key is read out of the account ID.
+        let key = {
+            let bytes = STANDARD
+                .decode(header("x-iroha-public-key")?)
+                .map_err(|_| StatusCode::UNAUTHORIZED)?;
+            let algorithm = self
                 .account
-                .try_signatory()
-                .cloned()
-                .ok_or(StatusCode::FORBIDDEN)?,
+                .single_key_algorithm()
+                .map_err(|_| StatusCode::FORBIDDEN)?;
+            let key =
+                PublicKey::from_bytes(algorithm, &bytes).map_err(|_| StatusCode::UNAUTHORIZED)?;
+            self.account
+                .bind_signer_key(&key)
+                .map_err(|_| StatusCode::UNAUTHORIZED)?;
+            key
         };
         let timestamp = header("x-iroha-timestamp-ms")?
             .parse::<u64>()
@@ -177,6 +158,13 @@ mod tests {
                     .parse()
                     .unwrap(),
             );
+            headers.insert(
+                "x-iroha-public-key",
+                STANDARD
+                    .encode(key.public_key().to_bytes().1)
+                    .parse()
+                    .unwrap(),
+            );
             headers
         };
         let headers = signed(timestamp, "AAAAAAAAAAAAAAAA", network);
@@ -233,7 +221,7 @@ mod tests {
         assert_eq!(authority.verify(&headers, &uri), Ok(()));
         assert_eq!(authority.accepted(), 2);
 
-        // An optional `X-Iroha-Public-Key` must be the account's key.
+        // `X-Iroha-Public-Key` is required and must be the account's key.
         let with_key = |nonce: &str, value: &str| {
             let mut headers = signed(timestamp, nonce, network);
             headers.insert("x-iroha-public-key", value.parse().unwrap());
@@ -243,6 +231,13 @@ mod tests {
         assert_eq!(
             authority.verify(&with_key("HHHHHHHHHHHHHHHH", &own), &uri),
             Ok(())
+        );
+        let mut missing = signed(timestamp, "LLLLLLLLLLLLLLLL", network);
+        missing.remove("x-iroha-public-key");
+        assert_eq!(
+            authority.verify(&missing, &uri),
+            Err(StatusCode::UNAUTHORIZED),
+            "no key is read out of the account ID"
         );
         let foreign =
             KeyPair::try_from_seed(b"mochi-stream-auth-other".to_vec(), Algorithm::Ed25519)

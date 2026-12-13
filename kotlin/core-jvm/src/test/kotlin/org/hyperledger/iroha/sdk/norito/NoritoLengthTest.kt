@@ -7,6 +7,20 @@ import kotlin.test.assertFailsWith
 
 class NoritoLengthTest {
     @Test
+    fun `signature byte and bundle counts must fit their framed payloads before allocation`() {
+        val signatures = NoritoAdapters.byteVecAdapter()
+        val bundle = NoritoAdapters.sequence(signatures)
+        for (layout in listOf(WireLayout.COMPACT, WireLayout.FIXED, WireLayout.DENSE)) {
+            val bytes = byteArrayOf(1, 2, 3)
+            val encoded = NoritoCodec.encodeBare(listOf(bytes), bundle, layout)
+            assertContentEquals(bytes, NoritoCodec.decodeBare(encoded, bundle, layout).single())
+            val count = NoritoEncoder(layout).apply { writeCount(Int.MAX_VALUE.toLong()) }.toByteArray()
+            assertFailsWith<IllegalArgumentException> { NoritoCodec.decodeBare(count, signatures, layout) }
+            assertFailsWith<IllegalArgumentException> { NoritoCodec.decodeBare(count, bundle, layout) }
+        }
+    }
+
+    @Test
     fun `fixed lengths must fit the JVM buffer range`() {
         assertEquals(0L, fixedLength(0L).decoder().readLength(false))
         assertEquals(4L, fixedLength(4L).decoder().readLength(false))

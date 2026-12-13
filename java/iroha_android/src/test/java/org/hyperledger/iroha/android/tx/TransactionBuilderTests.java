@@ -27,10 +27,14 @@ import org.hyperledger.iroha.android.model.TransactionPayload;
 import org.hyperledger.iroha.android.norito.NoritoCodecAdapter;
 import org.hyperledger.iroha.android.norito.NoritoJavaCodecAdapter;
 import org.hyperledger.iroha.android.testing.TestAccountIds;
+import org.hyperledger.iroha.android.testing.TestEd25519Keys;
 import org.hyperledger.iroha.android.testing.TestNetworkIds;
 import org.hyperledger.iroha.norito.NoritoAdapters;
 import org.hyperledger.iroha.norito.NoritoCodec;
 import org.hyperledger.iroha.norito.NoritoHeader;
+import org.hyperledger.iroha.sdk.crypto.SigningAlgorithm;
+import org.hyperledger.iroha.sdk.tx.AuthorityWitness;
+import org.hyperledger.iroha.sdk.tx.SignedTransaction;
 
 public final class TransactionBuilderTests {
 
@@ -39,6 +43,7 @@ public final class TransactionBuilderTests {
   public static void main(final String[] args) throws Exception {
     encodeAndSignWithExplicitSigner();
     encodeAndSignWithKeyManagerAlias();
+    encodeAndSignRefusesASignerThatDoesNotBindTheAuthority();
     instructionsVariantRoundTrips();
     mixedBatchBuilderAndSignerPreserveOrder();
     publicBuilderRejectsMalformedFixedShapeSignerOutput();
@@ -58,7 +63,7 @@ public final class TransactionBuilderTests {
             .putMetadata("channel", "builder-test")
             .build();
 
-    final FakeSigner signer = new FakeSigner();
+    final FakeSigner signer = new FakeSigner(TestEd25519Keys.publicKey(0x28));
     final NoritoCodecAdapter codec = new NoritoJavaCodecAdapter(org.hyperledger.iroha.android.address.AccountAddress.DEFAULT_I105_DISCRIMINANT);
     final TransactionBuilder builder =
         new TransactionBuilder(codec, IrohaKeyManager.withSoftwareProvider());
@@ -70,8 +75,9 @@ public final class TransactionBuilderTests {
         : "Fake signer should return the configured signature";
     assert Arrays.equals(signed.encodedPayload(), signer.lastMessage())
         : "Fake signer should receive the canonical encoded payload";
-    assert Arrays.equals("fake-public-key".getBytes(), signed.publicKey())
-        : "Fake signer should return test public key";
+    assert AuthorityWitness.single(SigningAlgorithm.ED25519, TestEd25519Keys.publicKey(0x28))
+            .equals(signed.authorityWitness())
+        : "The signer's key must travel as the single-key authority witness";
 
     final TransactionPayload decoded = codec.decodeTransaction(signed.encodedPayload());
     NoritoJavaCodecAdapter.validateCanonicalTransactionPayload(signed.encodedPayload());
@@ -90,16 +96,25 @@ public final class TransactionBuilderTests {
   }
 
   private static void encodeAndSignWithKeyManagerAlias() throws Exception {
+    final IrohaKeyManager keyManager = IrohaKeyManager.withSoftwareProvider();
+    final KeyPair keyPair =
+        keyManager.generateOrLoad(
+            "transaction-alias", IrohaKeyManager.KeySecurityPreference.SOFTWARE_ONLY);
+    final byte[] spki = keyPair.getPublic().getEncoded();
+    final byte[] rawKey = Arrays.copyOfRange(spki, spki.length - 32, spki.length);
     final TransactionPayload payload =
         TransactionPayload.builder().setFeePayment(FeePaymentIntent.authority(Collections.emptyList(), 1L))
             .setNetworkId(TestNetworkIds.fromSeed(3L))
-            .setAuthority(TestAccountIds.ed25519Authority(0x29))
+            .setAuthority(
+                org.hyperledger.iroha.android.address.AccountAddress.fromAccount(rawKey, "ed25519")
+                    .toI105(
+                        org.hyperledger.iroha.android.address.AccountAddress
+                            .DEFAULT_I105_DISCRIMINANT))
             .setCreationTimeMs(1_735_000_111_000L)
             .setExecutable(Executable.ivm("alias-sign".getBytes()))
             .setNonce(null)
             .build();
 
-    final IrohaKeyManager keyManager = IrohaKeyManager.withSoftwareProvider();
     final TransactionBuilder builder =
         new TransactionBuilder(new NoritoJavaCodecAdapter(org.hyperledger.iroha.android.address.AccountAddress.DEFAULT_I105_DISCRIMINANT), keyManager);
 
@@ -115,10 +130,9 @@ public final class TransactionBuilderTests {
         : "Decoded transaction must match original instructions";
     assert decoded.networkId().equals(payload.networkId()) : "NetworkId must match";
     assert decoded.authority().equals(payload.authority()) : "Authority must match";
-
-    final KeyPair keyPair =
-        keyManager.generateOrLoad(
-            "transaction-alias", IrohaKeyManager.KeySecurityPreference.SOFTWARE_ONLY);
+    assert AuthorityWitness.single(SigningAlgorithm.ED25519, rawKey)
+            .equals(signed.authorityWitness())
+        : "A provider's SubjectPublicKeyInfo must travel as the raw Ed25519 witness key";
 
     final Signature verifier = Signature.getInstance("Ed25519");
     verifier.initVerify(keyPair.getPublic());
@@ -144,7 +158,8 @@ public final class TransactionBuilderTests {
             .build();
     final TransactionBuilder builder =
         new TransactionBuilder(new NoritoJavaCodecAdapter(org.hyperledger.iroha.android.address.AccountAddress.DEFAULT_I105_DISCRIMINANT), IrohaKeyManager.withSoftwareProvider());
-    final SignedTransaction signed = builder.encodeAndSign(payload, new FakeSigner());
+    final SignedTransaction signed =
+        builder.encodeAndSign(payload, new FakeSigner(TestEd25519Keys.publicKey(0x2A)));
     final TransactionPayload decoded = new NoritoJavaCodecAdapter(org.hyperledger.iroha.android.address.AccountAddress.DEFAULT_I105_DISCRIMINANT).decodeTransaction(signed.encodedPayload());
     assert decoded.executable().isInstructions() : "Executable variant must remain instructions";
     assert decoded.executable().instructions().equals(payload.executable().instructions())
@@ -183,13 +198,43 @@ public final class TransactionBuilderTests {
     final TransactionBuilder builder =
         new TransactionBuilder(
             new NoritoJavaCodecAdapter(org.hyperledger.iroha.android.address.AccountAddress.DEFAULT_I105_DISCRIMINANT), IrohaKeyManager.withSoftwareProvider());
-    final SignedTransaction signed = builder.encodeAndSign(payload, new FakeSigner());
+    final SignedTransaction signed =
+        builder.encodeAndSign(payload, new FakeSigner(TestEd25519Keys.publicKey(0x2A)));
     final TransactionPayload decoded =
         new NoritoJavaCodecAdapter(org.hyperledger.iroha.android.address.AccountAddress.DEFAULT_I105_DISCRIMINANT).decodeTransaction(signed.encodedPayload());
 
     assert decoded.executable().isBatch() : "Executable variant must remain Batch";
     assert batch.equals(decoded.executable().batchItems())
         : "Signing must preserve mixed batch order";
+  }
+
+  /**
+   * As the canonical Kotlin builder and Rust {@code TransactionBuilder::try_sign}, a signer whose
+   * key does not bind the payload's authority is refused before it is asked to sign
+   * ({@code specs/account_id_commitment.md} section 5.2).
+   */
+  private static void encodeAndSignRefusesASignerThatDoesNotBindTheAuthority() throws Exception {
+    final TransactionPayload payload =
+        TransactionPayload.builder()
+            .setFeePayment(FeePaymentIntent.authority(Collections.emptyList(), 1L))
+            .setNetworkId(TestNetworkIds.fromSeed(5L))
+            .setAuthority(TestAccountIds.ed25519Authority(0x29))
+            .setExecutable(Executable.ivm("unbound".getBytes(StandardCharsets.UTF_8)))
+            .build();
+    final TransactionBuilder builder =
+        new TransactionBuilder(
+            new NoritoJavaCodecAdapter(
+                org.hyperledger.iroha.android.address.AccountAddress.DEFAULT_I105_DISCRIMINANT),
+            IrohaKeyManager.withSoftwareProvider());
+    final FakeSigner otherKey = new FakeSigner(TestEd25519Keys.publicKey(0x28));
+    try {
+      builder.encodeAndSign(payload, otherKey);
+      throw new AssertionError("a signer of another account must be refused");
+    } catch (final SigningException expected) {
+      assert expected.getMessage().contains("does not bind the transaction authority")
+          : "unexpected refusal: " + expected.getMessage();
+    }
+    assert otherKey.lastMessage() == null : "a refused signer must not be asked to sign";
   }
 
   private static void transactionPayloadRejectsPaddedAuthorityBeforeSigning() {
@@ -200,7 +245,19 @@ public final class TransactionBuilderTests {
   }
 
   private static void publicBuilderRejectsMalformedFixedShapeSignerOutput() throws Exception {
+    final byte[] mlDsaKey = repeatedByte(0x5C, 1_952);
     final TransactionPayload payload =
+        TransactionPayload.builder()
+            .setFeePayment(FeePaymentIntent.authority(Collections.emptyList(), 1L))
+            .setNetworkId(TestNetworkIds.fromSeed(13L))
+            .setAuthority(
+                org.hyperledger.iroha.android.address.AccountAddress.fromAccount(mlDsaKey, "ml-dsa")
+                    .toI105(
+                        org.hyperledger.iroha.android.address.AccountAddress
+                            .DEFAULT_I105_DISCRIMINANT))
+            .setExecutable(Executable.instructions(Collections.emptyList()))
+            .build();
+    final TransactionPayload ed25519Payload =
         TransactionPayload.builder()
             .setFeePayment(FeePaymentIntent.authority(Collections.emptyList(), 1L))
             .setNetworkId(TestNetworkIds.fromSeed(13L))
@@ -223,7 +280,7 @@ public final class TransactionBuilderTests {
       expectSigningFailure(
           () ->
               builder.encodeAndSign(
-                  payload, new FakeSigner(repeatedByte(0x5A, length), "ML-DSA-65")),
+                  payload, new FakeSigner(repeatedByte(0x5A, length), "ML-DSA-65", mlDsaKey)),
           "ML-DSA-65 signer output length " + length);
     }
     expectSigningFailure(
@@ -231,28 +288,34 @@ public final class TransactionBuilderTests {
             builder.encodeAndSign(
                 payload,
                 new FakeSigner(
-                    new byte[SignatureAdmission.ML_DSA_65_SIGNATURE_LENGTH], "ML-DSA-65")),
+                    new byte[SignatureAdmission.ML_DSA_65_SIGNATURE_LENGTH],
+                    "ML-DSA-65",
+                    mlDsaKey)),
         "all-zero ML-DSA-65 signer output");
     expectSigningFailure(
         () ->
             builder.encodeAndSign(
-                payload,
+                ed25519Payload,
                 new FakeSigner(
                     repeatedByte(0x5A, SignatureAdmission.ED25519_SIGNATURE_LENGTH - 1),
-                    "Ed25519")),
+                    "Ed25519",
+                    TestEd25519Keys.publicKey(0x33))),
         "short Ed25519 signer output");
     expectSigningFailure(
         () ->
             builder.encodeAndSign(
-                payload,
+                ed25519Payload,
                 new FakeSigner(
-                    new byte[SignatureAdmission.ED25519_SIGNATURE_LENGTH], "Ed25519")),
+                    new byte[SignatureAdmission.ED25519_SIGNATURE_LENGTH],
+                    "Ed25519",
+                    TestEd25519Keys.publicKey(0x33))),
         "all-zero Ed25519 signer output");
 
     final byte[] validMlDsaSignature =
         repeatedByte(0x6B, SignatureAdmission.ML_DSA_65_SIGNATURE_LENGTH);
     final SignedTransaction signed =
-        builder.encodeAndSign(payload, new FakeSigner(validMlDsaSignature, "ML-DSA-65"));
+        builder.encodeAndSign(
+            payload, new FakeSigner(validMlDsaSignature, "ML-DSA-65", mlDsaKey));
     assert Arrays.equals(validMlDsaSignature, signed.signature())
         : "canonical ML-DSA-65 signer output must be preserved";
   }
@@ -260,17 +323,20 @@ public final class TransactionBuilderTests {
   private static final class FakeSigner implements Signer {
     private final byte[] signature;
     private final String algorithm;
+    private final byte[] publicKey;
     private byte[] lastMessage;
 
-    private FakeSigner() {
+    private FakeSigner(final byte[] publicKey) {
       this(
           repeatedByte(0x51, SignatureAdmission.ED25519_SIGNATURE_LENGTH),
-          "Ed25519");
+          "Ed25519",
+          publicKey);
     }
 
-    private FakeSigner(final byte[] signature, final String algorithm) {
+    private FakeSigner(final byte[] signature, final String algorithm, final byte[] publicKey) {
       this.signature = Arrays.copyOf(signature, signature.length);
       this.algorithm = algorithm;
+      this.publicKey = Arrays.copyOf(publicKey, publicKey.length);
     }
 
     @Override
@@ -284,7 +350,7 @@ public final class TransactionBuilderTests {
 
     @Override
     public byte[] publicKey() {
-      return "fake-public-key".getBytes();
+      return Arrays.copyOf(publicKey, publicKey.length);
     }
 
     @Override

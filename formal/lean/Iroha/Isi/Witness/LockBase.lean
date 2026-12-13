@@ -21,6 +21,7 @@ def stateOf (r : Escrow.Row) (now : UInt64 := 9) : Locks.Native.State where
   contract := fillContract
   orderMarker := fun _ => none
   channelMarker := fun _ => none
+  pinned := fun _ => false
   encode := fun _ _ _ _ _ _ _ _ _ => some [1]
 
 def worldOf (r : Escrow.Row) (l : Ledger := custodyLedger) : World Locks.Native.State :=

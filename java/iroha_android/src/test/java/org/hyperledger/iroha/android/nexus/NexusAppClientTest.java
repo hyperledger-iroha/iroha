@@ -36,9 +36,12 @@ import org.hyperledger.iroha.android.crypto.IrohaHash;
 import org.hyperledger.iroha.android.model.FeePaymentIntent;
 import org.hyperledger.iroha.android.model.NetworkId;
 import org.hyperledger.iroha.android.numeric.NumericV1;
+import org.hyperledger.iroha.sdk.crypto.SigningAlgorithm;
 import org.hyperledger.iroha.sdk.tx.norito.NoritoJavaCodecAdapter;
-import org.hyperledger.iroha.android.tx.SignedTransaction;
-import org.hyperledger.iroha.android.tx.SignedTransactionHasher;
+import org.hyperledger.iroha.sdk.tx.norito.SignedTransactionEncoder;
+import org.hyperledger.iroha.sdk.tx.AuthorityWitness;
+import org.hyperledger.iroha.sdk.tx.SignedTransaction;
+import org.hyperledger.iroha.sdk.tx.SignedTransactionHasher;
 import org.junit.Test;
 
 public final class NexusAppClientTest {
@@ -56,9 +59,9 @@ public final class NexusAppClientTest {
       NetworkId.parse(
           "hash:32C903E5B3497E34C2B844EBFE8A39C19E6CF8F95D44C1FFB8BA9DCB42F91149#A2F0");
   private static final String ACCOUNT_ID =
-      "sorauﾛ1PｸCｶrﾑhyﾜｴﾄhｳﾔSqP2GFGﾗヱﾐｹﾇﾏzﾍｵﾐMﾇﾖﾄksJヱRRJXVB";
+      "soraQｺ6cﾌn8ﾋjagKｼヱﾄｸEﾒﾍCaｳ4ﾕiX9dﾆhiﾗcﾏn4CxKcnP7ﾋ8ﾚｻ9ｵtｿﾅｸYﾏtK1ｼEDA664";
   private static final String DESTINATION_ACCOUNT_ID =
-      "sorauﾛ1Prﾇuﾉﾉ4ﾒdﾛﾑｲﾄn5tﾆﾒrsR9ﾋ2Gｷ7gWeFzyﾁﾋﾁAHﾌTJQQ4L";
+      "soraQｹｷMﾏﾁhｼｲnvｵﾐ8QhZeﾆｵ9ﾖuﾅYsNﾀﾙﾋP2TdScﾚqｽｻbｻｳﾂMpyvJｶﾉqﾃxyｷｺi45PLNQ5";
 
   @Test
   public void transferInputRequiresCanonicalQuantityStrings() {
@@ -117,7 +120,9 @@ public final class NexusAppClientTest {
     assertEquals("Applied", finalStatus.get("kind"));
     assertEquals(receipt.transactionHashHex(), torii.submittedHash);
     assertEquals(receipt.transactionHashHex(), SignedTransactionHasher.hashHex(receipt.signedTransaction()));
-    assertArrayEquals(PUBLIC_KEY, receipt.signedTransaction().publicKey());
+    assertArrayEquals(
+        PUBLIC_KEY,
+        ((AuthorityWitness.Single) receipt.signedTransaction().authorityWitness()).key());
     assertArrayEquals(connect.signature, receipt.signedTransaction().signature());
     assertNotNull(connect.lastSignable);
     assertTrue(connect.lastSignable.payloadBytes().length > 0);
@@ -182,7 +187,7 @@ public final class NexusAppClientTest {
         }) {
       assertEquals(
           account,
-          AccountAddress.parseEncodedIgnoringCurveSupport(account, chainDiscriminant)
+          AccountAddress.parseEncoded(account, chainDiscriminant)
               .toI105(chainDiscriminant));
     }
     @SuppressWarnings("unchecked")
@@ -221,7 +226,8 @@ public final class NexusAppClientTest {
         SignedTransaction.builder()
             .setEncodedPayload(draft.signable().payloadBytes())
             .setSignature(fixtureSignature)
-            .setPublicKey(signingPublicKey)
+            .setAuthorityWitness(
+                AuthorityWitness.single(SigningAlgorithm.ED25519, signingPublicKey))
             .setSchemaName(new NoritoJavaCodecAdapter(chainDiscriminant).schemaName())
             .build();
 
@@ -240,7 +246,7 @@ public final class NexusAppClientTest {
       assertEquals("approval_account_mismatch", expectNexusError(() ->
           client.requestSignature(new NexusConnectSession("s1", "sora://wallet/connect"), substituted)).code());
       assertArrayEquals(hexToBytes(string(expected, "signed_transaction_versioned_hex")),
-          org.hyperledger.iroha.android.norito.SignedTransactionEncoder.encodeVersioned(receipt.signedTransaction()));
+          SignedTransactionEncoder.encodeVersioned(receipt.signedTransaction()));
       assertEquals("unsupported_signature_algorithm", expectNexusError(() -> client.finalizeAndSubmit(
           draft.signable(), new NexusWalletSignature(fixtureSignature, "ed25519"), new NexusFinalizeOptions(false, null))).code());
     } else {
@@ -262,7 +268,7 @@ public final class NexusAppClientTest {
     final byte[] signingPublicKey =
         hexToBytes(string(approval, "signing_public_key_hex"));
     final String wrongChainDestination =
-        AccountAddress.parseEncodedIgnoringCurveSupport(destination, fixtureChain)
+        AccountAddress.parseEncoded(destination, fixtureChain)
             .toI105(fixtureChain + 1);
     final NexusAppClient client =
         new NexusAppClient(
@@ -302,7 +308,7 @@ public final class NexusAppClientTest {
     assertEquals("invalid_account_id", scopeError.code());
 
     final String wrongChainAuthority =
-        AccountAddress.parseEncodedIgnoringCurveSupport(authority, fixtureChain)
+        AccountAddress.parseEncoded(authority, fixtureChain)
             .toI105(fixtureChain + 1);
     final NexusAppClient approvalClient =
         new NexusAppClient(
@@ -352,7 +358,9 @@ public final class NexusAppClientTest {
     assertEquals(receipt.transactionHashHex(), torii.submittedHash);
     assertEquals(receipt.transactionHashHex(), SignedTransactionHasher.hashHex(receipt.signedTransaction()));
     assertArrayEquals(walletSignature, receipt.signedTransaction().signature());
-    assertArrayEquals(PUBLIC_KEY, receipt.signedTransaction().publicKey());
+    assertArrayEquals(
+        PUBLIC_KEY,
+        ((AuthorityWitness.Single) receipt.signedTransaction().authorityWitness()).key());
   }
 
   @Test

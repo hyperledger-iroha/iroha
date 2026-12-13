@@ -537,7 +537,7 @@ fn expected_head_lock_v1(barrier: &PricedPrepareBarrierV1) -> SwapHeadLockV1 {
 /// derived row count equals the expected count (which rules out an extra
 /// row), no ordinary `Bundle` row exists for the identifier, and the swap
 /// pool's lock is this registration's.
-fn exact_priced_lock_keys_v1(
+pub(crate) fn exact_priced_lock_keys_v1(
     ledger: &impl PrivateSwapLedgerReadV1,
     barrier: &PricedPrepareBarrierV1,
 ) -> Result<Vec<PrivateSettlementStagedLockKeyV1>, PrivateSwapLedgerErrorV1> {
@@ -729,10 +729,7 @@ pub(crate) fn check_priced_manifest_gates_v1<'ledger, P: PrivateSwapProofSystemV
     if material.network_id != context.network_id {
         return Err(PrivateSwapLedgerErrorV1::Network);
     }
-    if &material.sponsor != sponsor
-        || iroha_data_model::privacy::validate_private_settlement_sponsor_v1(&material.sponsor)
-            .is_err()
-    {
+    if material.sponsor() != sponsor || material.validate_sponsor().is_err() {
         return Err(PrivateSwapLedgerErrorV1::Authority);
     }
     admission

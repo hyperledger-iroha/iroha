@@ -13,7 +13,7 @@ import java.util.regex.Pattern;
 import java.util.stream.Collectors;
 import java.util.stream.Stream;
 import org.hyperledger.iroha.android.norito.NoritoException;
-import org.hyperledger.iroha.android.tx.SignedTransaction;
+import org.hyperledger.iroha.sdk.tx.SignedTransaction;
 
 /**
  * Directory-backed pending queue that persists each transaction as a discrete envelope file.

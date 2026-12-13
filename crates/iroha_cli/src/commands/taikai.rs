@@ -3393,11 +3393,7 @@ mod tests {
         let victim = tmp.path().join("victim");
         let primary = tmp.path().join("receipt.to");
         fs::write(&victim, b"victim-bytes").expect("write victim");
-        match symlink_file(&victim, &primary) {
-            Ok(()) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => return,
-            Err(error) => panic!("create output reparse point: {error}"),
-        }
+        symlink_file(&victim, &primary).expect("create output reparse point");
         let artifacts = [PolicyArtifactBytes {
             target: &primary,
             label: "RPT",

@@ -215,7 +215,13 @@ impl Drop for Guard {
     }
 }
 
-fn first_refusal() -> Option<EncodeWorkRefusal> {
+/// First sticky refusal in this thread's active bounded encoding scope.
+///
+/// Reading the reason does not charge, clear or change the allowance. A
+/// decoder that must re-encode to verify canonical bytes can distinguish
+/// newly exhausted encoding work from a completed wire mismatch.
+#[must_use]
+pub fn first_refusal() -> Option<EncodeWorkRefusal> {
     ACTIVE.get().and_then(|s| s.refusal)
 }
 fn refuse(reason: EncodeWorkRefusal) {
@@ -368,6 +374,31 @@ mod cumulative_tests {
         })
         .unwrap();
         assert!(!super::super::encode_work_accounting_active());
+    }
+
+    #[test]
+    fn canonical_readers_can_observe_only_their_active_encoding_refusal() {
+        use super::super::{encode_work_refusal, with_bounded_encode_work};
+        assert_eq!(encode_work_refusal(), None);
+        let mut allowance = limits();
+        allowance.max_operations = 0;
+        let attempt = with_bounded_encode_work(allowance, || {
+            assert_eq!(encode_work_refusal(), None);
+            assert!(charge_encode_prewrite(1).is_err());
+            assert_eq!(encode_work_refusal(), Some(EncodeWorkRefusal::Operations));
+            assert_eq!(
+                std::thread::spawn(encode_work_refusal).join().unwrap(),
+                None
+            );
+            Ok(())
+        });
+        assert!(matches!(
+            attempt,
+            Err(BoundedEncodeWorkError::Refused(
+                EncodeWorkRefusal::Operations
+            ))
+        ));
+        assert_eq!(encode_work_refusal(), None);
     }
 
     #[test]

@@ -525,10 +525,13 @@ fn native_path_identity_preserves_extension_case() {
     assert!(!after.watched_paths.contains(&workspace.0.join(original)));
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 #[test]
 fn reference_scanning_rejects_symlinked_source_ancestors_before_reading() {
+    #[cfg(unix)]
     use std::os::unix::fs::symlink;
+    #[cfg(windows)]
+    use std::os::windows::fs::symlink_dir as symlink;
     let workspace = Workspace::new();
     workspace.write(
         "native-extra/child/source.rs",
@@ -657,10 +660,43 @@ fn deleted_tracked_inputs_still_named_by_native_sources_are_rejected() {
     }
 }
 
-#[cfg(unix)]
+#[cfg(windows)]
+#[test]
+fn empty_directory_junctions_cannot_redirect_native_source_walks() {
+    let workspace = Workspace::new();
+    // A redirected empty directory has no regular file whose canonical path
+    // could expose the redirect later. Refuse it at the directory boundary.
+    workspace.write(
+        ".gitignore",
+        b"/target/\n/.cargo/\n/crates/ignored/\n**/hidden/\n",
+    );
+    let target = workspace.0.join("target/empty");
+    fs::create_dir_all(&target).unwrap();
+    let before = workspace.digest();
+    for name in [".cargo", "crates/proof/src/hidden", "crates/ignored"] {
+        let junction = workspace.0.join(name);
+        let output = Command::new("cmd.exe")
+            .current_dir(&workspace.0)
+            .args(["/d", "/c", "mklink", "/J"])
+            .arg(&junction)
+            .arg(&target)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        let observed = snapshot(&workspace.0);
+        fs::remove_dir(&junction).unwrap();
+        assert!(observed.is_err(), "accepted a junction at {name}");
+        assert_eq!(workspace.digest(), before);
+    }
+}
+
+#[cfg(any(unix, windows))]
 #[test]
 fn dangling_ancestor_cannot_disguise_a_tracked_source_as_deleted() {
+    #[cfg(unix)]
     use std::os::unix::fs::symlink;
+    #[cfg(windows)]
+    use std::os::windows::fs::symlink_dir as symlink;
     let workspace = Workspace::new();
     let original = workspace.0.join("crates/proof/src");
     fs::rename(&original, workspace.0.join("retained-src")).unwrap();
@@ -687,9 +723,42 @@ fn deleted_tracked_or_missing_git_inputs_cannot_report_freshness() {
     assert!(snapshot(&workspace.0).is_err());
 }
 
+#[test]
+fn tracked_swift_output_link_must_be_present_and_readable_as_a_link() {
+    let workspace = Workspace::new();
+    let name = "IrohaSwift/NoritoBridge.xcframework";
+    // Reproduce Git for Windows with core.symlinks=false, including the
+    // exact blob bytes. Creating this refusal fixture needs no privileges.
+    workspace.write(name, b"../dist/NoritoBridge.xcframework");
+    assert!(
+        snapshot(&workspace.0)
+            .unwrap_err()
+            .contains("source symlink changed kind")
+    );
+    let blob = Command::new("git")
+        .arg("-C")
+        .arg(&workspace.0)
+        .args(["hash-object", "-w", name])
+        .output()
+        .unwrap();
+    assert!(blob.status.success());
+    let oid = std::str::from_utf8(&blob.stdout).unwrap().trim();
+    workspace.git(&["update-index", "--add", "--cacheinfo", "120000", oid, name]);
+    assert!(
+        snapshot(&workspace.0)
+            .unwrap_err()
+            .contains("source symlink changed kind")
+    );
+    fs::remove_file(workspace.0.join(name)).unwrap();
+    assert!(
+        snapshot(&workspace.0).is_err(),
+        "missing tracked Swift link"
+    );
+}
+
 #[cfg(unix)]
 #[test]
-fn source_links_are_bounded_and_generated_swift_output_is_only_link_metadata() {
+fn source_links_are_bounded() {
     use std::os::unix::fs::symlink;
     let workspace = Workspace::new();
     let expected = workspace.digest();
@@ -720,13 +789,34 @@ fn source_links_are_bounded_and_generated_swift_output_is_only_link_metadata() {
     .unwrap();
     assert!(snapshot(&workspace.0).is_err());
     fs::remove_file(workspace.0.join("crates/proof/src/outside.rs")).unwrap();
+}
+
+#[cfg(any(unix, windows))]
+#[test]
+fn generated_swift_output_is_only_link_metadata_with_host_independent_digest() {
+    #[cfg(windows)]
+    use std::{fs::remove_dir as remove_link, os::windows::fs::symlink_dir as symlink};
+    #[cfg(unix)]
+    use std::{fs::remove_file as remove_link, os::unix::fs::symlink};
+    let workspace = Workspace::new();
     fs::create_dir_all(workspace.0.join("IrohaSwift")).unwrap();
+    let link = workspace.0.join("IrohaSwift/NoritoBridge.xcframework");
     symlink(
-        "../dist/NoritoBridge.xcframework",
-        workspace.0.join("IrohaSwift/NoritoBridge.xcframework"),
+        PathBuf::from("..")
+            .join("dist")
+            .join("NoritoBridge.xcframework"),
+        &link,
     )
     .unwrap();
     let swift = workspace.digest();
+    // Independently framed from the five ordinary inputs and the Git link bytes.
+    assert_eq!(
+        swift,
+        [
+            37, 52, 189, 109, 87, 60, 217, 121, 200, 245, 175, 240, 95, 205, 130, 18, 224, 71, 240,
+            212, 115, 234, 210, 144, 108, 24, 52, 241, 153, 184, 93, 74,
+        ]
+    );
     workspace.write(
         "dist/NoritoBridge.xcframework/library.so",
         b"first native output",
@@ -737,12 +827,8 @@ fn source_links_are_bounded_and_generated_swift_output_is_only_link_metadata() {
         b"second native output",
     );
     assert_eq!(workspace.digest(), swift);
-    fs::remove_file(workspace.0.join("IrohaSwift/NoritoBridge.xcframework")).unwrap();
-    symlink(
-        "../dist/other",
-        workspace.0.join("IrohaSwift/NoritoBridge.xcframework"),
-    )
-    .unwrap();
+    remove_link(&link).unwrap();
+    symlink(PathBuf::from("..").join("dist").join("other"), &link).unwrap();
     assert!(snapshot(&workspace.0).is_err());
 }
 

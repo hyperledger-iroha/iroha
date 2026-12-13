@@ -137,9 +137,6 @@ fn multisig_invalid_policies_reject_in_policy_controller_account_and_slice_decod
             norito::decode_canonical::<AccountController>(&bytes).is_err(),
             "{invalid:?}"
         );
-        let account = AccountId::new_multisig(invalid);
-        let bytes = norito::encode_canonical(&account).unwrap();
-        assert!(norito::decode_canonical::<AccountId>(&bytes).is_err());
     }
     let mut member = policy().members[0].clone();
     member.weight = 0;
@@ -247,64 +244,45 @@ fn multisig_direct_decode_validation_preserves_errors_and_recovers_across_layout
 }
 
 #[test]
-fn invalid_multisig_policies_reject_inside_ordinary_and_funded_complete_uid_bindings() {
-    use crate::asset::uid::{
-        AssetUidBindingDecodeError, AssetUidBindingV1, decode_asset_uid_binding_with_owned_controls,
-    };
-    use norito::core::{OwnedPreparedDecodeError, PreparedDecodeError};
-    let invalid = invalid_policies();
-    assert_eq!(
-        invalid.len(),
-        7,
-        "cover every existing semantic invalidity fixture"
-    );
-    for policy in invalid {
-        let value = AssetUidBindingV1 {
-            asset_definition_id: crate::sccp::escrow::sccp_taira_xor_asset_definition_id(),
-            account_id: AccountId::new_multisig(policy),
-            uid: [7; 32],
-        };
-        // Encoding retains a correct header, schema and checksum around malformed
-        // controller semantics. Both decoders must reach the policy validator.
-        let frame = norito::encode_canonical(&value).unwrap();
-        let ordinary = norito::decode_canonical::<AssetUidBindingV1>(&frame).unwrap_err();
-        let pool = iroha_allocation::AllocationBudget::new(1 << 20);
-        let funded = match decode_asset_uid_binding_with_owned_controls(
-            &frame,
-            norito::canonical_decode_limits(frame.len()),
-            &pool,
-        ) {
-            Err(error) => error,
-            Ok(_) => panic!("funded binding accepted an invalid multisig policy"),
-        };
-        let OwnedPreparedDecodeError::Decode(PreparedDecodeError::Destination(
-            AssetUidBindingDecodeError::Controller(original),
-        )) = funded
-        else {
-            panic!(
-                "malformed policy semantics must reach the shared controller validator: {funded}"
-            )
-        };
-        assert_eq!(
-            ordinary.to_string(),
-            norito::Error::Message(original.to_string()).to_string()
-        );
-        assert_eq!(pool.reserved_bytes(), 0);
-    }
-}
-
-#[test]
-fn borrowed_account_payload_matches_native_policy_rules_and_original_refusals() {
+fn borrowed_account_payload_matches_the_owned_decoder_without_allocation() {
     use crate::amx_prepare_streaming_allocations::measured;
     use norito::core::{DecodeBudgetContext, DecodeLimits, WireLayout, WireLayoutGuard};
     let _layout = WireLayoutGuard::enter(WireLayout::Compact);
-    let mut accounts = vec![AccountId::new(policy().members()[0].public_key().clone())];
-    accounts.push(AccountId::new_multisig(policy()));
-    for malformed in invalid_policies() {
-        accounts.push(AccountId::new_multisig(malformed));
+    let mut payloads = vec![
+        norito::codec::encode_bare_with_layout(
+            &AccountId::new(policy().members()[0].public_key().clone()),
+            WireLayout::Compact,
+        )
+        .unwrap(),
+        norito::codec::encode_bare_with_layout(
+            &AccountId::new_multisig(policy()),
+            WireLayout::Compact,
+        )
+        .unwrap(),
+    ];
+    // Refused payloads: the retired embedded controllers, and byte strings of
+    // other lengths.
+    payloads.push(
+        norito::codec::encode_bare_with_layout(
+            &AccountController::Multisig(policy()),
+            WireLayout::Compact,
+        )
+        .unwrap(),
+    );
+    payloads.push(
+        norito::codec::encode_bare_with_layout(
+            &AccountController::single(policy().members()[0].public_key().clone()),
+            WireLayout::Compact,
+        )
+        .unwrap(),
+    );
+    for length in [0_usize, 49, 51] {
+        payloads.push(
+            norito::codec::encode_bare_with_layout(&vec![0x04_u8; length], WireLayout::Compact)
+                .unwrap(),
+        );
     }
-    for (index, account) in accounts.into_iter().enumerate() {
-        let bytes = norito::codec::encode_bare_with_layout(&account, WireLayout::Compact).unwrap();
+    for (index, bytes) in payloads.into_iter().enumerate() {
         let owned = norito::core::decode_field_canonical::<AccountId>(&bytes);
         let pool = iroha_allocation::AllocationBudget::new(
             DecodeBudgetContext::allocation_layout().size(),
@@ -325,7 +303,7 @@ fn borrowed_account_payload_matches_native_policy_rules_and_original_refusals() 
         assert_eq!(
             borrowed.is_ok(),
             index < 2,
-            "complete original controller acceptance"
+            "only the 50-byte IDs are accepted"
         );
         for cut in 0..bytes.len() {
             assert!(crate::account::borrowed_decode::validate(&bytes[..cut]).is_err());
@@ -340,8 +318,7 @@ fn borrowed_account_payload_matches_native_policy_rules_and_original_refusals() 
     )
     .unwrap();
     for limits in [
-        DecodeLimits::new(usize::MAX, 0, usize::MAX, usize::MAX, usize::MAX),
-        DecodeLimits::new(usize::MAX, usize::MAX, 0, usize::MAX, usize::MAX),
+        DecodeLimits::new(0, usize::MAX, usize::MAX, usize::MAX, usize::MAX),
         DecodeLimits::new(usize::MAX, usize::MAX, usize::MAX, usize::MAX, 0),
     ] {
         norito::with_decode_limits_scope(limits, || {

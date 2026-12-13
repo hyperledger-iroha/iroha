@@ -45,11 +45,10 @@ pub fn unprepared_fixture(
     let asset = crate::kagemusha_wallet_v1::tests::Memory::new()
         .registration
         .asset;
-    let account = AccountId::new(
-        KeyPair::from_seed(vec![4; 32], Algorithm::Ed25519)
-            .public_key()
-            .clone(),
-    );
+    let account_public_key = KeyPair::from_seed(vec![4; 32], Algorithm::Ed25519)
+        .public_key()
+        .clone();
+    let account = AccountId::new(account_public_key.clone());
     let app = KagemushaWalletAppPolicyV1 {
         version: 1,
         scheme_id: scheme.scheme_id(),
@@ -86,6 +85,7 @@ pub fn unprepared_fixture(
         policy: policy.clone(),
         enrollment_certificate,
         account,
+        account_public_key,
         asset,
         previous_permit: None,
     };
@@ -284,6 +284,7 @@ pub fn account_request(
         app: dispatch.app.clone(),
         policy: dispatch.policy.clone(),
         account: dispatch.account.clone(),
+        account_public_key: dispatch.account_public_key.clone(),
         asset: dispatch.asset.clone(),
         evidence: norito::encode_canonical(&PlatformEvidenceV1::Apple {
             key_id: [30; 32],

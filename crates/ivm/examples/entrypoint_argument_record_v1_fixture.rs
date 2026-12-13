@@ -214,16 +214,12 @@ fn sample_authority() -> String {
 mod tests {
     use super::*;
 
-    /// The authority is the literal the fixture carried before it was built
-    /// from its key.
-    ///
-    /// TODO(account-id cutover): the literal is in the retired layout; the
-    /// pin regenerates with the fixture (section 9.1).
+    /// The sample public key has a stable commitment on SORA.
     #[test]
-    fn sample_authority_is_the_retired_literal() {
+    fn sample_authority_matches_its_commitment() {
         assert_eq!(
             sample_authority(),
-            "sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV"
+            "soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ"
         );
     }
 }

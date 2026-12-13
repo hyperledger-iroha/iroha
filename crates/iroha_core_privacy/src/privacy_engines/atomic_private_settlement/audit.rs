@@ -1018,7 +1018,22 @@ mod tests {
         plaintext.recipient = AccountId::new(recipient.public_key().clone());
         plaintext.sponsor = AccountId::new(sponsor.public_key().clone());
         // The sponsor is public: rebind the manifest so the leg stays a valid leg of its bundle.
-        manifest.sponsor = plaintext.sponsor.clone();
+        // `AtomicPrivateSettlementV1::new` sets the sponsor and its carried policy together
+        // (`specs/account_id_commitment.md` section 6.2).
+        manifest = iroha_data_model::nexus::AtomicPrivateSettlementV1::new(
+            manifest.version,
+            manifest.network_id,
+            manifest.bundle_id,
+            manifest.authority_context_height,
+            manifest.expiry_height,
+            plaintext.sponsor.clone(),
+            None,
+            manifest.public_fee_intent.clone(),
+            manifest.fee_intent_digest,
+            manifest.reimbursement_terms_commitment,
+            manifest.reimbursement_leg_ordinal,
+            manifest.legs.clone(),
+        );
         manifest.reimbursement_terms_commitment = plaintext
             .reimbursement_terms_commitment()
             .expect("reimbursement terms commitment");
@@ -1154,7 +1169,7 @@ mod tests {
             norito::encode_canonical(&canonical_fixture.plaintext)
                 .expect("canonical Ed25519 leg")
                 .len(),
-            4_312
+            4_314
         );
         let canonical_capsule = &canonical_fixture.sidecar.payload.audit_capsule;
         assert_eq!(canonical_capsule.padding, KiB16);
@@ -1305,12 +1320,12 @@ mod tests {
         assert_eq!(
             rows,
             [
-                ([Ed25519, Ed25519, Ed25519], 4_312, KiB16, 18_025),
-                ([MlDsa, MlDsa, MlDsa], 72_531, KiB256, 263_785),
-                ([MlDsa87, MlDsa87, MlDsa87], 97_162, KiB256, 263_785),
-                ([MlDsa, Ed25519, Ed25519], 36_501, KiB64, 67_177),
-                ([Ed25519, MlDsa, Ed25519], 22_328, KiB64, 67_177),
-                ([Ed25519, Ed25519, MlDsa], 22_328, KiB64, 67_177),
+                ([Ed25519, Ed25519, Ed25519], 4_314, KiB16, 18_025),
+                ([MlDsa, MlDsa, MlDsa], 72_533, KiB256, 263_785),
+                ([MlDsa87, MlDsa87, MlDsa87], 97_164, KiB256, 263_785),
+                ([MlDsa, Ed25519, Ed25519], 36_503, KiB64, 67_177),
+                ([Ed25519, MlDsa, Ed25519], 22_330, KiB64, 67_177),
+                ([Ed25519, Ed25519, MlDsa], 22_330, KiB64, 67_177),
             ]
         );
     }

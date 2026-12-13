@@ -6,7 +6,7 @@ type rows preserve 397 populated values and 1,588 complete root, vector, option
 and map frames.
 
 The current fixture SHA-256 is
-`783474c981efdedd1e78699d74612793d1c0d81704bd76d0945b4e2c830a6e89`.
+`ff187b5a1fb3781e376f4b9acc006bef05353bbf06c9c4df88e6564254dc49ad`.
 The 2026-10-23 native escrow-scope and FI-context maintenance producers add
 `InitializeAssetEscrowReadScopeV1`, `AssertAssetFiContextV1` and
 `AssertAssetFiTransferReceiptV1` from executable canonical encodings. The other
@@ -117,13 +117,11 @@ forms changed with the current source payload; the other 354 cases and all
 nominal and directional identities remain unchanged. The permanent roundtrip
 tests decode and re-encode every frame.
 
-The combined 2026-09-27 native capture validates all 324 instantiated records,
-360 populated cases and 1,440 frames with the current compiled codec. Among the
-existing cases only the five Kaigi private values changed. Their exact retired
-bytes and all four rejection assertions are retained solely in
-`kaigi_retired_scalar_rejections.json` and its dedicated test owner. The separate
-positive Kaigi fixture is removed; populated typed constructors remain the sole
-authority for generating positive private values.
+The five Kaigi private cases use the current typed constructors.
+`kaigi_retired_scalar_rejections.json` replaces the commitment or usage scalar
+in each matching frame with the original noncanonical scalar and updates the
+frame checksum. The root, vector, option and map decoders must all reach the
+specific scalar rejection with the account commitments intact.
 
 The same native test binary captured 1,776 codec identities: eight current
 KAGEMUSHA identities were added and the FASTPQ transition frame changed. The
@@ -261,3 +259,15 @@ its typed constructor. The 2026-10-31 frames carried an eleventh, 80-byte
 `runtime_baseline_instruction_layouts.tsv` freezes) does not have, so they no longer
 decoded. A complete `print_native_record_capture_v1` run re-encoded the other 352
 rows byte for byte.
+
+On 2026-12-10 the three private-settlement rows `AbortAtomicPrivateSettlementV1`,
+`FinalizeAtomicPrivateSettlementV1` and `RegisterAtomicPrivateSettlementPrepareV1`
+were recaptured by `print_native_record_capture_v1` from their typed producers in
+`isi/private_settlement/generated_identity_values.rs`. The ordinary-account bridge
+adds an optional account-plan digest to `PrivateSettlementDeltaV1` and a leading
+optional account plan to Register and Finalize (both absent in these values). Register
+and Finalize therefore change layout; Abort keeps its layout but its manifest commits
+to each leg's delta digest, which now covers the new field. All four frame forms of
+each row changed; the nominal and directional identities and the other 350 rows are
+byte-identical. The previous fixture SHA-256 was
+`783474c981efdedd1e78699d74612793d1c0d81704bd76d0945b4e2c830a6e89`.

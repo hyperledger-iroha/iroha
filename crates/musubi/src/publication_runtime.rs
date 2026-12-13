@@ -2428,17 +2428,15 @@ private_key = "{}"
             issued_at_ms: 1_000,
             expires_at_ms: 2_000,
         };
-        let receipt = MusubiSeedIngressReceiptV1 {
-            approvals: vec![MusubiSeedIngressReceiptApprovalV1 {
-                public_key: broker_key.public_key().clone(),
-                signature: SignatureOf::try_from_hash(
-                    broker_key.private_key(),
-                    receipt_payload.signing_hash(),
-                )
-                .expect("receipt signature"),
-            }],
-            payload: receipt_payload,
-        };
+        let approvals = vec![MusubiSeedIngressReceiptApprovalV1 {
+            public_key: broker_key.public_key().clone(),
+            signature: SignatureOf::try_from_hash(
+                broker_key.private_key(),
+                receipt_payload.signing_hash(),
+            )
+            .expect("receipt signature"),
+        }];
+        let receipt = MusubiSeedIngressReceiptV1::new(receipt_payload, approvals, None);
         let archive = MusubiArchiveRecordV1 {
             archive_id: commitment.archive_id(),
             commitment: commitment.clone(),
@@ -2508,17 +2506,19 @@ private_key = "{}"
                     version: MUSUBI_REGISTRY_VERSION_V1,
                     binding: provider_binding,
                 };
-                MusubiProviderBundleVerificationAttestationV1 {
-                    approvals: vec![MusubiProviderBundleVerificationApprovalV1 {
-                        public_key: provider_key.public_key().clone(),
-                        signature: SignatureOf::try_from_hash(
-                            provider_key.private_key(),
-                            provider_payload.signing_hash(),
-                        )
-                        .expect("provider signature"),
-                    }],
-                    payload: provider_payload,
-                }
+                let approvals = vec![MusubiProviderBundleVerificationApprovalV1 {
+                    public_key: provider_key.public_key().clone(),
+                    signature: SignatureOf::try_from_hash(
+                        provider_key.private_key(),
+                        provider_payload.signing_hash(),
+                    )
+                    .expect("provider signature"),
+                }];
+                MusubiProviderBundleVerificationAttestationV1::new(
+                    provider_payload,
+                    approvals,
+                    None,
+                )
             })
             .collect::<Vec<_>>();
         let coordination_request = MusubiStorageCoordinationRequestV1 {
@@ -4124,17 +4124,15 @@ private_key = "{}"
             delegate: signing.authority().clone(),
             expires_at_height: 10_000,
         };
-        let delegation = MusubiNamespaceDelegationV1 {
-            approvals: vec![MusubiNamespaceDelegationApprovalV1 {
-                public_key: owner_key_pair.public_key().clone(),
-                signature: SignatureOf::try_from_hash(
-                    owner_key_pair.private_key(),
-                    payload.signing_hash(),
-                )
-                .expect("sign delegation"),
-            }],
-            payload,
-        };
+        let approvals = vec![MusubiNamespaceDelegationApprovalV1 {
+            public_key: owner_key_pair.public_key().clone(),
+            signature: SignatureOf::try_from_hash(
+                owner_key_pair.private_key(),
+                payload.signing_hash(),
+            )
+            .expect("sign delegation"),
+        }];
+        let delegation = MusubiNamespaceDelegationV1::new(payload, approvals, None);
         fs::write(
             &delegation_path,
             norito::encode_canonical(&delegation).expect("encode delegation"),

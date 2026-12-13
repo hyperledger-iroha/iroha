@@ -65,19 +65,7 @@ fn transact_observed<T>(
             .require_same_lock(&lock_name, &lock)
             .map_err(|error| io_error(path, error))?;
         if created || write {
-            log.validate_chain()?;
-            let bytes = norito::to_bytes(&log)
-                .map_err(|error| ModerationProvenanceStoreError::Encode(error.to_string()))?;
-            if bytes.is_empty()
-                || u64::try_from(bytes.len())
-                    .ok()
-                    .is_none_or(|length| length > MAX_PROVENANCE_FILE_BYTES)
-            {
-                return Err(ModerationProvenanceStoreError::InvalidFile {
-                    path: path.to_path_buf(),
-                    reason: "encoded segment exceeds the durable file bound".to_string(),
-                });
-            }
+            let bytes = encode_log(path, &log)?;
             let mode = if created {
                 PublishMode::CreateNew
             } else {

@@ -148,7 +148,7 @@ fn twitter_binding_observation(
         timestamp_ms: Some(attestation.observed_at_ms),
     };
     let signature = checked_signature_of(signer.private_key(), &body);
-    Observation { body, signature }
+    Observation::new(body, signature, signer.public_key().clone())
 }
 fn grant_permission(world: &mut World, account: &AccountId, permission: impl Into<Permission>) {
     let permission = permission.into();

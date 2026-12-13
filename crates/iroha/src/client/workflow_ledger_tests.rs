@@ -173,6 +173,33 @@ async fn dispatch_one(response: Scripted) -> (DispatchOutcome, Vec<RequestSnapsh
 }
 
 #[tokio::test]
+async fn prepared_workflow_dispatch_sends_only_after_the_journal_can_commit() {
+    let (account, snapshots) = scripted(
+        vec![Ok(mk_response(StatusCode::ACCEPTED, Vec::new(), None))],
+        true,
+    );
+    let (_, bytes, identity) = signed(&account);
+    let context = context_of(account);
+    let mut other = identity;
+    other.signed_transaction_hash[0] ^= 0x10;
+    assert!(matches!(
+        context.prepare_dispatch(&bytes, &other).await,
+        Err(StepFailure {
+            code: WorkflowErrorCode::NonCanonicalEncoding,
+            ..
+        })
+    ));
+    // A losing journal writer drops its fully prepared request.
+    drop(context.prepare_dispatch(&bytes, &identity).await.unwrap());
+    let send = context.prepare_dispatch(&bytes, &identity).await.unwrap();
+    assert!(snapshots.lock().unwrap().is_empty());
+    assert_eq!(send.await, DispatchOutcome::Accepted);
+    let requests = snapshots.lock().unwrap();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].body, bytes);
+}
+
+#[tokio::test]
 async fn dispatch_classification_follows_the_closed_non_admission_table() {
     // Acknowledgements.
     for status in [StatusCode::ACCEPTED, StatusCode::OK] {

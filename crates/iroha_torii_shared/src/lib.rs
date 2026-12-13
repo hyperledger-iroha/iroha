@@ -1,6 +1,6 @@
 //! Constant values used in Torii that might be re-used by client libraries as well.
 use iroha_data_model::{
-    account::{AccountAlias, AccountId, OpaqueAccountId},
+    account::{AccountAlias, AccountController, AccountId, AuthorityWitness, OpaqueAccountId},
     asset::{AssetDefinitionId, AssetId},
     nexus::{FeeDebitSource, FeeSponsorProgramId, UniversalAccountId},
     prelude::Quantity,
@@ -93,6 +93,9 @@ pub const NORITO_V1_WEBSOCKET_SUBPROTOCOL: &str = "iroha-norito-v1";
 /// The draft fixes every non-fee transaction field and selects the payer,
 /// sponsor-program revision, and gas bound. Before signing, replace only its
 /// `fee_payment` field with the response's fixed-point [`FeePaymentIntent`].
+/// The fee basis is the payload's canonical frame plus the bare encoding of
+/// the witness the signer will attach (`specs/account_id_commitment.md`
+/// section 5.8), so the request names that witness.
 #[derive(
     JsonDeserialize, JsonSerialize, NoritoDeserialize, NoritoSerialize, Debug, Clone, PartialEq, Eq,
 )]
@@ -102,6 +105,10 @@ pub const NORITO_V1_WEBSOCKET_SUBPROTOCOL: &str = "iroha-norito-v1";
 pub struct FeeQuoteRequest {
     /// Exact canonical unsigned transaction payload to evaluate.
     pub payload: TransactionPayload,
+    /// Witness of the authority's controller that the signed transaction
+    /// will carry. The quote refuses a malformed witness or one that does
+    /// not bind `payload.authority`, independently of HTTP authentication.
+    pub authority_witness: AuthorityWitness,
 }
 /// Ledger observation used for a deterministic fee quote.
 #[derive(
@@ -993,6 +1000,158 @@ pub struct AccountReadResponse {
     #[norito(default)]
     #[norito(skip_serializing_if = "Vec::is_empty")]
     pub opaque_ids: Vec<OpaqueAccountId>,
+    /// The account's controller record, or why the response does not carry it
+    /// (`specs/account_id_commitment.md` section 7.1).
+    pub controller: AccountControllerRead,
+}
+/// The `controller` of every account object Torii returns
+/// (`specs/account_id_commitment.md` section 7.1): the account's committed
+/// controller record when the route's response with it fits the route's byte
+/// bound, or why it is not there. Torii decides it per account object with the
+/// route's own bounded writer. Its JSON is exactly
+/// `{"status":"recorded","record":<AccountController>}`, `{"status":"absent"}`
+/// or `{"status":"too_large"}`, never `null`.
+#[derive(NoritoDeserialize, NoritoSerialize, Debug, Clone, PartialEq, Eq, norito::NoritoSchema)]
+#[norito_schema(name = "iroha_torii_shared::AccountControllerRead")]
+pub enum AccountControllerRead {
+    /// The committed record, carried whole.
+    Recorded(AccountController),
+    /// No controller record exists for the account.
+    Absent,
+    /// A record exists, but the response with it exceeds the route's byte
+    /// bound; `FindAccountController` reads it.
+    TooLarge,
+}
+impl AccountControllerRead {
+    /// The borrowed view that writes this value's exact JSON and Norito bytes.
+    #[must_use]
+    pub fn view(&self) -> AccountControllerReadView<'_> {
+        match self {
+            Self::Recorded(record) => {
+                AccountControllerReadView::Recorded(BorrowedAccountController(record))
+            }
+            Self::Absent => AccountControllerReadView::Absent,
+            Self::TooLarge => AccountControllerReadView::TooLarge,
+        }
+    }
+}
+impl norito::json::FastJsonWrite for AccountControllerRead {
+    fn write_json(&self, out: &mut String) {
+        self.view().write_json(out);
+    }
+    fn write_json_to(
+        &self,
+        out: &mut dyn norito::json::JsonWriteSink,
+    ) -> Result<(), norito::json::BoundedJsonError> {
+        self.view().write_json_to(out)
+    }
+}
+impl norito::json::JsonDeserialize for AccountControllerRead {
+    fn json_deserialize(
+        parser: &mut norito::json::Parser<'_>,
+    ) -> Result<Self, norito::json::Error> {
+        /// The closed wire shape; `record` is present exactly for `recorded`.
+        #[derive(JsonDeserialize)]
+        #[norito(deny_unknown_fields)]
+        struct Wire {
+            status: String,
+            #[norito(default)]
+            record: Option<AccountController>,
+        }
+        let wire = Wire::json_deserialize(parser)?;
+        match (wire.status.as_str(), wire.record) {
+            ("recorded", Some(record)) => Ok(Self::Recorded(record)),
+            ("absent", None) => Ok(Self::Absent),
+            ("too_large", None) => Ok(Self::TooLarge),
+            _ => Err(norito::json::Error::Message(
+                "controller must be {\"status\":\"recorded\",\"record\":...}, \
+                 {\"status\":\"absent\"} or {\"status\":\"too_large\"}"
+                    .to_owned(),
+            )),
+        }
+    }
+}
+/// A borrowed [`AccountControllerRead`]: Torii writes account objects from
+/// committed state with it, without cloning the record. Its JSON and Norito
+/// bytes equal the owned value's.
+#[derive(Clone, Copy, Debug, norito::SerializePayload)]
+pub enum AccountControllerReadView<'a> {
+    /// The committed record, carried whole.
+    Recorded(BorrowedAccountController<'a>),
+    /// No controller record exists for the account.
+    Absent,
+    /// A record exists, but the response with it exceeds the route's bound.
+    TooLarge,
+}
+/// The view advertises the owned value's frame, so its framed bytes equal the
+/// owned value's.
+impl norito::NoritoSchema for AccountControllerReadView<'_> {
+    fn nominal_name() -> String {
+        <AccountControllerRead as norito::NoritoSchema>::nominal_name()
+    }
+    fn frame_name() -> String {
+        <AccountControllerRead as norito::NoritoSchema>::frame_name()
+    }
+    fn static_nominal_name() -> Option<&'static str> {
+        <AccountControllerRead as norito::NoritoSchema>::static_nominal_name()
+    }
+    fn static_frame_name() -> Option<&'static str> {
+        <AccountControllerRead as norito::NoritoSchema>::static_frame_name()
+    }
+}
+/// A borrowed record inside [`AccountControllerReadView`], encoded as the
+/// record itself.
+#[derive(Clone, Copy, Debug)]
+pub struct BorrowedAccountController<'a>(pub &'a AccountController);
+impl norito::core::SerializePayload for BorrowedAccountController<'_> {
+    fn serialize(&self, writer: &mut norito::core::Encoder<'_>) -> Result<(), norito::core::Error> {
+        norito::core::SerializePayload::serialize(self.0, writer)
+    }
+    fn encoded_len_hint(&self) -> Option<usize> {
+        norito::core::SerializePayload::encoded_len_hint(self.0)
+    }
+    fn encoded_len_exact(&self) -> Option<usize> {
+        norito::core::SerializePayload::encoded_len_exact(self.0)
+    }
+}
+impl<'a> AccountControllerReadView<'a> {
+    /// The view of `record`: `recorded` with it, or `absent` without one.
+    #[must_use]
+    pub fn of(record: Option<&'a AccountController>) -> Self {
+        record.map_or(Self::Absent, |record| {
+            Self::Recorded(BorrowedAccountController(record))
+        })
+    }
+    /// Whether this view carries a record.
+    #[must_use]
+    pub const fn is_recorded(&self) -> bool {
+        matches!(self, Self::Recorded(_))
+    }
+}
+impl norito::json::FastJsonWrite for AccountControllerReadView<'_> {
+    fn write_json(&self, out: &mut String) {
+        norito::json::write_json_unbounded(self, out);
+    }
+    fn write_json_to(
+        &self,
+        out: &mut dyn norito::json::JsonWriteSink,
+    ) -> Result<(), norito::json::BoundedJsonError> {
+        out.begin_container()?;
+        let result = (|| {
+            match self {
+                Self::Recorded(record) => {
+                    out.push_str("{\"status\":\"recorded\",\"record\":")?;
+                    norito::json::JsonSerialize::json_serialize_to(record.0, out)?;
+                    out.push('}')?;
+                }
+                Self::Absent => out.push_str("{\"status\":\"absent\"}")?,
+                Self::TooLarge => out.push_str("{\"status\":\"too_large\"}")?,
+            }
+            Ok(())
+        })();
+        out.end_container();
+        result
+    }
 }
 /// Maximum encoded response size for one atomic onboarding-state observation.
 pub const ACCOUNT_ONBOARDING_CURRENT_STATE_RESPONSE_MAX_BYTES: usize = 4 * 1024;
@@ -1144,18 +1303,18 @@ impl AccountOnboardingCurrentStateResponseV1 {
 #[cfg(test)]
 mod tests {
     use super::{
-        AccountOnboardingCurrentStateRequestV1, AccountOnboardingCurrentStateResponseV1,
-        AccountReadResponse, ErrorDetails, ErrorEnvelope, FeeErrorDetails, FeeQuoteCapacity,
-        FeeQuoteComponent, FeeQuoteDecision, FeeQuoteObservation, FeeQuoteResponse,
-        FeeSponsorProgramByIdRequest, MINAMOTO_CHAIN_DISCRIMINANT, NETWORK_PROFILE_MINAMOTO,
-        NETWORK_PROFILE_TAIRA, PipelineTransactionStatus, PipelineTransactionStatusResponse,
-        QueueErrorSnapshot, TAIRA_CHAIN_DISCRIMINANT, network_profile,
-        network_profile_for_discriminant,
+        AccountControllerRead, AccountControllerReadView, AccountOnboardingCurrentStateRequestV1,
+        AccountOnboardingCurrentStateResponseV1, AccountReadResponse, ErrorDetails, ErrorEnvelope,
+        FeeErrorDetails, FeeQuoteCapacity, FeeQuoteComponent, FeeQuoteDecision,
+        FeeQuoteObservation, FeeQuoteResponse, FeeSponsorProgramByIdRequest,
+        MINAMOTO_CHAIN_DISCRIMINANT, NETWORK_PROFILE_MINAMOTO, NETWORK_PROFILE_TAIRA,
+        PipelineTransactionStatus, PipelineTransactionStatusResponse, QueueErrorSnapshot,
+        TAIRA_CHAIN_DISCRIMINANT, network_profile, network_profile_for_discriminant,
     };
     use iroha_crypto::{Algorithm, Hash, HashOf, KeyPair};
     use iroha_data_model::{
         NetworkId,
-        account::{AccountAlias, AccountAliasDomain, AccountId},
+        account::{AccountAlias, AccountAliasDomain, AccountController, AccountId},
         alias_setup::AccountAliasName,
         asset::{AssetDefinitionId, AssetId},
         block::BlockHeader,
@@ -2642,11 +2801,100 @@ mod tests {
             )),
             uaid: None,
             opaque_ids: Vec::new(),
+            controller: AccountControllerRead::Recorded(AccountController::single(
+                key_pair.public_key().clone(),
+            )),
         };
         let encoded = norito::to_bytes(&response).expect("encode account response");
         let decoded: AccountReadResponse =
             norito::decode_from_bytes(&encoded).expect("decode account response");
         assert_eq!(decoded, response);
+        let json = norito::json::to_json(&response).expect("account response JSON");
+        let decoded: AccountReadResponse =
+            norito::json::from_str(&json).expect("decode account response JSON");
+        assert_eq!(decoded, response);
+    }
+    fn controller_states() -> [AccountControllerRead; 3] {
+        let key_pair = checked_test_keypair(0x24);
+        [
+            AccountControllerRead::Recorded(AccountController::single(
+                key_pair.public_key().clone(),
+            )),
+            AccountControllerRead::Absent,
+            AccountControllerRead::TooLarge,
+        ]
+    }
+    #[test]
+    fn account_controller_read_json_is_the_closed_three_state_object() {
+        let [recorded, absent, too_large] = controller_states();
+        let AccountControllerRead::Recorded(record) = &recorded else {
+            unreachable!("the first state is recorded")
+        };
+        assert_eq!(
+            norito::json::to_json(&recorded).expect("JSON"),
+            format!(
+                "{{\"status\":\"recorded\",\"record\":{}}}",
+                norito::json::to_json(record).expect("record JSON")
+            )
+        );
+        assert_eq!(
+            norito::json::to_json(&absent).expect("JSON"),
+            "{\"status\":\"absent\"}"
+        );
+        assert_eq!(
+            norito::json::to_json(&too_large).expect("JSON"),
+            "{\"status\":\"too_large\"}"
+        );
+        for state in controller_states() {
+            let json = norito::json::to_json(&state).expect("JSON");
+            assert_eq!(
+                norito::json::from_str::<AccountControllerRead>(&json).expect("decode"),
+                state
+            );
+            // The borrowed view writes the same bytes in both encodings.
+            assert_eq!(
+                norito::json::to_json(&state.view()).expect("view JSON"),
+                json
+            );
+            assert_eq!(
+                norito::to_bytes(&state.view()).expect("view Norito"),
+                norito::to_bytes(&state).expect("Norito")
+            );
+        }
+    }
+    #[test]
+    fn account_controller_read_refuses_null_and_mixed_shapes() {
+        let record = norito::json::to_json(&AccountController::single(
+            checked_test_keypair(0x25).public_key().clone(),
+        ))
+        .expect("record JSON");
+        for refused in [
+            "null".to_owned(),
+            "{}".to_owned(),
+            "{\"status\":\"recorded\"}".to_owned(),
+            format!("{{\"status\":\"absent\",\"record\":{record}}}"),
+            format!("{{\"status\":\"too_large\",\"record\":{record}}}"),
+            "{\"status\":\"null\"}".to_owned(),
+            "{\"status\":\"absent\",\"extra\":1}".to_owned(),
+        ] {
+            assert!(
+                norito::json::from_str::<AccountControllerRead>(&refused).is_err(),
+                "{refused} must not decode"
+            );
+        }
+    }
+    #[test]
+    fn account_controller_read_view_of_a_record_or_none() {
+        let record = AccountController::single(checked_test_keypair(0x26).public_key().clone());
+        assert!(AccountControllerReadView::of(Some(&record)).is_recorded());
+        assert!(matches!(
+            AccountControllerReadView::of(None),
+            AccountControllerReadView::Absent
+        ));
+        assert_eq!(
+            norito::to_bytes(&AccountControllerReadView::of(Some(&record))).expect("view"),
+            norito::to_bytes(&AccountControllerRead::Recorded(record.clone())).expect("owned")
+        );
     }
 }
 /// Iroha Connect protocol types (WalletConnect‑style overlay).

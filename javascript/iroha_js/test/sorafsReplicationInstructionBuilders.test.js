@@ -26,7 +26,7 @@ const ORDER_ID = "2b".repeat(32);
 const MUSUBI_ARCHIVE_ID = "cd".repeat(32);
 const PROVIDER_ID = "10".repeat(32);
 const PROVIDER_OWNER =
-  "sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV";
+  "soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ";
 const POLICY_ID = "21".repeat(32);
 const PREDECESSOR_DIGEST = "32".repeat(32);
 const POLICY_DIGEST = "43".repeat(32);

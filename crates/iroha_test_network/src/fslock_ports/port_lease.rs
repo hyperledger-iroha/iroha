@@ -354,7 +354,7 @@ mod tests {
         let module = module_path!().split_once("::").unwrap().1;
         let exact = format!("{module}::lease_child");
         Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", &exact, "--nocapture"])
+            .args(["--ignored", "--exact", &exact, "--nocapture"])
             .env("IROHA_PORT_LEASE_TEST_ROOT", pool.directory.path())
             .env("IROHA_PORT_LEASE_TEST_PORT", port.to_string())
             .env("IROHA_PORT_LEASE_TEST_MODE", mode)
@@ -369,10 +369,10 @@ mod tests {
             .unwrap()
     }
     #[test]
+    #[ignore = "invoked by port lease parents with an isolated working directory"]
     fn lease_child() {
-        let Some(root) = std::env::var_os("IROHA_PORT_LEASE_TEST_ROOT") else {
-            return;
-        };
+        let root = std::env::var_os("IROHA_PORT_LEASE_TEST_ROOT")
+            .expect("lease child requires the parent fixture");
         let port = std::env::var("IROHA_PORT_LEASE_TEST_PORT")
             .unwrap()
             .parse()

@@ -24,7 +24,7 @@ const PUBLIC_KEY = Buffer.from(
   "hex",
 );
 const PUBLIC_KEY_MULTIHASH = `ed0120${PUBLIC_KEY.toString("hex").toUpperCase()}`;
-const RELAY_ID = "sorauﾛ1NﾗhBUd2BﾂｦﾄiﾔﾆﾂﾇKSﾃaﾘﾒﾓQﾗrﾒoﾘﾅnｳﾘbQｳQJﾆLJ5HSE";
+const RELAY_ID = "soraQﾌﾛﾇ5ﾊ1r8LﾋNyZﾎtヰEﾈﾀﾜヰﾍﾚﾜｹｸ3kDNBﾏﾊ3wﾘﾘpﾄﾈﾆBAﾜEbtﾔﾐDTﾗpnｳ3ｴDSWJ6B3";
 const KAIGI_HPKE_KEY_B64 = "QUJDRA==";
 const KAIGI_HPKE_FINGERPRINT_HEX =
   "58c7dab691f514e0bd6f4082852ac0f1e08df24b5864038ff70ecd68419f4a23";

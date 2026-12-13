@@ -107,8 +107,8 @@ public enum ToriiCanonicalRequest {
     /// Build canonical signing headers including freshness metadata.
     ///
     /// The headers also name the Ed25519 signing key in `X-Iroha-Public-Key`; the signed
-    /// message does not contain it. Torii treats that header as optional until the
-    /// account-ID cutover, when it verifies the signature with this key.
+    /// message does not contain it. Torii requires the header on every signed request and
+    /// verifies the signature with this key (`specs/account_id_commitment.md` section 6.3).
     public static func buildHeaders(method: String,
                                     url: URL,
                                     body: Data? = nil,

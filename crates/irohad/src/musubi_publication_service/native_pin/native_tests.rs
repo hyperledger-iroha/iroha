@@ -247,6 +247,7 @@ fn quoted(
         view.pipeline(),
         &view.zk().gas,
         builder.payload(),
+        &iroha_data_model::account::AuthorityWitness::try_from_key(key.public_key()).unwrap(),
         view.authenticated_query_ledger_time_ms().unwrap(),
         iroha_core::smartcontracts::isi::sccp::hold::committed_time_ms(&view)
             .expect("original native quote time"),

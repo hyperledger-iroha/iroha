@@ -16,7 +16,7 @@ use super::{
 };
 use crate::{
     NetworkId,
-    account::AccountId,
+    account::{AccountId, MultisigPolicy},
     nexus::{
         ATOMIC_PRIVATE_SETTLEMENT_VERSION_V1, PrivateSettlementBundleIdMaterialV1,
         PrivateSettlementBundleLegMaterialV1, PrivateSettlementProofIntentV1,
@@ -153,34 +153,43 @@ pub struct PricedSettlementIntentV1 {
 impl PricedSettlementIntentV1 {
     /// Build an intent from caller terms, deriving the fee digest and `B`.
     ///
+    /// `sponsor_policy` is the sponsor's multisig policy, `None` for a
+    /// single-key sponsor (`specs/account_id_commitment.md` section 6.2). The
+    /// ordinary constructor builds the material, so the producer binds it to
+    /// `sponsor` exactly as an ordinary intent does (section 5.1), and `B`
+    /// covers it.
+    ///
     /// # Errors
     ///
-    /// Returns a typed error for invalid terms or a canonical encoding failure.
+    /// Returns a typed error for invalid terms, a policy that does not bind
+    /// `sponsor` (`OrdinaryIntent(SponsorWitness)`) or a canonical encoding
+    /// failure.
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         network_id: NetworkId,
         authority_context_height: u64,
         expiry_height: u64,
         sponsor: AccountId,
+        sponsor_policy: Option<MultisigPolicy>,
         public_fee_intent: FeePaymentIntent,
         reimbursement_terms_commitment: Hash,
         reimbursement_leg_ordinal: u8,
         legs: [PrivateSettlementBundleLegMaterialV1; 2],
         swap: PrivateSwapTermV1,
     ) -> Result<Self, PrivateSwapValidationErrorV1> {
-        let fee_intent_digest =
-            PrivateSettlementProofIntentV1::fee_intent_digest(&public_fee_intent)
-                .map_err(|_| PrivateSwapValidationErrorV1::CanonicalEncoding)?;
-        let material = PrivateSettlementBundleIdMaterialV1 {
+        let material = PrivateSettlementProofIntentV1::new(
             network_id,
             authority_context_height,
             expiry_height,
             sponsor,
-            fee_intent_digest,
+            sponsor_policy,
+            public_fee_intent.clone(),
             reimbursement_terms_commitment,
             reimbursement_leg_ordinal,
-            legs: legs.to_vec(),
-        };
+            legs.to_vec(),
+        )
+        .map_err(PrivateSwapValidationErrorV1::OrdinaryIntent)?
+        .material;
         let bundle_id = Self::bundle_id_of(&material, &swap)
             .map_err(|_| PrivateSwapValidationErrorV1::CanonicalEncoding)?;
         let intent = Self {

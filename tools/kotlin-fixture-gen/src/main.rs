@@ -66,8 +66,16 @@ fn main() {
         "proof-attachments-v1" => proof_attachments::emit(),
         "identifier-owner-execute-v1" => identifier_owner_execute::emit(),
         "register-account" => emit_register_account(),
-        "transfer-asset" => emit_transfer_asset(),
-        "transfer-asset-scoped" => emit_transfer_asset_scoped(),
+        "transfer-asset" | "transfer-asset-scoped" => {
+            let scope = if args[1] == "transfer-asset" {
+                AssetBalanceScope::Global
+            } else {
+                AssetBalanceScope::Dataspace(DataSpaceId::new(42))
+            };
+            for line in transfer_asset_fixture(scope) {
+                println!("{line}");
+            }
+        }
         "transfer-asset-batch" => {
             for line in transfer_asset_batch_fixture() {
                 println!("{line}");
@@ -173,47 +181,25 @@ fn emit_register_account() {
     let encoded = norito::to_bytes(&register_box).expect("encode RegisterBox");
     println!("{}", hex::encode(encoded));
 }
-fn emit_transfer_asset() {
+/// Wire payload, canonical source holding, quantity and destination for SDK parity.
+fn transfer_asset_fixture(scope: AssetBalanceScope) -> [String; 4] {
     let _chain_discriminant = ChainDiscriminantGuard::enter(TAIRA_CHAIN_DISCRIMINANT);
     let account_id = parity_account_id();
     let domain = DomainId::try_new("wonderland", "universal").expect("domain id");
     let name: Name = "rose".parse().unwrap();
-    let asset_def_id = AssetDefinitionId::derive_from_components(domain, name);
-    let asset_id = AssetId::new(asset_def_id.clone(), account_id.clone());
+    let definition = AssetDefinitionId::derive_from_components(domain, name);
+    let source = AssetId::with_scope(definition, account_id.clone(), scope);
     let amount = Quantity::from(100_u64);
-    let destination = account_id.clone();
-    let transfer = Transfer::asset_quantity(asset_id, amount, destination);
-    let transfer_box: TransferBox = transfer.into();
-    let encoded = norito::to_bytes(&transfer_box).expect("encode TransferBox");
-    // Line 1: wire payload hex
-    println!("{}", hex::encode(encoded));
-    // Line 2: asset ID string (<base58-def>#<i105-account>)
-    println!("{asset_def_id}#{account_id}");
-    // Line 3: amount
-    println!("100");
-    // Line 4: destination account I105
-    println!("{account_id}");
-}
-fn emit_transfer_asset_scoped() {
-    let _chain_discriminant = ChainDiscriminantGuard::enter(TAIRA_CHAIN_DISCRIMINANT);
-    let account_id = parity_account_id();
-    let domain = DomainId::try_new("wonderland", "universal").expect("domain id");
-    let name: Name = "rose".parse().unwrap();
-    let asset_def_id = AssetDefinitionId::derive_from_components(domain, name);
-    let asset_id = AssetId::with_scope(
-        asset_def_id.clone(),
-        account_id.clone(),
-        AssetBalanceScope::Dataspace(DataSpaceId::new(42)),
-    );
-    let amount = Quantity::from(100_u64);
-    let destination = account_id.clone();
-    let transfer = Transfer::asset_quantity(asset_id, amount, destination);
-    let transfer_box: TransferBox = transfer.into();
-    let encoded = norito::to_bytes(&transfer_box).expect("encode scoped TransferBox");
-    println!("{}", hex::encode(encoded));
-    println!("{asset_def_id}#{account_id}#dataspace:42");
-    println!("100");
-    println!("{account_id}");
+    let source_literal = source.canonical_literal();
+    let quantity = amount.to_string();
+    let destination = account_id.to_string();
+    let transfer: TransferBox = Transfer::asset_quantity(source, amount, account_id).into();
+    [
+        hex::encode(norito::to_bytes(&transfer).expect("encode TransferBox")),
+        source_literal,
+        quantity,
+        destination,
+    ]
 }
 /// Atomic and independent Norito frames followed by the shared accounts and ordered definitions.
 fn transfer_asset_batch_fixture() -> [String; 6] {
@@ -336,6 +322,30 @@ fn emit_claim_identifier() {
 mod tests {
     use super::*;
     use iroha_data_model::isi::transfer::BatchMode;
+
+    #[test]
+    fn nexus_transfer_asset_fixtures_match_rust_frames_and_inputs() {
+        let fixtures: norito::json::Value = norito::json::from_str(include_str!(
+            "../../../fixtures/sdk/nexus_transfer_asset_v1.json"
+        ))
+        .expect("Nexus transfer fixtures");
+        for (name, scope) in [
+            ("transfer-asset", AssetBalanceScope::Global),
+            (
+                "transfer-asset-scoped",
+                AssetBalanceScope::Dataspace(DataSpaceId::new(42)),
+            ),
+        ] {
+            let [frame, source, amount, destination] = transfer_asset_fixture(scope);
+            let expected = norito::json!({
+                "source_asset_id": source,
+                "quantity": amount,
+                "destination_account_id": destination,
+                "transfer_box_hex": frame,
+            });
+            assert_eq!(fixtures.get(name), Some(&expected), "{name}");
+        }
+    }
 
     #[test]
     fn transfer_asset_batch_frames_match_the_emitted_inputs() {

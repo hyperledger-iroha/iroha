@@ -148,8 +148,19 @@ pub fn decode_frame<T>(bytes: &[u8]) -> Result<T, InvalidProviderAdmissionEffect
 where
     T: norito::core::NoritoSerialize + for<'de> norito::core::NoritoDeserialize<'de>,
 {
+    decode_frame_detailed(bytes).map_err(|_| InvalidProviderAdmissionEffectV1)
+}
+
+/// Decode the same bounded effect while retaining the original codec error for native readers.
+///
+/// # Errors
+/// Returns the original canonical decoder refusal or a length mismatch for an invalid extent.
+pub fn decode_frame_detailed<T>(bytes: &[u8]) -> Result<T, norito::Error>
+where
+    T: norito::core::NoritoSerialize + for<'de> norito::core::NoritoDeserialize<'de>,
+{
     if bytes.is_empty() || bytes.len() > PROVIDER_ADMISSION_MAX_FRAME_BYTES_V1 {
-        return Err(InvalidProviderAdmissionEffectV1);
+        return Err(norito::Error::LengthMismatch);
     }
     norito::decode_canonical_with_limits(
         bytes,
@@ -161,7 +172,6 @@ where
             64,
         ),
     )
-    .map_err(|_| InvalidProviderAdmissionEffectV1)
 }
 
 impl ProviderAdmissionGovernanceActionV1 {

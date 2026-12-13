@@ -120,6 +120,7 @@ fn connect_approval_verifier_binds_exact_identity_account_and_relay() {
         KeyPair::try_from_seed(vec![0x64u8; 32], Algorithm::Ed25519).expect("approval signer");
     let account = CString::new(AccountId::new(keypair.public_key().clone()).to_string())
         .expect("account c string");
+    let account_key = norito::encode_canonical(keypair.public_key()).expect("canonical key");
     let relay_token = b"exact-relay-token";
     let mut preimage_ptr: *mut c_uchar = ptr::null_mut();
     let mut preimage_len: c_ulong = 0;
@@ -137,6 +138,8 @@ fn connect_approval_verifier_binds_exact_identity_account_and_relay() {
             wallet_ct.len() as c_ulong,
             account.as_ptr(),
             account.as_bytes().len() as c_ulong,
+            account_key.as_ptr(),
+            account_key.len() as c_ulong,
             ptr::null(),
             0,
             ptr::null(),
@@ -157,6 +160,7 @@ fn connect_approval_verifier_binds_exact_identity_account_and_relay() {
                   candidate_nonce: &[u8; 16],
                   candidate_wallet: &[u8; 1088],
                   candidate_account: &CString,
+                  candidate_key: &[u8],
                   permissions: Option<&[u8]>,
                   relay: &[u8]| unsafe {
         connect_norito_connect_verify_approval(
@@ -172,6 +176,8 @@ fn connect_approval_verifier_binds_exact_identity_account_and_relay() {
             candidate_wallet.len() as c_ulong,
             candidate_account.as_ptr(),
             candidate_account.as_bytes().len() as c_ulong,
+            candidate_key.as_ptr(),
+            candidate_key.len() as c_ulong,
             permissions.map_or(ptr::null(), |value| value.as_ptr()),
             permissions.map_or(0, |value| value.len() as c_ulong),
             ptr::null(),
@@ -192,6 +198,7 @@ fn connect_approval_verifier_binds_exact_identity_account_and_relay() {
             &nonce,
             &wallet_ct,
             &account,
+            &account_key,
             None,
             relay_token,
         ),
@@ -207,6 +214,7 @@ fn connect_approval_verifier_binds_exact_identity_account_and_relay() {
             &substituted_nonce,
             &wallet_ct,
             &account,
+            &account_key,
             None,
             relay_token,
         ),
@@ -221,6 +229,7 @@ fn connect_approval_verifier_binds_exact_identity_account_and_relay() {
             &nonce,
             &wallet_ct,
             &account,
+            &account_key,
             None,
             relay_token,
         ),
@@ -234,6 +243,7 @@ fn connect_approval_verifier_binds_exact_identity_account_and_relay() {
             &nonce,
             &wallet_ct,
             &account,
+            &account_key,
             None,
             b"substituted-relay-token",
         ),
@@ -249,6 +259,7 @@ fn connect_approval_verifier_binds_exact_identity_account_and_relay() {
             &nonce,
             &wallet_ct,
             &account,
+            &account_key,
             None,
             relay_token,
         ),
@@ -263,6 +274,7 @@ fn connect_approval_verifier_binds_exact_identity_account_and_relay() {
             &nonce,
             &substituted_wallet,
             &account,
+            &account_key,
             None,
             relay_token,
         ),
@@ -273,6 +285,8 @@ fn connect_approval_verifier_binds_exact_identity_account_and_relay() {
     let substituted_account =
         CString::new(AccountId::new(other_keypair.public_key().clone()).to_string())
             .expect("alternate account c string");
+    let other_key =
+        norito::encode_canonical(other_keypair.public_key()).expect("alternate canonical key");
     assert_eq!(
         verify(
             network_hash.as_ref(),
@@ -281,6 +295,7 @@ fn connect_approval_verifier_binds_exact_identity_account_and_relay() {
             &nonce,
             &wallet_ct,
             &substituted_account,
+            &other_key,
             None,
             relay_token,
         ),
@@ -295,10 +310,81 @@ fn connect_approval_verifier_binds_exact_identity_account_and_relay() {
             &nonce,
             &wallet_ct,
             &account,
+            &account_key,
             Some(substituted_permissions),
             relay_token,
         ),
         ERR_CONNECT_APPROVAL
     );
+    // The account's own literal with another key is refused by the binding,
+    // before the signature is read, and so is a key frame that is not canonical.
+    assert_eq!(
+        verify(
+            network_hash.as_ref(),
+            &sid,
+            &app_pk,
+            &nonce,
+            &wallet_ct,
+            &account,
+            &other_key,
+            None,
+            relay_token,
+        ),
+        ERR_CONNECT_APPROVAL
+    );
+    let mut trailing_key = account_key.clone();
+    trailing_key.push(0);
+    assert_eq!(
+        verify(
+            network_hash.as_ref(),
+            &sid,
+            &app_pk,
+            &nonce,
+            &wallet_ct,
+            &account,
+            &trailing_key,
+            None,
+            relay_token,
+        ),
+        ERR_CONNECT_APPROVAL
+    );
+    // The key is inside the signed preimage, and no preimage is built for a key
+    // that does not control the account.
+    assert!(
+        preimage
+            .windows(b"account_public_key".len())
+            .any(|w| w == b"account_public_key")
+    );
+    let mut refused_ptr: *mut c_uchar = ptr::dangling_mut();
+    let mut refused_len: c_ulong = c_ulong::MAX;
+    let refused = unsafe {
+        connect_norito_connect_approval_preimage(
+            network_hash.as_ref().as_ptr(),
+            Hash::LENGTH as c_ulong,
+            sid.as_ptr(),
+            sid.len() as c_ulong,
+            app_pk.as_ptr(),
+            app_pk.len() as c_ulong,
+            nonce.as_ptr(),
+            nonce.len() as c_ulong,
+            wallet_ct.as_ptr(),
+            wallet_ct.len() as c_ulong,
+            account.as_ptr(),
+            account.as_bytes().len() as c_ulong,
+            other_key.as_ptr(),
+            other_key.len() as c_ulong,
+            ptr::null(),
+            0,
+            ptr::null(),
+            0,
+            relay_token.as_ptr() as *const c_char,
+            relay_token.len() as c_ulong,
+            &mut refused_ptr,
+            &mut refused_len,
+        )
+    };
+    assert_eq!(refused, ERR_CONNECT_APPROVAL);
+    assert!(refused_ptr.is_null());
+    assert_eq!(refused_len, 0);
     unsafe { free(preimage_ptr as *mut _) };
 }

@@ -303,6 +303,7 @@ mod initial_publication_admission {
                 view.pipeline(),
                 &view.zk().gas,
                 builder.payload(),
+                &iroha_test_samples::sample_account_witness(&builder.payload().authority),
                 view.authenticated_query_ledger_time_ms().unwrap(),
                 crate::smartcontracts::isi::sccp::hold::committed_time_ms(&view)
                     .expect("original committed fixture time"),
@@ -436,13 +437,14 @@ mod initial_publication_admission {
             };
             let signature =
                 SignatureOf::try_from_hash(signing.private_key(), payload.signing_hash()).unwrap();
-            let value = MusubiProviderBundleVerificationAttestationV1 {
+            let value = MusubiProviderBundleVerificationAttestationV1::new(
                 payload,
-                approvals: vec![MusubiProviderBundleVerificationApprovalV1 {
+                vec![MusubiProviderBundleVerificationApprovalV1 {
                     public_key: signing.public_key().clone(),
                     signature,
                 }],
-            };
+                None,
+            );
             value.verify(&value.payload.binding).unwrap();
             RegisterMusubiProviderBundleAttestationV1::new(value, revision)
         }

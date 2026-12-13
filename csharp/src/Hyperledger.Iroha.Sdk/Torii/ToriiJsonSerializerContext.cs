@@ -45,6 +45,7 @@ namespace Hyperledger.Iroha.Torii;
 [JsonSerializable(typeof(ToriiAccountOnboardingCurrentStateResponseV1))]
 [JsonSerializable(typeof(ToriiPreparedTransactionSubmitResponseV1))]
 [JsonSerializable(typeof(ToriiAccountReadResponse))]
+[JsonSerializable(typeof(ToriiAccountControllerRead))]
 [JsonSerializable(typeof(ToriiAccountAliasResolution))]
 [JsonSerializable(typeof(ToriiAccountPermission))]
 [JsonSerializable(typeof(ToriiAssetAliasBinding))]

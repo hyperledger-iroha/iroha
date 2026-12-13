@@ -131,6 +131,7 @@ impl Fixture {
             faucet: Some(FaucetPolicy {
                 torii_root: "https://parent.example/".into(),
                 issuer: AccountId::new(authority.public_key().clone()),
+                issuer_public_key: authority.public_key().clone(),
                 asset_definition_id: iroha_wallet::operations::XOR_ASSET_DEFINITION
                     .parse()
                     .unwrap(),

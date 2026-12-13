@@ -693,7 +693,7 @@ pub(crate) fn priced_fixture_with_market(
             ..TestLedgerV1::default()
         },
         network_id,
-        sponsor: manifest.sponsor.clone(),
+        sponsor: manifest.sponsor().clone(),
         keys: sidecar.validator_keys.clone(),
         limits: PrivateSettlementValidityLimitsV1::protocol_default(),
         market,
@@ -836,6 +836,7 @@ impl PricedCoreFixtureV1 {
             spec.authority_context_height,
             spec.expiry_height,
             self.sponsor.clone(),
+            None,
             ordinary.public_fee_intent.clone(),
             ordinary.reimbursement_terms_commitment,
             ordinary.reimbursement_leg_ordinal,
@@ -1863,6 +1864,9 @@ fn the_lock_set_is_two_heads_four_nullifiers_six_outputs_and_six_recipients() {
     for (key, record) in &records {
         let leg = match key {
             PrivateSettlementStagedLockKeyV1::Bundle(_) => panic!("a priced bundle has no row"),
+            PrivateSettlementStagedLockKeyV1::AccountLock(_) => {
+                panic!("a priced bundle pins no funding lock")
+            }
             PrivateSettlementStagedLockKeyV1::PoolHead { pool, epoch, root } => {
                 kinds[0] += 1;
                 barrier

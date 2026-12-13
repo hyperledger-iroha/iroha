@@ -136,6 +136,10 @@ final class UpdatePlainConvictionRustGoldenTests: XCTestCase {
         _ = try signedReader.readCompactField() // SignatureSet
         let transactionPayload = try signedReader.readCompactField()
         XCTAssertEqual(try signedReader.readCompactField(), Data([0]))
+        XCTAssertEqual(
+            try signedReader.readCompactField(),
+            try SingleInstructionSwiftNoritoEncoder.authorityWitness(of: signingKey).encode()
+        )
         XCTAssertEqual(signedReader.remaining(), 0)
         var payloadReader = CanonicalNoritoReader(data: transactionPayload)
         var fields: [Data] = []

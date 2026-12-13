@@ -194,6 +194,13 @@ pub fn signed_private_settlement_carrier_binding_v1(
             .barrier
             .validate_shape()
             .map_err(|_| not_permitted())?;
+        // A foreign network or a plan the prepared deltas do not authorize is the caller's
+        // error. Refuse it here, so that the reservation sizing below fails only internally.
+        if transaction.network_id() != Some(&carrier.barrier.manifest.network_id)
+            || carrier.account_authorization().is_err()
+        {
+            return Err(not_permitted());
+        }
         let instruction_digest = private_settlement_prepare_lock_carrier_instruction_digest_v1(
             carrier,
         )
@@ -226,9 +233,8 @@ pub fn signed_private_settlement_carrier_binding_v1(
     };
     if transaction.signature_count()
         > iroha_data_model::privacy::PRIVATE_SETTLEMENT_MAX_CARRIER_SIGNERS_V1
-        || iroha_data_model::privacy::validate_private_settlement_sponsor_v1(&manifest.sponsor)
-            .is_err()
-        || transaction.authority() != &manifest.sponsor
+        || manifest.validate_sponsor().is_err()
+        || transaction.authority() != manifest.sponsor()
         || transaction.fee_payment_intent() != &manifest.public_fee_intent
     {
         return Err(not_permitted());
@@ -257,7 +263,7 @@ pub fn signed_private_settlement_carrier_binding_v1(
         binding.required_continuation_bytes =
             iroha_data_model::nexus::private_settlement_required_continuation_bytes_v1(
                 transaction,
-                &carrier.barrier,
+                carrier,
             )
             .map_err(|error| {
                 ValidationFail::InternalError(format!(
@@ -309,10 +315,37 @@ mod tests {
     use crate::private_settlement::coordinator::tests::certified_commit_bundle_fixture;
     use iroha_crypto::{Algorithm, HashOf, KeyPair};
     use iroha_data_model::{
-        NetworkId, account::AccountId, block::BlockHeader, nexus::AtomicPrivateSettlementV1,
+        NetworkId,
+        account::{AccountId, MultisigPolicy},
+        block::BlockHeader,
+        nexus::AtomicPrivateSettlementV1,
         transaction::TransactionBuilder,
     };
     use std::num::{NonZeroU32, NonZeroU64};
+
+    /// `manifest` with another sponsor and carried policy. `AtomicPrivateSettlementV1::new` is
+    /// the only way to set the pair, always together (`specs/account_id_commitment.md` section
+    /// 6.2); the caller recomputes the bundle ID.
+    fn with_sponsor(
+        manifest: &AtomicPrivateSettlementV1,
+        sponsor: AccountId,
+        sponsor_policy: Option<MultisigPolicy>,
+    ) -> AtomicPrivateSettlementV1 {
+        AtomicPrivateSettlementV1::new(
+            manifest.version,
+            manifest.network_id,
+            manifest.bundle_id,
+            manifest.authority_context_height,
+            manifest.expiry_height,
+            sponsor,
+            sponsor_policy,
+            manifest.public_fee_intent.clone(),
+            manifest.fee_intent_digest,
+            manifest.reimbursement_terms_commitment,
+            manifest.reimbursement_leg_ordinal,
+            manifest.legs.clone(),
+        )
+    }
 
     fn original_carrier_instructions(
         bundle: &PrivateSettlementCommitBundleV1,
@@ -350,7 +383,7 @@ mod tests {
         for instruction in original_carrier_instructions(&bundle) {
             let signed = TransactionBuilder::new(
                 bundle.manifest.network_id,
-                bundle.manifest.sponsor.clone(),
+                bundle.manifest.sponsor().clone(),
                 bundle.manifest.public_fee_intent.clone(),
             )
             .with_instructions([instruction])
@@ -393,7 +426,7 @@ mod tests {
         use iroha_data_model::{Registrable as _, account::Account};
         let (bundle, sponsor) = certified_commit_bundle_fixture();
         for instruction in original_carrier_instructions(&bundle) {
-            let authority = bundle.manifest.sponsor.clone();
+            let authority = bundle.manifest.sponsor().clone();
             let world = World::with([], [Account::new(authority.clone()).build(&authority)], []);
             let mut config = TestChainConfig::new(world, 0);
             config.genesis_key = sponsor.clone();
@@ -410,8 +443,7 @@ mod tests {
     #[test]
     fn original_multisig_roster_keeps_sixteen_signer_boundary_and_refuses_seventeen() {
         use iroha_data_model::{
-            account::{MultisigMember, MultisigPolicy},
-            nexus::PrivateSettlementAbortReasonV1,
+            account::MultisigMember, nexus::PrivateSettlementAbortReasonV1,
             privacy::PRIVATE_SETTLEMENT_MAX_CARRIER_SIGNERS_V1,
         };
         let (bundle, _) = certified_commit_bundle_fixture();
@@ -431,9 +463,31 @@ mod tests {
         )
         .unwrap();
         let sponsor = AccountId::new_multisig(policy.clone());
-        let mut manifest = bundle.manifest;
-        manifest.sponsor = sponsor.clone();
+        let mut manifest = with_sponsor(&bundle.manifest, sponsor.clone(), Some(policy.clone()));
         manifest.bundle_id = manifest.computed_bundle_id().unwrap();
+        // The manifest's carried policy must bind the sponsor before any signature counts.
+        let mut unbound = with_sponsor(&manifest, sponsor.clone(), None);
+        unbound.bundle_id = unbound.computed_bundle_id().unwrap();
+        let unbound_carrier = TransactionBuilder::new(
+            unbound.network_id,
+            sponsor.clone(),
+            unbound.public_fee_intent.clone(),
+        )
+        .with_instructions([AbortAtomicPrivateSettlementV1::new(
+            unbound,
+            PrivateSettlementAbortReasonV1::Expired,
+        )])
+        .sign_multisig_with_policy(
+            &policy,
+            keys[..PRIVATE_SETTLEMENT_MAX_CARRIER_SIGNERS_V1]
+                .iter()
+                .map(iroha_crypto::KeyPair::private_key),
+        );
+        unbound_carrier.verify_signature().unwrap();
+        assert!(matches!(
+            signed_private_settlement_carrier_binding_v1(&unbound_carrier),
+            Err(ValidationFail::NotPermitted(_))
+        ));
         for count in [
             PRIVATE_SETTLEMENT_MAX_CARRIER_SIGNERS_V1,
             PRIVATE_SETTLEMENT_MAX_CARRIER_SIGNERS_V1 + 1,
@@ -501,7 +555,7 @@ mod tests {
         .expect("fixture instruction length fits u64");
         let mut builder = TransactionBuilder::new(
             bundle.manifest.network_id,
-            bundle.manifest.sponsor.clone(),
+            bundle.manifest.sponsor().clone(),
             bundle.manifest.public_fee_intent.clone(),
         )
         .with_instructions([instruction.clone()]);
@@ -557,7 +611,7 @@ mod tests {
         let instruction = RegisterAtomicPrivateSettlementPrepareV1::new(barrier.clone());
         let transaction = TransactionBuilder::new(
             barrier.manifest.network_id,
-            barrier.manifest.sponsor.clone(),
+            barrier.manifest.sponsor().clone(),
             barrier.manifest.public_fee_intent.clone(),
         )
         .with_instructions([instruction.clone()])
@@ -586,7 +640,7 @@ mod tests {
         );
         let actual_finalize = TransactionBuilder::new(
             bundle.manifest.network_id,
-            bundle.manifest.sponsor.clone(),
+            bundle.manifest.sponsor().clone(),
             bundle.manifest.public_fee_intent.clone(),
         )
         .with_instructions([FinalizeAtomicPrivateSettlementV1::new(bundle)])
@@ -614,6 +668,69 @@ mod tests {
     }
 
     #[test]
+    fn signed_registration_refuses_an_unauthorized_plan_as_not_permitted() {
+        use iroha_data_model::{
+            asset::{AssetDefinitionId, AssetId},
+            nexus::{
+                PrivateSettlementPrepareBarrierV1,
+                account_bridge::{PrivateSettlementAccountBatchV1, PrivateSettlementAccountRowV1},
+            },
+        };
+        use iroha_primitives::numeric::Quantity;
+
+        let (bundle, sponsor_key) = certified_commit_bundle_fixture();
+        let barrier = PrivateSettlementPrepareBarrierV1 {
+            version: bundle.version,
+            manifest: bundle.manifest.clone(),
+            authority_catalog: bundle.authority_catalog.clone(),
+            deltas: bundle.legs.iter().map(|leg| leg.delta.clone()).collect(),
+            prepare_certificates: bundle.legs.iter().map(|leg| leg.prepare.clone()).collect(),
+            prepared_bundle_digest: bundle.legs[0].commit.body.prepared_bundle_digest,
+        };
+        let sign = |carrier: RegisterAtomicPrivateSettlementPrepareV1| {
+            TransactionBuilder::new(
+                barrier.manifest.network_id,
+                barrier.manifest.sponsor().clone(),
+                barrier.manifest.public_fee_intent.clone(),
+            )
+            .with_instructions([carrier])
+            .sign(sponsor_key.private_key())
+        };
+        assert!(
+            signed_private_settlement_carrier_binding_v1(&sign(
+                RegisterAtomicPrivateSettlementPrepareV1::new(barrier.clone())
+            ))
+            .is_ok(),
+            "control: the plan-free registration binds"
+        );
+        // The fixture's deltas authorize no plan, so a balanced, well-formed plan is the
+        // caller's error and must not be reported as an internal failure.
+        let definition = AssetDefinitionId::derive_from_components(
+            iroha_model_base::domain::DomainId::try_new("bank", "universal").unwrap(),
+            "coin".parse().unwrap(),
+        );
+        let row = |ticket: u8| PrivateSettlementAccountRowV1 {
+            ticket: [ticket; 32],
+            bucket: AssetId::new(definition.clone(), barrier.manifest.sponsor().clone()),
+            atomic_scale: 0,
+            quantity: Quantity::from(1_u32),
+        };
+        let plan = PrivateSettlementAccountBatchV1 {
+            network_id: barrier.manifest.network_id,
+            debits: vec![row(1)],
+            credits: vec![row(2)],
+        };
+        let unauthorized = RegisterAtomicPrivateSettlementPrepareV1 {
+            account_batch: Some(plan),
+            barrier: barrier.clone(),
+        };
+        assert!(matches!(
+            signed_private_settlement_carrier_binding_v1(&sign(unauthorized)),
+            Err(ValidationFail::NotPermitted(_))
+        ));
+    }
+
+    #[test]
     fn signed_abort_carrier_binds_manifest_reason_and_complete_transaction() {
         use iroha_data_model::nexus::PrivateSettlementAbortReasonV1;
 
@@ -625,7 +742,7 @@ mod tests {
         );
         let transaction = TransactionBuilder::new(
             manifest.network_id,
-            manifest.sponsor.clone(),
+            manifest.sponsor().clone(),
             manifest.public_fee_intent.clone(),
         )
         .with_instructions([instruction.clone()])
@@ -679,7 +796,7 @@ mod tests {
         ];
         let transaction = TransactionBuilder::new(
             manifest.network_id,
-            manifest.sponsor,
+            manifest.sponsor().clone(),
             manifest.public_fee_intent,
         )
         .with_instructions(instructions)
@@ -718,7 +835,7 @@ mod tests {
 
         let wrong_fee = TransactionBuilder::new(
             manifest.network_id,
-            manifest.sponsor,
+            manifest.sponsor().clone(),
             FeePaymentIntent::authority(Vec::new(), NonZeroU64::new(1)),
         )
         .with_instructions([instruction])
@@ -733,28 +850,26 @@ mod tests {
     fn commit_bundle_digest_is_domain_separated_and_deterministic() {
         let bundle = PrivateSettlementCommitBundleV1 {
             version: 1,
-            manifest: AtomicPrivateSettlementV1 {
-                version: 1,
-                network_id: NetworkId::from_genesis_hash(
-                    HashOf::<BlockHeader>::from_untyped_unchecked(Hash::new(b"network")),
-                ),
-                bundle_id: Hash::new(b"invalid-fixture-bundle"),
-                authority_context_height: 1,
-                expiry_height: 2,
-                sponsor: AccountId::new(
+            manifest: AtomicPrivateSettlementV1::new(
+                1,
+                NetworkId::from_genesis_hash(HashOf::<BlockHeader>::from_untyped_unchecked(
+                    Hash::new(b"network"),
+                )),
+                Hash::new(b"invalid-fixture-bundle"),
+                1,
+                2,
+                AccountId::new(
                     KeyPair::from_seed(vec![0x51; 32], Algorithm::Ed25519)
                         .public_key()
                         .clone(),
                 ),
-                public_fee_intent: iroha_data_model::transaction::FeePaymentIntent::authority(
-                    Vec::new(),
-                    None,
-                ),
-                fee_intent_digest: Hash::new(b"fee"),
-                reimbursement_terms_commitment: Hash::new(b"reimbursement"),
-                reimbursement_leg_ordinal: 0,
-                legs: Vec::new(),
-            },
+                None,
+                iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
+                Hash::new(b"fee"),
+                Hash::new(b"reimbursement"),
+                0,
+                Vec::new(),
+            ),
             authority_catalog:
                 iroha_data_model::nexus::PrivateSettlementAuthorityCatalogV1::default(),
             legs: Vec::new(),

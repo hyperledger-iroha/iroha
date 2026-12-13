@@ -1,19 +1,16 @@
-"""Account address encoding helpers matching the Rust data-model implementation."""
+"""Account ID helpers: the 50-byte commitment of ``specs/account_id_commitment.md``."""
 
 from __future__ import annotations
 
 from dataclasses import dataclass
 from enum import IntEnum
-from typing import List, Mapping, Optional, Sequence, Tuple, Union
+from typing import List, Mapping, Optional, Sequence, Tuple
 
 from blake3 import blake3
 from iroha_native import require_account_codec_v1
 
-HEADER_VERSION_V1 = 0
-HEADER_NORM_VERSION_V1 = 1
 DEFAULT_CHAIN_DISCRIMINANT = 0x02F1
 I105_DISCRIMINANT_MAX = 0xFFFF
-ACCOUNT_ADDRESS_MAX_BYTES = 64 * 1024 * 1024
 CHAIN_DISCRIMINANT_SORA = DEFAULT_CHAIN_DISCRIMINANT
 CHAIN_DISCRIMINANT_TEST = 0x0171
 CHAIN_DISCRIMINANT_DEV = 0x0000
@@ -126,58 +123,27 @@ class AccountAddressError(ValueError):
     """Raised when an address cannot be parsed or encoded."""
 
 
-def _admit_canonical_address(canonical: bytes) -> None:
+def _commitment():
+    """The account ID commitment codec (``iroha_torii_client.account_id_commitment``).
+
+    Imported on first use, like :func:`_owner`.
+    """
+
+    from iroha_torii_client import account_id_commitment
+
+    return account_id_commitment
+
+
+def _admit_account_public_key(curve: int, public_key: bytes) -> None:
+    """Admit one account key through Rust ``CurveId::admit_public_key`` (spec 6.7).
+
+    The key alone is checked, never wrapped in an account address.
+    """
+
     try:
-        require_account_codec_v1()._validate_account_address_v1(canonical)
+        require_account_codec_v1()._admit_account_public_key_v1(int(curve), bytes(public_key))
     except ValueError as error:
         raise AccountAddressError(str(error)) from error
-
-
-class AddressClass(IntEnum):
-    SINGLE_KEY = 0
-    MULTI_SIG = 1
-
-
-@dataclass(frozen=True)
-class AddressHeader:
-    version: int
-    class_: AddressClass
-    norm_version: int
-    ext_flag: bool = False
-
-    @classmethod
-    def new(cls, version: int, class_: AddressClass, norm_version: int) -> "AddressHeader":
-        if version != HEADER_VERSION_V1:
-            raise AccountAddressError(f"unsupported address header version: {version}")
-        if norm_version != HEADER_NORM_VERSION_V1:
-            raise AccountAddressError(f"unsupported normalization version: {norm_version}")
-        return cls(version=version, class_=class_, norm_version=norm_version, ext_flag=False)
-
-    def encode(self) -> int:
-        byte = (self.version & 0b111) << 5
-        byte |= (int(self.class_) & 0b11) << 3
-        byte |= (self.norm_version & 0b11) << 1
-        byte |= 1 if self.ext_flag else 0
-        return byte
-
-    @classmethod
-    def decode(cls, byte: int) -> "AddressHeader":
-        version = (byte >> 5) & 0b111
-        class_bits = (byte >> 3) & 0b11
-        norm_version = (byte >> 1) & 0b11
-        ext_flag = bool(byte & 0b1)
-        # Rust's AddressHeader::decode order: extension flag, class, version, normalization.
-        if ext_flag:
-            raise AccountAddressError("address header reserves extension flag but it was set")
-        try:
-            class_ = AddressClass(class_bits)
-        except ValueError as exc:
-            raise AccountAddressError(f"unknown address class: {class_bits}") from exc
-        if version != HEADER_VERSION_V1:
-            raise AccountAddressError(f"unsupported address header version: {version}")
-        if norm_version != HEADER_NORM_VERSION_V1:
-            raise AccountAddressError(f"unsupported normalization version: {norm_version}")
-        return cls.new(version, class_, norm_version)
 
 
 class CurveId(IntEnum):
@@ -254,75 +220,37 @@ class CurveId(IntEnum):
             raise AccountAddressError(f"unknown curve id: {value}") from exc
 
 
-@dataclass(frozen=True)
-class ControllerPayload:
-    tag: int
-    curve: CurveId
-    public_key: bytes
+_ML_DSA_65_PUBLIC_KEY_LENGTH = 1_952
+_ML_DSA_87_PUBLIC_KEY_LENGTH = 2_592
 
-    CONTROLLER_SINGLE_KEY_TAG = 0x00
-    CONTROLLER_SINGLE_KEY_EXTENDED_TAG = 0x02
-    ML_DSA_65_PUBLIC_KEY_LENGTH = 1_952
-    ML_DSA_87_PUBLIC_KEY_LENGTH = 2_592
 
-    def __post_init__(self) -> None:
-        object.__setattr__(self, "curve", CurveId.from_byte(self.curve))
-        if not isinstance(self.public_key, (bytes, bytearray, memoryview)):
-            raise AccountAddressError("public key must be bytes-like")
-        if not 1 <= memoryview(self.public_key).nbytes <= 65535:
-            raise AccountAddressError("public key length must fit a positive u16")
-        object.__setattr__(self, "public_key", bytes(self.public_key))
-        canonical = bytearray((2,))
-        self.encode_into(canonical)
-        _admit_canonical_address(bytes(canonical))
+def _admitted_key(curve: int, public_key: object) -> Tuple[CurveId, bytes]:
+    """Check a controller key's shape, then admit it through the Rust owner (PY-30)."""
 
-    @classmethod
-    def _validate_public_key(cls, curve: CurveId, public_key: bytes) -> None:
-        if curve == CurveId.AIGIS_SIG2_SM3:
-            coefficients = public_key[32:]
-            if len(public_key) != 1312 or not any(coefficients) or max(coefficients) > 236:
-                raise AccountAddressError("invalid Aigis-Sig2-SM3 public key")
-        if curve in (CurveId.MLDSA, CurveId.MLDSA87):
-            length, suite = ((cls.ML_DSA_65_PUBLIC_KEY_LENGTH, 65) if curve == CurveId.MLDSA
-                             else (cls.ML_DSA_87_PUBLIC_KEY_LENGTH, 87))
-            if len(public_key) != length or not any(public_key):
-                raise AccountAddressError(
-                    f"invalid ML-DSA public key: expected a nonzero {length}-byte ML-DSA-{suite} key"
-                )
-
-    @classmethod
-    def single_key(cls, public_key: bytes, algorithm: str) -> "ControllerPayload":
-        curve = CurveId.from_algorithm(algorithm)
-        if len(public_key) > 0xFFFF:
-            raise AccountAddressError(f"key payload too long: {len(public_key)} bytes")
-        cls._validate_public_key(curve, public_key)
-        tag = (
-            cls.CONTROLLER_SINGLE_KEY_TAG
-            if len(public_key) <= 0xFF
-            else cls.CONTROLLER_SINGLE_KEY_EXTENDED_TAG
+    curve = CurveId.from_byte(curve)
+    if not isinstance(public_key, (bytes, bytearray, memoryview)):
+        raise AccountAddressError("public key must be bytes-like")
+    if memoryview(public_key).nbytes > 0xFFFF:
+        raise AccountAddressError("public key length must fit a positive u16")
+    key = bytes(public_key)
+    if curve == CurveId.AIGIS_SIG2_SM3:
+        coefficients = key[32:]
+        if len(key) != 1312 or not any(coefficients) or max(coefficients) > 236:
+            raise AccountAddressError("invalid Aigis-Sig2-SM3 public key")
+    if curve in (CurveId.MLDSA, CurveId.MLDSA87):
+        length, suite = (
+            (_ML_DSA_65_PUBLIC_KEY_LENGTH, 65)
+            if curve == CurveId.MLDSA
+            else (_ML_DSA_87_PUBLIC_KEY_LENGTH, 87)
         )
-        return cls(tag=tag, curve=curve, public_key=bytes(public_key))
-
-    def encode_into(self, out: bytearray) -> None:
-        if self.tag not in (
-            self.CONTROLLER_SINGLE_KEY_TAG,
-            self.CONTROLLER_SINGLE_KEY_EXTENDED_TAG,
-        ):
-            raise AccountAddressError("unsupported controller payload variant")
-        self._validate_public_key(self.curve, self.public_key)
-        out.append(self.tag)
-        out.append(int(self.curve))
-        if self.tag == self.CONTROLLER_SINGLE_KEY_TAG:
-            if len(self.public_key) > 0xFF:
-                raise AccountAddressError("extended public key must use controller tag 2")
-            out.append(len(self.public_key))
-        else:
-            if len(self.public_key) <= 0xFF or len(self.public_key) > 0xFFFF:
-                raise AccountAddressError(
-                    "extended controller public key length must be between 256 and 65535 bytes"
-                )
-            out.extend(len(self.public_key).to_bytes(2, byteorder="big"))
-        out.extend(self.public_key)
+        if len(key) != length or not any(key):
+            raise AccountAddressError(
+                f"invalid ML-DSA public key: expected a nonzero {length}-byte ML-DSA-{suite} key"
+            )
+    if not key:
+        raise AccountAddressError("public key length must fit a positive u16")
+    _admit_account_public_key(curve, key)
+    return curve, key
 
 
 @dataclass(frozen=True)
@@ -334,136 +262,74 @@ class MultisigMember:
     weight: int
 
     def __post_init__(self) -> None:
-        object.__setattr__(self, "curve", CurveId.from_byte(self.curve))
-        if not isinstance(self.public_key, (bytes, bytearray, memoryview)):
-            raise AccountAddressError("public key must be bytes-like")
-        if not 1 <= memoryview(self.public_key).nbytes <= 65535:
-            raise AccountAddressError("public key length must fit a positive u16")
-        object.__setattr__(self, "public_key", bytes(self.public_key))
         # Rust checks a member's key before its weight.
-        ControllerPayload(0 if len(self.public_key) <= 255 else 2, self.curve, self.public_key)
+        curve, key = _admitted_key(self.curve, self.public_key)
+        object.__setattr__(self, "curve", curve)
+        object.__setattr__(self, "public_key", key)
         if isinstance(self.weight, bool) or not isinstance(self.weight, int) or not 1 <= self.weight <= 65535:
             raise AccountAddressError("multisig member weight must be a positive u16")
 
 
 @dataclass(frozen=True)
-class MultisigControllerPayload:
-    """A complete canonical V1 weighted multisig policy, with no identity projection."""
-
-    version: int
-    threshold: int
-    members: Tuple[MultisigMember, ...]
-
-    def __post_init__(self) -> None:
-        object.__setattr__(self, "members", tuple(self.members))
-        if self.version != 1 or isinstance(self.version, bool):
-            raise AccountAddressError("multisig policy version must be 1")
-        if isinstance(self.threshold, bool) or not isinstance(self.threshold, int) or not 1 <= self.threshold <= 65535:
-            raise AccountAddressError("multisig threshold must be a positive u16")
-        if not 1 <= len(self.members) <= 65535 or not all(isinstance(member, MultisigMember) for member in self.members):
-            raise AccountAddressError("multisig policy must contain 1..65535 complete members")
-        if 7 + sum(5 + len(member.public_key) for member in self.members) > ACCOUNT_ADDRESS_MAX_BYTES:
-            raise AccountAddressError("multisig account address exceeds the V1 byte limit")
-        canonical = bytearray((10,))
-        self.encode_into(canonical)
-        _admit_canonical_address(bytes(canonical))
-
-    @property
-    def tag(self) -> int:
-        return 1
-
-    def encode_into(self, out: bytearray) -> None:
-        out.extend((1, self.version))
-        out.extend(self.threshold.to_bytes(2, "big"))
-        out.extend(len(self.members).to_bytes(2, "big"))
-        for member in self.members:
-            if not 1 <= len(member.public_key) <= 65535:
-                raise AccountAddressError("multisig public key length must fit a positive u16")
-            out.append(int(member.curve))
-            out.extend(member.weight.to_bytes(2, "big"))
-            out.extend(len(member.public_key).to_bytes(2, "big"))
-            out.extend(member.public_key)
-
-
-@dataclass(frozen=True)
 class AccountAddress:
-    header: AddressHeader
-    controller: Union[ControllerPayload, MultisigControllerPayload]
+    """One canonical account ID (``specs/account_id_commitment.md`` section 2).
+
+    The ID is the 50-byte commitment: a header byte, a curve byte and a 48-byte
+    digest. It carries no key or policy: build it from a key or a policy, and
+    bind a carried key by building the ID from it and comparing.
+    """
+
+    canonical: bytes
 
     def __post_init__(self) -> None:
-        if (
-            self.header.version != HEADER_VERSION_V1
-            or self.header.norm_version != HEADER_NORM_VERSION_V1
-            or self.header.ext_flag
-        ):
-            raise AccountAddressError("unsupported account address header")
-        expected_class = AddressClass.MULTI_SIG if isinstance(self.controller, MultisigControllerPayload) else AddressClass.SINGLE_KEY
-        if self.header.class_ is not expected_class:
-            raise AccountAddressError("address header class does not match controller tag")
-        _admit_canonical_address(self.canonical_bytes())
+        if not isinstance(self.canonical, (bytes, bytearray, memoryview)):
+            raise AccountAddressError("account ID must be bytes-like")
+        commitment = _commitment()
+        try:
+            parsed = commitment.AccountIdBytes.parse(bytes(self.canonical))
+        except commitment.AccountIdCommitmentError as error:
+            raise AccountAddressError(str(error)) from error
+        object.__setattr__(self, "canonical", parsed.bytes)
 
     @classmethod
     def from_account(
         cls, *, public_key: bytes, algorithm: str = "ml-dsa"
     ) -> "AccountAddress":
-        header = AddressHeader.new(
-            version=HEADER_VERSION_V1, class_=AddressClass.SINGLE_KEY, norm_version=HEADER_NORM_VERSION_V1
-        )
-        controller = ControllerPayload.single_key(public_key, algorithm)
-        return cls(header=header, controller=controller)
+        """The ID of one admitted key (Rust ``AccountId::new``)."""
+
+        curve, key = _admitted_key(CurveId.from_algorithm(algorithm), public_key)
+        commitment = _commitment()
+        return cls(commitment.AccountIdBytes.single_key(commitment.algorithm_of_curve_id(curve), key).bytes)
 
     @classmethod
-    def from_multisig_policy(cls, *, threshold: int, members: Sequence[MultisigMember], version: int = 1) -> "AccountAddress":
-        """Construct one canonical ordered policy; reject duplicate or invalid keys."""
-        names = {
-            CurveId.ED25519: "ed25519", CurveId.MLDSA: "ml-dsa",
-            CurveId.MLDSA87: "ml-dsa-87",
-            CurveId.AIGIS_SIG2_SM3: "aigis-sig2-sm3",
-            CurveId.BLS_NORMAL: "bls_normal", CurveId.BLS_SMALL: "bls_small",
-            CurveId.SECP256K1: "secp256k1", CurveId.SM2: "sm2",
-            CurveId.GOST_256_A: "gost3410-2012-256-paramset-a",
-            CurveId.GOST_256_B: "gost3410-2012-256-paramset-b",
-            CurveId.GOST_256_C: "gost3410-2012-256-paramset-c",
-            CurveId.GOST_512_A: "gost3410-2012-512-paramset-a",
-            CurveId.GOST_512_B: "gost3410-2012-512-paramset-b",
-        }
+    def from_multisig_policy(
+        cls, *, threshold: int, members: Sequence[MultisigMember], version: int = 1
+    ) -> "AccountAddress":
+        """The ID of one policy; members are put in canonical order, duplicates refused."""
+
         members = tuple(members)
         if not 1 <= len(members) <= 65535 or not all(isinstance(member, MultisigMember) for member in members):
             raise AccountAddressError("multisig policy must contain 1..65535 complete members")
-        ordered = tuple(sorted(members, key=lambda member: (names[member.curve], member.public_key)))
-        return cls(AddressHeader.new(0, AddressClass.MULTI_SIG, 1), MultisigControllerPayload(version, threshold, ordered))
+        if isinstance(version, bool) or version != 1:
+            raise AccountAddressError("multisig policy version must be 1")
+        if isinstance(threshold, bool) or not isinstance(threshold, int) or not 1 <= threshold <= 65535:
+            raise AccountAddressError("multisig threshold must be a positive u16")
+        commitment = _commitment()
+        ordered = commitment.canonical_members(
+            commitment.AccountIdCommitmentMember(
+                commitment.algorithm_of_curve_id(member.curve), member.public_key, member.weight
+            )
+            for member in members
+        )
+        try:
+            account = commitment.AccountIdBytes.multisig(version, threshold, ordered)
+        except commitment.AccountIdCommitmentInputError as error:
+            raise AccountAddressError(f"invalid multisig policy: {error}") from error
+        return cls(account.bytes)
 
     @classmethod
     def from_canonical_bytes(cls, payload: bytes) -> "AccountAddress":
-        if not payload or len(payload) > ACCOUNT_ADDRESS_MAX_BYTES:
-            raise AccountAddressError("invalid length for address payload")
-        header = AddressHeader.decode(payload[0])
-        # The account-ID owner walks the controller in the order Rust's
-        # decode::controller does, checking each curve as it reads it; this model
-        # then checks keys, the multisig policy and trailing bytes in Rust's order.
-        owner = _owner()
-        try:
-            read, end = owner.read_account_controller_prefix(payload, check_curve=CurveId.from_byte)
-        except owner.AccountIdLayoutError as error:
-            if error.reason == "unknown-tag":
-                raise AccountAddressError(f"unknown controller payload tag: {payload[1]}") from error
-            raise AccountAddressError(str(error)) from error
-        if isinstance(read, owner.AccountKey):
-            tag = (
-                ControllerPayload.CONTROLLER_SINGLE_KEY_TAG
-                if len(read.public_key) <= 0xFF
-                else ControllerPayload.CONTROLLER_SINGLE_KEY_EXTENDED_TAG
-            )
-            controller = ControllerPayload(tag, read.curve, read.public_key)
-        else:
-            controller = MultisigControllerPayload(
-                read.version,
-                read.threshold,
-                tuple(MultisigMember(member.curve, member.public_key, member.weight) for member in read.members),
-            )
-        if end != len(payload):
-            raise AccountAddressError("unexpected trailing bytes in canonical payload")
-        return cls(header=header, controller=controller)
+        return cls(payload)
 
     @classmethod
     def from_i105(
@@ -498,17 +364,33 @@ class AccountAddress:
             )
         return cls.from_i105(token, expected_discriminant=expected_discriminant)
 
+    @property
+    def account_class(self):
+        """The :class:`~iroha_torii_client.account_id_commitment.AccountIdClass` of the ID."""
+
+        return _commitment().AccountIdBytes.parse(self.canonical).account_class
+
+    @property
+    def curve(self) -> Optional[CurveId]:
+        """The clear curve byte of a single-key ID; ``None`` for any other class."""
+
+        curve = _commitment().AccountIdBytes.parse(self.canonical).curve_id
+        return None if curve is None else CurveId.from_byte(curve)
+
+    def binds_single_key(self, public_key: bytes, algorithm: str) -> bool:
+        """Whether one key of ``algorithm`` controls this account (``AccountId::new(key) == self``)."""
+
+        curve = CurveId.from_algorithm(algorithm)
+        return _owner().account_id_binds_single_key(self.canonical, int(curve), public_key)
+
     def canonical_bytes(self) -> bytes:
-        out = bytearray()
-        out.append(self.header.encode())
-        self.controller.encode_into(out)
-        return bytes(out)
+        return self.canonical
 
     def canonical_hex(self) -> str:
-        return "0x" + self.canonical_bytes().hex()
+        return "0x" + self.canonical.hex()
 
     def to_i105(self, discriminant: int = DEFAULT_CHAIN_DISCRIMINANT) -> str:
-        return encode_i105_string(self.canonical_bytes(), discriminant=discriminant)
+        return encode_i105_string(self.canonical, discriminant=discriminant)
 
     def display_formats(self, discriminant: int = DEFAULT_CHAIN_DISCRIMINANT) -> Mapping[str, object]:
         normalized = normalize_i105_discriminant(discriminant)
@@ -653,6 +535,5 @@ __all__ = [
     "AccountAddressError",
     "CurveId",
     "MultisigMember",
-    "MultisigControllerPayload",
     "I105_WARNING",
 ]

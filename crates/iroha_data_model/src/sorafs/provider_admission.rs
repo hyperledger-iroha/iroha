@@ -328,6 +328,24 @@ impl ProviderAdmissionCouncilPolicyV1 {
         envelope: &ProviderAdmissionEnvelopeV1,
         now_unix_secs: u64,
     ) -> Result<(), ProviderAdmissionCouncilPolicyValidationErrorV1> {
+        let policy = self.envelope_council(envelope, now_unix_secs)?;
+        sorafs_manifest::provider_admission::verify_envelope(envelope, &policy)
+            .map_err(|_| ProviderAdmissionCouncilPolicyValidationErrorV1::InvalidEnvelope)?;
+        Ok(())
+    }
+
+    /// Check the envelope's policy binding and lifetime, returning its governing council.
+    /// This does not authenticate the envelope. Callers must still verify its signatures
+    /// under this council, including when they construct a retained admission record.
+    ///
+    /// # Errors
+    /// Refuses an invalid policy, stale or substituted claims, or an expired envelope.
+    pub fn envelope_council(
+        &self,
+        envelope: &ProviderAdmissionEnvelopeV1,
+        now_unix_secs: u64,
+    ) -> Result<ProviderAdmissionCouncilPolicy, ProviderAdmissionCouncilPolicyValidationErrorV1>
+    {
         self.validate()?;
         if self.paused {
             return Err(ProviderAdmissionCouncilPolicyValidationErrorV1::Paused);
@@ -345,14 +363,11 @@ impl ProviderAdmissionCouncilPolicyV1 {
         if now_unix_secs < envelope.issued_at || now_unix_secs >= envelope.retention_epoch {
             return Err(ProviderAdmissionCouncilPolicyValidationErrorV1::Expired);
         }
-        let policy = ProviderAdmissionCouncilPolicy::new(
+        ProviderAdmissionCouncilPolicy::new(
             self.trusted_signers.iter().copied(),
             usize::from(self.signature_threshold),
         )
-        .map_err(|_| ProviderAdmissionCouncilPolicyValidationErrorV1::InvalidSigner)?;
-        sorafs_manifest::provider_admission::verify_envelope(envelope, &policy)
-            .map_err(|_| ProviderAdmissionCouncilPolicyValidationErrorV1::InvalidEnvelope)?;
-        Ok(())
+        .map_err(|_| ProviderAdmissionCouncilPolicyValidationErrorV1::InvalidSigner)
     }
 }
 

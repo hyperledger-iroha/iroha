@@ -47,10 +47,10 @@ use std::{
 };
 use thiserror::Error;
 #[cfg(all(feature = "local-quic-proxy", unix))]
-use tokio::fs;
+use tokio::{fs, io::AsyncReadExt};
 #[cfg(feature = "local-quic-proxy")]
 use tokio::{
-    io::{self, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf},
+    io::{self, AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf},
     net::TcpStream,
     sync::{Mutex, Semaphore, watch},
     task::JoinHandle,

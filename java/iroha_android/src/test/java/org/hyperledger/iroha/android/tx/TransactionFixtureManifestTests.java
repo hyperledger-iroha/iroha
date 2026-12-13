@@ -23,7 +23,6 @@ import java.util.regex.Pattern;
 import org.bouncycastle.crypto.params.Ed25519PublicKeyParameters;
 import org.bouncycastle.crypto.signers.Ed25519Signer;
 import org.hyperledger.iroha.android.address.AccountAddress;
-import org.hyperledger.iroha.android.address.AccountAddress.AccountAddressException;
 import org.hyperledger.iroha.android.crypto.Blake2b;
 import org.hyperledger.iroha.android.model.ContractInvocation;
 import org.hyperledger.iroha.android.model.ExecutableBatchItem;
@@ -31,7 +30,7 @@ import org.hyperledger.iroha.android.model.InstructionBox;
 import org.hyperledger.iroha.android.model.NetworkId;
 import org.hyperledger.iroha.android.model.TransactionPayload;
 import org.hyperledger.iroha.android.norito.NoritoJavaCodecAdapter;
-import org.hyperledger.iroha.android.norito.SignedTransactionEncoder;
+import org.hyperledger.iroha.sdk.tx.norito.SignedTransactionEncoder;
 import org.hyperledger.iroha.android.testing.SimpleJson;
 import org.hyperledger.iroha.android.util.HashLiteral;
 import org.hyperledger.iroha.norito.NoritoAdapters;
@@ -42,6 +41,11 @@ import org.hyperledger.iroha.norito.NoritoHeader;
 import org.hyperledger.iroha.norito.TypeAdapter;
 import org.hyperledger.iroha.norito.Varint;
 import org.junit.Test;
+import org.hyperledger.iroha.sdk.crypto.SigningAlgorithm;
+import org.hyperledger.iroha.sdk.tx.AuthorityWitness;
+import org.hyperledger.iroha.sdk.tx.SignedTransaction;
+import org.hyperledger.iroha.sdk.tx.SignedTransactionHasher;
+import org.hyperledger.iroha.sdk.tx.norito.AuthorityWitnessCodec;
 
 import static org.junit.Assert.assertArrayEquals;
 import static org.junit.Assert.assertEquals;
@@ -560,8 +564,7 @@ public final class TransactionFixtureManifestTests {
         authority,
         creationTimeMs,
         ttl,
-        nonce,
-        deriveSigningKey(authority, name));
+        nonce);
   }
 
   private static byte[] decodeCanonicalFrame(
@@ -757,26 +760,29 @@ public final class TransactionFixtureManifestTests {
     return resolved;
   }
 
-  private static SigningKey deriveSigningKey(
-      final String authority, final String fixtureName) {
-    final String accountLiteral = normalizeAuthority(authority);
-    try {
-      final AccountAddress accountAddress = AccountAddress.fromI105(accountLiteral, null);
-      final Optional<AccountAddress.SingleKeyPayload> payload = accountAddress.singleKeyPayload();
-      if (!payload.isPresent()) {
-        throw new IllegalStateException(
-            fixtureName + ": cannot derive signing key from non-single-key authority: " + authority);
-      }
-      final byte[] publicKey = payload.get().publicKey();
-      if (publicKey.length != 32) {
-        throw new IllegalStateException(
-            fixtureName + ": derived signing key must be 32 bytes (found " + publicKey.length + ")");
-      }
-      return new SigningKey(publicKey);
-    } catch (final AccountAddressException ex) {
-      throw new IllegalStateException(
-          fixtureName + ": failed to derive signing key from authority: " + authority, ex);
+  /**
+   * The fixture's signing key is the transaction's single-key authority witness, accepted only when
+   * it binds the manifest authority ({@code specs/account_id_commitment.md} sections 5.1 and 5.2).
+   * An account ID never yields a key.
+   */
+  private static SigningKey witnessSigningKey(
+      final String name, final String authority, final AuthorityWitness witness) {
+    if (!(witness instanceof AuthorityWitness.Single)
+        || ((AuthorityWitness.Single) witness).algorithm != SigningAlgorithm.ED25519) {
+      throw new IllegalStateException(name + ": fixture authority witness must be one Ed25519 key");
     }
+    final org.hyperledger.iroha.sdk.address.AccountAddress account;
+    try {
+      account =
+          org.hyperledger.iroha.sdk.address.AccountAddress.fromI105(
+              normalizeAuthority(authority), null);
+    } catch (final org.hyperledger.iroha.sdk.address.AccountAddressException ex) {
+      throw new IllegalStateException(name + ": authority is not a canonical account id", ex);
+    }
+    if (!witness.binds(account)) {
+      throw new IllegalStateException(name + ": authority witness does not bind the authority");
+    }
+    return new SigningKey(((AuthorityWitness.Single) witness).key());
   }
 
   private static void verifySignature(
@@ -810,8 +816,7 @@ public final class TransactionFixtureManifestTests {
       final String authority,
       final long creationTimeMs,
       final Long ttl,
-      final Long nonce,
-      final SigningKey signingKey) {
+      final Long nonce) {
     final RawPayload raw = decodePayloadRaw(name, payloadBytes);
     assertEquals(
         name + ": network_id mismatch vs payload bytes",
@@ -898,9 +903,12 @@ public final class TransactionFixtureManifestTests {
         name + ": signed payload mismatch vs manifest payload bytes",
         payloadBytes,
         signedParts.payloadBytes());
+    final SigningKey signingKey =
+        witnessSigningKey(name, authority, signedParts.authorityWitness());
     verifySignature(name, signingKey, payloadBytes, signedParts.signature());
     final SignedTransaction signed =
-        new SignedTransaction(payloadBytes, signedParts.signature(), new byte[0], SIGNED_SCHEMA);
+        new SignedTransaction(
+            payloadBytes, signedParts.signature(), signedParts.authorityWitness(), SIGNED_SCHEMA);
     final byte[] encodedSigned;
     try {
       encodedSigned = SignedTransactionEncoder.encode(signed);
@@ -972,12 +980,21 @@ public final class TransactionFixtureManifestTests {
     final byte[] signatureField = readField(decoder, name + ".signed.signature");
     final byte[] payloadField = readField(decoder, name + ".signed.payload");
     final byte[] multisigField = readField(decoder, name + ".signed.multisig_signatures");
+    final byte[] witnessField = readField(decoder, name + ".signed.authority_witness");
     if (decoder.remaining() != 0) {
       throw new IllegalStateException(name + ": signed transaction payload has trailing bytes");
     }
     final byte[] signature = decodeSignature(name, signatureField);
-    decodeOptionField(name + ".signed.multisig_signatures", multisigField);
-    return new SignedParts(signature, payloadField);
+    if (decodeOptionField(name + ".signed.multisig_signatures", multisigField).isPresent()) {
+      throw new IllegalStateException(name + ": fixture transactions carry no multisig bundle");
+    }
+    final AuthorityWitness witness;
+    try {
+      witness = AuthorityWitnessCodec.decode(witnessField);
+    } catch (final Exception ex) {
+      throw new IllegalStateException(name + ": invalid authority witness", ex);
+    }
+    return new SignedParts(signature, payloadField, witness);
   }
 
   private static byte[] decodeSignature(final String name, final byte[] signatureField) {
@@ -1453,10 +1470,19 @@ public final class TransactionFixtureManifestTests {
   private static final class SignedParts {
     private final byte[] signature;
     private final byte[] payloadBytes;
+    private final AuthorityWitness authorityWitness;
 
-    private SignedParts(final byte[] signature, final byte[] payloadBytes) {
+    private SignedParts(
+        final byte[] signature,
+        final byte[] payloadBytes,
+        final AuthorityWitness authorityWitness) {
       this.signature = signature;
       this.payloadBytes = payloadBytes;
+      this.authorityWitness = authorityWitness;
+    }
+
+    private AuthorityWitness authorityWitness() {
+      return authorityWitness;
     }
 
     private byte[] signature() {

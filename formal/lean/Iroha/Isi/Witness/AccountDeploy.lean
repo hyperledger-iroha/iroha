@@ -23,7 +23,7 @@ def emptyDeploy : Deploy.State := by fill_state
 
 def deployRegistry : LifecycleAccount.State :=
   {emptyDeploy.registry with
-    context := ⟨5, 3, none⟩, beforePolicy := some [0], controller := fun _ => [some 0],
+    context := ⟨5, 3, none⟩, beforePolicy := some [0], accountClass := fun _ => .singleKey (some 0),
     details := fun a =>
       if a = alice then some ⟨alice, [("contract_deploy_nonce", "3")], none, []⟩ else none}
 

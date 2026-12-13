@@ -11,7 +11,7 @@ use self::{
 };
 use crate::{
     NetworkId,
-    account::{Account, AccountId, AuthorityWitnessRef, SignerKeyError},
+    account::{Account, AccountId, AuthorityWitness, AuthorityWitnessRef, SignerKeyError},
     asset::{
         definition::AssetDefinition,
         id::{AssetDefinitionId, AssetId},
@@ -26,7 +26,7 @@ use crate::{
     role::{Role, RoleId},
     rwa::{Rwa, RwaId},
     seal,
-    transaction::TransactionEntrypoint,
+    transaction::{CarriedAuthorityWitness, TransactionEntrypoint},
     trigger::{Trigger, TriggerId},
 };
 use derive_more::Constructor;
@@ -114,6 +114,10 @@ pub enum SignedQueryValidationError {
     /// Query request signature is not valid
     #[error("Query request signature is not valid")]
     InvalidSignature,
+    /// The carried `authority_key` is not a single key, or not the key of the
+    /// query's authority (`specs/account_id_commitment.md` section 5.5).
+    #[error("Query request authority key does not match the authority")]
+    AuthorityKeyMismatch,
     /// JSON reconstruction exceeded its caller-provided decode budget.
     #[error("Query request JSON exceeded its decode resource limit")]
     DecodeResourceLimit,
@@ -257,6 +261,9 @@ pub mod json_wrappers {
         pub signature: super::model::QuerySignature,
         /// Canonical payload describing the authorised query.
         pub payload: QueryRequestWithAuthorityJson,
+        /// The authority's key as a single-key witness, outside the signed
+        /// payload (`specs/account_id_commitment.md` section 5.5).
+        pub authority_key: AuthorityWitness,
     }
     /// JSON wrapper for versioned `SignedQuery`.
     ///
@@ -346,6 +353,7 @@ pub mod json_wrappers {
                     Ok(SignedQuery {
                         signature: v1.signature,
                         payload,
+                        authority_key: v1.authority_key,
                     })
                 }
             }
@@ -364,6 +372,7 @@ pub mod json_wrappers {
                     nonce: sq.payload.nonce,
                     request: req_json,
                 },
+                authority_key: sq.authority_key.clone(),
             })
         }
     }
@@ -1473,6 +1482,8 @@ mod model {
         FindAssetDefinitionDirectHome(asset::prelude::FindAssetDefinitionDirectHome),
         /// Fetch the authoritative record of one native bond.
         FindBondById(bond::prelude::FindBondById),
+        /// Fetch an account's controller record (its key or multisig policy).
+        FindAccountController(account::prelude::FindAccountController),
     }
     /// An enum of all possible singular query outputs
     #[derive(
@@ -1702,6 +1713,8 @@ mod model {
         AssetDefinitionDirectHome(crate::asset::AssetDefinitionDirectHomeV1),
         /// Authoritative native bond record.
         BondRecord(crate::bond::BondRecord),
+        /// An account's controller record.
+        AccountController(crate::account::AccountController),
     }
     /// The results of a single iterable query request.
     #[derive(
@@ -2325,6 +2338,14 @@ mod model {
     pub struct SignedQuery {
         pub signature: QuerySignature,
         pub payload: QueryRequestWithAuthority,
+        /// The authority's key as a single-key witness, outside the signed
+        /// bytes (`specs/account_id_commitment.md` section 5.5).
+        ///
+        /// Untrusted until it binds the authority, so it is private to the
+        /// query module: read it through [`SignedQuery::authority_key`]
+        /// (checked) or [`SignedQuery::carried_authority_key`] (encoding and
+        /// length only), and build a value with [`SignedQuery::new`].
+        pub(super) authority_key: AuthorityWitness,
     }
     /// Response returned by [`FindTransactions`] query.
     #[derive(
@@ -3357,21 +3378,31 @@ impl QueryRequestWithAuthority {
     pub fn into_parts(self) -> (AccountId, QueryRequest) {
         (self.authority, self.request)
     }
-    /// Sign this [`QueryRequestWithAuthority`], creating a [`SignedQuery`].
+    /// Sign this [`QueryRequestWithAuthority`], creating a [`SignedQuery`]
+    /// that carries the key pair's public key as its `authority_key`
+    /// (`specs/account_id_commitment.md` section 5.5).
+    ///
+    /// The key is not checked against the authority here:
+    /// [`SignedQuery::verify_signature`] refuses a key that does not bind it
+    /// (`AuthorityKeyMismatch`).
     ///
     /// # Errors
     ///
-    /// Returns an error when the configured signature backend cannot sign the
-    /// query payload with the supplied key pair.
+    /// Returns an error when the public key cannot expose its algorithm and
+    /// payload, or the configured signature backend cannot sign the query
+    /// payload with the supplied key pair.
     #[inline]
     pub fn try_sign(
         self,
         key_pair: &iroha_crypto::KeyPair,
     ) -> Result<SignedQuery, iroha_crypto::Error> {
+        let (algorithm, key) = key_pair.public_key().try_to_bytes()?;
+        let authority_key = AuthorityWitness::single(algorithm, key.to_vec());
         let signature = SignatureOf::try_new(key_pair.private_key(), &self)?;
         Ok(SignedQuery {
             signature: QuerySignature(signature),
             payload: self,
+            authority_key,
         })
     }
     /// Sign this [`QueryRequestWithAuthority`], creating a [`SignedQuery`]
@@ -3383,35 +3414,62 @@ impl QueryRequestWithAuthority {
     }
 }
 impl SignedQuery {
+    /// Assemble a signed query from its three fields, as a decoder does.
+    ///
+    /// Nothing is checked: the value is as untrusted as a decoded one until
+    /// [`Self::verify_signature`] accepts it. To sign, use
+    /// [`QueryRequestWithAuthority::try_sign`].
+    #[must_use]
+    pub fn new(
+        signature: QuerySignature,
+        payload: QueryRequestWithAuthority,
+        authority_key: AuthorityWitness,
+    ) -> Self {
+        Self {
+            signature,
+            payload,
+            authority_key,
+        }
+    }
     /// Get authority that has signed this query
     pub fn authority(&self) -> &AccountId {
         &self.payload.authority
     }
-    /// The authority's key as algorithm-tagged bytes, once its structure is
-    /// checked and it is bound to [`Self::authority`]
-    /// (`specs/account_id_commitment.md` sections 5.5 and 6.2). Always
+    /// The carried `authority_key` as the query carries it, before any
+    /// check: for encoding, size accounting and diagnostics only. It yields
+    /// no key or algorithm; those come from [`Self::authority_key`], after
+    /// the binding.
+    #[must_use]
+    pub fn carried_authority_key(&self) -> CarriedAuthorityWitness<'_> {
+        CarriedAuthorityWitness::new(&self.authority_key)
+    }
+    /// The carried `authority_key` once the class, variant, structure and
+    /// binding checks of `specs/account_id_commitment.md` section 5.5 pass
+    /// ([`AccountId::bind_signer_witness`]). Always
     /// [`AuthorityWitnessRef::Single`]; no key is decoded.
     ///
-    /// A verifier maps the error before anything else: a non-single-key class
-    /// to [`SignedQueryValidationError::AuthorityNotSingleKey`],
+    /// [`Self::verify_signature`] maps the error before anything else: a
+    /// non-single-key class to [`SignedQueryValidationError::AuthorityNotSingleKey`],
+    /// a multisig witness or a mismatch to
+    /// [`SignedQueryValidationError::AuthorityKeyMismatch`] and
     /// [`SignerKeyError::MalformedKey`] to
-    /// [`SignedQueryValidationError::InvalidSignatureMaterial`] and, from the
-    /// cutover, a mismatch to `AuthorityKeyMismatch`. It then decodes the key
-    /// with [`AuthorityWitnessRef::single_public_key`]
+    /// [`SignedQueryValidationError::InvalidSignatureMaterial`]. It then
+    /// decodes the key with [`AuthorityWitnessRef::single_public_key`]
     /// (`InvalidSignatureMaterial`) and verifies the signature under it.
     ///
-    /// TODO(account-id cutover): checks the carried `authority_key` bytes with
-    /// [`AccountId::bind_signer_witness`]. Until then the view borrows the key
-    /// embedded in the authority, so only the class can fail.
+    /// The binding compares the commitment of the carried bytes with the ID
+    /// bytes.
     ///
     /// # Errors
     ///
     /// [`SignerKeyError::NotSingleKey`] for a multisig or protocol authority,
-    /// and from the cutover [`SignerKeyError::MalformedKey`] and
-    /// [`SignerKeyError::KeyMismatch`] for bytes that are not the authority's
-    /// key.
+    /// [`SignerKeyError::KeyMismatch`] for a multisig witness, and
+    /// [`SignerKeyError::MalformedKey`] or [`SignerKeyError::KeyMismatch`] for
+    /// bytes that are not the authority's key.
     pub fn authority_key(&self) -> Result<AuthorityWitnessRef<'_>, SignerKeyError> {
-        self.payload.authority.embedded_signer_witness()
+        self.payload
+            .authority
+            .bind_signer_witness(self.authority_key.view())
     }
     /// Get the request that was signed
     pub fn request(&self) -> &QueryRequest {
@@ -3423,21 +3481,38 @@ impl SignedQuery {
     /// inexpensive network and freshness bounds before calling this method, then consume the
     /// request nonce before performing authorization or query work.
     ///
+    /// The checks run in the order of `specs/account_id_commitment.md`
+    /// section 5.5: the authority class, the witness variant, its structure
+    /// and its binding ([`Self::authority_key`]), the key decoding, then the
+    /// signature.
+    ///
     /// # Errors
     ///
-    /// Returns an error when the authority is not single-key, the signature material is malformed,
-    /// or the signature does not authenticate the complete payload.
+    /// [`SignedQueryValidationError::AuthorityNotSingleKey`] for a multisig or
+    /// protocol authority; [`SignedQueryValidationError::AuthorityKeyMismatch`]
+    /// for a multisig witness or a key that does not bind the authority;
+    /// [`SignedQueryValidationError::InvalidSignatureMaterial`] for a
+    /// malformed or undecodable key or malformed signature material; and
+    /// [`SignedQueryValidationError::InvalidSignature`] when the signature does
+    /// not authenticate the complete payload.
     pub fn verify_signature(&self) -> Result<(), SignedQueryValidationError> {
         let QuerySignature(signature) = &self.signature;
-        // TODO(account-id cutover): verify the carried `authority_key`, read
-        // through `Self::authority_key`, in the section 5.5 order (class,
-        // variant, structure, binding, decoding, signature).
         let signatory = self
-            .payload
-            .authority
-            .embedded_signer_key()
-            .map_err(|_| SignedQueryValidationError::AuthorityNotSingleKey)?;
-        verify_query_signature_for_signer(signature, signatory, &self.payload)
+            .authority_key()
+            .map_err(query_authority_key_error)?
+            .single_public_key()
+            .map_err(|_| SignedQueryValidationError::InvalidSignatureMaterial)?;
+        verify_query_signature_for_signer(signature, &signatory, &self.payload)
+    }
+}
+/// Section 5.5's refusal of a signed query's `authority_key`, before any key
+/// is decoded: a non-single-key class (protocol or multisig), a multisig
+/// witness or a mismatch, and a malformed key.
+fn query_authority_key_error(error: SignerKeyError) -> SignedQueryValidationError {
+    match error {
+        SignerKeyError::NotSingleKey(_) => SignedQueryValidationError::AuthorityNotSingleKey,
+        SignerKeyError::KeyMismatch => SignedQueryValidationError::AuthorityKeyMismatch,
+        SignerKeyError::MalformedKey => SignedQueryValidationError::InvalidSignatureMaterial,
     }
 }
 mod candidate {
@@ -3446,12 +3521,14 @@ mod candidate {
     struct SignedQueryCandidate {
         signature: QuerySignature,
         payload: QueryRequestWithAuthority,
+        authority_key: AuthorityWitness,
     }
     impl SignedQueryCandidate {
         fn into_signed(self) -> SignedQuery {
             SignedQuery {
                 payload: self.payload,
                 signature: self.signature,
+                authority_key: self.authority_key,
             }
         }
     }
@@ -3612,6 +3689,7 @@ mod candidate {
             let candidate = SignedQueryCandidate {
                 signature: signed_query.signature,
                 payload: signed_query.payload,
+                authority_key: signed_query.authority_key,
             };
             candidate.into_signed().verify_signature().unwrap();
         }
@@ -3625,6 +3703,7 @@ mod candidate {
             let mut candidate = SignedQueryCandidate {
                 signature: signed_query.signature,
                 payload: signed_query.payload,
+                authority_key: signed_query.authority_key,
             };
             // Corrupt the raw signature payload and rebuild the signature
             let mut sig_bytes = candidate.signature.0.payload().to_vec();
@@ -3661,6 +3740,7 @@ mod candidate {
                 let mut candidate = SignedQueryCandidate {
                     signature: signed_query.signature,
                     payload: signed_query.payload,
+                    authority_key: signed_query.authority_key,
                 };
                 let mut sig_bytes = candidate.signature.0.payload().to_vec();
                 sig_bytes[..replacement_r.len()].copy_from_slice(&replacement_r);
@@ -3707,6 +3787,7 @@ mod candidate {
                     let mut candidate = SignedQueryCandidate {
                         signature: signed_query.signature,
                         payload: signed_query.payload,
+                        authority_key: signed_query.authority_key,
                     };
                     *candidate.signature.0 =
                         iroha_crypto::Signature::from_bytes(&replacement_signature);
@@ -3726,18 +3807,20 @@ mod candidate {
             let signed_query = QueryRequest::Singular(SingularQueryBox::FindExecutorDataModel(
                 FindExecutorDataModel,
             ))
-            // signing with a wrong key here
+            // signing with a wrong key here: the query carries that key, which
+            // does not bind the authority
             .with_test_authority(ALICE_ID.clone())
             .sign(&BOB_KEYPAIR);
             let candidate = SignedQueryCandidate {
                 signature: signed_query.signature,
                 payload: signed_query.payload,
+                authority_key: signed_query.authority_key,
             };
             let err = candidate
                 .into_signed()
                 .verify_signature()
                 .expect_err("expected signature validation to fail");
-            assert_eq!(err, SignedQueryValidationError::InvalidSignature);
+            assert_eq!(err, SignedQueryValidationError::AuthorityKeyMismatch);
         }
         #[test]
         fn multisig_authority_is_rejected_without_unwinding() {
@@ -3751,6 +3834,7 @@ mod candidate {
             let candidate = SignedQueryCandidate {
                 signature: signed_query.signature,
                 payload,
+                authority_key: signed_query.authority_key,
             };
             let error = match candidate.into_signed().verify_signature() {
                 Ok(()) => panic!("multisig query authority must be rejected"),
@@ -3774,14 +3858,31 @@ mod candidate {
             signed_query
                 .verify_signature()
                 .expect("the query verifies under the same key");
-            // Another key signs a query naming the authority.
+            // Another key signs a query naming the authority and carries its
+            // own key, which does not bind the authority.
             let other_signer = QueryRequest::Singular(SingularQueryBox::FindExecutorDataModel(
                 FindExecutorDataModel,
             ))
             .with_test_authority(ALICE_ID.clone())
             .sign(&BOB_KEYPAIR);
             assert_eq!(
+                other_signer.authority_key(),
+                Err(crate::account::SignerKeyError::KeyMismatch)
+            );
+            assert_eq!(
                 other_signer.verify_signature(),
+                Err(SignedQueryValidationError::AuthorityKeyMismatch)
+            );
+            // With the authority's own key carried, the other key's
+            // signature fails at the signature.
+            let bound_foreign = SignedQueryCandidate {
+                signature: other_signer.signature,
+                payload: other_signer.payload,
+                authority_key: signed_query.authority_key.clone(),
+            }
+            .into_signed();
+            assert_eq!(
+                bound_foreign.verify_signature(),
                 Err(SignedQueryValidationError::InvalidSignature)
             );
 
@@ -3790,6 +3891,7 @@ mod candidate {
             let multisig = SignedQueryCandidate {
                 signature: signed_query.signature,
                 payload,
+                authority_key: signed_query.authority_key,
             }
             .into_signed();
             assert_eq!(
@@ -3802,6 +3904,185 @@ mod candidate {
                 multisig.verify_signature(),
                 Err(SignedQueryValidationError::AuthorityNotSingleKey)
             );
+        }
+        #[test]
+        fn try_sign_attaches_the_signing_key_as_the_authority_key() {
+            let signed_query = QueryRequest::Singular(SingularQueryBox::FindExecutorDataModel(
+                FindExecutorDataModel,
+            ))
+            .with_test_authority(ALICE_ID.clone())
+            .sign(&BOB_KEYPAIR);
+            let (algorithm, key) = BOB_KEYPAIR.public_key().to_bytes();
+            assert_eq!(
+                signed_query.authority_key,
+                crate::account::AuthorityWitness::single(algorithm, key.to_vec())
+            );
+        }
+        #[test]
+        fn verify_signature_runs_in_section_5_5_order() {
+            use crate::account::{
+                AuthorityWitness, AuthorityWitnessMember, AuthorityWitnessPolicy,
+            };
+
+            let rebuilt = |authority: AccountId, authority_key: AuthorityWitness| {
+                let signed_query = QueryRequest::Singular(SingularQueryBox::FindExecutorDataModel(
+                    FindExecutorDataModel,
+                ))
+                .with_test_authority(ALICE_ID.clone())
+                .sign(&ALICE_KEYPAIR);
+                let mut payload = signed_query.payload;
+                payload.authority = authority;
+                SignedQueryCandidate {
+                    signature: signed_query.signature,
+                    payload,
+                    authority_key,
+                }
+                .into_signed()
+            };
+            let (algorithm, own) = ALICE_KEYPAIR.public_key().to_bytes();
+            let policy_witness = AuthorityWitness::Multisig(AuthorityWitnessPolicy::new(
+                1,
+                1,
+                vec![AuthorityWitnessMember::new(algorithm, own.to_vec(), 1)],
+            ));
+            // The class comes first: a multisig authority is refused whatever
+            // its witness.
+            assert_eq!(
+                rebuilt(multisig_authority(), policy_witness.clone()).verify_signature(),
+                Err(SignedQueryValidationError::AuthorityNotSingleKey)
+            );
+            // Then the variant: a multisig witness for a single-key authority.
+            assert_eq!(
+                rebuilt(ALICE_ID.clone(), policy_witness).verify_signature(),
+                Err(SignedQueryValidationError::AuthorityKeyMismatch)
+            );
+            // Then the structure, before the binding: a 31-byte key binds
+            // nothing, but is refused as malformed material.
+            assert_eq!(
+                rebuilt(
+                    ALICE_ID.clone(),
+                    AuthorityWitness::single(algorithm, own[..31].to_vec())
+                )
+                .verify_signature(),
+                Err(SignedQueryValidationError::InvalidSignatureMaterial)
+            );
+            // Then the binding, before the decoding: a well-formed 32-byte
+            // value that is no curve point is a mismatch, not malformed.
+            let not_a_point = (0_u8..=u8::MAX)
+                .map(|byte| [byte; 32])
+                .find(|bytes| {
+                    iroha_crypto::validate_public_key_structure(
+                        iroha_crypto::Algorithm::Ed25519,
+                        bytes,
+                    )
+                    .is_ok()
+                        && iroha_crypto::PublicKey::from_bytes(
+                            iroha_crypto::Algorithm::Ed25519,
+                            bytes,
+                        )
+                        .is_err()
+                })
+                .expect("some repeated byte is no Ed25519 point");
+            assert_eq!(
+                rebuilt(
+                    ALICE_ID.clone(),
+                    AuthorityWitness::single(
+                        iroha_crypto::Algorithm::Ed25519,
+                        not_a_point.to_vec()
+                    )
+                )
+                .verify_signature(),
+                Err(SignedQueryValidationError::AuthorityKeyMismatch)
+            );
+            // The authority's own key verifies.
+            rebuilt(
+                ALICE_ID.clone(),
+                AuthorityWitness::single(algorithm, own.to_vec()),
+            )
+            .verify_signature()
+            .unwrap();
+        }
+        #[test]
+        fn authority_key_errors_map_in_section_5_5_terms() {
+            use crate::account::{AccountClass, SignerKeyError};
+
+            // A protocol authority is refused by its class before the
+            // binding, so the mapping is pinned directly.
+            for class in [AccountClass::Protocol, AccountClass::Multisig] {
+                assert_eq!(
+                    super::super::query_authority_key_error(SignerKeyError::NotSingleKey(class)),
+                    SignedQueryValidationError::AuthorityNotSingleKey
+                );
+            }
+            assert_eq!(
+                super::super::query_authority_key_error(SignerKeyError::KeyMismatch),
+                SignedQueryValidationError::AuthorityKeyMismatch
+            );
+            assert_eq!(
+                super::super::query_authority_key_error(SignerKeyError::MalformedKey),
+                SignedQueryValidationError::InvalidSignatureMaterial
+            );
+        }
+        #[test]
+        fn new_assembles_the_fields_and_the_carried_key_yields_only_its_encoding() {
+            use crate::account::AuthorityWitness;
+            use iroha_version::codec::EncodeVersioned as _;
+
+            let signed_query = QueryRequest::Singular(SingularQueryBox::FindExecutorDataModel(
+                FindExecutorDataModel,
+            ))
+            .with_test_authority(ALICE_ID.clone())
+            .sign(&ALICE_KEYPAIR);
+            let (algorithm, key) = ALICE_KEYPAIR.public_key().to_bytes();
+            let witness = AuthorityWitness::single(algorithm, key.to_vec());
+            assert_eq!(
+                signed_query.carried_authority_key().encode(),
+                norito::codec::encode_adaptive(&witness)
+            );
+            assert_eq!(
+                signed_query.carried_authority_key().encoded_len().ok(),
+                Some(norito::codec::encode_adaptive(&witness).len())
+            );
+            let wire = signed_query.encode_versioned();
+            let super::super::SignedQuery {
+                signature, payload, ..
+            } = signed_query;
+            let rebuilt = super::super::SignedQuery::new(signature, payload, witness);
+            assert_eq!(rebuilt.encode_versioned(), wire);
+            rebuilt.verify_signature().unwrap();
+            // A foreign key assembles too, and verification refuses it.
+            let foreign = KeyPair::from_seed(vec![0x77; 32], iroha_crypto::Algorithm::Ed25519);
+            let (algorithm, key) = foreign.public_key().to_bytes();
+            let super::super::SignedQuery {
+                signature, payload, ..
+            } = rebuilt;
+            let forged = super::super::SignedQuery::new(
+                signature,
+                payload,
+                AuthorityWitness::single(algorithm, key.to_vec()),
+            );
+            assert_eq!(
+                forged.verify_signature(),
+                Err(SignedQueryValidationError::AuthorityKeyMismatch)
+            );
+        }
+        #[test]
+        fn archived_decoder_keeps_the_authority_key() {
+            use iroha_version::codec::EncodeVersioned as _;
+
+            let signed_query = QueryRequest::Singular(SingularQueryBox::FindExecutorDataModel(
+                FindExecutorDataModel,
+            ))
+            .with_test_authority(ALICE_ID.clone())
+            .sign(&ALICE_KEYPAIR);
+            let framed = norito::core::to_bytes(&signed_query).expect("framed signed query");
+            let decoded = norito::core::from_bytes::<super::super::SignedQuery>(&framed)
+                .expect("archived frame")
+                .try_deserialize()
+                .expect("archived decode");
+            assert_eq!(decoded.authority_key, signed_query.authority_key);
+            assert_eq!(decoded.encode_versioned(), signed_query.encode_versioned());
+            decoded.verify_signature().unwrap();
         }
     }
 }
@@ -3862,6 +4143,7 @@ mod json_roundtrip_tests {
             query_request_to_json(signed.request())
         );
         assert_eq!(decoded.signature.0.payload(), signed.signature.0.payload());
+        assert_eq!(decoded.authority_key, signed.authority_key);
     }
     #[test]
     fn signed_query_versioned_decode_rejects_empty_payload_without_decode_panic() {
@@ -3936,6 +4218,7 @@ mod json_roundtrip_tests {
                     .expect("tampered signed query signature remains structurally admissible"),
             )),
             payload: signed.payload,
+            authority_key: signed.authority_key,
         };
         let decoded = SignedQuery::decode_all_versioned(&invalid.encode_versioned())
             .expect("decoding must not spend cryptographic work");
@@ -3954,6 +4237,7 @@ mod json_roundtrip_tests {
         let invalid = SignedQuery {
             signature: signed.signature,
             payload,
+            authority_key: signed.authority_key,
         };
         let encoded = norito::to_bytes(&invalid).expect("encode multisig query fixture");
         let archived =
@@ -4094,6 +4378,49 @@ mod json_roundtrip_tests {
     }
 
     #[test]
+    fn signed_query_json_carries_the_authority_key() {
+        let signed = QueryRequest::Singular(SingularQueryBox::FindParameters(FindParameters))
+            .with_test_authority(ALICE_ID.clone())
+            .sign(&ALICE_KEYPAIR);
+        let value = norito::json::to_value(&SignedQueryJson::from(&signed))
+            .expect("serialize signed query JSON");
+        let decoded = SignedQuery::try_from(
+            norito::json::from_value::<SignedQueryJson>(value.clone()).expect("JSON reads back"),
+        )
+        .expect("structural JSON conversion");
+        assert_eq!(decoded.authority_key, signed.authority_key);
+        decoded
+            .verify_signature()
+            .expect("the decoded query verifies");
+
+        let mut missing = value.clone();
+        assert!(
+            missing
+                .get_mut("content")
+                .and_then(norito::json::Value::as_object_mut)
+                .expect("signed-query content envelope")
+                .remove("authority_key")
+                .is_some(),
+            "the JSON carries the authority key"
+        );
+        assert!(
+            norito::json::from_value::<SignedQueryJson>(missing).is_err(),
+            "signed-query JSON without `authority_key` must fail closed"
+        );
+        let mut extra = value;
+        extra
+            .get_mut("content")
+            .and_then(|content| content.get_mut("authority_key"))
+            .and_then(norito::json::Value::as_object_mut)
+            .expect("authority key witness envelope")
+            .insert("legacy".to_owned(), norito::json::Value::Null);
+        assert!(
+            norito::json::from_value::<SignedQueryJson>(extra).is_err(),
+            "an unknown field in the authority key must fail closed"
+        );
+    }
+
+    #[test]
     fn signed_query_json_rejects_zero_time_to_live() {
         let signed = QueryRequest::Singular(SingularQueryBox::FindParameters(FindParameters))
             .with_test_authority(ALICE_ID.clone())
@@ -4122,6 +4449,7 @@ mod json_roundtrip_tests {
         let invalid = SignedQuery {
             signature: QuerySignature(SignatureOf::from_signature(Signature::from_bytes(&[]))),
             payload: signed.payload,
+            authority_key: signed.authority_key,
         };
         let encoded = norito::to_bytes(&invalid).expect("encode invalid signed query fixture");
         let archived =
@@ -4159,6 +4487,7 @@ mod json_roundtrip_tests {
                 &[0_u8; 64],
             ))),
             payload: signed.payload,
+            authority_key: signed.authority_key,
         };
         let encoded = norito::to_bytes(&invalid).expect("encode invalid signed query fixture");
         let archived =
@@ -4594,6 +4923,7 @@ impl_singular_queries! {
     FindParameters => crate::parameter::Parameters,
     FindExecutorDataModel => crate::executor::ExecutorDataModel,
     account::prelude::FindAccountById => crate::account::Account,
+    account::prelude::FindAccountController => crate::account::AccountController,
     account::prelude::FindAliasesByAccountId => Vec<account::AccountAliasBindingRecord>,
     account::prelude::FindAccountRecoveryPolicyByAlias => crate::account::AccountRecoveryPolicy,
     account::prelude::FindAccountRecoveryRequestByAlias => crate::account::AccountRecoveryRequest,

@@ -25,6 +25,28 @@ use iroha_private_settlement::{
 };
 use std::sync::{Arc, Mutex, mpsc};
 
+/// Interval of the Prepare audit wait in every measured call.
+///
+/// The independent auditors in `observe_leg` poll for the promotion every 10 ms and then
+/// approve, so the wallet's wait passes run at the same cadence. Left unset, the wait would run
+/// at the workflow `POLL_INTERVAL` (250 ms) and add up to 250 ms of polling delay between the
+/// last approval and the Prepare vote request of every measured call. It paces nothing else.
+const MEASURED_PREPARE_AUDIT_POLL_INTERVAL: Duration = Duration::from_millis(10);
+
+/// Options of the one measured call: the workflow `POLL_INTERVAL` and `FINALITY_TIMEOUT`, and
+/// [`MEASURED_PREPARE_AUDIT_POLL_INTERVAL`] for the Prepare audit wait.
+fn measured_run_options() -> PrivateSettlementRunOptions {
+    PrivateSettlementRunOptions {
+        workflow: WorkflowRunOptions {
+            poll_interval: POLL_INTERVAL,
+            observation_timeout: FINALITY_TIMEOUT,
+            ..Default::default()
+        },
+        prepare_audit_poll_interval: Some(MEASURED_PREPARE_AUDIT_POLL_INTERVAL),
+        ..Default::default()
+    }
+}
+
 #[derive(Default)]
 struct Marks {
     proved: Option<Instant>,
@@ -134,6 +156,18 @@ impl Case {
         committees: &[CommitteeEndpoints],
         manifest: &AtomicPrivateSettlementV1,
     ) -> Result<Self> {
+        Self::with_accounts(network, sponsor, governed, data, committees, manifest, None)
+    }
+
+    pub(super) fn with_accounts(
+        network: &Network,
+        sponsor: &Client,
+        governed: &[GovernedLeg],
+        data: &[PrivateSettlementLegPrivateData],
+        committees: &[CommitteeEndpoints],
+        manifest: &AtomicPrivateSettlementV1,
+        account_plan: Option<&account_payment::Payment>,
+    ) -> Result<Self> {
         TopologyShape::new(governed.len()).validate()?;
         ensure!(data.len() == governed.len() && committees.len() == governed.len());
         let custody = tempfile::tempdir_in(network.env_dir())?;
@@ -159,8 +193,13 @@ impl Case {
                 },
                 memo: data.memo.clone(),
             };
-            let funding =
-                private_settlement_funding(intent.network_id, &leg.governance, index, data)?;
+            let account_leg = account_plan.map(|plan| (&plan.legs[index], &plan.batch));
+            let funding = match account_leg {
+                Some((row, _)) => row.wallet_funding(),
+                None => {
+                    private_settlement_funding(intent.network_id, &leg.governance, index, data)?
+                }
+            };
             wallet.stage_authorized(
                 &intent,
                 u8::try_from(index)?,
@@ -169,7 +208,14 @@ impl Case {
                     governance: leg.governance.clone(),
                     policy: leg.policy.clone(),
                 },
-                wallet_input::authorize_wallet_leg(&intent, index, &leg.governance, data, funding)?,
+                wallet_input::authorize_with_account_leg(
+                    &intent,
+                    index,
+                    &leg.governance,
+                    data,
+                    funding,
+                    account_leg,
+                )?,
             )?;
             terms.push(business);
         }
@@ -206,6 +252,10 @@ impl Case {
             32 * 1024 * 1024,
             128 * 1024 * 1024,
         )?;
+        let request = match account_plan {
+            Some(plan) => request.with_account_batch(plan.batch.clone())?,
+            None => request,
+        };
         let (send, certificates) = mpsc::channel();
         let (step_sender, checkpoints) = mpsc::channel();
         let journal = Arc::new(ObservedJournal {
@@ -248,20 +298,13 @@ impl Case {
         committees: &[CommitteeEndpoints],
         started: Instant,
     ) -> Result<PrivateBenchmarkExecution> {
-        let options = PrivateSettlementRunOptions {
-            workflow: WorkflowRunOptions {
-                poll_interval: POLL_INTERVAL,
-                observation_timeout: FINALITY_TIMEOUT,
-                ..Default::default()
-            },
-            ..Default::default()
-        };
+        let options = measured_run_options();
         let operation = &self.operation;
         let runtime = &self.runtime;
         let checkpoints = self.checkpoints;
         let bundle = self.manifest.bundle_id;
-        let (receipt, audits, fee_before_finalization, finished) =
-            thread::scope(|scope| -> Result<_> {
+        let (receipt, audits, fee_before_finalization, finished) = thread::scope(
+            |scope| -> Result<_> {
                 let work = thread::Builder::new()
                     .name("private-benchmark-wallet".into())
                     .stack_size(TEST_STACK_BYTES)
@@ -312,7 +355,19 @@ impl Case {
                 });
                 let (receipt, finished) = work
                     .join()
-                    .map_err(|_| eyre!("one-call SDK worker panicked"))??;
+                    .map_err(|_| eyre!("one-call SDK worker panicked"))?
+                    .wrap_err_with(|| {
+                        let (proved, durable_steps) = self.journal.marks.lock().map_or(
+                            (false, 0),
+                            |marks| (marks.proved.is_some(), marks.steps.iter().flatten().count()),
+                        );
+                        let audit = match &audits {
+                            Some(Err(error)) => format!("independent auditor: {error:#}"),
+                            Some(Ok(_)) => "independent auditors approved and read the proofs".into(),
+                            None => "no certified material reached the auditors".into(),
+                        };
+                        format!("settlement stopped (proofs prepared={proved}, durable steps={durable_steps}); {audit}")
+                    })?;
                 Ok((
                     receipt,
                     audits.ok_or_else(|| eyre!("one-call attempt omitted availability"))??,
@@ -320,7 +375,8 @@ impl Case {
                         .map_err(|_| eyre!("benchmark checkpoint observer panicked"))??,
                     finished,
                 ))
-            })?;
+            },
+        )?;
         ensure!(receipt.receipt().manifest.proof_intent() == self.manifest.proof_intent());
         let TransactionEntrypoint::External(transaction) = receipt.evidence().entrypoint() else {
             return Err(eyre!("verified original Finalize was not external"));
@@ -594,6 +650,31 @@ fn one_call_stage_requires_distinct_ordered_observations() {
     assert_eq!(stage_ms(start, end).unwrap(), 5.0);
     assert!(stage_ms(end, start).is_err());
     assert!(stage_ms(start, start).is_err());
+}
+
+#[test]
+fn one_call_measured_options_pace_only_the_audit_wait_at_the_auditor_cadence() {
+    let options = measured_run_options();
+    assert_eq!(
+        options.prepare_audit_interval(),
+        MEASURED_PREPARE_AUDIT_POLL_INTERVAL
+    );
+    assert!(options.prepare_audit_interval() < options.workflow.poll_interval);
+    assert_eq!(options.workflow.poll_interval, POLL_INTERVAL);
+    assert_eq!(options.workflow.observation_timeout, FINALITY_TIMEOUT);
+    let defaults = PrivateSettlementRunOptions::default();
+    assert_eq!(
+        options.max_finality_proof_reads,
+        defaults.max_finality_proof_reads
+    );
+    assert_eq!(
+        options.workflow.retransmit_identical_bytes,
+        defaults.workflow.retransmit_identical_bytes
+    );
+    assert_eq!(
+        options.workflow.retry_rejected_step,
+        defaults.workflow.retry_rejected_step
+    );
 }
 
 #[test]

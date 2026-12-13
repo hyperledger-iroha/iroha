@@ -13,7 +13,46 @@ use tokio::{
     sync::broadcast::Receiver,
     task::{self, JoinHandle},
 };
+struct DevOutput {
+    file: File,
+    #[cfg(windows)]
+    original: std::fs::File,
+    #[cfg(windows)]
+    directory: iroha_fs::OwnerDirectory,
+    #[cfg(windows)]
+    path: PathBuf,
+}
+
+#[cfg(windows)]
+impl DevOutput {
+    fn revalidate(&self) -> Result<()> {
+        use iroha_fs::{FileIdentity, FileMetadata, FileSnapshot};
+
+        // A second data handle would conflict with the no-sharing original.
+        // Only inspect the name and compare it with the retained writer.
+        let result = (|| -> Result<()> {
+            let before = FileSnapshot::of(&self.original, true)?;
+            let named = FileMetadata::symlink_metadata(&self.path)?;
+            if !named.is_file()
+                || named.file_type().is_symlink()
+                || named.links() != 1
+                || named.identity() != FileIdentity::of(&self.original)?
+                || FileSnapshot::of(&self.original, true)? != before
+            {
+                return Err(eyre!("dev telemetry file changed"));
+            }
+            Ok(())
+        })();
+        result.and(
+            self.directory
+                .revalidate()
+                .wrap_err("dev telemetry directory changed"),
+        )
+    }
+}
+
 /// Starts telemetry writing to a file. Will create all parent directories.
+/// Windows retains an exclusive private read/write handle until the exporter stops.
 ///
 /// # Errors
 /// Fails if unable to open the file
@@ -22,10 +61,12 @@ pub async fn start_file_output(
     integrity: TelemetryIntegrity,
     mut telemetry: Receiver<Telemetry>,
 ) -> Result<JoinHandle<()>> {
+    #[cfg(not(windows))]
     let parent = path
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
+    #[cfg(not(windows))]
     tokio::fs::create_dir_all(parent).await.wrap_err_with(|| {
         eyre!(
             "failed to recursively create directories for the dev telemetry output file: {}",
@@ -69,7 +110,7 @@ pub async fn start_file_output(
 }
 
 #[cfg(unix)]
-fn open_dev_output(path: &Path) -> Result<(File, PathBuf)> {
+fn open_dev_output(path: &Path) -> Result<(DevOutput, PathBuf)> {
     use std::{
         fs::{self, OpenOptions},
         os::unix::fs::{MetadataExt as _, OpenOptionsExt as _},
@@ -153,7 +194,12 @@ fn open_dev_output(path: &Path) -> Result<(File, PathBuf)> {
             )
         }
     })?;
-    Ok((File::from_std(file), canonical_path))
+    Ok((
+        DevOutput {
+            file: File::from_std(file),
+        },
+        canonical_path,
+    ))
 }
 
 #[cfg(unix)]
@@ -178,14 +224,48 @@ fn validate_dev_output_metadata(
     Ok(())
 }
 
-#[cfg(not(unix))]
-fn open_dev_output(_path: &Path) -> Result<(File, PathBuf)> {
+#[cfg(windows)]
+fn open_dev_output(path: &Path) -> Result<(DevOutput, PathBuf)> {
+    let name = path
+        .file_name()
+        .ok_or_else(|| eyre!("dev telemetry output path must name a file"))?;
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    // Create missing parents through the retained owner. Never follow a
+    // junction via create_dir_all before checking the directory chain.
+    let directory = iroha_fs::OwnerDirectory::open_or_create(parent)?;
+    // Windows append-only access cannot truncate an interrupted record.
+    // Exclude all competing writers and deletion while seeking and repairing.
+    let original = directory
+        .open_exclusive_private_lock(name)
+        .map_err(|error| {
+            if matches!(error.raw_os_error(), Some(32 | 33)) {
+                eyre!("dev telemetry output is already in use: {}", path.display())
+            } else {
+                eyre!(error)
+            }
+        })?;
+    let canonical_path = std::fs::canonicalize(directory.path())?.join(name);
+    let output = DevOutput {
+        file: File::from_std(original.try_clone()?),
+        original,
+        path: directory.path().join(name),
+        directory,
+    };
+    output.revalidate()?;
+    Ok((output, canonical_path))
+}
+
+#[cfg(not(any(unix, windows)))]
+fn open_dev_output(_path: &Path) -> Result<(DevOutput, PathBuf)> {
     Err(eyre!(
-        "secure dev telemetry file output is currently supported only on Unix"
+        "secure dev telemetry file output requires Unix or Windows"
     ))
 }
 async fn write_telemetry(
-    file: &mut File,
+    file: &mut DevOutput,
     item: &FuturePollTelemetry,
     integrity: &mut ChainState,
 ) -> Result<()> {
@@ -196,11 +276,15 @@ async fn write_telemetry(
         _ => return Err(eyre!("dev telemetry must serialize to an object")),
     };
     record.insert("ts".into(), crate::timestamp::rfc3339_utc_now().into());
+    #[cfg(windows)]
+    file.revalidate()?;
     integrity.stage_record(record, true).await?;
     resolve_pending(file, integrity).await
 }
 
-async fn resolve_pending(file: &mut File, integrity: &mut ChainState) -> Result<()> {
+async fn resolve_pending(file: &mut DevOutput, integrity: &mut ChainState) -> Result<()> {
+    #[cfg(windows)]
+    file.revalidate()?;
     if !integrity.pending_is_durable() {
         integrity.persist_pending().await?;
     }
@@ -212,7 +296,10 @@ async fn resolve_pending(file: &mut File, integrity: &mut ChainState) -> Result<
         .pending_record()
         .ok_or_else(|| eyre!("no dev telemetry record is pending"))?
         .to_vec();
-    write_or_recover_record(file, &bytes).await?;
+    let result = write_or_recover_record(&mut file.file, &bytes).await;
+    #[cfg(windows)]
+    let result = result.and(file.revalidate());
+    result?;
     integrity.confirm_pending_output()?;
     integrity.commit_pending().await?;
     Ok(())
@@ -272,7 +359,6 @@ mod tests {
     use super::*;
     use norito::json::Value;
     use std::time::{SystemTime, UNIX_EPOCH};
-    use tokio::{fs::OpenOptions, io::AsyncWriteExt};
 
     fn integrity_config() -> TelemetryIntegrity {
         TelemetryIntegrity {
@@ -298,10 +384,26 @@ mod tests {
             .expect("initialize telemetry integrity chain")
     }
 
+    fn recovery_output(path: &Path) -> DevOutput {
+        #[cfg(windows)]
+        return open_dev_output(path).expect("open private output").0;
+        #[cfg(not(windows))]
+        DevOutput {
+            file: File::from_std(
+                std::fs::OpenOptions::new()
+                    .read(true)
+                    .append(true)
+                    .create_new(true)
+                    .open(path)
+                    .expect("create recovery output"),
+            ),
+        }
+    }
+
     #[tokio::test]
     async fn dev_output_includes_chain() {
         let path = temp_path("chain");
-        let mut file = File::create(&path).await.expect("create file");
+        let mut file = recovery_output(&path);
         let mut chain = test_chain();
         let item = FuturePollTelemetry {
             id: 1,
@@ -311,7 +413,8 @@ mod tests {
         write_telemetry(&mut file, &item, &mut chain)
             .await
             .expect("write telemetry");
-        file.flush().await.expect("flush file");
+        file.file.flush().await.expect("flush file");
+        drop(file);
         let contents = tokio::fs::read_to_string(&path).await.expect("read file");
         let line = contents.lines().next().expect("telemetry line");
         let value: Value = norito::json::from_str(line).expect("parse JSON");
@@ -325,14 +428,7 @@ mod tests {
     #[tokio::test]
     async fn recovery_does_not_duplicate_complete_pending_record() {
         let path = temp_path("complete-recovery");
-        let mut file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .append(true)
-            .create(true)
-            .open(&path)
-            .await
-            .expect("open file");
+        let mut file = recovery_output(&path);
         let mut chain = test_chain();
         let mut record = norito::json::Map::new();
         record.insert("name".into(), Value::from("recovered"));
@@ -341,14 +437,16 @@ mod tests {
             .await
             .expect("stage record");
         let pending = chain.pending_record().expect("pending").to_vec();
-        file.write_all(&pending)
+        file.file
+            .write_all(&pending)
             .await
             .expect("write complete record");
-        file.sync_data().await.expect("sync complete record");
+        file.file.sync_data().await.expect("sync complete record");
 
         resolve_pending(&mut file, &mut chain)
             .await
             .expect("resolve complete record");
+        drop(file);
         assert_eq!(tokio::fs::read(&path).await.expect("read file"), pending);
         assert!(chain.pending_record().is_none());
         let _ = std::fs::remove_file(path);
@@ -357,16 +455,10 @@ mod tests {
     #[tokio::test]
     async fn recovery_replaces_partial_pending_record() {
         let path = temp_path("partial-recovery");
-        let mut file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .append(true)
-            .create(true)
-            .open(&path)
-            .await
-            .expect("open file");
+        let mut file = recovery_output(&path);
         let existing = b"{\"previous\":true}\n";
-        file.write_all(existing)
+        file.file
+            .write_all(existing)
             .await
             .expect("write existing record");
         let mut chain = test_chain();
@@ -378,19 +470,69 @@ mod tests {
             .expect("stage record");
         let pending = chain.pending_record().expect("pending").to_vec();
         let prefix_len = pending.len() / 2;
-        file.write_all(&pending[..prefix_len])
+        file.file
+            .write_all(&pending[..prefix_len])
             .await
             .expect("write partial record");
-        file.flush().await.expect("flush partial record");
+        file.file.flush().await.expect("flush partial record");
 
         resolve_pending(&mut file, &mut chain)
             .await
             .expect("resolve partial record");
         let mut expected = existing.to_vec();
         expected.extend_from_slice(&pending);
+        drop(file);
         assert_eq!(tokio::fs::read(&path).await.expect("read file"), expected);
         assert!(chain.pending_record().is_none());
         let _ = std::fs::remove_file(path);
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn native_output_excludes_writers_and_reopens_the_private_original() {
+        let dir = temp_path("exclusive").with_extension("");
+        let path = dir.join("telemetry.jsonl");
+        let (sender, receiver) = tokio::sync::broadcast::channel(1);
+        let writer = start_file_output(path.clone(), integrity_config(), receiver)
+            .await
+            .expect("start native file writer");
+        let first = iroha_fs::FileMetadata::symlink_metadata(&path)
+            .unwrap()
+            .identity();
+        assert!(std::fs::OpenOptions::new().write(true).open(&path).is_err());
+        assert!(std::fs::remove_file(&path).is_err());
+        let second = start_file_output(path.clone(), integrity_config(), sender.subscribe())
+            .await
+            .expect_err("refuse a competing writer");
+        assert!(second.to_string().contains("already in use"));
+        drop(sender);
+        writer.await.expect("writer stops with channel");
+        let (reopened, _) = open_dev_output(&path).expect("reopen private file");
+        assert_eq!(
+            first,
+            iroha_fs::FileIdentity::of(&reopened.original).unwrap()
+        );
+        reopened.revalidate().unwrap();
+        drop(reopened);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn native_output_rejects_shared_or_inherited_files_without_modification() {
+        let dir = temp_path("unsafe").with_extension("");
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("telemetry.jsonl");
+        std::fs::write(&path, b"unchanged").unwrap();
+        assert!(open_dev_output(&path).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), b"unchanged");
+        std::fs::remove_file(&path).unwrap();
+        let (file, _) = open_dev_output(&path).unwrap();
+        drop(file);
+        std::fs::hard_link(&path, dir.join("alias")).unwrap();
+        assert!(open_dev_output(&path).is_err());
+        assert_eq!(std::fs::metadata(&path).unwrap().len(), 0);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[cfg(unix)]

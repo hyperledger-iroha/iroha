@@ -41,15 +41,24 @@ fn reserve_accounts_are_distinct_non_signing_public_points_bound_to_network_oper
 }
 
 #[test]
-fn reserve_account_keys_are_the_keys_of_the_reserve_accounts() {
-    let pair = KeyPair::try_from_seed(vec![0x75; 32], iroha_crypto::Algorithm::Ed25519).unwrap();
-    let operations = AccountId::new(pair.public_key().clone());
-    let [custody, treasury] = reserve_account_keys(&operations).unwrap();
-    let accounts = reserve_accounts(&operations).unwrap();
-    assert_eq!(accounts.custody, AccountId::new(custody.clone()));
-    assert_eq!(accounts.treasury, AccountId::new(treasury.clone()));
-    assert_ne!(custody, treasury);
-    assert_ne!(&custody, pair.public_key());
+fn reserve_accounts_are_distinct_protocol_commitments_to_operations() {
+    let derive = |seed| {
+        let pair =
+            KeyPair::try_from_seed(vec![seed; 32], iroha_crypto::Algorithm::Ed25519).unwrap();
+        reserve_accounts(&AccountId::new(pair.public_key().clone())).unwrap()
+    };
+    let accounts = derive(0x75);
+    assert_eq!(accounts, derive(0x75));
+    assert_ne!(accounts.custody, accounts.treasury);
+    let other = derive(0x76);
+    assert_ne!(accounts.custody, other.custody);
+    assert_ne!(accounts.treasury, other.treasury);
+    for account in [&accounts.custody, &accounts.treasury] {
+        assert_eq!(
+            account.class(),
+            iroha_data_model::account::AccountClass::Protocol
+        );
+    }
 }
 
 #[test]

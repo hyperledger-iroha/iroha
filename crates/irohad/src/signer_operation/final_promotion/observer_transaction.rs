@@ -20,7 +20,7 @@ use iroha_core::query::{
 };
 use iroha_crypto::{Algorithm, PublicKey, Signature};
 use iroha_data_model::{
-    account::{AccountClass, AccountId},
+    account::AccountId,
     isi::InstructionBox,
     sorafs::{
         final_promotion_account_custody::FinalPromotionAccountCustodyActionV1,
@@ -89,6 +89,10 @@ pub struct FinalPromotionObserverTransactionsV1 {
     receipt_binding: SignerCustodyBindingV1,
     account_binding: SignerCustodyBindingV1,
     observer: AccountId,
+    /// The observer's configured Ed25519 key, bound to `observer` once at construction
+    /// (`specs/account_id_commitment.md` section 6.2). Every provider signature is verified
+    /// against it; the observer identity itself carries no key.
+    observer_key: PublicKey,
     approved_fees: FeePaymentIntent,
 }
 impl FinalPromotionObserverTransactionsV1 {
@@ -106,15 +110,30 @@ impl FinalPromotionObserverTransactionsV1 {
 
     /// Pin the two independently configured bindings, distinct observer and exact fee approval.
     ///
+    /// `observer_key` is the observer's configured Ed25519 public key. It is bound to `observer`
+    /// first, with `bind_signer_key`, before anything else is checked and before any key I/O;
+    /// `sign` verifies provider signatures only against it.
+    ///
     /// # Errors
-    /// Rejects malformed bindings, mismatched deployment/network, shared keys, unsupported observer
-    /// identity or invalid fee intent. No key or State I/O occurs during construction.
+    /// Rejects an observer key that does not bind the observer or is not Ed25519, malformed
+    /// bindings, mismatched deployment/network, shared keys, unsupported observer identity or
+    /// invalid fee intent. No key or State I/O occurs during construction.
     pub fn new(
         receipt_binding: SignerCustodyBindingV1,
         account_binding: SignerCustodyBindingV1,
         observer: AccountId,
+        observer_key: PublicKey,
         approved_fees: FeePaymentIntent,
     ) -> Result<Self, Error> {
+        // Section 6.2: a key that does not bind the observer is a binding failure, reported
+        // here, once, so no provider is ever invoked for it. A multisig or protocol observer is
+        // refused by the class check inside `bind_signer_key`.
+        observer
+            .bind_signer_key(&observer_key)
+            .map_err(|_| Error::Binding)?;
+        if observer_key.algorithm() != Algorithm::Ed25519 {
+            return Err(Error::Binding);
+        }
         receipt_binding.validate().map_err(|_| Error::Binding)?;
         account_binding.validate().map_err(|_| Error::Binding)?;
         approved_fees.validate().map_err(|_| Error::Binding)?;
@@ -129,19 +148,12 @@ impl FinalPromotionObserverTransactionsV1 {
         else {
             return Err(Error::Binding);
         };
-        // The observer is a single-key Ed25519 account that neither custody key binds
-        // (`AccountId::new(key) != observer` for both binding keys).
-        if observer.class() != AccountClass::SingleKey {
-            return Err(Error::Binding);
-        }
+        // The observer is the single-key Ed25519 account bound above, which neither custody
+        // key binds (`AccountId::new(key) != observer` for both binding keys).
         if receipt_binding.role != SignerRoleV1::FinalPromotionProvenance
             || account_binding.role != SignerRoleV1::FinalPromotionAccountTransaction
             || receipt_binding.algorithm != SignerKeyAlgorithmV1::Ed25519
             || account_binding.algorithm != SignerKeyAlgorithmV1::Ed25519
-            || observer
-                .single_key_algorithm()
-                .map_err(|_| Error::Binding)?
-                != Algorithm::Ed25519
             || receipt != account
             || receipt_binding.chain_id != account_binding.chain_id
             || receipt_binding.network_id != account_binding.network_id
@@ -159,6 +171,7 @@ impl FinalPromotionObserverTransactionsV1 {
             receipt_binding,
             account_binding,
             observer,
+            observer_key,
             approved_fees,
         })
     }
@@ -292,14 +305,11 @@ impl FinalPromotionObserverTransactionsV1 {
     ) -> Result<(Signature, PublicKey), Error> {
         let signature = provider(&FinalPromotionObserverKeyRequestV1 { payload, message })
             .map_err(|_| Error::Provider)?;
-        // TODO(account-id cutover): the observer ID no longer carries its key. The
-        // observer's public key must then come from configuration (or the provider's
-        // reply) and be bound with `bind_signer_key` before this verification.
-        let observer_key = self.observer.try_signatory().ok_or(Error::Binding)?;
+        // The key was bound to the observer in `new`; a wrong-key signature is the provider's.
         signature
-            .verify(observer_key, message)
+            .verify(&self.observer_key, message)
             .map_err(|_| Error::Provider)?;
-        Ok((signature, observer_key.clone()))
+        Ok((signature, self.observer_key.clone()))
     }
 }
 

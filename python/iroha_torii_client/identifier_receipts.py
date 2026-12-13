@@ -10,12 +10,7 @@ from typing import Any, Callable, Dict, Mapping, Optional, Tuple, Union
 from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 
-from ._account_id import (
-    AccountIdLayoutError,
-    AccountKey,
-    encode_account_id_norito,
-    read_account_controller,
-)
+from ._account_id import AccountIdLayoutError, encode_account_id_norito
 
 
 def _require_exact_non_empty_string(value: Any, context: str) -> str:
@@ -385,15 +380,12 @@ def _identifier_account_id_payload(
     if "@" in literal:
         raise ValueError("payload.account_id must be a canonical I105 account id")
     canonical = decode_i105(literal)
+    # Every account class is a 50-byte ID, so a multisig account is encoded like
+    # any other (specs/account_id_commitment.md section 2.3).
     try:
-        if not isinstance(read_account_controller(canonical), AccountKey):
-            raise ValueError(
-                "payload.account_id multisig controllers are not supported by this verifier"
-            )
         return encode_account_id_norito(canonical)
     except AccountIdLayoutError as error:
-        verb = "uses" if str(error).startswith("unsupported") else "contains an"
-        raise ValueError(f"payload.account_id {verb} {error}") from error
+        raise ValueError(f"payload.account_id is not an account ID: {error}") from error
 
 
 def _identifier_normalize_attestation(attestation: Any) -> Dict[str, Any]:

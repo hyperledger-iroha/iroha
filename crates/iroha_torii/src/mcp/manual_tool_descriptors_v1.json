@@ -2556,7 +2556,7 @@
    "function": "iroha_account_history_tool",
    "name": "iroha.accounts.history",
    "effect": "read",
-   "description": "Query account movements, newest first (descending block_height, block_index, movement_index). Fields: id, source, type, status, result_ok, direction, account_id, counterparty_account_id, asset_id, asset_definition_id, amount, tx_hash, timestamp_ms, block_height, block_index, movement_index, operation_id, expires_at_ms, finalized_at_ms, requesting_fi_id. Use filter, select, limit, cursor; sort, include_total, aggregate are rejected. Example: {\"path\":{\"account_id\":\"<I105 account id>\"},\"filter\":\"direction = 'incoming'\"}. Page: {items, next_cursor}; pass `next_cursor` as `cursor` until null, even after empty pages.",
+   "description": "Query account movements, newest first (descending block_height, block_index, movement_index). Fields: id, source, type, status, result_ok, direction, account_id, counterparty_account_id, asset_id, asset_definition_id, amount, tx_hash, timestamp_ms, block_height, block_index, movement_index, operation_id, expires_at_ms, finalized_at_ms, requesting_fi_id, nexus_fee_receipt. A matching debit appears only on the first outgoing or self transfer of the charged asset in transaction order. Use filter, select, limit, cursor; sort, include_total, aggregate are rejected. Example: {\"path\":{\"account_id\":\"<I105 account id>\"},\"filter\":\"direction = 'incoming'\"}. Page: {items, next_cursor}; pass `next_cursor` as `cursor` until null, even after empty pages.",
    "method": "GET",
    "path_template": "/v1/accounts/{account_id}/history",
    "input_schema": {
@@ -2595,7 +2595,7 @@
    "function": "iroha_account_history_query_tool",
    "name": "iroha.accounts.history.query",
    "effect": "read",
-   "description": "Query account movements, newest first (descending block_height, block_index, movement_index). Fields: id, source, type, status, result_ok, direction, account_id, counterparty_account_id, asset_id, asset_definition_id, amount, tx_hash, timestamp_ms, block_height, block_index, movement_index, operation_id, expires_at_ms, finalized_at_ms, requesting_fi_id. Use filter, select, limit, cursor; sort, include_total, aggregate are rejected. Example: {\"path\":{\"account_id\":\"<I105 account id>\"},\"filter\":\"direction = 'incoming'\"}. Page: {items, next_cursor}; pass `next_cursor` as `cursor` until null, even after empty pages.",
+   "description": "Query account movements, newest first (descending block_height, block_index, movement_index). Fields: id, source, type, status, result_ok, direction, account_id, counterparty_account_id, asset_id, asset_definition_id, amount, tx_hash, timestamp_ms, block_height, block_index, movement_index, operation_id, expires_at_ms, finalized_at_ms, requesting_fi_id, nexus_fee_receipt. A matching debit appears only on the first outgoing or self transfer of the charged asset in transaction order. Use filter, select, limit, cursor; sort, include_total, aggregate are rejected. Example: {\"path\":{\"account_id\":\"<I105 account id>\"},\"filter\":\"direction = 'incoming'\"}. Page: {items, next_cursor}; pass `next_cursor` as `cursor` until null, even after empty pages.",
    "method": "POST",
    "path_template": "/v1/accounts/{account_id}/history/query",
    "input_schema": {

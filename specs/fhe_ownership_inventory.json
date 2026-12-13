@@ -12918,6 +12918,11 @@
    "evidence": {"path": "crates/iroha_config/tests/fixtures.rs", "literal": "torii_ram_lfe.toml"}
   },
   {
+   "path": "crates/iroha_core/tests/fixtures/private_settlement_rotated_pool_world.json",
+   "kind": "fixture",
+   "evidence": {"path": "crates/iroha_core/src/state/private_settlement_snapshot_base_replay_tests.rs", "literal": "private_settlement_rotated_pool_world.json"}
+  },
+  {
    "path": "crates/iroha_crypto/src/fhe_bfv/testdata/admission_diagnostics_v1.tsv",
    "kind": "fixture",
    "evidence": {"path": "crates/iroha_crypto/src/fhe_bfv/tests.rs", "literal": "admission_diagnostics_v1.tsv"}
@@ -13360,6 +13365,7 @@
    "files": [
     {"path": "crates/iroha_config/tests/fixtures/minimal_config_snapshot.txt", "patterns": ["ram_lfe"], "test_only": true},
     {"path": "crates/iroha_config/tests/fixtures/torii_ram_lfe.toml", "patterns": ["ram_lfe"], "test_only": true},
+    {"path": "crates/iroha_core/tests/fixtures/private_settlement_rotated_pool_world.json", "patterns": ["fhe", "ram_lfe"], "test_only": true},
     {"path": "crates/iroha_crypto/src/fhe_bfv/testdata/admission_diagnostics_v1.tsv", "patterns": ["bfv", "fhe"], "test_only": true},
     {"path": "crates/iroha_crypto/src/fhe_bfv/testdata/compact_diagnostics_v1.tsv", "patterns": ["bfv", "fhe", "rns"], "test_only": true},
     {"path": "crates/iroha_crypto/src/fhe_bfv/testdata/evidence_diagnostics_v1.tsv", "patterns": ["bfv", "fhe"], "test_only": true},

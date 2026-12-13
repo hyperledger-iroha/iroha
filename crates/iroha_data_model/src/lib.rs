@@ -39,7 +39,7 @@ pub use norito_derive::{
 /// executable batch that atomically interleaves native instructions and deployed-contract calls.
 /// Version 4 requires validation-fee policy and payout-lifecycle proposals to use the canonical
 /// certificate-only Parliament lifecycle and its retained proposal records.
-pub const DATA_MODEL_VERSION: u32 = 4;
+pub const DATA_MODEL_VERSION: u32 = 5;
 #[macro_use]
 mod id_macros;
 pub mod account;

@@ -7,7 +7,7 @@ enabled = true
 # transaction signers even when their new-work generation flags are disabled.
 [sorafs.storage.native_transaction_signers.proof_outcome]
 handle = "software://sorafs/proof-outcome/primary"
-authority = "sorauﾛ1Pb72ﾍzV4oiPXRｸｶhQﾙnﾖRaEHｾnPBAｴHWUqﾙﾇｴﾒﾅQTEYGF"
+authority = "soraQﾌBVxｹtﾄ3db3ｻｳiESPPSﾂｸQNvﾍﾔｿﾕAﾒﾌwNｺﾙヱ4ｳRｻtUHKﾄｸBﾏnpｳｻAzﾖfﾙF25Y28E"
 algorithm = "ed25519"
 public_key_hex = "8ba62848cf767d72e7f7f4b9d2d7ba07fee33760f79abe5597a51520e292a0cb"
 revision = 1
@@ -15,7 +15,7 @@ policy_digest_hex = "91919191919191919191919191919191919191919191919191919191919
 
 [sorafs.storage.native_transaction_signers.repair]
 handle = "software://sorafs/repair/primary"
-authority = "sorauﾛ1PｸCｶrﾑhyﾜｴﾄhｳﾔSqP2GFGﾗヱﾐｹﾇﾏzﾍｵﾐMﾇﾖﾄksJヱRRJXVB"
+authority = "soraQｺ6cﾌn8ﾋjagKｼヱﾄｸEﾒﾍCaｳ4ﾕiX9dﾆhiﾗcﾏn4CxKcnP7ﾋ8ﾚｻ9ｵtｿﾅｸYﾏtK1ｼEDA664"
 algorithm = "ed25519"
 public_key_hex = "d04ab232742bb4ab3a1368bd4615e4e6d0224ab71a016baf8520a332c9778737"
 revision = 1
@@ -23,7 +23,7 @@ policy_digest_hex = "92929292929292929292929292929292929292929292929292929292929
 
 [sorafs.storage.native_transaction_signers.reserve]
 handle = "software://sorafs/reserve/primary"
-authority = "sorauﾛ1NﾛKﾅYRｺYﾇq8MﾇﾜﾏヰSPisヱ81EﾅｾVtﾀuHAtﾄｺ2cWqMLUMDW"
+authority = "soraQｺFﾂﾀPWEｦﾇrﾚｻｹnkrﾕwｿvSﾕﾏAuE8ｲCｹﾉfpKﾎQヱｵｼQｹofｦｸHJNﾁﾛc2ﾅｹtryrPH76M3"
 algorithm = "ed25519"
 public_key_hex = "204040e364c10f2bec9c1fe500a1cd4c247c89d650a01ed7e82caba867877c21"
 revision = 1
@@ -31,7 +31,7 @@ policy_digest_hex = "93939393939393939393939393939393939393939393939393939393939
 
 [sorafs.storage.native_transaction_signers.orderbook]
 handle = "software://sorafs/orderbook/primary"
-authority = "sorauﾛ1P7ﾙqFxBeMXxｼﾗﾂﾋ39Kﾊ1ﾄｽｼHｶjTｻaZﾔヱｻﾌqmNjU6VU9RP"
+authority = "soraQｹﾃﾊmjﾊY3uﾀYm5cｼﾔ1ｴ2ｹヱﾖﾁUｺvヱﾜ9rWbV6ﾉEﾅLhﾁp1ｽR8MﾅｴｱﾊcﾃqWrﾘsﾎB84FA4"
 algorithm = "ed25519"
 public_key_hex = "66cd608b928b88e50e0efeaa33faf1c43cefe07294b0b87e9fe0aba6a3cf7633"
 revision = 1

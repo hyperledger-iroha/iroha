@@ -6,9 +6,9 @@ import java.util.Arrays;
 import java.util.Map;
 import java.util.Objects;
 import org.hyperledger.iroha.android.client.transport.TransportRequest;
-import org.hyperledger.iroha.android.norito.NoritoException;
-import org.hyperledger.iroha.android.norito.SignedTransactionEncoder;
-import org.hyperledger.iroha.android.tx.SignedTransaction;
+import org.hyperledger.iroha.sdk.tx.SignedTransaction;
+import org.hyperledger.iroha.sdk.tx.norito.NoritoException;
+import org.hyperledger.iroha.sdk.tx.norito.SignedTransactionEncoder;
 
 /** Builds Torii HTTP requests for submitting signed transactions. */
 final class ToriiRequestBuilder {

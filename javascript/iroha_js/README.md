@@ -23,7 +23,7 @@ grammar for collections, event streams and the `iroha` CLI
 import { ListQueryError, ToriiClient, ToriiHttpError, field } from "@iroha/iroha-js";
 
 const torii = new ToriiClient("https://torii.example");
-const accountId = "sorauﾛ1PｸCｶrﾑhyﾜｴﾄhｳﾔSqP2GFGﾗヱﾐｹﾇﾏzﾍｵﾐMﾇﾖﾄksJヱRRJXVB";
+const accountId = "soraQｺ6cﾌn8ﾋjagKｼヱﾄｸEﾒﾍCaｳ4ﾕiX9dﾆhiﾗcﾏn4CxKcnP7ﾋ8ﾚｻ9ｵtｿﾅｸYﾏtK1ｼEDA664";
 
 // One page, filtered and sorted (`-field` sorts descending).
 const page = await torii.assetDefinitions.list({
@@ -328,7 +328,7 @@ verified native artifact directory.
 ## Native SoraFS Reference Validation
 
 The repository SoraFS qualification runner pins
-`IROHA_JS_NATIVE_BUILD_PROFILE=release` for its authenticated ABI-33 host
+`IROHA_JS_NATIVE_BUILD_PROFILE=release` for its authenticated ABI-34 host
 artifact. Plain source-checkout builds remain `debug` unless the profile is
 selected explicitly.
 
@@ -862,11 +862,14 @@ Torii quotes fees only for payloads whose authority signs the quote request.
 Admission does not require a quote: each computed charge needs a signed limit
 of the same kind and asset whose maximum is at least the computed amount, and
 only the computed amount is debited.
-`prepareExternalSignerTransactionPayload(client, input, { canonicalAuth })`
-quotes an identical payload authored by the service account, keeps every quoted
-charge kind and asset, multiplies each maximum by `feeLimitMarginBps / 10000`
-(default 2x, rounded up) and builds the wallet-authored payload. The wallet
-account pays the fee and must hold the fee asset.
+`prepareExternalSignerTransactionPayload(client, input, { canonicalAuth, authorityWitness })`
+quotes the wallet draft and scales the quoted maxima by
+`feeLimitMarginBps / 10000` (default 2x, rounded up). Authenticate as the wallet
+with its registered off-chain signing key when applicable. Supply the wallet
+controller in `authorityWitness` using its JSON form
+(`{ kind: "Single", payload: "<key multihash>" }`). Torii requires the witness
+to bind the draft authority and includes its encoded size in the quote. The
+wallet account pays the fee and must hold the fee asset.
 `feePaymentFromQuote(quote, { marginBps })` converts a quote's signed intent
 (authority or sponsor) into the `feePayment` input with the same scaling;
 maxima are rounded up at the quoted decimal scale.
@@ -908,7 +911,9 @@ caller.
 From Node.js 22 or later, `createConnectAppSession` from
 `@iroha/iroha-js/connect-browser` uses the global `WebSocket` and sends the
 token only as `Sec-WebSocket-Protocol: iroha-connect.token.v1.<b64url>`; Torii
-echoes that subprotocol. The SDK verifies wallet approvals against the canonical account controller.
+echoes that subprotocol. A wallet approval carries the approving account's
+`account_public_key`; the SDK requires the account ID to bind that key (a
+single-key account) and verifies the approval signature with it.
 
 Plain Connect frames use Torii’s Norito wire layout. Each byte of the 32-byte
 session ID has its own length prefix. `Open.app_pk` and `Approve.wallet_ct`
@@ -932,7 +937,7 @@ manifest through the Node/N-API client with an HTTPS origin and immutable
 `LocalSigningContext`. Explicit custom fetch implementations are trusted transport
 dependencies and must preserve HTTPS authentication, response URL, and redirect semantics.
 Public archive decoding is inspection-only; copying or re-decoding transport
-bytes loses admission authority. The authenticated ABI33 binding applies
+bytes loses admission authority. The authenticated native binding applies
 the bounded canonical decoder; transaction construction must then call
 `requirePrivacyExact12CapabilityAdmissionV1`, which requires a supported canonical
 implementation under committed resource policy and byte-exact equality with the
@@ -1252,7 +1257,12 @@ console.log(signed.quote.intent, signed.hash.toString("hex"));
 ```
 
 `quoteAndSignTransaction` freezes the exact unsigned payload, account-signs
-`POST /v1/fees/quote`, verifies that the returned intent retained the payer,
+`POST /v1/fees/quote` with the signer's single-key `authority_witness` (the fee
+basis is the payload's canonical frame plus the bare witness bytes the signed
+transaction carries; `ToriiClient.quoteFees` requires `options.authorityWitness`
+in the same JSON form, `{ kind: "Single", payload }` or
+`{ kind: "Multisig", payload: { version, threshold, members } }`), verifies
+that the returned intent retained the payer,
 exact program/revision, and gas bound, and rejects any quote whose components,
 debit decision, or exact sponsor-capacity evidence is inconsistent. This check
 also runs for injected client implementations before the helper replaces only
@@ -1807,26 +1817,26 @@ const usagePlan = {
 };
 
 await torii.createSubscriptionPlan({
-  authority: "sorauﾛ1PｸCｶrﾑhyﾜｴﾄhｳﾔSqP2GFGﾗヱﾐｹﾇﾏzﾍｵﾐMﾇﾖﾄksJヱRRJXVB",
+  authority: "soraQｺ6cﾌn8ﾋjagKｼヱﾄｸEﾒﾍCaｳ4ﾕiX9dﾆhiﾗcﾏn4CxKcnP7ﾋ8ﾚｻ9ｵtｿﾅｸYﾏtK1ｼEDA664",
   plan_id: "aws_compute#commerce",
   plan: usagePlan,
 });
 
 await torii.createSubscription({
-  authority: "sorauﾛ1Ni1A1mYｲzｳﾚﾊGﾆｲgｵ4ﾜｾﾒﾔzｺﾍz6ﾀFoVDﾇXzｹCkﾙ4CQVXL",
+  authority: "soraQｹｿfﾄﾓｼﾈDｸEﾕoｱｹｲｳyfｸﾘrAnb2ﾙﾍyA4ｺYwﾔﾅDRﾕqﾓｺmjNWｾGﾒJpaﾑﾌｴｻuVｷ9J8F8U",
   private_key: "subscriber-private-key-hex",
   subscription_id: "sub-001",
   plan_id: "aws_compute#commerce",
 });
 
 await torii.recordSubscriptionUsage("sub-001", {
-  authority: "sorauﾛ1PｸCｶrﾑhyﾜｴﾄhｳﾔSqP2GFGﾗヱﾐｹﾇﾏzﾍｵﾐMﾇﾖﾄksJヱRRJXVB",
+  authority: "soraQｺ6cﾌn8ﾋjagKｼヱﾄｸEﾒﾍCaｳ4ﾕiX9dﾆhiﾗcﾏn4CxKcnP7ﾋ8ﾚｻ9ｵtｿﾅｸYﾏtK1ｼEDA664",
   unit_key: "compute_ms",
   delta: "3600000",
 });
 
 await torii.chargeSubscriptionNow("sub-001", {
-  authority: "sorauﾛ1PｸCｶrﾑhyﾜｴﾄhｳﾔSqP2GFGﾗヱﾐｹﾇﾏzﾍｵﾐMﾇﾖﾄksJヱRRJXVB",
+  authority: "soraQｺ6cﾌn8ﾋjagKｼヱﾄｸEﾒﾍCaｳ4ﾕiX9dﾆhiﾗcﾏn4CxKcnP7ﾋ8ﾚｻ9ｵtｿﾅｸYﾏtK1ｼEDA664",
   private_key: "provider-private-key-hex",
 });
 ```
@@ -1836,11 +1846,12 @@ await torii.chargeSubscriptionNow("sub-001", {
 ```js
 import { MultisigSpecBuilder, buildProposeMultisigInstruction } from "@iroha/iroha-js";
 
+// Members are keys (`PublicKey` multihash text such as "ed0120…"), not account ids.
 const spec = new MultisigSpecBuilder()
-  .setQuorum(3)
+  .setThreshold(3)
   .setTransactionTtlMs(86_400_000)
-  .addSignatory("sorauﾛ1PｸCｶrﾑhyﾜｴﾄhｳﾔSqP2GFGﾗヱﾐｹﾇﾏzﾍｵﾐMﾇﾖﾄksJヱRRJXVB", 2)
-  .addSignatory("sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV", 1)
+  .addMember(alicePublicKey, 2)
+  .addMember(bobPublicKey, 1)
   .build();
 
 // Preview the effective TTL (clamped to the policy cap) and expiry time
@@ -1850,20 +1861,21 @@ console.log(preview.effectiveTtlMs, preview.expiresAtMs, preview.wasCapped);
 // Build a multisig proposal while enforcing the policy TTL cap client-side
 const propose = buildProposeMultisigInstruction({
   proposalNonce: retainedProposalNonce, // generated once and durably retained before this request
-  accountId: "sorauﾛ1Ni1A1mYｲzｳﾚﾊGﾆｲgｵ4ﾜｾﾒﾔzｺﾍz6ﾀFoVDﾇXzｹCkﾙ4CQVXL",
+  accountId: "soraQｹｿfﾄﾓｼﾈDｸEﾕoｱｹｲｳyfｸﾘrAnb2ﾙﾍyA4ｺYwﾔﾅDRﾕqﾓｺmjNWｾGﾒJpaﾑﾌｴｻuVｷ9J8F8U",
   spec,
   instructions: [{ Log: { Level: "INFO", message: "hello" } }],
   transactionTtlMs: 45_000, // throws if above spec.transaction_ttl_ms
 });
 
-// Register the multisig controller with an explicit (non-derived) account id
+// Register the multisig account the policy commits to; any authority may pay for it
+const multisigAccountId = spec.accountAddress().toI105(); // the policy's commitment
 const register = buildRegisterMultisigTransaction({
   networkId,
   feePayment,
-  authority: "sorauﾛ1PｸCｶrﾑhyﾜｴﾄhｳﾔSqP2GFGﾗヱﾐｹﾇﾏzﾍｵﾐMﾇﾖﾄksJヱRRJXVB",
-  accountId: "sorauﾛ1Ni1A1mYｲzｳﾚﾊGﾆｲgｵ4ﾜｾﾒﾔzｺﾍz6ﾀFoVDﾇXzｹCkﾙ4CQVXL",
+  authority: "soraQｺ6cﾌn8ﾋjagKｼヱﾄｸEﾒﾍCaｳ4ﾕiX9dﾆhiﾗcﾏn4CxKcnP7ﾋ8ﾚｻ9ｵtｿﾅｸYﾏtK1ｼEDA664",
+  accountId: multisigAccountId, // any other account is refused
   spec,
-  privateKey: generateKeyPair({ algorithm: "ed25519" }).privateKey, // controller key is NOT used for signing
+  privateKey: authorityPrivateKey,
 });
 ```
 
@@ -1872,9 +1884,14 @@ const register = buildRegisterMultisigTransaction({
 surface the same error Torii would return. Use `previewProposalExpiry` when you
 only need a non-throwing preview for relayer TTL hints.
 
-> Multisig controllers must never use derived keys. Supply an explicit account id in the
-> signatory domain (random keys are fine; private halves should be discarded). Nodes will reject
-> derived multisig ids at admission.
+> A multisig account's id is its policy's commitment and the policy is its controller
+> (`specs/account_id_commitment.md` section 7.3): `spec.toPayload()` is
+> `{ policy: { version: 1, threshold, members: [{ public_key, weight }] }, transaction_ttl_ms }`
+> with members in the policy's canonical order (algorithm name, then key bytes), and
+> `spec.accountAddress()` is the account the policy commits to; the builder and the executor
+> refuse any other `accountId`. Registration reveals the
+> policy as the account's controller; `buildRegisterAccountInstruction` sends
+> `controller: null` (a single-key account's key is recorded when it first signs).
 
 ## ExecuteTrigger and multisig helper builders
 
@@ -1890,7 +1907,7 @@ const args = buildMultisigTriggerArgs("lifecycle", {
   action: "create",
   requestId: "mr1",
   fiId: "banka",
-  toAccountId: "sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV",
+  toAccountId: "soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ",
   amountI64: 10,
   createdAtMs: Date.now(),
   expiresAtMs: Date.now() + 60_000,
@@ -1902,11 +1919,11 @@ const directNorito = buildExecuteTriggerNorito("staged_mint_request_hbl", args);
 // Wrap the same trigger call into a multisig proposal instruction.
 const proposalInstruction = buildProposeMultisigExecuteTriggerInstruction({
   proposalNonce: retainedProposalNonce, // generated once and durably retained before this request
-  accountId: "sorauﾛ1Ni1A1mYｲzｳﾚﾊGﾆｲgｵ4ﾜｾﾒﾔzｺﾍz6ﾀFoVDﾇXzｹCkﾙ4CQVXL",
+  accountId: "soraQｹｿfﾄﾓｼﾈDｸEﾕoｱｹｲｳyfｸﾘrAnb2ﾙﾍyA4ｺYwﾔﾅDRﾕqﾓｺmjNWｾGﾒJpaﾑﾌｴｻuVｷ9J8F8U",
   trigger: "staged_mint_request_hbl",
   args,
   spec,
-  signerAccountId: "sorauﾛ1PｸCｶrﾑhyﾜｴﾄhｳﾔSqP2GFGﾗヱﾐｹﾇﾏzﾍｵﾐMﾇﾖﾄksJヱRRJXVB",
+  signerAccountId: "soraQｺ6cﾌn8ﾋjagKｼヱﾄｸEﾒﾍCaｳ4ﾕiX9dﾆhiﾗcﾏn4CxKcnP7ﾋ8ﾚｻ9ｵtｿﾅｸYﾏtK1ｼEDA664",
   strictSignerCheck: true,
   transactionTtlMs: 45_000,
 });
@@ -1915,7 +1932,7 @@ const proposalInstruction = buildProposeMultisigExecuteTriggerInstruction({
 const request = buildMultisigContractCallProposeRequest({
   proposalNonce: retainedProposalNonce, // generated once and durably retained before this request
   multisigAccountAlias: "mintops@banka",
-  signerAccountId: "sorauﾛ1PｸCｶrﾑhyﾜｴﾄhｳﾔSqP2GFGﾗヱﾐｹﾇﾏzﾍｵﾐMﾇﾖﾄksJヱRRJXVB",
+  signerAccountId: "soraQｺ6cﾌn8ﾋjagKｼヱﾄｸEﾒﾍCaｳ4ﾕiX9dﾆhiﾗcﾏn4CxKcnP7ﾋ8ﾚｻ9ｵtｿﾅｸYﾏtK1ｼEDA664",
   contractAddress: "irohac1qyqqqqqqqqqqqq95fes93ygegsv5enq9mqsz6x4lv4vp9gg4yxgjw",
   entrypoint: "execute",
   trigger: "staged_mint_request_hbl",
@@ -1926,7 +1943,8 @@ const request = buildMultisigContractCallProposeRequest({
 ```
 
 Use `isMultisigSignerAuthorized(spec, signerAccountId)` when you only need the
-membership check without building a payload, and `buildExecuteTriggerInstruction(...)`
+membership check without building a payload (the signer is a member when the single-key
+account of one member key is that signer), and `buildExecuteTriggerInstruction(...)`
 when you want the JSON form before Norito encoding.
 
 ```js
@@ -1971,9 +1989,9 @@ import {
 
 const { publicKey, privateKey } = generateKeyPair({ algorithm: "ed25519" });
 const authorityInput =
-  "sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV";
+  "soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ";
 const newAccountIdInput =
-  "sorauﾛ1PﾜKNﾗ7ｼｺa2WｸｼﾒﾐQﾎbｺﾄocﾆﾁヰJaｱbg6sｾgｲﾖPfX7WAWRY";
+  "soraQﾌ2aGｿHEﾍHﾒﾀｵ3QxUFﾐEkｹVmbb5ﾎﾆﾜﾎｦﾜaｵaﾁヰヰﾃ7ﾕh8ﾁﾘﾂﾗorrCｻCﾓﾍｿﾖxCHL9G4";
 const authority = normalizeAccountId(authorityInput);
 const newAccountId = normalizeAccountId(newAccountIdInput);
 const roseAssetId = normalizeAssetId("<base58-asset-definition-id>");
@@ -2126,7 +2144,7 @@ for await (const lot of torii.explorerRwas.iterate({
   console.log(`${lot.id} => ${lot.quantity}`);
 }
 
-for await (const holding of torii.accountAssets("sorauﾛ1PｸCｶrﾑhyﾜｴﾄhｳﾔSqP2GFGﾗヱﾐｹﾇﾏzﾍｵﾐMﾇﾖﾄksJヱRRJXVB").iterate({
+for await (const holding of torii.accountAssets("soraQｺ6cﾌn8ﾋjagKｼヱﾄｸEﾒﾍCaｳ4ﾕiX9dﾆhiﾗcﾏn4CxKcnP7ﾋ8ﾚｻ9ｵtｿﾅｸYﾏtK1ｼEDA664").iterate({
   filter: field("quantity").gte(1),
   sort: "-quantity",
   limit: 2,
@@ -2192,17 +2210,17 @@ const registerDomain = noritoEncodeInstruction(
   buildRegisterDomainInstruction({ domainId: "wonderland" }), networkPrefix,
 );
 const registerAccount = buildRegisterAccountInstruction({
-  accountId: "sorauﾛ1PｸCｶrﾑhyﾜｴﾄhｳﾔSqP2GFGﾗヱﾐｹﾇﾏzﾍｵﾐMﾇﾖﾄksJヱRRJXVB",
+  accountId: "soraQｺ6cﾌn8ﾋjagKｼヱﾄｸEﾒﾍCaｳ4ﾕiX9dﾆhiﾗcﾏn4CxKcnP7ﾋ8ﾚｻ9ｵtｿﾅｸYﾏtK1ｼEDA664",
 });
 const transfer = buildTransferAssetInstruction({
   sourceAssetHoldingId: "<base58-asset-definition-id>#<i105-account-id>",
-  destinationAccountId: "sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV",
+  destinationAccountId: "soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ",
   quantity: "5",
 });
 
 const transferTx = buildTransaction({
   networkId,
-  authority: "sorauﾛ1PｸCｶrﾑhyﾜｴﾄhｳﾔSqP2GFGﾗヱﾐｹﾇﾏzﾍｵﾐMﾇﾖﾄksJヱRRJXVB",
+  authority: "soraQｺ6cﾌn8ﾋjagKｼヱﾄｸEﾒﾍCaｳ4ﾕiX9dﾆhiﾗcﾏn4CxKcnP7ﾋ8ﾚｻ9ｵtｿﾅｸYﾏtK1ｼEDA664",
   instructions: [transfer],
   feePayment,
   privateKey,
@@ -3398,7 +3416,7 @@ const uaidLiteral = "uaid:0f4d86b20839a8ddbe8a1a3d21cf1c502d49f3f79f0fa1cd88d5f2
 
 const portfolio = await torii.getUaidPortfolio(uaidLiteral);
 // Optionally filter positions by a specific asset-holding id.
-// const portfolio = await torii.getUaidPortfolio(uaidLiteral, { assetId: "62Fk4FPcMuLvW5QjDGNF2a4jAmjM#sorauﾛ1PaQｽGh1ｴ6pAﾜnqｸfJuｿMﾑVqﾏvQﾐﾚｼｾﾋaﾈｳﾊc1ｺﾊ1GGM2D" });
+// const portfolio = await torii.getUaidPortfolio(uaidLiteral, { assetId: "62Fk4FPcMuLvW5QjDGNF2a4jAmjM#soraQﾌbﾏUｴﾙNﾆcNｶ3a4ヱ7ｺuｳMpRﾃBﾑﾈｼｻGxｵﾄEG9pXi7ﾂﾓｱｸUUﾙJﾛKyFﾛヰjWKNﾋ8N74X8" });
 for (const ds of portfolio.dataspaces) {
   console.log(`dataspace ${ds.dataspace_alias ?? ds.dataspace_id} accounts=${ds.accounts.length}`);
   ds.accounts.forEach((account) => {
@@ -3496,7 +3514,7 @@ import { promises as fs } from "node:fs";
 import { LocalSigningContext, NetworkId, ToriiClient } from "@iroha/iroha-js";
 import { contractPayloadDigestHex } from "@iroha/iroha-js/contract-payload";
 
-const authority = "sorauﾛ1PｸCｶrﾑhyﾜｴﾄhｳﾔSqP2GFGﾗヱﾐｹﾇﾏzﾍｵﾐMﾇﾖﾄksJヱRRJXVB";
+const authority = "soraQｺ6cﾌn8ﾋjagKｼヱﾄｸEﾒﾍCaｳ4ﾕiX9dﾆhiﾗcﾏn4CxKcnP7ﾋ8ﾚｻ9ｵtｿﾅｸYﾏtK1ｼEDA664";
 const canonicalAuth = { accountId: authority, privateKey: runtimePrivateKey };
 const torii = new ToriiClient(toriiUrl, {
   localSigningContext: new LocalSigningContext(NetworkId.parse(exactNetworkId), networkPrefix),
@@ -3636,7 +3654,7 @@ relays.items.forEach((relay) => {
   console.log(`${relay.relay_id} (${relay.domain}) status=${relay.status ?? "unknown"}`);
 });
 
-const detail = await torii.getKaigiRelay(relays.items[0]?.relay_id ?? "sorauﾛ1NﾗhBUd2BﾂｦﾄiﾔﾆﾂﾇKSﾃaﾘﾒﾓQﾗrﾒoﾘﾅnｳﾘbQｳQJﾆLJ5HSE");
+const detail = await torii.getKaigiRelay(relays.items[0]?.relay_id ?? "soraQﾌﾛﾇ5ﾊ1r8LﾋNyZﾎtヰEﾈﾀﾜヰﾍﾚﾜｹｸ3kDNBﾏﾊ3wﾘﾘpﾄﾈﾆBAﾜEbtﾔﾐDTﾗpnｳ3ｴDSWJ6B3");
 if (detail?.metrics) {
   console.log(`${detail.metrics.domain} registrations=${detail.metrics.registrations_total}`);
 }
@@ -4022,7 +4040,10 @@ authoritative. Bytecode helpers accept `Buffer`, typed arrays, or base64 strings
 `buildRemoveSmartContractBytesInstruction/Transaction` rejects empty reason strings.
 
 Use `deploySmartContractBrowser` for the alias-first upload, manifest, and binding
-workflow. Its authenticated deployment state supplies the dataspace ID.
+workflow. Its authenticated deployment state supplies the dataspace ID. Pass the
+authority's Ed25519 key as `signerPublicKey`: before any callback the deployment
+refuses a key whose account is not the authority, and every transaction
+signature, the manifest signature and its provenance signer use that key.
 `getContractManifest` and `getContractCodeBytes` take that explicit artifact ID
 and canonical account authentication, and verify the returned network and scope.
 Byte reads also verify the artifact hash. Standalone manifest registration uses
@@ -4120,7 +4141,7 @@ proofs while that relation remains incomplete.
 Validation-fee authority is ledger-native. Applications obtain bounded policy
 proof pages with `ToriiClient.getValidationFeeCurrentPolicyProofPage`, anchored
 to an immutable exact `NetworkId`/policy-chain binding and a durable checkpoint.
-The ABI 33 native bridge verifies the Norito proof against the complete
+The ABI 34 native bridge verifies the Norito proof against the complete
 independently selected native checkpoint and returns the policy projection together
 with its promoted canonical checkpoint bytes. A checkpoint is exactly
 `{ checkpointNorito: bytes }`; a height/context pair cannot replace it. Persist every
@@ -4255,7 +4276,7 @@ const proposalTx = buildProposeDeployContractTransaction({
   privateKey,
 });
 
-const zkOwner = "sorauﾛ1Ni1A1mYｲzｳﾚﾊGﾆｲgｵ4ﾜｾﾒﾔzｺﾍz6ﾀFoVDﾇXzｹCkﾙ4CQVXL"; // canonical I105 account id for ZK public inputs
+const zkOwner = "soraQｹｿfﾄﾓｼﾈDｸEﾕoｱｹｲｳyfｸﾘrAnb2ﾙﾍyA4ｺYwﾔﾅDRﾕqﾓｺmjNWｾGﾒJpaﾑﾌｴｻuVｷ9J8F8U"; // canonical I105 account id for ZK public inputs
 
 const zkBallotTx = buildCastZkBallotTransaction({
   networkId,
@@ -4433,7 +4454,7 @@ const detail = await torii.getVerifyingKey("halo2/ipa", "vk_main");
 console.log(detail.record.status); // "Active"
 
 const draft = await torii.registerVerifyingKey({
-  authority: "sorauﾛ1PｸCｶrﾑhyﾜｴﾄhｳﾔSqP2GFGﾗヱﾐｹﾇﾏzﾍｵﾐMﾇﾖﾄksJヱRRJXVB",
+  authority: "soraQｺ6cﾌn8ﾋjagKｼヱﾄｸEﾒﾍCaｳ4ﾕiX9dﾆhiﾗcﾏn4CxKcnP7ﾋ8ﾚｻ9ｵtｿﾅｸYﾏtK1ｼEDA664",
   backend: "halo2/ipa",
   name: "vk_main",
   version: 1,
@@ -5162,7 +5183,7 @@ const named = Filter.parse("metadata.`display-name` is not null");
 // Grouped metrics (POST only): items are aggregate rows. Torii executes the query
 // once over the caller-visible global state, so supported totals and aggregates
 // count visible rows exactly once across dataspace routes.
-const supply = await torii.accountAssets("sorauﾛ1PｸCｶrﾑhyﾜｴﾄhｳﾔSqP2GFGﾗヱﾐｹﾇﾏzﾍｵﾐMﾇﾖﾄksJヱRRJXVB").list({
+const supply = await torii.accountAssets("soraQｺ6cﾌn8ﾋjagKｼヱﾄｸEﾒﾍCaｳ4ﾕiX9dﾆhiﾗcﾏn4CxKcnP7ﾋ8ﾚｻ9ｵtｿﾅｸYﾏtK1ｼEDA664").list({
   filter: "quantity > 0",
   aggregate: {
     groupBy: ["asset"],
@@ -5182,6 +5203,12 @@ Literals follow the Torii text rules: integers that fit `u64`/`i64` are numbers
 such as `"10.5"` or `KotodamaQuantity` values. Fractional JavaScript numbers
 are rejected because they are not exact; object and array literals are allowed
 only for `metadata.*` fields and travel in the JSON form.
+
+Complete `accounts` and `explorerAccounts` rows, browser `getAccount` and
+`getExplorerAccount` carry the account's `controller`: `{"status":"recorded",
+"record":<AccountController>}`, `{"status":"absent"}` or
+`{"status":"too_large"}` (read the record with `FindAccountController`). A
+missing controller or any other status is refused.
 
 `subscriptionPlans` and `subscriptions` are collections of flat rows keyed by
 `id`. `uaidManifests(uaid)` and `accountPermissions(accountId)` use the same
@@ -5203,7 +5230,7 @@ element matches, `!=` and `not in` rows where none does; they cannot be sorted
 or range-compared.
 
 ```js
-for await (const tx of torii.accountTransactions("sorauﾛ1PｸCｶrﾑhyﾜｴﾄhｳﾔSqP2GFGﾗヱﾐｹﾇﾏzﾍｵﾐMﾇﾖﾄksJヱRRJXVB").iterate({
+for await (const tx of torii.accountTransactions("soraQｺ6cﾌn8ﾋjagKｼヱﾄｸEﾒﾍCaｳ4ﾕiX9dﾆhiﾗcﾏn4CxKcnP7ﾋ8ﾚｻ9ｵtｿﾅｸYﾏtK1ｼEDA664").iterate({
   filter: field("asset_definition_ids").eq(assetDefinitionId),
   limit: 100,
 })) {
@@ -5235,10 +5262,10 @@ for example `"1"` is valid while `" 1"`, `"01"`, `"+1"`, and `"1.0"` are not.
 Account permissions use the shared collection cursor:
 
 ```js
-const perms = await torii.accountPermissions("sorauﾛ1PｸCｶrﾑhyﾜｴﾄhｳﾔSqP2GFGﾗヱﾐｹﾇﾏzﾍｵﾐMﾇﾖﾄksJヱRRJXVB").list({ limit: 5 });
+const perms = await torii.accountPermissions("soraQｺ6cﾌn8ﾋjagKｼヱﾄｸEﾒﾍCaｳ4ﾕiX9dﾆhiﾗcﾏn4CxKcnP7ﾋ8ﾚｻ9ｵtｿﾅｸYﾏtK1ｼEDA664").list({ limit: 5 });
 console.log("effective permissions", perms.items.map((item) => item.name));
 // The endpoint includes both direct grants and grants inherited from assigned roles.
-for await (const perm of torii.accountPermissions("sorauﾛ1PｸCｶrﾑhyﾜｴﾄhｳﾔSqP2GFGﾗヱﾐｹﾇﾏzﾍｵﾐMﾇﾖﾄksJヱRRJXVB").iterate({ limit: 2 })) {
+for await (const perm of torii.accountPermissions("soraQｺ6cﾌn8ﾋjagKｼヱﾄｸEﾒﾍCaｳ4ﾕiX9dﾆhiﾗcﾏn4CxKcnP7ﾋ8ﾚｻ9ｵtｿﾅｸYﾏtK1ｼEDA664").iterate({ limit: 2 })) {
   console.log("paged permission", perm.name);
 }
 ```
@@ -5268,13 +5295,16 @@ Explorer health call is never signed by this context. Incomplete contexts,
 caller-precomputed canonical headers, and redirects are rejected.
 Browser I105 authentication uses `inspectAccountIdentity(accountId)` on an
 unsigned `ToriiBrowserClient` bound to its exact HTTPS URL and `NetworkId`.
-`POST /v1/accounts/inspect` runs the native Rust codec on the supplied identity,
-without consulting ledger accounts or granting read permissions. The SDK retains
-an opaque in-memory identity containing the native controller and ASCII header
-bytes. Pass the client's inspector as `createConnectAppSession`'s
+`POST /v1/accounts/inspect` runs the native Rust codec on the supplied identity
+and reports the ID's bytes (`account_id_hex`), its `kind`, `curve_id` and
+`algorithm`, and the account's recorded `controller` (`{"status":"recorded",
+"record":...}`, `{"status":"absent"}` or `{"status":"too_large"}`; any other
+status is refused). It grants no read permissions. The ID carries no key, so the
+SDK retains an opaque in-memory identity containing the ID bytes for the account
+header, never a key. Pass the client's inspector as `createConnectAppSession`'s
 `inspectAccountIdentity` callback, and retain the returned `nativeIdentity` in
-the canonical request auth context. Connect verifies wallet approval and every
-raw signature against that exact inspected Ed25519 key. Generic
+the canonical request auth context. Connect requires the wallet's approval key to
+bind that exact inspected ID before it verifies the approval signature. Generic
 `buildCanonicalJsonRequest` callers also pass the same `baseUrl`. Inspection
 failures stop the connection; browser code never substitutes its own I105 codec.
 Native `AccountAddress` APIs and native-runtime signing retain Rust admission.
@@ -5337,7 +5367,7 @@ if (explorerMetrics) {
   console.log("explorer metrics disabled on this node");
 }
 
-const qr = await torii.getExplorerAccountQr("sorauﾛ1PｸCｶrﾑhyﾜｴﾄhｳﾔSqP2GFGﾗヱﾐｹﾇﾏzﾍｵﾐMﾇﾖﾄksJヱRRJXVB");
+const qr = await torii.getExplorerAccountQr("soraQｺ6cﾌn8ﾋjagKｼヱﾄｸEﾒﾍCaｳ4ﾕiX9dﾆhiﾗcﾏn4CxKcnP7ﾋ8ﾚｻ9ｵtｿﾅｸYﾏtK1ｼEDA664");
 console.log(qr.literal); // i105 literal embedded in the QR SVG
 console.log(qr.svg); // inline SVG (192x192) ready to drop into your UI
 
@@ -5362,7 +5392,7 @@ for (const entry of recentBlocks.items) {
 
 // Collections follow next_cursor for you; see "Collection queries".
 const holdings = [];
-for await (const holding of torii.accountAssets("sorauﾛ1PｸCｶrﾑhyﾜｴﾄhｳﾔSqP2GFGﾗヱﾐｹﾇﾏzﾍｵﾐMﾇﾖﾄksJヱRRJXVB").iterate({
+for await (const holding of torii.accountAssets("soraQｺ6cﾌn8ﾋjagKｼヱﾄｸEﾒﾍCaｳ4ﾕiX9dﾆhiﾗcﾏn4CxKcnP7ﾋ8ﾚｻ9ｵtｿﾅｸYﾏtK1ｼEDA664").iterate({
   sort: "-quantity",
   limit: 2,
 })) {
@@ -5373,7 +5403,7 @@ console.log("largest holdings", holdings);
 
 const ownedNfts = [];
 for await (const nft of torii.explorerNfts.iterate({
-  filter: field("owned_by").eq("sorauﾛ1PｸCｶrﾑhyﾜｴﾄhｳﾔSqP2GFGﾗヱﾐｹﾇﾏzﾍｵﾐMﾇﾖﾄksJヱRRJXVB").and(field("domain").eq("wonderland")),
+  filter: field("owned_by").eq("soraQｺ6cﾌn8ﾋjagKｼヱﾄｸEﾒﾍCaｳ4ﾕiX9dﾆhiﾗcﾏn4CxKcnP7ﾋ8ﾚｻ9ｵtｿﾅｸYﾏtK1ｼEDA664").and(field("domain").eq("wonderland")),
   limit: 10,
 })) {
   ownedNfts.push(nft.id);
@@ -5463,7 +5493,7 @@ const ballot = await torii.governanceSubmitPlainBallot({
 }, { canonicalAuth: governanceCanonicalAuth, signal: writeController.signal });
 console.log("ballot draft instructions", ballot.tx_instructions.length);
 
-const zkOwner = "sorauﾛ1Ni1A1mYｲzｳﾚﾊGﾆｲgｵ4ﾜｾﾒﾔzｺﾍz6ﾀFoVDﾇXzｹCkﾙ4CQVXL"; // canonical I105 account id for ZK public inputs
+const zkOwner = "soraQｹｿfﾄﾓｼﾈDｸEﾕoｱｹｲｳyfｸﾘrAnb2ﾙﾍyA4ｺYwﾔﾅDRﾕqﾓｺmjNWｾGﾒJpaﾑﾌｴｻuVｷ9J8F8U"; // canonical I105 account id for ZK public inputs
 await torii.governanceSubmitZkBallotV1({
   authority,
   networkId,

@@ -562,7 +562,7 @@ mod tests {
         let abi = hex::encode(ivm::syscalls::compute_abi_hash(ivm::SyscallPolicy::AbiV1));
         assert_eq!(
             abi,
-            "7531b45dd9d79aabc3a0f64ab30a053af847dfe248078cff839ab2e14e3261a7"
+            "9efc1799b241b87b11ae2a8670a13ae62ae56fefb47efdb3dd51c1c553963623"
         );
         println!(
             "Ironwood wire_schema_hash={} ivm_abi={abi}",

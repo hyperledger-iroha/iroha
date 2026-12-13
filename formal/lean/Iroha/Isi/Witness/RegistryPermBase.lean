@@ -21,7 +21,7 @@ deriving instance Inhabited for Tables
 def bob : AccountId := ⟨2⟩
 
 def feeCodec : Fee.Codec :=
-  ⟨fun _ => none, fun _ => none, fun _ => none, fun _ => none,
+  ⟨fun _ => none, fun _ => none, fun _ => none,
    ⟨fun _ _ => default, fun _ => default, fun _ _ _ => default, fun _ _ => default,
     fun _ _ => default, fun _ _ _ _ => default, fun _ _ _ _ => default,
     fun _ _ _ _ _ _ _ => default⟩,

@@ -5,24 +5,16 @@ import java.util.Objects;
 import org.hyperledger.iroha.android.crypto.IrohaHash;
 import org.hyperledger.iroha.android.norito.NoritoException;
 import org.hyperledger.iroha.android.norito.NoritoJavaCodecAdapter;
-import org.hyperledger.iroha.android.norito.SignedTransactionEncoder;
 
-/** Canonical hashing helpers for signed transactions. */
+/**
+ * Iroha's external transaction identity of one exact unsigned {@code TransactionPayload}.
+ *
+ * <p>Hashing a signed transaction is the canonical Kotlin owner's: {@link
+ * org.hyperledger.iroha.sdk.tx.SignedTransactionHasher}.
+ */
 public final class SignedTransactionHasher {
 
   private SignedTransactionHasher() {}
-
-  /** Computes the canonical BLAKE2b-256 hash bytes for the given signed transaction. */
-  public static byte[] hash(final SignedTransaction transaction) {
-    Objects.requireNonNull(transaction, "transaction");
-    final byte[] canonicalBytes = canonicalBytes(transaction);
-    return IrohaHash.prehash(canonicalBytes);
-  }
-
-  /** Computes the canonical BLAKE2b-256 hash as a lowercase hex string. */
-  public static String hashHex(final SignedTransaction transaction) {
-    return toHex(hash(transaction));
-  }
 
   /**
    * Computes Iroha's canonical external transaction identity from one exact unsigned
@@ -55,61 +47,6 @@ public final class SignedTransactionHasher {
   public static String hashCanonicalTransactionPayloadHex(
       final byte[] canonicalTransactionPayload) {
     return toHex(hashCanonicalTransactionPayload(canonicalTransactionPayload));
-  }
-
-  /**
-   * Computes the canonical hash for exact canonical bare {@code SignedTransaction} bytes.
-   *
-   * <p>The input must not include the version byte or an entrypoint wrapper. It is decoded and
-   * re-encoded before hashing so truncated, non-canonical, versioned, and double-wrapped inputs
-   * fail closed.
-   */
-  public static byte[] hashCanonicalBytes(final byte[] canonicalBareSignedTransaction) {
-    return IrohaHash.prehash(canonicalBytesFromBare(canonicalBareSignedTransaction));
-  }
-
-  /** Computes the canonical hash hex for exact canonical bare signed transaction bytes. */
-  public static String hashCanonicalHex(final byte[] canonicalBareSignedTransaction) {
-    return toHex(hashCanonicalBytes(canonicalBareSignedTransaction));
-  }
-
-  /**
-   * Validates and wraps exact canonical bare {@code SignedTransaction} bytes as
-   * {@code TransactionEntrypoint::External}.
-   */
-  public static byte[] canonicalBytesFromBare(final byte[] canonicalBareSignedTransaction) {
-    Objects.requireNonNull(canonicalBareSignedTransaction, "canonicalBareSignedTransaction");
-    final byte[] snapshot = Arrays.copyOf(
-        canonicalBareSignedTransaction, canonicalBareSignedTransaction.length);
-    try {
-      final SignedTransaction decoded = SignedTransactionEncoder.decode(snapshot);
-      final byte[] reencoded = SignedTransactionEncoder.encode(decoded);
-      if (!Arrays.equals(snapshot, reencoded)) {
-        throw new IllegalArgumentException(
-            "signed transaction bytes are not the exact canonical bare encoding");
-      }
-      return wrapExternalEntrypoint(decoded.encodedPayload());
-    } catch (NoritoException ex) {
-      throw new IllegalArgumentException(
-          "signed transaction bytes are not a valid canonical bare encoding", ex);
-    }
-  }
-
-  /**
-   * Returns the canonical Norito bytes for the signed transaction.
-   *
-   * <p>Iroha hashes the {@code TransactionEntrypoint::External} discriminant and the signed
-   * transaction payload, excluding the authorization proof. The encoding is:
-   * {@code u32_LE(0) + COMPACT_LEN(payload.length) + payload}.
-   */
-  public static byte[] canonicalBytes(final SignedTransaction transaction) {
-    try {
-      // Encoding validates the exact signed-transaction wire shape and the nested payload.
-      SignedTransactionEncoder.encode(transaction);
-      return wrapExternalEntrypoint(transaction.encodedPayload());
-    } catch (NoritoException | IllegalArgumentException ex) {
-      throw new IllegalStateException("Failed to encode signed transaction", ex);
-    }
   }
 
   private static byte[] wrapExternalEntrypoint(final byte[] canonicalTransactionPayload) {

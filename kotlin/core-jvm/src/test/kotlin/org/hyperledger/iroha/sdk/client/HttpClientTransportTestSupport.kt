@@ -14,7 +14,7 @@ internal fun applicationAuth(
         accountId,
         RequestSigner.ed25519(applicationKeyPair.private),
         1_700_000_000_123L,
-        "application-post-auth",
+        "application-post-auth", TestEd25519Keys.rawPublicKey(applicationKeyPair.public),
     )
 
 internal fun noncanonicalStandardBase64PadBitAlias(encoded: String): String {

@@ -6,9 +6,11 @@ mod native_attestation_capture {
         provider_attestation_journal::{
             MusubiProviderAttestationClaimOwnerV1, MusubiProviderAttestationSignerErrorV1,
             MusubiProviderAttestationSignerQualificationV1, MusubiProviderAttestationSignerV1,
-            musubi_provider_attestation_controller_policy_digest_v1,
         },
-        provider_attestation_native::NativeMusubiProviderAttestationCustodyV1,
+        provider_attestation_native::{
+            NativeMusubiProviderAttestationCustodyV1,
+            native_provider_attestation_approval_policy_digest_v1,
+        },
     };
 
     struct ComponentSigner {
@@ -39,14 +41,14 @@ mod native_attestation_capture {
             MusubiProviderAttestationSignerQualificationV1,
             MusubiProviderAttestationSignerErrorV1,
         > {
-            let controller = musubi_provider_attestation_controller_policy_digest_v1(&self.account)
-                .map_err(|_| MusubiProviderAttestationSignerErrorV1::Rejected)?;
+            let adapter_policy =
+                native_provider_attestation_approval_policy_digest_v1(&self.account)
+                    .map_err(|_| MusubiProviderAttestationSignerErrorV1::Rejected)?;
             Ok(MusubiProviderAttestationSignerQualificationV1::new(
                 1,
-                controller,
+                adapter_policy,
                 self.signer_policy(),
                 self.account.clone(),
-                controller,
             ))
         }
         fn signer_policy(&self) -> ProviderIngestCompletionSignerPolicyV1 {
@@ -80,13 +82,14 @@ mod native_attestation_capture {
                 let signature =
                     SignatureOf::try_from_hash(self.key.private_key(), payload.signing_hash())
                         .map_err(|_| MusubiProviderAttestationSignerErrorV1::Rejected)?;
-                Ok(MusubiProviderBundleVerificationAttestationV1 {
-                    payload,
-                    approvals: vec![MusubiProviderBundleVerificationApprovalV1 {
-                        public_key: self.key.public_key().clone(),
-                        signature,
-                    }],
-                })
+                let approvals = vec![MusubiProviderBundleVerificationApprovalV1 {
+                    public_key: self.key.public_key().clone(),
+                    signature,
+                }];
+                // A single-key completion signer carries no policy (section 6.2).
+                Ok(MusubiProviderBundleVerificationAttestationV1::new(
+                    payload, approvals, None,
+                ))
             })
         }
     }

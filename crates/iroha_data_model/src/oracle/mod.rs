@@ -1327,32 +1327,72 @@ pub struct Observation {
     pub body: ObservationBody,
     /// Oracle signature over the payload.
     pub signature: SignatureOf<ObservationBody>,
+    /// The provider's key, carried after the signature and outside the signed
+    /// bytes (`specs/account_id_commitment.md` section 6.2). Private: it is
+    /// read only through [`Self::provider_key`], which binds it to
+    /// `body.provider_id`.
+    provider_key: PublicKey,
 }
 impl Observation {
+    /// Assemble an observation from its parts, for a signature produced
+    /// elsewhere. Nothing is checked here: [`Self::provider_key`] binds the key
+    /// and a verifier checks the signature, as for a decoded observation.
+    #[must_use]
+    pub fn new(
+        body: ObservationBody,
+        signature: SignatureOf<ObservationBody>,
+        provider_key: PublicKey,
+    ) -> Self {
+        Self {
+            body,
+            signature,
+            provider_key,
+        }
+    }
+    /// Sign `body` with the provider's private key and carry its public key.
+    /// The signature covers `body` alone, as before the key was carried.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`iroha_crypto::Error::Other`] when the key does not bind
+    /// `body.provider_id` (a multisig or protocol provider, or another
+    /// account's key), or a signing error when the cryptographic backend
+    /// rejects the private key.
+    pub fn try_sign(
+        body: ObservationBody,
+        private_key: &iroha_crypto::PrivateKey,
+    ) -> Result<Self, iroha_crypto::Error> {
+        let provider_key = PublicKey::from(private_key.clone());
+        if body.provider_id.bind_signer_key(&provider_key).is_err() {
+            return Err(iroha_crypto::Error::Other(
+                "oracle observation provider_id does not match signing private key".to_owned(),
+            ));
+        }
+        let signature = SignatureOf::try_new(private_key, &body)?;
+        Ok(Self::new(body, signature, provider_key))
+    }
     /// Typed digest of the observation payload.
     #[must_use]
     pub fn hash(&self) -> HashOf<ObservationBody> {
         self.body.hash()
     }
-    /// The provider's key, once it is bound to `body.provider_id`
-    /// (`specs/account_id_commitment.md` section 6.2).
+    /// The carried provider key, once it binds `body.provider_id` as
+    /// `AccountId::new(provider_key) == body.provider_id`
+    /// (`specs/account_id_commitment.md` section 6.2). The class is checked
+    /// first; the key's encoding was checked when it decoded.
     ///
     /// A verifier maps the error before it verifies the signature and never
     /// slashes for it: Core's oracle signature error, with "oracle provider key
     /// does not match the provider" for a mismatch, and the fee-evidence
     /// verifiers' "reference provider key does not match the provider".
     ///
-    /// TODO(account-id cutover): checks the carried `provider_key` field with
-    /// [`AccountId::bind_signer_key`]. Until then the key is the one embedded in
-    /// the provider ID, so only the class can fail.
-    ///
     /// # Errors
     ///
     /// [`SignerKeyError::NotSingleKey`] for a multisig or protocol provider,
-    /// and from the cutover [`SignerKeyError::KeyMismatch`] for a key that is
-    /// not the provider's.
+    /// and [`SignerKeyError::KeyMismatch`] for a key that is not the
+    /// provider's.
     pub fn provider_key(&self) -> Result<&PublicKey, SignerKeyError> {
-        self.body.provider_id.embedded_signer_key()
+        self.body.provider_id.bind_signer_key(&self.provider_key)
     }
     /// Gossip key scoped to `(feed_id, feed_config_version, slot)`.
     #[must_use]
@@ -3018,12 +3058,14 @@ mod tests {
     fn feed_id(name: &str) -> FeedId {
         FeedId(Name::from_str(name).expect("feed name"))
     }
-    fn oracle(name: &str, domain: &str) -> OracleId {
+    fn oracle_keypair(name: &str, domain: &str) -> KeyPair {
         let _domain_id = DomainId::try_new(domain, "universal").expect("domain id");
         let seed = format!("{name}:{domain}");
-        let keypair = KeyPair::try_from_seed(seed.into_bytes(), Algorithm::Ed25519)
-            .expect("derive checked oracle fixture keypair");
-        AccountId::new(keypair.public_key().clone())
+        KeyPair::try_from_seed(seed.into_bytes(), Algorithm::Ed25519)
+            .expect("derive checked oracle fixture keypair")
+    }
+    fn oracle(name: &str, domain: &str) -> OracleId {
+        AccountId::new(oracle_keypair(name, domain).public_key().clone())
     }
     fn observation_value(mantissa: i128, scale: u32) -> ObservationValue {
         ObservationValue::new(mantissa, scale)
@@ -3308,8 +3350,8 @@ mod tests {
     fn gossip_and_replay_keys_match_helpers() {
         let request_hash = Hash::new(b"request");
         let signature = Signature::from_hex("00").expect("signature hex");
-        let observation = Observation {
-            body: ObservationBody {
+        let observation = Observation::new(
+            ObservationBody {
                 feed_id: feed_id("fx_xor_usd"),
                 feed_config_version: FeedConfigVersion(3),
                 slot: 12,
@@ -3320,8 +3362,9 @@ mod tests {
                 outcome: ObservationOutcome::Value(observation_value(10, 2)),
                 timestamp_ms: Some(42),
             },
-            signature: SignatureOf::from_signature(signature.clone()),
-        };
+            SignatureOf::from_signature(signature.clone()),
+            oracle_keypair("alice", "validators").public_key().clone(),
+        );
         let report = Report {
             body: ReportBody {
                 feed_id: observation.body.feed_id.clone(),
@@ -3484,7 +3527,8 @@ mod tests {
         let member = committee.members.first().expect("committee member");
         let member_plan = plan_committee_fetches(&committee, member, 10, policy, &request_hash);
         assert!(member_plan.is_allowed());
-        assert_eq!(vec![10, 13, 14], member_plan.attempts);
+        // The jitter seed includes the committee member’s encoded AccountId.
+        assert_eq!(vec![10, 12, 15], member_plan.attempts);
         // Non-member gets a denied plan.
         let dave = oracle("dave", "validators");
         let dave_plan = plan_committee_fetches(&committee, &dave, 10, policy, &request_hash);
@@ -4058,39 +4102,203 @@ mod tests {
             Some(OracleChangeStage::RulesCommittee)
         );
     }
+    fn provider_keypair(seed: u8) -> KeyPair {
+        KeyPair::from_seed(vec![seed; 32], Algorithm::Ed25519)
+    }
+    fn body_for(provider_id: AccountId) -> ObservationBody {
+        let mut body = sample_observation().body;
+        body.provider_id = provider_id;
+        body
+    }
+    fn signed_observation(seed: u8) -> Observation {
+        let keypair = provider_keypair(seed);
+        Observation::try_sign(
+            body_for(AccountId::new(keypair.public_key().clone())),
+            keypair.private_key(),
+        )
+        .expect("a provider's own key signs its observation")
+    }
+    fn two_key_provider(a: &KeyPair, b: &KeyPair) -> AccountId {
+        AccountId::new_multisig(
+            crate::account::MultisigPolicy::new(
+                1,
+                vec![
+                    crate::account::MultisigMember::new(a.public_key().clone(), 1).unwrap(),
+                    crate::account::MultisigMember::new(b.public_key().clone(), 1).unwrap(),
+                ],
+            )
+            .unwrap(),
+        )
+    }
     #[test]
-    fn observation_provider_key_is_the_single_key_of_the_provider() {
-        let keypair = KeyPair::from_seed(vec![0x0B; 32], Algorithm::Ed25519);
-        let mut observation = sample_observation();
-        observation.body.provider_id = AccountId::new(keypair.public_key().clone());
-        assert_eq!(observation.provider_key(), Ok(keypair.public_key()));
+    fn observation_carries_the_provider_key_third_after_the_signature() {
+        #[derive(Encode)]
+        struct ExpectedLayout {
+            body: ObservationBody,
+            signature: SignatureOf<ObservationBody>,
+            provider_key: PublicKey,
+        }
+        let observation = signed_observation(0x0B);
+        let expected = ExpectedLayout {
+            body: observation.body.clone(),
+            signature: observation.signature.clone(),
+            provider_key: provider_keypair(0x0B).public_key().clone(),
+        };
+        assert_eq!(observation.encode(), expected.encode());
+        let text = json::to_json(&observation).expect("observation JSON");
+        let at = |member: &str| {
+            text.find(&format!("\"{member}\""))
+                .unwrap_or_else(|| panic!("observation JSON lacks `{member}`"))
+        };
+        assert!(at("body") < at("signature") && at("signature") < at("provider_key"));
+    }
+    #[test]
+    fn try_sign_signs_the_body_alone_and_carries_the_bound_key() {
+        let keypair = provider_keypair(0x0B);
+        let observation = signed_observation(0x0B);
+        // The signed bytes are the body's, as before the key was carried.
         assert_eq!(
-            observation
-                .body
-                .provider_id
-                .bind_signer_key(observation.provider_key().unwrap()),
-            Ok(keypair.public_key())
+            observation.signature,
+            SignatureOf::new(keypair.private_key(), &observation.body)
         );
-        // The digest covers only the body, so the accessor reads nothing it
-        // would change.
+        observation
+            .signature
+            .verify(keypair.public_key(), &observation.body)
+            .expect("the signature verifies over the body");
+        assert_eq!(observation.provider_key(), Ok(keypair.public_key()));
+        // `HashOf<ObservationBody>` is unchanged by the carried key.
         assert_eq!(observation.hash(), observation.body.hash());
 
-        let other = KeyPair::from_seed(vec![0x0C; 32], Algorithm::Ed25519);
-        let policy = crate::account::MultisigPolicy::new(
-            2,
-            vec![
-                crate::account::MultisigMember::new(keypair.public_key().clone(), 1).unwrap(),
-                crate::account::MultisigMember::new(other.public_key().clone(), 1).unwrap(),
-            ],
-        )
-        .unwrap();
-        observation.body.provider_id = AccountId::new_multisig(policy);
+        let other = provider_keypair(0x0C);
+        for (label, provider_id) in [
+            (
+                "another account",
+                AccountId::new(keypair.public_key().clone()),
+            ),
+            ("a multisig provider", two_key_provider(&keypair, &other)),
+        ] {
+            let refusal = Observation::try_sign(body_for(provider_id), other.private_key())
+                .expect_err("a key that does not bind the provider never signs");
+            assert!(
+                matches!(
+                    refusal,
+                    iroha_crypto::Error::Other(ref message)
+                        if message == "oracle observation provider_id does not match signing private key"
+                ),
+                "{label}: {refusal:?}"
+            );
+        }
+    }
+    #[test]
+    fn provider_key_binds_the_carried_key_to_the_provider() {
+        let provider = provider_keypair(0x0B);
+        let forger = provider_keypair(0x0C);
+        let body = body_for(AccountId::new(provider.public_key().clone()));
         assert_eq!(
-            observation.provider_key(),
+            Observation::new(
+                body.clone(),
+                SignatureOf::new(provider.private_key(), &body),
+                provider.public_key().clone(),
+            )
+            .provider_key(),
+            Ok(provider.public_key())
+        );
+        // The forgery: the observation names the provider but carries and is
+        // signed by another key. The signature verifies under the carried key,
+        // so only the binding refuses it.
+        let forged = Observation::new(
+            body.clone(),
+            SignatureOf::new(forger.private_key(), &body),
+            forger.public_key().clone(),
+        );
+        forged
+            .signature
+            .verify(forger.public_key(), &forged.body)
+            .expect("the forger's signature is valid under the forger's key");
+        assert_eq!(forged.provider_key(), Err(SignerKeyError::KeyMismatch));
+        // A multisig provider is refused by its class, whatever the key.
+        let multisig = Observation::new(
+            body_for(two_key_provider(&provider, &forger)),
+            SignatureOf::new(provider.private_key(), &body),
+            provider.public_key().clone(),
+        );
+        assert_eq!(
+            multisig.provider_key(),
             Err(SignerKeyError::NotSingleKey(
                 crate::account::AccountClass::Multisig
             ))
         );
+    }
+    #[test]
+    fn observation_decoders_and_encoders_agree_and_require_the_provider_key() {
+        let observation = signed_observation(0x0B);
+        let bare = norito::codec::encode_adaptive(&observation);
+        assert_eq!(
+            norito::codec::decode_adaptive::<Observation>(&bare).unwrap(),
+            observation
+        );
+        // The key is the last field, so one prefix is exactly the observation
+        // without it.
+        for cut in 0..bare.len() {
+            assert!(
+                norito::codec::decode_adaptive::<Observation>(&bare[..cut]).is_err(),
+                "a frame cut at byte {cut} decodes"
+            );
+        }
+        let framed = norito::encode_canonical(&observation).expect("encode observation");
+        assert_eq!(
+            norito::decode_canonical::<Observation>(&framed).unwrap(),
+            observation
+        );
+        for cut in 0..framed.len() {
+            assert!(
+                norito::decode_canonical::<Observation>(&framed[..cut]).is_err(),
+                "a canonical frame cut at byte {cut} decodes"
+            );
+        }
+        let value = json::to_value(&observation).expect("observation JSON");
+        assert_eq!(
+            json::from_value::<Observation>(value.clone()).unwrap(),
+            observation
+        );
+        let mut missing = value;
+        missing
+            .as_object_mut()
+            .expect("observation JSON object")
+            .remove("provider_key");
+        assert!(
+            json::from_value::<Observation>(missing).is_err(),
+            "a missing witness is an error, never a lookup"
+        );
+    }
+    #[test]
+    fn observation_with_a_noncanonical_provider_key_does_not_decode() {
+        use iroha_primitives::const_vec::ConstVec;
+        use norito::core::DecodeFromSlice as _;
+        const NONCANONICAL_ED25519: [u8; 32] = [
+            0xee, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+            0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+            0xff, 0xff, 0xff, 0x7f,
+        ];
+        let observation = signed_observation(0x0B);
+        let mut bytes = observation.encode();
+        // The carried key's encoding ends the observation's. A key encodes as
+        // the `ConstVec<u8>` of its algorithm tag and payload, so the forgery
+        // is that sequence with the payload replaced, encoded the same way.
+        let key = provider_keypair(0x0B).public_key().clone();
+        let image = key.encode();
+        assert!(bytes.ends_with(&image));
+        let (tagged, used) = ConstVec::<u8>::decode_from_slice(&image)
+            .expect("a key encodes as the sequence of its tag and payload");
+        assert_eq!(used, image.len());
+        let mut tagged = tagged.to_vec();
+        assert_eq!(&tagged[1..], key.to_bytes().1);
+        tagged[1..].copy_from_slice(&NONCANONICAL_ED25519);
+        let forged = ConstVec::from(tagged).encode();
+        assert_eq!(forged.len(), image.len());
+        let tail = bytes.len() - image.len();
+        bytes[tail..].copy_from_slice(&forged);
+        assert!(Observation::decode(&mut bytes.as_slice()).is_err());
     }
 }
 

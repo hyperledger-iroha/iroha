@@ -1096,9 +1096,13 @@ Acceptance: Distinguish the settlement hybrid audit wrap from note encryption. T
 
 The APZ1 profile binds four randomized quotient blocks with stride 18,294 and
 138 quartic-field mask coefficients per internal boundary. Its native proof
-wire remains 2,527,280 bytes. The single-proof classical programmable-oracle
-argument and the remaining review and qualification work are recorded in
-[the private-note proof profile](private_settlement.md#private-note-proof-profile).
+wire remains 2,527,280 bytes. The candidate single-proof classical
+programmable-oracle bound and the remaining review and qualification work are
+recorded in [the private-note proof profile](private_settlement.md#private-note-proof-profile).
+Joint real/simulated transcript indistinguishability, including adaptive oracle
+queries, unopened Merkle frontiers and the reconstructed FRI terminal, has not
+been established. Fixed-opening agreement and verifier acceptance do not
+establish end-to-end zero knowledge.
 
 Open work for the other two note profiles is to rotate IPS1 and PQS1 to a
 masked decomposition and verify their quotient openings. Their adapters in

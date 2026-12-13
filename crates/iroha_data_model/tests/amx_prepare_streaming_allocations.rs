@@ -762,34 +762,11 @@ fn monetary_account(seed: u8, members: usize) -> iroha_data_model::account::Acco
     }
 }
 
-// Observe every retained compact-key backing and the member Vec without copying either.
-fn monetary_account_pointers(
-    account: &iroha_data_model::account::AccountId,
-) -> (usize, [usize; 64]) {
-    use iroha_data_model::account::AccountController;
-    match account.controller() {
-        AccountController::Single(key) => (
-            0,
-            std::array::from_fn(|index| {
-                if index == 0 {
-                    key.try_to_bytes().unwrap().1.as_ptr() as usize
-                } else {
-                    0
-                }
-            }),
-        ),
-        AccountController::Multisig(policy) => {
-            assert!(policy.members().len() <= 64);
-            (
-                policy.members().as_ptr() as usize,
-                std::array::from_fn(|index| {
-                    policy.members().get(index).map_or(0, |member| {
-                        member.public_key().try_to_bytes().unwrap().1.as_ptr() as usize
-                    })
-                }),
-            )
-        }
-    }
+// An account ID is its 50 bytes inline (`specs/account_id_commitment.md`
+// section 2): observe them in place, without copying.
+fn monetary_account_pointers(account: &iroha_data_model::account::AccountId) -> (usize, [u8; 50]) {
+    let bytes = account.id_bytes().as_bytes();
+    (bytes.as_ptr() as usize, *bytes)
 }
 
 fn monetary_reference(

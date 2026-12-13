@@ -29,6 +29,7 @@ import org.hyperledger.iroha.sdk.query.ListQuery
 import org.hyperledger.iroha.sdk.query.ListQueryException
 import org.hyperledger.iroha.sdk.query.field
 import org.hyperledger.iroha.sdk.query.listQuery
+import org.hyperledger.iroha.sdk.testing.TestEd25519Keys
 import org.hyperledger.iroha.sdk.testing.TestNetworkIds
 import kotlin.test.Test
 import kotlin.test.assertEquals
@@ -519,7 +520,7 @@ class ToriiCollectionTest {
         val client = HttpClientTransport(
             executor,
             config().toBuilder()
-                .setCanonicalAuth(ToriiCanonicalRequestAuth("alice@wonderland", RequestSigner.ed25519(keys.private)))
+                .setCanonicalAuth(ToriiCanonicalRequestAuth("alice@wonderland", RequestSigner.ed25519(keys.private), TestEd25519Keys.rawPublicKey(keys.public)))
                 .build(),
         )
 
@@ -533,12 +534,12 @@ class ToriiCollectionTest {
         }
         assertFailsWith<IllegalArgumentException> {
             config().toBuilder().setCanonicalAuth(
-                ToriiCanonicalRequestAuth("alice@wonderland", RequestSigner.ed25519(keys.private), 1L, "fixed"),
+                ToriiCanonicalRequestAuth("alice@wonderland", RequestSigner.ed25519(keys.private), 1L, "fixed", TestEd25519Keys.rawPublicKey(keys.public)),
             )
         }
         assertFailsWith<IllegalStateException> {
             ClientConfig.builder()
-                .setCanonicalAuth(ToriiCanonicalRequestAuth("alice@wonderland", RequestSigner.ed25519(keys.private)))
+                .setCanonicalAuth(ToriiCanonicalRequestAuth("alice@wonderland", RequestSigner.ed25519(keys.private), TestEd25519Keys.rawPublicKey(keys.public)))
                 .build()
         }
     }
@@ -546,7 +547,7 @@ class ToriiCollectionTest {
     @Test
     fun signedPlaintextRequestsNeedTheLoopbackOptIn() {
         val keys = KeyPairGenerator.getInstance("Ed25519").generateKeyPair()
-        val auth = ToriiCanonicalRequestAuth("alice@wonderland", RequestSigner.ed25519(keys.private))
+        val auth = ToriiCanonicalRequestAuth("alice@wonderland", RequestSigner.ed25519(keys.private), TestEd25519Keys.rawPublicKey(keys.public))
         fun clientFor(base: String, optIn: Boolean, executor: ScriptedExecutor) = HttpClientTransport(
             executor,
             ClientConfig.builder()
@@ -582,10 +583,10 @@ class ToriiCollectionTest {
         val executor = ScriptedExecutor()
         executor.reply(200, """{"items":[],"next_cursor":null}""")
         val client = client(executor)
-        client.domains.signedBy(ToriiCanonicalRequestAuth("bob@wonderland", RequestSigner.ed25519(keys.private))).page().join()
+        client.domains.signedBy(ToriiCanonicalRequestAuth("bob@wonderland", RequestSigner.ed25519(keys.private), TestEd25519Keys.rawPublicKey(keys.public))).page().join()
         assertEquals(listOf("bob@wonderland"), executor.requests.single().headers[CanonicalRequestSigner.HEADER_ACCOUNT])
         assertFailsWith<IllegalArgumentException> {
-            client.domains.signedBy(ToriiCanonicalRequestAuth("bob@wonderland", RequestSigner.ed25519(keys.private), 1L, "n"))
+            client.domains.signedBy(ToriiCanonicalRequestAuth("bob@wonderland", RequestSigner.ed25519(keys.private), 1L, "n", TestEd25519Keys.rawPublicKey(keys.public)))
         }
         assertNotEquals(client.domains.toString(), client.accounts.toString())
     }

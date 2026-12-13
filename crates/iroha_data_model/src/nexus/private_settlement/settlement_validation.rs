@@ -6,40 +6,80 @@ impl AtomicPrivateSettlementV1 {
     /// Supported manifest version.
     pub const VERSION: u8 = ATOMIC_PRIVATE_SETTLEMENT_VERSION_V1;
 
-    /// The sponsor's multisig policy, once it binds [`Self::sponsor`]
+    /// Assemble a manifest from its fields, unchecked.
+    ///
+    /// `sponsor_policy` is the sponsor's multisig policy, `None` for a single-key sponsor
+    /// (`specs/account_id_commitment.md` section 6.2). This is the only way to set the sponsor
+    /// and its policy, always together; [`Self::validate_sponsor`] binds the policy to
+    /// `sponsor`, and the manifest validators check the other fields.
+    #[allow(clippy::too_many_arguments)]
+    #[must_use]
+    pub fn new(
+        version: u8,
+        network_id: NetworkId,
+        bundle_id: Hash,
+        authority_context_height: u64,
+        expiry_height: u64,
+        sponsor: AccountId,
+        sponsor_policy: Option<MultisigPolicy>,
+        public_fee_intent: FeePaymentIntent,
+        fee_intent_digest: Hash,
+        reimbursement_terms_commitment: Hash,
+        reimbursement_leg_ordinal: u8,
+        legs: Vec<PrivateSettlementLegCommitmentV1>,
+    ) -> Self {
+        Self {
+            version,
+            network_id,
+            bundle_id,
+            authority_context_height,
+            expiry_height,
+            sponsor,
+            sponsor_policy,
+            public_fee_intent,
+            fee_intent_digest,
+            reimbursement_terms_commitment,
+            reimbursement_leg_ordinal,
+            legs,
+        }
+    }
+
+    /// The public fee sponsor, which submits and funds the global carrier. Its carried policy
+    /// is read through [`Self::sponsor_policy`].
+    #[must_use]
+    pub fn sponsor(&self) -> &AccountId {
+        &self.sponsor
+    }
+
+    /// The carried multisig policy, once it binds [`Self::sponsor`]
     /// (`specs/account_id_commitment.md` section 6.2), and `None` for a
-    /// single-key sponsor.
+    /// single-key sponsor. The bundle ID and the carrier transaction's payload
+    /// cover the policy, but neither makes it the sponsor's.
     ///
     /// [`Self::validate_sponsor`] maps the error to `SponsorWitness`.
     ///
-    /// TODO(account-id cutover): checks the carried `sponsor_policy` field,
-    /// which the manifest digest and the carrier payload cover, with
-    /// [`AccountId::bind_signer_policy`]. Until then the policy is the one
-    /// embedded in the sponsor ID, so this never fails.
-    ///
     /// # Errors
     ///
-    /// From the cutover, [`SignerPolicyError`] for a protocol sponsor, for a
-    /// policy whose presence does not match the sponsor's class, and for a
-    /// policy that is not the sponsor's.
+    /// [`SignerPolicyError`] for a protocol sponsor, for a policy whose
+    /// presence does not match the sponsor's class, and for a policy that is
+    /// not the sponsor's.
     pub fn sponsor_policy(&self) -> Result<Option<&MultisigPolicy>, SignerPolicyError> {
-        self.sponsor.embedded_signer_policy()
+        self.sponsor
+            .bind_signer_policy(self.sponsor_policy.as_ref())
     }
 
-    /// Check the sponsor (section 6.2): its witness, then that a multisig
-    /// sponsor's quorum fits the native carrier signing bound.
-    ///
-    /// TODO(account-id cutover): maps a [`Self::sponsor_policy`] error to
-    /// `PrivateSettlementValidityErrorV1::SponsorWitness`, then checks the
-    /// geometry of the bound policy. Until then it is
-    /// [`validate_private_settlement_sponsor_v1`] of the sponsor.
+    /// Check the sponsor (section 6.2): that the carried policy binds it, then
+    /// that a multisig sponsor's quorum fits the native carrier signing bound
+    /// ([`validate_private_settlement_sponsor_v1`]).
     ///
     /// # Errors
     ///
-    /// [`PrivateSettlementValidityErrorV1::SponsorQuorum`] when the threshold
-    /// needs more than the fixed maximum number of signatures.
+    /// [`PrivateSettlementValidityErrorV1::SponsorWitness`] when the carried
+    /// policy does not bind the sponsor, and
+    /// [`PrivateSettlementValidityErrorV1::SponsorQuorum`] when the bound
+    /// threshold needs more than the fixed maximum number of signatures.
     pub fn validate_sponsor(&self) -> Result<(), PrivateSettlementValidityErrorV1> {
-        validate_private_settlement_sponsor_v1(&self.sponsor)
+        validate_private_settlement_sponsor_v1(&self.sponsor, self.sponsor_policy.as_ref())
     }
 
     pub(super) fn bundle_id_material(&self) -> PrivateSettlementBundleIdMaterialV1 {
@@ -48,6 +88,7 @@ impl AtomicPrivateSettlementV1 {
             authority_context_height: self.authority_context_height,
             expiry_height: self.expiry_height,
             sponsor: self.sponsor.clone(),
+            sponsor_policy: self.sponsor_policy.clone(),
             fee_intent_digest: self.fee_intent_digest,
             reimbursement_terms_commitment: self.reimbursement_terms_commitment,
             reimbursement_leg_ordinal: self.reimbursement_leg_ordinal,
@@ -195,7 +236,13 @@ impl PrivateSettlementProofStatementV1 {
                 actual: self.version,
             });
         }
-        if self.proof_profile_digest != self.profile.digest()
+        if self.account_funding.is_some_and(|f| {
+            hash_is_zero(&f.batch_digest)
+                || f.commitment.is_zero()
+                || f.retirement_nonce == [0; 32]
+                || f.root.is_zero()
+                || f.root == self.old_root
+        }) || self.proof_profile_digest != self.profile.digest()
             || hash_is_zero(&self.bundle_id)
             || hash_is_zero(&self.route.lane_incarnation)
             || self.pool_id.is_zero()
@@ -415,6 +462,10 @@ impl PrivateSettlementDeltaV1 {
             || self.nullifiers != statement.nullifiers
             || self.output_commitments != statement.output_commitments
             || self.encrypted_outputs != statement.encrypted_outputs
+            || self.account_batch_digest
+                != statement
+                    .account_funding
+                    .map(|funding| funding.batch_digest)
             || self.capsule_digest != statement.audit_capsule_digest
             || self.audit_policy_digest != statement.audit_policy_digest
             || self.audit_key_epoch != statement.audit_key_epoch
@@ -426,37 +477,40 @@ impl PrivateSettlementDeltaV1 {
 }
 
 impl PrivateSettlementBundleIdMaterialV1 {
-    /// The sponsor's multisig policy, once it binds [`Self::sponsor`]
+    /// The public fee sponsor. Its carried policy is read through [`Self::sponsor_policy`].
+    #[must_use]
+    pub fn sponsor(&self) -> &AccountId {
+        &self.sponsor
+    }
+
+    /// The carried multisig policy, once it binds [`Self::sponsor`]
     /// (`specs/account_id_commitment.md` section 6.2), and `None` for a
     /// single-key sponsor. A [`PrivateSettlementProofIntentV1`] reaches it
-    /// through its material.
+    /// through its material. The bundle ID covers the policy, but that does
+    /// not make it the sponsor's.
     ///
     /// [`Self::validate_sponsor`] maps the error to `SponsorWitness`.
     ///
-    /// TODO(account-id cutover): checks the carried `sponsor_policy` field,
-    /// which the bundle ID covers, with [`AccountId::bind_signer_policy`].
-    /// Until then the policy is the one embedded in the sponsor ID, so this
-    /// never fails.
-    ///
     /// # Errors
     ///
-    /// From the cutover, [`SignerPolicyError`] for a protocol sponsor, for a
-    /// policy whose presence does not match the sponsor's class, and for a
-    /// policy that is not the sponsor's.
+    /// [`SignerPolicyError`] for a protocol sponsor, for a policy whose
+    /// presence does not match the sponsor's class, and for a policy that is
+    /// not the sponsor's.
     pub fn sponsor_policy(&self) -> Result<Option<&MultisigPolicy>, SignerPolicyError> {
-        self.sponsor.embedded_signer_policy()
+        self.sponsor
+            .bind_signer_policy(self.sponsor_policy.as_ref())
     }
 
     /// Check the sponsor as [`AtomicPrivateSettlementV1::validate_sponsor`]
     /// does.
     ///
-    /// TODO(account-id cutover): as [`AtomicPrivateSettlementV1::validate_sponsor`].
-    ///
     /// # Errors
     ///
-    /// [`PrivateSettlementValidityErrorV1::SponsorQuorum`] when the threshold
-    /// needs more than the fixed maximum number of signatures.
+    /// [`PrivateSettlementValidityErrorV1::SponsorWitness`] when the carried
+    /// policy does not bind the sponsor, and
+    /// [`PrivateSettlementValidityErrorV1::SponsorQuorum`] when the bound
+    /// threshold needs more than the fixed maximum number of signatures.
     pub fn validate_sponsor(&self) -> Result<(), PrivateSettlementValidityErrorV1> {
-        validate_private_settlement_sponsor_v1(&self.sponsor)
+        validate_private_settlement_sponsor_v1(&self.sponsor, self.sponsor_policy.as_ref())
     }
 }

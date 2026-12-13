@@ -9,7 +9,7 @@ use norito::json::{self, Map, Value};
 use sorafs_car::{
     CAR_PLAN_MAX_CHUNKS, CarBuildPlan, CarChunk, CarStreamingWriter, ChunkStore, DirectoryPayload,
     FilePayload, FilePlan, PayloadSource, chunker_registry, compute_chunk_plan_digest_sha3,
-    fetch_plan::try_chunk_fetch_plan_to_json, set_no_follow_flag,
+    fetch_plan::try_chunk_fetch_plan_to_json,
 };
 use sorafs_chunker::ChunkProfile;
 use sorafs_manifest::{
@@ -18,8 +18,8 @@ use sorafs_manifest::{
     operator_preseed::{
         OPERATOR_PRESEED_SESSION_MAX_ARTIFACTS_V1, OPERATOR_PRESEED_SESSION_MAX_STORES_V1,
         OPERATOR_PRESEED_SESSION_RECEIPT_VERSION_V1, OPERATOR_PRESEED_SESSION_RELEASE_ACK_V1,
-        OperatorPreseedArtifactReceiptV1, OperatorPreseedSessionReceiptV1,
-        OperatorPreseedTargetReceiptV1,
+        OPERATOR_PRESEED_STORE_RECEIPT_DIR_V1, OperatorPreseedArtifactReceiptV1,
+        OperatorPreseedSessionReceiptV1, OperatorPreseedTargetReceiptV1,
     },
     por::{
         AUDIT_VERDICT_MAX_CANONICAL_BYTES_V1, AuditOutcomeV1, AuditVerdictV1,
@@ -32,14 +32,11 @@ use sorafs_node::{
     NodeHandle, PorVerdictOutcome,
     config::StorageConfig,
     operator_preseed::{
-        install_operator_preseed_store_receipt_staging, operator_preseed_store_receipt_dir,
         operator_preseed_store_receipt_path, preflight_operator_preseed_store_receipt,
         read_operator_preseed_store_receipt, recover_operator_preseed_store_receipt_staging,
     },
     store::StorageBackend,
 };
-#[cfg(unix)]
-use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt};
 use std::{
     collections::BTreeSet,
     env, fs,
@@ -376,20 +373,49 @@ fn canonical_preseed_path(path: &Path, label: &str, directory: bool) -> Result<P
             path.display()
         ));
     }
-    let metadata = fs::symlink_metadata(path)
-        .map_err(|error| format!("failed to inspect {label} {}: {error}", path.display()))?;
-    if metadata.file_type().is_symlink()
-        || (directory && !metadata.is_dir())
-        || (!directory && !metadata.is_file())
+    #[cfg(windows)]
     {
-        let kind = if directory { "directory" } else { "file" };
-        return Err(format!(
-            "{label} {} must be one existing real {kind}",
-            path.display()
-        ));
+        // Canonicalizing first would hide NTFS junctions in the original
+        // spelling. Retain the whole chain until the resolved name is bound.
+        let resolve = |identity| {
+            let resolved = fs::canonicalize(path)?;
+            if iroha_fs::FileMetadata::symlink_metadata(&resolved)?.identity() != identity {
+                return Err(io::Error::other("preseed input changed identity"));
+            }
+            Ok(resolved)
+        };
+        let result = if directory {
+            iroha_fs::ReaderDirectory::open(path).and_then(|original| {
+                let resolved = resolve(original.identity()?);
+                original.revalidate()?;
+                resolved
+            })
+        } else {
+            iroha_fs::RetainedFile::open_regular(path).and_then(|original| {
+                let resolved = resolve(original.identity()?);
+                original.revalidate()?;
+                resolved
+            })
+        };
+        result.map_err(|error| format!("failed to retain {label} {}: {error}", path.display()))
     }
-    fs::canonicalize(path)
-        .map_err(|error| format!("failed to canonicalize {label} {}: {error}", path.display()))
+    #[cfg(not(windows))]
+    {
+        let metadata = fs::symlink_metadata(path)
+            .map_err(|error| format!("failed to inspect {label} {}: {error}", path.display()))?;
+        if metadata.file_type().is_symlink()
+            || (directory && !metadata.is_dir())
+            || (!directory && !metadata.is_file())
+        {
+            let kind = if directory { "directory" } else { "file" };
+            return Err(format!(
+                "{label} {} must be one existing real {kind}",
+                path.display()
+            ));
+        }
+        fs::canonicalize(path)
+            .map_err(|error| format!("failed to canonicalize {label} {}: {error}", path.display()))
+    }
 }
 
 fn canonical_preseed_targets(
@@ -812,102 +838,75 @@ fn persist_operator_preseed_store_receipt(
     receipt_bytes: &[u8],
     store_index: usize,
 ) -> Result<(), String> {
-    let directory = operator_preseed_store_receipt_dir(store_root);
-    match fs::symlink_metadata(&directory) {
-        Ok(metadata) if metadata.file_type().is_symlink() || !metadata.is_dir() => {
-            return Err(format!(
-                "operator-preseed qualification root {} must be one direct directory",
-                directory.display()
-            ));
-        }
-        Ok(_) => {}
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {
-            let mut builder = fs::DirBuilder::new();
-            #[cfg(unix)]
-            builder.mode(0o700);
-            builder.create(&directory).map_err(|error| {
-                format!(
-                    "failed to create operator-preseed qualification root {}: {error}",
-                    directory.display()
-                )
+    // The store is already locked. Only its fixed private child may be created.
+    let root = iroha_fs::OwnerDirectory::open(store_root)
+        .map_err(|error| format!("failed to retain operator-preseed store root: {error}"))?;
+    let directory = root
+        .open_private_child_optional(OPERATOR_PRESEED_STORE_RECEIPT_DIR_V1)
+        .and_then(|existing| match existing {
+            Some(directory) => Ok(directory),
+            None => {
+                let directory = root.create_private_child(OPERATOR_PRESEED_STORE_RECEIPT_DIR_V1)?;
+                root.sync()?;
+                Ok(directory)
+            }
+        })
+        .map_err(|error| format!("failed to retain private qualification directory: {error}"))?;
+    let result = (|| {
+        let destination = operator_preseed_store_receipt_path(store_root, receipt_bytes);
+        if !preflight_operator_preseed_store_receipt(store_root, receipt_bytes)? {
+            // Recovery recognizes only this staging spelling. Rename the same
+            // exclusive writer without reopening or replacing either name.
+            let stage = format!(".qualification.{}.{store_index}.tmp", process::id());
+            let mut writer = directory.create_custody_writer(&stage).map_err(|error| {
+                format!("failed to create staged operator-preseed receipt {stage}: {error}")
             })?;
-            fs::File::open(store_root)
-                .and_then(|root| root.sync_all())
+            if let Err(error) = writer
+                .file_mut()
+                .write_all(receipt_bytes)
+                .and_then(|()| writer.file().sync_all())
+            {
+                let cleanup = writer
+                    .remove_custody_file(&stage)
+                    .and_then(|()| directory.sync());
+                let message =
+                    format!("failed to persist staged operator-preseed receipt {stage}: {error}");
+                return Err(match cleanup {
+                    Ok(()) => message,
+                    Err(cleanup) => format!("{message}, cleanup failed: {cleanup}"),
+                });
+            }
+            let name = destination
+                .file_name()
+                .ok_or("operator-preseed receipt is missing its final name")?;
+            writer
+                .rename_custody_file(&stage, name, iroha_fs::PublishMode::CreateNew)
+                .and_then(|()| directory.sync())
+                .and_then(|()| writer.revalidate())
                 .map_err(|error| {
                     format!(
-                        "failed to synchronize operator-preseed store root {}: {error}",
-                        store_root.display()
+                        "failed to install operator-preseed receipt {} without replacement: {error}",
+                        destination.display()
                     )
                 })?;
+            // The Windows reader excludes writable handles, including this one.
+            drop(writer);
         }
-        Err(error) => {
-            return Err(format!(
-                "failed to inspect operator-preseed qualification root {}: {error}",
-                directory.display()
-            ));
-        }
-    }
-    preflight_operator_preseed_store_receipt(store_root, receipt_bytes)?;
-    let destination = operator_preseed_store_receipt_path(store_root, receipt_bytes);
-    if destination.exists() {
         let (installed, installed_bytes) = read_operator_preseed_store_receipt(&destination)?;
         let expected: OperatorPreseedSessionReceiptV1 = json::from_slice(receipt_bytes)
             .map_err(|error| format!("failed to decode expected preseed receipt: {error}"))?;
-        if installed == expected && installed_bytes == receipt_bytes {
-            return Ok(());
+        if installed != expected || installed_bytes != receipt_bytes {
+            return Err(format!(
+                "installed operator-preseed receipt {} differs from its exact staged bytes",
+                destination.display()
+            ));
         }
-        return Err(format!(
-            "content-addressed operator-preseed qualification {} has conflicting bytes",
-            destination.display()
-        ));
-    }
-    let staging = directory.join(format!(
-        ".qualification.{}.{}.tmp",
-        process::id(),
-        store_index
-    ));
-    let mut options = fs::OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    options.mode(0o600);
-    set_no_follow_flag(&mut options);
-    let mut file = options.open(&staging).map_err(|error| {
-        format!(
-            "failed to create staged operator-preseed receipt {}: {error}",
-            staging.display()
-        )
-    })?;
-    let write_result = file
-        .write_all(receipt_bytes)
-        .and_then(|()| file.sync_all())
-        .map_err(|error| {
-            format!(
-                "failed to persist staged operator-preseed receipt {}: {error}",
-                staging.display()
-            )
-        });
-    if let Err(error) = write_result {
-        drop(file);
-        let _ = fs::remove_file(&staging);
-        return Err(error);
-    }
-    drop(file);
-    install_operator_preseed_store_receipt_staging(&staging, &destination).map_err(|error| {
-        format!(
-            "failed to install operator-preseed receipt {} without replacement: {error}",
-            destination.display()
-        )
-    })?;
-    let (installed, installed_bytes) = read_operator_preseed_store_receipt(&destination)?;
-    let expected: OperatorPreseedSessionReceiptV1 = json::from_slice(receipt_bytes)
-        .map_err(|error| format!("failed to decode expected preseed receipt: {error}"))?;
-    if installed != expected || installed_bytes != receipt_bytes {
-        return Err(format!(
-            "installed operator-preseed receipt {} differs from its exact staged bytes",
-            destination.display()
-        ));
-    }
-    Ok(())
+        Ok(())
+    })();
+    let custody = directory
+        .revalidate()
+        .map_err(|error| format!("operator-preseed qualification directory changed: {error}"));
+    result.and(custody)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1641,41 +1640,16 @@ fn ingest_por_command(args: Vec<String>) -> Result<(), String> {
     Ok(())
 }
 fn read_bounded_por_file(path: &Path, kind: &str, maximum: usize) -> Result<Vec<u8>, String> {
-    let mut options = fs::OpenOptions::new();
-    options.read(true);
-    set_no_follow_flag(&mut options);
-    let file = options
-        .open(path)
-        .map_err(|err| format!("failed to open {kind} {}: {err}", path.display()))?;
-    let metadata = file
-        .metadata()
-        .map_err(|err| format!("failed to inspect {kind} {}: {err}", path.display()))?;
-    if !metadata.is_file() {
-        return Err(format!("{kind} {} must be a regular file", path.display()));
-    }
-    if metadata.len() > u64::try_from(maximum).unwrap_or(u64::MAX) {
-        return Err(format!(
-            "{kind} {} exceeds the {maximum}-byte canonical limit",
-            path.display()
-        ));
-    }
-    let read_limit = u64::try_from(
-        maximum
-            .checked_add(1)
-            .ok_or_else(|| format!("{kind} file size limit overflow"))?,
-    )
-    .map_err(|_| format!("{kind} file size limit cannot be represented"))?;
-    let mut bytes = Vec::new();
-    file.take(read_limit)
-        .read_to_end(&mut bytes)
-        .map_err(|err| format!("failed to read {kind} {}: {err}", path.display()))?;
-    if bytes.len() > maximum {
-        return Err(format!(
-            "{kind} {} exceeds the {maximum}-byte canonical limit",
-            path.display()
-        ));
-    }
-    Ok(bytes)
+    // Keep the original and all ancestors through the bounded read. A
+    // no-follow flag alone does not protect against an ancestor junction.
+    iroha_fs::read_regular(path, maximum)
+        .map(|mut bytes| std::mem::take(&mut *bytes))
+        .map_err(|err| {
+            format!(
+                "failed to read {kind} {} (limit {maximum} bytes): {err}",
+                path.display()
+            )
+        })
 }
 fn build_por_summary(
     manifest_id: &Option<String>,
@@ -1815,7 +1789,8 @@ fn export(
     let stored_manifest = backend
         .manifest(&manifest_id)
         .ok_or_else(|| format!("manifest {manifest_id} not found"))?;
-    let manifest_bytes = fs::read(stored_manifest.manifest_path())
+    let manifest_bytes = stored_manifest
+        .load_manifest_bytes()
         .map_err(|err| format!("failed to read stored manifest: {err}"))?;
     write_bytes(&manifest_out, &manifest_bytes)?;
     let content_length = stored_manifest.content_length();
@@ -1891,13 +1866,31 @@ fn write_json_file(path: &Path, value: Value) -> Result<(), String> {
     let text = json::to_string_pretty(&value).map_err(|err| err.to_string())?;
     write_text(path, &text)
 }
+#[cfg(windows)]
+fn write_bytes(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    let name = path.file_name().ok_or("output must name a file")?;
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    // Opening with truncate before validating the existing handle could
+    // damage a hard-linked file or a file reached through a junction.
+    let mut output = iroha_fs::OwnerDirectory::open_or_create(parent)
+        .and_then(|directory| directory.open_truncating_output(name))
+        .map_err(|err| format!("failed to open {} for writing: {err}", path.display()))?;
+    output
+        .write_all(bytes)
+        .and_then(|()| output.sync_all())
+        .map_err(|err| format!("failed to write {}: {err}", path.display()))
+}
+#[cfg(not(windows))]
 fn write_bytes(path: &Path, bytes: &[u8]) -> Result<(), String> {
     validate_output_path(path)?;
     ensure_parent_dir(path)?;
     validate_output_path(path)?;
     let mut options = fs::OpenOptions::new();
     options.write(true).create(true).truncate(true);
-    set_no_follow_flag(&mut options);
+    sorafs_car::set_no_follow_flag(&mut options);
     let mut file = options
         .open(path)
         .map_err(|err| format!("failed to open {} for writing: {err}", path.display()))?;
@@ -1913,6 +1906,7 @@ fn write_bytes(path: &Path, bytes: &[u8]) -> Result<(), String> {
     file.write_all(bytes)
         .map_err(|err| format!("failed to write {}: {err}", path.display()))
 }
+#[cfg(not(windows))]
 fn ensure_parent_dir(path: &Path) -> Result<(), String> {
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
@@ -1923,6 +1917,7 @@ fn ensure_parent_dir(path: &Path) -> Result<(), String> {
     }
     Ok(())
 }
+#[cfg(not(windows))]
 fn validate_output_path(path: &Path) -> Result<(), String> {
     match fs::symlink_metadata(path) {
         Ok(metadata) => {
@@ -1990,6 +1985,132 @@ mod tests {
     use super::*;
     use std::fs::File;
     use tempfile::TempDir;
+
+    fn preseed_receipt_bytes(root: &Path) -> Vec<u8> {
+        let receipt = OperatorPreseedSessionReceiptV1 {
+            schema_version: OPERATOR_PRESEED_SESSION_RECEIPT_VERSION_V1,
+            status: "ready".to_owned(),
+            mode: "ingest".to_owned(),
+            max_capacity_bytes: 64,
+            targets: vec![OperatorPreseedTargetReceiptV1 {
+                validator_account_id: "validator-a".to_owned(),
+                peer_id: "peer-a".to_owned(),
+                store_root: root.to_str().unwrap().to_owned(),
+            }],
+            artifacts: vec![OperatorPreseedArtifactReceiptV1 {
+                manifest_digest_blake3: hex::encode([0x11; 32]),
+                payload_digest_blake3: hex::encode([0x22; 32]),
+                content_length: 7,
+                store_count: 1,
+            }],
+        };
+        receipt.validate().unwrap();
+        json::to_vec(&receipt).unwrap()
+    }
+
+    #[test]
+    fn preseed_receipt_publication_preserves_the_private_original_on_replay() {
+        let temp = TempDir::new().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let bytes = preseed_receipt_bytes(&root);
+        persist_operator_preseed_store_receipt(&root, &bytes, 0).unwrap();
+        let directory =
+            iroha_fs::PrivateDirectory::open(root.join(OPERATOR_PRESEED_STORE_RECEIPT_DIR_V1))
+                .unwrap();
+        let destination = operator_preseed_store_receipt_path(&root, &bytes);
+        let original = iroha_fs::RetainedFile::open_private(&destination).unwrap();
+        let snapshot = original.snapshot().unwrap();
+        persist_operator_preseed_store_receipt(&root, &bytes, 0).unwrap();
+        assert_eq!(original.snapshot().unwrap(), snapshot);
+        assert_eq!(
+            directory.entries(1).unwrap(),
+            [destination.file_name().unwrap().to_owned()]
+        );
+        assert_eq!(
+            read_operator_preseed_store_receipt(&destination).unwrap().1,
+            bytes
+        );
+    }
+
+    #[test]
+    fn preseed_receipt_publication_leaves_an_occupied_stage_for_recovery() {
+        let temp = TempDir::new().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let bytes = preseed_receipt_bytes(&root);
+        let directory = iroha_fs::PrivateDirectory::open_or_create(
+            root.join(OPERATOR_PRESEED_STORE_RECEIPT_DIR_V1),
+        )
+        .unwrap();
+        let stage = format!(".qualification.{}.2.tmp", process::id());
+        directory
+            .write_atomic(&stage, &bytes, iroha_fs::PublishMode::CreateNew)
+            .unwrap();
+        let staged = directory.path().join(&stage);
+        let original = iroha_fs::FileMetadata::symlink_metadata(&staged)
+            .unwrap()
+            .identity();
+        assert!(persist_operator_preseed_store_receipt(&root, &bytes, 2).is_err());
+        assert_eq!(fs::read(&staged).unwrap(), bytes);
+        let destination = operator_preseed_store_receipt_path(&root, &bytes);
+        assert!(!destination.exists());
+        recover_operator_preseed_store_receipt_staging(&root).unwrap();
+        assert!(!staged.exists());
+        assert_eq!(
+            iroha_fs::RetainedFile::open_private(&destination)
+                .unwrap()
+                .identity()
+                .unwrap(),
+            original
+        );
+        assert_eq!(
+            read_operator_preseed_store_receipt(&destination).unwrap().1,
+            bytes
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_preseed_receipt_refuses_an_inherited_directory_without_repair() {
+        let temp = TempDir::new().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let directory = root.join(OPERATOR_PRESEED_STORE_RECEIPT_DIR_V1);
+        fs::create_dir(&directory).unwrap();
+        assert!(iroha_fs::PrivateDirectory::open(&directory).is_err());
+        let bytes = preseed_receipt_bytes(&root);
+        assert!(persist_operator_preseed_store_receipt(&root, &bytes, 0).is_err());
+        assert!(iroha_fs::PrivateDirectory::open(&directory).is_err());
+        assert_eq!(fs::read_dir(&directory).unwrap().count(), 0);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_preseed_rejects_junctions_before_canonicalization() {
+        let temp = TempDir::new().unwrap();
+        let real = temp.path().join("real");
+        let linked = temp.path().join("linked");
+        fs::create_dir_all(real.join("store")).unwrap();
+        fs::write(real.join("manifest.to"), b"manifest").unwrap();
+        assert!(
+            process::Command::new("cmd")
+                .args(["/C", "mklink", "/J"])
+                .arg(&linked)
+                .arg(&real)
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+        for (name, directory) in [("store", true), ("manifest.to", false)] {
+            let direct = real.join(name);
+            assert_eq!(
+                canonical_preseed_path(&direct, "test", directory).unwrap(),
+                direct.canonicalize().unwrap()
+            );
+            assert!(canonical_preseed_path(&linked.join(name), "test", directory).is_err());
+        }
+        assert!(canonical_preseed_path(&linked, "test", true).is_err());
+    }
+
     #[test]
     fn preseed_target_requires_a_single_signatory_validator_account() {
         use iroha_crypto::{Algorithm, KeyPair};
@@ -2427,6 +2548,50 @@ mod tests {
             b"sorafs-node-output"
         );
     }
+    #[cfg(windows)]
+    #[test]
+    fn windows_offline_files_reject_aliases_and_live_writers_before_truncation() {
+        let root = TempDir::new().unwrap();
+        let path = root.path().join("proof.to");
+        write_bytes(&path, b"original").unwrap();
+        let writer = fs::OpenOptions::new().write(true).open(&path).unwrap();
+        assert!(read_bounded_por_file(&path, "proof", 8).is_err());
+        assert!(write_bytes(&path, b"changed").is_err());
+        drop(writer);
+        let alias = root.path().join("alias");
+        fs::hard_link(&path, &alias).unwrap();
+        assert!(read_bounded_por_file(&alias, "proof", 8).is_err());
+        assert!(write_bytes(&alias, b"changed").is_err());
+        assert!(write_bytes(&root.path().join("proof.to:stream"), b"changed").is_err());
+        assert_eq!(fs::read(&path).unwrap(), b"original");
+        fs::remove_file(alias).unwrap();
+        write_bytes(&path, b"new").unwrap();
+        assert_eq!(read_bounded_por_file(&path, "proof", 3).unwrap(), b"new");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_offline_files_reject_ancestor_junctions_before_creating_parents() {
+        let root = TempDir::new().unwrap();
+        let real = root.path().join("real");
+        let link = root.path().join("link");
+        fs::create_dir(&real).unwrap();
+        fs::write(real.join("manifest.to"), b"original").unwrap();
+        assert!(
+            process::Command::new("cmd")
+                .args(["/C", "mklink", "/J"])
+                .arg(&link)
+                .arg(&real)
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+        assert!(read_bounded_por_file(&link.join("manifest.to"), "manifest", 8).is_err());
+        assert!(write_bytes(&link.join("nested/output"), b"changed").is_err());
+        assert!(!real.join("nested").exists());
+    }
+
     #[cfg(unix)]
     #[test]
     fn write_bytes_rejects_symlink_output() {

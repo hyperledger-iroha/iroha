@@ -429,13 +429,24 @@ fn inventory(root: &Path) -> Result<BTreeMap<String, Entry>, String> {
             return Err("duplicate source inventory path".to_owned());
         }
     }
+    // The generated Swift output is represented only by the exact link.
+    // A materialized Windows checkout or an absent tracked link cannot bind it.
+    if entries
+        .get(SWIFT_OUTPUT_LINK)
+        .is_some_and(|entry| !matches!(entry, Entry::Link))
+    {
+        return Err("source symlink changed kind".to_owned());
+    }
     // Git's cached inventory still names intentional, unstaged deletions. Bind
     // the files that actually exist, just as for an already staged deletion,
     // while retaining old paths for the surviving-source reference check below.
     let mut all = entries.clone();
     for (name, entry) in &all {
         if !matches!(entry, Entry::DocsGitlink(_))
-            && !matches!(name.as_str(), "Cargo.toml" | "Cargo.lock" | GENERATED)
+            && !matches!(
+                name.as_str(),
+                "Cargo.toml" | "Cargo.lock" | GENERATED | SWIFT_OUTPUT_LINK
+            )
             && !EXTERNAL_INPUTS.contains(&name.as_str())
             && tracked_input_absent(root, name)?
         {
@@ -460,6 +471,23 @@ fn inventory(root: &Path) -> Result<BTreeMap<String, Entry>, String> {
 fn frame(hash: &mut Sha256, bytes: &[u8]) {
     hash.update((bytes.len() as u64).to_le_bytes());
     hash.update(bytes);
+}
+
+fn source_link_target<'a>(name: &str, target: &'a Path) -> Result<&'a str, String> {
+    let raw = target.to_str().ok_or("non-UTF8 source symlink")?;
+    if name != SWIFT_OUTPUT_LINK {
+        return Ok(raw);
+    }
+    // Git for Windows writes native separators. Only this exact generated
+    // output link has a known Git spelling. Never normalize arbitrary targets.
+    #[cfg(windows)]
+    let expected = r"..\dist\NoritoBridge.xcframework";
+    #[cfg(not(windows))]
+    let expected = SWIFT_OUTPUT_TARGET;
+    if raw != expected {
+        return Err("changed generated Swift bridge symlink".to_owned());
+    }
+    Ok(SWIFT_OUTPUT_TARGET)
 }
 
 fn regular_file(root: &Path, name: &str) -> Result<(PathBuf, fs::Metadata), String> {
@@ -549,17 +577,12 @@ pub fn snapshot(root: &Path) -> Result<Snapshot, String> {
             }
             Entry::Link => {
                 let target = fs::read_link(&path).map_err(|_| "source symlink changed kind")?;
-                let target_name = target.to_str().ok_or("non-UTF8 source symlink")?;
+                let target_name = source_link_target(name, &target)?;
                 frame(&mut hash, b"symlink");
                 frame(&mut hash, target_name.as_bytes());
-                if name == SWIFT_OUTPUT_LINK {
-                    // This exact shipped-output link is not a mathematical input.
-                    // Following it would hash the newly linked native library into
-                    // its own source identity. Bind its spelling, never its target.
-                    if target_name != SWIFT_OUTPUT_TARGET {
-                        return Err("changed generated Swift bridge symlink".to_owned());
-                    }
-                } else {
+                // Following the generated output would hash the newly linked
+                // native library into its own source identity.
+                if name != SWIFT_OUTPUT_LINK {
                     let resolved = path
                         .canonicalize()
                         .map_err(|_| "unresolved source symlink")?;
@@ -583,7 +606,7 @@ pub fn snapshot(root: &Path) -> Result<Snapshot, String> {
         }
     }
     for (path, target) in observed_links {
-        if fs::read_link(path).ok().as_ref() != Some(&target) {
+        if fs::read_link(path).ok().as_deref().map(Path::as_os_str) != Some(target.as_os_str()) {
             return Err("source symlink changed during identity computation".to_owned());
         }
     }
@@ -628,8 +651,43 @@ pub fn supported_target(arch: &str, os: &str, width: &str, endian: &str) -> bool
 mod native_path_tests {
     //! Host paths share canonical census spelling without weakening Git admission.
 
-    use super::{native_relative_name, relative_name, relative_reference};
+    use super::{
+        SWIFT_OUTPUT_LINK, SWIFT_OUTPUT_TARGET, native_relative_name, relative_name,
+        relative_reference, source_link_target,
+    };
     use std::path::{Path, PathBuf};
+
+    #[test]
+    fn only_the_exact_native_swift_link_maps_to_its_git_spelling() {
+        let native = PathBuf::from("..")
+            .join("dist")
+            .join("NoritoBridge.xcframework");
+        assert_eq!(
+            source_link_target(SWIFT_OUTPUT_LINK, &native).unwrap(),
+            SWIFT_OUTPUT_TARGET
+        );
+        assert_eq!(
+            source_link_target("other", &native).unwrap(),
+            native.to_str().unwrap()
+        );
+        for raw in [
+            r"..\dist/NoritoBridge.xcframework",
+            "../dist/./NoritoBridge.xcframework",
+            r"..\dist\.\NoritoBridge.xcframework",
+            "../dist//NoritoBridge.xcframework",
+            r"..\dist\\NoritoBridge.xcframework",
+            if cfg!(windows) {
+                SWIFT_OUTPUT_TARGET
+            } else {
+                r"..\dist\NoritoBridge.xcframework"
+            },
+        ] {
+            assert!(
+                source_link_target(SWIFT_OUTPUT_LINK, Path::new(raw)).is_err(),
+                "{raw}"
+            );
+        }
+    }
 
     #[test]
     fn native_components_preserve_case_and_use_git_separators() {

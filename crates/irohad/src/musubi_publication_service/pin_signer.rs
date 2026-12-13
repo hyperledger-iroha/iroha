@@ -293,12 +293,16 @@ impl MusubiPublicationPinTransactionSignerV1 {
             .ok()
             .and_then(|height| height.checked_add(1))
             .ok_or(Error::Finality)?;
+        let witness =
+            iroha_data_model::account::AuthorityWitness::try_from_key(self.key_pair.public_key())
+                .map_err(|_| Error::Policy)?;
         let quote = quote_nexus_fee_admission_draft(
             view.world(),
             &view.nexus,
             &view.pipeline,
             &view.zk.gas,
             draft.payload(),
+            &witness,
             observation_time_ms,
             iroha_core::smartcontracts::isi::sccp::hold::committed_time_ms(&view)
                 .map_err(|_| Error::Finality)?,
@@ -394,6 +398,9 @@ impl MusubiPublicationPinTransactionSignerV1 {
         let committed_time = iroha_core::smartcontracts::isi::sccp::hold::committed_time_ms(&view)
             .map_err(|error| eyre::eyre!("native control has invalid committed time: {error:?}"))?;
         let dataspace = Some(route.route.dataspace_id);
+        let witness =
+            iroha_data_model::account::AuthorityWitness::try_from_key(self.key_pair.public_key())
+                .map_err(|error| eyre::eyre!("native control key is malformed: {error:?}"))?;
         let (quote, fee) = if request.kind == SlotKind::ArchiveOrder {
             iroha_core::executor::quote_nexus_fee_admission_payload(
                 view.world(),
@@ -401,6 +408,7 @@ impl MusubiPublicationPinTransactionSignerV1 {
                 &view.pipeline,
                 &view.zk.gas,
                 draft.payload(),
+                &witness,
                 observed,
                 committed_time,
                 next_height,
@@ -414,6 +422,7 @@ impl MusubiPublicationPinTransactionSignerV1 {
                 &view.pipeline,
                 &view.zk.gas,
                 draft.payload(),
+                &witness,
                 observed,
                 committed_time,
                 next_height,

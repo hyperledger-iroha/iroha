@@ -8117,6 +8117,19 @@ fn validate_private_swap_persistence(world: &World) -> Result<(), json::Error> {
 #[path = "private_swap_snapshot_tests.rs"]
 mod private_swap_persistence_tests;
 
+/// Refuse a snapshot whose registered bundles pin a funding lock that is not a live
+/// native lock (see `validate_private_settlement_pinned_escrows_v1`).
+fn validate_private_settlement_pin_persistence(world: &World) -> Result<(), json::Error> {
+    crate::private_settlement::global_state::validate_private_settlement_pinned_escrows_v1(
+        &world.private_settlement_staged_locks.view(),
+        &world.asset_escrows.view(),
+    )
+    .map_err(|error| json::Error::InvalidField {
+        field: "world.private_settlement_staged_locks".to_owned(),
+        message: error.to_string(),
+    })
+}
+
 fn validate_account_signing_key_persistence(world: &World) -> Result<(), json::Error> {
     validate_account_signing_key_persistence_cut(
         &world.account_signing_keys.view(),
@@ -8182,6 +8195,10 @@ fn validate_domain_endorsement_index(world: &World) -> Result<(), json::Error> {
 #[cfg(test)]
 #[path = "deserialize_world_domain_endorsement_tests.rs"]
 mod domain_endorsement_persistence_tests;
+
+#[cfg(test)]
+#[path = "deserialize_world_controller_record_tests.rs"]
+mod controller_record_persistence_tests;
 
 /// A decoded snapshot is quarantined canonical data until same-pool admission and the
 /// separately authenticated current/revert chain cuts validate its authority graph.
@@ -8457,6 +8474,8 @@ fn decode_world_fields(
         take_required(&mut map, "domain_endorsements_by_domain")?;
     let domains: Storage<DomainId, Domain> = take_required(&mut map, "domains")?;
     let accounts: Storage<AccountId, AccountValue> = take_required(&mut map, "accounts")?;
+    let account_controllers: Storage<AccountId, iroha_data_model::account::AccountController> =
+        take_required(&mut map, "account_controllers")?;
     let account_aliases = take_required(&mut map, "account_aliases")?;
     let ram_lfe_program_policies = take_ram_lfe_program_policies(&mut map)?;
     validate_ram_lfe_program_policies(&ram_lfe_program_policies)?;
@@ -9304,6 +9323,7 @@ fn decode_world_fields(
         kaigi_relay_registry: Storage::default(),
         kaigi_account_dependencies: Storage::default(),
         accounts,
+        account_controllers,
         uaid_accounts: Storage::default(),
         account_aliases,
         account_aliases_by_account: Storage::default(),
@@ -9796,6 +9816,7 @@ fn parse_world(
 ) -> Result<World, StateRestoreError> {
     let mut world = decode_world_fields(execution_budget, map, ivm_seed)?;
     validate_private_swap_persistence(&world)?;
+    validate_private_settlement_pin_persistence(&world)?;
     child_runtime_snapshot::validate_world(&world, execution_budget)?;
     generic_carrier_snapshot::validate_world(&world, execution_budget)?;
     runtime_support_restore::validate(&world.view())?;
@@ -10140,6 +10161,12 @@ fn parse_world(
         .rebuild_account_identity_indexes()
         .map_err(|message| json::Error::InvalidField {
             field: "uaid_accounts".into(),
+            message,
+        })?;
+    world
+        .validate_account_controller_records()
+        .map_err(|message| json::Error::InvalidField {
+            field: "account_controllers".into(),
             message,
         })?;
     world
@@ -12546,16 +12573,16 @@ mod decode_tests {
             issued_at_ms: 1,
             expires_at_ms: 2,
         };
-        let receipt = MusubiSeedIngressReceiptV1 {
-            approvals: vec![MusubiSeedIngressReceiptApprovalV1 {
+        let receipt = {
+            let approvals = vec![MusubiSeedIngressReceiptApprovalV1 {
                 public_key: broker_keypair.public_key().clone(),
                 signature: SignatureOf::try_from_hash(
                     broker_keypair.private_key(),
                     receipt_payload.signing_hash(),
                 )
                 .expect("sign ingress receipt"),
-            }],
-            payload: receipt_payload,
+            }];
+            MusubiSeedIngressReceiptV1::new(receipt_payload, approvals, None)
         };
         let archive = MusubiArchiveRecordV1 {
             archive_id,
@@ -13510,6 +13537,47 @@ mod decode_tests {
             json::to_json(&restored).expect("re-encode prepared settlement World"),
             encoded,
             "prepared restart must preserve every staged-lock byte"
+        );
+    }
+
+    #[test]
+    fn private_settlement_bridged_snapshot_roundtrip_keeps_the_pinned_locks() {
+        let (encoded, bundle_id, pinned) =
+            crate::private_settlement::global_state::tests::account_pins::bridged_prepared_world_json();
+        let ivm = IVM::new(0);
+        let restored = parse_world(
+            &iroha_allocation::AllocationBudget::new(
+                iroha_config::parameters::defaults::pipeline::IVM_EXECUTION_MAX_BYTES,
+            ),
+            SnapshotJsonMap::parse_world_fixture(&encoded).expect("parse bridged settlement World"),
+            &IvmSeed {
+                ivm: &ivm,
+                _marker: PhantomData,
+            },
+        )
+        .map_err(crate::state::deserialize::snapshot_format_error_for_test)
+        .expect("restore the bridged staged-lock map");
+        let locks = restored.private_settlement_staged_locks.view();
+        assert_eq!(
+            crate::private_settlement::global_state::private_settlement_pinned_locks_v1(
+                &locks, &bundle_id
+            ),
+            pinned,
+            "a snapshot round trip keeps the pins in debit order"
+        );
+        for id in &pinned {
+            assert!(
+                crate::private_settlement::global_state::private_settlement_lock_pinned_v1(
+                    &locks, id
+                ),
+                "a snapshot round trip keeps every pin row"
+            );
+        }
+        drop(locks);
+        assert_eq!(
+            json::to_json(&restored).expect("re-encode bridged settlement World"),
+            encoded,
+            "a snapshot round trip must preserve every pinned staged-lock byte"
         );
     }
 

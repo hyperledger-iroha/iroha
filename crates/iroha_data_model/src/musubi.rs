@@ -23,7 +23,7 @@ mod text_validation;
 use crate::{DeriveJsonDeserialize, DeriveJsonSerialize};
 use crate::{
     NetworkId,
-    account::{AccountController, AccountId, MultisigMember, MultisigPolicy, SignerPolicyError},
+    account::{AccountId, MultisigPolicy, SignerPolicyError},
     sorafs::{
         capacity::ProviderId,
         pin_registry::{
@@ -129,7 +129,7 @@ pub const MUSUBI_MAX_LOCATION_PROVIDERS_V1: usize = 64;
 pub const MUSUBI_MAX_REPLICATION_ORDER_ARCHIVE_BINDING_CANONICAL_BYTES_V1: usize = 4 * 1024;
 /// Maximum package owners.
 pub const MUSUBI_MAX_PACKAGE_OWNERS_V1: usize = 64;
-/// Maximum canonical Norito bytes for any account identity carried by Musubi V1.
+/// Maximum canonical frame bytes for a Musubi custody controller or account field.
 pub const MUSUBI_MAX_ACCOUNT_ID_CANONICAL_BYTES_V1: usize = 8 * 1024;
 /// Maximum signatures carried by a namespace delegation approval set.
 pub const MUSUBI_MAX_NAMESPACE_DELEGATION_APPROVALS_V1: usize = 64;
@@ -368,30 +368,6 @@ pub const MUSUBI_PROVIDER_BUNDLE_ATTESTATION_DIGEST_DOMAIN_V1: &[u8] =
 /// Domain used to commit one sorted provider/digest attestation set.
 pub const MUSUBI_PROVIDER_BUNDLE_ATTESTATION_SET_DIGEST_DOMAIN_V1: &[u8] =
     b"iroha.musubi.provider-bundle-attestation-set.digest.v1";
-#[cfg(test)]
-fn validate_musubi_account_id_canonical_bytes_v1(encoded: &[u8]) -> Result<(), ParseError> {
-    if encoded.is_empty() || encoded.len() > MUSUBI_MAX_ACCOUNT_ID_CANONICAL_BYTES_V1 {
-        return Err(ParseError::new(
-            "Musubi account identity exceeds its canonical byte bound",
-        ));
-    }
-    Ok(())
-}
-/// Validate the canonical Norito byte bound shared by all Musubi V1 account identities.
-///
-/// # Errors
-///
-/// Returns an error when canonical Norito encoding fails or exceeds the fixed V1 bound.
-pub fn validate_musubi_account_id_v1(account_id: &AccountId) -> Result<(), ParseError> {
-    let encoded_len = canonical_frame_len(account_id)
-        .map_err(|_| ParseError::new("Musubi account identity has no canonical Norito encoding"))?;
-    if encoded_len == 0 || encoded_len > MUSUBI_MAX_ACCOUNT_ID_CANONICAL_BYTES_V1 {
-        return Err(ParseError::new(
-            "Musubi account identity exceeds its canonical byte bound",
-        ));
-    }
-    Ok(())
-}
 fn validate_musubi_approval_signature_v1<T>(
     public_key: &PublicKey,
     signature: &SignatureOf<T>,
@@ -1726,16 +1702,8 @@ impl MusubiPinOutboxHighWaterV1 {
     /// Validate the canonical high-water fields independently of State ownership.
     ///
     /// # Errors
-    /// Rejects zero identities, counters, digests, or malformed authority identity.
+    /// Rejects inert identities, counters, digests or a different version.
     pub fn validate(&self) -> Result<(), ParseError> {
-        self.validate_fields()?;
-        validate_musubi_account_id_v1(&self.pin_authority)
-    }
-    /// Validate immutable field bindings after the caller bounds the exact authority encoding.
-    ///
-    /// # Errors
-    /// Rejects inert identities, counters, digests, or a different closed version.
-    pub fn validate_fields(&self) -> Result<(), ParseError> {
         if self.version != MUSUBI_PIN_OUTBOX_HIGH_WATER_VERSION_V1
             || self.network_id.as_bytes()[31] & 1 != 1
             || self.session_id == [0; 32]
@@ -2712,6 +2680,14 @@ pub struct MusubiSeedIngressReceiptV1 {
     pub payload: MusubiSeedIngressReceiptPayloadV1,
     /// Canonically ordered approvals from the ingress broker controller.
     pub approvals: Vec<MusubiSeedIngressReceiptApprovalV1>,
+    /// The ingress broker's multisig policy, carried after the approvals and
+    /// outside the signed payload (`specs/account_id_commitment.md` section
+    /// 6.2): absent for a single-key broker, present for a multisig one.
+    /// Private: it is read only through [`Self::signer_policy`], which binds it
+    /// to `payload.binding.ingress_broker`. Required in every encoding (JSON
+    /// `null` when absent): no encoding omits it.
+    #[norito(required)]
+    signer_policy: Option<MultisigPolicy>,
 }
 /// Exact parsed-bundle and finalized-replication completion bound by one provider.
 #[derive(
@@ -2828,6 +2804,15 @@ pub struct MusubiProviderBundleVerificationAttestationV1 {
     pub payload: MusubiProviderBundleVerificationPayloadV1,
     /// Canonically ordered approvals from the completion-signer controller.
     pub approvals: Vec<MusubiProviderBundleVerificationApprovalV1>,
+    /// The completion signer's multisig policy, carried after the approvals
+    /// and outside the signed payload (`specs/account_id_commitment.md`
+    /// section 6.2): absent for a single-key completion signer, present for a
+    /// multisig one. Private: it is read only through [`Self::signer_policy`],
+    /// which binds it to `payload.binding.completion_authority.completion_signer`.
+    /// Required in every encoding (JSON `null` when absent): no encoding omits
+    /// it.
+    #[norito(required)]
+    signer_policy: Option<MultisigPolicy>,
 }
 /// Deterministic immutable identity of one provider's proof for an archive replication order.
 #[derive(
@@ -2993,8 +2978,6 @@ impl MusubiNamespaceDelegationPayloadV1 {
     /// Returns an error if an account identity is invalid, the version is unsupported, or the
     /// namespace binding, owner generation, or expiry height is zero.
     pub fn validate(&self) -> Result<(), ParseError> {
-        validate_musubi_account_id_v1(&self.owner)?;
-        validate_musubi_account_id_v1(&self.delegate)?;
         if self.version != MUSUBI_REGISTRY_VERSION_V1
             || self.namespace_binding.is_zero()
             || self.owner_generation == 0
@@ -3057,8 +3040,32 @@ pub struct MusubiNamespaceDelegationV1 {
     pub payload: MusubiNamespaceDelegationPayloadV1,
     /// Canonically ordered owner-controller approvals.
     pub approvals: Vec<MusubiNamespaceDelegationApprovalV1>,
+    /// The owner's multisig policy, carried after the approvals and outside
+    /// the signed payload (`specs/account_id_commitment.md` section 6.2):
+    /// absent for a single-key owner, present for a multisig one. Private: it
+    /// is read only through [`Self::signer_policy`], which binds it to
+    /// `payload.owner`. Required in every encoding (JSON `null` when absent):
+    /// no encoding omits it.
+    #[norito(required)]
+    signer_policy: Option<MultisigPolicy>,
 }
 impl MusubiNamespaceDelegationV1 {
+    /// Assemble a delegation from its payload, approvals and the owner's
+    /// policy (`None` for a single-key owner). Nothing is checked here:
+    /// [`Self::verify`] checks the approvals, binds the policy and verifies the
+    /// signatures, as for a decoded delegation.
+    #[must_use]
+    pub fn new(
+        payload: MusubiNamespaceDelegationPayloadV1,
+        approvals: Vec<MusubiNamespaceDelegationApprovalV1>,
+        signer_policy: Option<MultisigPolicy>,
+    ) -> Self {
+        Self {
+            payload,
+            approvals,
+            signer_policy,
+        }
+    }
     /// Validate the payload and the bounded, strictly ordered approval set.
     ///
     /// # Errors
@@ -3085,8 +3092,11 @@ impl MusubiNamespaceDelegationV1 {
     /// Verify a delegation against current authoritative ownership and the claiming account.
     ///
     /// The authoritative owner and generation must come from the live SNS dataspace record or
-    /// domain record selected by the immutable namespace binding. Single-key and weighted
-    /// multisignature account controllers are both enforced exactly.
+    /// domain record selected by the immutable namespace binding. After the approval-set and
+    /// authority checks, the order is that of `specs/account_id_commitment.md` section 6.2: the
+    /// carried policy binds the owner, then a single-key owner's one approval key binds it or
+    /// every approval key of a multisig owner is a policy member, then the signatures, then the
+    /// threshold. No signature is verified before the binding holds.
     ///
     /// # Errors
     ///
@@ -3115,8 +3125,6 @@ impl MusubiNamespaceDelegationV1 {
             MUSUBI_NAMESPACE_DELEGATION_SIGNATURE_DOMAIN_V1,
             &self.payload,
         )?;
-        // TODO(account-id cutover): the policy is the record's carried
-        // `signer_policy`, and a binding failure is reachable.
         let signer_policy = self
             .signer_policy()
             .map_err(|_| ParseError::new("Musubi approval policy does not bind the account"))?;
@@ -3140,13 +3148,25 @@ impl MusubiNamespaceDelegationV1 {
                 .map_err(|_| ParseError::new("Musubi namespace delegation signature failed"))
             }
             Some(policy) => {
-                let mut approved_weight = 0_u32;
-                for approval in &self.approvals {
-                    let Some(member) = policy
+                let member_of = |approval: &MusubiNamespaceDelegationApprovalV1| {
+                    policy
                         .members()
                         .iter()
                         .find(|member| member.public_key() == &approval.public_key)
-                    else {
+                };
+                // Every approval key is a member before any signature is verified.
+                if !self
+                    .approvals
+                    .iter()
+                    .all(|approval| member_of(approval).is_some())
+                {
+                    return Err(ParseError::new(
+                        "Musubi namespace delegation approval is not an owner key",
+                    ));
+                }
+                let mut approved_weight = 0_u32;
+                for approval in &self.approvals {
+                    let Some(member) = member_of(approval) else {
                         return Err(ParseError::new(
                             "Musubi namespace delegation approval is not an owner key",
                         ));
@@ -3172,26 +3192,26 @@ impl MusubiNamespaceDelegationV1 {
             }
         }
     }
-    /// The owner's multisig policy, once it binds `payload.owner`
-    /// (`specs/account_id_commitment.md` section 6.2), and `None` for a
-    /// single-key owner, whose one approval key a verifier then binds with
-    /// [`AccountId::bind_signer_key`].
+    /// The carried owner policy, once it binds `payload.owner` with
+    /// [`AccountId::bind_signer_policy`] (`specs/account_id_commitment.md`
+    /// section 6.2): `None` for a single-key owner, whose one approval key a
+    /// verifier then binds with [`AccountId::bind_signer_key`], and the policy
+    /// with `AccountId::new_multisig(policy) == payload.owner` for a multisig
+    /// owner.
     ///
     /// After the approval-set checks a verifier maps the error to "Musubi
     /// approval policy does not bind the account" before it verifies any
     /// signature.
     ///
-    /// TODO(account-id cutover): checks the carried `signer_policy` field with
-    /// [`AccountId::bind_signer_policy`]. Until then the policy is the one
-    /// embedded in the owner ID, so this never fails.
-    ///
     /// # Errors
     ///
-    /// From the cutover, [`SignerPolicyError`] for a protocol owner, for a
-    /// policy whose presence does not match the owner's class, and for a
-    /// policy that is not the owner's.
+    /// [`SignerPolicyError`] for a protocol owner, for a policy whose presence
+    /// does not match the owner's class, and for a policy that is not the
+    /// owner's.
     pub fn signer_policy(&self) -> Result<Option<&MultisigPolicy>, SignerPolicyError> {
-        self.payload.owner.embedded_signer_policy()
+        self.payload
+            .owner
+            .bind_signer_policy(self.signer_policy.as_ref())
     }
 }
 /// Independent package governance revisions used for compare-and-set mutations.
@@ -3303,10 +3323,7 @@ impl MusubiPackageRecordV1 {
                 "Musubi package record violates ownership invariants",
             ));
         }
-        self.owners
-            .iter()
-            .chain(&self.member_accounts)
-            .try_for_each(validate_musubi_account_id_v1)
+        Ok(())
     }
 }
 /// Independent permissions granted to an accepted package maintainer.
@@ -3410,8 +3427,7 @@ impl MusubiPackageMemberKeyV1 {
     ///
     /// Returns an error if the package or account identity is invalid.
     pub fn validate(&self) -> Result<(), ParseError> {
-        self.package.validate()?;
-        validate_musubi_account_id_v1(&self.account)
+        self.package.validate()
     }
 }
 /// Accepted package member record.
@@ -3457,7 +3473,6 @@ impl MusubiPackageMemberV1 {
     /// zero, or a maintainer role grants no permissions.
     pub fn validate(&self) -> Result<(), ParseError> {
         self.package.validate()?;
-        validate_musubi_account_id_v1(&self.account)?;
         if self.accepted_at_height == 0
             || self.governance_revision == 0
             || matches!(self.role, MusubiPackageRoleV1::Maintainer(role) if role.is_empty())
@@ -3543,8 +3558,6 @@ impl MusubiMaintainerInvitationV1 {
     /// anchor is zero, or a maintainer role grants no permissions.
     pub fn validate(&self) -> Result<(), ParseError> {
         self.package.validate()?;
-        validate_musubi_account_id_v1(&self.invited_by)?;
-        validate_musubi_account_id_v1(&self.invited_account)?;
         if self.invite_id.is_zero()
             || self.expected_governance_revision == 0
             || self.expires_at_height == 0
@@ -3621,20 +3634,15 @@ impl MusubiMaintainerDirectoryKeyV1 {
     ///
     /// # Errors
     ///
-    /// Returns an error if the package is invalid, the account is absent or invalid, or a present
+    /// Returns an error if the package is invalid, the account is absent, or a present
     /// invitation identity is zero.
     pub fn validate(&self) -> Result<(), ParseError> {
         self.package.validate()?;
-        let Some(account) = &self.account else {
-            return Err(ParseError::new(
-                "Musubi maintainer directory invitation identity is invalid",
-            ));
-        };
-        validate_musubi_account_id_v1(account)?;
-        if self
-            .invitation
-            .as_ref()
-            .is_some_and(MusubiInviteIdV1::is_zero)
+        if self.account.is_none()
+            || self
+                .invitation
+                .as_ref()
+                .is_some_and(MusubiInviteIdV1::is_zero)
         {
             return Err(ParseError::new(
                 "Musubi maintainer directory invitation identity is invalid",
@@ -3768,28 +3776,9 @@ fn maintainer_cursor_key_is_canonical_v1(raw: &str) -> bool {
     else {
         return false;
     };
-    // TODO(account-id cutover): an ID carries no policy to normalize; the
-    // check reduces to the exact decode of the fixed-size ID.
-    if let AccountController::Multisig(policy) = account_id.controller() {
-        let Ok(members) = policy
-            .members()
-            .iter()
-            .map(|member| MultisigMember::new(member.public_key().clone(), member.weight()))
-            .collect::<Result<Vec<_>, _>>()
-        else {
-            return false;
-        };
-        let Ok(normalized) =
-            MultisigPolicy::from_serialized(policy.version(), policy.threshold(), members)
-        else {
-            return false;
-        };
-        if &normalized != policy {
-            return false;
-        }
-    }
-    if validate_musubi_account_id_v1(&account_id).is_err() || account_id.encode() != encoded_account
-    {
+    // An ID carries no policy to normalize: the exact decode of the fixed
+    // 50 bytes is the whole check.
+    if account_id.encode() != encoded_account {
         return false;
     }
     if suffix == "accepted" {
@@ -3841,7 +3830,6 @@ impl MusubiPackageMetadataRecordV1 {
     pub fn validate(&self) -> Result<(), ParseError> {
         self.package.validate()?;
         self.metadata.validate()?;
-        validate_musubi_account_id_v1(&self.changed_by)?;
         if self.revision == 0 || self.changed_at_height == 0 {
             return Err(ParseError::new("Musubi package metadata record is invalid"));
         }
@@ -3890,7 +3878,6 @@ impl MusubiReleaseYankV1 {
     pub fn validate(&self) -> Result<(), ParseError> {
         self.release.validate()?;
         self.reason.validate()?;
-        validate_musubi_account_id_v1(&self.changed_by)?;
         if self.changed_at_height == 0 || self.revision == 0 {
             return Err(ParseError::new("Musubi release yank record is invalid"));
         }
@@ -4083,7 +4070,6 @@ impl MusubiReleaseRecordV1 {
         self.yank.validate()?;
         self.artifact_governance.validate()?;
         self.revisions.validate()?;
-        validate_musubi_account_id_v1(&self.published_by)?;
         if self.release_digest != self.manifest.release_digest()
             || self.yank.release != self.manifest.release
             || self.yank.revision != self.revisions.yank
@@ -4257,7 +4243,6 @@ impl MusubiAliasRecordV1 {
         self.alias.validate()?;
         self.target.validate()?;
         policy.validate()?;
-        validate_musubi_account_id_v1(&self.registered_by)?;
         if self.pricing_revision != policy.revision
             || self.paid_xor != policy.price_for(&self.alias)
             || self.registered_at_height == 0
@@ -4538,9 +4523,7 @@ impl MusubiRecoverPackageOwnersV1 {
                 "Musubi Parliament owner recovery is invalid",
             ));
         }
-        self.owners
-            .iter()
-            .try_for_each(validate_musubi_account_id_v1)
+        Ok(())
     }
 }
 /// Payload for Parliament alias recovery.

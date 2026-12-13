@@ -384,6 +384,8 @@ public final class MusubiToriiClientV1 {
           || candidate.equalsIgnoreCase(CanonicalRequestSigner.HEADER_SIGNATURE)
           || candidate.equalsIgnoreCase(CanonicalRequestSigner.HEADER_TIMESTAMP_MS)
           || candidate.equalsIgnoreCase(CanonicalRequestSigner.HEADER_NONCE)
+          || candidate.equalsIgnoreCase(
+              org.hyperledger.iroha.sdk.client.CanonicalRequestSigner.HEADER_PUBLIC_KEY)
           || candidate.equalsIgnoreCase("X-Iroha-Witness")) {
         throw new IllegalArgumentException(
             "canonical request headers must be supplied only through canonicalAuth");

@@ -136,7 +136,7 @@ fn prepared_with_expiry(
         certificates,
     )
 }
-fn availability(
+pub(super) fn availability(
     material: &PrivateSettlementProvisionalLegMaterialV1,
     indices: &[usize],
 ) -> PrivateSettlementSidecarAvailabilityV1 {
@@ -411,6 +411,60 @@ fn private_settlement_fixed_certificate_maximum_and_plan_fit_original_journal_ca
         .is_err()
     );
     assert!(PrivateSettlementRequest::new(Vec::new(), Vec::new(), 1).is_err());
+    // Without a plan the account constructor is the ordinary one. A plan is refused for legs that
+    // were not proved against it: these pools are not the plan's cohort, and no delta carries its
+    // digest.
+    assert!(
+        PrivateSettlementRequest::with_account_batch(
+            request.0.materials.clone(),
+            request.0.endpoints.clone(),
+            request.0.max_carrier_bytes,
+            None,
+        )
+        .is_ok()
+    );
+    let network_id = request.0.materials[0].manifest.network_id;
+    let domain = iroha_model_base::domain::DomainId::try_new("bank", "universal").unwrap();
+    let rows = |owner: u8, base: u8| {
+        (0..2_u8)
+            .map(
+                |index| iroha_data_model::nexus::account_bridge::PrivateSettlementAccountRowV1 {
+                    ticket: [base + index; 32],
+                    bucket: iroha_data_model::asset::AssetId::new(
+                        iroha_data_model::asset::AssetDefinitionId::derive_from_components(
+                            domain.clone(),
+                            format!("asset{index}").parse().unwrap(),
+                        ),
+                        iroha_data_model::account::AccountId::new(
+                            iroha_crypto::KeyPair::from_seed(
+                                vec![owner; 32],
+                                iroha_crypto::Algorithm::Ed25519,
+                            )
+                            .public_key()
+                            .clone(),
+                        ),
+                    ),
+                    atomic_scale: 0,
+                    quantity: iroha_primitives::numeric::Quantity::from(7_u32),
+                },
+            )
+            .collect::<Vec<_>>()
+    };
+    let batch = iroha_data_model::nexus::account_bridge::PrivateSettlementAccountBatchV1 {
+        network_id,
+        debits: rows(1, 0x10),
+        credits: rows(2, 0x20),
+    };
+    assert!(batch.authorization(2).is_ok(), "a balanced two-leg plan");
+    assert!(
+        PrivateSettlementRequest::with_account_batch(
+            request.0.materials.clone(),
+            request.0.endpoints.clone(),
+            request.0.max_carrier_bytes,
+            Some(batch),
+        )
+        .is_err()
+    );
 }
 
 #[test]
@@ -1384,6 +1438,73 @@ fn availability_checks_every_leg_endpoint_list_before_any_request() {
             *requests == 0 && outcome.starts_with("private-settlement committee endpoint")
         }),
         "{outcomes:#?}"
+    );
+}
+
+#[test]
+fn promotion_uses_the_exact_direct_upload_body_for_every_member_of_each_leg() {
+    use crate::client::evidence_http_tests::with_mock_http;
+    use iroha_torii_shared::private_settlement_api::PrivateSettlementLegUploadDispositionV1;
+    let client = client_with_base_url(base_url());
+    let (request, certificates) = prepared(&client);
+    let materials = &request.0.materials;
+    let manifest =
+        private_settlement_manifest_with_availability_v1(materials, &certificates).unwrap();
+    let expected: Vec<_> = materials
+        .iter()
+        .zip(&certificates)
+        .map(|(leg, certificate)| {
+            let upload = PrivateSettlementLegUploadRequestV1 {
+                manifest: manifest.clone(),
+                audit_policy: leg.audit_policy.clone(),
+                committee_authority: leg.committee_authority.clone(),
+                payload: leg.payload_with_certificate(certificate.clone()),
+            };
+            let bytes = norito::json::to_vec(&upload).unwrap();
+            assert_eq!(
+                client.encode_private_settlement_upload_v1(&upload).unwrap(),
+                bytes
+            );
+            bytes
+        })
+        .collect();
+    let endpoints = request.0.endpoints.clone();
+    let seen = Arc::new(Mutex::new(BTreeSet::new()));
+    let sent = Arc::clone(&seen);
+    with_mock_http(
+        move |http| {
+            let upload: PrivateSettlementLegUploadRequestV1 = norito::json::from_slice(&http.body)?;
+            let leg_ordinal = upload.payload.statement.leg_ordinal;
+            let leg = usize::from(leg_ordinal);
+            assert_eq!(http.body.as_slice(), expected[leg].as_slice());
+            let member = endpoints[leg]
+                .iter()
+                .position(|base| base.host_str() == http.url.host_str())
+                .unwrap();
+            assert!(sent.lock().unwrap().insert((leg, member)));
+            let reply = PrivateSettlementLegUploadResponseV1 {
+                bundle_id: upload.manifest.bundle_id,
+                payload_digest: upload.payload.availability.body.payload_digest,
+                leg_ordinal,
+                disposition: PrivateSettlementLegUploadDispositionV1::AlreadyStored,
+                lifecycle: PrivateSettlementLifecycleDtoV1::Collecting,
+            };
+            Ok(Response::builder()
+                .status(200)
+                .header("Content-Type", APPLICATION_JSON)
+                .body(norito::json::to_vec(&reply)?)?)
+        },
+        |transport| {
+            client
+                .clone()
+                .with_test_http_transport(transport)
+                .promote_private_settlement_legs_v1(materials, &certificates, &request.0.endpoints)
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        seen.lock().unwrap().len(),
+        request.0.endpoints.iter().map(Vec::len).sum::<usize>()
     );
 }
 

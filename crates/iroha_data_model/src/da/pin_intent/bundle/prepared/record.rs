@@ -3,7 +3,7 @@ use super::witnesses::{Witness, Witnesses};
 use super::*;
 use crate::{
     NetworkId,
-    account::{AccountId, prepared_decode::AccountDestination},
+    account::AccountId,
     da::{
         ingest::{
             DaIngestAuthorizationV1, DaIngestSignatureV1, DaPinScopeAuthorizationV1,
@@ -45,13 +45,14 @@ struct ScopeInline {
     manifest_hash: ManifestDigest,
 }
 struct Authorization<W> {
-    owner: AccountDestination,
+    // The owner: a 50-byte ID that retains no allocation.
+    owner: Option<AccountId>,
     signatures: Witnesses<W>,
 }
 impl<W: Witness> Authorization<W> {
     fn new(pool: &AllocationBudget) -> Self {
         Self {
-            owner: AccountDestination::new(pool),
+            owner: None,
             signatures: Witnesses::new(pool),
         }
     }
@@ -76,8 +77,6 @@ impl PinRow {
     pub(super) fn belongs_to(&self, pool: &AllocationBudget) -> bool {
         self.alias.belongs_to(pool)
             && self.scope_alias.belongs_to(pool)
-            && self.ingest.owner.belongs_to(pool)
-            && self.scope.owner.belongs_to(pool)
             && self.ingest.signatures.belongs_to(pool)
             && self.scope.signatures.belongs_to(pool)
     }
@@ -110,25 +109,15 @@ impl PinRow {
     }
     pub(super) fn finish(&mut self) -> (DaPinIntent, IntentCustody) {
         let v = self.inline.take().expect("complete canonical pin record");
-        let owner = self
-            .ingest
-            .owner
-            .complete
-            .take()
-            .expect("complete ingest owner");
-        let scope_owner = self
-            .scope
-            .owner
-            .complete
-            .take()
-            .expect("complete scope owner");
+        let owner = self.ingest.owner.take().expect("complete ingest owner");
+        let scope_owner = self.scope.owner.take().expect("complete scope owner");
         let (alias, alias_charge) = finish_alias(&mut self.alias);
         let (scope_alias, scope_alias_charge) = finish_alias(&mut self.scope_alias);
         let (signatures, ingest_witnesses) = self.ingest.signatures.finish();
         let ingest = v.ingest;
         let authorization = DaIngestAuthorizationV1 {
             network_id: ingest.network_id,
-            owner: owner.value,
+            owner,
             lane_id: ingest.lane_id,
             epoch: ingest.epoch,
             sequence: ingest.sequence,
@@ -141,7 +130,7 @@ impl PinRow {
         let s = v.scope;
         let scope = DaPinScopeV1 {
             network_id: s.network_id,
-            owner: scope_owner.value,
+            owner: scope_owner,
             request_authorization_digest: s.request_authorization_digest,
             lane_id: s.lane_id,
             epoch: s.epoch,
@@ -165,8 +154,6 @@ impl PinRow {
             IntentCustody {
                 alias: alias_charge,
                 scope_alias: scope_alias_charge,
-                owner: owner.custody,
-                scope_owner: scope_owner.custody,
                 ingest_witnesses,
                 scope_witnesses,
             },
@@ -297,10 +284,21 @@ macro_rules! owner_field {
                 f: CanonicalField<'_, AccountId>,
             ) -> Result<(), DecodeIntoError<Error>> {
                 f.with_payload(|b| {
-                    self.auth
-                        .owner
-                        .decode(b, self.pool, self.cached_owner)
-                        .map_err(|e| destination(e.into()))
+                    // `AccountId`'s own decoder over its exact payload.
+                    let (owner, used) =
+                        <AccountId as ncore::DecodeFromSlice>::decode_from_slice(b)?;
+                    complete(b, used)?;
+                    // A retry, or a cached intent, must carry the owner it read first.
+                    match self.cached_owner.or(self.auth.owner.as_ref()) {
+                        Some(original) if *original != owner => {
+                            Err(destination(Error::Invariant("original owner changed")))
+                        }
+                        Some(_) => Ok(()),
+                        None => {
+                            self.auth.owner = Some(owner);
+                            Ok(())
+                        }
+                    }
                 })
             }
         }

@@ -10,7 +10,7 @@ fn kotodama_set_account_detail_with_constructors() {
         seiyaku SetAccountDetail { permission FixtureAccess;
         kotoage fn main() authorize(FixtureAccess) {
           // Use a valid AccountId multihash form for Iroha v2
-          ledger::account::set_metadata(account: AccountId::parse("sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV"), key: Name::parse("cursor"), value: Json::parse("{\"x\":1}"));
+          ledger::account::set_metadata(account: AccountId::parse("soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ"), key: Name::parse("cursor"), value: Json::parse("{\"x\":1}"));
         }
         }
     "#;

@@ -48,8 +48,9 @@ impl<T: NoritoSerialize> FixedFrameLayout<T> {
     /// Resolve this type's identity for one fixed length and explicit flag set.
     ///
     /// The current archive-length ceiling is checked before schema resolution.
-    /// Later operations use this admitted fixed length; they do not construct a
-    /// decoder budget or consult ambient layout guards. Padding is derived from
+    /// Later operations use this fixed length without constructing a decoder budget
+    /// or consulting ambient layout guards. A slice read rechecks the process ceiling
+    /// only after validating the entire envelope. Padding is derived from
     /// the same archived type alignment as other Norito frame writers.
     ///
     /// # Errors
@@ -102,6 +103,7 @@ impl<T: NoritoSerialize> FixedFrameLayout<T> {
     ///
     /// # Errors
     /// Returns fixed header, schema, layout, length, padding or checksum errors.
+    /// A verified frame above the current process ceiling returns a local refusal.
     /// Field-level semantic validation remains the caller's responsibility.
     pub fn payload<'a>(&self, frame: &'a [u8]) -> Result<&'a [u8], Error> {
         if frame.len() != self.frame_len {
@@ -131,6 +133,7 @@ impl<T: NoritoSerialize> FixedFrameLayout<T> {
         if crc64(payload) != header.checksum {
             return Err(Error::ChecksumMismatch);
         }
+        super::check_validated_archive_limit(header.length, super::max_archive_len())?;
         Ok(payload)
     }
 }

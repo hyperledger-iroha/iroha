@@ -17,10 +17,10 @@ the domain-separated complete-artifact hash. Singular manifest queries use
 Singular queries use the current native query discriminants and Norito newtype
 framing. Domain endorsement queries and domain transfer/metadata instructions require the fully qualified `domain.dataspace`
 identity, for example `banka.universal`.
-These operations require the ABI-33 Rust domain validator and exact canonical ASCII
+These operations require the ABI-34 Rust domain validator and exact canonical ASCII
 labels, including admitted IDNA A-labels; raw Unicode and alternate spellings are
 rejected. The native pinned UTS-46 owner also decides underscore and hyphen admission.
-Name encoding uses the ABI-33 Rust NFC validator and requires its dedicated export.
+Name encoding uses the ABI-34 Rust NFC validator and requires its dedicated export.
 Names retain exact canonical Unicode spelling within 255 UTF-8 bytes; reserved
 separators, noncanonical NFC and invalid UTF-16 input are rejected before encoding.
 NFT instructions use the same fully qualified domain inside `name$domain.dataspace`.
@@ -35,10 +35,12 @@ field and the `TriggerId`/`Json` newtype fields; transaction metadata uses that 
 - The exact genesis-derived `NetworkId` for authenticated requests
 - A canonical, domainless I105 account ID and its 32-byte Ed25519 seed for signing
 
-Account construction, parsing, and every operation that admits account identities
-require the packaged ABI-33 Rust bridge for the current runtime identifier. Privacy
-and native SoraFS validation use the same bridge. Transport-only anonymous reads do
-not construct account identities.
+An account ID is the 50-byte commitment `header · curve_id · BLAKE2b-384(controller)` of
+`specs/account_id_commitment.md`; it carries no key or policy. Parsing an ID (I105 text,
+canonical hex or Norito bytes) is managed and complete. Building an ID from a public key
+(`AccountAddress.FromPublicKey`, `Ed25519KeyPair.ToAccountAddress`) admits the key through
+the packaged ABI-34 Rust bridge for the current runtime identifier. Privacy and native
+SoraFS validation use the same bridge.
 
 Identifier policies expose an immutable `ToriiRamFheProfile` through the existing
 `GetIdentifierPoliciesAsync()` response. Its unsigned dimensions, encrypted-input
@@ -274,7 +276,12 @@ automatically.
 
 ## Quote, sign, submit, and wait
 
-The guided ledger flow freezes the transaction draft before awaiting the fee quote,
+For a direct quote, call `ToriiClient.QuoteFeesAsync(payload, authorityPublicKey, cancellationToken)`.
+Pass the transaction signer's 32-byte Ed25519 public key. The SDK checks it against
+the draft authority and sends it as `authority_witness` so the fee covers the signed
+transaction's witness bytes. HTTP credentials can use a separate signing key.
+
+The guided ledger flow freezes the transaction draft and signing key before awaiting the fee quote,
 verifies that the quote preserves payer and gas invariants, signs that exact snapshot,
 submits it once, and waits for authoritative global finality:
 
@@ -450,7 +457,7 @@ variables. The executable sample lives in `samples/Hyperledger.Iroha.Sdk.Sample`
 
 `global.json` selects Microsoft.Testing.Platform for the .NET 10 test runner.
 Run from `csharp/` so both the SDK pin and runner selection apply. Native-dependent
-tests require the matching ABI-33 bridge; missing native artifacts fail the suite.
+tests require the matching ABI-34 bridge; missing native artifacts fail the suite.
 For focused validation, use the platform's method selector from that directory:
 
 ```bash
@@ -479,8 +486,10 @@ allocation and native proving performance require separate measurements.
 ## Pack
 
 Package validation expects the native bridge stage to contain the supported runtime
-artifacts. Build or obtain those artifacts, stage them with
-`scripts/package_csharp_native_artifacts.py`, then run:
+artifacts. Build or obtain those artifacts and stage them with
+`scripts/package_csharp_native_artifacts.py`. On Windows, staging preserves
+the exact binary bytes and rejects junctions and other reparse points in
+the input and output paths. Run the package checks from this directory.
 
 ```bash
 dotnet pack src/Hyperledger.Iroha.Sdk/Hyperledger.Iroha.Sdk.csproj -c Release --no-build --output artifacts/packages
@@ -494,7 +503,10 @@ consumer through `PackageReference`, verifies its staged native artifact, and
 runs the managed and native smoke checks. It rejects `ProjectReference` so a
 source build cannot substitute for the package being released.
 Run the Windows gate in Git Bash. It writes the native Windows path of the
-verified local package directory into the NuGet configuration.
+verified local package directory into the NuGet configuration. After that
+consumer passes, the Windows CI job builds the solution, rechecks the
+five-platform stage, and runs the complete test solution with the verified
+`runtimes/win-x64/native` directory first on the process search path.
 
 Repository layout:
 
@@ -525,28 +537,27 @@ roots retain their separate canonical Iroha Hash encoding.
 commitments. It rejects missing/unknown/duplicate fields, noncanonical scalars,
 invalid sequence bounds, effective participant limits, lifecycle mismatches and
 inconsistent roster ownership. Active private records reserve nullifier capacity
-for every live leave and host end. Identity comparisons retain the complete
-controller, including multisig policy, while ignoring network display prefixes. The redacted Torii
+for every live leave and host end. Identity comparisons use the 50 account ID bytes,
+which commit to the complete controller, while ignoring network display prefixes. The redacted Torii
 application call view does not provide this retained model. Decoding does not
 verify the response's authenticity, roster root, proof, canonical account order,
 or account-rekey authority; those remain with the trusted ledger and verifier.
 
-Call names and metadata keys use the same ABI-33 Rust NFC validator as general
+Call names and metadata keys use the same ABI-34 Rust NFC validator as general
 transaction Name encoding. Canonical Unicode is retained exactly; there is no
-managed normalization or fallback. Kaigi domains use the same ABI-33 Rust
+managed normalization or fallback. Kaigi domains use the same ABI-34 Rust
 UTS-46 validator as other domain instructions, accepting canonical ASCII labels
 including admitted IDNA A-labels and rejecting alternate spellings without
-normalization. Display text supports UTF-8. Account instruction
-encoding covers all eleven published controller curve IDs and complete canonical
-multisig policies with a u16 member count. Address decoding checks key envelopes;
-every public address constructor and parser additionally requires the ABI-33
-Rust address owner for complete key and policy admission. Missing native
-validation raises `NativeBridgeUnavailable`; structural checks cannot admit an
-account by themselves. Canonical I105 parsing rejects surrounding Unicode
-whitespace. Signature verification remains a separate operation.
+normalization. Display text supports UTF-8. Account instructions carry the 50
+account ID bytes. `AccountAddress.FromPublicKey` checks the key envelope and then
+requires the ABI-34 Rust key admission export; missing native validation raises
+`NativeBridgeUnavailable`. `AccountAddress.FromMultisigPolicy` hashes a policy whose
+members are in canonical order (`CanonicalMultisigMembers`); the node admits its keys at
+registration. Canonical I105 parsing rejects surrounding Unicode whitespace.
+Signature verification remains a separate operation.
 The C# SDK does not yet generate Kaigi proofs or expose a native Kaigi prover.
 
-The five transparent instructions and complex private-create bytes are pinned
+The nine transparent instructions and complex private-create bytes are pinned
 against the shared Rust-decoded and re-encoded fixture at
 `python/iroha_python/tests/fixtures/kaigi_instruction_wire_v1.json`. All five
 private actions also match the exact scalar fixture at
@@ -555,7 +566,7 @@ The retained
 record fixture at `tests/Hyperledger.Iroha.Sdk.Tests/Fixtures/kaigi_record_v1.json`
 was emitted and round-tripped by the final Rust data-model owner, with its
 participation ledger checked against its roster; SHA-256 is
-`0e54e88cd17476645d0bc88d307e49dc3237d0adda5c652357759ce66b65667d`.
+`26000deff01249996443c069d2e3b0d7f5e9933583679cbd23830f5a55f1f84b`.
 These are model fixtures with synthetic artifacts, not proof-generation,
 four-validator, hardware or release-qualification evidence.
 
@@ -694,7 +705,7 @@ This uses Core's default change diversifier; reusing a nondefault input diversif
 would produce another owner. `ConfidentialNotes` supplies native-backed default
 diversifier, owner, commitment, root and path helpers without managed cryptography.
 
-Run the two-proof disposable example with the current ABI-33 runtime library
+Run the two-proof disposable example with the current ABI-34 runtime library
 available to the .NET loader. `ConfidentialProverException.Code == -101` means
 the bridge is missing or lacks the required wallet contract; install the matching
 current native artifact for your runtime identifier before retrying:

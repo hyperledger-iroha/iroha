@@ -194,8 +194,13 @@ pub(super) fn quote_and_sign(
         .network_id()
         .ok_or_else(|| "publication fee quote requires exact network".to_owned())?;
     let url = endpoint(base, "v1/fees/quote")?;
+    let public_key = iroha_crypto::PublicKey::from_private_key(private_key)
+        .map_err(|_| "publication fee quote key is malformed".to_owned())?;
+    let authority_witness = iroha_data_model::account::AuthorityWitness::try_from_key(&public_key)
+        .map_err(|_| "publication fee quote key is malformed".to_owned())?;
     let bytes = norito::json::to_vec(&iroha_torii_shared::FeeQuoteRequest {
         payload: payload.clone(),
+        authority_witness,
     })
     .map_err(|_| "publication fee quote encoding failed".to_owned())?;
     let timestamp = reputation_request_timestamp_ms_at(SystemTime::now())?;
@@ -205,11 +210,9 @@ pub(super) fn quote_and_sign(
         &request_message(network, &url, &bytes, timestamp, &nonce)?,
     )
     .map_err(|_| "publication fee quote signing failed".to_owned())?;
-    let public_key_header = canonical_request_public_key_header(
-        payload.authority(),
-        &PublicKey::from(private_key.clone()),
-    )?;
-    let mut request = client
+    let public_key_header =
+        canonical_request_public_key_header(&PublicKey::from(private_key.clone()))?;
+    let request = client
         .post(url)
         .header(CONTENT_TYPE, "application/json")
         .header("Accept", "application/json")
@@ -226,10 +229,8 @@ pub(super) fn quote_and_sign(
             BASE64_STANDARD.encode(signature.payload()),
         )
         .header(REPUTATION_HEADER_TIMESTAMP_MS, timestamp.to_string())
-        .header(REPUTATION_HEADER_NONCE, nonce);
-    if let Some(public_key) = public_key_header {
-        request = request.header(REPUTATION_HEADER_PUBLIC_KEY, public_key);
-    }
+        .header(REPUTATION_HEADER_NONCE, nonce)
+        .header(REPUTATION_HEADER_PUBLIC_KEY, public_key_header);
     let response = request
         .body(bytes)
         .send()
@@ -281,8 +282,8 @@ fn signed_request(
     let message = request_message(&config.network_id, &url, &bytes, timestamp, &nonce)?;
     let signature = Signature::try_new(&config.private_key, &message)
         .map_err(|_| "failed to authenticate publication request".to_owned())?;
-    let public_key_header = canonical_request_public_key_header(&authority, &config.public_key)?;
-    let mut request = client
+    let public_key_header = canonical_request_public_key_header(&config.public_key)?;
+    let request = client
         .post(url)
         .header(CONTENT_TYPE, "application/x-norito")
         .header("Accept", "application/x-norito")
@@ -298,10 +299,8 @@ fn signed_request(
             BASE64_STANDARD.encode(signature.payload()),
         )
         .header(REPUTATION_HEADER_TIMESTAMP_MS, timestamp.to_string())
-        .header(REPUTATION_HEADER_NONCE, nonce);
-    if let Some(public_key) = public_key_header {
-        request = request.header(REPUTATION_HEADER_PUBLIC_KEY, public_key);
-    }
+        .header(REPUTATION_HEADER_NONCE, nonce)
+        .header(REPUTATION_HEADER_PUBLIC_KEY, public_key_header);
     Ok(request.body(bytes))
 }
 
@@ -1597,12 +1596,7 @@ mod tests {
     #[test]
     fn publication_requests_name_the_signing_key() {
         let config = publication_test_config();
-        let expected = canonical_request_public_key_header(
-            &AccountId::new(config.public_key.clone()),
-            &config.public_key,
-        )
-        .unwrap()
-        .expect("a single-key publisher names its key");
+        let expected = canonical_request_public_key_header(&config.public_key).unwrap();
         let (client, base, server) = status_server(vec![(500, "", Vec::new())]);
         assert!(
             post(
@@ -1618,7 +1612,7 @@ mod tests {
     }
 
     #[test]
-    fn fee_quote_names_the_signing_key_only_for_a_single_key_authority() {
+    fn fee_quote_names_the_signing_key_for_every_authority() {
         use iroha_data_model::account::{MultisigMember, MultisigPolicy};
         let config = publication_test_config();
         let payload = |authority: AccountId| {
@@ -1642,17 +1636,11 @@ mod tests {
             );
         }
         let requests = server.join().unwrap();
-        let expected = canonical_request_public_key_header(
-            &AccountId::new(config.public_key.clone()),
-            &config.public_key,
-        )
-        .unwrap()
-        .unwrap();
-        assert_eq!(sent_public_keys(&requests[0]), [expected]);
-        assert!(
-            sent_public_keys(&requests[1]).is_empty(),
-            "a multisig authority names no single signing key"
-        );
+        let expected = canonical_request_public_key_header(&config.public_key).unwrap();
+        assert_eq!(sent_public_keys(&requests[0]), [expected.clone()]);
+        // A multisig authority's request is signed by the same key, which it
+        // names the same way.
+        assert_eq!(sent_public_keys(&requests[1]), [expected]);
     }
 
     fn publication_test_config() -> DeployClientConfig {
@@ -2030,15 +2018,17 @@ mod tests {
         );
         assert!(ensure_live(Instant::now() + PUBLICATION_TIMEOUT).is_ok());
         assert!(ensure_live(Instant::now()).is_err());
-        let temporary = tempfile::NamedTempFile::new().unwrap();
-        fs::write(temporary.path(), b"HTTP 200 is not native finality").unwrap();
-        assert!(
+        // Retained Windows readers exclude writers, including fixture handles.
+        let temporary = tempfile::NamedTempFile::new().unwrap().into_temp_path();
+        fs::write(&temporary, b"HTTP 200 is not native finality").unwrap();
+        assert_eq!(
             load_checkpoint(
-                temporary.path(),
+                &temporary,
                 &network(1),
                 &"publication-test".parse().unwrap()
             )
-            .is_err()
+            .unwrap_err(),
+            "trusted publication checkpoint is not canonical current finality"
         );
     }
 
@@ -2046,8 +2036,9 @@ mod tests {
     fn checkpoint_size_is_rejected_before_decode() {
         let directory = tempfile::tempdir().unwrap();
         let selected = directory.path().join("selected.to");
-        let file = fs::File::create(&selected).unwrap();
-        file.set_len(MAX_FINALITY_CHECKPOINT_BYTES as u64 + 1)
+        fs::File::create(&selected)
+            .unwrap()
+            .set_len(MAX_FINALITY_CHECKPOINT_BYTES as u64 + 1)
             .unwrap();
         let error = load_checkpoint(&selected, &network(1), &"publication-test".parse().unwrap())
             .unwrap_err();
@@ -2066,9 +2057,9 @@ mod tests {
                 .try_to_multihash_string()
                 .unwrap()
         );
-        let file = tempfile::NamedTempFile::new().unwrap();
-        fs::write(file.path(), config).unwrap();
-        let parsed = load_deploy_client_config(file.path()).unwrap();
+        let file = tempfile::NamedTempFile::new().unwrap().into_temp_path();
+        fs::write(&file, config).unwrap();
+        let parsed = load_deploy_client_config(&file).unwrap();
         assert_eq!(parsed.chain_id.to_string(), chain);
         assert_eq!(parsed.network_id, network(1));
         assert_eq!(parsed.chain_discriminant, 777);

@@ -124,7 +124,7 @@ fn baseline_fixture_rows() -> &'static [Value] {
             );
             assert_eq!(
                 hex(&Sha256::digest(source.as_bytes())),
-                "783474c981efdedd1e78699d74612793d1c0d81704bd76d0945b4e2c830a6e89",
+                "ff187b5a1fb3781e376f4b9acc006bef05353bbf06c9c4df88e6564254dc49ad",
                 "instruction record capture digest drift"
             );
             let capture: Value =
@@ -169,7 +169,7 @@ fn ironwood_fixture_rows() -> &'static [Value] {
             use sha2::{Digest as _, Sha256};
             assert_eq!(
                 hex(&Sha256::digest(IRONWOOD_RECORD_SOURCE.as_bytes())),
-                "9768332d0739a2db40fa40f70d419b5d70b0902b0db0c46bfd33c4cf7e5e0650",
+                "d3942aa49c15be86f95a5101c40f3985d6d2c9c695f6e0784a7204962696bb79",
                 "Ironwood instruction record capture digest drift"
             );
             let capture: Value = json::from_str(IRONWOOD_RECORD_SOURCE)
@@ -213,7 +213,7 @@ fn private_swap_fixture_rows() -> &'static [Value] {
             use sha2::{Digest as _, Sha256};
             assert_eq!(
                 hex(&Sha256::digest(PRIVATE_SWAP_RECORD_SOURCE.as_bytes())),
-                "e830d5df2056a30d1d461fbf3e0247fbe909fb8ed27ab9344df442ae1ae04acb",
+                "b2758a1c060950128f5421c5c34ff6558bcb2c18961266706357f20c4b9869ff",
                 "private-swap instruction record capture digest drift"
             );
             let capture: Value = json::from_str(PRIVATE_SWAP_RECORD_SOURCE)

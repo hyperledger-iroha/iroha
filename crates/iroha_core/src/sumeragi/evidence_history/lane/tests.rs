@@ -1542,6 +1542,8 @@ fn funded_original_lane_slashing_scenario(complete_replacement: bool) {
             view.pipeline(),
             &view.zk().gas,
             draft.payload(),
+            &iroha_data_model::account::AuthorityWitness::try_from_key(validator_key.public_key())
+                .expect("signer witness"),
             created_at_ms,
             crate::smartcontracts::isi::sccp::hold::committed_time_ms(&view)
                 .expect("original committed fixture time"),

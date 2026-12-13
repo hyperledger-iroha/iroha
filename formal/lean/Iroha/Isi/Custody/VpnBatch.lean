@@ -29,9 +29,6 @@ structure Context where
   now : UInt64
   txHash : Option Nat
   encodeBinding : Binding → Option (List UInt8)
-  /-- Crypto admission policy selected at genesis or from the pre-block parameters. -/
-  allowedAlgorithms : Option (List Nat)
-  ed25519 : Nat
 
 def checkCapability (ctx : Context) (s : State) (p : Purpose) (lease : Nat) (a : AccountId)
     (legs : List Leg) : Except Err (List UInt8) := do

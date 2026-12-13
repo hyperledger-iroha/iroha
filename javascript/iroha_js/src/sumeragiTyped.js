@@ -2,7 +2,7 @@ import { Buffer } from "buffer";
 import { parseStrictLosslessIntegerJson } from "./strictLosslessJson.js";
 import { computeHashLiteralCrc } from "./hashLiteralCrc.js";
 import { getCurveEntryByPublicKeyMulticodec } from "./curveRegistry.js";
-import { AccountAddress } from "./address.js";
+import { validatePublicKeyForCurve } from "./address.js";
 import { SUMERAGI_LANES_TYPED_JSON_MAX_BYTES, SUMERAGI_STATUS_TYPED_JSON_MAX_BYTES } from "./sumeragiTypedLimits.js";
 
 export { SUMERAGI_LANES_TYPED_JSON_MAX_BYTES, SUMERAGI_STATUS_TYPED_JSON_MAX_BYTES };
@@ -63,8 +63,8 @@ function publicKey(value) {
   const key = bytes.subarray(cursor);
   const curve = getCurveEntryByPublicKeyMulticodec(code);
   if (!curve || length !== key.length || value !== bytes.subarray(0, cursor).toString("hex") + key.toString("hex").toUpperCase()) throw new TypeError("public key has wrong algorithm, length or canonical spelling");
-  // Reuse the SDK's actual controller/public-key admission boundary.
-  AccountAddress.fromAccount({ publicKey: key, algorithm: curve.algorithm });
+  // The SDK's account key admission (Rust `CurveId::admit_public_key`).
+  validatePublicKeyForCurve(curve.id, key, "public key");
   return value;
 }
 function horizon(value) {

@@ -76,6 +76,9 @@ final class ConnectSessionTests: XCTestCase {
             let walletSignature = try Self.validEd25519Signature(message: "connect approve")
             let approve = ConnectApprove(walletCiphertext: Data(repeating: 0xBB, count: 1088),
                                          accountID: accountID,
+                                         accountPublicKey: try ConnectCrypto.accountPublicKeyFrame(
+                                             algorithm: .ed25519, publicKey: accountPublicKey
+                                         ),
                                          permissions: nil,
                                          proof: nil,
                                          walletSignature: ConnectWalletSignature(algorithm: "ed25519",
@@ -93,6 +96,10 @@ final class ConnectSessionTests: XCTestCase {
         try await emitTask.value
         if case .approve(let approve) = control {
             XCTAssertEqual(approve.accountID, try AccountId.make(publicKey: accountPublicKey, algorithm: "ed25519"))
+            XCTAssertEqual(
+                approve.accountPublicKey,
+                try ConnectCrypto.accountPublicKeyFrame(algorithm: .ed25519, publicKey: accountPublicKey)
+            )
         } else {
             XCTFail("expected approve frame")
         }

@@ -236,9 +236,8 @@ fn publisher_authorization_counts_weight_and_rejects_invalid_policy() {
                 .expect("weighted publisher member")
         })
         .collect();
-    let publisher = AccountId::new_multisig(
-        MultisigPolicy::new(3, members).expect("weighted publisher policy"),
-    );
+    let policy = MultisigPolicy::new(3, members).expect("weighted publisher policy");
+    let publisher = AccountId::new_multisig(policy.clone());
     let payload = MusubiPublicationRuntimeAuthorizationPayloadV1 {
         domain: AUTH_DOMAIN_V1,
         version: 1,
@@ -260,10 +259,11 @@ fn publisher_authorization_counts_weight_and_rejects_invalid_policy() {
             })
             .collect();
         approvals.sort_by(|left, right| left.public_key.cmp(&right.public_key));
-        MusubiPublicationRuntimeAuthorizationV1 {
-            payload: payload.clone(),
+        MusubiPublicationRuntimeAuthorizationV1::new(
+            payload.clone(),
             approvals,
-        }
+            Some(policy.clone()),
+        )
     };
     authorization_for(&[0])
         .verify(operation, operation_id, digest, 1_001)
@@ -323,83 +323,393 @@ fn software_publisher_authorizer_binds_its_key_to_the_single_key_publisher() {
         .expect_err("a foreign key does not bind the publisher");
     assert_eq!(error.code(), "MUSUBI_RUNTIME_SIGNER_MISMATCH");
 }
-#[test]
-fn publisher_authorization_reads_the_bound_policy_and_binds_a_single_key() {
-    let operation = MusubiPublicationRuntimeOperationV1::StorageCoordination;
-    let operation_id = [0x49; 32];
-    let digest = [0x5a; 32];
-    let keys: Vec<_> = (0_u8..3)
-        .map(|index| {
-            KeyPair::try_from_seed(vec![0xe8 + index; 32], Algorithm::Ed25519)
-                .expect("derive publisher key")
+const PUBLISHER_TEST_OPERATION: MusubiPublicationRuntimeOperationV1 =
+    MusubiPublicationRuntimeOperationV1::StorageCoordination;
+const PUBLISHER_TEST_OPERATION_ID: [u8; 32] = [0x49; 32];
+const PUBLISHER_TEST_DIGEST: [u8; 32] = [0x5a; 32];
+const POLICY_MISMATCH: &str = "MUSUBI_RUNTIME_AUTHORIZATION_POLICY_MISMATCH";
+const KEY_MISMATCH: &str = "MUSUBI_RUNTIME_AUTHORIZATION_KEY_MISMATCH";
+const SIGNATURE_INVALID: &str = "MUSUBI_RUNTIME_AUTHORIZATION_SIGNATURE_INVALID";
+/// The Ed25519 key derived from `seed`, for the publisher-policy tests.
+fn publisher_test_key(seed: u8) -> KeyPair {
+    KeyPair::try_from_seed(vec![seed; 32], Algorithm::Ed25519).expect("derive publisher key")
+}
+/// A policy over `members`, each of weight one.
+fn publisher_test_policy(threshold: u16, members: &[&KeyPair]) -> MultisigPolicy {
+    MultisigPolicy::new(
+        threshold,
+        members
+            .iter()
+            .map(|key| MultisigMember::new(key.public_key().clone(), 1).expect("publisher member"))
+            .collect(),
+    )
+    .expect("publisher policy")
+}
+/// The payload of the fixed test request naming `publisher`.
+fn publisher_test_payload(publisher: &AccountId) -> MusubiPublicationRuntimeAuthorizationPayloadV1 {
+    MusubiPublicationRuntimeAuthorizationPayloadV1 {
+        domain: AUTH_DOMAIN_V1,
+        version: 1,
+        operation: PUBLISHER_TEST_OPERATION,
+        operation_id: PUBLISHER_TEST_OPERATION_ID,
+        network_id: test_network_id(0x21),
+        publisher: publisher.clone(),
+        request_digest: PUBLISHER_TEST_DIGEST,
+        issued_at_ms: 1_000,
+        expires_at_ms: 2_000,
+    }
+}
+/// An authorization naming `publisher` for the fixed test request, approved by
+/// `signers` (each signing that request) in canonical order, carrying
+/// `signer_policy`.
+fn publisher_test_authorization(
+    publisher: &AccountId,
+    signers: &[&KeyPair],
+    signer_policy: Option<MultisigPolicy>,
+) -> MusubiPublicationRuntimeAuthorizationV1 {
+    let payload = publisher_test_payload(publisher);
+    let mut approvals: Vec<_> = signers
+        .iter()
+        .map(|key| MusubiPublicationRuntimeAuthorizationApprovalV1 {
+            public_key: key.public_key().clone(),
+            signature: SignatureOf::try_new(key.private_key(), &payload)
+                .expect("publisher signature"),
         })
         .collect();
-    let authorization = |publisher: AccountId, signers: &[usize]| {
-        let payload = MusubiPublicationRuntimeAuthorizationPayloadV1 {
-            domain: AUTH_DOMAIN_V1,
-            version: 1,
-            operation,
-            operation_id,
-            network_id: test_network_id(0x21),
-            publisher,
-            request_digest: digest,
-            issued_at_ms: 1_000,
-            expires_at_ms: 2_000,
-        };
-        let mut approvals: Vec<_> = signers
+    approvals.sort_by(|left, right| left.public_key.cmp(&right.public_key));
+    MusubiPublicationRuntimeAuthorizationV1::new(payload, approvals, signer_policy)
+}
+/// Re-sign every approval of `authorization` over another request, so that
+/// each approval key is unchanged but no signature verifies.
+fn sign_another_request(
+    authorization: &mut MusubiPublicationRuntimeAuthorizationV1,
+    signers: &[&KeyPair],
+) {
+    let mut other = authorization.payload.clone();
+    other.request_digest = [0x77; 32];
+    for approval in &mut authorization.approvals {
+        let signer = signers
             .iter()
-            .map(|index| MusubiPublicationRuntimeAuthorizationApprovalV1 {
-                public_key: keys[*index].public_key().clone(),
-                signature: SignatureOf::try_new(keys[*index].private_key(), &payload)
-                    .expect("publisher signature"),
-            })
-            .collect();
-        approvals.sort_by(|left, right| left.public_key.cmp(&right.public_key));
-        MusubiPublicationRuntimeAuthorizationV1 { payload, approvals }
-    };
+            .find(|key| key.public_key() == &approval.public_key)
+            .expect("approval signer");
+        approval.signature =
+            SignatureOf::try_new(signer.private_key(), &other).expect("other-request signature");
+    }
+}
+/// The refusal code of `authorization` for the fixed test request, `None` when
+/// it verifies.
+fn publisher_test_verdict(
+    authorization: &MusubiPublicationRuntimeAuthorizationV1,
+) -> Option<&'static str> {
+    authorization
+        .verify(
+            PUBLISHER_TEST_OPERATION,
+            PUBLISHER_TEST_OPERATION_ID,
+            PUBLISHER_TEST_DIGEST,
+            1_001,
+        )
+        .err()
+        .map(|error| error.code())
+}
+#[test]
+fn publisher_authorization_reads_the_bound_policy_and_binds_a_single_key() {
+    let keys: Vec<_> = (0_u8..3)
+        .map(|index| publisher_test_key(0xe8 + index))
+        .collect();
     let single = AccountId::new(keys[0].public_key().clone());
-    let accepted = authorization(single.clone(), &[0]);
+    let accepted = publisher_test_authorization(&single, &[&keys[0]], None);
     assert_eq!(accepted.signer_policy(), Ok(None));
-    assert!(policy_fits_publication_approval_bound(&single, None));
-    assert!(controller_fits_publication_approval_bound(&single));
-    accepted
-        .verify(operation, operation_id, digest, 1_001)
-        .expect("the publisher's own key binds");
+    assert!(policy_fits_publication_approval_bound(None));
+    assert_eq!(
+        publisher_test_verdict(&accepted),
+        None,
+        "the publisher's own key binds"
+    );
+    // The single-key forgery: another key's valid approval, no policy.
     for (signers, code) in [
-        (&[1][..], "MUSUBI_RUNTIME_AUTHORIZATION_KEY_MISMATCH"),
+        (vec![&keys[1]], KEY_MISMATCH),
         (
-            &[0, 1][..],
+            vec![&keys[0], &keys[1]],
             "MUSUBI_RUNTIME_AUTHORIZATION_APPROVALS_INVALID",
         ),
     ] {
-        let error = authorization(single.clone(), signers)
-            .verify(operation, operation_id, digest, 1_001)
-            .expect_err("a single-key publisher takes exactly its own approval");
-        assert_eq!(error.code(), code);
+        assert_eq!(
+            publisher_test_verdict(&publisher_test_authorization(&single, &signers, None)),
+            Some(code),
+            "a single-key publisher takes exactly its own approval"
+        );
     }
-    let policy = MultisigPolicy::new(
-        2,
-        keys[..2]
-            .iter()
-            .map(|key| MultisigMember::new(key.public_key().clone(), 1).expect("member"))
-            .collect(),
-    )
-    .expect("publisher policy");
+    let policy = publisher_test_policy(2, &[&keys[0], &keys[1]]);
     let multisig = AccountId::new_multisig(policy.clone());
-    let accepted = authorization(multisig.clone(), &[0, 1]);
+    let accepted =
+        publisher_test_authorization(&multisig, &[&keys[0], &keys[1]], Some(policy.clone()));
     assert_eq!(accepted.signer_policy(), Ok(Some(&policy)));
-    assert!(policy_fits_publication_approval_bound(
-        &multisig,
-        Some(&policy)
-    ));
-    assert!(controller_fits_publication_approval_bound(&multisig));
-    accepted
-        .verify(operation, operation_id, digest, 1_001)
-        .expect("a quorum of members binds");
-    let error = authorization(multisig, &[0, 2])
-        .verify(operation, operation_id, digest, 1_001)
-        .expect_err("a non-member approval does not bind");
-    assert_eq!(error.code(), "MUSUBI_RUNTIME_AUTHORIZATION_KEY_MISMATCH");
+    assert!(policy_fits_publication_approval_bound(Some(&policy)));
+    assert_eq!(
+        publisher_test_verdict(&accepted),
+        None,
+        "a quorum of members binds"
+    );
+    assert_eq!(
+        publisher_test_verdict(&publisher_test_authorization(
+            &multisig,
+            &[&keys[0], &keys[2]],
+            Some(policy)
+        )),
+        Some(KEY_MISMATCH),
+        "a non-member approval does not bind"
+    );
+}
+#[test]
+fn publisher_authorization_carries_the_signer_policy_after_the_approvals() {
+    #[derive(norito::derive::Encode)]
+    struct ExpectedLayout {
+        payload: MusubiPublicationRuntimeAuthorizationPayloadV1,
+        approvals: Vec<MusubiPublicationRuntimeAuthorizationApprovalV1>,
+        signer_policy: Option<MultisigPolicy>,
+    }
+    #[derive(norito::derive::Encode)]
+    struct WithoutPolicy {
+        payload: MusubiPublicationRuntimeAuthorizationPayloadV1,
+        approvals: Vec<MusubiPublicationRuntimeAuthorizationApprovalV1>,
+    }
+    let (first, second) = (publisher_test_key(0xb1), publisher_test_key(0xb2));
+    let policy = publisher_test_policy(2, &[&first, &second]);
+    let multisig = publisher_test_authorization(
+        &AccountId::new_multisig(policy.clone()),
+        &[&first, &second],
+        Some(policy),
+    );
+    let single =
+        publisher_test_authorization(&AccountId::new(first.public_key().clone()), &[&first], None);
+    for authorization in [&multisig, &single] {
+        let expected = ExpectedLayout {
+            payload: authorization.payload.clone(),
+            approvals: authorization.approvals.clone(),
+            signer_policy: authorization.signer_policy.clone(),
+        };
+        let bare = authorization.encode();
+        assert_eq!(bare, expected.encode());
+        assert_eq!(
+            norito::codec::decode_adaptive::<MusubiPublicationRuntimeAuthorizationV1>(&bare)
+                .expect("bare authorization"),
+            *authorization
+        );
+        // A frame that ends after the approvals does not decode.
+        let truncated = WithoutPolicy {
+            payload: authorization.payload.clone(),
+            approvals: authorization.approvals.clone(),
+        }
+        .encode();
+        assert!(
+            norito::codec::decode_adaptive::<MusubiPublicationRuntimeAuthorizationV1>(&truncated)
+                .is_err()
+        );
+        // The canonical frame, which the authorization header carries, round-trips.
+        let frame = norito::encode_canonical(authorization).expect("canonical authorization");
+        let decoded: MusubiPublicationRuntimeAuthorizationV1 =
+            norito::decode_canonical(&frame).expect("decode canonical authorization");
+        assert_eq!(&decoded, authorization);
+        assert_eq!(decoded.signer_policy(), authorization.signer_policy());
+    }
+    // The policy is outside the signed bytes: the same approvals verify with it and, for a
+    // multisig publisher, are refused without it only at the binding.
+    let stripped = MusubiPublicationRuntimeAuthorizationV1::new(
+        multisig.payload.clone(),
+        multisig.approvals.clone(),
+        None,
+    );
+    assert_eq!(publisher_test_verdict(&multisig), None);
+    assert_eq!(publisher_test_verdict(&stripped), Some(POLICY_MISMATCH));
+}
+#[test]
+fn publisher_authorization_refuses_a_policy_that_does_not_bind_before_any_signature() {
+    let (first, second) = (publisher_test_key(0xc1), publisher_test_key(0xc2));
+    let (forger_a, forger_b) = (publisher_test_key(0xc3), publisher_test_key(0xc4));
+    let policy = publisher_test_policy(2, &[&first, &second]);
+    let publisher = AccountId::new_multisig(policy.clone());
+    assert_eq!(
+        publisher_test_verdict(&publisher_test_authorization(
+            &publisher,
+            &[&first, &second],
+            Some(policy.clone())
+        )),
+        None,
+        "the publisher's own policy and quorum verify"
+    );
+    // Forgery: the authorization names multisig publisher A but carries the forgers' own 2-of-2
+    // policy and their valid signatures over the same payload, meeting that policy's threshold.
+    let forged_policy = publisher_test_policy(2, &[&forger_a, &forger_b]);
+    let forged = publisher_test_authorization(
+        &publisher,
+        &[&forger_a, &forger_b],
+        Some(forged_policy.clone()),
+    );
+    assert_eq!(
+        forged.signer_policy(),
+        Err(SignerPolicyError::PolicyMismatch)
+    );
+    assert_eq!(publisher_test_verdict(&forged), Some(POLICY_MISMATCH));
+    // The same approvals verify for the forgers' own account: only the binding refuses them.
+    assert_eq!(
+        publisher_test_verdict(&publisher_test_authorization(
+            &AccountId::new_multisig(forged_policy.clone()),
+            &[&forger_a, &forger_b],
+            Some(forged_policy)
+        )),
+        None
+    );
+    // Presence must match the publisher's class.
+    let missing = publisher_test_authorization(&publisher, &[&first, &second], None);
+    assert_eq!(
+        missing.signer_policy(),
+        Err(SignerPolicyError::PolicyPresence(
+            iroha_data_model::account::AccountClass::Multisig
+        ))
+    );
+    assert_eq!(publisher_test_verdict(&missing), Some(POLICY_MISMATCH));
+    let single = AccountId::new(first.public_key().clone());
+    let extra = publisher_test_authorization(&single, &[&first], Some(policy.clone()));
+    assert_eq!(
+        extra.signer_policy(),
+        Err(SignerPolicyError::PolicyPresence(
+            iroha_data_model::account::AccountClass::SingleKey
+        ))
+    );
+    assert_eq!(publisher_test_verdict(&extra), Some(POLICY_MISMATCH));
+    // An authorization failing both the binding and its signatures reports the binding.
+    let mut forged_unsigned = forged.clone();
+    sign_another_request(&mut forged_unsigned, &[&forger_a, &forger_b]);
+    assert_eq!(
+        publisher_test_verdict(&forged_unsigned),
+        Some(POLICY_MISMATCH)
+    );
+    let mut own_unsigned =
+        publisher_test_authorization(&publisher, &[&first, &second], Some(policy));
+    sign_another_request(&mut own_unsigned, &[&first, &second]);
+    assert_eq!(
+        publisher_test_verdict(&own_unsigned),
+        Some(SIGNATURE_INVALID)
+    );
+}
+#[test]
+fn multisig_publisher_approvals_are_all_members_before_any_signature_is_verified() {
+    let mut keys: Vec<_> = (0xd1_u8..=0xd3).map(publisher_test_key).collect();
+    keys.sort_by(|left, right| left.public_key().cmp(right.public_key()));
+    let (member, outsider, other_member) = (&keys[0], &keys[1], &keys[2]);
+    let policy = publisher_test_policy(1, &[member, other_member]);
+    let publisher = AccountId::new_multisig(policy.clone());
+    // The member's approval sorts before the outsider's and carries a well-formed signature
+    // over another request. HEAD's interleaved order reported that signature first.
+    let mut authorization =
+        publisher_test_authorization(&publisher, &[member, outsider], Some(policy));
+    assert_eq!(&authorization.approvals[0].public_key, member.public_key());
+    sign_another_request(&mut authorization, &[member, outsider]);
+    assert_eq!(publisher_test_verdict(&authorization), Some(KEY_MISMATCH));
+    authorization
+        .approvals
+        .retain(|approval| &approval.public_key != outsider.public_key());
+    assert_eq!(
+        publisher_test_verdict(&authorization),
+        Some(SIGNATURE_INVALID)
+    );
+}
+#[test]
+fn publisher_authorization_policy_must_fit_one_bounded_approval_set() {
+    // One member more than an approval set holds, each of weight one, all required.
+    let mut keys: Vec<_> = (0..=MUSUBI_MAX_PUBLICATION_ATTESTATION_APPROVALS_V1)
+        .map(|index| publisher_test_key(0x10 + u8::try_from(index).expect("seed fits u8")))
+        .collect();
+    keys.sort_by(|left, right| left.public_key().cmp(right.public_key()));
+    let members: Vec<_> = keys.iter().collect();
+    let threshold = u16::try_from(members.len()).expect("threshold fits u16");
+    let policy = publisher_test_policy(threshold, &members);
+    let publisher = AccountId::new_multisig(policy.clone());
+    assert!(!policy_fits_publication_approval_bound(Some(&policy)));
+    // A full approval set of valid member signatures is refused by the geometry before any
+    // signature; without that check it would reach the threshold and fail there instead.
+    let authorization = publisher_test_authorization(
+        &publisher,
+        &members[..MUSUBI_MAX_PUBLICATION_ATTESTATION_APPROVALS_V1],
+        Some(policy.clone()),
+    );
+    assert_eq!(
+        publisher_test_verdict(&authorization),
+        Some("MUSUBI_RUNTIME_AUTHORIZATION_CONTROLLER_UNSUPPORTED")
+    );
+    // The client refuses such a provider when it is constructed.
+    let error = AuthenticatedMusubiPublicationRuntimeClientV1::from_authorization_signer(
+        test_network_id(0x71),
+        publisher.clone(),
+        Arc::new(ThresholdAuthorizationSigningProvider {
+            publisher,
+            policy: Some(policy),
+            key_pairs: keys.clone(),
+            behavior: ThresholdAuthorizationSigningBehavior::Correct,
+        }),
+        Duration::from_secs(5),
+    )
+    .err()
+    .expect("an unreachable threshold is refused at construction");
+    assert_eq!(
+        error.code(),
+        "MUSUBI_RUNTIME_AUTHORIZATION_CONTROLLER_UNSUPPORTED"
+    );
+}
+#[test]
+fn runtime_client_binds_and_attaches_the_policy_of_its_authorization_signer() {
+    let keys: Vec<_> = (0xa1_u8..=0xa3).map(publisher_test_key).collect();
+    let policy = publisher_test_policy(2, &[&keys[0], &keys[1], &keys[2]]);
+    let publisher = AccountId::new_multisig(policy.clone());
+    let runtime = |attached: Option<MultisigPolicy>| {
+        AuthenticatedMusubiPublicationRuntimeClientV1::from_authorization_signer(
+            test_network_id(0x71),
+            publisher.clone(),
+            Arc::new(ThresholdAuthorizationSigningProvider {
+                publisher: publisher.clone(),
+                policy: attached,
+                key_pairs: keys.clone(),
+                behavior: ThresholdAuthorizationSigningBehavior::Correct,
+            }),
+            Duration::from_secs(5),
+        )
+    };
+    // A provider attaching no policy, or another account's policy, for a multisig publisher is
+    // refused before it signs anything.
+    for attached in [None, Some(publisher_test_policy(2, &[&keys[0], &keys[1]]))] {
+        let error = runtime(attached)
+            .err()
+            .expect("a policy that does not bind the publisher is refused");
+        assert_eq!(error.code(), POLICY_MISMATCH);
+    }
+    // The publisher's own policy binds and is attached to every authorization.
+    let authorization = runtime(Some(policy.clone()))
+        .expect("the publisher's own policy binds")
+        .authorization_at(
+            PUBLISHER_TEST_OPERATION,
+            PUBLISHER_TEST_OPERATION_ID,
+            PUBLISHER_TEST_DIGEST,
+            1_000,
+        )
+        .expect("2-of-3 publisher authorization");
+    assert_eq!(authorization.signer_policy, Some(policy.clone()));
+    assert_eq!(authorization.signer_policy(), Ok(Some(&policy)));
+    // The software single-key signer attaches none.
+    let (client, _) = client();
+    let authorization = AuthenticatedMusubiPublicationRuntimeClientV1::from_iroha_client(
+        &client,
+        Duration::from_secs(5),
+    )
+    .expect("software runtime client")
+    .authorization_at(
+        PUBLISHER_TEST_OPERATION,
+        PUBLISHER_TEST_OPERATION_ID,
+        PUBLISHER_TEST_DIGEST,
+        1_000,
+    )
+    .expect("single-key publisher authorization");
+    assert_eq!(authorization.signer_policy, None);
+    assert_eq!(authorization.signer_policy(), Ok(None));
 }
 #[test]
 fn private_service_urls_reject_credentials_redirect_primitives_and_retired_upload() {
@@ -1310,6 +1620,12 @@ fn private_service_verifies_bounded_threshold_signing_provider() {
         .verify(&fixture.request.binding, 1_001)
         .expect("2-of-3 broker receipt");
     assert_eq!(receipt.approvals.len(), 2);
+    // The multisig broker's receipt carries the broker's policy, which binds it
+    // (`specs/account_id_commitment.md` section 6.2).
+    assert_eq!(
+        receipt.signer_policy(),
+        Ok(Some(&threshold_broker_policy()))
+    );
     for behavior in [
         ThresholdSigningBehavior::BelowThreshold,
         ThresholdSigningBehavior::Empty,
@@ -1347,14 +1663,13 @@ fn private_service_rejects_broker_quorum_larger_than_receipt_bound() {
             MultisigMember::new(key_pair.public_key().clone(), 1).expect("impossible broker member")
         })
         .collect();
-    let broker = AccountId::new_multisig(
-        MultisigPolicy::new(
-            u16::try_from(MUSUBI_MAX_PUBLICATION_ATTESTATION_APPROVALS_V1 + 1)
-                .expect("approval bound fits u16"),
-            members,
-        )
-        .expect("65-of-65 account policy is structurally valid"),
-    );
+    let policy = MultisigPolicy::new(
+        u16::try_from(MUSUBI_MAX_PUBLICATION_ATTESTATION_APPROVALS_V1 + 1)
+            .expect("approval bound fits u16"),
+        members,
+    )
+    .expect("65-of-65 account policy is structurally valid");
+    let broker = AccountId::new_multisig(policy.clone());
     let provider = ProviderId::new([0xb5; 32]);
     let config = MusubiPublicationServiceConfigurationV1 {
         network_id: test_network_id(0xb6),
@@ -1364,8 +1679,14 @@ fn private_service_rejects_broker_quorum_larger_than_receipt_bound() {
         receipt_lifetime_ms: 60_000,
     };
     let journal_binding = MusubiPublicationServiceJournalBindingV1::from_configuration(&config);
+    // The configuration and journal name the broker by its ID alone, so they accept it; the
+    // policy's approval geometry is checked when the service binds its receipt signer's policy
+    // (`specs/account_id_commitment.md` section 6.2).
+    let journal = InMemoryMusubiPublicationServiceJournalV1::new(journal_binding, 2, 4)
+        .expect("a journal binding names the broker by its ID alone");
     let signer = ThresholdReceiptSigningProvider {
         broker,
+        policy: Some(policy),
         key_pairs,
         behavior: ThresholdSigningBehavior::Correct,
     };
@@ -1374,9 +1695,7 @@ fn private_service_rejects_broker_quorum_larger_than_receipt_bound() {
         config,
         Box::new(clock),
         Box::new(signer),
-        Box::new(ConflictJournal {
-            binding: journal_binding,
-        }),
+        Box::new(journal),
         Box::new(RecordingSeedIngress {
             provider,
             calls: Arc::new(Mutex::new(0)),
@@ -1390,6 +1709,87 @@ fn private_service_rejects_broker_quorum_larger_than_receipt_bound() {
         service,
         Err(MusubiPublicationServiceErrorCodeV1::IdentityMismatch)
     ));
+}
+/// Construct a private service whose receipt signer reports `policy` for `broker`.
+fn construct_with_receipt_signer_policy(
+    broker: &AccountId,
+    policy: Option<MultisigPolicy>,
+) -> Result<MusubiPublicationPrivateServiceV1, MusubiPublicationServiceErrorCodeV1> {
+    let provider = ProviderId::new([0xb7; 32]);
+    let config = MusubiPublicationServiceConfigurationV1 {
+        network_id: test_network_id(0xb8),
+        ingress_broker: broker.clone(),
+        seed_provider: provider,
+        max_future_clock_skew_ms: 1_000,
+        receipt_lifetime_ms: 60_000,
+    };
+    let journal_binding = MusubiPublicationServiceJournalBindingV1::from_configuration(&config);
+    let signer = ThresholdReceiptSigningProvider {
+        broker: broker.clone(),
+        policy,
+        key_pairs: (0_u8..3).map(threshold_broker_key_pair).collect(),
+        behavior: ThresholdSigningBehavior::Correct,
+    };
+    let (clock, _) = TestPublicationClock::new(1_000);
+    MusubiPublicationPrivateServiceV1::new(
+        config,
+        Box::new(clock),
+        Box::new(signer),
+        Box::new(
+            InMemoryMusubiPublicationServiceJournalV1::new(journal_binding, 2, 4).expect("journal"),
+        ),
+        Box::new(RecordingSeedIngress {
+            provider,
+            calls: Arc::new(Mutex::new(0)),
+            fail_first: false,
+            clock_after_stage: None,
+        }),
+        Box::new(UnusedStorage),
+        Box::new(UnusedReadback),
+    )
+}
+#[test]
+fn private_service_constructor_refuses_a_receipt_signer_policy_that_does_not_bind_the_broker() {
+    // `specs/account_id_commitment.md` section 6.2: every receipt carries the policy its signing
+    // provider reports, so a policy that does not bind the broker is refused when the service is
+    // constructed, before any receipt is signed.
+    let policy = threshold_broker_policy();
+    let broker = AccountId::new_multisig(policy.clone());
+    assert!(
+        construct_with_receipt_signer_policy(&broker, Some(policy.clone())).is_ok(),
+        "the broker's own policy binds it"
+    );
+    let other_policy = MultisigPolicy::new(
+        1,
+        policy
+            .members()
+            .iter()
+            .map(|member| MultisigMember::new(member.public_key().clone(), 1).expect("member"))
+            .collect(),
+    )
+    .expect("1-of-3 policy over the same members");
+    let single_key_broker = AccountId::new(threshold_broker_key_pair(0).public_key().clone());
+    for (case, account, signer_policy) in [
+        ("a multisig broker without its policy", &broker, None),
+        (
+            "a multisig broker with another policy over its members",
+            &broker,
+            Some(other_policy),
+        ),
+        (
+            "a single-key broker with a policy",
+            &single_key_broker,
+            Some(policy.clone()),
+        ),
+    ] {
+        assert!(
+            matches!(
+                construct_with_receipt_signer_policy(account, signer_policy),
+                Err(MusubiPublicationServiceErrorCodeV1::IdentityMismatch)
+            ),
+            "{case} must be refused at construction"
+        );
+    }
 }
 #[test]
 fn private_service_rejects_trusted_clock_regression() {
@@ -2266,13 +2666,13 @@ fn storage_response_rejects_a_refreshed_receipt_after_registration() {
         issued_at_ms: request.staging_receipt.payload.expires_at_ms + 1,
         expires_at_ms: request.staging_receipt.payload.expires_at_ms + 60_001,
     };
-    request.staging_receipt = MusubiSeedIngressReceiptV1 {
-        approvals: vec![MusubiSeedIngressReceiptApprovalV1 {
+    request.staging_receipt = {
+        let approvals = vec![MusubiSeedIngressReceiptApprovalV1 {
             public_key: broker_key.public_key().clone(),
             signature: SignatureOf::try_from_hash(broker_key.private_key(), payload.signing_hash())
                 .expect("refreshed receipt signature"),
-        }],
-        payload,
+        }];
+        MusubiSeedIngressReceiptV1::new(payload, approvals, None)
     };
     assert_ne!(
         fixture.storage_response.archive.staging_receipt,

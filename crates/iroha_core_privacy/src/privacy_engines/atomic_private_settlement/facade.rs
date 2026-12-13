@@ -3,7 +3,7 @@
 use super::{
     relation::{
         AtomicPrivateSettlementProverWitnessV1, AtomicPrivateSettlementRelationErrorV1,
-        compile_witness_v1, validate_public_binding_v1,
+        LegIntentV1, compile_witness_v1, validate_public_binding_v1,
     },
     stark::{
         prove_atomic_private_settlement_stark_v1_with_rng,
@@ -21,7 +21,8 @@ use crate::privacy_engines::{
     prover_randomness::{HealthCheckedTryCryptoRngV1, TryCryptoProverRandomnessErrorV1},
 };
 use iroha_data_model::nexus::{
-    AtomicPrivateSettlementV1, PrivateSettlementProofIntentV1, PrivateSettlementProofStatementV1,
+    AtomicPrivateSettlementV1, PricedSettlementIntentV1, PrivateSettlementProofIntentV1,
+    PrivateSettlementProofStatementV1,
 };
 use rand::{TryCryptoRng, rngs::SysRng};
 use thiserror::Error;
@@ -154,6 +155,70 @@ pub fn prove_atomic_private_settlement_intent_v1_with_rng<R: TryCryptoRng + ?Siz
     witness: &AtomicPrivateSettlementProverWitnessV1,
     randomness: &mut R,
 ) -> Result<Vec<u8>, AtomicPrivateSettlementProofErrorV1> {
+    prove_leg_v1(
+        LegIntentV1::Ordinary(manifest),
+        statement,
+        canonical_genesis_hash,
+        current_height,
+        witness,
+        randomness,
+    )
+}
+
+/// Prove a note-funded leg of the priced intent and independently verify the result.
+/// The priced identifier binds wallet authorizations and the entire swap term
+/// enters the internal action and the public proof transcript.
+///
+/// # Errors
+/// Rejects invalid terms, account funding, substituted openings, unavailable
+/// entropy, resource exhaustion or a proof that fails independent verification.
+pub fn prove_priced_private_settlement_intent_v1_with_rng<R: TryCryptoRng + ?Sized>(
+    intent: &PricedSettlementIntentV1,
+    statement: &PrivateSettlementProofStatementV1,
+    canonical_genesis_hash: [u8; 32],
+    current_height: u64,
+    witness: &AtomicPrivateSettlementProverWitnessV1,
+    randomness: &mut R,
+) -> Result<Vec<u8>, AtomicPrivateSettlementProofErrorV1> {
+    prove_leg_v1(
+        LegIntentV1::Priced(intent),
+        statement,
+        canonical_genesis_hash,
+        current_height,
+        witness,
+        randomness,
+    )
+}
+
+/// Prove one priced settlement leg using the operating system's entropy.
+///
+/// # Errors
+/// See [`prove_priced_private_settlement_intent_v1_with_rng`].
+pub fn prove_priced_private_settlement_intent_v1(
+    intent: &PricedSettlementIntentV1,
+    statement: &PrivateSettlementProofStatementV1,
+    canonical_genesis_hash: [u8; 32],
+    current_height: u64,
+    witness: &AtomicPrivateSettlementProverWitnessV1,
+) -> Result<Vec<u8>, AtomicPrivateSettlementProofErrorV1> {
+    prove_priced_private_settlement_intent_v1_with_rng(
+        intent,
+        statement,
+        canonical_genesis_hash,
+        current_height,
+        witness,
+        &mut SysRng,
+    )
+}
+
+fn prove_leg_v1<R: TryCryptoRng + ?Sized>(
+    manifest: LegIntentV1<'_>,
+    statement: &PrivateSettlementProofStatementV1,
+    canonical_genesis_hash: [u8; 32],
+    current_height: u64,
+    witness: &AtomicPrivateSettlementProverWitnessV1,
+    randomness: &mut R,
+) -> Result<Vec<u8>, AtomicPrivateSettlementProofErrorV1> {
     validate_public_binding_v1(manifest, statement, canonical_genesis_hash, current_height)?;
     let compiled = compile_witness_v1(manifest, statement, witness)?;
     let mut checked_randomness =
@@ -248,6 +313,43 @@ pub fn verify_atomic_private_settlement_v1(
 /// Malformed, expired, substituted, noncanonical or cryptographically invalid evidence.
 pub fn verify_atomic_private_settlement_intent_v1(
     manifest: &PrivateSettlementProofIntentV1,
+    statement: &PrivateSettlementProofStatementV1,
+    canonical_genesis_hash: [u8; 32],
+    current_height: u64,
+    proof: &[u8],
+) -> Result<(), AtomicPrivateSettlementProofErrorV1> {
+    verify_leg_v1(
+        LegIntentV1::Ordinary(manifest),
+        statement,
+        canonical_genesis_hash,
+        current_height,
+        proof,
+    )
+}
+
+/// Verify APZ1 under the exact priced intent. The committee checks the common
+/// APX1 proof, both slot-zero pairs and the ledger frontier separately.
+///
+/// # Errors
+/// Invalid, expired or foreign intent, account funding, or an invalid proof.
+pub fn verify_priced_private_settlement_intent_v1(
+    intent: &PricedSettlementIntentV1,
+    statement: &PrivateSettlementProofStatementV1,
+    canonical_genesis_hash: [u8; 32],
+    current_height: u64,
+    proof: &[u8],
+) -> Result<(), AtomicPrivateSettlementProofErrorV1> {
+    verify_leg_v1(
+        LegIntentV1::Priced(intent),
+        statement,
+        canonical_genesis_hash,
+        current_height,
+        proof,
+    )
+}
+
+fn verify_leg_v1(
+    manifest: LegIntentV1<'_>,
     statement: &PrivateSettlementProofStatementV1,
     canonical_genesis_hash: [u8; 32],
     current_height: u64,

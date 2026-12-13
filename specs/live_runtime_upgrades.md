@@ -691,25 +691,29 @@ functionality that stays live (7.4).
 ## 13. Adopting a running network
 
 A running network adopts the foundation once, at a checkpoint of its own chain that becomes its
-trust anchor. Accounts, assets, contracts and block history survive. Taira did so and does not
-reset, with one exception the owner approved on 2026-12-09: the
-[account ID commitment](account_id_commitment.md) cutover changes `AccountId`, which almost every
-definition in Taira's live selection contains, so Taira takes a fresh genesis for it and enters the
-foundation directly by genesis (`account_id_commitment.md` §9.2). Its adoption record, checkpoint
-and history then become an obsolete history kept as evidence. Until that genesis, the rest of this
-section describes Taira.
+trust anchor. The network's authorization specifies what crosses that boundary. Taira preserved
+accounts, assets, contracts and block history at adoption. On 2026-12-09 the owner approved one
+exception for Taira. The [account ID commitment](account_id_commitment.md) cutover changes
+`AccountId`, which almost every definition in Taira's live selection contains. Taira enters the
+foundation directly at a fresh genesis (`account_id_commitment.md` §9.2). Its adoption record,
+checkpoint and history then remain as evidence of the previous chain.
 
-Minamoto has not adopted. On 2026-12-09 the owner decided that its one-time adoption import re-keys
-its State to commitment account IDs (`account_id_commitment.md` §9.3), which amends the import
-described below for Minamoto. The proof of the predecessor World is unchanged. Each predecessor
-field still maps onto one baseline storage definition, but its account values pass through the
-published re-keying function. The import also writes a controller record for every mapped account
-and recomputes every key and digest derived from account bytes. It refuses adoption when a value
-cannot be carried. The adoption record's imported-State root commits to the re-keyed State. On
-Minamoto, accounts and assets therefore survive under new IDs and contracts are redeployed; its
-blocks up to the checkpoint remain predecessor history.
+Minamoto has not adopted. The owner's decision of 2026-12-13 limits its one-time import to
+[XOR balances and claimability](account_id_commitment.md#93-minamoto). Minamoto keeps its chain
+and certified history. Prove the predecessor World at checkpoint `H`, the selected XOR definition, every
+holding and the independent supply. Verify the commitment mapping and controller access,
+including derived custody and escrow release conditions. Reconcile every holder, scope and
+quantity and the total supply exactly. Any missing or extra row, rounding or loss of access
+blocks adoption.
 
-Taira adopted it at its upgrade checkpoint `H` with iroha a660d601da. That release's one-time import
+Verify SORA 2 burns and reconcile applied mints and service reservations. Preserve unpaid
+claims, review cases and all payment exclusions without issuing duplicate XOR. Governance
+must bind these checks and the imported State root to the same anchor. Each validator verifies
+the evidence and independent read-back before attesting. Unrelated predecessor stores are
+outside the import. A reset or silent loss of obligations is prohibited. Delete the one-time
+import and predecessor decoder after adoption.
+
+Taira adopted the foundation at its upgrade checkpoint `H` with iroha a660d601da. That release's one-time import
 read the predecessor's (iroha f31b64d8c5) State at `H` and proved the World against block `H`'s
 certified World root under the predecessor's root rule. It mapped every predecessor field onto a
 storage definition of the baseline catalog and founded the runtime definitions and selection on the
@@ -936,10 +940,11 @@ capture; it never infers earlier consent from the current selection.
 
 Minamoto adopts the foundation only after every gate passes on Taira, and only after the
 [account ID commitment](account_id_commitment.md) cutover and Taira's fresh genesis for it: once
-Minamoto's selection contains `AccountId`, its layout cannot change on that network. Its adoption
-import re-keys its State. Before adoption, the re-keying table, the consumed SORA 2 burn claims and
-the resolution of version 1 burn remarks are published and checked, and Polkaswap ships version 2
-remarks (`account_id_commitment.md` §9.3).
+Minamoto's selection contains `AccountId`, its layout cannot change on that network. Publish and
+verify the XOR reconciliation, account mapping, custody evidence, verified SORA 2 burn inventory
+and payment exclusions. Check version 1 remark resolution, ship version 2 remarks in Polkaswap
+and qualify the wallets, SDKs and claim service before adoption. The service must demonstrate
+durable reservation and recovery across its issuance pause (`account_id_commitment.md` §9.3).
 
 ## 15. Gates, costs and decisions
 

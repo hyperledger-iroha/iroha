@@ -33,6 +33,7 @@ CANONICAL_AUTH = ToriiCanonicalRequestAuth(
     signer=lambda _message: bytes([0x44]) * 64,
     timestamp_ms=4_102_444_801_000,
     nonce="privacy-capability-test",
+    public_key=CANONICAL_AUTH_PUBLIC_KEY,
 )
 class _FakeCrypto:
     PRIVACY_EXACT12_CAPABILITY_MANIFEST_ARCHIVE_MAX_BYTES_V1 = 256 * 1024
@@ -247,6 +248,7 @@ def test_capability_fetch_rejects_wrong_network_and_http_before_dispatch(
         signer=CANONICAL_AUTH.signer,
         timestamp_ms=CANONICAL_AUTH.timestamp_ms,
         nonce=CANONICAL_AUTH.nonce,
+        public_key=CANONICAL_AUTH.public_key,
     )
     with pytest.raises(ValueError, match="different network"):
         client.privacy_capabilities_v1(canonical_auth=auth)

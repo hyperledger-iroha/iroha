@@ -147,6 +147,11 @@ pub enum SingularQueryJson {
         /// Canonical I105 account identifier.
         account_id: String,
     },
+    /// Looks up an account's controller record.
+    FindAccountController {
+        /// Canonical I105 account identifier.
+        account_id: String,
+    },
     /// Looks up an account by stable alias.
     FindAccountByAlias {
         /// Stable account alias encoded as a structured JSON payload.
@@ -246,6 +251,14 @@ pub enum SingularQueryJson {
 impl SingularQueryJson {
     fn parse_account_by_id(payload: &Map) -> Result<Self, QueryJsonError> {
         Ok(Self::FindAccountById {
+            account_id: payload_required_string(payload, "account_id")?.to_owned(),
+        })
+    }
+    fn parse_account_controller(payload: &Map) -> Result<Self, QueryJsonError> {
+        if payload.len() != 1 {
+            return Err(QueryJsonError::InvalidField("payload", "account_id"));
+        }
+        Ok(Self::FindAccountController {
             account_id: payload_required_string(payload, "account_id")?.to_owned(),
         })
     }
@@ -417,7 +430,7 @@ impl SingularQueryJson {
             Value::String(self.kind_label().to_owned()),
         );
         match self {
-            Self::FindAccountById { account_id } => {
+            Self::FindAccountById { account_id } | Self::FindAccountController { account_id } => {
                 let mut payload = Map::new();
                 payload.insert("account_id".to_owned(), Value::String(account_id.clone()));
                 map.insert("payload".to_owned(), Value::Object(payload));
@@ -538,6 +551,7 @@ impl SingularQueryJson {
             "FindExecutorDataModel" => Ok(SingularQueryJson::FindExecutorDataModel),
             "FindParameters" => Ok(SingularQueryJson::FindParameters),
             "FindAccountById" => Self::parse_account_by_id(singular_payload(map)?),
+            "FindAccountController" => Self::parse_account_controller(singular_payload(map)?),
             "FindAccountByAlias" => Self::parse_account_by_alias(singular_payload(map)?),
             "FindAliasesByAccountId" => Self::parse_aliases(singular_payload(map)?),
             "FindAccountRecoveryPolicyByAlias" => {
@@ -579,6 +593,7 @@ impl SingularQueryJson {
             SingularQueryJson::FindExecutorDataModel => "FindExecutorDataModel",
             SingularQueryJson::FindParameters => "FindParameters",
             SingularQueryJson::FindAccountById { .. } => "FindAccountById",
+            SingularQueryJson::FindAccountController { .. } => "FindAccountController",
             SingularQueryJson::FindAccountByAlias { .. } => "FindAccountByAlias",
             SingularQueryJson::FindAliasesByAccountId { .. } => "FindAliasesByAccountId",
             SingularQueryJson::FindAccountRecoveryPolicyByAlias { .. } => {
@@ -625,6 +640,12 @@ impl SingularQueryJson {
                 let id = Self::decode_account_id(&account_id)?;
                 Ok(SingularQueryBox::FindAccountById(
                     crate::query::account::prelude::FindAccountById::new(id),
+                ))
+            }
+            SingularQueryJson::FindAccountController { account_id } => {
+                let id = Self::decode_account_id(&account_id)?;
+                Ok(SingularQueryBox::FindAccountController(
+                    crate::query::account::prelude::FindAccountController::new(id),
                 ))
             }
             SingularQueryJson::FindAccountByAlias { alias } => {
@@ -1996,6 +2017,44 @@ mod bond_query_tests {
         assert!(SingularQueryJson::from_value(&extra).is_err());
         let malformed = SingularQueryJson::FindBondById {
             bond: "not-a-bond".to_owned(),
+        };
+        assert!(malformed.into_box().is_err());
+    }
+
+    #[test]
+    fn account_controller_query_json_is_exact_and_roundtrips() {
+        let keypair =
+            iroha_crypto::KeyPair::try_from_seed(vec![0xAD; 32], iroha_crypto::Algorithm::Ed25519)
+                .expect("fixture seed derives Ed25519 keypair");
+        let account_id = crate::account::AccountId::new(keypair.public_key().clone());
+        let source = SingularQueryJson::FindAccountController {
+            account_id: account_id.to_string(),
+        };
+        let value = source.to_value();
+        assert_eq!(
+            value,
+            norito::json!({
+                "type": "FindAccountController",
+                "payload": {"account_id": (account_id.to_string())}
+            })
+        );
+        assert_eq!(
+            SingularQueryJson::from_value(&value).expect("exact query"),
+            source
+        );
+        let SingularQueryBox::FindAccountController(query) =
+            source.into_box().expect("typed query")
+        else {
+            panic!("exact variant");
+        };
+        assert_eq!(query.account_id(), &account_id);
+        let extra = norito::json!({
+            "type": "FindAccountController",
+            "payload": {"account_id": (account_id.to_string()), "index": 0}
+        });
+        assert!(SingularQueryJson::from_value(&extra).is_err());
+        let malformed = SingularQueryJson::FindAccountController {
+            account_id: "not-an-account".to_owned(),
         };
         assert!(malformed.into_box().is_err());
     }

@@ -460,8 +460,10 @@ mod tests {
         *last = MultisigMember::new(last.public_key().clone(), 2).unwrap();
         let changed = AccountId::new_multisig(MultisigPolicy::new(2, changed_members).unwrap());
         assert_ne!(original, changed);
+        // The retained account is the 50-byte commitment of the whole policy
+        // (a 98-byte frame), so the weight change gives another account.
         let original_frame = norito::encode_canonical(&original).unwrap();
-        assert!(original_frame.len() > 256);
+        assert_eq!(original_frame.len(), 98);
 
         let mut ledger = KaigiPrivateParticipationLedgerV1::default();
         ledger.commit_join(&original, 1, commitment(3)).unwrap();

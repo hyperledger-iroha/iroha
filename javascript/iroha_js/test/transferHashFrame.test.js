@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import test from 'node:test';
+import { singleAuthorityWitness, encodeAuthorityWitness } from '../src/authorityWitness.js';
 import {
   BrowserTransactionCodecError,
   browserSignedTransactionHashHex,
@@ -26,12 +27,13 @@ function splitEnvelope(value) {
     fields.push(value.subarray(offset, offset + count)); offset += count;
   }
   assert.equal(offset, value.length);
+  // signature, payload, multisig_signatures, authority_witness (spec section 5.2)
   assert.equal(fields.length, 4);
   return fields;
 }
-const [signature, payload, multisig, authorityWitness] = splitEnvelope(canonicalEnvelope);
-const envelope = (payloadValue = payload, multisigValue = multisig, signatureValue = signature) =>
-  Buffer.concat([Buffer.of(1), field(signatureValue), field(payloadValue), field(multisigValue), field(authorityWitness)]);
+const [signature, payload, multisig, witness] = splitEnvelope(canonicalEnvelope);
+const envelope = (payloadValue = payload, multisigValue = multisig, signatureValue = signature, witnessValue = witness) =>
+  Buffer.concat([Buffer.of(1), field(signatureValue), field(payloadValue), field(multisigValue), field(witnessValue)]);
 assert.deepEqual(envelope(), canonicalEnvelope);
 
 test('transfer-only hashing rejects execution-sized payloads before parsing their contents', () => {
@@ -71,6 +73,12 @@ for (const [label, value, code] of [
   ['overlong signature length', overlongSignatureLength, 'malformed_payload'],
   ['empty intent', envelope(Buffer.alloc(0)), 'malformed_signed_transaction'],
   ['multisig attachment', envelope(payload, Buffer.of(1)), 'malformed_signed_transaction'],
+  ['missing authority witness', canonicalEnvelope.subarray(0, canonicalEnvelope.length - witness.length - 1), 'malformed_payload'],
+  ['multisig authority witness', envelope(payload, multisig, signature, encodeAuthorityWitness({
+    kind: 'multisig', version: 1, threshold: 1,
+    members: [{ algorithm: 'ed25519', publicKey: witness.subarray(witness.length - 32), weight: 1 }],
+  })), 'malformed_signed_transaction'],
+  ['structurally invalid witness key', envelope(payload, multisig, signature, Buffer.concat([witness.subarray(0, witness.length - 32), Buffer.alloc(32)])), 'malformed_signed_transaction'],
 ]) {
   test(`transfer-only and general hash reject ${label} at the shared frame boundary`, () => {
     let originalError;
@@ -86,3 +94,31 @@ for (const [label, value, code] of [
     }
   });
 }
+
+test('both hash readers bind the Rust ML-DSA witness to the algorithm of its account', () => {
+  const vector = JSON.parse(readFileSync(new URL(
+    '../../../fixtures/sdk/nexus_connect_transfer_ml_dsa_v1.json', import.meta.url,
+  ), 'utf8'));
+  const signed = Buffer.from(vector.expected.signed_transaction_versioned_hex, 'hex');
+  const prefix = vector.transfer_input.account_chain_discriminant;
+  const [, , , mlDsaWitness] = splitEnvelope(signed);
+  const substituted = envelope(payload, multisig, signature, mlDsaWitness);
+  for (const hash of [browserSignedTransactionHashHex, _browserSignedTransferTransactionHashHex]) {
+    assert.equal(hash(signed, prefix), vector.expected.signed_transaction_hash_hex);
+    assert.throws(() => hash(substituted, 753), { code: 'authority_mismatch' });
+  }
+});
+
+test('transfer-only and general hash refuse a witness that does not bind the authority', () => {
+  // A structurally valid Ed25519 key (RFC 8032 TEST 1) of another account.
+  const other = encodeAuthorityWitness(singleAuthorityWitness('ed25519', Buffer.from(
+    'd75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a', 'hex')));
+  assert.notDeepEqual(other, witness);
+  for (const hash of [browserSignedTransactionHashHex, _browserSignedTransferTransactionHashHex]) {
+    assert.throws(() => hash(envelope(payload, multisig, signature, other), 753), {
+      name: 'BrowserTransactionCodecError',
+      code: 'authority_mismatch',
+      message: 'signed transaction authority witness does not bind its authority',
+    });
+  }
+});

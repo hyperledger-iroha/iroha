@@ -5,12 +5,14 @@ import java.util.concurrent.atomic.AtomicBoolean
 import org.hyperledger.iroha.sdk.core.model.NetworkId
 
 /**
- * Account identity and application-owned signer for authenticated Torii endpoints.
+ * Account identity, application-owned signer and the signer's public key for authenticated Torii
+ * endpoints.
  *
- * [signer] only signs; it may be a remote or hardware signer that cannot name its key. The
- * optional public key is the signer's canonical public-key bytes without an algorithm tag; when it
- * is set, every request also sends it in [CanonicalRequestSigner.HEADER_PUBLIC_KEY]. It is never
- * read from [accountId], and the signed message does not contain it.
+ * [signer] only signs; it may be a remote or hardware signer that cannot name its key, so the
+ * caller supplies the key: the signer's canonical public-key bytes without an algorithm tag. Every
+ * request sends it in [CanonicalRequestSigner.HEADER_PUBLIC_KEY], which Torii requires next to
+ * every signature (`specs/account_id_commitment.md` section 6.3). It is never read from
+ * [accountId], and the signed message does not contain it.
  *
  * With the two-argument constructor every signed request gets a fresh timestamp and random nonce,
  * so one instance can sign any number of requests. Passing an explicit [timestampMs] and [nonce]
@@ -23,43 +25,32 @@ class ToriiCanonicalRequestAuth(
     @JvmField val signer: RequestSigner,
     @JvmField val timestampMs: Long?,
     @JvmField val nonce: String?,
-    publicKey: ByteArray?,
+    publicKey: ByteArray,
 ) {
-    // TODO(account-id cutover): required for single-key requests once Torii requires
-    // X-Iroha-Public-Key (specs/account_id_commitment.md section 6.3).
-    private val publicKeyBytes: ByteArray? = publicKey?.copyOf()
+    private val publicKeyBytes: ByteArray = publicKey.copyOf()
     private val explicitFreshnessUsed = AtomicBoolean(false)
 
     init {
         require((timestampMs == null) == (nonce == null)) { "timestampMs and nonce must be provided together" }
         require(timestampMs == null || timestampMs >= 0) { "timestampMs must be non-negative" }
-        publicKeyBytes?.let { CanonicalRequestSigner.requirePublicKeyLength(it) }
+        CanonicalRequestSigner.requirePublicKeyLength(publicKeyBytes)
     }
 
     constructor(
         accountId: String,
         signer: RequestSigner,
-        timestampMs: Long?,
-        nonce: String?,
-    ) : this(accountId, signer, timestampMs, nonce, null)
-
-    constructor(accountId: String, signer: RequestSigner) : this(accountId, signer, null, null, null)
-
-    constructor(
-        accountId: String,
-        signer: RequestSigner,
-        publicKey: ByteArray?,
+        publicKey: ByteArray,
     ) : this(accountId, signer, null, null, publicKey)
 
-    /** A copy of the signer's canonical public-key bytes, or null when requests do not name the key. */
-    fun publicKey(): ByteArray? = publicKeyBytes?.copyOf()
+    /** A copy of the signer's canonical public-key bytes. */
+    fun publicKey(): ByteArray = publicKeyBytes.copyOf()
 
     /** Whether this instance carries a caller-chosen timestamp and nonce (single-use). */
     val hasExplicitFreshness: Boolean get() = nonce != null
 
     /**
-     * The canonical headers for one request to [uri]: four, plus
-     * [CanonicalRequestSigner.HEADER_PUBLIC_KEY] when the public key is set.
+     * The five canonical headers for one request to [uri], [CanonicalRequestSigner.HEADER_PUBLIC_KEY]
+     * included.
      *
      * @throws IllegalStateException when an explicit nonce was already used
      */

@@ -762,8 +762,10 @@ fn manifest_includes_exact_access_hints_for_static_typed_query_get_helpers() {
         account::AccountId,
         asset::id::{AssetDefinitionId, AssetId},
     };
-    let account = AccountId::parse_encoded("sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV")
-        .expect("parse account literal");
+    let account = AccountId::parse_encoded(
+        "soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ",
+    )
+    .expect("parse account literal");
     let asset_definition = AssetDefinitionId::parse_address_literal("62Fk4FPcMuLvW5QjDGNF2a4jAmjM")
         .expect("parse asset definition");
     let asset = AssetId::of(asset_definition.clone(), account.clone());
@@ -1037,12 +1039,12 @@ fn semantic_type_enforcement_for_typed_syscalls() {
     )
     .unwrap();
     assert!(analyze(&bad).is_err());
-    let bad2 = parse("module InvalidDetail { fn f() { ledger::account::set_metadata(account: AccountId::parse(\"sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV\"), key: Json::parse(\"1\"), value: Name::parse(\"k\")); } }").unwrap();
+    let bad2 = parse("module InvalidDetail { fn f() { ledger::account::set_metadata(account: AccountId::parse(\"soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ\"), key: Json::parse(\"1\"), value: Name::parse(\"k\")); } }").unwrap();
     assert!(analyze(&bad2).is_err());
 }
 #[test]
 fn compile_typed_nft_syscalls() {
-    let src = "seiyaku NftCalls { permission ManageNfts;  kotoage fn main() authorize(ManageNfts) { ledger::nft::mint(nft: NftId::parse(\"n0$wonderland.universal\"), owner: AccountId::parse(\"sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV\")); ledger::nft::transfer(source: AccountId::parse(\"sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV\"), nft: NftId::parse(\"n0$wonderland.universal\"), destination: AccountId::parse(\"sorauﾛ1NfｷgﾉﾓﾉBｦKﾌﾘﾒoﾇﾂﾛrG81ﾋjWﾎﾕVncwﾌSｱ3pﾘﾋﾉhUS9Q76\")); } }";
+    let src = "seiyaku NftCalls { permission ManageNfts;  kotoage fn main() authorize(ManageNfts) { ledger::nft::mint(nft: NftId::parse(\"n0$wonderland.universal\"), owner: AccountId::parse(\"soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ\")); ledger::nft::transfer(source: AccountId::parse(\"soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ\"), nft: NftId::parse(\"n0$wonderland.universal\"), destination: AccountId::parse(\"soraQﾌaHｲﾇｷﾀZQMｻDA6aﾔｸ7ｹｾBCBwL87ﾂﾋyﾙ8vDﾚAmrbXP4QﾙｻSｹｦﾗxﾅS56rVb7KCP25P\")); } }";
     let code = Compiler::new_c10()
         .compile_source(src)
         .expect("compile typed NFT");
@@ -1171,9 +1173,10 @@ fn manifest_includes_isi_access_hints_for_static_targets() {
     let hints = manifest
         .access_set_hints
         .expect("access_set_hints must be present");
-    let account: AccountId =
-        AccountId::parse_encoded("sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV")
-            .expect("parse encoded account literal");
+    let account: AccountId = AccountId::parse_encoded(
+        "soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ",
+    )
+    .expect("parse encoded account literal");
     let asset_def =
         AssetDefinitionId::parse_address_literal(asset_literal).expect("parse canonical asset");
     let asset_id = AssetId::of(asset_def.clone(), account.clone());

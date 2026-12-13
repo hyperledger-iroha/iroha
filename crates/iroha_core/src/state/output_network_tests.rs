@@ -691,6 +691,86 @@ mod quarantine;
 mod ballots;
 
 #[test]
+fn frozen_fraud_local_refusal_leaves_no_network_admission() {
+    let state = fixture(65_536, None);
+    let policy = iroha_data_model::fraud::FraudAdmissionPolicyV1 {
+        enabled: true,
+        required_minimum_band: Some(iroha_data_model::fraud::FraudRiskBandV1::Medium),
+        ..iroha_data_model::fraud::FraudAdmissionPolicyV1::protocol_default()
+    };
+    let mut parameters = state.world.block();
+    parameters
+        .set_parameter_for_testing(Parameter::Custom(policy.into_custom_parameter()))
+        .unwrap();
+    parameters.commit();
+    let mut metadata = iroha_model_base::metadata::Metadata::default();
+    metadata.insert("fraud_assessment_band".parse().unwrap(), Json::new("high"));
+    metadata.insert(
+        "fraud_assessment_tenant".parse().unwrap(),
+        Json::new("tenant-eu"),
+    );
+    metadata.insert(
+        "fraud_assessment_score_bps".parse().unwrap(),
+        Json::new(650_u64),
+    );
+    let mut builder = TransactionBuilder::new(
+        state.network_id,
+        ALICE_ID.clone(),
+        FeePaymentIntent::authority(vec![], None),
+    );
+    builder.set_creation_time(output_fixture_input_time(&state));
+    let signed = builder
+        .with_instructions([Log::new(Level::INFO, "fraud".into())])
+        .with_metadata(metadata)
+        .sign(ALICE_KEYPAIR.private_key());
+    let source = carrier(&state, vec![TransactionEntrypoint::External(signed)]);
+    let (mut block, _recording) = recorded_network_block(&state, &source);
+    // Pay for the whole first admission, including the depth walk, and no second parse.
+    let budget =
+        |bytes| norito::DecodeLimits::new(usize::MAX, usize::MAX, usize::MAX, bytes, usize::MAX);
+    let first = norito::with_decode_limits_scope(budget(usize::MAX), || {
+        let parameters = block.world.parameters.get();
+        crate::tx::AcceptedTransaction::accept_borrowed_entrypoint_at_time(
+            source.network_entrypoint_at(0).unwrap(),
+            &state.network_id,
+            parameters.sumeragi().max_clock_drift(),
+            parameters.transaction(),
+            block.crypto_admission_policy().unwrap(),
+            source.header().creation_time(),
+            None,
+        )
+        .expect("first admission completes");
+        usize::MAX
+            - norito::core::active_decode_limits_remaining()
+                .unwrap()
+                .max_total_allocated_bytes()
+    });
+    assert!(first > 0);
+    block.reserve_ordinary_execution_outputs(&source).unwrap();
+    let result = block.produce_ordinary_execution_outputs(&source, |producer| {
+        let result = norito::with_decode_limits_scope(budget(first), || {
+            producer.execute_network_sources(None)
+        });
+        assert!(
+            producer.network_sources.is_none(),
+            "cannot freeze an unfinished fraud read"
+        );
+        result?;
+        finish_empty_internal(producer)
+    });
+    assert!(
+        matches!(&result, Err(ExecutionOutputAttemptError::Deferred(original))
+        if original.decode_refusal().is_some()),
+        "{result:?}"
+    );
+    drop(block);
+    drop(_recording);
+    let (mut retry, _recording) = recorded_network_block(&state, &source);
+    execute(&mut retry, &source).unwrap();
+    assert!(network_row(&retry, 0).result.is_ok());
+}
+
+#[test]
 fn frozen_fraud_admission_refuses_before_business_work_and_permission_preserves_execution() {
     for missing_assessment_permitted in [false, true] {
         let state = fixture(65_536, None);

@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import { spawn } from "node:child_process";
+import { npmCommand } from "./npm-command.mjs";
 import { existsSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import path from "node:path";
@@ -21,7 +22,7 @@ const DEFAULT_SERVICE = process.env.COMPOSE_SERVICE;
 const DEFAULT_WAIT_SECONDS = Number.parseInt(process.env.JS_TORII_WAIT_SECONDS ?? process.env.WAIT_SECONDS ?? "", 10) || 90;
 const DEFAULT_ACCOUNT_ID =
   process.env.IROHA_TORII_INTEGRATION_ACCOUNT_ID ??
-  "sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV";
+  "soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ";
 const DEFAULT_PRIVATE_KEY_HEX =
   process.env.IROHA_TORII_INTEGRATION_PRIVATE_KEY_HEX ??
   "802620CCF31D85E3B32A4BEA59987CE0C78E3B8E2DB93881468AB2435FE45D5C9DCD53";
@@ -89,9 +90,9 @@ async function main() {
   let composeRunning = false;
 
   try {
-    await runProcess("npm", ["ci", "--no-audit", "--prefer-offline"], { cwd: JS_DIR });
+    await runProcess(...npmCommand(["ci", "--no-audit", "--prefer-offline"]), { cwd: JS_DIR });
 
-    await runProcess("npm", ["run", "build:native"], { cwd: JS_DIR });
+    await runProcess(...npmCommand(["run", "build:native"]), { cwd: JS_DIR });
 
     if (shouldStart && composeCommand) {
       await runCompose(composeCommand, composeUpArgs(composeFile, composeService));

@@ -14,6 +14,7 @@ import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.concurrent.atomic.AtomicReference;
 import org.hyperledger.iroha.sdk.core.model.NetworkId;
+import org.hyperledger.iroha.sdk.testing.TestEd25519Keys;
 import org.junit.jupiter.api.Test;
 
 /** Java applications sign through the Kotlin-owned callback without exporting a key. */
@@ -30,10 +31,10 @@ final class RequestSigningJavaConsumerTest {
 
   private static Map<String, String> headers(RequestSigner signer, byte[] body) {
     final ToriiCanonicalRequestAuth auth =
-        new ToriiCanonicalRequestAuth("alice@universal", signer, TIMESTAMP, NONCE);
+        new ToriiCanonicalRequestAuth("alice@universal", signer, TIMESTAMP, NONCE, TestEd25519Keys.publicKey(0x01));
     return CanonicalRequestSigner.buildHeaders(
         network(), "post", URI_VALUE, body, auth.accountId, auth.signer,
-        auth.timestampMs, auth.nonce);
+        auth.timestampMs, auth.nonce, auth.publicKey());
   }
 
   @Test

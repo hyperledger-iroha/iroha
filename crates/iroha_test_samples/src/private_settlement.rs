@@ -109,6 +109,7 @@ pub fn finalization_delta_v1(
         })
         .collect::<Vec<_>>();
     let delta = PrivateSettlementDeltaV1 {
+        account_batch_digest: None,
         version: ATOMIC_PRIVATE_SETTLEMENT_VERSION_V1,
         bundle_id: manifest.bundle_id,
         leg_ordinal: leg.ordinal,
@@ -140,26 +141,31 @@ pub fn finalization_delta_v1(
     delta
 }
 
-/// Create a two-leg structural manifest bound to the supplied network and sponsor.
+/// Create a two-leg structural manifest bound to the supplied network and single-key sponsor.
+///
+/// The manifest carries no sponsor policy, so a multisig sponsor is refused here rather than
+/// emitted unbound (`specs/account_id_commitment.md` section 5.1).
 ///
 /// # Panics
-/// Panics when the deterministic manifest or delta cannot validate.
+/// Panics when the sponsor is not single-key or the deterministic manifest or delta cannot
+/// validate.
 pub fn finalization_manifest_v1(
     network_id: &NetworkId,
     sponsor: &AccountId,
 ) -> (AtomicPrivateSettlementV1, Vec<PrivateSettlementDeltaV1>) {
-    let mut manifest = AtomicPrivateSettlementV1 {
-        version: ATOMIC_PRIVATE_SETTLEMENT_VERSION_V1,
-        network_id: *network_id,
-        bundle_id: Hash::new(b"client-finalization-bundle-placeholder"),
-        authority_context_height: 10,
-        expiry_height: 100,
-        sponsor: sponsor.clone(),
-        public_fee_intent: FeePaymentIntent::authority(Vec::new(), None),
-        fee_intent_digest: Hash::new(b"client-finalization-fee-placeholder"),
-        reimbursement_terms_commitment: Hash::new(b"client-finalization-reimbursement-terms"),
-        reimbursement_leg_ordinal: 0,
-        legs: (0_usize..2)
+    let mut manifest = AtomicPrivateSettlementV1::new(
+        ATOMIC_PRIVATE_SETTLEMENT_VERSION_V1,
+        *network_id,
+        Hash::new(b"client-finalization-bundle-placeholder"),
+        10,
+        100,
+        sponsor.clone(),
+        None,
+        FeePaymentIntent::authority(Vec::new(), None),
+        Hash::new(b"client-finalization-fee-placeholder"),
+        Hash::new(b"client-finalization-reimbursement-terms"),
+        0,
+        (0_usize..2)
             .map(|index| {
                 let ordinal = u8::try_from(index).expect("fixture ordinal fits u8");
                 PrivateSettlementLegCommitmentV1 {
@@ -189,7 +195,7 @@ pub fn finalization_manifest_v1(
                 }
             })
             .collect(),
-    };
+    );
     manifest.fee_intent_digest = manifest
         .computed_fee_intent_digest()
         .expect("finalization fixture fee hashes");
@@ -205,6 +211,9 @@ pub fn finalization_manifest_v1(
     manifest
         .validate()
         .expect("finalization fixture manifest validates");
+    manifest
+        .validate_sponsor()
+        .expect("finalization fixture sponsor is single-key");
 
     (manifest, deltas)
 }
@@ -296,6 +305,7 @@ pub fn availability_material_fixture_v1(
     };
     let profile = PrivateSettlementProofProfileV1::IvmPrivateNoteFixed2In3OutMaskedQuotient;
     let statement = PrivateSettlementProofStatementV1 {
+        account_funding: None,
         version: ATOMIC_PRIVATE_SETTLEMENT_VERSION_V1,
         profile,
         proof_profile_digest: profile.digest(),
@@ -496,7 +506,7 @@ mod tests {
         let (manifest, deltas) = finalization_manifest_v1(&network, &sponsor);
         manifest.validate().unwrap();
         assert_eq!(manifest.network_id, network);
-        assert_eq!(manifest.sponsor, sponsor);
+        assert_eq!(manifest.sponsor(), &sponsor);
         assert_eq!(manifest.legs.len(), 2);
         for (index, delta) in deltas.iter().enumerate() {
             assert_eq!(*delta, finalization_delta_v1(&manifest, index));

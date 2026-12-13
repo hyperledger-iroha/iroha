@@ -3667,6 +3667,11 @@ Taira observing an absence.
     stays `Voided` with its refund pending for `SettleSccpV1::Refund`;
   - otherwise the sender is credited and the status becomes `Refunded`.
 
+  An absent multisig sender is registered from the controller record it sent
+  under, which outlives its account (`specs/account_id_commitment.md` §7.1);
+  the checks of §4.12.3 step 3 apply, and the registration charges no
+  implicit-creation fee and writes no record.
+
   A refund or strand sets `liability(r) −= amount`. No refusal of one nonce
   aborts the other nonces of a void range or the frozen transition. A
   Parliament-enacted `ReleaseStranded` (§4.14.3) is the only way out of

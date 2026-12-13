@@ -4,7 +4,7 @@ use crate::smartcontracts::isi::helpers::ensure_custody_account;
 use crate::state::{StateReadOnly, StateTransaction, WorldReadOnly};
 use eyre::Result;
 use iroha_crypto::{
-    Algorithm, derive_non_signing_ed25519_public_key,
+    Algorithm,
     soranet::certificate::{validate_quic_multiaddr, validate_tls_server_name},
 };
 #[cfg(test)]
@@ -65,7 +65,6 @@ impl VerifiedVpnNumericBatch {
         (self.purpose, self.legs)
     }
 }
-const VPN_LEASE_CUSTODY_ACCOUNT_DOMAIN: &str = "iroha-soranet-vpn-lease-v1";
 const VPN_MAX_SIGNED_QUOTE_BYTES_V1: usize = 32 * 1024;
 const VPN_MAX_RELAY_ENDPOINT_BYTES_V1: usize = 1_024;
 const VPN_MAX_TLS_SERVER_NAME_BYTES_V1: usize = 253;
@@ -469,10 +468,8 @@ fn verify_operator_quote(
     // The V1 helper ticket uses the quote operator as its fixed-width Ed25519
     // issuer, so consensus must not admit a quote from another key algorithm. The
     // key is read through its section 6.2 accessor; an operator without a single
-    // key is refused by the signature check that follows the static preflight.
-    // TODO(account-id cutover): the accessor checks the carried `operator_key`,
-    // and its `KeyMismatch` is refused by that signature check as well. Until
-    // then it returns the operator's embedded key or `NotSingleKey`.
+    // key, and a carried `operator_key` that does not bind the operator, are
+    // refused by the signature check that follows the static preflight.
     if quote
         .operator_key()
         .is_ok_and(|public_key| public_key.try_algorithm() != Ok(Algorithm::Ed25519))
@@ -532,11 +529,10 @@ pub fn vpn_lease_custody_account_id(
     asset_definition: &AssetDefinitionId,
 ) -> AccountId {
     let asset_definition = asset_definition.to_string();
-    let public_key = derive_non_signing_ed25519_public_key(
-        VPN_LEASE_CUSTODY_ACCOUNT_DOMAIN.as_bytes(),
+    AccountId::protocol(
+        iroha_data_model::account::protocol_domains::VPN_LEASE_CUSTODY,
         &[network_id.as_bytes(), lease_id, asset_definition.as_bytes()],
-    );
-    AccountId::new(public_key)
+    )
 }
 fn transfer_numeric_asset_for_vpn(
     state_transaction: &mut StateTransaction<'_, '_>,
@@ -933,7 +929,9 @@ mod tests {
             vpn_lease_custody_account_id(&vpn_test_network_id(0x22), &lease_id, &asset_definition);
         assert_ne!(first, different_network);
         let mut public_seed_material = Vec::new();
-        public_seed_material.extend_from_slice(VPN_LEASE_CUSTODY_ACCOUNT_DOMAIN.as_bytes());
+        public_seed_material.extend_from_slice(
+            iroha_data_model::account::protocol_domains::VPN_LEASE_CUSTODY.as_bytes(),
+        );
         public_seed_material.extend_from_slice(network_id.as_bytes());
         public_seed_material.extend_from_slice(&lease_id);
         public_seed_material.extend_from_slice(asset_definition.to_string().as_bytes());
@@ -1137,6 +1135,20 @@ mod tests {
             .expect("secp256k1 fixture key generation succeeds");
         record.signed_quote.body.operator_account_id =
             AccountId::new(non_ed25519_operator.public_key().clone());
+        // The quote carries the secp256k1 operator's own key, which binds the operator
+        // (`specs/account_id_commitment.md` section 6.2), so the static Ed25519 preflight,
+        // not the binding, is what refuses it.
+        let mut quote = norito::json::to_value(&record.signed_quote).expect("quote JSON value");
+        quote.as_object_mut().expect("quote object").insert(
+            "operator_key".to_owned(),
+            norito::json::to_value(non_ed25519_operator.public_key()).expect("key JSON value"),
+        );
+        record.signed_quote =
+            norito::json::from_value(quote).expect("quote carrying the operator's own key");
+        assert_eq!(
+            record.signed_quote.operator_key(),
+            Ok(non_ed25519_operator.public_key())
+        );
         let authority = record.client_account_id.clone();
 
         let state = vpn_test_state();
@@ -1150,6 +1162,44 @@ mod tests {
                 "vpn quote operator issuer must use Ed25519 for the V1 helper-ticket format"
             ),
             "unexpected admission error: {error}"
+        );
+    }
+    #[test]
+    fn open_vpn_lease_admission_refuses_an_operator_key_that_does_not_bind_the_operator() {
+        // `specs/account_id_commitment.md` section 6.2: the quote names another single-key
+        // operator than the one whose Ed25519 key it carries, so the carried key does not bind
+        // the operator and the quote is refused before its signature is verified.
+        let body = VpnUsageVoucherBodyV1 {
+            session_id: [0x13; 16],
+            quote_id: [0x25; 32],
+            relay_id: [0x35; 32],
+            sequence: 0,
+            ingress_bytes: 0,
+            egress_bytes: 0,
+            active_ms: 0,
+            issued_at_ms: 2_000,
+        };
+        let (mut record, _, _) = settlement_record_and_voucher(body);
+        let other = KeyPair::try_random_with_algorithm(Algorithm::Ed25519)
+            .expect("ed25519 fixture key generation succeeds");
+        record.signed_quote.body.operator_account_id = AccountId::new(other.public_key().clone());
+        assert_eq!(
+            record.signed_quote.operator_key(),
+            Err(iroha_data_model::account::SignerKeyError::KeyMismatch)
+        );
+        let authority = record.client_account_id.clone();
+
+        let state = vpn_test_state();
+        let mut block = state.block(vpn_test_block_header());
+        let mut transaction = block.transaction();
+        let error = OpenVpnLeaseEscrow::new(record.signed_quote)
+            .execute(&authority, &mut transaction)
+            .expect_err("consensus must reject a quote whose key does not bind its operator");
+        let message = error.to_string();
+        assert!(
+            message.contains("vpn operator quote signature is invalid")
+                && message.contains("does not match the operator account"),
+            "unexpected admission error: {message}"
         );
     }
     #[test]

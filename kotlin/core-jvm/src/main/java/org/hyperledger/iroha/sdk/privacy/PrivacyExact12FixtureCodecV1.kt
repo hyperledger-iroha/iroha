@@ -197,7 +197,7 @@ object PrivacyExact12FixtureCodecV1 {
 
     // Pin the decoded archive emitted by the maintained Rust fixture producer.
     const val CANONICAL_ARCHIVE_SHA256_HEX: String =
-        "d0954d3292ba09eedd1b1f2d472cd4dd6ac9873b81a3b6c53f52d5eb8b42f10b"
+        "4506353320e87fdc7a8074cfcdf922b1bd8e5e25d2b323743aec1a6f81a6c6b7"
     const val VERSION: Int = 1
     const val ROW_COUNT: Int = 12
     const val HASH_BYTES: Int = 32

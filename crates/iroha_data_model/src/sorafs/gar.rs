@@ -364,7 +364,7 @@ mod tests {
             policy_version: Some("2026-q2".to_string()),
             policy_digest: Some([0xAB; 32]),
             operator: AccountId::parse_encoded(
-                "sorauﾛ1NﾗhBUd2BﾂｦﾄiﾔﾆﾂﾇKSﾃaﾘﾒﾓQﾗrﾒoﾘﾅnｳﾘbQｳQJﾆLJ5HSE",
+                "soraQﾌﾛﾇ5ﾊ1r8LﾋNyZﾎtヰEﾈﾀﾜヰﾍﾚﾜｹｸ3kDNBﾏﾊ3wﾘﾘpﾄﾈﾆBAﾜEbtﾔﾐDTﾗpnｳ3ｴDSWJ6B3",
             )
             .expect("account id"),
             reason: "Guardian freeze window".to_string(),
@@ -393,7 +393,7 @@ mod tests {
             policy_version: None,
             policy_digest: None,
             operator: AccountId::parse_encoded(
-                "sorauﾛ1Pｶt8ｵgｷﾗﾗｸ5ﾕﾆヰﾁｳヱﾜｦヱLLﾉVｾﾕXｹｼﾘnﾉﾊjｸ9eQL2MVG9T",
+                "soraQﾌ2AｻﾜﾓHﾀｻMVi2XﾕﾕﾄﾀｸQﾐmﾔLmkkﾋR21ARヱPﾀﾜｳヱﾔ4ﾇﾍ3ｶ8poKﾓ7hﾗoWCﾜﾗQ8TKVC",
             )
             .expect("account id"),
             reason: "Taikai stream purge drill".to_string(),

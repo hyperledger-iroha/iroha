@@ -4,13 +4,25 @@ All notable changes to `IrohaSwift` are documented in this file.
 
 ## [Unreleased]
 
+- Account ID cutover (`specs/account_id_commitment.md` phase 3): `AccountAddress` wraps the
+  50-byte `AccountIdBytes` (`idBytes`, `accountClass`, `singleKeyAlgorithm`). The embedded
+  controller layout is gone with `ControllerPayload`, `singleControllerInfo()`,
+  `multisigPolicyInfo()` and the controller payload codecs; the Norito `AccountId` is the
+  `Vec<u8>` of the 50 ID bytes (`noritoAccountIdPayload(layout:)`), and the KAGEMUSHA account
+  original is its 98-byte frame with flags `0x00`. Parsing and I105/hex text are pure Swift;
+  `fromAccount` and `MultisigPolicyBuilder` admit keys through
+  `connect_norito_account_public_key_admit_v1`. Every signer key is bound to its account by
+  commitment (`AccountIdCodec.binds`); Nexus, SoraFS reputation, privacy X.509, KAGEMUSHA
+  enrollment, faucet policy and the fee-sponsor validator no longer read a key from an ID.
+  Musubi account order is ID byte order. The contract subject is the protocol account
+  `iroha:contract-subject:v1` over the literal. The CTAP2 policy encoding stays until phase 4.
+
 - 2026-12-10: `AccountIdBytes`, `AccountIdCommitment` and `AccountIdCommitmentMember` compute the
   50-byte account ID commitments of `specs/account_id_commitment.md` (single key, multisig and
   protocol preimages, BLAKE2b-384 with personalization `iroha:acct:id:v1`), parse IDs with the
   section 2.3 checks and `ERR_*` codes, and read and write their canonical hex and I105 forms
   with the section 2.4 text rules (the 16,384-symbol payload bound and the readings of a numeric
-  sentinel). `Blake2b.hash384(_:personal:)` provides the digest. Nothing uses them yet: `AccountAddress`
-  keeps the embedded-controller layout until the account ID cutover.
+  sentinel). `Blake2b.hash384(_:personal:)` provides the digest.
 
 - 2026-11-17: Dense instruction bodies are typed. The native bridge's
   `connect_norito_transcode_instruction_v1` decodes a dense envelope's bare payload into the frame

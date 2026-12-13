@@ -312,13 +312,14 @@ fn scope_roles_and_original_frame_order_are_separate_and_bounded() {
     );
     assert!(kagemusha_enrollment_permit_scope_digest_v1(R::Fi, b"").is_err());
     assert!(kagemusha_enrollment_permit_scope_digest_v1(R::Release, &vec![1; 16385]).is_err());
-    let originals: [&[u8]; 7] = [
+    let originals: [&[u8]; 8] = [
         b"E1",
         b"Scheme",
         b"App",
         b"Enrollment",
         b"Certificate",
         b"Account",
+        b"AccountKey",
         b"Asset",
     ];
     let digest = kagemusha_enrollment_permit_originals_digest_v1(originals).unwrap();
@@ -328,7 +329,49 @@ fn scope_roles_and_original_frame_order_are_separate_and_bounded() {
         digest,
         kagemusha_enrollment_permit_originals_digest_v1(reordered).unwrap()
     );
-    let mut missing = originals;
-    missing[6] = b"";
-    assert!(kagemusha_enrollment_permit_originals_digest_v1(missing).is_err());
+    for index in 0..8 {
+        let mut missing = originals;
+        missing[index] = b"";
+        assert!(kagemusha_enrollment_permit_originals_digest_v1(missing).is_err());
+    }
+}
+
+/// The account key is the seventh original, immediately after the account frame
+/// (`specs/account_id_commitment.md` section 6.5): a different key changes the digest, and
+/// moving the key to either side of its neighbours is a different commitment.
+#[test]
+fn originals_digest_binds_the_account_key_frame_after_the_account_frame() {
+    let originals: [&[u8]; 8] = [
+        b"E1",
+        b"Scheme",
+        b"App",
+        b"Enrollment",
+        b"Certificate",
+        b"Account",
+        b"AccountKey",
+        b"Asset",
+    ];
+    let digest = kagemusha_enrollment_permit_originals_digest_v1(originals).unwrap();
+    let mut other_key = originals;
+    other_key[6] = b"OtherAccountKey";
+    assert_ne!(
+        digest,
+        kagemusha_enrollment_permit_originals_digest_v1(other_key).unwrap()
+    );
+    for (left, right) in [(5, 6), (6, 7)] {
+        let mut swapped = originals;
+        swapped.swap(left, right);
+        assert_ne!(
+            digest,
+            kagemusha_enrollment_permit_originals_digest_v1(swapped).unwrap()
+        );
+    }
+    // Each original keeps its own bound: the key frame admits 1,024 bytes, not more.
+    let oversized_key = vec![1; 1025];
+    let mut bounded = originals;
+    bounded[6] = &oversized_key;
+    assert!(kagemusha_enrollment_permit_originals_digest_v1(bounded).is_err());
+    let largest_key = vec![1; 1024];
+    bounded[6] = &largest_key;
+    assert!(kagemusha_enrollment_permit_originals_digest_v1(bounded).is_ok());
 }

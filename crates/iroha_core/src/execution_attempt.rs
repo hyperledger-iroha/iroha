@@ -498,11 +498,36 @@ pub(crate) fn prepared_signature_block_attempt_error<E>(
     }
 }
 
+/// Read one transaction metadata field before a policy assigns meaning to malformed input.
+/// Only a completed read error reaches the caller's rejection mapping.
+pub(crate) fn metadata_field<T: norito::json::JsonDeserializeOwned, E>(
+    value: &iroha_primitives::json::Json,
+    invalid: impl FnOnce(norito::Error) -> E,
+) -> Result<T, ExecutionAttemptError<E>> {
+    norito::core::classify_decode_attempt(|| value.try_into_any_norito()).map_err(|error| {
+        canonical_decode_attempt_error(error, |completed| invalid(completed.into_error()))
+    })
+}
+
+/// Some hints deliberately ignore values of the wrong type. An unfinished read
+/// cannot establish that the hint was missing or of the wrong type.
+pub(crate) fn metadata_hint<T: norito::json::JsonDeserializeOwned>(
+    value: Option<&iroha_primitives::json::Json>,
+) -> Result<Option<T>, ExecutionDeferred> {
+    let Some(value) = value else { return Ok(None) };
+    match metadata_field(value, |_| ()) {
+        Ok(decoded) => Ok(Some(decoded)),
+        Err(ExecutionAttemptError::Rejected(())) => Ok(None),
+        Err(ExecutionAttemptError::Deferred(original)) => Err(original),
+    }
+}
+
 /// Preserve a local Norito refusal before a caller constructs a deterministic rejection.
 ///
 /// Matching surviving field, element and allocation ceilings belong to the current attempt. An
-/// allocator failure is local even without an enclosing scope. Global archive and inner format limits,
-/// malformed input and canonical-depth rejection remain deterministic. A matching surviving
+/// allocator failure and an authenticated archive-cap refusal are local even without an enclosing
+/// scope. Unverified stream declarations, explicit bounds, malformed input and canonical-depth
+/// rejection remain deterministic. A matching surviving
 /// narrower caller depth is local, like its field and allocation ceilings. Norito's cumulative
 /// scope has no allocation-pool release owner, so this must not invent one.
 pub(crate) fn norito_decode_attempt_error<E>(
@@ -535,7 +560,7 @@ pub(crate) fn norito_decode_attempt_error<E>(
     ExecutionAttemptError::Rejected(rejected(error))
 }
 
-/// Preserve a known unavailable public-key parser at a transaction decode boundary.
+/// Preserve a known unavailable public-key parser at a canonical decode boundary.
 ///
 /// Public-key codecs retain the canonical algorithm name in `UnsupportedFeature`.
 /// Only that exact identity, coupled with an actually absent parser in this build,
@@ -546,6 +571,32 @@ pub(crate) fn norito_decode_attempt_error<E>(
 pub fn crypto_public_key_decode_deferred(error: &norito::Error) -> Option<ExecutionDeferred> {
     iroha_crypto::UnsupportedImplementation::from_public_key_decode_error(error)
         .map(|original| ExecutionDeferral::CryptoImplementationUnavailable(original).into())
+}
+
+/// Classify an account-address parser refusal with the one Norito rule.
+///
+/// A missing key parser, allocator refusal or limit of a live enclosing scope defers.
+/// Every other failure returns `None` and is the caller's completed outcome,
+/// including `DecodeResourceLimit` (checked-arithmetic overflow without recorded fields) and a
+/// limit no live scope sets, which every node reaches from the same literal.
+pub(crate) fn account_address_refusal(
+    error: iroha_data_model::account::address::AccountAddressError,
+) -> Option<ExecutionDeferred> {
+    use iroha_data_model::account::address::AccountAddressError;
+    let original = match error {
+        AccountAddressError::UnsupportedImplementation(original) => {
+            return Some(ExecutionDeferral::CryptoImplementationUnavailable(original).into());
+        }
+        AccountAddressError::DecodeResource(resource) => norito::Error::from(resource),
+        AccountAddressError::ScopedDecodeResource(origin) => {
+            norito::Error::ScopedDecodeResource(origin)
+        }
+        _ => return None,
+    };
+    match norito_decode_attempt_error(original, |_| ()) {
+        ExecutionAttemptError::Deferred(reason) => Some(reason),
+        ExecutionAttemptError::Rejected(()) => None,
+    }
 }
 
 #[cfg(test)]
@@ -623,17 +674,15 @@ pub(crate) fn canonical_decode_control_attempt_error<E>(
 }
 
 /// Consume the canonical decoder's captured origin after its caller scopes retire.
-/// Invalid source bytes remain completed rejection; numeric error fields are not reclassified.
+/// A missing public-key parser is local even though the codec has no resource reason
+/// for it. Never format a rejection or poison a stored block on that path.
 pub(crate) fn canonical_decode_attempt_error<E>(
     error: norito::core::DecodeAttemptError,
     rejected: impl FnOnce(norito::core::DecodeAttemptError) -> E,
 ) -> ExecutionAttemptError<E> {
-    if cfg!(all(test, sumeragi_core_mutation = "HC32")) {
-        return ExecutionAttemptError::Rejected(rejected(error));
-    }
-    match error.into_local_refusal() {
-        Ok(original) => ExecutionAttemptError::Deferred(original.into()),
-        Err(error) => ExecutionAttemptError::Rejected(rejected(error)),
+    match canonical_decode_deferral(&error) {
+        Some(original) => ExecutionAttemptError::Deferred(original),
+        None => ExecutionAttemptError::Rejected(rejected(error)),
     }
 }
 
@@ -642,10 +691,22 @@ pub(crate) fn canonical_decode_attempt_error<E>(
 pub(crate) fn canonical_decode_deferral(
     error: &norito::core::DecodeAttemptError,
 ) -> Option<ExecutionDeferred> {
+    classify_canonical_decode_deferral(error, crypto_public_key_decode_deferred)
+}
+
+/// The decoder records allocator and enclosing-scope provenance. Only the
+/// crypto owner knows which public-key parsers this build has.
+fn classify_canonical_decode_deferral(
+    error: &norito::core::DecodeAttemptError,
+    key_parser_unavailable: impl FnOnce(&norito::Error) -> Option<ExecutionDeferred>,
+) -> Option<ExecutionDeferred> {
     if cfg!(all(test, sumeragi_core_mutation = "HC32")) {
         return None;
     }
-    error.local_refusal().map(Into::into)
+    error
+        .local_refusal()
+        .map(Into::into)
+        .or_else(|| key_parser_unavailable(error.error()))
 }
 
 /// Preserve an original native storage/decode refusal before its caller formats a rejection.
@@ -696,45 +757,61 @@ pub(crate) fn kura_read_attempt_error<E>(
 
 /// Classify original JSON decoding before a diagnostic can discard local retry identity.
 ///
-/// Scoped JSON errors delegate to the existing exact active-observer classifier. Rejected
-/// scope tags remain unchanged; a saved sibling error cannot gain retry authority from a fresh
-/// refusal. Malformed input, intrinsic parser bounds and recursive depth remain completed errors.
+/// JSON resource refusals follow the one Norito rule, [`norito_decode_attempt_error`]: an
+/// allocator refusal is local, and a limit is local only while the scope that set it is still
+/// live here (a scoped refusal must belong to the current observer; an unscoped one must name a
+/// live layer's exact ceiling). A limit that a nested decoder derived from its own input and
+/// retired before returning, such as the canonical frame inside `InstructionBox`'s base64 form,
+/// is reached by every node from the same bytes, so it is a verdict. A deferral the input could
+/// force would stall every block carrying it. `DecodeResourceLimit` (checked-arithmetic overflow
+/// without recorded fields), malformed input, intrinsic parser bounds and recursive depth remain
+/// completed errors. Rejected scope tags remain unchanged; a saved sibling error cannot gain
+/// retry authority from a fresh refusal. Classify inside the scope that produced the refusal.
+/// A public key in JSON, including the SCCP genesis operator, may name a parser this
+/// node lacks. Preserve its exact algorithm before reporting a malformed literal.
 /// The node's runtime-checkpoint receiver classifies its transport JSON with the same rule.
+/// A configured archive ceiling is local only after the nested frame's envelope, expansion
+/// allowance and checksum pass. An unverified stream declaration cannot carry this evidence.
 pub fn json_decode_attempt_error<E>(
     error: norito::json::Error,
     rejected: impl FnOnce(norito::json::Error) -> E,
 ) -> ExecutionAttemptError<E> {
-    match error {
-        norito::json::Error::ScopedDecodeResource(original) => {
-            match norito_decode_attempt_error(
-                norito::Error::ScopedDecodeResource(original),
-                std::convert::identity,
-            ) {
-                ExecutionAttemptError::Deferred(original) => {
-                    ExecutionAttemptError::Deferred(original)
-                }
-                ExecutionAttemptError::Rejected(original) => ExecutionAttemptError::Rejected(
-                    rejected(norito::json::Error::from_decode_resource(original)),
-                ),
-            }
+    classify_json_decode_attempt_error(error, rejected, crypto_public_key_decode_deferred)
+}
+
+/// Recognize only a canonical key-parser refusal. An unrelated unsupported
+/// feature retains its JSON identity in the caller's completed diagnostic.
+fn classify_json_decode_attempt_error<E>(
+    error: norito::json::Error,
+    rejected: impl FnOnce(norito::json::Error) -> E,
+    key_parser_unavailable: impl FnOnce(&norito::Error) -> Option<ExecutionDeferred>,
+) -> ExecutionAttemptError<E> {
+    let original = match error {
+        norito::json::Error::UnsupportedFeature(name) => {
+            return match key_parser_unavailable(&norito::Error::UnsupportedFeature(name)) {
+                Some(original) => ExecutionAttemptError::Deferred(original),
+                None => ExecutionAttemptError::Rejected(rejected(error)),
+            };
         }
-        norito::json::Error::DecodeResourceLimit
-        | norito::json::Error::DecodeResource(
-            norito::core::DecodeResourceError::ArchiveLengthExceeded { .. }
-            | norito::core::DecodeResourceError::SequenceLengthExceeded { .. }
-            | norito::core::DecodeResourceError::FieldLengthExceeded { .. }
-            | norito::core::DecodeResourceError::TotalElementsExceeded { .. }
-            | norito::core::DecodeResourceError::TotalAllocationExceeded { .. },
-        ) => ExecutionAttemptError::Deferred(ExecutionDeferral::ActiveMemoryCapacity.into()),
-        norito::json::Error::AllocationFailed
-        | norito::json::Error::DecodeResource(
-            norito::core::DecodeResourceError::AllocationFailed { .. },
-        ) => ExecutionAttemptError::Deferred(ExecutionDeferral::AllocationUnavailable.into()),
-        error => ExecutionAttemptError::Rejected(rejected(error)),
+        norito::json::Error::ScopedDecodeResource(_)
+        | norito::json::Error::DecodeResource(_)
+        | norito::json::Error::AllocationFailed => error.into_core_error(),
+        error => return ExecutionAttemptError::Rejected(rejected(error)),
+    };
+    match norito_decode_attempt_error(original, norito::json::Error::from_decode_resource) {
+        ExecutionAttemptError::Deferred(original) => ExecutionAttemptError::Deferred(original),
+        ExecutionAttemptError::Rejected(original) => {
+            ExecutionAttemptError::Rejected(rejected(original))
+        }
     }
 }
 
 /// Preserve the original signed-genesis decoder before projecting completed authentication errors.
+///
+/// A key or signature this build has no implementation for, or a signed message this node
+/// could not encode (a local allocation or encode-work refusal), is not a verdict on the
+/// genesis: a node with the implementation or the memory authenticates the same bytes, so it
+/// defers.
 pub(crate) fn genesis_read_attempt_error<E>(
     error: iroha_data_model::sumeragi_finality::GenesisReadError,
     rejected: impl FnOnce(iroha_data_model::sumeragi_finality::GenesisReadError) -> E,
@@ -744,7 +821,22 @@ pub(crate) fn genesis_read_attempt_error<E>(
         GenesisReadError::Json(error) => {
             json_decode_attempt_error(error, |error| rejected(GenesisReadError::Json(error)))
         }
-        error => ExecutionAttemptError::Rejected(rejected(error)),
+        GenesisReadError::CryptoImplementationUnavailable(original) => {
+            ExecutionAttemptError::Deferred(
+                ExecutionDeferral::CryptoImplementationUnavailable(original).into(),
+            )
+        }
+        // The reader builds this variant only for a local refusal; a message with no
+        // canonical encoding arrives as `Invalid`.
+        GenesisReadError::MessageUnencoded(refusal) => {
+            match crate::tx::encode_refusal_deferral(refusal) {
+                Some(deferral) => ExecutionAttemptError::Deferred(deferral.into()),
+                None => ExecutionAttemptError::Rejected(rejected(
+                    GenesisReadError::MessageUnencoded(refusal),
+                )),
+            }
+        }
+        error @ GenesisReadError::Invalid(_) => ExecutionAttemptError::Rejected(rejected(error)),
     }
 }
 
@@ -908,10 +1000,74 @@ impl crate::state::StateTransaction<'_, '_> {
 }
 
 #[cfg(test)]
+#[path = "execution_attempt/forged_instruction.rs"]
+pub(crate) mod forged_instruction;
+
+#[cfg(test)]
 mod tests {
     use ivm::error::VMError;
     use ivm_abi::error::{VmDeferral, VmTrap};
     include!("execution_attempt/json_scoped_tests.rs");
+
+    #[test]
+    fn a_genesis_key_this_build_cannot_check_defers_and_a_refused_one_stays_invalid() {
+        use iroha_crypto::{Algorithm, CryptoOperation, UnsupportedImplementation};
+        use iroha_data_model::sumeragi_finality::GenesisReadError;
+        let missing = UnsupportedImplementation {
+            algorithm: Algorithm::Secp256k1,
+            operation: CryptoOperation::VerifySignature,
+        };
+        let deferred = super::genesis_read_attempt_error(
+            GenesisReadError::CryptoImplementationUnavailable(missing),
+            |_| -> String { panic!("a missing implementation never reaches the rejection mapper") },
+        );
+        let super::ExecutionAttemptError::Deferred(original) = deferred else {
+            panic!("a missing implementation is not a verdict on the genesis");
+        };
+        assert_eq!(
+            original.reason(),
+            super::ExecutionDeferral::CryptoImplementationUnavailable(missing)
+        );
+        let rejected = super::genesis_read_attempt_error(
+            GenesisReadError::Invalid("signature refused".into()),
+            |error| error.to_string(),
+        );
+        assert!(matches!(
+            rejected,
+            super::ExecutionAttemptError::Rejected(message) if message == "signature refused"
+        ));
+    }
+
+    /// Unit B9: a genesis transaction whose signed message this node could not encode defers
+    /// every genesis reader's consumer (the certified-chain adapter, SNS, the snapshot floor,
+    /// block post-execution and native genesis policy), with the encoder's own deferral.
+    #[test]
+    fn a_genesis_message_this_node_cannot_encode_defers() {
+        use iroha_data_model::{
+            sumeragi_finality::GenesisReadError, transaction::signed::EncodeRefusal,
+        };
+        for (refusal, expected) in [
+            (
+                EncodeRefusal::EncodeWork,
+                super::ExecutionDeferral::ActiveMemoryCapacity,
+            ),
+            (
+                EncodeRefusal::Allocation,
+                super::ExecutionDeferral::AllocationUnavailable,
+            ),
+        ] {
+            let deferred = super::genesis_read_attempt_error(
+                GenesisReadError::MessageUnencoded(refusal),
+                |_| -> String {
+                    panic!("a local encode refusal never reaches the rejection mapper")
+                },
+            );
+            let super::ExecutionAttemptError::Deferred(original) = deferred else {
+                panic!("a local encode refusal is not a verdict on the genesis");
+            };
+            assert_eq!(original.reason(), expected);
+        }
+    }
 
     #[test]
     fn vm_failure_classification_preserves_custody_for_each_rejection_type() {
@@ -1462,7 +1618,7 @@ mod tests {
     };
 
     #[test]
-    fn norito_global_archive_cap_is_terminal_inside_an_outer_decode_scope() {
+    fn norito_stream_archive_cap_is_terminal_inside_an_outer_decode_scope() {
         let mut bytes = norito::to_bytes(&vec![7_u64]).unwrap();
         let limit = norito::core::max_archive_len();
         let length_offset = 4 + 1 + 1 + 16 + 1;
@@ -1470,7 +1626,13 @@ mod tests {
         norito::with_decode_limits_scope(
             norito::DecodeLimits::new(usize::MAX, usize::MAX, usize::MAX, usize::MAX, 32),
             || {
-                let error = norito::decode_from_bytes::<Vec<u64>>(&bytes).unwrap_err();
+                let short = norito::decode_from_bytes::<Vec<u64>>(&bytes).unwrap_err();
+                assert!(matches!(
+                    super::norito_decode_attempt_error(short, std::convert::identity),
+                    ExecutionAttemptError::Rejected(norito::Error::LengthMismatch)
+                ));
+                let error =
+                    norito::deserialize_stream::<_, Vec<u64>>(bytes.as_slice()).unwrap_err();
                 assert!(
                     matches!(&error, norito::Error::ArchiveLengthExceeded { length, limit: actual } if *length == limit + 1 && *actual == limit)
                 );
@@ -1481,7 +1643,7 @@ mod tests {
                             norito::Error::ArchiveLengthExceeded { .. }
                         )
                     ),
-                    "global archive format cap was mistaken for an inherited local refusal"
+                    "unverified stream cap was mistaken for an inherited local refusal"
                 );
             },
         );

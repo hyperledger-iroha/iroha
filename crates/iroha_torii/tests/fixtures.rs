@@ -580,6 +580,13 @@ pub fn app_signed_request(
             .expect("app signature header"),
     );
     headers.insert(
+        iroha_torii::HEADER_PUBLIC_KEY,
+        iroha_torii::canonical_public_key_header_value(key_pair.public_key())
+            .expect("encode app public key header")
+            .parse()
+            .expect("app public key header"),
+    );
+    headers.insert(
         iroha_torii::HEADER_TIMESTAMP_MS,
         ts_ms.to_string().parse().expect("timestamp header"),
     );

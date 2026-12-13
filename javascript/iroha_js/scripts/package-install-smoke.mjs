@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 import { spawn } from "node:child_process";
+import { npmCommand } from "./npm-command.mjs";
 import { createHash } from "node:crypto";
 import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -17,7 +18,6 @@ import {
 const SCRIPT_PATH = fileURLToPath(import.meta.url);
 const SCRIPT_DIR = resolve(SCRIPT_PATH, "..");
 const ROOT = resolve(SCRIPT_DIR, "..");
-const npmCommand = process.platform === "win32" ? "npm.cmd" : "npm";
 const ALLOWED_RECIPE_PATHS = new Set([
   "recipes/iso_bridge_builder.mjs",
   "recipes/iso_bridge_context.mjs",
@@ -152,8 +152,7 @@ async function main() {
       }
 
       const packed = await run(
-        npmCommand,
-        ["pack", "--ignore-scripts", "--json", "--pack-destination", tempRoot],
+        ...npmCommand(["pack", "--ignore-scripts", "--json", "--pack-destination", tempRoot]),
         { cwd: ROOT },
       );
       packMetadata = parsePackMetadata(packed.stdout);
@@ -171,8 +170,7 @@ async function main() {
       "utf8",
     );
     await run(
-      npmCommand,
-      [
+      ...npmCommand([
         "install",
         "--ignore-scripts",
         "--no-audit",
@@ -180,7 +178,7 @@ async function main() {
         "--no-package-lock",
         "--omit=dev",
         tarball,
-      ],
+      ]),
       {
         cwd: consumerRoot,
         env: { ...process.env, npm_config_ignore_scripts: "true" },

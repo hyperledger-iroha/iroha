@@ -19216,6 +19216,10 @@
       {
         "name": "approvals",
         "type": "Vec<MusubiProviderBundleVerificationApprovalV1>"
+      },
+      {
+        "name": "signer_policy",
+        "type": "Option<MultisigPolicy>"
       }
     ]
   },
@@ -19715,6 +19719,10 @@
       {
         "name": "approvals",
         "type": "Vec<MusubiSeedIngressReceiptApprovalV1>"
+      },
+      {
+        "name": "signer_policy",
+        "type": "Option<MultisigPolicy>"
       }
     ]
   },
@@ -21276,6 +21284,9 @@
   },
   "Option<ModerationSortitionAnchorV1>": {
     "Option": "ModerationSortitionAnchorV1"
+  },
+  "Option<MultisigPolicy>": {
+    "Option": "MultisigPolicy"
   },
   "Option<MultisigSignatures>": {
     "Option": "MultisigSignatures"
@@ -25690,6 +25701,10 @@
       {
         "name": "sponsor",
         "type": "AccountId"
+      },
+      {
+        "name": "sponsor_policy",
+        "type": "Option<MultisigPolicy>"
       },
       {
         "name": "fee_intent_digest",
@@ -34545,6 +34560,12 @@
       }
     ]
   },
+  "SortedMap<AccountId, AccountController>": {
+    "Map": {
+      "key": "AccountId",
+      "value": "AccountController"
+    }
+  },
   "SortedMap<AccountId, u8>": {
     "Map": {
       "key": "AccountId",
@@ -35791,11 +35812,11 @@
       },
       {
         "name": "operators",
-        "type": "SortedVec<AccountId>"
+        "type": "SortedMap<AccountId, AccountController>"
       },
       {
         "name": "observers",
-        "type": "SortedVec<AccountId>"
+        "type": "SortedMap<AccountId, AccountController>"
       },
       {
         "name": "valid_from_unix_ms",
@@ -37700,6 +37721,10 @@
       {
         "name": "signature",
         "type": "Signature"
+      },
+      {
+        "name": "issuer_key",
+        "type": "PublicKey"
       },
       {
         "name": "nullifier",

@@ -27,7 +27,8 @@ private def expiryState (base : World State) : World State :=
   let l : Ledger := ⟨fun _ => some ⟨none⟩, fun k => if k = Escrow.sourceKey expiredRow ⟨2⟩ then some 1 else none,
     fun d => if d = ⟨0⟩ then 1 else 0, fun _ => true⟩
   ⟨l,⟨fun _ => [],fun _ => [],fun _ => none⟩,
-    {base.fam with escrow := e, orderMarker := fun _ => none, channelMarker := fun _ => none}⟩
+    {base.fam with escrow := e, orderMarker := fun _ => none, channelMarker := fun _ => none
+                   pinned := fun _ => false}⟩
 
 /-- Both parties and every third party obtain the same successful expired-row successor with no grants. -/
 theorem expire_permissionless (a : AccountId) (base : World State) :

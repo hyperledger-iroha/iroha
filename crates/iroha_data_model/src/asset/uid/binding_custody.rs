@@ -1,51 +1,30 @@
-//! Original-pool ownership of the canonical UID binding's account graph.
+//! Original-pool ownership of the canonical UID binding decoder's controls.
 //!
-//! The derived UID record walk and existing controller leaf decoder own all successful
-//! key/member allocations. State lookup keys and the separate policy roster are not
-//! owned here. No DTO clone or replacement canonical byte buffer is constructed.
+//! A binding holds no allocation of its own: its account is a 50-byte ID
+//! (`specs/account_id_commitment.md` section 2) read by `AccountId`'s own
+//! Norito decoder, so the prepared decode retains only its counter controls.
+//! No DTO clone or replacement canonical byte buffer is constructed.
 
 use super::AssetUidBindingV1;
-use crate::{
-    account::{
-        AccountId,
-        prepared_decode::{AccountDecodeError, AccountDestination, ControllerCustody},
-    },
-    asset::AssetDefinitionId,
-};
-use iroha_allocation::{AllocationBudget, ChargedBufferError};
+use crate::{account::AccountId, asset::AssetDefinitionId};
+use iroha_allocation::AllocationBudget;
 use iroha_crypto::Hash;
 use norito::core::{
     self as ncore, CanonicalField, DecodeField, DecodeIntoError, FieldDestination,
     OwnedPreparedDecodeError, PreparedDecodeError, PreparedDecodeWorkspace,
 };
 
-/// Original leaf failure from a UID binding's funded account destination.
+/// Original leaf failure from a UID binding's decode destination.
 #[derive(Debug, thiserror::Error)]
 pub enum AssetUidBindingDecodeError {
     /// The unchanged canonical field error.
     #[error(transparent)]
     Codec(#[from] norito::Error),
-    /// Intrinsic malformed multisig controller.
-    #[error(transparent)]
-    Controller(#[from] crate::account::MultisigPolicyError),
-    /// Original pool or native allocator refusal for concrete graph backing.
-    #[error(transparent)]
-    Allocation(#[from] ChargedBufferError),
     /// Changed source, incomplete destination, or consumed original owner.
     #[error("asset UID binding destination: {0}")]
     Invariant(&'static str),
 }
 use AssetUidBindingDecodeError as Error;
-impl From<AccountDecodeError> for Error {
-    fn from(error: AccountDecodeError) -> Self {
-        match error {
-            AccountDecodeError::Codec(error) => Self::Codec(error),
-            AccountDecodeError::Multisig(error) => Self::Controller(error),
-            AccountDecodeError::Allocation(error) => Self::Allocation(error),
-            AccountDecodeError::Invariant(error) => Self::Invariant(error),
-        }
-    }
-}
 fn destination(error: Error) -> DecodeIntoError<Error> {
     match error {
         Error::Codec(error) => DecodeIntoError::Codec(error),
@@ -56,39 +35,11 @@ fn attempt(error: Error) -> OwnedPreparedDecodeError<Error> {
     OwnedPreparedDecodeError::Decode(PreparedDecodeError::Destination(error))
 }
 
-/// Immutable UID binding paired with its actual original controller charges.
+/// Partial binding decoder retaining the original controls.
 ///
-/// The value drops before its charges. Borrowing grants no State authority and
-/// exposes no uncharged extraction, mutable access, or cloning operation.
-pub struct AllocatedAssetUidBindingV1 {
-    value: AssetUidBindingV1,
-    custody: ControllerCustody,
-}
-impl AllocatedAssetUidBindingV1 {
-    /// Borrow the complete, canonically authenticated binding.
-    #[must_use]
-    pub fn canonical(&self) -> &AssetUidBindingV1 {
-        &self.value
-    }
-
-    /// Whether every retained account allocation belongs to this exact pool.
-    #[must_use]
-    pub fn belongs_to(&self, pool: &AllocationBudget) -> bool {
-        self.custody.belongs_to(pool)
-    }
-
-    /// Exact bytes retained by the account graph and its physical charge ledger.
-    #[must_use]
-    pub fn allocation_bytes(&self) -> Option<usize> {
-        self.custody.bytes()
-    }
-}
-
-/// Partial binding decoder retaining the original controls and controller prefix.
-///
-/// Late refusal retains both counter controls, keys, members and spans. Retry
-/// uses that same physical workspace; finish or cancellation retires it only
-/// after the complete value has moved with its original controller charges.
+/// A refusal retains both counter controls and spans. Retry uses that same
+/// physical workspace; finish or cancellation retires it only after the
+/// complete value has moved out.
 pub struct PendingAssetUidBindingDecodeV1 {
     workspace: Option<PreparedDecodeWorkspace>,
     destination: BindingDestination,
@@ -146,11 +97,11 @@ impl PendingAssetUidBindingDecodeV1 {
         self.destination.valid = true;
         Ok(())
     }
-    /// Move the funded graph out, then retire decoder-only controls and spans.
+    /// Move the complete binding out, then retire decoder-only controls and spans.
     ///
     /// # Errors
-    /// Incomplete attempts retain every control and graph allocation for retry.
-    pub fn finish(&mut self) -> Result<AllocatedAssetUidBindingV1, Error> {
+    /// Incomplete attempts retain every control for retry.
+    pub fn finish(&mut self) -> Result<AssetUidBindingV1, Error> {
         let complete = self.destination.finish()?;
         self.workspace = None;
         Ok(complete)
@@ -160,9 +111,9 @@ impl PendingAssetUidBindingDecodeV1 {
 struct BindingDestination {
     pool: AllocationBudget,
     source: Option<(usize, usize, Hash)>,
-    account: AccountDestination,
+    account: Option<AccountId>,
     definition: Option<AssetDefinitionId>,
-    complete: Option<AllocatedAssetUidBindingV1>,
+    complete: Option<AssetUidBindingV1>,
     fields_complete: bool,
     valid: bool,
     taken: bool,
@@ -174,7 +125,7 @@ impl BindingDestination {
         Self {
             pool: pool.clone(),
             source: None,
-            account: AccountDestination::new(pool),
+            account: None,
             definition: None,
             complete: None,
             fields_complete: false,
@@ -183,22 +134,17 @@ impl BindingDestination {
         }
     }
 
-    /// Whether all completed and partial backing belongs to this original pool.
+    /// Whether the destination was bound to this original pool.
     #[must_use]
     fn belongs_to(&self, pool: &AllocationBudget) -> bool {
         self.pool.same_pool(pool)
-            && self.account.belongs_to(pool)
-            && self
-                .complete
-                .as_ref()
-                .is_none_or(|value| value.belongs_to(pool))
     }
 
     /// Move the complete original owner out after full frame authentication.
     ///
     /// # Errors
     /// Incomplete attempts retain every original allocation and remain retryable.
-    fn finish(&mut self) -> Result<AllocatedAssetUidBindingV1, Error> {
+    fn finish(&mut self) -> Result<AssetUidBindingV1, Error> {
         if !self.valid || self.taken {
             return Err(Error::Invariant("unfinished binding destination"));
         }
@@ -208,8 +154,7 @@ impl BindingDestination {
             .ok_or(Error::Invariant("missing complete binding"))?;
         self.valid = false;
         self.taken = true;
-        // Only transient span/parser backing retires; graph charges move with the value.
-        self.account = AccountDestination::new(&self.pool);
+        self.account = None;
         Ok(complete)
     }
 }
@@ -252,15 +197,29 @@ impl DecodeField<1, AccountId> for BindingDestination {
         &mut self,
         field: CanonicalField<'_, AccountId>,
     ) -> Result<(), DecodeIntoError<Error>> {
-        field.with_payload(|bytes| {
-            self.account
-                .decode(
-                    bytes,
-                    &self.pool,
-                    self.complete.as_ref().map(|value| &value.value.account_id),
-                )
-                .map_err(|error| destination(error.into()))
-        })
+        let account = field.with_payload(|bytes| {
+            // `AccountId`'s own decoder over its exact payload: the 50 ID bytes
+            // (`specs/account_id_commitment.md` section 2.3) allocate nothing.
+            let (account, used) = ncore::decode_field_canonical::<AccountId>(bytes)?;
+            if used != bytes.len() {
+                return Err(DecodeIntoError::Codec(norito::Error::LengthMismatch));
+            }
+            ncore::finish_context_fields(ncore::Archived::<()>::start_of(bytes), used)?;
+            Ok(account)
+        })?;
+        // A retry of the same source must read the account it read first.
+        let original = self
+            .complete
+            .as_ref()
+            .map(|value| &value.account_id)
+            .or(self.account.as_ref());
+        if original.is_some_and(|original| *original != account) {
+            return Err(destination(Error::Invariant("original account changed")));
+        }
+        if self.complete.is_none() {
+            self.account = Some(account);
+        }
+        Ok(())
     }
 }
 impl DecodeField<2, [u8; 32]> for BindingDestination {
@@ -280,23 +239,20 @@ impl DecodeField<2, [u8; 32]> for BindingDestination {
             .take()
             .ok_or_else(|| destination(Error::Invariant("missing binding definition")))?;
         if let Some(complete) = self.complete.as_ref() {
-            if complete.value.asset_definition_id != definition || complete.value.uid != uid {
+            if complete.asset_definition_id != definition || complete.uid != uid {
                 return Err(destination(Error::Invariant(
                     "original binding fields changed",
                 )));
             }
         } else {
-            let account =
-                self.account.complete.take().ok_or_else(|| {
-                    destination(Error::Invariant("missing original binding account"))
-                })?;
-            self.complete = Some(AllocatedAssetUidBindingV1 {
-                value: AssetUidBindingV1 {
-                    asset_definition_id: definition,
-                    account_id: account.value,
-                    uid,
-                },
-                custody: account.custody,
+            let account = self
+                .account
+                .take()
+                .ok_or_else(|| destination(Error::Invariant("missing original binding account")))?;
+            self.complete = Some(AssetUidBindingV1 {
+                asset_definition_id: definition,
+                account_id: account,
+                uid,
             });
         }
         self.fields_complete = true;
@@ -309,11 +265,9 @@ impl norito::SerializePayload for BindingDestination {
             return Err(norito::Error::LengthMismatch);
         }
         norito::SerializePayload::serialize(
-            &self
-                .complete
+            self.complete
                 .as_ref()
-                .ok_or(norito::Error::LengthMismatch)?
-                .value,
+                .ok_or(norito::Error::LengthMismatch)?,
             writer,
         )
     }
@@ -325,15 +279,15 @@ impl ncore::PreparedRecordDestination<AssetUidBindingV1> for BindingDestination 
     }
 }
 
-/// Decode one binding with original control, key and multisig graph custody.
+/// Decode one binding with its original prepared-decode controls.
 ///
 /// # Errors
-/// Returns original physical or canonical failures without formatting or graph cloning.
+/// Returns original physical or canonical failures without formatting or cloning.
 pub fn decode_asset_uid_binding_with_owned_controls(
     bytes: &[u8],
     limits: norito::DecodeLimits,
     pool: &AllocationBudget,
-) -> Result<AllocatedAssetUidBindingV1, OwnedPreparedDecodeError<Error>> {
+) -> Result<AssetUidBindingV1, OwnedPreparedDecodeError<Error>> {
     let mut pending = PendingAssetUidBindingDecodeV1::new(pool);
     pending.decode(bytes, limits)?;
     pending.finish().map_err(attempt)

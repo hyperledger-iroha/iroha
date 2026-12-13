@@ -89,7 +89,7 @@ def test_current_wallet_export_contract_matches_every_apple_inventory() -> None:
         ("scripts/check_mobile_sdk_artifacts.sh", "REQUIRED_PROTOCOL_C_SYMBOLS=(", "\n)"),
         ("ci/check_connect_norito_bridge_header.sh", "KAGEMUSHA_WALLET_EXPORTS = {", "\n}"),
     ):
-        source = (REPO_ROOT / relative).read_text().split(start, 1)[1].split(end, 1)[0]
+        source = (REPO_ROOT / relative).read_text(encoding="utf-8").split(start, 1)[1].split(end, 1)[0]
         observed = re.findall(r"connect_norito_kagemusha_[A-Za-z0-9_]+", source)
         assert len(observed) == len(expected), relative
         assert set(observed) == set(expected), relative
@@ -112,7 +112,18 @@ def test_current_wallet_exports_are_accepted_and_unknown_names_are_rejected() ->
             "connect_norito_kagemusha_wallet_install_runtime_v1",
             "Java_org_hyperledger_iroha_sdk_offline_wallet_KagemushaWalletInstalledRuntimeNativeV1_installRuntime",
             "connect_norito_kagemusha_wallet_load_original_validate_v1_optional",
-            "connect_norito_kagemusha_wallet_enrollment_v1_optional",
+            "connect_norito_kagemusha_wallet_enrollment_with_account_key_v1_optional",
+            # The step 3 account-key exports replaced these names; no alias remains.
+            "connect_norito_kagemusha_wallet_open_begin_v1",
+            "connect_norito_kagemusha_wallet_open_finish_v1",
+            "connect_norito_kagemusha_wallet_enrollment_v1",
+            "connect_norito_kagemusha_spartan_begin_account_v1",
+            "connect_norito_kagemusha_spartan_authorize_account_v1",
+            "Java_org_hyperledger_iroha_sdk_offline_wallet_KagemushaWalletNativeV1_openBegin",
+            "Java_org_hyperledger_iroha_sdk_offline_wallet_KagemushaWalletNativeV1_openFinish",
+            "Java_org_hyperledger_iroha_sdk_offline_wallet_KagemushaWalletNativeV1_enrollment",
+            "Java_org_hyperledger_iroha_sdk_offline_wallet_NativeSpartanBridge_beginAccount",
+            "Java_org_hyperledger_iroha_sdk_offline_wallet_NativeSpartanBridge_authorizeAccount",
             "connect_norito_kagemusha_wallet_fresh_grant_v1",
             "Java_org_hyperledger_iroha_sdk_offline_wallet_KagemushaWalletEnrollmentNativeV1_freshGrant",
             "Java_org_hyperledger_iroha_sdk_offline_wallet_KagemushaWalletEnrollmentNativeV1_enroll",
@@ -141,9 +152,9 @@ def test_current_wallet_exports_are_accepted_and_unknown_names_are_rejected() ->
 
 def test_current_new_wallet_exports_are_each_mandatory_and_optional_aliases_are_rejected() -> None:
     new_c = tuple("connect_norito_kagemusha_wallet_" + suffix + "_v1"
-                  for suffix in ("review", "execute_reviewed", "discard_review", "installation_begin", "installation_register", "installation_close", "registration_source_relocate", "observe", "account_original", "account_display", "enrollment", "enrollment_refusal"))
+                  for suffix in ("review", "execute_reviewed", "discard_review", "installation_begin", "installation_register", "installation_close", "registration_source_relocate", "observe", "account_original", "account_display", "enrollment_with_account_key", "enrollment_refusal"))
     new_jni = tuple("Java_org_hyperledger_iroha_sdk_offline_wallet_KagemushaWalletNativeV1_" + method
-                    for method in ("review", "executeReviewed", "discardReview", "enrollment", "enrollmentRefusal")) + (
+                    for method in ("review", "executeReviewed", "discardReview", "enrollmentWithAccountKey__JI_3B_3B_3B_3B_3_3B", "enrollmentRefusal")) + (
         "Java_org_hyperledger_iroha_sdk_offline_wallet_KagemushaWalletInstalledRuntimeNativeV1_beginInstallation",
         "Java_org_hyperledger_iroha_sdk_offline_wallet_KagemushaWalletInstalledRuntimeNativeV1_registerInstallation",
         "Java_org_hyperledger_iroha_sdk_offline_wallet_KagemushaWalletInstalledRuntimeNativeV1_closeInstallation",
@@ -172,14 +183,19 @@ def test_current_new_wallet_exports_are_each_mandatory_and_optional_aliases_are_
 
 
 def test_current_wallet_c_and_jni_inventory_matches_independent_source_declarations() -> None:
-    header = (REPO_ROOT / "crates/connect_norito_bridge/include/connect_norito_bridge.h").read_text()
-    native = "\n".join(path.read_text() for path in (REPO_ROOT / "crates/connect_norito_bridge/src").rglob("*.rs"))
+    header = (REPO_ROOT / "crates/connect_norito_bridge/include/connect_norito_bridge.h").read_text(encoding="utf-8")
+    native = "\n".join(path.read_text(encoding="utf-8") for path in (REPO_ROOT / "crates/connect_norito_bridge/src").rglob("*.rs"))
     c_header = set(re.findall(r"(?:int32_t|uint32_t|void)\s+(connect_norito_kagemusha_(?:wallet|spartan)_[A-Za-z0-9_]+)\s*\(", header))
     c_rust = set(re.findall(r'pub\s+(?:unsafe\s+)?extern\s+"C"\s+fn\s+(connect_norito_kagemusha_(?:wallet|spartan)_[A-Za-z0-9_]+)\s*\(', native))
     jni_rust = set(re.findall(r'pub\s+(?:unsafe\s+)?extern\s+"system"\s+fn\s+(Java_org_hyperledger_iroha_sdk_offline_wallet_(?:Kagemusha|NativeSpartanBridge_)[A-Za-z0-9_]+)\s*\(', native))
-    kotlin = (REPO_ROOT / "kotlin/kagemusha-wallet-android/src/main/java/org/hyperledger/iroha/sdk/offline/wallet/KagemushaWalletV1.kt").read_text()
-    methods = re.findall(r"external\s+fun\s+(\w+)\s*\(", kotlin)
-    declared = {"Java_org_hyperledger_iroha_sdk_offline_wallet_KagemushaWalletNativeV1_" + method for method in methods}
+    kotlin = (REPO_ROOT / "kotlin/kagemusha-wallet-android/src/main/java/org/hyperledger/iroha/sdk/offline/wallet/KagemushaWalletV1.kt").read_text(encoding="utf-8")
+    declarations = re.findall(r"external\s+fun\s+(\w+)\s*\(([^)]*)\)", kotlin)
+    methods = [method for method, _ in declarations]
+    long_name_methods = {symbol.split("__", 1)[0] for symbol in MODULE.KAGEMUSHA_WALLET_JNI_EXPORTS if "__" in symbol}
+    declared = set()
+    for method, parameters in declarations:
+        short = "Java_org_hyperledger_iroha_sdk_offline_wallet_KagemushaWalletNativeV1_" + method
+        declared.add(short + "__" + kotlin_jni_parameters(parameters) if short in long_name_methods else short)
     assert len(methods) == len(set(methods)) == 25
     assert c_header == c_rust == set(MODULE.KAGEMUSHA_WALLET_C_EXPORTS)
     assert declared == {symbol for symbol in MODULE.KAGEMUSHA_WALLET_JNI_EXPORTS if "KagemushaWalletNativeV1_" in symbol}
@@ -255,21 +271,21 @@ def test_current_host_jni_rejects_each_missing_shipping_endpoint() -> None:
 def test_privacy_jni_inventory_matches_kotlin_loader_and_native_declarations() -> None:
     """Prevent ABI-compatible libraries from disabling the shared wallet loader."""
     prefix = "Java_org_hyperledger_iroha_sdk_privacy_PrivacyNativeBridge_"
-    kotlin = (REPO_ROOT / "kotlin/core-jvm/src/main/java/org/hyperledger/iroha/sdk/privacy/PrivacyNativeBridge.kt").read_text()
+    kotlin = (REPO_ROOT / "kotlin/core-jvm/src/main/java/org/hyperledger/iroha/sdk/privacy/PrivacyNativeBridge.kt").read_text(encoding="utf-8")
     methods = re.findall(r"external\s+fun\s+(\w+)\s*\(", kotlin)
     assert len(methods) == len(set(methods))
     declared = {prefix + method for method in methods}
-    native = "\n".join(path.read_text() for path in
+    native = "\n".join(path.read_text(encoding="utf-8") for path in
                        (REPO_ROOT / "crates/connect_norito_bridge/src/platform_jni").rglob("*.rs"))
     exported = set(re.findall(r'pub\s+(?:unsafe\s+)?extern\s+"system"\s+fn\s+('
                              + prefix + r'\w+)\s*\(', native))
-    derivation = (REPO_ROOT / "crates/connect_norito_bridge/src/confidential_note_ffi.rs").read_text()
+    derivation = (REPO_ROOT / "crates/connect_norito_bridge/src/confidential_note_ffi.rs").read_text(encoding="utf-8")
     for invocation in re.findall(r'(?:revision|default|one_input|two_input|four_input|merkle_path)_export!\((.*?)\);',
                                  derivation, re.DOTALL):
         exported.update(re.findall(prefix + r'\w+', invocation))
     assert declared == exported == set(MODULE.PRIVACY_BRIDGE_JNI_EXPORTS)
     assert declared <= set(MODULE.REQUIRED_SYMBOLS["c-jni"])
-    mobile = (REPO_ROOT / "scripts/check_mobile_sdk_artifacts.sh").read_text()
+    mobile = (REPO_ROOT / "scripts/check_mobile_sdk_artifacts.sh").read_text(encoding="utf-8")
     inventory = mobile.split("REQUIRED_PRIVACY_JNI_SYMBOLS=(", 1)[1].split("\n)", 1)[0]
     assert tuple(re.findall(prefix + r'\w+', inventory)) == MODULE.PRIVACY_BRIDGE_JNI_EXPORTS
 
@@ -292,7 +308,7 @@ def test_native_c_probe_rejects_an_artifact_without_request_bound_settlement_ver
 def test_retired_diagnostic_jni_exports_are_not_required_or_defined() -> None:
     required = set(MODULE.REQUIRED_SYMBOLS["c-jni"])
     native_sources = "\n".join(
-        path.read_text() for path in
+        path.read_text(encoding="utf-8") for path in
         (REPO_ROOT / "crates/connect_norito_bridge/src").rglob("*.rs")
     )
     for owner in (
@@ -374,6 +390,36 @@ def test_retired_kagemusha_c_exports_are_rejected() -> None:
                 raise AssertionError("retired KAGEMUSHA export accepted: " + symbol)
 
 
+def test_step3_account_key_renames_retire_every_old_name_and_short_jni_name() -> None:
+    """Each changed export has a new name; an artifact with an old or short name is refused."""
+    old_c = MODULE.RETIRED_KAGEMUSHA_ACCOUNT_KEY_C_EXPORTS
+    old_jni = MODULE.RETIRED_KAGEMUSHA_ACCOUNT_KEY_JNI_EXPORTS
+    assert len(set(old_c)) == len(set(old_jni)) == 5
+    long_jni = [symbol for symbol in MODULE.KAGEMUSHA_WALLET_JNI_EXPORTS if "__" in symbol]
+    assert sorted(long_jni) == sorted([
+        "Java_org_hyperledger_iroha_sdk_offline_wallet_KagemushaWalletNativeV1_openBeginWithAccountKey__J_3B_3B_3B_3B_3B",
+        "Java_org_hyperledger_iroha_sdk_offline_wallet_KagemushaWalletNativeV1_openFinishWithAccountKey__J_3B_3B",
+        "Java_org_hyperledger_iroha_sdk_offline_wallet_KagemushaWalletNativeV1_enrollmentWithAccountKey__JI_3B_3B_3B_3B_3_3B",
+        "Java_org_hyperledger_iroha_sdk_offline_wallet_NativeSpartanBridge_beginAccountWithAccountKey__J_3B_3B_3B_3B_3B",
+        "Java_org_hyperledger_iroha_sdk_offline_wallet_NativeSpartanBridge_authorizeAccountWithAccountKey__J_3B_3B",
+    ])
+    for sdk, retired in (("c-jni", (*old_c, *old_jni)), ("csharp", old_c)):
+        assert set(retired) <= set(MODULE.RETIRED_PROTOCOL_SYMBOLS[sdk])
+        assert set(retired).isdisjoint(MODULE.REQUIRED_SYMBOLS[sdk])
+        for symbol in retired:
+            try:
+                MODULE.validate_retired_protocol_symbols([*MODULE.REQUIRED_SYMBOLS[sdk], symbol], sdk=sdk)
+            except MODULE.ArtifactContractError as error:
+                assert symbol in str(error)
+            else:
+                raise AssertionError("retired step 3 name accepted: " + symbol)
+    # The new methods are exported only under their long names: the short form is unknown.
+    for symbol in long_jni:
+        short = symbol.split("__", 1)[0]
+        assert short not in MODULE.REQUIRED_SYMBOLS["c-jni"]
+        assert MODULE.is_retired_kagemusha_export(short)
+
+
 def test_native_artifact_checker_has_no_retired_protocol_surface() -> None:
     retired = {
         "c-jni": {
@@ -398,6 +444,17 @@ def test_native_artifact_checker_has_no_retired_protocol_surface() -> None:
             "Java_org_hyperledger_iroha_sdk_crypto_keystore_NativeFirstDeviceAuthKeyJniV1_restore",
             # Superseded by the explicit-layout signed-transaction JSON decoder.
             "connect_norito_decode_signed_transaction_json",
+            # Replaced at series step 3 by the account-key exports and JNI long names.
+            "connect_norito_kagemusha_wallet_open_begin_v1",
+            "connect_norito_kagemusha_wallet_open_finish_v1",
+            "connect_norito_kagemusha_wallet_enrollment_v1",
+            "connect_norito_kagemusha_spartan_begin_account_v1",
+            "connect_norito_kagemusha_spartan_authorize_account_v1",
+            "Java_org_hyperledger_iroha_sdk_offline_wallet_KagemushaWalletNativeV1_openBegin",
+            "Java_org_hyperledger_iroha_sdk_offline_wallet_KagemushaWalletNativeV1_openFinish",
+            "Java_org_hyperledger_iroha_sdk_offline_wallet_KagemushaWalletNativeV1_enrollment",
+            "Java_org_hyperledger_iroha_sdk_offline_wallet_NativeSpartanBridge_beginAccount",
+            "Java_org_hyperledger_iroha_sdk_offline_wallet_NativeSpartanBridge_authorizeAccount",
         },
         "csharp": {
             'connect_norito_parliament_timed_ovn_verify_casting_proof_page_v1',
@@ -409,6 +466,11 @@ def test_native_artifact_checker_has_no_retired_protocol_surface() -> None:
             "connect_norito_kagemusha_device_response_authenticator_v1_verify",
             "connect_norito_private_settlement_auditor_capsule_response_verify_v1",
             "connect_norito_decode_signed_transaction_json",
+            "connect_norito_kagemusha_wallet_open_begin_v1",
+            "connect_norito_kagemusha_wallet_open_finish_v1",
+            "connect_norito_kagemusha_wallet_enrollment_v1",
+            "connect_norito_kagemusha_spartan_begin_account_v1",
+            "connect_norito_kagemusha_spartan_authorize_account_v1",
         },
         "node": {"privateSettlementVerifyAuditorCapsuleResponseV1", "validationFeeHijiriQuoteRequestV1", "validationFeeVerifyHijiriQuoteResponseV1"},
         "python": {"private_settlement_verify_auditor_capsule_response_v1", "validation_fee_hijiri_quote_request_v1", "validation_fee_verify_hijiri_quote_response_v1"},
@@ -530,17 +592,17 @@ def test_retired_abi23_manifest_and_schema_are_rejected() -> None:
     }
     MODULE.validate_manifest(manifest)
     for field, retired, expected in (
-        ("bridge_abi_version", 23, "must be exactly 33"),
-        ("bridge_abi_version", 24, "must be exactly 33"),
-        ("bridge_abi_version", 25, "must be exactly 33"),
-        ("bridge_abi_version", 26, "must be exactly 33"),
-        ("bridge_abi_version", 27, "must be exactly 33"),
-        ("bridge_abi_version", 28, "must be exactly 33"),
-        ("bridge_abi_version", 29, "must be exactly 33"),
-        ("bridge_abi_version", 30, "must be exactly 33"),
-        ("bridge_abi_version", 31, "must be exactly 33"),
-        ("bridge_abi_version", 32, "must be exactly 33"),
-        ("bridge_abi_version", 34, "must be exactly 33"),
+        ("bridge_abi_version", 23, "must be exactly 34"),
+        ("bridge_abi_version", 24, "must be exactly 34"),
+        ("bridge_abi_version", 25, "must be exactly 34"),
+        ("bridge_abi_version", 26, "must be exactly 34"),
+        ("bridge_abi_version", 27, "must be exactly 34"),
+        ("bridge_abi_version", 28, "must be exactly 34"),
+        ("bridge_abi_version", 29, "must be exactly 34"),
+        ("bridge_abi_version", 30, "must be exactly 34"),
+        ("bridge_abi_version", 31, "must be exactly 34"),
+        ("bridge_abi_version", 32, "must be exactly 34"),
+        ("bridge_abi_version", 33, "must be exactly 34"),
         ("schema", "iroha.native-sdk-abi31-artifact.v1", "schema is unsupported"),
         ("schema", "iroha.native-sdk-abi29-artifact.v1", "schema is unsupported"),
         ("schema", "iroha.native-sdk-abi28-artifact.v1", "schema is unsupported"),
@@ -563,9 +625,9 @@ def test_wallet_prover_inventory_covers_native_owners_and_consumable_jobs() -> N
     """A rebuilt mobile artifact must expose the complete owner/job contract."""
     assert len(MODULE.CONFIDENTIAL_PROVER_C_EXPORTS) == 10
     assert len(MODULE.CONFIDENTIAL_PROVER_JNI_EXPORTS) == 10
-    header = (REPO_ROOT / "crates/connect_norito_bridge/include/connect_norito_bridge.h").read_text()
-    owner = (REPO_ROOT / "crates/connect_norito_bridge/src/confidential_prover_ffi.rs").read_text()
-    jni = (REPO_ROOT / "crates/connect_norito_bridge/src/platform_jni/confidential_prover.rs").read_text()
+    header = (REPO_ROOT / "crates/connect_norito_bridge/include/connect_norito_bridge.h").read_text(encoding="utf-8")
+    owner = (REPO_ROOT / "crates/connect_norito_bridge/src/confidential_prover_ffi.rs").read_text(encoding="utf-8")
+    jni = (REPO_ROOT / "crates/connect_norito_bridge/src/platform_jni/confidential_prover.rs").read_text(encoding="utf-8")
     required = set(MODULE.REQUIRED_SYMBOLS["c-jni"])
     for symbol in MODULE.CONFIDENTIAL_PROVER_C_EXPORTS:
         assert symbol in required
@@ -583,9 +645,9 @@ def test_x509_signing_preparation_requires_both_current_native_exports() -> None
     c_symbol = "connect_norito_zk_x509_prepare_ownership_signing_v1"
     jni_symbol = "Java_org_hyperledger_iroha_sdk_privacy_ZkX509SigningPreparationNative_prepare"
     required = MODULE.REQUIRED_SYMBOLS["c-jni"]
-    header = (REPO_ROOT / "crates/connect_norito_bridge/include/connect_norito_bridge.h").read_text()
-    owner = (REPO_ROOT / "crates/connect_norito_bridge/src/zk_x509_holder_ffi.rs").read_text()
-    jni = (REPO_ROOT / "crates/connect_norito_bridge/src/platform_jni/zk_x509_holder.rs").read_text()
+    header = (REPO_ROOT / "crates/connect_norito_bridge/include/connect_norito_bridge.h").read_text(encoding="utf-8")
+    owner = (REPO_ROOT / "crates/connect_norito_bridge/src/zk_x509_holder_ffi.rs").read_text(encoding="utf-8")
+    jni = (REPO_ROOT / "crates/connect_norito_bridge/src/platform_jni/zk_x509_holder.rs").read_text(encoding="utf-8")
     assert re.search(r"\b" + c_symbol + r"\s*\(", header)
     assert re.search(r"\bfn\s+" + c_symbol + r"\s*\(", owner)
     assert re.search(r"\bfn\s+" + jni_symbol + r"\s*\(", jni)
@@ -604,7 +666,7 @@ def test_x509_signing_preparation_requires_both_current_native_exports() -> None
 
 def test_csharp_wallet_inventory_matches_actual_native_imports() -> None:
     """Every managed wallet P/Invoke is a mandatory packaged C# export."""
-    source = (REPO_ROOT / "csharp/src/Hyperledger.Iroha.Sdk/Privacy/ConfidentialWalletNative.cs").read_text()
+    source = (REPO_ROOT / "csharp/src/Hyperledger.Iroha.Sdk/Privacy/ConfidentialWalletNative.cs").read_text(encoding="utf-8")
     imports = set(re.findall(r'EntryPoint = "([^"]+)"', source))
     assert set(MODULE.CONFIDENTIAL_PROVER_C_EXPORTS) <= imports
     assert len(imports) == 18
@@ -717,7 +779,7 @@ def test_current_fee_artifact_contract_requires_real_native_owners_and_rejects_r
 
 def test_current_inventory_is_exact_for_posix_and_windows() -> None:
     """Execute the real inventory expression with each host name, without a DLL."""
-    syntax = ast.parse(MODULE_PATH.read_text())
+    syntax = ast.parse(MODULE_PATH.read_text(encoding="utf-8"))
     declaration = next(node for node in syntax.body
                        if isinstance(node, ast.AnnAssign)
                        and isinstance(node.target, ast.Name)
@@ -771,7 +833,7 @@ def test_private_settlement_rejects_each_missing_actual_endpoint() -> None:
 
 def test_current_fee_jni_inventory_matches_shipping_consumer_and_definitions() -> None:
     """Current Kotlin declarations and native definitions share one exact owner."""
-    consumer = (REPO_ROOT / "kotlin/core-jvm/src/main/java/org/hyperledger/iroha/sdk/validationfee/RetailFeeAssessmentBridge.kt").read_text()
+    consumer = (REPO_ROOT / "kotlin/core-jvm/src/main/java/org/hyperledger/iroha/sdk/validationfee/RetailFeeAssessmentBridge.kt").read_text(encoding="utf-8")
     declared = set(re.findall(r"@JvmStatic\s+private\s+external\s+fun\s+(native\w+)\s*\(", consumer))
     assert declared == {"nativeBridgeAbiVersion", "nativeIntentHashV1",
                         "nativeAssessmentMarkerV1", "nativeDecodeAssessmentV1"}
@@ -780,14 +842,14 @@ def test_current_fee_jni_inventory_matches_shipping_consumer_and_definitions() -
                      if symbol.startswith(owner))
     assert len(selected) == len(set(selected)) == len(declared)
     assert set(selected) == {owner + method for method in declared}
-    source = (REPO_ROOT / "crates/connect_norito_bridge/src/platform_jni/part_1.rs").read_text()
+    source = (REPO_ROOT / "crates/connect_norito_bridge/src/platform_jni/part_1.rs").read_text(encoding="utf-8")
     for method in declared:
         assert re.search(r'pub\s+unsafe\s+extern\s+"system"\s+fn\s+' + owner + method + r'\b', source)
 
 
 def test_current_required_header_declarations_have_no_platform_exclusions() -> None:
     """Mandatory C declarations are available on every supported host platform."""
-    header = (REPO_ROOT / "crates/connect_norito_bridge/include/connect_norito_bridge.h").read_text()
+    header = (REPO_ROOT / "crates/connect_norito_bridge/include/connect_norito_bridge.h").read_text(encoding="utf-8")
     required = {symbol for sdk in ("c-jni", "csharp")
                 for symbol in MODULE.REQUIRED_SYMBOLS[sdk] if not symbol.startswith("Java_")}
     conditions = []
@@ -813,8 +875,8 @@ def test_current_required_header_declarations_have_no_platform_exclusions() -> N
 def test_required_current_jni_exports_include_windows_hosts() -> None:
     """Required current JNI definitions share the supported host platform gate."""
     bridge = REPO_ROOT / "crates/connect_norito_bridge/src"
-    platform = (bridge / "platform_jni.rs").read_text()
-    load_original = (bridge / "kagemusha_wallet_load_original.rs").read_text()
+    platform = (bridge / "platform_jni.rs").read_text(encoding="utf-8")
+    load_original = (bridge / "kagemusha_wallet_load_original.rs").read_text(encoding="utf-8")
     gates = [
         re.search(r'#!\[cfg\((.*?)\)\]', platform, re.DOTALL),
         re.search(
@@ -825,20 +887,20 @@ def test_required_current_jni_exports_include_windows_hosts() -> None:
         ),
     ]
     for relative in ("kagemusha_wallet_ffi/installed.rs",):
-        source = (bridge / relative).read_text()
+        source = (bridge / relative).read_text(encoding="utf-8")
         gates.append(re.search(r'#\[cfg\((.*?)\)\]\s*mod jni;', source, re.DOTALL))
-    derivation = (bridge / "confidential_note_ffi.rs").read_text()
+    derivation = (bridge / "confidential_note_ffi.rs").read_text(encoding="utf-8")
     gates.append(re.search(r'#\[cfg\((.*?)\)\]\s*mod jni_exports\s*\{', derivation, re.DOTALL))
     for declaration in gates:
         assert declaration is not None
         assert 'windows' in declaration.group(1)
         for target in ("android", "linux", "macos"):
             assert f'target_os = "{target}"' in declaration.group(1)
-    sources = "\n".join(path.read_text() for path in
+    sources = "\n".join(path.read_text(encoding="utf-8") for path in
                          (bridge / "platform_jni").rglob("*.rs"))
-    sources += "\n" + (bridge / "kagemusha_wallet_load_original/jni.rs").read_text()
+    sources += "\n" + (bridge / "kagemusha_wallet_load_original/jni.rs").read_text(encoding="utf-8")
     for relative in ("kagemusha_wallet_ffi/installed/jni.rs",):
-        sources += "\n" + (bridge / relative).read_text()
+        sources += "\n" + (bridge / relative).read_text(encoding="utf-8")
     macro_symbols = set()
     for invocation in re.findall(r'(?:revision|default|one_input|two_input|four_input|merkle_path)_export!\((.*?)\);',
                                  derivation, re.DOTALL):
@@ -850,44 +912,68 @@ def test_required_current_jni_exports_include_windows_hosts() -> None:
 
 def test_required_prover_jni_module_is_portable_and_retired_startup_is_absent() -> None:
     """Current portable JNI modules remain declared without a Unix-only gate."""
-    source = (REPO_ROOT / "crates/connect_norito_bridge/src/platform_jni.rs").read_text()
+    source = (REPO_ROOT / "crates/connect_norito_bridge/src/platform_jni.rs").read_text(encoding="utf-8")
     declaration = "mod confidential_prover;"
     assert declaration in source
     assert re.search(r'#\[cfg\([^\]]+\)\]\s*' + re.escape(declaration), source) is None
     assert "mod kagemusha_testnet_native_startup;" not in source
-    wrappers = (REPO_ROOT / "crates/connect_norito_bridge/src/platform_jni/confidential_prover.rs").read_text()
+    wrappers = (REPO_ROOT / "crates/connect_norito_bridge/src/platform_jni/confidential_prover.rs").read_text(encoding="utf-8")
     for symbol in MODULE.CONFIDENTIAL_PROVER_JNI_EXPORTS:
         assert symbol in MODULE.REQUIRED_SYMBOLS["c-jni"]
         assert re.search(r'pub\s+extern\s+"system"\s+fn\s+' + re.escape(symbol) + r'\b', wrappers)
 
 
+KOTLIN_JNI_DESCRIPTORS = {"Long": "J", "Int": "I", "Boolean": "Z", "ByteArray": "[B", "Array<ByteArray>": "[[B"}
+
+
+def kotlin_jni_parameters(parameters: str) -> str:
+    """The JNI-mangled parameter descriptor of one Kotlin `external fun` parameter list."""
+    descriptor = ""
+    for parameter in filter(None, (part.strip() for part in parameters.split(","))):
+        _, kind = parameter.split(":", 1)
+        descriptor += KOTLIN_JNI_DESCRIPTORS[kind.strip().removesuffix("?")]
+    return descriptor.replace("_", "_1").replace(";", "_2").replace("[", "_3")
+
+
+def test_kotlin_jni_parameters_mangle_like_the_jni_long_name() -> None:
+    assert kotlin_jni_parameters("handle: Long, key: ByteArray, signature: ByteArray") == "J_3B_3B"
+    assert kotlin_jni_parameters("runtime: Long, selector: Int, a: ByteArray?, b: Array<ByteArray>") == "JI_3B_3_3B"
+    assert kotlin_jni_parameters("") == ""
+
+
 def test_current_wallet_jni_inventory_matches_shipping_consumer_and_definitions() -> None:
     """Wallet artifacts require the exact JNI surface exposed to Kotlin."""
+    long_name_methods = {symbol.split("__", 1)[0] for symbol in MODULE.KAGEMUSHA_WALLET_JNI_EXPORTS if "__" in symbol}
+    assert len(long_name_methods) == 5
     declared_exports = set()
     defined_exports = []
     for filename, owner, methods, relative in (
-        ("KagemushaWalletV1.kt", "KagemushaWalletNativeV1", {"revision", "openBegin", "openFinish", "openCancel", "close", "activity", "beginExchange", "endExchange", "call", "setup", "enrollment", "enrollmentRefusal", "execute", "review", "executeReviewed", "discardReview", "snapshot", "suffixUnloadStatus", "suffixUnloadPrepare", "suffixUnloadResume", "executeReviewedSuffixUnload", "suffixUnloadInstruction", "suffixUnloadSignedWire", "suffixUnloadAttemptOutcome", "suffixUnloadIngestFinality"}, "platform_jni/kagemusha_wallet_advance.rs"),
+        ("KagemushaWalletV1.kt", "KagemushaWalletNativeV1", {"revision", "openBeginWithAccountKey", "openFinishWithAccountKey", "openCancel", "close", "activity", "beginExchange", "endExchange", "call", "setup", "enrollmentWithAccountKey", "enrollmentRefusal", "execute", "review", "executeReviewed", "discardReview", "snapshot", "suffixUnloadStatus", "suffixUnloadPrepare", "suffixUnloadResume", "executeReviewedSuffixUnload", "suffixUnloadInstruction", "suffixUnloadSignedWire", "suffixUnloadAttemptOutcome", "suffixUnloadIngestFinality"}, "platform_jni/kagemusha_wallet_advance.rs"),
         ("KagemushaWalletInstalledRuntimeV1.kt", "KagemushaWalletInstalledRuntimeNativeV1", {"beginInstallation", "registerInstallation", "closeInstallation", "relocateRegistrationSource"}, "kagemusha_wallet_ffi/installed/jni.rs"),
-        ("KagemushaSpartanWalletV1.kt", "NativeSpartanBridge", {"install", "installBlacklist", "creditStatus", "epoch", "activationSettlement", "unloadSettlement", "issueOpenRequest", "beginAccount", "authorizeAccount", "prepare", "time", "confirm", "execute", "output", "verifyPayment", "discard"}, "platform_jni/kagemusha_spartan.rs"),
+        ("KagemushaSpartanWalletV1.kt", "NativeSpartanBridge", {"install", "installBlacklist", "creditStatus", "epoch", "activationSettlement", "unloadSettlement", "issueOpenRequest", "beginAccountWithAccountKey", "authorizeAccountWithAccountKey", "prepare", "time", "confirm", "execute", "output", "verifyPayment", "discard"}, "platform_jni/kagemusha_spartan.rs"),
         ("KagemushaWalletOutputV1.kt", "KagemushaWalletObservationNativeV1", {"observe"}, "platform_jni/kagemusha_wallet_observation.rs"),
     ):
-        consumer = (REPO_ROOT / "kotlin/kagemusha-wallet-android/src/main/java/org/hyperledger/iroha/sdk/offline/wallet" / filename).read_text()
-        declared = re.findall(r"@JvmStatic\s+external\s+fun\s+(\w+)\s*\(", consumer)
+        consumer = (REPO_ROOT / "kotlin/kagemusha-wallet-android/src/main/java/org/hyperledger/iroha/sdk/offline/wallet" / filename).read_text(encoding="utf-8")
+        declarations = re.findall(r"@JvmStatic\s+external\s+fun\s+(\w+)\s*\(([^)]*)\)", consumer)
+        declared = [method for method, _ in declarations]
         assert len(declared) == len(set(declared)) == len(methods)
         assert set(declared) == methods
-        declared_exports.update("Java_org_hyperledger_iroha_sdk_offline_wallet_" + owner + "_" + method for method in declared)
-        source = (REPO_ROOT / "crates/connect_norito_bridge/src" / relative).read_text()
+        for method, parameters in declarations:
+            short = "Java_org_hyperledger_iroha_sdk_offline_wallet_" + owner + "_" + method
+            # A long-name export pins the Kotlin parameter list: derive it from the declaration.
+            declared_exports.add(short + "__" + kotlin_jni_parameters(parameters) if short in long_name_methods else short)
+        source = (REPO_ROOT / "crates/connect_norito_bridge/src" / relative).read_text(encoding="utf-8")
         defined_exports.extend(re.findall(r'pub\s+(?:unsafe\s+)?extern\s+"system"\s+fn\s+(Java_\w+)\s*\(', source))
-    source = (REPO_ROOT / "crates/connect_norito_bridge/src/platform_jni/kagemusha_wallet_review.rs").read_text()
+    source = (REPO_ROOT / "crates/connect_norito_bridge/src/platform_jni/kagemusha_wallet_review.rs").read_text(encoding="utf-8")
     defined_exports.extend(re.findall(r'pub\s+(?:unsafe\s+)?extern\s+"system"\s+fn\s+(Java_\w+)\s*\(', source))
-    source = (REPO_ROOT / "crates/connect_norito_bridge/src/platform_jni/kagemusha_wallet_suffix.rs").read_text()
+    source = (REPO_ROOT / "crates/connect_norito_bridge/src/platform_jni/kagemusha_wallet_suffix.rs").read_text(encoding="utf-8")
     defined_exports.extend(re.findall(r'pub\s+(?:unsafe\s+)?extern\s+"system"\s+fn\s+(Java_\w+)\s*\(', source))
     expected = MODULE.KAGEMUSHA_WALLET_JNI_EXPORTS
     assert len(expected) == len(set(expected)) == len(declared_exports) == 46
     assert set(expected) == declared_exports
     assert len(defined_exports) == len(set(defined_exports)) == len(expected)
     assert set(defined_exports) == set(expected)
-    checker = (REPO_ROOT / "scripts/check_mobile_sdk_artifacts.sh").read_text()
+    checker = (REPO_ROOT / "scripts/check_mobile_sdk_artifacts.sh").read_text(encoding="utf-8")
     inventory = checker.split("REQUIRED_WALLET_JNI_SYMBOLS=(\n", 1)[1].split("\n)", 1)[0]
     assert tuple(inventory.split()) == expected
 
@@ -1149,8 +1235,8 @@ def test_swift_retained_bridge_exports_have_one_canonical_header_owner() -> None
         "connect_norito_encode_envelope_sign_result_ok_with_alg",
         "connect_norito_kagemusha_wallet_revision_v1",
         "connect_norito_kagemusha_spartan_install_v1",
-        "connect_norito_kagemusha_spartan_begin_account_v1",
-        "connect_norito_kagemusha_spartan_authorize_account_v1",
+        "connect_norito_kagemusha_spartan_begin_account_with_account_key_v1",
+        "connect_norito_kagemusha_spartan_authorize_account_with_account_key_v1",
         "connect_norito_kagemusha_spartan_prepare_v1",
         "connect_norito_kagemusha_spartan_credit_status_v1",
         "connect_norito_kagemusha_spartan_epoch_v1",
@@ -1172,7 +1258,7 @@ def test_swift_retained_bridge_exports_have_one_canonical_header_owner() -> None
     assert not prototype_counts(retention), "local bridge declarations substitute for the owner"
 
 
-def test_abi33_rejects_all_retired_timed_ovn_exports() -> None:
+def test_native_abi_rejects_all_retired_timed_ovn_exports() -> None:
     for sdk, retired in (
         ("c-jni", (*MODULE.RETIRED_TIMED_OVN_C_EXPORTS, *MODULE.RETIRED_TIMED_OVN_JNI_EXPORTS)),
         ("csharp", MODULE.RETIRED_TIMED_OVN_C_EXPORTS),
@@ -1183,14 +1269,14 @@ def test_abi33_rejects_all_retired_timed_ovn_exports() -> None:
             except MODULE.ArtifactContractError as error:
                 assert "retired protocol symbols" in str(error)
             else:
-                raise AssertionError(f"ABI 33 accepted retired symbol: {symbol}")
+                raise AssertionError(f"ABI 34 accepted retired symbol: {symbol}")
 
 
 def test_csharp_x509_owner_exports_are_required_and_match_actual_imports() -> None:
     """Omitting any opaque-owner operation must fail the packaged native contract."""
-    source = (REPO_ROOT / "csharp/src/Hyperledger.Iroha.Sdk/Privacy/PrivacyX509PreparedTransactionV1.cs").read_text()
-    header = (REPO_ROOT / "crates/connect_norito_bridge/include/connect_norito_bridge.h").read_text()
-    owner = (REPO_ROOT / "crates/connect_norito_bridge/src/zk_x509_transaction_ffi.rs").read_text()
+    source = (REPO_ROOT / "csharp/src/Hyperledger.Iroha.Sdk/Privacy/PrivacyX509PreparedTransactionV1.cs").read_text(encoding="utf-8")
+    header = (REPO_ROOT / "crates/connect_norito_bridge/include/connect_norito_bridge.h").read_text(encoding="utf-8")
+    owner = (REPO_ROOT / "crates/connect_norito_bridge/src/zk_x509_transaction_ffi.rs").read_text(encoding="utf-8")
     imports = set(re.findall(r'EntryPoint = "([^"]+)"', source))
     required = MODULE.REQUIRED_SYMBOLS["csharp"]
     assert len(MODULE.ZK_X509_TRANSACTION_C_EXPORTS) == 4

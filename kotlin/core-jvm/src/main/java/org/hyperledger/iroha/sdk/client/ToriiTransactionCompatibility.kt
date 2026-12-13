@@ -5,7 +5,7 @@ import java.nio.charset.StandardCharsets
 /** First-release compatibility values required before submitting a transaction to Torii. */
 object ToriiTransactionCompatibility {
     /** Current data-model version encoded by this SDK. */
-    const val EXPECTED_DATA_MODEL_VERSION: Int = 4
+    const val EXPECTED_DATA_MODEL_VERSION: Int = 5
 
     /** Current `SignedTransaction` Norito schema hash encoded by this SDK. */
     const val EXPECTED_SIGNED_TRANSACTION_SCHEMA_HASH_HEX: String =

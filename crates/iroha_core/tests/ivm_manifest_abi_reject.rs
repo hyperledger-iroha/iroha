@@ -191,6 +191,35 @@ fn manifest_admission_root_parameter() -> iroha_data_model::parameter::Parameter
 }
 #[test]
 fn ivm_manifest_mismatched_abi_hash_rejected_at_admission() {
+    let mut wrong_abi = ivm::syscalls::compute_abi_hash(ivm::SyscallPolicy::AbiV1);
+    wrong_abi[0] ^= 0x5A; // flip a byte to make it wrong
+    assert_manifest_abi_hash_rejected_at_admission(wrong_abi);
+}
+/// The ABI V1 hash before `ACCOUNT_RECOVERY_PROPOSE` took `r11=&NoritoBytes(AccountController)`
+/// (`specs/account_id_commitment.md` §6.6). Contracts compiled against it are recompiled;
+/// there is no alias for a former hash.
+fn pre_commitment_abi_v1_hash() -> [u8; 32] {
+    let mut hash = [0; 32];
+    hex::decode_to_slice(
+        "7531b45dd9d79aabc3a0f64ab30a053af847dfe248078cff839ab2e14e3261a7",
+        &mut hash,
+    )
+    .expect("canonical former ABI hash");
+    hash
+}
+#[test]
+fn ivm_manifest_with_pre_commitment_abi_hash_rejected_at_admission() {
+    let former = pre_commitment_abi_v1_hash();
+    assert_ne!(
+        former,
+        ivm::syscalls::compute_abi_hash(ivm::SyscallPolicy::AbiV1),
+        "the recovery controller argument moved the ABI V1 hash"
+    );
+    assert_manifest_abi_hash_rejected_at_admission(former);
+}
+/// Register a manifest that carries `wrong_abi` for a baseline artifact, then submit the
+/// artifact: admission refuses it with the structured mismatch before execution.
+fn assert_manifest_abi_hash_rejected_at_admission(wrong_abi: [u8; 32]) {
     use iroha_core::{kura::Kura, query::store::LiveQueryStore};
     use iroha_data_model::{
         permission,
@@ -218,8 +247,6 @@ fn ivm_manifest_mismatched_abi_hash_rejected_at_admission() {
         .expect("verified contract manifest must bind its artifact hash");
     let policy = ivm::SyscallPolicy::AbiV1;
     let correct_abi = ivm::syscalls::compute_abi_hash(policy);
-    let mut wrong_abi = correct_abi;
-    wrong_abi[0] ^= 0x5A; // flip a byte to make it wrong
     // Block 1: grant permission and register a manifest with wrong abi_hash under the code_hash
     let header1 = iroha_data_model::block::BlockHeader::new(nonzero!(1_u64), None, None, 0, 0);
     let mut block1 = state.block(header1);

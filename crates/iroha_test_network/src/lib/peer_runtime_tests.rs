@@ -162,6 +162,7 @@ mod shutdown_tests {
             .expect("absolute fixture executable");
         let (_, module) = module_path!().split_once("::").expect("test module path");
         command
+            .arg("--ignored")
             .arg("--exact")
             .arg(format!("{module}::peer_shutdown_child_fixture"))
             .arg("--nocapture")
@@ -174,10 +175,9 @@ mod shutdown_tests {
     }
 
     #[tokio::test]
+    #[ignore = "subprocess fixture invoked by the peer shutdown tests"]
     async fn peer_shutdown_child_fixture() {
-        let Ok(mode) = std::env::var(SHUTDOWN_FIXTURE_MODE) else {
-            return;
-        };
+        let mode = std::env::var(SHUTDOWN_FIXTURE_MODE).expect("parent supplies shutdown mode");
         if mode == "exit" {
             return;
         }

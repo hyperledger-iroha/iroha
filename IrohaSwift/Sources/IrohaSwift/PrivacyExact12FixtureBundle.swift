@@ -926,18 +926,19 @@ public enum PrivacyExact12FixtureCodecV1 {
             label: "signed payload"
         )
         let multisig = try reader.readField(maximum: 1, label: "multisig option")
-        let witness = try reader.readField(maximum: 50, label: "Ed25519 authority witness")
+        // All Exact12 rows use the model's fixed Ed25519 signing key.
+        let witnessBytes = try reader.readField(maximum: 50, label: "Ed25519 authority witness")
         try reader.requireFinished(label: "signed transaction")
-        var payload = CanonicalNoritoReader(data: unsignedPayload)
-        _ = try payload.readCompactField()
-        let key = try ToriiCanonicalTransactionDraft.decodeEd25519Authority(
-            payload.readCompactField(), context: "Exact12 authority"
-        )
-        let signer = AccountAddress.ControllerInfo(algorithm: .ed25519, publicKey: key)
-        guard witness == AccountIdCodec.singleKeyWitness(signer, layout: .compact),
-              !signature.isEmpty,
+        var transaction = Exact12Reader(unsignedPayload)
+        _ = try transaction.readField(maximum: maximumUnsignedTransactionBytes, label: "network")
+        let authority = try transaction.readField(maximum: maximumUnsignedTransactionBytes, label: "authority")
+        guard !signature.isEmpty,
               embeddedPayload == unsignedPayload,
-              multisig == Data([0]) else {
+              multisig == Data([0]),
+              let witness = try? AuthorityWitness.decode(witnessBytes),
+              case let .single(.ed25519, publicKey) = witness,
+              publicKey.count == 32,
+              AccountIdCodec.binds(witness, authorityPayload: authority) else {
             throw PrivacyExact12FixtureCodecErrorV1.invalidCrossFieldBinding(
                 row: rowIndex,
                 field: "signed-to-unsigned transaction"

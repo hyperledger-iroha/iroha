@@ -13,6 +13,7 @@ is refused.
 from __future__ import annotations
 
 import importlib.util
+import io
 import json
 import sys
 import unicodedata
@@ -299,3 +300,22 @@ def test_fetch_asks_the_account_qr_route(monkeypatch):
     quoted = seen["url"][len(prefix):-len("/qr")]
     assert qr.urllib.parse.unquote(quoted) == symbol["literal"]
     assert quoted.isascii()
+
+
+def test_an_http_refusal_is_reported_with_its_status_and_body(monkeypatch, capsys):
+    literal = _symbol("V1", "sora")["literal"]
+    refusal = (
+        '{"code":"query_validation_failed","message":"failed to render account QR: '
+        'payload of 4431 bytes does not fit in a QR Code"}'
+    )
+
+    def urlopen(request, timeout):
+        raise qr.urllib.error.HTTPError(
+            request.full_url, 400, "Bad Request", {}, io.BytesIO(refusal.encode("utf-8"))
+        )
+
+    monkeypatch.setattr(qr.urllib.request, "urlopen", urlopen)
+    assert qr.main(["--torii", "http://127.0.0.1:8080", "--account", literal]) == 1
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert captured.err == f"FAIL: the node answered HTTP 400: {refusal}\n"

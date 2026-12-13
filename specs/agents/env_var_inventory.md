@@ -2,7 +2,15 @@
 
 _Last refreshed via `python3 scripts/inventory_env_toggles.py --json specs/agents/env_var_inventory.json --md specs/agents/env_var_inventory.md`_
 
-Total references: **1299** · Unique variables: **354**
+Total references: **1390** · Unique variables: **393**
+
+## ACCOUNT_QR_PROOF_CLASSES (test: 1)
+
+- test: integration_tests/tests/account_qr_proof.rs — `let classes = match std::env::var("ACCOUNT_QR_PROOF_CLASSES") {`
+
+## ACCOUNT_QR_PROOF_EVIDENCE_DIR (test: 1)
+
+- test: integration_tests/tests/account_qr_proof.rs — `let kept = std::env::var_os("ACCOUNT_QR_PROOF_EVIDENCE_DIR").map(PathBuf::from);`
 
 ## ADVICE_SCHEDULE (test: 1)
 
@@ -12,6 +20,28 @@ Total references: **1299** · Unique variables: **354**
 
 - test: crates/iroha_plonk_gadgets/tests/m3_gates/advice_schedule.rs — `let workload = std::env::var("ADVICE_WORKLOAD").unwrap();`
 
+## APS_CERT_ORDER (test: 1)
+
+- test: crates/iroha_core/src/private_settlement/protocol.rs — `certificate_batch_orders_v1(std::env::var("APS_CERT_ORDER").ok().as_deref(), cohorts)`
+
+## APS_COMPONENT_ARM (test: 1)
+
+- test: integration_tests/tests/nexus/atomic_private_settlement_localnet.rs — `&std::env::var("APS_COMPONENT_ARM").wrap_err("APS_COMPONENT_ARM must be set")?,`
+
+## APS_COMPONENT_FIXTURE (test: 2)
+
+- test: integration_tests/tests/nexus/atomic_private_settlement_localnet.rs — `let path = component_fixture_path_v1(std::env::var_os("APS_COMPONENT_FIXTURE"))?;`
+- test: integration_tests/tests/nexus/atomic_private_settlement_localnet.rs — `&component_fixture_path_v1(std::env::var_os("APS_COMPONENT_FIXTURE"))?,`
+
+## APS_COMPONENT_FIXTURE_SHA256 (test: 1)
+
+- test: integration_tests/tests/nexus/atomic_private_settlement_localnet.rs — `std::env::var("APS_COMPONENT_FIXTURE_SHA256")`
+
+## APS_COMPONENT_PAIR (test: 2)
+
+- test: integration_tests/tests/nexus/atomic_private_settlement_localnet.rs — `let pair = component_pair_v1(std::env::var("APS_COMPONENT_PAIR").ok().as_deref())?;`
+- test: integration_tests/tests/nexus/atomic_private_settlement_localnet.rs — `let pair = component_pair_v1(std::env::var("APS_COMPONENT_PAIR").ok().as_deref())?;`
+
 ## BOI_OFFLINE_CANDIDATE (test: 1)
 
 - test: crates/connect_norito_bridge/src/kagemusha_wallet_ffi/installed/selection/tests/boi_tests.rs — `std::path::PathBuf::from(std::env::var("BOI_OFFLINE_CANDIDATE").expect("candidate dir"));`
@@ -20,8 +50,9 @@ Total references: **1299** · Unique variables: **354**
 
 - test: crates/connect_norito_bridge/src/kagemusha_wallet_ffi/installed/selection/tests/boi_tests.rs — `let key = hex::decode(std::env::var("BOI_OFFLINE_TRUST_HEX").expect("trust hex")).unwrap();`
 
-## CARGO (test: 5)
+## CARGO (test: 6)
 
+- test: crates/iroha_adoption_import/tests/no_dependents.rs — `let output = Command::new(env!("CARGO"))`
 - test: crates/iroha_release_bundle/src/bin/iroha_release_bundle/policy/cargo_image_tests.rs — `let selected = std::env::var("CARGO").unwrap();`
 - test: crates/iroha_release_bundle/src/bin/iroha_release_bundle/policy/cargo_image_tests.rs — `let cargo = std::env::var("CARGO").unwrap();`
 - test: crates/iroha_test_network/src/lib.rs — `let running_under_cargo = std::env::var_os("CARGO").is_some();`
@@ -53,18 +84,21 @@ Total references: **1299** · Unique variables: **354**
 
 - test: crates/sorafs_manifest/tests/por_fixtures.rs — `Command::new(env!("CARGO_BIN_EXE_generate_por_fixtures"))`
 
-## CARGO_BIN_EXE_iroha (test: 2)
+## CARGO_BIN_EXE_iroha (test: 3)
 
 - test: crates/iroha_cli/bins/tests/cli_smoke.rs — `env!("CARGO_BIN_EXE_iroha")`
 - test: crates/iroha_cli/bins/tests/taikai_policy.rs — `env!("CARGO_BIN_EXE_iroha")`
+- test: crates/iroha_torii/tests/grouped/protocols.rs — `let decoder = Path::new(env!("CARGO_BIN_EXE_iroha-verify-iso-native-payment"));`
 
 ## CARGO_BIN_EXE_iroha_monitor (test: 1)
 
 - test: crates/iroha_monitor/tests/smoke.rs — `PathBuf::from(env!("CARGO_BIN_EXE_iroha_monitor"))`
 
-## CARGO_BIN_EXE_kagami (test: 3)
+## CARGO_BIN_EXE_kagami (test: 5)
 
 - test: crates/iroha_kagami/tests/common/mod.rs — `let output = Command::new(env!("CARGO_BIN_EXE_kagami"))`
+- test: crates/iroha_kagami/tests/genesis_account_network.rs — `let materialized = Command::new(env!("CARGO_BIN_EXE_kagami"))`
+- test: crates/iroha_kagami/tests/genesis_account_network.rs — `let normalized = Command::new(env!("CARGO_BIN_EXE_kagami"))`
 - test: crates/iroha_kagami/tests/pop_embed.rs — `let status = Command::new(env!("CARGO_BIN_EXE_kagami"))`
 - test: integration_tests/src/kagami.rs — `if let Some(path) = env::var_os("CARGO_BIN_EXE_kagami") {`
 
@@ -177,7 +211,7 @@ Total references: **1299** · Unique variables: **354**
 
 - test: integration_tests/tests/nexus/atomic_private_settlement_real_process_harness.rs — `&& std::env::var("CARGO_INCREMENTAL").ok().as_deref() == Some("0")`
 
-## CARGO_MANIFEST_DIR (bench: 2, build: 4, example: 2, prod: 52, test: 572, tool: 6)
+## CARGO_MANIFEST_DIR (bench: 3, build: 4, example: 2, prod: 53, test: 605, tool: 6)
 
 - prod: crates/build-support/src/lib.rs — `let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").ok()?);`
 - prod: crates/connect_norito_bridge/src/bin/swift_parity_regen.rs — `Path::new(env!("CARGO_MANIFEST_DIR"))`
@@ -186,6 +220,7 @@ Total references: **1299** · Unique variables: **354**
 - test: crates/connect_norito_bridge/src/kagemusha_wallet_ffi/background/native_maintenance_tests.rs — `PathBuf::from(env!("CARGO_MANIFEST_DIR"))`
 - test: crates/connect_norito_bridge/src/kagemusha_wallet_load_original/tests.rs — `env!("CARGO_MANIFEST_DIR"),`
 - test: crates/connect_norito_bridge/src/platform_jni/privacy_x509_request_tests.rs — `env!("CARGO_MANIFEST_DIR"),`
+- test: crates/connect_norito_bridge/src/private_settlement_ffi.rs — `let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))`
 - test: crates/connect_norito_bridge/src/sorafs_tests.rs — `fs::read(format!("{}/../../{}", env!("CARGO_MANIFEST_DIR"), path))`
 - test: crates/connect_norito_bridge/src/transaction_layout/tests.rs — `let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))`
 - test: crates/connect_norito_bridge/src/validation_fee_policy_proof_bridge_tests.rs — `env!("CARGO_MANIFEST_DIR"),`
@@ -214,6 +249,7 @@ Total references: **1299** · Unique variables: **354**
 - test: crates/fastpq_prover/tests/support/offline_compact_two.rs — `Path::new(env!("CARGO_MANIFEST_DIR")).join("../../dist/fastpq-proof-diagnostics");`
 - test: crates/fastpq_prover/tests/trace_commitment.rs — `PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures")`
 - test: crates/fastpq_prover/tests/transcript_replay.rs — `Path::new(env!("CARGO_MANIFEST_DIR"))`
+- test: crates/iroha/examples/makoto_block_workload.rs — `std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../defaults/client.toml");`
 - test: crates/iroha/examples/parliament_ballot_verify.rs — `&Path::new(env!("CARGO_MANIFEST_DIR"))`
 - test: crates/iroha/examples/parliament_ballot_wallet.rs — `let config_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../defaults/client.toml");`
 - test: crates/iroha/examples/parliament_credential_draft.rs — `Path::new(env!("CARGO_MANIFEST_DIR")).join("../../defaults/client.toml"),`
@@ -227,6 +263,10 @@ Total references: **1299** · Unique variables: **354**
 - test: crates/iroha/src/sm.rs — `PathBuf::from(env!("CARGO_MANIFEST_DIR"))`
 - test: crates/iroha/src/workflow/journal_tests.rs — `std::path::Path::new(env!("CARGO_MANIFEST_DIR"))`
 - test: crates/iroha/tests/sm_signing.rs — `PathBuf::from(env!("CARGO_MANIFEST_DIR"))`
+- test: crates/iroha_adoption_import/src/sora2_claim/tests.rs — `env!("CARGO_MANIFEST_DIR"),`
+- test: crates/iroha_adoption_import/src/tests.rs — `env!("CARGO_MANIFEST_DIR"),`
+- test: crates/iroha_adoption_import/tests/account_rekey_vectors.rs — `Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/account/rekey_vectors.json");`
+- test: crates/iroha_adoption_import/tests/no_dependents.rs — `let manifest = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../Cargo.toml");`
 - test: crates/iroha_cli/bins/tests/cli_smoke.rs — `PathBuf::from(env!("CARGO_MANIFEST_DIR"))`
 - test: crates/iroha_cli/bins/tests/cli_smoke.rs — `PathBuf::from(env!("CARGO_MANIFEST_DIR"))`
 - test: crates/iroha_cli/bins/tests/sorafs_validate_cli.rs — `PathBuf::from(env!("CARGO_MANIFEST_DIR"))`
@@ -236,6 +276,12 @@ Total references: **1299** · Unique variables: **354**
 - test: crates/iroha_cli/src/commands/sorafs/toolkit/validation/final_promotion_receipt_tests.rs — `env!("CARGO_MANIFEST_DIR"),`
 - test: crates/iroha_cli/src/commands/sorafs/toolkit/validation/tests.rs — `PathBuf::from(env!("CARGO_MANIFEST_DIR"))`
 - test: crates/iroha_cli/src/compute.rs — `Path::new(env!("CARGO_MANIFEST_DIR"))`
+- test: crates/iroha_cli/src/gov/anonymous_parliament/driver/decision.rs — `env!("CARGO_MANIFEST_DIR"),`
+- test: crates/iroha_cli/src/gov/anonymous_parliament/driver/decision.rs — `env!("CARGO_MANIFEST_DIR"),`
+- test: crates/iroha_cli/src/gov/anonymous_parliament/driver/plan.rs — `env!("CARGO_MANIFEST_DIR"),`
+- test: crates/iroha_cli/src/gov/anonymous_parliament/driver/plan.rs — `env!("CARGO_MANIFEST_DIR"),`
+- test: crates/iroha_cli/src/gov/anonymous_parliament/wallet.rs — `Path::new(env!("CARGO_MANIFEST_DIR")).join("../../defaults/client.toml"),`
+- test: crates/iroha_cli/src/gov/anonymous_parliament/wallet/voting.rs — `env!("CARGO_MANIFEST_DIR"),`
 - test: crates/iroha_cli/src/sccp/administration/control_tests.rs — `std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/sccp-continuation");`
 - test: crates/iroha_cli/src/sccp/deployment/tests.rs — `std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/sccp-continuation");`
 - test: crates/iroha_cli/src/sccp/finalization.rs — `std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/sccp-continuation");`
@@ -307,6 +353,7 @@ Total references: **1299** · Unique variables: **354**
 - bench: crates/iroha_core/benches/blocks/common.rs — `std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../defaults/executor.to");`
 - bench: crates/iroha_core/benches/validation.rs — `std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../defaults/executor.to");`
 - example: crates/iroha_core/examples/generate_parity_fixtures.rs — `let mut p = PathBuf::from(env!("CARGO_MANIFEST_DIR"));`
+- test: crates/iroha_core/examples/makoto_peer/bootstrap.rs — `let source = Path::new(env!("CARGO_MANIFEST_DIR"))`
 - test: crates/iroha_core/src/block.rs — `let src = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src");`
 - test: crates/iroha_core/src/executor_contract_dispatch_tests.rs — `std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../defaults/executor.to");`
 - test: crates/iroha_core/src/executor_tests.rs — `std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../defaults/executor.to");`
@@ -328,6 +375,7 @@ Total references: **1299** · Unique variables: **354**
 - test: crates/iroha_core/src/smartcontracts/isi/repo.rs — `env!("CARGO_MANIFEST_DIR"),`
 - test: crates/iroha_core/src/smartcontracts/isi/repo.rs — `env!("CARGO_MANIFEST_DIR"),`
 - prod: crates/iroha_core/src/smartcontracts/isi/sccp/fast_pause/certification/reference_fixtures.rs — `std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/sccp/fast_pause_v1.json")`
+- test: crates/iroha_core/src/smartcontracts/isi/sccp/governance/installation_tests.rs — `env!("CARGO_MANIFEST_DIR"),`
 - prod: crates/iroha_core/src/smartcontracts/isi/sccp/governance/reference_fixtures.rs — `std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/sccp/governance_v1.json")`
 - test: crates/iroha_core/src/smartcontracts/isi/sccp/recipients.rs — `env!("CARGO_MANIFEST_DIR"),`
 - prod: crates/iroha_core/src/smartcontracts/isi/sccp/reference_fixture_support.rs — `std::path::Path::new(env!("CARGO_MANIFEST_DIR"))`
@@ -356,6 +404,7 @@ Total references: **1299** · Unique variables: **354**
 - prod: crates/iroha_core/src/sumeragi/test_chain/kagemusha_setup/registration/export.rs — `let scratch = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/qualification");`
 - test: crates/iroha_core/src/tx/sandbox_state_tests.rs — `let mut path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))`
 - test: crates/iroha_core/tests/default_domain_independence.rs — `let crates_dir = Path::new(env!("CARGO_MANIFEST_DIR"))`
+- test: crates/iroha_core/tests/isi_conformance.rs — `PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..")`
 - test: crates/iroha_core/tests/pin_registry.rs — `let fixture_path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(FIXTURE_PATH);`
 - test: crates/iroha_core/tests/pin_registry.rs — `let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));`
 - test: crates/iroha_core/tests/snapshots.rs — `let mut p = PathBuf::from(env!("CARGO_MANIFEST_DIR"));`
@@ -398,9 +447,11 @@ Total references: **1299** · Unique variables: **354**
 - test: crates/iroha_crypto/src/signature/bls/consensus/tests.rs — `PathBuf::from(env!("CARGO_MANIFEST_DIR"))`
 - test: crates/iroha_crypto/src/signature/bls/consensus/tests/python_reference.rs — `let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))`
 - test: crates/iroha_crypto/src/signature/bls/consensus/tests/python_reference.rs — `let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");`
+- test: crates/iroha_crypto/src/signature/ed25519/differential_tests.rs — `env!("CARGO_MANIFEST_DIR"),`
 - test: crates/iroha_crypto/tests/confidential_keyset_vectors.rs — `let fixture_path = Path::new(env!("CARGO_MANIFEST_DIR"))`
 - test: crates/iroha_crypto/tests/sm2_fixture_vectors.rs — `PathBuf::from(env!("CARGO_MANIFEST_DIR"))`
 - test: crates/iroha_crypto/tests/sm_cli_matrix.rs — `env!("CARGO_MANIFEST_DIR"),`
+- test: crates/iroha_data_model/examples/block_archive.rs — `Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/core/first_release_history");`
 - example: crates/iroha_data_model/examples/norito_size_stats.rs — `let root = concat!(env!("CARGO_MANIFEST_DIR"), "/../../fixtures/norito_rpc/");`
 - prod: crates/iroha_data_model/src/bin/axt_fixtures.rs — `.unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures")),`
 - test: crates/iroha_data_model/src/bin/axt_fixtures.rs — `std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures")`
@@ -438,7 +489,8 @@ Total references: **1299** · Unique variables: **354**
 - test: crates/iroha_data_model/src/validation_fee/retail.rs — `env!("CARGO_MANIFEST_DIR"),`
 - test: crates/iroha_data_model/src/validation_fee/retail.rs — `env!("CARGO_MANIFEST_DIR"),`
 - test: crates/iroha_data_model/src/zk_validity_policy.rs — `let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))`
-- test: crates/iroha_data_model/tests/account_address_vectors.rs — `let fixture_path = Path::new(env!("CARGO_MANIFEST_DIR"))`
+- test: crates/iroha_data_model/tests/account_id_commitment_vectors.rs — `let path = Path::new(env!("CARGO_MANIFEST_DIR"))`
+- test: crates/iroha_data_model/tests/account_id_commitment_vectors/frames.rs — `Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/account/address_vectors.json");`
 - test: crates/iroha_data_model/tests/address_curve_registry.rs — `let registry_path = Path::new(env!("CARGO_MANIFEST_DIR"))`
 - test: crates/iroha_data_model/tests/bilateral_settlement_sdk_fixtures.rs — `env!("CARGO_MANIFEST_DIR"),`
 - test: crates/iroha_data_model/tests/bilateral_settlement_sdk_fixtures.rs — `env!("CARGO_MANIFEST_DIR"),`
@@ -511,6 +563,7 @@ Total references: **1299** · Unique variables: **354**
 - test: crates/iroha_js_host/src/lib.rs — `PathBuf::from(env!("CARGO_MANIFEST_DIR"))`
 - test: crates/iroha_js_host/src/lib.rs — `let crate_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));`
 - test: crates/iroha_js_host/src/lib.rs — `let manifest_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))`
+- test: crates/iroha_js_host/src/private_settlement_response.rs — `let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))`
 - test: crates/iroha_js_host/src/transaction_attachment_context/tests.rs — `env!("CARGO_MANIFEST_DIR"),`
 - test: crates/iroha_js_host/src/transaction_codec/tests.rs — `let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))`
 - test: crates/iroha_kagami/src/codec.rs — `concat!(env!("CARGO_MANIFEST_DIR"), "/samples/codec/account.json"),`
@@ -535,6 +588,7 @@ Total references: **1299** · Unique variables: **354**
 - test: crates/iroha_kagami/src/genesis/sign.rs — `let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");`
 - test: crates/iroha_kagami/src/wizard.rs — `let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");`
 - test: crates/iroha_kagami/tests/codec.rs — `const SAMPLE_DIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/samples/codec");`
+- test: crates/iroha_kagami/tests/genesis_account_network.rs — `let template = Path::new(env!("CARGO_MANIFEST_DIR"))`
 - test: crates/iroha_kagemusha_proof/tests/common/mod.rs — `PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..")`
 - test: crates/iroha_kagemusha_proof/tests/common/proof_fixtures/omega_hard_fixture.rs — `let p = Path::new(env!("CARGO_MANIFEST_DIR"))`
 - test: crates/iroha_kagemusha_proof/tests/common/proof_fixtures/omega_hard_fixture_export.rs — `let repository = Path::new(env!("CARGO_MANIFEST_DIR"))`
@@ -587,6 +641,7 @@ Total references: **1299** · Unique variables: **354**
 - build: crates/iroha_test_samples/build.rs — `let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR"));`
 - test: crates/iroha_torii/src/da/tests/replay_manifest_and_metrics.rs — `let base = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/da/ingest");`
 - test: crates/iroha_torii/src/identifier_resolution.rs — `let fixture_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))`
+- test: crates/iroha_torii/src/iso20022_bridge/tests/persisted_record_fixtures.rs — `Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/iso20022/persisted_records");`
 - test: crates/iroha_torii/src/kagemusha_enrollment/observation/tests.rs — `let base = Path::new(env!("CARGO_MANIFEST_DIR"))`
 - test: crates/iroha_torii/src/kagemusha_enrollment/signer/tests.rs — `let base = Path::new(env!("CARGO_MANIFEST_DIR"))`
 - test: crates/iroha_torii/src/kagemusha_enrollment/worker/linux_tests.rs — `let repo = Path::new(env!("CARGO_MANIFEST_DIR"))`
@@ -605,10 +660,14 @@ Total references: **1299** · Unique variables: **354**
 - test: crates/iroha_torii/src/sorafs/api.rs — `std::path::Path::new(env!("CARGO_MANIFEST_DIR"))`
 - test: crates/iroha_torii/src/tests/lib_routed_reads/routed_read_source_bounds.rs — `let mut pending = vec![std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src")];`
 - test: crates/iroha_torii/src/tests/lib_runtime_handlers/anonymous_ballot_http.rs — `let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))`
+- test: crates/iroha_torii/src/tests/lib_runtime_handlers/makoto_keyed_cut.rs — `let driver = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))`
 - test: crates/iroha_torii/src/zk_attachments/tests.rs — `let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))`
 - test: crates/iroha_torii/tests/accounts_portfolio.rs — `env!("CARGO_MANIFEST_DIR"),`
+- test: crates/iroha_torii/tests/grouped/protocols.rs — `.current_dir(Path::new(env!("CARGO_MANIFEST_DIR")).join("../.."))`
 - test: crates/iroha_torii/tests/sorafs_discovery.rs — `PathBuf::from(env!("CARGO_MANIFEST_DIR"))`
 - test: crates/iroha_torii_shared/src/list_query/vectors_tests.rs — `PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/torii/list_query/vectors.json")`
+- test: crates/iroha_torii_shared/src/private_settlement_api/approval_known_answer_tests.rs — `PathBuf::from(env!("CARGO_MANIFEST_DIR"))`
+- test: crates/iroha_torii_shared/src/qr.rs — `PathBuf::from(env!("CARGO_MANIFEST_DIR"))`
 - test: crates/iroha_zkp_halo2/src/vega/canonical_mc_exact.rs — `env!("CARGO_MANIFEST_DIR"),`
 - test: crates/iroha_zkp_halo2/src/vega/microsoft_mc.rs — `env!("CARGO_MANIFEST_DIR"),`
 - test: crates/iroha_zkp_halo2/src/vega/microsoft_mc.rs — `env!("CARGO_MANIFEST_DIR"),`
@@ -696,12 +755,15 @@ Total references: **1299** · Unique variables: **354**
 - test: crates/kotodama_lang/src/doc_consistency.rs — `let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));`
 - test: crates/kotodama_lang/src/formatter/tests.rs — `Path::new(env!("CARGO_MANIFEST_DIR"))`
 - test: crates/kotodama_lang/src/syntax/lexer.rs — `std::path::Path::new(env!("CARGO_MANIFEST_DIR"))`
+- test: crates/kotodama_lang/src/verify/bytecode/tests.rs — `let directory = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../ivm/docs/examples");`
 - test: crates/kotodama_lang/tests/baseline_v1_corpus.rs — `Path::new(env!("CARGO_MANIFEST_DIR")).join("../ivm/tests/fixtures/baseline_v1")`
 - test: crates/kotodama_lang/tests/documentation_fences.rs — `Path::new(env!("CARGO_MANIFEST_DIR"))`
 - test: crates/kotodama_toolchain/src/bin/koto.rs — `let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");`
 - test: crates/kotodama_toolchain/src/bin/koto.rs — `let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");`
 - test: crates/kotodama_toolchain/src/bin/koto/explain.rs — `std::path::Path::new(env!("CARGO_MANIFEST_DIR"))`
 - test: crates/kotodama_toolchain/tests/cli_smoke.rs — `PathBuf::from(env!("CARGO_MANIFEST_DIR"))`
+- test: crates/kotodama_verify/tests/obligations.rs — `let project = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../formal/lean");`
+- bench: crates/norito/benches/crc64_simd.rs — `let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/norito_rpc");`
 - build: crates/norito/build.rs — `PathBuf::from(env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR not set"));`
 - prod: crates/norito/src/bin/norito_regen_goldens.rs — `Path::new(env!("CARGO_MANIFEST_DIR"))`
 - test: crates/norito/src/streaming/repo_fixture_test.rs — `let path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))`
@@ -743,7 +805,6 @@ Total references: **1299** · Unique variables: **354**
 - test: crates/sorafs_orchestrator/src/lib.rs — `let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));`
 - test: crates/sorafs_orchestrator/src/lib.rs — `let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));`
 - test: crates/sorafs_orchestrator/tests/orchestrator_parity.rs — `Path::new(env!("CARGO_MANIFEST_DIR"))`
-- test: crates/sorafs_orchestrator/tests/sorafs_cli.rs — `PathBuf::from(env!("CARGO_MANIFEST_DIR"))`
 - test: crates/sorafs_orchestrator/tests/sorafs_cli.rs — `let source = PathBuf::from(env!("CARGO_MANIFEST_DIR"))`
 - test: crates/sorafs_orchestrator/tests/sorafs_cli.rs — `let base = PathBuf::from(env!("CARGO_MANIFEST_DIR"))`
 - test: crates/sorafs_orchestrator/tests/sorafs_cli/pdp.rs — `PathBuf::from(env!("CARGO_MANIFEST_DIR"))`
@@ -760,7 +821,9 @@ Total references: **1299** · Unique variables: **354**
 - test: integration_tests/tests/kagemusha_network_setup/continuation/issuer/provisioning/tests.rs — `let repository = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();`
 - test: integration_tests/tests/kotodama_examples.rs — `PathBuf::from(env!("CARGO_MANIFEST_DIR"))`
 - test: integration_tests/tests/lifecycle_trace_activation.rs — `Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/lifecycle_trace_activation/verify.py");`
+- test: integration_tests/tests/nexus/atomic_private_settlement_account_payment.rs — `env!("CARGO_MANIFEST_DIR"),`
 - test: integration_tests/tests/nexus/atomic_private_settlement_localnet.rs — `env!("CARGO_MANIFEST_DIR"),`
+- test: integration_tests/tests/nexus/atomic_private_settlement_real_process_harness.rs — `Path::new(env!("CARGO_MANIFEST_DIR")).join("../crates/iroha_core/src/state/tiered.rs"),`
 - test: integration_tests/tests/nexus/cbdc_rollout_bundle.rs — `PathBuf::from(env!("CARGO_MANIFEST_DIR"))`
 - test: integration_tests/tests/nexus/cbdc_whitelist.rs — `PathBuf::from(env!("CARGO_MANIFEST_DIR"))`
 - test: integration_tests/tests/nexus/lane_registry.rs — `PathBuf::from(env!("CARGO_MANIFEST_DIR"))`
@@ -774,17 +837,24 @@ Total references: **1299** · Unique variables: **354**
 - test: integration_tests/tests/sorafs_orchestrator_parity.rs — `let support = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/support");`
 - test: integration_tests/tests/sorafs_publication.rs — `let target = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../target");`
 - test: integration_tests/tests/streaming/mod.rs — `let mut dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));`
+- test: integration_tests/tests/sumeragi.rs — `Path::new(env!("CARGO_MANIFEST_DIR")).join("../fixtures/core/first_release_history");`
+- test: integration_tests/tests/support/rs16_row_source.rs — `let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))`
+- test: integration_tests/tests/taira_keyed_state_campaign/parliament/deployment.rs — `.unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join(".."));`
+- test: integration_tests/tests/taira_keyed_state_campaign/parliament/deployment.rs — `Path::new(env!("CARGO_MANIFEST_DIR"))`
+- test: integration_tests/tests/taira_keyed_state_campaign/parliament/witness.rs — `let program = Path::new(env!("CARGO_MANIFEST_DIR"))`
 - test: integration_tests/tests/taira_time_ironwood_campaign.rs — `env!("CARGO_MANIFEST_DIR"),`
 - test: mochi/mochi-core/src/compose.rs — `env!("CARGO_MANIFEST_DIR"),`
 - test: mochi/mochi-core/src/compose.rs — `env!("CARGO_MANIFEST_DIR"),`
 - test: mochi/mochi-core/src/compose.rs — `env!("CARGO_MANIFEST_DIR"),`
 - test: mochi/mochi-core/src/compose.rs — `env!("CARGO_MANIFEST_DIR"),`
 - test: mochi/mochi-core/src/compose.rs — `env!("CARGO_MANIFEST_DIR"),`
+- test: mochi/mochi-core/src/proofs.rs — `PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../fixtures/proofs")`
 - test: mochi/mochi-core/src/torii/tests/canonical_fixture_owner.rs — `Path::new(env!("CARGO_MANIFEST_DIR"))`
 - test: mochi/mochi-core/src/torii/tests/canonical_fixture_owner.rs — `let checked = Path::new(env!("CARGO_MANIFEST_DIR"))`
 - test: mochi/mochi-integration/src/mock_torii/tests/replay_fixture_owner.rs — `Path::new(env!("CARGO_MANIFEST_DIR"))`
 - test: mochi/mochi-integration/src/mock_torii/tests/replay_fixture_owner.rs — `let checked = Path::new(env!("CARGO_MANIFEST_DIR"))`
 - test: mochi/mochi-integration/tests/readiness_smoke.rs — `let fixture_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/torii_replay");`
+- prod: mochi/mochi-ui-egui/src/gui/proofs/samples.rs — `PathBuf::from(env!("CARGO_MANIFEST_DIR"))`
 - tool: tools/norito_codegen_exporter/src/norito_rpc.rs — `Path::new(env!("CARGO_MANIFEST_DIR"))`
 - test: tools/soranet-handshake-harness/tests/fixtures_verify.rs — `let crate_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));`
 - test: tools/soranet-handshake-harness/tests/interop_parity.rs — `let crate_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));`
@@ -795,7 +865,6 @@ Total references: **1299** · Unique variables: **354**
 - test: xtask/src/nexus_lane_maintenance.rs — `let base = Path::new(env!("CARGO_MANIFEST_DIR"))`
 - tool: xtask/src/sorafs/gateway_fixture.rs — `env!("CARGO_MANIFEST_DIR"),`
 - tool: xtask/src/sorafs/gateway_fixture.rs — `env!("CARGO_MANIFEST_DIR"),`
-- test: xtask/tests/address_vectors.rs — `PathBuf::from(env!("CARGO_MANIFEST_DIR"))`
 - test: xtask/tests/android_dashboard_parity_cli.rs — `PathBuf::from(env!("CARGO_MANIFEST_DIR"))`
 - test: xtask/tests/codec_rans_tables.rs — `PathBuf::from(env!("CARGO_MANIFEST_DIR"))`
 - test: xtask/tests/da_proof_bench.rs — `PathBuf::from(env!("CARGO_MANIFEST_DIR"))`
@@ -818,8 +887,9 @@ Total references: **1299** · Unique variables: **354**
 - test: xtask/tests/streaming_bundle_check.rs — `PathBuf::from(env!("CARGO_MANIFEST_DIR"))`
 - test: xtask/tests/streaming_entropy_bench.rs — `PathBuf::from(env!("CARGO_MANIFEST_DIR"))`
 
-## CARGO_PKG_NAME (test: 1)
+## CARGO_PKG_NAME (test: 2)
 
+- test: crates/iroha_adoption_import/tests/no_dependents.rs — `const PACKAGE: &str = env!("CARGO_PKG_NAME");`
 - test: crates/norito_derive/tests/ui.rs — `let crate_name = env::var("CARGO_PKG_NAME").unwrap_or_else(|_| "norito_derive".to_owned());`
 
 ## CARGO_PKG_VERSION (prod: 19, test: 5, tool: 2)
@@ -1047,9 +1117,17 @@ Total references: **1299** · Unique variables: **354**
 - build: crates/gpuzstd_cuda/build.rs — `|| env::var_os("HOST_CXX").is_some()`
 - build: crates/norito/accelerators/jsonstage1_cuda/build.rs — `|| env::var_os("HOST_CXX").is_some()`
 
+## IROHA_ACCOUNT_SETTLEMENT_RESULT (test: 1)
+
+- test: integration_tests/tests/nexus/atomic_private_settlement_account_payment.rs — `let path = std::env::var_os("IROHA_ACCOUNT_SETTLEMENT_RESULT")`
+
 ## IROHA_ALLOW_NET (test: 1)
 
 - test: crates/izanami/src/chaos.rs — `.or_else(|_| std::env::var("IROHA_ALLOW_NET"))`
+
+## IROHA_BENCH_SIGNED_BLOCK (bench: 1)
+
+- bench: crates/iroha_data_model/benches/chain_wire.rs — `let (name, wire) = match std::env::var_os("IROHA_BENCH_SIGNED_BLOCK") {`
 
 ## IROHA_BFV_CONFORMANCE_OUTPUT (prod: 1)
 
@@ -1077,17 +1155,9 @@ Total references: **1299** · Unique variables: **354**
 - test: crates/iroha_test_samples/src/lib.rs — `std::env::var("IROHA_CONF_GAS_SEED").ok()`
 - bench: crates/ivm/benches/gas_calibration.rs — `if let Ok(seed) = std::env::var("IROHA_CONF_GAS_SEED") {`
 
-## IROHA_CONNECT_ACCOUNT_SEED_HEX (example: 1)
-
-- example: crates/iroha_torii_shared/examples/connect_wallet.rs — `let account_seed_hex = std::env::var("IROHA_CONNECT_ACCOUNT_SEED_HEX")`
-
 ## IROHA_CONNECT_SIGNING_KEY_GENERATION (example: 1)
 
 - example: crates/iroha_torii_shared/examples/connect_wallet.rs — `let signing_key_generation: u32 = std::env::var("IROHA_CONNECT_SIGNING_KEY_GENERATION")`
-
-## IROHA_CONNECT_SIGNING_SEED_HEX (example: 1)
-
-- example: crates/iroha_torii_shared/examples/connect_wallet.rs — `std::env::var("IROHA_CONNECT_SIGNING_SEED_HEX")`
 
 ## IROHA_CORE_ISOLATED_UNIT_TEST_CHILD (prod: 1)
 
@@ -1223,9 +1293,10 @@ Total references: **1299** · Unique variables: **354**
 
 - test: crates/iroha_plonk_gadgets/src/p256/tests.rs — `let root = std::env::var_os("IROHA_KAGEMUSHA_TEST_FIXTURE_ROOT").map_or_else(`
 
-## IROHA_LIFECYCLE_TEST_PYTHON (test: 1)
+## IROHA_LIFECYCLE_TEST_PYTHON (test: 2)
 
 - test: integration_tests/tests/lifecycle_trace_activation.rs — `let python = std::env::var_os("IROHA_LIFECYCLE_TEST_PYTHON").ok_or_else(|| {`
+- test: integration_tests/tests/taira_keyed_state_campaign/parliament/witness.rs — `let python = std::env::var_os("IROHA_LIFECYCLE_TEST_PYTHON").ok_or_else(|| {`
 
 ## IROHA_LISTENER_TEST_DIRECTORY (test: 4)
 
@@ -1300,7 +1371,7 @@ Total references: **1299** · Unique variables: **354**
 
 ## IROHA_PORT_LEASE_TEST_ROOT (test: 1)
 
-- test: crates/iroha_test_network/src/fslock_ports/port_lease.rs — `let Some(root) = std::env::var_os("IROHA_PORT_LEASE_TEST_ROOT") else {`
+- test: crates/iroha_test_network/src/fslock_ports/port_lease.rs — `let root = std::env::var_os("IROHA_PORT_LEASE_TEST_ROOT")`
 
 ## IROHA_PRINT_PREPARED_TRANSACTION_SIGNATURE_FIXTURE (test: 1)
 
@@ -1322,6 +1393,10 @@ Total references: **1299** · Unique variables: **354**
 ## IROHA_REALISTIC_30TPS_LOG_LEVEL (test: 1)
 
 - test: integration_tests/tests/sumeragi_localnet_smoke.rs — `std::env::var("IROHA_REALISTIC_30TPS_LOG_LEVEL").unwrap_or_else(|_| "WARN".into());`
+
+## IROHA_REGENERATE_ACCOUNT_QR_VECTORS (test: 1)
+
+- test: crates/iroha_torii_shared/src/qr.rs — `if std::env::var_os("IROHA_REGENERATE_ACCOUNT_QR_VECTORS").is_some() {`
 
 ## IROHA_REGENERATE_LIST_QUERY_VECTORS (test: 1)
 
@@ -1399,6 +1474,10 @@ Total references: **1299** · Unique variables: **354**
 ## IROHA_SM_CLI (test: 1)
 
 - test: crates/iroha_crypto/tests/sm_cli_matrix.rs — `let configured = env::var("IROHA_SM_CLI").ok().map(|value| {`
+
+## IROHA_STARK_REQUIRE_METAL (test: 1)
+
+- test: crates/iroha_execution_stark/src/metal.rs — `std::env::var_os("IROHA_STARK_REQUIRE_METAL").is_none(),`
 
 ## IROHA_STATE_TIMING_ROWS (test: 1)
 
@@ -1500,7 +1579,7 @@ Total references: **1299** · Unique variables: **354**
 
 ## IROHA_TEST_WINDOWS_REFRESH_ROOT (test: 1)
 
-- test: crates/iroha_cli/src/taira_dataspace_deploy_windows_refresh_tests.rs — `let Some(path) = std::env::var_os("IROHA_TEST_WINDOWS_REFRESH_ROOT") else {`
+- test: crates/iroha_cli/src/taira_dataspace_deploy_windows_refresh_tests.rs — `let path = std::env::var_os("IROHA_TEST_WINDOWS_REFRESH_ROOT")`
 
 ## IROHA_TEST_WINDOWS_REFRESH_STEP (test: 1)
 
@@ -1636,6 +1715,18 @@ Total references: **1299** · Unique variables: **354**
 ## KAGEMUSHA_CAPACITY_OUTPUT (prod: 1)
 
 - prod: crates/iroha_kagemusha_proof/src/a_relation/native/receive/original/source_capacity.rs — `let output = std::env::var("KAGEMUSHA_CAPACITY_OUTPUT").unwrap();`
+
+## KAGEMUSHA_COEXIST_BOOTSTRAP (test: 1)
+
+- test: crates/iroha_core_zk/src/kagemusha_wallet_enrollment_v1/tests/generation_coexistence.rs — `let prove = std::env::var_os("KAGEMUSHA_COEXIST_BOOTSTRAP").is_some();`
+
+## KAGEMUSHA_COEXIST_CRASH_CASES (test: 1)
+
+- test: crates/iroha_core_zk/src/kagemusha_wallet_enrollment_v1/tests/generation_coexistence.rs — `let limit: usize = std::env::var("KAGEMUSHA_COEXIST_CRASH_CASES")`
+
+## KAGEMUSHA_COEXIST_CRASH_ONLY (test: 1)
+
+- test: crates/iroha_core_zk/src/kagemusha_wallet_enrollment_v1/tests/generation_coexistence.rs — `let only: Option<usize> = std::env::var("KAGEMUSHA_COEXIST_CRASH_ONLY")`
 
 ## KAGEMUSHA_CORE30_LOAD_ORIGINALS (test: 1)
 
@@ -1833,9 +1924,10 @@ Total references: **1299** · Unique variables: **354**
 
 - test: crates/iroha_core/src/kagemusha_wallet_v1/tests/spartan_registry.rs — `std::path::PathBuf::from(std::env::var_os("KAGEMUSHA_SPARTAN_ACTIVATION_FIXTURE").unwrap());`
 
-## KAGEMUSHA_SPARTAN_DEVICE_ARTIFACTS (test: 4)
+## KAGEMUSHA_SPARTAN_DEVICE_ARTIFACTS (test: 5)
 
 - test: crates/iroha_core/src/kagemusha_wallet_v1/tests/spartan_unload.rs — `std::path::PathBuf::from(std::env::var_os("KAGEMUSHA_SPARTAN_DEVICE_ARTIFACTS").unwrap());`
+- test: crates/iroha_core_zk/src/kagemusha_wallet_enrollment_v1/tests/generation_coexistence.rs — `std::env::var_os("KAGEMUSHA_SPARTAN_DEVICE_ARTIFACTS")`
 - test: crates/iroha_core_zk/src/kagemusha_wallet_enrollment_v1/tests/spartan_e6.rs — `let directory = std::env::var_os("KAGEMUSHA_SPARTAN_DEVICE_ARTIFACTS").map_or_else(`
 - test: crates/iroha_core_zk/tests/kagemusha_suffix_corpus/spartan_transfer.rs — `let directory = std::env::var_os("KAGEMUSHA_SPARTAN_DEVICE_ARTIFACTS")`
 - test: crates/iroha_core_zk/tests/kagemusha_suffix_corpus/spartan_transfer.rs — `let artifacts = std::env::var_os("KAGEMUSHA_SPARTAN_DEVICE_ARTIFACTS")`
@@ -1859,6 +1951,10 @@ Total references: **1299** · Unique variables: **354**
 ## KAGEMUSHA_SPARTAN_UNLOAD_CLAIM (test: 1)
 
 - test: crates/iroha_core/src/kagemusha_wallet_v1/tests/spartan_unload.rs — `let claim = std::fs::read(std::env::var_os("KAGEMUSHA_SPARTAN_UNLOAD_CLAIM").unwrap()).unwrap();`
+
+## KAGEMUSHA_SPARTAN_UNLOAD_CLAIM_DIR (test: 1)
+
+- test: crates/iroha_torii/src/routing/asset_movements/tests.rs — `std::env::var_os("KAGEMUSHA_SPARTAN_UNLOAD_CLAIM_DIR")`
 
 ## KAGEMUSHA_SPARTAN_WORLD_CLAIM (test: 1)
 
@@ -1958,9 +2054,18 @@ Total references: **1299** · Unique variables: **354**
 
 - test: crates/iroha_plonk_gadgets/tests/m3_gates.rs — `let seed = measurement_seed(std::env::var_os("M3_SEED").as_deref())`
 
-## MOCHI_PREVIEW_OUT (test: 3)
+## MAKOTO_KEYED_PEER_BIN (test: 1)
+
+- test: crates/iroha_torii/src/tests/lib_runtime_handlers/makoto_keyed_cut.rs — `let binary = std::env::var_os("MAKOTO_KEYED_PEER_BIN")`
+
+## MOCHI_BENCH_TAR (test: 1)
+
+- test: xtask/src/mochi/gzip.rs — `let source = File::open(env::var_os("MOCHI_BENCH_TAR").expect("set MOCHI_BENCH_TAR"))`
+
+## MOCHI_PREVIEW_OUT (test: 4)
 
 - test: mochi/mochi-ui-egui/src/gui/preview_tests.rs — `let out = PathBuf::from(std::env::var_os("MOCHI_PREVIEW_OUT").expect("MOCHI_PREVIEW_OUT"));`
+- test: mochi/mochi-ui-egui/src/gui/preview_tests.rs — `let Some(out) = std::env::var_os("MOCHI_PREVIEW_OUT").map(PathBuf::from) else {`
 - test: mochi/mochi-ui-egui/src/gui/preview_tests.rs — `let out = PathBuf::from(std::env::var_os("MOCHI_PREVIEW_OUT").expect("MOCHI_PREVIEW_OUT"))`
 - test: mochi/mochi-ui-egui/src/gui/preview_tests.rs — `let out = PathBuf::from(std::env::var_os("MOCHI_PREVIEW_OUT").expect("MOCHI_PREVIEW_OUT"))`
 
@@ -2050,13 +2155,14 @@ Total references: **1299** · Unique variables: **354**
 - test: crates/kotodama_lang/tests/compile_fail_goldens.rs — `include!(concat!(env!("OUT_DIR"), "/kotodama_compile_fail_cases.rs"));`
 - test: crates/kotodama_lang/tests/secret_security_diagnostics.rs — `include!(concat!(env!("OUT_DIR"), "/kotodama_secret_reject_cases.rs"));`
 
-## PATH (prod: 2, test: 5)
+## PATH (prod: 2, test: 6)
 
 - test: crates/iroha_deploy/src/sora_network/path_and_script_tests.rs — `.chain(env::split_paths(&env::var_os("PATH").unwrap_or_default())),`
 - test: crates/iroha_fs/src/build_input_command_tests.rs — `.env("PATH", std::env::var_os("PATH").unwrap())`
 - prod: crates/iroha_kagami/src/bin/iroha_authenticated_tool_controller.rs — `if env::var_os("PATH").as_deref() != Some(OsStr::new("/usr/bin:/bin")) {`
 - test: crates/iroha_release_bundle/src/bin/iroha_release_bundle/policy/cargo_image_tests.rs — `.env("PATH", std::env::var_os("PATH").unwrap())`
 - test: crates/iroha_test_network/src/development_process.rs — `let path = select(tool, std::env::var_os("PATH").as_deref())?;`
+- test: crates/iroha_torii/tests/grouped/protocols.rs — `let path = env::var_os("PATH").unwrap_or_default();`
 - prod: crates/irohad/src/soracloud_runtime.rs — `if let Some(path) = std::env::var_os("PATH") {`
 - test: integration_tests/tests/kotodama_examples.rs — `let path = env::var_os("PATH")?;`
 
@@ -2103,7 +2209,7 @@ Total references: **1299** · Unique variables: **354**
 
 - test: crates/iroha_cli/bins/tests/cli_smoke.rs — `match env::var("PYTHONPATH") {`
 
-## RAYON_NUM_THREADS (test: 7)
+## RAYON_NUM_THREADS (test: 8)
 
 - test: crates/iroha_core_privacy/src/privacy_engines/zk_x509/stark/main_bounded_transform_tests.rs — `std::env::var("RAYON_NUM_THREADS").as_deref(),`
 - test: crates/iroha_kagemusha_proof/tests/common/proof_fixtures/native_load_measurement.rs — `let requested = parse_workers(std::env::var("RAYON_NUM_THREADS").ok().as_deref())`
@@ -2112,6 +2218,7 @@ Total references: **1299** · Unique variables: **354**
 - test: crates/iroha_plonk_gadgets/tests/m3_gates.rs — `std::env::var("RAYON_NUM_THREADS").ok(),`
 - test: crates/iroha_plonk_gadgets/tests/m3_gates/advice_schedule.rs — `let workers: usize = std::env::var("RAYON_NUM_THREADS").unwrap().parse().unwrap();`
 - test: crates/iroha_plonk_gadgets/tests/pow5_fq_lane.rs — `std::env::var("RAYON_NUM_THREADS").unwrap_or_else(|_| "default".to_owned())`
+- test: integration_tests/tests/nexus/atomic_private_settlement_localnet.rs — `component_rayon_env_width_v1(std::env::var("RAYON_NUM_THREADS").ok().as_deref())?;`
 
 ## REBIND_LEAF (test: 1)
 
@@ -2236,6 +2343,22 @@ Total references: **1299** · Unique variables: **354**
 
 - test: crates/iroha_release_bundle/src/bin/iroha_release_bundle/environment.rs — `assert_eq!(std::env::var("SOURCE_DATE_EPOCH").unwrap(), "123456789");`
 
+## STREAM_BENCH_LOG (bench: 1)
+
+- bench: crates/iroha_torii/benches/stream_fanout.rs — `let _log_runtime = std::env::var_os("STREAM_BENCH_LOG").map(|_| {`
+
+## STREAM_BENCH_MODE (bench: 1)
+
+- bench: crates/iroha_torii/benches/stream_fanout.rs — `match std::env::var("STREAM_BENCH_MODE").as_deref() {`
+
+## STREAM_BENCH_SUBSCRIBERS (bench: 1)
+
+- bench: crates/iroha_torii/benches/stream_fanout.rs — `std::env::var("STREAM_BENCH_SUBSCRIBERS").map_or_else(`
+
+## STREAM_BENCH_WEBHOOK_ROUNDS (bench: 1)
+
+- bench: crates/iroha_torii/benches/stream_fanout.rs — `let rounds = std::env::var("STREAM_BENCH_WEBHOOK_ROUNDS")`
+
 ## SUMERAGI_BASELINE_ARTIFACT_DIR (prod: 1)
 
 - prod: crates/build-support/src/bin/sumeragi_baseline_report.rs — `let env = std::env::var("SUMERAGI_BASELINE_ARTIFACT_DIR").map_err(|_| {`
@@ -2247,6 +2370,34 @@ Total references: **1299** · Unique variables: **354**
 ## SUMERAGI_FUZZ_SEEDS (test: 1)
 
 - test: crates/iroha_sumeragi/src/machine/tests/fuzz.rs — `let seeds: u64 = std::env::var("SUMERAGI_FUZZ_SEEDS")`
+
+## SUMERAGI_LEAN_APPLY_TRACE (test: 1)
+
+- test: crates/iroha_core/tests/sumeragi_driver_replay/apply.rs — `if let Some(path) = std::env::var_os("SUMERAGI_LEAN_APPLY_TRACE") {`
+
+## SUMERAGI_LEAN_DA_PAIRS_OUT (prod: 1)
+
+- prod: crates/iroha_sumeragi/src/availability/artifact/acquisition/lean_trace.rs — `if let Some(path) = std::env::var_os("SUMERAGI_LEAN_DA_PAIRS_OUT") {`
+
+## SUMERAGI_LEAN_DA_TRACE_OUT (prod: 1)
+
+- prod: crates/iroha_sumeragi/src/availability/artifact/acquisition/lean_trace.rs — `if let Some(path) = std::env::var_os("SUMERAGI_LEAN_DA_TRACE_OUT") {`
+
+## SUMERAGI_LEAN_DRIVER_TRACE (test: 1)
+
+- test: crates/iroha_core/tests/sumeragi_driver_replay.rs — `if let Some(path) = std::env::var_os("SUMERAGI_LEAN_DRIVER_TRACE") {`
+
+## SUMERAGI_LEAN_JOINED_TRACE (test: 1)
+
+- test: crates/iroha_core/tests/sumeragi_driver_replay/store.rs — `if let Some(path) = std::env::var_os("SUMERAGI_LEAN_JOINED_TRACE") {`
+
+## SUMERAGI_LEAN_STORE_TRACE (test: 1)
+
+- test: crates/iroha_core/tests/sumeragi_driver_replay/store.rs — `if let Some(path) = std::env::var_os("SUMERAGI_LEAN_STORE_TRACE") {`
+
+## SUMERAGI_LEAN_VOTE_TRACE (test: 1)
+
+- test: crates/iroha_core/tests/sumeragi_driver_replay/votes.rs — `if let Some(path) = std::env::var_os("SUMERAGI_LEAN_VOTE_TRACE") {`
 
 ## SUMERAGI_SIM_GAPS (prod: 1)
 
@@ -2261,6 +2412,27 @@ Total references: **1299** · Unique variables: **354**
 - prod: crates/fastpq_prover/src/backend.rs — `env::var_os("SystemRoot").map(PathBuf::from)`
 - test: crates/iroha_process_bridge/src/tests.rs — `if let Some(value) = std::env::var_os("SystemRoot") {`
 - prod: crates/irohad/src/soracloud_runtime.rs — `if let Some(system_root) = std::env::var_os("SystemRoot") {`
+
+## TAIRA_PARLIAMENT_CAMPAIGN_PROFILE (test: 2)
+
+- test: integration_tests/tests/taira_keyed_state_campaign/parliament.rs — `match std::env::var("TAIRA_PARLIAMENT_CAMPAIGN_PROFILE").as_deref() {`
+- test: integration_tests/tests/taira_keyed_state_campaign/parliament/controls.rs — `std::env::var("TAIRA_PARLIAMENT_CAMPAIGN_PROFILE").as_deref() == Ok("t3"),`
+
+## TAIRA_PARLIAMENT_CANDIDATE_PATCHES (test: 1)
+
+- test: integration_tests/tests/taira_keyed_state_campaign/parliament/deployment.rs — `if let Some(patches) = std::env::var_os("TAIRA_PARLIAMENT_CANDIDATE_PATCHES") {`
+
+## TAIRA_PARLIAMENT_SOURCE_COMMIT (test: 1)
+
+- test: integration_tests/tests/taira_keyed_state_campaign/parliament/deployment.rs — `let commit = std::env::var("TAIRA_PARLIAMENT_SOURCE_COMMIT")`
+
+## TAIRA_PARLIAMENT_SOURCE_REPO (test: 1)
+
+- test: integration_tests/tests/taira_keyed_state_campaign/parliament/deployment.rs — `let repo = std::env::var_os("TAIRA_PARLIAMENT_SOURCE_REPO")`
+
+## TAIRA_PARLIAMENT_SPARTAN_PROGRAMS (test: 1)
+
+- test: integration_tests/tests/taira_keyed_state_campaign/parliament/producer.rs — `std::env::var_os("TAIRA_PARLIAMENT_SPARTAN_PROGRAMS")`
 
 ## TAIRA_TESTNET_BEACON_FIXTURE_DIR (test: 1)
 
@@ -2282,6 +2454,11 @@ Total references: **1299** · Unique variables: **354**
 
 - prod: crates/iroha_logger/src/lib.rs — `level: std::env::var("TEST_LOG_LEVEL")`
 
+## TEST_NETWORK_BIN_IROHAD (test: 2)
+
+- test: integration_tests/tests/taira_keyed_state_campaign.rs — `std::env::var_os("TEST_NETWORK_BIN_IROHAD")`
+- test: integration_tests/tests/taira_keyed_state_campaign/parliament/deployment.rs — `let daemon = PathBuf::from(std::env::var_os("TEST_NETWORK_BIN_IROHAD").ok_or_else(|| {`
+
 ## TEST_NETWORK_BIN_SORAFS_CLI (test: 1)
 
 - test: integration_tests/tests/sorafs_publication.rs — `let cli_binary = std::env::var_os("TEST_NETWORK_BIN_SORAFS_CLI")`
@@ -2295,6 +2472,25 @@ Total references: **1299** · Unique variables: **354**
 - prod: crates/iroha_kagami/src/bin/iroha_authenticated_tool_controller.rs — `let temporary = env::var_os("TMPDIR")`
 - prod: crates/iroha_kagami/src/bin/iroha_authenticated_tool_controller.rs — `let temporary = env::var_os("TMPDIR")`
 - test: crates/irohad/src/runtime_provider_broker/server_source_tests.rs — `assert_eq!(std::env::var_os("TMPDIR"), Some(cwd.into_os_string()));`
+
+## TORII_COLLECTION_BATCH (bench: 1)
+
+- bench: crates/iroha_torii/benches/collection_http_pages/measure.rs — `std::env::var_os("TORII_COLLECTION_BATCH").map(|s| {`
+
+## TORII_COLLECTION_WIRE_DIR (bench: 1)
+
+- bench: crates/iroha_torii/benches/collection_http_pages/measure.rs — `if let Some(dir) = std::env::var_os("TORII_COLLECTION_WIRE_DIR") {`
+
+## TORII_HTTP_STACK_MODE (bench: 2)
+
+- bench: crates/iroha_torii/benches/torii_http_stack.rs — `std::env::var("TORII_HTTP_STACK_MODE").as_deref(),`
+- bench: crates/iroha_torii/benches/torii_http_stack.rs — `match std::env::var("TORII_HTTP_STACK_MODE").as_deref() {`
+
+## TORII_HTTP_STACK_PROBES (bench: 3)
+
+- bench: crates/iroha_torii/benches/torii_http_stack.rs — `let Ok(filter) = std::env::var("TORII_HTTP_STACK_PROBES") else {`
+- bench: crates/iroha_torii/benches/torii_http_stack/mcp.rs — `let filter = std::env::var("TORII_HTTP_STACK_PROBES").ok();`
+- bench: crates/iroha_torii/benches/torii_http_stack/mcp.rs — `let filter = std::env::var("TORII_HTTP_STACK_PROBES").unwrap_or_else(|_| "tools/call".into());`
 
 ## TORII_MOCK_HARNESS_METRICS_PATH (tool: 1)
 
@@ -2316,11 +2512,23 @@ Total references: **1299** · Unique variables: **354**
 
 - tool: xtask/src/bin/torii_mock_harness.rs — `sdk: env::var("TORII_MOCK_HARNESS_SDK").unwrap_or_else(|_| "android".to_string()),`
 
+## TORII_PAGING_BENCH_CLOCK (bench: 1)
+
+- bench: crates/iroha_torii/benches/signed_query_paging.rs — `|| match std::env::var("TORII_PAGING_BENCH_CLOCK").as_deref() {`
+
+## TORII_PAGING_BENCH_REPEATS (bench: 1)
+
+- bench: crates/iroha_torii/benches/signed_query_paging.rs — `let repeats = std::env::var("TORII_PAGING_BENCH_REPEATS").map_or(1, |value| {`
+
 ## UPDATE_FIXTURES (test: 3)
 
 - test: crates/iroha_core/tests/pin_registry.rs — `if env::var_os("UPDATE_FIXTURES").is_some() {`
 - test: crates/iroha_core/tests/snapshots.rs — `let update = env::var("UPDATE_FIXTURES")`
 - test: crates/iroha_torii/src/routing/pipeline_preflight_fixture_tests.rs — `if std::env::var_os("UPDATE_FIXTURES").is_some() {`
+
+## UPDATE_ISO_RECORD_FIXTURES (test: 1)
+
+- test: crates/iroha_torii/src/iso20022_bridge/tests/persisted_record_fixtures.rs — `let regenerate = std::env::var("UPDATE_ISO_RECORD_FIXTURES").as_deref() == Ok("1");`
 
 ## USERPROFILE (prod: 1)
 

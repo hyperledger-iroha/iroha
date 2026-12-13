@@ -758,7 +758,7 @@ Release once both `pacs.009` legs reach `ACSC`:
       <pacs:SplmtryData>
         <pacs:Envlp>
           <nor:NoritoBridge xmlns:nor="urn:norito:settlement">
-            <nor:SettlementId>DVP-2025-05-CLS01$sorauﾛ1NｲﾘｳdPBeｼRoｸQ2ﾔgｼQqeｶﾍｽﾁhRW2ｺｿZ9ﾕｦUﾅRX5NJYH53</nor:SettlementId>
+            <nor:SettlementId>DVP-2025-05-CLS01$soraQｹPﾁEﾁGﾁojﾖEzｲnNﾚqYnR5ﾘ1ﾘWVｺ4ヰkｶｲﾙﾎﾁWdｷﾕaﾇﾂZHｿｿｵbﾎaspﾓヰhaﾑdGV6P6E</nor:SettlementId>
             <nor:Atomicity>ALL_OR_NOTHING</nor:Atomicity>
           </nor:NoritoBridge>
         </pacs:Envlp>

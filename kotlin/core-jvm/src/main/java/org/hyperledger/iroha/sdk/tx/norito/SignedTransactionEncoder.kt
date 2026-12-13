@@ -1,28 +1,39 @@
 package org.hyperledger.iroha.sdk.tx.norito
 
+import java.util.Optional
 import org.hyperledger.iroha.sdk.address.AccountIdCodec
-import org.hyperledger.iroha.sdk.address.AccountIdController
-import org.hyperledger.iroha.sdk.address.compactPublicKeyPayload
 import org.hyperledger.iroha.sdk.norito.NoritoAdapters
 import org.hyperledger.iroha.sdk.norito.NoritoDecoder
 import org.hyperledger.iroha.sdk.norito.NoritoEncoder
 import org.hyperledger.iroha.sdk.norito.NoritoHeader
 import org.hyperledger.iroha.sdk.norito.TypeAdapter
 import org.hyperledger.iroha.sdk.norito.WireLayout
+import org.hyperledger.iroha.sdk.tx.AuthorityWitness
 import org.hyperledger.iroha.sdk.tx.MultisigSignature
 import org.hyperledger.iroha.sdk.tx.MultisigSignatures
 import org.hyperledger.iroha.sdk.tx.SignedTransaction
 
+/**
+ * The Norito form of [SignedTransaction]: the record `(signature, payload, multisig_signatures,
+ * authority_witness)` of Rust `transaction::signed::SignedTransaction`
+ * (`specs/account_id_commitment.md` sections 5.2 and 5.4). A multisig bundle entry is
+ * `(member: u16, signature)`; the member's key is carried once, by the witness policy.
+ */
 object SignedTransactionEncoder {
 
     private const val VERSION_BYTE: Byte = 0x01
     private const val SIGNED_SCHEMA = "iroha.transaction.SignedTransaction.v1"
     private val BYTE_VECTOR_ADAPTER: TypeAdapter<ByteArray> = NoritoAdapters.byteVecAdapter()
+    private val U16_ADAPTER: TypeAdapter<Long> = NoritoAdapters.uint(16)
     private val SIGNATURE_ADAPTER: TypeAdapter<ByteArray> = TransactionSignatureAdapter()
-    private val KEY_BYTES = NoritoAdapters.rawByteVecAdapter()
-    private val ALGORITHM = NoritoAdapters.enumTag()
-    private val UINT8 = NoritoAdapters.uint(8)
-    private val UINT16 = NoritoAdapters.uint(16)
+    private val MULTISIG_SIGNATURE_ADAPTER: TypeAdapter<MultisigSignature> =
+        MultisigSignatureNoritoAdapter()
+    private val MULTISIG_SIGNATURE_LIST_ADAPTER: TypeAdapter<List<MultisigSignature>> =
+        NoritoAdapters.sequence(MULTISIG_SIGNATURE_ADAPTER)
+    private val MULTISIG_SIGNATURES_ADAPTER: TypeAdapter<MultisigSignatures> =
+        MultisigSignaturesNoritoAdapter()
+    private val MULTISIG_SIGNATURES_OPTION_ADAPTER: TypeAdapter<Optional<MultisigSignatures>> =
+        NoritoAdapters.option(MULTISIG_SIGNATURES_ADAPTER)
 
     @JvmStatic
     @Throws(NoritoException::class)
@@ -31,6 +42,7 @@ object SignedTransactionEncoder {
     /**
      * Encodes the bare signed transaction in an explicit layout.
      *
+     * The witness must bind the payload's authority, including unsigned policy members.
      * The transaction's payload bytes must already be the exact canonical payload in that
      * layout ([NoritoJavaCodecAdapter] with the same `layout`): the signature covers their hash,
      * and payload bytes of the other layout are refused. [WireLayout.COMPACT] is the current
@@ -67,8 +79,8 @@ object SignedTransactionEncoder {
     fun decode(encoded: ByteArray): SignedTransaction = decode(encoded, WireLayout.COMPACT)
 
     /**
-     * Decodes a bare signed transaction in the layout its owner names. Bytes of the other
-     * layout are refused rather than reinterpreted.
+     * Decodes a bare signed transaction for inspection in the layout its owner names.
+     * The carried witness remains untrusted until [AuthorityWitness.binds] succeeds.
      */
     @JvmStatic
     @Throws(NoritoException::class)
@@ -96,86 +108,38 @@ object SignedTransactionEncoder {
         }
     }
 
-    // The current AccountId embeds the controller. Resolve it from the exact canonical
-    // payload, never from unsigned signer metadata or an independently supplied witness.
-    private fun controller(payload: ByteArray, layout: WireLayout): AccountIdController {
-        val authority = TransactionPayloadAdapter.validateCanonicalPayloadBytes(payload, layout).authority
-        return AccountIdCodec.controllerOf(AccountIdCodec.parse(authority, null))
-    }
-
     private object SignedTransactionAdapter : TypeAdapter<SignedTransaction> {
         override fun encode(encoder: NoritoEncoder, value: SignedTransaction) {
-            val payload = value.encodedPayload()
-            val controller = controller(payload, encoder.layout)
-            val primary = value.signature()
-            val bundle = value.multisigSignatures()
-            require(bundle.isPresent == !controller.isSingle) { "Signature bundle differs from authority class" }
-            encodeSizedField(encoder, SIGNATURE_ADAPTER, primary)
-            encodeSizedRawField(encoder, payload)
-            encodeSizedField(encoder, NoritoAdapters.option(BundleAdapter(controller, primary)), bundle)
-            encodeSizedRawField(encoder, witness(controller, encoder.layout))
+            val payloadBytes = value.encodedPayload()
+            val payload = TransactionPayloadAdapter.validateCanonicalPayloadBytes(payloadBytes, encoder.layout)
+            val witness = value.authorityWitness()
+            require(witness.binds(AccountIdCodec.parse(payload.authority, null))) {
+                "Authority witness does not bind the transaction authority"
+            }
+            encodeSizedField(encoder, SIGNATURE_ADAPTER, value.signature())
+            encodeSizedRawField(encoder, payloadBytes)
+            encodeSizedField(encoder, MULTISIG_SIGNATURES_OPTION_ADAPTER, value.multisigSignatures())
+            encodeSizedField(encoder, AuthorityWitnessCodec.ADAPTER, witness)
         }
 
         override fun decode(decoder: NoritoDecoder): SignedTransaction {
             val signature = decodeSizedField(decoder, SIGNATURE_ADAPTER, "signature")
-            val payload = decodeSizedRawField(decoder, "payload")
-            val bundle = decodeSizedRawField(decoder, "multisig_signatures")
-            val carried = decodeSizedRawField(decoder, "authority_witness")
-            val controller = controller(payload, decoder.layout)
-            // Equality checks the whole framed policy, including unused members, without
-            // interpreting a key or allocating a member list from untrusted witness bytes.
-            require(carried.contentEquals(witness(controller, decoder.layout))) {
-                "Authority witness differs from the signed payload"
-            }
-            val child = NoritoDecoder(bundle, decoder.flags)
-            val signatures = NoritoAdapters.option(BundleAdapter(controller, signature)).decode(child)
-            require(child.remaining() == 0 && signatures.isPresent == !controller.isSingle) {
-                "Signature bundle differs from authority class"
-            }
-            val key = if (controller.isSingle) controller.publicKeyPayload().dropTag() else ByteArray(0)
+            val payloadBytes = decodeSizedRawField(decoder, "payload")
+            val multisigSignatures = decodeSizedField(
+                decoder,
+                MULTISIG_SIGNATURES_OPTION_ADAPTER,
+                "multisig_signatures",
+            )
+            val authorityWitness = decodeSizedField(decoder, AuthorityWitnessCodec.ADAPTER, "authority_witness")
+            TransactionPayloadAdapter.validateCanonicalPayloadBytes(payloadBytes, decoder.layout)
             return SignedTransaction.builder()
-                .setEncodedPayload(payload)
+                .setEncodedPayload(payloadBytes)
                 .setSignature(signature)
-                .setPublicKey(key)
+                .setAuthorityWitness(authorityWitness)
                 .setSchemaName(SIGNED_SCHEMA)
-                .setMultisigSignatures(signatures.orElse(null))
+                .setMultisigSignatures(multisigSignatures.orElse(null))
                 .build()
         }
-    }
-
-    private fun ByteArray.dropTag(): ByteArray = copyOfRange(1, size)
-
-    // AuthorityWitness uses a fieldless Algorithm enum and raw Vec<u8>. Neither the
-    // account's compact one-byte tag nor the signature's ConstVec layout belongs here.
-    private fun encodeWitnessKey(encoder: NoritoEncoder, compact: ByteArray) {
-        encodeSizedField(encoder, ALGORITHM, compact[0].toLong() and 0xFF)
-        encodeSizedField(encoder, KEY_BYTES, compact.dropTag())
-    }
-
-    private fun witness(controller: AccountIdController, layout: WireLayout): ByteArray {
-        val encoder = NoritoEncoder(layout)
-        if (controller.isSingle) {
-            encoder.writeEnumTag(0)
-            encodeWitnessKey(encoder, controller.publicKeyPayload())
-        } else {
-            encoder.writeEnumTag(1)
-            val policy = requireNotNull(controller.multisigPolicy)
-            require(policy.members.size in 1..65535) { "Invalid authority policy size" }
-            val body = encoder.childEncoder()
-            encodeSizedField(body, UINT8, policy.version.toLong())
-            encodeSizedField(body, UINT16, policy.threshold.toLong())
-            val sequence = body.childEncoder()
-            sequence.writeCount(policy.members.size.toLong())
-            for (member in policy.members) {
-                val entry = sequence.childEncoder()
-                encodeWitnessKey(entry, compactPublicKeyPayload(member.curveId, member.publicKey))
-                encodeSizedField(entry, UINT16, member.weight.toLong())
-                encodeSizedRawField(sequence, entry.toByteArray())
-            }
-            encodeSizedRawField(body, sequence.toByteArray())
-            encodeSizedRawField(encoder, body.toByteArray())
-        }
-        return encoder.toByteArray()
     }
 
     private fun <T> encodeSizedField(encoder: NoritoEncoder, adapter: TypeAdapter<T>, value: T) {
@@ -206,72 +170,31 @@ object SignedTransactionEncoder {
         }
     }
 
-    // Signing inputs identify keys. Only their strictly increasing u16 positions in
-    // the complete, canonical witness policy are carried in the signature bundle.
-    private class BundleAdapter(
-        controller: AccountIdController,
-        private val primary: ByteArray,
-    ) : TypeAdapter<MultisigSignatures> {
-        private val members = controller.multisigPolicy?.members.orEmpty()
-
-        private fun requireCanonical(entries: List<MultisigSignature>) {
-            require(entries.isNotEmpty() && entries.size <= members.size) { "Invalid multisig signature count" }
-            require(entries.first().signature().contentEquals(primary)) {
-                "Primary signature must equal the first policy member signature in the bundle"
-            }
+    private class MultisigSignatureNoritoAdapter : TypeAdapter<MultisigSignature> {
+        override fun encode(encoder: NoritoEncoder, value: MultisigSignature) {
+            encodeSizedField(encoder, U16_ADAPTER, value.member.toLong())
+            encodeSizedField(encoder, BYTE_VECTOR_ADAPTER, value.signature())
         }
 
+        override fun decode(decoder: NoritoDecoder): MultisigSignature {
+            val member = decodeSizedField(decoder, U16_ADAPTER, "multisig.member")
+            val signature = decodeSizedField(decoder, BYTE_VECTOR_ADAPTER, "multisig.signature")
+            return MultisigSignature(member.toInt(), signature)
+        }
+    }
+
+    private class MultisigSignaturesNoritoAdapter : TypeAdapter<MultisigSignatures> {
         override fun encode(encoder: NoritoEncoder, value: MultisigSignatures) {
-            val entries = value.signatures
-            requireCanonical(entries)
-            val sequence = encoder.childEncoder()
-            sequence.writeCount(entries.size.toLong())
-            var next = 0
-            for (signature in entries) {
-                val publicKey = signature.publicKey()
-                while (next < members.size &&
-                    (members[next].curveId != signature.curveId || !members[next].publicKey.contentEquals(publicKey))
-                ) next++
-                require(next < members.size) { "Multisig signer missing, repeated or out of policy order" }
-                val entry = sequence.childEncoder()
-                encodeSizedField(entry, UINT16, next.toLong())
-                encodeSizedField(entry, BYTE_VECTOR_ADAPTER, signature.signature())
-                encodeSizedRawField(sequence, entry.toByteArray())
-                next++
-            }
-            encodeSizedRawField(encoder, sequence.toByteArray())
+            encodeSizedField(encoder, MULTISIG_SIGNATURE_LIST_ADAPTER, value.signatures)
         }
 
         override fun decode(decoder: NoritoDecoder): MultisigSignatures {
-            val sequence = NoritoDecoder(decodeSizedRawField(decoder, "multisig.signatures"), decoder.flags)
-            val count = sequence.readCount()
-            require(count in 1L..members.size.toLong() && count <= sequence.remaining().toLong()) {
-                "Invalid multisig signature count"
-            }
-            var previous = -1
-            val entries = List(count.toInt()) {
-                val entry = NoritoDecoder(decodeSizedRawField(sequence, "multisig.entry"), sequence.flags)
-                val index = decodeSizedField(entry, UINT16, "multisig.member").toInt()
-                require(index in (previous + 1) until members.size) { "Invalid multisig member index" }
-                previous = index
-                val signature = decodeSizedField(entry, BYTE_VECTOR_ADAPTER, "multisig.signature")
-                require(entry.remaining() == 0) { "Trailing bytes after multisig entry" }
-                val member = members[index]
-                MultisigSignature.fromCurveId(member.curveId, member.publicKey, signature)
-            }
-            require(sequence.remaining() == 0) { "Trailing bytes after multisig signatures" }
-            requireCanonical(entries)
-            return MultisigSignatures.of(entries)
+            return MultisigSignatures.of(decodeSizedField(decoder, MULTISIG_SIGNATURE_LIST_ADAPTER, "multisig.signatures"))
         }
     }
 
     private fun <T> decodeSizedField(decoder: NoritoDecoder, adapter: TypeAdapter<T>, fieldName: String): T {
-        val payload = decodeSizedRawField(decoder, fieldName)
-        val child = NoritoDecoder(payload, decoder.flags)
-        if (adapter === BYTE_VECTOR_ADAPTER) {
-            val count = NoritoDecoder(payload, decoder.flags).readCount()
-            require(count <= payload.size.toLong()) { "Signature count exceeds encoded bounds" }
-        }
+        val child = NoritoDecoder(decodeSizedRawField(decoder, fieldName), decoder.flags)
         val value = adapter.decode(child)
         require(child.remaining() == 0) { "Trailing bytes after $fieldName payload" }
         return value

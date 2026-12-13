@@ -290,22 +290,17 @@ fn ensure_private_instruction(
         // bootstrap initializes its own alias registry, never a foreign dataspace or parent registry.
         return Ok(());
     }
-    let multisig = match crate::runtime::ironwood::admission::multisig_instruction(
+    // One observer covers the parse and its classification (B15): a local refusal inside a
+    // nested tolerant envelope defers instead of skipping the proposal's private-root review.
+    let multisig = match crate::tx::multisig_instruction_attempt(
         instruction,
         state.world.runtime_selection.get(),
     ) {
         Ok(multisig) => Some(multisig),
-        Err(error) => {
-            match crate::smartcontracts::isi::multisig::multisig_instruction_decode_attempt(
-                error,
-                |_| (),
-            ) {
-                crate::execution_attempt::ExecutionAttemptError::Deferred(reason) => {
-                    return Err(state.defer_execution(reason));
-                }
-                crate::execution_attempt::ExecutionAttemptError::Rejected(()) => None,
-            }
+        Err(crate::execution_attempt::ExecutionAttemptError::Deferred(reason)) => {
+            return Err(state.defer_execution(reason));
         }
+        Err(crate::execution_attempt::ExecutionAttemptError::Rejected(_)) => None,
     };
     if let Some(multisig) = multisig {
         match multisig {

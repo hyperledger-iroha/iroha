@@ -1,6 +1,6 @@
 {
   "note": "Baseline definitions of the live-upgrade foundation (specs/live_runtime_upgrades.md §3.1). Frozen once a running network installs them; regenerate only before that with `cargo test -p iroha_core --lib regenerate_runtime_baseline_catalog -- --ignored`.",
-  "selection": "56c2328657d63a48e18c7d1bac5ae8f2406e6e71249a630ece7b504d0f9cd491",
+  "selection": "618f1b7dcad1fbf48eee407dc45b958bb1735f25df7cfe63571d51ce74bda7cf",
   "definitions": [
     {"kind": "Interface", "name": "consensus::DisableConsensusKey", "id": "02b17a32ea043d02049ad37083f06c4fdd419fc32dceb82dcf964224259e99f1"},
     {"kind": "Interface", "name": "consensus::RegisterConsensusKey", "id": "11a24316a3e10f5ece346b988bb3e9b4ab5c159131d588739537a870cc48dc67"},
@@ -412,13 +412,14 @@
     {"kind": "Interface", "name": "soracloud::WithdrawSoracloudInrouHost", "id": "d6bdfd232a41c66785d50cbb012992dd817811aa1e7443db1eb7bd861d4161df"},
     {"kind": "Interface", "name": "zk::CancelConfidentialPolicyTransition", "id": "a8b106f0edb0aae7d9d7d614215303d5ebf3ed1f0c5361ffc9dc85de9c3ae11b"},
     {"kind": "Interface", "name": "zk::ScheduleConfidentialPolicyTransition", "id": "ee69e1cb6a10c9077a21cbbf4b3469660ca321fefd35ebf9b6a35dd238f21b07"},
-    {"kind": "Implementation", "name": "iroha.baseline", "id": "5587bdd3551853f2939ab29867d92750c117ce001292fd4fb604ddd62e0088e1"},
+    {"kind": "Implementation", "name": "iroha.baseline", "id": "0626be0b2c5b186b2a58d7ec114efb88c4882fa00659a0b7d472ca31fc633e37"},
     {"kind": "Storage", "name": "triggers.by_call", "id": "86b98387a804d036664a9699bfcfa65727592224adfd898b7a1082a9423ed91f"},
     {"kind": "Storage", "name": "triggers.contracts", "id": "c8fa1c8b680f852449c792891fc1646e582baae76eeaaf38d08e29a8394ec5d1"},
     {"kind": "Storage", "name": "triggers.data", "id": "d9fc4d88f2c36a9036905b14193323d3950f84dc7d75646f814a62d54f271c81"},
     {"kind": "Storage", "name": "triggers.pipeline", "id": "d2814ae0f908e0d40c6145a8b1d72006dafe09a7bfdc30750744887c5d59f77d"},
     {"kind": "Storage", "name": "triggers.time", "id": "215ec94b6e84b0e6d048e21d3b31bfbb24460786419e8cbf1022d7165ad6a13f"},
     {"kind": "Storage", "name": "world.account_aliases", "id": "4cf2e8d3272d777d78bad9afee06cc9d272cda8abc7ec93d465872524b4afa31"},
+    {"kind": "Storage", "name": "world.account_controllers", "id": "2fa0421a6cf09f83fdda400455614d4bb8507a0f90a8b7cae9dd29e095ea2a45"},
     {"kind": "Storage", "name": "world.account_permissions", "id": "9c438366be3131c20eb767583c95e8d4816ded6d8b9ab5abba29e202b629952d"},
     {"kind": "Storage", "name": "world.account_recovery_policies", "id": "417ec54881f1c5e91a45136ade613dcb1a0eca982fd779c6120344b4ae1c294b"},
     {"kind": "Storage", "name": "world.account_recovery_requests", "id": "1b686815526388e1d7d8742582a53b757b4e8600b5a60836ded0d86bec4fc381"},
@@ -769,7 +770,7 @@
     {"kind": "Permission", "name": "CanUseContractPermission", "id": "38ef307f0a7af614b74f1cb0ca1e2327de6c5103e8f778f9e9896911fbdc7843"},
     {"kind": "Permission", "name": "CanVoteOracleChangeStage", "id": "458bac5b11856f8bdf236248078f1c0a6c23355c8ac666a68e5f50582cb59c07"},
     {"kind": "Parameter", "name": "iroha.parameters.v1", "id": "5799e910327dea79fc74719e5a193d4aa5ca223ccbe534fb149c0a730d789fbf"},
-    {"kind": "HostProfile", "name": "abi.v1", "id": "d50c38a8d0d0a229f54a43f9f7568fd45561774cb58f40668eb703ae79611b99"},
+    {"kind": "HostProfile", "name": "abi.v1", "id": "2bbf19c2da8be6ff3ccc8ef7a275dc35b5be40684abd5efa03f5fee5e693ad05"},
     {"kind": "ServicesProfile", "name": "services", "id": "df9320c3d3c3f67939cda3b4789c9714121daa8d8c7e1950ba8d098d4d1c5d63"},
     {"kind": "CommitmentProfile", "name": "iroha.world.lthash16.v1", "id": "e72462a84469a7f415d7bfe309709e33b0db46a511470b81168c1e80c2a729af"},
     {"kind": "Kernel", "name": "iroha.kernel.v1", "id": "8fc5a2ff9a64b1c8f29b3edaa819d38bcb875509960bf101895958ef9776108b"}

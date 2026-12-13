@@ -603,6 +603,110 @@ def test_android_cli_requires_pins_and_preserves_tool_report_alias(tmp_path):
     assert pin["tool"].read_bytes() == original and not pin["output"].exists()
 
 
+WALLET = SDK + "offline/wallet/"
+# The account-key wallet methods (series step 3): owner, method, compiled descriptor.
+ACCOUNT_KEY_METHODS = (
+    ("KagemushaWalletNativeV1", "openBeginWithAccountKey",
+     "(J[B[B[B[B[B)L" + WALLET + "KagemushaWalletCallV1;"),
+    ("KagemushaWalletNativeV1", "openFinishWithAccountKey",
+     "(J[B[B)L" + WALLET + "KagemushaWalletCallV1;"),
+    ("KagemushaWalletNativeV1", "enrollmentWithAccountKey",
+     "(JI[B[B[B[B[[B)L" + WALLET + "KagemushaWalletCallV1;"),
+    ("NativeSpartanBridge", "beginAccountWithAccountKey",
+     "(J[B[B[B[B[B)L" + WALLET + "KagemushaSpartanReplyV1;"),
+    ("NativeSpartanBridge", "authorizeAccountWithAccountKey",
+     "(J[B[B)L" + WALLET + "KagemushaSpartanReplyV1;"),
+)
+
+
+def account_key_operations(descriptors=None):
+    descriptors = descriptors or {}
+    operations = []
+    for owner in ("KagemushaWalletNativeV1", "NativeSpartanBridge"):
+        methods = [native(method, descriptors.get(method, descriptor))
+                   for declared_owner, method, descriptor in ACCOUNT_KEY_METHODS if declared_owner == owner]
+        operations += GUARD.native_operations(JVM.parse_class(class_bytes(WALLET + owner, methods)))
+    return operations
+
+
+def test_account_key_wallet_methods_are_expected_only_under_their_long_names():
+    long_names = sorted(symbol for symbol in GUARD.ARTIFACT.KAGEMUSHA_WALLET_JNI_EXPORTS if "__" in symbol)
+    assert len(long_names) == 5
+    assert GUARD.LONG_NAME_JNI_METHODS == {symbol.split("__", 1)[0] for symbol in long_names} | {
+        GUARD.COMMITTED_TRANSACTION_QUERY_JNI_EXPORT.split("__", 1)[0]}
+    operations = account_key_operations()
+    assert sorted(operation["symbol"] for operation in operations) == long_names
+    GUARD.validate_exports(operations, long_names)
+    # The short names are no longer exports: a library that offers them is refused.
+    with pytest.raises(GUARD.AuditError, match="missing JNI exports"):
+        GUARD.validate_exports(operations, sorted(symbol.split("__", 1)[0] for symbol in long_names))
+    # Any other method keeps its short name.
+    plain = GUARD.native_operations(JVM.parse_class(class_bytes(WALLET + "KagemushaWalletNativeV1", [native("revision", "()I")])))
+    assert [operation["symbol"] for operation in plain] == [
+        "Java_org_hyperledger_iroha_sdk_offline_wallet_KagemushaWalletNativeV1_revision"]
+
+
+def test_committed_transaction_query_is_expected_only_under_its_long_name():
+    """The step 2 query whose arguments changed is exported only under its JNI long name."""
+    owner = SDK + "client/CommittedTransactionInclusionBridge"
+    descriptor = "([B[B[BJ[B[B[B)[B"
+    operations = GUARD.native_operations(JVM.parse_class(class_bytes(
+        owner, [native("nativeFinalizeCommittedTransactionQueryWithAuthorityKey", descriptor)])))
+    assert [operation["symbol"] for operation in operations] == [GUARD.COMMITTED_TRANSACTION_QUERY_JNI_EXPORT]
+    GUARD.validate_exports(operations, [GUARD.COMMITTED_TRANSACTION_QUERY_JNI_EXPORT])
+    with pytest.raises(GUARD.AuditError, match="missing JNI exports.*unowned JNI exports"):
+        GUARD.validate_exports(operations, [GUARD.COMMITTED_TRANSACTION_QUERY_JNI_EXPORT.split("__", 1)[0]])
+    # Another parameter list derives another long name, which the bridge does not export.
+    stale = GUARD.native_operations(JVM.parse_class(class_bytes(
+        owner, [native("nativeFinalizeCommittedTransactionQueryWithAuthorityKey", "([B[B[BJ[B[B)[B")])))
+    with pytest.raises(GUARD.AuditError, match="missing JNI exports.*unowned JNI exports"):
+        GUARD.validate_exports(stale, [GUARD.COMMITTED_TRANSACTION_QUERY_JNI_EXPORT])
+
+
+@pytest.mark.parametrize(("method", "descriptor"), (
+    ("openFinishWithAccountKey", "(J[B)L" + WALLET + "KagemushaWalletCallV1;"),
+    ("openFinishWithAccountKey", "(J[B[B[B)L" + WALLET + "KagemushaWalletCallV1;"),
+    ("openBeginWithAccountKey", "(J[B[B[B[B)L" + WALLET + "KagemushaWalletCallV1;"),
+    ("enrollmentWithAccountKey", "(JI[B[B[B[[B)L" + WALLET + "KagemushaWalletCallV1;"),
+    ("enrollmentWithAccountKey", "(JJ[B[B[B[B[[B)L" + WALLET + "KagemushaWalletCallV1;"),
+    ("beginAccountWithAccountKey", "(J[B[B[B[B)L" + WALLET + "KagemushaSpartanReplyV1;"),
+    ("authorizeAccountWithAccountKey", "(J[B)L" + WALLET + "KagemushaSpartanReplyV1;"),
+    ("authorizeAccountWithAccountKey", "(J[B[[B)L" + WALLET + "KagemushaSpartanReplyV1;"),
+))
+def test_account_key_declaration_with_other_parameters_does_not_link(method, descriptor):
+    """The same method name with another parameter list is a signature mismatch, not a link."""
+    long_names = sorted(symbol for symbol in GUARD.ARTIFACT.KAGEMUSHA_WALLET_JNI_EXPORTS if "__" in symbol)
+    with pytest.raises(GUARD.AuditError, match="missing JNI exports.*unowned JNI exports"):
+        GUARD.validate_exports(account_key_operations({method: descriptor}), long_names)
+
+
+def test_account_key_long_names_match_javac_headers(tmp_path):
+    """javac -h is the independent oracle for each long name (overloads make it print them)."""
+    javac = usable_javac()
+    if javac is None:
+        pytest.skip("JDK compiler is required for the independent JNI header oracle")
+    java_types = {"J": "long", "I": "int", "[B": "byte[]", "[[B": "byte[][]"}
+    for owner in ("KagemushaWalletNativeV1", "NativeSpartanBridge"):
+        lines = []
+        for declared_owner, method, descriptor in ACCOUNT_KEY_METHODS:
+            if declared_owner != owner:
+                continue
+            parameters, _ = JVM.method_descriptor(descriptor)
+            arguments = ", ".join(f"{java_types[kind]} a{index}" for index, kind in enumerate(parameters))
+            lines.append(f"  public static native Object {method}({arguments});")
+            lines.append(f"  public static native Object {method}();")
+        source = tmp_path / "org/hyperledger/iroha/sdk/offline/wallet" / (owner + ".java")
+        source.parent.mkdir(parents=True, exist_ok=True)
+        source.write_text("package org.hyperledger.iroha.sdk.offline.wallet;\npublic final class "
+                          + owner + " {\n" + "\n".join(lines) + "\n}\n", encoding="utf-8")
+    subprocess.run([javac, "--release", "8", "-h", str(tmp_path / "h"), "-d", str(tmp_path / "c"),
+                    *map(str, sorted(tmp_path.glob("org/**/*.java")))],
+                   check=True, capture_output=True, timeout=60)
+    headers = "\n".join(path.read_text() for path in (tmp_path / "h").glob("*.h"))
+    for operation in account_key_operations():
+        assert "JNIEXPORT jobject JNICALL " + operation["symbol"] + "\n" in headers
+
+
 @pytest.mark.parametrize("mutation", ("missing", "return_type", "instance", "managed", "curve_switch", "bypass", "retired_config"))
 def test_complete_account_native_admission_is_required(mutation):
     declarations = release_methods()

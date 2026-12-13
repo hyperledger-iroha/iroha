@@ -2,13 +2,13 @@
 
 use super::*;
 use iroha_allocation::AllocationReservation;
-use iroha_data_model::{account::AccountController, sumeragi_amx::AmxTransferLegV1};
+use iroha_data_model::sumeragi_amx::AmxTransferLegV1;
 use std::cell::RefCell;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Sample {
     pub(crate) source: (usize, usize),
-    pub(crate) keys: (usize, usize),
+    pub(crate) accounts: (usize, usize),
     pub(crate) retained_bytes: usize,
 }
 #[derive(Default)]
@@ -27,16 +27,14 @@ struct State {
 }
 thread_local! { static PROBE: RefCell<State> = RefCell::new(State::default()); }
 
-fn keys(leg: &AmxTransferLegV1) -> (usize, usize) {
-    fn first(account: &AccountId) -> usize {
-        match account.controller() {
-            AccountController::Single(key) => key.to_bytes().1.as_ptr() as usize,
-            AccountController::Multisig(policy) => {
-                policy.members()[0].public_key().to_bytes().1.as_ptr() as usize
-            }
-        }
-    }
-    (first(leg.source.account()), first(&leg.destination))
+/// The addresses of the leg's two accounts. An account ID is 50 inline bytes of
+/// the retained leg, so a retry that borrows the original leg reports the same
+/// addresses.
+fn accounts(leg: &AmxTransferLegV1) -> (usize, usize) {
+    (
+        std::ptr::from_ref(leg.source.account()).addr(),
+        std::ptr::from_ref(&leg.destination).addr(),
+    )
 }
 pub(super) fn decoded(
     bytes: &[u8],
@@ -53,7 +51,7 @@ pub(super) fn decoded(
         if probe.first.is_none() {
             probe.first = Some(Sample {
                 source: (bytes.as_ptr() as usize, bytes.len()),
-                keys: keys(leg),
+                accounts: accounts(leg),
                 retained_bytes: retained,
             });
         }
@@ -79,9 +77,9 @@ pub(super) fn borrowed(leg: &AmxTransferLegV1) {
             probe.borrowed += 1;
             if probe.completions == 1 {
                 assert_eq!(
-                    keys(leg),
-                    probe.first.unwrap().keys,
-                    "retry borrows the exact original physical compact-key backing"
+                    accounts(leg),
+                    probe.first.unwrap().accounts,
+                    "retry borrows the exact original retained leg"
                 );
             }
         }

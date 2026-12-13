@@ -33,6 +33,7 @@ use std::{
 // These are source failures only; no synthetic success or consensus branch is added.
 #[derive(Clone, Copy, Debug)]
 enum ApprovalFailure {
+    GenesisEncoding,
     Capacity,
     CutChanged,
     Unclassified,
@@ -47,6 +48,14 @@ enum ApprovalFailure {
 impl ApprovalFailure {
     fn report(self, approval: &AmxDebitApprovalV1, relay: &AccountId, height: u64) -> eyre::Report {
         match self {
+            Self::GenesisEncoding => {
+                iroha_data_model::sumeragi_finality::FinalityReadError::Genesis(
+                    iroha_data_model::sumeragi_finality::GenesisReadError::MessageUnencoded(
+                        iroha_data_model::transaction::signed::EncodeRefusal::EncodeWork,
+                    ),
+                )
+                .into()
+            }
             Self::Capacity => iroha_torii_shared::amx_approval_read::AmxApprovalReadFailureV1::new(
                 approval,
                 relay,
@@ -122,7 +131,7 @@ impl ApprovalFailure {
     }
     fn code(self) -> WorkflowErrorCode {
         match self {
-            Self::Capacity => WorkflowErrorCode::LocalResourceUnavailable,
+            Self::Capacity | Self::GenesisEncoding => WorkflowErrorCode::LocalResourceUnavailable,
             Self::CutChanged | Self::Unclassified => WorkflowErrorCode::EvidenceUnavailable,
             Self::Permission | Self::Signing => WorkflowErrorCode::AuthorizationDenied,
             Self::Proof | Self::FinalityProof => WorkflowErrorCode::ProofInvalid,
@@ -646,6 +655,7 @@ fn restart_ledger(original: &RelayLedger, trust: &SumeragiFinalityVerifier) -> A
 async fn approval_gate_failures_preserve_exact_reservations_across_file_restart() {
     use iroha::workflow::{TransactionStateV1, WorkflowJournalV1, WorkflowStage, WorkflowStorage};
     for cause in [
+        ApprovalFailure::GenesisEncoding,
         ApprovalFailure::Capacity,
         ApprovalFailure::CutChanged,
         ApprovalFailure::Unclassified,
@@ -764,6 +774,111 @@ async fn approval_gate_failures_preserve_exact_reservations_across_file_restart(
     }
 }
 
+#[tokio::test]
+async fn genesis_refusal_preserves_the_last_amx_dispatch_across_restart() {
+    use iroha::workflow::{
+        TransactionStateV1, WorkflowJournalV1, WorkflowStorage,
+        contract::MAX_DISPATCHES_PER_IDENTITY_V1,
+    };
+    let (original, custody, _, source) = fixture();
+    let trust = original.original.clone();
+    *source.failure.lock().unwrap() = ApprovalFailure::GenesisEncoding;
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("last-dispatch");
+    let plan = WorkflowPlanV1 {
+        kind: WorkflowKindV1::AmxRelay,
+        instance: "last-dispatch".into(),
+        driver: super::super::driver_identity(),
+        request_context_digest: [72; 32],
+        steps: vec![StepDescriptorV1::transaction("relay", [72; 32])],
+    };
+    let driver = Driver(norito::encode_canonical(custody.signed.payload()).unwrap());
+    let signed = custody.signed.encode_wire_v1().unwrap();
+    let bound = MAX_DISPATCHES_PER_IDENTITY_V1;
+    assert_eq!(bound, 8);
+    let mut previous = None;
+    // Signing consumes the first approval. Each subsequent run reopens both
+    // stores and observes exact absence of the same ambiguous carrier.
+    for turn in 0..=bound + 2 {
+        let ledger = restart_ledger(&original, &trust);
+        source.available.store(turn != bound, Ordering::Relaxed);
+        let storage = Arc::new(FileWorkflowStorage::open_or_create(&path).unwrap());
+        let engine = WorkflowEngine::new(
+            storage.clone(),
+            Arc::new(RelayAccount {
+                account: custody.clone(),
+                ledger: ledger.clone(),
+            }),
+            ledger,
+            Arc::new(Clock::default()),
+        );
+        let handle = engine.workflow(plan.clone()).unwrap();
+        let options = WorkflowRunOptions {
+            observation_timeout: Duration::from_millis(1),
+            poll_interval: Duration::from_millis(1),
+            retransmit_identical_bytes: turn > 1,
+            retry_rejected_step: false,
+        };
+        let reads = source.approval_heights.lock().unwrap().len();
+        let failure = handle.run(&driver, &options).await.unwrap_err();
+        assert_eq!(
+            failure.code,
+            if turn == 0 {
+                WorkflowErrorCode::LocalResourceUnavailable
+            } else {
+                WorkflowErrorCode::SubmissionOutcomeUnknown
+            },
+            "turn {turn}: {failure:?}"
+        );
+        let record = storage.load(&handle.id()).unwrap().unwrap();
+        let journal = WorkflowJournalV1::decode_record(&record).unwrap();
+        let operation = journal.steps[0].transaction.as_ref().unwrap();
+        assert_eq!(operation.attempts.len(), 1);
+        assert_eq!(operation.signed_transaction.as_ref(), Some(&signed));
+        assert_eq!(operation.current_identity(), Some(custody.identity()));
+        assert_eq!(
+            operation.state,
+            if turn == 0 {
+                TransactionStateV1::Signed
+            } else {
+                TransactionStateV1::OutcomeUnknown
+            }
+        );
+        if turn == bound {
+            assert!(
+                failure
+                    .detail
+                    .contains("retransmission was not sent because a local preflight"),
+                "{failure:?}"
+            );
+            assert_eq!(source.approval_heights.lock().unwrap().len(), reads + 1);
+            assert_eq!(
+                Some(operation),
+                previous.as_ref(),
+                "a local refusal changed the seventh uncertain dispatch"
+            );
+        }
+        let expected = if turn < bound {
+            turn
+        } else if turn == bound {
+            bound - 1
+        } else {
+            bound
+        };
+        assert_eq!(operation.attempts[0].dispatch_ordinal, expected);
+        assert_eq!(operation.attempts[0].possible_admissions, expected);
+        assert_eq!(custody.signs.load(Ordering::Relaxed), 1);
+        assert_eq!(custody.sends.load(Ordering::Relaxed), usize::from(expected));
+        if turn == bound + 2 {
+            assert!(
+                failure.bounds.is_some(),
+                "a ninth dispatch must remain impossible"
+            );
+        }
+        previous = Some(operation.clone());
+    }
+}
+
 #[test]
 fn original_finality_errors_keep_completed_invalid_and_resource_categories() {
     use iroha_data_model::sumeragi_finality::{FinalityError, FinalityReadError, GenesisReadError};
@@ -809,6 +924,43 @@ fn original_finality_errors_keep_completed_invalid_and_resource_categories() {
             approval_evidence_failure(refusal.into()).code,
             WorkflowErrorCode::LocalResourceUnavailable,
             "an unfinished local allocation is not an invalid proof"
+        );
+    }
+    // Every irohad build has every crypto backend, so no test reaches this from real bytes;
+    // the projection is checked on the reader's typed error.
+    for operation in [
+        iroha_crypto::CryptoOperation::ParsePublicKey,
+        iroha_crypto::CryptoOperation::VerifySignature,
+    ] {
+        let unavailable =
+            FinalityReadError::Genesis(GenesisReadError::CryptoImplementationUnavailable(
+                iroha_crypto::UnsupportedImplementation {
+                    algorithm: iroha_crypto::Algorithm::Gost3410_2012_256ParamSetA,
+                    operation,
+                },
+            ));
+        assert_eq!(
+            approval_evidence_failure(unavailable.into()).code,
+            WorkflowErrorCode::LocalResourceUnavailable,
+            "a missing local implementation is not an invalid genesis"
+        );
+    }
+    let completed = FinalityReadError::Genesis(GenesisReadError::MessageUnencoded(
+        iroha_data_model::transaction::signed::EncodeRefusal::NoCanonicalEncoding,
+    ));
+    assert_eq!(
+        approval_evidence_failure(completed.into()).code,
+        WorkflowErrorCode::ProofInvalid
+    );
+    for refusal in [
+        iroha_data_model::transaction::signed::EncodeRefusal::Allocation,
+        iroha_data_model::transaction::signed::EncodeRefusal::EncodeWork,
+    ] {
+        let unencoded = FinalityReadError::Genesis(GenesisReadError::MessageUnencoded(refusal));
+        assert_eq!(
+            approval_evidence_failure(unencoded.into()).code,
+            WorkflowErrorCode::LocalResourceUnavailable,
+            "a signed genesis message this node could not encode is not an invalid genesis"
         );
     }
     let json_limit = FinalityReadError::Genesis(GenesisReadError::Json(

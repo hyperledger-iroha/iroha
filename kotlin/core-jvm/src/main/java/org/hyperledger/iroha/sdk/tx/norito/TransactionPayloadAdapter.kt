@@ -8,11 +8,11 @@ import org.hyperledger.iroha.sdk.privacy.PrivacyNativeBridge
 import java.math.BigInteger
 import java.util.LinkedHashMap
 import java.util.Optional
+import org.hyperledger.iroha.sdk.address.AccountAddress
 import org.hyperledger.iroha.sdk.address.AccountAddressException
 import org.hyperledger.iroha.sdk.address.AssetDefinitionIdEncoder
 import org.hyperledger.iroha.sdk.address.requireCanonicalI105Address
 import org.hyperledger.iroha.sdk.address.AccountIdCodec
-import org.hyperledger.iroha.sdk.address.AccountIdController
 import org.hyperledger.iroha.sdk.core.model.ContractInvocation
 import org.hyperledger.iroha.sdk.core.model.DenseWirePayload
 import org.hyperledger.iroha.sdk.core.model.Executable
@@ -1147,24 +1147,21 @@ internal class TransactionPayloadAdapter private constructor(
             fun decodePayload(payload: ByteArray, flags: Int): String =
                 renderAuthority(AccountIdCodec.decodePayload(payload, flags))
 
-            private fun parseAuthority(authority: String): AccountIdController {
+            private fun parseAuthority(authority: String): AccountAddress {
                 val canonicalAuthority = requireCanonicalI105Address(authority, "authority")
-                val parsed = try {
+                return try {
                     AccountIdCodec.parse(canonicalAuthority, requiredChainDiscriminant())
                 } catch (e: AccountAddressException) {
                     throw IllegalArgumentException("authority must use canonical I105 encoding", e)
                 }
-                return AccountIdCodec.controllerOf(parsed)
             }
 
-            private fun renderAuthority(controller: AccountIdController): String {
-                val account = AccountIdCodec.accountOf(controller)
-                return try {
+            private fun renderAuthority(account: AccountAddress): String =
+                try {
                     account.toI105(requiredChainDiscriminant())
                 } catch (e: AccountAddressException) {
-                    throw IllegalArgumentException("Invalid AccountController payload", e)
+                    throw IllegalArgumentException("Invalid AccountId payload", e)
                 }
-            }
         }
     }
 

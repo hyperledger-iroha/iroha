@@ -2,7 +2,7 @@
 
 Dependency-free library: no downloads, install scripts, imports or filesystem
 access. The caller supplies the independently selected candidate lock digest and
-seven original tarballs. This binds content and placement, not npm execution,
+thirteen original tarballs. This binds content and placement, not npm execution,
 loaded modules, platform support or release approval. Updating the production
 closure requires reviewing this profile alongside the canonical package lock.
 """
@@ -21,20 +21,35 @@ MAX_PACKAGE_JSON_BYTES = 128 * 1024
 MAX_ARCHIVES_BYTES = 64 * 1024 * 1024
 MAX_TARS_BYTES = 128 * 1024 * 1024
 VERSIONS = {
+    "node_modules/@li0ard/gost": "0.3.4",
     "node_modules/@noble/ciphers": "2.4.0",
     "node_modules/@noble/curves": "2.4.0",
     "node_modules/@noble/hashes": "2.4.0",
+    "node_modules/@noble/post-quantum": "0.7.1",
     "node_modules/@scure/bip39": "2.4.0",
     "node_modules/base64-js": "1.5.1",
     "node_modules/buffer": "6.0.3",
     "node_modules/ieee754": "1.2.1",
+    "node_modules/sm-crypto-v2": "2.0.2",
+    "node_modules/sm-crypto-v2/node_modules/@noble/ciphers": "1.3.0",
+    "node_modules/sm-crypto-v2/node_modules/@noble/curves": "1.9.7",
+    "node_modules/sm-crypto-v2/node_modules/@noble/hashes": "1.8.0",
 }
-ROOT_DEPENDENCIES = {"@noble/ciphers": "^2.4.0", "@noble/curves": "^2.4.0",
-                     "@noble/hashes": "^2.4.0", "@scure/bip39": "^2.4.0", "buffer": "^6.0.3"}
+ROOT_DEPENDENCIES = {
+    "@li0ard/gost": "0.3.4", "@noble/ciphers": "^2.4.0", "@noble/curves": "^2.4.0",
+    "@noble/hashes": "^2.4.0", "@noble/post-quantum": "0.7.1", "@scure/bip39": "^2.4.0",
+    "buffer": "^6.0.3", "sm-crypto-v2": "2.0.2",
+}
 DEPENDENCIES = {
+    "node_modules/@li0ard/gost": {"@noble/curves": "^2.4.0", "@noble/hashes": "^2.4.0"},
     "node_modules/@noble/curves": {"@noble/hashes": "2.4.0"},
+    "node_modules/@noble/post-quantum": {
+        "@noble/ciphers": "2.4.0", "@noble/curves": "2.4.0", "@noble/hashes": "2.4.0"},
     "node_modules/@scure/bip39": {"@noble/hashes": "2.4.0"},
     "node_modules/buffer": {"base64-js": "^1.3.1", "ieee754": "^1.2.1"},
+    "node_modules/sm-crypto-v2": {
+        "@noble/ciphers": "^1.2.1", "@noble/curves": "^1.1.0", "@noble/hashes": "^1.3.1"},
+    "node_modules/sm-crypto-v2/node_modules/@noble/curves": {"@noble/hashes": "1.8.0"},
 }
 _LOCK_FIELDS = {"version", "resolved", "integrity", "license", "engines", "funding", "dependencies"}
 _INSTALL_FIELDS = {"optionalDependencies", "peerDependencies", "peerDependenciesMeta",
@@ -45,6 +60,12 @@ _PACKAGE_FIELDS = {"author", "browser", "bugs", "contributors", "dependencies", 
                    "keywords", "license", "main", "module", "name", "repository", "scripts",
                    "sideEffects", "standard", "type", "types", "typings", "version"}
 _INSTALL_SCRIPTS = {"preinstall", "install", "postinstall", "prepare", "prepublish"}
+# Only these exact registry originals carry additional upstream publication
+# metadata. A newly sealed candidate lock cannot grant the same exception.
+_PUBLICATION_ORIGINALS = {
+    "node_modules/@li0ard/gost": "sha512-/vrN38pVwirzAjnHciMqouJ8VKhEZ72gW/GhN/i4Nw9rmCjhUNQem/gnsWtse+LkS/xgT4S/cK2B6BfSNCdWIg==",
+    "node_modules/sm-crypto-v2": "sha512-cq58VwdeFwFs1pDMWJMGG7mN72TjtZrgJlN/uBnFMiPjRXZo7qsUXX8YjFw6FatUHmk+JTXeqWbMfzPUFybqrQ==",
+}
 
 
 def _json(raw: bytes, limit: int) -> dict:
@@ -84,7 +105,7 @@ class DependencyContent:
 
 
 def parse_dependency_lock(raw: bytes, *, expected_sha256: str) -> DependencyLock:
-    """Read the current seven-location graph with an independently selected pin."""
+    """Read the fixed production graph with an independently selected pin."""
     _require(type(raw) is bytes and 0 < len(raw) <= MAX_LOCK_BYTES,
              "npm lock byte bound")
     _require(type(expected_sha256) is str and re.fullmatch(r"[0-9a-f]{64}", expected_sha256) is not None
@@ -144,9 +165,19 @@ def _package(archive: NpmArchive, dependency: Dependency) -> None:
              and row.get("engines", {}) == dict(dependency.engines),
              "npm dependency metadata differs from its exact lock-owned identity")
     _require(not set(row) & _INSTALL_FIELDS, "npm dependency introduces install-time resolution or executables")
-    _require(set(row) <= _PACKAGE_FIELDS, "npm dependency metadata exceeds the reviewed fixed profile")
+    # parse_dependency_archives has already matched the SHA-512 of the full
+    # tarball. These scripts are inert metadata. Installation uses --ignore-scripts.
+    fields = _PACKAGE_FIELDS
+    allowed_hooks = {}
+    if dependency.integrity == _PUBLICATION_ORIGINALS.get(dependency.location):
+        fields = fields | {"publishConfig"}
+        if dependency.location == "node_modules/sm-crypto-v2":
+            fields = fields | {"jest", "packageManager", "miniprogram"}
+            allowed_hooks = {"prepublish": "npm run build"}
+    _require(set(row) <= fields, "npm dependency metadata exceeds the reviewed fixed profile")
     scripts = row.get("scripts", {})
-    _require(type(scripts) is dict and not set(scripts) & _INSTALL_SCRIPTS,
+    _require(type(scripts) is dict
+             and {key: scripts[key] for key in _INSTALL_SCRIPTS if key in scripts} == allowed_hooks,
              "npm dependency introduces an install lifecycle script")
     for name in files:
         parts = name.casefold().split("/")
@@ -156,11 +187,11 @@ def _package(archive: NpmArchive, dependency: Dependency) -> None:
 
 
 def parse_dependency_archives(lock: DependencyLock, originals: dict[str, bytes]) -> tuple[DependencyContent, ...]:
-    """Join seven original gzip files, fixed placement and all package members.
+    """Join original gzip files, fixed placement and all package members.
 
     Aggregate compressed and inflated budgets are admitted before allocations.
-    Curves and bip39 share the sole reviewed hashes owner. Additional nested
-    copies or registry re-resolution cannot replace the selected installation.
+    Only sm-crypto-v2 uses the three nested Noble 1.x packages. The remaining
+    consumers share the root 2.4.0 packages.
     """
     _require(type(lock) is DependencyLock
              and parse_dependency_lock(lock.raw, expected_sha256=lock.sha256) == lock,

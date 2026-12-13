@@ -1220,6 +1220,7 @@ macro_rules! with_world_overlay_fields {
             kaigi_relay_registry,
             kaigi_account_dependencies,
             accounts,
+            account_controllers,
             uaid_accounts,
             account_aliases,
             account_aliases_by_account,
@@ -4220,6 +4221,9 @@ pub struct WorldData {
     pub(crate) kaigi_account_dependencies: Storage<AccountId, BTreeSet<(u8, DomainId, Name)>>,
     /// Registered accounts.
     pub(crate) accounts: Storage<AccountId, AccountValue>,
+    /// Controller records (`specs/account_id_commitment.md` section 7.1): the
+    /// controller each recorded ID binds to. Never overwritten or removed.
+    pub(crate) account_controllers: Storage<AccountId, AccountController>,
     /// Index from UAID to bound account (1:1).
     #[norito(skip)]
     pub(crate) uaid_accounts: Storage<UniversalAccountId, AccountId>,
@@ -5344,6 +5348,9 @@ pub struct WorldBlockFields<'world> {
         StorageField<'world, AccountId, BTreeSet<(u8, DomainId, Name)>>,
     /// Registered accounts.
     pub(crate) accounts: StorageField<'world, AccountId, AccountValue>,
+    /// Controller records (`specs/account_id_commitment.md` section 7.1): the
+    /// controller each recorded ID binds to. Never overwritten or removed.
+    pub(crate) account_controllers: StorageField<'world, AccountId, AccountController>,
     /// Index from UAID to bound account (1:1).
     #[norito(skip)]
     pub(crate) uaid_accounts: StorageField<'world, UniversalAccountId, AccountId>,
@@ -6829,6 +6836,7 @@ impl WorldBlock<'_> {
             kaigi_relay_registry,
             kaigi_account_dependencies,
             accounts,
+            account_controllers,
             uaid_accounts,
             account_aliases,
             account_aliases_by_account,
@@ -7293,6 +7301,9 @@ pub struct WorldTransaction<'block, 'world> {
         StorageTransaction<'block, AccountId, BTreeSet<(u8, DomainId, Name)>>,
     /// Registered accounts.
     pub(crate) accounts: StorageTransaction<'block, AccountId, AccountValue>,
+    /// Controller records (`specs/account_id_commitment.md` section 7.1): the
+    /// controller each recorded ID binds to. Never overwritten or removed.
+    pub(crate) account_controllers: StorageTransaction<'block, AccountId, AccountController>,
     /// Index from UAID to bound account (1:1).
     pub(crate) uaid_accounts: StorageTransaction<'block, UniversalAccountId, AccountId>,
     /// Index from account alias to canonical I105 account id.
@@ -8510,6 +8521,27 @@ fn decrement_index_count<K: MvKey>(counts: &mut StorageTransaction<'_, K, u64>, 
         );
     }
 }
+/// Refuse a controller record whose multisig policy encodes to more than
+/// [`MULTISIG_POLICY_MAX_ENCODED_BYTES_V1`](iroha_data_model::account::MULTISIG_POLICY_MAX_ENCODED_BYTES_V1)
+/// canonical bytes (`WorldTransaction::record_account_controller`).
+fn policy_within_record_bound(
+    encoded_bytes: usize,
+) -> Result<(), iroha_data_model::isi::error::AccountAdmissionError> {
+    use iroha_data_model::account::{MULTISIG_POLICY_MAX_ENCODED_BYTES_V1, MultisigPolicyError};
+    if encoded_bytes > MULTISIG_POLICY_MAX_ENCODED_BYTES_V1 {
+        return Err(
+            iroha_data_model::isi::error::AccountAdmissionError::InvalidAccountController(
+                MultisigPolicyError::PolicyTooLarge {
+                    encoded_bytes,
+                    max_bytes: MULTISIG_POLICY_MAX_ENCODED_BYTES_V1,
+                }
+                .to_string(),
+            ),
+        );
+    }
+    Ok(())
+}
+
 #[allow(single_use_lifetimes)]
 impl<'block> WorldTransaction<'block, '_> {
     fn observe_axt_authorization_identities(&mut self) {
@@ -9310,6 +9342,20 @@ impl<'block> WorldTransaction<'block, '_> {
         record: &AssetEscrowRecord,
         capture: Option<crate::runtime::native_escrow_capture::PreparedCapture>,
     ) -> Result<Option<AssetEscrowRecord>, Error> {
+        // Every escrow row write passes here. A funding lock that a registered
+        // private-settlement bundle pins stays exactly as Register verified it until
+        // Finalize, Abort or expiry removes the pin; Finalize removes it before redeeming.
+        if self.asset_escrows.get(&record.id).is_some_and(|previous| {
+            previous.kind == iroha_data_model::escrow::AssetEscrowKind::Lock
+        }) && crate::private_settlement::global_state::private_settlement_lock_pinned_v1(
+            &self.private_settlement_staged_locks,
+            &record.id,
+        ) {
+            return Err(Error::InvariantViolation(
+                "a pinned private-settlement funding lock moves only by its bundle's Finalize"
+                    .into(),
+            ));
+        }
         let capture = crate::runtime::native_escrow_capture::prepare_write(self, record, capture)?;
         let scope = asset_escrow_scope::prepare_insert(self, record)?;
         let previous = self.asset_escrows.insert(record.id, record.clone());
@@ -9717,6 +9763,9 @@ pub struct WorldView<'world> {
         StorageView<'world, AccountId, BTreeSet<(u8, DomainId, Name)>>,
     /// Registered accounts.
     pub(crate) accounts: StorageView<'world, AccountId, AccountValue>,
+    /// Controller records (`specs/account_id_commitment.md` section 7.1): the
+    /// controller each recorded ID binds to. Never overwritten or removed.
+    pub(crate) account_controllers: StorageView<'world, AccountId, AccountController>,
     /// Index from UAID to bound account (1:1).
     pub(crate) uaid_accounts: StorageView<'world, UniversalAccountId, AccountId>,
     /// Index from account alias to canonical I105 account id.
@@ -12598,6 +12647,7 @@ impl StatelessValidationContext {
 }
 #[derive(Debug)]
 struct StatelessValidationCacheEntry {
+    receipt: Option<crate::block::valid::VerifiedSignature>,
     order: u64,
     expires_at_ms: Option<u128>,
     not_before_ms: u128,
@@ -12615,7 +12665,7 @@ fn stateless_validation_cache_warm_entry(
     max_clock_drift_ms: u128,
 ) -> Option<StatelessValidationCacheWarmEntry> {
     let prepared = tx.stateless_cache_metadata()?;
-    prepared.single_ed25519_key.decoded_key()?;
+    prepared.decoded_key_for_test()?;
     let expires_at_ms = tx
         .time_to_live()
         .and_then(|ttl| tx.creation_time().checked_add(ttl))
@@ -12625,7 +12675,9 @@ fn stateless_validation_cache_warm_entry(
         .as_millis()
         .saturating_sub(max_clock_drift_ms);
     Some(StatelessValidationCacheWarmEntry {
-        key: prepared.stateless_cache_key,
+        key: prepared
+            .identities_for_test(tx.external()?)
+            .stateless_cache_key,
         expires_at_ms,
         not_before_ms,
     })
@@ -12666,12 +12718,16 @@ impl StatelessValidationCache {
             self.next_order = 0;
         }
     }
-    pub(crate) fn get_ok(
+    #[cfg(test)]
+    fn get_ok(&self, key: &crate::tx::StatelessValidationCacheKey, now_ms: u128) -> bool {
+        self.current_entry(key, now_ms).is_some()
+    }
+    fn current_entry(
         &self,
         key: &crate::tx::StatelessValidationCacheKey,
         now_ms: u128,
-    ) -> bool {
-        self.entries.get(key).is_some_and(|entry| {
+    ) -> Option<&StatelessValidationCacheEntry> {
+        self.entries.get(key).filter(|entry| {
             now_ms >= entry.not_before_ms
                 && entry
                     .expires_at_ms
@@ -12682,9 +12738,41 @@ impl StatelessValidationCache {
     pub(crate) fn contains_key(&self, key: &crate::tx::StatelessValidationCacheKey) -> bool {
         self.entries.contains_key(key)
     }
+    /// Only a retained verifier result can authorize reuse at step S.
+    pub(crate) fn verified_signature(
+        &self,
+        key: &crate::tx::StatelessValidationCacheKey,
+        now_ms: u128,
+    ) -> Option<crate::block::valid::VerifiedSignature> {
+        self.current_entry(key, now_ms)?.receipt
+    }
+    /// Save the receipt under its own exact envelope, never a caller-selected identity.
+    pub(crate) fn insert_verified(
+        &mut self,
+        receipt: crate::block::valid::VerifiedSignature,
+        expires_at_ms: Option<u128>,
+        not_before_ms: u128,
+    ) {
+        self.insert(
+            receipt.envelope(),
+            Some(receipt),
+            expires_at_ms,
+            not_before_ms,
+        );
+    }
+    #[cfg(test)]
     pub(crate) fn insert_ok(
         &mut self,
         key: crate::tx::StatelessValidationCacheKey,
+        expires_at_ms: Option<u128>,
+        not_before_ms: u128,
+    ) {
+        self.insert(key, None, expires_at_ms, not_before_ms);
+    }
+    fn insert(
+        &mut self,
+        key: crate::tx::StatelessValidationCacheKey,
+        receipt: Option<crate::block::valid::VerifiedSignature>,
         expires_at_ms: Option<u128>,
         not_before_ms: u128,
     ) {
@@ -12699,6 +12787,7 @@ impl StatelessValidationCache {
         self.entries.insert(
             key,
             StatelessValidationCacheEntry {
+                receipt,
                 order,
                 expires_at_ms,
                 not_before_ms,
@@ -13829,9 +13918,8 @@ pub struct StateBlockFields<'state> {
         Option<carrier_source_admission::PrepaidOrdinaryCarrierMembership>,
     /// Original physical policy routes captured before any carrier prefix effect.
     network_policy_routes: Option<network_policy_routes::CapturedNetworkPolicyRoutes>,
-    /// Set once static validation of the block this scope executes verified every
-    /// signature of its Network inputs; execution then skips only that verify.
-    network_signatures_prechecked: bool,
+    /// Receipts for signed Network inputs, consumed once in signed source order.
+    network_signatures: Vec<crate::block::valid::VerifiedSignature>,
     /// Topology used to commit latest block
     pub commit_topology: block_field::CellField<'state, Vec<PeerId>>,
     /// Topology used to commit previous block
@@ -14092,16 +14180,18 @@ impl<'state> StateBlock<'state> {
             publication: None,
         }
     }
-    /// Record that static validation of the exact block this scope will execute
-    /// verified the signature of every one of its Network inputs.
-    ///
-    /// Only the caller that ran that validation on this block may set this.
-    pub(crate) fn mark_network_signatures_prechecked(&mut self) {
-        self.network_signatures_prechecked = true;
+    /// Retain the ordinary block verifier's results until execution.
+    pub(crate) fn retain_network_signatures(
+        &mut self,
+        receipts: Vec<crate::block::valid::VerifiedSignature>,
+    ) {
+        self.network_signatures = receipts;
     }
-    /// Consume the static-validation signature attestation for one execution.
-    pub(crate) fn take_network_signatures_prechecked(&mut self) -> bool {
-        core::mem::take(&mut self.network_signatures_prechecked)
+    /// Consume the retained results for one execution.
+    pub(crate) fn take_network_signatures(
+        &mut self,
+    ) -> Vec<crate::block::valid::VerifiedSignature> {
+        core::mem::take(&mut self.network_signatures)
     }
 }
 
@@ -15725,13 +15815,11 @@ impl<'block, 'state> StateTransaction<'block, 'state> {
     /// The controller of `authority` as this transaction knows it, or `None`
     /// when none is known (`specs/account_id_commitment.md` section 7.1).
     ///
-    /// TODO(account-id cutover): when `authority` is the executing
-    /// transaction's authority, return the controller of its bound witness,
-    /// held in a transient field set where `current_tx_hash` is set; otherwise
-    /// read the record through [`WorldReadOnly::account_controller`]. Until
-    /// then the record lookup returns the controller the identifier embeds;
-    /// for the executing transaction's authority that is also its bound
-    /// witness's controller.
+    /// The executing transaction's authority always has a record here: the
+    /// start of execution refuses an unrecorded multisig authority, checks that
+    /// an existing record equals the bound witness, and records a single-key
+    /// authority's witness (writes 3). Any other authority, such as a trigger's
+    /// or a contract's that did not sign, is read from its record.
     pub fn authority_controller<'a>(
         &'a self,
         authority: &'a AccountId,
@@ -20721,9 +20809,14 @@ impl World {
                 rekey_pairs.push((record.label.clone(), record));
             }
             let (account_id, account_value) = account.into_key_value();
+            // An account ID holds no controller, so a constructor-supplied account has
+            // no controller record: a single-key account gains it from its first
+            // transaction's witness (write 3 of `specs/account_id_commitment.md`
+            // section 7.1), the configured genesis account included.
             account_pairs.insert(account_id, account_value);
         }
         let accounts = account_pairs.into_iter().collect();
+        let account_controllers = Storage::default();
         let account_rekey_records = rekey_pairs.into_iter().collect();
         let mut definition_pairs = BTreeMap::new();
         let mut definition_alias_bindings = BTreeMap::new();
@@ -20807,6 +20900,7 @@ impl World {
             kaigi_relay_registry: Storage::default(),
             kaigi_account_dependencies: Storage::default(),
             accounts,
+            account_controllers,
             uaid_accounts: Storage::default(),
             account_rekey_records,
             account_rekey_records_by_account: Storage::default(),
@@ -20986,6 +21080,25 @@ impl World {
         world
     }
     #[cfg(any(test, feature = "iroha-core-tests"))]
+    /// Record the controllers of test accounts directly, without the execution
+    /// writes of `specs/account_id_commitment.md` section 7.1: each controller
+    /// is recorded for the account it commits to.
+    ///
+    /// # Panics
+    ///
+    /// Panics if a controller commits to no account (a wiped key).
+    pub fn record_account_controllers_for_tests(
+        &mut self,
+        controllers: impl IntoIterator<Item = AccountController>,
+    ) {
+        for controller in controllers {
+            let id = controller
+                .account_id()
+                .expect("test controllers commit to an account");
+            self.account_controllers.insert(id, controller);
+        }
+    }
+    #[cfg(any(test, feature = "iroha-core-tests"))]
     /// Grant a role to an account in test/bench setup code.
     ///
     /// This directly mutates role assignments without emitting events.
@@ -20995,6 +21108,18 @@ impl World {
     }
     fn rebuild_account_identity_indexes(&mut self) -> Result<(), String> {
         account_identity_restore::rebuild(self)
+    }
+    /// Check that every controller record binds to its account ID
+    /// (`specs/account_id_commitment.md` section 7.1), as every write requires.
+    pub(crate) fn validate_account_controller_records(&self) -> Result<(), String> {
+        for (id, controller) in self.account_controllers.view().iter() {
+            if !id.is_bound_to(controller) {
+                return Err(format!(
+                    "controller record of `{id}` does not bind to its account ID"
+                ));
+            }
+        }
+        Ok(())
     }
     fn rebuild_account_alias_index(&mut self) -> Result<(), String> {
         let mut index = BTreeMap::new();
@@ -22302,6 +22427,8 @@ macro_rules! world_ro_accessors {
             storage domain_endorsements_by_domain: DomainId => Vec<HashOf<DomainEndorsement>>;
             /// Account storage (read-only).
             storage accounts: AccountId => AccountValue;
+            /// Account controller records (read-only).
+            storage account_controllers: AccountId => AccountController;
             /// UAID to account index (read-only).
             storage uaid_accounts: UniversalAccountId => AccountId;
             /// Account alias index (read-only).
@@ -23750,12 +23877,9 @@ pub trait WorldReadOnly {
     ///
     /// It does not check that the account exists; callers that need a
     /// registered account keep their own check. Each caller maps `None` to its
-    /// own typed error.
-    ///
-    /// TODO(account-id cutover): read `world.account_controllers`. Until then
-    /// the identifier embeds its controller, which is returned for every ID.
+    /// own typed error, never to a fallback.
     fn account_controller<'a>(&'a self, id: &'a AccountId) -> Option<&'a AccountController> {
-        Some(id.controller())
+        self.account_controllers().get(id)
     }
     /// Get `Account` and pass it to closure.
     ///
@@ -26394,6 +26518,7 @@ impl WorldTransaction<'_, '_> {
             kaigi_relay_registry: _,
             kaigi_account_dependencies: _,
             accounts: _,
+            account_controllers: _,
             uaid_accounts: _,
             account_aliases: _,
             account_aliases_by_account: _,
@@ -27043,6 +27168,7 @@ impl WorldTransaction<'_, '_> {
         self.domain_asset_definitions.apply();
         self.asset_definitions.apply();
         self.accounts.apply();
+        self.account_controllers.apply();
         self.uaid_accounts.apply();
         self.account_aliases.apply();
         self.account_aliases_by_account.apply();
@@ -27114,6 +27240,46 @@ impl WorldTransaction<'_, '_> {
         self.accounts
             .get_mut(id)
             .ok_or_else(|| FindError::Account(id.clone()))
+    }
+    /// Write `controller` to the controller record of `id`
+    /// (`specs/account_id_commitment.md` section 7.1). A record is never
+    /// overwritten or removed: an equal record is kept, a different one refused.
+    ///
+    /// Returns whether a record was written.
+    ///
+    /// # Errors
+    ///
+    /// [`AccountAdmissionError::InvalidAccountController`] for a multisig
+    /// policy whose canonical encoding exceeds
+    /// [`MULTISIG_POLICY_MAX_ENCODED_BYTES_V1`](iroha_data_model::account::MULTISIG_POLICY_MAX_ENCODED_BYTES_V1)
+    /// (the policy value's own construction refuses it first; this re-check
+    /// keeps every stored record within the bound),
+    /// [`AccountAdmissionError::AccountControllerMismatch`] when `controller`
+    /// does not bind to `id`, and
+    /// [`AccountAdmissionError::AccountControllerConflict`] when `id` already
+    /// has a different record.
+    pub(crate) fn record_account_controller(
+        &mut self,
+        id: &AccountId,
+        controller: &AccountController,
+    ) -> Result<bool, iroha_data_model::isi::error::AccountAdmissionError> {
+        use iroha_data_model::isi::error::AccountAdmissionError;
+        if let AccountController::Multisig(policy) = controller {
+            policy_within_record_bound(policy.canonical_encoded_len())?;
+        }
+        if !id.is_bound_to(controller) {
+            return Err(AccountAdmissionError::AccountControllerMismatch);
+        }
+        if let Some(existing) = self.account_controllers.get(id) {
+            return if existing == controller {
+                Ok(false)
+            } else {
+                Err(AccountAdmissionError::AccountControllerConflict)
+            };
+        }
+        self.account_controllers
+            .insert(id.clone(), controller.clone());
+        Ok(true)
     }
     /// Add [`permission`](Permission) to the [`Account`] if the account does not have this permission yet.
     ///
@@ -29533,6 +29699,15 @@ impl State {
                 ))
             })?;
         }
+        crate::private_settlement::global_state::validate_private_settlement_pinned_escrows_v1(
+            &world.private_settlement_staged_locks.view(),
+            &world.asset_escrows.view(),
+        )
+        .map_err(|error| {
+            MergeLedgerCommitError::ExecutionStatePublication(format!(
+                "persisted private-settlement funding-lock pins are invalid during startup: {error}"
+            ))
+        })?;
         (
             world.private_settlement_lock_counts,
             world.private_settlement_lock_expiries,
@@ -31115,7 +31290,9 @@ impl State {
         let mut sb = self.construct_acquired_block(acquired, curr_block, Box::new);
         sb.admit_keyed_execution()?;
         if let (Some(source), Some(prepaid)) = (carrier, ordinary_source.as_mut()) {
-            prepaid.fill_from_preblock(&sb, source);
+            prepaid
+                .fill_from_preblock(&sb.world, source)
+                .map_err(StateBlockStartError::ExecutionDeferred)?;
         }
         sb.ordinary_carrier_membership_source = ordinary_source;
         if let (Some(source), Some(routes)) = (carrier, policy_routes.as_mut()) {
@@ -31948,6 +32125,12 @@ impl State {
             .transpose()
             .map_err(StateBlockStartError::Membership)?;
         let mut acquired = self.acquire_canonical_runtime_block(true)?;
+        // Authenticate against the acquired predecessor before changing live DA indexes.
+        if let (Some(source), Some(prepaid)) = (carrier, ordinary_source.as_mut()) {
+            prepaid
+                .fill_from_preblock(&acquired.fields().world, source)
+                .map_err(StateBlockStartError::ExecutionDeferred)?;
+        }
         // Keep the prepaid original successor through the rewind. A local
         // capacity refusal must happen before changing any live DA projection.
         let current_height = self.block_hashes.committed_height() as u64;
@@ -31960,9 +32143,6 @@ impl State {
         let mut state_block =
             self.construct_acquired_block(acquired, curr_block, core::convert::identity);
         state_block.admit_keyed_execution()?;
-        if let (Some(source), Some(prepaid)) = (carrier, ordinary_source.as_mut()) {
-            prepaid.fill_from_preblock(&state_block, source);
-        }
         state_block.ordinary_carrier_membership_source = ordinary_source;
         if let (Some(source), Some(routes)) = (carrier, policy_routes.as_mut()) {
             routes
@@ -40919,7 +41099,16 @@ impl<'state> StateBlock<'state> {
         let authenticated =
             crate::block::authenticate_genesis_block_intents(source, configured_account)
                 .map_err(|error| error.to_string())?;
-        let original = authenticated.transaction_for(source, index)?;
+        let original =
+            authenticated
+                .transaction_for(source, index)
+                .map_err(|error| match error {
+                    crate::execution_attempt::ExecutionAttemptError::Rejected(reason) => reason,
+                    crate::execution_attempt::ExecutionAttemptError::Deferred(local) => format!(
+                        "original genesis transaction check deferred: {}",
+                        local.reason()
+                    ),
+                })?;
         if self.network_id != NetworkId::from_genesis_hash(source.hash()) {
             return Err("original genesis component belongs to another State network".into());
         }
@@ -42502,10 +42691,7 @@ mod committed_transaction_context_tests {
             transaction.tx_call_hash,
             Some(iroha_crypto::Hash::from(signed.hash_as_entrypoint()))
         );
-        assert_eq!(
-            transaction.current_tx_hash,
-            Some(crate::tx::AcceptedTransaction::prepare_signed_metadata(&signed).signed_hash)
-        );
+        assert_eq!(transaction.current_tx_hash, Some(signed.hash()));
         assert_eq!(transaction.current_entrypoint_index, Some(7));
     }
 
@@ -43781,6 +43967,15 @@ mod block_proof_tests {
 }
 #[cfg(test)]
 mod permission_cache_tests;
+/// The verdict for a refused JSON value of trigger arguments, under the one JSON rule: a refusal
+/// of a live local scope or the allocator defers; any other is a completed internal error.
+pub(crate) fn trigger_args_json_refusal(
+    error: norito::json::Error,
+) -> crate::execution_attempt::ExecutionAttemptError<ValidationFail> {
+    crate::execution_attempt::json_decode_attempt_error(error, |error| {
+        ValidationFail::InternalError(error.to_string())
+    })
+}
 impl StateTransaction<'_, '_> {
     /// Expected confidential feature digest for the current transaction context.
     #[must_use]
@@ -44001,9 +44196,12 @@ impl StateTransaction<'_, '_> {
         Ok(PrivateSettlementGlobalStateOutcomeV1::Applied)
     }
     /// Register one complete all-Prepare barrier as durable global control locks.
+    ///
+    /// `pinned_locks` are the verified account-bridge funding locks, in debit order.
     pub(crate) fn apply_private_settlement_prepare_locks_v1(
         &mut self,
         barrier: &iroha_data_model::nexus::PrivateSettlementPrepareBarrierV1,
+        pinned_locks: &[iroha_data_model::escrow::EscrowId],
     ) -> core::result::Result<
         PrivateSettlementGlobalStateOutcomeV1,
         PrivateSettlementGlobalStateErrorV1,
@@ -44032,10 +44230,10 @@ impl StateTransaction<'_, '_> {
                 admission_deadline,
             )
             .map_err(|_| PrivateSettlementGlobalStateErrorV1::Bounds)?;
-        iroha_data_model::privacy::validate_private_settlement_sponsor_v1(
-            &barrier.manifest.sponsor,
-        )
-        .map_err(|_| PrivateSettlementGlobalStateErrorV1::Bounds)?;
+        barrier
+            .manifest
+            .validate_sponsor()
+            .map_err(|_| PrivateSettlementGlobalStateErrorV1::Bounds)?;
         for (index, leg) in barrier.manifest.legs.iter().enumerate() {
             self.ensure_private_settlement_route_active_v1(leg.route)?;
             let authority = barrier
@@ -44061,6 +44259,7 @@ impl StateTransaction<'_, '_> {
             &self.world.private_settlement_receipts,
             &self.world.private_settlement_aborts,
             barrier,
+            pinned_locks,
             current_height,
         )?;
         let Some(plan) = plan else {
@@ -44218,6 +44417,17 @@ impl StateTransaction<'_, '_> {
                 .private_settlement_lock_expiries
                 .remove((barrier.manifest.expiry_height, id));
         }
+    }
+    /// The funding locks a registered bundle pinned, in debit order, read from this overlay.
+    #[must_use]
+    pub(crate) fn private_settlement_pinned_locks_v1(
+        &self,
+        bundle_id: &Hash,
+    ) -> Vec<iroha_data_model::escrow::EscrowId> {
+        crate::private_settlement::global_state::private_settlement_pinned_locks_v1(
+            &self.world.private_settlement_staged_locks,
+            bundle_id,
+        )
     }
     /// Read one public receipt by opaque bundle id from this transaction overlay.
     #[must_use]
@@ -46084,27 +46294,7 @@ impl StateTransaction<'_, '_> {
             norito::json::Value,
             crate::execution_attempt::ExecutionAttemptError<ValidationFail>,
         > {
-            norito::json::to_value(source).map_err(|error| match error {
-                norito::json::Error::DecodeResourceLimit
-                | norito::json::Error::DecodeResource(
-                    norito::core::DecodeResourceError::ArchiveLengthExceeded { .. }
-                    | norito::core::DecodeResourceError::SequenceLengthExceeded { .. }
-                    | norito::core::DecodeResourceError::FieldLengthExceeded { .. }
-                    | norito::core::DecodeResourceError::TotalElementsExceeded { .. }
-                    | norito::core::DecodeResourceError::TotalAllocationExceeded { .. },
-                ) => crate::execution_attempt::ExecutionAttemptError::Deferred(
-                    ivm::error::ExecutionDeferral::ActiveMemoryCapacity.into(),
-                ),
-                norito::json::Error::AllocationFailed
-                | norito::json::Error::DecodeResource(
-                    norito::core::DecodeResourceError::AllocationFailed { .. },
-                ) => crate::execution_attempt::ExecutionAttemptError::Deferred(
-                    ivm::error::ExecutionDeferral::AllocationUnavailable.into(),
-                ),
-                error => crate::execution_attempt::ExecutionAttemptError::Rejected(
-                    ValidationFail::InternalError(error.to_string()),
-                ),
-            })
+            norito::json::to_value(source).map_err(trigger_args_json_refusal)
         }
         let finish = |payload: norito::json::Value| {
             Json::from_norito_value_ref(&payload).map_err(|error| {
@@ -47126,7 +47316,7 @@ impl StateTransaction<'_, '_> {
                                 trigger_gas_limit(effective_cycles, remaining_block_budget);
                             let selector = crate::executor::requested_contract_entrypoint(
                                 &contract_call_metadata,
-                            )?
+                            ).map_err(|error| self.attempt_error_to_validation_fail(error))?
                             .ok_or_else(|| {
                                 ValidationFail::NotPermitted(
                                     "self-describing raw-IVM trigger callback requires explicit contract_entrypoint metadata"
@@ -47138,7 +47328,8 @@ impl StateTransaction<'_, '_> {
                                     &self.world,
                                     prepared_contract.code_hash(),
                                     &contract_call_metadata,
-                                )?;
+                                )
+                                .map_err(|error| self.attempt_error_to_validation_fail(error))?;
                             crate::smartcontracts::code::ensure_contract_execution_allowed(
                                 &self.world,
                                 &runtime_identity.contract_address,
@@ -47907,3 +48098,34 @@ use direct_homes::{ensure_dataspace_classes_preserved, ensure_homed_dataspaces_k
 
 #[cfg(test)]
 mod telemetry_world_owner_tests;
+
+#[cfg(any(test, feature = "iroha-core-tests"))]
+impl World {
+    /// Record `controller` for `id` without an account: the State an ID is left in once a
+    /// rekey retires it, since its record is never removed
+    /// (`specs/account_id_commitment.md` section 7.1). Returns whether a record was added.
+    ///
+    /// This is not a second write path. It opens a World transaction and calls
+    /// `WorldTransaction::record_account_controller`, the function every production write
+    /// uses, so the stored policy bound (`MULTISIG_POLICY_MAX_ENCODED_BYTES_V1`, ruling R3),
+    /// the binding check and the no-overwrite rule all apply. It is compiled only for tests.
+    ///
+    /// # Errors
+    ///
+    /// The refusals of `WorldTransaction::record_account_controller`.
+    pub fn insert_account_controller_for_testing(
+        &mut self,
+        id: &AccountId,
+        controller: &AccountController,
+    ) -> Result<bool, iroha_data_model::isi::error::AccountAdmissionError> {
+        let mut block = self.block();
+        let added = {
+            let mut transaction = block.transaction_without_telemetry(LaneConfig::default(), 0);
+            let added = transaction.record_account_controller(id, controller)?;
+            transaction.apply();
+            added
+        };
+        block.commit();
+        Ok(added)
+    }
+}

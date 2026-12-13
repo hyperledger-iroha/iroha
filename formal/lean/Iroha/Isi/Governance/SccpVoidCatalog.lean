@@ -86,7 +86,7 @@ theorem conserved {e : Env P} {c n r proof w w'} (h : (exec e c n r proof).run w
     w'.ledger.supply = w.ledger.supply := (within e c n r proof).supply_eq rfl rfl rfl h
 
 isi "iroha.instruction.v1::sccp::SubmitSccpOutboundVoidV1" where
-  rust := ["crates/iroha_core/src/smartcontracts/isi/sccp/mod.rs::    SubmitSccpOutboundVoidV1 => |instruction, authority, state| voids::execute_submit_void(&instruction, authority, state),", "crates/iroha_core/src/smartcontracts/isi/sccp/voids.rs::pub fn execute_submit_void(", "crates/iroha_core/src/smartcontracts/isi/sccp/voids.rs::pub fn apply_void(", "crates/iroha_core/src/smartcontracts/isi/sccp/voids.rs::pub fn check_void_range(", "crates/iroha_core/src/smartcontracts/isi/sccp/settle.rs::pub(super) fn refund(", "crates/iroha_core/src/smartcontracts/isi/sccp/registry.rs::pub fn apply_frozen_void("]
+  rust := ["crates/iroha_core/src/smartcontracts/isi/sccp/mod.rs::    SubmitSccpOutboundVoidV1 => |instruction, authority, state| voids::execute_submit_void(&instruction, authority, state),", "crates/iroha_core/src/smartcontracts/isi/sccp/voids.rs::pub fn execute_submit_void(", "crates/iroha_core/src/smartcontracts/isi/sccp/voids.rs::pub fn apply_void(", "crates/iroha_core/src/smartcontracts/isi/sccp/voids.rs::pub fn check_void_range(", "crates/iroha_core/src/smartcontracts/isi/sccp/settle.rs::pub(super) fn refund(", "crates/iroha_core/src/smartcontracts/isi/sccp/recipients.rs::pub fn classify_refund_sender(", "crates/iroha_core/src/smartcontracts/isi/sccp/recipients.rs::pub fn ensure_refund_sender_registered(", "crates/iroha_core/src/smartcontracts/isi/sccp/registry.rs::pub fn apply_frozen_void("]
   model := exec
   characterization := [ok_iff]
   effects := [within]

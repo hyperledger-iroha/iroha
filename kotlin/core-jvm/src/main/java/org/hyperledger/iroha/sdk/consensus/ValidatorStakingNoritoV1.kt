@@ -417,9 +417,8 @@ object ValidatorStakingNoritoV1 {
         val scopeDataspace: Long?
 
         init {
-            val controller = AccountIdCodec.decodePayload(fields[0], FLAGS)
-            AccountIdCodec.accountOf(controller)
-            require(AccountIdCodec.encodePayload(controller, FLAGS).contentEquals(fields[0])) {
+            val accountId = AccountIdCodec.decodePayload(fields[0], FLAGS)
+            require(AccountIdCodec.encodePayload(accountId, FLAGS).contentEquals(fields[0])) {
                 "asset account is not canonical"
             }
             val scope = variant(2)
