@@ -488,12 +488,13 @@ fn check_upload_refusals(
     root: &Path,
     height: u64,
 ) {
-    // Isolate admission from proof binding. Only the sponsor changes between
-    // these checks, so the refusal cannot come from rehashing the intent.
+    // Keep the original bundle ID and proofs fixed while changing the sponsor
+    // and its bound policy. This isolates admission from proof binding.
     {
         use crate::state::private_swap_execution::PricedCommitteeViewV1;
         use iroha_data_model::{
             account::{AccountId, MultisigMember, MultisigPolicy},
+            nexus::PrivateSettlementProofIntentV1,
             privacy::PRIVATE_SETTLEMENT_MAX_CARRIER_SIGNERS_V1,
         };
         let snapshot = state.view();
@@ -508,8 +509,21 @@ fn check_upload_refusals(
                     MultisigMember::new(key.public_key().clone(), 1).unwrap()
                 })
                 .collect();
-            intent.material.sponsor =
-                AccountId::new_multisig(MultisigPolicy::new(threshold, members).unwrap());
+            let policy = MultisigPolicy::new(threshold, members).unwrap();
+            let material = &upload.intent.material;
+            intent.material = PrivateSettlementProofIntentV1::new(
+                material.network_id,
+                material.authority_context_height,
+                material.expiry_height,
+                AccountId::new_multisig(policy.clone()),
+                Some(policy),
+                intent.public_fee_intent.clone(),
+                material.reimbursement_terms_commitment,
+                material.reimbursement_leg_ordinal,
+                material.legs.clone(),
+            )
+            .expect("sponsor and policy bind at either threshold")
+            .material;
             let changed = PricedAvailabilityRequestV1 {
                 intent: &intent,
                 ..upload
