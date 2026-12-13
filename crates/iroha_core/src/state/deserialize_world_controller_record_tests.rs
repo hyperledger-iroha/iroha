@@ -59,31 +59,6 @@ fn a_bound_record_round_trips_and_an_unbound_one_refuses_the_restore() {
     assert!(error.contains("does not bind"), "{error}");
 }
 
-/// Every `members` array in `value`, extended with `extra` copies of its first member.
-fn grow_members(value: &mut norito::json::Value, extra: usize) -> usize {
-    match value {
-        norito::json::Value::Object(map) => {
-            let mut grown = 0;
-            for (key, field) in map.iter_mut() {
-                if key == "members"
-                    && let norito::json::Value::Array(members) = field
-                {
-                    let first = members[0].clone();
-                    members.extend(core::iter::repeat_n(first, extra));
-                    grown += 1;
-                } else {
-                    grown += grow_members(field, extra);
-                }
-            }
-            grown
-        }
-        norito::json::Value::Array(items) => {
-            items.iter_mut().map(|item| grow_members(item, extra)).sum()
-        }
-        _ => 0,
-    }
-}
-
 #[test]
 fn an_over_bound_record_is_refused_at_the_write_and_fails_the_restore_at_decode() {
     use iroha_data_model::{
@@ -115,13 +90,18 @@ fn an_over_bound_record_is_refused_at_the_write_and_fails_the_restore_at_decode(
         .to_vec();
     let policy = MultisigPolicy::new(1, members).expect("policy");
     let id = AccountId::new_multisig(policy.clone());
+    let mut members = policy.members().to_vec();
+    let encoded_members = json::to_json(&members).unwrap();
     let controller = AccountController::Multisig(policy);
     let world = world_with_record(&id, controller.clone());
-    let mut value: norito::json::Value =
-        norito::json::from_str(&json::to_json(&world).unwrap()).unwrap();
-    // A record of 2 + 3,400 Ed25519 members is past the bound (79 bytes each).
-    assert!(grow_members(&mut value, 3_400) >= 1);
-    let error = restore_json(&norito::json::to_json(&value).unwrap())
+    // Preserve the snapshot's canonical field order. Re-encoding the World
+    // through a JSON map sorts its fields and fails before the policy decoder.
+    let snapshot = json::to_json(&world).unwrap();
+    assert!(snapshot.contains(&encoded_members));
+    // At 79 bytes each, 3,402 Ed25519 members exceed the policy bound.
+    members.resize(3_402, members[0].clone());
+    let oversized = snapshot.replacen(&encoded_members, &json::to_json(&members).unwrap(), 1);
+    let error = restore_json(&oversized)
         .err()
         .expect("an over-bound record refuses the restore");
     assert!(

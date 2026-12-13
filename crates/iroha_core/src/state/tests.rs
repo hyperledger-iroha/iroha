@@ -31799,15 +31799,21 @@ state_test! { sync controller_records_bind_and_are_never_overwritten
 }
 
 #[test]
-fn world_constructor_records_the_controllers_of_its_accounts() {
+fn registered_account_lookup_exposes_only_an_explicit_controller_record() {
     let alice = Account::new(ALICE_ID.clone()).build(&ALICE_ID);
-    let world = World::with([], [alice], []);
-    let view = world.view();
+    let mut world = World::with([], [alice], []);
+    {
+        let view = world.view();
+        assert!(view.account(&ALICE_ID).is_ok());
+        assert_eq!(view.account_controller(&ALICE_ID), None);
+    }
+    assert!(world.validate_account_controller_records().is_ok());
+
+    let controller = AccountController::single(ALICE_KEYPAIR.public_key().clone());
+    world.record_account_controllers_for_tests([controller.clone()]);
     assert_eq!(
-        view.account_controller(&ALICE_ID),
-        Some(&AccountController::single(
-            ALICE_KEYPAIR.public_key().clone()
-        ))
+        world.view().account_controller(&ALICE_ID),
+        Some(&controller)
     );
     assert!(world.validate_account_controller_records().is_ok());
 }

@@ -13039,7 +13039,11 @@ fn assert_multisig_direct_signed_transaction_is_rejected(instructions: Vec<Instr
     let multisig_id = AccountId::new_multisig(policy.clone());
     let domain: Domain = Domain::new(domain_id.clone()).build(&multisig_id);
     let multisig_account = Account::new(multisig_id.clone()).build(&multisig_id);
-    let world = World::with([domain], [multisig_account], []);
+    let mut world = World::with([domain], [multisig_account], []);
+    // A missing policy fails admission before the direct-signing rule runs.
+    world.record_account_controllers_for_tests([
+        iroha_data_model::account::AccountController::multisig(policy.clone()),
+    ]);
     let state = state_after_genesis(world);
     let block_header = BlockHeader::new(
         nonzero!(2_u64),
