@@ -13195,7 +13195,41 @@ fn wait_for_transparent_control_balances(
 struct CertifiedSettlement {
     block_header: BlockHeader,
     block_wire: Vec<u8>,
+    context_id: HeightContextId,
+    executed_wire: (u64, Hash),
     entrypoint_hash: HashOf<TransactionEntrypoint>,
+}
+
+impl CertifiedSettlement {
+    fn from_verified(
+        certified: &iroha_core::sumeragi::certified_chain::CertifiedBlock,
+        entrypoint_hash: HashOf<TransactionEntrypoint>,
+    ) -> Result<Self> {
+        ensure!(
+            certified
+                .commit_qc()
+                .is_some_and(|qc| qc.signers.count_ones() == 3),
+            "settlement lacks exact three-of-four native quorum"
+        );
+        let committed = certified.committed();
+        Ok(Self {
+            block_header: committed.block().header(),
+            block_wire: committed.block().encode_wire()?,
+            context_id: committed.id(),
+            executed_wire: committed.block().executed_block_wire_identity()?,
+            entrypoint_hash,
+        })
+    }
+
+    // Each history already authenticated its own exact quorum. Different
+    // signer subsets can certify one decision. Keep the full first peer's
+    // frame for transaction checks, byte accounting and same-peer replay.
+    fn same_decision(&self, other: &Self) -> bool {
+        self.context_id == other.context_id
+            && self.executed_wire == other.executed_wire
+            && self.block_header == other.block_header
+            && self.entrypoint_hash == other.entrypoint_hash
+    }
 }
 
 // The public interval route returns the same complete proof at each height. Keep one
@@ -13475,6 +13509,41 @@ fn native_history_public_proofs_authenticate_exact_complete_prefix() {
                     proofs[ordinal + 1].block_wire
                 );
             }
+            // A different exact quorum may witness the same execution.
+            // The independent prefix verifier must still refuse wrong-sized QCs.
+            use iroha_core::sumeragi::test_chain::Signers;
+            let original = CertifiedSettlement::from_verified(&certified[1], entrypoint).unwrap();
+            let qc = certified[1].commit_qc().unwrap();
+            let with_signers = |signers| {
+                let mut variant = proofs.clone();
+                let mut block =
+                    iroha_data_model::block::decode_framed_signed_block(&variant[2].block_wire)
+                        .unwrap();
+                let cert = block.commit_certificate().unwrap();
+                let alternate =
+                    chain.commit_qc_at_view(3, qc.view, qc.block_hash, qc.result, signers);
+                let replacement = iroha_data_model::block::CommitCertificate::from_untrusted_parts(
+                    cert.consensus_header().to_vec(),
+                    norito::encode_canonical(&alternate).unwrap(),
+                    cert.result_preimage().to_vec(),
+                    cert.availability().to_vec(),
+                );
+                block.set_commit_certificate(Some(replacement));
+                variant[2].block_wire = block.encode_wire().unwrap();
+                variant
+            };
+            let alternate = verify(3, &with_signers(Signers::LastThree)).unwrap();
+            let mut other = CertifiedSettlement::from_verified(&alternate[1], entrypoint).unwrap();
+            assert_ne!(original.block_wire, other.block_wire);
+            assert!(original.same_decision(&other));
+            other.executed_wire.0 += 1;
+            assert!(!original.same_decision(&other));
+            other.executed_wire = original.executed_wire;
+            other.context_id = certified[0].committed().id();
+            assert!(!original.same_decision(&other));
+            for invalid in [Signers::BelowQuorum, Signers::All] {
+                assert!(verify(3, &with_signers(invalid)).is_err());
+            }
             assert!(verify(0, &proofs).is_err());
             assert!(verify(4_097, &proofs).is_err());
             assert!(
@@ -13552,17 +13621,10 @@ fn certified_settlement(
                 "certified settlement was rejected: {:?}",
                 output.result
             );
-            ensure!(
-                certified
-                    .commit_qc()
-                    .is_some_and(|qc| qc.signers.count_ones() == 3),
-                "settlement lacks exact three-of-four native quorum"
-            );
-            receipt = Some(CertifiedSettlement {
-                block_header: committed.block().header(),
-                block_wire: committed.block().encode_wire()?,
-                entrypoint_hash: transaction.hash_as_entrypoint(),
-            });
+            receipt = Some(CertifiedSettlement::from_verified(
+                &certified,
+                transaction.hash_as_entrypoint(),
+            )?);
         }
     }
     Ok(receipt)
@@ -13592,8 +13654,10 @@ fn wait_for_identical_settlement_finality(
         if receipts.len() == network.all_peers().count() {
             let expected = receipts.remove(0);
             ensure!(
-                receipts.iter().all(|receipt| *receipt == expected),
-                "validators differ on certified settlement carrier"
+                receipts
+                    .iter()
+                    .all(|receipt| receipt.same_decision(&expected)),
+                "validators differ on certified settlement decision"
             );
             return Ok(expected);
         }

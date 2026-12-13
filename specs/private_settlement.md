@@ -3508,6 +3508,11 @@ time cannot estimate the cost of privacy across data spaces.
 The transparent controls check owner grants through the sponsor's signed
 effective permissions, read exact scoped balances at a stable committed
 height and check transaction inclusion in each peer's authenticated history.
+Each peer supplies its own verified exact quorum. Cross-peer agreement
+requires identical certified context (block and execution result), header,
+executed wire length and hash, and original transaction entrypoint. Local
+certificates may use different authorized signer subsets. The original
+first peer's complete frame is retained for byte counts and replay checks.
 A missing balance counts as zero only for typed absence of the requested
 holding and a matching registered account. Concurrent bundles have
 disjoint pools and wallets, a shared payer for carrier fees, and one proving
