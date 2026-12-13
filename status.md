@@ -303,7 +303,13 @@ On 2026-12-09 the owner approved a fresh genesis for Taira at the
 [account ID commitment](specs/account_id_commitment.md) cutover; this chain's history will
 then be kept only as evidence. The workspace uses a single 50-byte commitment
 for all account classes, separate controller witnesses and native bridge ABI 34.
-Regeneration, SDK parity and four-validator qualification remain release gates.
+Local four-validator networks finalized transfers and returned independently
+decoded level-M QR codes for Ed25519, ML-DSA-65, ML-DSA-87 and ML-DSA multisig
+accounts under both named prefixes and the numeric prefix 65535. Local Taira
+genesis generation, signing and all four configuration checks passed. The
+[IVM replay](crates/ivm/tests/fixtures/baseline_cutover/README.md) records
+215 reviewed differences against the unchanged 499-case reference.
+Remaining fixture and SDK checks and release qualification are still open.
 The candidate cannot run on Taira's existing history.
 
 Its World held 122,025 entries at height 12563. Complete-World reads and proofs carry every
