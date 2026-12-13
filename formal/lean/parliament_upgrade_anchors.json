@@ -73,18 +73,18 @@
   },
   "ParliamentUpgrade.BlockStartRefinement": {
     "crates/iroha_core/src/state.rs::fn apply_block_start_world_transitions<": "93fb548495a89726bcff4aa5952bfafb1b9a0380fa9142d327ee15f8abef1e68",
-    "crates/iroha_core/src/state.rs::fn block_with_owned_start_stages_with_carrier<": "75f9148c2beb91486862e2bed83e05864e929cd67e692412e5b74a13f235eabb",
+    "crates/iroha_core/src/state.rs::fn block_with_owned_start_stages_with_carrier<": "3d45bd938b071ab288bb1a9e3bbbb0d06e91a40038cdd5310fb457e0150bf0b9",
     "crates/iroha_data_model/src/block/header.rs::pub const fn creation_time(": "ed9064dd4b6507b3367b6607b4b95fe5c0f1e0e2168347f1c6fb615f7890b810"
   },
   "ParliamentUpgrade.BlockStartSource": {
     "crates/iroha_core/src/state.rs::fn apply_block_start_world_transitions<": "93fb548495a89726bcff4aa5952bfafb1b9a0380fa9142d327ee15f8abef1e68",
     "crates/iroha_core/src/state.rs::fn block_with_owned_start_stages<": "42adaa9fbee82f4c7d1fa924b38041a4a192d64f78159da32a9b7c83a46692e0",
-    "crates/iroha_core/src/state.rs::fn block_with_owned_start_stages_with_carrier<": "75f9148c2beb91486862e2bed83e05864e929cd67e692412e5b74a13f235eabb",
+    "crates/iroha_core/src/state.rs::fn block_with_owned_start_stages_with_carrier<": "3d45bd938b071ab288bb1a9e3bbbb0d06e91a40038cdd5310fb457e0150bf0b9",
     "crates/iroha_core/src/state.rs::pub(crate) fn block_with_pristine_stage<": "702eddbe128400548aef848ae870ee0e728fc5bf21e471b9c20b9ac40e087176",
     "crates/iroha_core/src/state.rs::self.block_with_pristine_stage(curr_block, |block| {": "56652c5d203a1cd240d60e7bb0df4957e2ad109055456c3612c5ab62680e778b",
     "crates/iroha_core/src/state/block_hashes_admission.rs::pub enum StateBlockStartError<": "23e7caf408d6f49d0bf3d0763e4ca25c2c6db127479cfdcf1832bb260b81c82b",
     "crates/iroha_core/src/state/recorded_carrier_scope.rs::pub(crate) fn block_with_recorded_pristine_carrier_stage<": "d3a104d96d6737083ad5c3591374d9dd9ce387096e15812519e2f6a3b1eb97c7",
-    "crates/iroha_core/src/state/state_block_construction.rs::pub(super) fn construct_acquired_block<": "9ca09ddbfc804c6b57fedccbd89008d70f6d31e11f189ec35405ff66fdd8f4d0",
+    "crates/iroha_core/src/state/state_block_construction.rs::pub(super) fn construct_acquired_block<": "ffc70219b72ada7c64d697587fdf645900a13579d17d9bcad543e301ad2fbbf0",
     "crates/iroha_data_model/src/block/header.rs::pub const fn creation_time(": "ed9064dd4b6507b3367b6607b4b95fe5c0f1e0e2168347f1c6fb615f7890b810",
     "crates/iroha_data_model/src/block/mod.rs::pub fn header(&self) -> BlockHeader": "39cfd4a15bf6b80bd6d3deb90d3bdc1b9e7fe05fceb1c977f35b5387c0276e39",
     "crates/iroha_model_base/src/peer.rs::pub fn public_key(": "9e76dd281b6018559cb41aa964fd8dcba546526e23f78784cb664d60c0096d4b"
@@ -417,7 +417,10 @@
     "crates/iroha_core/src/runtime/change_set/anonymous.rs::pub(crate) fn enact(": "dbeaec733bfebb50d9684c451c8f6ace966e304348c2b152fbeea7b5f2062fd1"
   },
   "ParliamentUpgrade.ScheduleAdmissionRustSource": {
-    "crates/iroha_core/src/execution_attempt.rs::pub(crate) fn canonical_decode_attempt_error<E>(": "4354ee9e01c25c19af895f63cdbf46c1f4b16b0f954a8fa3c32db34c6035eeef",
+    "crates/iroha_core/src/execution_attempt.rs::fn classify_canonical_decode_deferral(": "79684de6aa08625c31ec00ec7ff7b7f78fbc3f779dc6adc3229981584a4af133",
+    "crates/iroha_core/src/execution_attempt.rs::pub fn crypto_public_key_decode_deferred(": "d23b84652424385f086e46dc72255b787c68ec9160dd8fb00d4258b1d81f96e3",
+    "crates/iroha_core/src/execution_attempt.rs::pub(crate) fn canonical_decode_attempt_error<E>(": "5c1ad953707a073f564c3092bb1e9139573c28d6fbdea288948ec5d1575c3951",
+    "crates/iroha_core/src/execution_attempt.rs::pub(crate) fn canonical_decode_deferral(": "803348e057ac532b5c29aad3d66e7f029d4ff2c5c827bbaa599928de7d41e6ed",
     "crates/iroha_core/src/runtime/change_set.rs::fn check_transition_support_after_keyed(": "f467f822a88206bab20d528724424c7fd41ae8b848910393bbe04c31d2f315f2",
     "crates/iroha_core/src/runtime/change_set.rs::impl<S> DefinitionLookup for Staged<'_, '_, S>": "3fffff2cfb097098b1f41d0309f5bda468b3a4196faac6fd43464ed5f4daa986",
     "crates/iroha_core/src/runtime/change_set/anonymous.rs::fn admit(": "5f752e35369c599a934cf658eefccbda0d9c5772041a24bfaf4f26bfad96056d",
@@ -427,6 +430,7 @@
     "crates/iroha_core/src/runtime/change_set/anonymous.rs::fn transition(": "80c86643df1285f15bde6c8c7ac703c348a3eb0a7bdadabaa6dcd572d02d6872",
     "crates/iroha_core/src/runtime/change_set/anonymous.rs::pub(crate) fn enact(": "dbeaec733bfebb50d9684c451c8f6ace966e304348c2b152fbeea7b5f2062fd1",
     "crates/iroha_core/src/runtime/change_set/anonymous.rs::pub(crate) fn require_global(": "c031d8be0127c78386c23450ccf585adfa495097f14621ba711d98d86d608633",
+    "crates/iroha_crypto/src/implementation.rs::pub fn from_public_key_decode_error(": "b145b44fbbc8570aacbf0da9398a73ba0024b360c01be774446c28aed9e7b952",
     "crates/iroha_data_model/src/runtime/lifecycle/checked.rs::pub fn apply_checked_v1(": "eb95ad5de3b65967380a208e9192d45a55d8a285fba99b8c698e0e305218c288"
   },
   "ParliamentUpgrade.SchedulePublication": {

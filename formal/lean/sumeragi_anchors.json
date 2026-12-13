@@ -900,7 +900,7 @@
     "crates/iroha_core/src/state/output_capacity.rs::pub(super) fn capture_execution_output_capacity(": "0a4a6f24f0cd83deaec4f3fe597a6f7c6cf1a1560771d8c6ef797313ccaf54e6",
     "crates/iroha_core/src/state/output_seal.rs::fn after_append(": "51417a69a8f4832cf7b477ce8a3e8c95da7e1fed4ccb3185cb090e99775f9cfd",
     "crates/iroha_core/src/state/output_seal.rs::fn appended_outputs_revalidate(": "2023f1bd740bb02d9283fa62b5ee1de26c66a2a5710e2f71f2b5f5e0e151e693",
-    "crates/iroha_core/src/state/output_seal.rs::fn attach_execution_outputs<'block, E>(": "d52f49401b3714b2e58a3eb74cb518dcd163a1f664b71f10e3a73772d245b9a8",
+    "crates/iroha_core/src/state/output_seal.rs::fn attach_execution_outputs<'block, E>(": "941c6e10904f0cb1221a5eaf2e4748a30bdd4b2dd966ac6a654b24c7da9a911b",
     "crates/iroha_core/src/state/output_seal.rs::fn authorize_output_publication(": "693e56d6cf9454181ddbade6623b1c2a191bffbbe25138427a8ba4e26c287948",
     "crates/iroha_core/src/state/output_seal.rs::fn bound_seal(": "5d3eb40f4c6dacd45c38dd545502d5b9bc3b6a85a3fcc2286774ae4ff4a188d8",
     "crates/iroha_core/src/state/output_seal.rs::fn measure(block: &'block SignedBlock)": "d8902d87b1cca11276cf92639c4737a85fe699f1c7b9e8526fb5098e7e3d6695",
@@ -1112,10 +1112,13 @@
     "crates/iroha_data_model/src/sumeragi_lanes.rs::fn validate(&self) -> Result<(), SumeragiLanePolicyError>": "f8e4e94ce19727ad14ade15adc1e1f2ce376f19f9612fc3310fd6167ae0b0203"
   },
   "Sumeragi.LaneSafety": {
-    "crates/iroha_core/src/sumeragi/lanes/merge.rs::fn expand_from_view<": "048a1e298499f39d5c5ec1daba4767ccfd7f8c9e02dbed0747be0cf4bc528de0",
+    "crates/iroha_core/src/sumeragi/lanes/merge.rs::fn expand_from_view<": "4f7cf8574ca28bf170e66a667d4efa0296b3fb5e0a0f55d1774c58eddbe778d6",
     "crates/iroha_core/src/sumeragi/lanes/merge.rs::fn load(": "aba99279dead207d911324230c0d9f9cc3c8acd5ce15f252ec55b44c3c4b2b0f",
-    "crates/iroha_core/src/sumeragi/lanes/merge.rs::impl MergeIdentityIndex {": "054fcf7cfb9a88f444e45ad0df4e73618649646eeec5366aa6d205f44e746f30",
+    "crates/iroha_core/src/sumeragi/lanes/merge.rs::fn own_input_covered(": "e92f99ec948c4328c66f2955abea93ed13452d6f0b20ba4bc8acd2c91a5d4c93",
+    "crates/iroha_core/src/sumeragi/lanes/merge.rs::impl Expansion<'_> {": "55cd81fb797454ada2b97fb56354384f9c817220506262bf1f51edc198407e7f",
+    "crates/iroha_core/src/sumeragi/lanes/merge.rs::impl MergeIdentityIndex {": "eaf86cb56060f27260b58a2a2ba079cd61dd845fb69aa0142def5358e6bceef1",
     "crates/iroha_core/src/sumeragi/lanes/merge.rs::impl MergeWorkIdentity {": "a8f523ada75235b01b12ca3ceffdac3a0e4f70d885f10bfbbd5fbec11433f1b0",
+    "crates/iroha_core/src/sumeragi/lanes/merge.rs::impl<'policy> Admissibility<'policy> {": "ec725a606d134b1dde4de1a54f1cba5ddac2300f6b40e275ff57cdb9ac36d913",
     "crates/iroha_core/src/sumeragi/lanes/step.rs::fn apply_merges(": "019f20745b2b47e3d382db24c7bec6c72f35a3e53517bfb88302da933b12d197",
     "crates/iroha_data_model/src/sumeragi_lanes.rs::fn is_stale(": "49bfd08cbcb4835685782190fc5c4b2d4b9a7bfbc21c73a14c3a6e086f40a188"
   },
