@@ -1,7 +1,7 @@
 //! Transaction-owned binding account decoding before a fixed UID may escape.
 use super::*;
 use crate::execution_attempt::{ExecutionAttemptError, canonical_decode_attempt_error};
-use iroha_allocation::{AllocatorRefusal, ChargedBufferError, PrepaidSharedError};
+use iroha_allocation::{AllocatorRefusal, PrepaidSharedError};
 use iroha_data_model::asset::uid::{
     AssetUidBindingDecodeError, decode_asset_uid_binding_with_owned_controls,
 };
@@ -23,18 +23,6 @@ fn decode_attempt(error: DecodeError) -> ExecutionAttemptError<Error> {
                 reject(format!("invalid asset UID state: {error}"))
             })
         }
-        OwnedPreparedDecodeError::Decode(PreparedDecodeError::Destination(
-            AssetUidBindingDecodeError::Allocation(original),
-        )) => match original {
-            ChargedBufferError::Admission(original) => {
-                ExecutionAttemptError::Deferred(original.into())
-            }
-            original @ ChargedBufferError::Allocator { .. } => ExecutionAttemptError::Deferred(
-                AllocatorRefusal::try_from(original)
-                    .expect("matched physical UID binding refusal")
-                    .into(),
-            ),
-        },
         OwnedPreparedDecodeError::Decode(PreparedDecodeError::Scope(
             PreparedDecodeScopeError::Allocation(original @ PrepaidSharedError::Allocator { .. }),
         )) => ExecutionAttemptError::Deferred(
@@ -81,9 +69,9 @@ pub(super) fn binding_uid_with_owner(
         budget,
     )
     .map_err(|error| owner.attempt_error_to_instruction_error(decode_attempt(error)))?;
-    // Only this fixed-size commitment escapes; the actual account drops while its
-    // original charges are still retained. Roster/key/map ownership remains open.
-    validate_binding(binding.canonical(), definition, account).map(Some)
+    // Only this fixed-size commitment escapes. The binding's account is a 50-byte
+    // ID that retains no allocation of its own.
+    validate_binding(&binding, definition, account).map(Some)
 }
 
 #[cfg(test)]

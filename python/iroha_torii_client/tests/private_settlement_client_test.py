@@ -212,6 +212,7 @@ def test_bundle_admission_uses_shared_fixture_and_rejects_malformed_dto() -> Non
         signer=lambda _message: b"\x55" * 64,
         timestamp_ms=1_700_000_000_000,
         nonce="settlement-bundle-submit-1",
+        public_key=bytes(32),
     )
     response = _ExactResponse(fixture["responses"]["bundle_submit"], status=202)
     session = _ExactSession(response)
@@ -774,6 +775,7 @@ def test_sponsor_phase_certificate_recovery_is_bound_and_strictly_allowlisted() 
         signer=lambda message: signed_messages.append(message) or b"\x55" * 64,
         timestamp_ms=1_700_000_000_000,
         nonce="settlement-phase-certificate-recovery-1",
+        public_key=bytes(32),
     )
 
     result = client.private_settlement_phase_certificates_v1(

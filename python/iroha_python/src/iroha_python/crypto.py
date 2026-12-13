@@ -70,7 +70,7 @@ GOST_3410_2012_512_PARAMSET_B_ALGORITHM: Final[str] = "gost3410-2012-512-paramse
 BLS_NORMAL_ALGORITHM: Final[str] = "bls_normal"
 BLS_SMALL_ALGORITHM: Final[str] = "bls_small"
 SM2_ALGORITHM: Final[str] = "sm2"
-PRIVACY_REQUIRED_BRIDGE_ABI_VERSION: Final[int] = 33
+PRIVACY_REQUIRED_BRIDGE_ABI_VERSION: Final[int] = 34
 PRIVACY_COMPILED_PROFILE_CATALOG_ARCHIVE_MAX_BYTES: Final[int] = 256 * 1024
 PRIVACY_EXACT12_CAPABILITY_MANIFEST_ARCHIVE_MAX_BYTES_V1: Final[int] = 256 * 1024
 PRIVACY_COMPILED_PROFILE_CATALOG_VALIDATION_STATUS_V1: Final[Mapping[str, int]] = MappingProxyType(
@@ -387,6 +387,35 @@ if TYPE_CHECKING:
 
         @classmethod
         def from_json(cls, payload: str, *, chain_discriminant: int) -> Instruction: ...
+
+        @classmethod
+        def register_ram_lfe_program_policy(
+            cls, policy_json: str, *, chain_discriminant: int
+        ) -> Instruction: ...
+
+        @classmethod
+        def activate_ram_lfe_program_policy(cls, program_id: str) -> Instruction: ...
+
+        @classmethod
+        def deactivate_ram_lfe_program_policy(cls, program_id: str) -> Instruction: ...
+
+        @classmethod
+        def register_identifier_policy(
+            cls, policy_id: str, owner: str, normalization: str, program_id: str,
+            *, chain_discriminant: int, phone_retail_attestor_public_key: Optional[str] = None,
+            note: Optional[str] = None,
+        ) -> Instruction: ...
+
+        @classmethod
+        def activate_identifier_policy(cls, policy_id: str) -> Instruction: ...
+
+        @classmethod
+        def claim_identifier(
+            cls, account: str, receipt_json: str, *, network_id: NetworkId, chain_discriminant: int
+        ) -> Instruction: ...
+
+        @classmethod
+        def revoke_identifier(cls, policy_id: str, opaque_id: str) -> Instruction: ...
 
         @classmethod
         def ensure_alias(

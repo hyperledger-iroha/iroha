@@ -65,8 +65,8 @@ impl<'source> ExecutionOutputProducer<'_, '_, 'source> {
             {
                 return Err("Network execution is repeated or has already started".into());
             }
-            let signatures_prechecked = self.state.take_network_signatures_prechecked();
-            let sources = self.freeze_network_sources(genesis, signatures_prechecked)?;
+            let receipts = self.state.take_network_signatures();
+            let sources = self.freeze_network_sources(genesis, receipts)?;
             if !self.source_entries.is_empty()
                 || !self.source_routes.is_empty()
                 || sources.sources.len() > self.source_entries.capacity()
@@ -142,9 +142,10 @@ impl<'source> ExecutionOutputProducer<'_, '_, 'source> {
     fn freeze_network_sources(
         &self,
         genesis: Option<&crate::block::AuthenticatedGenesisOutputSource>,
-        signatures_prechecked: bool,
+        receipts: Vec<crate::block::valid::VerifiedSignature>,
     ) -> Result<FrozenNetworkSources<'source>, ExecutionAttemptError<String>> {
         let source = self.source.0;
+        let mut receipts = receipts.into_iter();
         let genesis_account = match (source.header().is_genesis(), genesis) {
             (true, Some(genesis)) if self.state.block_hashes.is_empty() => {
                 Some(genesis.account_for(source)?)
@@ -171,9 +172,9 @@ impl<'source> ExecutionOutputProducer<'_, '_, 'source> {
             let (routing, policy_route) = policy_routes.get(source, index)?;
             // Lane admission does not preserve TTL. Expansion filters invalid
             // merged inputs at this same global time before they enter Network,
-            // and execution repeats normal network/expiry validation. It repeats
-            // the signature verification too, unless static validation of this
-            // exact block already verified every input signature.
+            // and execution repeats normal network/expiry validation. It verifies
+            // each input's signature again unless static validation of this block
+            // left a receipt for that input's exact signed envelope.
             let validation_time = now;
             let admission = if let Some(account) = genesis_account {
                 let TransactionEntrypoint::External(signed) = input else {
@@ -199,7 +200,7 @@ impl<'source> ExecutionOutputProducer<'_, '_, 'source> {
                         )
                     })?,
                     validation_time,
-                    signatures_prechecked,
+                    signed_source(input).and_then(|_| receipts.next()),
                 )
                 .map_err(execution_attempt_from_admission_failure)
             };
@@ -243,7 +244,13 @@ impl<'source> ExecutionOutputProducer<'_, '_, 'source> {
                                 )
                             },
                         );
-                        fraud.and(admission)
+                        match fraud {
+                            Ok(()) => admission,
+                            Err(ExecutionAttemptError::Rejected(completed)) => Err(completed),
+                            Err(ExecutionAttemptError::Deferred(original)) => {
+                                return Err(ExecutionAttemptError::Deferred(original));
+                            }
+                        }
                     }
                 } else {
                     admission
@@ -315,7 +322,8 @@ impl<'source> ExecutionOutputProducer<'_, '_, 'source> {
             if let TransactionEntrypoint::SealedReveal(reveal) = input {
                 reveal_positions.push(index);
                 sorted_reveals.push((
-                    crate::tx::sealed_reveal_execution_key(self.state, reveal),
+                    crate::tx::sealed_reveal_execution_key(self.state, reveal)
+                        .map_err(ExecutionAttemptError::Deferred)?,
                     index,
                 ));
             }
@@ -591,9 +599,13 @@ pub(super) fn execute_network_attempt_with_amx<'attempt>(
         return Err("successful Network attempt retains rejection-only penalties".into());
     }
     let block_gas_rejection = result.is_ok()
-        && !crate::gas::gas_components_fit_block_limit(gas_limit, [gas_before, work.gas]);
+        && !crate::gas::gas_components_fit_block_limit(
+            gas_limit,
+            [gas_before, work.gas, work.controller_record_gas],
+        );
     if block_gas_rejection {
-        let attempted = u128::from(gas_before) + u128::from(work.gas);
+        let attempted =
+            u128::from(gas_before) + u128::from(work.gas) + u128::from(work.controller_record_gas);
         result = Err(TransactionRejectionReason::Validation(
             ValidationFail::NotPermitted(format!(
                 "block gas limit exceeded: {attempted} > {gas_limit}"
@@ -847,7 +859,10 @@ fn complete_network_rejection<
     // Confidential work survives every completed attempt. Actual gas/fee
     // eligibility is decided from the real rejection, never its bounded row.
     let used_gas = work.gas;
+    // Reserved controller record gas follows the accountability of the work it belongs to.
+    let record_gas = work.controller_record_gas;
     work.gas = 0;
+    work.controller_record_gas = 0;
     work.account(state);
     let mut result = Err(reason);
     let mut funded_fee = None;
@@ -863,7 +878,10 @@ fn complete_network_rejection<
     }
     if !block_gas_rejection && penalty_committed {
         if rejected_transaction_gas_is_accountable(used_gas, &result) {
-            state.gas_used_in_block = state.gas_used_in_block.saturating_add(used_gas);
+            state.gas_used_in_block = state
+                .gas_used_in_block
+                .saturating_add(used_gas)
+                .saturating_add(record_gas);
         }
         let chargeable = !matches!(
             &result,

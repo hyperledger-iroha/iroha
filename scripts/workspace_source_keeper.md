@@ -24,16 +24,26 @@ all generated output outside the watched tree. This code observes existing
 security descriptors; canonical publication permissions remain owned by
 `iroha_fs`.
 
+Windows uses extended local paths for I/O and keeps the original checkout
+paths as lookup keys. When the mutable manifest reader already knows the
+member list, it passes that list as `prepare_directories`. The keeper opens
+each directory from the root down before starting both watches. This lets
+NTFS deliver pending last-write notifications from checkout. Capture and
+revalidation use those same handles. Neither watch is reset. The release
+publication context starts both watches before it asks Git for the census.
+
 Only an actual supported symbolic-link reparse payload is decoded. Its target
-uses CPython's `os.readlink` spelling; materialized Git symlinks remain regular
-physical originals under the existing canonical logical-link policy. Junctions,
-unknown tags and unavailable WSL/remote link payloads remain refused. Native
-symbolic-link execution tests require real Windows symlink privilege; parser or
-junction controls do not replace that evidence.
+uses CPython's `os.readlink` spelling. A materialized Git symlink remains a
+regular file for physical custody. The native preflight requires the real
+Swift output link. Junctions, unknown tags and unavailable WSL or remote
+link payloads remain refused. The [Windows checks](../docs/validation/windows_native.md)
+exercise real file and directory symlinks.
 
 `pytests/scripts/workspace_source_keeper_test.py` uses unrelated temporary source
 trees. It covers canonical aggregate equality, original-reader use, wrong
 anchors, hard-link refusal, mutation/restore, original link targets, indirect
 ancestry, native child writer exclusion and native root-security latching.
-The producer adapters are not yet wired to this API; WI11 retains its explicit
-release-host refusal until the complete native publisher/consumer path passes.
+`release_entry_owner.prepare_sumeragi_programs` and the Linux observer
+delivery code retain the workspace through this API. [WI11](../specs/windows_intel_completion_goals.md#wi11-release-prebuilt-native-host)
+still requires the independently authenticated publisher and all four shipping
+programs on the same source candidate.

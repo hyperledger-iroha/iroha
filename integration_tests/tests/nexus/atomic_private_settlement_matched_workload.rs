@@ -1310,7 +1310,7 @@ mod tests {
         let governed = workload.governance(&routes, 301, 1301).unwrap();
         let data = workload.private_data().unwrap();
         let manifest = proof_manifest(network_id(), 301, 1301, &governed).unwrap();
-        assert_eq!(manifest.sponsor, *ALICE_ID);
+        assert_eq!(manifest.sponsor(), &*ALICE_ID);
         assert_eq!(manifest.public_fee_intent, bounded_nexus_fee());
         assert_eq!(manifest.reimbursement_leg_ordinal, 0);
         for ordinal in 0..3 {

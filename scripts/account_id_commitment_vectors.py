@@ -20,11 +20,8 @@ Inputs
     moving a normative vector.
 
 Self-check
-    Before producing anything the program re-encodes the 31 retired-layout
-    encodings of `fixtures/account/address_vectors.json` and
-    `fixtures/account/multisig_wire_v1.json` (21 I105 literals and 10
-    controller payloads) with its own I105 codec and controller-payload
-    encoder, which checks both against fixtures written by the Rust codec.
+    Independently derive the commitments and I105 literals in the Rust
+    address and multisig fixtures from their public keys and policies.
 
 Modes
     (default)   write the fixture
@@ -365,48 +362,46 @@ def load_inputs(root: Path) -> Dict[str, bytes]:
     return inputs
 
 
-def retired_layout_self_check(root: Path, inputs: Dict[str, bytes]) -> int:
-    """Re-encode the retired-layout fixtures written by the Rust codec.
-
-    TODO(account-id cutover): `address_vectors.json` (format version 2) and
-    `multisig_wire_v1.json` are regenerated at the cutover; this check then
-    moves to the controller payloads and I105 literals of the regenerated
-    files.
-    """
+def check_commitments(root: Path) -> int:
+    """Check both single-key and policy IDs, without a predecessor decoder."""
 
     account = root / "fixtures/account"
     count = 0
     addresses = json.loads((account / "address_vectors.json").read_text(encoding="utf-8"))
+    if addresses["format_version"] != 2:
+        raise VectorError("expected format 2 account commitments")
     for case in addresses["cases"]["positive"]:
         raw = bytes.fromhex(case["encodings"]["canonical_hex"][2:])
         if i105_encode(raw) != case["encodings"]["i105"]["string"]:
-            raise VectorError(f"retired I105 literal differs: {case['case_id']}")
+            raise VectorError(f"I105 literal differs: {case['case_id']}")
         count += 1
         controller = case["controller"]
         if controller["kind"] == "single":
-            expected = bytes([0x02]) + single_payload(CURVE[controller["curve"]], bytes.fromhex(controller["public_key_hex"]))
+            _, expected = single_id(CURVE[controller["curve"]], bytes.fromhex(controller["public_key_hex"]))
         else:
             members = [(m["curve"], m["weight"], bytes.fromhex(m["public_key_hex"])) for m in controller["members"]]
-            expected = bytes([0x0A]) + multisig_payload(controller["threshold"], canonical_members(members))
+            _, expected = multisig_id(controller["threshold"], canonical_members(members))
         if raw != expected:
-            raise VectorError(f"retired controller payload differs: {case['case_id']}")
+            raise VectorError(f"account commitment differs: {case['case_id']}")
         count += 1
     wire = json.loads((account / "multisig_wire_v1.json").read_text(encoding="utf-8"))
+    eleven = next(case for case in wire["positive"] if case["name"] == "all-eleven-algorithms")
+    public_keys = {m["algorithm"]: bytes.fromhex(m["public_key_hex"]) for m in eleven["policy"]["members"]}
     for case in wire["positive"]:
         raw = bytes.fromhex(case["canonical_address_hex"])
         if i105_encode(raw) != case["i105"]:
-            raise VectorError(f"retired I105 literal differs: {case['name']}")
+            raise VectorError(f"I105 literal differs: {case['name']}")
         count += 1
         policy = case.get("policy")
         if policy:
             members = [(m["algorithm"], m["weight"], bytes.fromhex(m["public_key_hex"])) for m in policy["members"]]
-            if raw[1:] != multisig_payload(policy["threshold"], canonical_members(members)):
-                raise VectorError(f"retired multisig payload differs: {case['name']}")
-            count += 1
-        if case["name"] == "ml-dsa" and raw[5:] != inputs["ml_dsa_65_wire"]:
-            raise VectorError("the ml-dsa case and the all-eleven-algorithms ml-dsa member differ")
-        if case["name"] == "sm2" and raw[-65:] != inputs["sm2_point"]:
-            raise VectorError("the sm2 case and the all-eleven-algorithms sm2 point differ")
+            _, expected = multisig_id(policy["threshold"], canonical_members(members))
+        else:
+            algorithm = case["name"]
+            _, expected = single_id(CURVE[algorithm], public_keys[algorithm])
+        if raw != expected:
+            raise VectorError(f"account commitment differs: {case['name']}")
+        count += 1
     return count
 
 
@@ -506,7 +501,7 @@ def positive_vectors(inputs: Dict[str, bytes]) -> List[Dict[str, Any]]:
         ]),
         _multisig_case("V6", "multisig-2-of-3-ml-dsa-65", 2, [
             ("ml-dsa", 1, acct65, src_acct65),
-            ("ml-dsa", 1, wire65, "fixtures/account/multisig_wire_v1.json ml-dsa case"),
+            ("ml-dsa", 1, wire65, "fixtures/account/multisig_wire_v1.json all-eleven-algorithms ml-dsa member"),
             ("ml-dsa", 1, kat65, "fixtures/soranet_pq/pq_kat.json mldsa65 pk"),
         ]),
     ]
@@ -536,7 +531,7 @@ def positive_vectors(inputs: Dict[str, bytes]) -> List[Dict[str, Any]]:
         payload = u16(distinguishing) + b"a" * distinguishing + inputs["sm2_point"]
         cases.append(_single_case(
             case_id, f"single-sm2-distid-{distinguishing}", "sm2", payload,
-            f"u16 {distinguishing} | {distinguishing} ASCII 'a' | SEC1 point of the multisig_wire_v1.json sm2 case",
+            f"u16 {distinguishing} | {distinguishing} ASCII 'a' | SEC1 point of the multisig_wire_v1.json all-eleven-algorithms sm2 member",
         ))
     return cases
 
@@ -650,7 +645,7 @@ def negative_vectors(inputs: Dict[str, bytes], positives: Sequence[Dict[str, Any
 
 def build_fixture(root: Path) -> Tuple[Dict[str, Any], int]:
     inputs = load_inputs(root)
-    reproduced = retired_layout_self_check(root, inputs)
+    reproduced = check_commitments(root)
     positives = positive_vectors(inputs)
     for case in positives:
         identifier = bytes.fromhex(case["id_hex"])
@@ -799,9 +794,9 @@ def run(root: Path, check: bool) -> str:
             raise VectorError(f"{FIXTURE} is stale; rerun without --check")
         return (f"{FIXTURE} matches: {len(fixture['positive'])} positive and "
                 f"{len(fixture['negative'])} negative vectors, section 10 agrees, "
-                f"{reproduced} retired-layout encodings reproduced")
+                f"{reproduced} commitment and I105 checks")
     target.write_text(text, encoding="utf-8")
-    return f"wrote {FIXTURE} ({reproduced} retired-layout encodings reproduced)"
+    return f"wrote {FIXTURE} ({reproduced} commitment and I105 checks)"
 
 
 def main(arguments: Optional[Sequence[str]] = None) -> int:

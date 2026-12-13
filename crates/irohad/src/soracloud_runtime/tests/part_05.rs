@@ -1242,13 +1242,17 @@ fn inrou_host_command_capture_caps_output_and_enforces_deadline() -> Result<()> 
     assert!(error.to_string().contains("execution deadline"));
     Ok(())
 }
-#[cfg(unix)]
 #[test]
 fn inrou_runtime_log_drain_caps_output_and_marks_truncation() -> Result<()> {
     let temp_dir = canonical_runtime_fixture_tempdir()?;
+    #[cfg(unix)]
     let directory = secure_test_inrou_disk_directory(&temp_dir)?;
     let log_path = temp_dir.path().join("bounded.log");
+    #[cfg(unix)]
     let log = open_inrou_runtime_log(&directory, OsStr::new("bounded.log"), "test Inrou log")?;
+    // The drain only needs a writable file. The pinned log opener belongs to the Unix host.
+    #[cfg(not(unix))]
+    let log = fs::File::create_new(&log_path)?;
     let oversized = vec![
         b'x';
         usize::try_from(SORACLOUD_INROU_LOG_MAX_BYTES)

@@ -2,7 +2,7 @@
 
 use super::*;
 use iroha_data_model::{
-    account::{NewAccount, OpaqueAccountId},
+    account::{AccountController, NewAccount, OpaqueAccountId},
     asset::definition::NewAssetDefinition,
     domain::NewDomain,
     isi::{
@@ -192,8 +192,15 @@ fn try_decode_register(inner: Value) -> Result<Option<InstructionBox>, json::Err
                 None | Some(Value::Null) => Vec::new(),
                 Some(value) => norito::json::value::from_value(value)?,
             };
+            // The revealed controller a multisig registration carries
+            // (`specs/account_id_commitment.md` section 7.3); the handler checks it.
+            let controller: Option<AccountController> = match fields.remove("controller") {
+                None | Some(Value::Null) => None,
+                Some(value) => Some(norito::json::value::from_value(value)?),
+            };
             ensure_no_extra_fields(&fields)?;
             let new_account = NewAccount::new(id)
+                .with_controller(controller)
                 .with_metadata(metadata)
                 .with_label(label)
                 .with_uaid(uaid)

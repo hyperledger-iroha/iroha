@@ -39,7 +39,7 @@ pub use norito_derive::{
 /// executable batch that atomically interleaves native instructions and deployed-contract calls.
 /// Version 4 requires validation-fee policy and payout-lifecycle proposals to use the canonical
 /// certificate-only Parliament lifecycle and its retained proposal records.
-pub const DATA_MODEL_VERSION: u32 = 4;
+pub const DATA_MODEL_VERSION: u32 = 5;
 #[macro_use]
 mod id_macros;
 pub mod account;
@@ -47,6 +47,8 @@ pub mod account;
 pub mod alias;
 /// Declarative alias/SNS setup names, intents, plans, and diagnostics.
 pub mod alias_setup;
+/// Arena application payloads independent of the installed game interfaces.
+pub mod arena;
 /// Asset definitions, instances, and utilities.
 pub mod asset;
 mod base58;

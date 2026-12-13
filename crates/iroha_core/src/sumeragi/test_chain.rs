@@ -2109,6 +2109,8 @@ impl CertifiedTestChain {
                 view.pipeline(),
                 &view.zk().gas,
                 draft.payload(),
+                &iroha_data_model::account::AuthorityWitness::try_from_key(key.public_key())
+                    .expect("signer witness"),
                 created_ms,
                 crate::smartcontracts::isi::sccp::hold::committed_time_ms(&view)
                     .expect("original committed fixture time"),

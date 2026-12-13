@@ -2,7 +2,9 @@ seiyaku AuthorityProbe {
     permission Admin;
     kotoage fn main() authorize(Admin) {
         let caller = context::authority();
-        let alice = AccountId::parse("sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV");
+        let alice = AccountId::parse(
+            "soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ",
+        );
         let key = Name::parse("authority_probe");
         if caller == alice {
             ledger::account::set_metadata(

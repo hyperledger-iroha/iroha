@@ -1852,7 +1852,14 @@ pub mod sorafs {
                         + TERMINAL_ENTRY_CANONICAL_FRAMING_RESERVE_BYTES_V1;
                 /// Canonical envelope headroom reserved after encoding the unsigned
                 /// completion transaction.
-                pub const SIGNED_TRANSACTION_ENVELOPE_RESERVE_BYTES_V1: u64 = 4 * 1024;
+                ///
+                /// The unsigned transaction does not contain the completion
+                /// signer's controller (its `AccountId` is the fixed 50-byte
+                /// commitment), so the reserve holds the signature and the
+                /// carried authority witness, which
+                /// `COMPLETION_ACCOUNT_ID_MAX_CANONICAL_BYTES_V1` (8 KiB) bounds
+                /// (`specs/account_id_commitment.md`, caps table).
+                pub const SIGNED_TRANSACTION_ENVELOPE_RESERVE_BYTES_V1: u64 = 12 * 1024;
                 /// Production floor for one canonical signed completion transaction.
                 ///
                 /// The daemon's canonical completion-payload fixture is encoded,
@@ -3788,25 +3795,16 @@ pub mod nexus {
     pub mod fees {
         use iroha_data_model::account::AccountId;
         use iroha_primitives::numeric::Quantity;
-        /// Account that receives collected fees (string form).
-        ///
-        /// TODO(account-id cutover): the retired-layout literal of
-        /// [`fee_sink_account`]; only tests read it, and it goes with the
-        /// pinned literals of `specs/account_id_commitment.md` section 9.1.
+        /// Default fee sink commitment under the default chain discriminant.
         pub const FEE_SINK_ACCOUNT_ID: &str = super::pipeline::GAS_TECH_ACCOUNT_ID;
         /// Account that receives collected fees (string form): the gas
         /// technical account, built from its key.
         pub fn fee_sink_account() -> String {
             super::pipeline::gas_tech_account()
         }
-        /// Protocol account that physically custodies isolated sponsor-program vault assets.
-        ///
-        /// TODO(account-id cutover): the retired-layout literal of
-        /// [`sponsor_vault_custody_account_id`], which every default uses; only
-        /// tests read it, and it goes with the pinned literals of
-        /// `specs/account_id_commitment.md` section 9.1.
+        /// Single-key commitment of the default sponsor vault custody account.
         pub const SPONSOR_VAULT_CUSTODY_ACCOUNT_ID: &str =
-            "sorauﾛ1NｱｻｸYSafﾇｷヰc5ﾇﾄVxﾏ9jLZヱﾋzsKqurﾊﾘ9ｸ3eｴAｶD54TDT";
+            "soraQﾌcｴSYLｳaPﾊRﾑT1JｸJﾊCAFdﾖpヰCdHkﾋh7ovﾔ4HｼvDPqﾋNﾃｶﾅﾈｾﾚｶPiｴｻsGｻVJSYGK";
         /// Base fee charged per transaction.
         pub fn base_fee() -> Quantity {
             Quantity::zero()
@@ -3829,8 +3827,7 @@ pub mod nexus {
             iroha_data_model::block::consensus::RootFeePolicy {
                 fee_asset_id: fee_asset_id().parse().expect("canonical default fee asset"),
                 // Known protocol identities are constructed from their public keys.
-                // Decoding an address here would consume the caller's input quota
-                // and could panic while constructing an otherwise fallible World.
+                // This keeps genesis independent of the caller's chain context.
                 fee_sink_account_id: super::super::governance::bond_escrow_account_id(),
                 sponsor_vault_custody_account_id: sponsor_vault_custody_account_id(),
                 successful_claim_fee_exempt_authorities:
@@ -3922,7 +3919,24 @@ pub mod connect {
     /// Session inactivity TTL (milliseconds).
     pub const SESSION_TTL: Duration = Duration::from_millis(300_000); // 5 minutes
     /// Maximum WS frame size accepted for Connect frames (bytes).
-    pub const FRAME_MAX_BYTES: usize = 64_000;
+    ///
+    /// The bound admits a wallet `Approve` frame from a single-key account of
+    /// the largest key and signature (ML-DSA-87): the frame carries the
+    /// account's public key (`specs/account_id_commitment.md` section 6.4).
+    /// A frame at the bound, once relayed, fits the default P2P Connect topic
+    /// cap ([`RELAY_P2P_OVERHEAD_MAX_BYTES`]).
+    pub const FRAME_MAX_BYTES: usize = 96_000;
+    /// Upper bound of the bytes a Connect frame gains when Torii relays it to
+    /// peers: the sealed relay envelope and the P2P broadcast frame around the
+    /// frame's bare encoding. A node that relays (`relay_enabled` with the
+    /// `broadcast` strategy) must keep `torii.connect.frame_max_bytes` plus
+    /// this within `network.max_frame_bytes_connect`; configuration refuses
+    /// it otherwise.
+    pub const RELAY_P2P_OVERHEAD_MAX_BYTES: usize = 1_024;
+    const _: () = assert!(
+        FRAME_MAX_BYTES + RELAY_P2P_OVERHEAD_MAX_BYTES
+            <= super::network::MAX_FRAME_BYTES_CONNECT.get()
+    );
     /// Maximum buffered payload per session (bytes) for pending delivery.
     pub const SESSION_BUFFER_MAX_BYTES: usize = 262_144; // 256 KiB
     /// Heartbeat ping interval (milliseconds).
@@ -4082,14 +4096,9 @@ pub mod pipeline {
     pub const SIGNATURE_BATCH_MAX_PQC: usize = 8;
     /// BLS-specific batch size (0 disables batching).
     pub const SIGNATURE_BATCH_MAX_BLS: usize = 16;
-    /// Default gas-collection technical account identifier (encoded-only literal).
-    ///
-    /// TODO(account-id cutover): a retired-layout literal, equal to
-    /// [`gas_tech_account`] today. It stays for its readers in other crates
-    /// (`iroha_core`: `kiso.rs`, `state.rs`, `state/deserialize_world.rs`,
-    /// `pipeline/overlay.rs`, `pipeline_gas_policy/gas_admission.rs`) until
-    /// they read [`gas_tech_account`], and then goes.
-    pub const GAS_TECH_ACCOUNT_ID: &str = "sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV";
+    /// Default gas-collection account commitment under the default chain discriminant.
+    pub const GAS_TECH_ACCOUNT_ID: &str =
+        "soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ";
     /// Default gas-collection technical account: the I105 literal, under the
     /// default chain discriminant, of the single-key account of
     /// [`super::governance::BOND_ESCROW_PUBLIC_KEY`] (the published sample key

@@ -13,9 +13,9 @@ mod account_history_multisig_tests;
 mod account_permissions_tests;
 
 mod account_aliases;
-mod account_fees;
 #[cfg(test)]
 mod account_aliases_tests;
+mod account_fees;
 mod roles;
 pub(crate) mod trigger_completions;
 use account_aliases::AccountAliasJoin;
@@ -575,7 +575,12 @@ fn execute_prepared_collection_local(
                                     Ok(prefix)
                                 },
                                 || {
-                                    let mut row = account_row(id, value.as_ref(), limits.bytes)?;
+                                    let mut row = account_row(
+                                        id,
+                                        value.as_ref(),
+                                        world.account_controller(id),
+                                        limits.bytes,
+                                    )?;
                                     if let Some(join) = &aliases {
                                         row.extend(join.fields(
                                             &world,
@@ -1987,14 +1992,27 @@ fn domain_row(
         .map_err(Into::into)
 }
 
+/// One accounts-collection row. Its `controller` (`specs/account_id_commitment.md`
+/// section 7.1) is decided against the collection's own row bound, the source
+/// frame, by the same bounded JSON writer: `absent` without a record;
+/// `recorded` when the row with the record counts within the bound; otherwise
+/// `too_large`. Every other refusal, and a row that does not fit even with
+/// `too_large`, keeps the collection's capacity error.
 fn account_row(
     id: &AccountId,
     details: &iroha_data_model::account::AccountDetails,
+    record: Option<&iroha_data_model::account::AccountController>,
     bytes: collections::memory::BytePolicy,
 ) -> Result<Map> {
-    // Canonical World accounts carry their alias bindings separately; the
-    // collection's existing label field is null without a resolved binding.
-    let label = None::<&str>;
+    /// The borrowed row, in the collection's field order.
+    #[derive(crate::json_macros::JsonSerialize)]
+    struct AccountRowSource<'a> {
+        id: &'a AccountId,
+        label: Option<&'a str>,
+        uaid: Option<&'a str>,
+        metadata: &'a Metadata,
+        controller: iroha_torii_shared::AccountControllerReadView<'a>,
+    }
     // The collection exposes the canonical UAID literal, not its structural
     // Norito JSON representation. Admit its display text before allocating it.
     let uaid = details
@@ -2002,14 +2020,21 @@ fn account_row(
         .as_ref()
         .map(|uaid| bytes.display(uaid))
         .transpose()?;
-    bytes
-        .row_fields([
-            ("id", id),
-            ("label", &label),
-            ("uaid", &uaid),
-            ("metadata", &details.metadata),
-        ])
-        .map_err(Into::into)
+    let source = crate::account_inspection::account_object_within(
+        record,
+        bytes.source_frame_bytes,
+        |controller| AccountRowSource {
+            id,
+            // Canonical World accounts carry their alias bindings separately;
+            // the collection's existing label field is null without a
+            // resolved binding.
+            label: None,
+            uaid: uaid.as_deref(),
+            metadata: &details.metadata,
+            controller,
+        },
+    );
+    bytes.row(&source).map_err(Into::into)
 }
 
 fn nft_row(
@@ -2280,7 +2305,7 @@ mod tests {
             &iroha_data_model::common::Owned::new(details.clone()),
         );
         assert!(owned_values.label().is_none());
-        let actual = account_row(&owner, &details, bytes).expect("bounded account row");
+        let actual = account_row(&owner, &details, None, bytes).expect("bounded account row");
         assert_eq!(
             actual,
             Map::from_iter([
@@ -2294,23 +2319,61 @@ mod tests {
                     "metadata".to_owned(),
                     crate::explorer::metadata_to_json(owned_values.metadata())
                 ),
+                (
+                    "controller".to_owned(),
+                    norito::json!({ "status": "absent" })
+                ),
             ])
         );
         let mut tight = bytes;
         tight.scratch_bytes = owned_values.uaid().unwrap().to_string().len() - 1;
         assert!(matches!(
-            account_row(&owner, &details, tight),
+            account_row(&owner, &details, None, tight),
             Err(Error::CollectionQuery(error)) if error.code == "query_capacity_exceeded"
         ));
         tight.scratch_bytes += 1;
-        assert_eq!(account_row(&owner, &details, tight).unwrap(), actual);
+        assert_eq!(account_row(&owner, &details, None, tight).unwrap(), actual);
         let mut no_uaid = details.clone();
         no_uaid.uaid = None;
         tight.scratch_bytes = 0;
         assert_eq!(
-            account_row(&owner, &no_uaid, tight).unwrap().get("uaid"),
+            account_row(&owner, &no_uaid, None, tight)
+                .unwrap()
+                .get("uaid"),
             Some(&Value::Null)
         );
+        // With a record, the row carries it up to the exact source-frame
+        // bound, and `too_large` one byte below with every other field kept
+        // (`specs/account_id_commitment.md` section 7.1).
+        let controller = iroha_data_model::account::AccountController::single(
+            checked_routing_fixture_keypair(0xC1, Algorithm::Ed25519, "collection fixture key")
+                .public_key()
+                .clone(),
+        );
+        assert!(owner.is_bound_to(&controller));
+        let record = &controller;
+        let recorded = account_row(&owner, &details, Some(record), bytes).unwrap();
+        assert_eq!(
+            recorded.get("controller"),
+            Some(&norito::json!({
+                "status": "recorded",
+                "record": (norito::json::to_value(record).unwrap()),
+            }))
+        );
+        let mut exact = bytes;
+        exact.source_frame_bytes = norito::json::to_vec(&recorded).unwrap().len();
+        assert_eq!(
+            account_row(&owner, &details, Some(record), exact).unwrap(),
+            recorded
+        );
+        exact.source_frame_bytes -= 1;
+        let withheld = account_row(&owner, &details, Some(record), exact).unwrap();
+        assert_eq!(
+            withheld.get("controller"),
+            Some(&norito::json!({ "status": "too_large" }))
+        );
+        assert_eq!(withheld.get("uaid"), actual.get("uaid"));
+        assert_eq!(withheld.get("metadata"), actual.get("metadata"));
         let id = NftId::new(domain_id("parity"), "item".parse().unwrap());
         let nft = iroha_data_model::nft::NftData {
             content: metadata,
@@ -2409,7 +2472,7 @@ mod tests {
             Vec::new(),
         );
         assert!(
-            account_row(&owner, &empty, limits.bytes).is_ok(),
+            account_row(&owner, &empty, None, limits.bytes).is_ok(),
             "the ordinary row fits the same quota"
         );
         let mut metadata = Metadata::default();

@@ -155,9 +155,9 @@ closed.
 <!-- BEGIN GENERATED ABI HASHES -->
 | Policy | abi_hash (hex) |
 |---|---|
-| ABI v1 | 7531b45dd9d79aabc3a0f64ab30a053af847dfe248078cff839ab2e14e3261a7 |
-| iroha.ivm.runtime_lifecycle.v1 | 76f057f25a3ba9a1525dc9b066de73c982f49c2ffd8180e65ddaeeb64d3515af |
-| iroha.ivm.generic_carrier.v1 | 38889ce907d4b14738330e40bbe7d4e9d3ddce95b7869ca0bb5b65da410e4023 |
+| ABI v1 | 9efc1799b241b87b11ae2a8670a13ae62ae56fefb47efdb3dd51c1c553963623 |
+| iroha.ivm.runtime_lifecycle.v1 | cc25d2003769746ef7968ac4456a8953cc65473077be378b08daf45d97fd696d |
+| iroha.ivm.generic_carrier.v1 | 1f351d6530e7ae18c79f000a677539d081b365d9d733122b1283f89f657f8f47 |
 <!-- END GENERATED ABI HASHES -->
 
 - ABI V1 is the sole first-release version. Each engine fixes its own instruction

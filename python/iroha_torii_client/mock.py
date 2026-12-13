@@ -20,9 +20,9 @@ from urllib.parse import parse_qs, unquote, urlparse
 
 __all__ = ["ToriiMockServer", "main"]
 
-_CURRENT_DATA_MODEL_VERSION = 4
+_CURRENT_DATA_MODEL_VERSION = 5
 # Canonical Sora account controlled by the first RFC 8032 Ed25519 test key.
-_MOCK_ACCOUNT_ID = "sorauﾛ1PｺfMﾇﾘｾﾄoﾂﾊﾔH7ZdﾘhﾚmAｸdnｳu1ｱﾄ1ｺﾋuSﾑﾀﾇﾐuHEB5DP"
+_MOCK_ACCOUNT_ID = "soraQｺK1ｽevヰhﾄヰKｱCﾀpFﾊsｾW3mヱSPJﾚqｦﾖｾB2ﾉｿWeﾔﾊhpﾒfQqﾓｷScｺｽｶdﾜﾖｽﾇﾂYQFBX1"
 
 
 def _artifact_fixture_key(value: str) -> str:

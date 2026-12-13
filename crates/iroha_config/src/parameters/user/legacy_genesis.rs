@@ -303,10 +303,12 @@ mod tests {
 
     use super::*;
 
-    // The live Taira validators' retired `[crypto]` and `[nexus.staking]` terms.
+    // Exercise the former Taira policy with its custody key expressed as a commitment.
+    // The historical signed bytes are pinned separately in actual::legacy_genesis.
     const TAIRA_CHAIN_DISCRIMINANT: u16 = 369;
     const TAIRA_STAKE_ASSET: &str = "6TEAJqbb8oEPmLncoNiMRbLEK6tw";
-    const TAIRA_CUSTODY: &str = "testuﾛ1NﾆﾏﾃoヱaPｾﾀﾑQｱYｽｼHo9ﾑmｸa4Rﾖ3cnﾚｦﾋDﾈﾋWoUwFNPF2D";
+    const TAIRA_CUSTODY: &str =
+        "testQﾌDﾇSfWﾁrgｵNhﾌWqTtSGﾂﾋﾓﾛXﾋjｸ7ﾆm8Sd5ｵﾘfz1otRRｦxﾊﾄAﾂﾁﾄZBZNEﾜhG8R2K6";
 
     fn crypto(signing: &[&str], curves: Option<&[u8]>) -> CryptoInput {
         CryptoInput {

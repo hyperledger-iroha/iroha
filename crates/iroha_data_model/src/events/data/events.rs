@@ -932,10 +932,10 @@ mod account {
         pub struct AccountControllerReplaced {
             /// New canonical account identifier after replacement.
             pub account: AccountId,
-            /// Previous canonical account identifier before replacement.
+            /// Previous canonical account identifier before replacement. Its
+            /// account record resolves the previous controller (records are
+            /// never removed; `specs/account_id_commitment.md` section 6.10).
             pub previous_account: AccountId,
-            /// Previous controller attached to the account.
-            pub previous_controller: crate::account::AccountController,
             /// New controller attached to the account.
             pub new_controller: crate::account::AccountController,
         }
@@ -1101,23 +1101,23 @@ mod account {
     impl AccountControllerReplaced {
         /// The event for replacing the controller of `previous_account` with
         /// `new_controller` (`specs/account_id_commitment.md` sections 6.10 and
-        /// 7.3): the new account is `new_controller.account_id()`.
+        /// 7.3): the new account is `new_controller.account_id()`. The
+        /// previous controller is not repeated: the record of
+        /// `previous_account` keeps it.
         ///
-        /// TODO(account-id cutover): the event drops `previous_controller`,
-        /// whose value the record of `previous_account` keeps, and this stops
-        /// filling it. Until then it is the controller embedded in
-        /// `previous_account`.
-        #[must_use]
+        /// # Errors
+        ///
+        /// [`crate::account::CommitmentInputError::MalformedKey`] for a
+        /// controller holding a wiped key, which has no account.
         pub fn new(
             previous_account: AccountId,
             new_controller: crate::account::AccountController,
-        ) -> Self {
-            Self {
-                account: new_controller.account_id(),
-                previous_controller: previous_account.controller().clone(),
+        ) -> Result<Self, crate::account::CommitmentInputError> {
+            Ok(Self {
+                account: new_controller.account_id()?,
                 previous_account,
                 new_controller,
-            }
+            })
         }
     }
 }
@@ -2841,17 +2841,38 @@ mod account_controller_replaced_tests {
         };
         let previous = AccountId::new(key(1));
         let new_controller = AccountController::single(key(2));
-        let event = AccountControllerReplaced::new(previous.clone(), new_controller.clone());
+        let event = AccountControllerReplaced::new(previous.clone(), new_controller.clone())
+            .expect("a live key has an account");
         assert_eq!(event.account, AccountId::new(key(2)));
-        assert_eq!(event.account, new_controller.account_id());
+        assert_eq!(event.account, new_controller.account_id().unwrap());
         assert_eq!(event.previous_account, previous);
-        assert_eq!(event.previous_controller, AccountController::single(key(1)));
         assert!(
             event
                 .previous_account
-                .is_bound_to(&event.previous_controller)
+                .is_bound_to(&AccountController::single(key(1)))
         );
         assert_eq!(event.new_controller, new_controller);
+    }
+
+    #[test]
+    fn new_refuses_a_controller_with_a_wiped_key() {
+        let mut wiped = AccountController::single(
+            KeyPair::from_seed(vec![3; 32], Algorithm::Ed25519)
+                .public_key()
+                .clone(),
+        );
+        wiped.zeroize_for_confidential_discard();
+        assert_eq!(
+            AccountControllerReplaced::new(
+                AccountId::new(
+                    KeyPair::from_seed(vec![1; 32], Algorithm::Ed25519)
+                        .public_key()
+                        .clone()
+                ),
+                wiped
+            ),
+            Err(crate::account::CommitmentInputError::MalformedKey)
+        );
     }
 }
 #[cfg(test)]

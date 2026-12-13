@@ -246,7 +246,7 @@
   "pinned_history": {
     "manifest": "fixtures/core/first_release_history/manifest.json",
     "format": "iroha.first_release_history.pinned.v1",
-    "history_sha256": "61150ac3a98554758bc796d305430952d2c3ec66258251330790b3bb8cd2fdf5",
+    "history_sha256": "b651ed27772c41e521c98aaa47b06aebc3832f9900edc08e02f2374f635f2668",
     "generator": {
       "path": "crates/iroha_core/src/sumeragi/node/tests/history_cutover_tests.rs",
       "test": "capture_pinned_first_release_history"
@@ -1198,7 +1198,7 @@
         {
           "surface": "abi",
           "cutover": "contract_redeployment",
-          "change": "Pointer-ABI AccountId and AssetId payloads, Kotodama literals and the ACCOUNT_RECOVERY_PROPOSE signature, and so the ABI V1 hash; native bridge ABI 33 to 34. Contracts are redeployed inside Taira's fresh genesis and Minamoto's adoption."
+          "change": "Pointer-ABI AccountId and AssetId payloads, Kotodama literals and the ACCOUNT_RECOVERY_PROPOSE signature, and so the ABI V1 hash; native bridge ABI 33 to 34. Redeploy contracts under the new ABI at Taira's fresh genesis and any contracts needed for XOR access at Minamoto's adoption."
         },
         {
           "surface": "proof",
@@ -1242,20 +1242,12 @@
         {
           "network": "Minamoto",
           "path": "foundation_adoption",
-          "statement": "Minamoto, which has not adopted the foundation, adopts it and this layout together at one governed checkpoint. Its one-time adoption import re-keys its State, its blocks up to the checkpoint stay predecessor history verified only with the archived release, and the import is deleted after the adoption (specs/account_id_commitment.md section 9.3)."
+          "statement": "Minamoto adopts the foundation and this layout at one governed checkpoint without a reset. The one-time import preserves XOR balances, access and SORA 2 claim rights. Verify each scoped holding and total exactly, including derived custody, and reconcile verified burns and payment exclusions. The archived release verifies history through the checkpoint. Delete the import after adoption (specs/account_id_commitment.md section 9.3)."
         }
       ],
       "fresh_genesis": true,
-      "fresh_genesis_reason": "Every frame of the pinned history names accounts in the embedded layout, so it does not replay after the flip. The regeneration commit captures a new pinned history and records its history_sha256; until then the pinned history and its digest are those of the previous build.",
+      "fresh_genesis_reason": "The embedded account layout prevented the previous synthetic history from replaying. The current four-validator capture binds a new synthetic genesis and its two successors to the commitment layout.",
       "pending": [
-        {
-          "field": "declared_abi_cutover.abi_hash and change",
-          "set_by": "the series commit that changes the IVM ABI (specs/account_id_commitment.md section 9.4, phase 2, step 5), together with every carrier the abi surface lists"
-        },
-        {
-          "field": "pinned_history.history_sha256",
-          "set_by": "the regeneration commit (section 9.4, phase 4), after capture_pinned_first_release_history"
-        },
         {
           "field": "retired_identifiers",
           "set_by": "the commits that delete the section 4 APIs and the embedded layout, each listing what it removed"
@@ -1286,12 +1278,12 @@
   "declared_abi_cutover": {
     "surface": "abi",
     "cutover": "contract_redeployment",
-    "abi_hash": "7531b45dd9d79aabc3a0f64ab30a053af847dfe248078cff839ab2e14e3261a7",
+    "abi_hash": "9efc1799b241b87b11ae2a8670a13ae62ae56fefb47efdb3dd51c1c553963623",
     "golden": {
       "path": "crates/iroha_data_model/tests/fixtures/abi_v1_hash.rs",
       "prefix": "pub const ABI_V1_HASH_GOLDEN: &str =\n    \""
     },
-    "change": "ABI V1 is the interface profile, the frozen baseline engine (specs/runtime/ivm_baseline_and_c10_profiles.md). Its descriptor binds the 49-byte program header with its vector length and required max_cycles, the baseline instruction encodings and fault layout, and the existing compact CS1 callable schema, declared permissions, authenticated native events, typed contract-call records, generation-bound aliases and asset UID, linked-FI and controller-bound escrow operations. The 0xA0 bridge retains tag 1 for SubmitBallot and tag 2 for SubmitPrivacyZkX509CertificateV1. Independently selecting iroha.ivm.runtime_lifecycle.v1 adds the exact runtime-obligation operations at tags 3 and 4 under its own authenticated C10 descriptor; it does not change the baseline hash or permit arbitrary instructions. The C10 48-byte header and encodings are refused under ABI V1. ABI version 1 remains the only version; the frozen baseline descriptor determines this declared hash, the hash the live baseline selection pins.",
+    "change": "ABI V1 is the interface profile, the frozen baseline engine (specs/runtime/ivm_baseline_and_c10_profiles.md). Its descriptor binds the 49-byte program header with its vector length and required max_cycles, the baseline instruction encodings and fault layout, and the existing compact CS1 callable schema, declared permissions, authenticated native events, typed contract-call records, generation-bound aliases and asset UID, linked-FI and controller-bound escrow operations. The 0xA0 bridge retains tag 1 for SubmitBallot and tag 2 for SubmitPrivacyZkX509CertificateV1. Independently selecting iroha.ivm.runtime_lifecycle.v1 adds the exact runtime-obligation operations at tags 3 and 4 under its own authenticated C10 descriptor; it does not change the baseline hash or permit arbitrary instructions. The C10 48-byte header and encodings are refused under ABI V1. ABI version 1 remains the only version; the frozen baseline descriptor determines this declared hash, the hash the live baseline selection pins. ACCOUNT_RECOVERY_PROPOSE (0x010210) takes its replacement controller as r11=&NoritoBytes(AccountController), the canonical Norito controller, in place of &AccountId(replacement); that signature string moved the hash from 7531b45dd9d79aabc3a0f64ab30a053af847dfe248078cff839ab2e14e3261a7 at series step 5 of the account-ID commitment cutover (specs/account_id_commitment.md sections 6.6 and 9.4).",
     "redeployment": "Contracts compiled before this surface change carry an obsolete interface or abi_hash and are refused by decoding or admission. Recompile .ko to .to with the current compiler and deploy its manifest. There is no alias for former hashes or compatibility decoder.",
     "fresh_genesis": false,
     "fresh_genesis_reason": "The pinned history holds no contract and no runtime-ABI record: none of its frames contains the ABI hash, which the guard re-checks on every run. A history that holds either needs a fresh genesis with this cutover."
@@ -1300,7 +1292,7 @@
     {
       "profile": "iroha.ivm.c10.v1",
       "engine": "c10",
-      "abi_hash": "bdd5188fba28f664a4c672746934450ef1aa4a2e53fe3f3a5433ea0ff73dd849",
+      "abi_hash": "53704f53d8ca5eef21077f3f678b89dcd3d248a7ad25eb5e33514743dcd72ca5",
       "golden": {
         "path": "crates/ivm_abi/tests/runtime_upgrade_abi_fixture.rs",
         "prefix": "const C10_ABI_V1_HASH_GOLDEN: &str =\n    \""

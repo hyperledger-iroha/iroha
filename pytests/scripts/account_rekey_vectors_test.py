@@ -89,13 +89,19 @@ def test_check_mode_fails_on_a_drifted_fixture(tmp_path: Path, capsys) -> None:
 
 def test_check_mode_fails_when_a_retired_literal_changes(tmp_path: Path, capsys) -> None:
     root = _copy_inputs(tmp_path)
-    source = root / "fixtures/account/address_vectors.json"
+    source = root / "fixtures/account/rekey_vectors.json"
     literal = POSITIVE["R1"]["retired_i105"]["sora"]
     respelled = literal[:-1] + ("2" if literal[-1] != "2" else "3")
     source.write_text(source.read_text(encoding="utf-8").replace(literal, respelled), encoding="utf-8")
     assert generator.main(["--check", "--root", str(root)]) == 1
-    # The imported retired-layout self-check of the commitment generator refuses it first.
-    assert "retired I105 literal differs: addr-single-default-ed25519" in capsys.readouterr().err
+    assert "retired account inputs differ" in capsys.readouterr().err
+
+
+def test_rekey_inputs_survive_sdk_regeneration(tmp_path: Path) -> None:
+    root = _copy_inputs(tmp_path)
+    for name in ("address_vectors.json", "multisig_wire_v1.json"):
+        (root / "fixtures/account" / name).unlink()
+    assert generator.main(["--check", "--root", str(root)]) == 0
 
 
 def _section_932(retired: bytes) -> bytes:

@@ -68,7 +68,7 @@ public sealed record class FeeChargeLimit
 [JsonUnmappedMemberHandling(JsonUnmappedMemberHandling.Disallow)]
 public sealed record class FeeSponsorProgramId
 {
-    private readonly string sponsorControllerIdentity;
+    private readonly string sponsorIdentity;
 
     /// <summary>Creates an exact sponsor-local program identifier.</summary>
     public FeeSponsorProgramId(string sponsor, string name)
@@ -91,8 +91,7 @@ public sealed record class FeeSponsorProgramId
 
         Sponsor = canonicalSponsor;
         Name = name;
-        sponsorControllerIdentity = Convert.ToHexString(
-            AccountAddress.Parse(canonicalSponsor).ControllerBytes());
+        sponsorIdentity = AccountAddress.Parse(canonicalSponsor).CanonicalHex;
     }
 
     private static bool HasInvalidProgramNameCharacter(string name)
@@ -161,14 +160,14 @@ public sealed record class FeeSponsorProgramId
         ReferenceEquals(this, other)
         || (other is not null
             && string.Equals(
-                sponsorControllerIdentity,
-                other.sponsorControllerIdentity,
+                sponsorIdentity,
+                other.sponsorIdentity,
                 StringComparison.Ordinal)
             && string.Equals(Name, other.Name, StringComparison.Ordinal));
 
     /// <inheritdoc />
     public override int GetHashCode() => HashCode.Combine(
-        StringComparer.Ordinal.GetHashCode(sponsorControllerIdentity),
+        StringComparer.Ordinal.GetHashCode(sponsorIdentity),
         StringComparer.Ordinal.GetHashCode(Name));
 
     /// <inheritdoc />

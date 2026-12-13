@@ -204,7 +204,7 @@ mod tests {
                 "instructions": [{
                     "Mint": {
                         "Asset": {
-                            "destination": "62Fk4FPcMuLvW5QjDGNF2a4jAmjM#testuﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV",
+                            "destination": "62Fk4FPcMuLvW5QjDGNF2a4jAmjM#testQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ",
                             "object": "13"
                         }
                     }

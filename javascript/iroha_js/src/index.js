@@ -701,3 +701,5 @@ export { requestNativeMultisigViaTransport, inspectNativeMultisigPrepareViaTrans
 export { deriveMultisigProposalId } from "./multisigOccurrence.js";
 
 export { PrivacyX509DirectTransactionV1, preparePrivacyX509DirectTransactionV1, buildPrivacyX509DirectTransactionV1 } from "./privacyX509Transaction.js";
+
+export { NativePaymentSession, NativePaymentOperation, NativePaymentReceiptVerifier, NativePaymentVerificationError, NativePaymentReturnVerificationError, VerifiedPaymentReceipt, VerifiedPaymentReturn, PaymentInbox } from "./nativePayment.js";

@@ -13,13 +13,11 @@ import kotlin.test.assertTrue
  * `decode_i105_literal_with_embedded_discriminant`). The payload alphabet starts with the digits
  * 1 to 9, so `n52…` may be chain 5 with a payload that starts with `2`: every canonical reading of
  * one to five digits is decoded, parsed and re-encoded, and exactly one may spell the literal.
- *
- * Needs the native address validator (every account construction does).
  */
 class I105NumericSentinelTest {
     @Test
     fun numericSentinelBeforeAPayloadThatStartsWithADigit() {
-        val address = AccountAddress.fromAccount(vectorPublicKey("V2"), "secp256k1")
+        val address = AccountAddress.fromCanonicalBytes(vectorId("V7"))
         for (discriminant in DISCRIMINANTS) {
             val literal = address.toI105(discriminant)
             val sentinel = "n$discriminant"
@@ -44,7 +42,7 @@ class I105NumericSentinelTest {
     fun literalWithTwoChecksumReadingsIsReadUnderTheOneThatParses() {
         // Under n4 the payload decodes to 0x00 followed by this account and its checksum matches;
         // the header byte 0x00 does not parse, so Rust reads chain 41.
-        val account = TWO_READING_PREFIX + hex(TWO_READING_KEY_HEX)
+        val account = hex(TWO_READING_ID_HEX)
         val decoded = AccountAddress.fromI105(TWO_READING_LITERAL, null)
         assertContentEquals(account, decoded.canonicalBytes)
         assertEquals(TWO_READING_LITERAL, decoded.toI105(41))
@@ -55,7 +53,7 @@ class I105NumericSentinelTest {
 
     @Test
     fun sentinelThatIsNotCanonicalIsRefused() {
-        val address = AccountAddress.fromAccount(vectorPublicKey("V2"), "secp256k1")
+        val address = AccountAddress.fromCanonicalBytes(vectorId("V2"))
         val payload = address.toI105(5).substring(2)
         for (sentinel in listOf("n05", "n0", "n753", "n369", "n65536", "n123456", "x", "")) {
             val literal = sentinel + payload
@@ -80,10 +78,10 @@ class I105NumericSentinelTest {
         }
     }
 
-    private fun vectorPublicKey(caseId: String): ByteArray {
+    private fun vectorId(caseId: String): ByteArray {
         val fixture = loadJson("fixtures/account/id_commitment_vectors.json")
         val vector = (fixture["positive"] as List<*>).map { it as Map<*, *> }.single { it["case_id"] == caseId }
-        return hex((vector["controller"] as Map<*, *>)["public_key_hex"] as String)
+        return hex(vector["id_hex"] as String)
     }
 
     private fun loadJson(path: String): Map<*, *> {
@@ -100,9 +98,8 @@ class I105NumericSentinelTest {
     private companion object {
         val DISCRIMINANTS = listOf(5, 42, 421, 4242)
 
-        /** Embedded-controller secp256k1 header: version 0 single key, tag 0, curve 0x04, length 33. */
-        val TWO_READING_PREFIX = byteArrayOf(0x02, 0x00, 0x04, 0x21)
-        const val TWO_READING_KEY_HEX = "02c540b8a4eeaa3c32a3240bf42617e5befbf2be970929823b65b72864062fde88"
-        const val TWO_READING_LITERAL = "n412QHHｴﾐeUVGﾎQBXﾃ8cｼiﾉﾏｳｸﾊabvｷﾈJﾀ2ﾀxﾙﾆVNDﾂ6ｹtM28FD3Q"
+        // A synthetic ID with the same Bech32m checksum as its zero-prefixed bytes.
+        const val TWO_READING_ID_HEX = "0404f518be6bbb69a8173171d36cff3b973785a39493868465ea03853a92cc25f79e05fcef4484e50d9dbff09b1058fcba10"
+        const val TWO_READING_LITERAL = "n41QﾒﾄkﾖsﾑvmｦｾC8ﾓﾕfｵ13CｷAﾏEJeﾕvN2rｹ6rjyﾀﾆヰfｴQｱJﾌ3RVVｹVejsVejzxPXS4WB"
     }
 }

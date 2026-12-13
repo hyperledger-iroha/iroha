@@ -332,10 +332,18 @@ function canonicalTargetFromPath({ path, query, baseUrl }) {
  * The returned body string is the exact JSON payload covered by the signature.
  * Callers with private key bytes can pass `privateKey`; browser keystores can
  * pass an async `sign` callback and keep private keys out of application code.
+ * A `sign` callback needs `publicKey` beside it, the canonical bytes of the key
+ * it signs with: Torii never derives the key from the account
+ * (`specs/account_id_commitment.md` sections 6.3 and 6.7, item 2). The
+ * `privateKey` path derives it; a `publicKey` given with it must match.
  * `accountId` must be the exact canonical I105 account or active canonical
  * ASCII alias used as the auth header.
  *
- * @param {{accountId: string, networkId: import("./networkId.js").NetworkId, method?: string, path: string, baseUrl?: string, query?: string | URLSearchParams, body?: unknown, headers?: Headers | Array<[string, string]> | Record<string, string>, privateKey?: Buffer | ArrayBuffer | ArrayBufferView, sign?: (input: {message: Buffer, messageBase64: string, networkId: import("./networkId.js").NetworkId, method: string, path: string, query?: string | URLSearchParams, body: string, timestampMs: number, nonce: string}) => Promise<Buffer | ArrayBuffer | ArrayBufferView | string> | Buffer | ArrayBuffer | ArrayBufferView | string, timestampMs?: number, nonce?: string}} params
+ * TODO(account-id cutover, section 6.7 item 3): send the key as
+ * `X-Iroha-Public-Key` once Taira's Torii and edge CORS allow-lists name the
+ * header and are deployed.
+ *
+ * @param {{accountId: string, networkId: import("./networkId.js").NetworkId, method?: string, path: string, baseUrl?: string, query?: string | URLSearchParams, body?: unknown, headers?: Headers | Array<[string, string]> | Record<string, string>, privateKey?: Buffer | ArrayBuffer | ArrayBufferView, sign?: (input: {message: Buffer, messageBase64: string, networkId: import("./networkId.js").NetworkId, method: string, path: string, query?: string | URLSearchParams, body: string, timestampMs: number, nonce: string}) => Promise<Buffer | ArrayBuffer | ArrayBufferView | string> | Buffer | ArrayBuffer | ArrayBufferView | string, publicKey?: Buffer | ArrayBuffer | ArrayBufferView, timestampMs?: number, nonce?: string}} params
  * @returns {Promise<{method: string, headers: Record<string, string>, body: string}>}
  */
 export async function buildCanonicalJsonRequest({
@@ -351,6 +359,7 @@ export async function buildCanonicalJsonRequest({
   headers,
   privateKey,
   sign,
+  publicKey,
   timestampMs = Date.now(),
   nonce = randomBytes(16).toString("hex"),
 }) {
@@ -369,6 +378,12 @@ export async function buildCanonicalJsonRequest({
   if (!privateKey && typeof sign !== "function") {
     throw new Error("privateKey or sign is required for canonical JSON requests");
   }
+  if (!privateKey && (publicKey === undefined || publicKey === null)) {
+    throw new Error("publicKey is required with sign for canonical JSON requests");
+  }
+  const signerPublicKey = publicKey === undefined || publicKey === null
+    ? null
+    : Buffer.from(canonicalRequestPublicKeyHeaderValue(publicKey), "base64");
   const methodUpper = String(method).toUpperCase();
   const canonicalTarget = canonicalTargetFromPath({ path, query, baseUrl });
   canonicalTarget.query = preparedTransportQuery(canonicalTarget.query);
@@ -400,6 +415,13 @@ export async function buildCanonicalJsonRequest({
           nonce: checkedNonce,
         }),
       );
+  if (
+    privateKey &&
+    signerPublicKey !== null &&
+    !signerPublicKey.equals(Buffer.from(ed25519SigningPublicKey(privateKey)))
+  ) {
+    throw new Error("publicKey does not match privateKey for canonical JSON requests");
+  }
   return {
     method: methodUpper,
     headers: {

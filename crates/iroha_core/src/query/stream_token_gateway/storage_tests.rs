@@ -1,12 +1,12 @@
 //! Storage overlays over a genuinely configured recorder policy. Synthetic gateway coordinates
 //! exercise row integrity only; they do not establish signed execution or finality evidence.
 
-use std::{collections::BTreeSet, ops::Deref};
+use std::{collections::BTreeMap, ops::Deref};
 
 use iroha_crypto::{Algorithm, KeyPair};
 use iroha_data_model::{
     Registrable,
-    account::{Account, AccountId},
+    account::{Account, AccountController, AccountId},
     block::BlockHeader,
     isi::{Grant, sorafs::SetSorafsReputationJournalAuthorityPolicy},
     permission::Permission,
@@ -50,6 +50,21 @@ fn account(seed: u8) -> AccountId {
         KeyPair::from_seed(vec![seed; 32], Algorithm::Ed25519)
             .public_key()
             .clone(),
+    )
+}
+
+/// A gateway policy map entry: the account of `seed` with its single-key controller.
+fn member(seed: u8) -> (AccountId, AccountController) {
+    let controller = AccountController::single(
+        KeyPair::from_seed(vec![seed; 32], Algorithm::Ed25519)
+            .public_key()
+            .clone(),
+    );
+    (
+        controller
+            .account_id()
+            .expect("a test controller has its commitment"),
+        controller,
     )
 }
 
@@ -135,8 +150,8 @@ fn policy(network_id: NetworkId) -> Policy {
             max_tracked_tokens: 64,
             lease_ttl_ms: 120_000,
         },
-        operators: BTreeSet::from([account(1)]),
-        observers: BTreeSet::from([account(2)]),
+        operators: BTreeMap::from([member(1)]),
+        observers: BTreeMap::from([member(2)]),
         valid_from_unix_ms: 1,
         valid_until_unix_ms: NOW + 1_000_000,
         max_observation_age_ms: 300_000,
@@ -564,7 +579,7 @@ fn gateway_storage_rotation_preserves_original_policy_and_live_obligations() {
     replacement.qualification.max_pending = 1;
     replacement.qualification.max_tracked_tokens = 1;
     replacement.qualification.lease_ttl_ms = 1_000;
-    replacement.operators = BTreeSet::from([account(3)]);
+    replacement.operators = BTreeMap::from([member(3)]);
     replacement.admission_enabled = false;
     replacement.qualification.policy_digest = replacement.calculate_policy_digest().unwrap();
     configure(

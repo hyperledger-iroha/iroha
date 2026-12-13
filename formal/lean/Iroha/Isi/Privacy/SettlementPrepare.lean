@@ -1,7 +1,9 @@
 import Iroha.Isi.Privacy.SettlementCarriers
 
 /-! All-Prepare registration writes only durable locks. Its checks derive the successor
-frontier against the existing pool and recheck the committed committee and conflict maps.
+frontier against the existing pool and recheck the committed committee and conflict maps. A
+multisig sponsor's quorum is read from the policy the manifest carries, which must bind to the
+sponsor (`validate_sponsor`).
 A bridge bundle registers the exact ordinary-account plan that its deltas bind; no other
 bundle registers one. Register pins each debit's funding lock until the bundle finalizes,
 aborts or expires. -/
@@ -32,7 +34,8 @@ def admitsManifest (s : CarrierState) (m : Manifest) (ext : Closure.Extension) :
   ext.pending.all (fun p => decide (m.expiry < p.effective)) &&
   row.pending.all (fun u => !(Schedules.opens row.current && !Schedules.opens u.next) ||
     decide (m.expiry < u.effective)) &&
-  (s.multisig m.sponsor).all fun (threshold,weights) =>
+  s.sponsorBinds m.sponsor m.sponsorPolicy &&
+  m.sponsorPolicy.all fun p => let (threshold,weights) := s.policyShape p
     decide (threshold ≤ ((weights.mergeSort (· ≥ ·)).take 16).sum)
 
 def nextPool (c : Material) (s : CarrierState) (m : Manifest) (d : Delta) : Option Pool := do

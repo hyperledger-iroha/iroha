@@ -34,7 +34,7 @@ class KagemushaWalletLoadOriginalV1Test {
     }
     @Test fun maintainedKanaI105PayerRetainsExactUtf8AndDefensiveCopies() {
         // Maintained CanonicalRequestSignerTest I105 literal, not a new account or proof fixture.
-        val payer = "sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV"
+        val payer = "soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ"
         val expected = payer.toByteArray(Charsets.UTF_8)
         val input = KagemushaWalletLoadOriginalInputV1(selection(), payer, byteArrayOf(1), byteArrayOf(1))
         assertArrayEquals(expected, input.payer())

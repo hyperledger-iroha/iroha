@@ -61,7 +61,7 @@ def aliasBindings : Alias.Bindings :=
     primaryLabel := fun a => if a = lost then some aliasLabel else none
     owner := fun l => if l = aliasLabel then some lost else none
     byOwner := fun a => if a = lost then [aliasLabel] else []
-    history := fun l => if l = aliasLabel then some ⟨aliasLabel, lost, none, [], [], []⟩ else none
+    history := fun l => if l = aliasLabel then some ⟨aliasLabel, lost, [], []⟩ else none
     byHistory := fun a => if a = lost then [aliasLabel] else []}
 
 /-- The live proposal of the lost account; its stored bytes are `[9]`. -/

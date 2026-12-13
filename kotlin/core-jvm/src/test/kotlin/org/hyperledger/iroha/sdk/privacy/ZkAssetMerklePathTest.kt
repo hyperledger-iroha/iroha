@@ -19,6 +19,7 @@ import org.hyperledger.iroha.sdk.client.ZkRootsResponse
 import org.hyperledger.iroha.sdk.client.transport.TransportRequest
 import org.hyperledger.iroha.sdk.client.transport.TransportResponse
 import org.hyperledger.iroha.sdk.core.model.NetworkId
+import org.hyperledger.iroha.sdk.testing.TestEd25519Keys
 
 class ZkAssetMerklePathTest {
     private val networkId = NetworkId.parse(
@@ -102,7 +103,7 @@ class ZkAssetMerklePathTest {
                     "alice@universal",
                     RequestSigner.ed25519(keyPair.private),
                     1_700_000_000_000L,
-                    "reused-provider-nonce",
+                    "reused-provider-nonce", TestEd25519Keys.rawPublicKey(keyPair.public),
                 ),
             )
         }
@@ -246,7 +247,7 @@ class ZkAssetMerklePathTest {
     }
 
     private fun canonicalAuth(): ToriiCanonicalRequestAuth =
-        ToriiCanonicalRequestAuth("alice@universal", RequestSigner.ed25519(keyPair.private))
+        ToriiCanonicalRequestAuth("alice@universal", RequestSigner.ed25519(keyPair.private), TestEd25519Keys.rawPublicKey(keyPair.public))
 
     private data class MerklePathResponseEntry(
         val commitment: ByteArray,

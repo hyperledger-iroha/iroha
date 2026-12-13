@@ -37,6 +37,7 @@ structure State where
 inductive Controller where
   | single (key : Nat)
   | multisig (threshold : UInt16) (members : List (Nat × UInt16))
+  deriving DecidableEq
 
 structure Codec where
   account : Controller → AccountId

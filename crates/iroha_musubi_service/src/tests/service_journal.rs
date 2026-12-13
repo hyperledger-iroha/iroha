@@ -220,6 +220,9 @@ impl MusubiSeedIngressReceiptSigningProviderV1 for TestReceiptSigningProvider {
     fn broker(&self) -> &AccountId {
         &self.broker
     }
+    fn signer_policy(&self) -> Option<&MultisigPolicy> {
+        None
+    }
     fn sign_approvals(
         &mut self,
         payload: &MusubiSeedIngressReceiptPayloadV1,
@@ -281,12 +284,18 @@ enum ThresholdSigningBehavior {
 }
 struct ThresholdReceiptSigningProvider {
     broker: AccountId,
+    /// The policy the provider reports for the broker; a test sets another one, or none, to
+    /// exercise the binding at service construction.
+    policy: Option<MultisigPolicy>,
     key_pairs: Vec<KeyPair>,
     behavior: ThresholdSigningBehavior,
 }
 impl MusubiSeedIngressReceiptSigningProviderV1 for ThresholdReceiptSigningProvider {
     fn broker(&self) -> &AccountId {
         &self.broker
+    }
+    fn signer_policy(&self) -> Option<&MultisigPolicy> {
+        self.policy.as_ref()
     }
     fn sign_approvals(
         &mut self,
@@ -327,6 +336,9 @@ enum ThresholdAuthorizationSigningBehavior {
 }
 struct ThresholdAuthorizationSigningProvider {
     publisher: AccountId,
+    /// The policy attached to every authorization; a test sets another one,
+    /// or none, to exercise the binding.
+    policy: Option<MultisigPolicy>,
     key_pairs: Vec<KeyPair>,
     behavior: ThresholdAuthorizationSigningBehavior,
 }
@@ -335,6 +347,9 @@ impl MusubiPublicationRuntimeAuthorizationSigningProviderV1
 {
     fn publisher(&self) -> &AccountId {
         &self.publisher
+    }
+    fn signer_policy(&self) -> Option<&MultisigPolicy> {
+        self.policy.as_ref()
     }
     fn sign_approvals(
         &self,
@@ -767,16 +782,20 @@ fn control_service_fixture(
                 version: 1,
                 binding: provider_binding,
             };
-            MusubiProviderBundleVerificationAttestationV1 {
-                approvals: vec![MusubiProviderBundleVerificationApprovalV1 {
+            {
+                let approvals = vec![MusubiProviderBundleVerificationApprovalV1 {
                     public_key: provider_key.public_key().clone(),
                     signature: SignatureOf::try_from_hash(
                         provider_key.private_key(),
                         provider_payload.signing_hash(),
                     )
                     .expect("provider signature"),
-                }],
-                payload: provider_payload,
+                }];
+                MusubiProviderBundleVerificationAttestationV1::new(
+                    provider_payload,
+                    approvals,
+                    None,
+                )
             }
         })
         .collect::<Vec<_>>();
@@ -808,16 +827,16 @@ fn control_service_fixture(
         issued_at_ms: 1_000,
         expires_at_ms: 120_000,
     };
-    let receipt = MusubiSeedIngressReceiptV1 {
-        approvals: vec![MusubiSeedIngressReceiptApprovalV1 {
+    let receipt = {
+        let approvals = vec![MusubiSeedIngressReceiptApprovalV1 {
             public_key: broker_key.public_key().clone(),
             signature: SignatureOf::try_from_hash(
                 broker_key.private_key(),
                 receipt_payload.signing_hash(),
             )
             .expect("receipt signature"),
-        }],
-        payload: receipt_payload,
+        }];
+        MusubiSeedIngressReceiptV1::new(receipt_payload, approvals, None)
     };
     let operation_id = [0x9d; 32];
     let location_id = MusubiArchiveLocationIdV1::new([0x9f; 32]);
@@ -1207,6 +1226,21 @@ fn private_service_fixture(fail_first: bool) -> PrivateServiceFixture {
         clock,
     }
 }
+/// Member `index` of the threshold broker fixture; members past the third are outside its policy.
+fn threshold_broker_key_pair(index: u8) -> KeyPair {
+    KeyPair::try_from_seed(vec![0xb0_u8.saturating_add(index); 32], Algorithm::Ed25519)
+        .expect("derive threshold broker key")
+}
+/// The 2-of-3 policy of the threshold broker fixture, over its first three members.
+fn threshold_broker_policy() -> MultisigPolicy {
+    let members = (0_u8..3)
+        .map(|index| {
+            MultisigMember::new(threshold_broker_key_pair(index).public_key().clone(), 1)
+                .expect("threshold broker member")
+        })
+        .collect();
+    MultisigPolicy::new(2, members).expect("threshold broker policy")
+}
 fn threshold_private_service_fixture(behavior: ThresholdSigningBehavior) -> PrivateServiceFixture {
     let mut fixture = private_service_fixture(false);
     let member_count = if matches!(behavior, ThresholdSigningBehavior::OverApprovalBound) {
@@ -1216,22 +1250,12 @@ fn threshold_private_service_fixture(behavior: ThresholdSigningBehavior) -> Priv
         3
     };
     let key_pairs: Vec<_> = (0_u8..member_count)
-        .map(|index| {
-            KeyPair::try_from_seed(vec![0xb0_u8.saturating_add(index); 32], Algorithm::Ed25519)
-                .expect("derive threshold broker key")
-        })
+        .map(threshold_broker_key_pair)
         .collect();
     // Keep the broker identity itself valid; `OverApprovalBound` exercises untrusted signer
     // output by returning every key below, including approvals outside this 2-of-3 controller.
-    let members = key_pairs
-        .iter()
-        .take(3)
-        .map(|key_pair| {
-            MultisigMember::new(key_pair.public_key().clone(), 1).expect("threshold broker member")
-        })
-        .collect();
-    let broker =
-        AccountId::new_multisig(MultisigPolicy::new(2, members).expect("threshold broker policy"));
+    let policy = threshold_broker_policy();
+    let broker = AccountId::new_multisig(policy.clone());
     fixture.request.binding.ingress_broker = broker.clone();
     fixture.metadata =
         norito::encode_canonical(&fixture.request).expect("threshold stage metadata");
@@ -1245,6 +1269,7 @@ fn threshold_private_service_fixture(behavior: ThresholdSigningBehavior) -> Priv
     let journal_binding = MusubiPublicationServiceJournalBindingV1::from_configuration(&config);
     let signer = ThresholdReceiptSigningProvider {
         broker,
+        policy: Some(policy),
         key_pairs,
         behavior,
     };
@@ -1448,11 +1473,11 @@ fn threshold_authorization_runtime(
                 .expect("threshold publisher member")
         })
         .collect();
-    let publisher = AccountId::new_multisig(
-        MultisigPolicy::new(2, members).expect("threshold publisher policy"),
-    );
+    let policy = MultisigPolicy::new(2, members).expect("threshold publisher policy");
+    let publisher = AccountId::new_multisig(policy.clone());
     let signer = ThresholdAuthorizationSigningProvider {
         publisher: publisher.clone(),
+        policy: Some(policy),
         key_pairs,
         behavior,
     };

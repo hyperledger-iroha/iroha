@@ -70,6 +70,151 @@ fn checked_random_keypair_with_algorithm(algorithm: Algorithm) -> KeyPair {
         .expect("generate checked admission batching keypair for requested algorithm")
 }
 #[test]
+fn block_metadata_depth_budget_defers_until_the_caller_can_parse() {
+    let (mut state, authority, network, keys) = setup_world_with_account(Algorithm::Ed25519);
+    let mut pipeline = state.view().pipeline().clone();
+    pipeline.workers = 4;
+    state.set_pipeline(pipeline);
+    let mut metadata = iroha_model_base::metadata::Metadata::default();
+    metadata.insert(
+        "depth".parse().unwrap(),
+        iroha_primitives::json::Json::from_str_norito("[[[1]]]").unwrap(),
+    );
+    let txs = (0..2)
+        .map(|index| {
+            TransactionBuilder::new(
+                network,
+                authority.clone(),
+                iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
+            )
+            .with_instructions([Log::new(Level::INFO, format!("metadata {index}"))])
+            .with_metadata(metadata.clone())
+            .sign(keys.private_key())
+        })
+        .collect();
+    let block = presigned_block_with_creation_after_txs(&checked_random_keypair(), txs);
+    for pooled in [false, true] {
+        let validate = || validate_admission_using(&block, &state, &authority, pooled);
+        let budget = norito::DecodeLimits::new(usize::MAX, usize::MAX, usize::MAX, usize::MAX, 2);
+        let failure = norito::with_decode_limits_scope(budget, validate).unwrap_err();
+        assert!(
+            matches!(
+                &failure,
+                BlockValidationError::ExecutionDeferred(deferred)
+                    if deferred.decode_refusal().is_some()
+            ),
+            "{failure:?}"
+        );
+        validate().expect("the same block passes after the local limit clears");
+    }
+}
+/// Both executable forms carry the same canonical interface section.
+fn ivm_metadata_inputs(
+    network: NetworkId,
+    authority: &AccountId,
+    keys: &KeyPair,
+    program: &[u8],
+) -> Vec<SignedTransaction> {
+    use iroha_data_model::transaction::{Executable, FeePaymentIntent, IvmBytecode, IvmProved};
+    let bytecode = IvmBytecode::from_compiled(program.to_vec());
+    [
+        Executable::Ivm(bytecode.clone()),
+        Executable::IvmProved(IvmProved {
+            bytecode,
+            overlay: Vec::<InstructionBox>::new().into(),
+            events_commitment: iroha_crypto::Hash::new(b"events"),
+            gas_policy_commitment: iroha_crypto::Hash::new(b"gas"),
+        }),
+    ]
+    .into_iter()
+    .map(|executable| {
+        TransactionBuilder::new(
+            network,
+            authority.clone(),
+            FeePaymentIntent::authority(Vec::new(), core::num::NonZeroU64::new(1_000_000)),
+        )
+        .with_executable(executable)
+        .sign(keys.private_key())
+    })
+    .collect()
+}
+#[test]
+fn pooled_ivm_metadata_refusal_defers_in_either_order() {
+    let (mut state, authority, network, keys) = setup_world_with_account(Algorithm::Ed25519);
+    let mut pipeline = state.view().pipeline().clone();
+    pipeline.workers = 4;
+    state.set_pipeline(pipeline);
+    let program = crate::tx::tests::minimal_ivm_contract_program();
+    let mut inputs = ivm_metadata_inputs(network, &authority, &keys, &program);
+    for _ in 0..2 {
+        let block =
+            presigned_block_with_creation_after_txs(&checked_random_keypair(), inputs.clone());
+        let validate = || validate_admission_using(&block, &state, &authority, true);
+        let budget = norito::DecodeLimits::new(usize::MAX, usize::MAX, usize::MAX, 0, usize::MAX);
+        let failure = norito::with_decode_limits_scope(budget, validate).unwrap_err();
+        assert!(
+            matches!(&failure, BlockValidationError::ExecutionDeferred(deferred)
+                if deferred.decode_refusal().is_some()),
+            "{failure:?}"
+        );
+        validate().expect("both interface sections decode after the allowance clears");
+        inputs.reverse();
+    }
+}
+#[test]
+fn execution_rechecks_ivm_metadata_without_recording_local_limits_as_verdicts() {
+    use crate::execution_attempt::ExecutionAttemptError;
+    use crate::tx::{AcceptedTransaction, execution_attempt_from_admission_failure};
+    use iroha_data_model::transaction::{TransactionEntrypoint, error::TransactionRejectionReason};
+
+    let (state, authority, network, keys) = setup_world_with_account(Algorithm::Ed25519);
+    let view = state.view();
+    let parameters = view.world().transaction_admission_parameters();
+    let valid = crate::tx::tests::minimal_ivm_contract_program();
+    let mut truncated = valid.clone();
+    truncated.pop();
+    for program in [&valid[..], &truncated, &[0]] {
+        for signed in ivm_metadata_inputs(network, &authority, &keys, program) {
+            let now = signed.creation_time();
+            let receipt = super::VerifiedSignature::verify_for_test(&signed);
+            let input = TransactionEntrypoint::External(signed);
+            let check = || {
+                AcceptedTransaction::accept_borrowed_entrypoint_at_time(
+                    &input,
+                    &network,
+                    parameters.sumeragi().max_clock_drift(),
+                    parameters.transaction(),
+                    parameters.require_crypto_policy().unwrap(),
+                    now,
+                    Some(receipt),
+                )
+                .map(|_| ())
+                .map_err(execution_attempt_from_admission_failure)
+            };
+            if program == valid {
+                let budget =
+                    norito::DecodeLimits::new(usize::MAX, usize::MAX, usize::MAX, 0, usize::MAX);
+                let failure = norito::with_decode_limits_scope(budget, check).unwrap_err();
+                assert!(
+                    matches!(&failure, ExecutionAttemptError::Deferred(original)
+                        if original.decode_refusal().is_some()),
+                    "{failure:?}"
+                );
+                check().expect("retry the same entrypoint");
+            } else {
+                let failure = check().unwrap_err();
+                assert!(
+                    matches!(&failure, ExecutionAttemptError::Rejected(
+                        TransactionRejectionReason::LimitCheck(limit))
+                        if limit.reason.starts_with("Failed to parse IVM metadata")
+                            || limit.reason.starts_with("Failed to decode IVM instructions")),
+                    "{failure:?}"
+                );
+            }
+        }
+    }
+}
+#[test]
 fn admission_batching_fixture_key_generation_preserves_algorithm() {
     for algorithm in [Algorithm::Ed25519, Algorithm::Secp256k1, Algorithm::MlDsa] {
         let key_pair = checked_random_keypair_with_algorithm(algorithm);
@@ -121,6 +266,21 @@ fn validate_admission_using(
     authority: &AccountId,
     use_local_evidence: bool,
 ) -> Result<(), BlockValidationError> {
+    validate_admission_with_workers(block, state, authority, use_local_evidence, None)
+}
+/// Validate `block` as [`validate_admission_using`] does, with `workers` pipeline workers when
+/// given (one worker validates serially).
+#[expect(
+    clippy::result_large_err,
+    reason = "Compare original typed block refusals"
+)]
+fn validate_admission_with_workers(
+    block: &SignedBlock,
+    state: &State,
+    authority: &AccountId,
+    use_local_evidence: bool,
+    workers: Option<usize>,
+) -> Result<(), BlockValidationError> {
     assert!(
         !block.header().is_genesis(),
         "batching requires ordinary transactions"
@@ -128,13 +288,18 @@ fn validate_admission_using(
     let view = state.view();
     let parameters = view.world().transaction_admission_parameters();
     let mut pipeline = view.pipeline().clone();
-    let parallelism = if use_local_evidence {
-        state.pipeline_parallelism().clone()
-    } else {
-        pipeline.workers = 1;
-        crate::state::PipelineParallelism::new(&pipeline)
+    let parallelism = match workers {
+        Some(workers) => {
+            pipeline.workers = workers;
+            crate::state::PipelineParallelism::new(&pipeline)
+        }
+        None if use_local_evidence => state.pipeline_parallelism().clone(),
+        None => {
+            pipeline.workers = 1;
+            crate::state::PipelineParallelism::new(&pipeline)
+        }
     };
-    let snapshot = super::StaticValidationData {
+    let mut snapshot = super::StaticValidationData {
         expected_block_height: block.header().height().get().try_into().unwrap(),
         max_clock_drift: parameters.sumeragi().max_clock_drift(),
         tx_params: parameters.transaction(),
@@ -146,6 +311,7 @@ fn validate_admission_using(
         pipeline_parallelism: parallelism,
         pipeline_cfg: pipeline,
         aggregate_lane: view.nexus().routing_policy.default_lane,
+        inputs_checked: ValidBlock::inputs_checked_for_test(block),
     };
     let prepared = ValidBlock::prepare_external_transactions(
         block,
@@ -155,6 +321,7 @@ fn validate_admission_using(
             .map(|policy| crate::tx::Ed25519EvidenceContext::new(state, policy)),
         snapshot.pipeline_parallelism.pool().as_deref(),
         Vec::new(),
+        &snapshot.inputs_checked,
     );
     #[cfg(feature = "telemetry")]
     let metrics = Some(view.metrics());
@@ -164,7 +331,7 @@ fn validate_admission_using(
         block,
         view.network_id(),
         authority,
-        &snapshot,
+        &mut snapshot,
         &vec![None; prepared.len()],
         &vec![None; block.external_entrypoint_count()],
         &prepared,
@@ -480,6 +647,68 @@ fn bls_batching_disabled_counts_every_bls_input_as_verified_individually() {
         );
     }
 }
+/// Under an active Norito decode-limit scope block validation parses every covered input's
+/// metadata depths during per-input admission on the caller's thread, under its budget
+/// (`specs/account_id_commitment.md` section 9.4, D2;
+/// review F3). A block whose inputs carry metadata nested deeper than the scope's depth budget,
+/// which the governed metadata depth admits, defers for that metadata with a worker pool
+/// exactly as serially; outside the scope it is admitted either way.
+#[test]
+fn metered_block_validation_parses_metadata_depths_on_the_callers_thread() {
+    let (state, authority, network, keys) = setup_world_with_account(Algorithm::Ed25519);
+    let leader = checked_random_keypair();
+    let mut metadata = iroha_model_base::metadata::Metadata::default();
+    metadata.insert(
+        "depth".parse().expect("valid metadata key"),
+        iroha_primitives::json::Json::from_str_norito("[[[1]]]").expect("valid nested json"),
+    );
+    let txs = (0..4)
+        .map(|index| {
+            TransactionBuilder::new(
+                network,
+                authority.clone(),
+                iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
+            )
+            .with_instructions([Log::new(Level::INFO, format!("metered depth {index}"))])
+            .with_metadata(metadata.clone())
+            .sign(keys.private_key())
+        })
+        .collect();
+    let block = presigned_block_with_creation_after_txs(&leader, txs);
+    let validate = |workers: usize| {
+        validate_admission_with_workers(&block, &state, &authority, false, Some(workers))
+    };
+    validate(4).expect("outside a scope the pool admits the block");
+    validate(1).expect("outside a scope serial validation admits the block");
+    let scoped = |workers: usize| {
+        norito::core::with_decode_limits_scope(
+            norito::core::DecodeLimits::new(usize::MAX, usize::MAX, usize::MAX, usize::MAX, 2),
+            || validate(workers),
+        )
+    };
+    // Each attempt has a fresh observer identity. Compare the exact resource refused
+    // by the caller's live scope in both configurations.
+    for workers in [4, 1] {
+        let result = scoped(workers);
+        let Err(BlockValidationError::ExecutionDeferred(reason)) = &result else {
+            panic!("{workers} workers: {result:?}");
+        };
+        let refusal = reason.decode_refusal().expect("original decoder refusal");
+        assert_eq!(
+            refusal.kind(),
+            norito::core::DecodeLocalRefusalKind::EnclosingLimit
+        );
+        assert_eq!(
+            refusal.resource_error(),
+            norito::core::DecodeResourceError::NestingDepthExceeded {
+                depth: 3,
+                limit: 2,
+                context: "decode budget",
+            },
+            "{workers} workers"
+        );
+    }
+}
 #[cfg(feature = "sm")]
 #[test]
 fn sm2_transactions_rejected_when_absent_from_committed_policy() {
@@ -722,21 +951,33 @@ fn assert_same_metadata_and_hits(state: &Arc<State>, block: &SignedBlock, hits: 
     let parameters = state.transaction_admission_parameters();
     let policy = parameters.require_crypto_policy().unwrap();
     let workers = state.pipeline_parallelism().pool();
-    let cold = ValidBlock::prepare_external_transactions(block, None, None, Vec::new());
+    let cold = ValidBlock::prepare_external_transactions(
+        block,
+        None,
+        None,
+        Vec::new(),
+        &ValidBlock::inputs_checked_for_test(block),
+    );
     let warm = ValidBlock::prepare_external_transactions(
         block,
         Some(crate::tx::Ed25519EvidenceContext::new(state, policy)),
         workers.as_deref(),
         Vec::new(),
+        &ValidBlock::inputs_checked_for_test(block),
     );
     assert_eq!(warm.len(), hits.len());
     assert_eq!(cold.len(), hits.len());
-    for ((warm, cold), hit) in warm.iter().zip(&cold).zip(hits) {
-        warm.metadata.assert_same_derivation(&cold.metadata);
-        assert_eq!(warm.metadata.signed_bytes, cold.metadata.signed_bytes);
+    let txs = ValidBlock::collect_external_signed_transactions(block);
+    for (((warm, cold), hit), tx) in warm.iter().zip(&cold).zip(hits).zip(&txs) {
+        warm.metadata_for_test()
+            .assert_same_derivation(&cold.metadata_for_test(), tx);
         assert_eq!(
-            warm.metadata.entrypoint_bytes,
-            cold.metadata.entrypoint_bytes
+            warm.metadata_for_test().signed_bytes,
+            cold.metadata_for_test().signed_bytes
+        );
+        assert_eq!(
+            warm.metadata_for_test().entrypoint_bytes,
+            cold.metadata_for_test().entrypoint_bytes
         );
         assert!(cold.equation.is_none());
         assert_eq!(warm.equation.is_some(), *hit);
@@ -940,9 +1181,20 @@ fn context_alignment_custody_matches_clone_hashing_and_first_mismatch() {
     let bundle = ValidBlock::checked_execution_context_header(&block)
         .unwrap()
         .unwrap();
-    let serial = ValidBlock::validate_execution_context_alignment(&block, bundle, None).unwrap();
-    let parallel =
-        ValidBlock::validate_execution_context_alignment(&block, bundle, Some(&pool)).unwrap();
+    let serial = ValidBlock::validate_execution_context_alignment(
+        &block,
+        bundle,
+        None,
+        &ValidBlock::inputs_checked_for_test(&block),
+    )
+    .unwrap();
+    let parallel = ValidBlock::validate_execution_context_alignment(
+        &block,
+        bundle,
+        Some(&pool),
+        &ValidBlock::inputs_checked_for_test(&block),
+    )
+    .unwrap();
     assert_eq!(serial.len(), txs.len());
     assert_eq!(parallel.len(), txs.len());
     for ((serial, parallel), expected) in serial.iter().zip(&parallel).zip(&honest) {
@@ -958,34 +1210,70 @@ fn context_alignment_custody_matches_clone_hashing_and_first_mismatch() {
     drop(serial);
     // Installing the aligned identities yields the original preparation of a cold block.
     let reference_block = decode(&honest);
-    let reference =
-        ValidBlock::prepare_external_transactions(&reference_block, None, None, Vec::new());
-    let prepared = ValidBlock::prepare_external_transactions(&block, None, Some(&pool), parallel);
+    let reference = ValidBlock::prepare_external_transactions(
+        &reference_block,
+        None,
+        None,
+        Vec::new(),
+        &ValidBlock::inputs_checked_for_test(&reference_block),
+    );
+    let prepared = ValidBlock::prepare_external_transactions(
+        &block,
+        None,
+        Some(&pool),
+        parallel,
+        &ValidBlock::inputs_checked_for_test(&block),
+    );
     assert_eq!(prepared.len(), reference.len());
-    for (custody, original) in prepared.iter().zip(&reference) {
-        custody.metadata.assert_same_derivation(&original.metadata);
-        assert_eq!(
-            custody.metadata.entrypoint_hash,
-            original.metadata.entrypoint_hash
-        );
-    }
+    // Each block derives its identities from its own transactions, whose memos alignment
+    // initialized or left cold.
+    let same_derivation =
+        |block: &SignedBlock, prepared: &[crate::block::PreparedBlockTransaction]| {
+            let txs = ValidBlock::collect_external_signed_transactions(block);
+            let reference_txs = ValidBlock::collect_external_signed_transactions(&reference_block);
+            assert_eq!(prepared.len(), reference.len());
+            for (((prepared, tx), original), original_tx) in prepared
+                .iter()
+                .zip(&txs)
+                .zip(&reference)
+                .zip(&reference_txs)
+            {
+                assert_eq!(
+                    prepared.metadata_for_test().identities_for_test(tx),
+                    original
+                        .metadata_for_test()
+                        .identities_for_test(original_tx)
+                );
+                prepared
+                    .metadata_for_test()
+                    .assert_same_derivation(&original.metadata_for_test(), tx);
+            }
+        };
+    same_derivation(&block, &prepared);
     // Identities of another block are never installed, and a metered caller discards them;
     // both still produce the original preparation.
     let foreign_block = decode(&honest);
     let foreign_bundle = ValidBlock::checked_execution_context_header(&foreign_block)
         .unwrap()
         .unwrap();
-    let foreign =
-        ValidBlock::validate_execution_context_alignment(&foreign_block, foreign_bundle, None)
-            .unwrap();
+    let foreign = ValidBlock::validate_execution_context_alignment(
+        &foreign_block,
+        foreign_bundle,
+        None,
+        &ValidBlock::inputs_checked_for_test(&foreign_block),
+    )
+    .unwrap();
     let other_block = decode(&honest);
-    for (prepared, original) in
-        ValidBlock::prepare_external_transactions(&other_block, None, Some(&pool), foreign)
-            .iter()
-            .zip(&reference)
-    {
-        prepared.metadata.assert_same_derivation(&original.metadata);
-    }
+    same_derivation(
+        &other_block,
+        &ValidBlock::prepare_external_transactions(
+            &other_block,
+            None,
+            Some(&pool),
+            foreign,
+            &ValidBlock::inputs_checked_for_test(&other_block),
+        ),
+    );
     let metered_block = decode(&honest);
     let metered_bundle = ValidBlock::checked_execution_context_header(&metered_block)
         .unwrap()
@@ -996,13 +1284,18 @@ fn context_alignment_custody_matches_clone_hashing_and_first_mismatch() {
                 &metered_block,
                 metered_bundle,
                 Some(&pool),
+                &ValidBlock::inputs_checked_for_test(&metered_block),
             )
             .unwrap();
-            ValidBlock::prepare_external_transactions(&metered_block, None, Some(&pool), identities)
+            ValidBlock::prepare_external_transactions(
+                &metered_block,
+                None,
+                Some(&pool),
+                identities,
+                &ValidBlock::inputs_checked_for_test(&metered_block),
+            )
         });
-    for (prepared, original) in metered.iter().zip(&reference) {
-        prepared.metadata.assert_same_derivation(&original.metadata);
-    }
+    same_derivation(&metered_block, &metered);
     // Two recorded identities exchanged: both paths report the first index in input order.
     let mut forged = honest.clone();
     forged.swap(4, 7);
@@ -1010,10 +1303,20 @@ fn context_alignment_custody_matches_clone_hashing_and_first_mismatch() {
     let bundle = ValidBlock::checked_execution_context_header(&block)
         .unwrap()
         .unwrap();
-    let serial =
-        ValidBlock::validate_execution_context_alignment(&block, bundle, None).unwrap_err();
-    let parallel =
-        ValidBlock::validate_execution_context_alignment(&block, bundle, Some(&pool)).unwrap_err();
+    let serial = ValidBlock::validate_execution_context_alignment(
+        &block,
+        bundle,
+        None,
+        &ValidBlock::inputs_checked_for_test(&block),
+    )
+    .unwrap_err();
+    let parallel = ValidBlock::validate_execution_context_alignment(
+        &block,
+        bundle,
+        Some(&pool),
+        &ValidBlock::inputs_checked_for_test(&block),
+    )
+    .unwrap_err();
     assert_eq!(format!("{serial:?}"), format!("{parallel:?}"));
     assert!(
         format!("{serial:?}").contains("entrypoint hash mismatch at index 4"),
@@ -1211,12 +1514,12 @@ fn block_batches_spend_no_key_or_signature_work_on_refused_inputs() {
         .sign(keys.private_key());
         (authority, tx)
     };
-    let rows = |tx: &SignedTransaction| {
+    fn rows(tx: &SignedTransaction) -> Vec<crate::block::PreparedBlockTransaction<'_>> {
         vec![crate::block::PreparedBlockTransaction {
-            metadata: crate::tx::AcceptedTransaction::prepare_signed_metadata(tx),
+            signed: Some(crate::tx::PreparedSigned::frame(tx)),
             equation: None,
         }]
-    };
+    }
     let defaults = iroha_data_model::parameter::TransactionParameters::default();
     let below = |tx: &SignedTransaction| {
         let len = crate::tx::AcceptedTransaction::prepare_signed_metadata(tx).encoded_len;
@@ -1276,7 +1579,7 @@ fn block_batches_spend_no_key_or_signature_work_on_refused_inputs() {
     for (limits, policy, over_limit, case) in ed_cases {
         let watch = Watch::new(&ed_authority);
         let mut verdicts = vec![None; 1];
-        let prechecked = ValidBlock::verify_ed25519_groups(
+        ValidBlock::verify_ed25519_groups(
             &[&ed_tx],
             &rows(&ed_tx),
             16,
@@ -1290,14 +1593,16 @@ fn block_batches_spend_no_key_or_signature_work_on_refused_inputs() {
             },
             &mut verdicts,
         );
-        assert!(verdicts[0].is_none(), "{case}");
         if case == "Ed25519 admitted" {
             // The probe counts: the admitted input joins, decoded once and verified once.
-            assert_eq!(prechecked, vec![true]);
+            assert!(
+                matches!(verdicts[0], Some(crate::tx::SignatureCheck::Verified(receipt))
+                if receipt.envelope() == crate::tx::StatelessValidationCacheKey::new(&ed_tx))
+            );
             let work = watch.work();
             assert_eq!((work.key_parses, work.signature_checks), (1, 1));
         } else {
-            assert_eq!(prechecked, vec![false], "{case}");
+            assert!(verdicts[0].is_none(), "{case}");
             assert_refused_work(&watch, over_limit, case);
         }
     }
@@ -1309,7 +1614,7 @@ fn block_batches_spend_no_key_or_signature_work_on_refused_inputs() {
         let forged = crate::unit_test_support::forged_witness_transaction(&ed_tx, &attacker);
         let watch = Watch::new(&ed_authority);
         let mut verdicts = vec![None; 1];
-        let prechecked = ValidBlock::verify_ed25519_groups(
+        ValidBlock::verify_ed25519_groups(
             &[&forged],
             &rows(&forged),
             16,
@@ -1324,7 +1629,6 @@ fn block_batches_spend_no_key_or_signature_work_on_refused_inputs() {
             &mut verdicts,
         );
         assert!(verdicts[0].is_none(), "Ed25519 forged witness");
-        assert_eq!(prechecked, vec![false], "Ed25519 forged witness");
         assert!(
             watch.work().witness_walks > 0,
             "step W4 refuses the forged witness"
@@ -1453,14 +1757,16 @@ fn bls_batches_refuse_a_forged_witness_with_the_attackers_pop_before_key_work() 
                 admission_policy: Some(policy),
                 now: forged.creation_time().max(own.creation_time()),
             };
-            let rows = |txs: &[&SignedTransaction]| {
+            fn rows<'t>(
+                txs: &[&'t SignedTransaction],
+            ) -> Vec<crate::block::PreparedBlockTransaction<'t>> {
                 txs.iter()
                     .map(|tx| crate::block::PreparedBlockTransaction {
-                        metadata: crate::tx::AcceptedTransaction::prepare_signed_metadata(tx),
+                        signed: Some(crate::tx::PreparedSigned::frame(tx)),
                         equation: None,
                     })
-                    .collect::<Vec<_>>()
-            };
+                    .collect()
+            }
             for cap in [1, 2, 16] {
                 // Alone, and in one batch call with the control that does verify.
                 for batch in [vec![&forged], vec![&forged, &own]] {
@@ -1485,7 +1791,11 @@ fn bls_batches_refuse_a_forged_witness_with_the_attackers_pop_before_key_work() 
                     );
                     assert_eq!(key_work(&victim_watch), (0, 0, 0, 0), "{case}");
                     if batch.len() == 2 {
-                        assert!(matches!(verdicts[1], Some(Ok(()))), "{case}");
+                        assert!(
+                            matches!(verdicts[1], Some(crate::tx::SignatureCheck::Verified(receipt))
+                            if receipt.envelope() == crate::tx::StatelessValidationCacheKey::new(&own)),
+                            "{case}"
+                        );
                         assert_eq!(key_work(&attacker_watch), (0, 1, 1, 1), "{case}");
                     }
                 }

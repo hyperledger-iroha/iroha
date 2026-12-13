@@ -79,7 +79,7 @@ use iroha_crypto::{
     },
 };
 use iroha_data_model::{
-    account::{AccountController, AccountId},
+    account::AccountId,
     isi::{
         error::{InstructionExecutionError, InvalidParameterError},
         soracloud as isi,
@@ -261,23 +261,27 @@ fn provenance_signer_binds(
     Ok(authority.bind_signer_key(signer).is_ok())
 }
 /// The signing key of the single-key `account`, from the controller lookup
-/// (`StateTransaction::authority_controller`), never from the account ID.
+/// (`StateTransaction::authority_controller`), never from the account ID. An account without
+/// a record, such as a trigger or contract authority that never signed, is refused with
+/// `FindError::AccountController(account)` (`specs/account_id_commitment.md` section 7.1).
 fn single_signatory_key(
     state_transaction: &StateTransaction<'_, '_>,
     account: &AccountId,
 ) -> Result<PublicKey, InstructionExecutionError> {
     ensure_single_signatory_authority(account)?;
-    // TODO(account-id cutover): an unrevealed single-key account has no record from then on;
-    // refuse it with `FindError::AccountController(account)` once that variant lands.
-    state_transaction
+    let controller = state_transaction
         .authority_controller(account)
-        .and_then(AccountController::single_signatory)
-        .cloned()
         .ok_or_else(|| {
-            InstructionExecutionError::InvariantViolation(
-                "account controller is not recorded".into(),
+            InstructionExecutionError::Find(
+                iroha_data_model::query::error::FindError::AccountController(account.clone()),
             )
-        })
+        })?;
+    // A record binds its single-key ID, so it holds that one key.
+    controller.single_signatory().cloned().ok_or_else(|| {
+        InstructionExecutionError::InvariantViolation(
+            "the record of a single-key account holds no single key".into(),
+        )
+    })
 }
 fn invalid_quantity_arithmetic(
     context: &str,

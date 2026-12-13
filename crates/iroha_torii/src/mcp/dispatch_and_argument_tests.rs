@@ -737,12 +737,13 @@ fn musubi_mcp_dispatch_requires_a_fresh_exact_target_account_proof() {
         ExtraHeaderPolicy::CanonicalAccountAuthentication,
     )
     .expect_err("incomplete Musubi target proof must fail before route dispatch");
-    assert!(error.contains("complete account/signature/timestamp/nonce tuple"));
+    assert!(error.contains("complete account/signature/timestamp/nonce/public-key tuple"));
     let complete = norito::json!({
         "X-Iroha-Account": account_header,
         "X-Iroha-Signature": "AQ==",
         "X-Iroha-Timestamp-Ms": "1725000000000",
-        "X-Iroha-Nonce": "target-nonce"
+        "X-Iroha-Nonce": "target-nonce",
+        "X-Iroha-Public-Key": "AQ=="
     });
     apply_extra_headers_with_policy(
         &mut forwarded,
@@ -755,6 +756,7 @@ fn musubi_mcp_dispatch_requires_a_fresh_exact_target_account_proof() {
         crate::HEADER_SIGNATURE,
         crate::HEADER_TIMESTAMP_MS,
         crate::HEADER_NONCE,
+        crate::HEADER_PUBLIC_KEY,
     ] {
         assert!(forwarded.contains_key(name));
         assert!(forwarded.get(name).expect("target header").is_sensitive());

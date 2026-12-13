@@ -1,8 +1,10 @@
 //! Exact native proposal evidence for scoped sponsorship admission and settlement.
 use super::*;
 
-/// Read the canonical registered controller and validate its native policy.
-/// Metadata alone never establishes a native multisig registration.
+/// Read the native state of a registered multisig account and validate it against the
+/// account's controller record, the policy's only stored copy
+/// (`specs/account_id_commitment.md` section 7.3). Metadata alone never establishes a
+/// native multisig registration.
 pub fn read_registered_account_state<W: WorldReadOnly>(
     world: &W,
     account: &AccountId,
@@ -35,11 +37,8 @@ fn validate_registered_account_state<W: WorldReadOnly>(
             .into(),
         );
     }
-    ensure_quorum_reachable(&state.spec)?;
-    ensure_signatories_are_single(&state.spec)?;
-    let expected_account = AccountId::new_multisig(
-        multisig_policy_from_spec(&state.spec).map_err(ValidationFail::InstructionFailed)?,
-    );
+    let policy = recorded_multisig_policy(world, resolved_account)?;
+    let expected_account = AccountId::new_multisig(policy);
     if expected_account != *resolved_account {
         return Err(ValidationFail::QueryFailed(QueryExecutionFail::Conversion(
             format!(
@@ -50,30 +49,6 @@ fn validate_registered_account_state<W: WorldReadOnly>(
     let account = world.account(resolved_account).map_err(map_find_error)?;
     // Json::as_ref removes outer quotes from strings; typed decoders need the
     // exact canonical JSON document retained by get().
-    if let Some(metadata_spec) = account.metadata().get(&spec_key()) {
-        let metadata_spec = norito::core::classify_decode_attempt(|| {
-            norito::json::from_str::<MultisigSpec>(metadata_spec.get().as_str())
-                .map_err(norito::json::Error::into_core_error)
-        })
-        .map_err(|original| {
-            canonical_decode_attempt_error(original, |original| {
-                let diagnostic = match original.into_error() {
-                    norito::Error::Json(original) => original.to_string(),
-                    original => original.to_string(),
-                };
-                ValidationFail::QueryFailed(QueryExecutionFail::Conversion(format!(
-                    "invalid multisig/spec metadata for `{resolved_account}`: {diagnostic}"
-                )))
-            })
-        })?;
-        if metadata_spec != state.spec {
-            return Err(ValidationFail::QueryFailed(QueryExecutionFail::Conversion(
-                format!(
-                    "multisig/spec metadata disagrees with canonical native account state for `{resolved_account}`"
-                ),
-            )).into());
-        }
-    }
     if let Some(metadata_home_domain) = account.metadata().get(&home_domain_key()) {
         let metadata_home_domain = norito::core::classify_decode_attempt(|| {
             norito::json::from_str::<Option<iroha_model_base::domain::DomainId>>(

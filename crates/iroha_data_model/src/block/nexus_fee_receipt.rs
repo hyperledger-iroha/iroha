@@ -4,7 +4,7 @@
 use super::{NexusFeeReceipt, NexusFeeSettlementV1};
 use crate::{
     nexus::FeeDebitSource,
-    transaction::{FeeChargeKind, TransactionEntrypoint},
+    transaction::{FeeChargeKind, TransactionEntrypoint, fee_metered_bytes},
 };
 use iroha_crypto::Hash;
 use iroha_primitives::numeric::{Numeric, Quantity};
@@ -16,6 +16,9 @@ pub const MAX_NEXUS_FEE_RECEIPT_BYTES: usize = 16 * 1024;
 impl NexusFeeReceipt {
     /// Bind public receipt structure to the exact network input and applying height.
     /// Consensus execution/finality must independently authenticate the charge.
+    /// The metered byte count is the one execution bills, [`fee_metered_bytes`]
+    /// of the signed transaction: its payload frame plus its bare witness
+    /// (`specs/account_id_commitment.md` section 5.8).
     ///
     /// # Errors
     /// Rejects foreign source, payer/revision/caps, invalid arithmetic or oversized data.
@@ -65,11 +68,8 @@ impl NexusFeeReceipt {
                     && limit.max_amount >= self.fee_amount
             })
             || self.schedule.tx_bytes_len
-                != u64::try_from(
-                    norito::canonical_frame_len(transaction.payload())
-                        .map_err(|error| error.to_string())?,
-                )
-                .map_err(|_| "Nexus payload length exceeds u64")?
+                != u64::try_from(fee_metered_bytes(transaction).map_err(|error| error.to_string())?)
+                    .map_err(|_| "Nexus metered length exceeds u64")?
         {
             return Err("Nexus receipt differs from its original signed fee intent".into());
         }
@@ -139,7 +139,7 @@ mod tests {
         let mut builder = TransactionBuilder::new(network, authority.clone(), intent);
         builder.set_creation_time(std::time::Duration::from_millis(123));
         let signed = builder.sign(key.private_key());
-        let bytes = norito::canonical_frame_len(signed.payload()).unwrap() as u64;
+        let bytes = crate::transaction::fee_metered_bytes(&signed).unwrap() as u64;
         let input = TransactionEntrypoint::External(signed);
         let receipt = NexusFeeReceipt {
             version: NexusFeeReceipt::VERSION,
@@ -334,6 +334,15 @@ mod tests {
             variants.push(changed);
             let mut changed = receipt.clone();
             changed.schedule.tx_bytes_len += 1;
+            variants.push(changed);
+            // The payload frame alone omits the carried witness that execution bills.
+            let TransactionEntrypoint::External(signed) = &input else {
+                unreachable!("the fixture input is external")
+            };
+            let mut changed = receipt.clone();
+            changed.schedule.tx_bytes_len =
+                norito::canonical_frame_len(signed.payload()).unwrap() as u64;
+            assert_ne!(changed.schedule.tx_bytes_len, receipt.schedule.tx_bytes_len);
             variants.push(changed);
             let mut changed = receipt.clone();
             changed.schedule.base_fee = Quantity::from(3_u32);

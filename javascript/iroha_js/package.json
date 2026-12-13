@@ -265,6 +265,7 @@
     "test": "npm run build:native && node ./scripts/run-test-profile.mjs unit",
     "test:local": "python3.12 -E -s -B ../../scripts/test_js_local.py",
     "test:dist": "npm run build:dist && node ./scripts/run-test-profile.mjs unit",
+    "test:payment-native": "node ./scripts/run-test-profile.mjs payment-native",
     "test:native-provenance": "node ./scripts/run-test-profile.mjs native-provenance",
     "test:sorafs-native": "node ./scripts/run-test-profile.mjs sorafs-native",
     "test:heavy": "node ./scripts/run-test-profile.mjs heavy",

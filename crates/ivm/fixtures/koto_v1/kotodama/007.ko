@@ -1,8 +1,8 @@
 
         seiyaku ConstructorDemo { permission Admin;
             kotoage fn run() authorize(Admin) {
-                let alice = AccountId::parse("sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV");
-                let bob = AccountId::parse("sorauﾛ1NfｷgﾉﾓﾉBｦKﾌﾘﾒoﾇﾂﾛrG81ﾋjWﾎﾕVncwﾌSｱ3pﾘﾋﾉhUS9Q76");
+                let alice = AccountId::parse("soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ");
+                let bob = AccountId::parse("soraQﾌaHｲﾇｷﾀZQMｻDA6aﾔｸ7ｹｾBCBwL87ﾂﾋyﾙ8vDﾚAmrbXP4QﾙｻSｹｦﾗxﾅS56rVb7KCP25P");
                 let asset = AssetDefinitionId::parse("62Fk4FPcMuLvW5QjDGNF2a4jAmjM");
                 ledger::account::set_metadata(account: context::authority(), key: Name::parse("cursor"), value: Json::parse("{\"cursor\":1,\"query\":\"sc_dummy\"}"));
                 ledger::asset::transfer(source: alice, destination: bob, asset_definition: asset, amount: 1);

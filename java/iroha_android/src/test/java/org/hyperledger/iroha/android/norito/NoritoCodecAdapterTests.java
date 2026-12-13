@@ -29,11 +29,16 @@ import org.hyperledger.iroha.android.model.TransactionPayload;
 import org.hyperledger.iroha.android.crypto.Blake2b;
 import org.hyperledger.iroha.android.crypto.MlDsaPublicKeyAdmission;
 import org.hyperledger.iroha.android.crypto.SignatureAdmission;
-import org.hyperledger.iroha.android.tx.MultisigSignature;
-import org.hyperledger.iroha.android.tx.MultisigSignatures;
-import org.hyperledger.iroha.android.tx.SignedTransaction;
-import org.hyperledger.iroha.android.tx.SignedTransactionHasher;
-import org.hyperledger.iroha.android.norito.SignedTransactionEncoder;
+import org.hyperledger.iroha.sdk.crypto.SigningAlgorithm;
+import org.hyperledger.iroha.sdk.tx.MultisigSignature;
+import org.hyperledger.iroha.sdk.tx.MultisigSignatures;
+import org.hyperledger.iroha.sdk.address.PublicKeyCodecKt;
+import org.hyperledger.iroha.sdk.tx.AuthorityWitness;
+import org.hyperledger.iroha.sdk.tx.AuthorityWitnessMember;
+import org.hyperledger.iroha.sdk.tx.SignedTransaction;
+import org.hyperledger.iroha.sdk.tx.SignedTransactionHasher;
+import org.hyperledger.iroha.sdk.tx.norito.AuthorityWitnessCodec;
+import org.hyperledger.iroha.sdk.tx.norito.SignedTransactionEncoder;
 import org.hyperledger.iroha.android.tx.TransactionBuilder;
 import org.hyperledger.iroha.android.util.HashLiteral;
 import org.hyperledger.iroha.android.SigningException;
@@ -58,15 +63,15 @@ public final class NoritoCodecAdapterTests {
       NoritoAdapters.sequence(new RawMetadataEntryAdapter());
 
   @Test
-  public void runCodecScenarios() throws NoritoException {
+  public void runCodecScenarios() throws Exception {
     runAll();
   }
 
-  public static void main(final String[] args) throws NoritoException {
+  public static void main(final String[] args) throws Exception {
     runAll();
   }
 
-  private static void runAll() throws NoritoException {
+  private static void runAll() throws Exception {
     javaCodecRoundTripsPayload();
     javaSignedTairaTransferRoundTripsAuthorityAndDestination();
     javaCodecEncodesAccountIdAuthority();
@@ -191,7 +196,7 @@ public final class NoritoCodecAdapterTests {
     // guards the cross-SDK CustomInstruction schema and nested Json field layout, not just a Java
     // encode/decode round trip.
     final String goldenAccount =
-        "testuﾛ1PﾀUﾒtBｷﾒﾗjdﾗshyｱﾕmｼxhGv9ﾘﾅﾆｴZｴd96oBｲﾓﾌRF1ULM8";
+        "testQﾌﾓﾛAWZﾌEwﾕｹBFﾍLﾃsRiRaﾘzbkﾘﾗﾗyヱｸﾕwﾋ8KWDｵｲﾇYDRF8ﾉｷヰﾀｸﾅVnzﾇ8sJ8Q229";
     final byte[] goldenInner =
         Base64.getDecoder()
             .decode(
@@ -235,7 +240,7 @@ public final class NoritoCodecAdapterTests {
   }
 
   private static void javaSignedTairaTransferRoundTripsAuthorityAndDestination()
-      throws NoritoException {
+      throws Exception {
     final String authority = sampleAuthority((byte) 0x39);
     final String destination = sampleAuthority((byte) 0x3A);
     assert AccountAddress.detectI105Discriminant(authority)
@@ -261,7 +266,7 @@ public final class NoritoCodecAdapterTests {
         new SignedTransaction(
             adapter.encodeTransaction(payload),
             fill(0x44, 64),
-            TestEd25519Keys.publicKey(0x39),
+            AuthorityWitness.single(SigningAlgorithm.ED25519, TestEd25519Keys.publicKey(0x39)),
             adapter.schemaName());
 
     final SignedTransaction decodedSigned =
@@ -429,7 +434,13 @@ public final class NoritoCodecAdapterTests {
 
 
 
-  private static void javaCodecEncodesMultisigSignatures() throws NoritoException {
+  /**
+   * A multisig authority's bundle names each signer by its member index in the carried witness
+   * policy ({@code specs/account_id_commitment.md} sections 5.2 and 5.4): an entry is {@code
+   * (member: u16, signature)}, the member keys travel once in the fourth field, and the primary
+   * signature is the first entry's.
+   */
+  private static void javaCodecEncodesMultisigSignatures() throws Exception {
     final TransactionPayload payload =
         TransactionPayload.builder().setFeePayment(FeePaymentIntent.authority(Collections.emptyList(), 1L))
             .setNetworkId(TEST_NETWORK_ID)
@@ -439,48 +450,52 @@ public final class NoritoCodecAdapterTests {
             .build();
     final NoritoJavaCodecAdapter adapter = new NoritoJavaCodecAdapter(TairaTestnetProfile.I105_DISCRIMINANT);
     final byte[] encodedPayload = adapter.encodeTransaction(payload);
-    final byte[] signature = new byte[64];
-    final byte[] publicKey = TestEd25519Keys.publicKey(0x55);
-    Arrays.fill(signature, (byte) 0x44);
 
-    final MultisigSignature sigA =
-        MultisigSignature.fromCurveId(0x01, TestEd25519Keys.publicKey(0x11), fill(0x22, 64));
-    final String sigBKeyLiteral =
-        PublicKeyCodec.encodePublicKeyMultihash(0x01, TestEd25519Keys.publicKey(0x33));
-    final MultisigSignature sigB =
-        MultisigSignature.fromPublicKeyLiteral(sigBKeyLiteral, fill(0x44, 64));
-    assert sigBKeyLiteral.equals(sigB.publicKeyMultihash())
-        : "Multisig public key literal must round-trip";
     final byte[] mlDsaPublicKey =
         fill(0x5A, MlDsaPublicKeyAdmission.PUBLIC_KEY_LENGTH);
+    final AuthorityWitness witness =
+        AuthorityWitness.multisig(
+            1,
+            2,
+            Arrays.asList(
+                new AuthorityWitnessMember(
+                    SigningAlgorithm.ED25519, TestEd25519Keys.publicKey(0x11), 1),
+                new AuthorityWitnessMember(
+                    SigningAlgorithm.ED25519, TestEd25519Keys.publicKey(0x33), 1),
+                new AuthorityWitnessMember(SigningAlgorithm.ML_DSA, mlDsaPublicKey, 1)));
+    final MultisigSignature sigA = new MultisigSignature(0, fill(0x22, 64));
+    final MultisigSignature sigB = new MultisigSignature(1, fill(0x44, 64));
     final MultisigSignature sigC =
-        MultisigSignature.fromCurveId(
-            0x02,
-            mlDsaPublicKey,
-            fill(0x66, SignatureAdmission.ML_DSA_65_SIGNATURE_LENGTH));
+        new MultisigSignature(2, fill(0x66, SignatureAdmission.ML_DSA_65_SIGNATURE_LENGTH));
     final MultisigSignatures multisig =
         MultisigSignatures.of(Arrays.asList(sigA, sigB, sigC));
+    final byte[] signature = sigA.signature();
 
-    final SignedTransaction signed =
-        new SignedTransaction(encodedPayload, signature, publicKey, adapter.schemaName());
     final SignedTransaction withMultisig =
-        signed.toBuilder().setMultisigSignatures(multisig).build();
+        SignedTransaction.builder()
+            .setEncodedPayload(encodedPayload)
+            .setSignature(signature)
+            .setAuthorityWitness(witness)
+            .setSchemaName(adapter.schemaName())
+            .setMultisigSignatures(multisig)
+            .build();
     final byte[] encodedSigned = SignedTransactionEncoder.encode(withMultisig);
     final SignedTransaction decodedSigned = SignedTransactionEncoder.decode(encodedSigned);
     assert Arrays.equals(encodedPayload, decodedSigned.encodedPayload())
         : "Decoded signed payload must match";
     assert Arrays.equals(signature, decodedSigned.signature()) : "Decoded signature must match";
+    assert witness.equals(decodedSigned.authorityWitness()) : "Decoded witness must match";
     final MultisigSignatures decodedMultisig =
         decodedSigned
             .multisigSignatures()
             .orElseThrow(() -> new IllegalStateException("Decoded multisig bundle missing"));
-    assert decodedMultisig.signatures().size() == 3 : "Decoded multisig count must match";
-    assert Arrays.equals(sigA.publicKey(), decodedMultisig.signatures().get(0).publicKey())
-        : "Decoded first multisig public key must match";
-    assert Arrays.equals(sigB.signature(), decodedMultisig.signatures().get(1).signature())
+    assert decodedMultisig.getSignatures().size() == 3 : "Decoded multisig count must match";
+    assert decodedMultisig.getSignatures().get(0).member == 0
+        : "Decoded first multisig member must match";
+    assert Arrays.equals(sigB.signature(), decodedMultisig.getSignatures().get(1).signature())
         : "Decoded second multisig signature must match";
-    assert Arrays.equals(sigC.publicKey(), decodedMultisig.signatures().get(2).publicKey())
-        : "Decoded ML-DSA multisig public key must match";
+    assert decodedMultisig.getSignatures().get(2).member == 2
+        : "Decoded ML-DSA multisig member must match";
     assert Arrays.equals(encodedSigned, SignedTransactionEncoder.encode(decodedSigned))
         : "Decoded signed transaction must re-encode canonically";
 
@@ -495,13 +510,18 @@ public final class NoritoCodecAdapterTests {
     readField(decoder, "signed.signature");
     readField(decoder, "signed.payload");
     final byte[] multisigField = readField(decoder, "signed.multisig_signatures");
+    final byte[] witnessField = readField(decoder, "signed.authority_witness");
+    assert decoder.remaining() == 0 : "Signed transaction payload should not have trailing bytes";
+    assert Arrays.equals(witnessField, AuthorityWitnessCodec.encode(witness))
+        : "The fourth field must carry the bare authority witness";
     final byte[] multisigPayload =
         decodeOptionPayload(multisigField, "signed.multisig_signatures")
             .orElseThrow(() -> new IllegalStateException("multisig payload missing"));
-    assert decoder.remaining() == 0 : "Signed transaction payload should not have trailing bytes";
+    final NoritoDecoder bundleDecoder = canonicalDecoder(multisigPayload);
+    final byte[] entries = readField(bundleDecoder, "signed.multisig_signatures.signatures");
+    assert bundleDecoder.remaining() == 0 : "Multisig bundle should carry only its entries";
 
-    final NoritoDecoder multisigDecoder =
-        canonicalDecoder(multisigPayload);
+    final NoritoDecoder multisigDecoder = canonicalDecoder(entries);
     final long count = multisigDecoder.readLength(false);
     assert count == 3 : "Expected three multisig signatures";
     final boolean compact = multisigDecoder.compactLenActive();
@@ -521,33 +541,31 @@ public final class NoritoCodecAdapterTests {
     assert thirdDecoder.remaining() == 0 : "multisig[2] payload should not have trailing bytes";
     assert multisigDecoder.remaining() == 0 : "Multisig payload should not have trailing bytes";
 
-    final byte[] encodedMlDsaPayload = encodeByteVector(sigC.publicKeyNoritoPayload());
-    final byte[] invalidMlDsaPayload =
-        new byte[1 + MlDsaPublicKeyAdmission.PUBLIC_KEY_LENGTH];
-    invalidMlDsaPayload[0] = 4;
-    final byte[] encodedAllZeroMlDsaPayload = encodeByteVector(invalidMlDsaPayload);
-    assert encodedMlDsaPayload.length == encodedAllZeroMlDsaPayload.length;
+    // An all-zero ML-DSA-65 member signature is refused when the transaction is decoded.
+    final byte[] encodedMlDsaSignature = encodeByteVector(sigC.signature());
+    final byte[] encodedAllZeroMlDsaSignature =
+        encodeByteVector(new byte[SignatureAdmission.ML_DSA_65_SIGNATURE_LENGTH]);
+    assert encodedMlDsaSignature.length == encodedAllZeroMlDsaSignature.length;
     final byte[] allZeroMlDsa = Arrays.copyOf(encodedSigned, encodedSigned.length);
-    final int mlDsaOffset = indexOf(allZeroMlDsa, encodedMlDsaPayload);
-    assert mlDsaOffset >= 0 : "Encoded ML-DSA multisig key must be present";
+    final int mlDsaOffset = indexOf(allZeroMlDsa, encodedMlDsaSignature);
+    assert mlDsaOffset >= 0 : "Encoded ML-DSA multisig signature must be present";
     System.arraycopy(
-        encodedAllZeroMlDsaPayload,
+        encodedAllZeroMlDsaSignature,
         0,
         allZeroMlDsa,
         mlDsaOffset,
-        encodedAllZeroMlDsaPayload.length);
+        encodedAllZeroMlDsaSignature.length);
     expectNoritoFailure(() -> SignedTransactionEncoder.decode(allZeroMlDsa));
   }
 
   /**
-   * Multisig signers of every curve beyond Ed25519 and ML-DSA-65 are accepted with Rust's algorithm
+   * Multisig members of every curve beyond Ed25519 and ML-DSA-65 are carried with Rust's algorithm
    * tags (crates/iroha_crypto/src/algorithm.rs: secp256k1 = 1, BLS normal = 2, BLS small = 3,
-   * ML-DSA-87 = 11, Aigis-Sig2-SM3 = 12) and survive a signed-transaction round trip. Java used to
-   * refuse curves 0x03 to 0x05, 0x10 and 0x11 here, including when decoding a transaction that
-   * carried them. An unassigned tag is refused.
+   * ML-DSA-87 = 11, Aigis-Sig2-SM3 = 12) in the authority witness and survive a signed-transaction
+   * round trip with their bundle entries. An unassigned tag is refused.
    */
   private static void javaCodecRoundTripsMultisigSignaturesOfEveryCompactCurve()
-      throws NoritoException {
+      throws Exception {
     final TransactionPayload payload =
         TransactionPayload.builder().setFeePayment(FeePaymentIntent.authority(Collections.emptyList(), 1L))
             .setNetworkId(TEST_NETWORK_ID)
@@ -557,6 +575,13 @@ public final class NoritoCodecAdapterTests {
             .build();
     final NoritoJavaCodecAdapter adapter = new NoritoJavaCodecAdapter(TairaTestnetProfile.I105_DISCRIMINANT);
     final byte[] encodedPayload = adapter.encodeTransaction(payload);
+    final SigningAlgorithm[] algorithms = {
+      SigningAlgorithm.SECP256K1,
+      SigningAlgorithm.BLS_NORMAL,
+      SigningAlgorithm.BLS_SMALL,
+      SigningAlgorithm.ML_DSA_87,
+      SigningAlgorithm.AIGIS_SIG2_SM3,
+    };
     // {curve id, algorithm tag, public-key bytes, signature bytes}
     final int[][] curves = {
       {0x04, 1, 33, 64},
@@ -565,46 +590,45 @@ public final class NoritoCodecAdapterTests {
       {0x10, 11, 2_592, 4_627},
       {0x11, 12, 1_312, 2_445},
     };
+    final List<AuthorityWitnessMember> members = new java.util.ArrayList<>();
     final List<MultisigSignature> signatures = new java.util.ArrayList<>();
-    for (final int[] curve : curves) {
-      final MultisigSignature signature =
-          MultisigSignature.fromCurveId(
-              curve[0], fill(0x30 + curve[0], curve[2]), fill(0x60 + curve[0], curve[3]));
-      assert signature.algorithmTag() == curve[1]
+    for (int index = 0; index < curves.length; index++) {
+      final int[] curve = curves[index];
+      assert algorithms[index].getBridgeCode() == curve[1]
           : "curve " + curve[0] + " must use Rust algorithm tag " + curve[1];
-      assert (signature.publicKeyNoritoPayload()[0] & 0xFF) == curve[1]
-          : "curve " + curve[0] + " compact payload tag mismatch";
-      final MultisigSignature fromLiteral =
-          MultisigSignature.fromPublicKeyLiteral(
-              signature.publicKeyMultihash(), signature.signature());
-      assert fromLiteral.curveId() == curve[0] && fromLiteral.algorithmTag() == curve[1]
-          : "curve " + curve[0] + " multihash literal must round-trip";
-      signatures.add(signature);
+      assert algorithms[index].getWireName().equals(PublicKeyCodecKt.algorithmForCurveId(curve[0]))
+          : "curve " + curve[0] + " must name its algorithm";
+      members.add(
+          new AuthorityWitnessMember(algorithms[index], fill(0x30 + curve[0], curve[2]), 1));
+      signatures.add(new MultisigSignature(index, fill(0x60 + curve[0], curve[3])));
     }
+    final AuthorityWitness witness = AuthorityWitness.multisig(1, 1, members);
     final SignedTransaction signed =
-        new SignedTransaction(
-                encodedPayload,
-                fill(0x44, 64),
-                TestEd25519Keys.publicKey(0x55),
-                adapter.schemaName())
-            .toBuilder()
+        SignedTransaction.builder()
+            .setEncodedPayload(encodedPayload)
+            .setSignature(signatures.get(0).signature())
+            .setAuthorityWitness(witness)
+            .setSchemaName(adapter.schemaName())
             .setMultisigSignatures(MultisigSignatures.of(signatures))
             .build();
     final byte[] encodedSigned = SignedTransactionEncoder.encode(signed);
+    final SignedTransaction decodedSigned = SignedTransactionEncoder.decode(encodedSigned);
     final List<MultisigSignature> decoded =
-        SignedTransactionEncoder.decode(encodedSigned)
+        decodedSigned
             .multisigSignatures()
             .orElseThrow(() -> new IllegalStateException("Decoded multisig bundle missing"))
-            .signatures();
+            .getSignatures();
+    final List<AuthorityWitnessMember> decodedMembers =
+        ((AuthorityWitness.Multisig) decodedSigned.authorityWitness()).getMembers();
     assert decoded.size() == curves.length : "Decoded multisig count must match";
     for (int index = 0; index < curves.length; index++) {
       final MultisigSignature expected = signatures.get(index);
       final MultisigSignature actual = decoded.get(index);
-      assert actual.curveId() == expected.curveId() : "multisig[" + index + "] curve mismatch";
-      assert actual.algorithmTag() == expected.algorithmTag()
-          : "multisig[" + index + "] tag mismatch";
-      assert Arrays.equals(actual.publicKey(), expected.publicKey())
-          : "multisig[" + index + "] public key mismatch";
+      assert actual.member == expected.member : "multisig[" + index + "] member mismatch";
+      assert decodedMembers.get(index).algorithm == algorithms[index]
+          : "member[" + index + "] algorithm mismatch";
+      assert Arrays.equals(decodedMembers.get(index).key(), members.get(index).key())
+          : "member[" + index + "] public key mismatch";
       assert Arrays.equals(actual.signature(), expected.signature())
           : "multisig[" + index + "] signature mismatch";
     }
@@ -614,31 +638,35 @@ public final class NoritoCodecAdapterTests {
         : "Decoded multisig transaction must re-encode canonically";
 
     for (final int unassignedCurve : new int[] {0x06, 0x09, 0x12}) {
-      boolean refused = false;
-      try {
-        MultisigSignature.fromCurveId(unassignedCurve, fill(0x21, 32), fill(0x22, 64));
-      } catch (final IllegalArgumentException expected) {
-        refused = true;
-      }
-      assert refused : "curve " + unassignedCurve + " has no algorithm tag and must be refused";
+      assert PublicKeyCodecKt.algorithmForCurveId(unassignedCurve) == null
+          : "curve " + unassignedCurve + " has no algorithm and must be refused";
     }
-    final MultisigSignature aigis = signatures.get(signatures.size() - 1);
-    final byte[] aigisPayload = aigis.publicKeyNoritoPayload();
-    final byte[] unassignedPayload = Arrays.copyOf(aigisPayload, aigisPayload.length);
-    unassignedPayload[0] = 13;
-    assert PublicKeyCodec.decodeCompactPublicKeyPayload(unassignedPayload) == null
-        : "algorithm tag 13 is unassigned and must not decode";
-    final byte[] encodedAigisPayload = encodeByteVector(aigisPayload);
-    final byte[] encodedUnassignedPayload = encodeByteVector(unassignedPayload);
+    boolean refused = false;
+    try {
+      SigningAlgorithm.fromBridgeCode(13);
+    } catch (final IllegalArgumentException expected) {
+      refused = true;
+    }
+    assert refused : "algorithm tag 13 is unassigned and must be refused";
+    // The Aigis member's algorithm tag is the witness's last enum tag 12; tag 13 must not decode.
+    final byte[] witnessBytes = AuthorityWitnessCodec.encode(witness);
+    int aigisTag = -1;
+    for (int index = witnessBytes.length - 4; index >= 0; index--) {
+      if (witnessBytes[index] == 12
+          && witnessBytes[index + 1] == 0
+          && witnessBytes[index + 2] == 0
+          && witnessBytes[index + 3] == 0) {
+        aigisTag = index;
+        break;
+      }
+    }
+    assert aigisTag >= 0 : "Encoded Aigis member algorithm tag must be present";
     final byte[] unassignedTag = Arrays.copyOf(encodedSigned, encodedSigned.length);
-    final int aigisOffset = indexOf(unassignedTag, encodedAigisPayload);
-    assert aigisOffset >= 0 : "Encoded Aigis multisig key must be present";
-    System.arraycopy(
-        encodedUnassignedPayload, 0, unassignedTag, aigisOffset, encodedUnassignedPayload.length);
+    unassignedTag[encodedSigned.length - witnessBytes.length + aigisTag] = 13;
     expectNoritoFailure(() -> SignedTransactionEncoder.decode(unassignedTag));
   }
 
-  private static void javaCodecRejectsMalformedSignedTransactions() throws NoritoException {
+  private static void javaCodecRejectsMalformedSignedTransactions() throws Exception {
     final TransactionPayload payload =
         TransactionPayload.builder().setFeePayment(FeePaymentIntent.authority(Collections.emptyList(), 1L))
             .setNetworkId(TEST_NETWORK_ID)
@@ -651,7 +679,7 @@ public final class NoritoCodecAdapterTests {
         new SignedTransaction(
             adapter.encodeTransaction(payload),
             fill(0x66, 64),
-            new byte[0],
+            AuthorityWitness.single(SigningAlgorithm.ED25519, new byte[0]),
             adapter.schemaName());
     final byte[] encoded = SignedTransactionEncoder.encode(signed);
 
@@ -1291,7 +1319,7 @@ public final class NoritoCodecAdapterTests {
       final TransactionPayload payload,
       final NoritoJavaCodecAdapter adapter,
       final String keyAlias)
-      throws NoritoException {
+      throws Exception {
     final byte[] encodedBytes = adapter.encodeTransaction(payload);
     final String payloadBase64 = Base64.getEncoder().encodeToString(encodedBytes);
     final String payloadHashHex = bytesToHex(Blake2b.digest(encodedBytes));
@@ -1417,13 +1445,15 @@ public final class NoritoCodecAdapterTests {
     try {
       action.run();
       throw new AssertionError("Expected NoritoException");
-    } catch (final NoritoException expected) {
+    } catch (final NoritoException | org.hyperledger.iroha.sdk.tx.norito.NoritoException expected) {
       assert expected.getMessage() != null : "Norito failure should carry a message";
+    } catch (final Exception unexpected) {
+      throw new AssertionError("Expected NoritoException", unexpected);
     }
   }
 
   private interface CheckedNoritoRunnable {
-    void run() throws NoritoException;
+    void run() throws Exception;
   }
 
   private static java.util.Optional<byte[]> decodeOptionPayload(
@@ -1457,17 +1487,14 @@ public final class NoritoCodecAdapterTests {
 
   private static void assertMultisigSignaturePayload(
       final NoritoDecoder decoder, final MultisigSignature signature, final String field) {
-    final byte[] publicKeyPayload = BYTE_VECTOR_ADAPTER.decode(decoder);
-    final byte[] signaturePayload = BYTE_VECTOR_ADAPTER.decode(decoder);
-    assert publicKeyPayload.length == signature.publicKey().length + 1
-        : field + " public key payload length mismatch";
-    assert (publicKeyPayload[0] & 0xFF) == signature.algorithmTag()
-        : field + " algorithm tag mismatch";
-    assert Arrays.equals(
-        Arrays.copyOfRange(publicKeyPayload, 1, publicKeyPayload.length),
-        signature.publicKey())
-        : field + " public key payload mismatch";
+    final byte[] member = readField(decoder, field + ".member");
+    final byte[] signaturePayload =
+        BYTE_VECTOR_ADAPTER.decode(canonicalDecoder(readField(decoder, field + ".signature")));
+    assert member.length == 2
+            && ((member[0] & 0xFF) | ((member[1] & 0xFF) << 8)) == signature.member
+        : field + " member index mismatch";
     assert Arrays.equals(signaturePayload, signature.signature())
         : field + " signature payload mismatch";
   }
+
 }

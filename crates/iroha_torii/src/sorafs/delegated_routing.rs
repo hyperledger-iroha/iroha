@@ -87,7 +87,9 @@ pub(crate) async fn handle_get_routing_providers(
         return routing_error_response(RoutingError::DiscoveryUnavailable);
     };
     let mut cache_guard = cache.write().await;
-    cache_guard.prune_stale(now);
+    if cache_guard.prune_stale(now).is_err() {
+        return routing_error_response(RoutingError::DiscoveryUnavailable);
+    }
     let cache_guard = tokio::sync::RwLockWriteGuard::downgrade(cache_guard);
     let provider_ids = authority
         .providers_for_content(&content_cid)
@@ -141,7 +143,9 @@ pub(crate) async fn handle_get_routing_peers(
         return routing_error_response(RoutingError::DiscoveryUnavailable);
     };
     let mut cache_guard = cache.write().await;
-    cache_guard.prune_stale(now);
+    if cache_guard.prune_stale(now).is_err() {
+        return routing_error_response(RoutingError::DiscoveryUnavailable);
+    }
     let cache_guard = tokio::sync::RwLockWriteGuard::downgrade(cache_guard);
     let mut peers =
         match resolve_authorized_peers(authority.all_providers(), &cache_guard, now, &filters) {

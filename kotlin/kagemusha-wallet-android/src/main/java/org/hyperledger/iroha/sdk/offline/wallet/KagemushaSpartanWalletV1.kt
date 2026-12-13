@@ -13,14 +13,16 @@ import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.util.concurrent.atomic.AtomicLong
 
-/** Exact future-profile admission DATA; only Native grants authority. */
+/** Exact future-profile admission DATA; only Native grants authority. [accountPublicKey] is
+ * the account's 32-byte Ed25519 key, which Native checks against [account] before use. */
 class KagemushaSpartanAccountOriginalsV1(credential: ByteArray, enrollmentCertificate: ByteArray,
-    account: ByteArray, assetScope: ByteArray) {
+    account: ByteArray, accountPublicKey: ByteArray, assetScope: ByteArray) {
     private val originals: KagemushaWalletOpenOriginalsV1
     init {
         require(credential.size == 596 && enrollmentCertificate.size == 172)
-        originals = KagemushaWalletOpenOriginalsV1(credential, enrollmentCertificate, account, assetScope)
+        originals = KagemushaWalletOpenOriginalsV1(credential, enrollmentCertificate, account, accountPublicKey, assetScope)
     }
+    /** Credential, certificate, account, account key and asset, in the native argument order. */
     internal fun frames(): List<ByteArray> = originals.frames()
 }
 
@@ -481,7 +483,7 @@ class KagemushaSpartanRuntimeV1 private constructor(
     @Synchronized fun beginAccount(originals: KagemushaSpartanAccountOriginalsV1): ByteArray {
         val handle = requireNotNull(owner) { "Runtime was transferred or closed" }.exchangeHandle()
         val frames = originals.frames()
-        val reply = KagemushaSpartanWalletV1.call { NativeSpartanBridge.beginAccount(handle, frames[0], frames[1], frames[2], frames[3]) }
+        val reply = KagemushaSpartanWalletV1.call { NativeSpartanBridge.beginAccountWithAccountKey(handle, frames[0], frames[1], frames[2], frames[3], frames[4]) }
         reply.requireShape(15, 32, token = true)
         val challenge = reply.bytes()
         if (reply.sequenceLow != handle || challenge.all { it == 0.toByte() }) invalidSpartanOutput()
@@ -492,28 +494,32 @@ class KagemushaSpartanRuntimeV1 private constructor(
      * account original. Native's signed selected owner supplies the asset scope and Enrollment
      * certificate itself and verifies the result against its retained E5, hardware key and
      * evidence before retaining anything. No payment key is created or replaced. An exact retry
-     * returns the retained challenge. Continue with [authorizeAccount].
+     * returns the retained challenge and must present the same [accountPublicKey], the account's
+     * 32-byte Ed25519 key. Continue with [authorizeAccount].
      */
-    @Synchronized fun beginAccount(resultOriginal: ByteArray, accountOriginal: ByteArray): ByteArray {
-        require(resultOriginal.isNotEmpty() && resultOriginal.size <= 262_144 && accountOriginal.isNotEmpty())
+    @Synchronized fun beginAccount(resultOriginal: ByteArray, accountOriginal: ByteArray, accountPublicKey: ByteArray): ByteArray {
+        require(resultOriginal.isNotEmpty() && resultOriginal.size <= 262_144 && accountOriginal.isNotEmpty() &&
+            accountPublicKey.size == KagemushaWalletOpenOriginalsV1.ACCOUNT_PUBLIC_KEY_BYTES)
         val handle = requireNotNull(owner) { "Runtime was transferred or closed" }.exchangeHandle()
         // Same JNI entry and wire as the split form. The certificate and asset stay separate
         // inputs, and both empty select the complete-result form.
         val result = resultOriginal.copyOf()
         val account = accountOriginal.copyOf()
+        val key = accountPublicKey.copyOf()
         val absent = ByteArray(0)
-        val reply = KagemushaSpartanWalletV1.call { NativeSpartanBridge.beginAccount(handle, result, absent, account, absent) }
+        val reply = KagemushaSpartanWalletV1.call { NativeSpartanBridge.beginAccountWithAccountKey(handle, result, absent, account, key, absent) }
         reply.requireShape(15, 32, token = true)
         val challenge = reply.bytes()
         if (reply.sequenceLow != handle || challenge.all { it == 0.toByte() }) invalidSpartanOutput()
         return challenge
     }
-    /** Finish actual Native account admission and transfer this exact custody owner once. */
-    @Synchronized fun authorizeAccount(signature: ByteArray): KagemushaSpartanWalletV1 {
-        require(signature.size == 64)
+    /** Finish actual Native account admission and transfer this exact custody owner once.
+     * Native refuses an [accountPublicKey] other than the key begin retained before [signature]. */
+    @Synchronized fun authorizeAccount(accountPublicKey: ByteArray, signature: ByteArray): KagemushaSpartanWalletV1 {
+        require(accountPublicKey.size == KagemushaWalletOpenOriginalsV1.ACCOUNT_PUBLIC_KEY_BYTES && signature.size == 64)
         val owner = requireNotNull(owner) { "Runtime was transferred or closed" }
-        val handle = owner.exchangeHandle(); val original = signature.copyOf()
-        val reply = KagemushaSpartanWalletV1.call { NativeSpartanBridge.authorizeAccount(handle, original) }
+        val handle = owner.exchangeHandle(); val key = accountPublicKey.copyOf(); val original = signature.copyOf()
+        val reply = KagemushaSpartanWalletV1.call { NativeSpartanBridge.authorizeAccountWithAccountKey(handle, key, original) }
         val (slot, retainedOutputsOnly) = reply.authorizedSlot(handle, parameters)
         val wallet = KagemushaSpartanWalletV1(owner, parameters, slot, platformOwner, retainedOutputsOnly)
         this.owner = null
@@ -955,8 +961,8 @@ internal object NativeSpartanBridge {
     @JvmStatic external fun output(handle: Long, slot: ByteArray, operation: ByteArray, part: Int): KagemushaSpartanReplyV1?
     @JvmStatic external fun verifyPayment(handle: Long, payment: ByteArray): KagemushaSpartanReplyV1?
     @JvmStatic external fun discard(handle: Long, token: Long): KagemushaSpartanReplyV1?
-    @JvmStatic external fun beginAccount(handle: Long, credential: ByteArray, certificate: ByteArray, account: ByteArray, asset: ByteArray): KagemushaSpartanReplyV1?
-    @JvmStatic external fun authorizeAccount(handle: Long, signature: ByteArray): KagemushaSpartanReplyV1?
+    @JvmStatic external fun beginAccountWithAccountKey(handle: Long, credential: ByteArray, certificate: ByteArray, account: ByteArray, accountPublicKey: ByteArray, asset: ByteArray): KagemushaSpartanReplyV1?
+    @JvmStatic external fun authorizeAccountWithAccountKey(handle: Long, accountPublicKey: ByteArray, signature: ByteArray): KagemushaSpartanReplyV1?
 }
 
 /** Certified transaction identity and any pending validator-epoch synchronization target. */

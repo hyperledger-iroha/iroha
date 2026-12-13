@@ -100,9 +100,9 @@ structure PCtx (A : Type) where
   signedGenesis : Bool
   /-- The participant graph is authenticated in this State's own pool. -/
   owned : Bool
+  /-- Derived custody account: a protocol account, which has no controller, so registration
+  checks no controller policy (`ensure_custody_account`). -/
   custody : AccountId
-  /-- Controller policy admits the derived custody account. -/
-  controllerOk : Bool
   decode : List Nat → Option TransferLeg
   effects : TransferLeg → Nat
   /-- Direct approval token of one transaction and debited balance on this root. -/
@@ -128,7 +128,6 @@ def registerParticipant (ctx : PCtx A) (d source : Nat) : Prog (PState A) Unit :
   require (ctx.signedGenesis && w.fam.participant.isNone) .policy
   let t ← expect (ctx.coordinator s.1 source) .verification
   require (t.valid ctx.crypto && t.global && ctx.graphOk (newParticipant ctx d s.1 t)) .malformed
-  require ctx.controllerOk .policy
   ledgers (if w.ledger.account ctx.custody then [] else [.account ctx.custody true])
   setFam { w.fam with participant := some (newParticipant ctx d s.1 t) }
 
@@ -145,26 +144,26 @@ theorem registerParticipant_ok {ctx : PCtx A} {d source : Nat} {w w' : World (PS
       ∃ s t, ctx.scope.filter (fun s => s.2 == d) = some s ∧ ctx.signedGenesis = true ∧
         w.fam.participant = none ∧ ctx.coordinator s.1 source = some t ∧
         t.valid ctx.crypto = true ∧ t.global = true ∧
-        ctx.graphOk (newParticipant ctx d s.1 t) = true ∧ ctx.controllerOk = true ∧
+        ctx.graphOk (newParticipant ctx d s.1 t) = true ∧
         w' = ⟨custodyCreated w.ledger ctx.custody, w.authz,
           { w.fam with participant := some (newParticipant ctx d s.1 t) }⟩ := by
   simp only [registerParticipant, bind_ok_iff, view_ok_iff, expect_ok_iff, require_ok_iff,
     ledgers_ok, setFam_ok_iff, Bool.and_eq_true, Option.isNone_iff_eq_none]
   constructor
   · rintro ⟨s, _, ⟨h1, rfl⟩, _, _, ⟨rfl, rfl⟩, _, _, ⟨⟨h2, h3⟩, rfl⟩, t, _, ⟨h4, rfl⟩,
-      _, _, ⟨⟨⟨h5, h6⟩, h7⟩, rfl⟩, _, _, ⟨h8, rfl⟩, _, _, ⟨l, hl, rfl⟩, rfl⟩
+      _, _, ⟨⟨⟨h5, h6⟩, h7⟩, rfl⟩, _, _, ⟨l, hl, rfl⟩, rfl⟩
     rw [replay_custody, Except.ok.injEq] at hl
     subst hl
-    exact ⟨s, t, h1, h2, h3, h4, h5, h6, h7, h8, rfl⟩
-  · rintro ⟨s, t, h1, h2, h3, h4, h5, h6, h7, h8, rfl⟩
+    exact ⟨s, t, h1, h2, h3, h4, h5, h6, h7, rfl⟩
+  · rintro ⟨s, t, h1, h2, h3, h4, h5, h6, h7, rfl⟩
     exact ⟨s, w, ⟨h1, rfl⟩, w, w, ⟨rfl, rfl⟩, (), w, ⟨⟨h2, h3⟩, rfl⟩, t, w, ⟨h4, rfl⟩,
-      (), w, ⟨⟨⟨h5, h6⟩, h7⟩, rfl⟩, (), w, ⟨h8, rfl⟩, (), _, ⟨_, replay_custody _ _, rfl⟩, rfl⟩
+      (), w, ⟨⟨⟨h5, h6⟩, h7⟩, rfl⟩, (), _, ⟨_, replay_custody _ _, rfl⟩, rfl⟩
 
 theorem registerParticipant_within (ctx : PCtx A) (d source : Nat) :
     (registerParticipant ctx d source).Within { fam := true, registers := true } := by
   unfold registerParticipant
   refine .bind (.expect _ _) fun _ => .bind .view fun w => .bind (.require _ _) fun _ =>
-    .bind (.expect _ _) fun _ => .bind (.require _ _) fun _ => .bind (.require _ _) fun _ =>
+    .bind (.expect _ _) fun _ => .bind (.require _ _) fun _ =>
       .bind (ledgers_within ?_) fun _ => .setFam rfl _
   intro e he
   split at he <;> simp at he
@@ -176,7 +175,7 @@ theorem registerParticipant_authority {ctx : PCtx A} {d source : Nat} {w w' : Wo
     ctx.signedGenesis = true ∧ w.fam.participant = none ∧ scopeOk ctx d = true ∧
       ∃ p, w'.fam.participant = some p ∧ p.dataspace = d ∧ p.custody = ctx.custody ∧
         p.prepared = [] ∧ p.escrows = [] ∧ p.tracker.global = true := by
-  obtain ⟨s, t, h1, h2, h3, _, _, h6, _, _, rfl⟩ := registerParticipant_ok.1 h
+  obtain ⟨s, t, h1, h2, h3, _, _, h6, _, rfl⟩ := registerParticipant_ok.1 h
   simp only [Option.filter_eq_some_iff] at h1
   refine ⟨h2, h3, by simp [scopeOk, h1.1, h1.2], _, rfl, rfl, rfl, rfl, rfl, h6⟩
 

@@ -230,7 +230,7 @@ pub static DOCS: &[crate::syscalls::SyscallDoc] = &[
     crate::syscalls::SyscallDoc { number: 66048, args: "r10=&AccountId, r11=&AssetDefinitionId, r12=expected_revision:u64, r13=availability_flags:u64 (bit 0 incoming, bit 1 outgoing; reserved bits zero), r14=&Option<string>", ret: "u64=0", gas: "asset:gas/G_sci@ivm.core/v2 + bytes" },
     crate::syscalls::SyscallDoc { number: 66049, args: "r10=&AccountId, r11=&AssetDefinitionId, r12=&Option<Quantity>", ret: "u64=0", gas: "asset:gas/G_sci@ivm.core/v2 + bytes" },
     crate::syscalls::SyscallDoc { number: 66050, args: "r10=&AccountId, r11=&AssetDefinitionId, r12=&Option<Quantity>", ret: "u64=0", gas: "asset:gas/G_sci@ivm.core/v2 + bytes" },
-    crate::syscalls::SyscallDoc { number: 66064, args: "r10=&Blob(alias), r11=&AccountId(replacement), r12=request_generation", ret: "u64=0", gas: "asset:gas/G_sci@ivm.core/v2 + bytes" },
+    crate::syscalls::SyscallDoc { number: 66064, args: "r10=&Blob(alias), r11=&NoritoBytes(AccountController), r12=request_generation", ret: "u64=0", gas: "asset:gas/G_sci@ivm.core/v2 + bytes" },
     crate::syscalls::SyscallDoc { number: 66065, args: "r10=&Blob(alias), r11=request_generation", ret: "u64=0", gas: "asset:gas/G_sci@ivm.core/v2 + bytes" },
     crate::syscalls::SyscallDoc { number: 66066, args: "r10=&Blob(alias), r11=request_generation", ret: "u64=0", gas: "asset:gas/G_sci@ivm.core/v2 + bytes" },
     crate::syscalls::SyscallDoc { number: 66067, args: "r10=&Blob(alias), r11=request_generation", ret: "u64=0", gas: "asset:gas/G_sci@ivm.core/v2 + bytes" },

@@ -1144,6 +1144,14 @@ impl GenesisSourceTemplate {
         })
     }
 
+    /// The chain identifier authored in this template, before materialization.
+    #[must_use]
+    pub fn chain_id(&self) -> Option<&str> {
+        self.value
+            .get("chain")
+            .and_then(norito::json::Value::as_str)
+    }
+
     /// Bind the explicit `NPoS` XOR selection to election, fee and staking policies.
     /// Produce a complete Raw manifest without changing any other authored policy term.
     ///
@@ -1169,11 +1177,7 @@ impl GenesisSourceTemplate {
             ));
         }
         if let Some(asset) = xor_asset_definition_id {
-            let chain = self
-                .value
-                .get("chain")
-                .and_then(norito::json::Value::as_str)
-                .unwrap_or_default();
+            let chain = self.chain_id().unwrap_or_default();
             if chain == "00000000-0000-0000-0000-000000000753"
                 && asset.to_string() == "6TEAJqbb8oEPmLncoNiMRbLEK6tw"
             {
@@ -1510,6 +1514,9 @@ impl RawGenesisTransaction {
         parameters.sumeragi().validate_clock_policy()?;
         iroha_data_model::sumeragi_amx::amx_max_time_window_ms(
             parameters.sumeragi().block_cadence_ms().get(),
+        )?;
+        iroha_data_model::parameter::system::resource_coherence::validate_transaction_floor(
+            parameters.transaction().max_tx_bytes(),
         )?;
         iroha_data_model::parameter::system::resource_coherence::validate_transaction_block_limits(
             parameters.transaction().max_tx_bytes(),
@@ -3144,7 +3151,8 @@ mod tests {
         parameters.transaction.max_signatures = NonZeroU64::new(3).unwrap();
         parameters.transaction.max_instructions = NonZeroU64::new(5).unwrap();
         parameters.transaction.ivm_bytecode_size = NonZeroU64::new(65_536).unwrap();
-        parameters.transaction.max_tx_bytes = NonZeroU64::new(524_288).unwrap();
+        // Distinct from the default and at least `MAX_TX_BYTES_FLOOR_V1`.
+        parameters.transaction.max_tx_bytes = NonZeroU64::new(1_572_864).unwrap();
         parameters.transaction.max_decompressed_bytes = NonZeroU64::new(1_048_576).unwrap();
         parameters.transaction.max_metadata_depth = NonZeroU16::new(3).unwrap();
         parameters.transaction.max_time_to_live_ms = NonZeroU64::new(1_000).unwrap();
@@ -3198,6 +3206,45 @@ mod tests {
             parameters.sumeragi().max_block_bytes().get(),
             4 * 1024 * 1024
         );
+    }
+
+    /// R3 t3 at genesis: the transaction cap floor refuses 1,048,575 before signing and
+    /// admits 1,048,576.
+    #[test]
+    fn effective_genesis_parameters_refuse_a_transaction_cap_below_the_floor() {
+        use iroha_data_model::parameter::system::{MAX_TX_BYTES_FLOOR_V1, TransactionParameter};
+        for (max_tx_bytes, accepted) in [
+            (MAX_TX_BYTES_FLOOR_V1, true),
+            (MAX_TX_BYTES_FLOOR_V1 - 1, false),
+        ] {
+            let mut manifest = GenesisBuilder::new_without_executor(
+                ChainId::from("transaction-floor"),
+                ".",
+                CryptoAdmissionPolicyV1::new(vec![
+                    Algorithm::Ed25519,
+                    Algorithm::Secp256k1,
+                    Algorithm::BlsNormal,
+                ])
+                .expect("explicit policy for the floor regression"),
+            )
+            .with_staking_policy(crate::staking_policy_authoring::fixture_policy())
+            .expect("explicit fixture staking policy")
+            .build_raw_for_test();
+            manifest.transactions[0]
+                .parameters
+                .get_or_insert_default()
+                .set_parameter(Parameter::Transaction(TransactionParameter::MaxTxBytes(
+                    NonZeroU64::new(max_tx_bytes).unwrap(),
+                )));
+            let result = manifest.effective_parameters();
+            assert_eq!(result.is_ok(), accepted, "max_tx_bytes={max_tx_bytes}");
+            if !accepted {
+                assert!(
+                    format!("{}", result.unwrap_err()).contains("below the floor 1048576"),
+                    "the refusal names the floor"
+                );
+            }
+        }
     }
 
     #[test]
@@ -4177,7 +4224,7 @@ mod tests {
             assert!(
                 policy
                     .allowed_curves()
-                    .any(|curve| curve.algorithm() == Algorithm::BlsNormal)
+                    .any(|curve| curve.try_algorithm() == Some(Algorithm::BlsNormal))
             );
             assert!(
                 value.get("crypto").is_none(),

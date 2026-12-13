@@ -192,17 +192,12 @@ pub fn register_peer_for_account(
 }
 /// The consensus peer of a test validator: the peer of its account's one key.
 ///
-/// Every staking test takes a validator's peer from here.
-///
-/// TODO(account-id cutover): an account ID carries no key from then on. This reads the
-/// validator's controller record through `WorldReadOnly::account_controller`, and the
-/// callers pass the world.
+/// Every staking test takes a validator's peer from here: the key that made the
+/// validator's sample account (an account ID holds no key).
 fn validator_peer_id(account: &AccountId) -> iroha_model_base::peer::PeerId {
     iroha_model_base::peer::PeerId::from(
-        account
-            .try_signatory()
-            .expect("test accounts are single-signatory")
-            .clone(),
+        iroha_test_samples::sample_account_key(account)
+            .expect("staking test validators are sample accounts"),
     )
 }
 fn seed_validator_consensus_key(

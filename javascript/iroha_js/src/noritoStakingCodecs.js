@@ -2,7 +2,6 @@ import { Buffer } from "buffer";
 import { NetworkId } from "./networkId.js";
 import { AccountAddress } from "./address.js";
 import { normalizeAccountId } from "./normalizers.js";
-import { accountCurveWireTag, readAccountController } from "./accountId.js";
 
 // These are canonical bare values, not authorization proofs or signed instructions.
 const fields = (text) => text.split(" ").map((field) => field.split(":"));
@@ -31,7 +30,7 @@ const variants = Object.freeze({
   PreparationOperation: [["registration", "PrepareRegistration"], ["bond", "PrepareBond"], ["finalize_unbond", "PrepareUnbond"], ["claim_rewards", "PrepareClaim"]],
   PreparedPlan: [["monetary", "MonetaryPlan"], ["claim", "RewardClaimPlan"]],
   MonetaryScope: [["genesis", null], ["network", "network"]],
-  AssetScope: [["global", null], ["dataspace", "u64"]],
+  AssetScope: [["global", null], ["dataspace", "DataSpaceId"]],
   MonetaryPrecondition: [["registration", "MonetaryRegistration"], ["bond", "MonetaryBond"], ["unbond", "MonetaryUnbond"], ["slash", "MonetarySlash"]],
   BeaconBinding: [["bootstrap", null], ["installed", "InstalledBeacon"]],
   EpochDecision: [["genesis", null], ["activate", null], ["retain", null], ["retain_and_cancel", null]],
@@ -61,16 +60,11 @@ function compareParts(left, right) {
 }
 /** Compose staking values using the single existing Norito primitive owner. */
 export function createNoritoStakingCodecs(h) {
-  // Rust orders accounts by controller: the key (wire tag then bytes), or the policy's
-  // version, threshold and members in order. The account-ID owner reads the controller.
+  // Rust `AccountId` orders by its 50 ID bytes (specs/account_id_commitment.md
+  // section 2.3).
   function accountOrder(account) {
     const literal = normalizeAccountId(account, "staking account order");
-    const controller = readAccountController(AccountAddress.fromI105(literal).canonicalBytes());
-    const key = (curve, publicKey) => Buffer.concat([Buffer.of(accountCurveWireTag(curve)), publicKey]);
-    const u16 = (value) => { const out = Buffer.alloc(2); out.writeUInt16BE(value); return out; };
-    if (controller.kind === "single") return [Buffer.of(0), key(controller.curve, controller.publicKey)];
-    const members = controller.members.map((member) => [key(member.curve, member.publicKey), u16(member.weight)]);
-    return [Buffer.of(1), Buffer.of(controller.version), u16(controller.threshold), ...members.flat()];
+    return [Buffer.from(AccountAddress.fromI105(literal).canonicalBytes())];
   }
   function assetOrder(left, right) {
     const account = compareParts(accountOrder(left.account), accountOrder(right.account));
@@ -131,6 +125,7 @@ export function createNoritoStakingCodecs(h) {
     }
     switch (name) {
       case "lane": return h.encodeStructValue([[h.encodeU32Value(unsigned(value, 32, context), context)]]);
+      case "DataSpaceId": return h.encodeStructValue([[encode("u64", value, context)]]);
       case "bool": return h.encodeBoolValue(value, context);
       case "u16": return h.encodeU16Value(unsigned(value, 16, context), context);
       case "u64": return h.encodeU64Value(unsigned(value, 64, context), context);
@@ -163,6 +158,7 @@ export function createNoritoStakingCodecs(h) {
     if (name.startsWith("?")) return h.decodeOptionValue(payload, (item) => decode(name.slice(1), item, context), context);
     switch (name) {
       case "lane": return h.decodeU32Value(h.decodeStructFields(payload, context, ["value"]).value, context);
+      case "DataSpaceId": return decode("u64", h.decodeStructFields(payload, context, ["value"]).value, context);
       case "bool": return h.decodeBoolValue(payload, context);
       case "u16": return h.decodeU16Value(payload, context);
       case "u64": return BigInt(h.decodeU64Value(payload, context));

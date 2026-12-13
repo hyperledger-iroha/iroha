@@ -623,6 +623,40 @@ fn deserialize_structured_register_account_with_label() {
     };
     assert_eq!(account.object().id(), &account_id);
     assert_eq!(account.object().label(), Some(&expected_label));
+    assert_eq!(account.object().controller(), None);
+}
+#[test]
+fn deserialize_register_account_reads_the_revealed_controller() {
+    use iroha_data_model::account::{AccountController, MultisigMember, MultisigPolicy};
+    let second = iroha_crypto::KeyPair::from_seed(vec![0x5A; 32], iroha_crypto::Algorithm::Ed25519);
+    let policy = MultisigPolicy::new(
+        2,
+        vec![
+            MultisigMember::new(ALICE_KEYPAIR.public_key().clone(), 1).expect("member"),
+            MultisigMember::new(second.public_key().clone(), 1).expect("member"),
+        ],
+    )
+    .expect("policy");
+    let controller = AccountController::multisig(policy.clone());
+    let account_id = AccountId::new_multisig(policy);
+    let account_literal = account_literal(&account_id).expect("account literal");
+    let controller_json = norito::json::to_json(&controller).expect("controller JSON");
+    let register_json = format!(
+        r#"{{"Register":{{"Account":{{"id":"{account_literal}","controller":{controller_json}}}}}}}"#
+    );
+    let register_value =
+        norito::json::from_str(&register_json).expect("parse register instruction");
+    let instruction =
+        super::value_to_instruction(register_value).expect("structured account decodes");
+    let RegisterBox::Account(account) = instruction
+        .as_any()
+        .downcast_ref::<RegisterBox>()
+        .expect("RegisterBox variant")
+    else {
+        panic!("expected account registration");
+    };
+    assert_eq!(account.object().id(), &account_id);
+    assert_eq!(account.object().controller(), Some(&controller));
 }
 #[test]
 fn deserialize_grant_without_payload_defaults_to_null() {
@@ -1031,14 +1065,9 @@ fn supported_genesis_templates_fit_frozen_source_bootstrap() {
         ("../../configs/soranexus/nexus/genesis.template.json", 4),
         ("../../configs/soranexus/taira/genesis.template.json", 4),
     ] {
-        // Public Nexus forbids the Taira XOR definition; its operator provisions a mainnet one.
-        // Match whole directory names: public Taira under `soranexus/` requires the Taira XOR.
-        let nexus = std::path::Path::new(path).components().any(|component| {
-            matches!(
-                component.as_os_str().to_str(),
-                Some("nexus" | "iroha3-nexus")
-            )
-        });
+        let template = super::super::GenesisSourceTemplate::from_path(root.join(path))
+            .unwrap_or_else(|error| panic!("{path}: {error:?}"));
+        let nexus = template.chain_id() == Some("00000000-0000-0000-0000-000000000753");
         let xor = if nexus {
             iroha_data_model::asset::AssetDefinitionId::derive_from_components(
                 DomainId::parse_fully_qualified("mainnet-fixture.universal")
@@ -1049,8 +1078,7 @@ fn supported_genesis_templates_fit_frozen_source_bootstrap() {
             iroha_data_model::parameter::system::SumeragiNposParameters::default()
                 .xor_asset_definition_id
         };
-        let manifest = super::super::GenesisSourceTemplate::from_path(root.join(path))
-            .unwrap_or_else(|error| panic!("{path}: {error:?}"))
+        let manifest = template
             .materialize(Some(xor))
             .unwrap_or_else(|error| panic!("{path}: {error:?}"));
         let sources = manifest

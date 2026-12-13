@@ -426,7 +426,7 @@ def test_remark_versions_select_their_parser() -> None:
 
 def test_unknown_versions_have_no_parser() -> None:
     """Second review, F9: `resolve_literal` refuses a version without a parser itself,
-    as the data model's `burn_resolution` does, whatever the literal."""
+    as the adoption import's `burn_resolution` does, whatever the literal."""
 
     valid = VECTORS["V1"]["i105"]["sora"]
     assert "new_recipient" in tool.resolve_literal(2, valid, {})
@@ -782,7 +782,7 @@ def test_only_network_xor_quantities_are_paid() -> None:
         assert "new_recipient" not in reviewed
     # Trailing zeros do not count.
     assert only("1.0000000000000")["payable"] is True and only("1.0000000000000")["amount"] == "1"
-    # The block and the burn count come first, as in the data model.
+    # The block and the burn count come first, as in the adoption import.
     early = {**burn(1, literal("R1"), amount="0.0000000001"), "block": tool.RESERVATION_START_BLOCK - 1}
     assert tool.build_table([early], [], H, [], [], inventory=NO_D_AT_H)["rows"][0]["review_code"] == "before_reservation_start"
 
@@ -834,7 +834,7 @@ def test_burn_row_pins_are_independent_of_the_generator() -> None:
 
 
 def test_the_shared_claim_vectors_hold() -> None:
-    """Review finding 9: the answers the data model's claim path is tested against,
+    """Review finding 9: the answers the adoption import's claim path is tested against,
     which the vector program pins independently of this tool."""
 
     vectors_tool = _load_vectors()

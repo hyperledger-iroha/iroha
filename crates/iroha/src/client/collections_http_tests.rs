@@ -187,13 +187,13 @@ async fn account_page_carries_a_verifiable_canonical_signature() {
 async fn multisig_member_reads_stay_public() {
     let base = client_with_base_url(base_url());
     let mut builder = base.to_builder();
-    builder.account = AccountId::new_multisig(
-        MultisigPolicy::new(
-            1,
-            vec![MultisigMember::new(builder.key_pair.public_key().clone(), 1).unwrap()],
-        )
-        .unwrap(),
-    );
+    let policy = MultisigPolicy::new(
+        1,
+        vec![MultisigMember::new(builder.key_pair.public_key().clone(), 1).unwrap()],
+    )
+    .unwrap();
+    builder.account = AccountId::new_multisig(policy.clone());
+    builder.account_multisig_policy = Some(policy);
     let (client, requests) = attach(
         &builder.build().expect("multisig member context"),
         vec![page(&[], None, None)],

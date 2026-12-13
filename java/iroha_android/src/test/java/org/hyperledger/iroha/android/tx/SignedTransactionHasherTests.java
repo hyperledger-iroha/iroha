@@ -13,9 +13,18 @@ import org.hyperledger.iroha.android.crypto.IrohaHash;
 import org.hyperledger.iroha.android.model.TransactionPayload;
 import org.hyperledger.iroha.android.norito.NoritoException;
 import org.hyperledger.iroha.android.norito.NoritoJavaCodecAdapter;
-import org.hyperledger.iroha.android.norito.SignedTransactionEncoder;
 import org.hyperledger.iroha.android.testing.TestAccountIds;
+import org.hyperledger.iroha.sdk.crypto.SigningAlgorithm;
+import org.hyperledger.iroha.sdk.tx.AuthorityWitness;
+import org.hyperledger.iroha.sdk.tx.SignedTransaction;
+import org.hyperledger.iroha.sdk.tx.SignedTransactionHasher;
+import org.hyperledger.iroha.sdk.tx.norito.SignedTransactionEncoder;
 
+/**
+ * Signed-transaction hashing through the canonical Kotlin owner ({@link SignedTransactionHasher}),
+ * and the Java payload-identity helpers of {@link
+ * org.hyperledger.iroha.android.tx.SignedTransactionHasher}.
+ */
 public final class SignedTransactionHasherTests {
 
   private static final Set<String> COMPACT_FIXTURE_KEYS =
@@ -64,12 +73,15 @@ public final class SignedTransactionHasherTests {
     final SignedTransaction transaction = newTransaction((byte) 0x10);
     final byte[] payload = transaction.encodedPayload();
     assert SignedTransactionHasher.hashHex(transaction)
-        .equals(SignedTransactionHasher.hashCanonicalTransactionPayloadHex(payload))
+            .equals(
+                org.hyperledger.iroha.android.tx.SignedTransactionHasher
+                    .hashCanonicalTransactionPayloadHex(payload))
         : "detached payload hash must equal the eventual signed transaction identity";
 
     final byte[] trailing = Arrays.copyOf(payload, payload.length + 1);
     try {
-      SignedTransactionHasher.hashCanonicalTransactionPayload(trailing);
+      org.hyperledger.iroha.android.tx.SignedTransactionHasher.hashCanonicalTransactionPayload(
+          trailing);
       throw new AssertionError("Expected non-canonical transaction payload rejection");
     } catch (IllegalArgumentException expected) {
       assert expected.getMessage().contains("exact canonical")
@@ -116,7 +128,7 @@ public final class SignedTransactionHasherTests {
         new SignedTransaction(
             base.encodedPayload(),
             base.signature(),
-            base.publicKey(),
+            base.authorityWitness(),
             base.schemaName(),
             base.keyAlias().orElse("alias-bundle"),
             exported);
@@ -131,7 +143,7 @@ public final class SignedTransactionHasherTests {
         new SignedTransaction(
             new byte[] {0x01, 0x02, 0x03},
             new byte[64],
-            new byte[32],
+            AuthorityWitness.single(SigningAlgorithm.ED25519, new byte[32]),
             "iroha.android.transaction.Payload.v1");
     try {
       SignedTransactionHasher.hashHex(invalid);
@@ -147,7 +159,8 @@ public final class SignedTransactionHasherTests {
     final byte[] encodedPayload = transaction.encodedPayload();
     final byte[] canonical = SignedTransactionHasher.canonicalBytes(transaction);
     final byte[] expectedLength =
-        SignedTransactionHasher.encodeCompactLength(encodedPayload.length);
+        org.hyperledger.iroha.android.tx.SignedTransactionHasher.encodeCompactLength(
+            encodedPayload.length);
     assert canonical.length == encodedPayload.length + 4 + expectedLength.length
         : "Canonical bytes must include entrypoint wrapper";
     for (int i = 0; i < 4; i++) {
@@ -182,7 +195,7 @@ public final class SignedTransactionHasherTests {
         0xFF,
         0x7F);
     try {
-      SignedTransactionHasher.encodeCompactLength(-1L);
+      org.hyperledger.iroha.android.tx.SignedTransactionHasher.encodeCompactLength(-1L);
       throw new AssertionError("Negative compact lengths must be rejected");
     } catch (IllegalArgumentException expected) {
       assert expected.getMessage().contains("non-negative");
@@ -333,7 +346,9 @@ public final class SignedTransactionHasherTests {
     for (int i = 0; i < expected.length; i++) {
       expectedBytes[i] = (byte) expected[i];
     }
-    assert Arrays.equals(expectedBytes, SignedTransactionHasher.encodeCompactLength(value))
+    assert Arrays.equals(
+            expectedBytes,
+            org.hyperledger.iroha.android.tx.SignedTransactionHasher.encodeCompactLength(value))
         : "Unexpected COMPACT_LEN encoding for " + value;
   }
 
@@ -356,6 +371,10 @@ public final class SignedTransactionHasherTests {
     final byte[] publicKey = new byte[32];
     Arrays.fill(publicKey, (byte) (seed + 3));
     return new SignedTransaction(
-        encodedPayload, signature, publicKey, codec.schemaName(), "alias-" + seed);
+        encodedPayload,
+        signature,
+        AuthorityWitness.single(SigningAlgorithm.ED25519, publicKey),
+        codec.schemaName(),
+        "alias-" + seed);
   }
 }

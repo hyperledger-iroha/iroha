@@ -10,9 +10,10 @@ use super::super::ivm_private_note::{
     preflight_private_note_relation_with_profile_v1,
     validate_ivm_private_wallet_encryption_opening_v1,
 };
-use iroha_crypto::{Hash, HashOf};
+use iroha_crypto::{Hash, HashOf, PublicKey};
 use iroha_data_model::{
     NetworkId,
+    account::{AccountId, MultisigPolicy, SignerPolicyError},
     asset::{AssetBalanceScope, AssetDefinitionId},
     block::BlockHeader,
     nexus::{
@@ -562,7 +563,7 @@ pub(super) fn validate_audit_plaintext_against_statement_v1<'a>(
             if plaintext.account_batch.is_some()
                 || plaintext.network_id != statement.network_id
                 || plaintext.bundle_id != statement.bundle_id
-                || plaintext.sponsor != intent.material.sponsor
+                || &plaintext.sponsor != intent.material.sponsor()
             {
                 return Err(AtomicPrivateSettlementRelationErrorV1::InvalidAuditMaterial);
             }
@@ -619,131 +620,150 @@ pub(super) fn validate_audit_plaintext_against_statement_v1<'a>(
     Ok(())
 }
 
+/// Stage at which an audit account authorization is refused.
+///
+/// The stages follow `specs/account_id_commitment.md` section 6.2 (rows
+/// `PrivateSettlementAuditPayerAuthorizationV1` and
+/// `PrivateSettlementAuditViewKeyAuthorizationV1`). Every stage maps to
+/// [`AtomicPrivateSettlementRelationErrorV1::InvalidAuditMaterial`]; the stage
+/// only lets tests prove that no signature is read before the account is bound.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AuditAccountRefusalV1 {
+    /// The authorization body (or output role) is not the exact one the
+    /// plaintext requires.
+    Body,
+    /// The carried policy does not bind the account (protocol account, policy
+    /// presence or policy mismatch), or the single named key does not bind it.
+    Binding,
+    /// A single-key authorization does not carry exactly one entry, or multisig
+    /// entries are empty, unsorted or duplicated.
+    Shape,
+    /// A multisig entry names a key that is no member of the bound policy.
+    Membership,
+    /// A signature does not verify under its bound key.
+    Signature,
+    /// The approved multisig weight stays below the bound policy's threshold.
+    Weight,
+}
+
+/// Check one audit account authorization in the section 6.2 order.
+///
+/// `account_policy` is the authorization's `account_policy()` accessor, which
+/// binds the carried policy to `account`. The order is: binding; then for a
+/// single-key account exactly one entry whose key binds the account, then its
+/// signature; for a multisig account strictly sorted entries, every signer a
+/// member of the bound policy before any signature is verified, then every
+/// signature, then the weight threshold.
+fn check_audit_account_authorization_v1<E>(
+    account: &AccountId,
+    account_policy: Result<Option<&MultisigPolicy>, SignerPolicyError>,
+    entries: &[E],
+    signer: impl Fn(&E) -> &PublicKey,
+    signature_verifies: impl Fn(&E, &PublicKey) -> bool,
+) -> Result<(), AuditAccountRefusalV1> {
+    let Some(policy) = account_policy.map_err(|_| AuditAccountRefusalV1::Binding)? else {
+        let [entry] = entries else {
+            return Err(AuditAccountRefusalV1::Shape);
+        };
+        let key = account
+            .bind_signer_key(signer(entry))
+            .map_err(|_| AuditAccountRefusalV1::Binding)?;
+        return if signature_verifies(entry, key) {
+            Ok(())
+        } else {
+            Err(AuditAccountRefusalV1::Signature)
+        };
+    };
+    if entries.is_empty()
+        || entries
+            .windows(2)
+            .any(|pair| signer(&pair[0]) >= signer(&pair[1]))
+    {
+        return Err(AuditAccountRefusalV1::Shape);
+    }
+    let weights = entries
+        .iter()
+        .map(|entry| {
+            policy
+                .members()
+                .iter()
+                .find(|member| member.public_key() == signer(entry))
+                .map(|member| u32::from(member.weight()))
+                .ok_or(AuditAccountRefusalV1::Membership)
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut approved_weight = 0_u32;
+    for (entry, weight) in entries.iter().zip(weights) {
+        if !signature_verifies(entry, signer(entry)) {
+            return Err(AuditAccountRefusalV1::Signature);
+        }
+        approved_weight = approved_weight
+            .checked_add(weight)
+            .ok_or(AuditAccountRefusalV1::Weight)?;
+    }
+    if approved_weight < u32::from(policy.threshold()) {
+        return Err(AuditAccountRefusalV1::Weight);
+    }
+    Ok(())
+}
+
+fn check_output_view_key_authorization_v1(
+    plaintext: &PrivateSettlementAuditPlaintextV1,
+    index: usize,
+) -> Result<(), AuditAccountRefusalV1> {
+    let output = &plaintext.outputs[index];
+    let expected_body = plaintext
+        .output_view_key_authorization_body(index)
+        .map_err(|_| AuditAccountRefusalV1::Body)?;
+    let authorization = &output.view_key_authorization;
+    if output.role != expected_body.role || authorization.body != expected_body {
+        return Err(AuditAccountRefusalV1::Body);
+    }
+    check_audit_account_authorization_v1(
+        &expected_body.authorized_account,
+        authorization.account_policy(),
+        &authorization.signatures,
+        |entry| &entry.signer,
+        |entry, key| entry.signature.verify(key, &expected_body).is_ok(),
+    )
+}
+
 fn validate_output_view_key_authorizations_v1(
     plaintext: &PrivateSettlementAuditPlaintextV1,
 ) -> Result<(), AtomicPrivateSettlementRelationErrorV1> {
-    for (index, output) in plaintext.outputs.iter().enumerate() {
-        let expected_body = plaintext
-            .output_view_key_authorization_body(index)
+    for index in 0..plaintext.outputs.len() {
+        check_output_view_key_authorization_v1(plaintext, index)
             .map_err(|_| AtomicPrivateSettlementRelationErrorV1::InvalidAuditMaterial)?;
-        let authorization = &output.view_key_authorization;
-        if output.role != expected_body.role || authorization.body != expected_body {
-            return Err(AtomicPrivateSettlementRelationErrorV1::InvalidAuditMaterial);
-        }
-        // TODO(account-id cutover): the policy is the authorization's carried
-        // `account_policy`, and one that does not bind the account is refused
-        // here, before any signature.
-        let account_policy = authorization
-            .account_policy()
-            .map_err(|_| AtomicPrivateSettlementRelationErrorV1::InvalidAuditMaterial)?;
-        match account_policy {
-            None => {
-                let [entry] = authorization.signatures.as_slice() else {
-                    return Err(AtomicPrivateSettlementRelationErrorV1::InvalidAuditMaterial);
-                };
-                let signatory = expected_body
-                    .authorized_account
-                    .bind_signer_key(&entry.signer)
-                    .map_err(|_| AtomicPrivateSettlementRelationErrorV1::InvalidAuditMaterial)?;
-                if entry.signature.verify(signatory, &expected_body).is_err() {
-                    return Err(AtomicPrivateSettlementRelationErrorV1::InvalidAuditMaterial);
-                }
-            }
-            Some(policy) => {
-                if authorization.signatures.is_empty()
-                    || authorization
-                        .signatures
-                        .windows(2)
-                        .any(|pair| pair[0].signer >= pair[1].signer)
-                {
-                    return Err(AtomicPrivateSettlementRelationErrorV1::InvalidAuditMaterial);
-                }
-                let mut approved_weight = 0_u32;
-                for entry in &authorization.signatures {
-                    let member = policy
-                        .members()
-                        .iter()
-                        .find(|member| member.public_key() == &entry.signer)
-                        .ok_or(AtomicPrivateSettlementRelationErrorV1::InvalidAuditMaterial)?;
-                    entry
-                        .signature
-                        .verify(&entry.signer, &expected_body)
-                        .map_err(|_| {
-                            AtomicPrivateSettlementRelationErrorV1::InvalidAuditMaterial
-                        })?;
-                    approved_weight = approved_weight
-                        .checked_add(u32::from(member.weight()))
-                        .ok_or(AtomicPrivateSettlementRelationErrorV1::InvalidAuditMaterial)?;
-                }
-                if approved_weight < u32::from(policy.threshold()) {
-                    return Err(AtomicPrivateSettlementRelationErrorV1::InvalidAuditMaterial);
-                }
-            }
-        }
     }
     Ok(())
+}
+
+fn check_payer_input_authorization_v1(
+    plaintext: &PrivateSettlementAuditPlaintextV1,
+    nullifiers: &[PrivacyNullifierV1],
+) -> Result<(), AuditAccountRefusalV1> {
+    let expected_body = plaintext
+        .payer_authorization_body(nullifiers)
+        .map_err(|_| AuditAccountRefusalV1::Body)?;
+    let authorization = &plaintext.payer_authorization;
+    if authorization.body != expected_body {
+        return Err(AuditAccountRefusalV1::Body);
+    }
+    check_audit_account_authorization_v1(
+        &expected_body.payer,
+        authorization.account_policy(),
+        &authorization.signatures,
+        |entry| &entry.signer,
+        |entry, key| entry.signature.verify(key, &expected_body).is_ok(),
+    )
 }
 
 fn validate_payer_input_authorization_v1(
     plaintext: &PrivateSettlementAuditPlaintextV1,
     nullifiers: &[PrivacyNullifierV1],
 ) -> Result<(), AtomicPrivateSettlementRelationErrorV1> {
-    let expected_body = plaintext
-        .payer_authorization_body(nullifiers)
-        .map_err(|_| AtomicPrivateSettlementRelationErrorV1::InvalidAuditMaterial)?;
-    let authorization = &plaintext.payer_authorization;
-    if authorization.body != expected_body {
-        return Err(AtomicPrivateSettlementRelationErrorV1::InvalidAuditMaterial);
-    }
-    // TODO(account-id cutover): the policy is the authorization's carried
-    // `account_policy`, and one that does not bind the payer is refused here,
-    // before any signature.
-    let account_policy = authorization
-        .account_policy()
-        .map_err(|_| AtomicPrivateSettlementRelationErrorV1::InvalidAuditMaterial)?;
-    match account_policy {
-        None => {
-            let [entry] = authorization.signatures.as_slice() else {
-                return Err(AtomicPrivateSettlementRelationErrorV1::InvalidAuditMaterial);
-            };
-            let signatory = expected_body
-                .payer
-                .bind_signer_key(&entry.signer)
-                .map_err(|_| AtomicPrivateSettlementRelationErrorV1::InvalidAuditMaterial)?;
-            if entry.signature.verify(signatory, &expected_body).is_err() {
-                return Err(AtomicPrivateSettlementRelationErrorV1::InvalidAuditMaterial);
-            }
-        }
-        Some(policy) => {
-            if authorization.signatures.is_empty()
-                || authorization
-                    .signatures
-                    .windows(2)
-                    .any(|pair| pair[0].signer >= pair[1].signer)
-            {
-                return Err(AtomicPrivateSettlementRelationErrorV1::InvalidAuditMaterial);
-            }
-            let mut approved_weight = 0_u32;
-            for entry in &authorization.signatures {
-                let member = policy
-                    .members()
-                    .iter()
-                    .find(|member| member.public_key() == &entry.signer)
-                    .ok_or(AtomicPrivateSettlementRelationErrorV1::InvalidAuditMaterial)?;
-                entry
-                    .signature
-                    .verify(&entry.signer, &expected_body)
-                    .map_err(|_| AtomicPrivateSettlementRelationErrorV1::InvalidAuditMaterial)?;
-                approved_weight = approved_weight
-                    .checked_add(u32::from(member.weight()))
-                    .ok_or(AtomicPrivateSettlementRelationErrorV1::InvalidAuditMaterial)?;
-            }
-            if approved_weight < u32::from(policy.threshold()) {
-                return Err(AtomicPrivateSettlementRelationErrorV1::InvalidAuditMaterial);
-            }
-        }
-    }
-    Ok(())
+    check_payer_input_authorization_v1(plaintext, nullifiers)
+        .map_err(|_| AtomicPrivateSettlementRelationErrorV1::InvalidAuditMaterial)
 }
 
 // The existing payer/view signature owners serve both pre-proof custody and the final relation.
@@ -1366,6 +1386,7 @@ mod tests {
             plaintext.payer_authorization = PrivateSettlementAuditPayerAuthorizationV1::new(
                 payer_body.clone(),
                 vec![payer_signature_entry(&payer, &payer_body)],
+                None,
             );
             for (index, key) in [&recipient, &payer, &sponsor].into_iter().enumerate() {
                 plaintext.outputs[index].recipient_view_key = ivm_private_recipient_public_key_v1(
@@ -1380,6 +1401,7 @@ mod tests {
                     PrivateSettlementAuditViewKeyAuthorizationV1::new(
                         body.clone(),
                         vec![signature_entry(key, &body)],
+                        None,
                     );
             }
             statement.audit_plaintext_commitment =
@@ -1563,6 +1585,7 @@ mod tests {
         plaintext.payer_authorization = PrivateSettlementAuditPayerAuthorizationV1::new(
             body.clone(),
             vec![payer_signature_entry(&payer, &body)],
+            None,
         );
         statement.audit_plaintext_commitment =
             plaintext.commitment().expect("refreshed capsule hash");
@@ -1681,6 +1704,7 @@ mod tests {
             PrivateSettlementAuditViewKeyAuthorizationV1::new(
                 sponsor_body.clone(),
                 vec![signature_entry(&wrong_sponsor, &sponsor_body)],
+                None,
             );
         assert_eq!(
             validate_output_view_key_authorizations_v1(&substituted_sponsor),
@@ -1707,18 +1731,29 @@ mod tests {
         );
         let body = fixture.plaintext.payer_authorization.body.clone();
         assert_eq!(body.payer, AccountId::new(payer.public_key().clone()));
-        for entry in [
-            // Another key signs the exact body.
-            payer_signature_entry(&attacker, &body),
+        for (entry, stage) in [
+            // Another key signs the exact body: its key does not bind the payer,
+            // so its genuine signature is never read.
+            (
+                payer_signature_entry(&attacker, &body),
+                AuditAccountRefusalV1::Binding,
+            ),
             // The payer's key is named, but another key signed.
-            PrivateSettlementAuditPayerSignatureV1::new(
-                payer.public_key().clone(),
-                payer_signature_entry(&attacker, &body).signature.clone(),
+            (
+                PrivateSettlementAuditPayerSignatureV1::new(
+                    payer.public_key().clone(),
+                    payer_signature_entry(&attacker, &body).signature.clone(),
+                ),
+                AuditAccountRefusalV1::Signature,
             ),
         ] {
             let mut substituted = fixture.plaintext.clone();
             substituted.payer_authorization =
-                PrivateSettlementAuditPayerAuthorizationV1::new(body.clone(), vec![entry]);
+                PrivateSettlementAuditPayerAuthorizationV1::new(body.clone(), vec![entry], None);
+            assert_eq!(
+                check_payer_input_authorization_v1(&substituted, &statement.nullifiers),
+                Err(stage)
+            );
             assert_eq!(
                 validate_payer_input_authorization_v1(&substituted, &statement.nullifiers),
                 Err(AtomicPrivateSettlementRelationErrorV1::InvalidAuditMaterial)
@@ -1730,19 +1765,25 @@ mod tests {
         let body = authorization.body.clone();
         let named = signature_entry(&attacker, &body);
         let named_key = authorization.signatures[0].signer.clone();
-        let mut substituted = fixture.plaintext.clone();
-        substituted.outputs[0].view_key_authorization =
-            PrivateSettlementAuditViewKeyAuthorizationV1::new(
-                body,
-                vec![PrivateSettlementAuditViewKeySignatureV1::new(
-                    named_key,
-                    named.signature.clone(),
-                )],
+        for (entry, stage) in [
+            (named.clone(), AuditAccountRefusalV1::Binding),
+            (
+                PrivateSettlementAuditViewKeySignatureV1::new(named_key, named.signature.clone()),
+                AuditAccountRefusalV1::Signature,
+            ),
+        ] {
+            let mut substituted = fixture.plaintext.clone();
+            substituted.outputs[0].view_key_authorization =
+                PrivateSettlementAuditViewKeyAuthorizationV1::new(body.clone(), vec![entry], None);
+            assert_eq!(
+                check_output_view_key_authorization_v1(&substituted, 0),
+                Err(stage)
             );
-        assert_eq!(
-            validate_output_view_key_authorizations_v1(&substituted),
-            Err(AtomicPrivateSettlementRelationErrorV1::InvalidAuditMaterial)
-        );
+            assert_eq!(
+                validate_output_view_key_authorizations_v1(&substituted),
+                Err(AtomicPrivateSettlementRelationErrorV1::InvalidAuditMaterial)
+            );
+        }
     }
 
     #[test]
@@ -1768,6 +1809,7 @@ mod tests {
         wrong_payer.payer_authorization = PrivateSettlementAuditPayerAuthorizationV1::new(
             wrong_payer_body.clone(),
             vec![payer_signature_entry(&attacker, &wrong_payer_body)],
+            None,
         );
         assert_eq!(
             validate_audit_openings_v1(manifest, statement, &wrong_payer),
@@ -1788,6 +1830,7 @@ mod tests {
         substituted_ordinal.payer_authorization = PrivateSettlementAuditPayerAuthorizationV1::new(
             ordinal_body.clone(),
             vec![payer_signature_entry(&payer, &ordinal_body)],
+            None,
         );
         assert_eq!(
             validate_payer_input_authorization_v1(&substituted_ordinal, &statement.nullifiers),
@@ -1824,6 +1867,7 @@ mod tests {
         substituted_expiry.payer_authorization = PrivateSettlementAuditPayerAuthorizationV1::new(
             expiry_body.clone(),
             vec![payer_signature_entry(&payer, &expiry_body)],
+            None,
         );
         assert_eq!(
             validate_payer_input_authorization_v1(&substituted_expiry, &statement.nullifiers),
@@ -1848,13 +1892,14 @@ mod tests {
         )
         .expect("weighted threshold controller");
         let mut plaintext = fixture.plaintext;
-        plaintext.payer = AccountId::new_multisig(policy);
+        plaintext.payer = AccountId::new_multisig(policy.clone());
         let body = plaintext
             .payer_authorization_body(&statement.nullifiers)
             .expect("multisig payer authorization body");
         plaintext.payer_authorization = PrivateSettlementAuditPayerAuthorizationV1::new(
             body.clone(),
             vec![payer_signature_entry(&first, &body)],
+            Some(policy.clone()),
         );
         assert_eq!(
             validate_payer_input_authorization_v1(&plaintext, &statement.nullifiers),
@@ -1867,6 +1912,7 @@ mod tests {
                 payer_signature_entry(&first, &body),
                 payer_signature_entry(&second, &body),
             ],
+            Some(policy.clone()),
         );
         validate_payer_input_authorization_v1(&plaintext, &statement.nullifiers)
             .expect("weighted payer authorization reaches threshold");
@@ -1888,7 +1934,7 @@ mod tests {
         )
         .expect("weighted threshold controller");
         let mut plaintext = fixture.plaintext;
-        plaintext.recipient = AccountId::new_multisig(policy);
+        plaintext.recipient = AccountId::new_multisig(policy.clone());
         let body = plaintext
             .output_view_key_authorization_body(0)
             .expect("multisig authorization body");
@@ -1896,6 +1942,7 @@ mod tests {
             PrivateSettlementAuditViewKeyAuthorizationV1::new(
                 body.clone(),
                 vec![signature_entry(&first, &body)],
+                Some(policy.clone()),
             );
         assert_eq!(
             validate_output_view_key_authorizations_v1(&plaintext),
@@ -1909,9 +1956,344 @@ mod tests {
                     signature_entry(&first, &body),
                     signature_entry(&second, &body),
                 ],
+                Some(policy.clone()),
             );
         validate_output_view_key_authorizations_v1(&plaintext)
             .expect("weighted authorization reaches threshold");
+    }
+
+    fn weighted_policy(keys: &[&KeyPair], threshold: u16) -> MultisigPolicy {
+        MultisigPolicy::new(
+            threshold,
+            keys.iter()
+                .map(|key| MultisigMember::new(key.public_key().clone(), 1).expect("member"))
+                .collect(),
+        )
+        .expect("policy")
+    }
+
+    /// One probe entry: its named key and whether its signature verifies.
+    struct ProbeEntry {
+        key: PublicKey,
+        valid: bool,
+    }
+
+    /// Run the section 6.2 check over probe entries, counting signature reads.
+    fn probe(
+        account: &AccountId,
+        carried: Option<&MultisigPolicy>,
+        entries: &[ProbeEntry],
+    ) -> (Result<(), AuditAccountRefusalV1>, usize) {
+        let verified = std::cell::Cell::new(0_usize);
+        let result = check_audit_account_authorization_v1(
+            account,
+            account.bind_signer_policy(carried),
+            entries,
+            |entry| &entry.key,
+            |entry, _| {
+                verified.set(verified.get() + 1);
+                entry.valid
+            },
+        );
+        (result, verified.get())
+    }
+
+    fn probe_entries(entries: &[(&PublicKey, bool)]) -> Vec<ProbeEntry> {
+        let mut entries: Vec<_> = entries
+            .iter()
+            .map(|(key, valid)| ProbeEntry {
+                key: (*key).clone(),
+                valid: *valid,
+            })
+            .collect();
+        entries.sort_by(|left, right| left.key.cmp(&right.key));
+        entries
+    }
+
+    #[test]
+    fn audit_account_authorization_binds_the_account_before_any_signature() {
+        let mut keys: Vec<_> = (0xA0..0xA4_u8)
+            .map(|seed| KeyPair::from_seed(vec![seed; 32], Algorithm::Ed25519))
+            .collect();
+        keys.sort_by(|left, right| left.public_key().cmp(right.public_key()));
+        let forgers: Vec<_> = (0xB0..0xB2_u8)
+            .map(|seed| KeyPair::from_seed(vec![seed; 32], Algorithm::Ed25519))
+            .collect();
+        let policy = weighted_policy(&[&keys[0], &keys[1], &keys[2]], 2);
+        let forged = weighted_policy(&[&forgers[0], &forgers[1]], 1);
+        let multisig = AccountId::new_multisig(policy.clone());
+        let single = AccountId::new(keys[0].public_key().clone());
+        let forged_entries = probe_entries(&[
+            (forgers[0].public_key(), true),
+            (forgers[1].public_key(), true),
+        ]);
+
+        // A protocol account binds neither a single signer nor a supplied policy.
+        let protocol = AccountId::protocol(
+            iroha_data_model::account::protocol_domains::BOND_VAULT,
+            &[b"vault"],
+        );
+        for carried in [None, Some(&forged)] {
+            assert_eq!(
+                probe(&protocol, carried, &forged_entries[..1]),
+                (Err(AuditAccountRefusalV1::Binding), 0)
+            );
+        }
+
+        // Binding: a forged policy with genuine signatures meeting its own
+        // threshold, a missing policy, and a policy for a single-key account.
+        assert_eq!(
+            probe(&multisig, Some(&forged), &forged_entries),
+            (Err(AuditAccountRefusalV1::Binding), 0)
+        );
+        assert_eq!(
+            probe(
+                &AccountId::new_multisig(forged.clone()),
+                Some(&forged),
+                &forged_entries
+            ),
+            (Ok(()), 2)
+        );
+        assert_eq!(
+            probe(
+                &multisig,
+                None,
+                &probe_entries(&[(keys[0].public_key(), true)])
+            ),
+            (Err(AuditAccountRefusalV1::Binding), 0)
+        );
+        assert_eq!(
+            probe(
+                &single,
+                Some(&policy),
+                &probe_entries(&[(keys[0].public_key(), true)])
+            ),
+            (Err(AuditAccountRefusalV1::Binding), 0)
+        );
+        // A forged policy is refused even when its signatures are invalid.
+        assert_eq!(
+            probe(
+                &multisig,
+                Some(&forged),
+                &probe_entries(&[(forgers[0].public_key(), false)])
+            ),
+            (Err(AuditAccountRefusalV1::Binding), 0)
+        );
+
+        // Single key: exactly one entry, whose key binds the account, then its signature.
+        assert_eq!(
+            probe(&single, None, &forged_entries[..1]),
+            (Err(AuditAccountRefusalV1::Binding), 0)
+        );
+        assert_eq!(
+            probe(
+                &single,
+                None,
+                &probe_entries(&[(keys[0].public_key(), true), (keys[1].public_key(), true)])
+            ),
+            (Err(AuditAccountRefusalV1::Shape), 0)
+        );
+        assert_eq!(
+            probe(&single, None, &[]),
+            (Err(AuditAccountRefusalV1::Shape), 0)
+        );
+        assert_eq!(
+            probe(
+                &single,
+                None,
+                &probe_entries(&[(keys[0].public_key(), false)])
+            ),
+            (Err(AuditAccountRefusalV1::Signature), 1)
+        );
+        assert_eq!(
+            probe(
+                &single,
+                None,
+                &probe_entries(&[(keys[0].public_key(), true)])
+            ),
+            (Ok(()), 1)
+        );
+    }
+
+    #[test]
+    fn multisig_audit_authorization_checks_shape_and_membership_before_signatures() {
+        let mut keys: Vec<_> = (0xC0..0xC4_u8)
+            .map(|seed| KeyPair::from_seed(vec![seed; 32], Algorithm::Ed25519))
+            .collect();
+        keys.sort_by(|left, right| left.public_key().cmp(right.public_key()));
+        // The smallest three keys are members, so a member entry sorts before
+        // the non-member `keys[3]`.
+        let policy = weighted_policy(&[&keys[0], &keys[1], &keys[2]], 2);
+        let account = AccountId::new_multisig(policy.clone());
+        let entry = |key: &KeyPair, valid| ProbeEntry {
+            key: key.public_key().clone(),
+            valid,
+        };
+
+        // Shape: empty, unsorted and duplicated entries.
+        assert_eq!(
+            probe(&account, Some(&policy), &[]),
+            (Err(AuditAccountRefusalV1::Shape), 0)
+        );
+        assert_eq!(
+            probe(
+                &account,
+                Some(&policy),
+                &[entry(&keys[1], true), entry(&keys[0], true)]
+            ),
+            (Err(AuditAccountRefusalV1::Shape), 0)
+        );
+        assert_eq!(
+            probe(
+                &account,
+                Some(&policy),
+                &[entry(&keys[0], true), entry(&keys[0], true)]
+            ),
+            (Err(AuditAccountRefusalV1::Shape), 0)
+        );
+        // Membership of every entry precedes every signature: the first entry is
+        // a member with an invalid signature, and no signature is read.
+        assert_eq!(
+            probe(
+                &account,
+                Some(&policy),
+                &[entry(&keys[0], false), entry(&keys[3], true)]
+            ),
+            (Err(AuditAccountRefusalV1::Membership), 0)
+        );
+        // Signatures precede the weight.
+        assert_eq!(
+            probe(
+                &account,
+                Some(&policy),
+                &[entry(&keys[0], true), entry(&keys[1], false)]
+            ),
+            (Err(AuditAccountRefusalV1::Signature), 2)
+        );
+        assert_eq!(
+            probe(&account, Some(&policy), &[entry(&keys[0], true)]),
+            (Err(AuditAccountRefusalV1::Weight), 1)
+        );
+        assert_eq!(
+            probe(
+                &account,
+                Some(&policy),
+                &[entry(&keys[0], true), entry(&keys[2], true)]
+            ),
+            (Ok(()), 2)
+        );
+    }
+
+    #[test]
+    fn forged_policies_are_refused_by_binding_in_both_audit_authorizations() {
+        let fixture = sidecar_fixture();
+        let statement = fixture.sidecar.payload.statement.clone();
+        let owners: Vec<_> = (0xD0..0xD2_u8)
+            .map(|seed| KeyPair::from_seed(vec![seed; 32], Algorithm::Ed25519))
+            .collect();
+        let forgers: Vec<_> = (0xD8..0xDA_u8)
+            .map(|seed| KeyPair::from_seed(vec![seed; 32], Algorithm::Ed25519))
+            .collect();
+        let policy = weighted_policy(&[&owners[0], &owners[1]], 2);
+        let forged = weighted_policy(&[&forgers[0], &forgers[1]], 1);
+
+        let mut plaintext = fixture.plaintext.clone();
+        plaintext.payer = AccountId::new_multisig(policy.clone());
+        let body = plaintext
+            .payer_authorization_body(&statement.nullifiers)
+            .expect("multisig payer authorization body");
+        let forged_entries: Vec<_> = forgers
+            .iter()
+            .map(|forger| payer_signature_entry(forger, &body))
+            .collect();
+        // The forgers genuinely signed the exact body.
+        for entry in &forged_entries {
+            entry
+                .signature
+                .verify(&entry.signer, &body)
+                .expect("forged entry signs the exact body");
+        }
+        plaintext.payer_authorization = PrivateSettlementAuditPayerAuthorizationV1::new(
+            body.clone(),
+            forged_entries,
+            Some(forged.clone()),
+        );
+        assert_eq!(
+            check_payer_input_authorization_v1(&plaintext, &statement.nullifiers),
+            Err(AuditAccountRefusalV1::Binding)
+        );
+        assert_eq!(
+            validate_payer_input_authorization_v1(&plaintext, &statement.nullifiers),
+            Err(AtomicPrivateSettlementRelationErrorV1::InvalidAuditMaterial)
+        );
+        // A multisig payer without its policy is refused by binding too.
+        plaintext.payer_authorization = PrivateSettlementAuditPayerAuthorizationV1::new(
+            body.clone(),
+            vec![payer_signature_entry(&owners[0], &body)],
+            None,
+        );
+        assert_eq!(
+            check_payer_input_authorization_v1(&plaintext, &statement.nullifiers),
+            Err(AuditAccountRefusalV1::Binding)
+        );
+        plaintext.payer_authorization = PrivateSettlementAuditPayerAuthorizationV1::new(
+            body.clone(),
+            owners
+                .iter()
+                .map(|owner| payer_signature_entry(owner, &body))
+                .collect(),
+            Some(policy.clone()),
+        );
+        assert_eq!(
+            check_payer_input_authorization_v1(&plaintext, &statement.nullifiers),
+            Ok(())
+        );
+
+        let mut plaintext = fixture.plaintext;
+        plaintext.recipient = AccountId::new_multisig(policy.clone());
+        let body = plaintext
+            .output_view_key_authorization_body(0)
+            .expect("multisig view-key authorization body");
+        plaintext.outputs[0].view_key_authorization =
+            PrivateSettlementAuditViewKeyAuthorizationV1::new(
+                body.clone(),
+                forgers
+                    .iter()
+                    .map(|forger| signature_entry(forger, &body))
+                    .collect(),
+                Some(forged),
+            );
+        assert_eq!(
+            check_output_view_key_authorization_v1(&plaintext, 0),
+            Err(AuditAccountRefusalV1::Binding)
+        );
+        assert_eq!(
+            validate_output_view_key_authorizations_v1(&plaintext),
+            Err(AtomicPrivateSettlementRelationErrorV1::InvalidAuditMaterial)
+        );
+        plaintext.outputs[0].view_key_authorization =
+            PrivateSettlementAuditViewKeyAuthorizationV1::new(
+                body.clone(),
+                vec![signature_entry(&owners[0], &body)],
+                None,
+            );
+        assert_eq!(
+            check_output_view_key_authorization_v1(&plaintext, 0),
+            Err(AuditAccountRefusalV1::Binding)
+        );
+        plaintext.outputs[0].view_key_authorization =
+            PrivateSettlementAuditViewKeyAuthorizationV1::new(
+                body.clone(),
+                owners
+                    .iter()
+                    .map(|owner| signature_entry(owner, &body))
+                    .collect(),
+                Some(policy),
+            );
+        assert_eq!(
+            check_output_view_key_authorization_v1(&plaintext, 0),
+            Ok(())
+        );
     }
 
     #[test]

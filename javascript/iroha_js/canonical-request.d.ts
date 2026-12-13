@@ -117,6 +117,11 @@ export interface CanonicalJsonRequestInput {
   sign?: (
     input: CanonicalJsonRequestSignerInput,
   ) => CanonicalJsonRequestSignature | Promise<CanonicalJsonRequestSignature>;
+  /**
+   * Canonical bytes of the signing key (1 to 8,258 bytes); required with `sign`,
+   * derived from `privateKey` otherwise, which it must match when given.
+   */
+  publicKey?: CanonicalRequestBytes;
   /** Non-negative JavaScript safe integer rendered as exact unsigned decimal. */
   timestampMs?: number;
   nonce?: string;

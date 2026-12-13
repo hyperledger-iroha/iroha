@@ -2,9 +2,11 @@ import Iroha.Isi.Registry.ControllerPolicy
 import Iroha.Isi.Registry.MultisigTerminal
 
 /-! Re-read a native multisig state row before using its members, quorum, home or TTL.
-The row and optional metadata are decoded separately and validated against the canonical
-controller constructed from sorted public keys. A single-key controller that is present
-in the accounts table is distinct from a valid native multisig state. -/
+The row projects the policy of the account's controller record, its only stored copy, and the
+TTL and home of its native state; the row and the optional home metadata are decoded separately
+and validated against the canonical controller constructed from sorted public keys. No spec
+metadata is stored. A single-key controller that is present in the accounts table is distinct
+from a valid native multisig state. -/
 
 namespace Iroha.Isi.Registry.MultisigIdentity
 open Metadata
@@ -31,7 +33,6 @@ structure Codecs where
   parts : Bytes → Option Key
   deriveAccount : UInt16 → List (Key × UInt8) → AccountId
   decodeRow : Bytes → Option Row
-  decodeSpec : Bytes → Option AccountSpec
   decodeHome : Bytes → Option (Option Nat)
   stateKey : AccountId → Nat
   i105 : AccountId → Option String
@@ -39,7 +40,6 @@ structure Codecs where
 
 structure Names where
   rows : Nat → Option Bytes
-  metadataSpec : AccountId → Option Bytes
   metadataHome : AccountId → Option Bytes
   /-- Interned RoleId and DomainId canonical encodings. -/
   roleId : String → RoleId
@@ -67,8 +67,6 @@ def validate (c : Codecs) (s : Names) (exists_ : Bool) (id : AccountId) (row : R
     (spec.members.all (fun (a,_) => (c.single a).isSome), .policy)] ++
   policyChecks c spec ++ [(c.deriveAccount spec.quorum (encodedMembers c spec) == id,.malformed),
     (exists_,.notFound)] ++
-    ((s.metadataSpec id).toList.flatMap (fun bytes =>
-      [((c.decodeSpec bytes).isSome,.malformed), (c.decodeSpec bytes == some spec,.malformed)])) ++
     ((s.metadataHome id).toList.flatMap (fun bytes =>
       [((c.decodeHome bytes).isSome,.malformed), (c.decodeHome bytes == some row.home,.malformed)]))
 

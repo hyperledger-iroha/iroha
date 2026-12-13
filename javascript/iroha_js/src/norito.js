@@ -35,6 +35,7 @@ import {
   encodeMetadataValue,
   decodeMetadataValue,
   encodeAccountIdValue,
+  encodeSingleKeyAccountIdValue,
   decodeAccountIdValue,
   encodePublicKeyValue,
   decodePublicKeyValue,
@@ -86,6 +87,11 @@ import { blake2b256 } from "./blake2b.js";
 import { createBlockProofVerification } from "./blockProofVerification.js";
 
 import { curveIdFromAlgorithm, ensureCurveIdEnabled, normalizeBytes, validatePublicKeyForCurve } from "./address.js";
+import {
+  AuthorityWitnessError,
+  checkAuthorityWitnessStructure,
+  decodeAuthorityWitness,
+} from "./authorityWitness.js";
 import { canonicalizeDomainId } from "./domainId.js";
 import {
   getCurveEntryByPublicKeyMulticodec,
@@ -2007,7 +2013,7 @@ function validatePrivacyExact12FixtureRowBindingsCompactV1(
 
   }
 
-  validatePrivacyExact12SignedTransactionV1(row, context);
+  validatePrivacyExact12SignedTransactionV1(row, unsignedFields.authority, context);
 
   const transactionHashPreimage = Buffer.concat([
     u32ToLittleEndianBuffer(0),
@@ -2095,7 +2101,14 @@ function assertPrivacyExact12CanonicalStructPayloadV1(
   }
 }
 
-function validatePrivacyExact12SignedTransactionV1(row, context) {
+const PRIVACY_EXACT12_SIGNED_TRANSACTION_FIELD_NAMES_V1 = Object.freeze([
+  "signature",
+  "payload",
+  "multisig_signatures",
+  "authority_witness",
+]);
+
+function validatePrivacyExact12SignedTransactionV1(row, authority, context) {
   const signed = row.signedTransactionVersionedNorito;
   if (signed[0] !== 1) {
     rejectType(`${context}${TEXT_SIGNED_TRANSACTION_VERSIONED_NORITO}must use version 1`);
@@ -2105,13 +2118,13 @@ function validatePrivacyExact12SignedTransactionV1(row, context) {
     decodeStructFields(
       payload,
       `${context}${TEXT_SIGNED_TRANSACTION_VERSIONED_NORITO_2}payload`,
-      ["signature", "payload", "multisig_signatures"],
+      PRIVACY_EXACT12_SIGNED_TRANSACTION_FIELD_NAMES_V1,
     ),
   );
   assertPrivacyExact12CanonicalStructPayloadV1(
     payload,
     fields,
-    ["signature", "payload", "multisig_signatures"],
+    PRIVACY_EXACT12_SIGNED_TRANSACTION_FIELD_NAMES_V1,
     `${context}${TEXT_SIGNED_TRANSACTION_VERSIONED_NORITO_2}payload`,
   );
   if (fields.signature.length === 0) {
@@ -2127,6 +2140,36 @@ function validatePrivacyExact12SignedTransactionV1(row, context) {
   );
   if (multisig !== null) {
     rejectType(`${context}${TEXT_SIGNED_TRANSACTION_VERSIONED_NORITO}must not carry multisig signatures`);
+  }
+  validatePrivacyExact12AuthorityWitnessV1(fields.authority_witness, authority, context);
+}
+
+// The fourth field (specs/account_id_commitment.md section 5.2): a single-key
+// witness that passes step W3 and binds the unsigned payload's authority (W4).
+function validatePrivacyExact12AuthorityWitnessV1(witnessBytes, authority, context) {
+  const witnessContext = `${context}${TEXT_SIGNED_TRANSACTION_VERSIONED_NORITO_2}authority_witness`;
+  let witness;
+  try {
+    witness = decodeAuthorityWitness(witnessBytes, { context: witnessContext });
+    if (witness.kind !== "single") {
+      rejectType(`${witnessContext} must be a single-key witness`);
+    }
+    // Rust's exact12_signing_key_pair_v1 uses Ed25519 for every fixture row.
+    if (witness.algorithm !== "ed25519") {
+      rejectType(`${witnessContext} must use Ed25519`);
+    }
+    checkAuthorityWitnessStructure(witness);
+  } catch (error) {
+    if (error instanceof AuthorityWitnessError) {
+      rejectType(`${witnessContext} is malformed: ${error.message}`);
+    }
+    throw error;
+  }
+  const witnessAccount = withNoritoCompactLengths(() =>
+    encodeSingleKeyAccountIdValue(curveIdFromAlgorithm(witness.algorithm), witness.publicKey, witnessContext),
+  );
+  if (!witnessAccount.equals(authority)) {
+    rejectType(`${witnessContext} does not bind the transaction authority`);
   }
 }
 

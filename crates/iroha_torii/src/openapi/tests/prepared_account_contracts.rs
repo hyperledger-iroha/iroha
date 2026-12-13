@@ -10,7 +10,7 @@ fn prepared_account_transaction_schemas_are_closed_and_exactly_typed() {
         ),
         (
             "AccountOnboardingPlanReceipt",
-            &["body", "plan_hash", "signature"][..],
+            &["body", "plan_hash", "signature", "authority_public_key"][..],
         ),
         (
             "AccountOnboardingPrepareRequest",
@@ -190,6 +190,11 @@ fn prepared_account_transaction_schemas_are_closed_and_exactly_typed() {
             "CanonicalSignature",
         ),
         (
+            "AccountOnboardingPlanReceipt",
+            "authority_public_key",
+            "NativePublicKeyV1",
+        ),
+        (
             "AccountOnboardingPrepareRequest",
             "binding",
             "PreparedOnboardingOperationBinding",
@@ -328,6 +333,7 @@ fn faucet_policy_schema_is_exact_public_discovery() {
             "network_id",
             "network_prefix",
             "authority",
+            "authority_public_key",
             "asset_definition_id",
             "amount",
         ],
@@ -345,6 +351,7 @@ fn faucet_policy_schema_is_exact_public_discovery() {
     for (field, reference) in [
         ("network_id", "NetworkId"),
         ("authority", "CanonicalAccountId"),
+        ("authority_public_key", "NativePublicKeyV1"),
         ("amount", "Quantity"),
     ] {
         assert_eq!(

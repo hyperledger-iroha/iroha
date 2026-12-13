@@ -31,7 +31,9 @@ import org.hyperledger.iroha.android.client.TairaTestnetProfile;
 import org.hyperledger.iroha.android.testing.TestAssetDefinitionIds;
 import org.hyperledger.iroha.android.testing.TestEd25519Keys;
 import org.hyperledger.iroha.android.testing.TestNetworkIds;
-import org.hyperledger.iroha.android.tx.SignedTransaction;
+import org.hyperledger.iroha.sdk.tx.AuthorityWitness;
+import org.hyperledger.iroha.sdk.tx.SignedTransaction;
+import org.hyperledger.iroha.sdk.tx.norito.SignedTransactionEncoder;
 import org.hyperledger.iroha.norito.NoritoCodec;
 import org.hyperledger.iroha.norito.NoritoDecoder;
 import org.hyperledger.iroha.norito.NoritoEncoder;
@@ -247,7 +249,7 @@ public final class ExplicitChainContextTests {
                 feePayment));
 
     if (!NativeSignerBridge.isNativeAvailable()) {
-      throw new AssertionError("connect_norito_bridge ABI 33 is required");
+      throw new AssertionError("connect_norito_bridge ABI 34 is required");
     }
     final NativeSignerBridge.KeypairBytes keypair =
         NativeSignerBridge.keypairFromSeed(SigningAlgorithm.ED25519, fill(0x21, 32));
@@ -286,7 +288,12 @@ public final class ExplicitChainContextTests {
   }
 
   private static SignedTransaction signed(final byte[] payload, final String schemaName) {
-    return new SignedTransaction(payload, fill(0x55, 64), new byte[0], schemaName);
+    return new SignedTransaction(
+        payload,
+        fill(0x55, 64),
+        AuthorityWitness.single(
+            org.hyperledger.iroha.sdk.crypto.SigningAlgorithm.ED25519, fill(0x66, 32)),
+        schemaName);
   }
 
   private static byte[] swapMetadataEntries(final byte[] canonicalPayload) {
@@ -449,8 +456,8 @@ public final class ExplicitChainContextTests {
     try {
       operation.run();
       fail("expected NoritoException");
-    } catch (final NoritoException expected) {
-      // Expected.
+    } catch (final NoritoException | org.hyperledger.iroha.sdk.tx.norito.NoritoException expected) {
+      // Expected: the Java payload codec and the canonical Kotlin envelope codec both refuse.
     } catch (final Exception unexpected) {
       throw new AssertionError("unexpected failure type", unexpected);
     }

@@ -22,12 +22,15 @@ import org.hyperledger.iroha.sdk.core.model.instructions.UpdatePlainConvictionWi
 import org.hyperledger.iroha.sdk.crypto.Ed25519Signer
 import org.hyperledger.iroha.sdk.crypto.IrohaHash
 import org.hyperledger.iroha.sdk.crypto.Signer
+import org.hyperledger.iroha.sdk.crypto.SigningAlgorithm
 import org.hyperledger.iroha.sdk.norito.CRC64
 import org.hyperledger.iroha.sdk.norito.NoritoHeader
 import org.hyperledger.iroha.sdk.norito.SchemaHash
 import org.hyperledger.iroha.sdk.norito.WireLayout
 import org.hyperledger.iroha.sdk.privacy.SubmitPrivacyZkX509CertificateV1
 import org.hyperledger.iroha.sdk.testing.TestEd25519Keys
+import org.hyperledger.iroha.sdk.tx.AuthorityWitness
+import org.hyperledger.iroha.sdk.tx.AuthorityWitnessMember
 import org.hyperledger.iroha.sdk.tx.MultisigSignature
 import org.hyperledger.iroha.sdk.tx.SignedTransaction
 import org.hyperledger.iroha.sdk.tx.TransactionBuilder
@@ -442,15 +445,21 @@ class TransactionDenseFixtureParityTest {
 
     @Test
     fun `dense signed transactions round-trip multisig signatures with raw keys`() {
-        val payloadBytes = payloadBytes(dense.single { it.name == "transfer_asset" })
+        val payload = denseAdapter.decodeTransaction(payloadBytes(dense.single { it.name == "transfer_asset" }))
         val memberPublicKey = TestEd25519Keys.publicKey(0x41)
         val memberSignature = ByteArray(64) { ((0x80 + it) and 0xFF).toByte() }
+        val witness = AuthorityWitness.multisig(
+            1,
+            1,
+            listOf(AuthorityWitnessMember(SigningAlgorithm.ED25519, memberPublicKey, 1)),
+        )
+        val payloadBytes = denseAdapter.encodeTransaction(payload.copy(authority = witness.account().toI105Default()))
         val signed = SignedTransaction.builder()
             .setEncodedPayload(payloadBytes)
-            .setSignature(ByteArray(64) { (it + 1).toByte() })
-            .setPublicKey(ByteArray(0))
+            .setSignature(memberSignature)
+            .setAuthorityWitness(witness)
             .setSchemaName(SIGNED_SCHEMA)
-            .setMultisigSignatures(listOf(MultisigSignature.fromCurveId(0x01, memberPublicKey, memberSignature)))
+            .setMultisigSignatures(listOf(MultisigSignature(0, memberSignature)))
             .build()
 
         val encoded = SignedTransactionEncoder.encode(signed, WireLayout.DENSE)
@@ -458,12 +467,12 @@ class TransactionDenseFixtureParityTest {
         assertContentEquals(payloadBytes, decoded.encodedPayload())
         assertContentEquals(signed.signature(), decoded.signature())
         val member = assertNotNull(decoded.multisigSignatures().orElse(null)).signatures.single()
-        assertEquals(0x01, member.curveId)
-        assertContentEquals(memberPublicKey, member.publicKey())
+        assertEquals(0, member.member)
         assertContentEquals(memberSignature, member.signature())
+        assertEquals(witness, decoded.authorityWitness())
         assertContentEquals(encoded, SignedTransactionEncoder.encode(decoded, WireLayout.DENSE))
 
-        // Dense byte sequences are raw: the key and both signatures appear as contiguous bytes.
+        // Dense byte sequences are raw: the witness key and the signature appear as contiguous bytes.
         assertTrue(indexOf(encoded, memberPublicKey) > 0)
         assertTrue(indexOf(encoded, memberSignature) > 0)
         assertTrue(indexOf(encoded, signed.signature()) > 0)

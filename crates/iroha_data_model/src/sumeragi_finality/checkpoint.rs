@@ -145,9 +145,9 @@ impl SumeragiFinalityCheckpoint {
                     decoded
                         .block
                         .canonical_resultless_proposal()
-                        .map_err(malformed)?
+                        .map_err(|error| super::genesis::genesis_wire_error(&error))?
                         .encode_wire()
-                        .map_err(malformed)?
+                        .map_err(|error| super::genesis::genesis_wire_error(&error))?
                         == self.genesis_wire,
                     "native decision data replaces the selected genesis",
                 )?;
@@ -424,9 +424,9 @@ impl SumeragiFinalityVerifier {
             genesis_wire: self
                 .genesis
                 .canonical_resultless_proposal()
-                .map_err(malformed)?
+                .map_err(|error| super::genesis::genesis_wire_error(&error))?
                 .encode_wire()
-                .map_err(malformed)?,
+                .map_err(|error| super::genesis::genesis_wire_error(&error))?,
             genesis_committee: self.genesis_committee.clone(),
             decisions: self
                 .decisions
@@ -575,9 +575,9 @@ impl SumeragiFinalityVerifier {
                     && genesis.hash().as_ref() == network.as_bytes()
                     && genesis
                         .canonical_resultless_proposal()
-                        .map_err(malformed)?
+                        .map_err(|error| super::genesis::genesis_wire_error(&error))?
                         .encode_wire()
-                        .map_err(malformed)?
+                        .map_err(|error| super::genesis::genesis_wire_error(&error))?
                         == selected.genesis_wire,
                 "checkpoint genesis differs from selected network or canonical root",
             )?;

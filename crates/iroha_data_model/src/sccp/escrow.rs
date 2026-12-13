@@ -68,7 +68,7 @@ mod tests {
         SCCP_ROUTE_ID_TAIRA_BSC_XOR_V1, SCCP_ROUTE_ID_TAIRA_ETH_XOR_V1,
         SCCP_ROUTE_ID_TAIRA_TON_TESTNET_XOR_V1, SCCP_ROUTE_ID_TAIRA_TON_XOR_V1,
     };
-    use iroha_crypto::{Algorithm, Hash, HashOf};
+    use iroha_crypto::{Hash, HashOf};
     use std::collections::BTreeSet;
 
     fn network_id(seed: u8) -> NetworkId {
@@ -123,10 +123,15 @@ mod tests {
     }
 
     #[test]
-    fn escrow_key_is_ed25519_and_network_helper_matches() {
+    fn escrow_is_a_protocol_account_and_network_helper_matches() {
         let id = network_id(3);
         let escrow = sccp_route_escrow_account_id_v1(&id, SCCP_ROUTE_ID_TAIRA_TON_XOR_V1, "xor");
-        assert_eq!(escrow.single_key_algorithm(), Ok(Algorithm::Ed25519));
+        // Section 3: a route escrow is a protocol account; no key controls it.
+        assert_eq!(escrow.class(), crate::account::AccountClass::Protocol);
+        assert_eq!(
+            escrow.single_key_algorithm(),
+            Err(crate::account::AccountAlgorithmError::NotSingleKey)
+        );
         assert_eq!(
             sccp_xor_route_escrow_account_id_v1(&id, SccpNetworkV1::TonMainnet),
             Some(escrow)

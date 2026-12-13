@@ -965,6 +965,7 @@ pub struct FeeSponsorBeneficiaryEpochBudgetWindow {
 )]
 #[derive(norito::NoritoSchema)]
 #[norito_schema(name = "iroha_data_model::nexus::fee_sponsor_program::FeeSponsorBudgetWindow")]
+#[allow(variant_size_differences)] // An account ID is its 50 bytes inline (`specs/account_id_commitment.md` section 2); boxing it would allocate per value.
 pub enum FeeSponsorBudgetWindow {
     /// Aggregate capacity consumed in one exact consensus block.
     Block(FeeSponsorBlockBudgetWindow),

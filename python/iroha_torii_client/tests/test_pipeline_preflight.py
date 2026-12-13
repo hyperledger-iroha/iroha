@@ -30,6 +30,7 @@ from iroha_torii_client import (  # noqa: E402  (import depends on sys.path muta
     ToriiOperatorSigningContext,
 )
 from iroha_torii_client._account_id import decode_canonical_i105_account_id  # noqa: E402
+from iroha_torii_client.account_id_commitment import AccountIdBytes  # noqa: E402
 from iroha_torii_client.client import StatusPayload  # noqa: E402
 from iroha_torii_client.mock import _MockState  # noqa: E402
 
@@ -290,12 +291,13 @@ def test_mock_preflight_matches_the_served_field_sets() -> None:
     assert parsed.stall_threshold_ms == PIPELINE_STALL_BLOCK_CADENCES * parsed.sumeragi.block_cadence_ms
 
 
-def test_mock_preflight_fee_accounts_have_a_valid_seeded_controller() -> None:
+def test_mock_preflight_fee_accounts_commit_to_the_seeded_key() -> None:
     fees = _MockState().pipeline_preflight["fees"]
-    # Pin the independently specified RFC 8032 key, not a second address literal.
-    canonical = b"\x02\x00\x01\x20" + bytes.fromhex(
+    # Pin the independently specified RFC 8032 key.
+    public_key = bytes.fromhex(
         "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a"
     )
+    canonical = AccountIdBytes.single_key("ed25519", public_key).bytes
     for field in ("fee_sink_account_id", "sponsor_vault_custody_account_id"):
         assert decode_canonical_i105_account_id(
             fees[field], expected_discriminant=0x02F1

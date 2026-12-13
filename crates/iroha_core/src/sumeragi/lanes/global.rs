@@ -482,30 +482,33 @@ mod tests {
         let other =
             iroha_crypto::KeyPair::try_random_with_algorithm(iroha_crypto::Algorithm::Ed25519)
                 .unwrap();
-        let sealed = |signer: &iroha_crypto::KeyPair| {
-            TransactionEntrypoint::SealedCommitment(SignedSealedTransactionCommitment::sign(
-                SealedTransactionCommitmentPayload::new(
-                    network,
-                    iroha_data_model::account::AccountId::new(owner.public_key().clone()),
-                    iroha_crypto::Hash::new(b"lane certification commitment"),
-                    2,
-                    9,
-                    None,
-                ),
-                signer.private_key(),
-            ))
-        };
+        let payload = SealedTransactionCommitmentPayload::new(
+            network,
+            iroha_data_model::account::AccountId::new(owner.public_key().clone()),
+            iroha_crypto::Hash::new(b"lane certification commitment"),
+            2,
+            9,
+            None,
+        );
+        let signed = SignedSealedTransactionCommitment::sign(payload.clone(), owner.private_key());
+        // Change only the signature. The owner's witness still passes binding.
+        let foreign = SignedSealedTransactionCommitment::new(
+            iroha_crypto::SignatureOf::new(other.private_key(), &payload),
+            payload,
+            signed.authority_key().unwrap().to_witness(),
+        );
         let checks = StatelessChecks::new(network);
-        assert!(checks.check(&sealed(&owner), 0).is_ok());
-        let TransactionEntrypoint::SealedCommitment(foreign) = sealed(&other) else {
-            unreachable!("a sealed commitment")
-        };
+        assert!(
+            checks
+                .check(&TransactionEntrypoint::SealedCommitment(signed), 0)
+                .is_ok()
+        );
         let expected = foreign
             .verify_signature()
             .expect_err("another key's signature does not verify");
-        assert!(!matches!(
+        assert!(matches!(
             expected,
-            TransactionSignatureError::UnsupportedImplementation(_)
+            TransactionSignatureError::CryptoError(_)
         ));
         match checks.check(&TransactionEntrypoint::SealedCommitment(foreign), 0) {
             Err(ExecutionAttemptError::Rejected(reason)) => {

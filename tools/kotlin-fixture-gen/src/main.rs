@@ -25,7 +25,9 @@ use iroha_data_model::isi::smart_contract_code::{
     AcceptContractOwnership, ActivateContractInstance, CancelContractOwnershipOffer,
     DeactivateContractInstance, OfferContractOwnership, SetContractParliamentDelegation,
 };
-use iroha_data_model::isi::transfer::{Transfer, TransferBox};
+use iroha_data_model::isi::transfer::{
+    Transfer, TransferAssetBatch, TransferAssetBatchEntry, TransferBox,
+};
 use iroha_data_model::nexus::UniversalAccountId;
 use iroha_data_model::prelude::Quantity;
 use iroha_data_model::ram_lfe::{
@@ -55,7 +57,7 @@ fn main() {
     let args: Vec<String> = env::args().collect();
     if args.len() != 2 {
         eprintln!(
-            "Usage: {} <register-account|transfer-asset|transfer-asset-scoped|claim-identifier|contract-lifecycle|hidden-ram-fhe-program|multisig-accounts-v1|fastpq-balance-keys-v1|native-sumeragi-status-v1|native-sumeragi-lanes-v1|identifier-owner-execute-v1|proof-attachments-v1>",
+            "Usage: {} <register-account|transfer-asset|transfer-asset-scoped|transfer-asset-batch|claim-identifier|contract-lifecycle|hidden-ram-fhe-program|multisig-accounts-v1|fastpq-balance-keys-v1|native-sumeragi-status-v1|native-sumeragi-lanes-v1|identifier-owner-execute-v1|proof-attachments-v1>",
             args[0]
         );
         std::process::exit(1);
@@ -64,8 +66,21 @@ fn main() {
         "proof-attachments-v1" => proof_attachments::emit(),
         "identifier-owner-execute-v1" => identifier_owner_execute::emit(),
         "register-account" => emit_register_account(),
-        "transfer-asset" => emit_transfer_asset(),
-        "transfer-asset-scoped" => emit_transfer_asset_scoped(),
+        "transfer-asset" | "transfer-asset-scoped" => {
+            let scope = if args[1] == "transfer-asset" {
+                AssetBalanceScope::Global
+            } else {
+                AssetBalanceScope::Dataspace(DataSpaceId::new(42))
+            };
+            for line in transfer_asset_fixture(scope) {
+                println!("{line}");
+            }
+        }
+        "transfer-asset-batch" => {
+            for line in transfer_asset_batch_fixture() {
+                println!("{line}");
+            }
+        }
         "claim-identifier" => emit_claim_identifier(),
         "contract-lifecycle" => emit_contract_lifecycle(),
         "hidden-ram-fhe-program" => emit_hidden_ram_fhe_program(),
@@ -166,47 +181,67 @@ fn emit_register_account() {
     let encoded = norito::to_bytes(&register_box).expect("encode RegisterBox");
     println!("{}", hex::encode(encoded));
 }
-fn emit_transfer_asset() {
+/// Wire payload, canonical source holding, quantity and destination for SDK parity.
+fn transfer_asset_fixture(scope: AssetBalanceScope) -> [String; 4] {
     let _chain_discriminant = ChainDiscriminantGuard::enter(TAIRA_CHAIN_DISCRIMINANT);
     let account_id = parity_account_id();
     let domain = DomainId::try_new("wonderland", "universal").expect("domain id");
     let name: Name = "rose".parse().unwrap();
-    let asset_def_id = AssetDefinitionId::derive_from_components(domain, name);
-    let asset_id = AssetId::new(asset_def_id.clone(), account_id.clone());
+    let definition = AssetDefinitionId::derive_from_components(domain, name);
+    let source = AssetId::with_scope(definition, account_id.clone(), scope);
     let amount = Quantity::from(100_u64);
-    let destination = account_id.clone();
-    let transfer = Transfer::asset_quantity(asset_id, amount, destination);
-    let transfer_box: TransferBox = transfer.into();
-    let encoded = norito::to_bytes(&transfer_box).expect("encode TransferBox");
-    // Line 1: wire payload hex
-    println!("{}", hex::encode(encoded));
-    // Line 2: asset ID string (<base58-def>#<i105-account>)
-    println!("{asset_def_id}#{account_id}");
-    // Line 3: amount
-    println!("100");
-    // Line 4: destination account I105
-    println!("{account_id}");
+    let source_literal = source.canonical_literal();
+    let quantity = amount.to_string();
+    let destination = account_id.to_string();
+    let transfer: TransferBox = Transfer::asset_quantity(source, amount, account_id).into();
+    [
+        hex::encode(norito::to_bytes(&transfer).expect("encode TransferBox")),
+        source_literal,
+        quantity,
+        destination,
+    ]
 }
-fn emit_transfer_asset_scoped() {
+/// Atomic and independent Norito frames followed by the shared accounts and ordered definitions.
+fn transfer_asset_batch_fixture() -> [String; 6] {
     let _chain_discriminant = ChainDiscriminantGuard::enter(TAIRA_CHAIN_DISCRIMINANT);
-    let account_id = parity_account_id();
+    let source = parity_account_id();
+    let recipient =
+        iroha_crypto::KeyPair::try_from_seed(vec![42; 32], iroha_crypto::Algorithm::Ed25519)
+            .expect("deterministic batch recipient");
+    let destination = AccountId::new(recipient.public_key().clone());
     let domain = DomainId::try_new("wonderland", "universal").expect("domain id");
-    let name: Name = "rose".parse().unwrap();
-    let asset_def_id = AssetDefinitionId::derive_from_components(domain, name);
-    let asset_id = AssetId::with_scope(
-        asset_def_id.clone(),
-        account_id.clone(),
-        AssetBalanceScope::Dataspace(DataSpaceId::new(42)),
-    );
-    let amount = Quantity::from(100_u64);
-    let destination = account_id.clone();
-    let transfer = Transfer::asset_quantity(asset_id, amount, destination);
-    let transfer_box: TransferBox = transfer.into();
-    let encoded = norito::to_bytes(&transfer_box).expect("encode scoped TransferBox");
-    println!("{}", hex::encode(encoded));
-    println!("{asset_def_id}#{account_id}#dataspace:42");
-    println!("100");
-    println!("{account_id}");
+    let definition = |name: &str| {
+        AssetDefinitionId::derive_from_components(domain.clone(), name.parse().expect("asset name"))
+    };
+    let first = definition("rose");
+    let second = definition("lily");
+    let entries = vec![
+        TransferAssetBatchEntry::with_leg_id(
+            "first",
+            source.clone(),
+            destination.clone(),
+            first.clone(),
+            100_u64,
+        ),
+        TransferAssetBatchEntry::with_leg_id(
+            "second",
+            source.clone(),
+            destination.clone(),
+            second.clone(),
+            "25.5".parse::<Quantity>().expect("fractional quantity"),
+        ),
+    ];
+    let frame = |batch: TransferAssetBatch| {
+        hex::encode(norito::to_bytes(&batch).expect("encode TransferAssetBatch"))
+    };
+    [
+        frame(TransferAssetBatch::new(entries.clone())),
+        frame(TransferAssetBatch::independent(entries)),
+        source.to_string(),
+        destination.to_string(),
+        first.to_string(),
+        second.to_string(),
+    ]
 }
 fn emit_claim_identifier() {
     let account_id = parity_account_id();
@@ -281,4 +316,65 @@ fn emit_claim_identifier() {
     println!("{}", hex::encode(&dummy_hash.as_ref()[..]));
     // Line 5: exact DATA network used by the signed receipt payload.
     println!("{}", hex::encode(network_id.as_bytes()));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use iroha_data_model::isi::transfer::BatchMode;
+
+    #[test]
+    fn nexus_transfer_asset_fixtures_match_rust_frames_and_inputs() {
+        let fixtures: norito::json::Value = norito::json::from_str(include_str!(
+            "../../../fixtures/sdk/nexus_transfer_asset_v1.json"
+        ))
+        .expect("Nexus transfer fixtures");
+        for (name, scope) in [
+            ("transfer-asset", AssetBalanceScope::Global),
+            (
+                "transfer-asset-scoped",
+                AssetBalanceScope::Dataspace(DataSpaceId::new(42)),
+            ),
+        ] {
+            let [frame, source, amount, destination] = transfer_asset_fixture(scope);
+            let expected = norito::json!({
+                "source_asset_id": source,
+                "quantity": amount,
+                "destination_account_id": destination,
+                "transfer_box_hex": frame,
+            });
+            assert_eq!(fixtures.get(name), Some(&expected), "{name}");
+        }
+    }
+
+    #[test]
+    fn transfer_asset_batch_frames_match_the_emitted_inputs() {
+        let [atomic, independent, source, destination, first, second] =
+            transfer_asset_batch_fixture();
+        let _chain_discriminant = ChainDiscriminantGuard::enter(TAIRA_CHAIN_DISCRIMINANT);
+        assert_eq!(source, parity_account_id().to_string());
+        assert_ne!(source, destination);
+        assert_ne!(first, second);
+        for (frame, mode) in [
+            (atomic, BatchMode::Atomic),
+            (independent, BatchMode::Independent),
+        ] {
+            let bytes = hex::decode(frame).expect("batch frame hex");
+            let batch: TransferAssetBatch =
+                norito::decode_from_bytes(&bytes).expect("decode batch frame");
+            assert_eq!(batch.mode(), &mode);
+            assert_eq!(batch.entries().len(), 2);
+            for (entry, (id, definition, amount)) in batch
+                .entries()
+                .iter()
+                .zip([("first", &first, "100"), ("second", &second, "25.5")])
+            {
+                assert_eq!(entry.leg_id(), id);
+                assert_eq!(entry.from().to_string(), source);
+                assert_eq!(entry.to().to_string(), destination);
+                assert_eq!(&entry.asset_definition().to_string(), definition);
+                assert_eq!(entry.amount().to_string(), amount);
+            }
+        }
+    }
 }

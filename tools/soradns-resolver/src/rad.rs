@@ -147,7 +147,6 @@ pub(crate) fn validate_rad_resource_bounds(
         &rad.tls.certificate_fingerprints,
     )?;
     check_string_vec("TLS wildcard hosts", &rad.tls.wildcard_hosts)?;
-    validate_operator_account_bounds(rad)?;
     check_len(
         "operator signature",
         rad.operator_signature.payload().len(),
@@ -222,72 +221,12 @@ pub(crate) fn rad_retained_bytes(
         &rad.tls.wildcard_hosts,
         rad.tls.wildcard_hosts.capacity(),
     )?;
-    charge_operator_account(&mut bytes, rad)?;
     charge(&mut bytes, rad.operator_signature.payload().len())?;
     charge(&mut bytes, rad.governance_signature.payload().len())?;
     if let Some(endpoint) = &rad.telemetry_endpoint {
         charge(&mut bytes, endpoint.capacity())?;
     }
     Ok(bytes)
-}
-// TODO(account-id cutover): an account ID becomes a fixed 50-byte commitment
-// (`specs/account_id_commitment.md`), so this walk over the controller's keys
-// and the matching one in `charge_operator_account` are deleted with it.
-fn validate_operator_account_bounds(
-    rad: &ResolverAttestationDocumentV1,
-) -> Result<(), ResolverAttestationValidationError> {
-    let controller = rad.operator_account.controller();
-    if let Some(key) = controller.single_signatory() {
-        check_len(
-            "operator account public key",
-            public_key_payload_len(key)?,
-            MAX_FIELD_BYTES,
-        )?;
-        return Ok(());
-    }
-    let policy = controller
-        .multisig_policy()
-        .ok_or(ResolverAttestationValidationError::MalformedCryptoMaterial)?;
-    check_len(
-        "operator account multisig members",
-        policy.members().len(),
-        MAX_CHILD_STRINGS,
-    )?;
-    for member in policy.members() {
-        check_len(
-            "operator account member public key",
-            public_key_payload_len(member.public_key())?,
-            MAX_FIELD_BYTES,
-        )?;
-    }
-    Ok(())
-}
-fn charge_operator_account(
-    total: &mut usize,
-    rad: &ResolverAttestationDocumentV1,
-) -> Result<(), ResolverAttestationValidationError> {
-    let controller = rad.operator_account.controller();
-    if let Some(key) = controller.single_signatory() {
-        return charge(total, public_key_payload_len(key)?);
-    }
-    let policy = controller
-        .multisig_policy()
-        .ok_or(ResolverAttestationValidationError::MalformedCryptoMaterial)?;
-    charge_vec_capacity::<iroha_data_model::account::MultisigMember>(
-        total,
-        policy.members().len(),
-    )?;
-    for member in policy.members() {
-        charge(total, public_key_payload_len(member.public_key())?)?;
-    }
-    Ok(())
-}
-fn public_key_payload_len(
-    key: &iroha_crypto::PublicKey,
-) -> Result<usize, ResolverAttestationValidationError> {
-    key.try_to_bytes()
-        .map(|(_, payload)| payload.len())
-        .map_err(|_| ResolverAttestationValidationError::MalformedCryptoMaterial)
 }
 fn check_string(
     field: &'static str,

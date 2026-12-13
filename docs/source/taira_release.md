@@ -503,9 +503,10 @@ Derive the complete public identity bundle using the maintained CLI:
 
 The closed `iroha.taira.public-reset.topology-intent.v1` contains topology, paths
 and explicit authority only. Computed release/config/artifact pins and generated
-beacon plans are not fields. Native validation extracts the
-canary public identity from its exact onboarding request and validates the signed
-genesis against the generated raw manifest. The command atomically writes six
+beacon plans are not fields. Native validation takes the
+canary public key from the intent's `canary_public_key`, binds it to the account of
+its exact onboarding request (the account ID is a commitment and carries no key)
+and validates the signed genesis against the generated raw manifest. The command atomically writes six
 public artifacts: `genesis.json`, `genesis.signed.nrt`, `genesis.hash`,
 `nexus-amx-context.v1.bin`, `canary-onboarding-request.json` and
 `public-inputs.json`, with mode0644 inside a mode0700 directory. The typed record

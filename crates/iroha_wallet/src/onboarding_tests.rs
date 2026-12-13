@@ -84,6 +84,11 @@ fn faucet_fixture() -> (Config, OperationJournalV1) {
             requested_fee: prepared.fee_payment.clone(),
             issuer: AccountId::parse_encoded(fixture["signer_account_id"].as_str().unwrap())
                 .unwrap(),
+            issuer_public_key: fixture["signer_public_key"]
+                .as_str()
+                .unwrap()
+                .parse()
+                .unwrap(),
             asset_definition: prepared.asset_definition_id.parse().unwrap(),
             amount: prepared.amount.clone(),
             claim: prepared.claim.clone(),
@@ -497,6 +502,7 @@ fn faucet_recovery_binds_original_trusted_request_before_network_or_submission()
     };
     let request = FaucetRequest {
         issuer: faucet.issuer.clone(),
+        issuer_public_key: faucet.issuer_public_key.clone(),
         asset_definition: faucet.asset_definition.clone(),
         amount: faucet.amount.clone(),
         fee_payment: faucet.requested_fee.clone(),
@@ -517,7 +523,13 @@ fn faucet_recovery_binds_original_trusted_request_before_network_or_submission()
         panic!("faucet fixture uses authority-paid fees");
     };
     fee.gas_limit = std::num::NonZeroU64::new(1);
-    for changed in [changed_amount, changed_fee] {
+    // A substituted issuer key differs from the retained trusted request.
+    let mut changed_key = request.clone();
+    changed_key.issuer_public_key =
+        KeyPair::from_seed(vec![0x7f; 32], iroha_crypto::Algorithm::Ed25519)
+            .public_key()
+            .clone();
+    for changed in [changed_amount, changed_fee, changed_key] {
         assert!(service.verify_faucet_journal(&path, &changed).is_err());
         for submit in [false, true] {
             let result = if submit {

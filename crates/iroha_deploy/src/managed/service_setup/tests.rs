@@ -4,6 +4,7 @@ use super::*;
 use crate::managed::native_operation::Fees;
 use crate::managed::native_operation::attempts::metadata;
 use iroha_data_model::{
+    account::{AccountController, AccountId},
     sorafs::{
         reputation::stream_token_delivery::StreamTokenReputationDeliveryTemplateV1,
         stream_token_gateway::StreamTokenGatewayAdmissionQualificationV1,
@@ -11,10 +12,7 @@ use iroha_data_model::{
     transaction::FeePaymentIntent,
 };
 use iroha_primitives::numeric::Quantity;
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    time::Duration,
-};
+use std::{collections::BTreeMap, time::Duration};
 
 pub(super) fn fixture() -> (tempfile::TempDir, PreparedLocalnet) {
     let root = tempfile::tempdir().unwrap();
@@ -33,6 +31,38 @@ pub(super) fn options() -> BoundedTransactionOptions {
         max_total_fees: BTreeMap::new(),
         deadline: Instant::now() + Duration::from_secs(180),
     }
+}
+/// A gateway policy map entry: the account with the controller of `key`. An account does not
+/// yield its controller; a role's key comes from its generated credential, as the generated
+/// service policy takes it (`service_policies.rs`, `specs/account_id_commitment.md` section 6.2).
+pub(super) fn member(
+    account: &AccountId,
+    key: &iroha_crypto::PublicKey,
+) -> (AccountId, AccountController) {
+    (account.clone(), AccountController::single(key.clone()))
+}
+/// The gateway policy entry of a generated provider role.
+pub(super) fn role_member(
+    authority: &ServiceAuthority,
+    provider: ProviderId,
+    role: StreamTokenAuthorityRole,
+) -> (AccountId, AccountController) {
+    member(
+        &authority
+            .provider_inventory(provider)
+            .unwrap()
+            .authority(role)
+            .unwrap()
+            .account,
+        &authority.provider_role_key(provider, role).unwrap(),
+    )
+}
+/// The gateway policy entry of the manager account, whose key is the client key pair's.
+pub(super) fn manager_member(authority: &ServiceAuthority) -> (AccountId, AccountController) {
+    member(
+        &authority.config.account,
+        authority.config.key_pair.public_key(),
+    )
 }
 pub(super) fn gateway(
     authority: &ServiceAuthority,
@@ -53,20 +83,16 @@ pub(super) fn gateway(
             max_tracked_tokens: 128,
             lease_ttl_ms: 30_000,
         },
-        operators: BTreeSet::from([authority
-            .provider_inventory(provider)
-            .unwrap()
-            .authority(StreamTokenAuthorityRole::GatewayOperator)
-            .unwrap()
-            .account
-            .clone()]),
-        observers: BTreeSet::from([authority
-            .provider_inventory(provider)
-            .unwrap()
-            .authority(StreamTokenAuthorityRole::GatewayObserver)
-            .unwrap()
-            .account
-            .clone()]),
+        operators: BTreeMap::from([role_member(
+            authority,
+            provider,
+            StreamTokenAuthorityRole::GatewayOperator,
+        )]),
+        observers: BTreeMap::from([role_member(
+            authority,
+            provider,
+            StreamTokenAuthorityRole::GatewayObserver,
+        )]),
         valid_from_unix_ms: start,
         valid_until_unix_ms: start + 1_200_000,
         max_observation_age_ms: 30_000,
@@ -162,11 +188,11 @@ fn exact_generated_roles_and_separate_purposes_are_required() {
     gateway_owner.inner.validate_intent(&intent).unwrap();
     assert!(recorder_owner.inner.validate_intent(&intent).is_err());
     let mut wrong = policy.clone();
-    wrong.operators = BTreeSet::from([gateway_owner.inner.authority.config.account.clone()]);
+    wrong.operators = BTreeMap::from([manager_member(&gateway_owner.inner.authority)]);
     wrong.qualification.policy_digest = wrong.calculate_policy_digest().unwrap();
     assert!(Intent::gateway(&gateway_owner.inner.authority, &wrong).is_err());
     let mut wrong = policy.clone();
-    wrong.observers = BTreeSet::from([gateway_owner.inner.authority.config.account.clone()]);
+    wrong.observers = BTreeMap::from([manager_member(&gateway_owner.inner.authority)]);
     wrong.qualification.policy_digest = wrong.calculate_policy_digest().unwrap();
     assert!(Intent::gateway(&gateway_owner.inner.authority, &wrong).is_err());
     let recorder = reputation(

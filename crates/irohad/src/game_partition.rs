@@ -264,12 +264,15 @@ fn submit(state: &State, queue: &Queue, key: &KeyPair, proof: GameUnitImportProo
     let next = u64::try_from(view.height())?
         .checked_add(1)
         .ok_or_else(|| eyre::eyre!("height overflow"))?;
+    let witness = iroha_data_model::account::AuthorityWitness::try_from_key(key.public_key())
+        .map_err(|e| eyre::eyre!("native game import key is malformed: {e:?}"))?;
     let quote = quote_nexus_fee_admission_draft(
         view.world(),
         view.nexus(),
         view.pipeline(),
         &view.zk().gas,
         &payload,
+        &witness,
         time.unwrap_or(0),
         time,
         next,

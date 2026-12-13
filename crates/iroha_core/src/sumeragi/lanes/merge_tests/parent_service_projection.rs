@@ -38,7 +38,14 @@ fn parent_service_original_proposal_survives_actual_nonempty_lane_expansion() {
         let view = state.view();
         let mut prepared = ParentServicePreparation::default();
         prepared.prepare(&view, 3).unwrap();
-        prepared.prepare_proposal_qc(&view, &proposal).unwrap();
+        prepared
+            .prepare_proposal_qc(
+                &view,
+                &proposal,
+                crate::block::ValidBlock::gate_inputs_before_validation(&proposal, &view, None)
+                    .as_ref(),
+            )
+            .unwrap();
         let before = prepared.authenticate(&view, &proposal).unwrap().unwrap();
         let expected_signers = before.signer_keys().cloned().collect::<Vec<_>>();
         let qc_pointers = prepared.qc_pointers();
@@ -52,9 +59,10 @@ fn parent_service_original_proposal_survives_actual_nonempty_lane_expansion() {
             &mut crate::sumeragi::lanes::ProposalReadScope::new(),
         )
         .unwrap();
-        let (expanded, step) = expansion
+        let (expanded, step, held) = expansion
             .apply(proposal, &state, state.state_view_generation())
             .unwrap();
+        assert!(held.is_empty());
         assert_eq!(expanded.merged_entrypoint_count(), 1);
         assert_eq!(step.merges.len(), 1);
         assert_ne!(expanded.hash(), original_hash);
@@ -86,7 +94,14 @@ fn parent_service_original_proposal_survives_actual_nonempty_lane_expansion() {
             after.signer_keys().cloned().collect::<Vec<_>>(),
             expected_signers
         );
-        prepared.prepare_proposal_qc(&view, &expanded).unwrap();
+        prepared
+            .prepare_proposal_qc(
+                &view,
+                &expanded,
+                crate::block::ValidBlock::gate_inputs_before_validation(&expanded, &view, None)
+                    .as_ref(),
+            )
+            .unwrap();
         assert_eq!(prepared.qc_pointers(), qc_pointers);
         assert_eq!(prepared.signer_pointers(), signer_pointers);
         assert_eq!(prepared.original_pointers(), original_pointers);

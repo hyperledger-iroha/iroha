@@ -1665,6 +1665,7 @@ test("required-export probe rejects missing strict boundary symbols", (t) => {
   for (const missing of [
     "accountAddressParseEncoded",
     "accountAddressRender",
+    "accountPublicKeyAdmit",
     "noritoEncodeInstructionBoxArchive",
     "noritoDecodeInstructionBoxArchive",
     "buildKaigiAuthorizationProofV1",

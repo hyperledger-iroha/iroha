@@ -252,11 +252,8 @@ pub fn signed_private_swap_carrier_binding_v1(
         let intent = &carrier.barrier.manifest.intent;
         if transaction.signature_count()
             > iroha_data_model::privacy::PRIVATE_SETTLEMENT_MAX_CARRIER_SIGNERS_V1
-            || iroha_data_model::privacy::validate_private_settlement_sponsor_v1(
-                &intent.material.sponsor,
-            )
-            .is_err()
-            || transaction.authority() != &intent.material.sponsor
+            || intent.material.validate_sponsor().is_err()
+            || transaction.authority() != intent.material.sponsor()
             || transaction.fee_payment_intent() != &intent.public_fee_intent
         {
             return Err(not_permitted());

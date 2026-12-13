@@ -118,6 +118,9 @@ test("the shared signer sends the key only when switched on and signs the same p
   }
 });
 
+// The browser signers take the key (required beside a callback from series
+// step 6) and send it once Taira's CORS allow-lists name the header (section
+// 6.7, item 3).
 test("the browser JSON signer never sends the key", async () => {
   const input = {
     accountId: ACCOUNT,
@@ -132,6 +135,7 @@ test("the browser JSON signer never sends the key", async () => {
   const withCallback = await buildCanonicalJsonRequest({
     ...input,
     sign: ({ message }) => ed25519.sign(message, SEED),
+    publicKey: PUBLIC_KEY,
   });
   for (const request of [withKey, withCallback]) {
     assert.equal(
@@ -178,7 +182,7 @@ test("the Node client names its signing key and the browser client does not", as
   const browserCaptured = [];
   const browser = new ToriiBrowserClient("https://localhost:8080", {
     networkId: NETWORK,
-    canonicalRequestAuth: { accountId: ACCOUNT, sign: ({ message: bytes }) => ed25519.sign(bytes, SEED) },
+    canonicalRequestAuth: { accountId: ACCOUNT, sign: ({ message: bytes }) => ed25519.sign(bytes, SEED), publicKey: PUBLIC_KEY },
     fetchImpl: async (requestUrl, requestInit) => {
       browserCaptured.push(requestInit);
       return new Response("{}", { status: 404 });

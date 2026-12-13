@@ -1948,7 +1948,7 @@ fn generated_genesis_allows_bls_signing_for_npos() {
     assert!(
         policy
             .allowed_curves()
-            .any(|curve| curve.algorithm() == iroha_crypto::Algorithm::BlsNormal)
+            .any(|curve| curve.try_algorithm() == Some(iroha_crypto::Algorithm::BlsNormal))
     );
 }
 #[test]
@@ -2245,9 +2245,9 @@ fn test_build_uses_explicit_fixture_for_unseeded_genesis_helpers() {
 }
 #[test]
 fn extra_account_keys_are_unique_when_unseeded() {
-    let (first, _) = generate_account_key_pair(None, b"acct0").expect("first random account key");
-    let (second, _) = generate_account_key_pair(None, b"acct1").expect("second random account key");
-    assert_ne!(first, second);
+    let first = localnet_ephemeral_identity(None, b"acct0").expect("first random account key");
+    let second = localnet_ephemeral_identity(None, b"acct1").expect("second random account key");
+    assert_ne!(first.public_key, second.public_key);
 }
 type ConsensusHandshakeMetaTest = iroha_data_model::parameter::system::ConsensusHandshakeMetadata;
 #[test]

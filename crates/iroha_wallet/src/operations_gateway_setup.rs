@@ -113,9 +113,9 @@ impl Plan {
                 && self.policy.qualification.gateway_id == selected.gateway_id
                 && self.policy.qualification.policy_digest == selected.policy_digest
                 && self.policy.operators.len() == 1
-                && self.policy.operators.contains(&selected.operator)
+                && self.policy.operators.contains_key(&selected.operator)
                 && self.policy.observers.len() == 1
-                && self.policy.observers.contains(&selected.observer),
+                && self.policy.observers.contains_key(&selected.observer),
             "initial gateway setup differs from exact revision-one policy and role grants"
         );
         let request = StreamTokenGatewayRequestV1 {

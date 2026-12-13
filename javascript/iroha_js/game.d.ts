@@ -30,6 +30,11 @@ export interface GameCommitmentSetV1 { session_id: string; epoch: string | numbe
 export interface GameInputCommitmentV1 { session_id: string; epoch: string | number | bigint; start_tick: number; slot: number; commitment: string; signature: string }
 export interface GameInputRevealV1 { session_id: string; epoch: string | number | bigint; start_tick: number; slot: number; payload: number[]; salt: string }
 export interface GameTranscriptV1 { batches: { start_tick: number; inputs: number[][] }[]; dnf_events: { tick: number; slots: number[] }[] }
+/** Application payloads. Encoding a result cannot establish settlement authority. */
+export interface ArenaTermsV1 { minimum_deposit: string; parameters: number[] }
+export interface ArenaParticipantV1 { deposit: string; data: number[] }
+export interface GamePayoutAllocationV1 { slot: number; amount: string }
+export interface ArenaResultV1 { allocations: GamePayoutAllocationV1[]; result: number[] }
 export interface GamePayoutClaimV1 { slot: number; amount: string; remaining: string }
 export interface ClaimGamePayoutV1 { session_id: string; slot: number; destination: string; amount: string }
 /** Mandatory wallet-approved debit and immutable game terms; no endpoint-derived defaults. */

@@ -20,14 +20,14 @@ namespace Hyperledger.Iroha.Sdk.Tests;
 public sealed partial class ToriiClientTests
 {
     private const string AccountOnboardingToken = "0123456789abcdef0123456789ABCDEF";
-    private const string OnboardingFixtureAuthority = "sorauﾛ1PﾀR2LBﾃﾋQ8ﾅﾚHｱﾍmtX5Aﾉｽ2ｽヱﾙVｳﾁoJXWpﾄﾖFｸｼ8RC99U";
-    private const string OnboardingFixtureAccountId = "sorauﾛ1Prﾇuﾉﾉ4ﾒdﾛﾑｲﾄn5tﾆﾒrsR9ﾋ2Gｷ7gWeFzyﾁﾋﾁAHﾌTJQQ4L";
+    private const string OnboardingFixtureAuthority = "soraQﾌﾆﾋｽﾊｼNｴmﾓｲbRDﾇﾜｲﾖｦimﾅMｸﾒRﾚVﾚCsQﾇｳobe614mﾈEｶCxﾘqVｳfﾄｱｴｲﾘﾓﾘYEQ51U";
+    private const string OnboardingFixtureAccountId = "soraQｹｷMﾏﾁhｼｲnvｵﾐ8QhZeﾆｵ9ﾖuﾅYsNﾀﾙﾋP2TdScﾚqｽｻbｻｳﾂMpyvJｶﾉqﾃxyｷｺi45PLNQ5";
     private static readonly NetworkId OnboardingFixtureNetworkId = NetworkId.Parse(CanonicalNetworkId);
     private static readonly NetworkId SharedOnboardingReceiptNetworkId = NetworkId.Parse(
         "hash:401B9BA192DD11919F87FA6C430F475D80F8BD0B7F83EF1B858977A5CE203769#AE2D");
     private const string OnboardingFixtureAlias = "merchant@banka.paynet";
     private static readonly byte[] CanonicalPrivateKeySeed = Convert.FromHexString("616e64726f69642d666978747572652d7369676e696e672d6b65792d30313032");
-    private const string CanonicalAccountId = "sorauﾛ1NｲﾘｳdPBeｼRoｸQ2ﾔgｼQqeｶﾍｽﾁhRW2ｺｿZ9ﾕｦUﾅRX5NJYH53";
+    private const string CanonicalAccountId = "soraQｹPﾁEﾁGﾁojﾖEzｲnNﾚqYnR5ﾘ1ﾘWVｺ4ヰkｶｲﾙﾎﾁWdｷﾕaﾇﾂZHｿｿｵbﾎaspﾓヰhaﾑdGV6P6E";
     private const string CanonicalNetworkId = "hash:32C903E5B3497E34C2B844EBFE8A39C19E6CF8F95D44C1FFB8BA9DCB42F91149#A2F0";
     private const string AlternateNetworkId = "hash:82531CE8EAE8BFF6BEECA4698BFD13A3BC8BEC5F0EE0D23D428C97FC17AB0F3B#3E94";
     private static readonly string MultisigMemberAccountId1 = TestAccountId(0x41);
@@ -566,10 +566,10 @@ public sealed partial class ToriiClientTests
 
     [Theory]
     [InlineData(" ")]
-    [InlineData(" sorauﾛ1NｲﾘｳdPBeｼRoｸQ2ﾔgｼQqeｶﾍｽﾁhRW2ｺｿZ9ﾕｦUﾅRX5NJYH53")]
-    [InlineData("sorauﾛ1NｲﾘｳdPBeｼRoｸQ2ﾔgｼQqeｶﾍｽﾁhRW2ｺｿZ9ﾕｦUﾅRX5NJYH53 ")]
-    [InlineData("\u00A0sorauﾛ1NｲﾘｳdPBeｼRoｸQ2ﾔgｼQqeｶﾍｽﾁhRW2ｺｿZ9ﾕｦUﾅRX5NJYH53")]
-    [InlineData("sorauﾛ1N\u0000ｲﾘｳdPBeｼRoｸQ2ﾔgｼQqeｶﾍｽﾁhRW2ｺｿZ9ﾕｦUﾅRX5NJYH53")]
+    [InlineData(" soraQｹPﾁEﾁGﾁojﾖEzｲnNﾚqYnR5ﾘ1ﾘWVｺ4ヰkｶｲﾙﾎﾁWdｷﾕaﾇﾂZHｿｿｵbﾎaspﾓヰhaﾑdGV6P6E")]
+    [InlineData("soraQｹPﾁEﾁGﾁojﾖEzｲnNﾚqYnR5ﾘ1ﾘWVｺ4ヰkｶｲﾙﾎﾁWdｷﾕaﾇﾂZHｿｿｵbﾎaspﾓヰhaﾑdGV6P6E ")]
+    [InlineData("\u00A0soraQｹPﾁEﾁGﾁojﾖEzｲnNﾚqYnR5ﾘ1ﾘWVｺ4ヰkｶｲﾙﾎﾁWdｷﾕaﾇﾂZHｿｿｵbﾎaspﾓヰhaﾑdGV6P6E")]
+    [InlineData("soraQｹPﾁ\u0000EﾁGﾁojﾖEzｲnNﾚqYnR5ﾘ1ﾘWVｺ4ヰkｶｲﾙﾎﾁWdｷﾕaﾇﾂZHｿｿｵbﾎaspﾓヰhaﾑdGV6P6E")]
     public void CanonicalRequestCredentialsRejectNonExactAccountIdsBeforeToriiRequestSetup(string accountId)
     {
         Assert.Throws<ArgumentException>(() => new CanonicalRequestCredentials(
@@ -1786,7 +1786,7 @@ public sealed partial class ToriiClientTests
             Content = new StringContent($$"""
                 {
                   "canonical_id": "{{ExplorerDirectoryAccountId}}",
-                  "literal": "sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV",
+                  "literal": "soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ",
                   "network_prefix": 753,
                   "error_correction": "M",
                   "modules": 192,
@@ -1797,13 +1797,13 @@ public sealed partial class ToriiClientTests
         });
 
         using var client = new ToriiClient(new Uri("https://torii.example"), new HttpClient(handler));
-        var snapshot = await client.GetExplorerAccountQrAsync("sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV", cancellationToken: TestContext.Current.CancellationToken);
+        var snapshot = await client.GetExplorerAccountQrAsync("soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ", cancellationToken: TestContext.Current.CancellationToken);
 
         Assert.Equal(ExplorerDirectoryAccountId, snapshot.CanonicalId);
-        Assert.Equal("sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV", snapshot.Literal);
+        Assert.Equal("soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ", snapshot.Literal);
         Assert.Equal(753, snapshot.NetworkPrefix);
         Assert.Equal("<svg/>", snapshot.Svg);
-        Assert.Equal("/v1/explorer/accounts/sorau%EF%BE%9B1P%EF%BE%89%EF%BD%B3%EF%BE%87mE%EF%BD%B4W%EF%BD%B5ebH%EF%BE%916%EF%BE%94%EF%BE%99%EF%BD%B2%E3%83%B0iwuCWErJ7u%EF%BD%BDoPG%EF%BD%B1%EF%BE%94nj%EF%BE%91K%EF%BE%8BTCW2PV/qr", handler.LastRequest!.RequestUri!.AbsolutePath);
+        Assert.Equal("/v1/explorer/accounts/soraQ%EF%BD%BAUS3%EF%BD%B7aa%EF%BD%B6%E3%83%B0%EF%BE%9BRk%EF%BE%83gyY%EF%BE%9AMQ%EF%BD%B1FQ3%EF%BD%B6%EF%BE%9A%EF%BE%81bPK%EF%BE%94%EF%BE%81%EF%BE%95u%EF%BE%9598FJF%EF%BD%BEz%EF%BD%BD%EF%BE%8D%EF%BE%99r4jWNK%E3%83%B0H%EF%BD%A6fA%EF%BE%92vgDDU8SJ/qr", handler.LastRequest!.RequestUri!.AbsolutePath);
     }
 
     [Fact]
@@ -1962,7 +1962,7 @@ public sealed partial class ToriiClientTests
         {
             "accounts-page",
             "items[0].id",
-            ExplorerDirectoryResponseJson("accounts-page", "items[0].id", " sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV"),
+            ExplorerDirectoryResponseJson("accounts-page", "items[0].id", " soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ"),
             "surrounding whitespace",
         };
         foreach (var invalidAccountId in InvalidCanonicalAccountIds())
@@ -2021,7 +2021,7 @@ public sealed partial class ToriiClientTests
         {
             "domain-detail",
             "owned_by",
-            ExplorerDirectoryResponseJson("domain-detail", "owned_by", "sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV\u0001"),
+            ExplorerDirectoryResponseJson("domain-detail", "owned_by", "soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ\u0001"),
             "control characters",
         };
         foreach (var invalidAccountId in InvalidCanonicalAccountIds())
@@ -2728,7 +2728,7 @@ public sealed partial class ToriiClientTests
         {
             "asset-definitions-page",
             "items[0].owned_by",
-            ExplorerInventoryResponseJson("asset-definitions-page", "items[0].owned_by", "sorauﾛ1NｱｻｸYSafﾇｷヰc5ﾇﾄVxﾏ9jLZヱﾋzsKqurﾊﾘ9ｸ3eｴAｶD54TDT\u0001"),
+            ExplorerInventoryResponseJson("asset-definitions-page", "items[0].owned_by", "soraQﾌcｴSYLｳaPﾊRﾑT1JｸJﾊCAFdﾖpヰCdHkﾋh7ovﾔ4HｼvDPqﾋNﾃｶﾅﾈｾﾚｶPiｴｻsGｻVJSYGK\u0001"),
             "control characters",
         };
         foreach (var invalidAccountId in InvalidCanonicalAccountIds())
@@ -2794,7 +2794,7 @@ public sealed partial class ToriiClientTests
         {
             "assets-page",
             "items[0].account_id",
-            ExplorerInventoryResponseJson("assets-page", "items[0].account_id", " sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV"),
+            ExplorerInventoryResponseJson("assets-page", "items[0].account_id", " soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ"),
             "surrounding whitespace",
         };
         foreach (var invalidAccountId in InvalidCanonicalAccountIds())
@@ -2832,7 +2832,7 @@ public sealed partial class ToriiClientTests
         {
             "nft-detail",
             "owned_by",
-            ExplorerInventoryResponseJson("nft-detail", "owned_by", "sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV\u0001"),
+            ExplorerInventoryResponseJson("nft-detail", "owned_by", "soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ\u0001"),
             "control characters",
         };
         foreach (var invalidAccountId in InvalidCanonicalAccountIds())
@@ -3297,7 +3297,7 @@ public sealed partial class ToriiClientTests
             "account-qr",
             "canonical_id",
             RemoveTopLevelJsonField(
-                ExplorerSupplementalResponseJson("account-qr", "canonical_id", "sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV"),
+                ExplorerSupplementalResponseJson("account-qr", "canonical_id", "soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ"),
                 "canonical_id"),
             "must not be null",
         };
@@ -3305,7 +3305,7 @@ public sealed partial class ToriiClientTests
         {
             "account-qr",
             "canonical_id",
-            ExplorerSupplementalResponseJson("account-qr", "canonical_id", " sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV"),
+            ExplorerSupplementalResponseJson("account-qr", "canonical_id", " soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ"),
             "surrounding whitespace",
         };
         foreach (var invalidAccountId in InvalidCanonicalAccountIds())
@@ -3330,7 +3330,7 @@ public sealed partial class ToriiClientTests
             "account-qr",
             "literal",
             RemoveTopLevelJsonField(
-                ExplorerSupplementalResponseJson("account-qr", "literal", "sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV"),
+                ExplorerSupplementalResponseJson("account-qr", "literal", "soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ"),
                 "literal"),
             "must not be null",
         };
@@ -3537,7 +3537,7 @@ public sealed partial class ToriiClientTests
         {
             "asset-definition-snapshot",
             "top_holders[0].account_id",
-            ExplorerSupplementalResponseJson("asset-definition-snapshot", "top_holders[0].account_id", " sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV"),
+            ExplorerSupplementalResponseJson("asset-definition-snapshot", "top_holders[0].account_id", " soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ"),
             "surrounding whitespace",
         };
         foreach (var invalidAccountId in InvalidCanonicalAccountIds())
@@ -3724,14 +3724,14 @@ public sealed partial class ToriiClientTests
         };
         yield return new object[] { "account-qr", "explorer account QR response.audit.nonce", ExplorerSupplementalUnknownExtensionDuplicateJson("account-qr"), "must not appear more than once" };
         yield return new object[] { "account-qr", "canonical_id", ExplorerSupplementalResponseJson("account-qr", "canonical_id", null), "must not be null" };
-        yield return new object[] { "account-qr", "canonical_id", RemoveTopLevelJsonField(ExplorerSupplementalResponseJson("account-qr", "canonical_id", "sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV"), "canonical_id"), "must not be null" };
+        yield return new object[] { "account-qr", "canonical_id", RemoveTopLevelJsonField(ExplorerSupplementalResponseJson("account-qr", "canonical_id", "soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ"), "canonical_id"), "must not be null" };
         yield return new object[] { "account-qr", "canonical_id", ExplorerSupplementalResponseJson("account-qr", "canonical_id", 1), "string" };
         foreach (var invalidAccountId in InvalidCanonicalAccountIds())
         {
             yield return new object[] { "account-qr", "canonical_id", ExplorerSupplementalResponseJson("account-qr", "canonical_id", invalidAccountId), "canonical I105" };
         }
         yield return new object[] { "account-qr", "literal", ExplorerSupplementalResponseJson("account-qr", "literal", null), "must not be null" };
-        yield return new object[] { "account-qr", "literal", RemoveTopLevelJsonField(ExplorerSupplementalResponseJson("account-qr", "literal", "sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV"), "literal"), "must not be null" };
+        yield return new object[] { "account-qr", "literal", RemoveTopLevelJsonField(ExplorerSupplementalResponseJson("account-qr", "literal", "soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ"), "literal"), "must not be null" };
         yield return new object[] { "account-qr", "network_prefix", RemoveTopLevelJsonField(ExplorerSupplementalResponseJson("account-qr", "network_prefix", 753), "network_prefix"), "must not be null" };
         yield return new object[] { "account-qr", "network_prefix", ExplorerSupplementalResponseJson("account-qr", "network_prefix", "753"), "integer" };
         yield return new object[] { "account-qr", "error_correction", ExplorerSupplementalResponseJson("account-qr", "error_correction", null), "must not be null" };
@@ -5200,14 +5200,14 @@ public sealed partial class ToriiClientTests
     public static IEnumerable<object?[]> InvalidDirectExplorerDirectoryInventoryMetadata()
     {
         yield return new object?[] { "account", "Id", "i105:sorauロ 1Nholder" };
-        yield return new object?[] { "account", "I105Address", "sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV\u0001" };
+        yield return new object?[] { "account", "I105Address", "soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ\u0001" };
         yield return new object?[] { "domain", "Id", "wonderland paynet" };
         yield return new object?[] { "domain", "Logo", "" };
         yield return new object?[] { "domain", "OwnedBy", "i105:sorauロ 1Nowner" };
         yield return new object?[] { "asset-definition", "Id", "rose #wonderland.paynet" };
         yield return new object?[] { "asset-definition", "Mintable", "In finitely" };
         yield return new object?[] { "asset-definition", "Logo", " https://cdn.example/rose.svg" };
-        yield return new object?[] { "asset-definition", "OwnedBy", "sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV\u0001" };
+        yield return new object?[] { "asset-definition", "OwnedBy", "soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ\u0001" };
         yield return new object?[] { "asset-definition", "TotalQuantity", "-1" };
         yield return new object?[] { "asset-definition", "LockedQuantity", "01" };
         yield return new object?[] { "asset-definition", "CirculatingQuantity", "1.0" };
@@ -5216,7 +5216,7 @@ public sealed partial class ToriiClientTests
         yield return new object?[] { "asset", "AccountId", "i105:sorauロ 1Nholder" };
         yield return new object?[] { "asset", "Value", "+1" };
         yield return new object?[] { "nft", "Id", "" };
-        yield return new object?[] { "nft", "OwnedBy", "sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV\u0001" };
+        yield return new object?[] { "nft", "OwnedBy", "soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ\u0001" };
         yield return new object?[] { "rwa-parent", "Rwa", "ore mine#wonderland" };
         yield return new object?[] { "rwa-parent", "Quantity", "1.20" };
         yield return new object?[] { "rwa", "Id", "lot gold#wonderland" };
@@ -5292,7 +5292,7 @@ public sealed partial class ToriiClientTests
         yield return new object?[] { "distribution", "Median", "01" };
         yield return new object?[] { "distribution", "P90", "1.0" };
         yield return new object?[] { "distribution", "P99", "7\u0001" };
-        yield return new object?[] { "top-holder", "AccountId", " sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV" };
+        yield return new object?[] { "top-holder", "AccountId", " soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ" };
         yield return new object?[] { "top-holder", "Balance", "1.20" };
         yield return new object?[] { "snapshot", "DefinitionId", "rose#wonderland.paynet\u0001" };
         yield return new object?[] { "snapshot", "TotalSupply", "-1" };
@@ -5492,9 +5492,9 @@ public sealed partial class ToriiClientTests
     {
         yield return new object?[] { null, null, null, "accountId", "null or whitespace" };
         yield return new object?[] { "", null, null, "accountId", "null or whitespace" };
-        yield return new object?[] { " sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV", null, null, "accountId", "whitespace" };
-        yield return new object?[] { "sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV ", null, null, "accountId", "whitespace" };
-        yield return new object?[] { "sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV\u0001", null, null, "accountId", "control characters" };
+        yield return new object?[] { " soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ", null, null, "accountId", "whitespace" };
+        yield return new object?[] { "soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ ", null, null, "accountId", "whitespace" };
+        yield return new object?[] { "soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ\u0001", null, null, "accountId", "control characters" };
         yield return new object?[] { "merchant@sora", null, null, "accountId", "canonical I105" };
         yield return new object?[] { "0x000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f", null, null, "accountId", "canonical I105" };
         yield return new object?[] { "n753Xnﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛ", null, null, "accountId", "canonical I105" };
@@ -5533,7 +5533,7 @@ public sealed partial class ToriiClientTests
     {
         yield return new object?[] { "account_id", AccountAliasLookupResponseJson("account_id", null), "must not be null" };
         yield return new object?[] { "account_id", RemoveTopLevelJsonField(AccountAliasLookupResponseJson("account_id", AliasLookupAccountId), "account_id"), "must not be null" };
-        yield return new object?[] { "account_id", AccountAliasLookupResponseJson("account_id", " sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV"), "surrounding whitespace" };
+        yield return new object?[] { "account_id", AccountAliasLookupResponseJson("account_id", " soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ"), "surrounding whitespace" };
         yield return new object?[] { "account_id", AccountAliasLookupResponseJson("account_id", "merchant@sora"), "canonical I105" };
         yield return new object?[] { "account_id", AccountAliasLookupResponseJson("account_id", "0x000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"), "canonical I105" };
         yield return new object?[] { "account_id", AccountAliasLookupResponseJson("account_id", "n753Xnﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛ"), "canonical I105" };
@@ -7256,7 +7256,7 @@ public sealed partial class ToriiClientTests
                   "items": [
                     {
                       "policy_id": "phone#retail",
-                      "owner": "sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV",
+                      "owner": "soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ",
                       "active": true,
                       "normalization": "phone_e164",
                       "program_id": "identifier_lookup_retail",
@@ -7317,7 +7317,7 @@ public sealed partial class ToriiClientTests
                   "items": [
                     {
                       "policy_id": {{JsonSerializer.Serialize(policyId)}},
-                      "owner": "sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV",
+                      "owner": "soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ",
                       "active": true,
                       "normalization": "phone_e164",
                       "program_id": "identifier_lookup_retail",
@@ -8471,7 +8471,7 @@ public sealed partial class ToriiClientTests
                     {
                       "kind": "Singular",
                       "value": {
-                        "id": "sorauﾛ1NｱｻｸYSafﾇｷヰc5ﾇﾄVxﾏ9jLZヱﾋzsKqurﾊﾘ9ｸ3eｴAｶD54TDT"
+                        "id": "soraQﾌcｴSYLｳaPﾊRﾑT1JｸJﾊCAFdﾖpヰCdHkﾋh7ovﾔ4HｼvDPqﾋNﾃｶﾅﾈｾﾚｶPiｴｻsGｻVJSYGK"
                       }
                     }
                     """),
@@ -8486,7 +8486,7 @@ public sealed partial class ToriiClientTests
         using var response = await client.SubmitSignedQueryAsync(queryBytes, query: "limit=1", cancellationToken: TestContext.Current.CancellationToken);
 
         Assert.Equal("Singular", response.RootElement.GetProperty("kind").GetString());
-        Assert.Equal("sorauﾛ1NｱｻｸYSafﾇｷヰc5ﾇﾄVxﾏ9jLZヱﾋzsKqurﾊﾘ9ｸ3eｴAｶD54TDT", response.RootElement.GetProperty("value").GetProperty("id").GetString());
+        Assert.Equal("soraQﾌcｴSYLｳaPﾊRﾑT1JｸJﾊCAFdﾖpヰCdHkﾋh7ovﾔ4HｼvDPqﾋNﾃｶﾅﾈｾﾚｶPiｴｻsGｻVJSYGK", response.RootElement.GetProperty("value").GetProperty("id").GetString());
     }
 
     [Fact]
@@ -8514,8 +8514,8 @@ public sealed partial class ToriiClientTests
                 {
                   "kind": "Singular",
                   "value": {
-                    "id": "sorauﾛ1NｱｻｸYSafﾇｷヰc5ﾇﾄVxﾏ9jLZヱﾋzsKqurﾊﾘ9ｸ3eｴAｶD54TDT",
-                    "id": "sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV"
+                    "id": "soraQﾌcｴSYLｳaPﾊRﾑT1JｸJﾊCAFdﾖpヰCdHkﾋh7ovﾔ4HｼvDPqﾋNﾃｶﾅﾈｾﾚｶPiｴｻsGｻVJSYGK",
+                    "id": "soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ"
                   }
                 }
                 """),
@@ -9062,7 +9062,7 @@ data: {"authority":"{{{ExplorerInstructionAuthorityAccountId}}}","created_at":"2
 
         Assert.Equal("opaque-1", resolved.OpaqueId);
         Assert.Equal("receipt-1", resolved.ReceiptHash);
-        Assert.Equal("sorauﾛ1NｱｻｸYSafﾇｷヰc5ﾇﾄVxﾏ9jLZヱﾋzsKqurﾊﾘ9ｸ3eｴAｶD54TDT", resolved.AccountId);
+        Assert.Equal("soraQﾌcｴSYLｳaPﾊRﾑT1JｸJﾊCAFdﾖpヰCdHkﾋh7ovﾔ4HｼvDPqﾋNﾃｶﾅﾈｾﾚｶPiｴｻsGｻVJSYGK", resolved.AccountId);
         Assert.Equal("bfv-programmed-v1", resolved.Backend);
         Assert.NotNull(resolved.SignaturePayload);
         Assert.Equal("phone#retail", resolved.SignaturePayload!["payload"]!["policy_id"]!.GetValue<string>());
@@ -9096,7 +9096,7 @@ data: {"authority":"{{{ExplorerInstructionAuthorityAccountId}}}","created_at":"2
         Assert.Equal("phone#retail", resolved.PolicyId);
         Assert.Equal("opaque-1", resolved.OpaqueId);
         Assert.Equal("receipt-1", resolved.ReceiptHash);
-        Assert.Equal("sorauﾛ1NｱｻｸYSafﾇｷヰc5ﾇﾄVxﾏ9jLZヱﾋzsKqurﾊﾘ9ｸ3eｴAｶD54TDT", resolved.AccountId);
+        Assert.Equal("soraQﾌcｴSYLｳaPﾊRﾑT1JｸJﾊCAFdﾖpヰCdHkﾋh7ovﾔ4HｼvDPqﾋNﾃｶﾅﾈｾﾚｶPiｴｻsGｻVJSYGK", resolved.AccountId);
         Assert.Equal(1710000000000L, resolved.ResolvedAtMilliseconds);
         Assert.Equal(1710003600000L, resolved.ExpiresAtMilliseconds);
         Assert.Equal("bfv-programmed-v1", resolved.Backend);
@@ -9258,7 +9258,7 @@ data: {"authority":"{{{ExplorerInstructionAuthorityAccountId}}}","created_at":"2
             Content = new StringContent(RetiredIdentifierResolveResponseJson(
                 "ABCD",
                 "DEADBEEF",
-                """{"policy_id":"phone#retail","account_id":"sorauﾛ1NｱｻｸYSafﾇｷヰc5ﾇﾄVxﾏ9jLZヱﾋzsKqurﾊﾘ9ｸ3eｴAｶD54TDT"}""")),
+                """{"policy_id":"phone#retail","account_id":"soraQﾌcｴSYLｳaPﾊRﾑT1JｸJﾊCAFdﾖpヰCdHkﾋh7ovﾔ4HｼvDPqﾋNﾃｶﾅﾈｾﾚｶPiｴｻsGｻVJSYGK"}""")),
         });
 
         using var client = CreateRuntimeAuthenticatedClient(handler);
@@ -9462,7 +9462,7 @@ data: {"authority":"{{{ExplorerInstructionAuthorityAccountId}}}","created_at":"2
                 """
                 {
                   "policy_id": "phone#retail",
-                  "account_id": "sorauﾛ1NｱｻｸYSafﾇｷヰc5ﾇﾄVxﾏ9jLZヱﾋzsKqurﾊﾘ9ｸ3eｴAｶD54TDT",
+                  "account_id": "soraQﾌcｴSYLｳaPﾊRﾑT1JｸJﾊCAFdﾖpヰCdHkﾋh7ovﾔ4HｼvDPqﾋNﾃｶﾅﾈｾﾚｶPiｴｻsGｻVJSYGK",
                   "opaque_id": "opaque-1",
                   "receipt_hash": "receipt-1",
                   "uaid": "uaid:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
@@ -9512,9 +9512,9 @@ data: {"authority":"{{{ExplorerInstructionAuthorityAccountId}}}","created_at":"2
     }
 
     [Theory]
-    [InlineData("""{"payload":{"account_id":" sorauﾛ1NｱｻｸYSafﾇｷヰc5ﾇﾄVxﾏ9jLZヱﾋzsKqurﾊﾘ9ｸ3eｴAｶD54TDT"}}""", "identifier resolve response.payload.account_id", "whitespace")]
+    [InlineData("""{"payload":{"account_id":" soraQﾌcｴSYLｳaPﾊRﾑT1JｸJﾊCAFdﾖpヰCdHkﾋh7ovﾔ4HｼvDPqﾋNﾃｶﾅﾈｾﾚｶPiｴｻsGｻVJSYGK"}}""", "identifier resolve response.payload.account_id", "whitespace")]
     [InlineData("""{"payload":{"account_id":"sorauﾛ1Nmer chant"}}""", "identifier resolve response.payload.account_id", "whitespace")]
-    [InlineData("""{"payload":{"account_id":"sorauﾛ1NｱｻｸYSafﾇｷヰc5ﾇﾄVxﾏ9jLZヱﾋzsKqurﾊﾘ9ｸ3eｴAｶD54TDT\u0001"}}""", "identifier resolve response.payload.account_id", "control")]
+    [InlineData("""{"payload":{"account_id":"soraQﾌcｴSYLｳaPﾊRﾑT1JｸJﾊCAFdﾖpヰCdHkﾋh7ovﾔ4HｼvDPqﾋNﾃｶﾅﾈｾﾚｶPiｴｻsGｻVJSYGK\u0001"}}""", "identifier resolve response.payload.account_id", "control")]
     [InlineData("""{"payload":{"opaque_id":" opaque-1"}}""", "identifier resolve response.payload.opaque_id", "whitespace")]
     [InlineData("""{"payload":{"receipt_hash":"receipt-1 "}}""", "identifier resolve response.payload.receipt_hash", "whitespace")]
     [InlineData("""{"payload":{"uaid":" uaid:0123456789abcdef"}}""", "identifier resolve response.payload.uaid", "whitespace")]
@@ -9624,7 +9624,7 @@ data: {"authority":"{{{ExplorerInstructionAuthorityAccountId}}}","created_at":"2
         yield return new object?[] { "alias", AccountAliasIndexResponseJson("alias", "merchant @paynet.universal"), "whitespace" };
         yield return new object?[] { "account_id", AccountAliasIndexResponseJson("account_id", null), "must not be null" };
         yield return new object?[] { "account_id", RemoveTopLevelJsonField(AccountAliasIndexResponseJson("account_id", AliasIndexAccountId), "account_id"), "must not be null" };
-        yield return new object?[] { "account_id", AccountAliasIndexResponseJson("account_id", " sorauﾛ1NｱｻｸYSafﾇｷヰc5ﾇﾄVxﾏ9jLZヱﾋzsKqurﾊﾘ9ｸ3eｴAｶD54TDT"), "surrounding whitespace" };
+        yield return new object?[] { "account_id", AccountAliasIndexResponseJson("account_id", " soraQﾌcｴSYLｳaPﾊRﾑT1JｸJﾊCAFdﾖpヰCdHkﾋh7ovﾔ4HｼvDPqﾋNﾃｶﾅﾈｾﾚｶPiｴｻsGｻVJSYGK"), "surrounding whitespace" };
         yield return new object?[] { "account_id", AccountAliasIndexResponseJson("account_id", "merchant@sora"), "canonical I105" };
         yield return new object?[] { "account_id", AccountAliasIndexResponseJson("account_id", "0x000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"), "canonical I105" };
         yield return new object?[] { "account_id", AccountAliasIndexResponseJson("account_id", "n753Xnﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛ"), "canonical I105" };
@@ -9702,7 +9702,7 @@ data: {"authority":"{{{ExplorerInstructionAuthorityAccountId}}}","created_at":"2
             AccountId = AliasIndexAccountId,
             Source = "on_chain",
         };
-        SetPrivateField(response, "accountId", " sorauﾛ1NｱｻｸYSafﾇｷヰc5ﾇﾄVxﾏ9jLZヱﾋzsKqurﾊﾘ9ｸ3eｴAｶD54TDT");
+        SetPrivateField(response, "accountId", " soraQﾌcｴSYLｳaPﾊRﾑT1JｸJﾊCAFdﾖpヰCdHkﾋh7ovﾔ4HｼvDPqﾋNﾃｶﾅﾈｾﾚｶPiｴｻsGｻVJSYGK");
 
         var error = Assert.Throws<JsonException>(() => JsonSerializer.Serialize(response));
 
@@ -9906,7 +9906,7 @@ data: {"authority":"{{{ExplorerInstructionAuthorityAccountId}}}","created_at":"2
         yield return new object?[]
         {
             "dataspaces[0].accounts[0].account_id",
-            UaidPortfolioResponseJson("dataspaces[0].accounts[0].account_id", " sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV"),
+            UaidPortfolioResponseJson("dataspaces[0].accounts[0].account_id", " soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ"),
             "surrounding whitespace",
         };
         yield return new object?[]
@@ -10110,7 +10110,7 @@ data: {"authority":"{{{ExplorerInstructionAuthorityAccountId}}}","created_at":"2
         yield return new object?[]
         {
             "dataspaces[0].accounts[0]",
-            UaidBindingsResponseJson("dataspaces[0].accounts[0]", " sorauﾛ1NｱｻｸYSafﾇｷヰc5ﾇﾄVxﾏ9jLZヱﾋzsKqurﾊﾘ9ｸ3eｴAｶD54TDT"),
+            UaidBindingsResponseJson("dataspaces[0].accounts[0]", " soraQﾌcｴSYLｳaPﾊRﾑT1JｸJﾊCAFdﾖpヰCdHkﾋh7ovﾔ4HｼvDPqﾋNﾃｶﾅﾈｾﾚｶPiｴｻsGｻVJSYGK"),
             "surrounding whitespace",
         };
         yield return new object?[]
@@ -10366,7 +10366,7 @@ data: {"authority":"{{{ExplorerInstructionAuthorityAccountId}}}","created_at":"2
         yield return new object?[]
         {
             "items[0].accounts[0]",
-            UaidManifestsResponseJson("items[0].accounts[0]", " sorauﾛ1NｱｻｸYSafﾇｷヰc5ﾇﾄVxﾏ9jLZヱﾋzsKqurﾊﾘ9ｸ3eｴAｶD54TDT"),
+            UaidManifestsResponseJson("items[0].accounts[0]", " soraQﾌcｴSYLｳaPﾊRﾑT1JｸJﾊCAFdﾖpヰCdHkﾋh7ovﾔ4HｼvDPqﾋNﾃｶﾅﾈｾﾚｶPiｴｻsGｻVJSYGK"),
             "surrounding whitespace",
         };
         yield return new object?[]
@@ -10472,7 +10472,7 @@ data: {"authority":"{{{ExplorerInstructionAuthorityAccountId}}}","created_at":"2
         yield return new object[] { "account", "UAID portfolio account", "[]", "object" };
         yield return new object[] { "account", "assets", UaidPortfolioAccountDuplicatePropertyJson("assets"), "must not appear more than once" };
         yield return new object[] { "account", "UAID portfolio account", UaidPortfolioAccountUnknownExtensionDuplicateJson(), "unknown field" };
-        yield return new object[] { "account", "account_id", RemoveTopLevelJsonField(UaidPortfolioAccountJson("account_id", "sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV"), "account_id"), "must not be null" };
+        yield return new object[] { "account", "account_id", RemoveTopLevelJsonField(UaidPortfolioAccountJson("account_id", "soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ"), "account_id"), "must not be null" };
         yield return new object[] { "account", "account_id", UaidPortfolioAccountJson("account_id", null), "must not be null" };
         yield return new object[] { "account", "account_id", UaidPortfolioAccountJson("account_id", 1), "string" };
         yield return new object[] { "account", "account_id", UaidPortfolioAccountJson("account_id", "merchant@sora"), "canonical I105" };
@@ -10547,7 +10547,7 @@ data: {"authority":"{{{ExplorerInstructionAuthorityAccountId}}}","created_at":"2
         yield return new object[] { "dataspace", "accounts", UaidBindingsDataspaceJson("accounts", 1), "array" };
         yield return new object[] { "dataspace", "accounts[0]", UaidBindingsDataspaceJson("accounts[0]", null), "must not be null" };
         yield return new object[] { "dataspace", "accounts[0]", UaidBindingsDataspaceJson("accounts[0]", 1), "string" };
-        yield return new object[] { "dataspace", "accounts[0]", UaidBindingsDataspaceJson("accounts[0]", " sorauﾛ1NｱｻｸYSafﾇｷヰc5ﾇﾄVxﾏ9jLZヱﾋzsKqurﾊﾘ9ｸ3eｴAｶD54TDT"), "surrounding whitespace" };
+        yield return new object[] { "dataspace", "accounts[0]", UaidBindingsDataspaceJson("accounts[0]", " soraQﾌcｴSYLｳaPﾊRﾑT1JｸJﾊCAFdﾖpヰCdHkﾋh7ovﾔ4HｼvDPqﾋNﾃｶﾅﾈｾﾚｶPiｴｻsGｻVJSYGK"), "surrounding whitespace" };
         yield return new object[] { "dataspace", "accounts[0]", UaidBindingsDataspaceJson("accounts[0]", "merchant@sora"), "canonical I105" };
         yield return new object[] { "dataspace", "accounts[0]", UaidBindingsDataspaceJson("accounts[0]", "0x000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"), "canonical I105" };
         yield return new object[] { "dataspace", "accounts[0]", UaidBindingsDataspaceJson("accounts[0]", "n753Xnﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛ"), "canonical I105" };
@@ -10715,7 +10715,7 @@ data: {"authority":"{{{ExplorerInstructionAuthorityAccountId}}}","created_at":"2
         {
             Dataspaces = [dataspace],
         };
-        SetPrivateField(dataspace, "accounts", new[] { " sorauﾛ1NｱｻｸYSafﾇｷヰc5ﾇﾄVxﾏ9jLZヱﾋzsKqurﾊﾘ9ｸ3eｴAｶD54TDT" });
+        SetPrivateField(dataspace, "accounts", new[] { " soraQﾌcｴSYLｳaPﾊRﾑT1JｸJﾊCAFdﾖpヰCdHkﾋh7ovﾔ4HｼvDPqﾋNﾃｶﾅﾈｾﾚｶPiｴｻsGｻVJSYGK" });
 
         var error = Assert.Throws<JsonException>(() => JsonSerializer.Serialize(response));
 
@@ -11970,10 +11970,10 @@ data: {"authority":"{{{ExplorerInstructionAuthorityAccountId}}}","created_at":"2
                 MaxAttempts = 200,
             }, cancellationToken: TestContext.Current.CancellationToken);
 
-        Assert.Equal("000000000000008f", solution.NonceHex);
-        Assert.Equal("00131aaf07fbd1946655b49ba9ec69c43e153c60ffab73b49b8f04de4de02694", solution.DigestHex);
-        Assert.Equal(11, solution.LeadingZeroBits);
-        Assert.Equal(144, solution.Attempts);
+        Assert.Equal("00000000000000bb", solution.NonceHex);
+        Assert.Equal("00e5339151af5a282bb74665a3871fd92ab23d1f5aed2dd84c415454d93ce3e6", solution.DigestHex);
+        Assert.Equal(8, solution.LeadingZeroBits);
+        Assert.Equal(188, solution.Attempts);
     }
 
     [Fact]
@@ -12138,14 +12138,14 @@ data: {"authority":"{{{ExplorerInstructionAuthorityAccountId}}}","created_at":"2
         using var client = new ToriiClient(new Uri("https://torii.example"), new HttpClient(handler));
         var solution = await client.SolveAccountFaucetAsync(CanonicalAccountId, new ToriiAccountFaucetSolveOptions { MaxAttempts = 200 }, cancellationToken: TestContext.Current.CancellationToken);
 
-        Assert.Equal("000000000000008f", solution.NonceHex);
+        Assert.Equal("00000000000000bb", solution.NonceHex);
         Assert.Equal(CanonicalAccountId, solution.AccountId);
         Assert.Equal((ulong)68, solution.AnchorHeight);
         Assert.Equal(
             new ToriiAccountFaucetClaimV1(
                 CanonicalAccountId,
                 68,
-                "000000000000008f"),
+                "00000000000000bb"),
             solution.ToClaim());
     }
 
@@ -12321,7 +12321,7 @@ data: {"authority":"{{{ExplorerInstructionAuthorityAccountId}}}","created_at":"2
         yield return new object?[] { "account", "alias", AliasResolutionResponseJson("account", "alias", "merchant @paynet.universal"), "whitespace" };
         yield return new object?[] { "account", "account_id", AliasResolutionResponseJson("account", "account_id", null), "must not be null" };
         yield return new object?[] { "account", "account_id", RemoveTopLevelJsonField(AliasResolutionResponseJson("account", "account_id", AliasResolutionAccountId), "account_id"), "must not be null" };
-        yield return new object?[] { "account", "account_id", AliasResolutionResponseJson("account", "account_id", " sorauﾛ1NｱｻｸYSafﾇｷヰc5ﾇﾄVxﾏ9jLZヱﾋzsKqurﾊﾘ9ｸ3eｴAｶD54TDT"), "surrounding whitespace" };
+        yield return new object?[] { "account", "account_id", AliasResolutionResponseJson("account", "account_id", " soraQﾌcｴSYLｳaPﾊRﾑT1JｸJﾊCAFdﾖpヰCdHkﾋh7ovﾔ4HｼvDPqﾋNﾃｶﾅﾈｾﾚｶPiｴｻsGｻVJSYGK"), "surrounding whitespace" };
         yield return new object?[] { "account", "account_id", AliasResolutionResponseJson("account", "account_id", "merchant@sora"), "canonical I105" };
         yield return new object?[] { "account", "account_id", AliasResolutionResponseJson("account", "account_id", "0x000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"), "canonical I105" };
         yield return new object?[] { "account", "account_id", AliasResolutionResponseJson("account", "account_id", "n753Xnﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛ"), "canonical I105" };
@@ -15635,7 +15635,7 @@ data: {"authority":"{{{ExplorerInstructionAuthorityAccountId}}}","created_at":"2
         yield return new object[] { valid with { MultisigAccountAlias = null, MultisigAccountId = "0x000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f" }, "MultisigAccountId", "canonical I105" };
         yield return new object[] { valid with { MultisigAccountAlias = null, MultisigAccountId = "n753Xnﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛ" }, "MultisigAccountId", "canonical I105" };
         yield return new object[] { valid with { MultisigAccountAlias = " ops@universal" }, "MultisigAccountAlias", "whitespace" };
-        yield return new object[] { valid with { SignerAccountId = "sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV " }, "SignerAccountId", "whitespace" };
+        yield return new object[] { valid with { SignerAccountId = "soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ " }, "SignerAccountId", "whitespace" };
         yield return new object[] { valid with { SignerAccountId = "merchant@sora" }, "SignerAccountId", "canonical I105" };
         yield return new object[] { valid with { SignerAccountId = "0x000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f" }, "SignerAccountId", "canonical I105" };
         yield return new object[] { valid with { SignerAccountId = "n753Xnﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛ" }, "SignerAccountId", "canonical I105" };
@@ -15678,7 +15678,7 @@ data: {"authority":"{{{ExplorerInstructionAuthorityAccountId}}}","created_at":"2
             Content = new StringContent("""
                 {
                   "ok": false,
-                  "resolved_multisig_account_id": "sorauﾛ1NｲﾘｳdPBeｼRoｸQ2ﾔgｼQqeｶﾍｽﾁhRW2ｺｿZ9ﾕｦUﾅRX5NJYH53"
+                  "resolved_multisig_account_id": "soraQｹPﾁEﾁGﾁojﾖEzｲnNﾚqYnR5ﾘ1ﾘWVｺ4ヰkｶｲﾙﾎﾁWdｷﾕaﾇﾂZHｿｿｵbﾎaspﾓヰhaﾑdGV6P6E"
                 }
                 """),
         });
@@ -15710,7 +15710,7 @@ data: {"authority":"{{{ExplorerInstructionAuthorityAccountId}}}","created_at":"2
             Content = new StringContent($$"""
                 {
                   "ok": true,
-                  "resolved_multisig_account_id": "sorauﾛ1NｲﾘｳdPBeｼRoｸQ2ﾔgｼQqeｶﾍｽﾁhRW2ｺｿZ9ﾕｦUﾅRX5NJYH53",
+                  "resolved_multisig_account_id": "soraQｹPﾁEﾁGﾁojﾖEzｲnNﾚqYnR5ﾘ1ﾘWVｺ4ヰkｶｲﾙﾎﾁWdｷﾕaﾇﾂZHｿｿｵbﾎaspﾓヰhaﾑdGV6P6E",
                   "signing_message_b64": {{JsonSerializer.Serialize(signingMessage)}}
                 }
                 """),
@@ -15793,7 +15793,7 @@ data: {"authority":"{{{ExplorerInstructionAuthorityAccountId}}}","created_at":"2
 
     [Theory]
     [InlineData("multisig-contract-propose", "multisig contract-call response.resolved_multisig_account_id", "sorau ﾛ1Nmultisig", "whitespace")]
-    [InlineData("multisig-contract-approve", "multisig contract-call response.resolved_multisig_account_id", "sorauﾛ1NｲﾘｳdPBeｼRoｸQ2ﾔgｼQqeｶﾍｽﾁhRW2ｺｿZ9ﾕｦUﾅRX5NJYH53\u0001", "control characters")]
+    [InlineData("multisig-contract-approve", "multisig contract-call response.resolved_multisig_account_id", "soraQｹPﾁEﾁGﾁojﾖEzｲnNﾚqYnR5ﾘ1ﾘWVｺ4ヰkｶｲﾙﾎﾁWdｷﾕaﾇﾂZHｿｿｵbﾎaspﾓヰhaﾑdGV6P6E\u0001", "control characters")]
     [InlineData("multisig-contract-propose", "multisig contract-call response.resolved_multisig_account_id", "0x000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f", "canonical I105")]
     [InlineData("multisig-contract-approve", "multisig contract-call response.resolved_multisig_account_id", "n753Xnﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛﾛ", "canonical I105")]
     public async Task MultisigResponsesRejectNonExactResolvedAccountIds(
@@ -15824,7 +15824,7 @@ data: {"authority":"{{{ExplorerInstructionAuthorityAccountId}}}","created_at":"2
         {
             "multisig-contract-propose",
             RemoveTopLevelJsonField(
-                MultisigResponseJson("resolved_multisig_account_id", "sorauﾛ1NｲﾘｳdPBeｼRoｸQ2ﾔgｼQqeｶﾍｽﾁhRW2ｺｿZ9ﾕｦUﾅRX5NJYH53"),
+                MultisigResponseJson("resolved_multisig_account_id", "soraQｹPﾁEﾁGﾁojﾖEzｲnNﾚqYnR5ﾘ1ﾘWVｺ4ヰkｶｲﾙﾎﾁWdｷﾕaﾇﾂZHｿｿｵbﾎaspﾓヰhaﾑdGV6P6E"),
                 "resolved_multisig_account_id"),
         };
         yield return new object[] { "multisig-contract-approve", MultisigResponseJson("resolved_multisig_account_id", null) };
@@ -15832,7 +15832,7 @@ data: {"authority":"{{{ExplorerInstructionAuthorityAccountId}}}","created_at":"2
         {
             "multisig-contract-approve",
             RemoveTopLevelJsonField(
-                MultisigResponseJson("resolved_multisig_account_id", "sorauﾛ1NｲﾘｳdPBeｼRoｸQ2ﾔgｼQqeｶﾍｽﾁhRW2ｺｿZ9ﾕｦUﾅRX5NJYH53"),
+                MultisigResponseJson("resolved_multisig_account_id", "soraQｹPﾁEﾁGﾁojﾖEzｲnNﾚqYnR5ﾘ1ﾘWVｺ4ヰkｶｲﾙﾎﾁWdｷﾕaﾇﾂZHｿｿｵbﾎaspﾓヰhaﾑdGV6P6E"),
                 "resolved_multisig_account_id"),
         };
     }
@@ -15864,21 +15864,21 @@ data: {"authority":"{{{ExplorerInstructionAuthorityAccountId}}}","created_at":"2
         {
             "generic",
             "ok",
-            "{\"ok\":true,\"ok\":true,\"resolved_multisig_account_id\":\"sorauﾛ1NｲﾘｳdPBeｼRoｸQ2ﾔgｼQqeｶﾍｽﾁhRW2ｺｿZ9ﾕｦUﾅRX5NJYH53\"}",
+            "{\"ok\":true,\"ok\":true,\"resolved_multisig_account_id\":\"soraQｹPﾁEﾁGﾁojﾖEzｲnNﾚqYnR5ﾘ1ﾘWVｺ4ヰkｶｲﾙﾎﾁWdｷﾕaﾇﾂZHｿｿｵbﾎaspﾓヰhaﾑdGV6P6E\"}",
             "must not appear more than once",
         };
         yield return new object[]
         {
             "contract-call",
             "ok",
-            "{\"ok\":\"true\",\"resolved_multisig_account_id\":\"sorauﾛ1NｲﾘｳdPBeｼRoｸQ2ﾔgｼQqeｶﾍｽﾁhRW2ｺｿZ9ﾕｦUﾅRX5NJYH53\"}",
+            "{\"ok\":\"true\",\"resolved_multisig_account_id\":\"soraQｹPﾁEﾁGﾁojﾖEzｲnNﾚqYnR5ﾘ1ﾘWVｺ4ヰkｶｲﾙﾎﾁWdｷﾕaﾇﾂZHｿｿｵbﾎaspﾓヰhaﾑdGV6P6E\"}",
             "boolean",
         };
         yield return new object[]
         {
             "generic",
             "ok",
-            "{\"ok\":false,\"resolved_multisig_account_id\":\"sorauﾛ1NｲﾘｳdPBeｼRoｸQ2ﾔgｼQqeｶﾍｽﾁhRW2ｺｿZ9ﾕｦUﾅRX5NJYH53\"}",
+            "{\"ok\":false,\"resolved_multisig_account_id\":\"soraQｹPﾁEﾁGﾁojﾖEzｲnNﾚqYnR5ﾘ1ﾘWVｺ4ヰkｶｲﾙﾎﾁWdｷﾕaﾇﾂZHｿｿｵbﾎaspﾓヰhaﾑdGV6P6E\"}",
             "must be true",
         };
         yield return new object[]
@@ -15900,7 +15900,7 @@ data: {"authority":"{{{ExplorerInstructionAuthorityAccountId}}}","created_at":"2
             "contract-call",
             "resolved_multisig_account_id",
             RemoveTopLevelJsonField(
-                MultisigResponseJson("resolved_multisig_account_id", "sorauﾛ1NｲﾘｳdPBeｼRoｸQ2ﾔgｼQqeｶﾍｽﾁhRW2ｺｿZ9ﾕｦUﾅRX5NJYH53"),
+                MultisigResponseJson("resolved_multisig_account_id", "soraQｹPﾁEﾁGﾁojﾖEzｲnNﾚqYnR5ﾘ1ﾘWVｺ4ヰkｶｲﾙﾎﾁWdｷﾕaﾇﾂZHｿｿｵbﾎaspﾓヰhaﾑdGV6P6E"),
                 "resolved_multisig_account_id"),
             "must not be null",
         };
@@ -15915,7 +15915,7 @@ data: {"authority":"{{{ExplorerInstructionAuthorityAccountId}}}","created_at":"2
         {
             "generic",
             "resolved_multisig_account_id",
-            MultisigResponseJson("resolved_multisig_account_id", " sorauﾛ1NｲﾘｳdPBeｼRoｸQ2ﾔgｼQqeｶﾍｽﾁhRW2ｺｿZ9ﾕｦUﾅRX5NJYH53"),
+            MultisigResponseJson("resolved_multisig_account_id", " soraQｹPﾁEﾁGﾁojﾖEzｲnNﾚqYnR5ﾘ1ﾘWVｺ4ヰkｶｲﾙﾎﾁWdｷﾕaﾇﾂZHｿｿｵbﾎaspﾓヰhaﾑdGV6P6E"),
             "surrounding whitespace",
         };
         yield return new object[]
@@ -15954,7 +15954,7 @@ data: {"authority":"{{{ExplorerInstructionAuthorityAccountId}}}","created_at":"2
         {
             "generic",
             "proposal_id",
-            "{\"ok\":true,\"resolved_multisig_account_id\":\"sorauﾛ1NｲﾘｳdPBeｼRoｸQ2ﾔgｼQqeｶﾍｽﾁhRW2ｺｿZ9ﾕｦUﾅRX5NJYH53\",\"proposal_id\":\""
+            "{\"ok\":true,\"resolved_multisig_account_id\":\"soraQｹPﾁEﾁGﾁojﾖEzｲnNﾚqYnR5ﾘ1ﾘWVｺ4ヰkｶｲﾙﾎﾁWdｷﾕaﾇﾂZHｿｿｵbﾎaspﾓヰhaﾑdGV6P6E\",\"proposal_id\":\""
                 + MultisigProposalIdHex
                 + "\",\"proposal_id\":\""
                 + MultisigProposalIdHex
@@ -15971,14 +15971,14 @@ data: {"authority":"{{{ExplorerInstructionAuthorityAccountId}}}","created_at":"2
         {
             "generic",
             "creation_time_ms",
-            "{\"ok\":true,\"resolved_multisig_account_id\":\"sorauﾛ1NｲﾘｳdPBeｼRoｸQ2ﾔgｼQqeｶﾍｽﾁhRW2ｺｿZ9ﾕｦUﾅRX5NJYH53\",\"creation_time_ms\":-1}",
+            "{\"ok\":true,\"resolved_multisig_account_id\":\"soraQｹPﾁEﾁGﾁojﾖEzｲnNﾚqYnR5ﾘ1ﾘWVｺ4ヰkｶｲﾙﾎﾁWdｷﾕaﾇﾂZHｿｿｵbﾎaspﾓヰhaﾑdGV6P6E\",\"creation_time_ms\":-1}",
             "unsigned integer",
         };
         yield return new object[]
         {
             "contract-call",
             "creation_time_ms",
-            "{\"ok\":true,\"resolved_multisig_account_id\":\"sorauﾛ1NｲﾘｳdPBeｼRoｸQ2ﾔgｼQqeｶﾍｽﾁhRW2ｺｿZ9ﾕｦUﾅRX5NJYH53\",\"creation_time_ms\":0}",
+            "{\"ok\":true,\"resolved_multisig_account_id\":\"soraQｹPﾁEﾁGﾁojﾖEzｲnNﾚqYnR5ﾘ1ﾘWVｺ4ヰkｶｲﾙﾎﾁWdｷﾕaﾇﾂZHｿｿｵbﾎaspﾓヰhaﾑdGV6P6E\",\"creation_time_ms\":0}",
             "positive",
         };
         yield return new object[] { "generic", "signing_message_b64", MultisigResponseJson("signing_message_b64", ""), "non-empty base64 string" };
@@ -17200,7 +17200,7 @@ data: {"authority":"{{{ExplorerInstructionAuthorityAccountId}}}","created_at":"2
         return operation switch
         {
             "accounts-page" => client.ExplorerAccounts.GetPageAsync(),
-            "account-detail" => client.GetExplorerAccountAsync("sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV"),
+            "account-detail" => client.GetExplorerAccountAsync("soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ"),
             "domains-page" => client.ExplorerDomains.GetPageAsync(),
             "domain-detail" => client.GetExplorerDomainAsync("wonderland.paynet"),
             _ => throw new ArgumentOutOfRangeException(nameof(operation), operation, "Unknown explorer directory response operation."),
@@ -17321,7 +17321,7 @@ data: {"authority":"{{{ExplorerInstructionAuthorityAccountId}}}","created_at":"2
     {
         return operation switch
         {
-            "account-qr" => client.GetExplorerAccountQrAsync("sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV"),
+            "account-qr" => client.GetExplorerAccountQrAsync("soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ"),
             "asset-definition-econometrics" => client.GetExplorerAssetDefinitionEconometricsAsync("rose#wonderland.paynet"),
             "asset-definition-snapshot" => client.GetExplorerAssetDefinitionSnapshotAsync("rose#wonderland.paynet"),
             "health" => client.GetExplorerHealthAsync(),
@@ -19355,7 +19355,7 @@ data: {"authority":"{{{ExplorerInstructionAuthorityAccountId}}}","created_at":"2
         return new ToriiExplorerAccountQrSnapshot
         {
             CanonicalId = ExplorerDirectoryAccountId,
-            Literal = "sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV",
+            Literal = "soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ",
             NetworkPrefix = 753,
             ErrorCorrection = "M",
             Modules = 192,
@@ -20258,7 +20258,7 @@ data: {"authority":"{{{ExplorerInstructionAuthorityAccountId}}}","created_at":"2
             PolicyId = "phone#retail",
             ProgramId = "identifier_lookup_retail",
             OutputOpeningPublicKey = "ed012043046BFE4092B3E94994EADA15DCC20D8AAA07B658FD3954EB8E0EFB8BDCA5DE",
-            Owner = "sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV",
+            Owner = "soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ",
             Active = true,
             Normalization = "phone_e164",
             ResolverPublicKey = "ed0120abcd",
@@ -20282,7 +20282,7 @@ data: {"authority":"{{{ExplorerInstructionAuthorityAccountId}}}","created_at":"2
         return new JsonObject
         {
             ["policy_id"] = "phone#retail",
-            ["owner"] = "sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV",
+            ["owner"] = "soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ",
             ["active"] = true,
             ["normalization"] = "phone_e164",
             ["program_id"] = "identifier_lookup_retail",
@@ -20303,7 +20303,7 @@ data: {"authority":"{{{ExplorerInstructionAuthorityAccountId}}}","created_at":"2
             {
               "{{propertyName}}": "phone#retail",
               "{{propertyName}}": "phone#retail",
-              "owner": "sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV",
+              "owner": "soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ",
               "active": true,
               "normalization": "phone_e164",
               "program_id": "identifier_lookup_retail",
@@ -20361,7 +20361,7 @@ data: {"authority":"{{{ExplorerInstructionAuthorityAccountId}}}","created_at":"2
                 {
                   "{{propertyName}}": "phone#retail",
                   "{{propertyName}}": "phone#retail",
-                  "owner": "sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV",
+                  "owner": "soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ",
                   "active": true,
                   "normalization": "phone_e164",
                   "program_id": "identifier_lookup_retail",
@@ -23354,9 +23354,9 @@ data: {"authority":"{{{ExplorerInstructionAuthorityAccountId}}}","created_at":"2
         {
             "account-qr" => $$"""
                 {
-                  "{{propertyName}}": "sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV",
-                  "{{propertyName}}": "sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV",
-                  "literal": "sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV",
+                  "{{propertyName}}": "soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ",
+                  "{{propertyName}}": "soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ",
+                  "literal": "soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ",
                   "network_prefix": 753,
                   "error_correction": "M",
                   "modules": 192,
@@ -23467,7 +23467,7 @@ data: {"authority":"{{{ExplorerInstructionAuthorityAccountId}}}","created_at":"2
         return new JsonObject
         {
             ["canonical_id"] = ExplorerDirectoryAccountId,
-            ["literal"] = "sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV",
+            ["literal"] = "soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ",
             ["network_prefix"] = 753,
             ["error_correction"] = "M",
             ["modules"] = 192,
@@ -27182,18 +27182,16 @@ data: {"authority":"{{{ExplorerInstructionAuthorityAccountId}}}","created_at":"2
         var address = AccountAddress.Parse(
             accountId,
             AccountAddress.DefaultChainDiscriminant);
-        if (!string.Equals(address.Algorithm, "ed25519", StringComparison.Ordinal))
+        if (address.CurveIdentifier != CurveId.Ed25519)
         {
             throw new ArgumentException(
                 "The verifying-key transaction fixture requires an Ed25519 authority.",
                 nameof(accountId));
         }
 
-        var compactPublicKey = new byte[1 + address.PublicKey.Length];
-        address.PublicKey.CopyTo(compactPublicKey, 1);
-        return VkConcat(
-            VkUInt32(0),
-            VkCompactField(VkByteVector(compactPublicKey)));
+        // The authority field is the byte string of the 50 ID bytes: the u64 count, then the bytes.
+        var id = address.CanonicalBytes();
+        return VkConcat(VkUInt64(checked((ulong)id.Length)), id);
     }
 
     private static byte[] VkFields(params byte[][] fields) =>
@@ -27604,7 +27602,7 @@ data: {"authority":"{{{ExplorerInstructionAuthorityAccountId}}}","created_at":"2
               "opaque_id": "opaque-1",
               "receipt_hash": "receipt-1",
               "uaid": "uaid:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
-              "account_id": "sorauﾛ1NｱｻｸYSafﾇｷヰc5ﾇﾄVxﾏ9jLZヱﾋzsKqurﾊﾘ9ｸ3eｴAｶD54TDT",
+              "account_id": "soraQﾌcｴSYLｳaPﾊRﾑT1JｸJﾊCAFdﾖpヰCdHkﾋh7ovﾔ4HｼvDPqﾋNﾃｶﾅﾈｾﾚｶPiｴｻsGｻVJSYGK",
               "resolved_at_ms": 1710000000000,
               "expires_at_ms": 1710003600000,
               "backend": "bfv-programmed-v1",
@@ -27665,7 +27663,7 @@ data: {"authority":"{{{ExplorerInstructionAuthorityAccountId}}}","created_at":"2
         return $$"""
             {
               "policy_id": {{JsonSerializer.Serialize(policyId)}},
-              "account_id": "sorauﾛ1NｱｻｸYSafﾇｷヰc5ﾇﾄVxﾏ9jLZヱﾋzsKqurﾊﾘ9ｸ3eｴAｶD54TDT",
+              "account_id": "soraQﾌcｴSYLｳaPﾊRﾑT1JｸJﾊCAFdﾖpヰCdHkﾋh7ovﾔ4HｼvDPqﾋNﾃｶﾅﾈｾﾚｶPiｴｻsGｻVJSYGK",
               "opaque_id": "opaque-1",
               "receipt_hash": "receipt-1",
               "uaid": "uaid:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",

@@ -3744,3 +3744,118 @@ fn multisig_occurrence_contract_separates_identity_from_content() {
             .contains("Financial execution verification requires it")
     );
 }
+
+#[test]
+fn multisig_spec_response_documents_the_policy_and_ttl_the_data_model_writes() {
+    // `specs/account_id_commitment.md` section 7.3: `/v1/multisig/spec` answers
+    // `MultisigSpec { policy, transaction_ttl_ms }`, assembled from the controller record
+    // and the native state.
+    let document = canonical_document();
+    let schemas = component_schemas(&document);
+    let operation = openapi_operation(&document, "/v1/multisig/spec", "post");
+    assert_eq!(
+        operation_response_schema_ref(operation, "200", "/v1/multisig/spec"),
+        "#/components/schemas/MultisigSpecResponse"
+    );
+    assert_eq!(
+        property_ref(schemas, "MultisigSpecResponse", "spec"),
+        "#/components/schemas/MultisigSpecPayload"
+    );
+    assert_strict_object_schema(
+        schemas,
+        "MultisigSpecPayload",
+        &["policy", "transaction_ttl_ms"],
+        &[],
+    );
+    assert_eq!(
+        property_ref(schemas, "MultisigSpecPayload", "policy"),
+        "#/components/schemas/MultisigPolicy"
+    );
+    assert_strict_object_schema(
+        schemas,
+        "MultisigPolicy",
+        &["version", "threshold", "members"],
+        &[],
+    );
+    // Ruling R3 (open item 45): every stored policy is within the data model's byte cap, so
+    // the document states that cap and the route adds no bound of its own.
+    let cap = iroha_data_model::account::controller::MULTISIG_POLICY_MAX_ENCODED_BYTES_V1;
+    let policy_description = schemas
+        .get("MultisigPolicy")
+        .and_then(Value::as_object)
+        .and_then(|schema| schema.get("description"))
+        .and_then(Value::as_str)
+        .expect("MultisigPolicy description");
+    assert!(
+        policy_description.contains(&format!(
+            "canonical Norito encoding is at most {},{:03} bytes",
+            cap / 1_000,
+            cap % 1_000
+        )),
+        "{policy_description}"
+    );
+    let members = component_properties(schemas, "MultisigPolicy")
+        .get("members")
+        .and_then(Value::as_object)
+        .expect("MultisigPolicy.members schema");
+    assert_eq!(
+        members
+            .get("items")
+            .and_then(Value::as_object)
+            .and_then(|items| items.get("$ref"))
+            .and_then(Value::as_str),
+        Some("#/components/schemas/MultisigMember")
+    );
+    assert_strict_object_schema(schemas, "MultisigMember", &["public_key", "weight"], &[]);
+    assert_eq!(
+        property_ref(schemas, "MultisigMember", "public_key"),
+        "#/components/schemas/NativePublicKeyV1"
+    );
+
+    // The documented fields are exactly the ones the data model writes, at every level.
+    let keys = [0x31_u8, 0x32].map(|seed| {
+        iroha_crypto::KeyPair::from_seed(vec![seed; 32], iroha_crypto::Algorithm::Ed25519)
+    });
+    let policy = iroha_data_model::account::MultisigPolicy::new(
+        2,
+        keys.iter()
+            .map(|key| {
+                iroha_data_model::account::MultisigMember::new(key.public_key().clone(), 1)
+                    .expect("member")
+            })
+            .collect(),
+    )
+    .expect("policy");
+    let spec = iroha_executor_data_model::isi::multisig::MultisigSpec::new(
+        policy,
+        core::num::NonZeroU64::new(60_000).expect("ttl"),
+    );
+    let written = norito::json::to_value(&spec).expect("serialize multisig spec");
+    let field_names = |value: &Value| {
+        value
+            .as_object()
+            .expect("object")
+            .keys()
+            .cloned()
+            .collect::<BTreeSet<_>>()
+    };
+    let documented = |name: &str| {
+        component_properties(schemas, name)
+            .keys()
+            .cloned()
+            .collect::<BTreeSet<_>>()
+    };
+    assert_eq!(field_names(&written), documented("MultisigSpecPayload"));
+    let written_policy = written
+        .as_object()
+        .and_then(|spec| spec.get("policy"))
+        .expect("written policy");
+    assert_eq!(field_names(written_policy), documented("MultisigPolicy"));
+    let written_member = written_policy
+        .as_object()
+        .and_then(|policy| policy.get("members"))
+        .and_then(Value::as_array)
+        .and_then(|members| members.first())
+        .expect("written member");
+    assert_eq!(field_names(written_member), documented("MultisigMember"));
+}

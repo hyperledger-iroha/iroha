@@ -3,7 +3,7 @@
 use std::{collections::BTreeSet, time::Instant};
 
 use iroha::config::Config;
-use iroha_crypto::Algorithm;
+use iroha_crypto::{Algorithm, PublicKey};
 use iroha_data_model::{account::AccountId, asset::AssetDefinitionId};
 use iroha_model_base::peer::PeerId;
 use iroha_primitives::numeric::Quantity;
@@ -31,6 +31,9 @@ pub struct FaucetPolicy {
     pub torii_root: String,
     /// Independently trusted single-signatory faucet issuer.
     pub issuer: AccountId,
+    /// The issuer's key from the retained native faucet advertisement; validation binds it to
+    /// `issuer` (`specs/account_id_commitment.md` section 6.2).
+    pub issuer_public_key: PublicKey,
     /// Sole currency available for automatic fees and namespace rent.
     pub asset_definition_id: AssetDefinitionId,
     /// Exact positive allowance delivered by one faucet claim.
@@ -75,6 +78,7 @@ pub(super) fn validate(metadata: &NetworkMetadata) -> Result<()> {
     if let Some(faucet) = &metadata.faucet {
         iroha::client::AccountFaucetPolicyV1::try_new(
             faucet.issuer.clone(),
+            faucet.issuer_public_key.clone(),
             faucet.asset_definition_id.clone(),
             faucet.amount.clone(),
         )

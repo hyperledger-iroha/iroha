@@ -437,7 +437,9 @@ MODELS = {
     },
     "Sumeragi.LaneSafety": {
         "crates/iroha_core/src/sumeragi/lanes/merge.rs": (
-            "fn load(", "fn expand_from_view<", "impl MergeWorkIdentity {", "impl MergeIdentityIndex {",
+            "fn load(", "fn expand_from_view<", "fn own_input_covered(",
+            "impl<'policy> Admissibility<'policy> {", "impl MergeWorkIdentity {",
+            "impl MergeIdentityIndex {", "impl Expansion<'_> {",
         ),
         "crates/iroha_core/src/sumeragi/lanes/step.rs": ("fn apply_merges(",),
         "crates/iroha_data_model/src/sumeragi_lanes.rs": ("fn is_stale(",),

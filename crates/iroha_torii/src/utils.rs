@@ -1914,6 +1914,8 @@ pub mod extractors {
             _ => false,
         }
     }
+    /// Request limits belong to the admitted body, even while the ingress scope is live.
+    /// Keep the body limit response (413) separate from query capacity (429 or 503).
     fn json_decode_resource_rejection(error: &json::Error) -> Option<Response> {
         if is_json_decode_allocation_failure(error) {
             Some(decode_allocation_unavailable())
@@ -2063,8 +2065,20 @@ pub mod extractors {
             json::from_slice::<SignedQueryJson>(body.as_ref())
         })
         .map_err(|error| {
-            json_decode_resource_rejection(&error)
-                .unwrap_or_else(|| signed_query_json_rejection(false))
+            use iroha_core::execution_attempt::{ExecutionAttemptError, json_decode_attempt_error};
+
+            // The admitted body scope has closed. A live caller budget or a failed
+            // allocation can still recover. A limit owned by this body cannot.
+            match json_decode_attempt_error(error, std::convert::identity) {
+                ExecutionAttemptError::Deferred(_) => typed_request_rejection(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "request_decode_unavailable",
+                    "The signed query could not be decoded with the available resources.",
+                ),
+                ExecutionAttemptError::Rejected(error) => {
+                    signed_query_json_rejection(error.is_decode_resource_limit())
+                }
+            }
         })?;
         decoded.try_into().map_err(
             |error: iroha_data_model::query::SignedQueryValidationError| {
@@ -2224,16 +2238,38 @@ pub mod extractors {
         if let Some(decoded) = crate::decode_current_app_routed_read_json::<T>(body) {
             return decoded;
         }
-        norito::json::from_slice::<T>(body.as_ref()).map_err(|e| {
-            if let Some(response) = json_decode_resource_rejection(&e) {
-                return response;
-            }
-            typed_request_rejection(
-                StatusCode::BAD_REQUEST,
-                "request_json_invalid",
-                format!("Invalid JSON body: {e}"),
+        norito::json::from_slice::<T>(body.as_ref()).map_err(|error| {
+            json_body_decode_rejection(
+                error,
+                iroha_crypto::UnsupportedImplementation::from_public_key_decode_error,
             )
         })
+    }
+    /// A JSON request such as a DA ingest can contain a key this build cannot
+    /// parse. Only a known absent implementation makes that a local refusal.
+    fn json_body_decode_rejection(
+        error: json::Error,
+        key_parser_unavailable: impl FnOnce(
+            &norito::Error,
+        ) -> Option<iroha_crypto::UnsupportedImplementation>,
+    ) -> Response {
+        if let Some(response) = json_decode_resource_rejection(&error) {
+            return response;
+        }
+        if let json::Error::UnsupportedFeature(name) = &error
+            && let Some(original) = key_parser_unavailable(&norito::Error::UnsupportedFeature(name))
+        {
+            return typed_request_rejection(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "request_crypto_implementation_unavailable",
+                format!("This node cannot decode the request: {original}."),
+            );
+        }
+        typed_request_rejection(
+            StatusCode::BAD_REQUEST,
+            "request_json_invalid",
+            format!("Invalid JSON body: {error}"),
+        )
     }
     fn payload_kind_label<T: 'static>() -> &'static str {
         if TypeId::of::<T>() == TypeId::of::<SignedTransaction>() {
@@ -2287,6 +2323,7 @@ pub mod extractors {
             Error::UnsupportedMinorVersion { .. } => "unsupported_minor_version",
             Error::UnsupportedCompression { .. } => "unsupported_compression",
             Error::LengthMismatch => "length_mismatch",
+            Error::ConfiguredArchiveLimit(_) => "configured_archive_limit",
             Error::ArchiveLengthExceeded { .. } => "archive_length_exceeded",
             Error::ChecksumMismatch => "checksum_mismatch",
             Error::SchemaMismatch => "schema_mismatch",
@@ -2647,6 +2684,41 @@ pub mod extractors {
         )]
 
         struct Dummy(u32);
+        #[tokio::test]
+        async fn da_ingest_json_requires_a_key_parser_and_refuses_bad_bytes() {
+            use iroha_crypto::{Algorithm, CryptoOperation, UnsupportedImplementation};
+            use iroha_data_model::da::ingest::DaIngestRequest;
+            let missing = UnsupportedImplementation {
+                algorithm: Algorithm::Gost3410_2012_256ParamSetA,
+                operation: CryptoOperation::ParsePublicKey,
+            };
+            let name = missing.algorithm.as_static_str();
+            let unavailable = json_body_decode_rejection(
+                json::Error::UnsupportedFeature(name),
+                |original| {
+                    assert!(
+                        matches!(original, norito::Error::UnsupportedFeature(actual) if *actual == name)
+                    );
+                    Some(missing)
+                },
+            );
+            assert_eq!(unavailable.status(), StatusCode::SERVICE_UNAVAILABLE);
+            let unsupported = json_body_decode_rejection(
+                json::Error::UnsupportedFeature("layout flag"),
+                UnsupportedImplementation::from_public_key_decode_error,
+            );
+            assert_eq!(unsupported.status(), StatusCode::BAD_REQUEST);
+            let request = Request::builder()
+                .header(CONTENT_TYPE, "application/json")
+                .body(Body::from("{"))
+                .unwrap();
+            let rejection = JsonOnly::<DaIngestRequest>::from_request(request, &())
+                .await
+                .err()
+                .expect("malformed DA JSON must be refused");
+            assert_eq!(rejection.status(), StatusCode::BAD_REQUEST);
+        }
+
         #[test]
         fn bounded_decode_resource_failures_are_terminal_payload_limits() {
             #[derive(Debug, norito::Encode, norito::Decode)]
@@ -2704,6 +2776,51 @@ pub mod extractors {
             let envelope: iroha_torii_shared::ErrorEnvelope =
                 norito::decode_from_bytes(&body).expect("decode fixed Norito rejection envelope");
             assert_eq!(envelope.code(), "invalid_query_payload");
+        }
+        #[test]
+        fn signed_query_json_distinguishes_request_and_local_budgets() {
+            use iroha_data_model::{
+                account::AccountId,
+                query::{QueryRequest, SingularQueryBox, runtime::prelude::FindAbiVersion},
+            };
+            let key =
+                iroha_crypto::KeyPair::try_random_with_algorithm(iroha_crypto::Algorithm::Ed25519)
+                    .unwrap();
+            let query = QueryRequest::Singular(SingularQueryBox::FindAbiVersion(FindAbiVersion))
+                .with_authority(
+                    crate::signed_query_test_network_id(),
+                    AccountId::new(key.public_key().clone()),
+                    123,
+                    std::num::NonZeroU64::new(60_000).unwrap(),
+                    [0x18; 32],
+                )
+                .sign(&key);
+            let wire = SignedQueryJson::from(&query);
+            let body = Bytes::from(json::to_json(&wire).unwrap());
+            let limits = |allocation| {
+                norito::DecodeLimits::new(
+                    4096,
+                    body.len(),
+                    4096,
+                    allocation,
+                    norito::core::MAX_VALUE_NESTING_DEPTH,
+                )
+            };
+            let read = |allocation| {
+                decode_signed_query_json_with_limits(&body, Some((body.len(), limits(allocation))))
+                    .map(|decoded| SignedQueryJson::from(&decoded))
+            };
+            let generous = 1 << 20;
+            let local = norito::with_decode_limits_scope(limits(0), || {
+                norito::core::classify_decode_attempt(|| Ok(read(generous))).unwrap()
+            });
+            assert_eq!(local.unwrap_err().status(), StatusCode::SERVICE_UNAVAILABLE);
+            let tied = norito::with_decode_limits_scope(limits(0), || {
+                norito::core::classify_decode_attempt(|| Ok(read(0))).unwrap()
+            });
+            assert_eq!(tied.unwrap_err().status(), StatusCode::PAYLOAD_TOO_LARGE);
+            assert_eq!(read(0).unwrap_err().status(), StatusCode::PAYLOAD_TOO_LARGE);
+            assert_eq!(read(generous).unwrap(), wire);
         }
         #[test]
         fn signed_query_json_raw_limit_accepts_exact_and_rejects_one_extra_byte() {

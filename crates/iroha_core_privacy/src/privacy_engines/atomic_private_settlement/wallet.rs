@@ -1471,6 +1471,7 @@ pub(super) mod tests {
             10,
             100,
             AccountId::new(sponsor.public_key().clone()),
+            None,
             FeePaymentIntent::authority(Vec::new(), None),
             hash(0x26),
             0,
@@ -1662,6 +1663,7 @@ pub(super) mod tests {
                 SignatureOf::try_new(payer.private_key(), &payer_body)
                     .expect("payer authorization signature"),
             )],
+            None,
         );
 
         let plaintext_commitment = plaintext.commitment().expect("audit plaintext commitment");
@@ -2040,9 +2042,15 @@ pub(super) mod tests {
             (&fixture.plaintext.sponsor, &fixture.accounts.sponsor),
         ] {
             assert_eq!(key.public_key().algorithm(), Algorithm::MlDsa);
-            assert_eq!(account.try_signatory(), Some(key.public_key()));
+            assert_eq!(
+                account.bind_signer_key(key.public_key()),
+                Ok(key.public_key())
+            );
         }
-        assert_eq!(fixture.sidecar.manifest.sponsor, fixture.plaintext.sponsor);
+        assert_eq!(
+            fixture.sidecar.manifest.sponsor(),
+            &fixture.plaintext.sponsor
+        );
         let FundedWalletCase {
             mut manifest,
             statement,

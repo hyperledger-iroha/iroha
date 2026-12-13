@@ -200,7 +200,7 @@ fn measure_snapshot(
     let mut pipeline = view.pipeline().clone();
     pipeline.workers = 8;
     let parallelism = crate::state::PipelineParallelism::new(&pipeline);
-    let snapshot = StaticValidationData {
+    let mut snapshot = StaticValidationData {
         expected_block_height: 2,
         max_clock_drift: params.sumeragi().max_clock_drift(),
         tx_params: params.transaction(),
@@ -208,6 +208,7 @@ fn measure_snapshot(
         pipeline_parallelism: parallelism,
         pipeline_cfg: pipeline,
         aggregate_lane: LaneId::SINGLE,
+        inputs_checked: ValidBlock::inputs_checked_for_test(&block),
     };
     let workers = snapshot.pipeline_parallelism.pool();
     assert!(workers.is_some());
@@ -233,7 +234,13 @@ fn measure_snapshot(
                 }
                 Vec::new()
             } else {
-                ValidBlock::validate_execution_context_alignment(&block, context, pool).unwrap()
+                ValidBlock::validate_execution_context_alignment(
+                    &block,
+                    context,
+                    pool,
+                    &snapshot.inputs_checked,
+                )
+                .unwrap()
             }
         });
         let prepared = sample(round, shape, mode, "metadata", || {
@@ -244,6 +251,7 @@ fn measure_snapshot(
                         .then(|| crate::tx::Ed25519EvidenceContext::new(state, policy)),
                     pool,
                     identities,
+                    &snapshot.inputs_checked,
                 )
             };
             if mode == Mode::Baseline {
@@ -269,6 +277,7 @@ fn measure_snapshot(
             std::thread::scope(|scope| {
                 scope
                     .spawn(|| {
+                        let mut verdicts = vec![None; prepared.len()];
                         ValidBlock::verify_ed25519_groups(
                             &signed,
                             &prepared,
@@ -281,17 +290,27 @@ fn measure_snapshot(
                                 admission_policy: Some(policy),
                                 now: block.header().creation_time(),
                             },
-                            &mut vec![None; prepared.len()],
-                        )
+                            &mut verdicts,
+                        );
+                        verdicts
                     })
                     .join()
                     .unwrap()
             })
         });
-        assert!(checked.iter().all(|checked| *checked));
+        assert!(
+            checked
+                .iter()
+                .all(|verdict| matches!(verdict, Some(crate::tx::SignatureCheck::Verified(_))))
+        );
         let (committed, carriers) = sample(round, shape, mode, "replay", || {
             let transactions = state.transactions.view();
-            ValidBlock::committed_transaction_heights(&block, &prepared, &transactions)
+            ValidBlock::committed_transaction_heights(
+                &block,
+                &prepared,
+                &transactions,
+                &snapshot.inputs_checked,
+            )
         });
         if mode == Mode::Baseline {
             return;
@@ -305,7 +324,7 @@ fn measure_snapshot(
                 &block,
                 state.network_id_ref(),
                 authority,
-                &snapshot,
+                &mut snapshot,
                 &committed,
                 &carriers,
                 &prepared,

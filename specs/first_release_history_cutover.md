@@ -232,7 +232,7 @@ golden, its engine (which fixes where the hash sits in the program header: bytes
 17..49 for the baseline, 16..48 for C10) and every carrier. C10's own ABI V1
 surface (`iroha.ivm.c10.v1`, the host profile of the release addition
 `iroha.runtime.ivm_c10.v1`) is declared with
-`bdd5188fba28f664a4c672746934450ef1aa4a2e53fe3f3a5433ea0ff73dd849`, its golden in
+`53704f53d8ca5eef21077f3f678b89dcd3d248a7ad25eb5e33514743dcd72ca5`, its golden in
 `crates/ivm_abi/tests/runtime_upgrade_abi_fixture.rs`; its carriers are the five
 Kotodama emission captures (`fixtures/kotodama/*/native_v1.tsv`, whose tests
 select the C10 target) and the `predecoder` rows of the artifact map. Every row
@@ -250,9 +250,14 @@ the compact CS1 callable schema, declared permissions, authenticated native
 events, typed contract-call records, generation-bound aliases, and the asset
 UID, linked-FI and controller-bound escrow operations. The C10 48-byte header
 and encodings are refused under ABI V1. The baseline hash is
-`7531b45dd9d79aabc3a0f64ab30a053af847dfe248078cff839ab2e14e3261a7`, matching the
+`9efc1799b241b87b11ae2a8670a13ae62ae56fefb47efdb3dd51c1c553963623`, matching the
 [ABI header contract](ivm_header.md), the shared golden, the inventory and the
-live baseline selection.
+live baseline selection. It moved from
+`7531b45dd9d79aabc3a0f64ab30a053af847dfe248078cff839ab2e14e3261a7` at series
+step 5 of the account-ID commitment cutover
+([`account_id_commitment.md`](account_id_commitment.md) sections 6.6 and 9.4),
+when `ACCOUNT_RECOVERY_PROPOSE` began taking its replacement controller as
+`r11=&NoritoBytes(AccountController)`.
 
 The baseline operation-tagged `0xA0` bridge accepts `1=SubmitBallot` and
 `2=SubmitPrivacyZkX509CertificateV1`. Tag 2 consumes original signed attachment
@@ -435,12 +440,16 @@ Two networks take the cutover. Taira takes a fresh genesis and enters the
 live-upgrade foundation by genesis, the one exception to its no-reset rule
 (`live_runtime_upgrades.md` §13, `account_id_commitment.md` section 9.2). Its
 current history, adoption record and checkpoint become an obsolete history kept
-as evidence, never as input. Minamoto, which has not adopted the foundation,
-adopts it and this layout together at one governed checkpoint (section 9.3 of
-that spec). Its one-time adoption import re-keys its State, and its blocks up
-to the checkpoint stay predecessor history, verified only with the archived
-release. Contracts are recompiled and redeployed on both networks. No claim is
-made that a previous history replays in the new binary. The inventory records
+as evidence, never as input.
+
+Minamoto adopts the foundation and this layout together at one governed
+checkpoint without resetting its chain (`account_id_commitment.md` section
+9.3). Its one-time import preserves XOR balances, access to those balances
+and SORA 2 claim rights. Authenticate and reconcile every scoped holding
+and the total exactly. Check derived custody, verified burns and current
+payment exclusions. Only the archived release verifies predecessor history
+through the checkpoint. Redeploy any contracts needed for access under the
+new ABI. Delete the import after adoption. The inventory records
 this declaration under `declared_cutovers`, which the guard does not check.
 This declaration changes no live network.
 

@@ -1591,6 +1591,7 @@ pub(crate) mod query_errors_handling {
     fn execute_signed_query_raw_sets_accept_header() {
         let (account_id, key_pair) = gen_account_in("wonderland");
         let client = Client {
+            account_multisig_policy: None,
             account_chain_discriminant: iroha_torii_shared::MINAMOTO_CHAIN_DISCRIMINANT,
             chain: ChainId::from("00000000-0000-0000-0000-000000000000"),
             network_id: crate::client::test_network_id(),
@@ -1660,6 +1661,7 @@ pub(crate) mod query_errors_handling {
     fn execute_signed_query_raw_rejects_incompatible_data_model_version_before_query_request() {
         let (account_id, key_pair) = gen_account_in("wonderland");
         let client = Client {
+            account_multisig_policy: None,
             account_chain_discriminant: iroha_torii_shared::MINAMOTO_CHAIN_DISCRIMINANT,
             chain: ChainId::from("00000000-0000-0000-0000-000000000000"),
             network_id: crate::client::test_network_id(),
@@ -1737,6 +1739,7 @@ pub(crate) mod query_errors_handling {
         ] {
             let (account_id, key_pair) = gen_account_in("wonderland");
             let client = Client {
+                account_multisig_policy: None,
                 account_chain_discriminant: iroha_torii_shared::MINAMOTO_CHAIN_DISCRIMINANT,
                 chain: ChainId::from("00000000-0000-0000-0000-000000000000"),
                 network_id: crate::client::test_network_id(),
@@ -1807,6 +1810,7 @@ pub(crate) mod query_errors_handling {
     fn compatible_client_with_conflicting_wire_headers() -> Client {
         let (account_id, key_pair) = gen_account_in("wonderland");
         Client {
+            account_multisig_policy: None,
             account_chain_discriminant: iroha_torii_shared::MINAMOTO_CHAIN_DISCRIMINANT,
             chain: ChainId::from("00000000-0000-0000-0000-000000000000"),
             network_id: crate::client::test_network_id(),

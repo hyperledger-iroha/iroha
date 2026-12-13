@@ -91,13 +91,22 @@ fn native_decode_code(error: &NativeFinalityDecodeError) -> WorkflowErrorCode {
 fn finality_read_code(error: &FinalityReadError) -> WorkflowErrorCode {
     match error {
         FinalityReadError::Invalid(_)
-        | FinalityReadError::Genesis(GenesisReadError::Invalid(_)) => {
-            WorkflowErrorCode::ProofInvalid
-        }
+        | FinalityReadError::Genesis(
+            GenesisReadError::Invalid(_)
+            | GenesisReadError::MessageUnencoded(
+                iroha_data_model::transaction::signed::EncodeRefusal::NoCanonicalEncoding,
+            ),
+        ) => WorkflowErrorCode::ProofInvalid,
         FinalityReadError::DecodeResource(error) => decode_code(error),
-        FinalityReadError::ScratchLimit(_) | FinalityReadError::Allocator(_) => {
-            WorkflowErrorCode::LocalResourceUnavailable
-        }
+        // A genesis witness this build cannot parse or verify, or a signed genesis
+        // message this node could not encode, is not proof rejection: a node with
+        // that implementation and memory reads the same bytes.
+        FinalityReadError::ScratchLimit(_)
+        | FinalityReadError::Allocator(_)
+        | FinalityReadError::Genesis(
+            GenesisReadError::CryptoImplementationUnavailable(_)
+            | GenesisReadError::MessageUnencoded(_),
+        ) => WorkflowErrorCode::LocalResourceUnavailable,
         FinalityReadError::Genesis(GenesisReadError::Json(error)) => {
             if error.is_decode_resource_limit() {
                 // JSON currently preserves its bound, but not classified original scope.
@@ -582,6 +591,52 @@ mod tests {
             assert_eq!(
                 error.workflow_code(),
                 WorkflowErrorCode::LocalResourceUnavailable
+            );
+        }
+    }
+
+    #[test]
+    fn a_missing_genesis_crypto_implementation_stays_local_through_direct_and_provider_errors() {
+        for provider in [false, true] {
+            let original =
+                FinalityReadError::Genesis(GenesisReadError::CryptoImplementationUnavailable(
+                    iroha_crypto::UnsupportedImplementation {
+                        algorithm: iroha_crypto::Algorithm::MlDsa,
+                        operation: iroha_crypto::CryptoOperation::VerifySignature,
+                    },
+                ));
+            let error = if provider {
+                OneCallPrivateSettlementError::Provider(eyre::Report::new(original))
+            } else {
+                OneCallPrivateSettlementError::FinalityRead(original)
+            };
+            assert_eq!(
+                error.workflow_code(),
+                WorkflowErrorCode::LocalResourceUnavailable,
+                "a build without the verifier defers; it does not reject the proof"
+            );
+        }
+    }
+
+    #[test]
+    fn a_genesis_message_this_node_cannot_encode_stays_local() {
+        let completed = OneCallPrivateSettlementError::FinalityRead(FinalityReadError::Genesis(
+            GenesisReadError::MessageUnencoded(
+                iroha_data_model::transaction::signed::EncodeRefusal::NoCanonicalEncoding,
+            ),
+        ));
+        assert_eq!(completed.workflow_code(), WorkflowErrorCode::ProofInvalid);
+        for refusal in [
+            iroha_data_model::transaction::signed::EncodeRefusal::Allocation,
+            iroha_data_model::transaction::signed::EncodeRefusal::EncodeWork,
+        ] {
+            let error = OneCallPrivateSettlementError::FinalityRead(FinalityReadError::Genesis(
+                GenesisReadError::MessageUnencoded(refusal),
+            ));
+            assert_eq!(
+                error.workflow_code(),
+                WorkflowErrorCode::LocalResourceUnavailable,
+                "a node that could not encode the signed genesis defers; it does not reject the proof"
             );
         }
     }

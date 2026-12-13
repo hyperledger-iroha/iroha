@@ -11,8 +11,8 @@ final class NexusAppClientTests: XCTestCase {
     )
     private static let publicKey = signingKey.publicKey.rawRepresentation
     private static let placeholderSignature = Data(repeating: 7, count: 64)
-    private static let accountID = "sorauﾛ1PｸCｶrﾑhyﾜｴﾄhｳﾔSqP2GFGﾗヱﾐｹﾇﾏzﾍｵﾐMﾇﾖﾄksJヱRRJXVB"
-    private static let destinationAccountID = "sorauﾛ1Prﾇuﾉﾉ4ﾒdﾛﾑｲﾄn5tﾆﾒrsR9ﾋ2Gｷ7gWeFzyﾁﾋﾁAHﾌTJQQ4L"
+    private static let accountID = "soraQｺ6cﾌn8ﾋjagKｼヱﾄｸEﾒﾍCaｳ4ﾕiX9dﾆhiﾗcﾏn4CxKcnP7ﾋ8ﾚｻ9ｵtｿﾅｸYﾏtK1ｼEDA664"
+    private static let destinationAccountID = "soraQｹｷMﾏﾁhｼｲnvｵﾐ8QhZeﾆｵ9ﾖuﾅYsNﾀﾙﾋP2TdScﾚqｽｻbｻｳﾂMpyvJｶﾉqﾃxyｷｺi45PLNQ5"
 
     func testApprovalPreservesMlDsaControllerAndKey() async throws {
         let pair = try MlDsaKeypair.generate(suite: .mlDsa65)
@@ -718,6 +718,73 @@ final class NexusAppClientTests: XCTestCase {
                                                                   signature: signature)
         }
         XCTAssertEqual(committedStatusError.code, "status_wait_non_applied")
+    }
+
+    func testSwiftTransferPayloadMatchesRustAssetFrames() throws {
+        // The fixture keys name the two tools/kotlin-fixture-gen commands.
+        let rows = try Self.loadNexusFixture("nexus_transfer_asset_v1.json")
+        let codec = SwiftNexusTransactionCodec()
+        let config = NexusAppConfig(networkId: TestNetworkIds.canonical, accountChainDiscriminant: 369)
+        for name in ["transfer-asset", "transfer-asset-scoped"] {
+            let row = try XCTUnwrap(rows[name] as? [String: String])
+            let source = try XCTUnwrap(row["source_asset_id"])
+            let asset = try XCTUnwrap(CanonicalNorito.parsePublicAssetIdLiteral(source))
+            let scope = name == "transfer-asset" ? "global" : "dataspace:42"
+            let request = ToriiAssetTransferRequest(
+                authority: asset.accountId, assetDefinitionId: asset.assetDefinitionId, assetBalanceScope: scope,
+                amount: try XCTUnwrap(row["quantity"]),
+                destination: try XCTUnwrap(row["destination_account_id"]),
+                feePayment: .authority(chargeLimits: [], gasLimit: nil),
+                creationTimeMs: 1_700_000_000_000, transactionTtlMs: 30_000
+            )
+            let input = NexusTransferInput(
+                sourceAssetID: source, quantity: request.amount, destinationAccountID: request.destination,
+                feePayment: request.feePayment, creationTimeMs: request.creationTimeMs, ttlMs: request.transactionTtlMs
+            )
+            // The full payload always uses the Swift encoder, even with the native bridge loaded.
+            let payload = try codec.buildTransferPayload(input: input, config: config, authority: request.authority)
+            let draft = try ToriiCanonicalTransactionDraft.decode(
+                transactionPayloadB64: payload.base64EncodedString(),
+                signingMessageB64: IrohaHash.hash(payload).base64EncodedString(),
+                context: name
+            )
+            try ToriiAssetTransferDraft.validateTransactionPayloadBindings(
+                draft.payload, request: request, expectedNetworkId: config.networkId
+            )
+            var executable = CanonicalNoritoReader(data: draft.payload.executable)
+            XCTAssertEqual(try executable.readUInt32LE(), 0)
+            var instructions = CanonicalNoritoReader(data: try executable.readCompactField())
+            XCTAssertEqual(try instructions.readUInt64LE(), 1)
+            var instruction = CanonicalNoritoReader(data: try instructions.readCompactField())
+            XCTAssertEqual(try instruction.readCompactField(), CompactNorito.encodeString("iroha.transfer"))
+            let frame = try NoritoLayoutCodec.decodeBytesVec(instruction.readCompactField(), layout: .compact)
+            XCTAssertEqual(frame, try Self.hexData(XCTUnwrap(row["transfer_box_hex"])), name)
+            try instruction.requireFinished()
+            try instructions.requireFinished()
+            try executable.requireFinished()
+        }
+    }
+
+    func testCompactAssetScopeRequiresExactDataSpaceIdRecord() throws {
+        XCTAssertEqual(CompactNorito.encodeAssetBalanceScope(nil), Data([0, 0, 0, 0]))
+        XCTAssertNil(try CompactNorito.decodeAssetBalanceScope(Data([0, 0, 0, 0])))
+        for id in [UInt64(0), 42, UInt64(1) << 63, UInt64.max] {
+            let expected = Data([1, 0, 0, 0, 9, 8]) + CompactNorito.encodeUInt64(id)
+            XCTAssertEqual(CompactNorito.encodeAssetBalanceScope(id), expected)
+            XCTAssertEqual(try CompactNorito.decodeAssetBalanceScope(expected), id)
+        }
+        let number = CompactNorito.encodeUInt64(42)
+        let malformed: [Data] = [
+            Data([0, 0, 0, 0, 0]), Data([2, 0, 0, 0]),
+            Data([1, 0, 0, 0, 8]) + number,
+            Data([1, 0, 0, 0, 8, 7]) + Data(number.dropLast()),
+            Data([1, 0, 0, 0, 10, 9]) + number + Data([0]),
+            Data([1, 0, 0, 0, 10, 8]) + number + Data([0]),
+            Data([1, 0, 0, 0, 9, 8]) + number + Data([0]),
+        ]
+        for invalid in malformed {
+            XCTAssertThrowsError(try CompactNorito.decodeAssetBalanceScope(invalid))
+        }
     }
 
     func testSwiftTransferCodecRejectsNoncanonicalQuantitiesBeforeEncoding() throws {

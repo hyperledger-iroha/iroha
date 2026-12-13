@@ -133,6 +133,16 @@ pub mod account {
                 /// Domainless account identifier to resolve.
                 pub id: crate::account::AccountId,
             }
+            /// [`FindAccountController`] Iroha Query finds the controller record of an
+            /// account: its key or multisig policy, recorded at registration or at its
+            /// first signature (`specs/account_id_commitment.md` section 7.1).
+            #[derive(Display)]
+            #[display("Find controller of account `{id}`")]
+            #[norito_schema(name = "iroha_data_model::query::account::model::FindAccountController")]
+            pub struct FindAccountController {
+                /// Domainless account identifier whose controller record should be loaded.
+                pub id: crate::account::AccountId,
+            }
             /// [`FindAccountByAlias`] Iroha Query finds an `Account` by its stable alias.
             #[derive(Display)]
             #[display("Find account by alias `{alias:?}`")]
@@ -209,6 +219,12 @@ pub mod account {
             &self.id
         }
     }
+    impl FindAccountController {
+        /// Return the account identifier whose controller record is queried.
+        pub fn account_id(&self) -> &crate::account::AccountId {
+            &self.id
+        }
+    }
     impl FindAccountByAlias {
         /// Return the queried stable alias.
         pub fn alias(&self) -> &crate::account::AccountAlias {
@@ -244,9 +260,9 @@ pub mod account {
     pub mod prelude {
         //! The prelude re-exports most commonly used traits, structs and macros from this crate.
         pub use super::{
-            AccountAliasBindingRecord, FindAccountByAlias, FindAccountById, FindAccountIds,
-            FindAccountRecoveryPolicyByAlias, FindAccountRecoveryRequestByAlias, FindAccounts,
-            FindAccountsWithAsset, FindAliasesByAccountId,
+            AccountAliasBindingRecord, FindAccountByAlias, FindAccountById, FindAccountController,
+            FindAccountIds, FindAccountRecoveryPolicyByAlias, FindAccountRecoveryRequestByAlias,
+            FindAccounts, FindAccountsWithAsset, FindAliasesByAccountId,
         };
     }
 

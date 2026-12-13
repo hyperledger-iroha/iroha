@@ -114,6 +114,10 @@ pub struct FaucetPrepare {
     /// Independently trusted faucet issuer from the deployment operator.
     #[arg(long)]
     issuer: String,
+    /// The faucet issuer's exact canonical public key, from the same operator; it must bind
+    /// `--issuer` before anything is prepared.
+    #[arg(long)]
+    issuer_public_key: String,
     /// Exact canonical asset definition issued by the faucet.
     #[arg(long)]
     asset_definition: String,
@@ -174,17 +178,23 @@ impl Run for AccountCommand {
                 )
             }
             Self::Faucet(FaucetCommand::Prepare(args)) => {
+                let issuer_public_key: iroha_crypto::PublicKey = args
+                    .issuer_public_key
+                    .parse()
+                    .wrap_err("faucet issuer public key is invalid")?;
                 let asset_definition: AssetDefinitionId = args.asset_definition.parse()?;
                 let amount: Quantity = args.amount.parse()?;
-                if asset_definition.to_string() != args.asset_definition
+                if issuer_public_key.to_string() != args.issuer_public_key
+                    || asset_definition.to_string() != args.asset_definition
                     || amount.to_string() != args.amount
                 {
                     eyre::bail!(
-                        "faucet asset definition and amount must use exact canonical spellings"
+                        "faucet issuer key, asset definition and amount must use exact canonical spellings"
                     );
                 }
                 let request = FaucetRequest {
                     issuer: canonical_issuer(&args.issuer)?,
+                    issuer_public_key,
                     asset_definition,
                     amount,
                     fee_payment: context.transaction_fee_payment()?,

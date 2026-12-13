@@ -1194,6 +1194,7 @@ pub(crate) fn ensure_asset_definition_not_retained_by_monetary_policy(
 pub(crate) fn precheck_register_account(
     state_transaction: &StateTransaction<'_, '_>,
     account: &Account,
+    controller: Option<&AccountController>,
 ) -> Result<(), Error> {
     if let Some(reserved_key) = [
         ASSET_TRANSFER_CONTROL_METADATA_KEY,
@@ -1210,22 +1211,9 @@ pub(crate) fn precheck_register_account(
                 .into(),
             ));
     }
-    // TODO(account-id cutover): check the controller `NewAccount` carries, in the same change
-    // that makes the controller lookup read `world.account_controllers`: the account is being
-    // registered, so it has no record, and `ensure_account_controller_policy` would refuse
-    // every multisig registration with "account controller is not recorded".
-    ensure_account_controller_policy(
-        &state_transaction.world,
-        account.id(),
-        state_transaction
-            .crypto_admission_policy()
-            .map_err(|message| {
-                iroha_data_model::isi::error::InstructionExecutionError::InvariantViolation(
-                    message.into(),
-                )
-            })?,
-    )?;
     let account_id = account.id();
+    // A registered destination keeps the duplicate refusal, whatever controller is supplied
+    // (`specs/account_id_commitment.md` section 7.3).
     if state_transaction.world.account(account_id).is_ok() {
         return Err(RepetitionError {
             instruction: InstructionType::Register,
@@ -1233,6 +1221,7 @@ pub(crate) fn precheck_register_account(
         }
         .into());
     }
+    ensure_registration_controller(state_transaction, account_id, controller)?;
     crate::retail_fee::ensure_not_rekeyed(&state_transaction.world, account_id)?;
     crate::smartcontracts::isi::kaigi::ensure_account_id_is_not_retired_rekey_predecessor(
         state_transaction,
@@ -1277,8 +1266,54 @@ impl Execute for Register<Account> {
         authority: &AccountId,
         state_transaction: &mut StateTransaction<'_, '_>,
     ) -> Result<(), Error> {
-        let account: Account = self.object().clone().build(authority);
-        precheck_register_account(state_transaction, &account)?;
+        register_account(
+            &self,
+            authority,
+            state_transaction,
+            RegistrationRecordGas::Instruction,
+        )
+    }
+}
+/// Who pays for a registration (`specs/account_id_commitment.md` section 7.1, open item
+/// 21): the controller record it writes and, for a multisig account, the limits of implicit
+/// creation (`apply_multisig_registration_limits`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RegistrationRecordGas {
+    /// `Register<Account>`: instruction gas, priced from the `NewAccount` payload.
+    Instruction,
+    /// `MultisigRegister`, whose write depends on State: a transaction-level charge,
+    /// reserved after every other registration check and before the record is inserted.
+    Reserved,
+    /// The SCCP refund of an absent multisig sender, re-registered from its kept record
+    /// (`specs/sccp.md` section 4.16, `sccp::recipients::ensure_refund_sender_registered`).
+    /// The identical record exists, so nothing is written or charged, and the SCCP rule, not
+    /// a user, authorizes the registration, so it pays no implicit-creation fee and counts
+    /// toward no creation quota. Every other check is the same.
+    SccpRefund,
+}
+/// Execute `register` for `authority`; `record_gas` says who pays its controller record.
+pub(crate) fn register_account(
+    register: &Register<Account>,
+    authority: &AccountId,
+    state_transaction: &mut StateTransaction<'_, '_>,
+    record_gas: RegistrationRecordGas,
+) -> Result<(), Error> {
+    {
+        // The account row stores no controller: the one the registration reveals is
+        // written to the controller record (write 2 of `specs/account_id_commitment.md`
+        // section 7.1).
+        let controller = register.object().controller().cloned();
+        let account: Account = register.object().clone().build(authority);
+        precheck_register_account(state_transaction, &account, controller.as_ref())?;
+        if account.id().class() == iroha_data_model::account::AccountClass::Multisig
+            && record_gas != RegistrationRecordGas::SccpRefund
+        {
+            crate::smartcontracts::isi::account_admission::apply_multisig_registration_limits(
+                authority,
+                account.id(),
+                state_transaction,
+            )?;
+        }
         crate::smartcontracts::limits::enforce_metadata_value_sizes(
             state_transaction,
             account.metadata(),
@@ -1403,6 +1438,24 @@ impl Execute for Register<Account> {
             return Err(InstructionExecutionError::InvariantViolation(
                 "Account label already registered".to_owned().into(),
             ));
+        }
+        if let Some(controller) = controller.as_ref() {
+            // Records persist, so only a missing record is written and charged.
+            if record_gas == RegistrationRecordGas::Reserved
+                && state_transaction
+                    .world
+                    .account_controller(&account_id)
+                    .is_none()
+            {
+                state_transaction
+                    .reserve_controller_record_gas(crate::gas::account_controller_record_gas(
+                        controller,
+                    ))
+                    .map_err(crate::smartcontracts::isi::multisig::map_validation_fail)?;
+            }
+            state_transaction
+                .world
+                .record_account_controller(&account_id, controller)?;
         }
         let created = AccountEvent::Created(AccountCreated::new(account));
         crate::retail_fee::reopen_account(state_transaction, &account_id)?;
@@ -3198,40 +3251,108 @@ pub(crate) fn ensure_controller_policy(
     }
     Ok(())
 }
-/// Check the controller of `account` against the canonical chain policy, as
-/// [`ensure_controller_policy`] does. A single-key ID names its algorithm. Until the
-/// cutover any other ID's controller comes from the record lookup, which returns the
-/// controller the ID embeds. No caller's target has a record yet: `Register<Account>` and
-/// ZK-AMS provisioning create the account, and the custody and FX escrow accounts are
-/// protocol accounts, which never have one (see the TODO in the body).
-pub(crate) fn ensure_account_controller_policy(
-    world: &impl crate::state::WorldReadOnly,
-    account: &AccountId,
+/// The controller checks of `Register<Account>` (`specs/account_id_commitment.md`
+/// section 7.3), in order and before any state change. They read no record:
+///
+/// - a protocol ID is registered only by the initial genesis
+///   (`ProtocolAccountRegistration`), and no controller binds to it
+///   (`AccountControllerMismatch`);
+/// - a single-key ID without a controller passes the clear-curve check;
+/// - a multisig ID requires its controller (`AccountControllerRequired`);
+/// - a supplied controller must bind to the ID (`AccountControllerMismatch`), then
+///   passes [`ensure_revealed_controller_admitted`].
+fn ensure_registration_controller(
+    state_transaction: &StateTransaction<'_, '_>,
+    account_id: &AccountId,
+    controller: Option<&AccountController>,
+) -> Result<(), Error> {
+    use iroha_data_model::{account::AccountClass, isi::error::AccountAdmissionError};
+    let policy = state_transaction
+        .crypto_admission_policy()
+        .map_err(|message| InstructionExecutionError::InvariantViolation(message.into()))?;
+    match (account_id.class(), controller) {
+        (AccountClass::Protocol, _)
+            if !crate::executor::is_initial_genesis_context(state_transaction) =>
+        {
+            Err(AccountAdmissionError::ProtocolAccountRegistration.into())
+        }
+        (AccountClass::Protocol, Some(_)) => {
+            Err(AccountAdmissionError::AccountControllerMismatch.into())
+        }
+        (AccountClass::Protocol, None) => Ok(()),
+        (AccountClass::SingleKey, None) => {
+            crate::smartcontracts::isi::account_admission::ensure_clear_curve_admitted(
+                account_id, policy,
+            )
+            .map_err(Into::into)
+        }
+        (AccountClass::Multisig, None) => {
+            Err(AccountAdmissionError::AccountControllerRequired.into())
+        }
+        (_, Some(controller)) => {
+            if !account_id.is_bound_to(controller) {
+                return Err(AccountAdmissionError::AccountControllerMismatch.into());
+            }
+            ensure_revealed_controller_admitted(state_transaction, controller, policy)
+        }
+    }
+}
+/// Admit a controller a registration reveals and that binds to its ID
+/// (`specs/account_id_commitment.md` section 7.3): full validation of the policy and
+/// every key (`InvalidAccountController`), then every algorithm in the committed
+/// `policy` (`AlgorithmNotAllowed`), then every algorithm implemented by this build,
+/// whose absence defers the transaction locally and never rejects it.
+fn ensure_revealed_controller_admitted(
+    state_transaction: &StateTransaction<'_, '_>,
+    controller: &AccountController,
     policy: &CryptoAdmissionPolicyV1,
-) -> Result<(), InstructionExecutionError> {
-    if let Ok(algorithm) = account.single_key_algorithm() {
-        if let Some(disallowed) = algorithm_if_disallowed(algorithm, policy.allowed_algorithms()) {
-            return Err(InstructionExecutionError::InvariantViolation(
-                format!("account controller uses signing algorithm {disallowed} which is not permitted by the committed crypto admission policy").into(),
+) -> Result<(), Error> {
+    use iroha_data_model::isi::error::AccountAdmissionError;
+    let invalid = |reason: String| -> Error {
+        AccountAdmissionError::InvalidAccountController(reason).into()
+    };
+    let keys: Vec<&PublicKey> = match controller {
+        AccountController::Single(key) => vec![key],
+        AccountController::Multisig(multisig) => {
+            iroha_data_model::account::MultisigPolicy::from_serialized(
+                multisig.version(),
+                multisig.threshold(),
+                multisig.members().to_vec(),
+            )
+            .map_err(|error| invalid(error.to_string()))?;
+            multisig
+                .members()
+                .iter()
+                .map(|member| member.public_key())
+                .collect()
+        }
+    };
+    let mut algorithms = Vec::with_capacity(keys.len());
+    for key in keys {
+        let algorithm = key.try_algorithm().map_err(|error| {
+            invalid(format!(
+                "account controller public key is malformed: {error}"
+            ))
+        })?;
+        algorithms.push(algorithm);
+    }
+    for algorithm in &algorithms {
+        if let Some(disallowed) = algorithm_if_disallowed(*algorithm, policy.allowed_algorithms()) {
+            return Err(AccountAdmissionError::AlgorithmNotAllowed(disallowed).into());
+        }
+    }
+    for algorithm in algorithms {
+        if let Err(original) =
+            algorithm.require_implementation(iroha_crypto::CryptoOperation::ParsePublicKey)
+        {
+            return Err(state_transaction.world.attempt_error_to_instruction_error(
+                crate::execution_attempt::ExecutionAttemptError::Deferred(
+                    ivm::error::ExecutionDeferral::CryptoImplementationUnavailable(original).into(),
+                ),
             ));
         }
-        return Ok(());
     }
-    // TODO(account-id cutover): replace this branch in the same change that makes the
-    // lookup read `world.account_controllers`. None of the callers' targets has a record,
-    // so after the cutover it would refuse every multisig `Register<Account>`, every
-    // multisig or protocol ZK-AMS provisioning and every custody and FX escrow check with
-    // "account controller is not recorded". Each caller's refusal from
-    // `specs/account_id_commitment.md` section 7.3 decides these without a record:
-    // `Register<Account>` checks the controller it carries (`NewAccount.controller`),
-    // ZK-AMS provisioning refuses multisig and protocol targets, the custody and escrow
-    // checks are deleted, and an unassigned curve is refused with `UnassignedCurve`. Until
-    // then a multisig ID, or a single-key ID whose key was wiped, is checked through the
-    // controller it embeds, which keeps the malformed-key error.
-    let controller = world.account_controller(account).ok_or_else(|| {
-        InstructionExecutionError::InvariantViolation("account controller is not recorded".into())
-    })?;
-    ensure_controller_policy(controller, policy)
+    Ok(())
 }
 fn first_disallowed_algorithm(
     controller: &AccountController,

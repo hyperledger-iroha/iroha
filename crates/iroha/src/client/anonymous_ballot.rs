@@ -184,6 +184,7 @@ mod tests {
             ("Authorization", "Bearer session"),
             (HEADER_ACCOUNT, "alice"),
             (HEADER_SIGNATURE, "c2lnbmF0dXJl"),
+            (HEADER_PUBLIC_KEY, "cHVibGljLWtleQ=="),
             (HEADER_WITNESS, "d2l0bmVzcw"),
             ("X-Request-Id", "correlate-me"),
         ] {

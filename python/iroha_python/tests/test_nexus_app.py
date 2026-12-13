@@ -621,12 +621,20 @@ def test_default_connect_starts_encrypted_traffic_after_rust_approval():
 @pytest.mark.parametrize("algorithm", ["ml-dsa", "ml-dsa-87", "ed25519", "sm2", "gost3410-2012-256-paramset-a"])
 def test_account_algorithm_drives_wallet_signature_verification(algorithm):
     from iroha_python import crypto
-    from iroha_python.nexus_app import _account_controller, _normalize_signature, _validate_signature_for_payload
+    from iroha_python.nexus_app import (
+        _normalize_signature,
+        _require_account_signing_key,
+        _single_key_account,
+        _validate_signature_for_payload,
+    )
 
     key = crypto.derive_keypair_from_seed(bytes([0x68]) * 32, algorithm)
     account = AccountAddress.from_account(public_key=key.public_key, algorithm=algorithm).to_i105(FIXTURE_CHAIN_DISCRIMINANT)
-    actual_algorithm, public_key = _account_controller(account, FIXTURE_CHAIN_DISCRIMINANT)
+    actual_algorithm, _ = _single_key_account(account, FIXTURE_CHAIN_DISCRIMINANT)
     assert actual_algorithm == algorithm
+    public_key = _require_account_signing_key(
+        account, FIXTURE_CHAIN_DISCRIMINANT, ("signing_public_key", key.public_key)
+    )
     assert public_key == key.public_key
     message = b"wallet transaction payload"
     raw = crypto.sign(algorithm, key.private_key, crypto.hash_blake2b_32(message))

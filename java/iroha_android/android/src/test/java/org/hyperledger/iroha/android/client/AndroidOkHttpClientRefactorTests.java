@@ -43,7 +43,9 @@ import org.hyperledger.iroha.android.telemetry.TelemetryObserver;
 import org.hyperledger.iroha.android.telemetry.TelemetryOptions;
 import org.hyperledger.iroha.android.telemetry.TelemetryRecord;
 import org.hyperledger.iroha.android.telemetry.TelemetrySink;
-import org.hyperledger.iroha.android.tx.SignedTransaction;
+import org.hyperledger.iroha.sdk.crypto.SigningAlgorithm;
+import org.hyperledger.iroha.sdk.tx.AuthorityWitness;
+import org.hyperledger.iroha.sdk.tx.SignedTransaction;
 import org.junit.Test;
 
 public final class AndroidOkHttpClientRefactorTests {
@@ -215,7 +217,7 @@ public final class AndroidOkHttpClientRefactorTests {
                     java.util.Collections.emptyList(), 1L))
             .setNetworkId(
                 org.hyperledger.iroha.android.testing.TestNetworkIds.fromSeed(seed & 0xffL))
-            .setAuthority("sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV")
+            .setAuthority("soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ")
             .setCreationTimeMs(1_700_000_000_000L + (seed & 0xFF))
             .setInstructionBytes(new byte[] {seed, (byte) (seed + 1)})
             .setTimeToLiveMs(5_000L)
@@ -235,7 +237,11 @@ public final class AndroidOkHttpClientRefactorTests {
     final byte[] publicKey = new byte[32];
     Arrays.fill(signature, (byte) (seed + 1));
     Arrays.fill(publicKey, (byte) (seed + 2));
-    return new SignedTransaction(encoded, signature, publicKey, codec.schemaName());
+    return new SignedTransaction(
+        encoded,
+        signature,
+        AuthorityWitness.single(SigningAlgorithm.ED25519, publicKey),
+        codec.schemaName());
   }
 
   private static TelemetryOptions telemetryOptions() {

@@ -174,16 +174,31 @@ pub(crate) fn verify_bls_normal_pop_key_borrowed(
     verify().map_err(SignatureVerificationError)
 }
 
+/// Keep the key-first rule in each available backend and in the portable ML-DSA
+/// envelope check. A missing verifier cannot make an impossible signature a retry.
+pub(super) fn require_verifier(
+    algorithm: Algorithm,
+    signature: &[u8],
+) -> Result<(), SignatureVerificationError> {
+    if !matches!(algorithm, Algorithm::MlDsa | Algorithm::MlDsa87)
+        && let Err(original) =
+            algorithm.require_implementation(crate::CryptoOperation::VerifySignature)
+    {
+        let reason = if signature.len() != algorithm.signature_payload_len()
+            || super::signature_payload_is_all_zero(signature)
+        {
+            Failure::Signature
+        } else {
+            Failure::UnsupportedImplementation(original)
+        };
+        return Err(SignatureVerificationError(reason));
+    }
+    Ok(())
+}
+
 fn verify(proof: &Signature, public_key: &PublicKey, message: &[u8]) -> Result<(), Failure> {
     let (algorithm, payload) = public_key.borrowed_parts().map_err(Failure::Envelope)?;
-    // Use the canonical capability owner before non-ML-DSA dispatch. Its missing
-    // backend branches already refused before key parsing. ML-DSA keeps its
-    // available key-geometry check before reporting an unavailable verifier.
-    if !matches!(algorithm, Algorithm::MlDsa | Algorithm::MlDsa87) {
-        algorithm
-            .require_implementation(crate::CryptoOperation::VerifySignature)
-            .map_err(Failure::UnsupportedImplementation)?;
-    }
+    require_verifier(algorithm, proof.payload()).map_err(|error| error.0)?;
     match algorithm {
         Algorithm::Ed25519 => {
             // The strict key relation runs first; the signature relation returns
@@ -227,9 +242,7 @@ fn verify(proof: &Signature, public_key: &PublicKey, message: &[u8]) -> Result<(
                     mldsa::Rejection::UnsupportedImplementation(original) => {
                         Failure::UnsupportedImplementation(original)
                     }
-                    mldsa::Rejection::Key(_) => Failure::Signature,
-                    #[cfg(any(feature = "pqc", test))]
-                    mldsa::Rejection::Signature => Failure::Signature,
+                    mldsa::Rejection::Key(_) | mldsa::Rejection::Signature => Failure::Signature,
                 },
             )
         }

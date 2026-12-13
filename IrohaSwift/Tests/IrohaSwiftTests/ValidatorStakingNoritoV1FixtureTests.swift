@@ -192,6 +192,42 @@ final class ValidatorStakingNoritoV1FixtureTests: XCTestCase {
         }
     }
 
+    func testAssetScopeRequiresCanonicalDataSpaceId() throws {
+        let plan = try fields(fixtureRows()["monetary_plan"]!)
+        let source = try fields(plan[2])
+        let tag = uint(1, bytes: 4)
+        for id in [UInt64(0), 42, UInt64.max] {
+            let scope = tag + record([record([uint(id)])])
+            if id == 42 {
+                // Rust asset_balance_scope_dataspace_encoding_shape.
+                XCTAssertEqual(scope, Data([1, 0, 0, 0, 9, 8, 42, 0, 0, 0, 0, 0, 0, 0]))
+            }
+            let payload = replacing(source, index: 2, value: scope)
+            let asset = try ValidatorStakingNoritoV1.AssetID(noritoPayload: payload)
+            XCTAssertEqual(asset.scopeDataspace, id)
+            XCTAssertEqual(asset.noritoPayload, payload)
+            XCTAssertThrowsError(try ValidatorStakingNoritoV1.MonetaryPlan(
+                noritoPayload: replacing(plan, index: 2, value: payload)))
+        }
+        for body in [uint(42), record([uint(42, bytes: 7)]), record([uint(42) + Data([0])]),
+                     record([uint(42), Data()])] {
+            XCTAssertThrowsError(try ValidatorStakingNoritoV1.AssetID(
+                noritoPayload: replacing(source, index: 2, value: tag + record([body]))))
+        }
+    }
+
+    func testAssetRejectsNoncanonicalAccountController() throws {
+        let plan = try fields(fixtureRows()["monetary_plan"]!)
+        let source = try fields(plan[2])
+        let invalidKey = uint(0, bytes: 4) + record([vector([Data([0xff])])])
+        for account in [Data(), uint(127, bytes: 4), invalidKey, source[0] + Data([0])] {
+            let payload = replacing(source, index: 0, value: account)
+            XCTAssertThrowsError(try ValidatorStakingNoritoV1.AssetID(noritoPayload: payload))
+            XCTAssertThrowsError(try ValidatorStakingNoritoV1.MonetaryPlan(
+                noritoPayload: replacing(plan, index: 2, value: payload)))
+        }
+    }
+
     func testMonetaryBindingsRejectMalformedPeerHashAndExposure() throws {
         let rows = try fixtureRows()
         func assertRejected(_ kind: String, _ tag: UInt64, _ body: [Data], file: StaticString = #filePath, line: UInt = #line) throws {
@@ -456,6 +492,12 @@ final class ValidatorStakingNoritoV1FixtureTests: XCTestCase {
         let claim = try fields(fee.noritoPayload)
         let source = try fields(claim[3])
         let destination = try fields(claim[4])
+        let scope = uint(1, bytes: 4) + record([record([uint(7)])])
+        let scopedSource = replacing(source, index: 2, value: scope)
+        let scopedDestination = replacing(destination, index: 2, value: scope)
+        var bothScoped = claim
+        bothScoped[3] = scopedSource
+        bothScoped[4] = scopedDestination
         let invalid: [Data] = [
             record(Array(claim.dropLast())), record(claim + [Data([0])]),
             replacing(claim, index: 0, value: Data(repeating: 0, count: 32)),
@@ -463,12 +505,11 @@ final class ValidatorStakingNoritoV1FixtureTests: XCTestCase {
             replacing(claim, index: 0, value: Data(repeating: 0x77, count: 33)),
             replacing(claim, index: 0, value: record(Array(repeating: Data([0x77]), count: 32))),
             replacing(claim, index: 5, value: quantity([], scale: 0)),
-            replacing(claim, index: 3, value: replacing(source, index: 2,
-                value: uint(1, bytes: 4) + record([uint(7)]))),
+            replacing(claim, index: 3, value: scopedSource),
             replacing(claim, index: 4, value: replacing(destination, index: 1,
                 value: record(Array(repeating: Data([9]), count: 16)))),
-            replacing(claim, index: 4, value: replacing(destination, index: 2,
-                value: uint(1, bytes: 4) + record([uint(7)]))),
+            replacing(claim, index: 4, value: scopedDestination),
+            record(bothScoped),
         ]
         for payload in invalid {
             XCTAssertThrowsError(try ValidatorStakingNoritoV1.FeeRewardClaim(noritoPayload: payload))

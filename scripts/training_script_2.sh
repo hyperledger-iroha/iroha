@@ -1216,7 +1216,7 @@ for run in $(seq 1 "$RUNS"); do
 
   if ! retry_cmd_allow_existing "$reuse_existing_run" "multisig register" 3 2 \
       "$IROHA_BIN" --config "$client_cfg" ledger multisig register \
-      --signatories "$sig1_account" "$sig2_account" "$sig3_account" \
+      --signatories "$sig1_pub" "$sig2_pub" "$sig3_pub" \
       --weights 1 1 1 \
       --quorum 3 \
       --transaction-ttl "2m"; then

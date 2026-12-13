@@ -131,7 +131,6 @@ def codec : Codec where
   decodeRegistry bs := if bs = [1] then some registry else none
   registryLen _ := some 4096
   singleKey a := some [UInt8.ofNat a.id]
-  identityLength _ := some 40
   certHashes := hashes
   snapshotBytes xs := some (32 * xs.length)
   certificateHash _ := 73

@@ -99,6 +99,7 @@ pub(super) fn intent(
         height,
         expiry,
         ALICE_ID.clone(),
+        None,
         fee,
         reimbursement,
         0,

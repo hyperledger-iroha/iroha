@@ -154,7 +154,6 @@ structure Codec where
   decodeRegistry : List UInt8 → Option Registry
   registryLen : Registry → Option Nat
   singleKey : AccountId → Option (List UInt8)
-  identityLength : AccountId → Option Nat
   certHashes : CertificateHashes
   snapshotBytes : List AccountId → Option Nat
   certificateHash : Cert → Digest

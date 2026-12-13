@@ -1,7 +1,7 @@
 //! Actual World transaction reads retain their native bank across refusal and rollback.
 use super::*;
 use crate::smartcontracts::isi::sccp::test_support::{authority, blank_state, header};
-use iroha_allocation::{AllocationRefusal, release::ReleaseRegistration};
+use iroha_allocation::{AllocationRefusal, ChargedBufferError, release::ReleaseRegistration};
 use std::task::{Context, Poll, Waker};
 
 fn value(seed: u8) -> AssetUidBindingV1 {
@@ -33,7 +33,7 @@ fn poll(
 }
 
 #[test]
-fn native_binding_transaction_retains_controls_source_and_refusal_until_external_release() {
+fn native_binding_transaction_retains_source_and_refusal_until_external_release() {
     let _retirement = crossbeam_epoch::pin();
     let mut state = blank_state();
     let value = value(1);
@@ -62,24 +62,22 @@ fn native_binding_transaction_retains_controls_source_and_refusal_until_external
         .iter()
         .map(std::alloc::Layout::size)
         .sum();
-    let available = path.as_ref().len() + bytes.len() + controls;
+    // The source capture fits and the decoder controls do not. The binding's
+    // account is a 50-byte ID that retains no allocation, so the controls are
+    // the binding's last charge to the original pool.
+    let available = path.as_ref().len() + bytes.len() + controls - 1;
     let held = pool
         .try_reserve_bytes(pool.limit_bytes() - pool.reserved_bytes() - available)
         .unwrap();
     assert!(read(&tx, &value).is_err());
     let refusal = tx.take_execution_deferral().unwrap();
-    let key = value
-        .account_id
-        .try_signatory()
-        .unwrap()
-        .retained_allocation_layout();
     assert!(
-        matches!(refusal.allocation_refusal(), Some(AllocationRefusal::Capacity { requested_bytes, .. }) if *requested_bytes == key.size())
+        matches!(refusal.allocation_refusal(), Some(AllocationRefusal::Capacity { requested_bytes, .. }) if *requested_bytes == controls)
     );
     assert_eq!(
         poll(&mut registration, &refusal),
         Poll::Pending,
-        "a native binding refusal must retain its own controls and raw source until external release"
+        "a native binding refusal must retain its raw source until external release"
     );
     let first = {
         let bank = original.0.lock().unwrap();
@@ -111,14 +109,7 @@ fn native_binding_transaction_retains_controls_source_and_refusal_until_external
     let mut block = state.block(header(2));
     block.world.uid_binding_run = Some(original.run(&pool).unwrap());
     let tx = block.transaction();
-    let control = norito::core::PreparedDecodeWorkspace::allocation_layouts()[0];
-    let (result, replaced) =
-        crate::test_allocations::refuse_layout_occurrence_during(control, 0, || read(&tx, &value));
-    assert!(
-        !replaced,
-        "retry must reuse the original physical decoder controls"
-    );
-    assert_eq!(result.unwrap(), Some(value.uid));
+    assert_eq!(read(&tx, &value).unwrap(), Some(value.uid));
     assert!(!tx.is_execution_deferred());
     assert_eq!(tx.world.smart_contract_state.get(&path), Some(&bytes));
     let original_bytes = {
@@ -132,10 +123,9 @@ fn native_binding_transaction_retains_controls_source_and_refusal_until_external
             first,
             "fresh World retry must preserve the original captured source allocations"
         );
-        ChargedShared::<BankLock>::allocation_layout().size()
-            + path.as_ref().len()
-            + bytes.len()
-            + entry.complete.as_ref().unwrap().allocation_bytes().unwrap()
+        assert!(entry.complete.is_some());
+        // The complete binding retains no allocation of its own.
+        ChargedShared::<BankLock>::allocation_layout().size() + path.as_ref().len() + bytes.len()
     };
     drop(tx);
     block.world.uid_binding_run = None;
@@ -369,7 +359,9 @@ fn native_binding_finish_notifies_original_pool_only_after_bank_unlock() {
         .iter()
         .map(std::alloc::Layout::size)
         .sum();
-    let capture_and_controls = path.as_ref().len() + bytes.len() + controls;
+    // The source capture fits and the decoder controls do not, so the first
+    // read leaves a captured, incomplete entry.
+    let capture_and_controls = path.as_ref().len() + bytes.len() + controls - 1;
     let held = pool
         .try_reserve_bytes(pool.limit_bytes() - pool.reserved_bytes() - capture_and_controls)
         .unwrap();
@@ -459,7 +451,7 @@ fn native_binding_finish_notifies_original_pool_only_after_bank_unlock() {
 }
 
 #[test]
-fn captured_binding_preparation_reuses_controls_and_requires_the_actual_state_read() {
+fn captured_binding_preparation_completes_after_release_and_requires_the_actual_state_read() {
     // Initialize process-wide deadlock-detection TLS, separately from the bank's
     // physical ownership census. The original bank has never been locked here.
     drop(parking_lot::Mutex::new(()).lock());
@@ -476,13 +468,15 @@ fn captured_binding_preparation_reuses_controls_and_requires_the_actual_state_re
         .iter()
         .map(std::alloc::Layout::size)
         .sum();
+    // The source capture fits and the decoder controls do not (the binding's
+    // account is a 50-byte ID that retains no allocation).
     let held = pool
         .try_reserve_bytes(
             pool.limit_bytes()
                 - pool.reserved_bytes()
                 - path.as_ref().len()
                 - bytes.len()
-                - controls,
+                - (controls - 1),
         )
         .unwrap();
     let first = original.run(&pool).unwrap().transaction();
@@ -493,7 +487,7 @@ fn captured_binding_preparation_reuses_controls_and_requires_the_actual_state_re
         &value.account_id,
         &pool,
     ) else {
-        panic!("original account backing must refuse");
+        panic!("the decoder controls must refuse");
     };
     drop(first);
     let pointers = {
@@ -519,16 +513,7 @@ fn captured_binding_preparation_reuses_controls_and_requires_the_actual_state_re
     registration.bind_thread(std::thread::current());
     assert_eq!(poll(&mut registration, &refused), Poll::Pending);
     drop(held);
-    let control = norito::core::PreparedDecodeWorkspace::allocation_layouts()[0];
-    let (prepared, replaced) =
-        crate::test_allocations::refuse_layout_occurrence_during(control, 0, || {
-            original.prepare_captured(&pool)
-        });
-    prepared.unwrap();
-    assert!(
-        !replaced,
-        "captured preparation must reuse its physical controls"
-    );
+    original.prepare_captured(&pool).unwrap();
     {
         let bank = original.0.lock().unwrap();
         let entry = bank.current.as_ref().unwrap();

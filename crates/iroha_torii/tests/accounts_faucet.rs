@@ -1207,6 +1207,12 @@ async fn accounts_faucet_policy_exposes_exact_public_configuration() {
                 &iroha_data_model::account::address::chain_discriminant(),
             ),
             json_entry("authority", &context.authority_id.to_string()),
+            // The authority's key, advertised beside it so clients can verify the faucet
+            // receipt (`specs/account_id_commitment.md` section 6.2).
+            json_entry(
+                "authority_public_key",
+                &context.authority_key_pair.public_key().to_string(),
+            ),
             json_entry(
                 "asset_definition_id",
                 &context.asset_definition_id.to_string()

@@ -38,7 +38,12 @@ fn device_path(device: InrouCgroupIoDevice, sysfs_root: &Path) -> eyre::Result<s
             device.minor
         );
     }
-    let link = sysfs_root.join(format!("dev/block/{}:{}", device.major, device.minor));
+    let name = format!("{}:{}", device.major, device.minor);
+    // Windows only compiles this resolver for tests. A colon would select an
+    // NTFS stream, so only the fixture link name uses a different separator.
+    #[cfg(all(test, windows))]
+    let name = name.replace(':', "-");
+    let link = sysfs_root.join("dev").join("block").join(name);
     let resolved = fs::canonicalize(&link)
         .wrap_err_with(|| format!("resolve Inrou IO block-device identity {}", link.display()))?;
     if !resolved.starts_with(sysfs_root.join("devices")) || !resolved.is_dir() {
@@ -120,7 +125,39 @@ fn read_device(path: &Path) -> eyre::Result<InrouCgroupIoDevice> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::{os::unix::fs::symlink, path::PathBuf};
+    #[cfg(windows)]
+    use std::fs::remove_dir as remove_link;
+    #[cfg(unix)]
+    use std::fs::remove_file as remove_link;
+    use std::path::PathBuf;
+
+    #[cfg(unix)]
+    const DEVICE_LINKS: [&str; 2] = ["254:0", "254:2"];
+    #[cfg(windows)]
+    const DEVICE_LINKS: [&str; 2] = ["254-0", "254-2"];
+
+    fn link_directory(target: &Path, link: &Path) -> eyre::Result<()> {
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(target, link)?;
+        #[cfg(windows)]
+        {
+            // Junctions exercise directory redirection without symlink privilege.
+            let output = std::process::Command::new("cmd.exe")
+                .current_dir(target)
+                .args(["/D", "/C", "mklink", "/J"])
+                .arg(link)
+                .arg(target)
+                .output()?;
+            eyre::ensure!(
+                output.status.success(),
+                "create device junction: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+        // A broken link must never count as an escape refusal.
+        assert_eq!(fs::canonicalize(link)?, fs::canonicalize(target)?);
+        Ok(())
+    }
 
     const DISK: InrouCgroupIoDevice = InrouCgroupIoDevice {
         major: 254,
@@ -133,14 +170,21 @@ mod tests {
 
     fn fixture() -> eyre::Result<(tempfile::TempDir, PathBuf)> {
         let root = tempfile::tempdir()?;
-        let disk = root.path().join("devices/pci/virtio/block/vda");
+        let disk = root
+            .path()
+            .join("devices")
+            .join("pci")
+            .join("virtio")
+            .join("block")
+            .join("vda");
         fs::create_dir_all(disk.join("vda2"))?;
-        fs::create_dir_all(root.path().join("dev/block"))?;
+        let links = root.path().join("dev").join("block");
+        fs::create_dir_all(&links)?;
         fs::write(disk.join("dev"), "254:0\n")?;
         fs::write(disk.join("vda2/dev"), "254:2\n")?;
         fs::write(disk.join("vda2/partition"), "2\n")?;
-        symlink(&disk, root.path().join("dev/block/254:0"))?;
-        symlink(disk.join("vda2"), root.path().join("dev/block/254:2"))?;
+        link_directory(&disk, &links.join(DEVICE_LINKS[0]))?;
+        link_directory(&disk.join("vda2"), &links.join(DEVICE_LINKS[1]))?;
         Ok((root, disk))
     }
 
@@ -178,8 +222,9 @@ mod tests {
         }
         let outside = tempfile::tempdir()?;
         fs::write(outside.path().join("dev"), "254:0\n")?;
-        fs::remove_file(root.path().join("dev/block/254:0"))?;
-        symlink(outside.path(), root.path().join("dev/block/254:0"))?;
+        let link = root.path().join("dev").join("block").join(DEVICE_LINKS[0]);
+        remove_link(&link)?;
+        link_directory(outside.path(), &link)?;
         assert!(resolve_inrou_whole_io_devices(&BTreeSet::from([PART]), root.path()).is_err());
         Ok(())
     }
@@ -197,11 +242,12 @@ mod tests {
         fs::write(disk.join("partition"), "1\n")?;
         assert!(resolve_inrou_whole_io_devices(&selected, root.path()).is_err());
         fs::remove_file(disk.join("partition"))?;
-        let other = root.path().join("devices/other");
+        let other = root.path().join("devices").join("other");
         fs::create_dir(&other)?;
         fs::write(other.join("dev"), "254:0\n")?;
-        fs::remove_file(root.path().join("dev/block/254:0"))?;
-        symlink(other, root.path().join("dev/block/254:0"))?;
+        let link = root.path().join("dev").join("block").join(DEVICE_LINKS[0]);
+        remove_link(&link)?;
+        link_directory(&other, &link)?;
         assert!(resolve_inrou_whole_io_devices(&selected, root.path()).is_err());
         Ok(())
     }

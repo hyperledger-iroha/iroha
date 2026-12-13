@@ -172,11 +172,14 @@ public final class KagemushaWalletInstalledRuntimeV1: KagemushaWalletCleanupReso
     return selected
   }
   /// Open only a signed, preinstalled Spartan owner with its exact enrollment result and the existing account.
-  public func openEnrolledSpartanResult(resultOriginal: Data, accountOriginal: Data,
+  /// `accountPublicKey` is the account's 32-byte Ed25519 key, presented at begin and again at authorize.
+  public func openEnrolledSpartanResult(resultOriginal: Data, accountOriginal: Data, accountPublicKey: Data,
     signExistingAccount: @escaping @Sendable (Data) async throws -> Data,
     requireCurrent: @escaping @Sendable () throws -> Void) async throws -> KagemushaSpartanWalletV1 {
     guard (1...KagemushaWalletEnrollmentV1.RESULT_MAX_BYTES).contains(resultOriginal.count),
-          (1...4096).contains(accountOriginal.count) else { throw KagemushaWalletErrorV1.invalidInput }
+          (1...4096).contains(accountOriginal.count),
+          accountPublicKey.count == KagemushaWalletOpenOriginalsV1.ACCOUNT_PUBLIC_KEY_BYTES
+    else { throw KagemushaWalletErrorV1.invalidInput }
     @Sendable func current() throws { try Task.checkCancellation(); try requireCurrent() }
     try current()
     let selected = try await walletAdmissionWorkerV1 {
@@ -187,13 +190,15 @@ public final class KagemushaWalletInstalledRuntimeV1: KagemushaWalletCleanupReso
       try current()
       let challenge = try await walletAdmissionWorkerV1 {
         try requireCurrent()
-        return try selected.beginAccount(resultOriginal: resultOriginal, accountOriginal: accountOriginal)
+        return try selected.beginAccount(resultOriginal: resultOriginal, accountOriginal: accountOriginal,
+          accountPublicKey: accountPublicKey)
       }
       try current()
       let signature = try await signExistingAccount(challenge)
       try current()
       let admitted = try await walletAdmissionWorkerV1 {
-        try requireCurrent(); return try selected.authorizeAccount(signature: signature)
+        try requireCurrent()
+        return try selected.authorizeAccount(accountPublicKey: accountPublicKey, signature: signature)
       }
       wallet = admitted
       try current()
@@ -212,22 +217,30 @@ public final class KagemushaWalletInstalledRuntimeV1: KagemushaWalletCleanupReso
   public func open(originals: KagemushaWalletOpenOriginalsV1,
     signExistingAccount: @escaping @Sendable (Data) async throws -> Data,
     requireCurrent: @escaping @Sendable () throws -> Void) async throws -> KagemushaWalletV1 {
-    try await openFrames(originals.originals, begin: { try self.runtime.begin(originals) },
+    try await openFrames(originals.originals, accountPublicKey: originals.accountPublicKey,
+      begin: { try self.runtime.begin(originals) },
       signExistingAccount: signExistingAccount, requireCurrent: requireCurrent)
   }
   /// Reopen an exact persisted E6 result. Native selects the installed asset and authenticates
   /// its credential/certificates with the original account and existing hardware/journal custody.
   /// The expired enrollment session is neither replayed nor required for this fresh account open.
-  public func openEnrolledResult(resultOriginal: Data, accountOriginal: Data,
+  /// `accountPublicKey` is the account's 32-byte Ed25519 key, checked by Native.
+  public func openEnrolledResult(resultOriginal: Data, accountOriginal: Data, accountPublicKey: Data,
     signExistingAccount: @escaping @Sendable (Data) async throws -> Data,
     requireCurrent: @escaping @Sendable () throws -> Void) async throws -> KagemushaWalletV1 {
     guard (1...KagemushaWalletEnrollmentV1.RESULT_MAX_BYTES).contains(resultOriginal.count),
-      (1...4096).contains(accountOriginal.count) else { throw KagemushaWalletErrorV1.invalidInput }
+      (1...4096).contains(accountOriginal.count),
+      accountPublicKey.count == KagemushaWalletOpenOriginalsV1.ACCOUNT_PUBLIC_KEY_BYTES
+    else { throw KagemushaWalletErrorV1.invalidInput }
     let result = Data([UInt8](resultOriginal)), account = Data([UInt8](accountOriginal))
-    return try await openFrames([result, account], begin: { try self.runtime.beginEnrolledResult(result, account: account) },
+    let key = Data([UInt8](accountPublicKey))
+    return try await openFrames([result, account, key], accountPublicKey: key,
+      begin: { try self.runtime.beginEnrolledResult(result, account: account, accountPublicKey: key) },
       signExistingAccount: signExistingAccount, requireCurrent: requireCurrent)
   }
-  private func openFrames(_ frames: [Data], begin: @escaping @Sendable () throws -> KagemushaWalletPendingOpenV1,
+  // The account key is one of the retry-identity frames and is presented again at finish.
+  private func openFrames(_ frames: [Data], accountPublicKey: Data,
+    begin: @escaping @Sendable () throws -> KagemushaWalletPendingOpenV1,
     signExistingAccount: @escaping @Sendable (Data) async throws -> Data,
     requireCurrent: @escaping @Sendable () throws -> Void) async throws -> KagemushaWalletV1 {
     try await withTaskCancellationHandler(operation:{
@@ -247,7 +260,7 @@ public final class KagemushaWalletInstalledRuntimeV1: KagemushaWalletCleanupReso
           signature=try freezeSignature(delivered)
         }
         try Task.checkCancellation(); try requireCurrent(); try requireLive()
-        wallet=try await walletAdmissionWorkerV1 { try requireCurrent(); try self.requireLive(); return try pending.finish(accountSignature:signature) }
+        wallet=try await walletAdmissionWorkerV1 { try requireCurrent(); try self.requireLive(); return try pending.finish(accountPublicKey:accountPublicKey,accountSignature:signature) }
         try completedOpen(); started=false
         try Task.checkCancellation(); try requireCurrent(); try requireLive()
         guard let admitted=wallet else { throw KagemushaWalletErrorV1.invalidNativeOutput }; return admitted

@@ -3,6 +3,7 @@
 import json
 import logging
 import struct
+import time
 from dataclasses import replace
 from pathlib import Path
 
@@ -107,7 +108,9 @@ def json_error_envelope(code, message):
     return f'{{"code":"{code}","message":"{message}"}}'.encode()
 
 
-def client(url, network, *, timeout=3):
+# Classification and dispatch checks allow for an isolated worker to start on a
+# loaded builder. The slow-body test supplies its own measured deadline.
+def client(url, network, *, timeout=120):
     session = requests.Session()
     session.trust_env = False
     logger = logging.Logger("staking.preparation.tests")
@@ -319,11 +322,6 @@ def test_refusal_envelope_builder_reproduces_rust_authored_error_envelopes():
     assert json_error_envelope(json_row["code"], json_row["code"]) == json_row["body_utf8"].encode()
 
 
-# Envelope classification is not a deadline control; a generous ceiling keeps
-# these cases independent of isolated-worker start-up time on a loaded host.
-ENVELOPE_CASE_TIMEOUT = 120
-
-
 @pytest.mark.parametrize("media_type", ["application/x-norito", "application/json"])
 def test_refusal_surfaces_typed_code_and_exact_reason_without_replay(media_type):
     request, prepared, _, _ = fixture("claim")
@@ -334,7 +332,7 @@ def test_refusal_surfaces_typed_code_and_exact_reason_without_replay(media_type)
     )
     headers = {"Content-Type": media_type, "x-iroha-reject-code": REFUSED}
     with observation_server(body, status=409, headers=headers) as server:
-        torii = client(server["url"], prepared.network_id, timeout=ENVELOPE_CASE_TIMEOUT)
+        torii = client(server["url"], prepared.network_id)
         with pytest.raises(requests.HTTPError) as failure:
             torii.prepare_public_lane_plan(request, prepared.xor_asset_definition_id)
         assert len(server["calls"]) == 1 and server["finished"].wait(1)
@@ -363,7 +361,7 @@ def test_error_bodies_that_are_not_canonical_envelopes_keep_the_generic_failure(
         media_type = "application/octet-stream"
     headers = {"Content-Type": media_type, "x-iroha-reject-code": REFUSED}
     with observation_server(body, status=409, headers=headers) as server:
-        torii = client(server["url"], prepared.network_id, timeout=ENVELOPE_CASE_TIMEOUT)
+        torii = client(server["url"], prepared.network_id)
         with pytest.raises(requests.HTTPError) as failure:
             torii.prepare_public_lane_plan(request, prepared.xor_asset_definition_id)
         assert len(server["calls"]) == 1 and server["finished"].wait(1)
@@ -393,10 +391,14 @@ def test_transport_refuses_missing_pin_before_dispatch_and_does_not_retry_transp
 
 def test_transport_original_operation_deadline_covers_late_headers_and_slow_body():
     request, prepared, _, body = fixture()
-    with observation_server(body, header_delay=0.3, chunk_delay=0.03, chunk_size=1) as server:
+    # Leave room for worker startup and for observing at least one byte.
+    # A deadline restarted at headers would take at least 12 seconds.
+    deadline = 10
+    with observation_server(body, header_delay=2, chunk_delay=0.03, chunk_size=1) as server:
+        torii = client(server["url"], prepared.network_id, timeout=deadline)
+        started = time.monotonic()
         with pytest.raises(requests.Timeout):
-            client(server["url"], prepared.network_id, timeout=0.7).prepare_public_lane_plan(
-                request, prepared.xor_asset_definition_id
-            )
+            torii.prepare_public_lane_plan(request, prepared.xor_asset_definition_id)
+        assert deadline - 0.1 <= time.monotonic() - started < deadline + 1
         assert len(server["calls"]) == 1 and server["finished"].wait(1)
         assert server["peer_closed"] and 0 < server["body_writes"] < len(body)

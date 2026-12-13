@@ -559,8 +559,7 @@ fn try_clone_string(value: &str, context: &str) -> Result<String, Box<dyn Error>
 ///
 /// The tool signs only as a single-key account: an I105 account must bind the
 /// settlement key, and an alias authenticates only when it names the account
-/// of that key, so every signed request names its key. Torii treats the header
-/// as optional until the account ID cutover.
+/// of that key, so every signed request names its key, as Torii requires.
 fn public_key_header_value(public_key: &iroha_crypto::PublicKey) -> Result<String, Box<dyn Error>> {
     let (_, payload) = public_key
         .try_to_bytes()

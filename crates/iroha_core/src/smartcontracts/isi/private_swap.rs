@@ -69,7 +69,7 @@ impl Execute for RegisterPricedSettlementPrepareV1 {
         authority: &AccountId,
         state_transaction: &mut StateTransaction<'_, '_>,
     ) -> Result<(), Error> {
-        if authority != &self.barrier.manifest.intent.material.sponsor {
+        if authority != self.barrier.manifest.intent.material.sponsor() {
             return Err(invalid_carrier());
         }
         consume_carrier(

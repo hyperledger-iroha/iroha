@@ -5,7 +5,7 @@ import XCTest
 final class FeePaymentArchiveTests: XCTestCase {
     func testSelectionRetainsPayerRevisionAndGasButDropsOnlyQuotedLimits() throws {
         let program = try FeeSponsorProgramId(
-            sponsor: "testuﾛ1PｵEmｷjMZZﾑﾙeｱﾁﾎﾅﾂﾊmECepdbﾎｳ2uWﾃｸﾊﾘvｵi2ｦP1Y18A", name: "wallet")
+            sponsor: "testQﾌTﾕﾈﾋpM2bﾗLY7ﾅﾓ6ｱBｼcヱGﾃ9Aﾌrﾛw6bﾑﾘﾘQｼﾕﾊqｦ4ﾄｼﾄHｽAVXﾖYDoﾐScgﾃT7WF6F", name: "wallet")
         let limit = try FeeChargeLimit(kind: .pipelineGas,
             assetDefinitionId: "62Fk4FPcMuLvW5QjDGNF2a4jAmjM", maxAmount: "2")
         let intent = FeePaymentIntent.sponsor(programId: program, programRevision: 7,

@@ -11,12 +11,7 @@ pub(super) fn localnet_client_identity(
     if derive_from_seed {
         let seed = base_seed
             .ok_or_else(|| eyre!("derived localnet client fixture requires seed material"))?;
-        let (public_key, private_key) = generate_account_key_pair(seed.into(), b"client-root")?;
-        return Ok(LocalnetClientIdentity {
-            account_id: AccountId::new(public_key.clone()),
-            public_key,
-            private_key: Zeroizing::new(private_key.to_string()),
-        });
+        return localnet_ephemeral_identity(Some(seed), b"client-root");
     }
     let public_key = CLIENT_ACCOUNT_PUBLIC
         .parse::<iroha_crypto::PublicKey>()

@@ -3,7 +3,7 @@
 //! These tests ensure the JSON fixtures under `fixtures/oracle/` stay aligned
 //! with the data model helpers and the deterministic hashing rules used by
 //! aggregators and connectors.
-use iroha_crypto::{Hash, Signature, SignatureOf};
+use iroha_crypto::{Hash, PublicKey, Signature, SignatureOf};
 use iroha_data_model::{
     account::AccountId,
     oracle::{
@@ -316,16 +316,32 @@ fn write_fixture<T: JsonSerialize>(path: &Path, value: &T) {
     });
 }
 fn sample_providers() -> Vec<AccountId> {
-    [
-        "sorauﾛ1NﾗhBUd2BﾂｦﾄiﾔﾆﾂﾇKSﾃaﾘﾒﾓQﾗrﾒoﾘﾅnｳﾘbQｳQJﾆLJ5HSE",
-        "sorauﾛ1PaQｽGh1ｴ6pAﾜnqｸfJuｿMﾑVqﾏvQﾐﾚｼｾﾋaﾈｳﾊc1ｺﾊ1GGM2D",
-    ]
-    .into_iter()
-    .map(parse_fixture_account)
-    .collect()
+    SAMPLE_PROVIDER_KEYS
+        .into_iter()
+        .map(|text| AccountId::new(PublicKey::from_str(text).expect("fixture provider key")))
+        .collect()
 }
-fn parse_fixture_account(literal: &str) -> AccountId {
-    AccountId::parse_encoded(literal).expect("fixture account id")
+/// The fixture providers' keys, which their observations carry after the
+/// signature (`specs/account_id_commitment.md` section 6.2).
+const SAMPLE_PROVIDER_KEYS: [&str; 2] = [
+    "ed01203B6A27BCCEB6A42D62A3A8D02A6F0D73653215771DE243A63AC048A18B59DA29",
+    "ed01208A88E3DD7409F195FD52DB2D3CBA5D72CA6709BF1D94121BF3748801B40F6F5C",
+];
+fn provider_key(provider: &AccountId) -> PublicKey {
+    SAMPLE_PROVIDER_KEYS
+        .iter()
+        .map(|literal| PublicKey::from_str(literal).expect("fixture provider key"))
+        .find(|key| AccountId::new(key.clone()) == *provider)
+        .expect("every fixture provider is the account of one fixture key")
+}
+#[test]
+fn fixture_providers_are_the_accounts_of_their_keys() {
+    let providers = sample_providers();
+    for (provider, literal) in providers.iter().zip(SAMPLE_PROVIDER_KEYS) {
+        let key = PublicKey::from_str(literal).expect("fixture provider key");
+        assert_eq!(&AccountId::new(key.clone()), provider);
+        assert_eq!(provider_key(provider), key);
+    }
 }
 fn price_feed_config(providers: &[AccountId]) -> FeedConfig {
     FeedConfig {
@@ -377,8 +393,8 @@ fn price_observation(
     value: ObservationValue,
     request_hash: Hash,
 ) -> Observation {
-    Observation {
-        body: ObservationBody {
+    Observation::new(
+        ObservationBody {
             feed_id: FeedId::from_str("price_xor_usd").expect("feed id"),
             feed_config_version: FeedConfigVersion(1),
             slot: 10,
@@ -389,8 +405,9 @@ fn price_observation(
             outcome: ObservationOutcome::Value(value),
             timestamp_ms: Some(1_700_000_000_123),
         },
-        signature: fixture_signature(0x11),
-    }
+        fixture_signature(0x11),
+        provider_key(provider),
+    )
 }
 fn follow_feed_config(providers: &[AccountId]) -> FeedConfig {
     FeedConfig {
@@ -457,8 +474,8 @@ fn follow_observation(
     request_hash: Hash,
     timestamp_ms: Option<u64>,
 ) -> Observation {
-    Observation {
-        body: ObservationBody {
+    Observation::new(
+        ObservationBody {
             feed_id: FeedId::from_str("twitter_follow_binding").expect("feed id"),
             feed_config_version: FeedConfigVersion(1),
             slot: 24,
@@ -469,8 +486,9 @@ fn follow_observation(
             outcome: ObservationOutcome::Value(value),
             timestamp_ms,
         },
-        signature: fixture_signature(0x55),
-    }
+        fixture_signature(0x55),
+        provider_key(provider),
+    )
 }
 fn fixture_signature<T>(byte: u8) -> SignatureOf<T> {
     let signature = Signature::from_hex(format!("{byte:02x}").repeat(128))

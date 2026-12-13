@@ -531,7 +531,9 @@ pub const SYSCALL_SET_ASSET_TRANSFER_DAILY_LIMIT: u32 = 0x01_0201;
 pub const SYSCALL_SET_ASSET_HOLDING_LIMIT: u32 = 0x01_0202;
 /// Propose native alias-based account recovery with a replacement controller.
 ///
-/// Args: `r10 = &Blob(alias literal)`, `r11 = &AccountId(replacement controller)`,
+/// Args: `r10 = &Blob(alias literal)`,
+/// `r11 = &NoritoBytes(AccountController)` (the replacement controller in canonical Norito
+/// bytes; the host decodes it with the bounded decoder and the recovery handler validates it),
 /// `r12 = request_generation` (the exact nonzero next request generation).
 pub const SYSCALL_ACCOUNT_RECOVERY_PROPOSE: u32 = 0x01_0210;
 /// Approve the pending native recovery request for an alias.
@@ -3272,7 +3274,7 @@ fn abi_surface_descriptor(policy: crate::SyscallPolicy) -> Result<&'static [u8],
 /// ABI descriptor hash of a named host policy: the hash of the profile
 /// [`crate::IvmProfileId::of_policy`] binds it to.
 ///
-/// [`crate::SyscallPolicy::AbiV1`] is the frozen baseline profile (`7531b45d…`,
+/// [`crate::SyscallPolicy::AbiV1`] is the frozen baseline profile (`9efc1799…`,
 /// [`compute_baseline_abi_hash`]); the runtime-lifecycle policy is a C10 surface
 /// ([`compute_c10_abi_hash`]).
 #[must_use]
@@ -3342,7 +3344,7 @@ pub fn baseline_abi_surface_descriptor() -> Option<&'static [u8]> {
         .ok()
         .map(Vec::as_slice)
 }
-/// ABI hash of the frozen baseline profile (`7531b45d…`).
+/// ABI hash of the frozen baseline profile (`9efc1799…`).
 #[must_use]
 pub fn compute_baseline_abi_hash() -> [u8; 32] {
     use std::sync::OnceLock;
@@ -3726,7 +3728,7 @@ mod tests {
         );
         assert_eq!(
             compute_baseline_abi_hash(),
-            hex_literal::hex!("7531b45dd9d79aabc3a0f64ab30a053af847dfe248078cff839ab2e14e3261a7"),
+            hex_literal::hex!("9efc1799b241b87b11ae2a8670a13ae62ae56fefb47efdb3dd51c1c553963623"),
             "the frozen baseline ABI hash of the installed selection"
         );
     }

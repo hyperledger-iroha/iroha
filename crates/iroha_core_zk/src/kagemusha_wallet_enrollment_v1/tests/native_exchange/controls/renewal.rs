@@ -270,7 +270,13 @@ fn assert_historical_open_refused(
         MemoryBudget::DEFAULT,
     );
     let failure = runtime
-        .begin(&frames[0], &frames[1], &frames[2], &frames[3])
+        .begin(
+            &frames[0],
+            &frames[1],
+            &frames[2],
+            &f.account_public_key(),
+            &frames[3],
+        )
         .err()
         .expect("historical credential cannot authorize renewed source");
     let (_, error) = failure.into_parts();

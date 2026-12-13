@@ -1,4 +1,5 @@
-//! Nexus helpers for lane governance, public lanes, and private settlement.
+//! Nexus helpers for lane governance, public lanes, native payments and private settlement.
+pub(crate) mod payment;
 mod private_settlement_online_auditor;
 
 use crate::{Run, RunContext};
@@ -35,6 +36,9 @@ use self::private_settlement_online_auditor::{
 };
 #[derive(clap::Subcommand, Debug)]
 pub enum Command {
+    /// Submit or recover a native payment, or verify and credit a receipt
+    #[command(subcommand)]
+    Payment(payment::Command),
     /// Show governance manifest status per lane
     LaneReport(LaneReportArgs),
     /// Inspect public-lane validator lifecycle and stake state
@@ -339,6 +343,7 @@ pub struct PublicLaneStakeArgs {
 impl Run for Command {
     fn run<C: RunContext>(self, context: &mut C) -> Result<()> {
         match self {
+            Command::Payment(command) => command.run(context),
             Command::LaneReport(args) => lane_report(context, &args),
             Command::PublicLane(cmd) => match cmd {
                 PublicLaneCommand::Validators(args) => public_lane_validators(context, &args),
@@ -1054,8 +1059,12 @@ mod tests {
             (
                 "validator_ids".into(),
                 Value::Array(vec![
-                    Value::from("sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV"),
-                    Value::from("sorauﾛ1PaQｽGh1ｴ6pAﾜnqｸfJuｿMﾑVqﾏvQﾐﾚｼｾﾋaﾈｳﾊc1ｺﾊ1GGM2D"),
+                    Value::from(
+                        "soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ",
+                    ),
+                    Value::from(
+                        "soraQﾌbﾏUｴﾙNﾆcNｶ3a4ヱ7ｺuｳMpRﾃBﾑﾈｼｻGxｵﾄEG9pXi7ﾂﾓｱｸUUﾙJﾛKyFﾛヰjWKNﾋ8N74X8",
+                    ),
                 ]),
             ),
             ("manifest_path".into(), Value::Null),

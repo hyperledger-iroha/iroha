@@ -7,6 +7,7 @@ use axum::{
 };
 use iroha_core::sumeragi::test_chain::{CertifiedTestChain, TestChainConfig};
 use iroha_data_model::{
+    account::{MultisigMember, MultisigPolicy},
     asset::AssetBalancePolicy,
     isi::{InstructionBox, Log, Mint, Register, Transfer},
     level::Level,
@@ -16,11 +17,7 @@ use iroha_executor_data_model::isi::multisig::{
     MultisigPropose, MultisigRegister, MultisigSpec,
 };
 use iroha_torii_shared::list_query::{ListQuery, field};
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    num::NonZeroU16,
-    sync::Mutex,
-};
+use std::{collections::BTreeSet, sync::Mutex};
 
 struct HistoryFixture {
     app: SharedAppState,
@@ -37,11 +34,6 @@ fn populated_history() -> HistoryFixture {
     let sender = AccountId::new(signer.public_key().clone());
     let recipient = AccountId::new(
         checked_torii_test_ed25519_keypair(0x52, "portal history recipient")
-            .public_key()
-            .clone(),
-    );
-    let anchor = AccountId::new(
-        checked_torii_test_ed25519_keypair(0x53, "portal history multisig anchor")
             .public_key()
             .clone(),
     );
@@ -66,14 +58,15 @@ fn populated_history() -> HistoryFixture {
     let prepared = CertifiedTestChain::prepare(config).unwrap();
     let validator = prepared.validator_keys[0].clone();
     let mut chain = CertifiedTestChain::from_prepared(prepared).unwrap();
-    let spec = MultisigSpec::new(
-        BTreeMap::from([(sender.clone(), 1)]),
-        NonZeroU16::new(1).unwrap(),
-        NonZeroU64::new(DEFAULT_MULTISIG_TTL_MS).unwrap(),
-    );
+    let policy = MultisigPolicy::new(
+        1,
+        vec![MultisigMember::new(signer.public_key().clone(), 1).unwrap()],
+    )
+    .unwrap();
+    let spec = MultisigSpec::new(policy, NonZeroU64::new(DEFAULT_MULTISIG_TTL_MS).unwrap());
     let register = chain.sign(
         &genesis_key,
-        [MultisigRegister::with_account(anchor, domain, spec).into()],
+        [MultisigRegister::from_spec(domain, spec).into()],
         2_000,
     );
     assert_eq!(chain.commit_at(2_000, vec![register]), [true]);

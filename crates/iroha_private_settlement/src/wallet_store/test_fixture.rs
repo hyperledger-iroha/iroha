@@ -433,7 +433,7 @@ pub(super) fn complete_for(label: &str) -> Fixture {
     let header = chain.next_header();
     let mut tx = TransactionBuilder::new(
         manifest.network_id,
-        manifest.sponsor.clone(),
+        manifest.sponsor().clone(),
         manifest.public_fee_intent.clone(),
     )
     .with_instructions([FinalizeAtomicPrivateSettlementV1::new(bundle)]);
@@ -532,7 +532,7 @@ pub(super) fn abort_history(
     let header = chain.next_header();
     let mut transaction = TransactionBuilder::new(
         manifest.network_id,
-        manifest.sponsor.clone(),
+        manifest.sponsor().clone(),
         manifest.public_fee_intent.clone(),
     )
     .with_instructions([AbortAtomicPrivateSettlementV1::new(

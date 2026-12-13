@@ -3397,6 +3397,11 @@ impl FixtureEntry {
                 self.name
             );
         }
+        // The entrypoint hash covers only the intent. Authenticate the witness
+        // and signatures separately before publishing the signed fixture.
+        signed
+            .verify_signature()
+            .map_err(|error| eyre!("fixture '{}' authorization failed: {error}", self.name))?;
         let expected_network_id = parse_network_id(&self.network_id)
             .with_context(|| format!("fixture '{}' has invalid network_id", self.name))?;
         let actual_network_id = signed.network_id().copied().ok_or_else(|| {
@@ -3747,7 +3752,8 @@ mod tests {
     fn fixture(name: &str) -> FixtureEntry {
         FixtureEntry {
             name: name.to_string(),
-            authority: "sorauﾛ1NｲﾘｳdPBeｼRoｸQ2ﾔgｼQqeｶﾍｽﾁhRW2ｺｿZ9ﾕｦUﾅRX5NJYH53".into(),
+            authority: "soraQｹPﾁEﾁGﾁojﾖEzｲnNﾚqYnR5ﾘ1ﾘWVｺ4ヰkｶｲﾙﾎﾁWdｷﾕaﾇﾂZHｿｿｵbﾎaspﾓヰhaﾑdGV6P6E"
+                .into(),
             network_id: TEST_NETWORK_ID.into(),
             creation_time_ms: 1_735_000_000_000,
             encoded_file: format!("{name}.norito"),
@@ -3976,21 +3982,21 @@ mod tests {
             properties["canonical.prefix.hex"],
             format!("00000000{}", properties["compact.length.hex"])
         );
-        assert_eq!(properties["versioned.bytes"], "619");
+        assert_eq!(properties["versioned.bytes"], "607");
         assert_eq!(
             properties["versioned.sha256"],
-            "f8a4e12f40d0d5d92d74a032a4b782b6b3361363a1a313161f2336b68006087f"
+            "9c080e51571b187be111f6658e2e859493d531a5a39fd5d35eba2eb65f9aa6b8"
         );
-        assert_eq!(properties["bare.bytes"], "618");
-        assert_eq!(properties["compact.length.hex"], "da03");
-        assert_eq!(properties["canonical.prefix.hex"], "00000000da03");
+        assert_eq!(properties["bare.bytes"], "606");
+        assert_eq!(properties["compact.length.hex"], "9b03");
+        assert_eq!(properties["canonical.prefix.hex"], "000000009b03");
         assert_eq!(
             properties["canonical.hash"],
-            "76ca8143ab4fc3697dd755576ceb33c82086af30d69d77b030f9817a8e9c2fc3"
+            "91163275e05812ad4a48b5ae18520b025b425fe8d16fa4567f0bb974f770d9a5"
         );
         assert_eq!(
             properties["payload.prehash"],
-            "36b2c7537acc2c100743039539ed28612e5f34e1ecf6df2e2afb4ad55fcebe43"
+            "7716d99f723522852dd9c016c8179aec1a8d535d7bfe1a8a6b42386dcfa42b41"
         );
     }
     #[test]
@@ -5011,6 +5017,31 @@ mod tests {
         assert!(
             err.to_string().contains(&entry.encoded_file),
             "error should mention missing encoded file name: {err}"
+        );
+    }
+    #[test]
+    fn manifest_rejects_an_unexpected_signature_bundle_even_when_the_hash_matches() {
+        use iroha_data_model::transaction::signed::MultisigSignatures;
+
+        let mut manifest = Manifest::load(&workspace_root().join(CANONICAL_MANIFEST))
+            .expect("canonical manifest loads");
+        let entry = &mut manifest.fixtures[0];
+        let bytes = BASE64.decode(&entry.signed_base64).expect("signed frame");
+        let mut signed = decode_canonical_signed_transaction(&bytes).expect("signed transaction");
+        signed.set_multisig_signatures(MultisigSignatures::new(Vec::new()));
+        let frame = norito::encode_canonical(&signed).expect("reframe transaction");
+        assert_eq!(
+            signed_transaction_entrypoint_hash_hex(&frame).expect("entrypoint hash"),
+            entry.signed_hash
+        );
+        entry.signed_len = frame.len() as u64;
+        entry.signed_base64 = BASE64.encode(frame);
+        let error = entry
+            .validate(None)
+            .expect_err("single-key authority with a bundle");
+        assert!(
+            error.to_string().contains("authorization failed"),
+            "{error}"
         );
     }
     #[test]

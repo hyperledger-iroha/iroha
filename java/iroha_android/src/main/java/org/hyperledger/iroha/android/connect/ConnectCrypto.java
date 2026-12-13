@@ -136,32 +136,38 @@ public final class ConnectCrypto {
     return runAead(false, key, nonce, aad, ciphertext);
   }
 
+  /**
+   * Builds the approval preimage; {@code accountPublicKey} is the account's key as one canonical
+   * Norito {@code PublicKey} frame that builds {@code accountId}.
+   */
   public static byte[] buildApprovePreimage(
       final NetworkId networkId,
       final byte[] sessionId,
       final byte[] appPublicKey,
       final byte[] walletCiphertext,
       final String accountId,
+      final byte[] accountPublicKey,
       final byte[] permissionsHash,
       final byte[] proofHash,
       final byte[] relayAuthHash)
       throws ConnectProtocolException {
-    return checked(() -> org.hyperledger.iroha.sdk.connect.ConnectCrypto.buildApprovePreimage(org.hyperledger.iroha.sdk.core.model.NetworkId.fromBytes(networkId.bytes()), sessionId, appPublicKey, walletCiphertext, accountId, permissionsHash, proofHash, relayAuthHash));
+    return checked(() -> org.hyperledger.iroha.sdk.connect.ConnectCrypto.buildApprovePreimage(org.hyperledger.iroha.sdk.core.model.NetworkId.fromBytes(networkId.bytes()), sessionId, appPublicKey, walletCiphertext, accountId, accountPublicKey, permissionsHash, proofHash, relayAuthHash));
   }
 
-  /** Verifies an account-signed approval against the exact single-key account and session bindings. */
+  /** Verifies an account-signed approval against the exact single-key account, its key and the session. */
   public static boolean verifyApprovalSignature(
       final NetworkId networkId,
       final byte[] sessionId,
       final byte[] appPublicKey,
       final byte[] walletCiphertext,
       final String accountId,
+      final byte[] accountPublicKey,
       final byte[] permissionsHash,
       final byte[] proofHash,
       final byte[] relayAuthHash,
       final String algorithm,
       final byte[] signature) {
-    return org.hyperledger.iroha.sdk.connect.ConnectCrypto.verifyApprovalSignature(org.hyperledger.iroha.sdk.core.model.NetworkId.fromBytes(networkId.bytes()), sessionId, appPublicKey, walletCiphertext, accountId, permissionsHash, proofHash, relayAuthHash, algorithm, signature);
+    return org.hyperledger.iroha.sdk.connect.ConnectCrypto.verifyApprovalSignature(org.hyperledger.iroha.sdk.core.model.NetworkId.fromBytes(networkId.bytes()), sessionId, appPublicKey, walletCiphertext, accountId, accountPublicKey, permissionsHash, proofHash, relayAuthHash, algorithm, signature);
   }
 
 

@@ -789,8 +789,15 @@ mod tests {
     fn axt_issuer_resolution_uses_only_consistent_committed_identity() {
         let uaid = UniversalAccountId::from_hash(Hash::new(b"uaid::axt-issuer"));
         let dataspace = DataSpaceId::new(31);
-        let (world, authority, keypair) = world_with_uaid(uaid, dataspace, true, true);
+        let (mut world, authority, keypair) = world_with_uaid(uaid, dataspace, true, true);
         let root = active_manifest_root(&world, uaid, dataspace);
+        assert_eq!(
+            resolve_axt_issuer_binding(&world.view(), dataspace, root),
+            Err(AxtIssuerResolutionError::IssuerControllerUnrevealed)
+        );
+        world.record_account_controllers_for_tests([
+            iroha_data_model::account::AccountController::single(keypair.public_key().clone()),
+        ]);
         assert_eq!(
             resolve_axt_issuer_binding(&world.view(), dataspace, root),
             Ok(AxtIssuerBinding {
@@ -811,8 +818,6 @@ mod tests {
     }
     #[test]
     fn axt_issuer_resolution_refuses_a_multisig_issuer_by_class() {
-        // TODO(account-id cutover): add the protocol issuer (`ProtocolIssuer`); until then a
-        // protocol ID is a single-key ID over its derived key and reports `SingleKey`.
         let dataspace = DataSpaceId::new(33);
         let (_, keypair) = gen_account_in("wonderland");
         let multisig = AccountId::new_multisig(
@@ -831,6 +836,21 @@ mod tests {
         assert_eq!(
             resolve_axt_issuer_binding(&world.view(), dataspace, root),
             Err(AxtIssuerResolutionError::MultisigIssuer)
+        );
+    }
+    #[test]
+    fn axt_issuer_resolution_refuses_a_protocol_issuer_by_class() {
+        let dataspace = DataSpaceId::new(34);
+        let protocol = AccountId::protocol(
+            iroha_data_model::account::protocol_domains::test_only::PROTOCOL_ACCOUNT,
+            &[b"axt issuer"],
+        );
+        let uaid = UniversalAccountId::from_hash(Hash::new(b"uaid::axt-protocol-issuer"));
+        let world = world_with_uaid_account(protocol, uaid, dataspace, true, true);
+        let root = active_manifest_root(&world, uaid, dataspace);
+        assert_eq!(
+            resolve_axt_issuer_binding(&world.view(), dataspace, root),
+            Err(AxtIssuerResolutionError::ProtocolIssuer)
         );
     }
     #[test]

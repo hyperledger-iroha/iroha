@@ -603,6 +603,8 @@ fn submit_transaction_at(
     let next_block_height = u64::try_from(quote_view.height())?
         .checked_add(1)
         .ok_or_else(|| eyre::eyre!("fee quote committed height overflow"))?;
+    let witness = iroha_data_model::account::AuthorityWitness::try_from_key(key.public_key())
+        .map_err(|error| eyre::eyre!("SCCP keeper key is malformed: {error:?}"))?;
     let quote = {
         quote_nexus_fee_admission_draft(
             quote_view.world(),
@@ -610,6 +612,7 @@ fn submit_transaction_at(
             quote_view.pipeline(),
             &quote_view.zk().gas,
             &payload,
+            &witness,
             observation_time_ms,
             sccp_committed_time_ms,
             next_block_height,

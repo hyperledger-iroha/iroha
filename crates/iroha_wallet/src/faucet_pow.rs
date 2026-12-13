@@ -415,7 +415,7 @@ mod migrated_tests {
     fn faucet_challenge_matches_python_fixture_shape() {
         let network_id = crate::operations::tests::fixture_config().network_id;
         let challenge = build_faucet_challenge(
-            "testuﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV",
+            "testQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ",
             &network_id,
             7,
             &"11".repeat(32),
@@ -430,7 +430,7 @@ mod migrated_tests {
     fn faucet_challenge_rejects_noncanonical_anchor_hash_hex() {
         let network_id = crate::operations::tests::fixture_config().network_id;
         let _error = build_faucet_challenge(
-            "testuﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV",
+            "testQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ",
             &network_id,
             7,
             &"AA".repeat(32),
@@ -449,7 +449,7 @@ mod migrated_tests {
             iroha_crypto::HashOf::from_untyped_unchecked(Hash::prehashed(genesis_hash)),
         );
         let challenge = build_faucet_challenge(
-            "sorauﾛ1NｲﾘｳdPBeｼRoｸQ2ﾔgｼQqeｶﾍｽﾁhRW2ｺｿZ9ﾕｦUﾅRX5NJYH53",
+            "soraQｹPﾁEﾁGﾁojﾖEzｲnNﾚqYnR5ﾘ1ﾘWVｺ4ヰkｶｲﾙﾎﾁWdｷﾕaﾇﾂZHｿｿｵbﾎaspﾓヰhaﾑdGV6P6E",
             &network_id,
             68,
             "d5c0016a6345e8ea379da42aab1fdc16ba82756e19e0b63c48c14735e8caf7ef",
@@ -458,7 +458,7 @@ mod migrated_tests {
         .expect("V1 faucet challenge");
         assert_eq!(
             hex::encode(challenge),
-            "21e547302359214b28f0d1e0b04b6aeaf62a0e597dbad018d93ab0ce6af81a05"
+            "80603da6114ee01dff74c3de95772f073572181f4deb35f805b57db7fad61406"
         );
     }
     #[test]
@@ -470,7 +470,7 @@ mod migrated_tests {
             Value::from("scrypt-leading-zero-bits-v2"),
         );
         let error = solve_faucet_puzzle(
-            "testuﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV",
+            "testQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ",
             &network_id,
             DEFAULT_CHAIN_DISCRIMINANT,
             &puzzle,
@@ -488,7 +488,7 @@ mod migrated_tests {
             NetworkId::from_genesis_hash(iroha_crypto::HashOf::from_untyped_unchecked(
                 iroha_crypto::Hash::new(b"foreign-faucet-genesis"),
             ));
-        let account_id = "testuﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV";
+        let account_id = "testQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ";
         let first = build_faucet_challenge(
             account_id,
             &first_network,
@@ -516,7 +516,7 @@ mod migrated_tests {
             .expect("puzzle object")
             .insert("difficulty_bits".to_owned(), Value::from(0_u64));
         let error = solve_faucet_puzzle(
-            "testuﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV",
+            "testQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ",
             &network_id,
             DEFAULT_CHAIN_DISCRIMINANT,
             &puzzle,
@@ -543,7 +543,7 @@ mod migrated_tests {
                 .expect("puzzle object")
                 .remove(field);
             let error = solve_faucet_puzzle(
-                "testuﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV",
+                "testQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ",
                 &network_id,
                 DEFAULT_CHAIN_DISCRIMINANT,
                 &missing,
@@ -560,7 +560,7 @@ mod migrated_tests {
             .insert("legacy_salt".to_owned(), Value::Null);
         assert!(
             solve_faucet_puzzle(
-                "testuﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV",
+                "testQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ",
                 &network_id,
                 DEFAULT_CHAIN_DISCRIMINANT,
                 &unknown,

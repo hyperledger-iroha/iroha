@@ -958,7 +958,7 @@ mod tests {
             )
             .expect("valid uaid"),
             account_id: AccountId::parse_encoded(
-                "sorauﾛ1NiGｸﾛﾋRuﾎQtﾐpヱﾈｻHﾍﾐ3RZﾕYdvbｺhcｽG8A8ｿRﾗeP1E463",
+                "soraQﾌﾕCBヰhXtnﾄFWﾄﾊQaﾍDDCﾌMﾊnｵﾕLYPcfuﾛUhﾏﾄrXヰvﾌKｾxeﾙjﾊCBﾈPDﾒHqwSLJMB7",
             )
             .expect("valid i105 account"),
         }

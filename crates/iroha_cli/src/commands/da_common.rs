@@ -135,9 +135,7 @@ impl DaPublisher {
                 "DA ingest request network or owner does not match the configured canonical HTTP signer"
             ));
         }
-        request
-            .verify_signatures()
-            .map_err(|err| eyre!("DA ingest request signatures are invalid: {err}"))?;
+        da_ingest_request_witness_verdict(request.verify_signatures())?;
         let first = self.publish_once(&request)?;
         let (receipt, scope) = validate_da_ingest_response(&request, &first)?;
         let (response, submitted_request) = match first.status.as_str() {
@@ -240,9 +238,7 @@ impl DaPublisher {
             .header(HEADER_IROHA_TIMESTAMP_MS, auth.timestamp_ms)
             .header(HEADER_IROHA_NONCE, auth.nonce)
             .body(request_json);
-        if let Some(public_key) = auth.public_key {
-            request = request.header(HEADER_IROHA_PUBLIC_KEY, public_key);
-        }
+        request = request.header(HEADER_IROHA_PUBLIC_KEY, auth.public_key);
         if let Some((ref login, ref password)) = self.basic_auth {
             request = request.basic_auth(login, Some(password));
         }
@@ -318,13 +314,10 @@ impl DaPublisher {
             timestamp_ms: canonical_request_timestamp_header_value(timestamp_ms)
                 .wrap_err("failed to encode canonical DA request timestamp")?,
             nonce,
-            // A single-key owner names its signing key (`specs/account_id_commitment.md`
-            // section 6.3), as the Rust client does; Torii treats it as optional until the
-            // cutover.
-            public_key: (self.account.class()
-                == iroha_data_model::account::AccountClass::SingleKey)
-                .then(|| canonical_request_public_key_header_value(self.key_pair.public_key()))
-                .transpose()
+            // The signature names its signing key, which Torii requires and
+            // never derives from the account (`specs/account_id_commitment.md`
+            // section 6.3).
+            public_key: canonical_request_public_key_header_value(self.key_pair.public_key())
                 .wrap_err("failed to encode canonical DA request public key")?,
         })
     }
@@ -334,7 +327,7 @@ struct CanonicalAuthHeaders {
     signature: String,
     timestamp_ms: String,
     nonce: String,
-    public_key: Option<String>,
+    public_key: String,
 }
 struct DaIngestResponse {
     status: String,
@@ -549,6 +542,18 @@ pub(super) fn load_metadata_from_path(path: &Path) -> Result<ExtraMetadata> {
         .as_object()
         .ok_or_else(|| eyre!("metadata JSON `{}` must be an object", path.display()))?;
     metadata_map_to_extra(map)
+}
+/// The publisher's verdict on a DA ingest request's own witnesses before it sends them. A
+/// build that lacks a witness's verifier has not refused the witness, so it says that this
+/// build cannot verify the signatures instead of calling them invalid.
+fn da_ingest_request_witness_verdict(verdict: Result<(), iroha_crypto::Error>) -> Result<()> {
+    match verdict {
+        Ok(()) => Ok(()),
+        Err(iroha_crypto::Error::UnsupportedImplementation(missing)) => Err(eyre!(
+            "this build cannot verify the DA ingest request signatures: {missing}"
+        )),
+        Err(err) => Err(eyre!("DA ingest request signatures are invalid: {err}")),
+    }
 }
 #[cfg(test)]
 mod tests {
@@ -918,5 +923,30 @@ mod tests {
             .expect("oversized response must fail before body allocation");
         server.join().expect("oversized-response server");
         assert!(error.to_string().contains("262144-byte limit"));
+    }
+
+    #[test]
+    fn a_missing_witness_verifier_is_not_called_an_invalid_signature() {
+        let missing = iroha_crypto::UnsupportedImplementation {
+            algorithm: Algorithm::Gost3410_2012_256ParamSetA,
+            operation: iroha_crypto::CryptoOperation::VerifySignature,
+        };
+        let unavailable = da_ingest_request_witness_verdict(Err(
+            iroha_crypto::Error::UnsupportedImplementation(missing),
+        ))
+        .expect_err("a missing verifier stops the publication");
+        assert_eq!(
+            unavailable.to_string(),
+            format!("this build cannot verify the DA ingest request signatures: {missing}")
+        );
+        let refused = da_ingest_request_witness_verdict(Err(iroha_crypto::Error::BadSignature))
+            .expect_err("a refused witness stops the publication");
+        assert!(
+            refused
+                .to_string()
+                .starts_with("DA ingest request signatures are invalid: "),
+            "{refused}"
+        );
+        da_ingest_request_witness_verdict(Ok(())).expect("verified witnesses publish");
     }
 }

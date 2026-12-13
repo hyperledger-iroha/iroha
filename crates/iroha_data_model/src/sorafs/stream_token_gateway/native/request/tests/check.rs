@@ -36,8 +36,8 @@ fn check(subject: &Subject) -> StreamTokenGatewayCheckV1 {
     let policy = policy();
     StreamTokenGatewayCheckV1 {
         challenge: [0x81; 32],
-        expected_operator: policy.operators.into_iter().next().unwrap(),
-        expected_observer: policy.observers.into_iter().next().unwrap(),
+        expected_operator: policy.operators.into_keys().next().unwrap(),
+        expected_observer: policy.observers.into_keys().next().unwrap(),
         floor: StreamTokenGatewayFinalityFloorV1 {
             height: 1,
             block_hash: [0x82; 32],
@@ -148,25 +148,48 @@ fn gateway_finality_floor_rejects_the_marked_empty_context_after_roundtrip() {
     assert_eq!(floor.validate(), Err(Error::BindingMismatch));
 }
 
+/// `specs/account_id_commitment.md` section 6.2, gateway Check rule: the stateless Check compares
+/// the role IDs only, before any policy is read. Two distinct accounts that share a key pass it;
+/// a policy holding them as operator and observer is refused by `validate()`, so Core's `roles()`,
+/// which admits only members of the current policy, refuses the pair.
 #[test]
-fn gateway_check_rejects_distinct_accounts_with_shared_controller_keys() {
+fn gateway_check_compares_role_ids_and_leaves_shared_keys_to_the_policy() {
     let mut candidate = check(&Subject::Qualification);
-    let original_key = candidate
-        .expected_operator
-        .expect_single_signatory()
+    // The operator of `policy()` is the single-key account of seed 1.
+    let operator_key = KeyPair::from_seed(vec![1; 32], Algorithm::Ed25519)
+        .public_key()
         .clone();
-    candidate.expected_observer = AccountId::new_multisig(
-        MultisigPolicy::new(1, vec![MultisigMember::new(original_key, 1).unwrap()]).unwrap(),
+    assert_eq!(
+        candidate.expected_operator,
+        AccountController::single(operator_key.clone())
+            .account_id()
+            .expect("live key")
     );
+    // A distinct threshold-one account over the operator's key.
+    let shared = AccountController::multisig(
+        MultisigPolicy::new(1, vec![MultisigMember::new(operator_key, 1).unwrap()]).unwrap(),
+    );
+    candidate.expected_observer = shared.account_id().expect("live key");
     assert_ne!(candidate.expected_operator, candidate.expected_observer);
-    assert!(
-        envelope(StreamTokenGatewayActionV1::Check(candidate))
-            .validate()
-            .is_err()
+    envelope(StreamTokenGatewayActionV1::Check(candidate.clone()))
+        .validate()
+        .expect("the stateless Check compares IDs only");
+
+    // The policy that would admit this pair is refused, so no current policy holds it.
+    let mut policy = policy();
+    policy.observers = BTreeMap::from([(candidate.expected_observer.clone(), shared)]);
+    policy.qualification.policy_digest = policy.calculate_policy_digest().unwrap();
+    assert_eq!(policy.validate(), Err(Error::BindingMismatch));
+
+    // Equal role IDs are still refused statelessly.
+    candidate.expected_observer = candidate.expected_operator.clone();
+    assert_eq!(
+        envelope(StreamTokenGatewayActionV1::Check(candidate)).validate(),
+        Err(Error::BindingMismatch)
     );
     request(&Subject::Qualification)
         .validate()
-        .expect("independent controller keys");
+        .expect("independent policy members");
 }
 
 #[test]

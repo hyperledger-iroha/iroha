@@ -14,12 +14,14 @@ import java.util.concurrent.TimeUnit;
 import org.hyperledger.iroha.android.client.mock.ToriiMockServer;
 import org.hyperledger.iroha.android.client.queue.PendingTransactionQueue;
 import org.hyperledger.iroha.android.model.TransactionPayload;
-import org.hyperledger.iroha.android.norito.SignedTransactionEncoder;
+import org.hyperledger.iroha.sdk.crypto.SigningAlgorithm;
+import org.hyperledger.iroha.sdk.tx.norito.SignedTransactionEncoder;
 import org.hyperledger.iroha.android.norito.NoritoJavaCodecAdapter;
 import org.hyperledger.iroha.android.telemetry.TelemetryOptions;
 import org.hyperledger.iroha.android.telemetry.TelemetrySink;
 import org.hyperledger.iroha.android.testing.TestAccountIds;
-import org.hyperledger.iroha.android.tx.SignedTransaction;
+import org.hyperledger.iroha.sdk.tx.AuthorityWitness;
+import org.hyperledger.iroha.sdk.tx.SignedTransaction;
 import org.hyperledger.iroha.android.client.transport.UrlConnectionTransportExecutor;
 import org.hyperledger.iroha.android.client.transport.TransportResponse;
 
@@ -124,7 +126,11 @@ public final class HttpClientTransportPendingQueueTests {
     }
     final byte[] signature = ("sig-" + marker).getBytes(StandardCharsets.UTF_8);
     final byte[] publicKey = ("pk-" + marker).getBytes(StandardCharsets.UTF_8);
-    return new SignedTransaction(encoded, signature, publicKey, codec.schemaName());
+    return new SignedTransaction(
+        encoded,
+        signature,
+        AuthorityWitness.single(SigningAlgorithm.ED25519, publicKey),
+        codec.schemaName());
   }
 
   private static void deleteRecursively(final Path root) throws Exception {

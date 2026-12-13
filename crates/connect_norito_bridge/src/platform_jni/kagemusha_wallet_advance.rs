@@ -21,6 +21,15 @@ pub(super) fn read(
     env.convert_byte_array(bytes)
         .map_err(|_| wallet::Failure::code(wallet::INVALID))
 }
+/// Exactly 32 bytes, such as a slot, an operation or the account's Ed25519 public key of an
+/// account-authorizing call (`specs/account_id_commitment.md` sections 6.5 and 6.7). Any other
+/// length is `INVALID` before an owner is looked up; for a key, the native owner then runs the
+/// section 6.5 checks on the bytes.
+pub(super) fn fixed(env: &mut Env<'_>, bytes: &JByteArray<'_>) -> wallet::Result<[u8; 32]> {
+    read(env, bytes, 32)?
+        .try_into()
+        .map_err(|_| wallet::Failure::code(wallet::INVALID))
+}
 pub(super) fn response(env: &mut Env<'_>, result: wallet::Result<wallet::Response>) -> jobject {
     response_class(
         env,
@@ -100,13 +109,14 @@ pub extern "system" fn Java_org_hyperledger_iroha_sdk_offline_wallet_KagemushaWa
 }
 /// Begin account admission from exact originals under a native-provisioned runtime.
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_org_hyperledger_iroha_sdk_offline_wallet_KagemushaWalletNativeV1_openBegin(
+pub extern "system" fn Java_org_hyperledger_iroha_sdk_offline_wallet_KagemushaWalletNativeV1_openBeginWithAccountKey__J_3B_3B_3B_3B_3B(
     env: jni::EnvUnowned<'_>,
     _class: JClass<'_>,
     runtime: jlong,
     credential: JByteArray<'_>,
     certificates: JByteArray<'_>,
     account: JByteArray<'_>,
+    account_public_key: JByteArray<'_>,
     asset: JByteArray<'_>,
 ) -> jobject {
     crate::platform_jni::with_java_env(env, |env| {
@@ -114,25 +124,31 @@ pub extern "system" fn Java_org_hyperledger_iroha_sdk_offline_wallet_KagemushaWa
             let a = read(env, &credential, wallet::open::BOUNDS[0])?;
             let b = read(env, &certificates, wallet::open::BOUNDS[1])?;
             let c = read(env, &account, wallet::open::BOUNDS[2])?;
+            let key = fixed(env, &account_public_key)?;
             let d = read(env, &asset, wallet::open::BOUNDS[3])?;
-            wallet::open::begin(runtime as u64, [&a, &b, &c, &d])
+            wallet::open::begin(runtime as u64, [&a, &b, &c, &d], &key)
         });
         response(env, result)
     })
 }
-/// Consume one account challenge; failed signatures retain unadmitted native custody.
+/// Answer the pending account challenge. The account's 32-byte key precedes the signature: a
+/// malformed key is refused before the challenge is touched, and Native refuses any key but the
+/// one begin retained. A refused key or signature keeps the same pending challenge and
+/// unadmitted native custody; only a successful finish consumes it.
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_org_hyperledger_iroha_sdk_offline_wallet_KagemushaWalletNativeV1_openFinish(
+pub extern "system" fn Java_org_hyperledger_iroha_sdk_offline_wallet_KagemushaWalletNativeV1_openFinishWithAccountKey__J_3B_3B(
     env: jni::EnvUnowned<'_>,
     _class: JClass<'_>,
     runtime: jlong,
+    account_public_key: JByteArray<'_>,
     signature: JByteArray<'_>,
 ) -> jobject {
     crate::platform_jni::with_java_env(env, |env| {
         let result = wallet::run(|| {
-            // Failed/oversized input still consumes this pending challenge as an invalid signature.
+            let key = fixed(env, &account_public_key)?;
+            // Oversized input reaches finish as an invalid (empty) signature: refused, challenge kept.
             let signature = read(env, &signature, 64).unwrap_or_default();
-            wallet::open::finish(runtime as u64, &signature)
+            wallet::open::finish(runtime as u64, &key, &signature)
         });
         response(env, result)
     })
@@ -390,13 +406,14 @@ pub extern "system" fn Java_org_hyperledger_iroha_sdk_offline_wallet_KagemushaWa
 
 /// Original enrollment actions; JNI copies bounded raw evidence, never a decoded verdict.
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_org_hyperledger_iroha_sdk_offline_wallet_KagemushaWalletNativeV1_enrollment(
+pub extern "system" fn Java_org_hyperledger_iroha_sdk_offline_wallet_KagemushaWalletNativeV1_enrollmentWithAccountKey__JI_3B_3B_3B_3B_3_3B(
     env: jni::EnvUnowned<'_>,
     _class: JClass<'_>,
     runtime: jlong,
     selector: jint,
     first: JByteArray<'_>,
     second: JByteArray<'_>,
+    account_public_key: JByteArray<'_>,
     third: JByteArray<'_>,
     certificates: JObjectArray<'_>,
 ) -> jobject {
@@ -421,6 +438,9 @@ pub extern "system" fn Java_org_hyperledger_iroha_sdk_offline_wallet_KagemushaWa
             }
             let first = read(env, &first, bounds[0])?;
             let second = read(env, &second, bounds[1])?;
+            // Exactly 32 bytes for selectors 0, 1, 5, 8 and 12 and empty otherwise; the shared
+            // parser below enforces which.
+            let account_public_key = read(env, &account_public_key, 32)?;
             let third = read(env, &third, bounds[2])?;
             let mut chain = Vec::with_capacity(count);
             for index in 0..count {
@@ -432,7 +452,12 @@ pub extern "system" fn Java_org_hyperledger_iroha_sdk_offline_wallet_KagemushaWa
                 chain.push(read(env, &item, 16_384)?);
             }
             let refs: Vec<_> = chain.iter().map(Vec::as_slice).collect();
-            let action = wallet::enrollment::request(selector, [&first, &second, &third], &refs)?;
+            let action = wallet::enrollment::request(
+                selector,
+                [&first, &second, &third],
+                &account_public_key,
+                &refs,
+            )?;
             wallet::enrollment::call(runtime as u64, action)
         });
         response(env, result)

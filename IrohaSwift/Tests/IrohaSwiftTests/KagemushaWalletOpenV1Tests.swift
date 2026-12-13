@@ -5,20 +5,32 @@ import XCTest
 final class KagemushaWalletOpenV1Tests: XCTestCase {
   func testOriginalIntakeBoundsAndNativeLayout() throws {
     let one = Data([7])
-    let value = try KagemushaWalletOpenOriginalsV1(credential: one, enrollmentCertificates: one, account: one, assetScope: one)
+    let key = Data(repeating: 5, count: 32)
+    let value = try KagemushaWalletOpenOriginalsV1(credential: one, enrollmentCertificates: one, account: one,
+      accountPublicKey: key, assetScope: one)
     value.withRequest {
       XCTAssertEqual($0.pointee.credential_length, 1)
       XCTAssertEqual($0.pointee.certificates_length, 1)
       XCTAssertEqual($0.pointee.account_length, 1)
+      XCTAssertEqual($0.pointee.account_public_key_length, 32)
+      XCTAssertEqual($0.pointee.account_public_key!.pointee, 5)
       XCTAssertEqual($0.pointee.asset_length, 1)
       XCTAssertEqual($0.pointee.credential!.pointee, 7)
     }
+    // Native argument order: credential, certificates, account, account key, asset.
+    XCTAssertEqual(value.originals, [one, one, one, key, one])
+    XCTAssertEqual(value.accountPublicKey, key)
     for role in 0..<4 {
       var values = [one, one, one, one]
       values[role] = Data(repeating: 0, count: [1_024, 10_034, 4_096, 1_024][role] + 1)
-      XCTAssertThrowsError(try KagemushaWalletOpenOriginalsV1(credential: values[0], enrollmentCertificates: values[1], account: values[2], assetScope: values[3]))
+      XCTAssertThrowsError(try KagemushaWalletOpenOriginalsV1(credential: values[0], enrollmentCertificates: values[1], account: values[2], accountPublicKey: key, assetScope: values[3]))
       values[role] = Data()
-      XCTAssertThrowsError(try KagemushaWalletOpenOriginalsV1(credential: values[0], enrollmentCertificates: values[1], account: values[2], assetScope: values[3]))
+      XCTAssertThrowsError(try KagemushaWalletOpenOriginalsV1(credential: values[0], enrollmentCertificates: values[1], account: values[2], accountPublicKey: key, assetScope: values[3]))
+    }
+    // The account key is exactly 32 bytes; Native alone decides whether it binds the account.
+    for count in [0, 31, 33] {
+      XCTAssertThrowsError(try KagemushaWalletOpenOriginalsV1(credential: one, enrollmentCertificates: one, account: one,
+        accountPublicKey: Data(repeating: 5, count: count), assetScope: one))
     }
     // Runtime raw-handle construction is internal and requires its actual driver/platform lease.
     // Invalid internal handles and callback retention are covered by NativeLease component tests.

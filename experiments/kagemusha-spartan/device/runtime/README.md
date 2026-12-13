@@ -65,7 +65,7 @@ KAGEMUSHA_SPARTAN_DEVICE_ROOT=$(mktemp -d) || exit 1
 export KAGEMUSHA_SPARTAN_DEVICE_ARTIFACTS KAGEMUSHA_SPARTAN_DEVICE_ROOT
 cp -R "$FUNDED_FIXTURE/." "$KAGEMUSHA_SPARTAN_DEVICE_ROOT/" || exit 1
 for stage in refresh-prepare refresh-execute refresh-recover; do
-  KAGEMUSHA_SPARTAN_HOST_LAUNCH="$stage" cargo iroha-fast -- test \
+  KAGEMUSHA_SPARTAN_HOST_LAUNCH="$stage" scripts/cargo_fast.sh -- test \
     --manifest-path experiments/kagemusha-spartan/device/runtime/Cargo.toml \
     --release --locked --offline --lib host_tests::two_wallet_device_flow_on_host \
     -- --exact --ignored --nocapture --test-threads=1 || exit 1

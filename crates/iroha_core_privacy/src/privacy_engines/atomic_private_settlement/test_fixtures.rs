@@ -172,6 +172,7 @@ pub fn placeholder_view_key_authorization(
             SignatureOf::try_new(signing.private_key(), &body)
                 .expect("placeholder authorization signs"),
         )],
+        None,
     )
 }
 
@@ -214,6 +215,7 @@ pub fn placeholder_payer_authorization(
             SignatureOf::try_new(signing.private_key(), &body)
                 .expect("placeholder payer authorization signs"),
         )],
+        None,
     )
 }
 
@@ -233,6 +235,7 @@ pub fn authorize_payer_inputs(
             SignatureOf::try_new(signer.private_key(), &body)
                 .expect("fixture payer authorization signs"),
         )],
+        None,
     );
 }
 
@@ -253,6 +256,7 @@ pub fn authorize_output_view_keys(
                     SignatureOf::try_new(signer.private_key(), &body)
                         .expect("fixture authorization signs"),
                 )],
+                None,
             );
     }
 }
@@ -383,18 +387,19 @@ pub fn aps_sidecar_material_fixture_with_accounts_v1(
         recipient,
         sponsor: sponsor_key,
     } = accounts.clone();
-    let mut manifest = AtomicPrivateSettlementV1 {
-        version: ATOMIC_PRIVATE_SETTLEMENT_VERSION_V1,
-        network_id: network(1),
-        bundle_id: hash(0x24),
-        authority_context_height: 10,
-        expiry_height: 100,
-        sponsor: AccountId::new(sponsor_key.public_key().clone()),
-        public_fee_intent: FeePaymentIntent::authority(Vec::new(), None),
-        fee_intent_digest: hash(0x25),
-        reimbursement_terms_commitment: hash(0x26),
-        reimbursement_leg_ordinal: ordinal,
-        legs: vec![
+    let mut manifest = AtomicPrivateSettlementV1::new(
+        ATOMIC_PRIVATE_SETTLEMENT_VERSION_V1,
+        network(1),
+        hash(0x24),
+        10,
+        100,
+        AccountId::new(sponsor_key.public_key().clone()),
+        None,
+        FeePaymentIntent::authority(Vec::new(), None),
+        hash(0x25),
+        hash(0x26),
+        ordinal,
+        vec![
             PrivateSettlementLegCommitmentV1 {
                 ordinal,
                 route,
@@ -416,7 +421,7 @@ pub fn aps_sidecar_material_fixture_with_accounts_v1(
                 delta_digest: hash(0x2F),
             },
         ],
-    };
+    );
     manifest.legs.sort_unstable_by_key(|leg| leg.ordinal);
     manifest.fee_intent_digest = manifest
         .computed_fee_intent_digest()
@@ -454,7 +459,7 @@ pub fn aps_sidecar_material_fixture_with_accounts_v1(
         payer: AccountId::new(payer.public_key().clone()),
         payer_authorization: placeholder_payer_authorization(&payer),
         recipient: AccountId::new(recipient.public_key().clone()),
-        sponsor: manifest.sponsor.clone(),
+        sponsor: manifest.sponsor().clone(),
         asset_definition_id,
         asset_binding_salt: [0x3A; 32],
         amount: 42,

@@ -425,7 +425,7 @@ fn publication_temp_recovery_consumes_only_an_exact_preexisting_value() {
         incarnations[&LaneId::SINGLE],
     );
     let publication_temp = unrelated_root.join(JOURNAL_TEMP_FILE_NAME);
-    fs::write(&publication_temp, b"operator-owned-temp").expect("seed unrelated temp");
+    seed_geometry_file(&publication_temp, b"operator-owned-temp");
     let error = unrelated_kura
         .mark_lane_geometry_catalog_published(
             &config,
@@ -435,8 +435,11 @@ fn publication_temp_recovery_consumes_only_an_exact_preexisting_value() {
         )
         .expect_err("an unrelated preexisting temp must fail closed");
     assert!(
-        !matches!(&error, Error::LaneGeometryPublicationRestoreFailed { .. }),
-        "an untouched preexisting temp does not make prior-target restoration ambiguous: {error}"
+        matches!(
+            &error,
+            Error::IO(cause, path) if cause.kind() == ErrorKind::AlreadyExists && path == &publication_temp
+        ),
+        "{error}"
     );
     assert_eq!(
         fs::read(&publication_temp).expect("unrelated temp retained"),
@@ -457,7 +460,7 @@ fn publication_temp_recovery_consumes_only_an_exact_preexisting_value() {
         .read_lane_geometry_journal()
         .expect("anchored resumable journal");
     let publication_temp = resumable_root.join(JOURNAL_TEMP_FILE_NAME);
-    fs::write(&publication_temp, expected_journal.encode()).expect("seed exact resume temp");
+    seed_geometry_file(&publication_temp, &expected_journal.encode());
     resumable_kura.fail_next_lane_geometry_publication_after_write_for_test();
     let error = resumable_kura
         .mark_lane_geometry_catalog_published(
@@ -467,10 +470,16 @@ fn publication_temp_recovery_consumes_only_an_exact_preexisting_value() {
             Some(baseline),
         )
         .expect_err("inject failure after consuming exact resume temp");
-    assert!(!matches!(
-        &error,
-        Error::LaneGeometryPublicationRestoreFailed { .. }
-    ));
+    assert!(
+        matches!(
+            &error,
+            Error::IO(cause, path)
+                if cause.kind() == ErrorKind::Other
+                    && path == &resumable_kura.lane_geometry_journal_path()
+                    && cause.to_string().contains("after journal replacement")
+        ),
+        "{error}"
+    );
     assert!(
         !publication_temp.exists(),
         "an exact resumable temp is consumed by target replacement"

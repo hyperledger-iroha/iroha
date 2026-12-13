@@ -162,16 +162,7 @@ enum ToriiExplorerInstructionCodec {
         var reader = CanonicalNoritoReader(data: payload)
         let owner = try account(reader.readCompactField(), prefix: prefix)
         let definition = try assetDefinition(reader.readCompactField())
-        var scope = CanonicalNoritoReader(data: try reader.readCompactField())
-        switch try scope.readUInt32LE() {
-        case 0: break
-        case 1:
-            var dataspace = CanonicalNoritoReader(data: try scope.readCompactField())
-            _ = try dataspace.readUInt64LE()
-            try finish(dataspace)
-        default: throw invalid("asset balance scope is invalid")
-        }
-        try finish(scope)
+        _ = try CompactNorito.decodeAssetBalanceScope(reader.readCompactField())
         try finish(reader)
         return (owner, definition)
     }

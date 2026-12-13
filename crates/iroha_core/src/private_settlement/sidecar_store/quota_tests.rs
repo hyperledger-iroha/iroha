@@ -180,8 +180,8 @@ fn sidecar_admission_holds_one_growth_reserve_per_live_record() {
 fn sidecar_sponsor_quota_refuses_unbound_uploads_and_survives_restart() {
     let first = sidecar_fixture_with_threshold_and_ordinal(1, 0);
     let second = sidecar_fixture_with_threshold_and_ordinal(1, 1);
-    let sponsor = first.sidecar.manifest.sponsor.clone();
-    assert_eq!(second.sidecar.manifest.sponsor, sponsor);
+    let sponsor = first.sidecar.manifest.sponsor().clone();
+    assert_eq!(second.sidecar.manifest.sponsor(), &sponsor);
     let config = PrivateSettlementSidecarStoreConfigV1::default()
         .with_sponsor_quota(
             1,
@@ -225,7 +225,7 @@ fn sidecar_sponsor_quota_refuses_unbound_uploads_and_survives_restart() {
 fn sidecar_quota_is_returned_by_a_prepare_certificate_not_a_local_vote_across_restart() {
     let first = sidecar_fixture_with_threshold_and_ordinal(1, 0);
     let second = sidecar_fixture_with_threshold_and_ordinal(1, 1);
-    let sponsor = first.sidecar.manifest.sponsor.clone();
+    let sponsor = first.sidecar.manifest.sponsor().clone();
     let first_digest = first.sidecar.payload_digest();
     let config = PrivateSettlementSidecarStoreConfigV1::default()
         .with_sponsor_quota(
@@ -293,7 +293,7 @@ fn sidecar_quota_is_returned_by_a_prepare_certificate_not_a_local_vote_across_re
 fn sidecar_signed_uploads_keep_their_retention_after_expiry_then_return_capacity() {
     let first = sidecar_fixture_with_threshold_and_ordinal(1, 0);
     let second = sidecar_fixture_with_threshold_and_ordinal(1, 1);
-    let sponsor = first.sidecar.manifest.sponsor.clone();
+    let sponsor = first.sidecar.manifest.sponsor().clone();
     let expiry = first.sidecar.manifest.expiry_height;
     let retention = first
         .sidecar

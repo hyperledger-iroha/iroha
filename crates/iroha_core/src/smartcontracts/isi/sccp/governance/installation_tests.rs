@@ -610,3 +610,33 @@ fn genesis_header_without_authenticated_source_cannot_seat_the_operator() {
             .contains_key(sccp_operator::parameter_id())
     );
 }
+
+#[test]
+fn operator_account_accepts_a_gost_controller_and_keeps_a_malformed_parameter_invalid() {
+    let bytes = hex::decode(
+        include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../fixtures/account/gost256a_public_key.hex",
+        ))
+        .trim(),
+    )
+    .unwrap();
+    let owner = AccountId::new(
+        iroha_crypto::PublicKey::from_bytes_for_decode(
+            iroha_crypto::Algorithm::Gost3410_2012_256ParamSetA,
+            &bytes,
+        )
+        .expect("this Core build includes the GOST parser"),
+    );
+    let (chain, header) = chain_and_header();
+    let mut block = chain.state().block(header);
+    let stx = block.transaction_for_callback_testing();
+    let parameter = sccp_operator::custom_parameter(&owner).unwrap();
+    assert_eq!(operator_account(&stx, &parameter).unwrap(), owner);
+    let malformed = CustomParameter::new(
+        sccp_operator::parameter_id().clone(),
+        "null".parse::<iroha_primitives::json::Json>().unwrap(),
+    );
+    assert!(operator_account(&stx, &malformed).is_err());
+    assert!(stx.borrow_execution_deferral().is_none());
+}

@@ -258,7 +258,7 @@ class ArchiveNoritoXcframeworkTests(unittest.TestCase):
         }
         manifest = {
             "version": "0.1.0",
-            "native_bridge_abi_version": 33,
+            "native_bridge_abi_version": 34,
             "privacy_production_enabled": True,
             "cargo_features": ["privacy-production-enabled"],
             "build_environment": build_environment,
@@ -971,7 +971,7 @@ else:
         self.assertGreaterEqual(builder.count("--archive-output requires a value"), 2)
         self.assertIn('output.suffix != ".zip"', builder)
         self.assertIn(
-            'header_abis != ["33"]',
+            'header_abis != ["34"]',
             builder,
         )
         self.assertIn(
@@ -997,14 +997,14 @@ else:
         self.assertEqual(wallet_exports, [
             "connect_norito_kagemusha_wallet_revision_v1",
             *("connect_norito_kagemusha_spartan_" + suffix + "_v1" for suffix in (
-                "install", "begin_account", "authorize_account", "prepare",
-                "credit_status", "epoch", "activation_settlement", "unload_settlement",
+                "install", "begin_account_with_account_key", "authorize_account_with_account_key", "prepare",
+                "credit_status", "epoch", "activation_settlement", "prepare_ledger_load", "unload_settlement",
                 "issue_open_request", "install_blacklist", "confirm", "time",
                 "execute", "output", "verify_payment", "discard",
             )),
         ] + [
             "connect_norito_kagemusha_wallet_" + suffix + "_v1"
-            for suffix in ("open_begin", "open_finish", "open_cancel", "close", "activity", "begin_exchange", "end_exchange", "setup", "execute", "load_original_validate", "request_status", "retry", "resume", "fold", "credit_status", "snapshot", "review", "execute_reviewed", "suffix_unload_status", "suffix_unload_prepare", "suffix_unload_resume", "suffix_unload_execute_reviewed", "suffix_unload_instruction", "suffix_unload_attempt_outcome", "suffix_unload_ingest_finality", "suffix_unload_signed_wire", "discard_review", "installation_begin", "installation_register", "installation_close", "registration_source_relocate", "observe", "account_original", "account_display", "enrollment", "enrollment_refusal")
+            for suffix in ("open_begin_with_account_key", "open_finish_with_account_key", "open_cancel", "close", "activity", "begin_exchange", "end_exchange", "setup", "execute", "load_original_validate", "request_status", "retry", "resume", "fold", "credit_status", "snapshot", "review", "execute_reviewed", "suffix_unload_status", "suffix_unload_prepare", "suffix_unload_resume", "suffix_unload_execute_reviewed", "suffix_unload_instruction", "suffix_unload_attempt_outcome", "suffix_unload_ingest_finality", "suffix_unload_signed_wire", "discard_review", "installation_begin", "installation_register", "installation_close", "registration_source_relocate", "observe", "account_original", "account_display", "enrollment_with_account_key", "enrollment_refusal")
         ])
         self.assertNotIn(
             "CONNECT_NORITO_BRIDGE_ABI_VERSION:[[:space:]]*u32",

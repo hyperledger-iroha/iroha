@@ -2624,7 +2624,7 @@ fn run_priced_relayer(quote_keys: Option<&[KeyPair; 4]>) {
             ));
         });
     }
-    let charged_sponsor = &manifest.intent.material.sponsor;
+    let charged_sponsor = manifest.intent.material.sponsor();
     assert_eq!(
         open_store(stores[0].path()).unbound_leg_count_v1(charged_sponsor),
         1

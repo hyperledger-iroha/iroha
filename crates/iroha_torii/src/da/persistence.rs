@@ -693,6 +693,14 @@ fn decode_da_ingest_signed_receipt_assignment(
     path: &Path,
     expected: &DaIngestSignedReceiptAssignmentV2,
 ) -> std::io::Result<DaIngestSignedReceiptAssignmentV2> {
+    let assignment = read_da_ingest_signed_receipt_assignment(path)?;
+    validate_da_ingest_signed_receipt_assignment(&assignment, expected)?;
+    Ok(assignment)
+}
+
+fn read_da_ingest_signed_receipt_assignment(
+    path: &Path,
+) -> std::io::Result<DaIngestSignedReceiptAssignmentV2> {
     let bytes = read_regular_spool_artifact(
         path,
         "signed DA receipt assignment",
@@ -740,8 +748,46 @@ fn decode_da_ingest_signed_receipt_assignment(
             ),
         ));
     }
-    validate_da_ingest_signed_receipt_assignment(&assignment, expected)?;
     Ok(assignment)
+}
+
+/// Recover the signed commitment of an issued scope without reserving a replay slot,
+/// publishing artifacts or signing a new receipt. A missing or unreadable assignment
+/// gives no verdict on a producer's signature.
+#[cfg(feature = "app_api")]
+pub(super) fn issued_da_commitment(
+    spool_dir: &Path,
+    request: &DaIngestRequest,
+    operator: &PublicKey,
+) -> std::io::Result<Option<DaCommitmentRecord>> {
+    let Some(server) = load_da_ingest_server_assignment(spool_dir, request, operator)? else {
+        return Ok(None);
+    };
+    let (path, _) = da_ingest_signed_receipt_assignment_paths(
+        spool_dir,
+        &request.network_id,
+        request.lane_id,
+        request.epoch,
+        request.sequence,
+    )?;
+    let signed = read_da_ingest_signed_receipt_assignment(&path)?;
+    if signed.request_digest != server.request_digest
+        || signed.lane_id != request.lane_id
+        || signed.epoch != request.epoch
+        || signed.sequence != request.sequence
+        || signed.operator_public_key != *operator
+    {
+        return Err(invalid_artifact_input(
+            "signed DA receipt is for a different request or operator",
+        ));
+    }
+    validate_da_ingest_signed_receipt_assignment(&signed, &signed)?;
+    validate_signed_receipt_against_server_assignment(request, &server, &signed.receipt)?;
+    Ok(Some(
+        signed
+            .receipt
+            .commitment_record(request.sequence, server.proof_scheme),
+    ))
 }
 
 fn validate_signed_receipt_against_server_assignment(
@@ -4289,6 +4335,7 @@ pub(super) fn load_pdp_commitment_for_manifest_artifact(
     Ok(bytes)
 }
 /// Load the durable pin intent of one replay slot.
+#[cfg(test)]
 ///
 /// `commitment_digest` is the paired record's
 /// [`DaCommitmentRecord::pin_scope_digest`], derived by the caller from the slot's durable
@@ -4303,6 +4350,36 @@ pub(super) fn load_da_pin_intent(
     fingerprint: &ReplayFingerprint,
     commitment_digest: &BlobDigest,
 ) -> std::io::Result<DaPinIntent> {
+    load_verified_da_pin_intent(
+        spool_dir,
+        lane_id,
+        epoch,
+        sequence,
+        storage_ticket,
+        fingerprint,
+        commitment_digest,
+        |_| false,
+    )?
+    .map(VerifiedPinIntent::into_intent)
+    .ok_or_else(|| std::io::Error::from(ErrorKind::NotFound))
+}
+
+/// Load a stored pin and retain its proof of verification. Ingest recovery
+/// supplies the committed owner rule. Release a definitively refused slot
+/// before asking this node for either signature implementation. A writer
+/// already holding the slot lock only compares verified identities and
+/// supplies a non-releasing predicate. Only verified bytes can be returned.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn load_verified_da_pin_intent(
+    spool_dir: &Path,
+    lane_id: LaneId,
+    epoch: u64,
+    sequence: u64,
+    storage_ticket: &StorageTicketId,
+    fingerprint: &ReplayFingerprint,
+    commitment_digest: &BlobDigest,
+    owner_rule_refuses: impl FnOnce(&DaPinIntent) -> bool,
+) -> std::io::Result<Option<VerifiedPinIntent>> {
     if spool_dir.as_os_str().is_empty() {
         return Err(std::io::Error::new(
             ErrorKind::NotFound,
@@ -4343,24 +4420,45 @@ pub(super) fn load_da_pin_intent(
             ),
         )
     })?;
-    validate_pin_intent_artifact_inputs(
-        &intent,
+    // Never derive a removal path from an unchecked filename tuple.
+    if !pin_intent_body_matches(&intent, lane_id, epoch, sequence, storage_ticket)
+        .map_err(|err| loaded_pin_intent_refusal(&path, err))?
+    {
+        return Err(loaded_pin_intent_refusal(
+            &path,
+            invalid_artifact_input("DA pin-intent scope authorization does not match intent body"),
+        ));
+    }
+    if owner_rule_refuses(&intent) {
+        // Compare the actual frame. A decoded pin need not have the writer's
+        // default layout. A replacement belongs to a fresh recovery attempt.
+        release_matching_pin_intent(&path, |stored| Ok(stored == bytes))?;
+        return Ok(None);
+    }
+    VerifiedPinIntent::verify(
+        intent,
         commitment_digest,
         lane_id,
         epoch,
         sequence,
         storage_ticket,
     )
-    .map_err(|err| {
-        std::io::Error::new(
-            ErrorKind::InvalidData,
-            format!(
-                "DA pin-intent artifact {} does not match its filename: {err}",
-                path.display()
-            ),
-        )
-    })?;
-    Ok(intent)
+    .map(Some)
+    .map_err(|err| loaded_pin_intent_refusal(&path, err))
+}
+/// Report a stored pin intent that fails its checks as invalid data, except a missing
+/// witness implementation, which stays this node's local refusal for the caller to defer.
+fn loaded_pin_intent_refusal(path: &Path, err: std::io::Error) -> std::io::Error {
+    if witness_implementation_unavailable(&err).is_some() {
+        return err;
+    }
+    std::io::Error::new(
+        ErrorKind::InvalidData,
+        format!(
+            "DA pin-intent artifact {} does not match its filename: {err}",
+            path.display()
+        ),
+    )
 }
 pub(super) fn load_da_pin_scope(
     spool_dir: &Path,
@@ -4566,6 +4664,56 @@ fn decode_pdp_commitment_spool_body(bytes: &[u8]) -> std::io::Result<PdpCommitme
 fn invalid_artifact_input(message: &'static str) -> std::io::Error {
     std::io::Error::new(ErrorKind::InvalidInput, message)
 }
+/// The implementation this build lacks to verify a DA witness, if `error` reports one.
+///
+/// A missing implementation is this node's local refusal, never a verdict on the witnesses:
+/// a fully built node judges the same bytes. Callers defer (503) instead of refusing the
+/// artifact or reporting a conflicting replay slot.
+pub(super) fn witness_implementation_unavailable(
+    error: &std::io::Error,
+) -> Option<iroha_crypto::UnsupportedImplementation> {
+    error
+        .get_ref()?
+        .downcast_ref::<iroha_crypto::UnsupportedImplementation>()
+        .copied()
+}
+/// Judge a pin intent's two witness sets as a fully built node would. A refused witness
+/// refuses the intent with the same message a fully built node gives, whatever this build
+/// lacks; only an intent with no refusal defers on the first missing implementation.
+/// `scope_signatures` runs only when the scope matches the intent body.
+fn pin_intent_witness_verdict(
+    authorization_signatures: Result<(), iroha_crypto::Error>,
+    scope_matches: bool,
+    scope_signatures: impl FnOnce() -> Result<(), iroha_crypto::Error>,
+) -> std::io::Result<()> {
+    let mut unavailable = None;
+    match authorization_signatures {
+        Ok(()) => {}
+        Err(iroha_crypto::Error::UnsupportedImplementation(original)) => {
+            unavailable = Some(original);
+        }
+        Err(_) => {
+            return Err(invalid_artifact_input(
+                "DA pin-intent authorization signatures are invalid",
+            ));
+        }
+    }
+    let scope_refused =
+        || invalid_artifact_input("DA pin-intent scope authorization does not match intent body");
+    if !scope_matches {
+        return Err(scope_refused());
+    }
+    match scope_signatures() {
+        Ok(()) => {}
+        Err(iroha_crypto::Error::UnsupportedImplementation(original)) => {
+            unavailable.get_or_insert(original);
+        }
+        Err(_) => return Err(scope_refused()),
+    }
+    unavailable.map_or(Ok(()), |original| {
+        Err(std::io::Error::new(ErrorKind::Unsupported, original))
+    })
+}
 fn validate_manifest_artifact_inputs(
     manifest_bytes: &[u8],
     lane_id: LaneId,
@@ -4657,14 +4805,121 @@ fn validate_da_schedule_artifact_inputs(
     }
     Ok(())
 }
-fn validate_pin_intent_artifact_inputs(
+/// A pin intent whose two witness sets this process verified once, the scope set against the
+/// digest of the paired commitment record it carries, and whose body passed the intent checks.
+/// Selection, persistence and the retry checks take one and never verify its witnesses again;
+/// only [`Self::verify`] and [`Self::assemble`] make one, and the second builds the intent from
+/// the verified witness sets themselves, so no other bytes can accompany the proof.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct VerifiedPinIntent {
+    intent: DaPinIntent,
+    commitment_digest: BlobDigest,
+}
+#[cfg(test)]
+std::thread_local! {
+    /// Simulate a node without a verifier when it reads a durable pin.
+    pub(super) static MISSING_STORED_VERIFIER: std::cell::Cell<Option<iroha_crypto::Algorithm>> =
+        const { std::cell::Cell::new(None) };
+}
+
+impl VerifiedPinIntent {
+    /// Check `intent` against its replay slot and verify both of its witness sets, as for an
+    /// intent read back from the spool: a refused witness refuses it, and a missing
+    /// implementation defers (`ErrorKind::Unsupported`).
+    pub(super) fn verify(
+        intent: DaPinIntent,
+        commitment_digest: &BlobDigest,
+        lane_id: LaneId,
+        epoch: u64,
+        sequence: u64,
+        storage_ticket: &StorageTicketId,
+    ) -> std::io::Result<Self> {
+        #[cfg(test)]
+        if let Some(algorithm) = MISSING_STORED_VERIFIER.get()
+            && intent
+                .authorization
+                .signatures
+                .iter()
+                .map(|w| &w.signer)
+                .chain(
+                    intent
+                        .pin_scope_authorization
+                        .signatures
+                        .iter()
+                        .map(|w| &w.signer),
+                )
+                .any(|key| key.algorithm() == algorithm)
+        {
+            return Err(std::io::Error::new(
+                ErrorKind::Unsupported,
+                iroha_crypto::UnsupportedImplementation {
+                    algorithm,
+                    operation: iroha_crypto::CryptoOperation::VerifySignature,
+                },
+            ));
+        }
+        validate_pin_intent_artifact_inputs(
+            &intent,
+            commitment_digest,
+            lane_id,
+            epoch,
+            sequence,
+            storage_ticket,
+        )?;
+        Ok(Self {
+            intent,
+            commitment_digest: *commitment_digest,
+        })
+    }
+    /// The intent of witness sets the ingest handler already verified, built from them: the
+    /// request's authorization as `authenticate_da_ingest_request` verified it, and the
+    /// producer's pin scope as `submitted_pin_scope_authorization` verified it against the
+    /// paired record's digest, which the intent carries. Only the body checks run.
+    #[cfg(feature = "app_api")]
+    pub(super) fn assemble(
+        request: &super::ingest::DaIngestWitnessesVerified,
+        scope: super::ingest::PinScopeWitnessesVerified,
+    ) -> std::io::Result<Self> {
+        let commitment_digest = *scope.commitment_digest();
+        let intent = DaPinIntent::new(request.authorization().clone(), scope.into_authorization());
+        if !pin_intent_body_matches(
+            &intent,
+            intent.lane_id,
+            intent.epoch,
+            intent.sequence,
+            &intent.storage_ticket,
+        )? {
+            return Err(invalid_artifact_input(
+                "DA pin-intent scope authorization does not match intent body",
+            ));
+        }
+        Ok(Self {
+            intent,
+            commitment_digest,
+        })
+    }
+    /// The verified intent.
+    pub(super) fn intent(&self) -> &DaPinIntent {
+        &self.intent
+    }
+    /// The paired commitment record's digest the pin-scope witnesses were verified against.
+    pub(super) fn commitment_digest(&self) -> &BlobDigest {
+        &self.commitment_digest
+    }
+    /// The verified intent, by value.
+    pub(super) fn into_intent(self) -> DaPinIntent {
+        self.intent
+    }
+}
+/// Check a pin intent's replay-slot tuple and authorization tuple, and report whether its pin
+/// scope matches its body. No signature is read.
+fn pin_intent_body_matches(
     intent: &DaPinIntent,
-    commitment_digest: &BlobDigest,
     lane_id: LaneId,
     epoch: u64,
     sequence: u64,
     storage_ticket: &StorageTicketId,
-) -> std::io::Result<()> {
+) -> std::io::Result<bool> {
     if intent.lane_id != lane_id
         || intent.epoch != epoch
         || intent.sequence != sequence
@@ -4682,34 +4937,38 @@ fn validate_pin_intent_artifact_inputs(
             "DA pin-intent authorization tuple does not match intent body",
         ));
     }
-    if !intent.authorization.has_valid_canonical_signatures() {
-        return Err(invalid_artifact_input(
-            "DA pin-intent authorization signatures are invalid",
-        ));
-    }
-    if !intent
-        .pin_scope_authorization
-        .scope
-        .matches_authorization(&intent.authorization)
-        || intent.pin_scope_authorization.scope.storage_ticket != intent.storage_ticket
-        || intent.pin_scope_authorization.scope.manifest_hash != intent.manifest_hash
-        || intent.pin_scope_authorization.scope.alias != intent.alias
-        || !intent
-            .pin_scope_authorization
-            .has_valid_canonical_signatures(commitment_digest)
-    {
-        return Err(invalid_artifact_input(
-            "DA pin-intent scope authorization does not match intent body",
-        ));
-    }
-    Ok(())
+    let scope = &intent.pin_scope_authorization.scope;
+    Ok(scope.matches_authorization(&intent.authorization)
+        && scope.storage_ticket == intent.storage_ticket
+        && scope.manifest_hash == intent.manifest_hash
+        && scope.alias == intent.alias)
+}
+fn validate_pin_intent_artifact_inputs(
+    intent: &DaPinIntent,
+    commitment_digest: &BlobDigest,
+    lane_id: LaneId,
+    epoch: u64,
+    sequence: u64,
+    storage_ticket: &StorageTicketId,
+) -> std::io::Result<()> {
+    let scope_matches = pin_intent_body_matches(intent, lane_id, epoch, sequence, storage_ticket)?;
+    let scope = &intent.pin_scope_authorization;
+    pin_intent_witness_verdict(
+        intent.authorization.verify_canonical_signatures(),
+        scope_matches,
+        || scope.verify_canonical_signatures(commitment_digest),
+    )
 }
 
+/// Whether two durable pin intents carry the same signed identity: the same body, signing
+/// digests and signer sets. Their signature bytes may differ, since a signer may randomize
+/// them; both sets of each intent were verified when it became a [`VerifiedPinIntent`], so no
+/// signature is verified again here.
 fn da_pin_intents_have_same_signed_identity(
-    existing: &DaPinIntent,
-    candidate: &DaPinIntent,
-    commitment_digest: &BlobDigest,
+    existing: &VerifiedPinIntent,
+    candidate: &VerifiedPinIntent,
 ) -> bool {
+    let (existing, candidate) = (existing.intent(), candidate.intent());
     let authorization_signers_match = existing
         .authorization
         .signatures
@@ -4738,18 +4997,14 @@ fn da_pin_intents_have_same_signed_identity(
         && existing.alias == candidate.alias
         && existing.authorization.signing_digest() == candidate.authorization.signing_digest()
         && authorization_signers_match
-        && existing.authorization.has_valid_canonical_signatures()
-        && candidate.authorization.has_valid_canonical_signatures()
         && existing.pin_scope_authorization.scope == candidate.pin_scope_authorization.scope
         && pin_scope_signers_match
-        && existing
-            .pin_scope_authorization
-            .has_valid_canonical_signatures(commitment_digest)
-        && candidate
-            .pin_scope_authorization
-            .has_valid_canonical_signatures(commitment_digest)
 }
 
+/// Whether a retry's request authorization is the one frozen into a durable pin intent: the
+/// same signing digest and signer set. No signature is verified here: the intent's were
+/// verified when it was loaded, and the request's when the handler authenticated it.
+#[cfg(feature = "app_api")]
 fn da_pin_intent_has_same_request_authorization(
     intent: &DaPinIntent,
     authorization: &DaIngestAuthorizationV1,
@@ -4764,16 +5019,17 @@ fn da_pin_intent_has_same_request_authorization(
                 .signatures
                 .iter()
                 .map(|signature| &signature.signer))
-        && intent.authorization.has_valid_canonical_signatures()
-        && authorization.has_valid_canonical_signatures()
 }
 
-/// Validate that a retry retains the primary signer set frozen into a pin intent.
+/// Validate that a retry retains the primary signer set frozen into a pin intent. `intent` was
+/// loaded from the spool, which verified it, and `request` carries the request's own
+/// authorization as the handler verified it.
+#[cfg(feature = "app_api")]
 pub(super) fn validate_da_pin_intent_retry_authorization(
     intent: &DaPinIntent,
-    authorization: &DaIngestAuthorizationV1,
+    request: &super::ingest::DaIngestWitnessesVerified,
 ) -> std::io::Result<()> {
-    if da_pin_intent_has_same_request_authorization(intent, authorization) {
+    if da_pin_intent_has_same_request_authorization(intent, request.authorization()) {
         return Ok(());
     }
     Err(std::io::Error::new(
@@ -4784,31 +5040,37 @@ pub(super) fn validate_da_pin_intent_retry_authorization(
 
 /// Select the first durable semantic pin intent while tolerating randomized signature bytes.
 ///
-/// `commitment_digest` is the digest of the paired commitment record the producer signed.
+/// `commitment_digest` is the digest of the paired commitment record the producer signed; a
+/// stored intent read back is verified against it. The candidate's witnesses were verified
+/// once already (`VerifiedPinIntent`), against the digest it carries, and are not verified
+/// again; only that digest and its replay-slot tuple are checked.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn select_da_pin_intent_for_persistence(
     spool_dir: &Path,
-    candidate: &DaPinIntent,
+    candidate: &VerifiedPinIntent,
     commitment_digest: &BlobDigest,
     lane_id: LaneId,
     epoch: u64,
     sequence: u64,
     storage_ticket: &StorageTicketId,
     fingerprint: &ReplayFingerprint,
-) -> std::io::Result<DaPinIntent> {
-    validate_pin_intent_artifact_inputs(
-        candidate,
-        commitment_digest,
-        lane_id,
-        epoch,
-        sequence,
-        storage_ticket,
-    )?;
+    owner_rule_refuses: impl FnOnce(&DaPinIntent) -> bool,
+) -> std::io::Result<VerifiedPinIntent> {
+    if candidate.commitment_digest() != commitment_digest {
+        return Err(invalid_artifact_input(
+            "DA pin intent was verified against another commitment digest",
+        ));
+    }
+    if !pin_intent_body_matches(candidate.intent(), lane_id, epoch, sequence, storage_ticket)? {
+        return Err(invalid_artifact_input(
+            "DA pin-intent scope authorization does not match intent body",
+        ));
+    }
     validate_ticket_fingerprint(storage_ticket, fingerprint)?;
     if spool_dir.as_os_str().is_empty() {
         return Ok(candidate.clone());
     }
-    match load_da_pin_intent(
+    match load_verified_da_pin_intent(
         spool_dir,
         lane_id,
         epoch,
@@ -4816,14 +5078,10 @@ pub(super) fn select_da_pin_intent_for_persistence(
         storage_ticket,
         fingerprint,
         commitment_digest,
+        owner_rule_refuses,
     ) {
-        Ok(existing)
-            if da_pin_intents_have_same_signed_identity(
-                &existing,
-                candidate,
-                commitment_digest,
-            ) =>
-        {
+        Ok(None) => Ok(candidate.clone()),
+        Ok(Some(existing)) if da_pin_intents_have_same_signed_identity(&existing, candidate) => {
             Ok(existing)
         }
         Ok(_) => Err(std::io::Error::new(
@@ -5116,10 +5374,13 @@ pub(super) fn persist_da_commitment_schedule_entry(
     );
     Ok(Some(target_path))
 }
+/// Persist a verified pin intent in its replay slot, keeping a stored intent of the same
+/// signed identity. Returns the slot's path, or `None` when no spool is configured. The
+/// intent's witnesses are not verified again; a stored intent read back is.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn persist_da_pin_intent(
     spool_dir: &Path,
-    intent: &DaPinIntent,
+    intent: &VerifiedPinIntent,
     commitment_digest: &BlobDigest,
     lane_id: LaneId,
     epoch: u64,
@@ -5127,9 +5388,76 @@ pub(super) fn persist_da_pin_intent(
     storage_ticket: &StorageTicketId,
     fingerprint: &ReplayFingerprint,
 ) -> std::io::Result<Option<PathBuf>> {
+    Ok(write_da_pin_intent(
+        spool_dir,
+        intent,
+        commitment_digest,
+        lane_id,
+        epoch,
+        sequence,
+        storage_ticket,
+        fingerprint,
+    )?
+    .map(|(path, _)| path))
+}
+/// [`persist_da_pin_intent`], returning the intent the slot holds afterwards: the stored one
+/// when it carries the same signed identity, whose signature bytes may differ, else `intent`.
+///
+/// # Errors
+///
+/// `ErrorKind::NotFound` when no spool is configured, and every error of
+/// [`persist_da_pin_intent`].
+#[allow(clippy::too_many_arguments)]
+pub(super) fn store_da_pin_intent(
+    spool_dir: &Path,
+    intent: &VerifiedPinIntent,
+    commitment_digest: &BlobDigest,
+    lane_id: LaneId,
+    epoch: u64,
+    sequence: u64,
+    storage_ticket: &StorageTicketId,
+    fingerprint: &ReplayFingerprint,
+) -> std::io::Result<VerifiedPinIntent> {
+    write_da_pin_intent(
+        spool_dir,
+        intent,
+        commitment_digest,
+        lane_id,
+        epoch,
+        sequence,
+        storage_ticket,
+        fingerprint,
+    )?
+    .map(|(_, stored)| stored)
+    .ok_or_else(|| {
+        std::io::Error::new(
+            ErrorKind::NotFound,
+            "DA pin-intent spool directory is not configured",
+        )
+    })
+}
+#[allow(clippy::too_many_arguments)]
+fn write_da_pin_intent(
+    spool_dir: &Path,
+    intent: &VerifiedPinIntent,
+    commitment_digest: &BlobDigest,
+    lane_id: LaneId,
+    epoch: u64,
+    sequence: u64,
+    storage_ticket: &StorageTicketId,
+    fingerprint: &ReplayFingerprint,
+) -> std::io::Result<Option<(PathBuf, VerifiedPinIntent)>> {
     if spool_dir.as_os_str().is_empty() {
         return Ok(None);
     }
+    let _slot = lock_da_pin_intent_slot(&da_pin_intent_file_path(
+        spool_dir,
+        lane_id,
+        epoch,
+        sequence,
+        storage_ticket,
+        fingerprint,
+    ));
     let selected_intent = select_da_pin_intent_for_persistence(
         spool_dir,
         intent,
@@ -5139,8 +5467,8 @@ pub(super) fn persist_da_pin_intent(
         sequence,
         storage_ticket,
         fingerprint,
+        |_| false,
     )?;
-    let intent = &selected_intent;
     create_spool_dir_no_follow(spool_dir)?;
     let lane = lane_id.as_u32();
     let ticket_hex = hex::encode(storage_ticket.as_ref());
@@ -5153,7 +5481,7 @@ pub(super) fn persist_da_pin_intent(
         storage_ticket,
         fingerprint,
     );
-    let encoded = to_bytes(intent).map_err(std::io::Error::other)?;
+    let encoded = to_bytes(selected_intent.intent()).map_err(std::io::Error::other)?;
     if encoded.len() > DA_PIN_INTENT_ARTIFACT_MAX_BYTES_V1 {
         return Err(std::io::Error::new(
             ErrorKind::InvalidInput,
@@ -5179,7 +5507,7 @@ pub(super) fn persist_da_pin_intent(
         &encoded,
         "DA pin intent artifact",
     ) {
-        match load_da_pin_intent(
+        match load_verified_da_pin_intent(
             spool_dir,
             lane_id,
             epoch,
@@ -5187,15 +5515,12 @@ pub(super) fn persist_da_pin_intent(
             storage_ticket,
             fingerprint,
             commitment_digest,
+            |_| false,
         ) {
-            Ok(existing)
-                if da_pin_intents_have_same_signed_identity(
-                    &existing,
-                    intent,
-                    commitment_digest,
-                ) =>
+            Ok(Some(existing))
+                if da_pin_intents_have_same_signed_identity(&existing, &selected_intent) =>
             {
-                return Ok(Some(target_path));
+                return Ok(Some((target_path, existing)));
             }
             Ok(_) => {
                 return Err(std::io::Error::new(
@@ -5214,7 +5539,69 @@ pub(super) fn persist_da_pin_intent(
         ticket = %ticket_hex,
         "queued DA pin intent for registry ingestion"
     );
-    Ok(Some(target_path))
+    Ok(Some((target_path, selected_intent)))
+}
+/// Serialize the writers and releasers of the pin-intent replay slot at `path`, so a release
+/// compares and unlinks the bytes it read, never a replacement installed in between, and a
+/// writer never selects against a slot a release is emptying. Slots share a fixed set of locks
+/// by the hash of their path; no lock is held across an await.
+pub(super) fn lock_da_pin_intent_slot(path: &Path) -> NonPoisoningMutexGuard<'static, ()> {
+    use std::hash::{Hash as _, Hasher as _};
+    const SLOT_LOCKS: usize = 64;
+    static LOCKS: [NonPoisoningMutex<()>; SLOT_LOCKS] =
+        [const { NonPoisoningMutex::new(()) }; SLOT_LOCKS];
+    let mut hasher = std::hash::DefaultHasher::new();
+    path.hash(&mut hasher);
+    let index = usize::try_from(hasher.finish() % SLOT_LOCKS as u64)
+        .expect("a lock index below SLOT_LOCKS fits usize");
+    LOCKS[index].lock()
+}
+/// Release a refused pin when the caller retained only the decoded intent.
+/// Compare every stored field, including both sets of signature bytes. The
+/// slot may contain another producer attempt with the same storage ticket.
+///
+/// # Errors
+///
+/// Missing or changed records and I/O failures require a fresh lookup.
+pub(super) fn release_da_pin_intent(spool_dir: &Path, intent: &DaPinIntent) -> std::io::Result<()> {
+    if spool_dir.as_os_str().is_empty() {
+        return Err(ErrorKind::NotFound.into());
+    }
+    let fingerprint = ReplayFingerprint::from(*intent.storage_ticket.as_bytes());
+    let path = da_pin_intent_file_path(
+        spool_dir,
+        intent.lane_id,
+        intent.epoch,
+        intent.sequence,
+        &intent.storage_ticket,
+        &fingerprint,
+    );
+    release_matching_pin_intent(&path, |stored| {
+        let current = decode_from_bytes::<DaPinIntent>(stored).map_err(std::io::Error::other)?;
+        Ok(&current == intent)
+    })
+}
+
+/// Compare and unlink under the same lock used for publication. A lost
+/// comparison must never be reported as a successful release.
+fn release_matching_pin_intent(
+    path: &Path,
+    matches: impl FnOnce(&[u8]) -> std::io::Result<bool>,
+) -> std::io::Result<()> {
+    let _slot = lock_da_pin_intent_slot(path);
+    let stored = read_regular_spool_artifact(
+        path,
+        "DA pin-intent artifact",
+        DA_PIN_INTENT_ARTIFACT_MAX_BYTES_V1,
+    )?;
+    if !matches(&stored)? {
+        return Err(std::io::Error::new(
+            ErrorKind::WouldBlock,
+            "DA pin intent changed before release",
+        ));
+    }
+    fs::remove_file(path)?;
+    sync_parent_dir(path)
 }
 
 pub(super) fn persist_da_pin_scope(
@@ -5310,4 +5697,113 @@ fn da_pin_scope_file_path(
     spool_dir.join(format!(
         "da-pin-scope-{lane:08x}-{epoch:016x}-{sequence:016x}-{ticket_hex}-{fingerprint_hex}.norito"
     ))
+}
+
+#[cfg(test)]
+mod pin_intent_witness_tests {
+    use super::*;
+    use iroha_crypto::{Algorithm, CryptoOperation, UnsupportedImplementation};
+
+    // Every Torii build has every crypto backend, so no test reaches a missing implementation
+    // from real bytes; the verdicts are checked on the errors the verifiers return.
+    const MISSING: UnsupportedImplementation = UnsupportedImplementation {
+        algorithm: Algorithm::Gost3410_2012_256ParamSetA,
+        operation: CryptoOperation::VerifySignature,
+    };
+    const OTHER_MISSING: UnsupportedImplementation = UnsupportedImplementation {
+        algorithm: Algorithm::Sm2,
+        operation: CryptoOperation::VerifySignature,
+    };
+
+    fn unavailable(original: UnsupportedImplementation) -> Result<(), iroha_crypto::Error> {
+        Err(iroha_crypto::Error::UnsupportedImplementation(original))
+    }
+
+    fn refused() -> Result<(), iroha_crypto::Error> {
+        Err(iroha_crypto::Error::BadSignature)
+    }
+
+    fn assert_refused(result: std::io::Result<()>, message: &str) {
+        let error = result.expect_err("a refused witness refuses the pin intent");
+        assert_eq!(error.kind(), ErrorKind::InvalidInput);
+        assert_eq!(error.to_string(), message);
+        assert_eq!(witness_implementation_unavailable(&error), None);
+    }
+
+    fn assert_deferred(result: std::io::Result<()>, expected: UnsupportedImplementation) {
+        let error = result.expect_err("a missing implementation is not a pass");
+        assert_eq!(error.kind(), ErrorKind::Unsupported);
+        assert_eq!(witness_implementation_unavailable(&error), Some(expected));
+    }
+
+    const AUTHORIZATION_REFUSED: &str = "DA pin-intent authorization signatures are invalid";
+    const SCOPE_REFUSED: &str = "DA pin-intent scope authorization does not match intent body";
+
+    #[test]
+    fn a_missing_implementation_defers_unless_a_witness_is_refused() {
+        pin_intent_witness_verdict(Ok(()), true, || Ok(())).expect("both witness sets verify");
+        assert_refused(
+            pin_intent_witness_verdict(refused(), true, || {
+                panic!("a refused authorization ends the check")
+            }),
+            AUTHORIZATION_REFUSED,
+        );
+        assert_refused(
+            pin_intent_witness_verdict(Ok(()), false, || {
+                panic!("a mismatched scope is refused before its signatures")
+            }),
+            SCOPE_REFUSED,
+        );
+        assert_refused(
+            pin_intent_witness_verdict(Ok(()), true, refused),
+            SCOPE_REFUSED,
+        );
+        // A refusal anywhere outranks a missing implementation, as on a fully built node.
+        assert_refused(
+            pin_intent_witness_verdict(unavailable(MISSING), false, || {
+                panic!("a mismatched scope is refused before its signatures")
+            }),
+            SCOPE_REFUSED,
+        );
+        assert_refused(
+            pin_intent_witness_verdict(unavailable(MISSING), true, refused),
+            SCOPE_REFUSED,
+        );
+        // With no refusal, the first missing implementation defers.
+        assert_deferred(
+            pin_intent_witness_verdict(unavailable(MISSING), true, || Ok(())),
+            MISSING,
+        );
+        assert_deferred(
+            pin_intent_witness_verdict(Ok(()), true, || unavailable(MISSING)),
+            MISSING,
+        );
+        assert_deferred(
+            pin_intent_witness_verdict(unavailable(MISSING), true, || unavailable(OTHER_MISSING)),
+            MISSING,
+        );
+    }
+
+    #[test]
+    fn a_stored_intent_keeps_a_missing_implementation_apart_from_invalid_data() {
+        let path = Path::new("da-pin-intent.norito");
+        let deferred =
+            loaded_pin_intent_refusal(path, std::io::Error::new(ErrorKind::Unsupported, MISSING));
+        assert_eq!(deferred.kind(), ErrorKind::Unsupported);
+        assert_eq!(witness_implementation_unavailable(&deferred), Some(MISSING));
+
+        let invalid = loaded_pin_intent_refusal(path, invalid_artifact_input(SCOPE_REFUSED));
+        assert_eq!(invalid.kind(), ErrorKind::InvalidData);
+        assert_eq!(witness_implementation_unavailable(&invalid), None);
+        assert!(invalid.to_string().contains(SCOPE_REFUSED));
+
+        // Only the typed cause counts: an operating-system `Unsupported` is not a missing
+        // witness implementation.
+        let platform = std::io::Error::new(ErrorKind::Unsupported, "no O_NOFOLLOW here");
+        assert_eq!(witness_implementation_unavailable(&platform), None);
+        assert_eq!(
+            loaded_pin_intent_refusal(path, platform).kind(),
+            ErrorKind::InvalidData
+        );
+    }
 }

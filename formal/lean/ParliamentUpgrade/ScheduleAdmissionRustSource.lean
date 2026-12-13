@@ -3,7 +3,8 @@ import ParliamentUpgrade.ActivationRust
 
 /-! Generated from G3's actual schedule admission, staged native transition validation
 and row/event writes. An identity on successful encoding projects to the ID of its
-canonical bytes. The private failure projection carries the original local refusal. -/
+canonical bytes. The private failure projection preserves a captured resource refusal first,
+then a missing parser for a recognized public-key algorithm. Other failures reject. -/
 -- Rust: crates/iroha_core/src/runtime/change_set/anonymous.rs::pub(crate) fn require_global(
 -- Rust: crates/iroha_core/src/runtime/change_set/anonymous.rs::fn id(
 -- Rust: crates/iroha_core/src/runtime/change_set/anonymous.rs::fn codec<T>(
@@ -12,6 +13,10 @@ canonical bytes. The private failure projection carries the original local refus
 -- Rust: crates/iroha_core/src/runtime/change_set/anonymous.rs::fn admit(
 -- Rust: crates/iroha_core/src/runtime/change_set/anonymous.rs::pub(crate) fn enact(
 -- Rust: crates/iroha_core/src/execution_attempt.rs::pub(crate) fn canonical_decode_attempt_error<E>(
+-- Rust: crates/iroha_core/src/execution_attempt.rs::pub(crate) fn canonical_decode_deferral(
+-- Rust: crates/iroha_core/src/execution_attempt.rs::fn classify_canonical_decode_deferral(
+-- Rust: crates/iroha_core/src/execution_attempt.rs::pub fn crypto_public_key_decode_deferred(
+-- Rust: crates/iroha_crypto/src/implementation.rs::pub fn from_public_key_decode_error(
 -- Rust: crates/iroha_core/src/runtime/change_set.rs::fn check_transition_support_after_keyed(
 -- Rust: crates/iroha_core/src/runtime/change_set.rs::impl<S> DefinitionLookup for Staged<'_, '_, S>
 -- Rust: crates/iroha_data_model/src/runtime/lifecycle/checked.rs::pub fn apply_checked_v1(

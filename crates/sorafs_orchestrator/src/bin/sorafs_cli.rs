@@ -14820,14 +14820,14 @@ fn proof_verify(raw_args: Vec<String>) -> Result<(), String> {
 }
 struct ReputationRequestAuth {
     account_header_value: String,
-    /// `X-Iroha-Public-Key`, present for a single-key account.
-    public_key_header_value: Option<String>,
+    /// `X-Iroha-Public-Key`, the signing key's strict padded base64.
+    public_key_header_value: String,
     network_id: NetworkId,
     key_pair: KeyPair,
 }
 struct ReputationRequestHeaders<'a> {
     account_header_value: &'a str,
-    public_key_header_value: Option<&'a str>,
+    public_key_header_value: &'a str,
     signature_base64: String,
     timestamp_ms: u64,
     nonce: String,
@@ -14906,9 +14906,8 @@ fn load_reputation_request_auth(
     let account_header_value = account
         .to_canonical_hex()
         .map_err(|_| format!("failed to encode `--auth-account` for `{context}`"))?;
-    let public_key_header_value =
-        canonical_request_public_key_header(&account, key_pair.public_key())
-            .map_err(|error| format!("{error} for `{context}`"))?;
+    let public_key_header_value = canonical_request_public_key_header(key_pair.public_key())
+        .map_err(|error| format!("{error} for `{context}`"))?;
     Ok(ReputationRequestAuth {
         account_header_value,
         public_key_header_value,
@@ -15125,25 +15124,18 @@ where
         .map_err(|_| "OS RNG failed while signing reputation request".to_owned())?;
     Ok(BASE64_URL_SAFE_NO_PAD.encode(nonce))
 }
-/// The `X-Iroha-Public-Key` value of a canonical request that `signer` signs
-/// for `account`: strict padded base64 of the key's canonical bytes without
-/// the algorithm tag, or `None` for a multisig account, which names no single
-/// signing key (`specs/account_id_commitment.md` section 6.3). Torii treats
-/// the header as optional until the account ID cutover.
-fn canonical_request_public_key_header(
-    account: &AccountId,
-    signer: &PublicKey,
-) -> Result<Option<String>, String> {
-    if account.class() != iroha_data_model::account::AccountClass::SingleKey {
-        return Ok(None);
-    }
+/// The `X-Iroha-Public-Key` value of a canonical request that `signer` signs:
+/// strict padded base64 of the key's canonical bytes without the algorithm
+/// tag. Torii requires it beside every signature and never derives a key from
+/// the account (`specs/account_id_commitment.md` section 6.3).
+fn canonical_request_public_key_header(signer: &PublicKey) -> Result<String, String> {
     let (_, payload) = signer
         .try_to_bytes()
         .map_err(|_| "canonical request public key is malformed".to_owned())?;
     if payload.len() > iroha_crypto::MAX_PUBLIC_KEY_PAYLOAD_BYTES {
         return Err("canonical request public key exceeds the V1 bound".to_owned());
     }
-    Ok(Some(BASE64_STANDARD.encode(payload)))
+    Ok(BASE64_STANDARD.encode(payload))
 }
 fn reputation_request_headers_with_rng_at<'a, R>(
     auth: &'a ReputationRequestAuth,
@@ -15162,7 +15154,7 @@ where
         .map_err(|_| "failed to sign reputation request".to_owned())?;
     Ok(ReputationRequestHeaders {
         account_header_value: &auth.account_header_value,
-        public_key_header_value: auth.public_key_header_value.as_deref(),
+        public_key_header_value: &auth.public_key_header_value,
         signature_base64: BASE64_STANDARD.encode(signature.payload()),
         timestamp_ms,
         nonce,
@@ -15208,7 +15200,7 @@ fn reputation_request(
     auth: &ReputationRequestAuth,
 ) -> Result<reqwest::blocking::RequestBuilder, String> {
     let headers = reputation_request_headers(auth, endpoint)?;
-    let mut request = client
+    let request = client
         .get(endpoint.clone())
         .header("Accept", "application/json")
         .header(ACCEPT_ENCODING, "identity")
@@ -15218,10 +15210,11 @@ fn reputation_request(
             REPUTATION_HEADER_TIMESTAMP_MS,
             headers.timestamp_ms.to_string(),
         )
-        .header(REPUTATION_HEADER_NONCE, headers.nonce);
-    if let Some(public_key) = headers.public_key_header_value {
-        request = request.header(REPUTATION_HEADER_PUBLIC_KEY, public_key);
-    }
+        .header(REPUTATION_HEADER_NONCE, headers.nonce)
+        .header(
+            REPUTATION_HEADER_PUBLIC_KEY,
+            headers.public_key_header_value,
+        );
     Ok(request)
 }
 fn reject_duplicate_reputation_option(
@@ -19952,11 +19945,8 @@ mod tests {
             account_header_value: account
                 .to_canonical_hex()
                 .expect("encode reputation authentication header"),
-            public_key_header_value: canonical_request_public_key_header(
-                &account,
-                key_pair.public_key(),
-            )
-            .expect("encode reputation authentication key header"),
+            public_key_header_value: canonical_request_public_key_header(key_pair.public_key())
+                .expect("encode reputation authentication key header"),
             network_id: fixture_reputation_network_id(),
             key_pair,
         }
@@ -20372,25 +20362,17 @@ mod tests {
     }
     #[test]
     fn canonical_request_public_key_header_is_padded_base64_of_the_untagged_key() {
-        use iroha_data_model::account::{MultisigMember, MultisigPolicy};
         let public_key: PublicKey =
             "ed0120CE7FA46C9DCE7EA4B125E2E36BDB63EA33073E7590AC92816AE1E861B7048B03"
                 .parse()
                 .expect("fixture public key");
-        let account = AccountId::new(public_key.clone());
         assert_eq!(
-            canonical_request_public_key_header(&account, &public_key)
-                .expect("Ed25519 key header")
-                .as_deref(),
-            Some("zn+kbJ3OfqSxJeLja9tj6jMHPnWQrJKBauHoYbcEiwM=")
+            canonical_request_public_key_header(&public_key).expect("Ed25519 key header"),
+            "zn+kbJ3OfqSxJeLja9tj6jMHPnWQrJKBauHoYbcEiwM="
         );
         let ml_dsa = KeyPair::from_seed(vec![0x62; 32], Algorithm::MlDsa);
-        let header = canonical_request_public_key_header(
-            &AccountId::new(ml_dsa.public_key().clone()),
-            ml_dsa.public_key(),
-        )
-        .expect("ML-DSA-65 header")
-        .expect("single-key account");
+        let header =
+            canonical_request_public_key_header(ml_dsa.public_key()).expect("ML-DSA-65 header");
         assert_eq!(header.len(), 2_604);
         assert_eq!(
             BASE64_STANDARD
@@ -20398,25 +20380,14 @@ mod tests {
                 .expect("strict padded base64"),
             ml_dsa.public_key().to_bytes().1
         );
-        let member = MultisigMember::new(public_key.clone(), 1).expect("multisig member");
-        let multisig =
-            AccountId::new_multisig(MultisigPolicy::new(1, vec![member]).expect("policy"));
-        assert_eq!(
-            canonical_request_public_key_header(&multisig, &public_key),
-            Ok(None),
-            "a multisig account names no single signing key"
-        );
     }
     #[test]
-    fn reputation_request_names_its_key_only_for_a_single_key_account() {
+    fn reputation_request_names_its_signing_key() {
         let client = reputation_http_client().expect("hardened reputation client");
         let endpoint =
             Url::parse("http://127.0.0.1/v1/sorafs/reputation/latest").expect("endpoint");
-        let mut auth = fixture_reputation_auth(0x34, 369);
-        let expected = auth
-            .public_key_header_value
-            .clone()
-            .expect("a single-key account names its key");
+        let auth = fixture_reputation_auth(0x34, 369);
+        let expected = auth.public_key_header_value.clone();
         let request = reputation_request(&client, &endpoint, &auth)
             .expect("signed reputation request")
             .build()
@@ -20428,18 +20399,6 @@ mod tests {
             .map(|value| value.as_bytes().to_vec())
             .collect();
         assert_eq!(sent, [expected.into_bytes()]);
-        // What a multisig account would carry: no key, so no header.
-        auth.public_key_header_value = None;
-        let request = reputation_request(&client, &endpoint, &auth)
-            .expect("signed reputation request")
-            .build()
-            .expect("valid reputation request");
-        assert!(
-            request
-                .headers()
-                .get(REPUTATION_HEADER_PUBLIC_KEY)
-                .is_none()
-        );
     }
     #[test]
     fn reputation_auth_uses_fresh_nonce_and_signature_for_each_poll() {

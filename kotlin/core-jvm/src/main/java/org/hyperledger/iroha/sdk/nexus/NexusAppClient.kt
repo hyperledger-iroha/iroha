@@ -6,6 +6,10 @@ import org.hyperledger.iroha.sdk.crypto.NativeSignerBridge
 import org.hyperledger.iroha.sdk.crypto.SigningAlgorithm
 import java.util.concurrent.CompletionException
 import org.hyperledger.iroha.sdk.address.AccountAddress
+import org.hyperledger.iroha.sdk.address.AccountAddressErrorCode
+import org.hyperledger.iroha.sdk.address.AccountAddressException
+import org.hyperledger.iroha.sdk.address.AccountIdCodec
+import org.hyperledger.iroha.sdk.address.AccountIdCommitment
 import org.hyperledger.iroha.sdk.client.ClientResponse
 import org.hyperledger.iroha.sdk.client.IrohaClient
 import org.hyperledger.iroha.sdk.client.TransactionFinality
@@ -15,6 +19,7 @@ import org.hyperledger.iroha.sdk.core.model.TransactionPayload
 import org.hyperledger.iroha.sdk.core.model.instructions.TransferWirePayloadEncoder
 import org.hyperledger.iroha.sdk.crypto.Ed25519PublicKeyAdmission
 import org.hyperledger.iroha.sdk.crypto.IrohaHash
+import org.hyperledger.iroha.sdk.tx.AuthorityWitness
 import org.hyperledger.iroha.sdk.tx.SignedTransaction
 import org.hyperledger.iroha.sdk.tx.SignedTransactionHasher
 import org.hyperledger.iroha.sdk.tx.norito.NoritoCodecAdapter
@@ -230,7 +235,8 @@ class NexusAppClient @JvmOverloads constructor(
         val signed = SignedTransaction.builder()
             .setEncodedPayload(signable.payloadBytes)
             .setSignature(signature.signature)
-            .setPublicKey(signable.signingPublicKey)
+            // The authority's single-key witness (spec section 5.2); the checks above bind it.
+            .setAuthorityWitness(AuthorityWitness.single(algorithm, controller.publicKey))
             .setSchemaName(codecAdapter.schemaName())
             .build()
         val transactionHashHex = SignedTransactionHasher.hashHex(signed)
@@ -353,6 +359,11 @@ class NexusAppClient @JvmOverloads constructor(
         return value
     }
 
+    /**
+     * The signing key of single-key [accountId]: every supplied key in [sources] must be the key
+     * the ID commits to (`specs/account_id_commitment.md` section 5.1), and at least one must be
+     * supplied. The ID holds no key, so the returned key is a supplied one.
+     */
     private fun requireAccountSigningKey(
         accountId: String,
         context: String,
@@ -368,45 +379,11 @@ class NexusAppClient @JvmOverloads constructor(
         } catch (error: Exception) {
             throw NexusAppError(
                 "missing_signing_public_key",
-                "$context must encode one signing-key controller",
+                "$context must name one signing-key account",
                 error,
             )
         }
-        val controller = try {
-            address.singleKeyPayload()
-        } catch (error: Exception) {
-            throw NexusAppError(
-                "missing_signing_public_key",
-                "$context must encode one signing-key controller",
-                error,
-            )
-        }
-        if (controller == null) {
-            throw NexusAppError(
-                "missing_signing_public_key",
-                "$context must encode one signing-key controller",
-            )
-        }
-        val controllerKey = controller.publicKey
-        var supplied = false
-        for ((field, value) in sources) {
-            if (value == null) continue
-            supplied = true
-            if (controller.curveId == 0x01) validateEd25519PublicKey(value)
-            if (!value.contentEquals(controllerKey)) {
-                throw NexusAppError(
-                    "approval_account_mismatch",
-                    "$field does not control $context",
-                )
-            }
-        }
-        if (!supplied) {
-            throw NexusAppError(
-                "missing_signing_public_key",
-                "$context did not provide a signing public key",
-            )
-        }
-        return controller
+        return boundNexusSigningKey(address, context, sources)
     }
 
     private fun requireTransactionSigner(controller: SingleKeyPayload, signable: NexusSignableTransaction): SigningAlgorithm {
@@ -489,4 +466,52 @@ private fun <T> joinClientFuture(code: String, message: String, block: () -> T):
     } catch (ex: RuntimeException) {
         throw NexusAppError(code, "$message: ${ex.message ?: ex.javaClass.simpleName}", ex)
     }
+}
+
+
+/** Validates all supplied signing keys against the account approved for a Nexus transaction. */
+fun requireNexusSigningKey(address: AccountAddress, context: String, vararg keys: ByteArray?): SingleKeyPayload =
+    boundNexusSigningKey(address, context, keys.map { "signing public key" to it }.toTypedArray())
+
+private fun boundNexusSigningKey(
+    address: AccountAddress,
+    context: String,
+    sources: Array<out Pair<String, ByteArray?>>,
+): SingleKeyPayload {
+    val algorithm = AccountIdCodec.singleKeyAlgorithm(address) ?: throw NexusAppError(
+        "missing_signing_public_key",
+        "$context must name one signing-key account",
+    )
+    val curveId = AccountIdCommitment.curveIdOf(algorithm)
+    var signingKey: ByteArray? = null
+    for ((field, value) in sources) {
+        if (value == null) continue
+        if (curveId == 0x01) validateEd25519PublicKey(value)
+        val binds = try {
+            AccountIdCodec.bindsSingleKey(address, algorithm, value)
+        } catch (error: AccountAddressException) {
+            if (error.code == AccountAddressErrorCode.NATIVE_BRIDGE_UNAVAILABLE) {
+                throw NexusAppError(
+                    "missing_signing_public_key",
+                    "$field could not be checked against $context",
+                    error,
+                )
+            }
+            false
+        }
+        if (!binds) {
+            throw NexusAppError(
+                "approval_account_mismatch",
+                "$field does not control $context",
+            )
+        }
+        if (signingKey == null) signingKey = value
+    }
+    if (signingKey == null) {
+        throw NexusAppError(
+            "missing_signing_public_key",
+            "$context did not provide a signing public key",
+        )
+    }
+    return SingleKeyPayload(curveId, signingKey)
 }

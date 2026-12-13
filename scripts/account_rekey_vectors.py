@@ -22,18 +22,17 @@ Purpose
       wrong ID that the single-key branch of `R` would give, which is why `D`
       applies first.
 
-    `crates/iroha_data_model/tests/account_rekey_vectors.rs` recomputes every
+    `crates/iroha_adoption_import/tests/account_rekey_vectors.rs` recomputes every
     vector with the Rust codec.
 
 Inputs
-    The 21 retired-layout IDs of `fixtures/account/address_vectors.json` and
-    `fixtures/account/multisig_wire_v1.json`, written by the Rust codec, and
-    the single-key and multisig controllers of
-    `fixtures/account/id_commitment_vectors.json`. The commitment digest, the
-    I105 codec, the input pins and the retired-layout self-check are imported
-    from `scripts/account_id_commitment_vectors.py`, not copied. Everything
-    else (the retired decoder, the Ed25519 point checks and the protocol-key
-    derivation of `iroha_crypto::protocol_key`) uses the standard library only.
+    Only the retired IDs and their SORA literals in the committed rekey
+    vectors are historical inputs. Their ordered digest is pinned independently
+    of the generated outputs. The SDK fixtures only carry current commitments.
+    The commitment vectors provide the independent expected IDs for R22 to R30.
+    The commitment digest and I105 codec come from account_id_commitment_vectors.
+    The retired decoder, point checks and protocol-key derivation use the
+    standard library only.
 
 Key checks
     Every key is checked as `iroha_crypto::public_key_decode::validate` checks
@@ -841,11 +840,6 @@ def retired_single_id(curve_id: int, key: bytes) -> bytes:
     return bytes([RETIRED_HEADER["single"]]) + commitment.single_payload(curve_id, key)
 
 
-def retired_multisig_id(threshold: int, members: Sequence[Tuple[str, int, bytes]]) -> bytes:
-    return bytes([RETIRED_HEADER["multisig"]]) + commitment.multisig_payload(
-        threshold, commitment.canonical_members(members))
-
-
 # ---- the burn page's validator ----------------------------------------------
 
 
@@ -969,35 +963,38 @@ def _positive(case_id: str, source: str, retired: bytes, fixture_literal: Option
     return case
 
 
+# Freeze only the original inputs. A changed expected result must still be
+# detectable and repairable without access to any predecessor SDK or codec.
+RETIRED_INPUT_SHA256 = "f708adc6b8f3bc02abc4f79238d02a40c84b48abb929e509760dca8d87856bdb"
+
+
 def positive_vectors(root: Path) -> List[Dict[str, Any]]:
-    account = root / "fixtures/account"
+    try:
+        archived = json.loads((root / FIXTURE).read_text(encoding="utf-8"))["positive"]
+        rows = [(row["case_id"], row["source"], bytes.fromhex(row["retired_id_hex"]),
+                 row["retired_i105"]["sora"]) for row in archived]
+    except (OSError, ValueError, TypeError, KeyError) as error:
+        raise VectorError(f"cannot read pinned re-keying inputs: {error}") from error
+    digest = hashlib.sha256()
+    for _, _, raw, literal in rows:
+        digest.update(raw)
+        digest.update(literal.encode("utf-8") + bytes([0]))
+    if digest.hexdigest() != RETIRED_INPUT_SHA256:
+        raise VectorError("retired account inputs differ from the pinned re-keying vectors")
+    current = json.loads((root / "fixtures/account/id_commitment_vectors.json").read_text(encoding="utf-8"))
+    controllers = [entry for entry in current["positive"] if entry.get("controller")]
+    if len(rows) != 21 + len(controllers):
+        raise VectorError("unexpected number of retired accounts")
     cases: List[Dict[str, Any]] = []
-    addresses = json.loads((account / "address_vectors.json").read_text(encoding="utf-8"))
-    for index, case in enumerate(addresses["cases"]["positive"], 1):
-        cases.append(_positive(f"R{index}", f"address_vectors.json {case['case_id']}",
-                               bytes.fromhex(case["encodings"]["canonical_hex"][2:]),
-                               case["encodings"]["i105"]["string"]))
-    wire = json.loads((account / "multisig_wire_v1.json").read_text(encoding="utf-8"))
-    for case in wire["positive"]:
-        cases.append(_positive(f"R{len(cases) + 1}", f"multisig_wire_v1.json {case['name']}",
-                               bytes.fromhex(case["canonical_address_hex"]), case["i105"]))
-    # The commitment vectors' controllers in the retired layout: R must give their IDs.
-    vectors = json.loads((account / "id_commitment_vectors.json").read_text(encoding="utf-8"))
-    for vector in vectors["positive"]:
-        controller = vector.get("controller")
-        if controller is None:
-            continue
-        if controller["kind"] == "single":
-            retired = retired_single_id(controller["curve_id"], bytes.fromhex(controller["public_key_hex"]))
-        else:
-            members = [(m["algorithm"], m["weight"], bytes.fromhex(m["public_key_hex"]))
-                       for m in controller["members"]]
-            retired = retired_multisig_id(controller["threshold"], members)
-        case = _positive(f"R{len(cases) + 1}", f"id_commitment_vectors.json {vector['case_id']} "
-                         "controller in the retired layout", retired, None)
-        if case["new_id_hex"] != vector["id_hex"]:
-            raise VectorError(f"R of {vector['case_id']}'s retired form is not {vector['case_id']}")
-        case["commitment_vector"] = vector["case_id"]
+    for index, (case_id, source, raw, literal) in enumerate(rows):
+        if case_id != f"R{index + 1}":
+            raise VectorError(f"unexpected re-keying case {case_id}")
+        case = _positive(case_id, source, raw, literal)
+        if index >= 21:
+            vector = controllers[index - 21]
+            if case["new_id_hex"] != vector["id_hex"]:
+                raise VectorError(f"{case_id} does not map to {vector['case_id']}")
+            case["commitment_vector"] = vector["case_id"]
         cases.append(case)
     seen: Dict[str, str] = {}
     for case in cases:
@@ -1034,12 +1031,11 @@ def _secp256k1_off_curve(start: bytes) -> bytes:
             return candidate
 
 
-def negative_vectors(root: Path) -> List[Dict[str, Any]]:
+def negative_vectors(root: Path, positives: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
     account = root / "fixtures/account"
-    addresses = json.loads((account / "address_vectors.json").read_text(encoding="utf-8"))["cases"]["positive"]
-    single = bytes.fromhex(addresses[0]["encodings"]["canonical_hex"][2:])  # 02 00 01 20 key
+    single = bytes.fromhex(positives[0]["retired_id_hex"])
     key = single[4:]
-    two_of_two = bytes.fromhex(addresses[3]["encodings"]["canonical_hex"][2:])  # wonderland 2-of-2
+    two_of_two = bytes.fromhex(positives[3]["retired_id_hex"])
     vectors = {v["case_id"]: v for v in json.loads(
         (account / "id_commitment_vectors.json").read_text(encoding="utf-8"))["positive"]}
     test1_point = ed25519_decompress(bytes.fromhex(commitment.RFC8032_TEST1))
@@ -1048,7 +1044,7 @@ def negative_vectors(root: Path) -> List[Dict[str, Any]]:
     mixed = ed25519_compress(_ed_add(test1_point, order_two))
     member_a, member_b = two_of_two[7:7 + 37], two_of_two[7 + 37:]
     secp_key = bytes.fromhex((account / "secp256k1_public_key.hex").read_text(encoding="utf-8").strip())
-    literal = addresses[0]["encodings"]["i105"]["string"]
+    literal = positives[0]["retired_i105"]["sora"]
     out = [
         _refusal("RN1", "id_bytes", bytes([0x02, TAG_SINGLE_EXTENDED, 0x01, 0x00, 0x20]) + key,
                  "extended single-key form (tag 0x02) for a 32-byte key; canonical only above 255 bytes"),
@@ -1153,8 +1149,8 @@ def derived_vectors() -> List[Dict[str, Any]]:
     return out
 
 
-def build_fixture(root: Path) -> Tuple[Dict[str, Any], int]:
-    reproduced = commitment.retired_layout_self_check(root, commitment.load_inputs(root))
+def build_fixture(root: Path) -> Dict[str, Any]:
+    positives = positive_vectors(root)
     assigned = {curve for _, curve, _, _, _ in commitment.ALGORITHMS}
     if not BURN_PAGE_CURVES <= assigned:
         raise VectorError("the burn page accepts a curve that section 3.2 does not assign")
@@ -1177,19 +1173,19 @@ def build_fixture(root: Path) -> Tuple[Dict[str, Any], int]:
         },
         "refusals": REFUSALS,
         "burn_page_curves": sorted(BURN_PAGE_CURVES),
-        "positive": positive_vectors(root),
-        "negative": negative_vectors(root),
+        "positive": positives,
+        "negative": negative_vectors(root, positives),
         "derived": derived_vectors(),
     }
-    return fixture, reproduced
+    return fixture
 
 
 def run(root: Path, check: bool) -> str:
-    fixture, reproduced = build_fixture(root)
+    fixture = build_fixture(root)
     text = commitment.render(fixture)
     target = root / FIXTURE
     summary = (f"{len(fixture['positive'])} positive, {len(fixture['negative'])} negative and "
-               f"{len(fixture['derived'])} derived vectors, {reproduced} retired-layout encodings reproduced")
+               f"{len(fixture['derived'])} derived vectors")
     if check:
         if not target.is_file() or target.read_text(encoding="utf-8") != text:
             raise VectorError(f"{FIXTURE} is stale; rerun without --check")

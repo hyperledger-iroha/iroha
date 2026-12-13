@@ -3453,7 +3453,7 @@
    ],
    "relation": "settlement.committee_certificates",
    "authority": [
-    {"path": "crates/iroha_core/src/smartcontracts/isi/private_settlement.rs", "symbol": "authority != &"}
+    {"path": "crates/iroha_core/src/smartcontracts/isi/private_settlement.rs", "symbol": "authority !="}
    ],
    "kotodama": {"binding": "none"},
    "routes": ["private_settlement.bundle.submit"],
@@ -3497,7 +3497,7 @@
    },
    "handler": {"path": "crates/iroha_core/src/smartcontracts/isi/private_settlement.rs", "symbol": "impl Execute for AbortAtomicPrivateSettlementV1"},
    "authority": [
-    {"path": "crates/iroha_core/src/smartcontracts/isi/private_settlement.rs", "symbol": "authority != &"}
+    {"path": "crates/iroha_core/src/smartcontracts/isi/private_settlement.rs", "symbol": "authority !="}
    ],
    "kotodama": {"binding": "none"},
    "routes": ["private_settlement.bundle.submit"],
@@ -3546,7 +3546,7 @@
    ],
    "relation": "settlement.committee_certificates",
    "authority": [
-    {"path": "crates/iroha_core/src/smartcontracts/isi/private_settlement.rs", "symbol": "authority != &"}
+    {"path": "crates/iroha_core/src/smartcontracts/isi/private_settlement.rs", "symbol": "authority !="}
    ],
    "kotodama": {"binding": "none"},
    "routes": ["private_settlement.bundle.receipt", "private_settlement.bundle.status", "private_settlement.bundle.submit"],
@@ -3714,7 +3714,7 @@
      "symbol": "apply_priced_prepare_registration_v1",
      "what": "The signer must be the sponsor named by the barrier's ordinary material."
     },
-    {"path": "crates/iroha_core/src/smartcontracts/isi/private_swap.rs", "symbol": "authority != &"}
+    {"path": "crates/iroha_core/src/smartcontracts/isi/private_swap.rs", "symbol": "authority !="}
    ],
    "tests": [
     {"path": "crates/iroha_core/src/private_swap/tests.rs", "test": "prepare_barrier_verification_checks_structure_and_both_certificates"},

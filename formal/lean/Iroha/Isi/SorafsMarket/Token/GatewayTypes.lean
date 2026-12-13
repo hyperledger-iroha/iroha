@@ -27,8 +27,11 @@ structure Policy where
   network : Nat
   compliance : Nat
   qual : Qual
-  operators : List AccountId
-  observers : List AccountId
+  /-- Each operator with its carried controller (an identity of the controller value), in account
+  order (`specs/account_id_commitment.md` section 6.2). -/
+  operators : List (AccountId × Nat)
+  /-- Each observer with its carried controller, as `operators`. -/
+  observers : List (AccountId × Nat)
   enabled : Bool
   start : Nat
   stop : Nat
@@ -192,8 +195,10 @@ structure Opaque where
   /-- `derive_stream_token_gateway_id_v1`. -/
   gatewayId : Nat → Nat → Nat
   policyDigest : Policy → Nat
-  /-- Operator and observer controllers share no key. -/
-  apart : Policy → Bool
+  /-- `AccountId::is_bound_to` of an account and a carried controller. -/
+  binds : AccountId → Nat → Bool
+  /-- Public keys of a carried controller: its single key or its multisig members. -/
+  keys : Nat → List Nat
   policyRec : PolicyRec → Nat
   mutRec : Mut → Nat
   /-- Request grammar and size. -/
@@ -234,9 +239,12 @@ def Qual.valid (q : Qual) : Bool :=
 def Policy.valid (o : Opaque) (p : Policy) : Bool :=
   p.qual.valid && o.gatewayId p.network p.compliance == p.qual.gateway && !p.operators.isEmpty &&
   decide (p.operators.length ≤ 16) && !p.observers.isEmpty && decide (p.observers.length ≤ 16) &&
-  p.operators.all (fun a => !p.observers.contains a) && p.start != 0 && decide (p.start < p.stop) &&
+  p.start != 0 && decide (p.start < p.stop) &&
   decide (p.stop < u64Max) && p.maxAge != 0 && decide (p.maxAge ≤ 300000) &&
-  o.policyDigest p == p.qual.digest && o.apart p
+  o.policyDigest p == p.qual.digest &&
+  (p.operators ++ p.observers).all (fun (a,c) => o.binds a c) &&
+  p.operators.all (fun x => !(p.observers.map Prod.fst).contains x.1) &&
+  (p.operators.flatMap (o.keys ·.2)).all (fun key => !(p.observers.flatMap (o.keys ·.2)).contains key)
 
 /-- `validate_replacement`. -/
 def Policy.replaces (o : Opaque) (p q : Policy) : Bool :=

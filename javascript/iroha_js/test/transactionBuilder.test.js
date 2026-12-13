@@ -645,6 +645,9 @@ test("quoteAndSignTransaction performs the guided exact-payload flow", async () 
   );
   assert.equal(calls[0][0], "quote");
   assert.equal(calls[0][2].canonicalAuth.accountId, AUTHORITY_ID_INPUT);
+  // The quote bills the signer's single-key witness (spec section 5.8).
+  assert.equal(calls[0][2].authorityWitness.kind, "Single");
+  assert.match(calls[0][2].authorityWitness.payload, /^ed0120[0-9A-F]{64}$/u);
   assert.equal(calls[1][0], "sign");
   assert.deepEqual(Buffer.from(calls[1][1]), NETWORK_ID_BYTES);
   assert.equal(calls[1][2], JSON.stringify(payload));
@@ -713,6 +716,9 @@ baseTest("quoteAndSignTransaction applies requested fee headroom after quoting",
   );
   assert.equal(calls[0][0], "quote");
   assert.equal(calls[0][2].canonicalAuth.accountId, AUTHORITY_ID_INPUT);
+  // The quote bills the signer's single-key witness (spec section 5.8).
+  assert.equal(calls[0][2].authorityWitness.kind, "Single");
+  assert.match(calls[0][2].authorityWitness.payload, /^ed0120[0-9A-F]{64}$/u);
   assert.equal(calls[1][0], "sign");
   assert.deepEqual(Buffer.from(calls[1][1]), NETWORK_ID_BYTES);
   assert.equal(calls[1][2], JSON.stringify(payload));

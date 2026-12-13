@@ -35,7 +35,7 @@ writer, inferred-name fallback or alternative accepted codec identity remains.
 ## Fixture
 
 - File: `instruction_box_generated_identity_frames.json`
-- SHA-256: `b7ef3bba3351e22b50acc5927de188589f3fffaec0b99fa05756bd7a109476e5`
+- SHA-256: `06f5ca5610ab65efeb89b57fc81e9b3938600e43f31a97fca88f15a7102d701c`
 - Size: 169,584 bytes.
 - Coverage: 12 types, 69 distinct variants, 345 complete frames, 69 JSON carriers.
 

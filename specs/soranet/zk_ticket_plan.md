@@ -37,6 +37,8 @@ summary: Final specification for NSC-37a/b covering ticket schema, Halo2 circuit
       commitment: Digest32,       // commitment to body fields
       zk_proof: Vec<u8>,
       signature: Signature,       // issuer signature (Dilithium3)
+      issuer_key: PublicKey,      // issuer's key, bound to body.issuer_id before the signature is checked; not signed
+      nullifier: Digest32,        // replay detection, validated host-side
   }
   ```
 - Commitments: BLAKE3 Merkle commitment over body fields; metadata optional but hashed.

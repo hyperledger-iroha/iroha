@@ -264,6 +264,15 @@ impl OriginalServiceIntent<'_> {
         self.authority.network_role(role)
     }
 
+    /// A generated provider role's public key, from its credential (section 6.2).
+    pub(super) fn provider_role_key(
+        &self,
+        provider: ProviderId,
+        role: StreamTokenAuthorityRole,
+    ) -> Result<iroha_crypto::PublicKey> {
+        self.authority.provider_role_key(provider, role)
+    }
+
     pub(super) fn gateway_compliance_plan(
         &self,
         provider: ProviderId,
@@ -700,6 +709,35 @@ impl ServiceAuthority {
 
     pub(super) fn network_role(&self, role: NetworkServiceAuthorityRole) -> Result<&AccountId> {
         Ok(&self.manifest.network.authority(role)?.account)
+    }
+
+    /// A generated provider role's public key, read from its credential: the role account
+    /// carries no key (`specs/account_id_commitment.md` section 6.2). The reader binds the key
+    /// to the role account.
+    pub(super) fn provider_role_key(
+        &self,
+        provider: ProviderId,
+        role: StreamTokenAuthorityRole,
+    ) -> Result<iroha_crypto::PublicKey> {
+        crate::localnet::service_authorities::provider_role_public_key(
+            &self.prepared,
+            &self.manifest,
+            provider,
+            role,
+        )
+    }
+
+    /// A generated network role's public key, read from its credential and bound to the role
+    /// account.
+    pub(super) fn network_role_key(
+        &self,
+        role: NetworkServiceAuthorityRole,
+    ) -> Result<iroha_crypto::PublicKey> {
+        crate::localnet::service_authorities::network_role_public_key(
+            &self.prepared,
+            &self.manifest,
+            role,
+        )
     }
 
     /// Borrow the complete original network selection after rechecking every captured input.

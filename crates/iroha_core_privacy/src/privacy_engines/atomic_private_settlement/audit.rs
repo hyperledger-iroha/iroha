@@ -1018,7 +1018,22 @@ mod tests {
         plaintext.recipient = AccountId::new(recipient.public_key().clone());
         plaintext.sponsor = AccountId::new(sponsor.public_key().clone());
         // The sponsor is public: rebind the manifest so the leg stays a valid leg of its bundle.
-        manifest.sponsor = plaintext.sponsor.clone();
+        // `AtomicPrivateSettlementV1::new` sets the sponsor and its carried policy together
+        // (`specs/account_id_commitment.md` section 6.2).
+        manifest = iroha_data_model::nexus::AtomicPrivateSettlementV1::new(
+            manifest.version,
+            manifest.network_id,
+            manifest.bundle_id,
+            manifest.authority_context_height,
+            manifest.expiry_height,
+            plaintext.sponsor.clone(),
+            None,
+            manifest.public_fee_intent.clone(),
+            manifest.fee_intent_digest,
+            manifest.reimbursement_terms_commitment,
+            manifest.reimbursement_leg_ordinal,
+            manifest.legs.clone(),
+        );
         manifest.reimbursement_terms_commitment = plaintext
             .reimbursement_terms_commitment()
             .expect("reimbursement terms commitment");

@@ -53,11 +53,16 @@ class ConnectWalletRequest private constructor(
         return open
     }
 
-    /** Builds the exact approval preimage after the launch-bound `Open` has been consumed. */
+    /**
+     * Builds the exact approval preimage after the launch-bound `Open` has been consumed.
+     * [accountPublicKey] is the account's key as one canonical Norito `PublicKey` frame
+     * ([ConnectCrypto.accountPublicKeyFrame]).
+     */
     @Throws(ConnectProtocolException::class)
     fun buildApprovePreimage(
         walletCiphertext: ByteArray,
         accountId: String,
+        accountPublicKey: ByteArray,
         permissionsHash: ByteArray?,
         proofHash: ByteArray?,
     ): ByteArray {
@@ -70,6 +75,7 @@ class ConnectWalletRequest private constructor(
             _appPublicKey,
             walletCiphertext,
             accountId,
+            accountPublicKey,
             permissionsHash,
             proofHash,
             ConnectCrypto.relayAuthHash(_sessionId, relayToken),

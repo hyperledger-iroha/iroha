@@ -2,6 +2,9 @@ package org.hyperledger.iroha.sdk.address
 
 import org.hyperledger.iroha.sdk.crypto.Ed25519PublicKeyAdmission
 import org.hyperledger.iroha.sdk.crypto.MlDsaPublicKeyAdmission
+import org.hyperledger.iroha.sdk.norito.NoritoAdapters
+import org.hyperledger.iroha.sdk.norito.NoritoCodec
+import org.hyperledger.iroha.sdk.norito.TypeAdapter
 import org.hyperledger.iroha.sdk.norito.Varint
 
 class PublicKeyPayload(
@@ -89,6 +92,37 @@ fun compactPublicKeyPayload(curveId: Int, keyBytes: ByteArray): ByteArray {
     payload[0] = tag.toByte()
     System.arraycopy(ownedKey, 0, payload, 1, ownedKey.size)
     return payload
+}
+
+/** Frame name of Rust's `iroha_crypto::PublicKey` (its `norito_schema` name). */
+const val PUBLIC_KEY_FRAME_NAME: String = "iroha_crypto::PublicKey"
+
+private val PUBLIC_KEY_PAYLOAD: TypeAdapter<ByteArray> = NoritoAdapters.byteVecAdapter()
+
+/**
+ * `norito::encode_canonical(&PublicKey)`: the 40-byte Norito header of the frame
+ * [PUBLIC_KEY_FRAME_NAME] in the default layout, followed by the bare payload, the
+ * `ConstVec<u8>` of the [compactPublicKeyPayload] bytes: the u64 count, then every byte framed
+ * as `[len = 1][byte]`. Iroha Connect signs this frame
+ * (`specs/account_id_commitment.md` section 6.4).
+ */
+fun canonicalPublicKeyFrame(curveId: Int, keyBytes: ByteArray): ByteArray =
+    NoritoCodec.encode(compactPublicKeyPayload(curveId, keyBytes), PUBLIC_KEY_FRAME_NAME, PUBLIC_KEY_PAYLOAD)
+
+/**
+ * Decodes one complete canonical `PublicKey` frame, or returns `null` when the bytes are not
+ * exactly the frame [canonicalPublicKeyFrame] produces for an admitted key (another frame name,
+ * layout or checksum, trailing bytes, or a key the protocol refuses).
+ */
+fun decodeCanonicalPublicKeyFrame(frame: ByteArray?): PublicKeyPayload? {
+    if (frame == null) return null
+    val payload = try {
+        NoritoCodec.decode(frame, PUBLIC_KEY_PAYLOAD, PUBLIC_KEY_FRAME_NAME)
+    } catch (_: RuntimeException) {
+        return null
+    }
+    val key = decodeCompactPublicKeyPayload(payload) ?: return null
+    return key.takeIf { canonicalPublicKeyFrame(it.curveId, it.keyBytes).contentEquals(frame) }
 }
 
 /** Decodes Iroha's compact Norito public-key payload. */

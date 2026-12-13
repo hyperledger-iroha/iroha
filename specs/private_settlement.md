@@ -214,7 +214,18 @@ V1 explicitly and are encoded with canonical Norito.
 - `AtomicPrivateSettlementV1` binds the network, derived bundle id, authority
   context and expiry, sponsor, exact public fee intent and digest, private
   reimbursement commitment, reimbursement leg ordinal, and canonical leg
-  commitments.
+  commitments. It carries `sponsor_policy` after `sponsor`: the multisig
+  sponsor's policy, absent for a single-key sponsor. The bundle id and the
+  carrier transaction cover it, and `validate_sponsor` binds it to the sponsor
+  (`SponsorWitness`) before checking the carrier signing bound (`SponsorQuorum`)
+  (`specs/account_id_commitment.md` section 6.2).
+- The audit plaintext's `PrivateSettlementAuditPayerAuthorizationV1` and each
+  output's `PrivateSettlementAuditViewKeyAuthorizationV1` carry
+  `account_policy` after `signatures`, outside the signed body. The relation
+  binds it to the authorized account before reading any signature; a
+  single-key account has exactly one entry whose key binds the account, and
+  multisig entries are sorted, unique and all members before signatures and
+  weight are checked (`InvalidAuditMaterial`).
 - `PrivateSettlementLegPayloadV1` contains the restricted proof statement,
   proof bytes, opaque public delta, encrypted audit capsule, and certified
   restricted-availability metadata.

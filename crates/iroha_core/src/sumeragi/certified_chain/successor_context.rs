@@ -28,6 +28,9 @@ pub struct SuccessorContextPreparation {
     authenticated: Option<(Hash32, SumeragiRootScope)>,
     original: Option<Original>,
     continuation: schedule::continuation::ContinuationPreparation,
+    // An unexpanded proposal with held input refusals still pays for all predecessor
+    // checks. This owner never lends an execution graph or binds the expanded header.
+    held_merge: schedule::continuation::ContinuationPreparation,
     /// A parent carrier adopted from this attempt's parent-service preparation, consumed when
     /// the parent acquisition is created (`adopt_parent`).
     adopted_parent: Option<Carrier>,
@@ -314,7 +317,21 @@ impl SuccessorContextPreparation {
         expected: GlobalThresholdBeaconPulseContextV1,
     ) -> Attempt<()> {
         self.recheck(state, header, &expected)?;
+        self.held_merge = Default::default();
         self.continuation.prepare(state, header, supplied, expected)
+    }
+
+    /// Preserve continuation checks and paid retry custody while a refused prefix
+    /// prevents lane expansion. Never bind execution to the unexpanded header.
+    pub(crate) fn prepare_held_merge(
+        &mut self,
+        state: &(impl StateReadOnly + ?Sized),
+        header: &IrohaHeader,
+        supplied: Option<&iroha_data_model::consensus::FinalizedGlobalThresholdBeaconPulseV1>,
+        expected: GlobalThresholdBeaconPulseContextV1,
+    ) -> Attempt<()> {
+        self.recheck(state, header, &expected)?;
+        self.held_merge.prepare(state, header, supplied, expected)
     }
 
     /// Borrow the exact ordinary capture after the pristine request repeated successor and

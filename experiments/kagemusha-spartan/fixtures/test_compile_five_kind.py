@@ -156,6 +156,11 @@ class CompilerRunnerTests(unittest.TestCase):
               self.assertRaisesRegex(ValueError, "one passing test")):
             runner.test_case(runner.EXP, "exact::case", {})
         cmd = cargo.call_args.args[0]
+        self.assertEqual(cmd[:3], [str(runner.REPO / "scripts/cargo_fast.sh"), "--", "test"])
+        self.assertEqual(cargo.call_args.kwargs["cwd"], runner.REPO)
+        self.assertIn("--locked", cmd)
+        self.assertIn("--offline", cmd)
+        self.assertIn("--release", cmd)
         self.assertIn("--exact", cmd)
         self.assertIn("--ignored", cmd)
         self.assertEqual(cmd[cmd.index("--target-dir") + 1], str(runner.EXP / "target"))

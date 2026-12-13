@@ -4,6 +4,9 @@ import java.io.File
 import java.math.BigInteger
 import java.util.Base64
 import org.hyperledger.iroha.sdk.address.AccountAddress
+import org.hyperledger.iroha.sdk.address.AccountAddressException
+import org.hyperledger.iroha.sdk.address.AccountIdCodec
+import org.hyperledger.iroha.sdk.address.compareMultisigMemberKeys
 import org.hyperledger.iroha.sdk.address.MultisigMemberPayload
 import org.hyperledger.iroha.sdk.address.MultisigPolicyPayload
 import org.hyperledger.iroha.sdk.testing.TestEd25519Keys
@@ -79,7 +82,7 @@ class KaigiWirePayloadV1Test {
         )
         val expected = Base64.getDecoder().decode((fixture["complex_create"] as Map<*, *>)["instruction_box_base64"] as String)
         val actual = NoritoJavaCodecAdapter.encodeInstructionBox(create.toInstructionBox())
-        assertEquals(872, actual.size)
+        assertEquals(767, actual.size)
         assertContentEquals(expected, actual)
         val decoded = KaigiWirePayloadEncoderV1.decode(create.wireName, create.payloadBytes) as CreateKaigiInstruction
         assertContentEquals(create.commitment!!.toLeBytes(), decoded.commitment!!.toLeBytes())
@@ -185,21 +188,25 @@ class KaigiWirePayloadV1Test {
     }
 
     @Test
-    fun `Kaigi rejects external noncanonical multisig member order and duplicate keys`() {
-        val policy = MultisigPolicyPayload.of(1, 2, listOf(
+    fun `Kaigi carries a multisig commitment and rejects malformed identities and policy witnesses`() {
+        val members = listOf(
             MultisigMemberPayload(1, 1, TestEd25519Keys.publicKey(0x11)),
             MultisigMemberPayload(1, 2, TestEd25519Keys.publicKey(0x22)),
-        ))
-        val typed = JoinKaigiInstruction(call, AccountAddress.fromMultisigPolicy(policy).toI105Default())
+        ).sortedWith(::compareMultisigMemberKeys)
+        val policy = MultisigPolicyPayload.of(1, 2, members)
+        val address = AccountAddress.fromMultisigPolicy(policy)
+        val typed = JoinKaigiInstruction(call, address.toI105Default())
         val instructionFields = fields(typed.payloadBytes.copyOfRange(40, typed.payloadBytes.size))
-        val controller = instructionFields[1]
-        val policyFields = fields(fields(controller.copyOfRange(4, controller.size)).single())
-        val members = fields(policyFields[2].copyOfRange(8, policyFields[2].size))
+        val id = instructionFields[1]
+        assertContentEquals(AccountIdCodec.encodePayload(address, NoritoHeader.COMPACT_LEN), id)
+        assertEquals(58, id.size)
         for (changedMembers in listOf(members.reversed(), listOf(members[0], members[0]))) {
-            val count = NoritoEncoder(2).also { it.writeUInt(2, 64) }.toByteArray()
-            val changedPolicy = policyFields.take(2).fold(byteArrayOf()) { out, item -> out + field(item) } +
-                field(count + changedMembers.fold(byteArrayOf()) { out, item -> out + field(item) })
-            val malformedAccount = byteArrayOf(1, 0, 0, 0) + field(changedPolicy)
+            assertFailsWith<AccountAddressException> {
+                AccountIdCodec.multisigAccount(1, 2, changedMembers)
+            }
+        }
+        // A multisig commitment requires the canonical class header and a zero curve byte.
+        for (malformedAccount in listOf(id.copyOf().apply { this[8] = 0 }, id.copyOf().apply { this[9] = 1 })) {
             assertFailsWith<IllegalArgumentException> {
                 TransferWirePayloadEncoder.decodeAccountIdPayload(malformedAccount, AccountAddress.DEFAULT_I105_DISCRIMINANT)
             }
@@ -213,16 +220,14 @@ class KaigiWirePayloadV1Test {
     }
 
     @Test
-    fun `multisig member capacity is bounded before account decoding allocates`() {
+    fun `account byte count is bounded before Kaigi account decoding allocates`() {
         val typed = JoinKaigiInstruction(call, accounts[0])
-        for (count in listOf(1L, Int.MAX_VALUE.toLong())) {
-            val members = NoritoEncoder(2).also { it.writeUInt(count, 64) }.toByteArray()
-            val policy = field(byteArrayOf(1)) + field(byteArrayOf(1, 0)) + field(members)
-            val account = byteArrayOf(1, 0, 0, 0) + field(policy)
+        for (count in listOf(1L, 50L, Int.MAX_VALUE.toLong())) {
+            val account = NoritoEncoder(2).also { it.writeUInt(count, 64) }.toByteArray()
             val error = assertFailsWith<IllegalArgumentException> {
                 TransferWirePayloadEncoder.decodeAccountIdPayload(account, AccountAddress.DEFAULT_I105_DISCRIMINANT)
             }
-            assertTrue(error.message!!.contains("member count exceeds encoded bounds"))
+            assertEquals("Unexpected end of data", error.message)
             val changed = fields(typed.payloadBytes.copyOfRange(40, typed.payloadBytes.size)).toMutableList()
             changed[1] = account
             val malformed = frame(changed.fold(byteArrayOf()) { out, item -> out + field(item) }, "JoinKaigi")

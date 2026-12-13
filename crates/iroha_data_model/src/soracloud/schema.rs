@@ -1004,8 +1004,9 @@ pub enum SoraConfigExportTargetV1 {
 #[derive(norito::NoritoSchema)]
 #[norito_schema(name = "iroha_data_model::soracloud::CanonicalRequestSignatureWitnessV1")]
 pub struct CanonicalRequestSignatureWitnessV1 {
-    /// Public key that produced this signature.
-    pub signer: PublicKey,
+    /// Index of the signing member in [`CanonicalRequestWitnessV1::policy`]
+    /// (`specs/account_id_commitment.md` sections 5.4 and 6.3).
+    pub member: u16,
     /// Signature over the canonical request witness payload.
     pub signature: Signature,
 }
@@ -1035,8 +1036,13 @@ pub struct CanonicalRequestWitnessV1 {
     pub nonce: String,
     /// Hash of the canonical request bytes reconstructed by the verifier.
     pub canonical_request_hash: Hash,
-    /// Verified signature witnesses supplied by multisig participants.
+    /// Signatures of policy members, by strictly increasing member index.
     pub signatures: Vec<CanonicalRequestSignatureWitnessV1>,
+    /// The subject account's multisig policy, which the verifier binds to
+    /// `subject_account` before it checks any signature
+    /// (`specs/account_id_commitment.md` section 6.3). It is the last field
+    /// and is not part of the signed payload: `subject_account` binds it.
+    pub policy: MultisigPolicy,
 }
 /// Canonical executable bundle manifest for `Soracloud` workloads.
 #[derive(

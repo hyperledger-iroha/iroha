@@ -8,7 +8,6 @@ use crate::{
     privacy::{
         PRIVATE_SETTLEMENT_MAX_CARRIER_SIGNERS_V1,
         PRIVATE_SETTLEMENT_MAX_CLEANUP_TRANSACTION_BYTES_V1,
-        validate_private_settlement_sponsor_v1,
     },
     transaction::{FeeChargeKind, FeeChargeLimit, SignedTransaction, TransactionBuilder},
 };
@@ -17,10 +16,18 @@ use std::{
     time::Duration,
 };
 
-fn original_barrier(sponsor: AccountId, legs: usize) -> PrivateSettlementPrepareBarrierV1 {
+fn original_barrier(
+    sponsor_policy: MultisigPolicy,
+    legs: usize,
+) -> PrivateSettlementPrepareBarrierV1 {
     // Reuse the existing maximum-shape fixture. Its proof/certificate bytes are synthetic;
     // this test measures transport and genuinely signs the complete sponsor transactions.
-    prepared_barrier(sponsor, measured_receipt(legs))
+    // Finalize and Abort carry the policy in the manifest as well as in the witness.
+    prepared_barrier(
+        AccountId::new_multisig(sponsor_policy.clone()),
+        Some(sponsor_policy),
+        measured_receipt(legs),
+    )
 }
 
 /// The measured fixture turned into an account-bridge bundle: cohort pools, one distinct
@@ -102,9 +109,10 @@ fn account_receipt(
 
 fn prepared_barrier(
     sponsor: AccountId,
+    sponsor_policy: Option<MultisigPolicy>,
     mut receipt: PrivateSettlementReceiptV1,
 ) -> PrivateSettlementPrepareBarrierV1 {
-    receipt.manifest.sponsor = sponsor;
+    replace_sponsor(&mut receipt.manifest, sponsor, sponsor_policy);
     let asset = crate::asset::AssetDefinitionId::from_uuid_bytes([
         0x51, 0x51, 0x51, 0x51, 0x51, 0x51, 0x41, 0x51, 0x81, 0x51, 0x51, 0x51, 0x51, 0x51, 0x51,
         0x51,
@@ -213,66 +221,42 @@ fn original_large_roster_cleanup_fits_the_complete_admitted_carrier_envelope() {
         .iter()
         .map(|key| MultisigMember::new(key.public_key().clone(), 1).unwrap())
         .collect();
-    // Non-signing public members remain part of the exact original controller. The account
-    // codec accepts these canonical ML-DSA public encodings; no private keys are invented.
+    // The policy limit now binds before the carrier limit. Exercise the largest
+    // legal ML-DSA roster and verify the constructor refuses the next member.
+    // The signer limit still applies to the signatures, not to the roster.
     let (_, template) = signers[0].public_key().to_bytes();
-    let extra: Vec<_> = (0_u64..2_048)
-        .map(|index| {
-            let mut public = template.to_vec();
-            public[..32].copy_from_slice(Hash::new(index.to_le_bytes()).as_ref());
+    // As in policy_bound_member_counts_are_computed_from_the_encoder.
+    let largest = 66;
+    let mut members = signing_members;
+    for index in 0..=u64::try_from(largest - count).unwrap() {
+        let mut public = template.to_vec();
+        public[..32].copy_from_slice(Hash::new(index.to_le_bytes()).as_ref());
+        members.push(
             MultisigMember::new(
                 iroha_crypto::PublicKey::from_bytes(Algorithm::MlDsa, &public).unwrap(),
                 1,
             )
-            .unwrap()
-        })
-        .collect();
-    let policy = |additional: usize| {
-        MultisigPolicy::new(
-            u16::try_from(count).unwrap(),
-            signing_members
-                .iter()
-                .cloned()
-                .chain(extra[..additional].iter().cloned())
-                .collect(),
-        )
-        .unwrap()
-    };
-    let sponsor = |additional: usize| AccountId::new_multisig(policy(additional));
-    let initial = original_barrier(sponsor(0), ATOMIC_PRIVATE_SETTLEMENT_MAX_LEGS_V1);
-    let signed = builder(&initial, false)
-        .try_sign_multisig_with_policy(&policy(0), signers.iter().map(KeyPair::private_key))
-        .unwrap();
-    signed.verify_signature().unwrap();
-    let limit = usize::try_from(PRIVATE_SETTLEMENT_MAX_CLEANUP_TRANSACTION_BYTES_V1).unwrap();
-    assert!(bytes(&signed) < limit);
-
-    // Counting reuses fixed-width signature encodings only as a transport probe. It never
-    // verifies or submits these substituted messages. The selected originals are signed below.
-    let measured = |additional| {
-        let barrier = original_barrier(sponsor(additional), ATOMIC_PRIVATE_SETTLEMENT_MAX_LEGS_V1);
-        let probe = builder(&barrier, false)
-            .with_multisig_signatures(signed.multisig_signatures().unwrap().clone())
-            .build_with_signature(signed.signature().payload().clone());
-        bytes(&probe)
-    };
-    assert!(measured(extra.len()) > limit);
-    let (mut fitting, mut refused) = (0, extra.len());
-    while fitting + 1 < refused {
-        let middle = usize::midpoint(fitting, refused);
-        if measured(middle) <= limit {
-            fitting = middle;
-        } else {
-            refused = middle;
-        }
+            .unwrap(),
+        );
     }
-    let barrier = original_barrier(sponsor(fitting), ATOMIC_PRIVATE_SETTLEMENT_MAX_LEGS_V1);
-    validate_private_settlement_sponsor_v1(&barrier.manifest.sponsor).unwrap();
-    assert!(
-        fitting > count,
-        "the account retains many original non-signing members"
+    let threshold = u16::try_from(count).unwrap();
+    let fitting_policy = MultisigPolicy::new(threshold, members[..largest].to_vec()).unwrap();
+    let bound = crate::account::MULTISIG_POLICY_MAX_ENCODED_BYTES_V1;
+    assert!(fitting_policy.canonical_encoded_len() <= bound);
+    assert!(matches!(
+        MultisigPolicy::new(threshold, members),
+        Err(crate::account::MultisigPolicyError::PolicyTooLarge {
+            encoded_bytes,
+            max_bytes,
+        }) if max_bytes == bound && encoded_bytes > bound
+    ));
+    assert!(fitting_policy.members().len() > 2 * count);
+    let barrier = original_barrier(
+        fitting_policy.clone(),
+        ATOMIC_PRIVATE_SETTLEMENT_MAX_LEGS_V1,
     );
-    let fitting_policy = policy(fitting);
+    barrier.manifest.validate_sponsor().unwrap();
+    let limit = usize::try_from(PRIVATE_SETTLEMENT_MAX_CLEANUP_TRANSACTION_BYTES_V1).unwrap();
     let register = builder(&barrier, false)
         .try_sign_multisig_with_policy(&fitting_policy, signers.iter().map(KeyPair::private_key))
         .unwrap();
@@ -286,15 +270,14 @@ fn original_large_roster_cleanup_fits_the_complete_admitted_carrier_envelope() {
     assert_eq!(register.authority(), abort.authority());
     assert_eq!(register.fee_payment_intent(), abort.fee_payment_intent());
     assert!(bytes(&register) <= limit);
-    assert!(measured(fitting + 1) > limit);
     assert!(bytes(&abort) < bytes(&register));
     eprintln!(
-        "PRIVATE_CLEANUP_ENVELOPE signers={count} original_members={} legs={} register={} abort={} next_member_register={} ceiling={limit}",
-        count + fitting,
+        "PRIVATE_CLEANUP_ENVELOPE signers={count} original_members={} legs={} register={} abort={} policy_bytes={} ceiling={limit}",
+        fitting_policy.members().len(),
         ATOMIC_PRIVATE_SETTLEMENT_MAX_LEGS_V1,
         bytes(&register),
         bytes(&abort),
-        measured(fitting + 1),
+        fitting_policy.canonical_encoded_len(),
     );
 }
 
@@ -305,7 +288,7 @@ fn account_bridge_register_reserves_the_finalize_with_its_exact_account_plan() {
     let sponsor = AccountId::new(key.public_key().clone());
     let legs = 3;
     let (receipt, batch) = account_receipt(legs);
-    let barrier = prepared_barrier(sponsor.clone(), receipt);
+    let barrier = prepared_barrier(sponsor.clone(), None, receipt);
     let register =
         RegisterAtomicPrivateSettlementPrepareV1::for_accounts(barrier.clone(), batch.clone())
             .unwrap();

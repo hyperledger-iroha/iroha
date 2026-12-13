@@ -1319,12 +1319,15 @@ fn instruction_box_from_base64_literal(
         .decode_slice(encoded.as_bytes(), &mut bytes)
         .map_err(|error| norito::json::Error::Message(error.to_string()))?;
     bytes.truncate(used);
-    norito::decode_canonical::<InstructionBox>(&bytes).map_err(|error| {
-        if cfg!(all(test, sumeragi_model_mutation = "DM30")) && error.is_decode_resource_limit() {
-            return norito::json::Error::Message(error.to_string());
-        }
-        norito::json::Error::from_decode_resource(error)
-    })
+    // The frame sets its own decode limits: a refusal by them is a verdict on every node.
+    norito::core::decode_nested_attempt(|| norito::decode_canonical::<InstructionBox>(&bytes))
+        .map_err(|error| {
+            if cfg!(all(test, sumeragi_model_mutation = "DM30")) && error.is_decode_resource_limit()
+            {
+                return norito::json::Error::Message(error.to_string());
+            }
+            norito::json::Error::from_decode_resource(error)
+        })
 }
 
 fn json_required_string(map: &norito::json::Map, key: &str) -> Result<String, norito::json::Error> {
@@ -1612,7 +1615,11 @@ pub fn decode_instruction_from_pair(
 /// - a wire ID that is not well formed: malformed envelope framing on every release;
 /// - a registered, non-tolerant wire ID whose frame fails to decode;
 /// - a local refusal (an allocator failure or the caller's enclosing decode budget), which is no
-///   verdict about the bytes and never becomes an opaque envelope.
+///   verdict about the bytes and never becomes an opaque envelope;
+/// - a refusal by a limit an enclosing decoder installed (the budget of the frame that carries
+///   this envelope) when the frame's own limits admit it, which is that frame's failure and never
+///   becomes an opaque envelope. A frame its own limits refuse is invalid in itself and stays
+///   opaque, whatever else refuses it.
 pub fn decode_instruction_envelope(
     wire_id: &str,
     frame: &[u8],
@@ -1641,7 +1648,13 @@ pub fn decode_instruction_envelope(
     }
     // Invalid bytes and the decoder's own protocol limits are deterministic verdicts about the
     // frame: a release without the registration keeps it opaque, so this one does too. A local
-    // refusal depends on this node and stays an error.
+    // refusal depends on this node and stays an error. So does a refusal by a limit that was live
+    // before this decode, such as the canonical budget of the frame that carries this envelope:
+    // it is the enclosing frame's failure, not this frame's. An outer observer reports that limit
+    // as a protocol limit (`Invalid`), so the kind alone cannot tell it from this frame's own.
+    // When this frame's own limits refuse the same operation, Norito reports their refusal
+    // instead, so a frame invalid in itself stays opaque under any observer. The header is judged
+    // before anything is expanded (`tolerant_frame_header`), so no node's archive cap decides.
     match norito::core::classify_decode_attempt(decode) {
         Ok(instruction) => Ok(instruction),
         Err(attempt)
@@ -1649,7 +1662,7 @@ pub fn decode_instruction_envelope(
                 attempt.kind(),
                 norito::core::DecodeAttemptErrorKind::Allocator
                     | norito::core::DecodeAttemptErrorKind::EnclosingLimit
-            ) =>
+            ) || attempt.refused_by_enclosing_layer() =>
         {
             Err(attempt.into_error())
         }
@@ -2014,9 +2027,39 @@ where
     let instruction = norito::core::from_bytes_view(input)?.decode::<T>()?;
     Ok(InstructionBox::from_boxed(Box::new(instruction)))
 }
+/// Decide what a tolerant frame's header alone decides, before this node expands the frame or
+/// applies its configured archive cap to it.
+///
+/// A compressed frame is never the canonical frame, and an uncompressed frame that declares more
+/// payload than it holds is malformed: both are invalid on every node, so the envelope stays
+/// opaque. Expanded first, a compressed frame was judged by the configured archive cap
+/// (`norito.max_archive_len`, node configuration) and by the remaining budget of the frame that
+/// carries it: a node whose cap was below the declared expansion kept the envelope opaque, and a
+/// node with a wider cap reached the carrying frame's refusal, which fails the carrying frame
+/// (B15, Ruling 51 finding 2). What passes is an uncompressed frame this node holds in full. If
+/// its cap is below that frame's length, the refusal is this node's configuration and no verdict
+/// on the bytes, so it is reported like an allocator refusal, which callers defer. An enclosing
+/// frame that holds these bytes has passed the same cap, so on a nested decode it never is.
+fn tolerant_frame_header(input: &[u8]) -> Result<(), norito::Error> {
+    let header = norito::core::Header::read(input)?;
+    if header.compression != norito::core::Compression::None {
+        return Err(norito::Error::NonCanonicalEncoding);
+    }
+    let held = input.len().saturating_sub(norito::core::Header::SIZE);
+    if header.length > u64::try_from(held).unwrap_or(u64::MAX) {
+        return Err(norito::Error::LengthMismatch);
+    }
+    if header.length > norito::core::max_archive_len() {
+        return Err(norito::Error::AllocationFailed {
+            bytes: header.length,
+        });
+    }
+    Ok(())
+}
 /// Constructor of a tolerant registration: the typed instruction only when `input` is exactly
 /// its canonical frame, so it re-encodes byte for byte like the opaque envelope that releases
-/// without the registration keep (`specs/live_runtime_upgrades.md` §5.2).
+/// without the registration keep (`specs/live_runtime_upgrades.md` §5.2). The header is judged
+/// first ([`tolerant_frame_header`]).
 fn decode_canonical_instruction_payload<T>(
     input: &[u8],
     header_flags: u8,
@@ -2025,6 +2068,7 @@ where
     T: Instruction + Decode + 'static + norito::NoritoSerialize,
     for<'a> T: norito::NoritoDeserialize<'a>,
 {
+    tolerant_frame_header(input)?;
     let instruction = {
         let _guard = norito::core::DecodeFlagsGuard::enter(header_flags);
         norito::decode_from_bytes::<T>(input)?
@@ -2041,6 +2085,7 @@ where
     T: Instruction + Decode + 'static + norito::NoritoSerialize,
     for<'a> T: norito::NoritoDeserialize<'a> + norito::core::DecodeFromSlice<'a>,
 {
+    tolerant_frame_header(input)?;
     let instruction = {
         let _guard = norito::core::DecodeFlagsGuard::enter(header_flags);
         norito::core::from_bytes_view(input)?.decode::<T>()?
@@ -2808,7 +2853,7 @@ pub mod error {
             DefaultRoleError(AccountAdmissionDefaultRoleError),
             /// Implicit account creation quota exceeded: {0}.
             QuotaExceeded(AccountAdmissionQuotaExceeded),
-            /// Signing algorithm {0} is not permitted for implicit account creation.
+            /// Signing algorithm {0} is not permitted by the committed crypto admission policy.
             AlgorithmNotAllowed(iroha_crypto::Algorithm),
             /// Implicit account creation in the genesis domain is not permitted.
             GenesisDomainForbidden,
@@ -2816,6 +2861,22 @@ pub mod error {
             FeeUnsatisfied(AccountAdmissionFeeUnsatisfied),
             /// Receipt amount is below the minimum required to create an account implicitly.
             MinInitialAmountUnsatisfied(AccountAdmissionMinInitialAmountUnsatisfied),
+            /// The multisig account has no controller record: register it with its policy first.
+            MultisigRegistrationRequired,
+            /// The transaction's bound witness differs from the authority's controller record.
+            AccountControllerConflict,
+            /// The supplied controller does not bind to the account ID.
+            AccountControllerMismatch,
+            /// A multisig account must be registered with its controller.
+            AccountControllerRequired,
+            /// The supplied account controller is invalid: {0}.
+            InvalidAccountController(String),
+            /// Protocol accounts are registered only by the initial genesis.
+            ProtocolAccountRegistration,
+            /// The protocol account has not been created by genesis or its owning protocol.
+            ProtocolAccountNotCreated,
+            /// Curve identifier {0} is not assigned to any signing algorithm.
+            UnassignedCurve(u8),
         }
         /// Account admission policy payload is invalid: {reason}.
         #[derive(

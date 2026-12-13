@@ -670,7 +670,6 @@ mod tests {
                         policy_digest,
                         self.policy,
                         self.authority.clone(),
-                        [0x94; 32],
                     );
                 if self.malformed_qualification {
                     qualification.version = qualification.version.saturating_add(1);

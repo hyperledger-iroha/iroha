@@ -62,14 +62,13 @@ theorem generic_el {s id w v} {u : Unit} :
   · rintro ⟨hs,rfl⟩; exact ⟨_,⟨hs,rfl⟩,rfl⟩
 
 def Ensured (a : AccountId) (w v : W) : Prop :=
-  (∃ xs, (localView w).fam.context.allowedAlgorithms = some xs ∧ "Ed25519" ∈ xs) ∧
-     v = {(synced w) with ledger := withAccount w.ledger a}
+  v = {(synced w) with ledger := withAccount w.ledger a}
 
 theorem ensured_ok {a w v} {u : Unit} : (el (ensureAccount a)).run w = .ok (u,v) ↔ Ensured a w v := by
   simp only [el,NativeWorld.liftSync_ok,ensure_ok,Ensured]
   constructor
-  · rintro ⟨_,⟨hs,rfl⟩,rfl⟩; exact ⟨hs,rfl⟩
-  · rintro ⟨hs,rfl⟩; exact ⟨_,⟨hs,rfl⟩,rfl⟩
+  · rintro ⟨_,rfl,rfl⟩; rfl
+  · rintro rfl; exact ⟨_,rfl,rfl⟩
 
 def Fresh (m : Mode) (t : Terms) (a : AccountId) (w v : W) : Prop :=
   ∃ p, prepareFresh (localView w) m t a = some p ∧ ∃ before, Ensured p.row.custody w before ∧

@@ -16,7 +16,7 @@ theorem recordOpening_rows {s s' p} (h : recordOpening s p = some s') :
 
 theorem opened_rows {w w' : World State} {a i o} (h : (openLock a i o).run w = .ok ((),w')) :
     rows w i.id = none ∧ rows w' = Escrow.put (rows w) i.id (some (opening w.fam (source a o) i)) := by
-  obtain ⟨p,hp,_,_,_,_,s,hs,rfl⟩ := open_ok.mp h
+  obtain ⟨p,hp,_,_,_,s,hs,rfl⟩ := open_ok.mp h
   obtain ⟨hn,hr,_⟩ := prepareOpen_shape hp
   exact ⟨hn,by simpa [rows,hr,opening] using recordOpening_rows hs⟩
 

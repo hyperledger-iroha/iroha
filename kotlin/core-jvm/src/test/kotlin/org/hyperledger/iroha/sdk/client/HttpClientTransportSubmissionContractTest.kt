@@ -231,7 +231,7 @@ class HttpClientTransportSubmissionContractTest {
             "alice@universal",
             RequestSigner.ed25519(keyPair.private),
             1_717_171_717_000L,
-            "canonical-one-shot-nonce",
+            "canonical-one-shot-nonce", TestEd25519Keys.rawPublicKey(keyPair.public),
         )
         for (status in listOf(307, 308, 503)) {
             assertCanonicalAliasFailsOnce(auth(), OutcomeExecutor(status = status))
@@ -280,7 +280,7 @@ class HttpClientTransportSubmissionContractTest {
         return SignedTransaction(
             codec.encodeTransaction(payload),
             ByteArray(64) { (seed + 1).toByte() },
-            TestEd25519Keys.publicKey(seed + 2),
+            TestEd25519Keys.witness(0x37),
             codec.schemaName(),
         )
     }
@@ -346,7 +346,7 @@ class HttpClientTransportSubmissionContractTest {
                 .setStatusCode(200)
                 .setBody(
                     (
-                        "{\"data_model_version\":4,\"signed_transaction_schema_hash_hex\":" +
+                        "{\"data_model_version\":5,\"signed_transaction_schema_hash_hex\":" +
                             "\"7ab5ff9c572efb316deac478f19209c5\"}"
                         ).toByteArray(StandardCharsets.UTF_8),
                 )

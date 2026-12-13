@@ -862,6 +862,8 @@ fn sidecar_fixture_with_clock(
         hold_finalize: false,
         reject_register: false,
         reject_finalize: false,
+        fail_next_proof_at: None,
+        fail_next_receipt: false,
         shed_forwarded_register: false,
         refuse_late_register: false,
         sidecars: Some(sidecars.clone()),

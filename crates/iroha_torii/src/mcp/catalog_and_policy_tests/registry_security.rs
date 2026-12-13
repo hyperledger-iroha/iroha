@@ -177,7 +177,8 @@ fn vpn_canonical_auth_bridge_replaces_outer_proof_with_exact_signature_tuple() {
             "account": TEST_ACCOUNT_I105,
             "signature": "AQ==",
             "timestamp_ms": 1_725_000_000_123_u64,
-            "nonce": "inner-target-nonce"
+            "nonce": "inner-target-nonce",
+            "public_key": "AAAA"
         }
     });
     let canonical_headers = vpn_canonical_auth_headers(arguments.as_object().expect("arguments"))
@@ -213,6 +214,7 @@ fn vpn_canonical_auth_bridge_replaces_outer_proof_with_exact_signature_tuple() {
         (crate::HEADER_SIGNATURE, "AQ=="),
         (crate::HEADER_TIMESTAMP_MS, "1725000000123"),
         (crate::HEADER_NONCE, "inner-target-nonce"),
+        (crate::HEADER_PUBLIC_KEY, "AAAA"),
     ] {
         let value = dispatched.get(name).expect("canonical header installed");
         assert_eq!(value.to_str().expect("text header"), expected);
@@ -259,12 +261,17 @@ fn vpn_canonical_auth_bridge_passes_exact_target_proof_to_authoritative_verifier
         .get(crate::HEADER_NONCE)
         .and_then(|value| value.to_str().ok())
         .expect("signed nonce");
+    let signed_public_key = signed
+        .get(crate::HEADER_PUBLIC_KEY)
+        .and_then(|value| value.to_str().ok())
+        .expect("signed public key");
     let arguments = norito::json!({
         "canonical_auth": {
             "account": signed_account,
             "signature": signed_signature,
             "timestamp_ms": signed_timestamp_ms,
-            "nonce": signed_nonce
+            "nonce": signed_nonce,
+            "public_key": signed_public_key
         }
     });
     let canonical_headers = vpn_canonical_auth_headers(arguments.as_object().expect("arguments"))
@@ -1612,7 +1619,7 @@ fn streaming_response_contracts_are_not_ordinary_mcp_tools() {
     ));
 }
 #[test]
-fn vpn_canonical_auth_forwards_an_optional_public_key_beside_the_signature_tuple() {
+fn vpn_canonical_auth_requires_and_forwards_the_public_key_beside_the_signature_tuple() {
     let arguments = norito::json!({
         "canonical_auth": {
             "account": TEST_ACCOUNT_I105,
@@ -1641,33 +1648,15 @@ fn vpn_canonical_auth_forwards_an_optional_public_key_beside_the_signature_tuple
     assert_eq!(public_key.to_str().expect("text header"), "AAAA");
     assert!(public_key.is_sensitive());
 
-    let without = norito::json!({
-        "canonical_auth": {
-            "account": TEST_ACCOUNT_I105,
-            "signature": "AQ==",
-            "timestamp_ms": 1_725_000_000_123_u64,
-            "nonce": "inner-target-nonce"
-        }
-    });
-    let canonical_headers = vpn_canonical_auth_headers(without.as_object().expect("arguments"))
-        .expect("signature tuple without a public key");
-    let mut dispatched = HeaderMap::new();
-    dispatched.insert(
-        crate::HEADER_PUBLIC_KEY,
-        HeaderValue::from_static("stale-outer-public-key"),
-    );
-    apply_extra_headers_with_policy(
-        &mut dispatched,
-        Some(&canonical_headers),
-        ExtraHeaderPolicy::CanonicalAccountAuthentication,
-    )
-    .expect("exact inner-target proof installed");
-    assert!(
-        !dispatched.contains_key(crate::HEADER_PUBLIC_KEY),
-        "a stale outer public key never reaches the inner target"
-    );
-
     for invalid in [
+        norito::json!({
+            "canonical_auth": {
+                "account": TEST_ACCOUNT_I105,
+                "signature": "AQ==",
+                "timestamp_ms": 1_725_000_000_123_u64,
+                "nonce": "inner-target-nonce"
+            }
+        }),
         norito::json!({
             "canonical_auth": {
                 "witness": "witness",
@@ -1696,11 +1685,11 @@ fn vpn_canonical_auth_forwards_an_optional_public_key_beside_the_signature_tuple
         }),
     ] {
         vpn_canonical_auth_headers(invalid.as_object().expect("arguments"))
-            .expect_err("a witness public key or malformed public key must fail closed");
+            .expect_err("a missing, witness or malformed public key must fail closed");
     }
 }
 #[test]
-fn canonical_target_headers_accept_a_public_key_only_beside_the_signature_tuple() {
+fn canonical_target_headers_require_a_public_key_beside_the_signature_tuple_only() {
     let tuple = |public_key: Option<&str>, witness: Option<&str>| {
         let mut headers = Map::new();
         headers.insert(
@@ -1746,17 +1735,11 @@ fn canonical_target_headers_accept_a_public_key_only_beside_the_signature_tuple(
             .and_then(|value| value.to_str().ok()),
         Some("AAAA")
     );
-    // The key stays optional until the series makes it required.
-    let mut dispatched = HeaderMap::new();
-    apply_extra_headers_with_policy(
-        &mut dispatched,
-        Some(&tuple(None, None)),
-        ExtraHeaderPolicy::CanonicalAccountAuthentication,
-    )
-    .expect("the signature tuple without a public key is still admitted");
-    assert!(dispatched.contains_key(crate::HEADER_SIGNATURE));
-    assert!(!dispatched.contains_key(crate::HEADER_PUBLIC_KEY));
     for (headers, why) in [
+        (
+            tuple(None, None),
+            "the signature tuple without a public key is refused",
+        ),
         (
             tuple(Some("not base64!"), None),
             "a malformed public key fails the wire preflight",

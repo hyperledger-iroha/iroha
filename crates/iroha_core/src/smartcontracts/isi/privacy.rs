@@ -5838,16 +5838,32 @@ impl PreparedPrivacySubmissionV1 {
                         "verified ZK-AMS provisioning target account already exists",
                     ));
                 }
-                // TODO(account-id cutover): refuse multisig and protocol targets here
-                // (`specs/account_id_commitment.md` section 7.3), in the same change that makes
-                // the controller lookup read `world.account_controllers`: the target does not
-                // exist yet, so it has no record, and `ensure_account_controller_policy` would
-                // refuse them with "account controller is not recorded".
-                super::domain::isi::ensure_account_controller_policy(
-                    &state_transaction.world,
-                    &effect.account_id,
-                    state_transaction.crypto_admission_policy().map_err(|message| iroha_data_model::isi::error::InstructionExecutionError::InvariantViolation(message.into()))?,
-                )?;
+                // A provisioned target is a fresh single-key account
+                // (`specs/account_id_commitment.md` section 7.3): a multisig or protocol
+                // target is refused before any state change, and a single-key target passes
+                // the clear-curve check. No record is read.
+                match effect.account_id.class() {
+                    iroha_data_model::account::AccountClass::Multisig => {
+                        return Err(invalid_privacy_parameter(
+                            "ZK-AMS provisioning target must not be multisig",
+                        ));
+                    }
+                    iroha_data_model::account::AccountClass::Protocol => {
+                        return Err(invalid_privacy_parameter(
+                            "ZK-AMS provisioning target must not be a protocol account",
+                        ));
+                    }
+                    iroha_data_model::account::AccountClass::SingleKey => {
+                        super::account_admission::ensure_clear_curve_admitted(
+                            &effect.account_id,
+                            state_transaction.crypto_admission_policy().map_err(|message| {
+                                iroha_data_model::isi::error::InstructionExecutionError::InvariantViolation(
+                                    message.into(),
+                                )
+                            })?,
+                        )?;
+                    }
+                }
                 let item_provenance = PrivacyStateItemRecordV1::zk_ams_verified_proof(
                     snapshot.bootstrap_digest(),
                     self.envelope.statement_digest,

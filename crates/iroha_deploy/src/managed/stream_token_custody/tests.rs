@@ -455,22 +455,22 @@ fn generated_roles_and_original_genesis_are_required_before_coordinator_use() {
     policy.binding.purpose = SignerPurposeBindingV1::StreamToken {
         provider_id: *coordinator.authority.provider_id().unwrap().as_bytes(),
     };
-    // TODO(account-id cutover): the role accounts no longer carry keys; take the
-    // token-signer and attester keys from their credential files.
+    // The token-signer and attester keys come from their credential files: a role account
+    // carries no key (`specs/account_id_commitment.md` section 6.2).
     policy.binding.public_key = coordinator
         .authority
-        .provider_role(StreamTokenAuthorityRole::TokenSigner)
-        .unwrap()
-        .try_signatory()
-        .unwrap()
-        .clone();
+        .provider_role_key(
+            coordinator.authority.provider_id().unwrap(),
+            StreamTokenAuthorityRole::TokenSigner,
+        )
+        .unwrap();
     policy.attester_public_key = coordinator
         .authority
-        .provider_role(StreamTokenAuthorityRole::CustodyAttester)
-        .unwrap()
-        .try_signatory()
-        .unwrap()
-        .clone();
+        .provider_role_key(
+            coordinator.authority.provider_id().unwrap(),
+            StreamTokenAuthorityRole::CustodyAttester,
+        )
+        .unwrap();
     coordinator.validate_policy(&policy).unwrap();
     let selection = StreamTokenCustodySelection {
         provider_id: coordinator.authority.provider_id().unwrap(),

@@ -13,6 +13,7 @@ use iroha_data_model::musubi::{
 use sorafs_node::provider_attestation_native::{
     NATIVE_PROVIDER_ATTESTATION_APPROVAL_HANDLE_V1, NATIVE_PROVIDER_ATTESTATION_CLOCK_HANDLE_V1,
     NATIVE_PROVIDER_ATTESTATION_INVENTORY_HANDLE_V1, NativeMusubiProviderAttestationCustodyV1,
+    native_provider_attestation_approval_policy_digest_v1,
 };
 use std::path::Path;
 
@@ -47,8 +48,8 @@ impl NativeAttestationV1 {
     ) -> Result<Self> {
         let policy = provider_attestation_journal_policy(config)?;
         let policy_digest = policy.digest()?;
-        let controller_digest =
-            musubi_provider_attestation_controller_policy_digest_v1(&resolver.completion_signer)?;
+        let approval_policy_digest =
+            native_provider_attestation_approval_policy_digest_v1(&resolver.completion_signer)?;
         for (actual, handle, digest) in [
             (
                 &config.clock,
@@ -63,7 +64,7 @@ impl NativeAttestationV1 {
             (
                 &config.approval_signer,
                 NATIVE_PROVIDER_ATTESTATION_APPROVAL_HANDLE_V1,
-                controller_digest,
+                approval_policy_digest,
             ),
         ] {
             if actual.handle != handle || actual.revision != 1 || actual.policy_digest != digest {
@@ -83,7 +84,7 @@ impl NativeAttestationV1 {
             signer: Arc::new(NativeApprovalV1 {
                 resolver,
                 network_id,
-                controller_digest,
+                approval_policy_digest,
                 jobs: Arc::new(tokio::sync::Semaphore::new(1)),
             }),
         })
@@ -121,7 +122,7 @@ impl NativeAttestationV1 {
 struct NativeApprovalV1 {
     resolver: Arc<NativeResolverV1>,
     network_id: NetworkId,
-    controller_digest: [u8; 32],
+    approval_policy_digest: [u8; 32],
     jobs: Arc<tokio::sync::Semaphore>,
 }
 impl NativeApprovalV1 {
@@ -180,9 +181,8 @@ impl NativeApprovalV1 {
             self.resolver.provider,
             now,
         )
-        // This existing query facade intentionally hides source diagnostics. Refusal does not
-        // establish that the provider was rejected; only an authenticated None does.
-        .map_err(|_| MusubiProviderAttestationSignerErrorV1::Unavailable)?
+        .map_err(super::native_software::admission_signer_error)
+        .map_err(map_signer_error)?
         .is_none()
         {
             return Err(rejected);
@@ -230,10 +230,9 @@ impl MusubiProviderAttestationSignerV1 for NativeApprovalV1 {
         Ok(MusubiProviderAttestationSignerQualificationV1 {
             version: 1,
             adapter_revision: 1,
-            adapter_policy_digest: self.controller_digest,
+            adapter_policy_digest: self.approval_policy_digest,
             signer_policy: self.resolver.config.completion_signer_policy,
             authority: self.resolver.completion_signer.clone(),
-            controller_policy_digest: self.controller_digest,
         })
     }
     fn signer_policy(&self) -> ProviderIngestCompletionSignerPolicyV1 {
@@ -314,8 +313,10 @@ impl MusubiProviderAttestationSignerV1 for NativeApprovalV1 {
                             public_key: signer.resolver.key.public_key().clone(),
                             signature,
                         });
-                        let attestation =
-                            MusubiProviderBundleVerificationAttestationV1 { payload, approvals };
+                        // One dedicated single key: the attestation carries no multisig policy.
+                        let attestation = MusubiProviderBundleVerificationAttestationV1::new(
+                            payload, approvals, None,
+                        );
                         signer.check_request(
                             &attestation.payload,
                             observed,

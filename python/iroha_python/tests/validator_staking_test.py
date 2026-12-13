@@ -11,11 +11,13 @@ from norito.header import COMPACT_LEN
 from iroha_python import KotodamaQuantity
 from iroha_python.address import (
     AccountAddress,
+    CurveId,
     MultisigMember,
     asset_definition_id_from_bytes,
     asset_definition_id_to_bytes,
 )
 from iroha_python.crypto import NetworkId
+from iroha_torii_client.account_id_commitment import AccountIdBytes
 from iroha_python.validator_staking import (
     StakingAssetScopeV1,
     StakingEpochAuthorizationV1,
@@ -124,6 +126,26 @@ def test_staking_preconditions_bind_real_xor_and_exact_tenure():
             replace(_plan(), valid_until_height=bad)
 
 
+def test_scoped_assets_require_the_rust_data_space_id_layout():
+    # Rust asset_balance_scope_dataspace_encoding_shape.
+    scope = StakingAssetScopeV1(42)
+    assert scope.to_norito() == bytes.fromhex("0100000009082a00000000000000")
+    plan = _plan()
+    for identifier in (0, 42, (1 << 64) - 1):
+        selected = StakingAssetScopeV1(identifier)
+        scoped = replace(
+            plan,
+            source_asset=replace(plan.source_asset, scope=selected),
+            destination_asset=replace(plan.destination_asset, scope=selected),
+        )
+        assert StakingMonetaryPlanV1.from_norito(scoped.to_norito()) == scoped
+    tag = (1).to_bytes(4, "little")
+    raw = (42).to_bytes(8, "little")
+    for malformed in (raw, _record([raw[:-1]]), _record([raw + b"0"]), _record([raw, b""])):
+        with pytest.raises((ValueError, DecodeError)):
+            StakingAssetScopeV1.from_norito(tag + _record([malformed]))
+
+
 def test_staking_fee_claim_is_required_and_has_independent_custody_sequence():
     plan = _claim()
     fee = plan.fee_claim
@@ -146,6 +168,12 @@ def test_staking_fee_claim_is_required_and_has_independent_custody_sequence():
         replace(fee, lifecycle_seal=bytes(32))
     with pytest.raises(ValueError):
         replace(fee, source_asset=replace(fee.source_asset, scope=StakingAssetScopeV1(1)))
+    with pytest.raises(ValueError):
+        replace(
+            fee,
+            source_asset=replace(fee.source_asset, scope=StakingAssetScopeV1(1)),
+            destination_asset=replace(fee.destination_asset, scope=StakingAssetScopeV1(1)),
+        )
 
 
 def test_staking_reward_exact_layout_and_immutable_identity_are_preserved():
@@ -194,10 +222,9 @@ def test_staking_generation_epoch_bindings_do_not_couple_signing_lifetime():
         replace(authority, validators=tuple(reversed(authority.validators)))
     with pytest.raises(ValueError, match="ordered"):
         replace(authority, validators=(authority.validators[0],) * 4)
-    ed_key = AccountAddress.from_i105(_plan().source_asset.account).controller
     from iroha_python.crypto import public_key_multihash
 
-    non_bls = StakingPeerIdV1(public_key_multihash("ed25519", ed_key.public_key))
+    non_bls = StakingPeerIdV1(public_key_multihash("ed25519", _RFC8032_ED25519_KEY))
     with pytest.raises(ValueError, match="BLS-normal"):
         replace(authority, validators=(non_bls,) + authority.validators[1:])
     # The retired generation frame prepended a version and carried paired keys.
@@ -229,22 +256,24 @@ def test_staking_exact_fields_and_shared_account_owner_reject_alternate_layouts(
     parts[2] = _record(asset[:-1])
     with pytest.raises((ValueError, DecodeError)):
         StakingMonetaryPlanV1.from_norito(_record(parts))
-    # Source geometry is checked before allocating/iterating a forged public-key count.
+    # The account byte count must match the commitment before decoding it.
     parts = _fields(bytes_)
     asset = _fields(parts[2])
-    asset[0] = bytes(4) + _record([(1 << 40).to_bytes(8, "little")])
+    asset[0] = (1 << 40).to_bytes(8, "little") + asset[0][8:]
     parts[2] = _record(asset)
-    with pytest.raises(ValueError, match="bound|geometry"):
+    with pytest.raises(ValueError, match="AccountId count does not match its bytes"):
         StakingMonetaryPlanV1.from_norito(_record(parts))
-    key = AccountAddress.from_i105(plan.source_asset.account).controller
     multi = AccountAddress.from_multisig_policy(
-        threshold=1, members=[MultisigMember(key.curve, key.public_key, 1)]
+        threshold=1, members=[MultisigMember(CurveId.ED25519, _RFC8032_ED25519_KEY, 1)]
     ).to_i105()
     exact = replace(plan, source_asset=replace(plan.source_asset, account=multi))
     assert StakingMonetaryPlanV1.from_norito(exact.to_norito()).source_asset.account == multi
     with pytest.raises(ValueError):
         replace(plan.source_asset, account=plan.source_asset.account + "@example")
 
+
+# RFC 8032 test 1 public key: any admitted Ed25519 key.
+_RFC8032_ED25519_KEY = bytes.fromhex("d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a")
 
 # `iroha_crypto::Algorithm` wire tags (crates/iroha_crypto/src/algorithm.rs).
 _RUST_KEY_WIRE_TAGS = {
@@ -289,10 +318,10 @@ def test_public_key_wire_tag_is_the_rust_algorithm_discriminant(monkeypatch):
         assert staking._key_decode(rust_encoded) == f"{algorithm}:{key.hex()}"
 
 
-def test_account_order_sorts_single_keys_by_rust_algorithm_discriminant(monkeypatch):
+def test_account_order_is_the_rust_account_id_byte_order(monkeypatch):
     staking = _staking_with_literal_multihash(monkeypatch)
     canonical = {
-        name: bytes((0x02, 0x00, int(staking.CurveId.from_algorithm(name)), 32)) + bytes(32)
+        name: AccountIdBytes.single_key(name, bytes(range(1, 33))).bytes
         for name in _RUST_KEY_WIRE_TAGS
     }
 
@@ -303,7 +332,11 @@ def test_account_order_sorts_single_keys_by_rust_algorithm_discriminant(monkeypa
 
     monkeypatch.setattr(staking, "AccountAddress", Address)
     ordered = sorted(reversed(list(_RUST_KEY_WIRE_TAGS)), key=staking._account_order)
-    assert ordered == sorted(_RUST_KEY_WIRE_TAGS, key=_RUST_KEY_WIRE_TAGS.__getitem__)
+    assert ordered == sorted(_RUST_KEY_WIRE_TAGS, key=canonical.__getitem__)
+    # The curve byte leads after the header, so the order is the account curve
+    # identifier's, not the PublicKey wire tag's.
+    curves = [canonical[name][1] for name in ordered]
+    assert curves == sorted(curves)
 
 
 def test_asset_definition_uuid_adapters_share_existing_canonical_address_validation():

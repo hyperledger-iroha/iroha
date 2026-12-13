@@ -45,7 +45,7 @@ public abstract record class TransactionInstruction
     /// </summary>
     /// <remarks>
     /// An instruction without a managed dense encoder is transcoded from its compact frame by
-    /// the native bridge, which requires the ABI-33 <c>connect_norito_bridge</c>.
+    /// the native bridge, which requires the ABI-34 <c>connect_norito_bridge</c>.
     /// </remarks>
     internal byte[] EncodeEnvelopePayload(TransactionEncodingContext context)
     {

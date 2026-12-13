@@ -1143,16 +1143,28 @@ mod declared_profile_tests {
 mod baseline_profile_tests {
     use super::*;
 
-    /// A contract the anchor compiler produced for the installed baseline selection.
-    const BASELINE_CONTRACT: &[u8] = include_bytes!(
+    /// Compile the original sample from its frozen source. The anchor artifact
+    /// itself must now be rejected even under the explicit baseline profile.
+    fn baseline_contract() -> Vec<u8> {
+        const SOURCE: &str = include_str!(
+            "../../ivm/tests/fixtures/baseline_v1/sources/kotodama/samples/asset_ops.ko.txt"
+        );
+        kotodama_lang::compiler::Compiler::new_with_options(Default::default())
+            .compile_source(SOURCE)
+            .expect("baseline sample")
+    }
+
+    const ANCHOR_CONTRACT: &[u8] = include_bytes!(
         "../../ivm/tests/fixtures/baseline_v1/artifacts/kotodama/samples/asset_ops.to.bin"
     );
 
     #[test]
     fn baseline_contracts_are_admitted_only_under_the_explicit_baseline_profile() {
         let profile = ivm_abi::IvmProfileId::BASELINE_ABI_V1;
-        let verified = verify_contract_artifact_for_profile(BASELINE_CONTRACT, profile)
-            .expect("the anchor artifact is a baseline contract");
+        let contract = baseline_contract();
+        assert!(verify_contract_artifact_for_profile(ANCHOR_CONTRACT, profile).is_err());
+        let verified = verify_contract_artifact_for_profile(&contract, profile)
+            .expect("the current sample is a baseline contract");
         assert_eq!(verified.profile, profile);
         assert_eq!(verified.syscall_policy, SyscallPolicy::AbiV1);
         assert_eq!(verified.header_len, ivm_abi::baseline::HEADER_SIZE);
@@ -1161,35 +1173,34 @@ mod baseline_profile_tests {
             Hash::prehashed(ivm_abi::baseline::abi_hash())
         );
         verified
-            .borrow_admitted_program(BASELINE_CONTRACT)
+            .borrow_admitted_program(&contract)
             .expect("the seal binds the baseline profile");
-        let mut forged = verify_contract_artifact_for_profile(BASELINE_CONTRACT, profile)
-            .expect("baseline admission");
+        let mut forged =
+            verify_contract_artifact_for_profile(&contract, profile).expect("baseline admission");
         forged.profile = ivm_abi::IvmProfileId::C10_ABI_V1;
-        assert!(forged.borrow_admitted_program(BASELINE_CONTRACT).is_err());
+        assert!(forged.borrow_admitted_program(&contract).is_err());
         // The interface policy admits the baseline artifact; the C10 convenience reads the C10
         // layout and refuses the baseline header.
         assert_eq!(
-            verify_contract_artifact_for_policy(BASELINE_CONTRACT, SyscallPolicy::AbiV1)
+            verify_contract_artifact_for_policy(&contract, SyscallPolicy::AbiV1)
                 .expect("the interface profile is the baseline")
                 .profile,
             profile
         );
-        assert!(verify_contract_artifact(BASELINE_CONTRACT).is_err());
+        assert!(verify_contract_artifact(&contract).is_err());
         let budget = iroha_allocation::AllocationBudget::new(64 * 1024 * 1024);
-        let budgeted = verify_contract_artifact_with_memory_budget_for_profile(
-            BASELINE_CONTRACT,
-            &budget,
-            profile,
-        )
-        .expect("budgeted baseline admission");
+        let budgeted =
+            verify_contract_artifact_with_memory_budget_for_profile(&contract, &budget, profile)
+                .expect("budgeted baseline admission");
         assert_eq!(budgeted.code_hash, verified.code_hash);
     }
 
     #[test]
     fn baseline_instruction_rules_refuse_what_the_anchor_refused() {
         let profile = ivm_abi::IvmProfileId::BASELINE_ABI_V1;
-        let code_offset = verify_contract_artifact_for_profile(BASELINE_CONTRACT, profile)
+        let contract = baseline_contract();
+        assert!(verify_contract_artifact_for_profile(ANCHOR_CONTRACT, profile).is_err());
+        let code_offset = verify_contract_artifact_for_profile(&contract, profile)
             .expect("baseline admission")
             .code_offset;
         use ivm_abi::baseline::{encoding::wide as base, instruction::wide as isa};
@@ -1201,7 +1212,7 @@ mod baseline_profile_tests {
             // POSEIDON6 must keep its reserved operand zero.
             base::encode_rr(isa::crypto::POSEIDON6, 1, 2, 3),
         ] {
-            let mut artifact = BASELINE_CONTRACT.to_vec();
+            let mut artifact = contract.clone();
             artifact[code_offset..code_offset + 4].copy_from_slice(&word.to_le_bytes());
             assert!(
                 verify_contract_artifact_for_profile(&artifact, profile).is_err(),

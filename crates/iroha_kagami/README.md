@@ -89,7 +89,10 @@ binaries that created them.
 The default network starts four validators and funds a developer account.
 Local storage and package-registry services are explicit:
 `kagami localnet up registry --with-storage`. This creates and selects a separate
-network; an existing network always retains its original profile.
+network. An existing network always retains its original profile. `localnet up`
+allows 120 seconds for a standard network and 600 seconds for a storage network,
+including a restart without `--with-storage`. Use `--timeout` to select a budget
+of 1 to 600 seconds. Startup returns as soon as readiness is verified.
 
 For contracts declaring `hajimari`/`始まり`, the deployment result includes the
 canonical hook name and parameter types. Deployment does not invoke that hook;
@@ -344,6 +347,11 @@ into the output directory.
 - Bare-metal Sora network generator: `--profile nexus` enforces
   public-dataspace rules, `--profile dataspace` selects dataspace defaults, and
   every Sora network runs `npos`
+- For a disposable Nexus network whose client verifies Ed25519 faucet
+  envelopes, run `kagami sora-network generate --profile nexus --ed25519-faucet
+  --out-dir ./local-nexus`. The funded ledger client signs faucet claims, so
+  both use the same Ed25519 identity. Other identities keep their default
+  algorithms. Public chain identities and data space presets reject this flag.
 - The public Taira chain identity (`--chain-id
   fc56984b-2be7-431d-840e-21514d1883f0`) selects the Taira layout. Taira start
   scripts emit only exact mode-`0600` process records and reject legacy

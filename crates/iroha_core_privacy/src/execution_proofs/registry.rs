@@ -43,6 +43,20 @@ pub fn compiled_execution_profile_v1(profile: &Hash) -> Option<ExecutionProofPro
     CompiledAdapterV1::resolve(profile).map(CompiledAdapterV1::profile)
 }
 
+/// Whether this exact compiled relation both derives Arena allocations and qualifies for funding.
+/// A generic verifier, a caller-chosen application id or a registered descriptor cannot grant this.
+#[must_use]
+pub fn qualified_arena_profile_v1(profile: &Hash) -> bool {
+    let Some(adapter) = CompiledAdapterV1::resolve(profile) else {
+        return false;
+    };
+    // TODO: Review the full admission-to-outcome relation before adding a capable adapter.
+    let proves_allocations = match adapter {
+        CompiledAdapterV1::RaceV1 => false,
+    };
+    proves_allocations && adapter.profile().qualified
+}
+
 /// Enumerate every compiled descriptor for application-neutral capability discovery.
 #[must_use]
 pub fn compiled_execution_profiles_v1() -> Vec<ExecutionProofProfileV1> {
@@ -168,6 +182,7 @@ mod tests {
         let mut identifiers = std::collections::BTreeSet::new();
         for profile in profiles {
             assert!(identifiers.insert(profile.profile_id));
+            assert!(!qualified_arena_profile_v1(&profile.profile_id));
             assert_eq!(
                 compiled_execution_profile_v1(&profile.profile_id),
                 Some(profile)
@@ -186,6 +201,7 @@ mod tests {
         assert!(
             compiled_execution_profile_v1(&Hash::new(b"uncompiled-execution-profile")).is_none()
         );
+        assert!(!qualified_arena_profile_v1(&Hash::new(b"uncompiled-arena")));
     }
 
     #[test]

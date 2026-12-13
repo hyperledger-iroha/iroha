@@ -112,7 +112,7 @@ public sealed class ContractSourceBundleTests
     {
         using var handler = new RecordingHandler();
         using var credentials = new CanonicalRequestCredentials(
-            "sorauﾛ1NｲﾘｳdPBeｼRoｸQ2ﾔgｼQqeｶﾍｽﾁhRW2ｺｿZ9ﾕｦUﾅRX5NJYH53",
+            "soraQｹPﾁEﾁGﾁojﾖEzｲnNﾚqYnR5ﾘ1ﾘWVｺ4ヰkｶｲﾙﾎﾁWdｷﾕaﾇﾂZHｿｿｵbﾎaspﾓヰhaﾑdGV6P6E",
             Convert.FromHexString("616e64726f69642d666978747572652d7369676e696e672d6b65792d30313032"));
         using var client = new ToriiClient(new Uri("https://torii.example"), new HttpClient(handler),
             new ToriiClientOptions {

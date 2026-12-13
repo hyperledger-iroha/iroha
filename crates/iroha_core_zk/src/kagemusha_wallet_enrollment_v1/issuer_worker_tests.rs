@@ -133,6 +133,7 @@ fn fixture(apple: bool) -> VerifierRequestV1 {
         app: app.clone(),
         policy,
         account,
+        account_public_key: key.public_key().clone(),
         asset,
         evidence: norito::encode_canonical(&evidence).unwrap(),
     };
@@ -205,8 +206,44 @@ fn dispatch(request: &RequestV1) -> PreKeyDispatchV1 {
         policy: request.body.policy.clone(),
         enrollment_certificate: certificate,
         account: request.body.account.clone(),
+        account_public_key: request.body.account_public_key.clone(),
         asset: request.body.asset.clone(),
         previous_permit: None,
+    }
+}
+
+/// The worker preparation names the dispatch's carried key, and only once it binds the
+/// dispatch's account (`specs/account_id_commitment.md` section 6.5): a forged Ed25519 key of
+/// another account and a key of another curve are refused before any preparation exists,
+/// and a prepared request whose body carries another key is not the prepared request.
+#[test]
+fn preparation_names_only_a_bound_account_key() {
+    let request = fixture(false).request;
+    let selected = dispatch(&request);
+    let prepared =
+        VerifierPreparationV1::from_selected(&selected, request.body.challenge, 1_000, [7; 32])
+            .unwrap();
+    let owner = hex::encode(fixture_account_key().public_key().to_bytes().1);
+    let original = std::str::from_utf8(prepared.original()).unwrap();
+    assert!(original.contains(&owner));
+    prepared.require_request(&request).unwrap();
+    for other in [
+        KeyPair::from_seed(vec![44; 32], Algorithm::Ed25519),
+        KeyPair::from_seed(vec![43; 32], Algorithm::Secp256k1),
+    ] {
+        let mut forged = selected.clone();
+        forged.account_public_key = other.public_key().clone();
+        assert!(forged.validate().is_err());
+        assert!(
+            VerifierPreparationV1::from_selected(&forged, request.body.challenge, 1_000, [7; 32],)
+                .is_err()
+        );
+        let mut changed = request.clone();
+        changed.body.account_public_key = other.public_key().clone();
+        assert!(matches!(
+            prepared.require_request(&changed),
+            Err(Error("prepared request binding"))
+        ));
     }
 }
 fn prepare(

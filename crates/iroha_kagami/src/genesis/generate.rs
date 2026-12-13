@@ -742,18 +742,9 @@ mod consensus_manifest_tests {
         relative_path: &str,
     ) -> RawGenesisTransaction {
         let path = repository_root.join(relative_path);
-        // Public Nexus forbids the Taira XOR definition; match whole directory names so public
-        // Taira under `configs/soranexus/` keeps the canonical Taira definition it requires.
-        let nexus = std::path::Path::new(relative_path)
-            .components()
-            .any(|component| {
-                matches!(
-                    component.as_os_str().to_str(),
-                    Some("nexus" | "iroha3-nexus")
-                )
-            });
         iroha_genesis::GenesisSourceTemplate::from_path(&path)
             .and_then(|template| {
+                let nexus = template.chain_id() == Some(crate::genesis::PUBLIC_NEXUS_CHAIN_ID);
                 template.materialize(Some(if nexus {
                     AssetDefinitionId::derive_from_components(
                         DomainId::parse_fully_qualified("mainnet-fixture.universal")

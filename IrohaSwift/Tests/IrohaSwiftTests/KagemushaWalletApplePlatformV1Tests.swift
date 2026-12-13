@@ -1258,7 +1258,8 @@ final class KagemushaWalletApplePlatformV1Tests: XCTestCase {
       let originalFiles = try files()
       let one = Data([1])
       let originals = try KagemushaWalletOpenOriginalsV1(credential: one,
-        enrollmentCertificates: one, account: one, assetScope: one)
+        enrollmentCertificates: one, account: one, accountPublicKey: Data(repeating: 1, count: 32),
+        assetScope: one)
       // This ID was never registered. Real Native performs begin/refusal; only fixture
       // cleanup acknowledges release of synthetic test DATA and cannot admit custody.
       final class UnregisteredRuntimeCleanup: KagemushaWalletNativeCloseDriverV1, @unchecked Sendable {

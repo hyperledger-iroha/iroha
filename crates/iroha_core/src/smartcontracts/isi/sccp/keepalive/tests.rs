@@ -165,10 +165,10 @@ fn keepalive_k3_k5_require_standalone_ed25519_due_time_and_empty_fee() {
     let mut payload = payload(deadline - 1);
     let keys = admit(&view, &payload, None, 2, deadline).unwrap().unwrap();
     assert_eq!(keys.class, SccpExemptClassV1::Keepalive);
-    assert!(crate::tx::allows_unregistered_authority(
-        &payload.instructions,
-        &payload.authority
-    ));
+    assert!(
+        crate::tx::allows_unregistered_authority(&payload.instructions, &payload.authority)
+            .unwrap()
+    );
     let hash = iroha_crypto::HashOf::from_untyped_unchecked(iroha_crypto::Hash::prehashed([1; 32]));
     let mut pending = SccpPendingIndexV1::default();
     pending.claim(hash, keys.clone()).unwrap();

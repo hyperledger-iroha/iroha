@@ -9,7 +9,7 @@ use iroha_core::{
 use iroha_crypto::{Algorithm, ExposedPrivateKey, KeyPair};
 use iroha_data_model::{
     Registrable,
-    account::Account,
+    account::{Account, AccountController},
     asset::{AssetBalancePolicy, AssetDefinition, AssetDefinitionId, AssetId},
     domain::Domain,
     isi::{
@@ -60,7 +60,7 @@ use sorafs_manifest::{
     provider_advert::StakePointer,
 };
 use std::{
-    collections::{BTreeSet, HashSet},
+    collections::{BTreeMap, HashSet},
     fs,
     sync::{
         Mutex,
@@ -74,6 +74,14 @@ fn key(seed: u8) -> KeyPair {
 }
 fn account(seed: u8) -> AccountId {
     AccountId::new(key(seed).public_key().clone())
+}
+/// A gateway policy map entry: the account of `seed` with its single-key controller.
+fn member(seed: u8) -> (AccountId, AccountController) {
+    let controller = AccountController::single(key(seed).public_key().clone());
+    (
+        controller.account_id().expect("fixture controller commits"),
+        controller,
+    )
 }
 fn now_ms() -> u64 {
     SystemTime::now()
@@ -357,8 +365,8 @@ impl Fixture {
                 max_tracked_tokens: 64,
                 lease_ttl_ms: 120_000,
             },
-            operators: BTreeSet::from([account(2)]),
-            observers: BTreeSet::from([account(3)]),
+            operators: BTreeMap::from([member(2)]),
+            observers: BTreeMap::from([member(3)]),
             valid_from_unix_ms: now - 5_000,
             valid_until_unix_ms: now + 600_000,
             max_observation_age_ms: 300_000,

@@ -1459,7 +1459,9 @@ dependencies = [
  "blake3",
  "cc",
  "hex",
+ "iroha",
  "iroha_accel",
+ "iroha_allocation",
  "iroha_core",
  "iroha_core_privacy",
  "iroha_core_zk",
@@ -1484,6 +1486,7 @@ dependencies = [
  "sorafs_chunker",
  "sorafs_manifest",
  "tempfile",
+ "tokio",
  "tracing",
  "zeroize",
 ]
@@ -4225,6 +4228,19 @@ dependencies = [
  "cust",
  "iroha_allocation",
  "parking_lot 0.13.0",
+]
+
+[[package]]
+name = "iroha_adoption_import"
+version = "2.0.0-rc.2.0"
+dependencies = [
+ "hex",
+ "iroha_crypto",
+ "iroha_data_model",
+ "iroha_primitives",
+ "norito",
+ "sha2 0.11.1",
+ "thiserror 2.0.21",
 ]
 
 [[package]]

@@ -42,7 +42,9 @@ the roadmap milestone.
 
 - `RelayBandwidthProofV1`, `BandwidthConfidenceV1`, and the supporting measurement identifiers live
   in the SoraNet data model. Blinded measurement clients sign these payloads before shipping them to
-  relays/treasury.
+  relays/treasury. Each proof carries the client's key as `verifier_key`, outside the signed payload;
+  verification refuses a key that does not bind `verifier_id` (`VerifierKeyMismatch`) before it checks
+  the signature (`specs/account_id_commitment.md` section 6.2).
 - `tools/soranet-relay/src/incentives.rs` introduces `RelayPerformanceAccumulator`, which deduplicates
   measurement flows, tracks the minimum confidence per epoch, and aggregates verified byte counters.
 - `RelayEpochMetricsV1` captures uptime, bandwidth, and compliance inputs for an epoch. The

@@ -239,17 +239,7 @@ function canonicalizeClone(value) {
 }
 
 function canonicalizeAccountIdUsingNorito(accountId) {
-  const encoded = noritoEncodeInstruction({
-    Register: {
-      Account: {
-        id: accountId,
-        label: null,
-        uaid: null,
-        opaque_ids: [],
-        metadata: {},
-      },
-    },
-  }, 753);
+  const encoded = noritoEncodeInstruction(buildRegisterAccountInstruction({ accountId }), 753);
   const decoded = noritoDecodeInstruction(encoded, 753);
   return canonicalizeValue(decoded).Register.Account.id;
 }
@@ -1206,6 +1196,9 @@ test("buildRegisterAccountInstruction defaults metadata and validates", () => {
   });
   const account = instruction.Register.Account;
   assert.equal(account.id, ACCOUNT_ID_CANONICAL);
+  // `NewAccount.controller` is a required JSON field; null reveals no controller.
+  assert.equal(Object.hasOwn(account, "controller"), true);
+  assert.equal(account.controller, null);
   assert.deepEqual(account.metadata, {});
   assert.equal(account.label ?? null, null);
   assert.equal(account.uaid ?? null, null);

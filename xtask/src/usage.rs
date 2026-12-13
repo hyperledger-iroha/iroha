@@ -44,10 +44,6 @@ fn print_usage() {
     eprintln!(
         "    Rebuild the canned Kagami profile bundles (genesis + PoPs + snippets) under defaults/kagami for Iroha 3 smoke tests; Nexus regeneration requires an explicit canonical XOR asset id."
     );
-    eprintln!("  cargo xtask address-vectors [--out <path>] [--stdout] [--verify]");
-    eprintln!(
-        "    Emit or verify the ADDR-2 I105/multisig fixture. Defaults to fixtures/account/address_vectors.json"
-    );
     eprintln!(
         "  cargo xtask zk-dev-vote-fixture [--out <path>] [--verify] [--print-hashes] [--summary-json <path|->] [--attestation <path|->]"
     );
@@ -288,7 +284,7 @@ fn print_usage() {
         "    Rebuild the pin registry snapshot fixture (manifests, aliases, replication orders). Defaults to crates/iroha_core/tests/fixtures/sorafs_pin_registry/snapshot.json"
     );
     eprintln!(
-        "  cargo xtask nexus-connect-fixture --print | (--write|--check) --output-root <absolute-directory>"
+        "  cargo xtask nexus-connect-fixture --print | [--session-vectors] (--write|--check) --output-root <absolute-directory>"
     );
     eprintln!(
         "    Emit the exact native JSON with --print; file write mode still refuses Git checkouts and requires an external staging root."

@@ -3811,8 +3811,8 @@ pub mod tests {
         let receipt = recertify_receipt_with_validator_keys(receipt, &sidecar.validator_keys);
         let sponsor = KeyPair::from_seed(vec![0x23; 32], Algorithm::Ed25519);
         assert_eq!(
-            receipt.manifest.sponsor,
-            AccountId::new(sponsor.public_key().clone())
+            receipt.manifest.sponsor(),
+            &AccountId::new(sponsor.public_key().clone())
         );
         let register = RegisterAtomicPrivateSettlementPrepareV1::new(
             prepare_barrier_from_receipt_v1(&receipt).expect("exact all-Prepare barrier"),
@@ -3874,7 +3874,7 @@ pub mod tests {
             };
             let mut builder = TransactionBuilder::new(
                 receipt.manifest.network_id,
-                receipt.manifest.sponsor.clone(),
+                receipt.manifest.sponsor().clone(),
                 receipt.manifest.public_fee_intent.clone(),
             )
             .with_instructions([instruction]);
@@ -3977,15 +3977,15 @@ pub mod tests {
                 let result = if is_abort {
                     abort
                         .clone()
-                        .execute(&receipt.manifest.sponsor, &mut transaction)
+                        .execute(receipt.manifest.sponsor(), &mut transaction)
                 } else if is_finalize {
                     finalize
                         .clone()
-                        .execute(&receipt.manifest.sponsor, &mut transaction)
+                        .execute(receipt.manifest.sponsor(), &mut transaction)
                 } else {
                     register
                         .clone()
-                        .execute(&receipt.manifest.sponsor, &mut transaction)
+                        .execute(receipt.manifest.sponsor(), &mut transaction)
                 };
                 let after = private_settlement_transaction_bytes(&transaction);
                 if result.is_err() {
@@ -4097,8 +4097,8 @@ pub mod tests {
         let receipt = recertify_receipt_with_validator_keys(receipt, &sidecar.validator_keys);
         let sponsor = KeyPair::from_seed(vec![0x23; 32], iroha_crypto::Algorithm::Ed25519);
         assert_eq!(
-            receipt.manifest.sponsor,
-            AccountId::new(sponsor.public_key().clone())
+            receipt.manifest.sponsor(),
+            &AccountId::new(sponsor.public_key().clone())
         );
 
         let definition = |asset: &AssetDefinitionId| {
@@ -4313,7 +4313,7 @@ pub mod tests {
         {
             let mut builder = iroha_data_model::transaction::TransactionBuilder::new(
                 self.receipt.manifest.network_id,
-                self.receipt.manifest.sponsor.clone(),
+                self.receipt.manifest.sponsor().clone(),
                 self.receipt.manifest.public_fee_intent.clone(),
             )
             .with_instructions([signed.into()]);
@@ -4325,7 +4325,7 @@ pub mod tests {
                 )
                 .expect("the signed carrier binds"),
             );
-            executed.execute(&self.receipt.manifest.sponsor, transaction)
+            executed.execute(self.receipt.manifest.sponsor(), transaction)
         }
 
         fn balance(
@@ -4557,7 +4557,7 @@ pub mod tests {
             // still registers in the same transaction.
             honest
                 .clone()
-                .execute(&component.receipt.manifest.sponsor, &mut transaction)
+                .execute(component.receipt.manifest.sponsor(), &mut transaction)
                 .expect("the bound honest plan registers after the refusal");
         }
     }

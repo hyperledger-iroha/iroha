@@ -593,6 +593,7 @@ public sealed class NoritoRpcFixtureParityTests
         _ = reader.ReadField("signature");
         var payload = reader.ReadField("payload").ToArray();
         _ = reader.ReadField("multisig_signatures");
+        Assert.False(reader.ReadField("authority_witness").IsEmpty);
         reader.RequireEnd();
         return payload;
     }

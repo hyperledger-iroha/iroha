@@ -981,21 +981,10 @@ impl Execute for FundFxCorridorEscrow {
             &self.amount,
             false,
         )?;
+        // The escrow account is a protocol account, which has no controller and never a
+        // controller record, so no controller is checked (`specs/account_id_commitment.md`
+        // section 7.3).
         let escrow = fx_corridor_escrow_account(stx, &policy);
-        // TODO(account-id cutover): delete this check in the same change that makes the
-        // controller lookup read `world.account_controllers`. The escrow account is a protocol
-        // account, which has no controller and never a record, so after the cutover this check
-        // would refuse it with "account controller is not recorded" and every FX escrow
-        // funding would fail.
-        crate::smartcontracts::isi::domain::isi::ensure_account_controller_policy(
-            &stx.world,
-            &escrow,
-            stx.crypto_admission_policy().map_err(|message| {
-                iroha_data_model::isi::error::InstructionExecutionError::InvariantViolation(
-                    message.into(),
-                )
-            })?,
-        )?;
         if stx.world.account(&escrow).is_err() {
             let account = Account::new(escrow.clone()).build(&escrow);
             let (id, account) = iroha_data_model::IntoKeyValue::into_key_value(account);

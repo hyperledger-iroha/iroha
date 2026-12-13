@@ -15,6 +15,15 @@ import org.hyperledger.iroha.sdk.address.AccountIdBytes
 
 class Ed25519SignerTest {
     @Test
+    fun `provider key decoding requires the exact Ed25519 algorithm and length`() {
+        val spki = ED25519_SPKI_PREFIX + RFC8032_TEST1_PUBLIC
+        assertContentEquals(RFC8032_TEST1_PUBLIC, decodeEd25519Spki(spki))
+        assertFailsWith<IllegalArgumentException> { decodeEd25519Spki(null) }
+        assertFailsWith<IllegalArgumentException> { decodeEd25519Spki(spki.copyOf(spki.size - 1)) }
+        assertFailsWith<IllegalArgumentException> { decodeEd25519Spki(spki.copyOf().also { it[8] = 0 }) }
+    }
+
+    @Test
     fun `public key is the raw 32-byte key, not the provider's SPKI encoding`() {
         val signer = rfc8032Test1Signer()
 

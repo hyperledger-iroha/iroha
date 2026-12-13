@@ -328,7 +328,7 @@ fn parse_contract_call_execution_context_from_source(
     let entrypoint = metadata
         .get("contract_entrypoint")
         .map(|raw| {
-            raw.try_into_any_norito::<String>().map_err(|err| {
+            overlay_metadata_field::<String>(raw, |err| {
                 OverlayBuildError::ContractCall(format!(
                     "invalid contract_entrypoint metadata: {err}"
                 ))
@@ -364,7 +364,7 @@ fn parse_contract_call_execution_context_from_source(
         argument_schema.as_ref(),
         payload.as_ref(),
     )
-    .map_err(|error| OverlayBuildError::ContractCall(error.to_string()))?;
+    .map_err(contract_registry_attempt_error)?;
     let argument_record = match (argument_schema.as_ref(), canonical_record) {
         (None, None) => None,
         (Some(schema), Some(record)) => {
@@ -478,7 +478,7 @@ fn authorize_and_prepare_raw_contract_dispatch<R: StateReadOnly>(
     OverlayBuildError,
 > {
     let selector = crate::executor::requested_contract_entrypoint(&tx.metadata)
-        .map_err(|error| OverlayBuildError::ContractCall(error.to_string()))?
+        .map_err(contract_registry_attempt_error)?
         .ok_or_else(|| {
             OverlayBuildError::ContractCall(
                 "self-describing raw-IVM contract dispatch requires explicit contract_entrypoint metadata"
@@ -490,7 +490,7 @@ fn authorize_and_prepare_raw_contract_dispatch<R: StateReadOnly>(
         summary.code_hash,
         &tx.metadata,
     )
-    .map_err(|error| OverlayBuildError::ContractCall(error.to_string()))?;
+    .map_err(contract_registry_attempt_error)?;
     let authorization = crate::executor::authorize_prepared_raw_contract_selector(
         state_ro.world(),
         &tx.authority,
@@ -837,6 +837,18 @@ pub(crate) fn enforce_pre_execution_policy_for(
     crate::smartcontracts::ivm::validate_cycle_ceiling_for(engine, meta, ivm_max_cycles_upper_bound)
         .map_err(OverlayBuildError::HeaderPolicy)
 }
+/// Map only completed metadata errors into the overlay's policy diagnostics.
+fn overlay_metadata_field<T: norito::json::JsonDeserializeOwned>(
+    value: &iroha_primitives::json::Json,
+    invalid: impl FnOnce(norito::Error) -> OverlayBuildError,
+) -> Result<T, OverlayBuildError> {
+    crate::execution_attempt::metadata_field(value, invalid).map_err(|error| match error {
+        crate::execution_attempt::ExecutionAttemptError::Deferred(original) => {
+            OverlayBuildError::IvmRun(original.into_vm_error())
+        }
+        crate::execution_attempt::ExecutionAttemptError::Rejected(completed) => completed,
+    })
+}
 fn contract_registry_attempt_error(
     error: crate::execution_attempt::ExecutionAttemptError<ValidationFail>,
 ) -> OverlayBuildError {
@@ -861,21 +873,18 @@ pub(crate) fn validate_contract_binding<R: StateReadOnly>(
         code_hash,
         &tx.metadata,
     )
-    .map_err(|error| OverlayBuildError::ContractCall(error.to_string()))?;
+    .map_err(contract_registry_attempt_error)?;
     let mut contract_address = runtime_identity.map(|identity| identity.contract_address);
     if contract_address.is_none() {
         contract_address = tx
             .metadata
             .get(&Name::from_str("gov_contract_address").expect("static name"))
             .map(|value| {
-                value
-                    .clone()
-                    .try_into_any_norito::<String>()
-                    .map_err(|error| {
-                        OverlayBuildError::ContractCall(format!(
-                            "invalid gov_contract_address metadata: {error}"
-                        ))
-                    })
+                overlay_metadata_field::<String>(value, |error| {
+                    OverlayBuildError::ContractCall(format!(
+                        "invalid gov_contract_address metadata: {error}"
+                    ))
+                })
             })
             .transpose()?
             .map(|raw| {
@@ -979,9 +988,9 @@ fn metadata_contract_manifest(
     metadata
         .get(&Name::from_str(MANIFEST_METADATA_KEY).expect("static manifest metadata key"))
         .map(|json| {
-            json.clone()
-                .try_into_any_norito::<ContractManifest>()
-                .map_err(|_| OverlayBuildError::HeaderPolicy(IvmAdmissionError::ManifestMalformed))
+            overlay_metadata_field::<ContractManifest>(json, |_| {
+                OverlayBuildError::HeaderPolicy(IvmAdmissionError::ManifestMalformed)
+            })
         })
         .transpose()
 }
@@ -1136,7 +1145,7 @@ fn append_verified_contract_metadata_registration_without_state(
     }
     let code_hash = verified.code_hash;
     let address = crate::executor::requested_contract_address(tx.metadata())
-        .map_err(|error| OverlayBuildError::ContractCall(error.to_string()))?
+        .map_err(contract_registry_attempt_error)?
         .ok_or_else(|| {
             OverlayBuildError::ContractCall(
                 "state-free artifact registration requires an explicit contract address".into(),
@@ -2714,7 +2723,7 @@ where
             validate_contract_binding(state_ro, tx.payload(), &summary)?;
             let amx_analysis = cached_amx_analysis(ivm_cache, &summary, bytecode.as_ref())?;
             let selector = crate::executor::requested_contract_entrypoint(tx.metadata())
-                .map_err(|error| OverlayBuildError::ContractCall(error.to_string()))?
+                .map_err(contract_registry_attempt_error)?
                 .ok_or_else(|| {
                     OverlayBuildError::ContractCall(
                         "self-describing raw-IVM contract dispatch requires explicit contract_entrypoint metadata"
@@ -2726,7 +2735,7 @@ where
                 summary.code_hash,
                 tx.metadata(),
             )
-            .map_err(|error| OverlayBuildError::ContractCall(error.to_string()))?;
+            .map_err(contract_registry_attempt_error)?;
             code::ensure_contract_execution_allowed(
                 state_ro.world(),
                 &identity.contract_address,
@@ -2881,7 +2890,7 @@ where
             )?;
             validate_contract_binding(state_ro, tx.payload(), &summary)?;
             let selector = crate::executor::requested_contract_entrypoint(tx.metadata())
-                .map_err(|error| OverlayBuildError::ContractCall(error.to_string()))?
+                .map_err(contract_registry_attempt_error)?
                 .ok_or_else(|| {
                     OverlayBuildError::ContractCall(
                         "self-describing proved raw-IVM contract dispatch requires explicit contract_entrypoint metadata"
@@ -2893,7 +2902,7 @@ where
                 summary.code_hash,
                 tx.metadata(),
             )
-            .map_err(|error| OverlayBuildError::ContractCall(error.to_string()))?;
+            .map_err(contract_registry_attempt_error)?;
             let entrypoint_authorization =
                 crate::executor::authorize_prepared_raw_contract_selector(
                     state_ro.world(),
@@ -3314,7 +3323,7 @@ where
             let access_fence = VmAccessFence::from_program_analysis(&amx_analysis);
             let force_live_rebuild = VmAccessFence::requires_live_rebuild(&amx_analysis);
             let selector = crate::executor::requested_contract_entrypoint(tx.metadata())
-                .map_err(|error| OverlayBuildError::ContractCall(error.to_string()))?
+                .map_err(contract_registry_attempt_error)?
                 .ok_or_else(|| {
                     OverlayBuildError::ContractCall(
                         "self-describing raw-IVM contract dispatch requires explicit contract_entrypoint metadata"
@@ -3326,7 +3335,7 @@ where
                 summary.code_hash,
                 tx.metadata(),
             )
-            .map_err(|error| OverlayBuildError::ContractCall(error.to_string()))?;
+            .map_err(contract_registry_attempt_error)?;
             code::ensure_contract_execution_allowed(
                 state_ro.world(),
                 &identity.contract_address,
@@ -3489,7 +3498,7 @@ where
             )?;
             validate_contract_binding(state_ro, tx.payload(), &summary)?;
             let selector = crate::executor::requested_contract_entrypoint(tx.metadata())
-                .map_err(|error| OverlayBuildError::ContractCall(error.to_string()))?
+                .map_err(contract_registry_attempt_error)?
                 .ok_or_else(|| {
                     OverlayBuildError::ContractCall(
                         "self-describing proved raw-IVM contract dispatch requires explicit contract_entrypoint metadata"
@@ -3501,7 +3510,7 @@ where
                 summary.code_hash,
                 tx.metadata(),
             )
-            .map_err(|error| OverlayBuildError::ContractCall(error.to_string()))?;
+            .map_err(contract_registry_attempt_error)?;
             let entrypoint_authorization =
                 crate::executor::authorize_prepared_raw_contract_selector(
                     state_ro.world(),
@@ -3795,7 +3804,7 @@ pub(crate) fn build_overlay_for_transaction_quarantine(
             );
             let amx_analysis = cached_amx_analysis(ivm_cache, &summary, bytecode.as_ref())?;
             let selector = crate::executor::requested_contract_entrypoint(tx.metadata())
-                .map_err(|error| OverlayBuildError::ContractCall(error.to_string()))?
+                .map_err(contract_registry_attempt_error)?
                 .ok_or_else(|| {
                     OverlayBuildError::ContractCall(
                         "self-describing raw-IVM contract dispatch requires explicit contract_entrypoint metadata"
@@ -3807,7 +3816,7 @@ pub(crate) fn build_overlay_for_transaction_quarantine(
                 summary.code_hash,
                 tx.metadata(),
             )
-            .map_err(|error| OverlayBuildError::ContractCall(error.to_string()))?;
+            .map_err(contract_registry_attempt_error)?;
             code::ensure_contract_execution_allowed(
                 state_ro.world(),
                 &identity.contract_address,
@@ -7178,6 +7187,32 @@ seiyaku GuardedOverlayRebound { permission CanInvokeContractEntrypoint;
         );
     }
 
+    #[test]
+    fn overlay_metadata_read_preserves_the_original_local_cause() {
+        let mut metadata = Metadata::default();
+        let key = Name::from_str(MANIFEST_METADATA_KEY).unwrap();
+        let (_, manifest) = minimal_contract_artifact(1);
+        metadata.insert(
+            key.clone(),
+            iroha_primitives::json::Json::new(manifest.clone()),
+        );
+        let budget = norito::DecodeLimits::new(usize::MAX, usize::MAX, usize::MAX, 0, usize::MAX);
+        let refusal =
+            norito::with_decode_limits_scope(budget, || metadata_contract_manifest(&metadata));
+        let original = refusal.unwrap_err().into_execution_deferral().unwrap();
+        assert!(original.decode_refusal().is_some());
+        assert_eq!(
+            metadata_contract_manifest(&metadata).unwrap(),
+            Some(manifest)
+        );
+        metadata.insert(key, iroha_primitives::json::Json::new(false));
+        assert!(matches!(
+            metadata_contract_manifest(&metadata),
+            Err(OverlayBuildError::HeaderPolicy(
+                IvmAdmissionError::ManifestMalformed
+            ))
+        ));
+    }
     #[test]
     fn overlay_appends_manifest_only_when_missing() {
         let manifest_signing = crate::manifest_signing_test_support::ManifestSigningFixture::new();

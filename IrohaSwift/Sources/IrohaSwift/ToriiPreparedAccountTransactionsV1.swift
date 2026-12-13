@@ -257,18 +257,26 @@ enum ToriiPreparedAccountProtocolV1 {
     transcript.append(value)
   }
 
+  /// Checks `serverSignature` under `authorityPublicKey`, a canonical multihash, once the key
+  /// builds `expectedAuthority` (`specs/account_id_commitment.md` sections 5.1 and 6.2). The key
+  /// comes from the onboarding receipt or the trusted faucet policy, never from the account id.
   static func verifyServerSignature(
     transcript: Data,
     serverSignature: String,
-    expectedAuthority: String
+    expectedAuthority: String,
+    authorityPublicKey: String
   ) throws {
     let exactAuthority = try canonicalAccountId(expectedAuthority, field: "expectedAuthority")
     let address = try AccountAddress.parseEncoded(exactAuthority)
-    guard let controller = AccountIdCodec.singleKey(of: address),
-      controller.algorithm == .ed25519,
-      Ed25519PublicKeyAdmission.isValidPublicKey(controller.publicKey),
+    guard
+      let bound = try? ToriiAccountOnboardingReceiptVerifier.boundAuthorityKey(
+        authorityPublicKey,
+        authority: address
+      ),
+      bound.algorithm == .ed25519,
+      Ed25519PublicKeyAdmission.isValidPublicKey(bound.publicKey),
       let signature = Data(hexString: try exactSignature(serverSignature)),
-      let key = try? Curve25519.Signing.PublicKey(rawRepresentation: controller.publicKey),
+      let key = try? Curve25519.Signing.PublicKey(rawRepresentation: bound.publicKey),
       key.isValidSignature(signature, for: IrohaHash.hash(transcript))
     else {
       throw ToriiClientError.invalidPayload(
@@ -288,12 +296,11 @@ enum ToriiPreparedAccountProtocolV1 {
   ) throws {
     let exactAuthority = try canonicalAccountId(expectedAuthority, field: "expectedAuthority")
     let address = try AccountAddress.parseEncoded(exactAuthority)
-    let expectedAuthorityWire = try AccountIdCodec.encode(address)
+    let expectedAuthorityWire = AccountIdCodec.encode(address)
     let expectedFeePayment = try feePayment.compactNorito()
-    guard let controller = AccountIdCodec.singleKey(of: address),
-      controller.algorithm == .ed25519,
-      controller.publicKey == transaction.signerPublicKey,
-      transaction.payload.authority == expectedAuthorityWire,
+    // The signer is the transaction's authority witness, which inspection bound to the
+    // payload's authority; no key is read out of the account id.
+    guard transaction.payload.authority == expectedAuthorityWire,
       transaction.payload.networkId == expectedNetworkId,
       transaction.payload.feePayment == expectedFeePayment
     else {
@@ -695,7 +702,8 @@ public struct ToriiAccountOnboardingPreparedTransactionV1: Codable, Equatable, S
     try ToriiPreparedAccountProtocolV1.verifyServerSignature(
       transcript: try signatureTranscript(),
       serverSignature: serverSignature,
-      expectedAuthority: expectedAuthority
+      expectedAuthority: expectedAuthority,
+      authorityPublicKey: expectedReceipt.authorityPublicKey
     )
   }
 
@@ -848,7 +856,8 @@ public struct ToriiAccountOnboardingProofRequiredPrepareResponseV1:
     try ToriiPreparedAccountProtocolV1.verifyServerSignature(
       transcript: signatureTranscript(),
       serverSignature: serverSignature,
-      expectedAuthority: expectedAuthority
+      expectedAuthority: expectedAuthority,
+      authorityPublicKey: receipt.authorityPublicKey
     )
   }
 
@@ -1190,14 +1199,21 @@ public struct ToriiAccountFaucetClaimV1: Codable, Equatable, Sendable {
 /// Independently trusted first-release faucet authority and issuance policy.
 ///
 /// Construct this value only from trusted deployment configuration. Prepared responses cannot
-/// select or replace the faucet authority, asset definition, or exact issuance amount.
+/// select or replace the faucet authority, its key, the asset definition, or the exact issuance
+/// amount. Construction binds the key to the authority after the authority checks and before the
+/// asset and amount checks (`specs/account_id_commitment.md` sections 5.1 and 6.2).
 public struct ToriiAccountFaucetPolicyV1: Equatable, Sendable {
   public let faucetAuthority: String
+  /// The faucet authority's key as its canonical multihash, from the same trusted input that
+  /// pins `faucetAuthority`. The prepared-transaction check binds it again before it reads the
+  /// server signature.
+  public let faucetAuthorityPublicKey: String
   public let assetDefinitionId: String
   public let amount: KotodamaQuantity
 
   public init(
     faucetAuthority: String,
+    faucetAuthorityPublicKey: String,
     assetDefinitionId: String,
     amount: KotodamaQuantity
   ) throws {
@@ -1206,9 +1222,24 @@ public struct ToriiAccountFaucetPolicyV1: Equatable, Sendable {
       field: "faucetPolicy.faucetAuthority"
     )
     let address = try AccountAddress.parseEncoded(exactAuthority)
-    guard let controller = AccountIdCodec.singleKey(of: address),
-      controller.algorithm == .ed25519,
-      Ed25519PublicKeyAdmission.isValidPublicKey(controller.publicKey)
+    // The id names its class and curve only; the key is the bound `faucetAuthorityPublicKey`.
+    guard address.singleKeyAlgorithm == .ed25519 else {
+      throw ToriiClientError.invalidPayload(
+        "faucetPolicy.faucetAuthority must be one canonical Ed25519 account."
+      )
+    }
+    guard
+      let boundKey = try? ToriiAccountOnboardingReceiptVerifier.boundAuthorityKey(
+        faucetAuthorityPublicKey,
+        authority: address
+      )
+    else {
+      throw ToriiClientError.invalidPayload(
+        "faucetPolicy.faucetAuthorityPublicKey must be the canonical multihash of the faucet authority's key."
+      )
+    }
+    guard boundKey.algorithm == .ed25519,
+      Ed25519PublicKeyAdmission.isValidPublicKey(boundKey.publicKey)
     else {
       throw ToriiClientError.invalidPayload(
         "faucetPolicy.faucetAuthority must be one canonical Ed25519 account."
@@ -1225,6 +1256,7 @@ public struct ToriiAccountFaucetPolicyV1: Equatable, Sendable {
       throw ToriiClientError.invalidPayload("faucetPolicy.amount must be positive.")
     }
     self.faucetAuthority = exactAuthority
+    self.faucetAuthorityPublicKey = faucetAuthorityPublicKey
     self.assetDefinitionId = assetDefinitionId
     self.amount = amount
   }
@@ -1441,7 +1473,8 @@ public struct ToriiAccountFaucetPreparedTransactionV1: Codable, Equatable, Senda
     try ToriiPreparedAccountProtocolV1.verifyServerSignature(
       transcript: try signatureTranscript(),
       serverSignature: serverSignature,
-      expectedAuthority: policy.faucetAuthority
+      expectedAuthority: policy.faucetAuthority,
+      authorityPublicKey: policy.faucetAuthorityPublicKey
     )
   }
 

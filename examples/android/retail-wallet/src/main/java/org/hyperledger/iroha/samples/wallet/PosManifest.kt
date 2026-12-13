@@ -192,7 +192,14 @@ data class BackendRootStatus(
 
 private data class DualStatus(val healthy: Boolean, val label: String)
 
-/** Reads displayed fields exclusively from the canonical, Ed25519-signed V1 payload. */
+/**
+ * Reads displayed fields exclusively from the canonical, Ed25519-signed V1 payload.
+ *
+ * The envelope carries the operator's Ed25519 key next to its signature, outside the signed
+ * payload. The key must be the operator's own (`AccountId::new(key) == operator`,
+ * `specs/account_id_commitment.md` section 6.2) before the signature is verified under it; the
+ * key is never read out of the operator's account ID.
+ */
 object PosManifestLoader {
     private const val MANIFEST_ASSET = "manifest_v1.json"
     private const val MAX_MANIFEST_BYTES = 65_536
@@ -223,9 +230,17 @@ object PosManifestLoader {
     fun parse(raw: String): PosProvisionManifest {
         require(raw.length <= MAX_MANIFEST_BYTES) { "manifest exceeds byte bound" }
         val envelope = objectValue(parseJson(raw), "manifest envelope")
-        exactFields(envelope, setOf("operator_signature", "payload_base64"), emptySet())
+        exactFields(
+            envelope,
+            setOf("operator_public_key", "operator_signature", "payload_base64"),
+            emptySet()
+        )
         require(JsonEncoder.encode(envelope) + "\n" == raw) { "manifest envelope is not canonical" }
         val payloadBase64 = string(envelope, "payload_base64")
+        val operatorPublicKey = string(envelope, "operator_public_key")
+        require(operatorPublicKey.matches(Regex("[0-9a-f]{64}"))) {
+            "manifest operator key must be 64 lowercase hex characters"
+        }
         val operatorSignature = string(envelope, "operator_signature")
         require(operatorSignature.matches(Regex("[0-9a-f]{128}"))) {
             "manifest signature must be 128 lowercase hex characters"
@@ -244,7 +259,10 @@ object PosManifestLoader {
         exactFields(signed, payloadRequired, setOf("rotation_hint_ms", "metadata"))
         require(string(signed, "schema") == SCHEMA) { "unsupported manifest schema" }
         val operator = string(signed, "operator")
-        verifySignature(decodeOperatorPublicKey(operator), payload, decodeHex(operatorSignature))
+        val operatorKey = decodeHex(operatorPublicKey)
+        // The carried key binds the operator before any signature is verified under it.
+        bindOperatorKey(operator, operatorKey)
+        verifySignature(operatorKey, payload, decodeHex(operatorSignature))
         val roots = signed["backend_roots"] as? List<*>
             ?: throw IllegalArgumentException("backend_roots must be an array")
         return PosProvisionManifest(
@@ -324,16 +342,23 @@ object PosManifestLoader {
         throw IllegalArgumentException("manifest must contain valid UTF-8", error)
     }
 
-    private fun decodeOperatorPublicKey(operator: String): ByteArray {
-        val canonical = try {
+    /**
+     * Refuses an operator key whose account is not the operator: the account built from the
+     * Ed25519 key must equal the operator's account byte for byte (`AccountId::new(key) ==
+     * operator`). That also refuses a multisig or non-Ed25519 operator.
+     */
+    private fun bindOperatorKey(operator: String, operatorKey: ByteArray) {
+        val operatorAccount = try {
             AccountAddress.fromI105(operator, null).canonicalBytes
         } catch (error: AccountAddressException) {
             throw IllegalArgumentException("failed to parse operator account", error)
         }
-        require(canonical.size == 36 && canonical.copyOfRange(0, 4).contentEquals(
-            byteArrayOf(0x02, 0x00, 0x01, 0x20)
-        )) { "operator must be a canonical single Ed25519 account" }
-        return canonical.copyOfRange(4, 36)
+        val keyAccount = try {
+            AccountAddress.fromAccount(operatorKey, "ed25519").canonicalBytes
+        } catch (error: AccountAddressException) {
+            throw IllegalArgumentException(OPERATOR_KEY_MISMATCH, error)
+        }
+        require(keyAccount.contentEquals(operatorAccount)) { OPERATOR_KEY_MISMATCH }
     }
 
     private fun decodeHex(value: String): ByteArray = ByteArray(value.length / 2) { index ->
@@ -348,5 +373,6 @@ object PosManifestLoader {
     }
 }
 
+private const val OPERATOR_KEY_MISMATCH = "manifest operator key does not match the operator"
 private const val MANIFEST_WARNING_WINDOW_MS = 7L * 24 * 60 * 60 * 1000 // 7 days
 private const val ROTATION_WARNING_WINDOW_MS = 3L * 24 * 60 * 60 * 1000 // 3 days

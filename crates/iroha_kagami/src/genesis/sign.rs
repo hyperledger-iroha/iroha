@@ -941,6 +941,12 @@ pub(super) fn prepare_genesis_for_signing(
     prepared
         .validate_genesis_topology()
         .wrap_err("refusing to sign a genesis whose final topology is not an exact committee")?;
+    // Both direct signing and automatic bootstrap must check the final definition.
+    if let Some(profile) =
+        super::profile::public_xor_profile_for_chain_id(prepared.chain_id().as_str())
+    {
+        crate::verify::enforce_public_xor_binding(&prepared, profile)?;
+    }
     Ok(prepared)
 }
 
@@ -4874,6 +4880,83 @@ identity_private_key = "8026208F4C15E5D664DA3F13778801D23D4E89B76E94C1B94B389544
         );
     }
     #[test]
+    fn public_signing_rechecks_xor_contract_after_bootstrap() {
+        let (peers, peer_pops) = valid_test_topology(4);
+        let path =
+            with_test_authority_for_topology(public_taira_alias_backed_npos_genesis_file(), &peers);
+        let manifest = RawGenesisTransaction::from_path(path).expect("public Taira fixture");
+        let prepared = prepare_genesis_for_signing(
+            manifest,
+            None,
+            SumeragiConsensusMode::Npos,
+            Some(&peers),
+            &peer_pops,
+        )
+        .expect("public XOR passes bootstrap preparation");
+        assert!(manifest_has_npos_bootstrap(&prepared));
+        prepare_genesis_for_signing(
+            prepared.clone(),
+            None,
+            SumeragiConsensusMode::Npos,
+            None,
+            &[],
+        )
+        .expect("already bootstrapped public XOR passes direct preparation");
+        let _profile = staged_genesis_chain_discriminant(&prepared);
+        for (field, value) in [
+            (
+                "balance_scope_policy",
+                norito::json::Value::from("DataspaceRestricted"),
+            ),
+            ("spec", norito::json!({"scale": null})),
+        ] {
+            let mut json = norito::json::to_value(&prepared).expect("prepared JSON");
+            let mut changed = 0;
+            for transaction in json
+                .get_mut("transactions")
+                .unwrap()
+                .as_array_mut()
+                .unwrap()
+            {
+                for instruction in transaction
+                    .get_mut("instructions")
+                    .unwrap()
+                    .as_array_mut()
+                    .unwrap()
+                {
+                    if let Some(definition) = instruction
+                        .get_mut("Register")
+                        .and_then(|register| register.get_mut("AssetDefinition"))
+                        && definition.get("id").and_then(norito::json::Value::as_str)
+                            == Some(crate::genesis::TAIRA_XOR_ASSET_DEFINITION_ID)
+                    {
+                        definition
+                            .as_object_mut()
+                            .unwrap()
+                            .insert(field.to_owned(), value.clone());
+                        changed += 1;
+                    }
+                }
+            }
+            assert_eq!(changed, 1);
+            let invalid = RawGenesisTransaction::from_json_slice(
+                &norito::json::to_vec(&json).expect("mutated prepared JSON"),
+            )
+            .expect("invalid public contract is structurally valid");
+            assert!(manifest_has_npos_bootstrap(&invalid));
+            let error =
+                prepare_genesis_for_signing(invalid, None, SumeragiConsensusMode::Npos, None, &[])
+                    .expect_err("direct signing must recheck the public XOR contract");
+            assert!(
+                error
+                    .to_string()
+                    .contains("requires global scope and scale nine"),
+                "{field}: {error}"
+            );
+        }
+    }
+
+    #[test]
     fn public_nexus_auto_bootstrap_requires_xor_alias_binding() {
         let (peers, peer_pops) = valid_test_topology(4);
         let topology_json = norito::json::to_json(&peers).unwrap();
@@ -5340,7 +5423,7 @@ identity_private_key = "8026208F4C15E5D664DA3F13778801D23D4E89B76E94C1B94B389544
                 "governance": "parliament",
                 "version": 1,
                 "validators": [{
-                    "validator": "testﾜヰ8ｽuimdh9FﾂｦUｸﾈbﾕﾆヱMUYｴGｷﾙｹﾐRヱbﾐｷwﾄ6ﾃdDLPQﾋW496uﾙﾜFpﾈtHd4Hﾙﾎ45M1L5",
+                    "validator": "testQﾃﾕ7ﾛｴrﾉx6DXc9ﾔﾇ9ﾓｵｶsﾁ1bｶfﾓｼKﾜZTﾓwｳ2uﾘﾇﾗｿdpS3nu9ｱyXｺQLdｶzjBUXP47C",
                     "peer_id": "ea0130999C999F728B0829387F4E93732EE0479F911DE0CE1E9409C8CEA66CF99376F57DB2E709892648F222D9F4E90DB29B84"
                 }],
                 "quorum": 1

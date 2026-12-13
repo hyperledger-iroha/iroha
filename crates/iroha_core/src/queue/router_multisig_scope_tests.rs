@@ -1385,3 +1385,30 @@ fn multisig_approve_plan_prefers_visible_proposal_over_multiscope_account() {
         expected_plan
     );
 }
+// B15 (review finding 1): the router parses a custom multisig instruction under its own observer.
+// Before the data model fix, that observer made the nested tolerant decoder report the carrying
+// frame's budget refusal as its own frame's invalidity and keep the envelope opaque, so the
+// router took for a multisig proposal a transaction that fails to decode on every node.
+#[test]
+fn a_carrying_frames_budget_refusal_is_no_routed_multisig_instruction() {
+    let proposal = crate::tx::parse_fixtures::proposal_with_an_over_budget_tolerant_frame(
+        iroha_test_samples::ALICE_ID.clone(),
+    );
+    let parsed = multisig_instruction_with_original_decode(&*proposal);
+    assert!(matches!(parsed, Ok(None)), "{parsed:?}");
+}
+// B15 (Ruling 51, finding 1): a tolerant envelope that its own frame's budget and the carrying
+// frame's budget both refuse is invalid in itself and stays opaque, so the router routes its
+// proposal as a multisig instruction, as on main. The second cut's router met the carrying
+// frame's refusal first under its observer and did not.
+#[test]
+fn a_frame_invalid_in_itself_keeps_its_proposal_routed_as_multisig() {
+    let proposal = crate::tx::parse_fixtures::proposal_with_a_tolerant_frame_invalid_in_itself(
+        iroha_test_samples::ALICE_ID.clone(),
+    );
+    let parsed = multisig_instruction_with_original_decode(&*proposal);
+    assert!(
+        matches!(&parsed, Ok(Some(multisig)) if crate::tx::parse_fixtures::proposes_one_opaque_envelope(multisig)),
+        "{parsed:?}"
+    );
+}

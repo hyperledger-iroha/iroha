@@ -20,7 +20,7 @@ function jsonResponse(body, status = 200) {
   });
 }
 
-function capabilities(dataModelVersion = 4) {
+function capabilities(dataModelVersion = 5) {
   return {
     abi_version: 1,
     data_model_version: dataModelVersion,
@@ -156,7 +156,7 @@ test("a data-model mismatch is reported and probed again on the next submission"
     () => client.submitTransaction(SIGNED_TRANSACTION),
     (error) => error instanceof ToriiDataModelMismatchError && error.actual === 9,
   );
-  version = 4;
+  version = 5;
   await client.submitTransaction(SIGNED_TRANSACTION);
   assert.equal(probes, 2);
 });
@@ -335,7 +335,7 @@ test("ToriiBrowserClient.getNodeCapabilities is an unsigned public read", async 
     },
   });
   const advert = await client.getNodeCapabilities();
-  assert.equal(advert.data_model_version, 4);
+  assert.equal(advert.data_model_version, 5);
   assert.equal(requests.length, 1);
   assert.equal(requests[0].url.pathname, "/v1/node/capabilities");
   assert.equal(requests[0].init.method, "GET");

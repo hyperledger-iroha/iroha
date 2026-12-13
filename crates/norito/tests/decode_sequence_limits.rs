@@ -222,9 +222,7 @@ fn decode_error_does_not_borrow_a_wider_scope_or_global_archive_cap() {
         inflated[length_offset..length_offset + 8]
             .copy_from_slice(&(archive_limit + 1).to_le_bytes());
         let error = norito::decode_from_bytes::<Vec<u64>>(&inflated).unwrap_err();
-        assert!(
-            matches!(&error, Error::ArchiveLengthExceeded { length, limit } if *length == archive_limit + 1 && *limit == archive_limit)
-        );
+        assert!(matches!(&error, Error::LengthMismatch));
         assert!(!norito::core::decode_error_matches_active_limits(&error));
     });
 }

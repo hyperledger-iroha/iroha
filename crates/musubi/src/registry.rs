@@ -4057,17 +4057,12 @@ private_key = "{}"
             issued_at_ms: 1_000,
             expires_at_ms: 2_000,
         };
-        let receipt = MusubiSeedIngressReceiptV1 {
-            approvals: vec![MusubiSeedIngressReceiptApprovalV1 {
-                public_key: broker_key.public_key().clone(),
-                signature: SignatureOf::try_from_hash(
-                    broker_key.private_key(),
-                    payload.signing_hash(),
-                )
+        let approvals = vec![MusubiSeedIngressReceiptApprovalV1 {
+            public_key: broker_key.public_key().clone(),
+            signature: SignatureOf::try_from_hash(broker_key.private_key(), payload.signing_hash())
                 .expect("receipt signature"),
-            }],
-            payload,
-        };
+        }];
+        let receipt = MusubiSeedIngressReceiptV1::new(payload, approvals, None);
         let mut builder = TransactionBuilder::new(
             request.network_id(),
             request.publisher.clone(),
@@ -4860,17 +4855,16 @@ private_key = "{}"
         let mut replacement_payload = intent.staging_receipt.payload.clone();
         replacement_payload.issued_at_ms = 1_100;
         replacement_payload.expires_at_ms = 2_100;
-        let replacement_receipt = MusubiSeedIngressReceiptV1 {
-            approvals: vec![MusubiSeedIngressReceiptApprovalV1 {
-                public_key: broker_key.public_key().clone(),
-                signature: SignatureOf::try_from_hash(
-                    broker_key.private_key(),
-                    replacement_payload.signing_hash(),
-                )
-                .expect("replacement receipt signature"),
-            }],
-            payload: replacement_payload,
-        };
+        let replacement_approvals = vec![MusubiSeedIngressReceiptApprovalV1 {
+            public_key: broker_key.public_key().clone(),
+            signature: SignatureOf::try_from_hash(
+                broker_key.private_key(),
+                replacement_payload.signing_hash(),
+            )
+            .expect("replacement receipt signature"),
+        }];
+        let replacement_receipt =
+            MusubiSeedIngressReceiptV1::new(replacement_payload, replacement_approvals, None);
         let conflicting_page = archive_page(&request, replacement_receipt);
         conflicting_page
             .validate()

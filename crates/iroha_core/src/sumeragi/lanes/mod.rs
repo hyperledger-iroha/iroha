@@ -265,19 +265,36 @@ impl LaneBatch {
             }
             Ok(batch)
         })
-        .map_err(|error| {
-            if cfg!(all(test, sumeragi_core_mutation = "HC29")) {
-                return AdmissionAttemptError::Rejected(AdmissionError::Encoding(
-                    error.to_string(),
-                ));
-            }
-            match error.into_local_refusal() {
-                Ok(original) => AdmissionAttemptError::Deferred(original),
-                Err(error) => {
-                    AdmissionAttemptError::Rejected(AdmissionError::Encoding(error.to_string()))
-                }
-            }
-        })
+        .map_err(batch_decode_error)
+    }
+}
+
+/// Classify a failed batch decode: a local resource refusal or a key whose algorithm this
+/// build cannot parse defers; anything else is a completed verdict on the bytes.
+fn batch_decode_error(error: norito::core::DecodeAttemptError) -> AdmissionAttemptError {
+    classify_batch_decode_error(
+        error,
+        crate::execution_attempt::crypto_public_key_decode_deferred,
+    )
+}
+
+/// [`batch_decode_error`] with the build's key-parser capability passed in, so a test can
+/// stand in for a build that lacks any one parser, whichever features it was built with.
+fn classify_batch_decode_error(
+    error: norito::core::DecodeAttemptError,
+    key_parser_unavailable: impl FnOnce(
+        &norito::Error,
+    ) -> Option<crate::execution_attempt::ExecutionDeferred>,
+) -> AdmissionAttemptError {
+    if cfg!(all(test, sumeragi_core_mutation = "HC29")) {
+        return AdmissionAttemptError::Rejected(AdmissionError::Encoding(error.to_string()));
+    }
+    match error.into_local_refusal() {
+        Ok(original) => AdmissionAttemptError::Deferred(original),
+        Err(error) => key_parser_unavailable(error.error()).map_or_else(
+            || AdmissionAttemptError::Rejected(AdmissionError::Encoding(error.to_string())),
+            AdmissionAttemptError::ResourceDeferred,
+        ),
     }
 }
 
@@ -376,7 +393,8 @@ pub enum AdmissionAttemptError {
     /// The original authenticated payload must be retried locally.
     #[error("lane decode attempt deferred: {0:?}")]
     Deferred(norito::core::DecodeLocalRefusal),
-    /// Original anchor history or execution admission must retry with its allocation owner.
+    /// Original anchor history or execution admission must retry with its allocation owner,
+    /// or this build cannot parse a key in the batch.
     #[error("lane resource admission deferred: {0}")]
     ResourceDeferred(crate::execution_attempt::ExecutionDeferred),
 }
@@ -619,6 +637,80 @@ mod tests {
 
     fn block_hash(seed: u8) -> HashOf<iroha_data_model::block::BlockHeader> {
         HashOf::from_untyped_unchecked(Hash::prehashed([seed; 32]))
+    }
+
+    /// A batch key whose parser this build lacks defers with that parser's identity, and any
+    /// other decode error is refused. The deferral is entered through the capability seam for
+    /// each algorithm in turn, standing in for a build without that parser, whatever features
+    /// this build has; the production classifier is checked against this build's parsers.
+    #[test]
+    fn a_batch_key_this_build_cannot_parse_defers_and_a_bad_one_is_refused() {
+        use iroha_crypto::{CryptoOperation, UnsupportedImplementation};
+        let attempt = |error: norito::Error| {
+            norito::core::classify_decode_attempt(|| Err::<(), _>(error)).unwrap_err()
+        };
+        for &missing in Algorithm::ALL {
+            let original = UnsupportedImplementation {
+                algorithm: missing,
+                operation: CryptoOperation::ParsePublicKey,
+            };
+            let without_parser =
+                |error: &norito::Error| -> Option<crate::execution_attempt::ExecutionDeferred> {
+                    matches!(error, norito::Error::UnsupportedFeature(name)
+                        if *name == missing.as_static_str())
+                    .then(|| {
+                        ivm::error::ExecutionDeferral::CryptoImplementationUnavailable(original)
+                            .into()
+                    })
+                };
+            for &algorithm in Algorithm::ALL {
+                let error = || norito::Error::UnsupportedFeature(algorithm.as_static_str());
+                match classify_batch_decode_error(attempt(error()), without_parser) {
+                    AdmissionAttemptError::ResourceDeferred(deferred) if algorithm == missing => {
+                        assert_eq!(
+                            deferred.reason(),
+                            ivm::error::ExecutionDeferral::CryptoImplementationUnavailable(
+                                original
+                            )
+                        );
+                    }
+                    AdmissionAttemptError::Rejected(AdmissionError::Encoding(_))
+                        if algorithm != missing => {}
+                    outcome => panic!("{algorithm:?} without {missing:?}: {outcome:?}"),
+                }
+                match (
+                    algorithm.require_implementation(CryptoOperation::ParsePublicKey),
+                    batch_decode_error(attempt(error())),
+                ) {
+                    (Ok(()), AdmissionAttemptError::Rejected(AdmissionError::Encoding(_))) => {}
+                    (Err(original), AdmissionAttemptError::ResourceDeferred(deferred)) => {
+                        assert_eq!(
+                            deferred.reason(),
+                            ivm::error::ExecutionDeferral::CryptoImplementationUnavailable(
+                                original
+                            )
+                        );
+                    }
+                    (capability, outcome) => {
+                        panic!("{algorithm:?}: parser {capability:?} gave {outcome:?}")
+                    }
+                }
+            }
+        }
+        let malformed: [fn() -> norito::Error; 2] = [
+            || norito::Error::UnsupportedFeature("unknown-cryptographic-algorithm"),
+            || norito::Error::LengthMismatch,
+        ];
+        for error in malformed {
+            assert!(matches!(
+                classify_batch_decode_error(attempt(error()), |_| None),
+                AdmissionAttemptError::Rejected(AdmissionError::Encoding(_))
+            ));
+            assert!(matches!(
+                batch_decode_error(attempt(error())),
+                AdmissionAttemptError::Rejected(AdmissionError::Encoding(_))
+            ));
+        }
     }
 
     fn member(seed: u8) -> SumeragiLaneMember {

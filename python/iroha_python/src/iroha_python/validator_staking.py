@@ -54,7 +54,7 @@ class StakingScopeV1(_Value):
 
 @dataclass(frozen=True)
 class StakingAssetScopeV1(_Value):
-    """Global scope (None) or one exact dataspace balance bucket."""
+    """Global scope (None) or one exact data space balance bucket."""
 
     dataspace: int | None
 
@@ -458,22 +458,9 @@ def _same_asset(left, right):
 
 
 def _account_order(text):
-    # The owner is imported on first use: importing this SDK must not load the Torii
-    # client package.
-    from iroha_torii_client._account_id import AccountKey, account_curve_wire_tag, read_account_controller
-
-    controller = read_account_controller(AccountAddress.from_i105(text).canonical_bytes())
-    if isinstance(controller, AccountKey):
-        return (0, (account_curve_wire_tag(controller.curve), controller.public_key))
-    return (
-        1,
-        controller.version,
-        controller.threshold,
-        tuple(
-            (account_curve_wire_tag(member.curve), member.public_key, member.weight)
-            for member in controller.members
-        ),
-    )
+    # Rust ``AccountId`` orders by its 50 ID bytes (specs/account_id_commitment.md
+    # section 2.3).
+    return AccountAddress.from_i105(text).canonical_bytes()
 
 
 def _asset_order(asset):
@@ -588,7 +575,7 @@ def _key_decode(payload):
 
 
 def _account_encode(text):
-    # The Rust owner admitted the whole account, keys included, when it parsed it.
+    # The Rust owner admitted the 50 ID bytes when it parsed the literal.
     from iroha_torii_client._account_id import encode_account_id_norito
 
     return encode_account_id_norito(AccountAddress.from_i105(text).canonical_bytes())
@@ -611,7 +598,7 @@ def _encode(kind, value):
         return (
             _uint(0, 32)
             if value.dataspace is None
-            else _uint(1, 32) + _record([_uint(value.dataspace, 64)])
+            else _uint(1, 32) + _record([_record([_uint(value.dataspace, 64)])])
         )
     if kind in _SCHEMAS:
         return _record(
@@ -667,7 +654,11 @@ def _decode(kind, payload):
         if tag != 1:
             raise ValueError("unknown scope")
         (part,) = _parts(body, 1)
-        return kind(_decode("network" if kind is StakingScopeV1 else "u64", part))
+        if kind is StakingScopeV1:
+            return kind(_decode("network", part))
+        # AssetBalanceScope wraps DataSpaceId, itself a single-field record.
+        (identifier,) = _parts(part, 1)
+        return kind(_decode("u64", identifier))
     if kind in _SCHEMAS:
         return kind(
             *(
