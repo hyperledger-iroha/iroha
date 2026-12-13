@@ -3527,7 +3527,8 @@ mod tests {
         let member = committee.members.first().expect("committee member");
         let member_plan = plan_committee_fetches(&committee, member, 10, policy, &request_hash);
         assert!(member_plan.is_allowed());
-        assert_eq!(vec![10, 13, 14], member_plan.attempts);
+        // The jitter seed includes the committee member’s encoded AccountId.
+        assert_eq!(vec![10, 12, 15], member_plan.attempts);
         // Non-member gets a denied plan.
         let dave = oracle("dave", "validators");
         let dave_plan = plan_committee_fetches(&committee, &dave, 10, policy, &request_hash);
