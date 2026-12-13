@@ -16,6 +16,9 @@ mod atomic_private_settlement_onecall;
 #[cfg(feature = "atomic-private-settlement-smoke")]
 #[path = "atomic_private_settlement_padding_class_cases.rs"]
 mod atomic_private_settlement_padding_class_cases;
+#[cfg(all(unix, feature = "atomic-private-settlement-smoke"))]
+#[path = "atomic_private_settlement_latency.rs"]
+mod latency;
 #[path = "atomic_private_settlement_observation.rs"]
 mod peer_observation;
 #[cfg(feature = "atomic-private-settlement-smoke")]
@@ -1979,12 +1982,14 @@ fn proof_manifest(
     Ok(manifest)
 }
 
-/// The three bounded client phases that own one job per participant leg.
+/// Bounded client and auditor phases that own one job per participant leg.
 #[derive(Clone, Copy, Debug)]
 enum SmokeLegJobPhaseV1 {
     Proof,
     AvailabilityCertification,
     RestrictedUpload,
+    AuditRead,
+    AuditApproval,
 }
 
 impl SmokeLegJobPhaseV1 {
@@ -1993,13 +1998,15 @@ impl SmokeLegJobPhaseV1 {
             Self::Proof => "proof",
             Self::AvailabilityCertification => "availability certification",
             Self::RestrictedUpload => "restricted upload",
+            Self::AuditRead => "auditor read",
+            Self::AuditApproval => "auditor approval",
         }
     }
 }
 
 /// Spawn all three phase jobs, then join all owners before ordinal reduction.
 ///
-/// Proof jobs share the process-wide eight-worker Rayon pool. Network jobs use
+/// Proof jobs share the process-wide Rayon pool at the requested width. Network jobs use
 /// the same immutable SDK client and retain sequential requests within each leg.
 /// The caller owns the phase span and must join this phase before starting the next.
 fn collect_three_smoke_phase_jobs_v1<T, R, F>(
@@ -3042,6 +3049,8 @@ fn smoke_three_leg_jobs_overlap_and_reduce_reverse_completion_in_ordinal_order()
         SmokeLegJobPhaseV1::Proof,
         SmokeLegJobPhaseV1::AvailabilityCertification,
         SmokeLegJobPhaseV1::RestrictedUpload,
+        SmokeLegJobPhaseV1::AuditRead,
+        SmokeLegJobPhaseV1::AuditApproval,
     ] {
         use std::collections::BTreeSet;
         use std::sync::{Mutex, mpsc};
@@ -3094,6 +3103,8 @@ fn smoke_three_leg_jobs_join_all_before_returning_first_ordinal_proof_error() {
         SmokeLegJobPhaseV1::Proof,
         SmokeLegJobPhaseV1::AvailabilityCertification,
         SmokeLegJobPhaseV1::RestrictedUpload,
+        SmokeLegJobPhaseV1::AuditRead,
+        SmokeLegJobPhaseV1::AuditApproval,
     ] {
         use std::sync::atomic::{AtomicUsize, Ordering};
         let finished = AtomicUsize::new(0);
@@ -3117,6 +3128,8 @@ fn smoke_three_leg_jobs_join_every_owner_after_worker_panic() {
         SmokeLegJobPhaseV1::Proof,
         SmokeLegJobPhaseV1::AvailabilityCertification,
         SmokeLegJobPhaseV1::RestrictedUpload,
+        SmokeLegJobPhaseV1::AuditRead,
+        SmokeLegJobPhaseV1::AuditApproval,
     ] {
         use std::sync::atomic::{AtomicUsize, Ordering};
         struct Finished<'a>(&'a AtomicUsize, usize);
@@ -3145,6 +3158,8 @@ fn smoke_three_leg_jobs_attempt_all_launches_and_join_after_launch_failure() {
         SmokeLegJobPhaseV1::Proof,
         SmokeLegJobPhaseV1::AvailabilityCertification,
         SmokeLegJobPhaseV1::RestrictedUpload,
+        SmokeLegJobPhaseV1::AuditRead,
+        SmokeLegJobPhaseV1::AuditApproval,
     ] {
         use std::sync::atomic::{AtomicUsize, Ordering};
         let attempted = AtomicUsize::new(0);
@@ -3807,32 +3822,45 @@ fn run_n3_real_process_experiment(experiment: N3SettlementExperimentV1) -> Resul
 
         let audit_timing =
             SmokeDiagnosticSpanV1::start(SmokeDiagnosticPhaseV1::AuditorApproval, None);
-        for (ordinal, (leg, committee)) in auditor_legs.iter().zip(&committees).enumerate() {
-            let auditor_transport_signer =
-                BorrowedKeyPairIdentityRequestSignerV1::new(&leg.auditor_signing);
-            let capsule_request = PrivateSettlementAuditorCapsuleRequestV1 {
-                audit_policy: leg.policy.clone(),
-            };
-            let fetched = sponsor
-                .client()
-                .private_settlement_auditor_capsule_quorum_for_authority_v1(
-                    &committee.endpoints,
-                    &committee.authority,
-                    final_manifest.legs[ordinal].payload_digest,
-                    &capsule_request,
-                    &auditor_transport_signer,
-                )?;
-            ensure!(
-                fetched.lifecycle == PrivateSettlementLifecycleDtoV1::Collecting,
-                "unexpected audit lifecycle"
-            );
-            ensure!(
-                fetched.manifest == final_manifest
-                    && fetched.audit_policy == leg.policy
-                    && fetched.committee_authority == committee.authority
-                    && fetched.availability == certificates[ordinal],
-                "authenticated auditor view replaced original prepared material or availability certificate"
-            );
+        // Authenticate every response against its durable wallet record before
+        // permitting any auditor to issue an approval. Each wave joins all owners.
+        ensure!(certificates.len() == 3 && final_manifest.legs.len() == 3);
+        let reads = collect_three_smoke_phase_jobs_v1(
+            SmokeLegJobPhaseV1::AuditRead,
+            [(); 3],
+            |ordinal, ()| {
+                let leg = &auditor_legs[ordinal];
+                let committee = &committees[ordinal];
+                let auditor_transport_signer =
+                    BorrowedKeyPairIdentityRequestSignerV1::new(&leg.auditor_signing);
+                let capsule_request = PrivateSettlementAuditorCapsuleRequestV1 {
+                    audit_policy: leg.policy.clone(),
+                };
+                let fetched = sponsor
+                    .client()
+                    .private_settlement_auditor_capsule_quorum_for_authority_v1(
+                        &committee.endpoints,
+                        &committee.authority,
+                        final_manifest.legs[ordinal].payload_digest,
+                        &capsule_request,
+                        &auditor_transport_signer,
+                    )?;
+                ensure!(
+                    fetched.lifecycle == PrivateSettlementLifecycleDtoV1::Collecting,
+                    "unexpected audit lifecycle"
+                );
+                ensure!(
+                    fetched.manifest == final_manifest
+                        && fetched.audit_policy == leg.policy
+                        && fetched.committee_authority == committee.authority
+                        && fetched.availability == certificates[ordinal],
+                    "authenticated auditor view replaced original prepared material or availability certificate"
+                );
+                Ok(fetched)
+            },
+        )?;
+        let mut views = Vec::with_capacity(3);
+        for (ordinal, fetched) in reads.into_iter().enumerate() {
             operation.require_original_sidecar(
                 ordinal,
                 &fetched.audit_policy,
@@ -3852,33 +3880,48 @@ fn run_n3_real_process_experiment(experiment: N3SettlementExperimentV1) -> Resul
                 availability: fetched.availability,
                 lifecycle: PrivateSettlementSidecarLifecycleV1::Collecting,
             };
-            let auditor_id = AccountId::new(leg.auditor_signing.public_key().clone());
-            let approval = approve_private_settlement_leg_v1(
-                &view,
-                &leg.governance,
-                authoritative_height,
-                &auditor_id,
-                leg.auditor_encryption.secret(),
-                &leg.auditor_signing,
-                &approve_all_audit_material,
-            )?;
-            let response = sponsor
-                .client()
-                .submit_private_settlement_audit_approval_quorum_for_authority_v1(
-                    &committee.endpoints,
-                    &committee.authority,
-                    final_manifest.legs[ordinal].payload_digest,
-                    &auditor_transport_signer,
-                    &PrivateSettlementAuditApprovalRequestV1 {
-                        audit_policy: capsule_request.audit_policy,
-                        approval,
-                    },
-                )?;
-            ensure!(
-                response.lifecycle == PrivateSettlementLifecycleDtoV1::Audited,
-                "approval quorum was not durable"
-            );
+            views.push((authoritative_height, view));
         }
+        let views: [_; 3] = views
+            .try_into()
+            .map_err(|_| eyre!("incomplete auditor views"))?;
+        collect_three_smoke_phase_jobs_v1(
+            SmokeLegJobPhaseV1::AuditApproval,
+            views,
+            |ordinal, (authoritative_height, view)| {
+                let leg = &auditor_legs[ordinal];
+                let committee = &committees[ordinal];
+                let auditor_transport_signer =
+                    BorrowedKeyPairIdentityRequestSignerV1::new(&leg.auditor_signing);
+                let auditor_id = AccountId::new(leg.auditor_signing.public_key().clone());
+                let approval = approve_private_settlement_leg_v1(
+                    &view,
+                    &leg.governance,
+                    authoritative_height,
+                    &auditor_id,
+                    leg.auditor_encryption.secret(),
+                    &leg.auditor_signing,
+                    &approve_all_audit_material,
+                )?;
+                let response = sponsor
+                    .client()
+                    .submit_private_settlement_audit_approval_quorum_for_authority_v1(
+                        &committee.endpoints,
+                        &committee.authority,
+                        final_manifest.legs[ordinal].payload_digest,
+                        &auditor_transport_signer,
+                        &PrivateSettlementAuditApprovalRequestV1 {
+                            audit_policy: view.policy,
+                            approval,
+                        },
+                    )?;
+                ensure!(
+                    response.lifecycle == PrivateSettlementLifecycleDtoV1::Audited,
+                    "approval quorum was not durable"
+                );
+                Ok(())
+            },
+        )?;
         audit_timing.complete();
         assert_no_partial_visibility(&network, final_manifest.bundle_id, "audited")?;
         let state = capture_fault_state_snapshot(&network, "smoke-audited")?;

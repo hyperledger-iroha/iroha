@@ -3463,6 +3463,23 @@ reject a baseline captured with a different stable hardware profile,
 configuration matrix, or benchmark requirements before applying the p95/p99
 thresholds.
 
+The three-leg happy-day diagnostic joins all three authenticated auditor
+reads, checks each view against the original durable wallet material, then
+runs the three approval requests concurrently. Both phases join every worker
+and report errors in leg order. Approval remains a prerequisite for Prepare.
+
+Separate ignored tests in `atomic_private_settlement_latency.rs` compare
+matched transparent and private transfers, vary the number of data spaces
+(2, 3, 4 or 8), and dispatch up to eight private bundles together. They use
+fresh networks at the one-second benchmark cadence. Concurrent bundles have
+disjoint pools and wallets, a shared payer for carrier fees, and one proving
+pool. Each registration balance must reflect whole carrier charges within
+the pending batch. The final debit must cover exactly two carriers per bundle.
+The batch clock includes dispatch and ends after matching receipts and
+authenticated finality from every peer. The private wallet return times use
+the same origin. These exploratory observations are excluded from registered
+latency percentiles, throughput and release qualification.
+
 Each registered private attempt runs the public wallet operation once for all matched
 legs, including the three legs in the primary profile. It stages the funded wallet authorizations before the ready boundary.
 The timed call opens its original authenticated context, constructs proofs and moves
