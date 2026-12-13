@@ -11,7 +11,6 @@ use iroha::data_model::{
     },
     query::settlement::FindSettlementReceiptById,
 };
-use iroha_executor_data_model::permission::query::CanReadAllLedgerData;
 
 #[derive(Clone, Debug, PartialEq, Eq, norito::Encode, norito::JsonSerialize)]
 pub(super) struct BenchmarkPaymentV1 {
@@ -356,9 +355,12 @@ impl MatchedBenchmarkWorkloadV1 {
 
     pub(super) fn genesis(&self) -> Result<Vec<Vec<InstructionBox>>> {
         self.validate()?;
-        let mut transactions = vec![vec![
-            Grant::account_permission(CanReadAllLedgerData, self.sponsor.clone()).into(),
-        ]];
+        // Account registration and XOR funding have a universal route.
+        // Only genesis can register the domains. Each is handed to the sponsor
+        // so it can issue the assets on their actual routes after activation.
+        // The test network already grants Alice the complete ledger read permission.
+        let mut universal = Vec::new();
+        let mut routes = Vec::with_capacity(self.payments.len());
         for (ordinal, payment) in self.payments.iter().enumerate() {
             let domain = Self::domain(
                 usize::from(self.participants),
@@ -367,81 +369,116 @@ impl MatchedBenchmarkWorkloadV1 {
                 self.warmup,
                 ordinal,
             )?;
-            transactions.push(vec![
-                Register::domain(Domain::new(domain.clone())).into(),
-                Register::asset_definition(AssetDefinition::numeric(
-                    payment.source.definition().clone(),
-                    format!("Matched CBDC {}", ordinal + 1),
-                    AssetBalancePolicy::DataspaceRestricted,
-                    Some(domain),
-                ))
+            universal
+                .push(Register::account(Account::new(payment.source.account().clone())).into());
+            universal.push(Register::account(Account::new(payment.recipient.clone())).into());
+            universal.push(
+                Mint::asset_quantity(
+                    NEXUS_FEE_SEED_BALANCE,
+                    AssetId::new(
+                        nexus_fee_asset_definition_id(),
+                        payment.source.account().clone(),
+                    ),
+                )
                 .into(),
-                Register::account(Account::new(payment.source.account().clone())).into(),
-                Register::account(Account::new(payment.recipient.clone())).into(),
+            );
+            routes.push(vec![
+                Register::domain(Domain::new(domain.clone())).into(),
+                Transfer::domain(
+                    SAMPLE_GENESIS_ACCOUNT_ID.clone(),
+                    domain,
+                    self.sponsor.clone(),
+                )
+                .into(),
             ]);
-            // Both profiles have this exact public genesis. Private value is
-            // separately bootstrapped into a disjoint pool by the existing owner.
-            // This is synthetic prefunding, not a claim of a public-to-private deposit.
-            transactions.push(vec![
+        }
+        Ok(std::iter::once(universal).chain(routes).collect())
+    }
+}
+
+/// Pay for registration and synthetic prefunding on the asset's own data
+/// space. Genesis execution is global. Commit the definition before admitting
+/// the mint so the router resolves the actual registered balance scope.
+pub(super) fn prepare_matched_assets(
+    network: &Network,
+    workloads: &[MatchedBenchmarkWorkloadV1],
+) -> Result<()> {
+    let sponsor = network.client();
+    let client = sponsor.account_client();
+    for workload in workloads {
+        workload.validate()?;
+        for (ordinal, payment) in workload.payments.iter().enumerate() {
+            let domain = MatchedBenchmarkWorkloadV1::domain(
+                usize::from(workload.participants),
+                workload.seed,
+                workload.session_attempt_index,
+                workload.warmup,
+                ordinal,
+            )?;
+            let definition = AssetDefinition::numeric(
+                payment.source.definition().clone(),
+                format!("Matched CBDC {}", ordinal + 1),
+                AssetBalancePolicy::DataspaceRestricted,
+                Some(domain),
+            );
+            let instructions: [InstructionBox; 2] = [
+                Register::asset_definition(definition).into(),
                 Mint::asset_quantity(
                     payment.amount + 8 + if ordinal == 0 { 5 } else { 0 },
                     payment.source.clone(),
                 )
                 .into(),
-            ]);
+            ];
+            for instruction in instructions {
+                let transaction = client
+                    .prepare_transaction(iroha::client::AccountTransactionDraft::new(
+                        [instruction],
+                        bounded_nexus_fee(),
+                        Metadata::default(),
+                    ))
+                    .and_then(|payload| client.sign_transaction(payload))
+                    .wrap_err("build matched data space funding")?;
+                sponsor
+                    .submit_transaction_and_wait(&transaction)
+                    .wrap_err_with(|| {
+                        format!("commit matched data space funding for leg {ordinal}")
+                    })?;
+            }
         }
-        transactions.push(
-            self.payments
-                .iter()
-                .map(|payment| {
-                    Mint::asset_quantity(
-                        NEXUS_FEE_SEED_BALANCE,
-                        AssetId::new(
-                            nexus_fee_asset_definition_id(),
-                            payment.source.account().clone(),
-                        ),
-                    )
-                    .into()
-                })
-                .collect(),
-        );
-        Ok(transactions)
     }
+    Ok(())
 }
 
-/// Author the benchmark's original signed entries before the FASTPQ bootstrap
-/// check. Keep every instruction in order, including registration before mint
-/// and each validator's registration before activation. A stake registration
-/// consumes one monetary slot even though it is not a Mint instruction.
-fn matched_genesis_batches(transactions: Vec<Vec<InstructionBox>>) -> Vec<Vec<InstructionBox>> {
-    let intrinsic = FastpqSourcePolicyV1::bootstrap().intrinsic;
-    let capacity = intrinsic.max_deltas.min(intrinsic.max_transcripts);
-    let mut result = Vec::new();
-    let mut entry = Vec::new();
-    let mut used = 0;
-    for instruction in transactions.into_iter().flatten() {
-        let monetary = instruction.as_any().is::<RegisterPublicLaneValidator>()
-            || matches!(
-                instruction
-                    .as_any()
-                    .downcast_ref::<iroha::data_model::isi::MintBox>(),
-                Some(iroha::data_model::isi::MintBox::Asset(_))
-            );
-        if monetary && used == capacity {
-            result.push(std::mem::take(&mut entry));
-            used = 0;
+fn matched_genesis_batches(
+    shape: TopologyShape,
+    workloads: &[MatchedBenchmarkWorkloadV1],
+) -> Result<Vec<Vec<InstructionBox>>> {
+    ensure!(!workloads.is_empty(), "session workload set is empty");
+    let mut universal = Vec::new();
+    let mut routes = vec![Vec::new(); shape.participants];
+    for workload in workloads {
+        let mut entries = workload.genesis()?.into_iter();
+        let accounts = entries
+            .next()
+            .ok_or_else(|| eyre!("absent account setup"))?;
+        ensure!(
+            entries.len() == routes.len(),
+            "wrong matched data space count"
+        );
+        universal.extend(accounts);
+        for (data_space, entry) in routes.iter_mut().zip(entries) {
+            data_space.push(entry);
         }
-        used += u32::from(monetary);
-        entry.push(instruction);
     }
-    if !entry.is_empty() {
-        result.push(entry);
+    let mut batches = vec![universal];
+    for entries in routes {
+        batches.push(entries.into_iter().flatten().collect());
     }
-    result
+    Ok(batches)
 }
 
 #[test]
-fn matched_genesis_keeps_instruction_order_and_bounds_each_signed_entry() -> Result<()> {
+fn matched_genesis_keeps_single_routes_and_bounds_each_signed_entry() -> Result<()> {
     for (participants, count) in [(2, 1), (3, 1), (4, 1), (8, 1), (3, 8)] {
         let shape = TopologyShape::new(participants);
         let entries = (0..shape.process_count())
@@ -462,14 +499,27 @@ fn matched_genesis_keeps_instruction_order_and_bounds_each_signed_entry() -> Res
             &entries[shape.global_validator_count()..],
             REAL_PROCESS_BENCHMARK_BLOCK_CADENCE,
         );
-        for i in 0..count {
-            let payment = MatchedBenchmarkWorkloadV1::new(participants, 7, i, false)?;
-            original.extend(payment.genesis()?.into_iter().skip(usize::from(i != 0)));
-        }
-        let batches = matched_genesis_batches(original.clone());
-        // Five signed network inputs precede the fixture's post-topology entries.
-        assert!(batches.len() + 5 <= FastpqSourcePolicyV1::BOOTSTRAP_NETWORK_INPUTS as usize);
+        let workloads = (0..count)
+            .map(|i| MatchedBenchmarkWorkloadV1::new(participants, 7, i, false))
+            .collect::<Result<Vec<_>>>()?;
+        let mut routes = matched_genesis_batches(shape, &workloads)?;
+        assert_eq!(routes.len(), participants + 1);
+        original.push(routes.remove(0));
+        let batches = pack_single_route_genesis(original.clone());
         assert!(batches.iter().flatten().eq(original.iter().flatten()));
+        if participants <= 3 && count == 1 {
+            assert!(
+                batches.len() + routes.len() + 5
+                    <= FastpqSourcePolicyV1::BOOTSTRAP_NETWORK_INPUTS as usize
+            );
+        }
+        for (ordinal, batch) in routes.iter().enumerate() {
+            let expected = workloads
+                .iter()
+                .flat_map(|w| w.genesis().unwrap().remove(ordinal + 1))
+                .collect::<Vec<_>>();
+            assert_eq!(batch, &expected);
+        }
         let intrinsic = FastpqSourcePolicyV1::bootstrap().intrinsic;
         let cap = intrinsic.max_deltas.min(intrinsic.max_transcripts) as usize;
         let mut total = 0;
@@ -486,7 +536,7 @@ fn matched_genesis_keeps_instruction_order_and_bounds_each_signed_entry() -> Res
         }
         assert_eq!(
             total,
-            1 + 2 * shape.process_count() + 2 * participants * usize::try_from(count)?
+            1 + 2 * shape.process_count() + participants * usize::try_from(count)?
         );
     }
     Ok(())
@@ -497,15 +547,8 @@ pub(super) fn matched_benchmark_builder(
     workloads: &[MatchedBenchmarkWorkloadV1],
     network_seed: &str,
 ) -> Result<NetworkBuilder> {
-    ensure!(!workloads.is_empty(), "session workload set is empty");
-    let mut post = Vec::new();
-    for (index, workload) in workloads.iter().enumerate() {
-        let mut genesis = workload.genesis()?;
-        if index != 0 {
-            genesis.remove(0);
-        } // The shared AllLedger grant occurs once.
-        post.extend(genesis);
-    }
+    let mut post = matched_genesis_batches(shape, workloads)?;
+    let accounts = post.remove(0);
     // Benchmark sessions measure latency on the protocol-default signed cadence.
     let cadence = REAL_PROCESS_BENCHMARK_BLOCK_CADENCE;
     Ok(localnet_builder_with_cadence(shape, cadence)
@@ -514,10 +557,12 @@ pub(super) fn matched_benchmark_builder(
             let mut processes = topology.iter().cloned().collect::<Vec<_>>();
             processes.extend(committee.iter().map(|entry| entry.peer.clone()));
             let mut transactions = genesis_post_topology(shape, &processes, &committee, cadence);
-            transactions.extend(post.clone());
+            transactions.push(accounts.clone());
+            let mut batches = pack_single_route_genesis(transactions);
+            batches.extend(post.clone());
             unexecuted_genesis_factory_with_post_topology(
                 Vec::new(),
-                matched_genesis_batches(transactions),
+                batches,
                 topology,
                 entries,
                 genesis_staking_policy(),

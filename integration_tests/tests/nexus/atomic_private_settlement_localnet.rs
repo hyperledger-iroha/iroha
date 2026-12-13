@@ -201,11 +201,15 @@ fn private_settlement_genesis_policy() -> PrivateSettlementPolicyV1 {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct TopologyShape {
     participants: usize,
+    public_only: bool,
 }
 
 impl TopologyShape {
     const fn new(participants: usize) -> Self {
-        Self { participants }
+        Self {
+            participants,
+            public_only: false,
+        }
     }
 
     const fn lane_count(self) -> usize {
@@ -235,7 +239,7 @@ impl TopologyShape {
             ordinal < self.participants,
             "participant ordinal is in range"
         );
-        if ordinal == PRIMARY_PUBLIC_PARTICIPANT_ORDINAL {
+        if self.public_only || ordinal == PRIMARY_PUBLIC_PARTICIPANT_ORDINAL {
             LaneVisibility::Public
         } else {
             LaneVisibility::Restricted
@@ -639,7 +643,43 @@ fn genesis_post_topology(
             .chunks(monetary_per_entry * 2)
             .map(<[_]>::to_vec),
     );
+    // Five network inputs already precede the custom topology suffix. Only
+    // repack the universal operations if the original boundaries cannot fit.
+    if transactions.len() + 5 > FastpqSourcePolicyV1::BOOTSTRAP_NETWORK_INPUTS as usize {
+        return pack_single_route_genesis(transactions);
+    }
     transactions
+}
+
+/// Author entries for one common route before the FASTPQ bootstrap
+/// check. Keep every instruction in order, including registration before mint
+/// and each validator's registration before activation. A stake registration
+/// consumes one monetary slot even though it is not a Mint instruction.
+fn pack_single_route_genesis(transactions: Vec<Vec<InstructionBox>>) -> Vec<Vec<InstructionBox>> {
+    let intrinsic = FastpqSourcePolicyV1::bootstrap().intrinsic;
+    let capacity = intrinsic.max_deltas.min(intrinsic.max_transcripts);
+    let mut result = Vec::new();
+    let mut entry = Vec::new();
+    let mut used = 0;
+    for instruction in transactions.into_iter().flatten() {
+        let monetary = instruction.as_any().is::<RegisterPublicLaneValidator>()
+            || matches!(
+                instruction
+                    .as_any()
+                    .downcast_ref::<iroha::data_model::isi::MintBox>(),
+                Some(iroha::data_model::isi::MintBox::Asset(_))
+            );
+        if monetary && used == capacity {
+            result.push(std::mem::take(&mut entry));
+            used = 0;
+        }
+        used += u32::from(monetary);
+        entry.push(instruction);
+    }
+    if !entry.is_empty() {
+        result.push(entry);
+    }
+    result
 }
 
 /// Network for the correctness profiles, on their four-second signed cadence.
