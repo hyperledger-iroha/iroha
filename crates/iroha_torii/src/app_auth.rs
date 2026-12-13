@@ -1733,13 +1733,18 @@ fn decode_witness_value(
     // field's extent (`PolicyTooLarge`), before the binding and before any key
     // is decoded; that refusal is a decode refusal like any other
     // (`specs/account_id_commitment.md` section 6.3).
-    let witness = norito::decode_canonical_with_limits::<BoundedCanonicalRequestWitnessV1>(
-        &witness_bytes,
-        limits,
-    )
-    .and_then(CanonicalRequestWitnessV1::try_from)
-    .map_err(|error| {
-        if norito::core::decode_error_matches_active_limits(&error) {
+    // Classify while the origin of each refusal is known. A limit derived
+    // from the frame must not become a capacity retry when the HTTP owner
+    // happens to have the same ceiling.
+    let witness = norito::core::classify_decode_attempt(|| {
+        norito::decode_canonical_with_limits::<BoundedCanonicalRequestWitnessV1>(
+            &witness_bytes,
+            limits,
+        )
+        .and_then(CanonicalRequestWitnessV1::try_from)
+    })
+    .map_err(|attempt| {
+        if attempt.local_refusal().is_some() {
             canonical_request_capacity_error()
         } else {
             crate::Error::Query(ValidationFail::NotPermitted(format!(
@@ -5441,6 +5446,58 @@ mod tests {
 
     fn unchecked_witness_header_fixture(witness: &CanonicalRequestWitnessV1) -> String {
         BASE64_STANDARD.encode(norito::to_bytes(witness).expect("encode raw witness fixture"))
+    }
+
+    #[test]
+    fn bounded_witness_attributes_field_limits_to_the_frame_or_the_caller() {
+        let witness = CanonicalRequestWitnessV1 {
+            schema_version: CANONICAL_REQUEST_WITNESS_VERSION_V1,
+            subject_account: ALICE_ID.clone(),
+            timestamp_ms: 42,
+            nonce: "field-budget".to_owned(),
+            canonical_request_hash: Hash::new(b"witness field budget"),
+            signatures: Vec::new(),
+            policy: alice_policy(),
+        };
+        let mut frame = norito::encode_canonical(&witness).expect("canonical witness");
+        let decode = |bytes: &[u8], field_limit| {
+            let max = usize::MAX;
+            let limits = norito::DecodeLimits::new(max, field_limit, max, max, 32);
+            norito::core::with_decode_limits_scope(limits, || {
+                decode_witness_value(&BASE64_STANDARD.encode(bytes), "test witness")
+            })
+        };
+        let ceiling = norito::canonical_decode_limits(frame.len()).max_field_bytes();
+        assert_eq!(decode(&frame, ceiling).expect("valid witness"), witness);
+        assert!(matches!(
+            decode(&frame, 1),
+            Err(crate::Error::Query(ValidationFail::QueryFailed(
+                QueryExecutionFail::CapacityLimit
+            )))
+        ));
+
+        // Give the schema-version field a compact length beyond this frame.
+        // Keep the outer frame intact so the field decoder decides the error.
+        let start = norito::core::Header::SIZE;
+        assert_eq!(frame[start], 2);
+        frame[start..start + 2].copy_from_slice(&[0xff, 0x7f]);
+        let checksum = norito::core::hardware_crc64(&frame[start..]);
+        frame[31..39].copy_from_slice(&checksum.to_le_bytes());
+        let error = norito::decode_canonical::<BoundedCanonicalRequestWitnessV1>(&frame)
+            .err()
+            .expect("invalid field length");
+        assert!(matches!(
+            error.decode_resource_error(),
+            Some(norito::core::DecodeResourceError::FieldLengthExceeded { limit, .. })
+                if limit == ceiling as u64
+        ));
+        for outer in [ceiling, usize::MAX] {
+            assert!(matches!(
+                decode(&frame, outer),
+                Err(crate::Error::Query(ValidationFail::NotPermitted(message)))
+                    if message == "invalid test witness payload"
+            ));
+        }
     }
 
     #[test]
