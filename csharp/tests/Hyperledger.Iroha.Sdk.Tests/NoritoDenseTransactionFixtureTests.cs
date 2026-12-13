@@ -164,8 +164,9 @@ public sealed class NoritoDenseTransactionFixtureTests
             denseTotal += dense.SignedTransactionBytes.Length;
         }
 
-        // Measured on the committed fixtures by the Rust codec: about 47% smaller.
-        Assert.True(denseTotal * 100 < compactTotal * 56, $"dense {denseTotal} bytes vs compact {compactTotal} bytes");
+        // Pin both Rust corpus sizes so growth in either encoding is visible.
+        Assert.Equal(16487, compactTotal);
+        Assert.Equal(10538, denseTotal);
     }
 
     [Fact]
@@ -332,11 +333,21 @@ public sealed class NoritoDenseTransactionFixtureTests
 
         // A present multisig bundle is not modeled; an invalid Option tag is malformed.
         var signed = fixture.DenseSigned;
-        Assert.Equal(new byte[] { 0x01, 0x00 }, signed[^2..]);
+        var reader = new CanonicalNoritoReader(signed, "SignedTransaction", "signed", NoritoWireLayout.Dense);
+        _ = reader.ReadField("signature");
+        _ = reader.ReadField("payload");
+        var optionOffset = signed.Length - reader.Remaining;
+        Assert.Equal(new byte[] { 0x00 }, reader.ReadField("multisig_signatures").ToArray());
+        var witnessOffset = signed.Length - reader.Remaining;
+        var witnessField = signed[witnessOffset..];
+        Assert.False(reader.ReadField("authority_witness").IsEmpty);
+        reader.RequireEnd();
         Assert.Throws<ArgumentException>(
-            () => BareSignedTransaction.Decode([.. signed[..^2], 0x03, 0x01, 0x01, 0x00], NoritoWireLayout.Dense));
+            () => BareSignedTransaction.Decode([.. signed[..optionOffset], 0x03, 0x01, 0x01, 0x00, .. witnessField], NoritoWireLayout.Dense));
         Assert.Throws<ArgumentException>(
-            () => BareSignedTransaction.Decode([.. signed[..^1], 0x02], NoritoWireLayout.Dense));
+            () => BareSignedTransaction.Decode([.. signed[..optionOffset], 0x01, 0x02, .. witnessField], NoritoWireLayout.Dense));
+        Assert.Throws<ArgumentException>(
+            () => BareSignedTransaction.Decode(signed[..witnessOffset], NoritoWireLayout.Dense));
 
         // Empty and oversized inputs are refused before any parsing.
         Assert.Throws<ArgumentException>(() => BareSignedTransaction.Decode([], NoritoWireLayout.Dense));

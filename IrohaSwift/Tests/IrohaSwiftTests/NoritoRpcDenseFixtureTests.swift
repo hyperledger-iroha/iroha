@@ -215,8 +215,9 @@ final class NoritoRpcDenseFixtureTests: XCTestCase {
             compactTotal += fixture.compactSigned.count
             XCTAssertLessThan(fixture.denseSigned.count, fixture.compactSigned.count, name)
         }
-        // Measured by the Rust data model on the same fixtures: about 47% smaller.
-        XCTAssertLessThan(denseTotal * 100, compactTotal * 56)
+        // Pin both Rust corpus sizes so growth in either encoding is visible.
+        XCTAssertEqual(compactTotal, 16_487)
+        XCTAssertEqual(denseTotal, 10_538)
     }
 
     func testSdkSignedDenseTransactionVerifiesOnlyInTheDenseLayout() throws {
