@@ -2801,11 +2801,23 @@ mod tests {
     }
     /// [`minimal_state_with_account`] on a root that activated the account signing key
     /// addition, whose tables exist only once its change set installs them.
-    fn signing_key_state_with_account(account: &AccountId) -> Arc<State> {
+    fn signing_key_state_with_account(
+        account: &AccountId,
+        policy: Option<&MultisigPolicy>,
+    ) -> Arc<State> {
         let domain_id: DomainId = DomainId::try_new("wonderland", "universal").unwrap();
         let domain = Domain::new(domain_id.clone()).build(account);
         let account_value = Account::new(account.clone()).build(account);
-        let world = World::with([domain], [account_value], []);
+        let mut world = World::with([domain], [account_value], []);
+        // Installing a signing key checks every member of a registered multisig policy.
+        if let Some(policy) = policy {
+            world
+                .insert_account_controller_for_testing(
+                    account,
+                    &AccountController::multisig(policy.clone()),
+                )
+                .expect("record the registered multisig policy");
+        }
         iroha_core::runtime::activate_additions_for_testing(&world, "iroha.account.signing_key.v1")
             .expect("activate the account signing key addition");
         Arc::new(State::new_for_testing(
@@ -6528,7 +6540,7 @@ mod tests {
         let transaction_key = checked_app_auth_key_fixture();
         let signing_key = checked_app_auth_key_fixture();
         let account = AccountId::new(transaction_key.public_key().clone());
-        let state = signing_key_state_with_account(&account);
+        let state = signing_key_state_with_account(&account, None);
         let method = Method::GET;
         let uri: Uri = "/v1/accounts/signing-key-fixture/assets"
             .parse()
@@ -6670,7 +6682,7 @@ mod tests {
         )
         .expect("policy");
         let account = AccountId::new_multisig(policy.clone());
-        let state = signing_key_state_with_account(&account);
+        let state = signing_key_state_with_account(&account, Some(&policy));
         install_signing_key(&state, &account, &signing_key);
         let method = Method::POST;
         let uri: Uri = "/v1/soracloud/deploy".parse().expect("uri");
@@ -7136,7 +7148,7 @@ mod tests {
         let transaction_key = checked_app_auth_key_fixture();
         let signing_key = checked_app_auth_key_fixture();
         let account = AccountId::new(transaction_key.public_key().clone());
-        let state = signing_key_state_with_account(&account);
+        let state = signing_key_state_with_account(&account, None);
         install_signing_key(&state, &account, &signing_key);
         let method = Method::GET;
         let uri: Uri = "/v1/accounts/signing-key-fixture/assets"
