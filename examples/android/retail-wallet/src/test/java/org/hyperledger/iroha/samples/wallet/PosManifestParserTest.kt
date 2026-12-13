@@ -25,10 +25,10 @@ class PosManifestParserTest {
         assertEquals("pos-retail-v1", manifest.manifestId)
         assertEquals(7L, manifest.sequence)
         assertEquals(
-            "sorauﾛ1PｺfMﾇﾘｾﾄoﾂﾊﾔH7ZdﾘhﾚmAｸdnｳu1ｱﾄ1ｺﾋuSﾑﾀﾇﾐuHEB5DP",
+            "soraQｺK1ｽevヰhﾄヰKｱCﾀpFﾊsｾW3mヱSPJﾚqｦﾖｾB2ﾉｿWeﾔﾊhpﾒfQqﾓｷScｺｽｶdﾜﾖｽﾇﾂYQFBX1",
             manifest.operator
         )
-        assertEquals(1056, manifest.payloadBase64.length)
+        assertEquals(1100, manifest.payloadBase64.length)
         assertEquals(2, manifest.backendRoots.size)
         val admission = manifest.backendRoots.first()
         assertEquals("torii-admission", admission.label)

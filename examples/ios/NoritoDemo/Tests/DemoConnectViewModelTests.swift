@@ -39,7 +39,7 @@ final class DemoConnectViewModelTests: XCTestCase {
       "CONNECT_TOKEN_RELAY": "relay-token",
       "CONNECT_NETWORK_ID": "hash:32C903E5B3497E34C2B844EBFE8A39C19E6CF8F95D44C1FFB8BA9DCB42F91149#A2F0",
       "CONNECT_ROLE": "wallet",
-      "CONNECT_APPROVE_ACCOUNT_ID": "sorauﾛ1QG1ｼﾀ3vN7ﾋzﾄﾍcﾐLKDCAｲ5ｸｴjﾔﾘ2uﾄﾕmｷﾕﾙeJBJW7X2N7",
+      "CONNECT_APPROVE_ACCOUNT_ID": "soraQｺCｴｻWﾜPaﾏoﾐｵHobQﾕヰﾏWbｴﾕZdZﾋckｶ1SｴｶGﾀUuxQeｼﾘXcpｴRBｵSｻﾔtTﾅSﾃ2KAPAB",
       "CONNECT_APPROVE_PRIVATE_KEY_B64": "QkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkI=",
       "CONNECT_APPROVE_SIGNATURE_B64": "JCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJA=="
     ]
@@ -63,7 +63,7 @@ final class DemoConnectViewModelTests: XCTestCase {
     XCTAssertEqual(viewModel.role, .wallet)
     XCTAssertEqual(
       viewModel.approveAccountId,
-      "sorauﾛ1QG1ｼﾀ3vN7ﾋzﾄﾍcﾐLKDCAｲ5ｸｴjﾔﾘ2uﾄﾕmｷﾕﾙeJBJW7X2N7"
+      "soraQｺCｴｻWﾜPaﾏoﾐｵHobQﾕヰﾏWbｴﾕZdZﾋckｶ1SｴｶGﾀUuxQeｼﾘXcpｴRBｵSｻﾔtTﾅSﾃ2KAPAB"
     )
     XCTAssertEqual(viewModel.approvePrivKeyB64, "QkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkI=")
     XCTAssertEqual(viewModel.approveSigB64, "JCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJA==")
@@ -92,7 +92,7 @@ final class DemoConnectViewModelTests: XCTestCase {
     XCTAssertFalse(history.isLoading)
     XCTAssertTrue(history.summaries.isEmpty)
     history.clear()
-    history.load(baseURL: "http://[", accountId: "sorauﾛ1QG1ｼﾀ3vN7ﾋzﾄﾍcﾐLKDCAｲ5ｸｴjﾔﾘ2uﾄﾕmｷﾕﾙeJBJW7X2N7")
+    history.load(baseURL: "http://[", accountId: "soraQｺCｴｻWﾜPaﾏoﾐｵHobQﾕヰﾏWbｴﾕZdZﾋckｶ1SｴｶGﾀUuxQeｼﾘXcpｴRBｵSｻﾔtTﾅSﾃ2KAPAB")
     XCTAssertNotNil(history.errorMessage)
     XCTAssertFalse(history.isLoading)
     XCTAssertTrue(history.summaries.isEmpty)

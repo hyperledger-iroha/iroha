@@ -20,6 +20,10 @@ final class PosManifestTests: XCTestCase {
     let manifest = try PosManifestLoader.parse(data: try manifestData())
     XCTAssertEqual(manifest.manifestId, "pos-retail-v1")
     XCTAssertEqual(manifest.sequence, 7)
+    XCTAssertEqual(
+      manifest.operatorId,
+      "soraQｺK1ｽevヰhﾄヰKｱCﾀpFﾊsｾW3mヱSPJﾚqｦﾖｾB2ﾉｿWeﾔﾊhpﾒfQqﾓｷScｺｽｶdﾜﾖｽﾇﾂYQFBX1"
+    )
     XCTAssertEqual(manifest.backendRoots.count, 2)
   }
 
